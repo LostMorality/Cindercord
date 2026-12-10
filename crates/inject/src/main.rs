@@ -802,14 +802,14 @@ mod windows {
 
    /// `launcher.conf` in Cindercord's data folder, which its settings write
    /// (`crates/runtime-desktop/src/config.rs`).
-   fn conf_path(local: &Path) -> PathBuf {
-      data_home(local).join("launcher.conf")
+   fn conf_path(local: &Path, app: &Path) -> PathBuf {
+      data_home(local, app).join("launcher.conf")
    }
 
    /// The channel to update from: the one asked for, saved first so
    /// Cindercord's settings and later starts follow it, or the saved one.
-   fn channel(local: &Path, asked: Option<Channel>) -> misstep::Result<Channel> {
-      let path = conf_path(local);
+   fn channel(local: &Path, app: &Path, asked: Option<Channel>) -> misstep::Result<Channel> {
+      let path = conf_path(local, app);
       let conf = match fs::read_to_string(&path) {
          Ok(conf) => conf,
          Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
@@ -1113,7 +1113,7 @@ mod windows {
       self_updated: bool,
       asked: Option<Channel>,
    ) -> misstep::Result<Option<PathBuf>> {
-      let channel = channel(local, asked)?;
+      let channel = channel(local, app, asked)?;
       fs::create_dir_all(home)?;
       let launcher = home.join(LAUNCHER);
       // What the last self-update moved aside, once that launcher exited.
@@ -1134,7 +1134,7 @@ mod windows {
          let _ = crate::shortcuts::route(app, &launcher);
       }
       let dll = home.join("phoenix.dll");
-      let auto = auto_update(local);
+      let auto = auto_update(local, app);
       let installed = fs::read_to_string(home.join("version.txt")).unwrap_or_default();
       let switching = Channel::of_version(installed.trim()) != channel;
       // A missing DLL is always downloaded, whatever the setting says.
@@ -1321,21 +1321,28 @@ mod windows {
       Ok(())
    }
 
-   /// Cindercord's data folder: `PHOENIX_HOME`, else the loader's default
-   /// (`crates/loader/src/lib.rs`).
-   fn data_home(local: &Path) -> PathBuf {
-      env::var_os("PHOENIX_HOME")
-         .filter(|dir| !dir.is_empty())
-         .map_or_else(
-            || local.join("DiscordPhoenix").join("cindercord"),
-            PathBuf::from,
-         )
+   /// Cindercord's data folder for the Discord in `app`: `PHOENIX_HOME`, else
+   /// the one the loader picks there (`crates/loader/src/lib.rs`): the
+   /// `phoenix` folder beside Discord's own `phoenix-<version>` installs, or
+   /// `DiscordPhoenix` for the dev build.
+   fn data_home(local: &Path, app: &Path) -> PathBuf {
+      if let Some(home) = env::var_os("PHOENIX_HOME").filter(|dir| !dir.is_empty()) {
+         return PathBuf::from(home);
+      }
+      let installed = app
+         .file_name()
+         .and_then(|name| name.to_str())
+         .is_some_and(|name| name.to_ascii_lowercase().starts_with("phoenix-"));
+      match app.parent() {
+         Some(root) if installed => root.join("phoenix").join("cindercord"),
+         _ => local.join("DiscordPhoenix").join("cindercord"),
+      }
    }
 
    /// Whether `launcher.conf`, which Cindercord's settings write into its data
    /// folder (`crates/runtime-desktop/src/config.rs`), leaves updates on.
-   fn auto_update(local: &Path) -> bool {
-      fs::read_to_string(conf_path(local)).map_or(true, |text| auto_update_in(&text))
+   fn auto_update(local: &Path, app: &Path) -> bool {
+      fs::read_to_string(conf_path(local, app)).map_or(true, |text| auto_update_in(&text))
    }
 
    fn auto_update_in(conf: &str) -> bool {
@@ -1553,6 +1560,27 @@ mod windows {
             super::append_quoted(&mut command, arg.as_ref());
             assert_eq!(String::from_utf16(&command).unwrap(), quoted);
          }
+      }
+
+      #[test]
+      fn keeps_data_beside_the_discord_it_runs_in() {
+         use std::path::Path;
+         if std::env::var_os("PHOENIX_HOME").is_some() {
+            return;
+         }
+         let local = Path::new(r"C:\Users\a\AppData\Local");
+         assert_eq!(
+            super::data_home(local, &local.join(r"DiscordPTB\phoenix-2.0.101304")),
+            local.join(r"DiscordPTB\phoenix\cindercord"),
+         );
+         assert_eq!(
+            super::data_home(local, &local.join(r"Discord\Phoenix-2.0.1")),
+            local.join(r"Discord\phoenix\cindercord"),
+         );
+         assert_eq!(
+            super::data_home(local, &local.join(r"DiscordPhoenix\app")),
+            local.join(r"DiscordPhoenix\cindercord"),
+         );
       }
 
       #[test]
