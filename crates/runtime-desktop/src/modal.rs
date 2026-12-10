@@ -1091,7 +1091,7 @@ pub fn prime_page(spec: &PageModalSpec, app: *mut c_void, window: *mut c_void) {
 }
 
 /// Which kept field entity a field draws: the modals' one-line and multiline
-/// fields, or the Sunbird page's search box.
+/// fields, or the Cindercord page's search box.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FieldSlot {
    Url,
@@ -1105,7 +1105,7 @@ pub struct PageField {
    pub text:    String,
 }
 
-/// The Sunbird page's search box, which keeps its text while the page is
+/// The Cindercord page's search box, which keeps its text while the page is
 /// closed.
 pub fn search_field(app: *mut c_void, window: *mut c_void) -> Option<PageField> {
    const PLACEHOLDER: &str = "Search for a plugin...";
@@ -3874,7 +3874,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             FieldTarget::Install => {
                (
                   "Install Plugin from URL".to_owned(),
-                  Some("Paste an https:// URL pointing to a Sunbird .js plugin bundle.".to_owned()),
+                  Some("Paste an https:// URL pointing to a Cindercord .js plugin bundle.".to_owned()),
                )
             },
          };

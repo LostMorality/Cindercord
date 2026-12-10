@@ -1,0 +1,140 @@
+Cindercord
+==========
+
+Built on Sunbird (github.com/sunbird-tools/sunbird) and Equicord (github.com/Equicord).
+
+Cindercord is not affiliated with Discord or Sunbird.
+
+Cindercord as a whole is licensed under the GNU General Public License,
+version 3 only (GPL-3.0-only). The full text is in LICENSE. It contains
+Sunbird code under the EUPL-1.2, which allows relicensing to GPL v. 3 but
+grants no "any later version" option, so the combined work cannot be offered
+under later GPL versions. The changes Cindercord made on its own are, taken
+by themselves, also offered under GPL-3.0-or-later. Source files carry no
+per-file licence headers unless stated otherwise; this NOTICE and the
+repository history say where each part comes from.
+
+Source code for every Cindercord release is published in its public
+repository (github.com/LostMorality/Cindercord) at the release's tag, for as
+long as that release is distributed.
+
+
+Sunbird (formerly phoenix-unlock)
+---------------------------------
+
+Copyright (c) amaanq, mantikafasi and the Sunbird contributors.
+https://github.com/sunbird-tools/sunbird
+
+Cindercord for Windows is a modified version of Sunbird at commit cf53563
+(2026-12-04).
+
+- Sunbird up to and including commit 430ca62 was published under the MIT
+  license. Its full text is in LICENSES/MIT.txt.
+- Sunbird from commit d326688 (2026-11-26) on is licensed under the European
+  Union Public Licence v. 1.2 (EUPL-1.2). Its full text is in
+  LICENSES/EUPL-1.2.txt. Article 5 of the EUPL ("Compatibility clause") allows
+  a derivative work that is combined with work under a Compatible Licence to
+  be distributed under that Compatible Licence, and the EUPL's Appendix lists
+  the GNU GPL v. 2 and v. 3 as Compatible Licences. That is why Cindercord is
+  distributed under GPL v. 3 only: the Appendix names no later GPL version, so
+  these parts cannot be passed on under a later GPL.
+
+Modifications: Cindercord changed Sunbird's files from 2026-12-05 on. The
+repository history records every change and its date. The first changes
+renamed the user-facing product name to Cindercord, moved the launcher and
+data folders, pointed the update feed at Cindercord's own GitHub releases with
+SHA-256 checks on every download, and added these licence files. "Sunbird" is
+used here only to describe where the code comes from; Cindercord is not named
+or presented as Sunbird anywhere a user reads. Some internal identifiers
+inherited from Sunbird keep its name (environment variables such as
+SUNBIRD_SITE and SUNBIRD_DEVTOOLS, and crate names); they stay as they are so
+upstream changes merge cleanly, and are not a claim that Cindercord is Sunbird.
+
+
+Equicord
+--------
+
+https://github.com/Equicord/Equicord
+Licensed under the GNU General Public License v3.0 or later.
+
+Equicord is a fork of Vencord (https://github.com/Vendicated/Vencord,
+Copyright (c) Vendicated and the Vencord contributors, GPL-3.0-or-later).
+Several plugins here, among them always-expand-roles, server-list-indicators
+and view-icons, reimplement the behaviour of Equicord and Vencord plugins of
+the same name. Where code of those plugins was carried over, it stays under
+GPL-3.0-or-later and its copyright stays with the Equicord and Vencord
+contributors. The plugin files themselves carry no per-file headers; this
+section is the notice for them.
+
+
+Wasmtime
+--------
+
+https://github.com/bytecodealliance/wasmtime
+Copyright (c) the Bytecode Alliance and the Wasmtime contributors.
+Licensed under the Apache License 2.0 with LLVM Exception
+(Apache-2.0 WITH LLVM-exception).
+
+Wasmtime 51.0.0 and the Cranelift, Pulley and wasm-tools crates it pulls in
+run the WebAssembly plugins and are compiled into phoenix.dll. The Apache-2.0
+text is in LICENSES/Apache-2.0.txt and the LLVM exception in
+LICENSES/LLVM-exception.txt.
+
+
+QuickJS
+-------
+
+https://github.com/quickjs-ng/quickjs
+Copyright (c) 2017-2026 Fabrice Bellard
+Copyright (c) 2017-2024 Charlie Gordon
+Copyright (c) 2023-2026 Ben Noordhuis
+Copyright (c) 2023-2026 Saúl Ibarra Corretgé
+Licensed under the MIT License.
+
+The QuickJS engine that runs JavaScript plugins is compiled into every loader
+through the rquickjs and rquickjs-sys crates (0.14.0). Its licence text is in
+LICENSES/QuickJS.txt.
+
+
+ShadowHook
+----------
+
+https://github.com/bytedance/android-inline-hook
+Copyright (c) 2021-2026 ByteDance Inc.
+Licensed under the MIT License.
+
+ShadowHook comes in through the sunhook-sys crate
+(github.com/sunbird-tools/sunhook), Sunbird's fork of it that also hooks on
+x86_64 and on desktop systems, and is compiled into the loaders, phoenix.dll
+included. ShadowHook bundles:
+
+- xdl, MIT, Copyright (c) 2020-2024 HexHacking Team
+- Linux Syscall Support, BSD-3-Clause, Copyright (c) 2005-2011, Google Inc.
+- queue.h, BSD-3-Clause, Copyright (c) 1991, 1993 The Regents of the
+  University of California
+- tree.h, BSD-2-Clause, Copyright 2002 Niels Provos
+
+LICENSES/ShadowHook.txt holds the full licence and copyright notice of each.
+
+
+Frida
+-----
+
+https://frida.re
+Copyright (C) Ole André Vadla Ravnås and the Frida contributors.
+Licensed under the wxWindows Library Licence, Version 3.1.
+
+web/plugins/frida-gadget-17.27.4-android-arm64.so.gz and
+web/plugins/frida-gadget-17.27.4-android-x86_64.so.gz are prebuilt Frida
+Gadget 17.27.4 binaries, gzipped, inherited from Sunbird for Android work.
+The Windows release does not contain them. Frida's licence and the notices of
+the code it bundles are in LICENSES/Frida.txt. Its source is at
+https://github.com/frida/frida, tag 17.27.4.
+
+
+Other Rust crates
+-----------------
+
+The other Rust crates Cargo.toml and Cargo.lock pull in keep their own
+licences, which each crate states in the license field of its Cargo.toml and
+in its source; `cargo metadata` lists them.

@@ -1,9 +1,19 @@
 #[path = "../loader/winres.rs"] mod winres;
 
-/// Runs without elevation, and tells Windows it knows Windows 10, so no
-/// compatibility shims apply.
+/// The only manifest in Cindercord.exe (winres keeps MinGW's default one
+/// out): runs without elevation, tells Windows it knows Windows 10 and 11 so
+/// no compatibility shims apply, draws its message boxes sharp at any display
+/// scale, and accepts paths past `MAX_PATH`. Every Win32 call it makes is a
+/// `W` one, so it needs no UTF-8 code page.
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
@@ -20,10 +30,11 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 "#;
 
 fn main() {
-   winres::embed(
+   winres::embed_with_icon(
       winres::Kind::App,
-      "sunbird.exe",
-      "Sunbird launcher for Discord Phoenix",
+      "Cindercord.exe",
+      "Cindercord",
       Some(MANIFEST),
+      Some(std::path::Path::new("cindercord.ico")),
    );
 }

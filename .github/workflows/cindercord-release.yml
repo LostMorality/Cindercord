@@ -1,0 +1,144 @@
+name: Cindercord release
+# Builds the Windows launcher and runtime DLL for x64 and arm64, bundles the
+# plugins, writes latest.json (scripts/make-latest.ps1) and uploads it all to
+# the GitHub release of the pushed v* tag. The launcher and the in-app updater
+# read everything from releases/latest/download/. Unsigned.
+# No Actions cache on purpose: shipped binaries are built from a clean state so
+# a poisoned cache entry can never end up in a release.
+on:
+  push:
+    tags: ['v*']
+permissions: {}
+concurrency:
+  group: cindercord-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  # Nothing is published unless the full CI and the update-path tests pass,
+  # since every installed launcher pulls the latest release right away.
+  ci:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
+  tests:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+      - run: cargo +stable-x86_64-pc-windows-msvc test --locked -p phoenix-inject -p phoenix-runtime
+  windows:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            toolchain: stable-x86_64-pc-windows-msvc
+            arch: x86_64
+          - os: windows-11-arm
+            toolchain: stable-aarch64-pc-windows-msvc
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install ${{ matrix.toolchain }} --profile minimal
+      - env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo +${{ matrix.toolchain }} build --locked --release -p phoenix-loader -p phoenix-inject
+      - shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = 'target/release'
+          $exe = 'Cindercord.exe', 'phoenix-inject.exe' |
+             ForEach-Object { Join-Path $release $_ } |
+             Where-Object { Test-Path $_ } |
+             Get-Item |
+             Sort-Object LastWriteTimeUtc -Descending |
+             Select-Object -First 1
+          if (-not $exe) { throw "No launcher exe in $release" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $exe.FullName "dist/Cindercord-windows-$env:ARCH.exe"
+          Copy-Item "$release/phoenix.dll" "dist/phoenix-windows-$env:ARCH.dll"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+  plugins:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - run: npm install --no-save --no-package-lock esbuild@0.25.12 # zizmor: ignore[adhoc-packages]
+      - run: nix develop --command node web/tools/bundle-plugins.ts
+        env:
+          ESBUILD: node_modules/.bin/esbuild
+      # Only what index.json lists ships; web/plugins also holds dev files.
+      - run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp web/plugins/index.json dist/
+          jq -r '.[] | .name + (if .format == "wasm" then ".wasm" else ".js" end)' web/plugins/index.json |
+            while IFS= read -r file; do cp "web/plugins/$file" dist/; done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plugins
+          path: dist/*
+          if-no-files-found: error
+  release:
+    needs: [ci, tests, windows, plugins]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Named one by one: the reusable ci.yml uploads dev-fast builds
+      # (windows-x86_64-ci) into this same run, and they must not ship.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x86_64
+          path: assets
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-aarch64
+          path: assets
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plugins
+          path: assets
+      - run: cp web/discord.json assets/discord.json
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          $crate = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          if ($crate -and -not $version.StartsWith($crate)) {
+             Write-Host "::warning::tag $env:GITHUB_REF_NAME does not match the workspace version $crate"
+          }
+          ./scripts/make-latest.ps1 -Assets assets -Version $version
+          Get-Content assets/latest.json
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          files: assets/*
+          fail_on_unmatched_files: true
+          make_latest: true

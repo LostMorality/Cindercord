@@ -1,5 +1,5 @@
-//! Installs the Discord build that Sunbird's Updater tab downloaded and
-//! unpacked into `%LOCALAPPDATA%\Sunbird\discord\<version>`
+//! Installs the Discord build that Cindercord's Updater tab downloaded and
+//! unpacked into `%LOCALAPPDATA%\Cindercord\discord\<version>`
 //! (`crates/runtime-desktop/src/discord_update.rs`), while Discord is closed.
 //! A newer Discord is never downgraded.
 
@@ -94,7 +94,7 @@ fn swap(staged: &Path, app: &Path) -> misstep::Result<()> {
       }
       let old = if dest.is_file() {
          let mut old = dest.clone().into_os_string();
-         old.push(".sunbird-old");
+         old.push(".cindercord-old");
          let old = PathBuf::from(old);
          let _ = fs::remove_file(&old);
          fs::rename(&dest, &old)?;
@@ -122,12 +122,12 @@ fn swap(staged: &Path, app: &Path) -> misstep::Result<()> {
       }
       if !stuck.is_empty() {
          misstep::bail!(
-            "Sunbird couldn't install the Discord update ({err}) or put these files back, so \
+            "Cindercord couldn't install the Discord update ({err}) or put these files back, so \
              reinstall Discord: {}",
             stuck.join(", ")
          );
       }
-      misstep::bail!("Sunbird couldn't install the Discord update: {err}");
+      misstep::bail!("Cindercord couldn't install the Discord update: {err}");
    }
    // A helper Discord left running keeps its old copy until it exits.
    for old in moved.into_iter().filter_map(|(_, _, old)| old) {
@@ -223,7 +223,7 @@ mod tests {
 
    #[test]
    fn swaps_in_a_staged_build() {
-      let root = std::env::temp_dir().join(format!("sunbird-swap-{}", std::process::id()));
+      let root = std::env::temp_dir().join(format!("cindercord-swap-{}", std::process::id()));
       let (staged, app) = (root.join("staged"), root.join("app"));
       fs::create_dir_all(staged.join("modules")).unwrap();
       fs::create_dir_all(&app).unwrap();
@@ -239,13 +239,13 @@ mod tests {
          "added"
       );
       assert_eq!(fs::read_to_string(app.join("kept.txt")).unwrap(), "kept");
-      assert!(!app.join("Discord.exe.sunbird-old").exists());
+      assert!(!app.join("Discord.exe.cindercord-old").exists());
       fs::remove_dir_all(root).unwrap();
    }
 
    #[test]
    fn replaces_a_renamed_client() {
-      let root = std::env::temp_dir().join(format!("sunbird-rename-{}", std::process::id()));
+      let root = std::env::temp_dir().join(format!("cindercord-rename-{}", std::process::id()));
       let (home, app) = (root.join("home"), root.join("app"));
       let staged = home.join("discord").join("99.0.0.0");
       fs::create_dir_all(&staged).unwrap();

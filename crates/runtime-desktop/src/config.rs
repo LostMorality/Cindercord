@@ -1,4 +1,4 @@
-//! `launcher.conf` in Sunbird's home: `key=value` lines that the launchers
+//! `launcher.conf` in Cindercord's home: `key=value` lines that the launchers
 //! read too (`crates/inject`, `scripts/sunbird-{linux,macos}.sh`), so it stays
 //! plain enough for `/bin/sh` and needs no parser crate there.
 
@@ -19,7 +19,7 @@ use phoenix_ui_desktop::Autostart;
 pub struct LauncherConfig {
    /// The first-launch modal was answered or dismissed.
    pub onboarded:          bool,
-   /// The OS starts Sunbird's launcher at login.
+   /// The OS starts Cindercord's launcher at login.
    pub auto_start:         bool,
    /// Windows opens Discord in the tray at login.
    pub start_minimized:    bool,
@@ -160,14 +160,24 @@ fn save() -> Result<(), String> {
    std::fs::write(&tmp, config.render())
       .and_then(|()| std::fs::rename(&tmp, &path))
       .map_err(|err| format!("{}: {err}", path.display()))?;
-   phoenix_ui_desktop::set_autostart(config.autostart()).map_err(|err| err.to_string())
+   let autostart = config.autostart();
+   // A build started straight from its folder has no installed launcher to
+   // start at login. The choice is saved and the installed launcher's next
+   // save writes the entry; turning it off still removes an old one.
+   if !matches!(autostart, Autostart::Disabled)
+      && phoenix_ui_desktop::launcher().is_none()
+   {
+      log::info!("launcher.conf: saved; no installed launcher, login entry left as it is");
+      return Ok(());
+   }
+   phoenix_ui_desktop::set_autostart(autostart).map_err(|err| err.to_string())
 }
 
 /// Saves the current config, logging and toasting what failed.
 pub fn save_or_report() {
    if let Err(err) = save() {
       log::warn!("launcher.conf: {err}");
-      phoenix_ui_desktop::toast(&format!("Could not save Sunbird's startup settings: {err}"));
+      phoenix_ui_desktop::toast(&format!("Could not save Cindercord's startup settings: {err}"));
    }
 }
 

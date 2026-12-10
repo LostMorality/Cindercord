@@ -196,7 +196,7 @@ pub fn gist(url: &str, id: &str, anchor: Option<&str>) -> Result<(String, String
          "Accept".to_owned(),
          "application/vnd.github+json".to_owned(),
       ),
-      ("User-Agent".to_owned(), "sunbird".to_owned()),
+      ("User-Agent".to_owned(), "cindercord".to_owned()),
    ])?;
    let gist = serde_json::from_slice::<Gist>(&body).map_err(|_| bad_url(url))?;
    let mut scripts = gist

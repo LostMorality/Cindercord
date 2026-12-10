@@ -25,9 +25,17 @@ use std::{
    },
 };
 
+mod equicord_tab;
+
+pub use equicord_tab::turn_off_failed as turn_off_failed_equicord;
+
 use phoenix_runtime::{
    Chosen,
    Control,
+   notices::{
+      self,
+      LICENSES,
+   },
    update::{
       self,
       Catalog,
@@ -378,18 +386,26 @@ static SYMBOLS: OnceLock<GpuiSymbols> = OnceLock::new();
 pub enum Tab {
    Plugins,
    Catalog,
+   Equicord,
    General,
    Updater,
 }
 
 impl Tab {
-   pub(crate) const ALL: [Self; 4] = [Self::General, Self::Plugins, Self::Catalog, Self::Updater];
+   pub(crate) const ALL: [Self; 5] = [
+      Self::General,
+      Self::Plugins,
+      Self::Catalog,
+      Self::Equicord,
+      Self::Updater,
+   ];
 
    pub(crate) const fn title(self) -> &'static str {
       match self {
-         Self::General => "Sunbird",
+         Self::General => "Cindercord",
          Self::Plugins => "Plugins",
          Self::Catalog => "Plugin Catalog",
+         Self::Equicord => "Equicord",
          Self::Updater => "Updater",
       }
    }
@@ -399,6 +415,7 @@ impl Tab {
          Self::General => "sunbird-settings",
          Self::Plugins => "sunbird-plugins",
          Self::Catalog => "sunbird-catalog",
+         Self::Equicord => "sunbird-equicord",
          Self::Updater => "sunbird-updater",
       }
    }
@@ -462,7 +479,8 @@ enum Action {
    SetStartupSetting(fn(&mut crate::config::LauncherConfig, bool)),
    ReloadAll,
    OpenDevTools,
-   JoinServer,
+   OpenRepo,
+   OpenLicenses,
    CheckUpdates,
    ApplyUpdates,
    #[cfg(windows)]
@@ -474,6 +492,15 @@ enum Action {
    InstallFromFile,
    UninstallPlugin(String),
    InstallCatalog(String),
+   EquicordFilter(equicord_tab::Filter),
+   EquicordFilterMenu,
+   EquicordRefresh,
+   /// Install, update or "Try anyway" on an Equicord card, by plugin name.
+   EquicordInstall(String),
+   EquicordRemove(String),
+   EquicordToggle(String),
+   /// The label of a running build; pressing it does nothing.
+   EquicordBusy,
    /// A native `Select`'s options, picked by index.
    Choose(Vec<Self>),
 }
@@ -532,6 +559,7 @@ unsafe fn switch_callback(
             std::thread::spawn(crate::config::save_or_report);
          },
          Action::TogglePlugin(name) => phoenix_runtime::set_enabled(&name, on),
+         Action::EquicordToggle(name) => equicord_tab::toggle(name, on),
          _ => {},
       }
    });
@@ -610,11 +638,12 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::OpenPlugin(name) => open_plugin_page(&name, window, app),
          Action::ReloadAll => phoenix_runtime::reload_all(),
          Action::OpenDevTools => phoenix_ui_desktop::open_devtools(),
-         Action::JoinServer => {
-            if let Err(err) = phoenix_ui_desktop::open_url(SERVER_INVITE) {
-               log::warn!("sunbird: open invite: {err}");
+         Action::OpenRepo => {
+            if let Err(err) = phoenix_ui_desktop::open_url(update::SITE) {
+               log::warn!("cindercord: open {}: {err}", update::SITE);
             }
          },
+         Action::OpenLicenses => open_notices(),
          Action::CheckUpdates => update::check_now(),
          Action::ApplyUpdates => update::apply(),
          #[cfg(windows)]
@@ -628,6 +657,11 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
             }
          },
          Action::RefreshCatalog => update::fetch_catalog(),
+         Action::EquicordFilter(filter) => equicord_tab::set_filter(filter),
+         Action::EquicordFilterMenu => equicord_tab::toggle_filter_menu(),
+         Action::EquicordRefresh => equicord_tab::press_refresh(),
+         Action::EquicordInstall(plugin) => equicord_tab::press_install(&plugin),
+         Action::EquicordRemove(plugin) => equicord_tab::press_remove(&plugin),
          Action::EditPluginCode(name) => {
             let Some(source) = phoenix_runtime::source(&name) else {
                phoenix_ui_desktop::toast(&format!("Could not read source for {name}"));
@@ -677,6 +711,66 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          },
          _ => {},
       }
+   });
+}
+
+/// Opens the NOTICE file, part by part, with a button per licence text.
+fn open_notices() {
+   let mut sections = notices::notice_parts()
+      .into_iter()
+      .map(|(heading, texts)| {
+         ModalSection::Text {
+            title: (!heading.is_empty()).then_some(heading),
+            text:  texts.join("\n"),
+         }
+      })
+      .collect::<Vec<_>>();
+   sections.push(ModalSection::Buttons {
+      title:   Some("Full license texts".to_owned()),
+      buttons: LICENSES
+         .iter()
+         .enumerate()
+         .map(|(index, license)| {
+            ModalButton {
+               label:    license.name.to_owned(),
+               danger:   false,
+               primary:  false,
+               on_press: Arc::new(move || open_license(index)),
+            }
+         })
+         .collect(),
+   });
+   crate::modal::open_page(PageModalSpec {
+      title: "Open-source licenses".to_owned(),
+      sections,
+   });
+}
+
+/// Opens licence `index` of [`LICENSES`], word for word and laid out as its
+/// file is, with a way back to the list.
+fn open_license(index: usize) {
+   let Some(license) = LICENSES.get(index) else {
+      return;
+   };
+   crate::modal::open_page(PageModalSpec {
+      title:    license.name.to_owned(),
+      sections: vec![
+         ModalSection::Buttons {
+            title:   None,
+            buttons: vec![ModalButton {
+               label:    "All licenses".to_owned(),
+               danger:   false,
+               primary:  false,
+               on_press: Arc::new(open_notices),
+            }],
+         },
+         ModalSection::Code {
+            title:     None,
+            text:      license.text.to_owned(),
+            monospace: true,
+            highlight: false,
+         },
+      ],
    });
 }
 
@@ -1877,7 +1971,7 @@ pub fn locate_select(ix: &crate::located::LazyIndex<'_>) {
    let found = match located {
       Ok(found) => found,
       Err(err) => {
-         log::warn!("desktop gpui: {err}, selects stay Sunbird's");
+         log::warn!("desktop gpui: {err}, selects stay Cindercord's");
          return;
       },
    };
@@ -2338,7 +2432,7 @@ pub fn decorate_label(slot: *mut RawAnyElement, start: &[Piece], end: &[Piece], 
 }
 
 // ---------------------------------------------------------------------------
-// Sunbird Categorized Native GPUI Settings Page
+// Cindercord Categorized Native GPUI Settings Page
 // ---------------------------------------------------------------------------
 
 const DESKTOP_FULL: &[&str] = &[
@@ -2413,7 +2507,7 @@ impl DesktopCompat {
    }
 }
 
-/// Draws the Sunbird page into `sret`. `window` and `app` are the settings
+/// Draws the Cindercord page into `sret`. `window` and `app` are the settings
 /// section's, which the search box's `TextInput` is built with.
 pub fn render_sunbird_page(
    sret: *mut RawAnyElement,
@@ -2475,6 +2569,10 @@ pub fn render_sunbird_page(
          let installed: HashSet<String> = plugins.iter().map(|p| p.name.clone()).collect();
          root = render_catalog_tab(&b, root, &installed, &ui, search);
       },
+      Tab::Equicord => {
+         let search = crate::modal::search_field(app, window);
+         root = equicord_tab::render(&b, root, &plugins, search);
+      },
       Tab::General => {
          root = render_general_tab(&b, root);
       },
@@ -2487,7 +2585,7 @@ pub fn render_sunbird_page(
    true
 }
 
-/// The page's header card: which Sunbird this is, what state it is in, and the
+/// The page's header card: which Cindercord build this is, what state it is in, and the
 /// two actions that matter on every tab.
 fn render_header(b: &Builder, total: usize, enabled: usize) -> RawDiv {
    let pal = crate::mana_theme::sunbird_palette();
@@ -2501,21 +2599,21 @@ fn render_header(b: &Builder, total: usize, enabled: usize) -> RawDiv {
    let mut top = b.h_row(12.0, true);
    let mut names = b.v_stack(4.0);
    let counts = if total == 0 {
-      format!("v{RELEASE} · No plugins installed yet")
+      format!("{} · No plugins installed yet", update::STAMP)
    } else {
-      format!("v{RELEASE} · {enabled} of {total} plugins on")
+      format!("{} · {enabled} of {total} plugins on", update::STAMP)
    };
    // The styled lines need optional symbols; a build without them still names
-   // Sunbird and its version through the required text block.
+   // Cindercord and its version through the required text block.
    match (
-      b.text_line_weighted("Sunbird", text, 22.0, Some(600.0)),
+      b.text_line_weighted("Cindercord", text, 22.0, Some(600.0)),
       b.text_line(&counts, muted, 14.0),
    ) {
       (Some(title), Some(sub)) => {
          names = b.push_div(names, title);
          names = b.push_div(names, sub);
       }
-      _ => names = b.push_div(names, b.text_block("Sunbird", &counts)),
+      _ => names = b.push_div(names, b.text_block("Cindercord", &counts)),
    }
    top = b.push_div(top, names);
 
@@ -2665,6 +2763,7 @@ fn render_filters(
    ));
    let id = match dropdown.toggle {
       Action::ToggleCatalogFilterMenu => "sunbird-catalog-filter",
+      Action::EquicordFilterMenu => "sunbird-equicord-filter",
       _ => "sunbird-plugin-filter",
    };
    if b.sym.div_push_any.is_some()
@@ -2963,18 +3062,22 @@ fn render_catalog_tab(
             box_div,
             b.text_block(
                "Fetching catalog...",
-               "Loading official plugins from assets.sunbird.tools.",
+               "Loading the plugins of the latest Cindercord release.",
             ),
          );
          return b.push_div(root, box_div);
       },
       Catalog::Failed(err) => {
+         let mut chars = err.chars();
+         let err = chars
+            .next()
+            .map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect());
          let mut box_div = b.card(8.0, 14.0, 8.0, 0.22);
          box_div = b.push_div(
             box_div,
             b.action_row(
                "sunbird-catalog-retry",
-               "Could not reach catalog",
+               "Catalog unavailable",
                &err,
                "Retry",
                BtnVariant::Primary,
@@ -3420,8 +3523,47 @@ fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
    root = b.push_div(root, developer_card(b));
    root = section_title(b, root, "Startup");
    root = b.push_div(root, startup_card(b));
+   root = section_title(b, root, "About");
+   root = b.push_div(root, about_card(b));
    root
 }
+
+/// What Cindercord is built on, its licence and the way to read every
+/// licence it carries.
+fn about_card(b: &Builder) -> RawDiv {
+   let mut about = b.card(12.0, 16.0, 8.0, 0.20);
+   about = b.push_div(
+      about,
+      b.text_block(
+         &format!("Cindercord {}", update::STAMP),
+         &format!(
+            "{} {} Source: {}",
+            phoenix_runtime::CREDIT,
+            phoenix_runtime::LICENSE,
+            update::SITE
+         ),
+      ),
+   );
+   about = b.push_div(about, b.divider());
+   about = b.push_div(
+      about,
+      b.action_row(
+         "cindercord-licenses",
+         "Licenses & Notices",
+         &format!("{} {LICENSES_HINT}", phoenix_runtime::WARRANTY),
+         "View Licenses",
+         BtnVariant::Secondary,
+         BtnSize::Medium,
+         Action::OpenLicenses,
+      ),
+   );
+   about = b.push_div(about, b.divider());
+   b.push_div(about, repo_row(b))
+}
+
+/// Where the About card's licences are, after [`phoenix_runtime::WARRANTY`].
+const LICENSES_HINT: &str =
+   "View Licenses shows the GPL, the NOTICE file and every licence of the code it is built from.";
 
 /// Discord's staff switches and the two runtime controls.
 fn developer_card(b: &Builder) -> RawDiv {
@@ -3468,7 +3610,7 @@ fn developer_card(b: &Builder) -> RawDiv {
    dev_card
 }
 
-/// How the launcher starts Sunbird (`launcher.conf`), and what failed to hook.
+/// How the launcher starts Cindercord (`launcher.conf`), and what failed to hook.
 fn startup_card(b: &Builder) -> RawDiv {
    let config = crate::config::load();
    let mut start_card = b.card(12.0, 16.0, 8.0, 0.20);
@@ -3476,8 +3618,8 @@ fn startup_card(b: &Builder) -> RawDiv {
       start_card,
       b.switch_row(
          "sunbird-auto-start",
-         "Start Sunbird on login",
-         Some("Open Discord with Sunbird when you sign in to your computer."),
+         "Start on login",
+         Some("Open Discord with Cindercord when you sign in to your computer."),
          config.auto_start,
          Action::SetStartupSetting(|config, on| config.auto_start = on),
       ),
@@ -3490,7 +3632,7 @@ fn startup_card(b: &Builder) -> RawDiv {
          b.switch_row(
             "sunbird-start-minimized",
             "Start minimized on login",
-            Some("Open Discord in the system tray when Sunbird starts at Windows sign-in."),
+            Some("Open Discord in the system tray when Cindercord starts at Windows sign-in."),
             config.start_minimized,
             Action::SetStartupSetting(|config, on| config.start_minimized = on),
          ),
@@ -3501,8 +3643,8 @@ fn startup_card(b: &Builder) -> RawDiv {
       start_card,
       b.switch_row(
          "sunbird-auto-update",
-         "Auto-update Sunbird on launch",
-         Some("Download the newest Sunbird loader each time the launcher starts Discord."),
+         "Auto-update on launch",
+         Some("Download the newest Cindercord loader each time the launcher starts Discord."),
          config.auto_update,
          Action::SetStartupSetting(|config, on| config.auto_update = on),
       ),
@@ -3521,7 +3663,7 @@ fn startup_card(b: &Builder) -> RawDiv {
             "Patch Health",
             &format!(
                "Some features did not hook on this Discord build and are off: {names}. The rest \
-                of Sunbird works."
+                of Cindercord works."
             ),
          ),
       );
@@ -3529,7 +3671,7 @@ fn startup_card(b: &Builder) -> RawDiv {
    start_card
 }
 
-/// Sunbird's own update check.
+/// Cindercord's own update check.
 fn updates_card(b: &Builder) -> RawDiv {
    let (upd_desc, upd_btn, upd_var, upd_act) = updates_card_state();
    let mut upd_card = b.card(10.0, 16.0, 8.0, 0.20);
@@ -3537,7 +3679,7 @@ fn updates_card(b: &Builder) -> RawDiv {
       upd_card,
       b.action_row(
          "sunbird-updates",
-         "Sunbird Updates",
+         "Cindercord Updates",
          &upd_desc,
          upd_btn,
          upd_var,
@@ -3549,7 +3691,7 @@ fn updates_card(b: &Builder) -> RawDiv {
    {
       upd_card = b.push_div(b.push_div(upd_card, b.divider()), discord_row(b));
    }
-   upd_card = b.push_div(b.push_div(upd_card, b.divider()), server_row(b));
+   upd_card = b.push_div(b.push_div(upd_card, b.divider()), repo_row(b));
    upd_card
 }
 
@@ -3594,21 +3736,15 @@ fn discord_row(b: &Builder) -> RawDiv {
    b.push_div(stack, b.progress_bar(fraction))
 }
 
-/// The release this build belongs to. `update::VERSION` is the build stamp the
-/// site compares, which reads as noise in the header.
-const RELEASE: &str = env!("CARGO_PKG_VERSION");
-
-const SERVER_INVITE: &str = "https://discord.gg/qbgpUg4ZFj";
-
-fn server_row(b: &Builder) -> RawDiv {
+fn repo_row(b: &Builder) -> RawDiv {
    b.action_row(
-      "sunbird-join-server",
-      "Sunbird Discord Server",
+      "cindercord-repo",
+      "Cindercord on GitHub",
       "Get help, report bugs, and follow new releases.",
-      "Join Server",
+      "Open GitHub",
       BtnVariant::Secondary,
       BtnSize::Medium,
-      Action::JoinServer,
+      Action::OpenRepo,
    )
 }
 
@@ -3636,7 +3772,7 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
                   " (restart to update)"
                };
                format!(
-                  "Plugin updates ready: {} · Sunbird {version} available{hint}",
+                  "Plugin updates ready: {} · Cindercord {version} available{hint}",
                   found.plugins.join(", ")
                )
             },
@@ -3653,21 +3789,21 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
          if crate::recovery::installs_loader() {
             if crate::loader_is_installed(&version) {
                return (
-                  "Restart Sunbird to apply the installed update.".to_owned(),
+                  "Restart Discord to apply the installed update.".to_owned(),
                   "Check for Updates",
                   BtnVariant::Secondary,
                   Action::CheckUpdates,
                );
             }
             return (
-               status.unwrap_or_else(|| format!("Sunbird {version} is available.")),
+               status.unwrap_or_else(|| format!("Cindercord {version} is available.")),
                "Apply Updates",
                BtnVariant::Primary,
                Action::ApplyUpdates,
             );
          }
          return (
-            format!("Sunbird {version} is available — restart Sunbird to update."),
+            format!("Cindercord {version} is available — restart Discord to update."),
             "Check for Updates",
             BtnVariant::Secondary,
             Action::CheckUpdates,
@@ -3676,7 +3812,10 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
    }
    (
       status.unwrap_or_else(|| {
-         format!("Sunbird {RELEASE} is up to date (build {}).", update::VERSION)
+         update::last_failure().map_or_else(
+            || format!("Cindercord {} is up to date.", update::STAMP),
+            |why| format!("Cindercord {}. Couldn't check for updates: {why}.", update::STAMP),
+         )
       }),
       "Check for Updates",
       BtnVariant::Secondary,

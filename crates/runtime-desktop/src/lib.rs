@@ -1,5 +1,5 @@
 //! phoenix on Desktop Phoenix: the access gate, the HTTP transport hooks, the
-//! Sunbird pages in User Settings, message accessories, member list
+//! Cindercord pages in User Settings, message accessories, member list
 //! decorations and the tray.
 
 #![cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -1080,11 +1080,17 @@ impl Platform for Desktop {
          on_check_updates: Some(Arc::new(phoenix_runtime::update::check_now)),
       });
       let ready_body = format!(
-         "Open User Settings -> Sunbird, or press {} for DevTools",
+         "Open User Settings -> Cindercord, or press {} for DevTools",
          phoenix_ui_desktop::DEVTOOLS_SHORTCUT
       );
-      phoenix_ui_desktop::notify("Sunbird ready", Some(&ready_body));
+      phoenix_ui_desktop::notify("Cindercord ready", Some(&ready_body));
       std::thread::spawn(discord_version::check);
+      // An Equicord build whose start() failed is stopped for this run, not left
+      // half running; its failure shows once plugins had time to report.
+      std::thread::spawn(|| {
+         std::thread::sleep(std::time::Duration::from_secs(5));
+         gpui::turn_off_failed_equicord();
+      });
       match phoenix_ui_desktop::claim_links() {
          Ok(()) | Err(phoenix_ui_desktop::Error::Unsupported) => {},
          Err(err) => log::info!("discord links stay with Discord: {err}"),
@@ -1146,21 +1152,21 @@ impl Platform for Desktop {
                let hint = if loader_is_installed(version) {
                   "restart to apply"
                } else if recovery::installs_loader() {
-                  "apply in Sunbird Settings"
+                  "apply in Cindercord Settings"
                } else {
                   "restart to update"
                };
-               parts.push(format!("Sunbird {version} ({hint})"));
+               parts.push(format!("Cindercord {version} ({hint})"));
             }
             if !update.plugins.is_empty() {
                parts.push(format!("plugins: {}", update.plugins.join(", ")));
             }
             let body = if parts.is_empty() {
-               "Open Settings -> Sunbird".to_owned()
+               "Open Settings -> Cindercord".to_owned()
             } else {
                parts.join(" · ")
             };
-            phoenix_ui_desktop::notify("Sunbird update available", Some(&body));
+            phoenix_ui_desktop::notify("Cindercord update available", Some(&body));
          },
          Notice::PluginsUpdated(names) if !names.is_empty() => {
             let body = format!("Reloaded: {}", names.join(", "));
@@ -1352,7 +1358,7 @@ impl Platform for Desktop {
             }
          })
          .collect();
-      let title = title.unwrap_or("Sunbird").to_owned();
+      let title = title.unwrap_or("Cindercord").to_owned();
       let picked = modal::ask(title, body, items, Duration::from_secs(600));
       Ok(u32::try_from(picked).ok())
    }
@@ -1599,7 +1605,7 @@ fn dialog(body: &[u8], sheet: bool) -> remote::Reply {
          },
       );
    }
-   let title = request.title.unwrap_or_else(|| "Sunbird".to_owned());
+   let title = request.title.unwrap_or_else(|| "Cindercord".to_owned());
    let index = modal::ask(title, content, options, Duration::from_secs(120));
    remote::ok_json(&DialogAnswer { index })
 }
@@ -1646,7 +1652,7 @@ fn install_update(
 ) -> Result<String, String> {
    use phoenix_runtime::update;
 
-   slot.step(format!("Downloading Sunbird {version}..."));
+   slot.step(format!("Downloading Cindercord {version}..."));
    if !loader_is_installed(version) {
       recovery::install_loader(version, update)?;
       *INSTALLED_UPDATE
@@ -1656,11 +1662,11 @@ fn install_update(
 
    let failed_plugins = update::stage_plugins(version, update);
    Ok(if failed_plugins.is_empty() {
-      format!("Updated to Sunbird {version}. Restart Sunbird to apply.")
+      format!("Updated to Cindercord {version}. Restart Discord to apply.")
    } else {
       format!(
-         "Updated loader to Sunbird {version}, but failed to stage {} plugin(s) ({}). Restart \
-          Sunbird to apply.",
+         "Updated loader to Cindercord {version}, but failed to stage {} plugin(s) ({}). Restart \
+          Discord to apply.",
          failed_plugins.len(),
          failed_plugins.join("; ")
       )

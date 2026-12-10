@@ -4,6 +4,7 @@
 pub mod commands;
 pub mod fonts;
 pub mod native;
+pub mod send_hooks;
 pub mod themes;
 pub mod ui;
 

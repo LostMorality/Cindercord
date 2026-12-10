@@ -19,6 +19,10 @@ use std::{
       Condvar,
       Mutex,
       PoisonError,
+      atomic::{
+         AtomicBool,
+         Ordering,
+      },
    },
    time::{
       Duration,
@@ -35,13 +39,22 @@ const QUERY_STATUS_CODE_NUMBER: u32 = 0x13 | 0x2000_0000;
 const OPTION_IPV6_FAST_FALLBACK: u32 = 140;
 const CALLBACK_SEND_COMPLETE: u32 = 0x0040_0000;
 const OPTION_CONTEXT_VALUE: u32 = 45;
+const OPTION_URL: u32 = 34;
+const OPTION_REDIRECT_POLICY: u32 = 88;
+const OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS: u32 = 89;
+/// `WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP`.
+const REDIRECT_POLICY_NO_DOWNGRADE: u32 = 1;
+/// GitHub's `releases/latest/download` takes two hops to the file.
+const MAX_REDIRECTS: u32 = 5;
+const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
 const CALLBACK_HEADERS_AVAILABLE: u32 = 0x0002_0000;
 const CALLBACK_READ_COMPLETE: u32 = 0x0008_0000;
 const CALLBACK_REQUEST_ERROR: u32 = 0x0020_0000;
 const CALLBACK_HANDLE_CLOSING: u32 = 0x0000_0800;
+const CALLBACK_REDIRECT: u32 = 0x0000_4000;
 const CALLBACK_ALL_NOTIFICATIONS: u32 = 0xffff_ffff;
 const READ_CHUNK: usize = 64 << 10;
-/// `version.json` is a few KiB, so anything near this is not it.
+/// `latest.json` is a few KiB, so anything near this is not it.
 const TEXT_LIMIT: usize = 4 << 20;
 /// A loader is a couple of MB, and the launcher writes what it gets to disk.
 const DOWNLOAD_LIMIT: usize = 64 << 20;
@@ -64,6 +77,12 @@ unsafe extern "system" {
       receive: i32,
    ) -> i32;
    fn WinHttpSetOption(handle: *mut c_void, option: u32, buffer: *const c_void, len: u32) -> i32;
+   fn WinHttpQueryOption(
+      handle: *mut c_void,
+      option: u32,
+      buffer: *mut c_void,
+      len: *mut u32,
+   ) -> i32;
    fn WinHttpConnect(
       session: *mut c_void,
       host: *const u16,
@@ -195,6 +214,11 @@ struct CallbackState {
    inner: Mutex<CallbackInner>,
    done: Condvar,
    buffer: UnsafeCell<Box<[u8]>>,
+   /// The URL `get` was asked for, which every redirect hop is checked against.
+   origin: String,
+   /// Set by whichever of the guard or a refused redirect closes the request
+   /// first, so the handle is closed exactly once.
+   closed: AtomicBool,
 }
 
 struct CallbackInner {
@@ -202,6 +226,9 @@ struct CallbackInner {
    seen: u32,
    error: Option<u32>,
    read: usize,
+   /// A redirect hop that failed [`redirect_allowed`], so the request was cancelled before it
+   /// went out.
+   refused: Option<String>,
 }
 
 // SAFETY: WinHTTP writes `buffer` before the callback publishes `seen` under
@@ -209,15 +236,18 @@ struct CallbackInner {
 unsafe impl Sync for CallbackState {}
 
 impl CallbackState {
-   fn new() -> Self {
+   fn new(origin: &str) -> Self {
       Self {
          inner: Mutex::new(CallbackInner {
             seen: 0,
             error: None,
             read: 0,
+            refused: None,
          }),
          done: Condvar::new(),
          buffer: UnsafeCell::new(vec![0; READ_CHUNK].into_boxed_slice()),
+         origin: origin.to_owned(),
+         closed: AtomicBool::new(false),
       }
    }
 
@@ -230,7 +260,7 @@ impl CallbackState {
       what: &str,
    ) -> misstep::Result<()> {
       let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-      while inner.seen & expected == 0 && inner.error.is_none() {
+      while inner.seen & expected == 0 && inner.error.is_none() && inner.refused.is_none() {
          let left = deadline.saturating_duration_since(Instant::now());
          if left.is_zero() {
             misstep::bail!("{url} took over {} s in {what}", limit.as_secs());
@@ -244,6 +274,9 @@ impl CallbackState {
       // Consume only the completion this phase was waiting for: notifications
       // can arrive in any order, so a later one must not hide it.
       inner.seen &= !expected;
+      if let Some(hop) = inner.refused.take() {
+         misstep::bail!("{url} redirected to {hop}, which is not https");
+      }
       if let Some(code) = inner.error.take() {
          misstep::bail!("{url}: {what} failed with WinHTTP error {code}");
       }
@@ -255,8 +288,11 @@ impl CallbackState {
    }
 }
 
-fn note_status(state: &CallbackState, status: u32, info: *mut c_void, len: u32) {
+/// Records a callback in `state`. Returns `true` when the request must be
+/// cancelled because a redirect hop is not allowed.
+fn note_status(state: &CallbackState, status: u32, info: *mut c_void, len: u32) -> bool {
    let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
+   let mut cancel = false;
    match status {
       CALLBACK_SEND_COMPLETE | CALLBACK_HEADERS_AVAILABLE | CALLBACK_READ_COMPLETE => {
          if status == CALLBACK_READ_COMPLETE {
@@ -271,14 +307,44 @@ fn note_status(state: &CallbackState, status: u32, info: *mut c_void, len: u32) 
          let result = unsafe { &*info.cast::<AsyncResult>() };
          inner.error = Some(result.error);
       },
+      CALLBACK_REDIRECT => {
+         // REDIRECT fires before the next hop is sent, with the hop's URL as
+         // a NUL-terminated wide string in `info`.
+         // SAFETY: WinHTTP passes a valid NUL-terminated string for REDIRECT.
+         let hop = unsafe { wide_to_string(info.cast::<u16>()) };
+         let allowed = Target::parse(&state.origin)
+            .is_ok_and(|origin| redirect_allowed(&origin, &hop));
+         if !allowed && inner.refused.is_none() {
+            inner.refused = Some(hop);
+            cancel = true;
+         }
+      },
       _ => {},
    }
    drop(inner);
    state.done.notify_all();
+   cancel
+}
+
+/// Reads a NUL-terminated wide string.
+///
+/// # Safety
+/// `text` is null or points to a NUL-terminated UTF-16 string.
+unsafe fn wide_to_string(text: *const u16) -> String {
+   if text.is_null() {
+      return String::new();
+   }
+   let mut len = 0;
+   // SAFETY: the caller guarantees a NUL terminator, so every unit up to it is readable.
+   while unsafe { *text.add(len) } != 0 {
+      len += 1;
+   }
+   // SAFETY: the `len` units before the terminator were just read.
+   String::from_utf16_lossy(unsafe { slice::from_raw_parts(text, len) })
 }
 
 unsafe extern "system" fn on_status(
-   _handle: *mut c_void,
+   handle: *mut c_void,
    context: usize,
    status: u32,
    info: *mut c_void,
@@ -293,7 +359,12 @@ unsafe extern "system" fn on_status(
    unsafe { Arc::increment_strong_count(context as *const CallbackState) };
    // SAFETY: the increment above gives this callback its own reference.
    let state = unsafe { Arc::from_raw(context as *const CallbackState) };
-   note_status(&state, status, info, len);
+   // Closing the request inside the REDIRECT callback cancels it before the
+   // hop is sent, so a refused hop never sees a byte from us.
+   if note_status(&state, status, info, len) && !state.closed.swap(true, Ordering::AcqRel) {
+      // SAFETY: the request is live: `closed` was clear, so the guard has not closed it.
+      unsafe { WinHttpCloseHandle(handle) };
+   }
    if status == CALLBACK_HANDLE_CLOSING {
       // SAFETY: release the reference the request held for its callbacks.
       // No callback follows HANDLE_CLOSING.
@@ -308,30 +379,80 @@ struct AsyncGuard {
 
 impl Drop for AsyncGuard {
    fn drop(&mut self) {
-      // SAFETY: the request is live. Closing it cancels an async operation
-      // still in flight, whose buffer the callbacks' `Arc` keeps alive until
-      // HANDLE_CLOSING.
-      unsafe { WinHttpCloseHandle(self.request) };
+      // A refused redirect may have closed the request already.
+      if !self.state.closed.swap(true, Ordering::AcqRel) {
+         // SAFETY: the request is live. Closing it cancels an async operation
+         // still in flight, whose buffer the callbacks' `Arc` keeps alive
+         // until HANDLE_CLOSING.
+         unsafe { WinHttpCloseHandle(self.request) };
+      }
    }
 }
 
-/// `url`'s body as text, within `limit` and [`TEXT_LIMIT`].
-pub fn text(url: &str, limit: Duration) -> misstep::Result<String> {
+/// Whether the server had the file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Found {
+   Yes,
+   /// HTTP 404, as a release feed answers before its first release.
+   No,
+}
+
+/// `url`'s body as text, within `limit` and [`TEXT_LIMIT`], or `None` when
+/// the server answers 404.
+pub fn text(url: &str, limit: Duration) -> misstep::Result<Option<String>> {
    let mut body = Vec::new();
-   get(url, limit, TEXT_LIMIT, |chunk| {
+   let found = get(url, limit, TEXT_LIMIT, |chunk| {
       body.extend_from_slice(chunk);
       Ok(())
    })?;
-   Ok(String::from_utf8(body).context("the response is not UTF-8")?)
+   if found == Found::No {
+      return Ok(None);
+   }
+   Ok(Some(String::from_utf8(body).context("the response is not UTF-8")?))
 }
 
 /// Writes `url`'s body to `dest`, within `limit`.
 pub fn download(url: &str, dest: &Path, limit: Duration) -> misstep::Result<()> {
    let mut file = BufWriter::new(File::create(dest).context("creating the download")?);
-   get(url, limit, DOWNLOAD_LIMIT, |chunk| {
+   if get(url, limit, DOWNLOAD_LIMIT, |chunk| {
       Ok(file.write_all(chunk).context("writing the download")?)
-   })?;
+   })? == Found::No
+   {
+      misstep::bail!("{url}: HTTP 404, the release has no such file");
+   }
    Ok(file.flush().context("writing the download")?)
+}
+
+/// Whether a request for `original` may go on to `last`. Checked on every
+/// redirect hop and again on the URL the body comes from. Release downloads
+/// hop to another host, which must be https; a local http test site may only
+/// redirect within its own host.
+fn redirect_allowed(original: &Target, last: &str) -> bool {
+   Target::parse(last).is_ok_and(|last| {
+      last.secure
+         || (!original.secure
+            && last.host.eq_ignore_ascii_case(original.host)
+            && last.port == original.port)
+   })
+}
+
+/// The URL `request` ended up at after redirects.
+fn final_url(request: *mut c_void) -> misstep::Result<String> {
+   let mut len = 0u32;
+   // SAFETY: a size query with no buffer, which reports the bytes needed.
+   let sized = unsafe { WinHttpQueryOption(request, OPTION_URL, ptr::null_mut(), &raw mut len) };
+   if sized == 0 && io::Error::last_os_error().raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER) {
+      misstep::bail!("WinHttpQueryOption: {}", last_error());
+   }
+   let mut url = vec![0u16; (len as usize).div_ceil(2) + 1];
+   let mut len = u32::try_from(url.len() * 2).unwrap_or(u32::MAX);
+   // SAFETY: `url` holds `len` bytes.
+   check(
+      unsafe { WinHttpQueryOption(request, OPTION_URL, url.as_mut_ptr().cast(), &raw mut len) },
+      "WinHttpQueryOption",
+   )?;
+   let end = url.iter().position(|&unit| unit == 0).unwrap_or(url.len());
+   Ok(String::from_utf16_lossy(&url[..end]))
 }
 
 struct Target<'url> {
@@ -393,7 +514,7 @@ impl<'url> Target<'url> {
    }
 }
 
-/// GETs `url`, handing the body to `sink`. One absolute deadline covers every
+/// GETs `url`, following redirects, and hands the body to `sink`. One absolute deadline covers every
 /// phase: each completion is awaited with what is left, and an expired deadline
 /// closes the request handle instead of starting another operation on it.
 #[expect(clippy::too_many_lines, reason = "one WinHTTP request, opened to closed")]
@@ -402,10 +523,10 @@ fn get(
    limit: Duration,
    cap: usize,
    mut sink: impl FnMut(&[u8]) -> misstep::Result<()>,
-) -> misstep::Result<()> {
+) -> misstep::Result<Found> {
    let deadline = Instant::now() + limit;
    let target = Target::parse(url)?;
-   let agent = wide("Sunbird");
+   let agent = wide("Cindercord");
    // SAFETY: `agent` is NUL-terminated.
    let session = Handle::new(
       unsafe {
@@ -465,7 +586,7 @@ fn get(
    if raw_request.is_null() {
       misstep::bail!("WinHttpOpenRequest: {}", last_error());
    }
-   let state = Arc::new(CallbackState::new());
+   let state = Arc::new(CallbackState::new(url));
    // SAFETY: `context` belongs to the callbacks and is released at
    // HANDLE_CLOSING; `get` keeps its own reference through `guard`.
    let context = Arc::into_raw(Arc::clone(&state)) as usize;
@@ -491,6 +612,16 @@ fn get(
       // has not been transferred to WinHTTP because setting the option failed.
       unsafe { drop(Arc::from_raw(context as *const CallbackState)) };
       misstep::bail!("WinHttpSetOption: {}", last_error());
+   }
+   for (option, value) in [
+      (OPTION_REDIRECT_POLICY, REDIRECT_POLICY_NO_DOWNGRADE),
+      (OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS, MAX_REDIRECTS),
+   ] {
+      // SAFETY: a live request and a 4-byte DWORD.
+      check(
+         unsafe { WinHttpSetOption(guard.request, option, (&raw const value).cast(), 4) },
+         "WinHttpSetOption",
+      )?;
    }
    // SAFETY: a live request and a callback with the documented signature.
    if unsafe {
@@ -540,6 +671,13 @@ fn get(
       },
       "WinHttpQueryHeaders",
    )?;
+   let last = final_url(guard.request)?;
+   if !redirect_allowed(&target, &last) {
+      misstep::bail!("{url} redirected to {last}, which is not https");
+   }
+   if status == 404 {
+      return Ok(Found::No);
+   }
    if !(200..300).contains(&status) {
       misstep::bail!("{url}: HTTP {status}");
    }
@@ -572,7 +710,7 @@ fn get(
       // READ_COMPLETE, which `wait` synchronized with.
       let chunk = unsafe { slice::from_raw_parts(buffer, read) };
       if read == 0 {
-         return Ok(());
+         return Ok(Found::Yes);
       }
       total = total.saturating_add(read);
       if total > cap {
@@ -584,21 +722,28 @@ fn get(
 
 #[cfg(test)]
 mod tests {
-   use super::Target;
+   use super::{
+      Target,
+      redirect_allowed,
+      wide_to_string,
+   };
 
    #[test]
    fn parses_the_urls_the_launcher_fetches() {
       let loader =
-         Target::parse("https://assets.sunbird.tools/plugins/phoenix-windows-x86_64.dll").unwrap();
+         Target::parse("https://github.com/LostMorality/Cindercord/releases/latest/download/phoenix-windows-x86_64.dll").unwrap();
       assert!(loader.secure);
-      assert_eq!(loader.host, "assets.sunbird.tools");
+      assert_eq!(loader.host, "github.com");
       assert_eq!(loader.port, 443);
-      assert_eq!(loader.path, "/plugins/phoenix-windows-x86_64.dll");
+      assert_eq!(
+         loader.path,
+         "/LostMorality/Cindercord/releases/latest/download/phoenix-windows-x86_64.dll"
+      );
 
-      let local = Target::parse("http://127.0.0.1:8765/version.json").unwrap();
+      let local = Target::parse("http://127.0.0.1:8765/latest.json").unwrap();
       assert!(!local.secure);
       assert_eq!((local.host, local.port), ("127.0.0.1", 8765));
-      assert_eq!(local.path, "/version.json");
+      assert_eq!(local.path, "/latest.json");
 
       let bare = Target::parse("https://127.0.0.1").unwrap();
       assert_eq!((bare.host, bare.port, bare.path), ("127.0.0.1", 443, "/"));
@@ -606,23 +751,58 @@ mod tests {
       let v6 = Target::parse("https://[::1]:8443/x").unwrap();
       assert_eq!((v6.host, v6.port), ("::1", 8443));
 
-      let bare_v6 = Target::parse("https://[::1]/version.json").unwrap();
+      let bare_v6 = Target::parse("https://[::1]/latest.json").unwrap();
       assert_eq!((bare_v6.host, bare_v6.port), ("::1", 443));
-      assert_eq!(bare_v6.path, "/version.json");
+      assert_eq!(bare_v6.path, "/latest.json");
    }
 
    #[test]
    fn refuses_urls_winhttp_cannot_connect_to() {
       for bad in [
-         "ftp://assets.sunbird.tools/version.json",
-         "https:///version.json",
-         "https://assets.sunbird.tools?x=1",
-         "https://user@assets.sunbird.tools/version.json",
+         "ftp://github.com/latest.json",
+         "https:///latest.json",
+         "https://github.com?x=1",
+         "https://user@github.com/latest.json",
          "https://[]/x",
          "https://[::1]junk/x",
          "https://2001:db8::1/x",
       ] {
          assert!(Target::parse(bad).is_err(), "{bad}");
       }
+   }
+
+   #[test]
+   fn follows_redirects_only_to_https() {
+      let release = Target::parse(
+         "https://github.com/LostMorality/Cindercord/releases/latest/download/latest.json",
+      )
+      .unwrap();
+      assert!(redirect_allowed(
+         &release,
+         "https://release-assets.githubusercontent.com/github-production-release-asset/1/2?sp=r&sig=x"
+      ));
+      assert!(redirect_allowed(
+         &release,
+         "https://objects.githubusercontent.com/github-production-release-asset-2e65be/1"
+      ));
+      assert!(!redirect_allowed(&release, "http://objects.githubusercontent.com/x"));
+      assert!(!redirect_allowed(&release, "ftp://objects.githubusercontent.com/x"));
+      assert!(!redirect_allowed(&release, ""));
+
+      let local = Target::parse("http://127.0.0.1:8765/latest.json").unwrap();
+      assert!(redirect_allowed(&local, "http://127.0.0.1:8765/other/latest.json"));
+      assert!(redirect_allowed(&local, "https://example.com/latest.json"));
+      assert!(!redirect_allowed(&local, "http://127.0.0.1:9000/latest.json"));
+      assert!(!redirect_allowed(&local, "http://example.com/latest.json"));
+      assert!(!redirect_allowed(&local, "http://127.0.0.1.evil.example:8765/latest.json"));
+   }
+
+   #[test]
+   fn reads_the_redirect_url_winhttp_reports() {
+      let hop: Vec<u16> = "http://evil.example/x".encode_utf16().chain([0]).collect();
+      // SAFETY: `hop` is NUL-terminated.
+      assert_eq!(unsafe { wide_to_string(hop.as_ptr()) }, "http://evil.example/x");
+      // SAFETY: null is handled.
+      assert_eq!(unsafe { wide_to_string(std::ptr::null()) }, "");
    }
 }

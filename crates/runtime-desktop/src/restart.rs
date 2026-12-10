@@ -5,7 +5,7 @@ use phoenix_sigs::locate::{
 };
 
 /// GPUI's restart script, relaunching through the launcher that started this
-/// Discord so Sunbird loads again. Without one it restarts Discord as GPUI
+/// Discord so Cindercord loads again. Without one it restarts Discord as GPUI
 /// would.
 const RESTART_SCRIPT: &str = r#"$oldPid = $env:ZED_RESTART_PID
 $exePath = $env:ZED_RESTART_EXECUTABLE

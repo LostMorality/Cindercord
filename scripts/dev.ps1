@@ -78,7 +78,7 @@ function Forward-DebugShell {
 # beside its plugins.
 function Get-DebugHeaders {
    if (-not $Desktop) { return @{} }
-   $tokenFile = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\sunbird\debug-shell-token"
+   $tokenFile = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\cindercord\debug-shell-token"
    if (-not (Test-Path $tokenFile)) { return @{} }
    @{ "X-Sunbird-Token" = (Get-Content $tokenFile -Raw).Trim() }
 }
@@ -119,7 +119,7 @@ if ($Health) {
    exit 0
 }
 if ($ResetOnboarding) {
-   $conf = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\sunbird\launcher.conf"
+   $conf = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\cindercord\launcher.conf"
    Remove-Item $conf -ErrorAction SilentlyContinue
    Write-Host "Removed $conf"
    if (-not $Desktop) { exit 0 }
@@ -185,7 +185,7 @@ if ($HotReload) {
 # plugins. Only the run for the PR's current head counts, so a push after review
 # can't swap in a binary nobody read.
 if ($Pr) {
-   $repo = "sunbird-tools/sunbird"
+   $repo = "LostMorality/Cindercord"
    $head = gh pr view $Pr --repo $repo --json headRefOid -q .headRefOid
    if (-not $head) { throw "PR $Pr not found" }
    $run = gh run list --repo $repo --workflow ci.yml --commit $head --limit 1 --json databaseId -q ".[0].databaseId"
@@ -239,7 +239,7 @@ if ($Desktop) {
       $env:ESBUILD = Find-Esbuild
       node web/tools/bundle-plugins.ts
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      $pluginDir = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\sunbird\plugins"
+      $pluginDir = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\cindercord\plugins"
       New-Item -ItemType Directory -Force $pluginDir | Out-Null
       (Get-Content (Join-Path $RepoRoot "web\plugins\index.json") -Raw | ConvertFrom-Json) |
          Where-Object { $_.name -ne "example" } |

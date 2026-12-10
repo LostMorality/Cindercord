@@ -1,6 +1,6 @@
 //! `phoenix.commands` in Discord's own `/` list. Desktop draws that list from
 //! the application command index, so plugin commands join the index as the
-//! commands of a Sunbird app, and the interaction Discord sends for one runs
+//! commands of a Cindercord app, and the interaction Discord sends for one runs
 //! the plugin instead of reaching Discord.
 
 use std::{
@@ -31,7 +31,7 @@ use crate::{
    js,
 };
 
-/// The Sunbird app's id. Discord has no app with it, and the index only needs
+/// The Cindercord app's id. Discord has no app with it, and the index only needs
 /// a snowflake.
 const APP_ID: &str = "1";
 
@@ -62,7 +62,7 @@ pub fn entries() -> Vec<Entry> {
       entries.push(Entry {
          name:        phoenix_runtime::debug::COMMAND.to_owned(),
          description: phoenix_runtime::debug::DESCRIPTION.to_owned(),
-         plugin:      "Sunbird".to_owned(),
+         plugin:      "Cindercord".to_owned(),
       });
    }
    entries
@@ -135,7 +135,7 @@ fn add_entries(body: Vec<u8>) -> Vec<u8> {
    };
    let app = App {
       id:          APP_ID,
-      name:        "Sunbird",
+      name:        "Cindercord",
       description: "",
       icon:        None,
       flags:       "0",
@@ -206,7 +206,7 @@ struct Answered<'a> {
 }
 
 /// Runs the plugin command an interaction names and keeps the interaction from
-/// Discord, which has no Sunbird app to deliver it to.
+/// Discord, which has no Cindercord app to deliver it to.
 pub fn intercept(method: &str, path: &str, body: &[u8]) -> Option<RequestAction> {
    if !method.eq_ignore_ascii_case("POST") || path.split('?').next() != Some("/interactions") {
       return None;

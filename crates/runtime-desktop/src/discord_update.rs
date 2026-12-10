@@ -40,7 +40,7 @@ use std::{
 
 use phoenix_runtime::{
    fetch,
-   update::DISCORD_BUILDS,
+   update,
 };
 use sha2::{
    Digest as _,
@@ -129,7 +129,7 @@ pub fn check() {
 }
 
 fn pinned() -> Result<State, String> {
-   let body = fetch::get(DISCORD_BUILDS).map_err(|err| err.to_string())?;
+   let body = update::download_discord_builds()?;
    let mut builds =
       serde_json::from_slice::<Builds>(&body).map_err(|err| format!("discord.json: {err}"))?;
    let Some(distro) = builds.distros.remove(KEY) else {
@@ -194,7 +194,7 @@ pub fn restart() {
 fn staging() -> Result<PathBuf, String> {
    std::env::var_os("LOCALAPPDATA")
       .filter(|dir| !dir.is_empty())
-      .map(|dir| PathBuf::from(dir).join("Sunbird").join("discord"))
+      .map(|dir| PathBuf::from(dir).join("Cindercord").join("discord"))
       .ok_or_else(|| "LOCALAPPDATA is unset".to_owned())
 }
 
@@ -334,7 +334,7 @@ pub fn describe(state: &State) -> (String, Option<f32>) {
    match state {
       State::Unchecked | State::Checking => {
          (
-            "Checking for the Discord build Sunbird supports...".to_owned(),
+            "Checking for the Discord build Cindercord supports...".to_owned(),
             None,
          )
       },
@@ -342,7 +342,7 @@ pub fn describe(state: &State) -> (String, Option<f32>) {
       State::Available(distro) => {
          (
             format!(
-               "Discord {} is the build Sunbird supports (this is {installed}). The download is \
+               "Discord {} is the build Cindercord supports (this is {installed}). The download is \
                 {:.0} MB.",
                distro.version,
                mb(distro.size)

@@ -1,0 +1,12 @@
+{
+  "name": "cindercord-equicord-builder",
+  "private": true,
+  "license": "GPL-3.0-or-later",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "sucrase": "3.35.1"
+  }
+}

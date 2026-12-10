@@ -911,7 +911,7 @@ fn open_page<'js>(
    let page_id = NEXT_PAGE.fetch_add(1, Ordering::Relaxed);
    let title = options
       .get::<_, Option<String>>("title")?
-      .unwrap_or_else(|| "Sunbird".to_owned());
+      .unwrap_or_else(|| "Cindercord".to_owned());
    let sections_js = options.get::<_, Option<Array<'js>>>("sections")?;
 
    let mut sections = Vec::new();
@@ -2255,6 +2255,27 @@ pub fn desktop_patch_api<'js>(
    )?;
    let name = plugin.to_owned();
    messages.set(
+      "runSendHooks",
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>,
+               text: String,
+               channel_id: Opt<Option<String>>,
+               after_own: Opt<bool>,
+               in_request: Opt<bool>| {
+            crate::js::send_hooks::run_send_hooks(
+               &ctx,
+               &name,
+               text,
+               channel_id.0.flatten(),
+               after_own.0.unwrap_or(false),
+               in_request.0.unwrap_or(false),
+            )
+         },
+      )?,
+   )?;
+   let name = plugin.to_owned();
+   messages.set(
       "onEmojiPick",
       Function::new(
          ctx.clone(),
@@ -2313,6 +2334,13 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
             .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))
       })?,
    )?;
+   // Left out where the OS can't tell, so plugins fall back to their own guess.
+   if phoenix_ui_desktop::focused().is_some() {
+      ui.set(
+         "isFocused",
+         Function::new(ctx.clone(), || phoenix_ui_desktop::focused().unwrap_or(true))?,
+      )?;
+   }
    let notify_owner = plugin.to_owned();
    ui.set(
       "notify",
@@ -2560,7 +2588,7 @@ fn choose_dialog<'js>(
       ));
    }
    let body = message.map(|text| ModalSection::Text { title: None, text });
-   let title = title.unwrap_or_else(|| "Sunbird".to_owned());
+   let title = title.unwrap_or_else(|| "Cindercord".to_owned());
    in_background(ctx, plugin, move || answer(title, body, items))
 }
 
@@ -2585,7 +2613,7 @@ fn sheet_dialog<'js>(
       monospace,
       highlight,
    };
-   let title = title.unwrap_or_else(|| "Sunbird".to_owned());
+   let title = title.unwrap_or_else(|| "Cindercord".to_owned());
    in_background(ctx, plugin, move || answer(title, Some(body), items))
 }
 
@@ -2649,7 +2677,7 @@ pub fn intercept_send_body(engine: &Engine, channel_id: &str, body: &[u8]) -> Re
          return RequestAction::Pass;
       };
       let typed = match commands::typed(&original) {
-         Some((name, args)) => commands::run(&ctx, name, args, channel_id),
+         Some((name, args)) => commands::run(&ctx, name, args, channel_id, Some(&payload)),
          None => Outcome::Unknown,
       };
       let value = match typed {

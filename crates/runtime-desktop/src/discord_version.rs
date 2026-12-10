@@ -6,7 +6,7 @@ use std::{
    collections::HashMap,
 };
 
-use phoenix_runtime::update::DISCORD_BUILDS;
+use phoenix_runtime::update;
 
 use crate::notices::{
    self,
@@ -50,9 +50,9 @@ pub fn check() {
       Some(Ordering::Equal) => return,
       Some(Ordering::Less) => {
          (
-            "Discord is older than Sunbird supports",
+            "Discord is older than Cindercord supports",
             if cfg!(windows) {
-               "Update it from Sunbird's Updater tab in User Settings."
+               "Update it from Cindercord's Updater tab in User Settings."
             } else {
                "Update Discord."
             },
@@ -60,13 +60,13 @@ pub fn check() {
       },
       Some(Ordering::Greater) => {
          (
-            "Discord is newer than Sunbird supports",
-            "Some features may not work until Sunbird updates.",
+            "Discord is newer than Cindercord supports",
+            "Some features may not work until Cindercord updates.",
          )
       },
       None => {
          (
-            "Discord is not a build Sunbird supports",
+            "Discord is not a build Cindercord supports",
             "Some features may not work.",
          )
       },
@@ -75,10 +75,10 @@ pub fn check() {
    if !phoenix_runtime::first_time("discord-build-notice", &supported) {
       return;
    }
-   let body = format!("Running {installed}, Sunbird supports {supported}. {advice}");
+   let body = format!("Running {installed}, Cindercord supports {supported}. {advice}");
    // Stays until closed: a five second banner at startup goes unread.
    let notice = Notice {
-      source:    "Sunbird".to_owned(),
+      source:    "Cindercord".to_owned(),
       title:     title.to_owned(),
       body:      Some(body.clone()),
       accent:    Some(WARNING),
@@ -92,7 +92,7 @@ pub fn check() {
 }
 
 fn supported() -> Result<Option<String>, String> {
-   let body = phoenix_runtime::fetch::get(DISCORD_BUILDS).map_err(|err| err.to_string())?;
+   let body = update::download_discord_builds()?;
    let mut builds =
       serde_json::from_slice::<Builds>(&body).map_err(|err| format!("discord.json: {err}"))?;
    Ok(builds.desktop.remove(OS))

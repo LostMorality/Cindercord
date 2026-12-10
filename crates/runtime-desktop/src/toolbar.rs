@@ -266,7 +266,7 @@ fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
    }
 }
 
-/// The `Fn::call` slot of the click handler, shaped like Sunbird's own
+/// The `Fn::call` slot of the click handler, shaped like Cindercord's own
 /// buttons' (`gpui::button_callback`).
 unsafe extern "C" fn on_click(
    data: *const u64,

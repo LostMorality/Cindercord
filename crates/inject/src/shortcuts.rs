@@ -198,19 +198,19 @@ fn create(
    )
 }
 
-/// The Start Menu and Desktop shortcuts, and a Start Menu one for access gate
-/// only, for when the runtime crashes on a Discord build it doesn't know yet.
-/// Adds them when missing, or removes them.
-pub fn sync(local: &Path, launcher: &Path, remove: bool) -> misstep::Result<()> {
+/// The Start Menu and Desktop shortcuts, and a Start Menu one for safe mode,
+/// which only opens the access gate, for when a plugin or a Discord build the
+/// runtime doesn't know yet breaks it. Adds them when missing, or removes them.
+pub fn sync(launcher: &Path, remove: bool) -> misstep::Result<()> {
    let programs = known_folder(&FOLDER_PROGRAMS)?;
    let desktop = known_folder(&FOLDER_DESKTOP)?;
    let links = [
-      (programs.join("Sunbird.lnk"), "", "Discord with Sunbird"),
-      (desktop.join("Sunbird.lnk"), "", "Discord with Sunbird"),
+      (programs.join("Cindercord.lnk"), "", "Discord with Cindercord"),
+      (desktop.join("Cindercord.lnk"), "", "Discord with Cindercord"),
       (
-         programs.join("Sunbird (access gate only).lnk"),
+         programs.join("Cindercord (Safe Mode).lnk"),
          "--no-runtime",
-         "Discord past the access gate, without plugins",
+         "Discord with Cindercord's plugins turned off",
       ),
    ];
    if remove {
@@ -225,11 +225,10 @@ pub fn sync(local: &Path, launcher: &Path, remove: bool) -> misstep::Result<()> 
       unsafe { CoInitializeEx(ptr::null_mut(), APARTMENT_THREADED) },
       "CoInitializeEx",
    )?;
-   let app = local.join(r"DiscordPhoenix\app");
-   let icon = crate::discord::client(&app).unwrap_or_else(|| app.join("Discord.exe"));
+   // The launcher carries Cindercord's icon as its first resource.
    for (lnk, args, description) in &links {
       if !lnk.exists() {
-         create(lnk, launcher, args, description, &icon)?;
+         create(lnk, launcher, args, description, launcher)?;
       }
    }
    Ok(())

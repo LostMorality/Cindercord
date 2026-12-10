@@ -141,7 +141,13 @@ pub fn typed(text: &str) -> Option<(&str, &str)> {
 }
 
 /// Runs the command `name` with `args` for a message to `channel`.
-pub fn run(ctx: &Ctx<'_>, name: &str, args: &str, channel: &str) -> Outcome {
+pub fn run(
+   ctx: &Ctx<'_>,
+   name: &str,
+   args: &str,
+   channel: &str,
+   sent: Option<&serde_json::Value>,
+) -> Outcome {
    let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
       return Outcome::Unknown;
    };
@@ -162,6 +168,11 @@ pub fn run(ctx: &Ctx<'_>, name: &str, args: &str, channel: &str) -> Outcome {
    let Ok(context) = ui::send_context(ctx, channel) else {
       return Outcome::Nothing;
    };
+   if let Some(sent) = sent
+      && context.set("replyBody", reply_body(ctx, sent)).is_err()
+   {
+      return Outcome::Nothing;
+   }
    restart_budget(ctx);
    let result = match execute.call::<_, Value<'_>>((args, context)).catch(ctx) {
       Ok(result) => result,
@@ -184,12 +195,26 @@ pub fn run(ctx: &Ctx<'_>, name: &str, args: &str, channel: &str) -> Outcome {
       .map_or(Outcome::Nothing, Outcome::Send)
 }
 
+/// The reply fields of `sent`, the message a command was typed in, so the
+/// command can answer the message it replied to: `message_reference` and
+/// `allowed_mentions`, each left out when the message has none.
+fn reply_body<'js>(ctx: &Ctx<'js>, sent: &serde_json::Value) -> Value<'js> {
+   let fields = ["message_reference", "allowed_mentions"]
+      .into_iter()
+      .filter_map(|key| Some((key.to_owned(), sent.get(key)?.clone())))
+      .collect::<serde_json::Map<String, serde_json::Value>>();
+   serde_json::to_string(&fields)
+      .ok()
+      .and_then(|json| ctx.json_parse(json).ok())
+      .unwrap_or_else(|| Value::new_undefined(ctx.clone()))
+}
+
 /// Runs a command picked from Discord's list, then sends what it returns
 /// through the `onSend` hooks as the user's message.
 pub fn run_and_send(name: &str, args: &str, channel: &str) {
    let Some(text) = phoenix_runtime::engine().and_then(|engine| {
       engine.with(|ctx| {
-         let Outcome::Send(text) = run(&ctx, name, args, channel) else {
+         let Outcome::Send(text) = run(&ctx, name, args, channel, None) else {
             return None;
          };
          ui::intercept_text(&ctx, channel, text)

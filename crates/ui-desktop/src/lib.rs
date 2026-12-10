@@ -121,7 +121,7 @@ impl TrayAction {
          Self::CopyUrl => {
             let url = (config.devtools_url)();
             if copy(&url).is_ok() {
-               Os::notify("Sunbird", &format!("Copied {url}"));
+               Os::notify("Cindercord", &format!("Copied {url}"));
             }
          },
          Self::OpenPlugins => {
@@ -173,8 +173,8 @@ trait DesktopHost {
       false
    }
 
-   /// The installed Sunbird launcher that starts Discord with the loader:
-   /// `sunbird.exe`, the Linux `sunbird` script, or `Sunbird.app`.
+   /// The installed Cindercord launcher that starts Discord with the loader:
+   /// `Cindercord.exe` on Windows, the Linux `sunbird` script, or `Sunbird.app`.
    fn launcher() -> Option<PathBuf> {
       None
    }
@@ -187,6 +187,12 @@ trait DesktopHost {
    /// Makes `discord://` links start Discord through [`Self::launcher`].
    fn claim_links() -> Result<(), Error> {
       Err(Error::Unsupported)
+   }
+
+   /// Whether one of Discord's windows has the keyboard focus, `None` when the
+   /// OS can't tell.
+   fn focused() -> Option<bool> {
+      None
    }
 }
 
@@ -208,7 +214,7 @@ pub fn start_tray(config: TrayConfig) {
    Os::start_tray();
 }
 
-/// The `DevTools` shortcut as Sunbird's pages name it: Command on macOS, where
+/// The `DevTools` shortcut as Cindercord's pages name it: Command on macOS, where
 /// Control-Shift-X would be out of place, Control elsewhere.
 pub const DEVTOOLS_SHORTCUT: &str = if cfg!(target_os = "macos") {
    "Cmd+Shift+X"
@@ -243,7 +249,7 @@ fn take_shortcut(shortcut: Shortcut) -> bool {
       .is_some_and(|handler| handler(shortcut))
 }
 
-/// Opens the Sunbird `DevTools` / Runtime Console in the default browser
+/// Opens the Cindercord `DevTools` / Runtime Console in the default browser
 /// ([`DEVTOOLS_SHORTCUT`] while Discord Phoenix is focused).
 pub fn open_devtools() {
    if let Some(config) = config() {
@@ -311,27 +317,35 @@ pub fn confirm(title: &str, body: &str) -> bool {
    Os::confirm(title, body)
 }
 
-/// The installed Sunbird launcher, when there is one.
+/// The installed Cindercord launcher, when there is one.
 #[must_use]
 pub fn launcher() -> Option<PathBuf> {
    Os::launcher()
 }
 
-/// Adds or removes the OS entry that starts Sunbird's launcher at login.
+/// Adds or removes the OS entry that starts Cindercord's launcher at login.
 pub fn set_autostart(mode: Autostart) -> Result<(), Error> {
    Os::set_autostart(mode)
 }
 
-/// Makes `discord://` links open Discord with Sunbird.
+/// Makes `discord://` links open Discord with Cindercord.
 pub fn claim_links() -> Result<(), Error> {
    Os::claim_links()
+}
+
+/// Whether one of Discord's windows is in front with the keyboard focus
+/// (not when it is minimized or another app is in front), `None` when the OS
+/// can't tell.
+#[must_use]
+pub fn focused() -> Option<bool> {
+   Os::focused()
 }
 
 /// Shows a short desktop toast / notification message.
 pub fn toast(message: &str) {
    log::info!("[toast] {message}");
    if !in_app(message, None) {
-      Os::notify("Sunbird", message);
+      Os::notify("Cindercord", message);
    }
 }
 
@@ -347,7 +361,7 @@ pub fn notify(title: &str, body: Option<&str>) {
       _ => {
          log::info!("[notify] {title}");
          if !in_app(title, None) {
-            Os::notify("Sunbird", title);
+            Os::notify("Cindercord", title);
          }
       },
    }
@@ -375,7 +389,7 @@ mod tests {
 
    #[test]
    fn dashboard_html_is_embedded() {
-      assert!(DASHBOARD_HTML.contains("<title>Sunbird"));
+      assert!(DASHBOARD_HTML.contains("<title>Cindercord"));
       assert!(DASHBOARD_HTML.contains("/eval"));
       assert!(DASHBOARD_HTML.contains("/logs"));
    }

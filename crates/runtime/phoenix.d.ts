@@ -964,6 +964,9 @@ declare namespace Phoenix {
   interface SpecBase {
     title: string;
     description?: string;
+    /// Kept and readable, but not drawn on the plugin's page (internal state the plugin keeps in
+    /// its settings, or a field that only matters for another choice).
+    hidden?: boolean;
   }
 
   type SettingSpec =
@@ -1008,10 +1011,11 @@ declare namespace Phoenix {
         ? number
         : never;
 
+  /// Every value can be assigned too: the plugin's own choice is saved and redrawn like the
+  /// user's, without running `onChange`. `undefined` or `null` puts the default back; a value the
+  /// setting cannot hold (an option a select lacks, a number that is not finite) is ignored.
   type SettingValues<S> = {
-    readonly [K in keyof S as S[K] extends { type: "button" | "select" } ? never : K]: SettingValue<S[K]>;
-  } & {
-    -readonly [K in keyof S as S[K] extends { type: "select" } ? K : never]: SettingValue<S[K]>;
+    -readonly [K in keyof S as S[K] extends { type: "button" } ? never : K]: SettingValue<S[K]>;
   };
 
   interface Settings {
@@ -1065,6 +1069,12 @@ declare namespace Phoenix {
     readonly spotify?: Spotify;
     /// Discord's fonts swapped for installed ones on Desktop Phoenix.
     readonly fonts?: Fonts;
+    /// Marks the plugin failed with `message` (one line, shown on its page and in the debug
+    /// shell's plugin list) until it next loads, whether called during the load or later (an
+    /// async start that rejected). The plugin undoes its own setup; turning it off runs its
+    /// `onUnload` cleanups as usual. A report from code that was turned off, reloaded or removed
+    /// is only logged.
+    fail(message: string): void;
   }
 
   /// Each method is absent when this build's code for it was not found. The change applies while
@@ -1298,6 +1308,14 @@ declare namespace Phoenix {
     /// and while a handler exists, a sticker needing Nitro that no handler takes goes to Discord,
     /// which refuses it.
     onStickerPick(handler: (stickerId: string, ctx: UiContext) => boolean | void): Remover;
+    /// Runs the `onSend` hooks on `text` as a send from the message box would, for a message the
+    /// plugin sends later itself: every plugin's, or with `afterOwn` only those registered after
+    /// this plugin's last one, then the wasm send hooks. With `inRequest` the text replaces that
+    /// of a send whose request is still on its way (one an `onRequest` hook holds), so the hooks
+    /// get no `fromPlugin` and may hold that request too. Returns the text to send, or `false`
+    /// when a hook cancelled it. Throws a `RangeError` when it calls itself from inside a hook
+    /// more than twice.
+    runSendHooks(text: string, channelId?: string | null, afterOwn?: boolean, inRequest?: boolean): string | false;
   }
 
   /// `channelId` is the open channel, `reply` posts a local message there.
@@ -1306,6 +1324,16 @@ declare namespace Phoenix {
     /// The signed-in user's snowflake id, when available from Phoenix's cache.
     currentUserId: string | null;
     reply(text: string): string;
+    /// Set on `onSend` calls from `messages.runSendHooks` (without `inRequest`): the text goes
+    /// out through a plugin request, which `discord.onRequest` hooks do not see.
+    fromPlugin?: boolean;
+  }
+
+  interface CommandContext extends UiContext {
+    /// Desktop, for a command typed out in the message box: the sent message's
+    /// `message_reference` and `allowed_mentions`, each left out when it has none. Absent when the
+    /// command was picked from Discord's list.
+    replyBody?: { message_reference?: unknown; allowed_mentions?: unknown };
   }
 
   interface MessageContext extends UiContext {
@@ -1678,6 +1706,9 @@ declare namespace Phoenix {
     /// "Message forwarded!" toast instead. Available on Desktop Phoenix builds with a
     /// recognized forward dialog.
     stayAfterForward?(): Remover;
+    /// Whether one of Discord's windows is in front with the keyboard focus: false while it is
+    /// minimized or another app is in front. Desktop Phoenix on Windows only.
+    isFocused?(): boolean;
     /// Runs `run` when `key` (one letter or digit) is pressed with the given modifiers while
     /// Discord is focused, and keeps the key from Discord. `ctrl` or `alt` is required.
     /// Desktop Phoenix only. On macOS `ctrl` is Command and `alt` is Option. Linux and macOS
@@ -1790,7 +1821,7 @@ declare namespace Phoenix {
       name: string;
       description?: string;
       icon?: Icon;
-      execute(args: string, ctx: UiContext): string | { content: string } | void | Promise<unknown>;
+      execute(args: string, ctx: CommandContext): string | { content: string } | void | Promise<unknown>;
     }): Remover;
     list(): CommandInfo[];
   }

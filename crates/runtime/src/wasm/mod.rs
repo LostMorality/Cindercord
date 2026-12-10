@@ -120,11 +120,11 @@ pub enum WasmError {
    UnknownImport { name: String, import: String },
    #[error("{name}: the sunbird:manifest section is missing or not JSON")]
    Manifest { name: String },
-   #[error("{name}: needs Sunbird {min} or newer")]
+   #[error("{name}: needs Cindercord {min} or newer")]
    TooOld { name: String, min: String },
    /// The plugin imports a function or type this host lacks. The WIT only
-   /// grows, so the plugin was built for a newer Sunbird.
-   #[error("{name}: needs a newer Sunbird ({detail})")]
+   /// grows, so the plugin was built for a newer Cindercord.
+   #[error("{name}: needs a newer Cindercord ({detail})")]
    Outdated { name: String, detail: String },
    #[error("{name}: {message}")]
    Start { name: String, message: String },
@@ -601,6 +601,7 @@ impl Host {
          author:      manifest.author,
          default_off: manifest.enabled == Some(false),
          min_sunbird: manifest.min_sunbird,
+         ..Header::default()
       };
       let Choices { enabled, chosen } = choices;
       let requested = enabled.unwrap_or(!header.default_off);
@@ -1160,7 +1161,7 @@ pub fn version_of(bytes: &[u8]) -> Option<String> {
    manifest(bytes)?.version
 }
 
-/// The manifest of `bytes`, or why this Sunbird can't run them as plugin
+/// The manifest of `bytes`, or why this Cindercord can't run them as plugin
 /// `name`.
 fn vet(name: &str, bytes: &[u8]) -> Result<Manifest, WasmError> {
    let manifest = manifest(bytes).ok_or_else(|| {

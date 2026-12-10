@@ -213,7 +213,7 @@ struct BaseSnapshot {
    /// Detected dark/light mode of Discord's base theme.
    base_mode:              ThemeMode,
    /// Discord's original `Option<GradientTheme>` discriminant byte so clearing
-   /// a Sunbird theme restores Nitro gradients cleanly.
+   /// a Cindercord theme restores Nitro gradients cleanly.
    orig_gradient_tag:      u8,
    /// Discord's original static (`tag == 0`) `SemanticColors` pointer when the
    /// base theme was static, restored on clear so Discord's own pointer is back.
@@ -232,11 +232,11 @@ struct ThemeState {
    /// stack.
    ephemeral_active:  bool,
    base:              Option<BaseSnapshot>,
-   /// Whether the currently installed `ManaTheme` global is a Sunbird-patched
+   /// Whether the currently installed `ManaTheme` global is a Cindercord-patched
    /// copy (so a no-op clear does not overwrite an unmodified Nitro gradient).
    patched_installed: bool,
    /// Most recently installed `SemanticColors` bytes (themed or base), for
-   /// live token inspection and Sunbird UI chrome.
+   /// live token inspection and Cindercord UI chrome.
    active_colors:     Option<AlignedBuf>,
    active_mode:       ThemeMode,
    /// Fixed rotating ring of 8-byte-aligned owned `SemanticColors` buffers
@@ -790,7 +790,7 @@ pub fn set_quick_css(css: &str) -> Result<(), String> {
       let (home, mut cfg) = {
          let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
          let Some(home) = state.home.clone() else {
-            return Err("sunbird home directory is not initialized".to_owned());
+            return Err("Cindercord's data folder is not set up yet".to_owned());
          };
          (home, state.config.clone())
       };
@@ -900,7 +900,7 @@ pub fn radius_scale() -> Option<f32> {
    val.is_finite().then_some(val)
 }
 
-/// Live semantic colors for Sunbird's own GPUI chrome (settings cards,
+/// Live semantic colors for Cindercord's own GPUI chrome (settings cards,
 /// dividers, modals, code blocks, and notification banners).
 #[derive(Clone, Copy, Debug)]
 pub struct SunbirdPalette {
@@ -967,7 +967,7 @@ pub const fn color_to_argb(color: Color) -> u32 {
       | (color.b as u32)
 }
 
-/// Lock-free read of Sunbird's cached live UI palette (zero mutex or `get_mut`
+/// Lock-free read of Cindercord's cached live UI palette (zero mutex or `get_mut`
 /// work on the render thread).
 #[must_use]
 pub fn sunbird_palette() -> SunbirdPalette {
@@ -1259,7 +1259,7 @@ fn valid_theme_ref(hooks: &Hooks, incoming: &[u8]) -> bool {
    }
 }
 
-/// Returns whether `incoming`'s `colors_ref` points to one of Sunbird's own
+/// Returns whether `incoming`'s `colors_ref` points to one of Cindercord's own
 /// published `color_ring` slots (or `dummy_colors`), which happens when
 /// Discord clones the currently installed `ManaTheme` to update a non-color
 /// field and passes it back through `set_global`.

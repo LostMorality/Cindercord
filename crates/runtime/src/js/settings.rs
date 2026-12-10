@@ -4,10 +4,12 @@ use rquickjs::{
    CatchResultExt,
    Ctx,
    Exception,
+   FromJs,
    Function,
    IntoJs,
    Object,
    Value,
+   convert::Coerced,
    object::Accessor,
 };
 
@@ -99,6 +101,8 @@ pub struct Definition<'js> {
    pub kind:        Kind<'js>,
    /// A text setting edited over several lines.
    pub multiline:   bool,
+   /// Kept and readable, but not drawn on the plugin's page.
+   pub hidden:      bool,
    on_change:       Option<Function<'js>>,
 }
 
@@ -266,32 +270,87 @@ fn choices(spec: &Object<'_>) -> rquickjs::Result<Vec<Choice>> {
       .collect()
 }
 
-/// A plugin picking select `key`'s option itself, as when what it applied
-/// differs from what the user tapped. It saves and redraws the setting without
-/// running `onChange`.
-fn choose(ctx: &Ctx<'_>, plugin: &str, key: &str, value: String) -> rquickjs::Result<()> {
+/// A plugin assigning setting `key` itself, as Equicord's `settings.store.key = value` does, or
+/// as when what it applied differs from what the user tapped. It saves and redraws the setting
+/// without running `onChange`. `undefined` or `null` puts the default back; a value the setting
+/// cannot hold (an option a select lacks, a number that is not finite) is logged and ignored, as
+/// the page would refuse it.
+fn choose<'js>(ctx: &Ctx<'js>, plugin: &str, key: &str, value: &Value<'js>) -> rquickjs::Result<()> {
    let registry = ctx
-      .userdata::<Registry<'_>>()
+      .userdata::<Registry<'js>>()
       .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
-   let known = registry.defined.borrow().get(plugin).is_some_and(|list| {
-      list.iter().any(|definition| {
-         definition.key == key
-            && matches!(&definition.kind, Kind::Select { options, .. }
-               if options.iter().any(|choice| choice.value == value))
-      })
-   });
-   if !known {
-      return Err(Exception::throw_type(
-         ctx,
-         &format!("setting {key}: {value:?} is not one of its options"),
-      ));
+   let picked = {
+      let defined = registry.defined.borrow();
+      let Some(definition) = defined
+         .get(plugin)
+         .and_then(|list| list.iter().find(|definition| definition.key == key))
+      else {
+         return Ok(());
+      };
+      if value.is_undefined() || value.is_null() {
+         None
+      } else {
+         let text = || Coerced::<String>::from_js(ctx, value.clone()).map(|text| text.0);
+         let picked = match &definition.kind {
+            Kind::Switch(_) => Some(Chosen::Switch(Coerced::<bool>::from_js(ctx, value.clone())?.0)),
+            Kind::Number(_) => {
+               Some(Coerced::<f64>::from_js(ctx, value.clone())?.0)
+                  .filter(|number| number.is_finite())
+                  .map(Chosen::Number)
+            },
+            Kind::Text(_) | Kind::Secret(_) => Some(Chosen::Text(text()?)),
+            Kind::Select { options, .. } => {
+               let text = text()?;
+               options
+                  .iter()
+                  .any(|choice| choice.value == text)
+                  .then_some(Chosen::Text(text))
+            },
+            Kind::Multi { options, .. } => {
+               value.as_array().map(|array| {
+                  let wanted = array
+                     .iter::<Value<'js>>()
+                     .filter_map(|item| {
+                        item.ok()
+                           .and_then(|item| Coerced::<String>::from_js(ctx, item).ok())
+                           .map(|text| text.0)
+                     })
+                     .collect::<Vec<_>>();
+                  Chosen::List(
+                     options
+                        .iter()
+                        .filter(|choice| wanted.contains(&choice.value))
+                        .map(|choice| choice.value.clone())
+                        .collect(),
+                  )
+               })
+            },
+            Kind::Button(_) => return Ok(()),
+         };
+         if picked.is_none() {
+            log::warn!("[{plugin}] settings.{key}: that value doesn't fit this setting; ignored");
+            return Ok(());
+         }
+         picked
+      }
+   };
+   let changed = {
+      let mut chosen = registry.chosen.borrow_mut();
+      let values = chosen.entry(plugin.to_owned()).or_default();
+      let before = values.get(key).cloned();
+      match &picked {
+         Some(picked) => values.insert(key.to_owned(), picked.clone()),
+         None => values.remove(key),
+      };
+      if values.is_empty() {
+         chosen.remove(plugin);
+      }
+      before != picked
+   };
+   if !changed {
+      return Ok(());
    }
-   registry
-      .chosen
-      .borrow_mut()
-      .entry(plugin.to_owned())
-      .or_default()
-      .insert(key.to_owned(), Chosen::Text(value));
+   redact_secrets(&registry);
    // Saving takes the engine, which this call holds until the plugin returns.
    std::thread::spawn(|| {
       if let Some(engine) = crate::engine() {
@@ -303,7 +362,8 @@ fn choose(ctx: &Ctx<'_>, plugin: &str, key: &str, value: String) -> rquickjs::Re
 }
 
 /// Records `schema` as the plugin's settings and returns an object with one
-/// getter per non-button key that reads the user's current choice.
+/// property per non-button key: reading it gives the user's current choice,
+/// and assigning it saves a new choice (see [`choose`]).
 fn define<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
@@ -319,6 +379,7 @@ fn define<'js>(
          multiline: spec
             .get::<_, Option<bool>>("multiline")?
             .unwrap_or_default(),
+         hidden: spec.get::<_, Option<bool>>("hidden")?.unwrap_or_default(),
          on_change: spec.get("onChange")?,
          kind,
          key,
@@ -346,19 +407,13 @@ fn define<'js>(
          let picked = chosen.get(&owner).and_then(|values| values.get(&key));
          definition.kind.current(picked).into_js(&ctx)
       };
-      if matches!(definition.kind, Kind::Select { .. }) {
-         let (plugin, key) = (plugin.to_owned(), definition.key.clone());
-         let write = move |ctx: Ctx<'js>, value: String| choose(&ctx, &plugin, &key, value);
-         values.prop(
-            definition.key.as_str(),
-            Accessor::new(read, write).enumerable(),
-         )?;
-      } else {
-         values.prop(
-            definition.key.as_str(),
-            Accessor::new_get(read).enumerable(),
-         )?;
-      }
+      let (plugin, key) = (plugin.to_owned(), definition.key.clone());
+      let write =
+         move |ctx: Ctx<'js>, value: Value<'js>| choose(&ctx, &plugin, &key, &value);
+      values.prop(
+         definition.key.as_str(),
+         Accessor::new(read, write).enumerable(),
+      )?;
    }
    ctx.userdata::<Registry<'js>>()
       .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?

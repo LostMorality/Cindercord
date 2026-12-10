@@ -203,6 +203,8 @@ unsafe extern "system" {
    fn DestroyMenu(menu: *mut c_void) -> i32;
    fn GetCursorPos(pt: *mut Point) -> i32;
    fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+   fn GetForegroundWindow() -> *mut c_void;
+   fn GetWindowThreadProcessId(hwnd: *mut c_void, process: *mut u32) -> u32;
    fn PostQuitMessage(code: i32);
    fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
 }
@@ -335,8 +337,8 @@ unsafe fn fallback_icon() -> *mut c_void {
    unsafe { CopyIcon(LoadIconW(ptr::null_mut(), IDI_APPLICATION as *const u16)) }
 }
 
-/// Builds a crisp 32×32 ARGB Sunbird amber emblem icon for the system tray.
-unsafe fn create_sunbird_icon() -> *mut c_void {
+/// Builds a crisp 32×32 ARGB amber emblem icon for the system tray.
+unsafe fn create_tray_icon() -> *mut c_void {
    const SIZE: i32 = 32;
    #[expect(
       clippy::cast_possible_truncation,
@@ -380,7 +382,7 @@ unsafe fn create_sunbird_icon() -> *mut c_void {
             let pixel = if dist <= 5.5 {
                0xFFFF_F3B0 // warm bright core (BGRA: 0xAARRGGBB in little-endian u32)
             } else if dist <= 12.5 {
-               0xFFF5_9E0B // Sunbird amber
+               0xFFF5_9E0B // amber
             } else if dist <= 14.5 {
                0xFF1E_1F22 // dark Discord surface border
             } else {
@@ -443,7 +445,7 @@ unsafe fn add_tray_icon(hwnd: *mut c_void, icon: *mut c_void) -> bool {
    let mut nid = empty_nid(hwnd);
    nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
    nid.h_icon = icon;
-   fill_wide(&mut nid.sz_tip, "Sunbird — Click for DevTools");
+   fill_wide(&mut nid.sz_tip, "Cindercord — Click for DevTools");
    // SAFETY: `hwnd` and `icon` are live Win32 handles on the tray thread.
    unsafe { Shell_NotifyIconW(NIM_ADD, &raw mut nid) != 0 }
 }
@@ -463,8 +465,8 @@ fn start_tray() {
 }
 
 fn run_tray_loop() {
-   let class_name = wide("SunbirdTrayWindow");
-   let title = wide("Sunbird");
+   let class_name = wide("CindercordTrayWindow");
+   let title = wide("Cindercord");
    let taskbar_msg_name = wide("TaskbarCreated");
    // SAFETY: Win32 hidden message window, hotkey, and tray registration on
    // dedicated thread.
@@ -516,7 +518,7 @@ fn run_tray_loop() {
          return;
       }
 
-      let icon = create_sunbird_icon();
+      let icon = create_tray_icon();
       if icon.is_null() {
          log::warn!("tray: could not create or copy a system icon");
          *tray() = Tray::Gone;
@@ -801,7 +803,7 @@ fn pick_js_path() -> Option<PathBuf> {
    let filter: Vec<u16> = "JavaScript Plugins (*.js)\0*.js\0All Files (*.*)\0*.*\0\0"
       .encode_utf16()
       .collect();
-   let title = wide("Install Sunbird Plugin (.js)");
+   let title = wide("Install Cindercord Plugin (.js)");
    let def_ext = wide("js");
    #[expect(
       clippy::cast_possible_truncation,
@@ -870,7 +872,7 @@ const KEY_SET_VALUE: u32 = 0x0002;
 const REG_SZ: u32 = 1;
 const ERROR_FILE_NOT_FOUND: i32 = 2;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "Sunbird";
+const RUN_VALUE: &str = "Cindercord";
 const PROTOCOL_KEY: &str = r"Software\Classes\discord";
 const LINK_KEY: &str = r"Software\Classes\discord\shell\open\command";
 const KEY_NOTIFY: u32 = 0x0010;
@@ -933,23 +935,30 @@ fn run_command(launcher: &Path, args: &str) -> Vec<u16> {
       .collect()
 }
 
-/// `%LOCALAPPDATA%\Sunbird\sunbird.exe`, or the launcher that started this
-/// Discord when it is an installed `sunbird.exe`.
+/// The launcher's file name, in `%LOCALAPPDATA%\Cindercord`.
+const LAUNCHER_EXE: &str = "Cindercord.exe";
+/// The launcher's install folder under `%LOCALAPPDATA%`.
+const LAUNCHER_HOME: &str = "Cindercord";
+
+/// `%LOCALAPPDATA%\Cindercord\Cindercord.exe`, or the launcher that started
+/// this Discord when it is an installed `Cindercord.exe`.
 fn launcher() -> Option<PathBuf> {
    let started = std::env::var_os("SUNBIRD_RESTART_EXE")
       .map(PathBuf::from)
-      .filter(|path| {
-         path.is_file()
-            && path
-               .file_name()
-               .is_some_and(|name| name.eq_ignore_ascii_case("sunbird.exe"))
-      });
+      .filter(|path| path.is_file() && is_launcher(path));
    started.or_else(|| {
       let installed = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-         .join("Sunbird")
-         .join("sunbird.exe");
+         .join(LAUNCHER_HOME)
+         .join(LAUNCHER_EXE);
       installed.is_file().then_some(installed)
    })
+}
+
+/// Whether `path` is named like Cindercord's launcher.
+fn is_launcher(path: &Path) -> bool {
+   path
+      .file_name()
+      .is_some_and(|name| name.eq_ignore_ascii_case(LAUNCHER_EXE))
 }
 
 fn set_autostart(mode: Autostart) -> Result<(), Error> {
@@ -962,8 +971,8 @@ fn set_autostart(mode: Autostart) -> Result<(), Error> {
 }
 
 /// Keeps `discord://` links on the launcher. Discord registers its own exe
-/// on every start, later than Sunbird starts, so a link clicked while Discord
-/// is closed would open it without Sunbird. Registrations naming another exe,
+/// on every start, later than Cindercord starts, so a link clicked while
+/// Discord is closed would open it without Cindercord. Registrations naming another exe,
 /// like the Electron client's, stay untouched.
 fn claim_links() -> Result<(), Error> {
    let command = format!("\"{}\" -- --url -- \"%1\"", installed_launcher()?.display());
@@ -1049,7 +1058,7 @@ fn read_default(sub_key: &str) -> Option<String> {
 fn installed_launcher() -> Result<PathBuf, Error> {
    launcher().ok_or_else(|| {
       Error::Platform {
-         message: "the Sunbird launcher is not installed".to_owned(),
+         message: "the Cindercord launcher is not installed".to_owned(),
       }
    })
 }
@@ -1126,6 +1135,21 @@ fn reg_err(what: &str, code: i32) -> Error {
    }
 }
 
+/// Whether the window in front belongs to this process (Discord's). A
+/// minimized Discord is never in front.
+fn focused() -> bool {
+   // SAFETY: plain queries; a null window gives process 0, never ours.
+   unsafe {
+      let front = GetForegroundWindow();
+      if front.is_null() {
+         return false;
+      }
+      let mut process = 0;
+      GetWindowThreadProcessId(front, &raw mut process);
+      process == GetCurrentProcessId()
+   }
+}
+
 pub struct Host;
 
 impl DesktopHost for Host {
@@ -1147,6 +1171,10 @@ impl DesktopHost for Host {
 
    fn claim_links() -> Result<(), Error> {
       claim_links()
+   }
+
+   fn focused() -> Option<bool> {
+      Some(focused())
    }
 
    fn copy(text: &str) -> Result<(), Error> {

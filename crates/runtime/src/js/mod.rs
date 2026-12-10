@@ -1,4 +1,8 @@
 pub mod background;
+pub mod build;
+#[cfg(test)]
+mod equicord_check;
+mod fail;
 mod hooks;
 pub mod http;
 mod intercept;
@@ -174,6 +178,25 @@ pub struct Engine {
    /// Drains in a row that ran out of budget with jobs left.
    overruns: Cell<u32>,
    plugins:  BTreeMap<String, Loaded>,
+   /// The switches `plugins.json` holds for plugins that did not load (a
+   /// file that could not be read at start, say), written back on every
+   /// save so the user's choice survives until the plugin loads again.
+   absent:   Switches,
+}
+
+/// Plugins turned off against a default of on, and on against a default of
+/// off.
+#[derive(Default)]
+struct Switches {
+   disabled: BTreeSet<String>,
+   enabled:  BTreeSet<String>,
+}
+
+impl Switches {
+   fn forget(&mut self, name: &str) {
+      self.disabled.remove(name);
+      self.enabled.remove(name);
+   }
 }
 
 /// The deadline `QuickJS`'s interrupt handler checks, which every entry into
@@ -207,6 +230,9 @@ struct Loaded {
    header: Header,
    state:  PluginState,
 }
+
+/// A plugin as [`Engine::snapshot`] took it.
+pub struct Snapshot(Option<Loaded>);
 
 #[derive(Clone)]
 enum Origin {
@@ -308,6 +334,8 @@ pub struct Registry<'js> {
    seen:               RefCell<SeenUrls>,
    /// `phoenix.messages.onSend` interceptors in registration order, by id.
    pub interceptors:   RefCell<Vec<(u64, String, Function<'js>)>>,
+   /// What `phoenix.fail` reported, until the plugin next loads.
+   failures:           RefCell<fail::Failures>,
 }
 
 // SAFETY: every field is bound to 'js, and Changed swaps exactly that lifetime.
@@ -380,6 +408,7 @@ impl Engine {
          budget,
          overruns: Cell::new(0),
          plugins: BTreeMap::new(),
+         absent: Switches::default(),
       })
    }
 
@@ -459,6 +488,7 @@ impl Engine {
          let registry = ctx.userdata::<Registry<'_>>();
          let defined = registry.as_ref().map(|registry| registry.defined.borrow());
          let chosen = registry.as_ref().map(|registry| registry.chosen.borrow());
+         let failures = registry.as_ref().map(|registry| registry.failures.borrow());
          self
             .plugins
             .iter()
@@ -468,6 +498,7 @@ impl Engine {
                   .and_then(|defined| defined.get(name))
                   .into_iter()
                   .flatten()
+                  .filter(|definition| !definition.hidden)
                   .map(|definition| {
                      let picked = chosen
                         .as_ref()
@@ -481,9 +512,18 @@ impl Engine {
                      }
                   })
                   .collect();
+               // A start that failed after the load (an async one that
+               // rejected) reports through phoenix.fail.
+               let reported = failures
+                  .as_ref()
+                  .and_then(|failures| failures.reported(name))
+                  .filter(|_| matches!(loaded.state, PluginState::On));
                PluginInfo {
                   name: name.clone(),
-                  state: loaded.state.clone(),
+                  state: reported.map_or_else(
+                     || loaded.state.clone(),
+                     |message| PluginState::Failed(message.to_owned()),
+                  ),
                   installed: !matches!(loaded.origin, Origin::Bundled),
                   header: loaded.header.clone(),
                   settings,
@@ -508,7 +548,7 @@ impl Engine {
          .and_then(|source| {
             if let Some(min) = loaded.header.min_sunbird.as_deref().filter(|min| outdated(min)) {
                return Err(Error::Js(format!(
-                  "needs Sunbird {min}, update Sunbird first"
+                  "needs Cindercord {min}, update Cindercord first"
                )));
             }
             source
@@ -528,6 +568,20 @@ impl Engine {
                   .map_err(|err| SourceError::caught(&err, source))
             })
          });
+      // A start() that reported a failure through phoenix.fail while loading.
+      let reported = self.with(|ctx| {
+         ctx.userdata::<Registry<'_>>().and_then(|registry| {
+            registry
+               .failures
+               .borrow()
+               .reported(name)
+               .map(str::to_owned)
+         })
+      });
+      let outcome = match (outcome, reported) {
+         (Ok(()), Some(message)) => Err(SourceError::nowhere(message)),
+         (outcome, _) => outcome,
+      };
       let loaded = self.plugins.get_mut(name)?;
       match outcome {
          Ok(()) => {
@@ -562,6 +616,7 @@ impl Engine {
          }
          registry.defined.borrow_mut().remove(name);
          registry.granted.borrow_mut().remove(name);
+         registry.failures.borrow_mut().end(name);
          registry
             .pending
             .borrow_mut()
@@ -624,17 +679,42 @@ impl Engine {
    /// it off.
    ///
    /// New code that throws while starting is dropped and its error returned.
-   /// The version that ran before runs again, and a new plugin is not added.
-   /// Over a version that already failed, the new code stays.
+   /// The version before comes back with its switch (running again if it was
+   /// on), and a new plugin is not added. Over a version that already failed,
+   /// the new code stays.
    pub fn install(
       &mut self,
       name: &str,
       source: String,
       enable_new: bool,
    ) -> Result<(), SourceError> {
+      self.install_with(name, source, enable_new, false)
+   }
+
+   /// [`Self::install`] for code that takes a plugin's place as a new one:
+   /// its switch is set from `enable` even over an installed plugin.
+   pub fn install_fresh(
+      &mut self,
+      name: &str,
+      source: String,
+      enable: bool,
+   ) -> Result<(), SourceError> {
+      self.install_with(name, source, enable, true)
+   }
+
+   fn install_with(
+      &mut self,
+      name: &str,
+      source: String,
+      enable_new: bool,
+      reset: bool,
+   ) -> Result<(), SourceError> {
       let previous = self.plugins.get(name).cloned();
       let enabled = if let Some(loaded) = self.plugins.get_mut(name) {
          loaded.install(source);
+         if reset {
+            loaded.state = loaded.header.initial_state(enable_new);
+         }
          loaded.state.is_on()
       } else {
          let mut loaded = Loaded::new(source, Origin::Installed);
@@ -654,10 +734,14 @@ impl Engine {
          return Ok(());
       };
       match previous {
-         Some(previous) if matches!(previous.state, PluginState::On) => {
+         // A plugin that was off (code set to start over it) goes back off.
+         Some(previous) if !matches!(previous.state, PluginState::Failed(_)) => {
             self.unload(name);
+            let run = matches!(previous.state, PluginState::On);
             self.plugins.insert(name.to_owned(), previous);
-            self.eval(name);
+            if run {
+               self.eval(name);
+            }
             Err(error)
          },
          Some(_) => Ok(()),
@@ -665,6 +749,31 @@ impl Engine {
             self.unload(name);
             self.plugins.remove(name);
             Err(error)
+         },
+      }
+   }
+
+   /// `name` as it is now, code and switch, for [`Self::put_back`].
+   #[must_use]
+   pub fn snapshot(&self, name: &str) -> Snapshot {
+      Snapshot(self.plugins.get(name).cloned())
+   }
+
+   /// Stops what runs as `name` and puts it back as `snapshot` took it,
+   /// running the old code again if it was on, or drops it if it was not
+   /// there. Its settings are left as they are.
+   pub fn put_back(&mut self, name: &str, snapshot: Snapshot) {
+      self.unload(name);
+      match snapshot.0 {
+         Some(previous) => {
+            let run = matches!(previous.state, PluginState::On);
+            self.plugins.insert(name.to_owned(), previous);
+            if run {
+               self.eval(name);
+            }
+         },
+         None => {
+            self.plugins.remove(name);
          },
       }
    }
@@ -688,6 +797,7 @@ impl Engine {
          crate::Uninstalled::RestoredBundled
       } else {
          self.plugins.remove(name);
+         self.absent.forget(name);
          self.with(|ctx| {
             if let Some(registry) = ctx.userdata::<Registry<'_>>() {
                registry.chosen.borrow_mut().remove(name);
@@ -697,6 +807,50 @@ impl Engine {
       };
       self.save_choices();
       outcome
+   }
+
+   /// The settings the user picked for `name`, if any.
+   #[must_use]
+   pub fn choices_of(&self, name: &str) -> Option<BTreeMap<String, Chosen>> {
+      self.with(|ctx| {
+         ctx.userdata::<Registry<'_>>()
+            .and_then(|registry| registry.chosen.borrow().get(name).cloned())
+      })
+   }
+
+   /// Puts `name`'s settings back as `choices` (none: forgets them) and saves.
+   pub fn restore_choices(&self, name: &str, choices: Option<BTreeMap<String, Chosen>>) {
+      self.with(|ctx| {
+         if let Some(registry) = ctx.userdata::<Registry<'_>>() {
+            let mut chosen = registry.chosen.borrow_mut();
+            match choices {
+               Some(choices) => {
+                  chosen.insert(name.to_owned(), choices);
+               },
+               None => {
+                  chosen.remove(name);
+               },
+            }
+         }
+      });
+      self.save_choices();
+   }
+
+   /// Runs `name`'s cleanups and drops its hooks, keeping its code and switch.
+   pub fn stop(&self, name: &str) {
+      self.unload(name);
+   }
+
+   /// Stops `name` after its start failed with `error`: runs its cleanups and
+   /// drops its hooks like [`Self::stop`], and keeps it shown as failed (its
+   /// switch stays on) instead of on with nothing registered.
+   pub fn stop_failed(&mut self, name: &str, error: &str) {
+      self.unload(name);
+      if let Some(loaded) = self.plugins.get_mut(name)
+         && loaded.state.is_on()
+      {
+         loaded.state = PluginState::Failed(error.to_owned());
+      }
    }
 
    /// Unloads `name` for its wasm build, which keeps its settings and replaces
@@ -717,18 +871,43 @@ impl Engine {
       }
    }
 
-   pub fn save_choices(&self) {
-      let (mut disabled, mut enabled) = (BTreeSet::new(), BTreeSet::new());
+   /// What to save as the plugins' switches: the loaded ones as they are
+   /// now, plus what was saved for plugins that are neither loaded here nor
+   /// run by `owned` (the wasm host, which reports its own).
+   fn switches(&self, owned: impl Fn(&str) -> bool) -> Switches {
+      let mut switches = Switches::default();
       for (name, loaded) in &self.plugins {
          if loaded.header.default_off {
             if loaded.state.requested() {
-               enabled.insert(name.clone());
+               switches.enabled.insert(name.clone());
             }
          } else if !loaded.state.requested() {
-            disabled.insert(name.clone());
+            switches.disabled.insert(name.clone());
          }
       }
-      let wasm = crate::wasm::host().map(|host| {
+      let absent = |name: &&String| !self.plugins.contains_key(*name) && !owned(name);
+      switches
+         .disabled
+         .extend(self.absent.disabled.iter().filter(absent).cloned());
+      switches
+         .enabled
+         .extend(self.absent.enabled.iter().filter(absent).cloned());
+      switches
+   }
+
+   /// Drops the switch kept for `name` while it was not loaded, for a plugin
+   /// the user removed.
+   pub fn forget_switch(&mut self, name: &str) {
+      self.absent.forget(name);
+   }
+
+   pub fn save_choices(&self) {
+      let host = crate::wasm::host();
+      let Switches {
+         mut disabled,
+         mut enabled,
+      } = self.switches(|name| host.is_some_and(|host| host.owns(name)));
+      let wasm = host.map(|host| {
          let (on, off) = host.toggled();
          enabled.extend(on);
          disabled.extend(off);
@@ -922,6 +1101,7 @@ fn registry<'js>(
       granted: RefCell::default(),
       seen: RefCell::default(),
       interceptors: RefCell::default(),
+      failures: RefCell::default(),
    })
 }
 
@@ -966,6 +1146,13 @@ fn api<'js>(
       api.set("messages", messages)?;
    }
    api.set("platform", PLATFORM)?;
+   let load = ctx
+      .userdata::<Registry<'js>>()
+      .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?
+      .failures
+      .borrow_mut()
+      .begin(plugin);
+   api.set("fail", fail::fail_function(ctx, plugin, load)?)?;
    api.set("log", log_object(ctx, plugin)?)?;
    api.set("storage", storage(ctx, plugin)?)?;
    api.set("settings", settings_object(ctx, plugin)?)?;
@@ -1039,6 +1226,23 @@ fn log_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>
                .map(|arg| {
                   if let Some(text) = arg.as_string() {
                      return text.to_string();
+                  }
+                  // An Error's own fields aren't enumerable, so JSON shows `{}`.
+                  if let Some(error) = arg.as_exception() {
+                     let kind = error
+                        .get::<_, Option<String>>("name")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "Error".to_owned());
+                     let mut text = match error.message() {
+                        Some(message) => format!("{kind}: {message}"),
+                        None => kind,
+                     };
+                     if let Some(stack) = error.stack().filter(|stack| !stack.trim().is_empty()) {
+                        text.push('\n');
+                        text.push_str(stack.trim_end());
+                     }
+                     return Ok(text);
                   }
                   ctx.json_stringify(arg)?
                      .map_or_else(|| Ok("undefined".to_owned()), |json| json.to_string())
@@ -1146,6 +1350,11 @@ pub fn load_plugins(
          *registry.chosen.borrow_mut() = choices.settings.into_owned();
       }
    });
+   let unloaded = |name: &String| !plugins.contains_key(name);
+   engine.absent = Switches {
+      disabled: choices.disabled.iter().filter(|name| unloaded(name)).cloned().collect(),
+      enabled:  choices.enabled.iter().filter(|name| unloaded(name)).cloned().collect(),
+   };
    engine.plugins = plugins;
    let enabled = engine
       .plugins
@@ -1217,6 +1426,112 @@ mod tests {
          .install("p", "throw new Error('disabled code ran');".into(), true)
          .unwrap();
       assert!(matches!(engine.plugins["p"].state, PluginState::Off));
+   }
+
+   #[test]
+   fn a_stopped_failed_start_stays_failed() {
+      let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      engine.plugins.insert("p".to_owned(), loaded(PluginState::On));
+      engine.stop_failed("p", "boom");
+      let info = engine.plugins().pop().unwrap();
+      assert!(info.state.is_on(), "its switch stays on");
+      assert_eq!(info.state.error(), Some("boom"));
+      engine.plugins.insert("q".to_owned(), loaded(PluginState::Off));
+      engine.stop_failed("q", "boom");
+      assert!(matches!(engine.plugins["q"].state, PluginState::Off));
+   }
+
+   #[test]
+   fn old_code_over_a_stopped_failed_build_is_kept() {
+      let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      engine.plugins.insert("p".to_owned(), loaded(PluginState::On));
+      engine.stop_failed("p", "new build crashed");
+      // Fails at its start too, before it gets to run.
+      let old = "// @min-sunbird 999.0.0
+const old = 1;";
+      assert!(engine.install("p", old.to_owned(), true).is_ok());
+      assert_eq!(engine.source("p").as_deref(), Some(old));
+      assert!(engine.plugins["p"].state.error().is_some());
+   }
+
+   #[test]
+   fn a_fresh_install_over_a_plugin_that_is_on_starts_off() {
+      let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      engine.plugins.insert("p".to_owned(), loaded(PluginState::On));
+      let sends = "// @enabled false
+throw new Error('default-off code ran');";
+      assert!(engine.install_fresh("p", sends.to_owned(), false).is_ok());
+      assert_eq!(engine.source("p").as_deref(), Some(sends));
+      assert!(matches!(engine.plugins["p"].state, PluginState::Off));
+   }
+
+   #[test]
+   fn a_fresh_install_that_throws_over_a_plugin_that_is_off_puts_it_back_off() {
+      let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      engine
+         .plugins
+         .insert("p".to_owned(), loaded(PluginState::Off));
+      // Fails at its start, before it gets to run.
+      let broken = "// @min-sunbird 999.0.0
+const broken = 1;";
+      assert!(engine.install_fresh("p", broken.to_owned(), true).is_err());
+      assert_eq!(engine.source("p").as_deref(), Some("const works = 1;"));
+      assert!(matches!(engine.plugins["p"].state, PluginState::Off));
+   }
+
+   #[test]
+   fn old_code_put_back_with_its_switch_off_stays_off() {
+      let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      engine.plugins.insert("p".to_owned(), loaded(PluginState::On));
+      engine.stop_failed("p", "new build crashed");
+      let old = "throw new Error('old code ran');";
+      assert!(engine.install_fresh("p", old.to_owned(), false).is_ok());
+      assert_eq!(engine.source("p").as_deref(), Some(old));
+      assert!(matches!(engine.plugins["p"].state, PluginState::Off));
+   }
+
+   #[test]
+   fn put_back_undoes_an_install() {
+      // Plugins that are off, so no code runs: running it needs the started runtime.
+      let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      let fresh = engine.snapshot("new");
+      engine
+         .install("new", "// @enabled false
+const fresh = 1;".to_owned(), false)
+         .unwrap();
+      assert!(engine.source("new").is_some());
+      engine.put_back("new", fresh);
+      assert!(engine.source("new").is_none());
+
+      engine
+         .plugins
+         .insert("p".to_owned(), loaded(PluginState::Off));
+      let before = engine.snapshot("p");
+      let update = "const update = 1;";
+      engine.install("p", update.to_owned(), true).unwrap();
+      assert_eq!(engine.source("p").as_deref(), Some(update));
+      engine.put_back("p", before);
+      assert_eq!(engine.source("p").as_deref(), Some("const works = 1;"));
+      assert!(matches!(engine.plugins["p"].state, PluginState::Off));
+   }
+
+   #[test]
+   fn switches_of_plugins_that_did_not_load_are_kept() {
+      let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      engine
+         .plugins
+         .insert("off".to_owned(), loaded(PluginState::Off));
+      engine.plugins.insert("on".to_owned(), loaded(PluginState::On));
+      let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect();
+      engine.absent = Switches {
+         disabled: names(&["unread", "on", "component"]),
+         enabled:  names(&["unread-build"]),
+      };
+      let saved = engine.switches(|name| name == "component");
+      assert_eq!(saved.disabled, names(&["off", "unread"]));
+      assert_eq!(saved.enabled, names(&["unread-build"]));
+      engine.forget_switch("unread");
+      assert_eq!(engine.switches(|_| false).disabled, names(&["component", "off"]));
    }
 
    #[test]

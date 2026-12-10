@@ -44,6 +44,7 @@ mod atomic_file;
 pub mod console;
 pub mod debug;
 pub mod discord;
+pub mod equicord;
 pub mod fetch;
 pub mod gateway;
 pub mod highlight;
@@ -52,14 +53,30 @@ pub mod installer;
 pub mod js;
 pub mod local;
 pub mod located;
+pub mod notices;
 pub mod permissions;
 mod platform;
 mod plugin_platform;
 pub mod remote;
 pub mod store;
 pub mod traffic;
+pub mod uistate;
 pub mod update;
 pub mod wasm;
+
+/// The one line that names what Cindercord is built on, shown on the settings
+/// page and at the top of NOTICE.
+pub const CREDIT: &str =
+   "Built on Sunbird (github.com/sunbird-tools/sunbird) and Equicord (github.com/Equicord).";
+
+/// Cindercord's licence, as the About section states it.
+pub const LICENSE: &str = "Licensed under the GNU GPL, version 3 (GPL-3.0-only).";
+
+/// The no-warranty statement GPL-3.0 section 5(d) asks every interactive
+/// interface to show, next to the way to view the licence.
+pub const WARRANTY: &str = "Cindercord comes with ABSOLUTELY NO WARRANTY, to the extent permitted \
+                            by law. It is free software, and you may share and change it under \
+                            the terms of its licence.";
 
 pub use platform::{
    Align,
@@ -160,14 +177,23 @@ pub enum Error {
       name:  String,
       error: js::SourceError,
    },
+   #[error("{name}: the new code could not be saved to {path} and the version before runs again: {source}")]
+   PluginNotSaved {
+      name:   String,
+      path:   PathBuf,
+      #[source]
+      source: std::io::Error,
+   },
    #[error(transparent)]
    Wasm(#[source] wasm::WasmError),
    #[error("{url}: the download is not UTF-8 text")]
    NotUtf8 { url: String },
    #[error(transparent)]
    Fetch(#[from] fetch::FetchError),
-   #[error("update Sunbird to {version} first, the site's plugins need it")]
+   #[error("update Cindercord to {version} first, the feed's plugins need it")]
    LoaderOutdated { version: String },
+   #[error("{0}")]
+   Update(String),
 }
 
 pub struct State {
@@ -295,9 +321,38 @@ pub struct Header {
    /// `// @min-sunbird <version>`, the oldest loader the plugin runs on,
    /// compared to [`update::VERSION`] as a string.
    pub min_sunbird: Option<String>,
+   /// `// @name`, the name to show, for plugins built from Equicord.
+   pub name:        Option<String>,
+   /// `// @source`, where it was built from, like
+   /// `equicord:src/plugins/clearURLs@<tag>`.
+   pub source:      Option<String>,
+   /// `// @builder`, the Equicord builder version that built it.
+   pub builder:     Option<String>,
+   /// `// @srchash`, the CRC-32 of the sources it was built from.
+   pub srchash:     Option<String>,
+}
+
+impl PluginInfo {
+   /// What the pages call the plugin: the `@name` of an Equicord build (so
+   /// `eq-clearURLs` shows as `ClearURLs`), else its file name.
+   #[must_use]
+   pub fn shown(&self) -> &str {
+      match &self.header.name {
+         Some(name) if self.header.from_equicord() => name,
+         _ => &self.name,
+      }
+   }
 }
 
 impl Header {
+   /// Whether the Equicord builder made this plugin.
+   #[must_use]
+   pub fn from_equicord(&self) -> bool {
+      self.source
+         .as_deref()
+         .is_some_and(|source| source.starts_with("equicord:"))
+   }
+
    fn initial_state(&self, requested: bool) -> PluginState {
       if !self.platform.supported() {
          PluginState::Unsupported { requested }
@@ -323,6 +378,10 @@ impl From<&str> for Header {
             },
             "enabled" => header.default_off = value == "false",
             "min-sunbird" => header.min_sunbird = Some(value.to_owned()),
+            "name" if !value.is_empty() => header.name = Some(value.to_owned()),
+            "source" if !value.is_empty() => header.source = Some(value.to_owned()),
+            "builder" if !value.is_empty() => header.builder = Some(value.to_owned()),
+            "srchash" if !value.is_empty() => header.srchash = Some(value.to_owned()),
             _ => {},
          }
       }
@@ -856,13 +915,27 @@ fn save_wasm_locked(name: &str, bytes: Vec<u8>) -> Result<(), Error> {
 
 /// Loads `source` as the plugin's code, bundled or not, and writes it to
 /// `home/plugins/<name>.js` once it started. Code that throws while starting
-/// is not saved, and the version that ran before runs on.
+/// is not saved, and the version that ran before runs on. A plugin new to
+/// this install starts as its `@enabled` header says.
 pub fn save_source(name: &str, source: String) -> Result<(), Error> {
    let _guard = initial_plugins::file_lock();
-   save_source_locked(name, source, true)
+   let enable_new = !Header::from(source.as_str()).default_off;
+   save_source_locked(name, source, enable_new)
+}
+
+/// [`save_source`] for a plugin new to this install that starts off unless
+/// `enable_new` is set; an installed plugin keeps its switch unless `fresh`
+/// (the code takes another plugin's place), when it is set the same way.
+pub fn save_source_as(name: &str, source: String, enable_new: bool, fresh: bool) -> Result<(), Error> {
+   let _guard = initial_plugins::file_lock();
+   save_source_with(name, source, enable_new, fresh)
 }
 
 fn save_source_locked(name: &str, source: String, enable_new: bool) -> Result<(), Error> {
+   save_source_with(name, source, enable_new, false)
+}
+
+fn save_source_with(name: &str, source: String, enable_new: bool, fresh: bool) -> Result<(), Error> {
    let state = STATE.get().ok_or(Error::NotStarted)?;
    let dir = state.plugins_dir();
    let file = dir.join(format!("{name}.js"));
@@ -875,8 +948,21 @@ fn save_source_locked(name: &str, source: String, enable_new: bool) -> Result<()
       handle.sync_all()
    };
    write().map_err(io_error(&pending))?;
+   // plugins.json keeps a switch only as a change from the header's default:
+   // saved again here, so new code whose `@enabled` default differs keeps the
+   // switch as it is now across restarts.
+   let mut before = None;
    let started = engine().map_or(Ok(()), |mut engine| {
-      engine.install(name, source, enable_new)
+      before = Some(engine.snapshot(name));
+      let started = if fresh {
+         engine.install_fresh(name, source, enable_new)
+      } else {
+         engine.install(name, source, enable_new)
+      };
+      if started.is_ok() {
+         engine.save_choices();
+      }
+      started
    });
    if let Err(error) = started {
       let _ = std::fs::remove_file(&pending);
@@ -885,7 +971,23 @@ fn save_source_locked(name: &str, source: String, enable_new: bool) -> Result<()
          error,
       });
    }
-   std::fs::rename(&pending, &file).map_err(io_error(&file))?;
+   // The new code runs already: a file that can't take its place (held open
+   // by a virus scan, say) puts the version before back, so what runs is
+   // what the next launch loads.
+   if let Err(source) = std::fs::rename(&pending, &file) {
+      if let Some(before) = before
+         && let Some(mut engine) = engine()
+      {
+         engine.put_back(name, before);
+         engine.save_choices();
+      }
+      let _ = std::fs::remove_file(&pending);
+      return Err(Error::PluginNotSaved {
+         name: name.to_owned(),
+         path: file,
+         source,
+      });
+   }
    if let Some(host) = wasm_owner(name) {
       host.unload(name);
       let component = dir.join(format!("{name}.wasm"));
@@ -941,6 +1043,9 @@ pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
       std::fs::remove_file(&file).map_err(io_error(&file))?;
       host.unload(name);
       let Some(bundled) = host.bundled(name) else {
+         if let Some(mut engine) = engine() {
+            engine.forget_switch(name);
+         }
          return Ok(Uninstalled::Removed);
       };
       let choices = wasm::choices(&state.choices_path(), name).map_err(Error::Wasm)?;

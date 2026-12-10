@@ -1,13 +1,12 @@
 //! When a critical patch failed, Discord most likely updated past this
-//! Sunbird. This asks, through native dialogs that need none of the patches,
-//! whether to fetch a newer Sunbird, installs its loader over the running one
-//! and restarts Discord through the launcher.
+//! Cindercord. This asks, through native dialogs that need none of the
+//! patches, whether to fetch a newer Cindercord, installs its loader over the
+//! running one and restarts Discord through the launcher.
 //!
-//! It also brings the installed launcher up to the site's, for installs from
-//! before launchers replaced themselves.
+//! It also brings the installed launcher up to the release feed's. Every
+//! download must match the SHA-256 and size `latest.json` lists for it.
 
 use std::{
-   collections::BTreeMap,
    path::{
       Path,
       PathBuf,
@@ -25,15 +24,16 @@ use std::{
 
 use phoenix_runtime::update::{
    self,
+   Launchers,
+   STAMP as BUILD,
    Update,
-   VERSION,
 };
 use phoenix_ui_desktop::{
    alert,
    confirm,
 };
 
-const TITLE: &str = "Sunbird - Patch Error";
+const TITLE: &str = "Cindercord - Patch Error";
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -61,8 +61,8 @@ fn run() {
       .collect::<Vec<_>>()
       .join("\n");
    let asked = format!(
-      "Sunbird {VERSION} could not patch this Discord build:\n\n{failed}\n\nDiscord most likely \
-       updated before Sunbird did. Check for a Sunbird update and install it now?"
+      "Cindercord {BUILD} could not patch this Discord build:\n\n{failed}\n\nDiscord most likely \
+       updated before Cindercord did. Check for a Cindercord update and install it now?"
    );
    if !confirm(TITLE, &asked) {
       log::info!("recovery: update declined");
@@ -74,7 +74,8 @@ fn run() {
          alert(
             TITLE,
             &format!(
-               "The update check failed: {err}\n\nTry again later from the Sunbird tray menu."
+               "The update check failed: {err}\n\nTry again later from the Cindercord tray \
+                menu."
             ),
          );
          return;
@@ -85,9 +86,10 @@ fn run() {
       alert(
          TITLE,
          &format!(
-            "Sunbird {VERSION} is already the latest release. Discord likely updated before a \
-             Sunbird build for it shipped.\n\nUntil one does, start Sunbird in access-gate-only \
-             mode (--gate-only) to use Discord without plugins, or wait for an update."
+            "Cindercord {BUILD} is already the latest release. Discord likely updated before a \
+             Cindercord build for it shipped.\n\nUntil one does, start Discord from the \
+             \"Cindercord (Safe Mode)\" shortcut to use it without plugins, or wait for an \
+             update."
          ),
       );
       return;
@@ -96,7 +98,7 @@ fn run() {
       log::error!("recovery: {err}");
       alert(
          TITLE,
-         &format!("Installing Sunbird {version} failed: {err}"),
+         &format!("Installing Cindercord {version} failed: {err}"),
       );
       return;
    }
@@ -110,13 +112,13 @@ fn run() {
    // An old Windows launcher ignores `--wait-pid` and would find this
    // Discord still running.
    refresh_launcher();
-   log::info!("recovery: installed Sunbird {version}, restarting");
+   log::info!("recovery: installed Cindercord {version}, restarting");
    if let Err(err) = restart() {
       alert(
          TITLE,
          &format!(
-            "Sunbird updated to {version}, but Discord could not be restarted ({err}). Quit \
-             Discord and open Sunbird again."
+            "Cindercord updated to {version}, but Discord could not be restarted ({err}). \
+             Quit Discord and open Cindercord again."
          ),
       );
    }
@@ -125,7 +127,8 @@ fn run() {
 /// Spawns the launcher to start Discord again once this process exits, then
 /// exits. Returns only when it could not.
 pub fn restart() -> Result<(), String> {
-   let launcher = phoenix_ui_desktop::launcher().ok_or("the Sunbird launcher is not installed")?;
+   let launcher =
+      phoenix_ui_desktop::launcher().ok_or("the Cindercord launcher is not installed")?;
    spawn_after_exit(&launcher, std::process::id())
       .map_err(|err| format!("{}: {err}", launcher.display()))?;
    std::process::exit(0);
@@ -170,25 +173,26 @@ fn spawn_after_exit(launcher: &Path, pid: u32) -> std::io::Result<()> {
       .map(drop)
 }
 
-/// [`update_launcher`] with the last check's CRC-32s, only logged.
+/// [`update_launcher`] with the last check's listing, only logged.
 pub fn refresh_launcher() {
-   match update_launcher(&update::launcher_crcs()) {
-      Ok(true) => log::info!("launcher: replaced with the site's"),
+   match update_launcher(&update::launchers()) {
+      Ok(true) => log::info!("launcher: replaced with the release's"),
       Ok(false) => {},
       Err(err) => log::warn!("launcher: {err}"),
    }
 }
 
-/// Replaces the installed launcher when the site lists a different one.
+/// Replaces the installed launcher when the feed lists a different one.
 /// True when it did. A loader without the launcher's version file beside it
-/// is a dev build, whose launcher is left alone.
-pub fn update_launcher(crcs: &BTreeMap<String, u32>) -> Result<bool, String> {
+/// is a dev build, whose launcher is left alone, and so is a launcher the
+/// feed lists no SHA-256 and size for.
+pub fn update_launcher(listed: &Launchers) -> Result<bool, String> {
    // The background check and recovery may both get here, and they share the
    // temporary file names.
    static ONE: Mutex<()> = Mutex::new(());
-   let Some(&expected) = crcs.get(LAUNCHER) else {
+   if !listed.digests.lists(LAUNCHER) {
       return Ok(false);
-   };
+   }
    // A macOS dev build's loader has no path to report.
    let Ok(loader) = loaded_path() else {
       return Ok(false);
@@ -199,43 +203,60 @@ pub fn update_launcher(crcs: &BTreeMap<String, u32>) -> Result<bool, String> {
    if !home.join(STAMP).is_file() {
       return Ok(false);
    }
-   let launcher = phoenix_ui_desktop::launcher().ok_or("the Sunbird launcher is not installed")?;
+   let launcher =
+      phoenix_ui_desktop::launcher().ok_or("the Cindercord launcher is not installed")?;
    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
-   replace_launcher(home, &launcher, expected)
+   replace_launcher(home, &launcher, listed)
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-const LAUNCHER: &str = "sunbird-windows-x86_64.exe";
+const LAUNCHER: &str = "Cindercord-windows-x86_64.exe";
 #[cfg(all(windows, target_arch = "aarch64"))]
-const LAUNCHER: &str = "sunbird-windows-aarch64.exe";
+const LAUNCHER: &str = "Cindercord-windows-aarch64.exe";
 #[cfg(target_os = "linux")]
 const LAUNCHER: &str = "sunbird-linux.sh";
 #[cfg(target_os = "macos")]
 const LAUNCHER: &str = "sunbird-macos.sh";
 
 #[cfg(windows)]
-fn replace_launcher(_home: &Path, launcher: &Path, expected: u32) -> Result<bool, String> {
+fn replace_launcher(_home: &Path, launcher: &Path, listed: &Launchers) -> Result<bool, String> {
    let have =
       std::fs::read(launcher).map_err(|err| format!("read {}: {err}", launcher.display()))?;
-   if crc32fast::hash(&have) == expected {
+   if listed
+      .digests
+      .sha256(LAUNCHER)
+      .is_some_and(|hash| hash == update::sha256_hex(&have))
+   {
       return Ok(false);
    }
-   let bytes = update::download_released(LAUNCHER, b"MZ", expected)?;
+   let bytes = update::download_listed(
+      LAUNCHER,
+      b"MZ",
+      listed.crcs.get(LAUNCHER).copied(),
+      &listed.digests,
+   )?;
    swap(launcher, &bytes)?;
    // Held only when a launcher still runs; its next start removes it then.
-   let _ = std::fs::remove_file(launcher.with_file_name("sunbird.exe.old"));
+   if let Some(name) = launcher.file_name() {
+      let _ = std::fs::remove_file(
+         launcher.with_file_name(format!("{}.old", name.to_string_lossy())),
+      );
+   }
    Ok(true)
 }
 
 /// Runs the site's installer with `--launcher-only`, which rewrites the
 /// launcher and records the installer's CRC-32 in `installer.crc`.
 #[cfg(unix)]
-fn replace_launcher(home: &Path, launcher: &Path, expected: u32) -> Result<bool, String> {
+fn replace_launcher(home: &Path, launcher: &Path, listed: &Launchers) -> Result<bool, String> {
    use std::process::{
       Command,
       Stdio,
    };
 
+   let Some(&expected) = listed.crcs.get(LAUNCHER) else {
+      return Ok(false);
+   };
    let have = std::fs::read_to_string(home.join("installer.crc")).unwrap_or_default();
    if have.trim() == expected.to_string() {
       return Ok(false);
@@ -254,7 +275,8 @@ fn replace_launcher(home: &Path, launcher: &Path, expected: u32) -> Result<bool,
       .map_err(|err| format!("read {}: {err}", script.display()))?;
    let discord = script_value(&text, "discord")
       .ok_or_else(|| format!("{} names no Discord", script.display()))?;
-   let bytes = update::download_verified(LAUNCHER, b"#!/bin/sh", expected)?;
+   let bytes =
+      update::download_listed(LAUNCHER, b"#!/bin/sh", Some(expected), &listed.digests)?;
    let tmp = home.join(format!("installer.{}.sh", std::process::id()));
    std::fs::write(&tmp, &bytes).map_err(|err| format!("write {}: {err}", tmp.display()))?;
    let mut command = Command::new("/bin/sh");
@@ -352,7 +374,7 @@ pub fn install_loader(version: &str, update: &Update) -> Result<(), String> {
    let stamp = dir.join(STAMP);
    if !stamp.is_file() {
       return Err(format!(
-         "{} was not installed by the Sunbird launcher, so it is left alone",
+         "{} was not installed by the Cindercord launcher, so it is left alone",
          dest.display()
       ));
    }

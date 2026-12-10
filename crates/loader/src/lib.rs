@@ -254,12 +254,12 @@ fn home() -> PathBuf {
    }
    #[cfg(windows)]
    {
-      // Sits directly under `%LOCALAPPDATA%\DiscordPhoenix\sunbird` so its
+      // Sits directly under `%LOCALAPPDATA%\DiscordPhoenix\cindercord` so its
       // parent matches Phoenix's `store/<account>/cache.sqlite` root.
       let base = env::var_os("LOCALAPPDATA")
          .filter(|dir| !dir.is_empty())
          .map_or_else(env::temp_dir, PathBuf::from);
-      base.join("DiscordPhoenix").join("sunbird")
+      base.join("DiscordPhoenix").join("cindercord")
    }
 }
 

@@ -1,5 +1,5 @@
-//! `sunbird.exe`, the Windows launcher, also `phoenix-inject [phoenix.dll] [--
-//! discord args]`.
+//! `Cindercord.exe`, the Windows launcher, also `phoenix-inject [phoenix.dll]
+//! [-- discord args]`.
 //!
 //! `Discord.exe` resolves its imports from System32 only (`DependentLoadFlags`
 //! 0x800), so a DLL planted beside it is never loaded. This starts it
@@ -8,16 +8,20 @@
 //! code. Quit Discord first: a second instance hands off to the running one
 //! and exits.
 //!
-//! Without a DLL argument it installs itself to `%LOCALAPPDATA%\Sunbird` with
-//! Start Menu and Desktop shortcuts, and fetches the site's newest
+//! Without a DLL argument it installs itself to `%LOCALAPPDATA%\Cindercord`
+//! with Start Menu and Desktop shortcuts, and fetches the newest release's
 //! `phoenix.dll` there before each launch, replacing itself first when the
-//! site ships a newer launcher. Discord's own files stay untouched, so its
-//! updates never undo Sunbird. `--uninstall` removes both.
+//! release ships a newer launcher. Every download must match the SHA-256 and
+//! size `latest.json` lists. Discord's own files stay untouched, so its
+//! updates never undo Cindercord. `--uninstall` removes both.
+//!
+//! Built on Sunbird (github.com/sunbird-tools/sunbird) and Equicord (github.com/Equicord).
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)] mod discord;
 #[cfg(windows)] mod http;
+#[cfg(windows)] mod manifest;
 #[cfg(windows)] mod shortcuts;
 
 #[cfg(windows)]
@@ -64,6 +68,11 @@ mod windows {
       ResultExt,
    };
 
+   use crate::manifest::{
+      Expected,
+      Manifest,
+   };
+
    type Handle = *mut c_void;
 
    #[repr(C)]
@@ -74,15 +83,16 @@ mod windows {
       thread_id:  u32,
    }
 
+   const PRODUCT: &str = "Cindercord";
+   const LAUNCHER: &str = "Cindercord.exe";
    const LAUNCHER_ASSET: &str = if cfg!(target_arch = "aarch64") {
-      "sunbird-windows-aarch64.exe"
+      "Cindercord-windows-aarch64.exe"
    } else {
-      "sunbird-windows-x86_64.exe"
+      "Cindercord-windows-x86_64.exe"
    };
-   const SITE: &str = "https://assets.sunbird.tools";
-   /// The released launchers. Google Safe Browsing flagged the whole site for
-   /// serving them unsigned, so GitHub serves them until they are signed.
-   const RELEASES: &str = "https://github.com/sunbird-tools/sunbird/releases/latest/download";
+   /// The release feed. GitHub answers with a redirect to its asset host.
+   const FEED: &str = "https://github.com/LostMorality/Cindercord/releases/latest/download";
+   const MANIFEST: &str = "latest.json";
    const LOADER_ASSET: &str = if cfg!(target_arch = "aarch64") {
       "phoenix-windows-aarch64.dll"
    } else {
@@ -145,6 +155,23 @@ mod windows {
    #[link(name = "advapi32")]
    unsafe extern "system" {
       fn RegDeleteKeyValueW(key: isize, sub_key: *const u16, value: *const u16) -> i32;
+      fn RegGetValueW(
+         key: isize,
+         sub_key: *const u16,
+         value: *const u16,
+         flags: u32,
+         kind: *mut u32,
+         data: *mut c_void,
+         len: *mut u32,
+      ) -> i32;
+      fn RegSetKeyValueW(
+         key: isize,
+         sub_key: *const u16,
+         value: *const u16,
+         kind: u32,
+         data: *const c_void,
+         len: u32,
+      ) -> i32;
    }
 
    #[link(name = "user32")]
@@ -152,11 +179,11 @@ mod windows {
       fn MessageBoxW(window: Handle, text: *const u16, caption: *const u16, kind: u32) -> i32;
    }
 
-   /// Where the site serves `version.json` and the loaders. `SUNBIRD_SITE`
-   /// points it at a local server for testing; anything else must be https,
-   /// since what it serves is loaded into Discord.
+   /// Where `latest.json` and the release assets are, side by side.
+   /// `SUNBIRD_SITE` points it at a local server for testing; anything else
+   /// must be https, since what it serves is loaded into Discord.
    fn site() -> misstep::Result<String> {
-      let site = env::var("SUNBIRD_SITE").unwrap_or_else(|_| SITE.to_owned());
+      let site = env::var("SUNBIRD_SITE").unwrap_or_else(|_| FEED.to_owned());
       if !site_allowed(&site) {
          misstep::bail!("SUNBIRD_SITE must be https:// or a localhost server, not {site}");
       }
@@ -164,14 +191,29 @@ mod windows {
    }
 
    fn site_allowed(site: &str) -> bool {
-      site.starts_with("https://")
-         || ["http://127.0.0.1", "http://localhost"]
-            .iter()
-            .any(|local| {
-               site
-                  .strip_prefix(local)
-                  .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
-            })
+      let Some((scheme, rest)) = site.split_once("://") else {
+         return false;
+      };
+      let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+      // Userinfo ("localhost:80@evil.example") would let a remote host pass as local.
+      if authority.is_empty()
+         || authority.contains(['@', '\\'])
+         || authority.chars().any(|c| c.is_whitespace() || c.is_control())
+      {
+         return false;
+      }
+      match scheme {
+         "https" => true,
+         "http" => {
+            let (host, port) = match authority.rsplit_once(':') {
+               Some((host, port)) => (host, Some(port)),
+               None => (authority, None),
+            };
+            port.is_none_or(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+               && (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1")
+         }
+         _ => false,
+      }
    }
 
    /// Shows `text` in a message box, since the launcher has no console.
@@ -181,7 +223,7 @@ mod windows {
          MessageBoxW(
             ptr::null_mut(),
             wide(text).as_ptr(),
-            wide("Sunbird").as_ptr(),
+            wide(PRODUCT).as_ptr(),
             0x10,
          )
       };
@@ -210,7 +252,7 @@ mod windows {
          MessageBoxW(
             ptr::null_mut(),
             wide(text).as_ptr(),
-            wide("Sunbird").as_ptr(),
+            wide(PRODUCT).as_ptr(),
             0x24,
          ) == 6
       }
@@ -279,27 +321,43 @@ mod windows {
       found
    }
 
-   /// Whether process `pid` has a module named `dll` loaded.
-   fn has_module(pid: u32, dll: &OsStr) -> bool {
+   /// Whether process `pid` has the module at `dll` loaded. Compares whole
+   /// paths, since Sunbird also injects a file named phoenix.dll.
+   fn has_module(pid: u32, dll: &Path) -> bool {
+      let Some(name) = dll.file_name() else {
+         return false;
+      };
+      let want = comparable(dll);
       // SAFETY: a module snapshot of one process.
       let snapshot = unsafe { CreateToolhelp32Snapshot(SNAPSHOT_MODULES, pid) };
       if snapshot as isize == -1 {
          return false;
       }
-      // `MODULEENTRY32W`: its size first, the module name at 48.
+      // `MODULEENTRY32W`: its size first, the module name at 48, its full
+      // path at 0x230.
       let mut entry = [0u64; 135];
       entry[0] = 1080;
       let mut found = false;
       // SAFETY: `entry` is a 1080-byte `MODULEENTRY32W` with its size set.
       let mut more = unsafe { Module32FirstW(snapshot, entry.as_mut_ptr().cast()) } != 0;
       while more && !found {
-         found = entry_text(as_bytes(&entry), 48).eq_ignore_ascii_case(dll);
+         let bytes = as_bytes(&entry);
+         found = entry_text(bytes, 48).eq_ignore_ascii_case(name)
+            && comparable(Path::new(&entry_text(bytes, 0x230))) == want;
          // SAFETY: as above.
          more = unsafe { Module32NextW(snapshot, entry.as_mut_ptr().cast()) } != 0;
       }
       // SAFETY: the snapshot is closed once.
       unsafe { CloseHandle(snapshot) };
       found
+   }
+
+   /// `path` resolved and lowercased, without the `\\?\` prefix
+   /// `canonicalize` adds, so two spellings of one file compare equal.
+   fn comparable(path: &Path) -> String {
+      let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+      let text = resolved.to_string_lossy().to_lowercase();
+      text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
    }
 
    const fn as_bytes(words: &[u64]) -> &[u8] {
@@ -383,7 +441,7 @@ mod windows {
          .filter(|dir| !dir.is_empty())
          .map(PathBuf::from)
          .context("Windows didn't say where your AppData folder is (LOCALAPPDATA is unset).")?;
-      let home = local.join("Sunbird");
+      let home = local.join(PRODUCT);
       let self_updated = env::var_os(SELF_UPDATED).is_some();
       // SAFETY: the launcher is single-threaded. Removed so Discord and the
       // launcher an in-app restart starts don't inherit it.
@@ -406,7 +464,7 @@ mod windows {
       let app = local.join("DiscordPhoenix").join("app");
       let Some(exe) = crate::discord::client(&app) else {
          misstep::bail!(
-            "Discord Phoenix is not installed in {}. Install it first, then open Sunbird again.",
+            "Discord Phoenix is not installed in {}. Install it first, then open Cindercord again.",
             app.display()
          );
       };
@@ -424,7 +482,7 @@ mod windows {
       let launcher = if explicit.is_some() {
          env::current_exe()?
       } else {
-         home.join("sunbird.exe")
+         home.join(LAUNCHER)
       };
       let dll = if let Some(path) = &explicit {
          PathBuf::from(path)
@@ -435,26 +493,25 @@ mod windows {
       };
       let dll = dll
          .canonicalize()
-         .context("Sunbird couldn't find its phoenix.dll. Open Sunbird again to download it.")?;
+         .context("Cindercord couldn't find its phoenix.dll. Open Cindercord again to download it.")?;
       args.next_if(|arg| arg == "--");
       let args: Vec<OsString> = args.collect();
 
-      // A second Discord hands off to the running one and exits, so Sunbird
+      // A second Discord hands off to the running one and exits, so Cindercord
       // would never run in the Discord the user sees.
       let open = running(&exe);
       if !open.is_empty() {
-         let dll_name = dll.file_name().unwrap_or_default();
-         let with_sunbird = open.iter().any(|&(_, pid)| has_module(pid, dll_name));
+         let with_cindercord = open.iter().any(|&(_, pid)| has_module(pid, &dll));
          let restart = if no_runtime {
             ask(
-               "Discord is already running.\n\nRestart it without the Sunbird plugin runtime? A \
-                call you are in will end.",
+               "Discord is already running.\n\nRestart it in Cindercord's safe mode, without \
+                plugins? A call you are in will end.",
             )
          } else {
-            !with_sunbird
+            !with_cindercord
                && ask(
-                  "Discord is already running without Sunbird.\n\nRestart it with Sunbird? A call \
-                   you are in will end.",
+                  "Discord is already running without Cindercord.\n\nRestart it with Cindercord? \
+                   A call you are in will end.",
                )
          };
          for &(process, _) in &open {
@@ -473,7 +530,7 @@ mod windows {
          }
          if !restart {
             // Brings the running Discord forward, or leaves it as the user chose.
-            if with_sunbird {
+            if with_cindercord {
                Command::new(&exe).args(&args).current_dir(&app).spawn()?;
             }
             return Ok(());
@@ -487,8 +544,8 @@ mod windows {
       let exe = crate::discord::client(&app).unwrap_or(exe);
       set_restart_env(&launcher, explicit.as_ref().map(|_| dll.as_path()), no_runtime);
       launch(&exe, &app, &dll, &args).context(
-         "Sunbird couldn't start Discord. If an antivirus blocked it, allow Sunbird and open it \
-          again.",
+         "Cindercord couldn't start Discord. If an antivirus blocked it, allow Cindercord and \
+          open it again.",
       )
    }
 
@@ -613,23 +670,23 @@ mod windows {
    }
 
    /// Copies this launcher into `home`, adds its shortcuts once, and brings
-   /// the launcher and `phoenix.dll` up to the site's versions. A failed
-   /// update keeps what is already there, so Sunbird still starts offline.
-   /// `None` when a newer launcher took over the start.
+   /// the launcher and `phoenix.dll` up to the latest release. A failed or
+   /// missing release keeps what is already there, so Cindercord still starts
+   /// offline. `None` when a newer launcher took over the start.
    fn install(local: &Path, home: &Path, self_updated: bool) -> misstep::Result<Option<PathBuf>> {
       fs::create_dir_all(home)?;
-      let launcher = home.join("sunbird.exe");
+      let launcher = home.join(LAUNCHER);
       // What the last self-update moved aside, once that launcher exited.
-      let _ = fs::remove_file(home.join("sunbird.exe.old"));
+      let _ = fs::remove_file(home.join(format!("{LAUNCHER}.old")));
       let me = env::current_exe()?;
       let copied = !same_file(&me, &launcher);
       if copied {
          fs::copy(&me, &launcher).with_context(|| {
-            format!("Sunbird couldn't install itself into {}.", home.display())
+            format!("Cindercord couldn't install itself into {}.", home.display())
          })?;
          // Missing shortcuts never stop Discord from starting, and a shortcut
          // the user deleted stays deleted until they run the installer again.
-         let _ = crate::shortcuts::sync(local, &launcher, false);
+         let _ = crate::shortcuts::sync(&launcher, false);
       }
       let dll = home.join("phoenix.dll");
       let auto = auto_update(local);
@@ -637,26 +694,39 @@ mod windows {
       if dll.is_file() && !auto {
          return Ok(Some(dll));
       }
-      let updated = site().and_then(|site| {
-         let manifest =
-            crate::http::text(&format!("{site}/version.json"), Duration::from_secs(10))?;
-         // A failed self-update never stops Discord from starting with this
-         // launcher.
-         if auto
-            && !self_updated
-            && let Some(expected) = listed_crc(&manifest, LAUNCHER_ASSET)
-            && self_update(&site, &launcher, expected).unwrap_or(false)
-         {
-            return Ok(false);
-         }
-         update(&site, &manifest, home, &dll).map(|()| true)
+      let fetched = site().and_then(|site| {
+         let manifest = crate::http::text(&format!("{site}/{MANIFEST}"), Duration::from_secs(10))?
+            .map(|text| Manifest::parse(&text))
+            .transpose()?;
+         Ok((site, manifest))
       });
+      // Returned straight away, never through `updated`: the download-failure
+      // headline below would blame the user's connection for a release that
+      // doesn't exist yet.
+      if matches!(fetched, Ok((_, None))) && !dll.is_file() {
+         misstep::bail!(
+            "Cindercord has no release to download yet, so Discord wasn't started.\n\nThere is no \
+             phoenix.dll on this PC and the release page has none either. Try again once a \
+             Cindercord release is out."
+         );
+      }
+      let updated = match fetched {
+         Ok((site, Some(manifest))) => {
+            // A failed self-update never stops Discord from starting with this
+            // launcher.
+            if auto && !self_updated && self_update(&site, &launcher, &manifest).unwrap_or(false) {
+               return Ok(None);
+            }
+            update(&site, &manifest, home, &dll)
+         },
+         Ok((_, None)) => Ok(()),
+         Err(err) => Err(err),
+      };
       match updated {
-         Ok(false) => Ok(None),
          Err(err) if !dll.is_file() => {
             Err(err.context(
-               "Sunbird couldn't download its files, so Discord wasn't started.\n\nCheck your \
-                internet connection, then open Sunbird again. A Wi-Fi sign-in page or an \
+               "Cindercord couldn't download its files, so Discord wasn't started.\n\nCheck your \
+                internet connection, then open Cindercord again. A Wi-Fi sign-in page or an \
                 antivirus can also block the download.",
             ))
          },
@@ -664,22 +734,19 @@ mod windows {
       }
    }
 
-   /// Replaces `launcher` with the site's when its CRC-32 is not `expected`,
-   /// and starts the new one with this one's arguments. True once it runs.
-   fn self_update(site: &str, launcher: &Path, expected: u32) -> misstep::Result<bool> {
-      if crc32fast::hash(&fs::read(launcher)?) == expected {
+   /// Replaces `launcher` with the release's when it differs from what
+   /// `latest.json` lists, and starts the new one with this one's arguments.
+   /// True once it runs.
+   fn self_update(site: &str, launcher: &Path, manifest: &Manifest) -> misstep::Result<bool> {
+      let expected = manifest.expected(LAUNCHER_ASSET)?;
+      if expected.matches(&fs::read(launcher)?) {
          return Ok(false);
       }
-      let fresh = launcher.with_file_name(format!("sunbird.exe.{}.new", std::process::id()));
-      // A local test site serves its own launcher.
-      let url = if site == SITE {
-         format!("{RELEASES}/{LAUNCHER_ASSET}")
-      } else {
-         format!("{site}/plugins/{LAUNCHER_ASSET}")
-      };
+      let fresh = launcher.with_file_name(format!("{LAUNCHER}.{}.new", std::process::id()));
+      let url = format!("{site}/{LAUNCHER_ASSET}");
       let installed = crate::http::download(&url, &fresh, Duration::from_secs(60)).and_then(|()| {
-         if !is_launcher(&fs::read(&fresh)?, expected) {
-            misstep::bail!("the downloaded sunbird.exe is not the one version.json lists");
+         if let Err(why) = is_launcher(&fs::read(&fresh)?, &expected) {
+            misstep::bail!("the downloaded {LAUNCHER} is not the one latest.json lists: {why}");
          }
          Ok(replace(launcher, &fresh)?)
       });
@@ -694,23 +761,12 @@ mod windows {
       Ok(true)
    }
 
-   /// Whether `bytes` are a PE image with CRC-32 `expected`.
-   fn is_launcher(bytes: &[u8], expected: u32) -> bool {
-      bytes.starts_with(b"MZ") && crc32fast::hash(bytes) == expected
-   }
-
-   /// The CRC-32 `version.json` lists for `file`, in `launcher_crcs` or
-   /// `loader_crcs`.
-   fn listed_crc(manifest: &str, file: &str) -> Option<u32> {
-      let key = format!("\"{file}\"");
-      let rest = manifest[manifest.find(&key)? + key.len()..]
-         .trim_start()
-         .strip_prefix(':')?
-         .trim_start();
-      let end = rest
-         .find(|c: char| !c.is_ascii_digit())
-         .unwrap_or(rest.len());
-      rest[..end].parse().ok()
+   /// Whether `bytes` are a PE image matching `expected`.
+   fn is_launcher(bytes: &[u8], expected: &Expected) -> Result<(), String> {
+      if !bytes.starts_with(b"MZ") {
+         return Err("it is not a Windows program".to_owned());
+      }
+      expected.check(bytes)
    }
 
    /// Puts `fresh` in place of `dest`. Windows lets a running launcher or a
@@ -736,13 +792,21 @@ mod windows {
       Ok(())
    }
 
-   /// Whether `launcher.conf`, which Sunbird's settings write into its home
-   /// (`crates/runtime-desktop/src/config.rs`), leaves updates on.
+   /// Cindercord's data folder: `PHOENIX_HOME`, else the loader's default
+   /// (`crates/loader/src/lib.rs`).
+   fn data_home(local: &Path) -> PathBuf {
+      env::var_os("PHOENIX_HOME")
+         .filter(|dir| !dir.is_empty())
+         .map_or_else(
+            || local.join("DiscordPhoenix").join("cindercord"),
+            PathBuf::from,
+         )
+   }
+
+   /// Whether `launcher.conf`, which Cindercord's settings write into its data
+   /// folder (`crates/runtime-desktop/src/config.rs`), leaves updates on.
    fn auto_update(local: &Path) -> bool {
-      let conf = local
-         .join("DiscordPhoenix")
-         .join("sunbird")
-         .join("launcher.conf");
+      let conf = data_home(local).join("launcher.conf");
       fs::read_to_string(conf).map_or(true, |text| auto_update_in(&text))
    }
 
@@ -761,23 +825,25 @@ mod windows {
          .is_some_and(|(a, b)| a == b)
    }
 
-   /// Downloads `phoenix.dll` when the site's loader version differs from the
-   /// one recorded beside it. A running Discord keeps the old DLL mapped,
-   /// which Windows lets us rename but not overwrite.
-   fn update(site: &str, manifest: &str, home: &Path, dll: &Path) -> misstep::Result<()> {
-      let version = loader_version(manifest).context("version.json has no loader")?;
+   /// Downloads `phoenix.dll` unless the one here already is the release's:
+   /// its version recorded beside it, and its SHA-256 and size. A running
+   /// Discord keeps the old DLL mapped, which Windows lets us rename but not
+   /// overwrite.
+   fn update(site: &str, manifest: &Manifest, home: &Path, dll: &Path) -> misstep::Result<()> {
+      let version = manifest.loader.trim();
+      let expected = manifest.expected(LOADER_ASSET)?;
       let stamp = home.join("version.txt");
-      if dll.is_file() && fs::read_to_string(&stamp).is_ok_and(|have| have.trim() == version) {
+      if fs::read_to_string(&stamp).is_ok_and(|have| have.trim() == version)
+         && fs::read(dll).is_ok_and(|bytes| expected.matches(&bytes))
+      {
          return Ok(());
       }
-      let expected = listed_crc(manifest, LOADER_ASSET)
-         .context("version.json lists no CRC-32 for the loader")?;
       // Per process, so a second launch mid-download writes its own file.
       let fresh = home.join(format!("phoenix.dll.{}.new", std::process::id()));
       // Discord waits on this download. With a DLL to fall back on, a slow one
       // gives up sooner; a first install has nothing else, so it keeps trying.
       let attempts = if dll.is_file() { 1 } else { 3 };
-      let url = format!("{site}/plugins/{LOADER_ASSET}");
+      let url = format!("{site}/{LOADER_ASSET}");
       let mut downloaded = crate::http::download(&url, &fresh, Duration::from_secs(60));
       for _ in 1..attempts {
          if downloaded.is_ok() {
@@ -793,13 +859,17 @@ mod windows {
       // A captive portal, a wrong deploy or a cut-off transfer still writes
       // its body here, and Discord then can't load it and shows the access
       // gate with no error.
-      if !fs::read(&fresh).is_ok_and(|bytes| is_loader(&bytes, expected)) {
+      let checked = fs::read(&fresh)
+         .map_err(|err| err.to_string())
+         .and_then(|bytes| is_loader(&bytes, &expected));
+      if let Err(why) = checked {
          let _ = fs::remove_file(&fresh);
-         misstep::bail!("the downloaded phoenix.dll doesn't match the one version.json lists");
+         misstep::bail!("the downloaded phoenix.dll is not the one latest.json lists: {why}");
       }
       if let Err(install) = replace(dll, &fresh) {
-         // A failed swap must not leave Sunbird without a DLL: the one moved
-         // aside went back into place, and this launch carries on with it.
+         // A failed swap must not leave Cindercord without a DLL: the one
+         // moved aside went back into place, and this launch carries on with
+         // it.
          let _ = fs::remove_file(&fresh);
          if dll.is_file() {
             return Ok(());
@@ -810,37 +880,40 @@ mod windows {
       Ok(())
    }
 
-   /// Whether `bytes` are a PE image with CRC-32 `expected`, carrying the
-   /// version marker every loader is built with (`crates/runtime/src/update.rs`).
-   fn is_loader(bytes: &[u8], expected: u32) -> bool {
-      is_launcher(bytes, expected)
-         && bytes
-            .windows(16)
-            .any(|window| window == b"phoenix-version:")
+   /// Whether `bytes` are a PE image matching `expected`, carrying the version
+   /// marker every loader is built with (`crates/runtime/src/update.rs`).
+   fn is_loader(bytes: &[u8], expected: &Expected) -> Result<(), String> {
+      is_launcher(bytes, expected)?;
+      if !bytes
+         .windows(16)
+         .any(|window| window == b"phoenix-version:")
+      {
+         return Err("it carries no phoenix-version marker".to_owned());
+      }
+      Ok(())
    }
 
-   /// `"loader": "<version>"` from `version.json`.
-   fn loader_version(manifest: &str) -> Option<&str> {
-      let rest = &manifest[manifest.find("\"loader\"")? + 8..];
-      let rest = &rest[rest.find('"')? + 1..];
-      rest.get(..rest.find('"')?)
-   }
+   /// `HKEY_CURRENT_USER`, a sign-extended predefined handle.
+   const HKEY_CURRENT_USER: isize = 0x8000_0001_u32.cast_signed() as isize;
+   const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+   const LINK_KEY: &str = r"Software\Classes\discord\shell\open\command";
 
-   /// Removes the shortcuts and `home`. Files a running Discord or launcher
-   /// still holds stay until they exit, and the user is told so.
+   /// Removes the shortcuts, the autostart entry, the `discord://` link the
+   /// runtime pointed at the launcher, and `home`. Files a running Discord or
+   /// launcher still holds stay until they exit, and the user is told so.
    fn uninstall(local: &Path, home: &Path) {
-      /// `HKEY_CURRENT_USER`, a sign-extended predefined handle.
-      const HKEY_CURRENT_USER: isize = 0x8000_0001_u32.cast_signed() as isize;
-      let _ = crate::shortcuts::sync(local, &home.join("sunbird.exe"), true);
+      let launcher = home.join(LAUNCHER);
+      let _ = crate::shortcuts::sync(&launcher, true);
       // SAFETY: both strings are NUL-terminated and outlive the call. A
       // value that isn't there is not an error worth reporting.
       unsafe {
          RegDeleteKeyValueW(
             HKEY_CURRENT_USER,
-            wide(r"Software\Microsoft\Windows\CurrentVersion\Run").as_ptr(),
-            wide("Sunbird").as_ptr(),
+            wide(RUN_KEY).as_ptr(),
+            wide(PRODUCT).as_ptr(),
          );
       }
+      release_links(local, &launcher);
       match fs::remove_dir_all(home) {
          Err(err) if err.kind() != io::ErrorKind::NotFound => {
             alert(&format!(
@@ -849,8 +922,79 @@ mod windows {
                home.display()
             ));
          },
-         _ => alert("Sunbird is uninstalled. Discord itself was not changed."),
+         _ => alert("Cindercord is uninstalled. Discord itself was not changed."),
       }
+   }
+
+   /// Hands `discord://` links back to Discord when they open `launcher`.
+   /// Without a Discord to point them at, the command is removed, and
+   /// Discord registers itself again on its next start.
+   fn release_links(local: &Path, launcher: &Path) {
+      let Some(current) = read_default(LINK_KEY) else {
+         return;
+      };
+      let ours = launcher.as_os_str().to_string_lossy().to_lowercase();
+      if !current.to_lowercase().contains(&ours) {
+         return;
+      }
+      let discord = crate::discord::client(&local.join("DiscordPhoenix").join("app"));
+      let sub_key = wide(LINK_KEY);
+      if let Some(command) = discord.and_then(|exe| restored_link(&current, launcher, &exe)) {
+         let data = wide(&command);
+         // SAFETY: NUL-terminated strings and `data`'s length in bytes.
+         unsafe {
+            RegSetKeyValueW(
+               HKEY_CURRENT_USER,
+               sub_key.as_ptr(),
+               ptr::null(),
+               1,
+               data.as_ptr().cast(),
+               u32::try_from(size_of_val(data.as_slice())).unwrap_or(u32::MAX),
+            );
+         }
+      } else {
+         // SAFETY: a NUL-terminated key, and null for its default value.
+         unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, sub_key.as_ptr(), ptr::null()) };
+      }
+   }
+
+   /// Discord's own link command from the one the runtime's link keeper
+   /// writes (`crates/ui-desktop/src/windows.rs`), which runs `launcher` with
+   /// `--` before Discord's arguments.
+   fn restored_link(current: &str, launcher: &Path, discord: &Path) -> Option<String> {
+      let prefix = format!("\"{}\" -- ", launcher.display());
+      let head = current.get(..prefix.len())?;
+      if !head.eq_ignore_ascii_case(&prefix) {
+         return None;
+      }
+      Some(format!("\"{}\" {}", discord.display(), &current[prefix.len()..]))
+   }
+
+   /// The default value of `HKEY_CURRENT_USER\{sub_key}`, when it is a string.
+   fn read_default(sub_key: &str) -> Option<String> {
+      /// `RRF_RT_REG_SZ`.
+      const STRING: u32 = 0x2;
+      let sub_key = wide(sub_key);
+      let mut buf = vec![0u16; 2048];
+      let mut len = u32::try_from(size_of_val(buf.as_slice())).unwrap_or(u32::MAX);
+      // SAFETY: `sub_key` is NUL-terminated and `len` is `buf`'s size in bytes.
+      let read = unsafe {
+         RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub_key.as_ptr(),
+            ptr::null(),
+            STRING,
+            ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &raw mut len,
+         )
+      };
+      if read != 0 {
+         return None;
+      }
+      let units = &buf[..(len as usize / 2).min(buf.len())];
+      let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
+      Some(String::from_utf16_lossy(&units[..end]))
    }
 
    #[cfg(test)]
@@ -870,27 +1014,22 @@ mod windows {
       }
 
       #[test]
-      fn reads_the_loader_version() {
-         let manifest = "{\n  \"loader\": \"2026.11.23.2353-b51d77c\",\n  \"plugins\": {}\n}";
-         assert_eq!(
-            super::loader_version(manifest),
-            Some("2026.11.23.2353-b51d77c")
+      fn tells_two_phoenix_dlls_apart() {
+         let dir = std::env::temp_dir().join(format!("cc-has-module-{}", std::process::id()));
+         let (ours, theirs) = (dir.join("Cindercord"), dir.join("Sunbird"));
+         std::fs::create_dir_all(&ours).unwrap();
+         std::fs::create_dir_all(&theirs).unwrap();
+         std::fs::write(ours.join("phoenix.dll"), b"a").unwrap();
+         std::fs::write(theirs.join("phoenix.dll"), b"b").unwrap();
+         let canonical = ours.join("phoenix.dll").canonicalize().unwrap();
+         let upper = std::path::PathBuf::from(ours.join("PHOENIX.DLL").to_string_lossy().to_uppercase());
+         assert_eq!(super::comparable(&canonical), super::comparable(&upper));
+         assert!(!super::comparable(&canonical).starts_with(r"\\?\"));
+         assert_ne!(
+            super::comparable(&canonical),
+            super::comparable(&theirs.join("phoenix.dll"))
          );
-         assert_eq!(super::loader_version("{}"), None);
-      }
-
-      #[test]
-      fn reads_listed_crcs() {
-         const EXE: &str = "sunbird-windows-x86_64.exe";
-         const DLL: &str = "phoenix-windows-x86_64.dll";
-         let manifest = "{\n  \"loader\": \"1\",\n  \"loader_crcs\": {\n    \
-                         \"phoenix-windows-x86_64.dll\": 169525743\n  },\n  \
-                         \"launcher_crcs\": {\n    \"sunbird-linux.sh\": 7,\n    \
-                         \"sunbird-windows-x86_64.exe\": 3735928559\n  },\n  \"plugins\": {}\n}";
-         assert_eq!(super::listed_crc(manifest, EXE), Some(0xDEAD_BEEF));
-         assert_eq!(super::listed_crc(manifest, DLL), Some(169_525_743));
-         assert_eq!(super::listed_crc("{\"loader\": \"1\"}", DLL), None);
-         assert_eq!(super::listed_crc("{\"sunbird-windows-x86_64.exe\": \"x\"}", EXE), None);
+         let _ = std::fs::remove_dir_all(&dir);
       }
 
       #[test]
@@ -898,41 +1037,72 @@ mod windows {
          use misstep::ResultExt as _;
 
          fn download() -> misstep::Result<()> {
-            Err(std::io::Error::other("HTTP 404")).context("fetching version.json")?;
+            Err(std::io::Error::other("HTTP 404")).context("fetching latest.json")?;
             Ok(())
          }
-         let err = download().context("Sunbird couldn't download its files.").unwrap_err();
+         let err = download().context("Cindercord couldn't download its files.").unwrap_err();
          assert_eq!(
             super::describe(&err),
-            "Sunbird couldn't download its files.\n\nDetails: fetching version.json: HTTP 404"
+            "Cindercord couldn't download its files.\n\nDetails: fetching latest.json: HTTP 404"
          );
          let bare: misstep::Report = std::io::Error::other("no context").into();
          assert_eq!(super::describe(&bare), "no context");
       }
 
+      fn listing(body: &[u8]) -> super::Expected {
+         let sha = crate::manifest::to_hex(&crate::manifest::sha256(body).unwrap());
+         let asset = super::LOADER_ASSET;
+         super::Manifest::parse(&format!(
+            r#"{{"loader": "1", "sha256": {{"{asset}": "{sha}"}}, "size": {{"{asset}": {}}}}}"#,
+            body.len()
+         ))
+         .unwrap()
+         .expected(asset)
+         .unwrap()
+      }
+
       #[test]
-      fn checks_a_downloaded_launcher() {
-         // The standard CRC-32 check value.
-         assert_eq!(crc32fast::hash(b"123456789"), 0xCBF4_3926);
+      fn checks_a_downloaded_launcher_and_loader() {
          let exe = b"MZ\x90\0rest";
-         let crc = crc32fast::hash(exe);
-         assert!(super::is_launcher(exe, crc));
-         assert!(!super::is_launcher(exe, crc ^ 1));
-         assert!(!super::is_launcher(b"<html>", crc32fast::hash(b"<html>")));
+         assert!(super::is_launcher(exe, &listing(exe)).is_ok());
+         assert!(super::is_launcher(b"MZ\x90\0resT", &listing(exe)).is_err());
+         assert!(super::is_launcher(b"<html>", &listing(b"<html>")).is_err());
+
+         let dll = b"MZ\x90\0 phoenix-version:2026.12.05";
+         assert!(super::is_loader(dll, &listing(dll)).is_ok());
+         assert!(super::is_loader(exe, &listing(exe)).is_err());
+         assert!(super::is_loader(&dll[..20], &listing(dll)).is_err());
+      }
+
+      #[test]
+      fn hands_discord_links_back() {
+         let launcher = std::path::Path::new(r"C:\Users\a\AppData\Local\Cindercord\Cindercord.exe");
+         let discord =
+            std::path::Path::new(r"C:\Users\a\AppData\Local\DiscordPhoenix\app\Discord.exe");
+         let ours = format!("\"{}\" -- --url -- \"%1\"", launcher.display());
+         assert_eq!(
+            super::restored_link(&ours, launcher, discord).as_deref(),
+            Some(r#""C:\Users\a\AppData\Local\DiscordPhoenix\app\Discord.exe" --url -- "%1""#)
+         );
+         let shouted = ours.to_uppercase();
+         assert!(super::restored_link(&shouted, launcher, discord).is_some());
+         assert_eq!(super::restored_link("\"x.exe\" --url", launcher, discord), None);
+         assert_eq!(super::restored_link("", launcher, discord), None);
       }
 
       #[test]
       fn replaces_a_file_through_old() {
-         let dir = std::env::temp_dir().join(format!("sunbird-replace-{}", std::process::id()));
+         let dir =
+            std::env::temp_dir().join(format!("cindercord-replace-{}", std::process::id()));
          let _ = std::fs::remove_dir_all(&dir);
          std::fs::create_dir_all(&dir).unwrap();
-         let dest = dir.join("sunbird.exe");
-         let fresh = dir.join("sunbird.exe.1.new");
+         let dest = dir.join("Cindercord.exe");
+         let fresh = dir.join("Cindercord.exe.1.new");
          std::fs::write(&dest, "old").unwrap();
          std::fs::write(&fresh, "new").unwrap();
          super::replace(&dest, &fresh).unwrap();
          assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
-         assert!(!fresh.exists() && !dir.join("sunbird.exe.old").exists());
+         assert!(!fresh.exists() && !dir.join("Cindercord.exe.old").exists());
          // Without a fresh file it fails, and the current one goes back.
          assert!(super::replace(&dest, &fresh).is_err());
          assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
@@ -983,7 +1153,7 @@ mod windows {
       #[test]
       fn allows_https_or_localhost_sites() {
          for ok in [
-            "https://assets.sunbird.tools",
+            "https://github.com/LostMorality/Cindercord/releases/latest/download",
             "http://127.0.0.1:8765",
             "http://localhost",
             "http://localhost/x",
@@ -991,9 +1161,14 @@ mod windows {
             assert!(super::site_allowed(ok), "{ok}");
          }
          for bad in [
-            "http://assets.sunbird.tools",
+            "http://github.com/LostMorality/Cindercord/releases/latest/download",
             "http://localhost.evil.com",
             "http://127.0.0.1.evil.com",
+            "http://localhost:80@evil.example",
+            "http://127.0.0.1:1@evil.example/feed",
+            "https://user@example.com",
+            "http://localhost:",
+            "https://",
             "ftp://x",
          ] {
             assert!(!super::site_allowed(bad), "{bad}");

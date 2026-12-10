@@ -11,6 +11,11 @@
 !Cargo.lock
 !Cargo.toml
 !README.md
+!LICENSE
+!NOTICE
+!LICENSES/
+!LICENSES/*.txt
+!README-SUNBIRD.md
 !flake.lock
 !flake.nix
 
@@ -33,10 +38,16 @@
 !crates/*/build.rs
 !crates/platform.rs
 !crates/loader/winres.rs
+!crates/inject/cindercord.ico
 !crates/*/src/
 !crates/*/src/**/
 !crates/*/src/**/*.rs
 !crates/runtime/phoenix.d.ts
+!crates/runtime/assets/
+!crates/runtime/assets/equicord/
+!crates/runtime/assets/equicord/builder.js
+!crates/runtime/assets/equicord/compat.json
+!crates/runtime/assets/equicord/snapshot.json
 !crates/ui-desktop/src/dashboard.html
 !crates/ui-mobile/src/props.in
 !crates/ui-mobile/src/templates.json
@@ -93,3 +104,17 @@
 !web/plugins/platform-indicators/
 !web/plugins/platform-indicators/*.svg
 !web/plugins/platform-indicators/*.png
+
+!equicord/
+!equicord/build.mjs
+!equicord/package.json
+!equicord/package-lock.json
+!equicord/tsconfig.json
+!equicord/builder/
+!equicord/builder/*.ts
+!equicord/shim/
+!equicord/shim/*.ts
+!equicord/shim/*.js
+!equicord/shim/*.mjs
+!equicord/tools/
+!equicord/tools/*.mjs

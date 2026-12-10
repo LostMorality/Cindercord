@@ -63,7 +63,7 @@ pub struct Picture {
 
 #[derive(Clone)]
 pub struct Notice {
-   /// The plugin that sent it, or Sunbird.
+   /// The plugin that sent it, or Cindercord.
    pub source:    String,
    pub title:     String,
    pub body:      Option<String>,
@@ -108,7 +108,7 @@ fn shown() -> MutexGuard<'static, Vec<Shown>> {
    SHOWN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Turns banners on once the overlay hook is in, and sends Sunbird's own
+/// Turns banners on once the overlay hook is in, and sends Cindercord's own
 /// toasts and notifications to them.
 pub fn enable() {
    if READY.swap(true, Ordering::AcqRel) {
@@ -116,7 +116,7 @@ pub fn enable() {
    }
    std::thread::spawn(expire);
    phoenix_ui_desktop::show_in_app(|title, body| {
-      show(Notice::plain("Sunbird", title, body)).is_some()
+      show(Notice::plain("Cindercord", title, body)).is_some()
    });
 }
 

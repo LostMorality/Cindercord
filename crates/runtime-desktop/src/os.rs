@@ -757,7 +757,7 @@ mod macos {
          }) {
             Ok(at) => at,
             Err(err) => {
-               log::warn!("relaunch: {err}, an update restarts without Sunbird");
+               log::warn!("relaunch: {err}, an update restarts without Cindercord");
                return;
             },
          };
@@ -766,7 +766,7 @@ mod macos {
          // SAFETY: a string no thread reads while the loader's constructor
          // runs, replaced by one of the same length.
          match unsafe { image.write_code(at, &script) } {
-            Ok(()) => log::info!("relaunch: Discord's updater restarts through Sunbird"),
+            Ok(()) => log::info!("relaunch: Discord's updater restarts through Cindercord"),
             Err(err) => log::warn!("relaunch: {err}"),
          }
       }

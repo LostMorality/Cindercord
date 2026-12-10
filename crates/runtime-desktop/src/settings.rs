@@ -1,27 +1,28 @@
 //! Desktop Phoenix's User Settings: Discord's own **Phoenix** page shown, and a
-//! native **Sunbird Settings** category whose rows open Sunbird's GPUI pages.
+//! native **Cindercord Settings** category whose rows open Cindercord's GPUI pages.
 //!
 //! All patches are build-independent anchor lookups run from [`crate::prepare`]
 //! before Discord's threads:
 //! 1. `is_page_visible`'s range guard (`pages 9..=24`) is lowered to `9..=23`,
 //!    so page 24 (`Other -> Phoenix`) falls through to `return true` and shows
 //!    with Discord's own label and content.
-//! 2. The sidebar's entry push gets a **Sunbird Settings** category with native
+//! 2. The sidebar's entry push gets a **Cindercord Settings** category with native
 //!    rows built by Log Out's constructor, inserted after Experience, and
 //!    `host::section` (the one loader of `account-loading`) draws
-//!    [`gpui::render_sunbird_page`] instead of the active page while Sunbird is
+//!    [`gpui::render_sunbird_page`] instead of the active page while Cindercord is
 //!    open.
 //! 3. Discord's page-changed handler, which the page setters a sidebar row runs
 //!    call after storing the page (even when it stays the same), closes
-//!    Sunbird, so any sidebar row leaves it.
+//!    Cindercord, so any sidebar row leaves it.
 //!
 //! The active page byte is never written: no page id is free (every value in
 //! `0..30` is a real page, and over a thousand sites read the byte). While
-//! Sunbird is open, the sidebar's selected-page map answers no page during the
+//! Cindercord is open, the sidebar's selected-page map answers no page during the
 //! sidebar's render instead, so the last page's row deselects.
 //!
 //! A build where the sidebar's rows or the handler don't decode falls back to
-//! taking page 24 over, relabeled `Sunbird` in place.
+//! taking page 24 over, named `Cindercord` through a page-name hook (`Cinder`,
+//! the 7 bytes its literal holds, where that hook fails).
 
 use std::{
    cell::Cell,
@@ -61,13 +62,13 @@ use crate::gpui::{
 /// cmp #0xf`), which the fallback takes over.
 const PHOENIX_PAGE: u8 = 24;
 
-/// The largest sidebar entry and click closure Sunbird's row is built in.
+/// The largest sidebar entry and click closure Cindercord's row is built in.
 const MAX_ENTRY: usize = 0x200;
 const MAX_CLOSURE: usize = 0x40;
 
-/// The Sunbird category's key and label in the sidebar.
+/// The Cindercord category's key and label in the sidebar.
 const SECTION_KEY: &CStr = c"SUNBIRD_SETTINGS_SECTION";
-const SECTION_TEXT: &CStr = c"Sunbird Settings";
+const SECTION_TEXT: &CStr = c"Cindercord Settings";
 
 /// `host::section` and the sidebar render share this shape.
 type RenderFn = unsafe extern "C" fn(
@@ -113,7 +114,7 @@ struct Untranslated {
 /// detour forwards four, or the render gets whatever the detour left in `x3`.
 type HeaderFn = unsafe extern "C" fn(*mut c_void, usize, usize, usize, usize) -> *mut c_void;
 
-/// What names the active page in the pane's title while Sunbird is open.
+/// What names the active page in the pane's title while Cindercord is open.
 struct Title {
    /// The page-name function.
    name:      NameFn,
@@ -128,7 +129,7 @@ const NO_PAGE: u8 = u8::MAX;
 
 /// The sidebar's `bl` to the selected-page map where the map is too short to
 /// hook and is called directly (macOS), swapped for `mov w0, #NO_PAGE` while
-/// Sunbird is open.
+/// Cindercord is open.
 struct SelectedCall {
    at:        usize,
    call:      u32,
@@ -170,13 +171,13 @@ type RowFn = unsafe extern "C" fn(
    closure: *const u8,
 ) -> *mut u8;
 
-/// What Sunbird's row is built from.
+/// What Cindercord's row is built from.
 struct Rows {
    row:          RowFn,
    click_vtable: usize,
    click_offset: usize,
    icon:         u16,
-   /// Sunbird's click with the layout of Log Out's closure, so Discord frees
+   /// Cindercord's click with the layout of Log Out's closure, so Discord frees
    /// the box Log Out's constructor makes.
    click:        RcFnVtbl,
    group:        Option<Group>,
@@ -207,25 +208,25 @@ struct Group {
    after:     usize,
    kind:      usize,
    separator: u32,
-   icons:     [u16; 4],
-   clicks:    [RcFnVtbl; 4],
+   icons:     [u16; Tab::ALL.len()],
+   clicks:    [RcFnVtbl; Tab::ALL.len()],
 }
 
 pub fn has_sidebar_pages() -> bool {
    MODE.get() == Some(&Mode::Entry) && ROWS.get().is_some_and(|rows| rows.group.is_some())
 }
 
-/// How Sunbird reaches its page on this build.
+/// How Cindercord reaches its page on this build.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
    /// Its own sidebar entry, with page 24 left to Discord.
    Entry,
-   /// Page 24 relabeled and drawn by Sunbird.
+   /// Page 24 relabeled and drawn by Cindercord.
    TakeOver,
 }
 
 static MODE: OnceLock<Mode> = OnceLock::new();
-/// Whether the Sunbird entry was clicked since the last page change.
+/// Whether the Cindercord entry was clicked since the last page change.
 static OPEN: AtomicBool = AtomicBool::new(false);
 static ORIG_SECTION: OnceLock<RenderFn> = OnceLock::new();
 static ORIG_PUSH: OnceLock<PushFn> = OnceLock::new();
@@ -233,9 +234,9 @@ static ORIG_SIDEBAR: OnceLock<RenderFn> = OnceLock::new();
 static ORIG_SELECTED: OnceLock<SelectedFn> = OnceLock::new();
 static TITLE: OnceLock<Title> = OnceLock::new();
 static ORIG_HEADER: OnceLock<HeaderFn> = OnceLock::new();
-/// The page the header is naming with Sunbird open, [`UNTITLED`] otherwise.
+/// The page the header is naming with Cindercord open, [`UNTITLED`] otherwise.
 static TITLE_PAGE: AtomicU16 = AtomicU16::new(UNTITLED);
-/// Set while the sidebar renders with Sunbird open.
+/// Set while the sidebar renders with Cindercord open.
 static UNSELECT: AtomicBool = AtomicBool::new(false);
 static SELECTED_CALL: OnceLock<SelectedCall> = OnceLock::new();
 static ROWS: OnceLock<Rows> = OnceLock::new();
@@ -244,12 +245,12 @@ static PAGE_OFFSET: AtomicUsize = AtomicUsize::new(0);
 /// [`locate::SettingsTitle::state_arg`].
 static HEADER_STATE_ARG: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether [`install`] hooked the section render that draws Sunbird's page.
+/// Whether [`install`] hooked the section render that draws Cindercord's page.
 pub fn hooked() -> bool {
    ORIG_SECTION.get().is_some()
 }
 
-/// Shows page 24, hooks `host::section`, and adds the Sunbird entry, or takes
+/// Shows page 24, hooks `host::section`, and adds the Cindercord entry, or takes
 /// page 24 over where the entry can't be added.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    patch_page_visibility(image, ix);
@@ -265,9 +266,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    };
    if install_entry(image, ix, page_offset) {
       let _ = MODE.set(Mode::Entry);
-      log::info!("desktop settings: Sunbird has its own entry, page {PHOENIX_PAGE} stays Phoenix");
+      log::info!("desktop settings: Cindercord has its own entry, page {PHOENIX_PAGE} stays Phoenix");
    } else {
-      relabel(image, ix);
+      relabel(image, ix, page_offset);
    }
 }
 
@@ -278,11 +279,15 @@ fn found<T>(result: Found<T>) -> Option<T> {
       .ok()
 }
 
-/// Falls back to page 24 as Sunbird: its `Phoenix` name and the `PHOENIX` that
-/// ends its id replaced in place.
-fn relabel(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   const NAME: &[u8] = b"Sunbird";
-   const SUFFIX: &[u8] = b"SUNBIRD";
+/// Falls back to page 24 as Cindercord: its `Phoenix` name and the `PHOENIX` that
+/// ends its id replaced in place, and the page-name function hooked so the page
+/// reads `Cindercord` in full.
+fn relabel(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, page_offset: usize) {
+   // Cindercord is longer than the 7 bytes the name holds, and a trailing
+   // space does not show. This is only what the page shows if the page-name
+   // hook below fails.
+   const NAME: &[u8] = b"Cinder ";
+   const SUFFIX: &[u8] = b"CINDERC";
    const _: () = assert!(NAME.len() == b"Phoenix".len());
    const _: () = assert!(SUFFIX.len() == b"PHOENIX".len());
 
@@ -292,8 +297,8 @@ fn relabel(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    };
    // SAFETY: exact-length string patches from `prepare`, before Discord's
-   // threads run. The id ends in the suffix, so it becomes `DESKTOP_SUNBIRD` or
-   // `SUNBIRD`.
+   // threads run. The id ends in the suffix, so it becomes `DESKTOP_CINDERC` or
+   // `CINDERC`.
    let written = unsafe {
       image
          .write_code(label.name, NAME)
@@ -302,10 +307,78 @@ fn relabel(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    match written {
       Ok(()) => {
          let _ = MODE.set(Mode::TakeOver);
-         log::info!("desktop settings: page {PHOENIX_PAGE} is Sunbird");
+         log::info!("desktop settings: page {PHOENIX_PAGE} is Cindercord");
       },
-      Err(err) => log::warn!("desktop settings: relabel failed: {err}"),
+      Err(err) => {
+         log::warn!("desktop settings: relabel failed: {err}");
+         return;
+      },
    }
+   if !hook_page_name(image, ix, page_offset) {
+      log::warn!("desktop settings: page {PHOENIX_PAGE} is labeled Cinder");
+   }
+}
+
+/// Hooks the page-name function so page 24 is named `Cindercord` in the
+/// sidebar and the pane's title, past the 7 bytes its literal holds.
+fn hook_page_name(
+   image: &Image<'static>,
+   ix: &crate::located::LazyIndex<'_>,
+   page_offset: usize,
+) -> bool {
+   let Some(title) = found(crate::located::get("locate::settings_title", || {
+      locate::settings_title(ix, page_offset)
+   })) else {
+      return false;
+   };
+   let (Some(_), Some(translate)) = (
+      found(ix.hookable(title.name)),
+      found(crate::sret_wrap(title.translate).map_err(str::to_owned)),
+   ) else {
+      return false;
+   };
+   // SAFETY: the translate the locator decoded, called with its return slot
+   // first as `TranslateFn` has it.
+   let translate = unsafe { std::mem::transmute::<usize, TranslateFn>(translate) };
+   // SAFETY: runs from `prepare` before Discord's threads; the detour has the
+   // page-name function's sret ABI.
+   let Some(name) = (unsafe {
+      crate::hook_sret::<NameFn>(
+         image,
+         title.name,
+         page_name_detour as *const () as usize,
+         "desktop settings: page-name hook failed",
+      )
+   }) else {
+      return false;
+   };
+   TITLE.set(Title { name, translate }).is_ok()
+}
+
+/// Page 24 named `Cindercord` on a take-over build, every other page as
+/// Discord names it.
+unsafe extern "C" fn page_name_detour(sret: *mut c_void, page: u8) -> *mut c_void {
+   // No translation has this key, so the name falls back to its English text.
+   const KEY: &[u8] = b"CINDERCORD";
+   const NAME: &[u8] = b"Cindercord";
+   const HASH: u64 = 0x5355_4E42_4952_44FF;
+
+   let Some(title) = TITLE.get() else {
+      return sret;
+   };
+   if page != PHOENIX_PAGE {
+      // SAFETY: forwards the arguments to the original function.
+      return unsafe { (title.name)(sret, page) };
+   }
+   let default = Untranslated {
+      text: NAME.as_ptr(),
+      len:  NAME.len(),
+      one:  1,
+      zero: 0,
+   };
+   // SAFETY: `sret` is the caller's slot for a page's name, which translate
+   // fills with the same type; the key and default are static.
+   unsafe { (title.translate)(sret, KEY.as_ptr(), KEY.len(), HASH, &raw const default) }
 }
 
 fn patch_page_visibility(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -392,19 +465,20 @@ fn sidebar_group(
       page_clicked::<1> as *const c_void,
       page_clicked::<2> as *const c_void,
       page_clicked::<3> as *const c_void,
+      page_clicked::<4> as *const c_void,
    ];
    Some(Group {
       heading,
       after: group.after,
       kind: group.kind,
       separator: group.separator,
-      icons: group.icons,
+      icons: page_icons(group.icons),
       clicks: callbacks.map(|callback| RcFnVtbl::sized(callback, size, align)),
    })
 }
 
 /// Hooks the page-changed handler, then the sidebar's entry push. The
-/// handler's hook only closes Sunbird, so it is harmless if the push's then
+/// handler's hook only closes Cindercord, so it is harmless if the push's then
 /// fails.
 fn install_entry(
    image: &Image<'static>,
@@ -487,14 +561,14 @@ fn install_entry(
       rows.push
    );
    if !hook_unselect(image, ix, &rows) {
-      log::warn!("desktop settings: the active page stays selected beside Sunbird");
+      log::warn!("desktop settings: the active page stays selected beside Cindercord");
    } else if !hook_title(image, ix, page_offset) {
-      log::warn!("desktop settings: the active page's title stays beside Sunbird");
+      log::warn!("desktop settings: the active page's title stays beside Cindercord");
    }
    true
 }
 
-/// Has the pane's title name Sunbird while it is open: x86 sends the header's
+/// Has the pane's title name Cindercord while it is open: x86 sends the header's
 /// one call of the page-name function through [`title_call_detour`], arm64,
 /// with no call-site hooks, marks the header's render for [`name_detour`].
 fn hook_title(
@@ -531,7 +605,7 @@ fn hook_title(
 }
 
 /// Hooks the page-name function and the header's render, which marks the page
-/// it names while Sunbird is open.
+/// it names while Cindercord is open.
 fn hook_header(
    image: &Image<'static>,
    ix: &crate::located::LazyIndex<'_>,
@@ -563,7 +637,7 @@ fn hook_header(
    Some(name)
 }
 
-/// Sunbird's name, as Discord's own page names are built.
+/// Cindercord's name, as Discord's own page names are built.
 fn sunbird_title(sret: *mut c_void, title: &Title) -> *mut c_void {
    // No translation has these keys, so the title falls back to its English
    // name.
@@ -603,7 +677,7 @@ unsafe extern "C" fn title_call_detour(sret: *mut c_void, page: u8) -> *mut c_vo
    unsafe { (title.name)(sret, page) }
 }
 
-/// Sunbird for the page the header names, its parent left alone.
+/// Cindercord for the page the header names, its parent left alone.
 unsafe extern "C" fn name_detour(sret: *mut c_void, page: u8) -> *mut c_void {
    let Some(title) = TITLE.get() else {
       return sret;
@@ -641,7 +715,7 @@ unsafe extern "C" fn header_detour(
 }
 
 /// Hooks the selected-page map, then the sidebar render that has it select no
-/// page row while Sunbird is open. The map's hook alone changes nothing.
+/// page row while Cindercord is open. The map's hook alone changes nothing.
 fn hook_unselect(
    image: &Image<'static>,
    ix: &crate::located::LazyIndex<'_>,
@@ -730,7 +804,7 @@ fn hook_selected(
    orig.is_some_and(|orig| ORIG_SELECTED.set(orig).is_ok())
 }
 
-/// The sidebar render, marked for [`selected_detour`] while Sunbird is open.
+/// The sidebar render, marked for [`selected_detour`] while Cindercord is open.
 unsafe extern "C" fn sidebar_detour(
    sret: *mut RawAnyElement,
    host_state: *mut c_void,
@@ -755,7 +829,7 @@ unsafe extern "C" fn sidebar_detour(
    out
 }
 
-/// No page while the sidebar renders with Sunbird open, so only Sunbird's
+/// No page while the sidebar renders with Cindercord open, so only Cindercord's
 /// row is selected. Its other caller indexes with the page, so it always gets
 /// the real one.
 unsafe extern "C" fn selected_detour(page: u8) -> u8 {
@@ -794,7 +868,7 @@ unsafe extern "C" fn heading_detour(out: *mut u8, heading: *const Heading) -> *m
    result
 }
 
-/// Inserts Sunbird after Experience. Without category support,
+/// Inserts Cindercord after Experience. Without category support,
 /// the single-row fallback remains before Log Out.
 unsafe extern "C" fn push_detour(list: *mut c_void, entry: *mut u8) {
    let Some(orig) = ORIG_PUSH.get().copied() else {
@@ -824,7 +898,7 @@ unsafe extern "C" fn push_detour(list: *mut c_void, entry: *mut u8) {
    unsafe { orig(list, entry) };
 }
 
-/// Uses the host's category and row constructors so Sunbird follows its sidebar
+/// Uses the host's category and row constructors so Cindercord follows its sidebar
 /// styling.
 fn push_sunbird(push: PushFn, list: *mut c_void, rows: &Rows) {
    if let Some(group) = &rows.group {
@@ -864,7 +938,7 @@ fn push_page(push: PushFn, list: *mut c_void, rows: &Rows, tab: Tab, icon: u16, 
    let open = OPEN.load(Ordering::Acquire) && (rows.group.is_none() || gpui::selected_tab() == tab);
    // SAFETY: the constructor fills the entry (at most `MAX_ENTRY` bytes) and
    // moves in the static label and the closure's `size` zero bytes, boxed with
-   // Log Out's layout. Sunbird's vtable keeps that layout and drops nothing,
+   // Log Out's layout. Cindercord's vtable keeps that layout and drops nothing,
    // so Discord frees the box as usual, and the push moves the entry in.
    unsafe {
       (rows.row)(
@@ -882,6 +956,13 @@ fn push_page(push: PushFn, list: *mut c_void, rows: &Rows, tab: Tab, icon: u16, 
    }
 }
 
+/// The decoded icons (`Settings`, `PuzzlePiece`, `Globe`, `Download`) laid out on
+/// [`Tab::ALL`]: the Equicord page reuses the plugins' puzzle piece.
+const fn page_icons(found: [u16; 4]) -> [u16; Tab::ALL.len()] {
+   let [settings, puzzle, globe, download] = found;
+   [settings, puzzle, globe, puzzle, download]
+}
+
 unsafe extern "C" fn page_clicked<const PAGE: usize>(
    _self: *const u64,
    _event: *const c_void,
@@ -893,7 +974,7 @@ unsafe extern "C" fn page_clicked<const PAGE: usize>(
    crate::modal::force_redraw();
 }
 
-/// The Sunbird row's click, in the shape of [`gpui`]'s button callbacks.
+/// The Cindercord row's click, in the shape of [`gpui`]'s button callbacks.
 unsafe extern "C" fn entry_clicked(
    _self: *const u64,
    _event: *const c_void,
