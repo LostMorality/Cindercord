@@ -429,7 +429,9 @@ fn zeroes(ix: &Index<'_>, step: &Step) -> impl Iterator<Item = (Reg, isize)> {
 /// The handle's constructor: three allocations of alignment 8 from one
 /// allocator, two `Rc`s and a box, in or calling into
 /// `components/selectable.rs`. Linux builds move its borrow check, the only
-/// panic, into a function of its own.
+/// panic, into a function of its own, and 100825 builds the first `Rc` in a
+/// helper taking no arguments. Helpers count only when no function makes all
+/// three itself, since on Windows 2498 twelve reach three through one.
 fn handle_new<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    const ALLOCATIONS: usize = 3;
    const LONGEST: usize = 0x400;
@@ -438,18 +440,48 @@ fn handle_new<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    near.extend(source);
    near.sort_unstable_by_key(|func| func.start);
    near.dedup_by_key(|func| func.start);
-   let found = near
+   near.retain(|func| func.size() <= LONGEST);
+   let with_helpers = |func: &Func<'_>| {
+      let mut targets = allocation_targets(ix, func);
+      let mut helpers = func.calls();
+      helpers.sort_unstable();
+      helpers.dedup();
+      for start in helpers {
+         if let Some(helper) = ix
+            .function(start)
+            .filter(|helper| helper.start == start && helper.size() <= LONGEST)
+            && super::header::takes_nothing(ix, start)
+         {
+            targets.extend(allocation_targets(ix, &helper));
+         }
+      }
+      most_often(targets)
+   };
+   let (own, rest): (Vec<Func<'ix>>, Vec<Func<'ix>>) = near
       .into_iter()
-      .filter(|func| func.size() <= LONGEST && allocations(ix, func) == ALLOCATIONS)
-      .collect::<Vec<Func<'ix>>>();
+      .partition(|func| allocations(ix, func) == ALLOCATIONS);
+   let found = if own.is_empty() {
+      rest
+         .into_iter()
+         .filter(|func| with_helpers(func) == ALLOCATIONS)
+         .collect::<Vec<Func<'ix>>>()
+   } else {
+      own
+   };
    crate::one("selection handle constructor", &found)
 }
 
 /// How many times `func` calls one allocator with an immediate size and
 /// alignment 8: the handle allocates its two `Rc`s and a box.
 pub(super) fn allocations(ix: &Index<'_>, func: &Func<'_>) -> usize {
+   most_often(allocation_targets(ix, func))
+}
+
+/// The allocator each of `func`'s allocations with an immediate size and
+/// alignment 8 calls.
+fn allocation_targets(ix: &Index<'_>, func: &Func<'_>) -> Vec<usize> {
    let (Some(size), Some(align)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
-      return 0;
+      return Vec::new();
    };
    let mut targets = Vec::new();
    flow::walk(ix.isa, &func.steps(), |_, step, regs| {
@@ -460,6 +492,11 @@ pub(super) fn allocations(ix: &Index<'_>, func: &Func<'_>) -> usize {
          targets.push(target);
       }
    });
+   targets
+}
+
+/// How many times the most frequent of `targets` appears.
+fn most_often(mut targets: Vec<usize>) -> usize {
    targets.sort_unstable();
    targets
       .chunk_by(|a, b| a == b)

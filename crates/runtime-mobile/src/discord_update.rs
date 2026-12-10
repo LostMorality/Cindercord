@@ -1,6 +1,7 @@
 //! Updates Discord itself to a build CI checked against the release the site
 //! serves (`.github/workflows/discord.yml`), which lists it in
-//! `web/discord.json` with each split's SHA-256.
+//! `web/discord.json` with each split's SHA-256. Prerelease phones read their
+//! channel's copy instead (`Channel::android_builds`).
 //!
 //! The splits this phone needs come from the tracker the file names, each
 //! checked against its hash, and merge with the site's loader and the
@@ -24,6 +25,7 @@ use std::{
 };
 
 use patcher::{
+   Gate,
    LOADER,
    Library,
    PackageName,
@@ -33,10 +35,7 @@ use patcher::{
    manifest::Info,
    zip,
 };
-use phoenix_runtime::{
-   fetch,
-   update::DISCORD_BUILDS,
-};
+use phoenix_runtime::fetch;
 use phoenix_sigs::PLUGIN_BUNDLE;
 use sha2::{
    Digest,
@@ -293,7 +292,11 @@ fn newer() -> Result<Option<Build>, String> {
    if cfg!(target_arch = "x86_64") {
       return Ok(None);
    }
-   let body = fetch::get(DISCORD_BUILDS).map_err(|err| err.to_string())?;
+   if !crate::loader::sunbird_signed() {
+      return Err("signed with another key, so an update signed here cannot replace it".to_owned());
+   }
+   let url = phoenix_runtime::update::channel().android_builds();
+   let body = fetch::get(&url).map_err(|err| err.to_string())?;
    let builds =
       serde_json::from_slice::<Builds>(&body).map_err(|err| format!("discord.json: {err}"))?;
    let Some(build) = builds.android else {
@@ -449,6 +452,7 @@ fn update(build: &Build) -> Result<(), String> {
    let prepared = Payload {
       runtime: Some(Runtime { libraries, plugins: BTreeMap::new() }),
       frida:   None,
+      gate:    Gate::Open,
    }
    .prepare()
    .map_err(|err| err.to_string())?;

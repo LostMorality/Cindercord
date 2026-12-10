@@ -6,6 +6,7 @@ use crate::{
       Index,
       Isa,
       Op,
+      Step,
       Value,
       flow::{
          Regs,
@@ -92,27 +93,7 @@ pub fn composer_gift(ix: &Index<'_>) -> Found<CodePatch> {
          }
       })
       .ok_or("gift button stores no Some")?;
-   let none = steps
-      .iter()
-      .position(|step| step.at + usize::from(step.len) == after)
-      .filter(|&index| {
-         let (base, size) = match steps[index].op {
-            Op::Store {
-               value, base, size, ..
-            } if value == Value::Imm(0) || Some(value) == ix.isa.zero().map(Value::Reg) => {
-               (base, size)
-            },
-            _ => {
-               let Some((base, _, size)) = clears(ix, &steps[index]) else {
-                  return false;
-               };
-               (base, size)
-            },
-         };
-         size == 8 && matches!(regs[index][usize::from(base)], Val::Stack(_))
-      })
-      .map(|index| steps[index].at)
-      .ok_or_else(|| format!("gift button jumps to {after:#x}, after no None store"))?;
+   let none = none_store(ix, &steps, &regs, after)?;
    let (site, target) = steps
       .iter()
       .take_while(|step| step.at < none)
@@ -144,4 +125,42 @@ pub fn composer_gift(ix: &Index<'_>) -> Found<CodePatch> {
    )]
    let jump = 0x1400_0000 | (((delta >> 2) as u32) & 0x03FF_FFFF);
    CodePatch::at(ix, site, &jump.to_le_bytes())
+}
+
+/// The `None` store, a zero stored to the stack, that ends just before the
+/// `Some` branch's jump target `after`.
+fn none_store(ix: &Index<'_>, steps: &[Step], regs: &[Regs], after: usize) -> Found<usize> {
+   /// How many loads may sit between the store and the jump's target, where
+   /// Windows 2.0.100825 reloads a register.
+   const RELOADS: usize = 2;
+   let end = steps
+      .iter()
+      .position(|step| step.at + usize::from(step.len) == after)
+      .ok_or_else(|| format!("gift button jumps to {after:#x}, between steps"))?;
+   (end.saturating_sub(RELOADS)..=end)
+      .rev()
+      .take_while(|&index| {
+         index == end
+            || steps[index + 1..=end]
+               .iter()
+               .all(|step| matches!(step.op, Op::Load { .. }))
+      })
+      .find(|&index| {
+         let (base, size) = match steps[index].op {
+            Op::Store {
+               value, base, size, ..
+            } if value == Value::Imm(0) || Some(value) == ix.isa.zero().map(Value::Reg) => {
+               (base, size)
+            },
+            _ => {
+               let Some((base, _, size)) = clears(ix, &steps[index]) else {
+                  return false;
+               };
+               (base, size)
+            },
+         };
+         size == 8 && matches!(regs[index][usize::from(base)], Val::Stack(_))
+      })
+      .map(|index| steps[index].at)
+      .ok_or_else(|| format!("gift button jumps to {after:#x}, after no None store"))
 }

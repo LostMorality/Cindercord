@@ -30,6 +30,7 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_runtime::located::{
    rebase,
+   save as write_cache,
    span,
 };
 use phoenix_sigs::{
@@ -40,6 +41,10 @@ use phoenix_sigs::{
    },
    locate::{
       self,
+      autocomplete::{
+         self,
+         Autocomplete,
+      },
       build_expiry::{
          self,
          BuildExpiry,
@@ -58,7 +63,15 @@ use phoenix_sigs::{
       },
       commands::{
          self,
+         BuiltinChoices,
+         BuiltinCode,
+         BuiltinLookup,
+         BuiltinRun,
+         BuiltinSections,
+         BuiltinTable,
+         Callee,
          Commands,
+         OptionLayout,
       },
       counts::{
          self,
@@ -75,6 +88,11 @@ use phoenix_sigs::{
       fields::{
          self,
          TextFields,
+      },
+      gif_menu::{
+         self,
+         GifItem,
+         GifMenu,
       },
       gpui::{
          self,
@@ -97,6 +115,7 @@ use phoenix_sigs::{
          self,
          MessageMenu,
          SubmenuLayout,
+         TargetMenus,
       },
       message::{
          self,
@@ -237,6 +256,12 @@ pub static ACCESS_GATE: Locator<usize> = Locator::new("locate::access_gate", |ix
 pub static BUILD_EXPIRY: Locator<BuildExpiry> =
    Locator::new("build_expiry::state", |ix| build_expiry::state(ix));
 pub static GPUI: Locator<Gpui> = Locator::new("locate::gpui::gpui", |ix| gpui::gpui(ix));
+#[cfg(any(x86_desktop, arm64_desktop))]
+pub static COMPOSER_INPUT: Locator<gpui::composer_input::ComposerInput> =
+   Locator::new("gpui::composer_input", |ix| gpui::composer_input::locate(ix));
+#[cfg(any(x86_desktop, target_os = "macos"))]
+pub static RICH_TEXT_FOCUS: Locator<gpui::composer_input::RichTextFocus> =
+   Locator::new("gpui::composer_input::focus", |ix| gpui::composer_input::focus(ix));
 pub static GPUI_LAYOUTS: Locator<GpuiLayout> = Locator::new("gpui_layout::gpui_layouts", |ix| {
    gpui_layout::gpui_layouts(ix, &GPUI.get(ix)?)
 });
@@ -244,6 +269,15 @@ pub static MODAL: Locator<Modal> = Locator::new("modal::modal", |ix| {
    let layout = GPUI_LAYOUTS.get(ix)?;
    modal::modal(ix, GPUI.get(ix)?.div_into_any, &layout.div)
 });
+#[cfg(any(x86_desktop, target_os = "macos"))]
+pub static VIEW_NOTIFY: Locator<gpui::ViewNotify> =
+   Locator::new("gpui::view_notify", |ix| gpui::view_notify(ix));
+#[cfg(any(x86_desktop, target_os = "macos"))]
+pub static APP_BORROW: Locator<gpui::AppBorrow> =
+   Locator::new("gpui::app_borrow", |ix| gpui::app_borrow(ix));
+#[cfg(all(target_os = "linux", x86_desktop))]
+pub static LINUX_EVENT_LOOP: Locator<gpui::LinuxEventLoop> =
+   Locator::new("gpui::linux_event_loop", |ix| gpui::linux_event_loop(ix));
 pub static TEXT_FIELDS: Locator<TextFields> =
    Locator::new("fields::text_fields", |ix| fields::text_fields(ix));
 pub static ANIMATION_FRAME: Locator<usize> =
@@ -252,6 +286,12 @@ pub static MESSAGE_CONTEXT_MENU: Locator<MessageMenu> =
    Locator::new("menu::message_context_menu", |ix| {
       menu::message_context_menu(ix)
    });
+pub static TARGET_MENUS: Locator<TargetMenus> = Locator::new("menu::target_menus", |ix| {
+   // The `MenuItem` stride comes from the message menu's layout, which is
+   // located and cached already.
+   let item = MESSAGE_CONTEXT_MENU.get(ix)?.layout.size;
+   menu::target_menus(ix, item)
+});
 pub static DM_ROW: Locator<DmRow> = Locator::new("rows::dm_row", |ix| rows::dm_row(ix));
 #[cfg(target_os = "linux")]
 pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
@@ -266,8 +306,46 @@ pub static MANA_THEME: Locator<ManaTheme> =
    Locator::new("mana_theme::mana_theme", |ix| mana_theme::mana_theme(ix));
 pub static SCENE_DRAW: Locator<SceneDraw> =
    Locator::new("mana_theme::scene_draw", |ix| mana_theme::scene_draw(ix));
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+pub static WINDOW_FRAMES: Locator<phoenix_sigs::locate::frames::WindowFrames> =
+   Locator::new("frames::window_frames", |ix| {
+      phoenix_sigs::locate::frames::window_frames(ix)
+   });
 pub static COMMANDS: Locator<Commands> =
    Locator::new("commands::commands", |ix| commands::commands(ix));
+pub static BUILTIN_TABLE: Locator<BuiltinTable> =
+   Locator::new("commands::builtin_table", |ix| commands::builtin_table(ix));
+pub static BUILTIN_CODE: Locator<BuiltinCode> = Locator::new("commands::builtin_code", |ix| {
+   commands::builtin_code(ix, &BUILTIN_TABLE.get(ix)?)
+});
+pub static SUBMIT: Locator<Callee> = Locator::new("commands::submit", |ix| commands::submit(ix));
+pub static BUILTIN_RUN: Locator<BuiltinRun> = Locator::new("commands::builtin_run", |ix| {
+   commands::builtin_run(ix, &BUILTIN_CODE.get(ix)?)
+});
+pub static BUILTIN_LOOKUP: Locator<BuiltinLookup> =
+   Locator::new("commands::builtin_lookup", |ix| {
+      commands::builtin_lookup(
+         ix,
+         &BUILTIN_TABLE.get(ix)?,
+         &BUILTIN_RUN.get(ix)?,
+         SUBMIT.get(ix)?,
+      )
+   });
+pub static BUILTIN_ANALYTICS: Locator<Callee> = Locator::new("commands::builtin_analytics", |ix| {
+   commands::builtin_analytics(ix, &BUILTIN_LOOKUP.get(ix)?)
+});
+pub static BUILTIN_CHOICES: Locator<BuiltinChoices> =
+   Locator::new("commands::builtin_choices", |ix| {
+      commands::builtin_choices(ix, &BUILTIN_CODE.get(ix)?)
+   });
+pub static BUILTIN_OPTIONS: Locator<OptionLayout> =
+   Locator::new("commands::builtin_option_layout", |ix| {
+      commands::builtin_option_layout(ix, &BUILTIN_CHOICES.get(ix)?)
+   });
+pub static BUILTIN_SECTIONS: Locator<BuiltinSections> =
+   Locator::new("commands::builtin_sections", |ix| {
+      commands::builtin_sections(ix, &BUILTIN_TABLE.get(ix)?, &BUILTIN_CODE.get(ix)?)
+   });
 pub static GUILD_AFK: Locator<GuildAfk> =
    Locator::new("call_idle::guild_afk", |ix| call_idle::guild_afk(ix));
 pub static VIEWS: Locator<Views> = Locator::new("views::views", |ix| views::views(ix));
@@ -281,6 +359,12 @@ pub static FAVORITE_MEDIA: Locator<FavoriteMedia> =
    Locator::new("favorite_media::favorite_media", |ix| {
       favorite_media::favorite_media(ix)
    });
+pub static GIF_MENU: Locator<GifMenu> =
+   Locator::new("gif_menu::gif_menu", |ix| gif_menu::gif_menu(ix));
+pub static GIF_ITEM: Locator<GifItem> =
+   Locator::new("gif_menu::gif_item", |ix| gif_menu::gif_item(ix));
+pub static AUTOCOMPLETE: Locator<Autocomplete> =
+   Locator::new("autocomplete::autocomplete", |ix| autocomplete::autocomplete(ix));
 pub static PENDING_COUNTS: Locator<PendingCounts> =
    Locator::new("counts::pending_counts", |ix| counts::pending_counts(ix));
 pub static SELECTABLE: Locator<Selectable> =
@@ -321,9 +405,18 @@ pub static FOLDER_GRID: Locator<locate::folder_icon::FolderGrid> =
 pub fn prefetch(ix: &LazyIndex<'_>) {
    let locators: &[&dyn Prefetch] = &[
       &ACCESS_GATE,
+      #[cfg(any(x86_desktop, arm64_desktop))]
+      &COMPOSER_INPUT,
       &TEXT_FIELDS,
       &ANIMATION_FRAME,
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      &VIEW_NOTIFY,
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      &APP_BORROW,
+      #[cfg(all(target_os = "linux", x86_desktop))]
+      &LINUX_EVENT_LOOP,
       &MESSAGE_CONTEXT_MENU,
+      &TARGET_MENUS,
       &DM_ROW,
       &MODAL,
       #[cfg(target_os = "linux")]
@@ -334,12 +427,29 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &BUILD_EXPIRY,
       &MANA_THEME,
       &COMMANDS,
+      &BUILTIN_TABLE,
+      &BUILTIN_CODE,
+      &SUBMIT,
+      &BUILTIN_RUN,
+      &BUILTIN_LOOKUP,
+      &BUILTIN_ANALYTICS,
+      &BUILTIN_CHOICES,
+      &BUILTIN_OPTIONS,
+      &BUILTIN_SECTIONS,
       &GUILD_AFK,
       &VIEWS,
       &PANE_COMMANDS,
       &SCENE_DRAW,
+      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+      &WINDOW_FRAMES,
       &AVATAR_VIEWER,
       &FAVORITE_MEDIA,
+      #[cfg(x86_desktop)]
+      &GIF_MENU,
+      #[cfg(x86_desktop)]
+      &GIF_ITEM,
+      #[cfg(x86_desktop)]
+      &AUTOCOMPLETE,
       &PENDING_COUNTS,
       &SELECTABLE,
       &RAIL_ITEM,
@@ -478,12 +588,7 @@ pub fn save() {
    if !cache.changed {
       return;
    }
-   let Ok(bytes) = serde_json::to_vec(&cache.saved) else {
-      return;
-   };
-   // Written aside and moved, so a crash mid-write never leaves half a file.
-   let tmp = cache.path.with_extension("json.tmp");
-   if let Err(err) = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, &cache.path)) {
+   if let Err(err) = write_cache(&cache.path, &cache.saved) {
       log::warn!("locators: could not save {}: {err}", cache.path.display());
    }
 }

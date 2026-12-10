@@ -17,7 +17,7 @@ rquickjs           = { workspace = true }
 serde              = { workspace = true }
 serde_json         = { workspace = true }
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 brotli-decompressor = "5"
 sha2                = { default-features = false, version = "0.11" }
 tar                 = { default-features = false, version = "0.4" }

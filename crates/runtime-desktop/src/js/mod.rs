@@ -13,7 +13,7 @@ use std::{
    collections::HashMap,
 };
 
-use phoenix_ui_desktop::Shortcut;
+use phoenix_runtime::ShortcutSpec as Shortcut;
 use rquickjs::{
    Ctx,
    Function,
@@ -131,7 +131,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    if list.len() != before {
       accessories::set_active_count(list.len());
       accessories::clear_cache();
-      accessories::invalidate_discord_windows();
+      accessories::redraw();
    }
    drop(list);
 
@@ -144,7 +144,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       if decorations.len() != before {
          place.decorations().set_active_count(decorations.len());
          place.decorations().clear_cache();
-         accessories::invalidate_discord_windows();
+         place.redraw();
       }
    }
 
@@ -200,7 +200,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       .retain(|(_, plugin, shortcut, _)| {
          let held = plugin == name;
          if held {
-            shortcuts::release(*shortcut);
+            shortcuts::release(shortcut);
          }
          !held
       });

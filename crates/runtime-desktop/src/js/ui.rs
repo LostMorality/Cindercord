@@ -19,6 +19,10 @@ use std::{
 };
 
 use phoenix_runtime::{
+   ChoiceSpec,
+   IconSpec,
+   MenuTarget,
+   arguments::Input,
    discord::RequestAction,
    js::{
       Engine,
@@ -37,7 +41,7 @@ use phoenix_runtime::{
       Cell,
    },
 };
-use phoenix_ui_desktop::Shortcut;
+use phoenix_runtime::ShortcutSpec as Shortcut;
 use rquickjs::{
    Array,
    CatchResultExt,
@@ -56,6 +60,7 @@ use crate::{
    accessories::{
       self,
       RenderedAccessory,
+      Side,
    },
    call_idle::Timer,
    composer,
@@ -119,8 +124,8 @@ pub struct DesktopMember<'js> {
    pub plugin:   String,
    pub priority: i32,
    pub render:   Function<'js>,
-   /// A channel decoration drawn at the end of the row.
-   pub end:      bool,
+   /// Where a channel decoration draws in its row.
+   pub side:     Side,
 }
 
 #[derive(Clone)]
@@ -132,9 +137,14 @@ pub struct DesktopAction<'js> {
    pub danger:   bool,
    pub priority: i32,
    pub visible:  Option<Function<'js>>,
+   /// Asked as the row's submenu opens, for rows whose label depends on what
+   /// the menu is on.
+   pub relabel:  Option<Function<'js>>,
    pub on_press: Function<'js>,
    /// The action whose submenu this one sits in.
    pub parent:   Option<u64>,
+   /// Which context menu the row is in.
+   pub kind:     MenuTarget,
 }
 
 impl DesktopAction<'_> {
@@ -148,6 +158,7 @@ impl DesktopAction<'_> {
          has_visible: self.visible.is_some(),
          parent:      self.parent,
          owner:       context_menu::Owner::Js,
+         kind:        self.kind,
       }
    }
 }
@@ -159,7 +170,31 @@ fn noop_handle<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
    Ok(remove)
 }
 
-fn parse_rendered(value: &Value<'_>, priority: i32) -> Option<RenderedAccessory> {
+/// Whether a render's icon may draw the image at a `uri`, checked against its
+/// plugin's permissions.
+type MayLoad<'a> = &'a dyn Fn(&str) -> bool;
+
+/// For results drawn where images are not, which keep only their SVGs.
+const NO_IMAGES: MayLoad<'static> = &|_| false;
+
+/// Whether an icon of `plugin` may draw the `http(s)` image at `uri`. GPUI
+/// hands any other string to Discord's asset loader, so those keep the SVG.
+fn web_image(ctx: &Ctx<'_>, plugin: &str, uri: &str) -> bool {
+   let web = ["https://", "http://"].iter().any(|scheme| {
+      uri.get(..scheme.len())
+         .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+   });
+   web && phoenix_runtime::js::image_allowed(ctx, plugin, uri)
+}
+
+/// What a render returned. Under message `message`, an object with `markup:
+/// true` has its text drawn as Discord markup.
+fn parse_rendered(
+   value: &Value<'_>,
+   priority: i32,
+   may_load: MayLoad<'_>,
+   message: Option<u64>,
+) -> Option<RenderedAccessory> {
    if value.is_null() || value.is_undefined() || value.as_bool() == Some(false) {
       return None;
    }
@@ -174,7 +209,9 @@ fn parse_rendered(value: &Value<'_>, priority: i32) -> Option<RenderedAccessory>
          color: None,
          tint: None,
          icons: Vec::new(),
-         end: false,
+         side: Side::Start,
+         header: false,
+         markup: None,
       });
    }
    if let Some(obj) = value.as_object() {
@@ -193,25 +230,31 @@ fn parse_rendered(value: &Value<'_>, priority: i32) -> Option<RenderedAccessory>
          .ok()
          .flatten()
          .map(to_argb);
-      let icons = parse_icons(obj);
+      let icons = parse_icons(obj, may_load);
       if text.is_empty() && tint.is_none() && icons.is_empty() {
          return None;
       }
+      let markup = message
+         .filter(|_| obj.get::<_, Option<bool>>("markup").ok().flatten() == Some(true))
+         .and_then(|message| crate::markup::prepare(&text, message));
       return Some(RenderedAccessory {
          priority,
          text,
          color,
          tint,
          icons,
-         end: false,
+         side: Side::Start,
+         header: false,
+         markup,
       });
    }
    None
 }
 
-/// `icons: [{ svg | frames, frameMs, color }]`, registered for drawing. Empty
-/// where icons cannot be drawn, which leaves the text.
-fn parse_icons(obj: &Object<'_>) -> Vec<crate::gpui::Icon> {
+/// `icons: [{ svg | frames, frameMs, color, uri }]`, registered for drawing,
+/// with each `uri` kept where `may_load` allows it. Empty where icons cannot
+/// be drawn, which leaves the text.
+fn parse_icons(obj: &Object<'_>, may_load: MayLoad<'_>) -> Vec<crate::gpui::Icon> {
    /// Frames an animated icon keeps, so one plugin cannot fill the icon store.
    const MAX_FRAMES: usize = 60;
    let Ok(Some(list)) = obj.get::<_, Option<Array<'_>>>("icons") else {
@@ -247,10 +290,29 @@ fn parse_icons(obj: &Object<'_>) -> Vec<crate::gpui::Icon> {
             .ok()
             .flatten()
             .map_or(100, |ms| ms.clamp(16.0, 10_000.0) as u32);
+         let uri = icon
+            .get::<_, Option<String>>("uri")
+            .ok()
+            .flatten()
+            .filter(|uri| may_load(uri))
+            .map(std::sync::Arc::from);
+         #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to 0..=64 px first"
+         )]
+         let radius = icon
+            .get::<_, Option<f64>>("radius")
+            .ok()
+            .flatten()
+            .filter(|radius| radius.is_finite())
+            .map_or(0, |radius| radius.clamp(0.0, 64.0) as u8);
          Some(crate::gpui::Icon {
             frames,
             frame_ms,
             color,
+            uri,
+            radius,
          })
       })
       .collect()
@@ -293,7 +355,7 @@ fn evaluate_accessories_in_ctx<'js>(
                if let Ok(on_resolve) =
                   Function::new(ctx.clone(), move |ctx: Ctx<'js>, resolved: Value<'js>| {
                      if accessories::is_current(mid, revision)
-                        && let Some(item) = parse_rendered(&resolved, prio)
+                        && let Some(item) = parse_rendered(&resolved, prio, NO_IMAGES, Some(mid))
                      {
                         accessories::add_resolved(mid, item, revision, || {
                            evaluate_sync_only(&ctx, mid)
@@ -306,7 +368,9 @@ fn evaluate_accessories_in_ctx<'js>(
             }
          },
          Ok(val) => {
-            if let Some(rendered) = parse_rendered(&val, acc.priority) {
+            if let Some(rendered) =
+               parse_rendered(&val, acc.priority, NO_IMAGES, Some(message_id))
+            {
                out.push(rendered);
             }
          },
@@ -337,7 +401,7 @@ fn evaluate_sync_only<'js>(ctx: &Ctx<'js>, message_id: u64) -> Vec<RenderedAcces
    for acc in snapshot {
       if let Ok(val) = acc.render.call::<_, Value<'_>>((arg.clone(),)).catch(ctx)
          && !val.is_promise()
-         && let Some(rendered) = parse_rendered(&val, acc.priority)
+         && let Some(rendered) = parse_rendered(&val, acc.priority, NO_IMAGES, Some(message_id))
          && !out.contains(&rendered)
       {
          out.push(rendered);
@@ -390,9 +454,12 @@ fn evaluate_decorations_in_ctx<'js>(
          .catch(ctx)
       {
          Ok(val) => {
-            out.extend(parse_rendered(&val, decoration.priority).map(|rendered| {
+            // Member and message header rows draw only the SVG.
+            let web: MayLoad<'_> = &|uri| web_image(ctx, &decoration.plugin, uri);
+            let may_load = if place == Place::Channels { web } else { NO_IMAGES };
+            out.extend(parse_rendered(&val, decoration.priority, may_load, None).map(|rendered| {
                RenderedAccessory {
-                  end: decoration.end,
+                  side: decoration.side,
                   ..rendered
                }
             }));
@@ -431,9 +498,10 @@ fn evaluate_server_tooltips_in_ctx(ctx: &Ctx<'_>, guild_id: u64) -> Vec<Vec<crat
             continue;
          },
       };
+      let may_load = &|uri: &str| web_image(ctx, &tooltip.plugin, uri);
       let pieces = val.as_array().map_or_else(
          || {
-            parse_rendered(&val, tooltip.priority)
+            parse_rendered(&val, tooltip.priority, may_load, None)
                .map(|item| item.piece())
                .into_iter()
                .collect::<Vec<_>>()
@@ -442,7 +510,7 @@ fn evaluate_server_tooltips_in_ctx(ctx: &Ctx<'_>, guild_id: u64) -> Vec<Vec<crat
             list
                .iter::<Value<'_>>()
                .filter_map(Result::ok)
-               .filter_map(|item| parse_rendered(&item, tooltip.priority))
+               .filter_map(|item| parse_rendered(&item, tooltip.priority, may_load, None))
                .map(|item| item.piece())
                .collect::<Vec<_>>()
          },
@@ -481,7 +549,7 @@ fn add_server_tooltip<'js>(
          plugin: plugin.to_owned(),
          priority,
          render,
-         end: false,
+         side: Side::Start,
       });
       list.len()
    };
@@ -529,13 +597,17 @@ fn add_decoration<'js>(
 
    let render = options.get::<_, Function<'js>>("render")?;
    let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
-   let end = match options.get::<_, Option<String>>("side")?.as_deref() {
-      None | Some("start") => false,
-      Some("end") if place == Place::Channels => true,
+   let side = match options.get::<_, Option<String>>("side")?.as_deref() {
+      None | Some("start") => Side::Start,
+      Some("leading") if place == Place::Channels => Side::Leading,
+      Some("end") if place == Place::Channels => Side::End,
       Some(other) => {
          return Err(Exception::throw_type(
             ctx,
-            &format!("{}: side {other:?} is not \"start\" or \"end\"", api_name(place)),
+            &format!(
+               "{}: side {other:?} is not \"start\", \"leading\" or \"end\"",
+               api_name(place)
+            ),
          ));
       },
    };
@@ -551,13 +623,13 @@ fn add_decoration<'js>(
          plugin: plugin.to_owned(),
          priority,
          render,
-         end,
+         side,
       });
       list.len()
    };
    decorations.set_active_count(count);
    decorations.clear_cache();
-   accessories::invalidate_discord_windows();
+   place.redraw();
 
    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
       if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
@@ -565,7 +637,7 @@ fn add_decoration<'js>(
          list.retain(|entry| entry.id != id);
          decorations.set_active_count(list.len());
          decorations.clear_cache();
-         accessories::invalidate_discord_windows();
+         place.redraw();
       }
    })?;
    remove.set(
@@ -576,7 +648,7 @@ fn add_decoration<'js>(
             decorations.set_rendered(uid, items);
          } else {
             decorations.clear_cache();
-            accessories::invalidate_discord_windows();
+            place.redraw();
          }
       })?,
    )?;
@@ -625,7 +697,7 @@ fn add_message_accessory<'js>(
          list.retain(|entry| entry.id != id);
          accessories::set_active_count(list.len());
          accessories::clear_cache();
-         accessories::invalidate_discord_windows();
+         accessories::redraw();
       }
    })?;
    remove.set(
@@ -638,7 +710,7 @@ fn add_message_accessory<'js>(
             }
          } else {
             accessories::clear_cache();
-            accessories::invalidate_discord_windows();
+            accessories::redraw();
          }
       })?,
    )?;
@@ -650,6 +722,21 @@ pub fn cached_author(message_id: u64) -> Option<u64> {
    let json = cached_message_and_me(0, message_id).0?;
    let message = serde_json::from_str::<serde_json::Value>(&json).ok()?;
    message.get("author")?.get("id")?.as_str()?.parse().ok()
+}
+
+fn me_id_in(db: &std::path::Path) -> Option<String> {
+   let raw = store::meta(db, "me").ok().flatten()?;
+   serde_json::from_str::<serde_json::Value>(&raw)
+      .ok()?
+      .get("id")
+      .and_then(serde_json::Value::as_str)
+      .map(str::to_owned)
+}
+
+fn me_id() -> Option<String> {
+   let state = phoenix_runtime::state()?;
+   let db = store::database(&state.files_dir()).ok()?;
+   me_id_in(&db)
 }
 
 fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, Option<String>) {
@@ -673,16 +760,7 @@ fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, O
    let msg_json = rows
       .ok()
       .and_then(|rows| rows.first("v").and_then(Cell::text).map(str::to_owned));
-   let me_id = store::meta(&db, "me")
-      .ok()
-      .flatten()
-      .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-      .and_then(|val| {
-         val.get("id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-      });
-   (msg_json, me_id)
+   (msg_json, me_id_in(&db))
 }
 
 /// The channel and author of message `message_id`, and whether the current
@@ -749,6 +827,54 @@ fn build_message_context<'js>(
    Ok(arg)
 }
 
+fn check_visible<'js>(
+   ctx: &Ctx<'js>,
+   action_id: u64,
+   api: &str,
+   arg: impl FnOnce(&Ctx<'js>) -> rquickjs::Result<Object<'js>>,
+) -> bool {
+   let Some((plugin, visible)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+      let list = registry.actions.borrow();
+      let entry = list.iter().find(|entry| entry.id == action_id)?;
+      Some((entry.plugin.clone(), entry.visible.clone()?))
+   }) else {
+      return true;
+   };
+   let Ok(arg) = arg(ctx) else {
+      return true;
+   };
+   match visible.call::<_, Value<'_>>((arg,)).catch(ctx) {
+      // Nothing can wait on a promise while Discord draws the menu.
+      Ok(val) if val.is_promise() => true,
+      Ok(val) => val.as_bool().unwrap_or(true),
+      Err(err) => {
+         log::error!("[{plugin}] {api} visible: {err}");
+         false
+      },
+   }
+}
+
+fn invoke_action<'js>(
+   ctx: &Ctx<'js>,
+   action_id: u64,
+   api: &str,
+   arg: impl FnOnce(&Ctx<'js>) -> rquickjs::Result<Object<'js>>,
+) {
+   let Some((plugin, on_press)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+      let list = registry.actions.borrow();
+      let entry = list.iter().find(|entry| entry.id == action_id)?;
+      Some((entry.plugin.clone(), entry.on_press.clone()))
+   }) else {
+      return;
+   };
+   let Ok(arg) = arg(ctx) else {
+      return;
+   };
+   if let Err(err) = on_press.call::<_, Value<'_>>((arg,)).catch(ctx) {
+      log::error!("[{plugin}] {api} onPress: {err}");
+   }
+}
+
 /// Evaluates an `addMessageAction`'s synchronous `visible(ctx)` predicate.
 pub fn check_action_visible(
    engine: &Engine,
@@ -757,54 +883,125 @@ pub fn check_action_visible(
    channel_id: u64,
 ) -> bool {
    engine.with(|ctx| {
-      let Some((plugin, visible)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
-         let list = registry.actions.borrow();
-         let entry = list.iter().find(|e| e.id == action_id)?;
-         Some((entry.plugin.clone(), entry.visible.clone()?))
-      }) else {
-         return true;
-      };
-      let Ok(arg) = build_message_context(&ctx, message_id, channel_id, true) else {
-         return true;
-      };
-      match visible.call::<_, Value<'_>>((arg,)).catch(&ctx) {
-         Ok(val) if val.is_promise() => true,
-         Ok(val) => val.as_bool().unwrap_or(true),
-         Err(err) => {
-            log::error!("[{plugin}] addMessageAction visible: {err}");
-            false
-         },
-      }
+      check_visible(&ctx, action_id, "addMessageAction", |ctx| {
+         build_message_context(ctx, message_id, channel_id, true)
+      })
    })
 }
 
 /// Invokes a registered `addMessageAction`'s `onPress(ctx)` callback.
 pub fn invoke_message_action(engine: &Engine, action_id: u64, message_id: u64, channel_id: u64) {
    engine.with(|ctx| {
-      let Some((plugin, on_press)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
-         let list = registry.actions.borrow();
-         let entry = list.iter().find(|e| e.id == action_id)?;
-         Some((entry.plugin.clone(), entry.on_press.clone()))
-      }) else {
-         return;
-      };
-      let Ok(arg) = build_message_context(&ctx, message_id, channel_id, true) else {
-         return;
-      };
-      if let Err(err) = on_press.call::<_, Value<'_>>((arg,)).catch(&ctx) {
-         log::error!("[{plugin}] addMessageAction onPress: {err}");
-      }
+      invoke_action(&ctx, action_id, "addMessageAction", |ctx| {
+         build_message_context(ctx, message_id, channel_id, true)
+      });
    });
+}
+
+/// The `ctx` a menu row's callbacks get: the id of the thing the menu is on,
+/// under `id` and under the name its own kind carries, like `userId`.
+fn build_menu_context<'js>(
+   ctx: &Ctx<'js>,
+   target: MenuTarget,
+   id: u64,
+) -> rquickjs::Result<Object<'js>> {
+   let arg = Object::new(ctx.clone())?;
+   let (kind, named) = match target {
+      MenuTarget::User => ("user", "userId"),
+      MenuTarget::Channel => ("channel", "channelId"),
+      MenuTarget::Guild => ("guild", "guildId"),
+      // Message rows are called with `build_message_context` instead.
+      MenuTarget::Message => ("message", "messageId"),
+   };
+   arg.set("target", kind)?;
+   arg.set("id", id.to_string())?;
+   arg.set(named, id.to_string())?;
+   match me_id() {
+      Some(me) => arg.set("currentUserId", me.as_str())?,
+      None => arg.set("currentUserId", Value::new_null(ctx.clone()))?,
+   }
+   Ok(arg)
+}
+
+/// Evaluates an `addMenuAction`'s synchronous `visible(ctx)` predicate.
+pub fn check_menu_visible(engine: &Engine, action_id: u64, target: MenuTarget, id: u64) -> bool {
+   engine.with(|ctx| {
+      check_visible(&ctx, action_id, "addMenuAction", |ctx| {
+         build_menu_context(ctx, target, id)
+      })
+   })
+}
+
+/// Invokes a registered `addMenuAction`'s `onPress(ctx)` callback.
+pub fn invoke_menu_action(engine: &Engine, action_id: u64, target: MenuTarget, id: u64) {
+   engine.with(|ctx| {
+      invoke_action(&ctx, action_id, "addMenuAction", |ctx| {
+         build_menu_context(ctx, target, id)
+      });
+   });
+}
+
+/// One row of a `relabel` answer: a label on its own, or `{ label, icon,
+/// danger }`.
+fn menu_row(ctx: &Ctx<'_>, plugin: &str, row: &Value<'_>) -> Option<ChoiceSpec> {
+   if let Some(label) = row.as_string() {
+      return Some(ChoiceSpec {
+         label:  label.to_string().ok()?,
+         icon:   None,
+         danger: false,
+      });
+   }
+   let row = row.as_object()?;
+   Some(ChoiceSpec {
+      label:  row.get::<_, String>("label").ok()?,
+      icon:   checked_icon(ctx, plugin, row.get::<_, Option<String>>("icon").ok()?)
+         .ok()?
+         .map(IconSpec::Mana),
+      danger: row.get::<_, Option<bool>>("danger").ok()?.unwrap_or(false),
+   })
+}
+
+/// Asks an `addMenuAction`'s `relabel(ctx)` what its submenu rows should say
+/// for the thing this menu is on. Nothing leaves the registered rows standing.
+pub fn menu_children(
+   engine: &Engine,
+   action_id: u64,
+   target: MenuTarget,
+   id: u64,
+) -> Option<Vec<ChoiceSpec>> {
+   engine.with(|ctx| {
+      let (plugin, relabel) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+         let list = registry.actions.borrow();
+         let entry = list.iter().find(|entry| entry.id == action_id)?;
+         Some((entry.plugin.clone(), entry.relabel.clone()?))
+      })?;
+      let arg = build_menu_context(&ctx, target, id).ok()?;
+      match relabel.call::<_, Vec<Value<'_>>>((arg,)).catch(&ctx) {
+         Ok(rows) => rows
+            .iter()
+            .map(|row| menu_row(&ctx, &plugin, row))
+            .collect::<Option<Vec<_>>>(),
+         Err(err) => {
+            log::error!("[{plugin}] addMenuAction relabel: {err}");
+            None
+         },
+      }
+   })
 }
 
 static NEXT_ACTION: AtomicU64 = AtomicU64::new(1);
 
-fn register_action<'js>(ctx: &Ctx<'js>, action: DesktopAction<'js>) -> rquickjs::Result<()> {
+fn register_actions<'js>(
+   ctx: &Ctx<'js>,
+   parent: DesktopAction<'js>,
+   children: Vec<DesktopAction<'js>>,
+) -> rquickjs::Result<()> {
    let registry = ctx
       .userdata::<Desktop<'js>>()
       .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
    let mut list = registry.actions.borrow_mut();
-   list.push(action);
+   list.push(parent);
+   list.extend(children);
    context_menu::sync_actions(list.iter().map(DesktopAction::meta).collect());
    Ok(())
 }
@@ -817,16 +1014,23 @@ fn remove_action(ctx: &Ctx<'_>, id: u64) {
    }
 }
 
-fn add_message_action<'js>(
+fn add_action<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
    options: &Object<'js>,
+   kind: MenuTarget,
+   api: &str,
 ) -> rquickjs::Result<Function<'js>> {
    let label = options.get::<_, String>("label")?;
    let icon = checked_icon(ctx, plugin, options.get::<_, Option<String>>("icon")?)?;
    let danger = options.get::<_, Option<bool>>("danger")?.unwrap_or(false);
    let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
    let visible = options.get::<_, Option<Function<'js>>>("visible")?;
+   let relabel = if kind == MenuTarget::Message {
+      None
+   } else {
+      options.get::<_, Option<Function<'js>>>("relabel")?
+   };
    let children = options.get::<_, Option<Vec<Object<'js>>>>("children")?;
    let on_press = match (
       options.get::<_, Option<Function<'js>>>("onPress")?,
@@ -837,7 +1041,7 @@ fn add_message_action<'js>(
       (None, None) => {
          return Err(Exception::throw_type(
             ctx,
-            "addMessageAction needs onPress or children",
+            &format!("{api} needs onPress or children"),
          ));
       },
    };
@@ -850,35 +1054,72 @@ fn add_message_action<'js>(
       .enumerate()
       .map(|(order, child)| {
          Ok(DesktopAction {
-            id:       NEXT_ACTION.fetch_add(1, Ordering::Relaxed),
-            plugin:   plugin.to_owned(),
-            label:    child.get("label")?,
-            icon:     checked_icon(ctx, plugin, child.get("icon")?)?,
-            danger:   child.get::<_, Option<bool>>("danger")?.unwrap_or(false),
+            id: NEXT_ACTION.fetch_add(1, Ordering::Relaxed),
+            plugin: plugin.to_owned(),
+            label: child.get("label")?,
+            icon: checked_icon(ctx, plugin, child.get("icon")?)?,
+            danger: child.get::<_, Option<bool>>("danger")?.unwrap_or(false),
             priority: i32::try_from(order).unwrap_or(i32::MAX),
-            visible:  None,
+            visible: None,
+            relabel: None,
             on_press: child.get("onPress")?,
-            parent:   Some(id),
+            parent: Some(id),
+            kind,
          })
       })
       .collect::<rquickjs::Result<Vec<_>>>()?;
-   register_action(ctx, DesktopAction {
-      id,
-      plugin: plugin.to_owned(),
-      label,
-      icon,
-      danger,
-      priority,
-      visible,
-      on_press,
-      parent: None,
-   })?;
-   for child in children {
-      register_action(ctx, child)?;
-   }
+   register_actions(
+      ctx,
+      DesktopAction {
+         id,
+         plugin: plugin.to_owned(),
+         label,
+         icon,
+         danger,
+         priority,
+         visible,
+         relabel,
+         on_press,
+         parent: None,
+         kind,
+      },
+      children,
+   )?;
    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| remove_action(&ctx, id))?;
    remove.set("update", Function::new(ctx.clone(), || {})?)?;
    Ok(remove)
+}
+
+fn add_message_action<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   add_action(ctx, plugin, options, MenuTarget::Message, "addMessageAction")
+}
+
+/// Which menu a row asked for, as `target` names it.
+fn menu_target(ctx: &Ctx<'_>, name: &str) -> rquickjs::Result<MenuTarget> {
+   match name {
+      "user" => Ok(MenuTarget::User),
+      "channel" => Ok(MenuTarget::Channel),
+      "guild" => Ok(MenuTarget::Guild),
+      _ => Err(Exception::throw_type(
+         ctx,
+         "addMenuAction target must be user, channel or guild",
+      )),
+   }
+}
+
+/// `addMessageAction`'s shape for the menus about one thing, which name it
+/// in `target` and hand their callbacks that thing's id.
+fn add_menu_action<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   let kind = menu_target(ctx, &options.get::<_, String>("target")?)?;
+   add_action(ctx, plugin, options, kind, "addMenuAction")
 }
 
 static NEXT_PAGE: AtomicU64 = AtomicU64::new(1);
@@ -1052,17 +1293,23 @@ fn add_profile_tab<'js>(
          None => phoenix_ui_desktop::toast("This message has no author to show"),
       }
    })?;
-   register_action(ctx, DesktopAction {
-      id,
-      plugin: plugin.to_owned(),
-      label: tab.title.clone(),
-      icon: None,
-      danger: false,
-      priority,
-      visible: None,
-      on_press,
-      parent: None,
-   })?;
+   register_actions(
+      ctx,
+      DesktopAction {
+         id,
+         plugin: plugin.to_owned(),
+         label: tab.title.clone(),
+         icon: None,
+         danger: false,
+         priority,
+         visible: None,
+         relabel: None,
+         on_press,
+         parent: None,
+         kind: MenuTarget::Message,
+      },
+      Vec::new(),
+   )?;
 
    let closer = Rc::clone(&tab);
    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
@@ -1350,7 +1597,12 @@ fn hide<'js>(ctx: &Ctx<'js>, plugin: &str, id: &str) -> rquickjs::Result<Functio
    match id {
       "composer.gift" => hold_handle(ctx, plugin, Hold::HiddenGift),
       "dm.call" => hold_handle(ctx, plugin, Hold::HiddenCalls),
-      _ => noop_handle(ctx),
+      _ => {
+         let Some(row) = crate::composer::Row::named(id) else {
+            return noop_handle(ctx);
+         };
+         hold_handle(ctx, plugin, Hold::HiddenRow(row))
+      },
    }
 }
 
@@ -1529,6 +1781,7 @@ fn add_composer_button<'js>(
       id,
       label,
       tint,
+      background: None,
       icon,
    });
 
@@ -1573,7 +1826,7 @@ fn add_composer_button<'js>(
             if !live {
                return Ok(());
             }
-            let button = {
+            buttons::set(place, {
                let mut state = state.borrow_mut();
                if let Some(label) = label {
                   state.0 = label;
@@ -1590,10 +1843,10 @@ fn add_composer_button<'js>(
                   id,
                   label: state.0.clone(),
                   tint: state.1,
+                  background: None,
                   icon: state.2,
                }
-            };
-            buttons::set(place, button);
+            });
             Ok(())
          },
       )?,
@@ -1727,7 +1980,7 @@ fn view_spec(patch: &Object<'_>) -> crate::views::Spec {
       patch
          .get::<_, Value<'_>>(key)
          .ok()
-         .and_then(|value| parse_rendered(&value, 0))
+         .and_then(|value| parse_rendered(&value, 0, NO_IMAGES, None))
          .map_or_default(|rendered| vec![rendered.piece()])
    };
    crate::views::Spec {
@@ -2001,8 +2254,7 @@ pub fn press_server_list_button(engine: &Engine, id: u64) {
    });
 }
 
-/// `phoenix.ui.addShortcut`: `run` for a letter or digit pressed with Ctrl or
-/// Alt while Discord is focused, which Discord then never sees.
+/// `phoenix.ui.addShortcut`: consumes a modified key while Discord is focused.
 fn add_shortcut<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
@@ -2011,19 +2263,13 @@ fn add_shortcut<'js>(
    static NEXT_SHORTCUT: AtomicU64 = AtomicU64::new(1);
 
    let key = options.get::<_, String>("key")?;
+   let key = shortcuts::key_name(&key)
+      .ok_or_else(|| Exception::throw_type(ctx, "this shortcut key is unavailable on this build"))?;
    let flag = |name: &str| -> rquickjs::Result<bool> {
       Ok(options.get::<_, Option<bool>>(name)?.unwrap_or(false))
    };
    let shortcut = Shortcut {
-      key:   match key.as_bytes() {
-         [key] if key.is_ascii_alphanumeric() => key.to_ascii_uppercase(),
-         _ => {
-            return Err(Exception::throw_type(
-               ctx,
-               &format!("shortcut key {key:?} is not one letter or digit"),
-            ));
-         },
-      },
+      key,
       ctrl:  flag("ctrl")?,
       shift: flag("shift")?,
       alt:   flag("alt")?,
@@ -2042,8 +2288,8 @@ fn add_shortcut<'js>(
    registry
       .shortcuts
       .borrow_mut()
-      .push((id, plugin.to_owned(), shortcut, run));
-   shortcuts::hold(shortcut);
+      .push((id, plugin.to_owned(), shortcut.clone(), run));
+   shortcuts::hold(&shortcut);
    Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
       let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
          return;
@@ -2052,13 +2298,13 @@ fn add_shortcut<'js>(
       let before = held.len();
       held.retain(|(existing, ..)| *existing != id);
       if held.len() != before {
-         shortcuts::release(shortcut);
+         shortcuts::release(&shortcut);
       }
    })
 }
 
 /// Runs the `phoenix.ui.addShortcut` handlers for `shortcut`.
-pub fn run_shortcut(engine: &Engine, shortcut: Shortcut) {
+pub fn run_shortcut(engine: &Engine, shortcut: &Shortcut) {
    engine.with(|ctx| {
       let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
          return;
@@ -2067,7 +2313,7 @@ pub fn run_shortcut(engine: &Engine, shortcut: Shortcut) {
          .shortcuts
          .borrow()
          .iter()
-         .filter(|(_, _, key, _)| *key == shortcut)
+         .filter(|(_, _, key, _)| key == shortcut)
          .map(|(_, plugin, _, run)| (plugin.clone(), run.clone()))
          .collect::<Vec<_>>();
       drop(registry);
@@ -2199,6 +2445,7 @@ fn notify<'js>(
       duration,
       pressable: on_press.is_some(),
       picture,
+      actions: Vec::new(),
    }) else {
       phoenix_ui_desktop::notify(&title, body.as_deref());
       return noop_handle(ctx);
@@ -2436,6 +2683,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
 
+   if context_menu::supports_target_menus() {
+      let menu_owner = plugin.to_owned();
+      ui.set(
+         "addMenuAction",
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+            add_menu_action(&ctx, &menu_owner, &options)
+         })?,
+      )?;
+   }
+
    let page_owner = plugin.to_owned();
    ui.set(
       "openPage",
@@ -2653,17 +2910,27 @@ fn parse_choice_options<'js>(options: &Object<'js>) -> rquickjs::Result<Vec<moda
 }
 
 /// Runs a plugin command the message types out, then the
-/// `phoenix.messages.onSend` hooks, against the JSON payload of an outgoing
-/// `POST /channels/<channel_id>/messages` request on desktop.
-pub fn intercept_send_body(engine: &Engine, channel_id: &str, body: &[u8]) -> RequestAction {
-   engine.with(|ctx| {
-      let hooked = ctx
-         .userdata::<Registry<'_>>()
-         .is_some_and(|registry| !registry.interceptors.borrow().is_empty());
-      let commanded = ctx
-         .userdata::<Desktop<'_>>()
-         .is_some_and(|registry| !registry.commands.borrow().is_empty());
-      if !hooked && !commanded && !phoenix_runtime::wasm_intercepts_sends() {
+/// `phoenix.messages.onSend` hooks and slash commands, against the JSON payload
+/// of an outgoing `POST /channels/<channel_id>/messages` request on desktop.
+pub fn intercept_send_body(
+   engine: Option<&Engine>,
+   channel_id: &str,
+   body: &[u8],
+) -> RequestAction {
+   let run_body = |ctx: Option<&Ctx<'_>>| {
+      let hooked = ctx.is_some_and(|ctx| {
+         ctx.userdata::<Registry<'_>>()
+            .is_some_and(|registry| !registry.interceptors.borrow().is_empty())
+      });
+      let commanded = ctx.is_some_and(|ctx| {
+         ctx.userdata::<Desktop<'_>>()
+            .is_some_and(|registry| !registry.commands.borrow().is_empty())
+      });
+      if !hooked
+         && !commanded
+         && !phoenix_runtime::wasm_intercepts_sends()
+         && !phoenix_runtime::wasm::commands::has_commands()
+      {
          return RequestAction::Pass;
       }
       let Ok(mut payload) = serde_json::from_slice::<serde_json::Value>(body) else {
@@ -2677,7 +2944,9 @@ pub fn intercept_send_body(engine: &Engine, channel_id: &str, body: &[u8]) -> Re
          return RequestAction::Pass;
       };
       let typed = match commands::typed(&original) {
-         Some((name, args)) => commands::run(&ctx, name, args, channel_id, Some(&payload)),
+         Some((name, args)) => {
+            commands::run_any(ctx, name, Input::Typed(args), channel_id, Some(&payload))
+         },
          None => Outcome::Unknown,
       };
       let value = match typed {
@@ -2685,8 +2954,11 @@ pub fn intercept_send_body(engine: &Engine, channel_id: &str, body: &[u8]) -> Re
          Outcome::Nothing => return RequestAction::Drop,
          Outcome::Send(text) => text,
       };
-      let Some(value) = intercept_text(&ctx, channel_id, value)
-         .and_then(|value| phoenix_runtime::wasm_on_send(value, Some(channel_id)))
+      let value = match ctx {
+         Some(ctx) => intercept_text(ctx, channel_id, value),
+         None => Some(value),
+      };
+      let Some(value) = value.and_then(|value| phoenix_runtime::wasm_on_send(value, Some(channel_id)))
       else {
          return RequestAction::Drop;
       };
@@ -2697,7 +2969,8 @@ pub fn intercept_send_body(engine: &Engine, channel_id: &str, body: &[u8]) -> Re
          obj.insert("content".to_owned(), serde_json::Value::String(value));
       }
       serde_json::to_vec(&payload).map_or(RequestAction::Pass, RequestAction::Replace)
-   })
+   };
+   engine.map_or_else(|| run_body(None), |engine| engine.with(|ctx| run_body(Some(&ctx))))
 }
 
 /// The context `onSend` hooks and commands get for a message to `channel_id`.
@@ -2705,7 +2978,11 @@ pub fn send_context<'js>(ctx: &Ctx<'js>, channel_id: &str) -> rquickjs::Result<O
    let argument = Object::new(ctx.clone())?;
    argument.set("channelId", channel_id)?;
    argument.set("currentUserId", Value::new_null(ctx.clone()))?;
-   argument.set("reply", Function::new(ctx.clone(), String::new)?)?;
+   // Desktop shows a wasm command's reply the same way.
+   argument.set(
+      "reply",
+      Function::new(ctx.clone(), |text: String| phoenix_runtime::toast(&text))?,
+   )?;
    Ok(argument)
 }
 

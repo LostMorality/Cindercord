@@ -16,6 +16,12 @@ use phoenix_hook::image::Image;
 mod geometry;
 mod radius;
 
+/// Whether native libraries' draw callbacks run, as the renderer draw is
+/// hooked.
+pub fn draw_hooked() -> bool {
+   radius::DRAW_HOOKED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Installs the cross-platform `--radius-scale` Scene hook during `prepare()`.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    radius::install(image, ix);
@@ -42,6 +48,8 @@ pub struct ThemeFile {
    pub name:        String,
    pub description: Option<String>,
    pub author:      Option<String>,
+   /// Whether it gives settings with `@param` tags.
+   pub settings:    bool,
 }
 
 /// `*.theme.css` and `*.theme.json` files in `dir`, named by their metadata.
@@ -55,11 +63,15 @@ pub fn list(dir: &Path) -> Vec<ThemeFile> {
             name:        entry.meta.name,
             description: entry.meta.description,
             author:      entry.meta.author,
+            settings:    !entry.meta.params.is_empty(),
          }
       })
       .collect()
 }
 
+/// Opens `dir` in the file manager. It waits for the opener, which exits once
+/// the file manager starts, so the opener is reaped instead of staying a
+/// zombie until Discord exits; every caller runs it on its own thread.
 pub fn open_dir(dir: &Path) {
    let _ = std::fs::create_dir_all(dir);
    let opener = if cfg!(windows) {
@@ -71,5 +83,5 @@ pub fn open_dir(dir: &Path) {
    };
    let _ = std::process::Command::new(opener)
       .arg(PathBuf::from(dir))
-      .spawn();
+      .status();
 }

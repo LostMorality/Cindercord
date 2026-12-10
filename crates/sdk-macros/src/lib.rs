@@ -51,6 +51,7 @@ enum Grant {
    DiscordWrite,
    Http,
    Messages,
+   Native,
 }
 
 impl Grant {
@@ -62,10 +63,11 @@ impl Grant {
          "discord_write" => Ok(Self::DiscordWrite),
          "http" => Ok(Self::Http),
          "messages" => Ok(Self::Messages),
+         "native" => Ok(Self::Native),
          _ => {
             Err(syn::Error::new(
                ident.span(),
-               "not a grant: gateway, rewrite, discord_read, discord_write, http, messages",
+               "not a grant: gateway, rewrite, discord_read, discord_write, http, messages, native",
             ))
          },
       }
@@ -79,6 +81,7 @@ impl Grant {
          Self::DiscordWrite => "with-discord-write",
          Self::Http => "with-http",
          Self::Messages => "with-messages",
+         Self::Native => "with-native",
       }
    }
 }
@@ -294,7 +297,13 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
       Handler {
          export:  "ui-handler",
          grant:   None,
-         methods: &["ui_event", "render", "action_visible", "message_action", "double_tapped"],
+         methods: &[
+            "ui_event",
+            "render",
+            "action_visible",
+            "message_action",
+            "double_tapped",
+         ],
          items:   quote! {
             async fn ui_event(
                _tag: Tag,
@@ -372,6 +381,116 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "menu-handler",
+         grant:   None,
+         methods: &["menu_action_visible", "menu_children", "menu_action"],
+         items:   quote! {
+            /// Whether a `conditional` menu row shows for the person, channel
+            /// or server the menu is on.
+            fn menu_action_visible(
+               _tag: Tag,
+               _target: #imports::ui::MenuTarget,
+               _id: u64,
+            ) -> bool {
+               true
+            }
+
+            /// The rows of a menu row's submenu, asked as it opens, so a label
+            /// can say what pressing it will do for this person, channel or
+            /// server. An empty list keeps the rows the plugin registered.
+            fn menu_children(
+               _tag: Tag,
+               _target: #imports::ui::MenuTarget,
+               _id: u64,
+            ) -> Vec<#imports::ui::Choice> {
+               Vec::new()
+            }
+
+            /// A press on a row added with `add_menu_action`, on the thing the
+            /// menu is on.
+            async fn menu_action(
+               _tag: Tag,
+               _child: Option<u32>,
+               _target: #imports::ui::MenuTarget,
+               _id: u64,
+            ) {
+            }
+         },
+         forward: quote! {
+            impl #handlers::menu_handler::Guest for SunbirdExports {
+               fn menu_action_visible(
+                  tag: u32,
+                  target: #imports::ui::MenuTarget,
+                  id: u64,
+               ) -> bool {
+                  Tag::try_from(tag)
+                     .is_ok_and(|tag| <#ty as Plugin>::menu_action_visible(tag, target, id))
+               }
+
+               fn menu_children(
+                  tag: u32,
+                  target: #imports::ui::MenuTarget,
+                  id: u64,
+               ) -> Vec<#imports::ui::Choice> {
+                  Tag::try_from(tag).map_or_else(
+                     |_| Vec::new(),
+                     |tag| <#ty as Plugin>::menu_children(tag, target, id),
+                  )
+               }
+
+               async fn on_menu_action(
+                  tag: u32,
+                  child: Option<u32>,
+                  target: #imports::ui::MenuTarget,
+                  id: u64,
+               ) {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return;
+                  };
+                  <#ty as Plugin>::menu_action(tag, child, target, id).await;
+               }
+            }
+         },
+      },
+      Handler {
+         export:  "gif-handler",
+         grant:   None,
+         methods: &["gif_action"],
+         items:   quote! {
+            /// A press on this plugin's row in the GIF picker's menu.
+            async fn gif_action(_tag: Tag, _gif: #imports::ui::PickedGif) {}
+         },
+         forward: quote! {
+            impl #handlers::gif_handler::Guest for SunbirdExports {
+               async fn on_gif_action(tag: u32, gif: #imports::ui::PickedGif) {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return;
+                  };
+                  <#ty as Plugin>::gif_action(tag, gif).await;
+               }
+            }
+         },
+      },
+      Handler {
+         export:  "account-handler",
+         grant:   None,
+         methods: &["account_switched"],
+         items:   quote! {
+            /// Another signed-in account came to the front, `user`. Desktop
+            /// keeps every account connected, so a switch sends no READY. By
+            /// now `current_user` names `user` and Discord requests go out as
+            /// it.
+            async fn account_switched(_user: u64) {}
+         },
+         forward: quote! {
+            impl #handlers::account_handler::Guest for SunbirdExports {
+               async fn switched(user: u64) {
+                  <#ty as Plugin>::account_switched(user).await;
+               }
+            }
+         },
+      },
+      Handler {
          export:  "commands-handler",
          grant:   None,
          methods: &["command"],
@@ -395,6 +514,142 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
                      return #handlers::commands_handler::Outcome::None;
                   };
                   <#ty as Plugin>::command(tag, args, place).await
+               }
+            }
+         },
+      },
+      Handler {
+         export:  "arguments-handler",
+         grant:   None,
+         methods: &["command_with"],
+         items:   quote! {
+            /// A command registered with `commands::declare`, run with its
+            /// parameters' values in declared order. Without it, such a
+            /// command reaches `command` with the values as one line.
+            async fn command_with(
+               _tag: Tag,
+               _arguments: Vec<#imports::commands::Argument>,
+               _place: #imports::types::Place,
+            ) -> #imports::commands::Outcome {
+               #imports::commands::Outcome::None
+            }
+         },
+         forward: quote! {
+            impl #handlers::arguments_handler::Guest for SunbirdExports {
+               async fn run(
+                  tag: u32,
+                  arguments: Vec<#imports::commands::Argument>,
+                  place: #imports::types::Place,
+               ) -> #imports::commands::Outcome {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return #imports::commands::Outcome::None;
+                  };
+                  <#ty as Plugin>::command_with(tag, arguments, place).await
+               }
+            }
+         },
+      },
+      Handler {
+         export:  "suggestions-handler",
+         grant:   None,
+         methods: &["suggestions"],
+         items:   quote! {
+            /// Values for a parameter marked with `Command::suggest`, while
+            /// `typed` is in it and the other parameters hold `arguments`.
+            /// Discord lists the first 25.
+            async fn suggestions(
+               _tag: Tag,
+               _parameter: String,
+               _typed: String,
+               _arguments: Vec<#imports::commands::Argument>,
+               _place: #imports::types::Place,
+            ) -> Vec<#imports::commands::Suggestion> {
+               Vec::new()
+            }
+         },
+         forward: quote! {
+            impl #handlers::suggestions_handler::Guest for SunbirdExports {
+               async fn suggest(
+                  tag: u32,
+                  parameter: String,
+                  typed: String,
+                  arguments: Vec<#imports::commands::Argument>,
+                  place: #imports::types::Place,
+               ) -> Vec<#imports::commands::Suggestion> {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return Vec::new();
+                  };
+                  <#ty as Plugin>::suggestions(tag, parameter, typed, arguments, place).await
+               }
+            }
+         },
+      },
+      Handler {
+         export:  "invocations-handler",
+         grant:   None,
+         methods: &["invoked"],
+         items:   quote! {
+            /// A command registered with `commands::declare_command`, run
+            /// with its subcommand's path and its options' values, and one
+            /// registered with `commands::declare` when `command_with` is
+            /// missing. Without it such a command reaches `command_with`, or
+            /// else `command` with the path and values as one line.
+            async fn invoked(
+               _tag: Tag,
+               _invocation: #imports::commands::Invocation,
+               _place: #imports::types::Place,
+            ) -> #imports::commands::Outcome {
+               #imports::commands::Outcome::None
+            }
+         },
+         forward: quote! {
+            impl #handlers::invocations_handler::Guest for SunbirdExports {
+               async fn run(
+                  tag: u32,
+                  invocation: #imports::commands::Invocation,
+                  place: #imports::types::Place,
+               ) -> #imports::commands::Outcome {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return #imports::commands::Outcome::None;
+                  };
+                  <#ty as Plugin>::invoked(tag, invocation, place).await
+               }
+            }
+         },
+      },
+      Handler {
+         export:  "option-suggestions-handler",
+         grant:   None,
+         methods: &["option_suggestions"],
+         items:   quote! {
+            /// Values for an option marked `autocomplete` while `typed` is in
+            /// it. `invocation` holds the subcommand's path and the other
+            /// options' values. The host prefers it to `suggestions`, and
+            /// Discord lists the first 25.
+            async fn option_suggestions(
+               _tag: Tag,
+               _invocation: #imports::commands::Invocation,
+               _option: String,
+               _typed: String,
+               _place: #imports::types::Place,
+            ) -> Vec<#imports::commands::Suggestion> {
+               Vec::new()
+            }
+         },
+         forward: quote! {
+            impl #handlers::option_suggestions_handler::Guest for SunbirdExports {
+               async fn suggest(
+                  tag: u32,
+                  invocation: #imports::commands::Invocation,
+                  option_name: String,
+                  typed: String,
+                  place: #imports::types::Place,
+               ) -> Vec<#imports::commands::Suggestion> {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return Vec::new();
+                  };
+                  <#ty as Plugin>::option_suggestions(tag, invocation, option_name, typed, place)
+                     .await
                }
             }
          },
@@ -710,6 +965,26 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
 
       #json_traits
       #named_endpoints
+
+      /// An optional text option without choices, bounds or suggestions, to
+      /// fill in with `..Default::default()`.
+      impl Default for #imports::commands::CommandOption {
+         fn default() -> Self {
+            Self {
+               name: String::new(),
+               description: String::new(),
+               kind: #imports::commands::OptionKind::Text,
+               required: false,
+               choices: Vec::new(),
+               min_value: None,
+               max_value: None,
+               min_length: None,
+               max_length: None,
+               channel_types: Vec::new(),
+               autocomplete: false,
+            }
+         }
+      }
 
       #[unsafe(link_section = "sunbird:manifest")]
       #[used]

@@ -14,6 +14,7 @@ use std::{
    sync::{
       Arc,
       Condvar,
+      LazyLock,
       Mutex,
       PoisonError,
       Weak,
@@ -52,6 +53,7 @@ use crate::{
    IconSpec,
    MenuEntry,
    MountSlot,
+   PageControl,
    PanelButtonSpec,
    PanelSpec,
    ProgressSpec,
@@ -84,7 +86,6 @@ use crate::{
             ui_handler::Event as UiEvent,
          },
          sunbird::plugin::{
-            commands,
             discord,
             discord_write,
             gateway,
@@ -92,6 +93,7 @@ use crate::{
             http,
             log as guest_log,
             messages,
+            native,
             rewrite,
             settings,
             storage,
@@ -115,6 +117,7 @@ use crate::{
       },
       pages::{
          self,
+         Made,
          NodeData,
       },
       picks::PickHook,
@@ -136,6 +139,21 @@ pub(crate) fn next_id() -> u64 {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The URLs in Discord's replies to plugins' own GETs, which vouch for a
+/// rewrite handing them back, like a message fetched to fill a page.
+static SEEN: LazyLock<Mutex<crate::js::SeenUrls>> = LazyLock::new(Mutex::default);
+
+fn seen(url: &str) -> bool {
+   lock(&SEEN).contains(url)
+}
+
+fn remember(links: &Links) {
+   let mut seen = lock(&SEEN);
+   for url in links.urls() {
+      seen.insert(url);
+   }
 }
 
 fn snowflake(json: Option<&Json>) -> Option<u64> {
@@ -164,7 +182,7 @@ impl host::Host for Guest {
    }
 
    fn current_user(&mut self) -> Option<u64> {
-      crate::store::current_user(&crate::state()?.files_dir())
+      crate::account::current_user()
    }
 
    fn now(&mut self) -> u64 {
@@ -173,6 +191,10 @@ impl host::Host for Guest {
          .map_or(0, |since| {
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
          })
+   }
+
+   fn local_offset(&mut self, at: u64) -> Option<i32> {
+      crate::markup::utc_offset(at)
    }
 
    fn defer(&mut self, tag: u32, id: u64) {
@@ -468,7 +490,7 @@ impl settings::Host for Guest {
          Control::Text(text) | Control::Secret(text) => settings::Value::Text(text),
          Control::Select { chosen, .. } => settings::Value::Text(chosen),
          Control::Number(number) => settings::Value::Number(number),
-         Control::Multi { .. } | Control::Button => settings::Value::None,
+         Control::Multi { .. } | Control::Button | Control::Notice { .. } => settings::Value::None,
       }
    }
 }
@@ -748,7 +770,7 @@ impl Vouched {
       }
       let vouched = self.0.get_or_insert_with(before);
       let proposed = Links::scan(after);
-      let host = permissions.added(vouched, &proposed, |_| false);
+      let host = permissions.added(vouched, &proposed, seen);
       if host.is_none() {
          self.0 = Some(proposed);
       }
@@ -1200,9 +1222,15 @@ async fn api(
    })
    .await
    .ok_or(discord::RequestError::Network)??;
+   let body = String::from_utf8_lossy(&sent.body).into_owned();
+   // Not an error reply, which quotes back whatever the plugin sent, and not a
+   // write's.
+   if method == "GET" && (200..300).contains(&sent.status) {
+      remember(&Links::scan(&body));
+   }
    Ok(discord::Response {
       status: u16::try_from(sent.status).unwrap_or(0),
-      body:   String::from_utf8_lossy(&sent.body).into_owned(),
+      body,
    })
 }
 
@@ -1616,24 +1644,32 @@ impl<T: Send> http::HostWithStore<T> for HasSelf<Guest> {
    }
 }
 
-pub struct Command;
-
-impl commands::Host for Guest {
-   fn register(
+impl native::Host for Guest {
+   fn call(
       &mut self,
-      _tag: u32,
-      _name: String,
-      _description: String,
-      _icon: Option<Icon>,
-   ) -> Result<Resource<Command>, commands::CommandError> {
-      Err(commands::CommandError::NotOnThisPlatform)
+      library: u32,
+      name: String,
+      arg: Vec<u8>,
+   ) -> Result<Option<Vec<u8>>, String> {
+      crate::native::call(&self.plugin.name, library, &name, &arg)
    }
 }
 
-impl commands::HostCommand for Guest {
-   fn drop(&mut self, command: Resource<Command>) -> wasmtime::Result<()> {
-      self.table.delete(command)?;
-      Ok(())
+impl<T: Send> native::HostWithStore<T> for HasSelf<Guest> {
+   async fn load(
+      accessor: &Accessor<T, Self>,
+      url: String,
+      sha256: String,
+   ) -> Result<u32, String> {
+      let plugin = owner(accessor);
+      if !crate::native::allowed(&plugin.name) {
+         return Err("waiting for the user to allow native code".to_owned());
+      }
+      let name = plugin.name.clone();
+      off_thread(&plugin, move || crate::native::load(&name, &url, &sha256))
+         .await
+         .ok_or_else(|| "no thread for the download".to_owned())?
+         .and_then(|id| u32::try_from(id).map_err(|err| err.to_string()))
    }
 }
 
@@ -1958,8 +1994,56 @@ impl ui::HostUserPanel for Guest {
    }
 }
 
+impl Guest {
+   /// A node drawing `made`, a control only the platform's own component
+   /// draws, where the platform has it.
+   fn create_control(
+      &mut self,
+      tag: u32,
+      control: PageControl,
+      made: Made,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .page_control(control)
+         .map_err(refusal)?;
+      self
+         .table
+         .push(Node(NodeData::new(tag, made)))
+         .map_err(|_| ui::UiError::NotOnThisPlatform)
+   }
+
+   /// Swaps what `node` draws for `made`, of the same kind of control. The
+   /// plugin's pick or state replaces the user's.
+   fn update_made(&self, node: &Resource<Node>, made: Made) -> Result<(), ui::UiError> {
+      let tree = self.tree(node)?;
+      let mut data = lock(&tree);
+      if std::mem::discriminant(&data.made) != std::mem::discriminant(&made) {
+         return Err(ui::UiError::WrongKind);
+      }
+      data.made = made;
+      data.typed = None;
+      drop(data);
+      pages::redraw(&tree);
+      Ok(())
+   }
+}
+
+/// Refuses a slider Discord's `SliderState::new` would panic on (a range
+/// running backwards) or that could never move.
+fn check_slider(slider: &ui::Slider) -> Result<(), ui::UiError> {
+   let finite = [slider.min, slider.max, slider.step, slider.value]
+      .into_iter()
+      .chain(slider.marks.iter().map(|mark| mark.value))
+      .all(f32::is_finite);
+   if !finite || slider.min >= slider.max || slider.step <= 0.0 {
+      return Err(ui::UiError::Invalid);
+   }
+   Ok(())
+}
+
 fn button_of(node: &NodeData) -> Option<ButtonSpec> {
-   let ui::Component::Button(button) = &node.component else {
+   let Some(ui::Component::Button(button)) = node.component() else {
       return None;
    };
    let menu = node
@@ -1967,7 +2051,7 @@ fn button_of(node: &NodeData) -> Option<ButtonSpec> {
       .iter()
       .filter_map(|child| {
          let child = lock(child);
-         let ui::Component::Toggle(toggle) = &child.component else {
+         let Some(ui::Component::Toggle(toggle)) = child.component() else {
             return None;
          };
          Some(MenuEntry {
@@ -1980,6 +2064,7 @@ fn button_of(node: &NodeData) -> Option<ButtonSpec> {
    Some(ButtonSpec {
       label:    button.label.clone(),
       icon:     button.icon.clone().map(IconSpec::from),
+      style:    button.style.into(),
       active:   button.active,
       disabled: button.disabled,
       menu,
@@ -2016,7 +2101,7 @@ impl ui::HostNode for Guest {
       self.allowed(&component)?;
       self
          .table
-         .push(Node(NodeData::new(tag, component)))
+         .push(Node(NodeData::new(tag, Made::Component(component))))
          .map_err(|_| ui::UiError::NotOnThisPlatform)
    }
 
@@ -2024,10 +2109,10 @@ impl ui::HostNode for Guest {
       self.allowed(&component)?;
       let tree = self.tree(&node)?;
       let mut data = lock(&tree);
-      if kind_of(&data.component) != kind_of(&component) {
+      if data.component().map(kind_of) != Some(kind_of(&component)) {
          return Err(ui::UiError::WrongKind);
       }
-      data.component = component;
+      data.made = Made::Component(component);
       drop(data);
       update_mounted(&tree);
       pages::redraw(&tree);
@@ -2099,10 +2184,118 @@ impl ui::HostNode for Guest {
       pages::redraw(&tree);
    }
 
+   fn create_select(
+      &mut self,
+      tag: u32,
+      select: ui::Select,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self
+         .table
+         .push(Node(NodeData::new(tag, Made::Select(select))))
+         .map_err(|_| ui::UiError::NotOnThisPlatform)
+   }
+
+   fn update_select(
+      &mut self,
+      node: Resource<Node>,
+      select: ui::Select,
+   ) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Select(select))
+   }
+
+   fn create_segmented(
+      &mut self,
+      tag: u32,
+      select: ui::Select,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Segmented, Made::Segmented(select))
+   }
+
+   fn update_segmented(
+      &mut self,
+      node: Resource<Node>,
+      select: ui::Select,
+   ) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Segmented(select))
+   }
+
+   fn create_radio(
+      &mut self,
+      tag: u32,
+      select: ui::Select,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Radio, Made::Radio(select))
+   }
+
+   fn update_radio(&mut self, node: Resource<Node>, select: ui::Select) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Radio(select))
+   }
+
+   fn create_checkbox(
+      &mut self,
+      tag: u32,
+      checkbox: ui::Checkbox,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Checkbox, Made::Checkbox(checkbox))
+   }
+
+   fn update_checkbox(
+      &mut self,
+      node: Resource<Node>,
+      checkbox: ui::Checkbox,
+   ) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Checkbox(checkbox))
+   }
+
+   fn create_badge(&mut self, tag: u32, badge: ui::Badge) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Badge, Made::Badge(badge))
+   }
+
+   fn update_badge(&mut self, node: Resource<Node>, badge: ui::Badge) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Badge(badge))
+   }
+
+   fn create_progress(
+      &mut self,
+      tag: u32,
+      progress: ui::Progress,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Progress, Made::Progress(progress))
+   }
+
+   fn update_progress(
+      &mut self,
+      node: Resource<Node>,
+      progress: ui::Progress,
+   ) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Progress(progress))
+   }
+
+   fn create_slider(
+      &mut self,
+      tag: u32,
+      slider: ui::Slider,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      check_slider(&slider)?;
+      self.create_control(tag, PageControl::Slider, Made::Slider(slider))
+   }
+
+   fn update_slider(
+      &mut self,
+      node: Resource<Node>,
+      slider: ui::Slider,
+   ) -> Result<(), ui::UiError> {
+      check_slider(&slider)?;
+      self.update_made(&node, Made::Slider(slider))
+   }
+
    fn set_code_highlight(&mut self, node: Resource<Node>, enabled: bool) -> Result<(), ui::UiError> {
       let tree = self.tree(&node)?;
       let mut data = lock(&tree);
-      if !matches!(&data.component, ui::Component::Text(text) if text.style == ui::TextStyle::Code) {
+      let code = |component: &ui::Component| {
+         matches!(component, ui::Component::Text(text) if text.style == ui::TextStyle::Code)
+      };
+      if !data.component().is_some_and(code) {
          return Err(ui::UiError::WrongKind);
       }
       data.highlight = enabled;
@@ -2194,17 +2387,13 @@ impl ui::Host for Guest {
       shortcut: ui::Shortcut,
    ) -> Result<Resource<Mounted>, ui::UiError> {
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
-      let key = match shortcut.key.as_bytes() {
-         [key] if key.is_ascii_alphanumeric() => key.to_ascii_uppercase(),
-         _ => return Err(ui::UiError::Invalid),
-      };
-      if !shortcut.ctrl && !shortcut.alt {
+      if shortcut.key.is_empty() || (!shortcut.ctrl && !shortcut.alt) {
          return Err(ui::UiError::Invalid);
       }
       let id = next_id();
       platform
          .add_shortcut(id, ShortcutSpec {
-            key,
+            key: shortcut.key.into(),
             ctrl: shortcut.ctrl,
             shift: shortcut.shift,
             alt: shortcut.alt,
@@ -2267,6 +2456,15 @@ impl ui::Host for Guest {
       self.show_page(title, &root, None)
    }
 
+   fn open_dialog(
+      &mut self,
+      dialog: ui::Dialog,
+      root: Resource<Node>,
+      footer: Option<Resource<Node>>,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      self.show_dialog(dialog, &root, footer.as_ref())
+   }
+
    fn decorate(
       &mut self,
       tag: u32,
@@ -2302,6 +2500,30 @@ impl ui::Host for Guest {
       action: ui::MessageAction,
    ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
       self.add_action(tag, action)
+   }
+
+   fn add_menu_action(
+      &mut self,
+      tag: u32,
+      target: ui::MenuTarget,
+      action: ui::MenuAction,
+   ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
+      self.add_menu_row(tag, target, action)
+   }
+
+   fn add_gif_action(
+      &mut self,
+      tag: u32,
+      row: ui::Choice,
+   ) -> Result<Resource<crate::wasm::actions::GifAction>, ui::UiError> {
+      self.add_gif_action(tag, row)
+   }
+
+   fn add_completions(
+      &mut self,
+      rows: Vec<ui::Completion>,
+   ) -> Result<Resource<crate::wasm::completions::Completions>, ui::UiError> {
+      self.add_completions(rows)
    }
 
    fn current_place(&mut self) -> Place {
@@ -2414,10 +2636,12 @@ mod tests {
       Draft,
       Json,
       Lease,
+      Links,
       PanelButtonId,
       Permissions,
       Vouched,
       button_ids,
+      remember,
       written,
    };
 
@@ -2483,6 +2707,34 @@ mod tests {
          vouched
             .gateway_added(&permissions, before, r#""https://kept.example""#)
             .is_none()
+      );
+   }
+
+   #[test]
+   fn urls_a_plugin_fetched_from_discord_vouch_for_its_rewrite() {
+      let before = r#"[{"content":"https://discord.com/old"}]"#;
+      let after = r#"[{"content":"https://refill.example/page"}]"#;
+      let permissions = Permissions::Declared(std::collections::BTreeSet::new());
+      let mut vouched = Vouched::default();
+      assert!(
+         vouched.gateway_added(&permissions, before, after).is_some(),
+         "a host nothing from Discord carried is refused"
+      );
+      remember(&Links::scan(
+         r#"[{"content":"https://refill.example/page"}]"#,
+      ));
+      let mut vouched = Vouched::default();
+      assert!(vouched.gateway_added(&permissions, before, after).is_none());
+      let mut vouched = Vouched::default();
+      assert!(
+         vouched
+            .gateway_added(
+               &permissions,
+               before,
+               r#"[{"content":"https://refill.example/other"}]"#
+            )
+            .is_some(),
+         "only the exact URL Discord sent is vouched for"
       );
    }
 

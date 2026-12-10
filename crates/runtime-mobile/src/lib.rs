@@ -8,16 +8,18 @@ mod bridge;
 mod debug;
 mod discord;
 #[cfg(target_os = "android")] mod discord_update;
-#[cfg(all(target_os = "android", target_arch = "aarch64"))] mod favorite_media;
+#[cfg(all(any(target_os = "android", target_os = "ios"), target_arch = "aarch64"))]
+mod favorite_media;
 #[cfg(target_os = "android")] mod fetch;
 #[cfg(target_os = "android")] mod fonts;
+#[cfg(target_os = "android")] mod gate;
 #[cfg(target_os = "ios")] mod foundation;
 mod host;
 #[cfg(target_os = "android")] mod install;
 mod js;
 #[cfg(target_os = "android")] mod jvm;
 #[cfg(target_os = "android")] mod loader;
-#[cfg(target_os = "android")] mod located;
+#[cfg(any(target_os = "android", target_os = "ios"))] mod located;
 mod patches;
 mod picker;
 mod settings;
@@ -38,6 +40,7 @@ use std::{
 use phoenix_hook::image::Image;
 #[cfg(target_os = "android")]
 use phoenix_runtime::update::{
+   LoaderUpdates,
    Slot,
    Update,
 };
@@ -49,6 +52,7 @@ use phoenix_runtime::{
    Holding,
    MountSlot,
    Notice,
+   PageControl,
    PageSpec,
    Platform,
    Plugin,
@@ -91,7 +95,11 @@ struct Mobile;
 
 /// Starts phoenix inside Phoenix's mobile client.
 pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
-   phoenix_runtime::start(&Mobile, home, bundled)
+   let image = phoenix_runtime::target()?;
+   #[cfg(target_os = "android")]
+   gate::open(&image, &home);
+   let registry = phoenix_runtime::hook(&image)?;
+   phoenix_runtime::start_hooked(&Mobile, image, registry, home, bundled)
 }
 
 /// Phoenix Unlock's green, for update banners.
@@ -248,12 +256,42 @@ impl Platform for Mobile {
       patches::here()
    }
 
+   /// Phoenix's settings rows stand in for a radio group and a checkbox, and
+   /// it has nothing like the others.
+   fn page_control(&self, control: PageControl) -> Result<(), UiRefusal> {
+      match control {
+         PageControl::Radio | PageControl::Checkbox => Ok(()),
+         PageControl::Segmented
+         | PageControl::Progress
+         | PageControl::Slider
+         | PageControl::Badge => {
+            Err(UiRefusal::NotOnThisPlatform)
+         },
+      }
+   }
+
+   fn insert_composer(&self, text: &str) -> Result<(), UiRefusal> {
+      patches::commands::queue_insert_composer(text)
+   }
+
+   fn command_added(
+      &self,
+      command: &phoenix_runtime::WasmCommand,
+   ) -> Result<(), phoenix_runtime::CommandRefusal> {
+      patches::commands::add_wasm_command(command)
+   }
+
+   fn command_removed(&self, id: u64) {
+      patches::commands::remove_wasm_command(id);
+   }
+
    fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
       match tweak {
          Tweak::NoHaptics => Ok(Holding::Tweak(bridge::disable_haptics(plugin.to_owned()))),
-         #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+         Tweak::OpenUnloadedUsers => Ok(Holding::Tweak(patches::mentions::take())),
+         #[cfg(all(any(target_os = "android", target_os = "ios"), target_arch = "aarch64"))]
          Tweak::FavoriteMedia => favorite_media::take().map(Holding::Tweak),
-         #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+         #[cfg(not(all(any(target_os = "android", target_os = "ios"), target_arch = "aarch64")))]
          Tweak::FavoriteMedia => Err(UiRefusal::NotOnThisPlatform),
          Tweak::HideFriendRequestCount
          | Tweak::HideMessageRequestCount
@@ -263,11 +301,18 @@ impl Platform for Mobile {
          | Tweak::CollapseChannels
          | Tweak::ExpandProfileRoles
          | Tweak::StayAfterForward
+         | Tweak::NoF1
+         | Tweak::SuperReactions
+         | Tweak::NativeTitlebar
          | Tweak::QuickReactions(_)
+         | Tweak::SoundVolume(_)
          | Tweak::SpotifyKeepPlayingInVoice
          | Tweak::SpotifyKeepActivityWhenIdle
          | Tweak::UnlockStreamQuality
-         | Tweak::WheelLineHeight => Err(UiRefusal::NotOnThisPlatform),
+         | Tweak::WheelLineHeight
+         | Tweak::NoAnimationMessageFade
+         | Tweak::CtrlEnterSend
+         | Tweak::GifPaste => Err(UiRefusal::NotOnThisPlatform),
       }
    }
 
@@ -277,8 +322,9 @@ impl Platform for Mobile {
 
    fn let_go(&self, holding: Holding) {
       match holding {
-         #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+         #[cfg(all(any(target_os = "android", target_os = "ios"), target_arch = "aarch64"))]
          Holding::Tweak(id) if favorite_media::release(id) => {},
+         Holding::Tweak(id) if patches::mentions::release(id) => {},
          Holding::Tweak(id) => bridge::enable_haptics(id),
          Holding::Hidden(id) => patches::hidden::unhide(id),
       }
@@ -349,10 +395,12 @@ impl Platform for Mobile {
                   )
                },
                |version| {
-                  if cfg!(target_os = "ios") {
+                  if self.loader_updates().in_app() {
+                     format!("Build {version}, tap to update in-app")
+                  } else if cfg!(target_os = "ios") {
                      format!("Build {version}, patch a new IPA on the site")
                   } else {
-                     format!("Build {version}, tap to update in-app")
+                     format!("Build {version}, {}", self.loader_update_hint())
                   }
                },
             );
@@ -379,8 +427,17 @@ impl Platform for Mobile {
    }
 
    #[cfg(target_os = "android")]
-   fn updates_loader(&self) -> bool {
-      true
+   fn loader_updates(&self) -> LoaderUpdates {
+      if loader::sunbird_signed() {
+         LoaderUpdates::InApp
+      } else {
+         LoaderUpdates::ByHand
+      }
+   }
+
+   #[cfg(target_os = "android")]
+   fn loader_update_hint(&self) -> &'static str {
+      loader::REPATCH
    }
 
    #[cfg(target_os = "ios")]
@@ -426,6 +483,10 @@ impl Platform for Mobile {
             (
                "Discord",
                discord_update::running().unwrap_or_else(|| "unknown".to_owned()),
+            ),
+            (
+               "Signed",
+               if loader::sunbird_signed() { "Sunbird" } else { "another key" }.to_owned(),
             ),
          ]
       }
@@ -473,8 +534,8 @@ impl Platform for Mobile {
       patches::wasm::choose(title, message, options)
    }
 
-   fn action_added(&self, action: &WasmAction) {
-      patches::wasm::action_added(action);
+   fn action_added(&self, action: &WasmAction) -> Result<(), UiRefusal> {
+      patches::wasm::action_added(action)
    }
 
    fn action_removed(&self, action: &WasmAction) {

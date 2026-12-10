@@ -37,7 +37,7 @@ struct Registration {
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 /// Registrations per [`Decoration`], read on Discord's render paths without
 /// the lock.
-static COUNTS: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+static COUNTS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 
 const fn slot(decoration: Decoration) -> usize {
    match decoration {
@@ -49,6 +49,7 @@ const fn slot(decoration: Decoration) -> usize {
       Decoration::ChannelEnd => 5,
       Decoration::ServerTooltip => 6,
       Decoration::ProfileSection => 7,
+      Decoration::MessageContentMarkup => 8,
    }
 }
 
@@ -58,6 +59,7 @@ const fn slot(decoration: Decoration) -> usize {
 pub fn named(name: &str) -> Option<Decoration> {
    Some(match name {
       "message-content" => Decoration::MessageContent,
+      "message-content-markup" => Decoration::MessageContentMarkup,
       "message-header" => Decoration::MessageHeader,
       "member-name" => Decoration::MemberName,
       "author-name" => Decoration::AuthorName,

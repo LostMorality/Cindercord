@@ -2,8 +2,12 @@
 //!
 //! `PHOENIX_VERSION` is the commit's UTC date and short hash,
 //! `2026.11.22.2049-146126e`, so versions sort by date. Updates compare it,
-//! and the release feed's `loader` field carries it. Without git it is `0`,
-//! older than any release.
+//! and the release feed's `loader` field carries it. Nix builds have no git and
+//! pass the same in `SUNBIRD_VERSION`. With neither it is `0`, older than any
+//! release. A prerelease build (`SUNBIRD_PRERELEASE`, the workflow's run
+//! number, or the commit time under Nix) appends `-pre.<run>`, so it never
+//! matches a stable build or another prerelease run, and the launchers and
+//! `update::Channel::of_build` can tell which channel it is.
 //!
 //! `CINDERCORD_STAMP` is what the settings page shows, `20261122-146126e`:
 //! the commit's UTC day and short hash, with `-dirty` when tracked files
@@ -21,7 +25,10 @@ use std::{
    },
 };
 
+#[path = "../platform.rs"] mod platform;
+
 fn main() {
+   platform::aliases();
    // Moves on every commit, checkout and reset; the index on staging.
    for file in ["logs/HEAD", "index"] {
       let path = format!("../../.git/{file}");
@@ -40,18 +47,37 @@ fn main() {
          println!("cargo:rerun-if-changed={top}/{entry}");
       }
    }
+   println!("cargo:rerun-if-env-changed=SUNBIRD_VERSION");
+   println!("cargo:rerun-if-env-changed=SUNBIRD_PRERELEASE");
    println!("cargo:rerun-if-env-changed=CINDERCORD_SOURCE_REF");
    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
 
-   let version = git(&[
-      "log",
-      "-1",
-      "--no-show-signature",
-      "--format=%cd-%h",
-      "--date=format-local:%Y.%m.%d.%H%M",
-   ])
-   .filter(|version| !version.is_empty())
-   .unwrap_or_else(|| "0".to_owned());
+   let version = env::var("SUNBIRD_VERSION")
+      .ok()
+      .filter(|version| !version.is_empty())
+      .or_else(|| {
+         git(&[
+            "log",
+            "-1",
+            "--no-show-signature",
+            "--format=%cd-%h",
+            "--date=format-local:%Y.%m.%d.%H%M",
+         ])
+         .filter(|version| !version.is_empty())
+      })
+      .unwrap_or_else(|| "0".to_owned());
+   let version = match env::var("SUNBIRD_PRERELEASE") {
+      Ok(run) if !run.is_empty() => {
+         // The site reads the version back with `[\w.-]+` and the stepping
+         // stone loaders keep a 47-byte slot for it.
+         assert!(
+            run.len() <= 10 && run.bytes().all(|byte| byte.is_ascii_digit()),
+            "SUNBIRD_PRERELEASE must be a run number, not {run:?}"
+         );
+         format!("{version}-pre.{run}")
+      },
+      _ => version,
+   };
    println!("cargo:rustc-env=PHOENIX_VERSION={version}");
 
    let stamp = given_ref()

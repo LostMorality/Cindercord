@@ -57,8 +57,8 @@ pub struct VideoFallbacks {
 ///
 /// Every check of the table loads it into the second argument with its length
 /// in the third, then calls `contains`. Every caller of `contains` passes that
-/// length or the allowlist's 22, so the hook lands on the playback allowlist's
-/// check alone.
+/// length, the allowlist's 22, or a slice it read from memory, so the hook
+/// lands on `(&str, &str)` checks alone.
 pub fn video_fallbacks(ix: &Index<'_>) -> Found<VideoFallbacks> {
    let (table, len) = fallback_table(ix.image)?;
    let len = Val::Imm(len as u64);
@@ -115,9 +115,14 @@ pub fn video_fallbacks(ix: &Index<'_>) -> Found<VideoFallbacks> {
          flat.len()
       ));
    }
-   if let Some(other) = calls.iter().find(|call| {
-      call.len != len && call.len != Val::Imm(ALLOWLIST_LEN)
-   }) {
+   // 2.0.100825 also checks a slice read from memory, whose length is only
+   // known at run time. The detour tells the tables apart by address.
+   let runtime_slice =
+      |call: &Check| !matches!(call.table, Val::Addr(_)) && !matches!(call.len, Val::Imm(_));
+   if let Some(other) = calls
+      .iter()
+      .find(|call| call.len != len && call.len != Val::Imm(ALLOWLIST_LEN) && !runtime_slice(call))
+   {
       return Err(format!(
          "{:#x} calls {contains:#x} with length {:?}, not an allowlist check",
          other.site, other.len
@@ -169,10 +174,12 @@ fn fallback_table(image: &Image<'_>) -> Found<(usize, usize)> {
    one("video fallback table", &tables)
 }
 
-/// A direct call and what its third argument, the length, holds.
+/// A direct call and what its second and third arguments, the table and its
+/// length, hold.
 struct Check {
    site:   usize,
    callee: usize,
+   table:  Val,
    len:    Val,
 }
 
@@ -190,10 +197,12 @@ fn calls_passing<'ix>(
          let Op::Call(callee) = step.op else {
             return;
          };
-         if keep(regs[usize::from(table_arg)]) {
+         let table = regs[usize::from(table_arg)];
+         if keep(table) {
             checks.push(Check {
                site: step.at,
                callee,
+               table,
                len: regs[usize::from(len_arg)],
             });
          }

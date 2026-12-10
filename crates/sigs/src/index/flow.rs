@@ -83,7 +83,8 @@ pub(crate) fn imm_of(value: Value, regs: &Regs) -> Option<u64> {
 
 /// A direct call, or one [`Op`] leaves as [`Op::Other`] since its target
 /// is only in a register or memory.
-pub(crate) const fn calls(step: &Step) -> bool {
+#[must_use]
+pub const fn calls(step: &Step) -> bool {
    match step.native {
       _ if matches!(step.op, Op::Call(_)) => true,
       #[cfg(desktop_locators)]
@@ -97,7 +98,7 @@ pub(crate) const fn calls(step: &Step) -> bool {
 
 /// An indirect jump, a jump table or a tail call through a register, which
 /// [`Op`] leaves as [`Op::Other`].
-const fn jumps_away(step: &Step) -> bool {
+pub(crate) const fn jumps_away(step: &Step) -> bool {
    match step.native {
       #[cfg(desktop_locators)]
       Native::X86(iced_x86::Mnemonic::Jmp) => matches!(step.op, Op::Other),

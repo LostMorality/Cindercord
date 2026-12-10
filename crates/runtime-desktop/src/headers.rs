@@ -27,6 +27,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
+use phoenix_runtime::Decoration;
 use phoenix_sigs::locate::{
    Frame,
    header,
@@ -36,7 +37,7 @@ use crate::{
    accessories::{
       self,
       RenderedAccessory,
-      invalidate_discord_windows,
+      redraw,
    },
    cache::BoundedCache,
    members::{
@@ -428,7 +429,7 @@ fn resolver() -> &'static mpsc::Sender<u64> {
                   .is_ok_and(|mut map| map.replace_at(message_id, revision, author).is_some());
                // Queues the decorations, or redraws with ones already known.
                if stored && HEADERS.lookup(author).is_some() {
-                  invalidate_discord_windows();
+                  redraw();
                }
             }
          });
@@ -436,15 +437,47 @@ fn resolver() -> &'static mpsc::Sender<u64> {
    })
 }
 
-/// What the header decorations drew for `message_id`'s author, queueing what
-/// is unknown.
+/// Messages whose header rendered while `message-header` decorators were on,
+/// so their decorations draw there and not under the content.
+static WITH_HEADER: LazyLock<RwLock<BoundedCache<()>>> =
+   LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_AUTHORS)));
+
+/// Whether anything draws in message headers.
+fn active() -> bool {
+   HEADERS.active() || phoenix_runtime::wasm_decorates(Decoration::MessageHeader)
+}
+
+/// Whether `message_id`'s header rendered, which takes its `message-header`
+/// decorations.
+pub fn has_header(message_id: u64) -> bool {
+   WITH_HEADER
+      .read()
+      .is_ok_and(|seen| seen.contains_key(message_id))
+}
+
+/// What the header decorations drew for `message_id`'s author, then what
+/// `message-header` decorators drew for the message itself, queueing what is
+/// unknown.
 fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
    if message_id < MIN_SNOWFLAKE {
       return Vec::new();
    }
-   author_of(message_id)
-      .and_then(|author| HEADERS.lookup(author))
-      .unwrap_or_default()
+   let mut drawn = if HEADERS.active() {
+      author_of(message_id)
+         .and_then(|author| HEADERS.lookup(author))
+         .unwrap_or_default()
+   } else {
+      Vec::new()
+   };
+   if phoenix_runtime::wasm_decorates(Decoration::MessageHeader) {
+      if !has_header(message_id)
+         && let Ok(mut seen) = WITH_HEADER.write()
+      {
+         seen.insert(message_id, ());
+      }
+      drawn.extend(accessories::header_items(message_id));
+   }
+   drawn
 }
 
 /// The icons the header decorations drew for `message_id`'s author.
@@ -468,11 +501,13 @@ fn drawn(symbols: &Symbols, site: usize, frame: *const u8) -> Vec<RenderedAccess
    drawn_for_message(message_id)
 }
 
+/// Appends `icons` to `node`, each in a `size` px box.
 fn append_icons(
    mut node: *mut c_void,
    svg_new: SvgNewFn,
    push_svg: PushSvgFn,
    svg_color: usize,
+   size: f32,
    icons: Vec<(&'static str, Option<u32>)>,
 ) -> *mut c_void {
    for (path, color) in icons {
@@ -482,7 +517,7 @@ fn append_icons(
       // into its own string, and `push_svg` moves the leaf into the node and
       // returns the node's handle, which may be a fresh clone.
       unsafe {
-         svg_new(leaf, path.as_ptr(), path.len(), ICON_SIZE);
+         svg_new(leaf, path.as_ptr(), path.len(), size);
          if let Some(argb) = color {
             leaf.add(svg_color).cast::<u32>().write_unaligned(1);
             leaf
@@ -550,16 +585,53 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
       return node;
    };
    // SAFETY: forwards `child_node`'s own arguments.
-   let mut node = unsafe { (symbols.child_node)(node, child) };
-   if !HEADERS.active() || node.is_null() || frame.is_null() {
+   let node = unsafe { (symbols.child_node)(node, child) };
+   if !active() || node.is_null() || frame.is_null() {
       return node;
    }
    let Ok(drawn) = std::panic::catch_unwind(|| drawn(symbols, SITE, frame)) else {
       return node;
    };
+   append_drawn(symbols, node, drawn, ICON_SIZE)
+}
+
+/// Appends `drawn` to `node` as the member list's name builder hook does, its
+/// icons in `icon_size` px boxes, or leaves it as it is before the header
+/// hooks are in.
+#[cfg(x86_desktop)]
+pub fn append_to_node(
+   node: *mut c_void,
+   drawn: Vec<RenderedAccessory>,
+   icon_size: f32,
+) -> *mut c_void {
+   SYMBOLS.get().map_or(node, |symbols| {
+      append_drawn(symbols, node, drawn, icon_size)
+   })
+}
+
+/// Appends the decorations' icons to `node` in `icon_size` px boxes, or their
+/// text where they drew none, and returns the node's handle.
+fn append_drawn(
+   symbols: &Symbols,
+   mut node: *mut c_void,
+   drawn: Vec<RenderedAccessory>,
+   icon_size: f32,
+) -> *mut c_void {
    // The name keeps its own gap, so only text right after other text needs one.
+   // SVG leaves keep none, so icons right after any text get a space first.
    let mut after_text = false;
+   let mut first = true;
    for item in drawn {
+      if let Some(fns) = &symbols.text
+         && (first || after_text)
+         && (!item.icons.is_empty() || item.text.is_empty())
+      {
+         node = append_text(node, symbols.child_node, fns, " ", None);
+         if node.is_null() {
+            break;
+         }
+      }
+      first = false;
       node = match &symbols.text {
          Some(fns) if item.icons.is_empty() && !item.text.is_empty() => {
             let text = if after_text {
@@ -577,6 +649,7 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
                symbols.svg_new,
                symbols.push_svg,
                symbols.svg_color,
+               icon_size,
                item
                   .icons
                   .into_iter()
@@ -609,11 +682,12 @@ pub mod arm64 {
 
    use super::{
       ChildNodeFn,
-      HEADERS,
+      ICON_SIZE,
       LEAF_WORDS,
       PushSvgFn,
       SvgNewFn,
       accessories,
+      active,
       append_icons,
       icons_for_message,
       name_tint,
@@ -784,10 +858,29 @@ pub mod arm64 {
             s6, s7,
          )
       };
-      if HEADERS.active() && !ret.is_null() {
+      if active() && !ret.is_null() {
          LAST_NAME_NODE.set(ret as usize);
       }
       ret
+   }
+
+   /// Appends `icons` to `node` in `size` px boxes as the member list's name
+   /// add hook does, or leaves it as it is before the header hooks are in.
+   pub fn append_icons_to(
+      node: *mut c_void,
+      icons: Vec<(&'static str, Option<u32>)>,
+      size: f32,
+   ) -> *mut c_void {
+      SYMBOLS.get().map_or(node, |symbols| {
+         append_icons(
+            node,
+            symbols.svg_new,
+            symbols.push_svg,
+            symbols.svg_color,
+            size,
+            icons,
+         )
+      })
    }
 
    unsafe extern "C" fn child_node_detour(node: *mut c_void, child: *mut c_void) -> *mut c_void {
@@ -801,7 +894,7 @@ pub mod arm64 {
          return node;
       }
       LAST_NAME_NODE.set(0);
-      if !HEADERS.active() || node.is_null() {
+      if !active() || node.is_null() {
          return node;
       }
       let message_id = accessories::current_rendering_message_id();
@@ -813,6 +906,7 @@ pub mod arm64 {
          symbols.svg_new,
          symbols.push_svg,
          symbols.svg_color,
+         ICON_SIZE,
          icons,
       )
    }

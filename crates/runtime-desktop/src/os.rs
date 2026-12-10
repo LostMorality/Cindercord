@@ -15,6 +15,23 @@ pub trait DesktopOs {
    /// state keeps the token a forced update has to carry, 0 when not found.
    fn force_redraw(validation_offset: usize);
 
+   /// Asks every visible GPUI window for a frame, which presents its last
+   /// scene again when it set `needs_present`, for animated native plugins.
+   /// Where views can't be left alone, as on Windows, they re-render too.
+   fn request_frames() {
+      Self::force_redraw(0);
+   }
+
+   /// From inside a window's present: asks for that window's next frame as
+   /// soon as the compositor shows this one, so animated content keeps pace
+   /// with the display rather than with a timer. Only Wayland, where GPUI
+   /// waits on the compositor between frames, needs it.
+   #[cfg_attr(
+      not(all(x86_desktop, target_os = "linux")),
+      expect(dead_code, reason = "only x86 Linux frames chain on Wayland")
+   )]
+   fn frame_again() {}
+
    /// The calling thread's id as the OS and debuggers show it.
    #[cfg_attr(
       not(any(x86_desktop, target_os = "macos", windows)),
@@ -38,6 +55,13 @@ pub trait DesktopOs {
 
    /// Called on the UI thread before a double click reaches plugins.
    fn tap_modifiers() -> phoenix_runtime::TapModifiers;
+
+   /// Whether a visible Discord window has stopped answering, where the OS
+   /// can tell.
+   // ponytail: Windows only; Linux and macOS have no cheap hung-window query.
+   fn hung() -> bool {
+      false
+   }
 }
 
 #[cfg(target_os = "linux")] pub use linux::Linux as Os;
@@ -73,6 +97,7 @@ mod windows {
       fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
       fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
       fn InvalidateRect(hwnd: isize, rect: *const c_void, erase: i32) -> i32;
+      fn IsHungAppWindow(hwnd: isize) -> i32;
    }
 
    #[repr(C)]
@@ -155,6 +180,29 @@ mod windows {
          let state = unsafe { GetAsyncKeyState(if swapped { 0x02 } else { 0x01 }) };
          Some(state < 0)
       }
+
+      fn hung() -> bool {
+         let mut found = (std::process::id(), false);
+         // SAFETY: `hung_window` reads and writes `found` only during this
+         // call.
+         unsafe { EnumWindows(hung_window, (&raw mut found).addr().cast_signed()) };
+         found.1
+      }
+   }
+
+   /// Sets the flag in `lparam`'s `(pid, hung)` when `hwnd` is one of that
+   /// process's visible windows and has stopped answering.
+   unsafe extern "system" fn hung_window(hwnd: isize, lparam: isize) -> i32 {
+      // SAFETY: `lparam` is the `(pid, hung)` `hung` passed.
+      let found = unsafe { &mut *(lparam as *mut (u32, bool)) };
+      let mut pid = 0u32;
+      // SAFETY: Win32 queries on a window handle EnumWindows passed.
+      let hung = unsafe {
+         GetWindowThreadProcessId(hwnd, &raw mut pid);
+         pid == found.0 && IsWindowVisible(hwnd) != 0 && IsHungAppWindow(hwnd) != 0
+      };
+      found.1 |= hung;
+      i32::from(!hung)
    }
 
    /// Posts GPUI's forced update with its validated window token to each of
@@ -208,6 +256,7 @@ mod windows {
 #[cfg(target_os = "linux")]
 mod linux {
    use std::{
+      cell::Cell,
       ffi::{
          CStr,
          c_char,
@@ -273,13 +322,20 @@ mod linux {
    static EPOCH: OnceLock<Instant> = OnceLock::new();
    static FORCE_UNTIL: AtomicU64 = AtomicU64::new(0);
 
+   thread_local! {
+      /// Set by [`DesktopOs::frame_again`] during the frame running on this
+      /// thread.
+      static AGAIN_WANTED: Cell<bool> = const { Cell::new(false) };
+   }
+
    fn now_ms() -> u64 {
       u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
    }
 
    /// Runs on GPUI's main thread for every frame of every window. While a
    /// forced redraw is due it sets the window's `force_render`, which
-   /// re-renders every view, cached ones included.
+   /// re-renders every view, cached ones included. A frame that called
+   /// [`DesktopOs::frame_again`] leaves its window wanting the next one.
    unsafe fn frame_detour(window: *const usize, requested: usize, b: usize, c: usize) -> usize {
       let Some(frame) = FRAME.get() else {
          return 0;
@@ -297,8 +353,18 @@ mod linux {
          ping,
          requested: requested_cell,
       });
+      let outer = AGAIN_WANTED.replace(false);
       // SAFETY: forwards `frame`'s own arguments.
-      unsafe { (frame.orig)(window, requested, b, c) }
+      let result = unsafe { (frame.orig)(window, requested, b, c) };
+      if AGAIN_WANTED.replace(outer) {
+         // SAFETY: `remember` keeps `status` alive, and GPUI only moves it
+         // on this thread, between frames.
+         let status = unsafe { AtomicU8::from_ptr((status + RC_VALUE) as *mut u8) };
+         // In flight means this frame was committed, so the compositor's
+         // frame callback comes and GPUI draws again right then.
+         let _ = status.compare_exchange(IN_FLIGHT, AGAIN, Ordering::AcqRel, Ordering::Acquire);
+      }
+      result
    }
 
    fn remember(window: Window) {
@@ -664,10 +730,14 @@ mod linux {
       }
 
       fn force_redraw(_validation_offset: usize) {
+         FORCE_UNTIL.store(now_ms() + FORCE_MS, Ordering::Release);
+         Self::request_frames();
+      }
+
+      fn request_frames() {
          let Some(frame) = FRAME.get() else {
             return;
          };
-         FORCE_UNTIL.store(now_ms() + FORCE_MS, Ordering::Release);
          let windows = WINDOWS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -675,6 +745,10 @@ mod linux {
          for window in windows {
             request_frame(frame, window);
          }
+      }
+
+      fn frame_again() {
+         AGAIN_WANTED.set(true);
       }
 
       fn current_thread_id() -> u32 {

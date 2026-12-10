@@ -16,10 +16,12 @@ use crate::{
    index::{
       Func,
       Index,
+      Isa,
       Native,
       Op,
       Reg,
       Step,
+      Value,
       flow,
    },
 };
@@ -47,6 +49,7 @@ pub struct MessageRow {
    /// The row's helper, which `func` falls back to when no render is found,
    /// builds the row's own 0x260-byte element in place instead.
    pub any_element: bool,
+   pub redraw:      Option<super::gpui::RenderArgs>,
 }
 
 /// The one caller of every helper formatting `message-content-{id}`. One
@@ -85,23 +88,21 @@ pub fn message_row(ix: &Index<'_>) -> Found<MessageRow> {
       }
    }
    let (id, (rc, value)) = row.ok_or("no message-content helper takes the row")?;
-   let render = common
+   // The render alone loads the visit id template. Build 2383 reaches the
+   // helpers only through a function pointer, and 2.0.3 through a closure
+   // that becomes their one common caller, so that caller is a fallback.
+   let render = ix
+      .literal(b"chat-visit-")
       .one("MessageRow::render")
-      // Build 2383 calls the row's helper through a function pointer, so the
-      // render calls no helper directly. It alone loads the visit id template.
-      .or_else(|err| {
-         ix.literal(b"chat-visit-")
-            .one("MessageRow::render")
-            .map_err(|_| err)
-      });
-   let (func, any_element) = match render {
-      Ok(func) => (func.start, true),
+      .or_else(|err| common.one("MessageRow::render").map_err(|_| err));
+   let (func, any_element, redraw) = match render {
+      Ok(func) => (func.start, true, super::gpui::render_args(ix, &func)),
       // Then only a table of renderers reaches the row's helper.
       Err(err) => {
          let helper = inlined
             .filter(|helper| helper.callers().is_empty() && takes_row(ix, helper, rc))
             .ok_or(err)?;
-         (helper.start, false)
+         (helper.start, false, None)
       },
    };
    Ok(MessageRow {
@@ -111,6 +112,7 @@ pub fn message_row(ix: &Index<'_>) -> Found<MessageRow> {
       value,
       message_id: message.ok_or("no message-content helper takes the message")?,
       any_element,
+      redraw,
    })
 }
 
@@ -170,11 +172,12 @@ fn formatted(ix: &Index<'_>, steps: &[Step], templates: &[usize]) -> Option<usiz
 }
 
 /// `(rc, value)` from a head that loads `row.rc` and takes `value` past the
-/// pointer within six instructions (arm64 ELF builds put an outlined stub's
-/// register moves in between).
+/// pointer within twelve instructions (arm64 ELF builds put an outlined
+/// stub's register moves in between, and Windows arm64 2.0.100825 nine steps
+/// spilling its arguments and setting drop flags).
 fn rc_deref(ix: &Index<'_>, steps: &[Step]) -> Option<(usize, usize)> {
    const HEAD: usize = 64;
-   const NEXT: usize = 6;
+   const NEXT: usize = 12;
    let frame = frame(ix, steps);
    let head = &steps[..steps.len().min(HEAD)];
    head.iter().enumerate().find_map(|(at, step)| {
@@ -248,12 +251,19 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    };
    let loaders = ix.literal(b"\x0fmessage-edited-");
    // Build 2383 reaches the builder only through its dispatch table, like the
-   // render itself.
+   // render itself, and 2.0.3 through a wrapper. The builder's helper loads
+   // the template too, so the builder is the loader no other loader calls.
    let func = if loaders.iter().any(called) {
       loaders.filter(called).one("message body builder")?
    } else {
+      let starts = loaders.iter().map(|func| func.start).collect::<Vec<_>>();
       loaders
-         .filter(|func| func.callers().is_empty())
+         .filter(|func| {
+            func
+               .callers()
+               .iter()
+               .all(|caller| !starts.contains(&caller.start))
+         })
          .one("message body builder")?
    };
    let flat = func.flat_steps();
@@ -279,7 +289,7 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    let mut row_colors = None;
    flow::follow(
       ix.isa,
-      &flat[..flat.len().min(BLOCK)],
+      &without_restores(ix.isa, &flat[..flat.len().min(BLOCK)]),
       config,
       |step, holds| {
          if let Op::Offset { base, offset, .. } = step.op
@@ -298,6 +308,57 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
       message_id,
       row_colors: row_colors.ok_or("message body colors not found")?,
    })
+}
+
+/// `steps` without the loads that put a register back from the slot the
+/// prologue saved it in. macOS 100825 returns early before taking the colors'
+/// address, and its epilogue would otherwise end the copy the body keeps of
+/// an argument in a callee-saved register.
+fn without_restores(isa: Isa, steps: &[Step]) -> Vec<Step> {
+   const PROLOGUE: usize = 16;
+   let sp = isa.sp();
+   let mut saves = Vec::<(Reg, isize)>::new();
+   for step in steps.iter().take(PROLOGUE) {
+      match step.op {
+         Op::Store {
+            value: Value::Reg(reg),
+            base,
+            offset,
+            size: 8,
+         } if base == sp => saves.push((reg, offset)),
+         Op::StorePair {
+            values: [first, second],
+            base,
+            offset,
+            size: 8,
+         } if base == sp => saves.extend([(first, offset), (second, offset + 8)]),
+         _ => {},
+      }
+   }
+   let restores = |step: &Step| {
+      match step.op {
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } => base == sp && saves.contains(&(reg, offset)),
+         Op::LoadPair {
+            regs: [first, second],
+            base,
+            offset,
+            size: 8,
+         } => {
+            base == sp && saves.contains(&(first, offset)) && saves.contains(&(second, offset + 8))
+         },
+         _ => false,
+      }
+   };
+   steps
+      .iter()
+      .filter(|step| !restores(step))
+      .copied()
+      .collect()
 }
 
 /// `serde_json::to_value::<Message>`, which Phoenix runs to store a message,
@@ -344,9 +405,48 @@ pub fn message_json(ix: &Index<'_>) -> Found<MessageJson> {
       })
       .one("Message to_value")?;
    Ok(MessageJson {
-      to_value:   to_value.start,
+      to_value:   entry(ix, &to_value)?,
       drop_value: value_drop(ix, &to_value)?,
    })
+}
+
+/// Where callers enter `serialize`. 100825 serializes with a third argument,
+/// a flag its one wrapper computes from the message before tail-jumping in
+/// with the other two untouched, so that wrapper takes the two arguments
+/// [`MessageJson::to_value`] and [`MessageWriter::serialize`] are called with.
+fn entry(ix: &Index<'_>, serialize: &Func<'_>) -> Found<usize> {
+   const WRAPPER: usize = 0x20;
+   let (Some(first), Some(second), Some(flag)) = (ix.isa.arg(0), ix.isa.arg(1), ix.isa.arg(2))
+   else {
+      return Err("no argument registers".to_owned());
+   };
+   let wrappers = serialize
+      .callers()
+      .filter(|func| {
+         let steps = func.steps();
+         let Some((last, body)) = steps.split_last() else {
+            return false;
+         };
+         let writes = body.iter().fold(0_u32, |mask, step| mask | step.writes);
+         func.size() <= WRAPPER
+            && last.op == Op::Jump(serialize.start)
+            && !body.iter().any(flow::calls)
+            && writes & 1 << flag != 0
+            && writes & (1 << first | 1 << second) == 0
+      })
+      .iter()
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   match wrappers.as_slice() {
+      [] => Ok(serialize.start),
+      [wrapper] => Ok(*wrapper),
+      _ => {
+         Err(format!(
+            "the Message serializer has {} flag wrappers",
+            wrappers.len()
+         ))
+      },
+   }
 }
 
 /// `<Message as Serialize>::serialize` into a `serde_json` writer, and the
@@ -385,7 +485,7 @@ pub fn message_writer(ix: &Index<'_>) -> Found<MessageWriter> {
       return Err(format!("{} Message serializers", found.len()));
    };
    Ok(MessageWriter {
-      serialize,
+      serialize: entry(ix, &ix.func(serialize)?)?,
       dealloc: dealloc(ix).or_else(|err| {
          // Newer macOS builds' string drops don't single it out.
          let gpui = super::gpui::gpui(ix).map_err(|_| err)?;
@@ -474,16 +574,22 @@ fn dealloc(ix: &Index<'_>) -> Found<usize> {
       .map(|run| (run[0], run.len()))
       .collect::<Vec<_>>();
    ranked.sort_unstable_by_key(|&(_, count)| Reverse(count));
-   // 613 against 60 for the runner-up on 2233.
+   // 613 against 60 for the runner-up on 2233, but 53 against 28 on 100825,
+   // where the winner has to free like the host's allocator.
+   let frees = |func: usize| {
+      ix.image
+         .function_bounds(func)
+         .is_some_and(|(start, end)| start == func && super::http::frees(ix, start, end))
+   };
    match ranked[..] {
-      [(dealloc, most), (_, next), ..] if most >= next * 4 => Ok(dealloc),
+      [(dealloc, most), (_, next), ..] if most >= next * 4 || frees(dealloc) => Ok(dealloc),
       _ => Err("__rust_dealloc not found".to_owned()),
    }
 }
 
 /// `drop_in_place::<serde_json::Value>`, which the field serializers
-/// `to_value` calls run on the value a map insert replaces, and its callers on
-/// what it returns.
+/// `to_value` calls (or the ones their wrappers call) run on the value a map
+/// insert replaces, and its callers on what it returns.
 ///
 /// It loads the tag word from its argument, decodes the niche (`word ^ 1 <<
 /// 63` when negative, `5` for an object otherwise), compares it with only `3`
@@ -500,7 +606,18 @@ fn value_drop(ix: &Index<'_>, to_value: &Func<'_>) -> Found<usize> {
    };
    let calls_of = |func: usize| ix.function(func).map_or_default(|func| func.calls());
    let serializers = to_value.calls();
-   let mut near = serializers.iter().copied().flat_map(calls_of).collect::<Vec<usize>>();
+   let fields = serializers
+      .iter()
+      .copied()
+      .flat_map(calls_of)
+      .collect::<Vec<usize>>();
+   // 100825 serializes each field through a wrapper, a level further down.
+   let mut near = fields
+      .iter()
+      .copied()
+      .flat_map(calls_of)
+      .collect::<Vec<usize>>();
+   near.extend(fields);
    near.extend(serializers);
    near.extend(to_value.callers().iter().flat_map(Func::calls));
    near.sort_unstable();

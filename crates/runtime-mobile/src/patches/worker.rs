@@ -87,6 +87,11 @@ pub enum Job {
       text:  String,
       frame: Vec<u8>,
    },
+   /// Appends `text` to the open message box and sends whether one was open.
+   InsertComposer {
+      text:   String,
+      answer: mpsc::SyncSender<bool>,
+   },
    /// Open a plugin's profile tab on `pager`.
    Select {
       pager:        i32,
@@ -295,7 +300,7 @@ pub fn run(job: Job) -> Vec<Op> {
          id,
          title,
          sections,
-      } => patches().open_page(id, &title, sections),
+      } => pages::open_sections(id, &title, sections),
       Job::OpenTree { id, title, root } => pages::open(id, &title, root),
       Job::ReplaceTree { id, root } => patches().replace_tree(id, root),
       Job::TreeEvent { page, event } => {
@@ -320,6 +325,7 @@ pub fn run(job: Job) -> Vec<Op> {
       Job::Suggest => patches().suggested(),
       Job::Pick { input, name } => patches().pick(input, &name),
       Job::Submit { input, text, frame } => commands::submit(input, &text, &frame),
+      Job::InsertComposer { text, answer } => commands::insert_composer(&text, &answer),
       Job::Emoji { input, id, frame } => emoji::pick(input, &id, &frame),
       Job::Sticker { id, frame } => emoji::pick_sticker_press(&id, &frame),
       Job::RefreshPropPatches => patches().refresh_list_patches(),

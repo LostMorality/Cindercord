@@ -1,5 +1,5 @@
-//! Patches to `liblibdiscord_wasm_host.so`, located from anchors so a new build
-//! only needs a re-run while the code keeps its shape.
+//! Patches to the library holding Phoenix's guest, located from anchors so a
+//! new build only needs a re-run while the code keeps its shape.
 
 use std::ops::Range;
 
@@ -9,9 +9,16 @@ use object::{
    ObjectSection,
    elf,
 };
-use phoenix_sigs::file::{
-   ElfFile,
-   Machine,
+use phoenix_sigs::{
+   file::{
+      ElfFile,
+      Machine,
+   },
+   index::{
+      Index,
+      Isa,
+   },
+   locate,
 };
 
 use crate::{
@@ -19,7 +26,24 @@ use crate::{
    bytes::Bytes,
 };
 
-pub const LIBRARY: &str = "liblibdiscord_wasm_host.so";
+/// Where builds keep the guest, newest first. From 358207 it is `libapp.so`,
+/// which `liblibdiscord_wasm_host.so` opens, and only it needs `liblog.so`.
+const LIBRARIES: [&str; 2] = ["libapp.so", "liblibdiscord_wasm_host.so"];
+
+/// The guest library among an APK's entry `names`.
+pub fn library<'a>(names: &(impl Iterator<Item = &'a str> + Clone)) -> Option<&'static str> {
+   LIBRARIES
+      .into_iter()
+      .find(|&library| names.clone().any(|name| lib_dir(name, library).is_some()))
+}
+
+/// The `lib/<abi>/` directory of `name` when it is `library`.
+pub fn lib_dir<'a>(name: &'a str, library: &str) -> Option<&'a str> {
+   name
+      .strip_suffix(library)
+      .filter(|dir| dir.starts_with("lib/") && dir.ends_with('/'))
+}
+
 /// The loader's name inside the APK. It replaces `liblog.so` in the host's
 /// `DT_NEEDED` list, so it must be the same length to fit in `.dynstr`. The
 /// loader itself needs `liblog.so`, which keeps the host's log imports bound.
@@ -137,7 +161,20 @@ fn needed_name(path: &str, data: &[u8]) -> Result<usize, Error> {
    }
 }
 
+/// The evaluator [`locate::mobile::access_evaluator`] finds on arm64 and
+/// Thumb-2, so the patcher and the runtime read the same function. The wasm
+/// build has no x86-64 decoder, so `x86_64` hosts keep the table scan.
 fn access_evaluator(path: &str, data: &[u8], file: &ElfFile<'_>) -> Result<usize, Error> {
+   let isa = match file.machine {
+      Machine::Aarch64 => Isa::Aarch64,
+      Machine::Arm => Isa::Thumb2,
+      Machine::X86_64 => return x86_access_evaluator(path, data, file),
+   };
+   locate::mobile::access_evaluator(&Index::new(&file.image, isa))
+      .map_err(|err| Error::Host(format!("{path}: {err}")))
+}
+
+fn x86_access_evaluator(path: &str, data: &[u8], file: &ElfFile<'_>) -> Result<usize, Error> {
    let image = &file.image;
    let text = text_range(path, data)?;
    let width = image.pointer_width;

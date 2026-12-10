@@ -9,7 +9,8 @@
 //! poll slots are swapped with [`Image::swap_words`].
 //!
 //! Captured session headers stay in memory only and `authorization` is never
-//! logged or persisted.
+//! logged or persisted. Plugin requests go out through the same transport
+//! ([`outgoing`]).
 
 use std::{
    borrow::Cow,
@@ -23,6 +24,7 @@ use std::{
    str,
    sync::{
       Arc,
+      Once,
       OnceLock,
       atomic::{
          AtomicPtr,
@@ -36,6 +38,7 @@ use phoenix_runtime::{
    console::url_encoded,
    discord::{
       AUTHORIZE_TIMEOUT,
+      Account,
       Authorization,
       DiscordError,
       Observed,
@@ -50,17 +53,18 @@ use phoenix_runtime::{
       watch_logged,
       watch_response,
    },
-   fetch::{
-      self,
-      Request,
-      Response,
-   },
+   fetch::Response,
 };
 use phoenix_sigs::locate::http;
 use serde::Deserialize;
 
+mod outgoing;
+
 use crate::{
-   commands,
+   client_commands::{
+      self,
+      Front,
+   },
    modal::{
       self,
       ChoiceOption,
@@ -188,24 +192,38 @@ struct RawBytes {
    data:   AtomicPtr<()>,
 }
 
+/// `http::header::map::Bucket<HeaderValue>`.
 #[repr(C)]
 struct RawHeaderBucket {
-   tag:   u64,
-   _pad0: [u64; 2],
-   value: RawBytes,
-   _sens: u64,
-   name:  RawBytes,
-   _pad1: u64,
+   /// `Option<Links>`, 0 for a name with one value.
+   tag:       u64,
+   links:     [u64; 2],
+   value:     RawBytes,
+   /// `HeaderValue::is_sensitive` in the low byte.
+   sensitive: u64,
+   /// `Custom(Bytes)`, or a null vtable with the `StandardHeader` index as its pointer.
+   name:      RawBytes,
+   /// The `u16` hash.
+   hash:      u64,
 }
 const _: () = assert!(size_of::<RawHeaderBucket>() == 0x68);
 
+/// `http::HeaderMap` in the field order Discord's build uses.
 #[repr(C)]
 struct RawHeaderMap {
-   _head:       [u64; 3],
+   /// `Danger`, 0 while green.
+   danger:      [u64; 3],
    entries_cap: usize,
    entries_ptr: *const RawHeaderBucket,
    entries_len: usize,
-   _tail:       [u64; 6],
+   extra_cap:   usize,
+   extra_ptr:   *const u8,
+   extra_len:   usize,
+   /// `Box<[Pos]>`, each a `u16` index then a `u16` hash.
+   indices_ptr: *const u32,
+   indices_len: usize,
+   /// The `u16` mask.
+   mask:        u64,
 }
 
 #[repr(C)]
@@ -229,10 +247,13 @@ const _: () = assert!(
 
 /// `send`'s request, at the offsets its build keeps the fields at.
 struct HostRequest<'a> {
-   headers: &'a RawHeaderMap,
-   body:    &'a mut RawBody,
-   url:     &'a mut RawVec,
-   method:  &'a RawMethod,
+   headers:   &'a RawHeaderMap,
+   body:      &'a mut RawBody,
+   url:       &'a mut RawVec,
+   method:    &'a RawMethod,
+   /// The body tags of no body and of `Bytes`, which builds number apart.
+   empty_tag: u64,
+   bytes_tag: u64,
 }
 
 impl HostRequest<'_> {
@@ -244,10 +265,12 @@ impl HostRequest<'_> {
       // SAFETY: forwarded from the caller.
       unsafe {
          Self {
-            headers: &*req.cast(),
-            body:    &mut *req.byte_add(layout.body).cast(),
-            url:     &mut *req.byte_add(layout.url).cast(),
-            method:  &*req.byte_add(layout.method).cast(),
+            headers:   &*req.cast(),
+            body:      &mut *req.byte_add(layout.body).cast(),
+            url:       &mut *req.byte_add(layout.url).cast(),
+            method:    &*req.byte_add(layout.method).cast(),
+            empty_tag: layout.empty_tag,
+            bytes_tag: layout.bytes_tag(),
          }
       }
    }
@@ -382,21 +405,23 @@ unsafe extern "C" fn owned_bytes_clone(
    }
 }
 
+/// `size` bytes aligned to `align` from Discord's allocator.
+fn host_alloc(size: usize, align: usize) -> Option<*mut u8> {
+   INSTALLED
+      .get()
+      .and_then(|inst| inst.host_alloc)
+      // SAFETY: the host's own `__rust_alloc(size, align)`.
+      .map(|alloc| unsafe { alloc(size, align) })
+      .or_else(|| crate::gpui::host_alloc(size, align))
+      .filter(|ptr| !ptr.is_null())
+}
+
 /// A copy of `len` bytes at `ptr` in a `Vec` from Discord's allocator, which
 /// frees it.
 fn host_vec(ptr: *const u8, len: usize) -> RawVec {
-   let alloc = || {
-      INSTALLED
-         .get()
-         .and_then(|inst| inst.host_alloc)
-         // SAFETY: the host's own `__rust_alloc(len, 1)`.
-         .map(|alloc| unsafe { alloc(len, 1) })
-         .or_else(|| crate::gpui::host_alloc(len, 1))
-   };
    let dst = (len > 0 && !ptr.is_null())
-      .then(alloc)
-      .flatten()
-      .filter(|dst| !dst.is_null());
+      .then(|| host_alloc(len, 1))
+      .flatten();
    let Some(dst) = dst else {
       return RawVec {
          cap: 0,
@@ -539,6 +564,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    if INSTALLED.set(installed).is_err() {
       return;
    }
+   outgoing::install(ix, &found);
    let detour = match poll {
       None => return,
       Some(Poll::Buffered(_)) => buffered_poll_detour as *const () as usize,
@@ -628,20 +654,9 @@ unsafe fn read_headers(map: &RawHeaderMap) -> Vec<(String, String)> {
       if (bucket.tag & 0xFF) == 2 {
          continue;
       }
-      let name = if bucket.name.vtable.is_null() {
-         let idx = (bucket.name.ptr as usize) & 0xFF;
-         let Some(&std_name) = STANDARD_HEADERS.get(idx) else {
-            continue;
-         };
-         std_name.to_owned()
-      } else {
-         // SAFETY: non-null vtable means `Custom(Bytes)` holding valid ASCII
-         // header name.
-         let bytes = unsafe { read_bytes(&bucket.name) };
-         let Ok(text) = str::from_utf8(bytes) else {
-            continue;
-         };
-         text.to_owned()
+      // SAFETY: forwarded from the caller.
+      let Some(name) = (unsafe { header_name(bucket) }) else {
+         continue;
       };
       // SAFETY: `bucket.value` is a live `HeaderValue` starting with `Bytes`.
       let val_bytes = unsafe { read_bytes(&bucket.value) };
@@ -650,6 +665,23 @@ unsafe fn read_headers(map: &RawHeaderMap) -> Vec<(String, String)> {
       }
    }
    out
+}
+
+/// A bucket's name: a `StandardHeader` index after a null vtable, else `Custom(Bytes)`.
+///
+/// # Safety
+///
+/// `bucket` is in a live `http::HeaderMap`.
+unsafe fn header_name(bucket: &RawHeaderBucket) -> Option<String> {
+   if bucket.name.vtable.is_null() {
+      return STANDARD_HEADERS
+         .get((bucket.name.ptr as usize) & 0xFF)
+         .map(|&name| name.to_owned());
+   }
+   // SAFETY: a custom name is a live `Bytes`.
+   str::from_utf8(unsafe { read_bytes(&bucket.name) })
+      .ok()
+      .map(str::to_owned)
 }
 
 /// The request fields the hooks read.
@@ -671,8 +703,8 @@ unsafe fn fields<'a>(req: *mut c_void, layout: http::RequestLayout) -> Fields<'a
       url:     unsafe { read_str(req.url) }.unwrap_or_default().to_owned(),
       method:  unsafe { read_method(req.method) }.into_owned(),
       headers: unsafe { read_headers(req.headers) },
-      body:    if req.body.tag == 1 {
-         // SAFETY: `tag == 1` is `Body::Bytes(RawBytes)`.
+      body:    if req.body.tag == req.bytes_tag {
+         // SAFETY: the bytes tag is `Body::Bytes(RawBytes)`.
          unsafe { read_bytes(&req.body.bytes) }
       } else {
          &[]
@@ -690,16 +722,18 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFut
       panic::catch_unwind(AssertUnwindSafe(|| {
          // SAFETY: `req` is a live owned `TransportRequest` passed by
          // `libdiscord_http`, laid out as the locator found.
-         let req = unsafe { fields(req, installed.request) };
-         observe(&req.method, &req.url, &req.headers, req.body)
+         let fields = unsafe { fields(req, installed.request) };
+         // SAFETY: as above, and `self_ptr` is the transport sending it.
+         unsafe { outgoing::observe(self_ptr, req, &fields) };
+         observe(&fields.method, &fields.url, &fields.headers, fields.body)
       }))
       .inspect_err(|_| log::error!("discord desktop: send_detour panicked"))
       .ok()
    };
    let action = match observed {
       None => RequestAction::Pass,
-      Some((Observed::Now(action), sent)) => with_sent(action, sent),
       // SAFETY: `req` is the live request `send` was handed to own.
+      Some((Observed::Now(action), sent)) => with_sent(action, sent),
       Some((Observed::Later(later), sent)) => {
          match unsafe { deferred::wrap(self_ptr, req, later, sent) } {
             Ok(future) => return future,
@@ -742,7 +776,7 @@ unsafe fn finish(
                return;
             },
             RequestAction::Replace(new_body) => {
-               if req_ref.body.tag == 1 && !req_ref.body.bytes.vtable.is_null() {
+               if req_ref.body.tag == req_ref.bytes_tag && !req_ref.body.bytes.vtable.is_null() {
                   let old_vtable = req_ref.body.bytes.vtable;
                   let old_ptr = req_ref.body.bytes.ptr;
                   let old_len = req_ref.body.bytes.len;
@@ -750,8 +784,8 @@ unsafe fn finish(
                   // SAFETY: drops the old `Bytes` via its own vtable.
                   unsafe { ((*old_vtable).drop)(old_data, old_ptr, old_len) };
                   req_ref.body.bytes = make_owned_bytes(new_body);
-               } else if req_ref.body.tag == 0 {
-                  req_ref.body.tag = 1;
+               } else if req_ref.body.tag == req_ref.empty_tag {
+                  req_ref.body.tag = req_ref.bytes_tag;
                   req_ref.body.bytes = make_owned_bytes(new_body);
                }
             },
@@ -765,8 +799,7 @@ unsafe fn finish(
                &sent.url,
                &sent.headers,
                sent.body,
-               commands::watch(&sent.method, &sent.url)
-                  .or_else(|| watch_response(&sent.method, &sent.url)),
+               watch_response(&sent.method, &sent.url),
             );
          }
       }))
@@ -1158,8 +1191,13 @@ mod body_stream {
       unsafe { &*wrapped.inner.vtable.cast::<Vtable>() }
    }
 
-   fn drop_chunk(item: &Item) {
+   /// Appends a chunk's bytes to `into` and drops the chunk.
+   fn take_chunk(item: &Item, into: &mut Vec<u8>) {
       let bytes = &item.bytes;
+      if bytes.len > 0 && !bytes.ptr.is_null() {
+         // SAFETY: a chunk's `Bytes` holds `len` bytes at `ptr`.
+         into.extend_from_slice(unsafe { slice::from_raw_parts(bytes.ptr, bytes.len) });
+      }
       // SAFETY: the chunk is ours to drop, once, through its own vtable.
       unsafe { ((*bytes.vtable).drop)(bytes.data.load(Ordering::Relaxed), bytes.ptr, bytes.len) };
    }
@@ -1186,16 +1224,7 @@ mod body_stream {
          // SAFETY: the inner stream is polled with Discord's own context.
          let item = unsafe { (inner_vtable(wrapped).poll_next)(wrapped.inner.data, cx) };
          match item.tag {
-            CHUNK => {
-               let bytes = &item.bytes;
-               if bytes.len > 0 && !bytes.ptr.is_null() {
-                  // SAFETY: a chunk's `Bytes` holds `len` bytes at `ptr`.
-                  wrapped
-                     .body
-                     .extend_from_slice(unsafe { slice::from_raw_parts(bytes.ptr, bytes.len) });
-               }
-               drop_chunk(&item);
-            },
+            CHUNK => take_chunk(&item, &mut wrapped.body),
             END => {
                wrapped.done = true;
                let original = mem::take(&mut wrapped.body);
@@ -1227,6 +1256,37 @@ mod body_stream {
 
    const unsafe fn size_hint(_this: *const c_void) -> (usize, Option<usize>) {
       (0, None)
+   }
+
+   pub enum Next {
+      Pending,
+      Chunk,
+      End,
+      /// The stream's error, the four words its item held, for the caller to drop.
+      Failed([usize; 4]),
+   }
+
+   /// Polls Discord's body `stream` once, appending a chunk to `body`.
+   ///
+   /// # Safety
+   ///
+   /// `stream` is a live boxed `dyn Stream` of Discord's body chunks, polled with `cx` on a
+   /// thread in Discord's runtime.
+   pub unsafe fn poll_inner(stream: RawPinnedFuture, cx: *mut c_void, body: &mut Vec<u8>) -> Next {
+      // SAFETY: Discord's own body stream, whose vtable has this layout.
+      let vtable = unsafe { &*stream.vtable.cast::<Vtable>() };
+      // SAFETY: forwarded from the caller.
+      let item = unsafe { (vtable.poll_next)(stream.data, cx) };
+      match item.tag {
+         CHUNK => {
+            take_chunk(&item, body);
+            Next::Chunk
+         },
+         END => Next::End,
+         PENDING => Next::Pending,
+         // SAFETY: an error item keeps its error where a chunk keeps its `Bytes`.
+         _ => Next::Failed(unsafe { ptr::from_ref(&item.bytes).cast::<[usize; 4]>().read() }),
+      }
    }
 
    unsafe fn drop(this: *mut c_void) {
@@ -1308,8 +1368,8 @@ unsafe fn replace_host_vec(
 // High-level session capture, hook dispatch & `phoenix.discord.*` transport
 // ---------------------------------------------------------------------------
 
-/// Points a canceled message send or edit at a path Discord answers with 404,
-/// without its body, so Discord marks the message failed. The network error
+/// Points a canceled message send or edit at a local 404, without its body, so
+/// Discord marks the message failed. The network error
 /// an empty URL gives makes Discord retry the message for about 45 s instead,
 /// holding every later send and edit behind it.
 fn fail_message(req: &mut HostRequest<'_>) -> bool {
@@ -1319,23 +1379,103 @@ fn fail_message(req: &mut HostRequest<'_>) -> bool {
    }) else {
       return false;
    };
-   let Some(path) = api_path(url).filter(|path| writes_message(&method, path)) else {
+   api_path(url).is_some_and(|path| writes_message(&method, path)) && redirect_to_missing(req)
+}
+
+/// Points an API request at [`missing`]'s local 404, without its body, so no
+/// request reaches Discord. False when the listener is down or the URL's
+/// buffer is too small, and the request is left as it was.
+fn redirect_to_missing(req: &mut HostRequest<'_>) -> bool {
+   let Some(failed) = missing::url() else {
       return false;
    };
-   let failed = [&url.as_bytes()[..url.len() - path.len()], b"/0"].concat();
    if failed.len() > req.url.cap || req.url.ptr.is_null() {
       return false;
    }
-   // SAFETY: the URL's buffer holds `cap` bytes, and `url` is no longer read.
+   // SAFETY: the URL's buffer holds `cap` bytes, and the old URL is no longer
+   // read.
    unsafe { ptr::copy_nonoverlapping(failed.as_ptr(), req.url.ptr, failed.len()) };
    req.url.len = failed.len();
-   if req.body.tag == 1 && !req.body.bytes.vtable.is_null() {
+   if req.body.tag == req.bytes_tag && !req.body.bytes.vtable.is_null() {
       let body = &req.body.bytes;
       // SAFETY: drops the body's `Bytes` via its own vtable, once.
       unsafe { ((*body.vtable).drop)(body.data.load(Ordering::Relaxed), body.ptr, body.len) };
-      req.body.tag = 0;
+      req.body.tag = req.empty_tag;
    }
    true
+}
+
+/// A loopback listener that answers every request the way Discord's API answers
+/// an unknown path, so a request Sunbird answers itself still gets a response
+/// from Discord's transport without leaving the machine. Requests carry the
+/// session's `authorization` header, so they are read only to find their end
+/// and never kept.
+mod missing {
+   use std::{
+      io::{
+         Read,
+         Write,
+      },
+      net::{
+         Ipv4Addr,
+         TcpListener,
+         TcpStream,
+      },
+      sync::OnceLock,
+      thread,
+      time::Duration,
+   };
+
+   const ANSWER: &[u8] = b"HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\
+      content-length: 40\r\nconnection: close\r\n\r\n{\"message\": \"404: Not Found\", \"code\": 0}";
+   /// Discord's request heads run a few KB, and a redirected request has no
+   /// body.
+   const MAX_HEAD: usize = 64 * 1024;
+   const WAIT: Duration = Duration::from_secs(2);
+
+   /// `http://127.0.0.1:<port>/0`, once the listener is up.
+   pub fn url() -> Option<&'static str> {
+      static URL: OnceLock<Option<String>> = OnceLock::new();
+      URL.get_or_init(|| {
+         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .inspect_err(|err| log::error!("commands: no local 404 listener: {err}"))
+            .ok()?;
+         let port = listener.local_addr().ok()?.port();
+         thread::Builder::new()
+            .name("sunbird-404".to_owned())
+            .spawn(move || {
+               // ponytail: one connection at a time, each bounded by WAIT;
+               // Discord sends these only for dropped messages.
+               for stream in listener.incoming().flatten() {
+                  answer(stream);
+               }
+            })
+            .inspect_err(|err| log::error!("commands: no local 404 listener: {err}"))
+            .ok()?;
+         Some(format!("http://127.0.0.1:{port}/0"))
+      })
+      .as_deref()
+   }
+
+   fn answer(mut stream: TcpStream) {
+      let _ = stream.set_read_timeout(Some(WAIT));
+      let _ = stream.set_write_timeout(Some(WAIT));
+      // Reading the whole head first keeps the close from resetting the
+      // connection before the client reads the answer.
+      let mut head = Vec::new();
+      let mut chunk = [0; 4096];
+      while !head.windows(4).any(|end| end == b"\r\n\r\n") && head.len() < MAX_HEAD {
+         match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(read) => head.extend_from_slice(&chunk[..read]),
+         }
+      }
+      drop(head);
+      let _ = stream.write_all(ANSWER);
+      let _ = stream.shutdown(std::net::Shutdown::Write);
+      // Waits for the client to close, so the close never resets the answer.
+      let _ = stream.read(&mut chunk);
+   }
 }
 
 /// Whether `method path` sends or edits a message, which Discord sends one
@@ -1372,17 +1512,16 @@ fn observe(
    headers: &[(String, String)],
    body: &[u8],
 ) -> (Observed, Option<Vec<u8>>) {
+   // The account switched to starts sending requests at once, whatever page
+   // it opens on.
+   phoenix_runtime::account::nudge();
    let path = api_path(url);
-   if let Some(action) = path.and_then(|path| commands::intercept(method, path, body)) {
-      return (Observed::Now(action), None);
-   }
    let channel = path
       .filter(|_| method.eq_ignore_ascii_case("POST"))
       .and_then(send_channel_id);
    let sent = channel.map_or(RequestAction::Pass, |channel| {
-      phoenix_runtime::engine().map_or(RequestAction::Pass, |engine| {
-         crate::js::ui::intercept_send_body(&engine, channel, body)
-      })
+      let engine = phoenix_runtime::engine();
+      crate::js::ui::intercept_send_body(engine.as_deref(), channel, body)
    });
    let sent = match sent {
       RequestAction::Pass => None,
@@ -1403,26 +1542,59 @@ fn with_sent(action: RequestAction, sent: Option<Vec<u8>>) -> RequestAction {
    }
 }
 
+/// The URL and headers of a plugin's request to `path`, with the session of
+/// the account in front.
+fn front_session(
+   path: &str,
+   headers: Vec<(String, String)>,
+) -> Result<(String, Vec<(String, String)>), DiscordError> {
+   // Discord's own record of the account switched to last, the one plugins
+   // are told is in front, so a request never goes out as another account
+   // than the last switch named. Asking the client is left for when it names
+   // none.
+   let front = phoenix_runtime::state()
+      .and_then(|state| phoenix_runtime::store::main_account(&state.files_dir()))
+      .map_or_else(client_commands::front, Front::User);
+   let front = match front {
+      Front::User(_) if !client_commands::clients_kept() => {
+         Front::Unknown("neither Client::new nor the chat bar's client is hooked")
+      },
+      front => front,
+   };
+   // What the account's own clients sign in with, compared with each session
+   // Discord's requests carried and dropped when this returns.
+   let held = match &front {
+      Front::User(user) => client_commands::credentials_of(user),
+      Front::NotReady | Front::Unknown(_) => Vec::new(),
+   };
+   let holds = |credential: &str| {
+      held
+         .iter()
+         .any(|own| own.as_slice() == credential.as_bytes())
+   };
+   let account = match &front {
+      Front::User(_) => Account::Holding(&holds),
+      Front::NotReady => return Err(DiscordError::NoSession),
+      Front::Unknown(why) => {
+         static TOLD: Once = Once::new();
+         TOLD.call_once(|| {
+            log::warn!("discord desktop: {why}, so plugin requests use the latest session");
+         });
+         Account::Latest
+      },
+   };
+   session_request(account, path, headers)
+}
+
+/// Sends `method path` as the account in front, through Discord's API transport.
 pub fn send(
    method: &str,
    path: &str,
    headers: Vec<(String, String)>,
    body: Vec<u8>,
 ) -> Result<Response, DiscordError> {
-   let (url, merged) = session_request(path, headers)?;
-   let request = Request {
-      url,
-      method: method.to_owned(),
-      headers: merged,
-      body: (!body.is_empty()).then_some(body),
-      follow_redirects: true,
-   };
-   fetch::send(&request).map_err(|err| {
-      DiscordError::Network {
-         path:    path.to_owned(),
-         message: err.to_string(),
-      }
-   })
+   let (url, merged) = front_session(path, headers)?;
+   outgoing::send(method, &url, merged, body)
 }
 
 /// The app an authorize GET describes.

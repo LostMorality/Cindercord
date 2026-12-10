@@ -20,6 +20,10 @@ use std::{
          Ordering,
       },
    },
+   time::{
+      Duration,
+      Instant,
+   },
 };
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::{
@@ -119,8 +123,21 @@ pub fn call_handler_through(handler: usize, trampoline: usize) {
 /// Events plugins fed Phoenix from outside a hook. They run on the store
 /// thread ahead of the next event Phoenix handles, since only a handler call
 /// carries the store.
-static QUEUE: Mutex<Vec<(EventId, String)>> = Mutex::new(Vec::new());
+static QUEUE: Mutex<Vec<Queued>> = Mutex::new(Vec::new());
 static QUEUED: AtomicBool = AtomicBool::new(false);
+/// How long a queued event waits for each signed-in account's store. Desktop
+/// keeps one store and one gateway per account, and nothing here tells which
+/// account an event was meant for, so every store that handles an event in
+/// that time gets it once, and stores without its channel or message ignore it.
+const QUEUE_TTL: Duration = Duration::from_secs(60);
+
+struct Queued {
+   event: EventId,
+   data:  String,
+   at:    Instant,
+   /// The stores it already ran on.
+   done:  Vec<usize>,
+}
 
 // identify (2) and resume (6) carry session creds, never expose them to plugins
 pub const BLOCKED_SEND_OPS: [u32; 2] = [2, 6];
@@ -371,8 +388,9 @@ pub fn original_handler(name: &str) -> Option<usize> {
    Some(gateway.registry.entry(id).handler)
 }
 
-/// Runs `MESSAGE_DELETE`'s JS `before` hooks for a same-client optimistic
-/// delete. Returns `true` when a plugin requested dropping the deletion.
+/// Runs `MESSAGE_DELETE`'s `before` hooks, from either plugin engine, for a
+/// same-client optimistic delete. Returns `true` when a plugin requested
+/// dropping the deletion.
 pub fn check_optimistic_delete(channel_id: u64, message_id: u64) -> bool {
    let Some(gateway) = GATEWAY.get() else {
       return false;
@@ -380,7 +398,8 @@ pub fn check_optimistic_delete(channel_id: u64, message_id: u64) -> bool {
    let Some(id) = gateway.registry.id("MESSAGE_DELETE") else {
       return false;
    };
-   if gateway.hooked[id.index()].load(Ordering::Acquire) == 0 || IN_JS.get() {
+   let owners = gateway.owners(id);
+   if owners == 0 || IN_JS.get() {
       return false;
    }
    let Some(state) = STATE.get() else {
@@ -388,8 +407,8 @@ pub fn check_optimistic_delete(channel_id: u64, message_id: u64) -> bool {
    };
    let json = format!("{{\"id\":\"{message_id}\",\"channel_id\":\"{channel_id}\"}}");
    matches!(
-      run_js(state, |engine| engine.before(id, "MESSAGE_DELETE", &json)),
-      Some(Before::Drop)
+      before_all(state, owners, id, "MESSAGE_DELETE", &json).0,
+      Before::Drop
    )
 }
 
@@ -399,12 +418,13 @@ pub fn check_optimistic_delete(channel_id: u64, message_id: u64) -> bool {
 /// Its `after` hooks run before Phoenix applies it, and it cannot be dropped.
 pub fn intercept(event: EventId, data: &str) -> Option<String> {
    let gateway = GATEWAY.get()?;
-   if gateway.hooked[event.index()].load(Ordering::Acquire) == 0 || IN_JS.get() {
+   let owners = gateway.owners(event);
+   if owners == 0 || IN_JS.get() {
       return None;
    }
    let state = STATE.get()?;
    let name = &gateway.registry.entry(event).name;
-   let (before, parsed) = before_all(state, event, name, data);
+   let (before, parsed) = before_all(state, owners, event, name, data);
    let replaced = match before {
       Before::Keep => None,
       Before::Drop => {
@@ -414,7 +434,7 @@ pub fn intercept(event: EventId, data: &str) -> Option<String> {
       Before::Replace(json) => Some(json),
    };
    let applied = replaced.as_deref().unwrap_or(data);
-   after_all(state, event, name, applied, true, parsed);
+   after_all(state, owners, event, name, applied, true, parsed);
    replaced
 }
 
@@ -426,18 +446,37 @@ pub fn listened(event: EventId) -> bool {
 }
 
 /// Runs `data` through Phoenix's own handler for `event` ahead of the next
-/// event Phoenix handles.
+/// event Phoenix handles, once in each signed-in account's store.
 pub fn enqueue(event: EventId, data: String) {
    QUEUE
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .push((event, data));
+      .push(Queued {
+         event,
+         data,
+         at: Instant::now(),
+         done: Vec::new(),
+      });
    QUEUED.store(true, Ordering::Release);
 }
 
+/// Runs what `store` has not had yet of the queue.
 fn flush(gateway: &Gateway, store: *mut c_void, ctx: *mut c_void, rest: [u64; REST_WORDS]) {
-   let queued = std::mem::take(&mut *QUEUE.lock().unwrap_or_else(PoisonError::into_inner));
-   for (event, data) in queued {
+   let due = {
+      let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
+      queue.retain(|queued| queued.at.elapsed() < QUEUE_TTL);
+      // Under the lock, so an enqueue racing this always leaves it set.
+      QUEUED.store(!queue.is_empty(), Ordering::Release);
+      queue
+         .iter_mut()
+         .filter(|queued| !queued.done.contains(&store.addr()))
+         .map(|queued| {
+            queued.done.push(store.addr());
+            (queued.event, queued.data.clone())
+         })
+         .collect::<Vec<_>>()
+   };
+   for (event, data) in due {
       let name = &gateway.registry.entry(event).name;
       let synthetic = GatewayEvent {
          name: RawStr {
@@ -467,6 +506,20 @@ pub enum Owner {
    Wasm = 2,
 }
 
+impl Owner {
+   /// Whether `owners`, an event's hooked bits, include this engine.
+   const fn among(self, owners: u8) -> bool {
+      owners & self as u8 != 0
+   }
+}
+
+impl Gateway {
+   /// Which engines hook `event`, as [`Owner`] bits.
+   fn owners(&self, event: EventId) -> u8 {
+      self.hooked[event.index()].load(Ordering::Acquire)
+   }
+}
+
 /// Routes `event` through `owner`'s plugins.
 pub fn install(event: EventId, owner: Owner) {
    let gateway = GATEWAY
@@ -488,23 +541,51 @@ pub fn uninstall(event: EventId, owner: Owner) {
    }
 }
 
-/// Runs both engines' before-hooks on `data`: the JS plugins first, then the
-/// wasm ones on what the JS plugins left. Returns the wasm hooks' tree of the
-/// text the event goes on with, when they parsed it.
-fn before_all(state: &State, id: EventId, name: &str, data: &str) -> (Before, Option<Parsed>) {
-   let js = run_js(state, |engine| engine.before(id, name, data)).unwrap_or(Before::Keep);
-   wasm_before(id, name, data, js)
+/// Whether the JS engine runs for an event hooked by `owners`. Promise jobs
+/// a drain ran out of budget for wait for the next entry, so they still get
+/// one.
+fn runs_js(owners: u8) -> bool {
+   Owner::Js.among(owners) || crate::js::jobs_left()
 }
 
-fn wasm_before(id: EventId, name: &str, data: &str, js: Before) -> (Before, Option<Parsed>) {
+/// Runs the before-hooks of each engine in `owners` on `data`: the JS plugins
+/// first, then the wasm ones on what the JS plugins left. Returns the wasm
+/// hooks' tree of the text the event goes on with, when they parsed it.
+fn before_all(
+   state: &State,
+   owners: u8,
+   id: EventId,
+   name: &str,
+   data: &str,
+) -> (Before, Option<Parsed>) {
+   let js = if runs_js(owners) {
+      run_js(state, |engine| engine.before(id, name, data)).unwrap_or(Before::Keep)
+   } else {
+      Before::Keep
+   };
+   wasm_before(Owner::Wasm.among(owners), id, name, data, js)
+}
+
+fn wasm_before(
+   wasm: bool,
+   id: EventId,
+   name: &str,
+   data: &str,
+   js: Before,
+) -> (Before, Option<Parsed>) {
    let js = match js {
       Before::Drop => return (Before::Drop, None),
       Before::Keep => None,
       Before::Replace(json) => Some(json),
    };
-   IN_JS.set(true);
-   let rewritten = crate::wasm::imports::before(id, name, js.as_deref().unwrap_or(data));
-   IN_JS.set(false);
+   let rewritten = if wasm {
+      IN_JS.set(true);
+      let rewritten = crate::wasm::imports::before(id, name, js.as_deref().unwrap_or(data));
+      IN_JS.set(false);
+      rewritten
+   } else {
+      Rewritten::Kept(None)
+   };
    let (json, parsed) = match rewritten {
       Rewritten::Dropped => return (Before::Drop, None),
       Rewritten::Kept(parsed) => (js, parsed),
@@ -517,9 +598,19 @@ fn wasm_before(id: EventId, name: &str, data: &str, js: Before) -> (Before, Opti
 }
 
 
-fn after_all(state: &State, id: EventId, name: &str, data: &str, ok: bool, parsed: Option<Parsed>) {
-   run_js(state, |engine| engine.after(id, name, data, ok));
-   {
+fn after_all(
+   state: &State,
+   owners: u8,
+   id: EventId,
+   name: &str,
+   data: &str,
+   ok: bool,
+   parsed: Option<Parsed>,
+) {
+   if runs_js(owners) {
+      run_js(state, |engine| engine.after(id, name, data, ok));
+   }
+   if Owner::Wasm.among(owners) {
       IN_JS.set(true);
       crate::wasm::imports::after(id, name, data, parsed);
       IN_JS.set(false);
@@ -565,7 +656,7 @@ unsafe fn run_detour(
    if let Some(platform) = crate::platform() {
       platform.gateway(store);
    }
-   if QUEUED.swap(false, Ordering::AcqRel) {
+   if QUEUED.load(Ordering::Acquire) {
       flush(gateway, store, ctx, event.rest);
    }
    // SAFETY: name is a borrowed string that outlives the call.
@@ -591,8 +682,8 @@ unsafe fn run_detour(
    // SAFETY: forwarded to the hooked handler unchanged or with replaced data.
    let call = |event: &GatewayEvent| unsafe { original(store, event, ctx) };
 
-   let listened = gateway.hooked[id.index()].load(Ordering::Acquire) != 0;
-   let (true, Some(state), false) = (listened, STATE.get(), IN_JS.get()) else {
+   let owners = gateway.owners(id);
+   let (true, Some(state), false) = (owners != 0, STATE.get(), IN_JS.get()) else {
       return call(event);
    };
    let Some(data) = data() else {
@@ -604,7 +695,7 @@ unsafe fn run_detour(
       rest: event.rest,
    }));
    let original_data = data;
-   let (before, parsed) = before_all(state, id, name, data);
+   let (before, parsed) = before_all(state, owners, id, name, data);
    let (result, data) = match &before {
       Before::Drop => {
          #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -629,7 +720,7 @@ unsafe fn run_detour(
    if let (Before::Replace(json), "MESSAGE_CREATE" | "MESSAGE_UPDATE") = (&before, name) {
       remember_original(original_data, json);
    }
-   after_all(state, id, name, data, result.is(gateway.ok), parsed);
+   after_all(state, owners, id, name, data, result.is(gateway.ok), parsed);
    HANDLING.set(None);
    result
 }

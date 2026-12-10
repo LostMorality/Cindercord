@@ -10,6 +10,7 @@
 !AGENTS.md
 !Cargo.lock
 !Cargo.toml
+!CONTRIBUTING.md
 !README.md
 !LICENSE
 !NOTICE
@@ -42,6 +43,8 @@
 !crates/*/src/
 !crates/*/src/**/
 !crates/*/src/**/*.rs
+!crates/inject/testdata/
+!crates/inject/testdata/*.bin
 !crates/runtime/phoenix.d.ts
 !crates/runtime/assets/
 !crates/runtime/assets/equicord/
@@ -73,6 +76,7 @@
 
 !nix/
 !nix/*.nix
+!nix/*.nu
 
 !plugins/
 !plugins/*/
@@ -84,6 +88,7 @@
 !plugins/*/manifest.ts
 !plugins/*/src/
 !plugins/*/src/**/
+!plugins/*/src/**/*.png
 !plugins/*/src/**/*.rs
 !plugins/*/src/**/*.ts
 !plugins/tsconfig.json
@@ -96,6 +101,7 @@
 
 !web/
 !web/discord.json
+!web/external.json
 !web/tools/
 !web/tools/*.ts
 !web/plugins/

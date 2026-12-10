@@ -6,7 +6,9 @@
 pub mod aliases;
 pub mod color;
 pub mod css;
+pub mod import;
 pub mod manifest;
+pub mod params;
 pub mod spec;
 pub mod store;
 
@@ -20,6 +22,11 @@ pub use css::{
    ThemeMode,
 };
 pub use manifest::ThemeManifest;
+pub use params::{
+   Param,
+   ParamKind,
+   Picked,
+};
 pub use spec::{
    ResolvedPalette,
    ThemeSpec,

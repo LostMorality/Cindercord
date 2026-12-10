@@ -71,6 +71,11 @@ pub struct ManaTheme {
    /// Post-`set_global` sync helper (`fn(&mut gpui::App)`) that rebuilds
    /// Discord's GPUI component `Theme` global from the installed `ManaTheme`.
    pub sync_theme:    usize,
+   /// `fn(index: usize, theme: ManaTheme, cx: &mut App)`, storing a window's
+   /// own theme in that pool. Discord's theme setters call it instead of
+   /// `set_global` while the window drawing has a slot, which on Windows the
+   /// main window has from its first frame.
+   pub pool_set:      Option<usize>,
    /// `core::ptr::drop_in_place::<ManaTheme>` from the `dyn Any` vtable.
    pub drop_in_place: usize,
    /// `size_of::<ManaTheme>()` read from the `dyn Any` vtable.
@@ -86,23 +91,49 @@ pub struct ManaTheme {
 /// Locates `ManaTheme` global hooks, `SemanticColors::get_mut`, and the
 /// `ManaTheme` / `SemanticColors` layout.
 pub fn mana_theme(ix: &Index<'_>) -> Found<ManaTheme> {
-   let global = locate_global(ix)?;
+   let globals = locate_global(ix);
+   let starts = globals.iter().map(|func| func.start).collect::<Vec<_>>();
+   if let [global] = globals[..] {
+      return from_global(ix, global, &starts);
+   }
+   // Some builds also inline the panic into functions that read the global
+   // without going through `App::global`.
+   let found = globals
+      .iter()
+      .filter_map(|&global| from_global(ix, global, &starts).ok())
+      .collect::<Vec<_>>();
+   match <[ManaTheme; 1]>::try_from(found) {
+      Ok([theme]) => Ok(theme),
+      Err(found) => {
+         Err(format!(
+            "App::global::<ManaTheme> matched {} times, {} decode",
+            globals.len(),
+            found.len()
+         ))
+      },
+   }
+}
+
+/// `readers` are every function loading the type name, `global` among them.
+fn from_global(ix: &Index<'_>, global: Func<'_>, readers: &[usize]) -> Found<ManaTheme> {
    let type_ids = candidate_type_ids(ix, global);
    if type_ids.is_empty() {
       return Err(format!("ManaTheme TypeId not found in {global:?}"));
    }
    let (set_global, drop_in_place, size) = locate_set_global(ix, &type_ids)?;
    let sync_theme = locate_sync_theme(ix, set_global)?;
-   let sync_pool = locate_sync_pool(ix, set_global, sync_theme, global.start)?;
+   let sync_pool = locate_sync_pool(ix, set_global, sync_theme, readers)?;
    let get_mut = locate_get_mut(ix)?;
    let colors_size = decode_colors_size(ix, get_mut)?;
    let (theme_ref, colors_ref, pre_filter) = decode_drop_layout(ix, drop_in_place, size)?;
-   let (base_theme, arc_theme_colors, arc_colors_data, gradient_tag, gradient_none) =
+   let ((base_theme, arc_theme_colors, arc_colors_data, gradient_tag, gradient_none), eqs) =
       decode_eq_layout(ix, global, size)?;
+   let pool_set = locate_pool_set(ix, set_global, sync_pool, &eqs).ok();
    Ok(ManaTheme {
       set_global,
       sync_pool,
       sync_theme,
+      pool_set,
       drop_in_place,
       size,
       get_mut,
@@ -120,9 +151,9 @@ pub fn mana_theme(ix: &Index<'_>) -> Found<ManaTheme> {
    })
 }
 
-/// The unique function that loads the exact `"mana_gpui::theme::ManaTheme"`
-/// string address (used in `App::global`'s missing-global panic message).
-fn locate_global<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+/// The functions that load the exact `"mana_gpui::theme::ManaTheme"` string
+/// address (used in `App::global`'s missing-global panic message).
+fn locate_global<'ix>(ix: &'ix Index<'ix>) -> Vec<Func<'ix>> {
    const TYPE_NAME: &[u8] = b"mana_gpui::theme::ManaTheme";
 
    let mut candidates = Vec::new();
@@ -131,7 +162,7 @@ fn locate_global<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    }
    candidates.sort_unstable_by_key(|func| func.start);
    candidates.dedup_by_key(|func| func.start);
-   one("App::global::<ManaTheme>", &candidates)
+   candidates
 }
 
 /// Where `App::global::<ManaTheme>` reads `TypeId::of::<ManaTheme>()` from.
@@ -598,7 +629,7 @@ fn locate_sync_pool(
    ix: &Index<'_>,
    set_global: usize,
    sync_theme: usize,
-   global: usize,
+   readers: &[usize],
 ) -> Found<usize> {
    let func = ix.func(set_global)?;
    let mut candidates = Vec::new();
@@ -607,8 +638,11 @@ fn locate_sync_pool(
       for (idx, pair) in calls.windows(2).enumerate() {
          if pair[0] == set_global && pair[1] == sync_theme {
             for &callee in calls[idx + 2..].iter().take(3) {
-               if let Ok(cf) = ix.func(callee)
-                  && cf.calls().contains(&global)
+               // Later builds inline `App::global` into the pool sync.
+               if readers.contains(&callee)
+                  || ix
+                     .func(callee)
+                     .is_ok_and(|cf| cf.calls().iter().any(|call| readers.contains(call)))
                {
                   candidates.push(callee);
                }
@@ -619,6 +653,33 @@ fn locate_sync_pool(
    candidates.sort_unstable();
    candidates.dedup();
    one("ManaTheme sync_pool", &candidates)
+}
+
+/// Locates the window pool's setter: of the callees of `set_global`'s callers
+/// that also sync the pool, the one besides `sync_pool` that compares themes
+/// with `ManaTheme::eq` (`eqs`), which it does to skip storing an unchanged
+/// theme.
+fn locate_pool_set(
+   ix: &Index<'_>,
+   set_global: usize,
+   sync_pool: usize,
+   eqs: &[usize],
+) -> Found<usize> {
+   let func = ix.func(set_global)?;
+   let mut callees = Vec::new();
+   for caller in func.callers() {
+      let calls = caller.calls();
+      if calls.contains(&sync_pool) {
+         callees.extend(calls.into_iter().filter(|&callee| callee != sync_pool));
+      }
+   }
+   callees.sort_unstable();
+   callees.dedup();
+   callees.retain(|&callee| {
+      ix.func(callee)
+         .is_ok_and(|cf| cf.calls().iter().any(|call| eqs.contains(call)))
+   });
+   one("ManaTheme pool_set", &callees)
 }
 
 /// Decodes `(arc_colors_data, arc_theme_colors)` from the tag-2 / tag-1 branch
@@ -759,13 +820,16 @@ fn find_gradient_tag(
    })
 }
 
-/// Decodes `(base_theme, arc_theme_colors, arc_colors_data, gradient_tag, gradient_none)`
-/// from `PartialEq::eq::<ManaTheme>`, called by GPUI's `ManaTheme` global observers.
+/// `(base_theme, arc_theme_colors, arc_colors_data, gradient_tag, gradient_none)`.
+type EqLayout = (usize, usize, usize, usize, u8);
+
+/// Decodes the [`EqLayout`] from `PartialEq::eq::<ManaTheme>`, called by
+/// GPUI's `ManaTheme` global observers, with every function it decodes from.
 fn decode_eq_layout(
    ix: &Index<'_>,
    global: Func<'_>,
    size: usize,
-) -> Found<(usize, usize, usize, usize, u8)> {
+) -> Found<(EqLayout, Vec<usize>)> {
    let arg0 = ix
       .isa
       .arg(0)
@@ -821,17 +885,25 @@ fn decode_eq_layout(
          continue;
       };
       decoded.push((
-         base_theme,
-         arc_theme_colors,
-         arc_colors_data,
-         gradient_tag,
-         gradient_none,
+         (
+            base_theme,
+            arc_theme_colors,
+            arc_colors_data,
+            gradient_tag,
+            gradient_none,
+         ),
+         callee,
       ));
    }
 
-   decoded.sort_unstable();
-   decoded.dedup();
-   one("ManaTheme::eq layout", &decoded)
+   let eqs = decoded.iter().map(|&(_, eq)| eq).collect();
+   let mut layouts = decoded
+      .into_iter()
+      .map(|(layout, _)| layout)
+      .collect::<Vec<_>>();
+   layouts.sort_unstable();
+   layouts.dedup();
+   Ok((one("ManaTheme::eq layout", &layouts)?, eqs))
 }
 
 /// Renderer draw entrypoint and `Scene::quads` `Vec` offset for cross-platform

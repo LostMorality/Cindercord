@@ -1,5 +1,6 @@
 pub mod background;
 pub mod build;
+pub mod commands;
 #[cfg(test)]
 mod equicord_check;
 mod fail;
@@ -33,6 +34,7 @@ use std::{
    sync::{
       Arc,
       atomic::{
+         AtomicBool,
          AtomicU64,
          Ordering,
       },
@@ -124,6 +126,16 @@ const HEAP_LIMIT: usize = 128 << 20;
 /// Drains in a row that may run out of budget before [`Engine::starve`] runs.
 const OVERRUNS: u32 = 3;
 
+/// Whether a drain ran out of budget with promise jobs still queued.
+static JOBS_LEFT: AtomicBool = AtomicBool::new(false);
+
+/// Whether promise jobs wait for the next entry into the engine, which any
+/// gateway event then makes even when no JS plugin hooks it.
+#[must_use]
+pub fn jobs_left() -> bool {
+   JOBS_LEFT.load(Ordering::Acquire)
+}
+
 const SEEN_URLS: usize = 32_768;
 
 /// The exact URLs Discord's own payloads carried. Anyone can post a link, so a
@@ -131,21 +143,21 @@ const SEEN_URLS: usize = 32_768;
 /// Discord sent. Kept by keyed hash in two generations of [`SEEN_URLS`], so a
 /// flood ages old URLs out without locking new ones out.
 #[derive(Default)]
-struct SeenUrls {
+pub(crate) struct SeenUrls {
    keys:     RandomState,
    current:  HashSet<u64>,
    previous: HashSet<u64>,
 }
 
 impl SeenUrls {
-   fn insert(&mut self, url: &str) {
+   pub(crate) fn insert(&mut self, url: &str) {
       if self.current.len() >= SEEN_URLS {
          self.previous = std::mem::take(&mut self.current);
       }
       self.current.insert(self.keys.hash_one(url));
    }
 
-   fn contains(&self, url: &str) -> bool {
+   pub(crate) fn contains(&self, url: &str) -> bool {
       let key = self.keys.hash_one(url);
       self.current.contains(&key) || self.previous.contains(&key)
    }
@@ -320,6 +332,8 @@ pub struct Registry<'js> {
    /// `phoenix.onUnload` callbacks, run when the plugin is turned off,
    /// reloaded or removed.
    unloads:            RefCell<HashMap<String, Vec<Function<'js>>>>,
+   /// `phoenix.onAccountSwitch` handlers, by plugin.
+   switches:           RefCell<HashMap<String, Vec<Function<'js>>>>,
    /// The plugin, resolve and reject of each promise a worker thread will
    /// settle, by id.
    pending:            RefCell<HashMap<u64, (String, Function<'js>, Function<'js>)>>,
@@ -433,6 +447,7 @@ impl Engine {
             Ok(true) => {},
             Ok(false) => {
                self.overruns.set(0);
+               JOBS_LEFT.store(false, Ordering::Release);
                return;
             },
             Err(err) => log::error!("a promise job threw: {err}"),
@@ -441,11 +456,13 @@ impl Engine {
       let overruns = self.overruns.get() + 1;
       if overruns < OVERRUNS {
          self.overruns.set(overruns);
+         JOBS_LEFT.store(true, Ordering::Release);
          log::warn!("promise jobs ran past {BUDGET:?}, the rest wait for the next call");
          return;
       }
       self.overruns.set(0);
       self.starve();
+      JOBS_LEFT.store(false, Ordering::Release);
    }
 
    /// Runs out the queue with every allocation failing. A job that would
@@ -553,6 +570,7 @@ impl Engine {
             }
             source
                .parse::<Permissions>()
+               .map(|permissions| crate::native::grant(name, permissions))
                .map_err(|err| Error::Js(err.to_string()))
          })
          .map_err(|err| SourceError::nowhere(err.to_string()))
@@ -582,6 +600,10 @@ impl Engine {
          (Ok(()), Some(message)) => Err(SourceError::nowhere(message)),
          (outcome, _) => outcome,
       };
+      if outcome.is_err() {
+         // What it registered before it threw would otherwise stay live.
+         self.unload(name);
+      }
       let loaded = self.plugins.get_mut(name)?;
       match outcome {
          Ok(()) => {
@@ -595,6 +617,29 @@ impl Engine {
             Some(err)
          },
       }
+   }
+
+   /// Runs every `phoenix.onAccountSwitch` handler with `user`'s id.
+   pub fn account_switched(&self, user: u64) {
+      self.with(|ctx| {
+         let Some(registry) = ctx.userdata::<Registry<'_>>() else {
+            return;
+         };
+         // Copied out, so a handler may register another while they run.
+         let handlers = registry
+            .switches
+            .borrow()
+            .iter()
+            .flat_map(|(plugin, list)| list.iter().map(|handler| (plugin.clone(), handler.clone())))
+            .collect::<Vec<_>>();
+         drop(registry);
+         let user = user.to_string();
+         for (plugin, handler) in handlers {
+            if let Err(err) = handler.call::<_, ()>((user.as_str(),)).catch(&ctx) {
+               log::error!("[{plugin}] onAccountSwitch: {err}");
+            }
+         }
+      });
    }
 
    /// Drops every hook `name` registered, and turns off events nobody else
@@ -614,6 +659,7 @@ impl Engine {
                log::error!("[{name}] onUnload: {err}");
             }
          }
+         registry.switches.borrow_mut().remove(name);
          registry.defined.borrow_mut().remove(name);
          registry.granted.borrow_mut().remove(name);
          registry.failures.borrow_mut().end(name);
@@ -626,6 +672,7 @@ impl Engine {
             .borrow_mut()
             .retain(|_, (plugin, _)| plugin != name);
          discord::forget_request_hooks(name);
+         crate::native::unload(name);
          registry
             .response_hooks
             .borrow_mut()
@@ -902,6 +949,11 @@ impl Engine {
    }
 
    pub fn save_choices(&self) {
+      // Safe mode's plugins are off only for this start; saving now would
+      // make that permanent.
+      if crate::safe_mode() {
+         return;
+      }
       let host = crate::wasm::host();
       let Switches {
          mut disabled,
@@ -1094,6 +1146,7 @@ fn registry<'js>(
       defined: RefCell::default(),
       chosen: RefCell::default(),
       unloads: RefCell::default(),
+      switches: RefCell::default(),
       pending: RefCell::default(),
       request_hooks: RefCell::default(),
       response_hooks: RefCell::default(),
@@ -1145,6 +1198,16 @@ fn api<'js>(
    if permissions.allows(Permission::Messages) {
       api.set("messages", messages)?;
    }
+   if permissions.allows(Permission::Native) {
+      // The platform's inspection methods, when it added them, plus the
+      // plugin's own library.
+      let native = match api.get::<_, Option<Object<'js>>>("native")? {
+         Some(native) => native,
+         None => Object::new(ctx.clone())?,
+      };
+      crate::native::add_api(ctx, plugin, &native)?;
+      api.set("native", native)?;
+   }
    api.set("platform", PLATFORM)?;
    let load = ctx
       .userdata::<Registry<'js>>()
@@ -1167,6 +1230,20 @@ fn api<'js>(
             .entry(name.clone())
             .or_default()
             .push(cleanup);
+         Ok::<_, rquickjs::Error>(())
+      })?,
+   )?;
+   let name = plugin.to_owned();
+   api.set(
+      "onAccountSwitch",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, handler: Function<'js>| {
+         ctx.userdata::<Registry<'js>>()
+            .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?
+            .switches
+            .borrow_mut()
+            .entry(name.clone())
+            .or_default()
+            .push(handler);
          Ok::<_, rquickjs::Error>(())
       })?,
    )?;
@@ -1338,7 +1415,7 @@ pub fn load_plugins(
       } else {
          !choices.disabled.contains(name)
       };
-      loaded.state = loaded.header.initial_state(enabled);
+      loaded.state = loaded.header.initial_state(enabled && !crate::safe_mode());
    }
 
    let mut engine = state

@@ -18,7 +18,8 @@ Fast build, patch, install, hot-reload, and live debug CLI for Phoenix Unlock.
 .\scripts\dev.ps1 -Desktop -Events MESSAGE  # Gateway events, Discord's API requests and native hook hits on desktop
 .\scripts\dev.ps1 -Desktop -Eval "phoenix.native.strings('MESSAGE_CREATE')"
 .\scripts\dev.ps1 -Sigscan strings "some text"   # Offline Discord.exe lookups: check, strings, refs, dis
-.\scripts\dev.ps1 -Pr 470             # Run a PR's CI-built Windows loader in Desktop Phoenix (no local build)
+.\scripts\dev.ps1 -Pr 12              # Run a Cindercord PR's CI-built Windows loader in Desktop Phoenix (no local build)
+.\scripts\dev.ps1 -Change 1569        # Run a Gerrit change's circus-built Windows loader in Desktop Phoenix (no local build)
 #>
 [CmdletBinding()]
 param(
@@ -40,6 +41,7 @@ param(
    [switch]$Clear,
    [switch]$Sigscan,
    [int]$Pr,
+   [int]$Change,
    [Parameter(Position = 0)]
    [string]$Arg,
    [Parameter(Position = 1, ValueFromRemainingArguments = $true)]
@@ -130,9 +132,16 @@ if ($Sigscan) {
    $env:CARGO_TARGET_DIR = $TargetDir
    & cargo +stable-x86_64-pc-windows-gnu build -q --release -p sigscan
    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-   # Package 2.0.2 renamed the executable; the newer one wins when both are there.
-   $exe = Get-Item (Join-Path $env:LOCALAPPDATA "DiscordPhoenix\app\*") -Include Discord.exe, DiscordDevelopment.exe |
-      Sort-Object { $_.VersionInfo.FileVersionRaw }, Name | Select-Object -Last 1 -ExpandProperty FullName
+   # Package 2.0.2 renamed the executable and Canary packages name it DiscordCanary;
+   # the newest one wins when several are there.
+   # FileVersionRaw has 16-bit parts (2.0.100825 reads 2.0.35289.0), so the
+   # FileVersion string decides when it parses.
+   $exe = Get-Item (Join-Path $env:LOCALAPPDATA "DiscordPhoenix\app\*") -Include Discord.exe, DiscordDevelopment.exe, DiscordCanary.exe |
+      Sort-Object {
+         $parsed = $null
+         $text = "$($_.VersionInfo.FileVersion)".Trim() -split '\s+' | Select-Object -First 1
+         if ([version]::TryParse($text, [ref]$parsed)) { $parsed } else { $_.VersionInfo.FileVersionRaw }
+      }, Name | Select-Object -Last 1 -ExpandProperty FullName
    $sigscanArgs = @($exe)
    if ($Arg) { $sigscanArgs += $Arg }
    if ($Rest) { $sigscanArgs += $Rest }
@@ -198,7 +207,40 @@ if ($Pr) {
       if ($LASTEXITCODE -ne 0) { throw "no windows-x86_64-ci artifact in run $run (still building?)" }
    }
    Write-Host "PR $Pr at $($head.Substring(0, 8)), CI run $run"
-   Get-Process Discord -ErrorAction SilentlyContinue |
+   Get-Process Discord, DiscordDevelopment, DiscordCanary -ErrorAction SilentlyContinue |
+      Where-Object { $_.Path -like "*DiscordPhoenix*" } |
+      Stop-Process -Force
+   Start-Sleep -Milliseconds 500
+   $env:SUNBIRD_DEVTOOLS = "1"
+   & (Join-Path $outDir "phoenix-inject.exe") (Join-Path $outDir "phoenix.dll")
+   exit $LASTEXITCODE
+}
+
+# A change's loader and injector from circus's windows-build check, run with
+# the installed plugins. Only the current patch set counts, so an upload after
+# review can't swap in a binary nobody read.
+if ($Change) {
+   $review = "https://review.sunbird.tools/changes/sunbird-tools%2Fsunbird~$Change"
+   # Gerrit prefixes its JSON with )]}' against script inclusion.
+   $info = (Invoke-WebRequest "$review`?o=CURRENT_REVISION" -UseBasicParsing).Content.Substring(4) | ConvertFrom-Json
+   $sha = $info.current_revision
+   # One folder per patch set: its output never changes, and the running
+   # Discord may hold an earlier download's DLL open.
+   $outDir = Join-Path $TargetDir "change\$sha"
+   if (-not (Test-Path (Join-Path $outDir "phoenix.dll"))) {
+      New-Item -ItemType Directory -Force $outDir | Out-Null
+      foreach ($file in "lib/phoenix.dll", "bin/phoenix-inject.exe") {
+         $url = "$review/revisions/$sha/circus-checks~ci-artifact?check=windows-build&path=$file"
+         try {
+            Invoke-WebRequest $url -OutFile (Join-Path $outDir (Split-Path $file -Leaf)) -UseBasicParsing
+         } catch {
+            Remove-Item $outDir -Recurse -Force
+            throw "no $file from windows-build on change $Change (has it passed?): $($_.Exception.Message)"
+         }
+      }
+   }
+   Write-Host "Change $Change at $($sha.Substring(0, 8))"
+   Get-Process Discord, DiscordDevelopment, DiscordCanary -ErrorAction SilentlyContinue |
       Where-Object { $_.Path -like "*DiscordPhoenix*" } |
       Stop-Process -Force
    Start-Sleep -Milliseconds 500
@@ -226,9 +268,23 @@ if ($Desktop) {
          }
          $env:PATH = "$tools;$env:PATH"
          if (-not (Get-Command gcc.exe -ErrorAction SilentlyContinue) -and (Test-Path "C:\Program Files\Git\mingw64\bin\gcc.exe")) {
+            # Newer Git for Windows keeps gcc's libiconv and libwinpthread only
+            # beside cc1, so gcc.exe fails to start (0xc0000135) without it.
             $env:PATH = "$env:PATH;C:\Program Files\Git\mingw64\bin"
+            Get-ChildItem "C:\Program Files\Git\mingw64\libexec\gcc\x86_64-w64-mingw32" -Directory -ErrorAction SilentlyContinue |
+               ForEach-Object { $env:PATH = "$env:PATH;$($_.FullName)" }
          }
+         # wasm-opt for the plugin bundler.
+         $buildBin = Join-Path (Split-Path $TargetDir -Parent) "bin"
+         if (Test-Path $buildBin) { $env:PATH = "$buildBin;$env:PATH" }
          $env:CARGO_TARGET_DIR = $TargetDir
+         # A running Phoenix maps the DLL, so cargo can't replace it, but Windows
+         # lets a mapped file be renamed.
+         $dll = Join-Path $TargetDir "$profileName\phoenix.dll"
+         if (Test-Path $dll) {
+            Remove-Item "$dll.old" -Force -ErrorAction SilentlyContinue
+            Move-Item $dll "$dll.old" -Force -ErrorAction SilentlyContinue
+         }
          Write-Host "Building phoenix-loader and phoenix-inject (windows, profile=$profileName)..."
          $cargoArgs = @("+stable-x86_64-pc-windows-gnu", "build", "-p", "phoenix-loader", "-p", "phoenix-inject")
          if ($Release) { $cargoArgs += "--release" } else { $cargoArgs += @("--profile", "dev-fast") }
@@ -246,7 +302,7 @@ if ($Desktop) {
          ForEach-Object { Copy-Item (Resolve-Path (Join-Path $RepoRoot "web\plugins\$($_.name).*") | Where-Object { $_.Path -match '\.(js|wasm)$' }) $pluginDir -Force }
 
       if (-not $NoLaunch) {
-         Get-Process Discord, DiscordDevelopment -ErrorAction SilentlyContinue |
+         Get-Process Discord, DiscordDevelopment, DiscordCanary -ErrorAction SilentlyContinue |
             Where-Object { $_.Path -like "*DiscordPhoenix*" } |
             Stop-Process -Force
          Start-Sleep -Milliseconds 500
@@ -289,8 +345,9 @@ try {
          "Process"
       )
       $cleanPath = ($env:PATH -split ';' | Where-Object { $_ -notmatch 'mingw' }) -join ';'
-      if (Test-Path "E:\phoenix-build\bin") {
-         $env:PATH = "E:\phoenix-build\bin;$cleanPath"
+      $buildBin = Join-Path (Split-Path $TargetDir -Parent) "bin"
+      if (Test-Path $buildBin) {
+         $env:PATH = "$buildBin;$cleanPath"
       } else {
          $env:PATH = $cleanPath
       }

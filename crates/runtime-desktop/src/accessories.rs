@@ -7,6 +7,7 @@ use std::{
    ffi::c_void,
    ptr,
    sync::{
+      Arc,
       LazyLock,
       OnceLock,
       RwLock,
@@ -52,11 +53,21 @@ use crate::{
 /// (verified at `0x14a741c1f`: `mov edx, [r12 + 0x34]`).
 const ROW_COLORS_MUTED_DELTA: usize = 0x34;
 
-/// Three arguments before build 2383 and six from it ([`settings::DeleteIds`]).
-/// Passing six to older builds only hands them registers and stack slots they
-/// never read.
-type OptimisticDeleteFn =
-   unsafe extern "C" fn(store: *mut c_void, a1: u64, a2: u64, a3: u64, s0: u64, s1: u64) -> u8;
+/// Three arguments before build 2383, six from it and nine, the return slot
+/// first, from 2.0.100825 ([`settings::DeleteIds`]). Passing nine to older
+/// builds only hands them registers and stack slots they never read, and the
+/// return value goes back whole, a `bool` or the return slot.
+type OptimisticDeleteFn = unsafe extern "C" fn(
+   a0: u64,
+   a1: u64,
+   a2: u64,
+   a3: u64,
+   a4: u64,
+   a5: u64,
+   a6: u64,
+   a7: u64,
+   a8: u64,
+) -> u64;
 
 /// Six arguments up to build 2383, which adds a seventh. Passing it to older
 /// builds only hands them a stack slot they never read.
@@ -75,13 +86,14 @@ type RenderRowFn = unsafe extern "C" fn(
    row: *const c_void,
    a2: usize,
    a3: usize,
-   s0: u64,
-   s1: u64,
-   s2: u64,
-   s3: u64,
-   s4: u64,
-   s5: u64,
-   s6: u64,
+   s0: usize,
+   s1: usize,
+   s2: usize,
+   s3: usize,
+   s4: usize,
+   s5: usize,
+   s6: usize,
+   #[cfg(not(windows))] f0: f32,
 ) -> *mut RawAnyElement;
 
 /// One rendered plugin message accessory line for Desktop GPUI.
@@ -94,20 +106,41 @@ pub struct RenderedAccessory {
    /// Discord's own SVG icons with their colors, drawn in place of `text`
    /// where icons can be drawn.
    pub icons:    Vec<gpui::Icon>,
-   /// Drawn at the end of a channel row, from `side: "end"`.
-   pub end:      bool,
+   /// Where in a channel row it draws.
+   pub side:     Side,
+   /// From a `message-header` decorator: drawn after the author's name where
+   /// the message has a header, under its content where it has none.
+   pub header:   bool,
+   /// `text` as Discord markup with the names it shows, drawn in its place
+   /// under a message.
+   pub markup:   Option<Arc<crate::markup::Prepared>>,
+}
+
+/// Where a channel decoration draws in its row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Side {
+   /// Before the channel's name, the default.
+   #[default]
+   Start,
+   /// At the row's left edge, before the channel's type icon, from
+   /// `side: "leading"`.
+   Leading,
+   /// At the row's right end, from `side: "end"`.
+   End,
 }
 
 impl RenderedAccessory {
    /// What a wasm decorator drew, with its icons registered for drawing.
-   pub fn from_wasm(rendered: &Rendered, end: bool) -> Self {
+   pub fn from_wasm(rendered: &Rendered, side: Side) -> Self {
       Self {
          priority: rendered.priority,
          text: rendered.text(),
          color: rendered.color(),
          tint: rendered.tint,
          icons: rendered.icons().take(8).filter_map(icon_of).collect(),
-         end,
+         side,
+         header: false,
+         markup: None,
       }
    }
 
@@ -140,22 +173,37 @@ fn icon_of(glyph: &Glyph) -> Option<gpui::Icon> {
       .map(|svg| crate::icons::register(svg))
       .collect::<Option<std::sync::Arc<[_]>>>()
       .filter(|frames| !frames.is_empty())?;
+   // A wasm glyph's `uri` stays undrawn: nothing here knows the plugin's
+   // permissions to check it against.
    Some(gpui::Icon {
       frames,
       frame_ms: glyph.frame_ms.clamp(16, 10_000),
       color: glyph.color,
+      uri: None,
+      radius: 0,
    })
 }
 
 #[derive(PartialEq, Eq)]
 enum CacheEntry {
-   Pending,
+   /// What the previous render drew, shown until this one settles so a
+   /// re-render never draws the row bare for a frame.
+   Pending(Vec<RenderedAccessory>),
    /// What JS plugins drew, shown while the worker asks wasm decorators.
    Partial(Vec<RenderedAccessory>),
    Ready(Vec<RenderedAccessory>),
 }
 
+impl CacheEntry {
+   fn shown(&self) -> &[RenderedAccessory] {
+      match self {
+         Self::Pending(items) | Self::Partial(items) | Self::Ready(items) => items,
+      }
+   }
+}
+
 static ORIG_RENDER_ROW: OnceLock<RenderRowFn> = OnceLock::new();
+static RENDER_ARGS: OnceLock<phoenix_sigs::locate::gpui::RenderArgs> = OnceLock::new();
 static ORIG_BUILD_BODY: OnceLock<BuildMessageBodyFn> = OnceLock::new();
 static ORIG_OPT_DELETE: [OnceLock<(OptimisticDeleteFn, settings::DeleteIds)>; MAX_DELETES] =
    [const { OnceLock::new() }; MAX_DELETES];
@@ -190,21 +238,36 @@ pub fn active() -> bool {
 fn wasm_active() -> bool {
    phoenix_runtime::wasm_decorates(Decoration::MessageContent)
       || phoenix_runtime::wasm_decorates(Decoration::MessageHeader)
+      || phoenix_runtime::wasm_decorates(Decoration::MessageContentMarkup)
 }
 
 /// Forgets what was drawn for `message_id`, or for every message, so wasm
 /// decorators are asked again.
 pub fn redecorate(message_id: Option<u64>) {
-   if active() {
-      ensure_worker();
-   }
-   if let Ok(mut map) = CACHE.write() {
-      match message_id {
-         Some(id) => map.remove(id),
-         None => map.clear(),
+   let (Some(id), true) = (message_id, active()) else {
+      if let Ok(mut map) = CACHE.write() {
+         match message_id {
+            Some(id) => map.remove(id),
+            None => map.clear(),
+         }
       }
+      redraw();
+      return;
+   };
+   // Wasm decorators only answer on the worker, so dropping the entry drew
+   // the row bare until it did (a one-frame flicker on each redecorate).
+   let queued = CACHE.write().is_ok_and(|mut map| {
+      let Some(shown) = map.get(id).map(|entry| entry.shown().to_vec()) else {
+         return false;
+      };
+      map.insert(id, CacheEntry::Pending(shown));
+      true
+   });
+   if queued {
+      let _ = ensure_worker().send(id);
+   } else {
+      redraw();
    }
-   invalidate_discord_windows();
 }
 static CACHE: LazyLock<RwLock<BoundedCache<CacheEntry>>> =
    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES)));
@@ -229,7 +292,8 @@ pub fn clear_cache() {
 /// An explicit update supersedes the previous render and its promises.
 pub fn begin_render(message_id: u64) -> Option<u64> {
    let mut map = CACHE.write().ok()?;
-   map.insert(message_id, CacheEntry::Pending);
+   let shown = map.get(message_id).map_or_else(Vec::new, |entry| entry.shown().to_vec());
+   map.insert(message_id, CacheEntry::Pending(shown));
    map.revision(message_id)
 }
 
@@ -239,7 +303,7 @@ pub fn begin_render(message_id: u64) -> Option<u64> {
 fn publish(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) -> bool {
    let wasm_after = wasm_active();
    let changed = CACHE.write().is_ok_and(|mut map| {
-      if !matches!(map.get(message_id), Some(CacheEntry::Pending)) {
+      if !matches!(map.get(message_id), Some(CacheEntry::Pending(_))) {
          return false;
       }
       let entry = settled(items, wasm_after);
@@ -259,7 +323,7 @@ fn settled(mut items: Vec<RenderedAccessory>, wasm_after: bool) -> CacheEntry {
 
 pub fn set_rendered(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) {
    if publish(message_id, items, revision) {
-      invalidate_discord_windows();
+      redraw();
    }
 }
 
@@ -281,14 +345,14 @@ pub fn add_resolved(
 ) {
    let pending = CACHE
       .read()
-      .is_ok_and(|map| matches!(map.get(message_id), Some(CacheEntry::Pending)));
+      .is_ok_and(|map| matches!(map.get(message_id), Some(CacheEntry::Pending(_))));
    let sync = if pending { sync() } else { Vec::new() };
    let wasm_after = pending && wasm_active();
    let changed = CACHE.write().is_ok_and(|mut map| {
       let (mut items, partial) = match map.get(message_id) {
          Some(CacheEntry::Ready(items)) => (items.clone(), false),
          Some(CacheEntry::Partial(items)) => (items.clone(), true),
-         Some(CacheEntry::Pending) => (sync, wasm_after),
+         Some(CacheEntry::Pending(_)) => (sync, wasm_after),
          None => return false,
       };
       items.push(item);
@@ -299,21 +363,22 @@ pub fn add_resolved(
       let _ = ensure_worker().send(message_id);
    }
    if changed {
-      invalidate_discord_windows();
+      redraw();
    }
 }
 
 /// Settles a `Pending` or `Partial` entry with what the worker drew, on top
-/// of the JS results a `Partial` holds by now.
+/// of the JS results a `Partial` holds by now. True when what the row shows
+/// changed.
 fn complete(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) -> bool {
    CACHE.write().is_ok_and(|mut map| {
       let items = match map.get(message_id) {
-         Some(CacheEntry::Pending) => items,
+         Some(CacheEntry::Pending(_)) => items,
          Some(CacheEntry::Partial(js)) => js.iter().cloned().chain(items).collect(),
          _ => return false,
       };
       let previous = map.replace_at(message_id, revision, settled(items, false));
-      previous.is_some_and(|old| Some(&old) != map.get(message_id))
+      previous.is_some_and(|old| map.get(message_id).is_some_and(|new| old.shown() != new.shown()))
    })
 }
 
@@ -331,7 +396,7 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
                   }
                   let Some((revision, partial)) = CACHE.read().ok().and_then(|map| {
                      let partial = match map.get(mid)? {
-                        CacheEntry::Pending => false,
+                        CacheEntry::Pending(_) => false,
                         CacheEntry::Partial(_) => true,
                         CacheEntry::Ready(_) => return None,
                      };
@@ -346,21 +411,30 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
                         crate::js::ui::render_accessories(&engine, mid, revision)
                      })
                   };
-                  // Desktop draws header accessories under the content, like JS ones.
                   for decoration in [Decoration::MessageContent, Decoration::MessageHeader] {
-                     items.extend(
-                        phoenix_runtime::wasm_decorate(decoration, mid)
-                           .into_iter()
-                           .map(|rendered| RenderedAccessory::from_wasm(&rendered, false)),
-                     );
+                     items.extend(phoenix_runtime::wasm_decorate(decoration, mid).into_iter().map(
+                        |rendered| {
+                           RenderedAccessory {
+                              header: decoration == Decoration::MessageHeader,
+                              ..RenderedAccessory::from_wasm(&rendered, Side::Start)
+                           }
+                        },
+                     ));
                   }
-                  let non_empty = !items.is_empty();
-                  if complete(mid, items, revision) {
-                     any_visible |= non_empty;
-                  }
+                  items.extend(
+                     phoenix_runtime::wasm_decorate(Decoration::MessageContentMarkup, mid)
+                        .into_iter()
+                        .map(|rendered| {
+                           RenderedAccessory {
+                              markup: crate::markup::prepare(&rendered.text(), mid),
+                              ..RenderedAccessory::from_wasm(&rendered, Side::Start)
+                           }
+                        }),
+                  );
+                  any_visible |= complete(mid, items, revision);
                }
                if any_visible {
-                  invalidate_discord_windows();
+                  redraw();
                }
             }
          });
@@ -368,12 +442,19 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
    })
 }
 
-fn lookup_cached(message_id: u64) -> Option<Vec<RenderedAccessory>> {
-   let cached = || match CACHE.read().ok()?.get(message_id)? {
-      CacheEntry::Ready(items) | CacheEntry::Partial(items) if !items.is_empty() => {
-         Some(items.clone())
-      },
-      _ => None,
+fn lookup_cached(message_id: u64, render: RenderContext) -> Option<Vec<RenderedAccessory>> {
+   let in_header = crate::headers::has_header(message_id);
+   let cached = || {
+      let items = CACHE
+         .read()
+         .ok()?
+         .get(message_id)?
+         .shown()
+         .iter()
+         .filter(|item| !(in_header && item.header))
+         .cloned()
+         .collect::<Vec<_>>();
+      (!items.is_empty()).then_some(items)
    };
    if CACHE.read().is_ok_and(|map| map.contains_key(message_id)) {
       return cached();
@@ -382,7 +463,7 @@ fn lookup_cached(message_id: u64) -> Option<Vec<RenderedAccessory>> {
       if map.contains_key(message_id) {
          return None;
       }
-      map.insert(message_id, CacheEntry::Pending);
+      map.insert(message_id, CacheEntry::Pending(Vec::new()));
       map.revision(message_id)
    })?;
    let Some(items) = render_now(&SLOW, |engine| {
@@ -394,7 +475,7 @@ fn lookup_cached(message_id: u64) -> Option<Vec<RenderedAccessory>> {
    // The body's tint was read earlier in this render, so a tint needs another.
    let tinted = items.iter().any(|item| item.tint.is_some());
    if publish(message_id, items, revision) && tinted {
-      invalidate_discord_windows();
+      render.redraw_tint();
    }
    cached()
 }
@@ -425,16 +506,21 @@ pub fn render_now<T>(slow: &AtomicBool, render: impl FnOnce(&Engine) -> T) -> Op
 /// workers.
 const INLINE_BUDGET: Duration = Duration::from_millis(2);
 
+/// What `message-header` decorators drew for `message_id`, for its header.
+pub fn header_items(message_id: u64) -> Vec<RenderedAccessory> {
+   match CACHE.read().ok().as_deref().and_then(|map| map.get(message_id)) {
+      Some(CacheEntry::Ready(items) | CacheEntry::Partial(items)) => {
+         items.iter().filter(|item| item.header).cloned().collect()
+      },
+      _ => Vec::new(),
+   }
+}
+
 /// Fast read-only tint lookup for the body and header detours (called inside
 /// `MessageRow::render`). Cache misses are queued right afterward by
 /// `render_row_detour`, which triggers a repaint.
 pub fn cached_tint(message_id: u64) -> Option<u32> {
-   match CACHE.read().ok()?.get(message_id)? {
-      CacheEntry::Ready(items) | CacheEntry::Partial(items) => {
-         items.iter().rev().find_map(|item| item.tint)
-      },
-      CacheEntry::Pending => None,
-   }
+   CACHE.read().ok()?.get(message_id)?.shown().iter().rev().find_map(|item| item.tint)
 }
 
 /// Converts plugin ARGB (`0xAARRGGBB`, with `0x00RRGGBB` treated as opaque)
@@ -475,6 +561,47 @@ pub fn invalidate_discord_windows() {
    }
 }
 
+pub fn redraw() {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Messages]);
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+   invalidate_discord_windows();
+}
+
+#[derive(Clone, Copy)]
+struct RenderContext {
+   window: *mut c_void,
+   app:    *mut c_void,
+}
+
+impl RenderContext {
+   /// # Safety
+   ///
+   /// The slots hold the arguments of the current UI-thread render.
+   unsafe fn capture(args: Option<phoenix_sigs::locate::gpui::RenderArgs>, slots: &[usize]) -> Self {
+      let pointer = |slot| ptr::with_exposed_provenance_mut(slots.get(slot).copied().unwrap_or(0));
+      let render = Self {
+         window: args.map_or(ptr::null_mut(), |args| pointer(args.window)),
+         app:    args.and_then(|args| args.app).map_or(ptr::null_mut(), pointer),
+      };
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      // SAFETY: the locator verified these arguments and this render owns them.
+      unsafe {
+         crate::redraw::observe_app(render.app);
+         crate::redraw::capture(crate::redraw::Target::Messages, render.window);
+      }
+      render
+   }
+
+   fn redraw_tint(self) {
+      // SAFETY: tint lookup runs during the same UI-thread render that supplied
+      // these pointers, or they are null when argument decoding failed.
+      if !unsafe { crate::modal::request_animation_frame(self.window, self.app) } {
+         redraw();
+      }
+   }
+}
+
 std::thread_local! {
    /// The message the render on this thread is drawing, read by header hooks.
    static RENDERING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -512,10 +639,12 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    MSG_ID_OFFSET.store(row.id, Ordering::Release);
    ROW_RC.store(row.rc, Ordering::Release);
    ROW_VALUE.store(row.value, Ordering::Release);
+   if let Some(args) = row.redraw {
+      let _ = RENDER_ARGS.set(args);
+   }
 
    // SAFETY: runs from `prepare` before Discord threads execute;
-   // `render_row_detour` matches `MessageRow::render`'s exact 11-argument sret
-   // ABI.
+   // the detour forwards the render's sret, integer slots, and SysV float.
    let Some(orig) = (unsafe {
       crate::hook::<RenderRowFn>(
          image,
@@ -646,16 +775,24 @@ unsafe extern "C" fn render_row_detour(
    row: *const c_void,
    a2: usize,
    a3: usize,
-   s0: u64,
-   s1: u64,
-   s2: u64,
-   s3: u64,
-   s4: u64,
-   s5: u64,
-   s6: u64,
+   s0: usize,
+   s1: usize,
+   s2: usize,
+   s3: usize,
+   s4: usize,
+   s5: usize,
+   s6: usize,
+   #[cfg(not(windows))] f0: f32,
 ) -> *mut RawAnyElement {
    let Some(orig) = ORIG_RENDER_ROW.get().copied() else {
       return sret;
+   };
+   // SAFETY: only decoded Window and App slots are read from these arguments.
+   let render = unsafe {
+      RenderContext::capture(
+         RENDER_ARGS.get().copied(),
+         &[sret.addr(), row.addr(), a2, a3, s0, s1, s2, s3, s4, s5, s6],
+      )
    };
    let message_id = if row.is_null() {
       0
@@ -684,18 +821,20 @@ unsafe extern "C" fn render_row_detour(
    let prev = RENDERING.with(|slot| slot.replace(message_id));
    // SAFETY: forwards all arguments verbatim to the original
    // `MessageRow::render`.
-   let out = unsafe { orig(sret, row, a2, a3, s0, s1, s2, s3, s4, s5, s6) };
+   let out = unsafe {
+      orig(sret, row, a2, a3, s0, s1, s2, s3, s4, s5, s6, #[cfg(not(windows))] f0)
+   };
    RENDERING.with(|slot| slot.set(prev));
 
    if !sret.is_null() {
-      decorate(sret, message_id);
+      decorate(sret, message_id, render);
    }
    out
 }
 
 /// Wraps the row `sret` rendered for `message_id` with the accessories
 /// plugins returned for it.
-fn decorate(sret: *mut RawAnyElement, message_id: u64) {
+fn decorate(sret: *mut RawAnyElement, message_id: u64, render: RenderContext) {
    if message_id == 0 || !WRAPS_ROWS.load(Ordering::Acquire) {
       return;
    }
@@ -704,22 +843,34 @@ fn decorate(sret: *mut RawAnyElement, message_id: u64) {
       return;
    }
 
-   let Some(items) = lookup_cached(message_id) else {
+   let Some(items) = lookup_cached(message_id, render) else {
       return;
    };
 
    let tint = items.iter().rev().find_map(|item| item.tint);
-   let lines = items
+   // A message without a header draws its `message-header` pieces as one row,
+   // icons included, under the content.
+   let (header, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| item.header);
+   let header = header.iter().map(RenderedAccessory::piece).collect::<Vec<_>>();
+   let lines = rest
       .into_iter()
       .filter(|item| !item.text.is_empty())
-      .map(|item| (item.text, item.color))
+      .map(|item| {
+         gpui::Line {
+            text:   item.text,
+            color:  item.color,
+            markup: item.markup,
+         }
+      })
       .collect::<Vec<_>>();
-   if lines.is_empty() && tint.is_none() {
+   if lines.is_empty() && header.is_empty() && tint.is_none() {
       return;
    }
 
    let _ = std::panic::catch_unwind(|| {
-      gpui::wrap_with_accessories(sret, &lines, tint);
+      gpui::with_app(render.app, || {
+         gpui::wrap_with_accessories(sret, &header, message_id, &lines, tint);
+      });
    });
 }
 
@@ -737,36 +888,66 @@ pub fn install_optimistic_delete(image: &Image<'static>, ix: &crate::located::La
       ix.func(del_fn)
          .and_then(|handler| settings::optimistic_delete(ix, handler))
    })
-   .map(|found| {
-         if crate::X86_CODE {
-            (vec![found.sibling], found.sibling_ids)
-         } else {
-            (found.deletes, found.deletes_ids)
-         }
-      });
+   .map(|found| found.hooked(crate::X86_CODE));
    let (funcs, ids) = match found {
-      Ok(found) => found,
+      Ok(Some(hooked)) => hooked,
+      // 2498 and 2.0.100825 delete your own message through pending actions,
+      // which `pending_delete` hooks.
+      Ok(None) => {
+         log::info!(
+            "desktop accessories: no same-client optimistic delete outside ephemeral dismissals"
+         );
+         return;
+      },
       Err(err) => {
          log::warn!("desktop accessories: {err}, skipping optimistic delete hook");
          return;
       },
    };
+   if let settings::DeleteIds::Args {
+      channel, message, ..
+   } = ids
+      && usize::from(channel.max(message)) >= DELETE_ARGS
+   {
+      log::warn!(
+         "desktop accessories: delete ids past argument {DELETE_ARGS}, skipping optimistic delete"
+      );
+      return;
+   }
    for (index, &func) in funcs.iter().take(MAX_DELETES).enumerate() {
       // SAFETY: runs from `prepare` before Discord threads execute; each
-      // detour forwards every argument of the store delete, either form.
-      let Some(orig) = (unsafe {
-         crate::hook::<OptimisticDeleteFn>(
-            image,
-            func,
-            DETOURS[index] as *const () as usize,
-            "desktop accessories: optimistic delete hook failed",
-         )
-      }) else {
+      // detour forwards every argument of the store delete, in every form.
+      let Some(orig) = (unsafe { hook_delete(image, func, DETOURS[index], ids) }) else {
          continue;
       };
       let _ = ORIG_OPT_DELETE[index].set((orig, ids));
       log::info!("desktop accessories: hooked same-client optimistic delete @ {func:#x}");
    }
+}
+
+/// Hooks one delete. One returning through `x8` on arm64 goes through sret
+/// thunks that move the slot first and carry all eight argument registers.
+///
+/// # Safety
+///
+/// As for [`crate::hook`], with `func` taking `ids`' arguments.
+unsafe fn hook_delete(
+   image: &Image<'static>,
+   func: usize,
+   detour: OptimisticDeleteFn,
+   ids: settings::DeleteIds,
+) -> Option<OptimisticDeleteFn> {
+   const WHAT: &str = "desktop accessories: optimistic delete hook failed";
+   let detour = detour as *const () as usize;
+   #[cfg(arm64_desktop)]
+   if matches!(ids, settings::DeleteIds::Args { sret: true, .. }) {
+      // SAFETY: forwarded from the caller; the detour takes the slot first.
+      return unsafe { crate::typed(image.hook_sret_entry_full(func, detour), WHAT) };
+   }
+   #[cfg(not(arm64_desktop))]
+   let _ = ids;
+   // SAFETY: forwarded from the caller.
+   unsafe { crate::hook::<OptimisticDeleteFn>(image, func, detour, WHAT) }
 }
 
 /// The client's own message deletes, one detour and original each; arm64
@@ -777,29 +958,47 @@ const DETOURS: [OptimisticDeleteFn; MAX_DELETES] = [
    optimistic_delete_detour::<1>,
 ];
 
+/// Integer arguments each detour takes and forwards.
+const DELETE_ARGS: usize = 9;
+
+/// A message id no snowflake reaches, for a delete told to remove nothing.
+static NO_MESSAGE: u64 = u64::MAX;
+
 unsafe extern "C" fn optimistic_delete_detour<const N: usize>(
-   store: *mut c_void,
+   a0: u64,
    a1: u64,
    a2: u64,
    a3: u64,
-   s0: u64,
-   s1: u64,
-) -> u8 {
+   a4: u64,
+   a5: u64,
+   a6: u64,
+   a7: u64,
+   a8: u64,
+) -> u64 {
    let Some(&(orig, ids)) = ORIG_OPT_DELETE[N].get() else {
       return 0;
    };
+   let mut args = [a0, a1, a2, a3, a4, a5, a6, a7, a8];
    let (ch_ptr, msg_ptr) = match ids {
       settings::DeleteIds::Array => {
-         let args = a1 as *const *const u64;
-         if args.is_null() {
+         let ids = a1 as *const *const u64;
+         if ids.is_null() {
             (ptr::null(), ptr::null())
          } else {
-            // SAFETY: `args` points to `[&channel_id, &message_id]` in
+            // SAFETY: `ids` points to `[&channel_id, &message_id]` in
             // `Command::DeleteMessage`.
-            unsafe { (ptr::read(args), ptr::read(args.add(1))) }
+            unsafe { (ptr::read(ids), ptr::read(ids.add(1))) }
          }
       },
-      settings::DeleteIds::Args => (a3 as *const u64, s0 as *const u64),
+      settings::DeleteIds::Args {
+         channel, message, ..
+      } => {
+         (
+            args[usize::from(channel)] as *const u64,
+            args[usize::from(message)] as *const u64,
+         )
+      },
+      settings::DeleteIds::NoMessage => (ptr::null(), ptr::null()),
    };
    if !ch_ptr.is_null() && !msg_ptr.is_null() {
       // SAFETY: both point to the caller's live `u64` ids for this call.
@@ -811,11 +1010,23 @@ unsafe extern "C" fn optimistic_delete_detour<const N: usize>(
          })
          .unwrap_or(false)
       {
-         return 0;
+         let settings::DeleteIds::Args {
+            message,
+            sret: true,
+            ..
+         } = ids
+         else {
+            return 0;
+         };
+         // A delete returning through a slot has to fill it, so it runs on
+         // an id it finds nothing under and returns that it removed nothing.
+         args[usize::from(message)] = ptr::from_ref(&NO_MESSAGE) as u64;
       }
    }
-   // SAFETY: forwards all arguments verbatim to the original optimistic delete.
-   unsafe { orig(store, a1, a2, a3, s0, s1) }
+   let [a0, a1, a2, a3, a4, a5, a6, a7, a8] = args;
+   // SAFETY: forwards every argument word to the original optimistic delete,
+   // the message id swapped only for one it never stored.
+   unsafe { orig(a0, a1, a2, a3, a4, a5, a6, a7, a8) }
 }
 
 #[cfg(test)]
@@ -850,6 +1061,7 @@ mod arm64 {
    use super::{
       RENDERING,
       RawAnyElement,
+      RenderContext,
       decorate,
    };
 
@@ -895,8 +1107,15 @@ mod arm64 {
       true
    }
 
-   type BodyFn =
-      unsafe extern "C" fn(*const c_void, *mut c_void, usize, usize, usize, usize) -> Returned;
+   type BodyFn = unsafe extern "C" fn(
+      *const c_void,
+      *mut c_void,
+      usize,
+      usize,
+      usize,
+      usize,
+      usize,
+   ) -> Returned;
 
    /// What the builder leaves in `x0` and `x1`, passed back as is.
    #[repr(C)]
@@ -928,10 +1147,11 @@ mod arm64 {
       a3: usize,
       a4: usize,
       a5: usize,
+      a6: usize,
    ) -> Returned {
       let orig = *BODY.get().expect("the detour only runs once BODY is set");
       // SAFETY: these are the body builder's own arguments, forwarded verbatim.
-      unsafe { super::tinting_body(view, config, || orig(view, config, a2, a3, a4, a5)) }
+      unsafe { super::tinting_body(view, config, || orig(view, config, a2, a3, a4, a5, a6)) }
    }
 
    /// The message the row renders, `row.rc -> Rc<Message>`, and its id.
@@ -972,6 +1192,13 @@ mod arm64 {
       s3: usize,
    ) -> RawAnyElement {
       let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
+      // SAFETY: only decoded Window and App slots are read from the live render.
+      let render = unsafe {
+         RenderContext::capture(
+            ROW.get().and_then(|row| row.redraw),
+            &[row.addr(), a1, a2, a3, a4, a5, a6, a7, s0, s1, s2, s3],
+         )
+      };
       let (message, id) = if row.is_null() {
          (std::ptr::null(), 0)
       } else {
@@ -997,7 +1224,7 @@ mod arm64 {
       crate::headers::arm64::clear_last_name_node();
       RENDERING.with(|slot| slot.set(prev));
       if valid {
-         decorate(&raw mut out, id);
+         decorate(&raw mut out, id, render);
       }
       out
    }

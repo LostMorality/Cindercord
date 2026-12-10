@@ -2,7 +2,10 @@
 //! drawn where JS plugins' are. Their callbacks run in the wasm host.
 
 use std::{
-   collections::HashMap,
+   collections::{
+      HashMap,
+      HashSet,
+   },
    sync::{
       LazyLock,
       Mutex,
@@ -20,6 +23,7 @@ use phoenix_runtime::{
    ChoiceSpec,
    Decoration,
    IconSpec,
+   MenuTarget,
    MountSlot,
    UiRefusal,
    WasmAction,
@@ -84,6 +88,24 @@ fn submenus() -> MutexGuard<'static, HashMap<u64, Submenu>> {
    SUBMENUS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Decorators whose text is Discord markup, which phones show as plain text.
+static MARKUP: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
+
+fn markup() -> MutexGuard<'static, HashSet<u64>> {
+   MARKUP.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `text` as plain text under message `id`, names and dates filled in.
+fn plain_markup(text: &str, id: u64) -> String {
+   use phoenix_runtime::markup;
+   let parsed = markup::parse(text);
+   let names = markup::names_for(&parsed, id, markup::Server::Unknown);
+   let now = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
+   markup::plain(&parsed, &names, &markup::Clock::local(markup::hour12()), now)
+}
+
 fn owner(contribution: ContributionId) -> Option<Owned> {
    contributions()
       .iter()
@@ -124,7 +146,7 @@ fn take_down(owned: Owned) {
 /// Where phones draw `decoration`, if they do.
 const fn decorated(decoration: Decoration) -> Option<Target> {
    match decoration {
-      Decoration::MessageContent => Some(Target::Content),
+      Decoration::MessageContent | Decoration::MessageContentMarkup => Some(Target::Content),
       Decoration::MessageHeader => Some(Target::Timestamp),
       Decoration::MemberName => Some(Target::Member),
       Decoration::AuthorName => Some(Target::Author),
@@ -137,6 +159,9 @@ pub fn decorator_added(decorator: &WasmDecorator) {
    let Some(target) = decorated(decorator.decoration) else {
       return;
    };
+   if decorator.decoration == Decoration::MessageContentMarkup {
+      markup().insert(decorator.id);
+   }
    stand_in(Owned::Decorator(decorator.id), Contribution {
       id: ContributionId::next(),
       plugin: decorator.plugin.clone(),
@@ -151,6 +176,7 @@ pub fn decorator_added(decorator: &WasmDecorator) {
 }
 
 pub fn decorator_removed(decorator: &WasmDecorator) {
+   markup().remove(&decorator.id);
    take_down(Owned::Decorator(decorator.id));
 }
 
@@ -207,7 +233,14 @@ pub fn tab_contribution(tab: u64) -> Option<ContributionId> {
    contributions().get(&Owned::Tab(tab)).copied()
 }
 
-pub fn action_added(action: &WasmAction) {
+pub fn action_added(action: &WasmAction) -> Result<(), UiRefusal> {
+   // Phones draw these menus too, but as sheets with no accessibility id of
+   // their own and nothing in the tree naming the channel, server or person
+   // they were opened on, so refuse them rather than landing them in the
+   // message menu.
+   if action.target != MenuTarget::Message {
+      return Err(UiRefusal::NotOnThisPlatform);
+   }
    if !action.children.is_empty() {
       submenus().insert(action.id, Submenu {
          title: action.row.label.clone(),
@@ -225,6 +258,7 @@ pub fn action_added(action: &WasmAction) {
       priority:    action.priority,
       conditional: action.conditional,
    });
+   Ok(())
 }
 
 pub fn action_removed(action: &WasmAction) {
@@ -315,13 +349,18 @@ pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
    let Some(Owned::Decorator(decorator)) = owner(contribution) else {
       return None;
    };
+   let is_markup = markup().contains(&decorator);
    let rendered = id
       .parse()
       .ok()
-      .and_then(|id| phoenix_runtime::wasm_decorate_with(decorator, id))
-      .map(|rendered| {
+      .and_then(|id| Some((id, phoenix_runtime::wasm_decorate_with(decorator, id)?)))
+      .map(|(id, rendered)| {
          Rendered {
-            text:  rendered.text(),
+            text:  if is_markup {
+               plain_markup(&rendered.text(), id)
+            } else {
+               rendered.text()
+            },
             color: rendered.color().map(i64::from),
             tint:  rendered.tint.map(i64::from),
             icons: rendered.icons().filter_map(|icon| icon.uri.clone()).collect(),
@@ -336,7 +375,8 @@ pub fn visible(contribution: ContributionId, message: Option<&str>) -> Option<Ou
    let Some(Owned::Action(action)) = owner(contribution) else {
       return None;
    };
-   let shown = message.is_some_and(|message| phoenix_runtime::wasm_action_visible(action, message));
+   let shown = message
+      .is_some_and(|message| phoenix_runtime::wasm_action_asked(action, message).unwrap_or(false));
    Some(Outcome::Shown(shown))
 }
 
