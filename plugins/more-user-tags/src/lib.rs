@@ -1,0 +1,805 @@
+use std::{
+   cell::RefCell,
+   collections::{
+      HashMap,
+      HashSet,
+   },
+};
+
+use sunbird::plugin::{
+   gateway::{
+      Filter,
+      Payload,
+      Subscription,
+      subscribe,
+   },
+   host::{
+      defer,
+      sleep,
+   },
+   json::Value,
+   log::{
+      Level,
+      write,
+   },
+   settings::{
+      Kind,
+      Spec,
+      SwitchSpec,
+      Value as SettingValue,
+      define as define_settings,
+      get as get_setting,
+   },
+   stores::{
+      Cell,
+      sql,
+   },
+   ui::{
+      Decorator,
+      Piece,
+      Rendered,
+      current_place,
+      decorate,
+   },
+};
+use sunbird_sdk::{
+   Decoration,
+   Event,
+};
+
+const ADMINISTRATOR: u64 = 1 << 3;
+const KICK_MEMBERS: u64 = 1 << 1;
+const BAN_MEMBERS: u64 = 1 << 2;
+const MANAGE_CHANNELS: u64 = 1 << 4;
+const MANAGE_GUILD: u64 = 1 << 5;
+const MANAGE_MESSAGES: u64 = 1 << 13;
+const MUTE_MEMBERS: u64 = 1 << 22;
+const DEAFEN_MEMBERS: u64 = 1 << 23;
+const MOVE_MEMBERS: u64 = 1 << 24;
+const MANAGE_ROLES: u64 = 1 << 28;
+const MODERATE_MEMBERS: u64 = 1 << 40;
+
+const TAG_COLOR: u32 = 0xff5865f2;
+const MIN_SNOWFLAKE: u64 = 1 << 22;
+const WATCH_MS: u32 = 700;
+const WEBHOOK_SCAN: u32 = 25;
+
+/// What makes a tag apply.
+#[derive(Clone, Copy)]
+enum Rule {
+   Webhook,
+   Owner,
+   Permissions(u64),
+}
+
+struct TagDef {
+   name:         &'static str,
+   display_name: &'static str,
+   description:  &'static str,
+   rule:         Rule,
+}
+
+/// Checked in order, the first match wins, like Equicord's list.
+const TAGS: [TagDef; 7] = [
+   TagDef {
+      name:         "WEBHOOK",
+      display_name: "Webhook",
+      description:  "Messages sent by webhooks",
+      rule:         Rule::Webhook,
+   },
+   TagDef {
+      name:         "OWNER",
+      display_name: "Owner",
+      description:  "Owns the server",
+      rule:         Rule::Owner,
+   },
+   TagDef {
+      name:         "ADMINISTRATOR",
+      display_name: "Admin",
+      description:  "Has the administrator permission",
+      rule:         Rule::Permissions(ADMINISTRATOR),
+   },
+   TagDef {
+      name:         "MODERATOR_STAFF",
+      display_name: "Staff",
+      description:  "Can manage the server, channels or roles",
+      rule:         Rule::Permissions(MANAGE_GUILD | MANAGE_CHANNELS | MANAGE_ROLES),
+   },
+   TagDef {
+      name:         "MODERATOR",
+      display_name: "Mod",
+      description:  "Can manage messages or kick/ban people",
+      rule:         Rule::Permissions(MANAGE_MESSAGES | KICK_MEMBERS | BAN_MEMBERS),
+   },
+   TagDef {
+      name:         "VOICE_MODERATOR",
+      display_name: "VC Mod",
+      description:  "Can manage voice chats",
+      rule:         Rule::Permissions(MOVE_MEMBERS | MUTE_MEMBERS | DEAFEN_MEMBERS),
+   },
+   TagDef {
+      name:         "CHAT_MODERATOR",
+      display_name: "Chat Mod",
+      description:  "Can timeout people",
+      rule:         Rule::Permissions(MODERATE_MEMBERS),
+   },
+];
+
+#[derive(Clone, Copy, sunbird_sdk::Tag)]
+enum Hook {
+   Author,
+   Members,
+   Load,
+   Watch,
+   Messages,
+   Refresh,
+}
+
+#[derive(Clone)]
+struct TagSetting {
+   text:      String,
+   in_chat:   bool,
+   in_lists:  bool,
+}
+
+#[derive(Clone)]
+struct Options {
+   hide_on_bots:      bool,
+   followed_webhooks: bool,
+   tags:              Vec<TagSetting>,
+}
+
+struct Guild {
+   owner: u64,
+   roles: HashMap<u64, u64>,
+}
+
+struct Overwrite {
+   id:    u64,
+   allow: u64,
+   deny:  u64,
+}
+
+/// What the cached messages said about a webhook author.
+#[derive(Clone, Copy, Default)]
+struct WebhookSeen {
+   direct:   bool,
+   followed: bool,
+}
+
+/// Where a name is drawn: the open server and channel.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Spot {
+   guild:   Option<u64>,
+   channel: Option<u64>,
+}
+
+fn here() -> Spot {
+   let place = current_place();
+   Spot {
+      guild:   place.guild,
+      channel: place.channel,
+   }
+}
+
+#[derive(Default)]
+struct State {
+   guilds:    HashMap<u64, Option<Guild>>,
+   channels:  HashMap<u64, Vec<Overwrite>>,
+   /// Role ids per `(guild, user)`, `None` when the cache has no member row.
+   members:   HashMap<(u64, u64), Option<Vec<u64>>>,
+   bots:      HashMap<u64, bool>,
+   webhooks:  HashMap<u64, WebhookSeen>,
+   /// Users whose channel was scanned for webhook messages, per `(channel, user)`.
+   scanned:   HashSet<(u64, u64)>,
+   pending:   Vec<(Spot, u64)>,
+   queued:    HashSet<(Spot, u64)>,
+   place:     Option<Spot>,
+}
+
+struct Held {
+   author:   Option<Decorator>,
+   members:  Option<Decorator>,
+   _hooks:   Vec<Subscription>,
+}
+
+thread_local! {
+   static STATE: RefCell<State> = RefCell::new(State::default());
+   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
+   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+}
+
+fn key(tag: &TagDef, field: &str) -> String {
+   format!("tagSettings.{}.{field}", tag.name)
+}
+
+fn switch_spec(key: String, title: String, description: &str, default: bool) -> Spec {
+   Spec {
+      key,
+      title,
+      description: Some(description.to_owned()),
+      kind: Kind::Switch(SwitchSpec {
+         default,
+         holds: None,
+      }),
+   }
+}
+
+fn specs() -> Vec<Spec> {
+   let mut specs = vec![
+      switch_spec(
+         "dontShowForBots".to_owned(),
+         "Hide on bots".to_owned(),
+         "Don't show extra tags for bots",
+         false,
+      ),
+      switch_spec(
+         "showWebhookTagFully".to_owned(),
+         "Followed webhooks".to_owned(),
+         "Show the Webhook tag in followed channels like announcements",
+         false,
+      ),
+   ];
+   for tag in &TAGS {
+      specs.push(Spec {
+         key:         key(tag, "text"),
+         title:       format!("{} text", tag.display_name),
+         description: Some(format!("{}. Text shown on the tag", tag.description)),
+         kind:        Kind::Text(tag.display_name.to_owned()),
+      });
+      specs.push(switch_spec(
+         key(tag, "showInChat"),
+         format!("{} in chat", tag.display_name),
+         "Show this tag next to names in messages",
+         true,
+      ));
+      specs.push(switch_spec(
+         key(tag, "showInNotChat"),
+         format!("{} in lists", tag.display_name),
+         "Show this tag in the member and DM lists",
+         true,
+      ));
+   }
+   specs
+}
+
+fn switch(key: &str, default: bool) -> bool {
+   match get_setting(key) {
+      SettingValue::Switch(on) => on,
+      _ => default,
+   }
+}
+
+fn load_options() -> Options {
+   let tags = TAGS
+      .iter()
+      .map(|tag| {
+         let text = match get_setting(&key(tag, "text")) {
+            SettingValue::Text(text) if !text.trim().is_empty() => text.trim().to_owned(),
+            _ => tag.display_name.to_owned(),
+         };
+         TagSetting {
+            text,
+            in_chat: switch(&key(tag, "showInChat"), true),
+            in_lists: switch(&key(tag, "showInNotChat"), true),
+         }
+      })
+      .collect();
+   Options {
+      hide_on_bots: switch("dontShowForBots", false),
+      followed_webhooks: switch("showWebhookTagFully", false),
+      tags,
+   }
+}
+
+fn options() -> Options {
+   OPTIONS.with_borrow_mut(|options| options.get_or_insert_with(load_options).clone())
+}
+
+fn invalidate(user: Option<u64>) {
+   HELD.with_borrow(|held| {
+      if let Some(held) = held {
+         for decorator in [&held.author, &held.members].into_iter().flatten() {
+            decorator.invalidate(user);
+         }
+      }
+   });
+}
+
+fn bits(value: Option<Value>) -> u64 {
+   value.and_then(|value| value.unsigned()).unwrap_or(0)
+}
+
+/// Discord's permission resolution: owner, then base roles, then channel overwrites.
+fn permissions(guild_id: u64, guild: &Guild, user: u64, roles: &[u64], overwrites: &[Overwrite]) -> u64 {
+   if user == guild.owner {
+      return u64::MAX;
+   }
+   let mut base = guild.roles.get(&guild_id).copied().unwrap_or(0);
+   for role in roles {
+      base |= guild.roles.get(role).copied().unwrap_or(0);
+   }
+   if base & ADMINISTRATOR != 0 {
+      return u64::MAX;
+   }
+   if let Some(everyone) = overwrites.iter().find(|overwrite| overwrite.id == guild_id) {
+      base &= !everyone.deny;
+      base |= everyone.allow;
+   }
+   let (mut allow, mut deny) = (0, 0);
+   for overwrite in overwrites.iter().filter(|overwrite| roles.contains(&overwrite.id)) {
+      allow |= overwrite.allow;
+      deny |= overwrite.deny;
+   }
+   base &= !deny;
+   base |= allow;
+   if let Some(member) = overwrites.iter().find(|overwrite| overwrite.id == user) {
+      base &= !member.deny;
+      base |= member.allow;
+   }
+   base
+}
+
+enum Lookup {
+   Known(Option<usize>),
+   Missing,
+}
+
+/// The index into `TAGS` that `user` gets at `place`.
+fn pick(place: Spot, user: u64, in_chat: bool, options: &Options) -> Lookup {
+   let Some(guild_id) = place.guild else {
+      return Lookup::Known(None);
+   };
+   STATE.with_borrow(|state| {
+      let Some(guild) = state.guilds.get(&guild_id) else {
+         return Lookup::Missing;
+      };
+      let Some(member) = state.members.get(&(guild_id, user)) else {
+         return Lookup::Missing;
+      };
+      let Some(guild) = guild else {
+         return Lookup::Known(None);
+      };
+      if let Some(channel) = place.channel
+         && (!state.channels.contains_key(&channel) || !state.scanned.contains(&(channel, user)))
+      {
+         return Lookup::Missing;
+      }
+      if state.bots.get(&user).copied().unwrap_or(false) && options.hide_on_bots {
+         return Lookup::Known(None);
+      }
+      let overwrites = place
+         .channel
+         .and_then(|channel| state.channels.get(&channel))
+         .map_or(&[][..], Vec::as_slice);
+      let roles = member.as_deref().unwrap_or(&[]);
+      let perms = permissions(guild_id, guild, user, roles, overwrites);
+      let owner = guild.owner == user;
+      let webhook = state.webhooks.get(&user).copied().unwrap_or_default();
+      for (index, (tag, setting)) in TAGS.iter().zip(&options.tags).enumerate() {
+         if in_chat && !setting.in_chat || !in_chat && !setting.in_lists {
+            continue;
+         }
+         // With the Owner tag off, the owner would match every permission tag.
+         let owner_setting = &options.tags[1];
+         if owner
+            && (in_chat && !owner_setting.in_chat || !in_chat && !owner_setting.in_lists)
+         {
+            continue;
+         }
+         let hit = match tag.rule {
+            Rule::Webhook => webhook.direct || webhook.followed && options.followed_webhooks,
+            Rule::Owner => owner,
+            Rule::Permissions(mask) => perms & mask != 0,
+         };
+         if hit {
+            return Lookup::Known(Some(index));
+         }
+      }
+      Lookup::Known(None)
+   })
+}
+
+fn render_for(user: u64, in_chat: bool) -> Option<Rendered> {
+   if user < MIN_SNOWFLAKE {
+      return None;
+   }
+   let place = here();
+   place.guild?;
+   let options = options();
+   match pick(place, user, in_chat, &options) {
+      Lookup::Known(index) => {
+         let setting = &options.tags[index?];
+         Some(Rendered {
+            pieces: vec![Piece {
+               text:  setting.text.to_uppercase(),
+               color: Some(TAG_COLOR),
+               icons: Vec::new(),
+            }],
+            tint:   None,
+         })
+      },
+      Lookup::Missing => {
+         let queued = STATE.with_borrow_mut(|state| {
+            let fresh = state.queued.insert((place, user));
+            if fresh {
+               state.pending.push((place, user));
+            }
+            fresh
+         });
+         if queued {
+            defer(Hook::Load.into(), user);
+         }
+         None
+      },
+   }
+}
+
+fn text_cell(cell: Option<&Cell>) -> Option<String> {
+   match cell? {
+      Cell::Text(text) => Some(text.clone()),
+      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Integer(value) => Some(value.to_string()),
+      _ => None,
+   }
+}
+
+async fn row_json(table: &str, key: String) -> Result<Option<Value>, String> {
+   let rows = sql(format!("SELECT CAST(v AS TEXT) FROM {table} WHERE k = ? LIMIT 1"), vec![key])
+      .await?;
+   Ok(rows
+      .rows
+      .first()
+      .and_then(|row| text_cell(row.first()))
+      .and_then(|text| Value::parse(&text)))
+}
+
+fn parse_guild(json: &Value) -> Option<Guild> {
+   let owner = json.get("properties")?.get("owner_id")?.unsigned()?;
+   let roles = json
+      .get("roles")
+      .map(|roles| roles.items())
+      .unwrap_or_default()
+      .iter()
+      .filter_map(|role| Some((role.get("id")?.unsigned()?, bits(role.get("permissions")))))
+      .collect();
+   Some(Guild { owner, roles })
+}
+
+fn parse_overwrites(json: &Value) -> Option<Vec<Overwrite>> {
+   let list = json.get("permission_overwrites")?;
+   Some(
+      list
+         .items()
+         .iter()
+         .filter_map(|overwrite| {
+            Some(Overwrite {
+               id:    overwrite.get("id")?.unsigned()?,
+               allow: bits(overwrite.get("allow")),
+               deny:  bits(overwrite.get("deny")),
+            })
+         })
+         .collect(),
+   )
+}
+
+fn role_ids(member: &Value) -> Vec<u64> {
+   member
+      .get("roles")
+      .map(|roles| roles.items())
+      .unwrap_or_default()
+      .iter()
+      .filter_map(Value::unsigned)
+      .collect()
+}
+
+async fn load_guild(guild: u64) -> Result<(), String> {
+   let parsed = row_json("guilds", format!("{guild:020}")).await?.as_ref().and_then(parse_guild);
+   STATE.with_borrow_mut(|state| state.guilds.insert(guild, parsed));
+   Ok(())
+}
+
+/// A thread keeps no overwrites of its own, so its parent's apply.
+async fn load_channel(guild: u64, channel: u64) -> Result<(), String> {
+   let mut id = channel;
+   let mut overwrites = Vec::new();
+   for _ in 0..2 {
+      let Some(json) = row_json("channels", format!("{guild:020}:{id:020}")).await? else {
+         break;
+      };
+      if let Some(found) = parse_overwrites(&json) {
+         overwrites = found;
+         break;
+      }
+      match json.get("parent_id").and_then(|parent| parent.unsigned()) {
+         Some(parent) => id = parent,
+         None => break,
+      }
+   }
+   STATE.with_borrow_mut(|state| state.channels.insert(channel, overwrites));
+   Ok(())
+}
+
+async fn load_member(guild: u64, user: u64) -> Result<(), String> {
+   let roles = row_json("members", format!("{guild:020}:{user:020}"))
+      .await?
+      .map(|member| role_ids(&member));
+   let bot = row_json("users", format!("{user:020}"))
+      .await?
+      .and_then(|user| user.get("bot"))
+      .and_then(|bot| bot.boolean());
+   STATE.with_borrow_mut(|state| {
+      state.members.insert((guild, user), roles);
+      if let Some(bot) = bot {
+         state.bots.insert(user, bot);
+      }
+   });
+   Ok(())
+}
+
+fn is_followed(message: &Value) -> bool {
+   message.get("type").and_then(|kind| kind.unsigned()) == Some(0)
+      && message.get("message_reference").is_some_and(|reference| {
+         !matches!(reference.kind(), sunbird::plugin::json::Kind::Null)
+      })
+}
+
+/// Webhook authors carry the `0000` discriminator; bot replies to interactions also carry a
+/// `webhook_id` and are no webhooks.
+fn webhook_message(message: &Value) -> Option<bool> {
+   message.get("webhook_id")?.unsigned()?;
+   let author = message.get("author")?;
+   let discriminator = author.get("discriminator").and_then(|value| value.text());
+   (discriminator.as_deref() == Some("0000")).then(|| is_followed(message))
+}
+
+fn note_webhook(state: &mut State, user: u64, followed: bool) {
+   let seen = state.webhooks.entry(user).or_default();
+   if followed {
+      seen.followed = true;
+   } else {
+      seen.direct = true;
+   }
+}
+
+async fn scan_webhooks(channel: u64, user: u64) -> Result<(), String> {
+   let rows = sql(
+      format!(
+         "SELECT CAST(v AS TEXT) FROM messages WHERE k > ? AND k < ? \
+          AND json_extract(CAST(v AS TEXT), '$.author.id') = ? \
+          AND json_extract(CAST(v AS TEXT), '$.webhook_id') IS NOT NULL LIMIT {WEBHOOK_SCAN}"
+      ),
+      vec![format!("{channel:020}:"), format!("{channel:020};"), user.to_string()],
+   )
+   .await?;
+   let found: Vec<bool> = rows
+      .rows
+      .iter()
+      .filter_map(|row| text_cell(row.first()))
+      .filter_map(|text| Value::parse(&text))
+      .filter_map(|message| webhook_message(&message))
+      .collect();
+   STATE.with_borrow_mut(|state| {
+      for followed in found {
+         note_webhook(state, user, followed);
+      }
+      state.scanned.insert((channel, user));
+   });
+   Ok(())
+}
+
+async fn load(place: Spot, user: u64) -> Result<(), String> {
+   let Some(guild) = place.guild else {
+      return Ok(());
+   };
+   let (has_guild, has_member, has_channel, has_scan) = STATE.with_borrow(|state| {
+      (
+         state.guilds.contains_key(&guild),
+         state.members.contains_key(&(guild, user)),
+         place.channel.is_none_or(|channel| state.channels.contains_key(&channel)),
+         place.channel.is_none_or(|channel| state.scanned.contains(&(channel, user))),
+      )
+   });
+   if !has_guild {
+      load_guild(guild).await?;
+   }
+   if !has_member {
+      load_member(guild, user).await?;
+   }
+   if let Some(channel) = place.channel {
+      if !has_channel {
+         load_channel(guild, channel).await?;
+      }
+      if !has_scan {
+         // Members are never webhooks, so only strangers cost a scan.
+         let member = STATE.with_borrow(|state| {
+            state.members.get(&(guild, user)).is_some_and(Option::is_some)
+         });
+         if member {
+            STATE.with_borrow_mut(|state| state.scanned.insert((channel, user)));
+         } else {
+            scan_webhooks(channel, user).await?;
+         }
+      }
+   }
+   Ok(())
+}
+
+async fn drain() {
+   let batch = STATE.with_borrow_mut(|state| std::mem::take(&mut state.pending));
+   for (place, user) in batch {
+      if let Err(err) = load(place, user).await {
+         write(Level::Warn, &format!("cache read for {user}: {err}"));
+         // Marks the gaps as known so render stops asking for them.
+         STATE.with_borrow_mut(|state| {
+            if let Some(guild) = place.guild {
+               state.guilds.entry(guild).or_insert(None);
+               state.members.entry((guild, user)).or_insert(None);
+            }
+            if let Some(channel) = place.channel {
+               state.channels.entry(channel).or_default();
+               state.scanned.insert((channel, user));
+            }
+         });
+      }
+      STATE.with_borrow_mut(|state| state.queued.remove(&(place, user)));
+      invalidate(Some(user));
+   }
+}
+
+/// Decorations are kept per user, so a tag drawn in one server would show in the next.
+async fn watch() {
+   loop {
+      let place = here();
+      let moved = STATE.with_borrow_mut(|state| {
+         let moved = state.place.is_some_and(|last| last != place);
+         state.place = Some(place);
+         moved
+      });
+      if moved {
+         invalidate(None);
+      }
+      sleep(WATCH_MS).await;
+   }
+}
+
+fn on_message(payload: &Payload) {
+   let json = payload.json();
+   let Some(author) = json.get("author").and_then(|author| author.get("id")).and_then(|id| id.unsigned())
+   else {
+      return;
+   };
+   let bot = json.get("author").and_then(|author| author.get("bot")).and_then(|bot| bot.boolean());
+   let webhook = webhook_message(&json);
+   let guild = payload.guild();
+   let roles = json.get("member").map(|member| role_ids(&member));
+   let changed = STATE.with_borrow_mut(|state| {
+      let mut changed = false;
+      if let Some(bot) = bot {
+         changed |= state.bots.insert(author, bot) != Some(bot);
+      }
+      if let Some(followed) = webhook {
+         let before = state.webhooks.get(&author).copied().unwrap_or_default();
+         note_webhook(state, author, followed);
+         let after = state.webhooks[&author];
+         changed |= before.direct != after.direct || before.followed != after.followed;
+      }
+      if let (Some(guild), Some(roles)) = (guild, roles) {
+         let roles = Some(roles);
+         if state.members.get(&(guild, author)) != Some(&roles) {
+            state.members.insert((guild, author), roles);
+            changed = true;
+         }
+      }
+      changed
+   });
+   if changed {
+      invalidate(Some(author));
+   }
+}
+
+/// Server, role and member changes drop what was read for that server.
+fn on_change(payload: &Payload) {
+   let json = payload.json();
+   let guild = payload
+      .guild()
+      .or_else(|| json.get("guild_id").and_then(|id| id.unsigned()))
+      .or_else(|| (payload.event() == "GUILD_UPDATE").then(|| json.get("id")?.unsigned()).flatten());
+   let Some(guild) = guild else {
+      return;
+   };
+   let user = json.get("user").and_then(|user| user.get("id")).and_then(|id| id.unsigned());
+   STATE.with_borrow_mut(|state| match (payload.event().as_str(), user) {
+      ("GUILD_MEMBER_UPDATE", Some(user)) => {
+         state.members.insert((guild, user), Some(role_ids(&json)));
+      },
+      ("CHANNEL_UPDATE", _) => {
+         if let Some(channel) = json.get("id").and_then(|id| id.unsigned()) {
+            state.channels.remove(&channel);
+         }
+      },
+      _ => {
+         state.guilds.remove(&guild);
+      },
+   });
+   invalidate(user);
+}
+
+struct MoreUserTags;
+
+#[sunbird_sdk::plugin(
+   tags: Hook,
+   grants: [gateway],
+   description: "Adds tags for webhooks and moderator roles (owner, admin, etc.) next to names in chat and the member list",
+   version: "1.0.0",
+   author: "Cindercord",
+)]
+impl Plugin for MoreUserTags {
+   async fn init() -> Result<(), String> {
+      define_settings(&specs());
+      OPTIONS.set(Some(load_options()));
+      let author = decorate(Hook::Author.into(), Decoration::AuthorName.name(), 0);
+      let members = decorate(Hook::Members.into(), Decoration::MemberName.name(), 0);
+      if author.is_err() && members.is_err() {
+         return Err("no name decorations in this build".to_owned());
+      }
+      let all = Filter {
+         channel: None,
+         guild:   None,
+         author:  None,
+      };
+      let mut hooks = Vec::new();
+      match subscribe(Hook::Messages.into(), Event::MessageCreate.name(), all) {
+         Ok(hook) => hooks.push(hook),
+         Err(err) => write(Level::Warn, &format!("MESSAGE_CREATE: {}", err.name())),
+      }
+      for event in [
+         "GUILD_UPDATE",
+         "GUILD_ROLE_CREATE",
+         "GUILD_ROLE_UPDATE",
+         "GUILD_ROLE_DELETE",
+         "GUILD_MEMBER_UPDATE",
+         Event::ChannelUpdate.name(),
+      ] {
+         if let Ok(hook) = subscribe(Hook::Refresh.into(), event, all) {
+            hooks.push(hook);
+         }
+      }
+      HELD.set(Some(Held {
+         author:  author.ok(),
+         members: members.ok(),
+         _hooks:  hooks,
+      }));
+      defer(Hook::Watch.into(), 0);
+      Ok(())
+   }
+
+   async fn deferred(tag: Hook, _id: u64) {
+      match tag {
+         Hook::Load => drain().await,
+         Hook::Watch => watch().await,
+         _ => {},
+      }
+   }
+
+   async fn setting_changed(_key: String, _value: SettingValue) {
+      OPTIONS.set(Some(load_options()));
+      invalidate(None);
+   }
+
+   fn render(tag: Hook, id: u64) -> Option<Rendered> {
+      match tag {
+         Hook::Author => render_for(id, true),
+         Hook::Members => render_for(id, false),
+         _ => None,
+      }
+   }
+
+   async fn gateway_event(tag: Hook, payload: &Payload) {
+      match tag {
+         Hook::Messages => on_message(payload),
+         Hook::Refresh => on_change(payload),
+         _ => {},
+      }
+   }
+}

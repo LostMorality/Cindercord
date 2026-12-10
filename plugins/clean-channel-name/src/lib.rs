@@ -1,0 +1,647 @@
+use std::{
+   cell::RefCell,
+   collections::{
+      HashMap,
+      HashSet,
+   },
+};
+
+use exports::sunbird::plugin::{
+   discord_write_handler::RequestVerdict,
+   rewrite_handler::Verdict,
+};
+use sunbird::plugin::{
+   discord::{
+      Endpoint,
+      Interceptor,
+      Method,
+      Pattern as PathPattern,
+      Request,
+      Response,
+      Route,
+   },
+   discord_write::{
+      intercept_requests,
+      intercept_responses,
+   },
+   entities::Body,
+   gateway::{
+      Filter,
+      Payload,
+      Subscription,
+   },
+   json::{
+      Kind,
+      Value,
+   },
+   log::{
+      Level,
+      write,
+   },
+   regex::{
+      Pattern,
+      PatternFlags,
+   },
+   rewrite::{
+      enqueue,
+      intercept,
+   },
+   storage,
+   ui::{
+      Action,
+      Choice,
+      MenuAction,
+      MenuTarget,
+      add_menu_action,
+      toast,
+   },
+};
+use sunbird_sdk::Event;
+
+#[derive(sunbird_sdk::Settings)]
+struct Options {
+   #[setting(
+      key = "ignoredChannels",
+      title = "Ignored channels",
+      description = "Comma separated list of channel IDs to leave untouched",
+      default = ""
+   )]
+   ignored_channels: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
+enum Hook {
+   Gateway,
+   Request,
+   Response,
+   Keep,
+   Clean,
+}
+
+/// Channels kept by the channel menu, as a JSON array of id strings.
+const KEPT: &str = "kept";
+
+/// Events that must be hooked for the plugin to do its job.
+const REQUIRED: [&str; 4] = [
+   Event::Ready.name(),
+   Event::GuildCreate.name(),
+   Event::ChannelCreate.name(),
+   Event::ChannelUpdate.name(),
+];
+
+/// Thread events, hooked where the running build has them.
+const OPTIONAL: [&str; 3] = ["THREAD_CREATE", "THREAD_UPDATE", "THREAD_LIST_SYNC"];
+
+const SMALL_CAPS: [(char, char); 25] = [
+   ('ᴀ', 'a'),
+   ('ʙ', 'b'),
+   ('ᴄ', 'c'),
+   ('ᴅ', 'd'),
+   ('ᴇ', 'e'),
+   ('ꜰ', 'f'),
+   ('ɢ', 'g'),
+   ('ʜ', 'h'),
+   ('ɪ', 'i'),
+   ('ᴊ', 'j'),
+   ('ᴋ', 'k'),
+   ('ʟ', 'l'),
+   ('ᴍ', 'm'),
+   ('ɴ', 'n'),
+   ('ᴏ', 'o'),
+   ('ᴘ', 'p'),
+   ('ǫ', 'q'),
+   ('ʀ', 'r'),
+   ('ꜱ', 's'),
+   ('ᴛ', 't'),
+   ('ᴜ', 'u'),
+   ('ᴠ', 'v'),
+   ('ᴡ', 'w'),
+   ('ʏ', 'y'),
+   ('ᴢ', 'z'),
+];
+
+const LETTERLIKE: [(char, char); 31] = [
+   ('ℂ', 'C'),
+   ('ℊ', 'g'),
+   ('ℋ', 'H'),
+   ('ℌ', 'H'),
+   ('ℍ', 'H'),
+   ('ℎ', 'h'),
+   ('ℐ', 'I'),
+   ('ℑ', 'I'),
+   ('ℒ', 'L'),
+   ('ℓ', 'l'),
+   ('ℕ', 'N'),
+   ('ℙ', 'P'),
+   ('ℚ', 'Q'),
+   ('ℛ', 'R'),
+   ('ℜ', 'R'),
+   ('ℝ', 'R'),
+   ('ℤ', 'Z'),
+   ('ℨ', 'Z'),
+   ('ℬ', 'B'),
+   ('ℭ', 'C'),
+   ('ℯ', 'e'),
+   ('ℰ', 'E'),
+   ('ℱ', 'F'),
+   ('ℳ', 'M'),
+   ('ℴ', 'o'),
+   ('ℹ', 'i'),
+   ('ⅅ', 'D'),
+   ('ⅆ', 'd'),
+   ('ⅇ', 'e'),
+   ('ⅈ', 'i'),
+   ('ⅉ', 'j'),
+];
+
+const MODIFIER_LETTERS: [(char, char); 25] = [
+   ('ᵃ', 'a'),
+   ('ᵇ', 'b'),
+   ('ᶜ', 'c'),
+   ('ᵈ', 'd'),
+   ('ᵉ', 'e'),
+   ('ᶠ', 'f'),
+   ('ᵍ', 'g'),
+   ('ʰ', 'h'),
+   ('ⁱ', 'i'),
+   ('ʲ', 'j'),
+   ('ᵏ', 'k'),
+   ('ˡ', 'l'),
+   ('ᵐ', 'm'),
+   ('ⁿ', 'n'),
+   ('ᵒ', 'o'),
+   ('ᵖ', 'p'),
+   ('ʳ', 'r'),
+   ('ˢ', 's'),
+   ('ᵗ', 't'),
+   ('ᵘ', 'u'),
+   ('ᵛ', 'v'),
+   ('ʷ', 'w'),
+   ('ˣ', 'x'),
+   ('ʸ', 'y'),
+   ('ᶻ', 'z'),
+];
+
+fn shifted(base: char, offset: u32) -> char {
+   char::from_u32(base as u32 + offset).unwrap_or(base)
+}
+
+/// NFKC's compatibility folding for the decorative forms channel names use
+/// (math alphabets, fullwidth, circled and parenthesized letters and digits,
+/// super/subscripts, letterlike symbols, ligatures), then small caps.
+fn fold(name: &str) -> String {
+   let mut out = String::with_capacity(name.len());
+   for c in name.chars() {
+      let code = c as u32;
+      match code {
+         0xA0 | 0x3000 => out.push(' '),
+         0xFF01..=0xFF5E => out.push(shifted('!', code - 0xFF01)),
+         0x1D400..=0x1D6A3 => {
+            let index = (code - 0x1D400) % 52;
+            out.push(if index < 26 { shifted('A', index) } else { shifted('a', index - 26) });
+         },
+         0x1D7CE..=0x1D7FF => out.push(shifted('0', (code - 0x1D7CE) % 10)),
+         0x24B6..=0x24CF => out.push(shifted('A', code - 0x24B6)),
+         0x24D0..=0x24E9 => out.push(shifted('a', code - 0x24D0)),
+         0x24EA => out.push('0'),
+         0x2460..=0x2473 => out.push_str(&(code - 0x2460 + 1).to_string()),
+         0x2474..=0x2487 => out.push_str(&format!("({})", code - 0x2474 + 1)),
+         0x2488..=0x249B => out.push_str(&format!("{}.", code - 0x2488 + 1)),
+         0x249C..=0x24B5 => {
+            out.push('(');
+            out.push(shifted('a', code - 0x249C));
+            out.push(')');
+         },
+         0x1F110..=0x1F129 => {
+            out.push('(');
+            out.push(shifted('A', code - 0x1F110));
+            out.push(')');
+         },
+         0x1F130..=0x1F149 => out.push(shifted('A', code - 0x1F130)),
+         0x2070 => out.push('0'),
+         0xB9 => out.push('1'),
+         0xB2 => out.push('2'),
+         0xB3 => out.push('3'),
+         0x2074..=0x2079 => out.push(shifted('4', code - 0x2074)),
+         0x2080..=0x2089 => out.push(shifted('0', code - 0x2080)),
+         0xFB00 => out.push_str("ff"),
+         0xFB01 => out.push_str("fi"),
+         0xFB02 => out.push_str("fl"),
+         0xFB03 => out.push_str("ffi"),
+         0xFB04 => out.push_str("ffl"),
+         0xFB05 | 0xFB06 => out.push_str("st"),
+         _ => {
+            let mapped = LETTERLIKE
+               .iter()
+               .chain(MODIFIER_LETTERS.iter())
+               .chain(SMALL_CAPS.iter())
+               .find(|(from, _)| *from == c)
+               .map_or(c, |(_, to)| *to);
+            out.push(mapped);
+         },
+      }
+   }
+   out
+}
+
+/// The JS expressions Equicord runs, in order, through the host's regex engine.
+struct Cleaner {
+   emoji:  Pattern,
+   pipe:   Pattern,
+   other:  Pattern,
+   dashes: Pattern,
+   edges:  Pattern,
+}
+
+impl Cleaner {
+   fn new() -> Result<Self, String> {
+      let flags = PatternFlags::GLOBAL | PatternFlags::UNICODE;
+      Ok(Self {
+         emoji:  Pattern::parse(r"[^ -~]?\p{Extended_Pictographic}[^ -~]?", flags)?,
+         pipe:   Pattern::parse(r"-?\|-?", flags)?,
+         other:  Pattern::parse(r"-?[^\p{Letter} -~]-?", flags)?,
+         dashes: Pattern::parse(r"-+", flags)?,
+         edges:  Pattern::parse(r"(^-|-$)", flags)?,
+      })
+   }
+
+   fn clean(&self, name: &str, kind: i64) -> String {
+      let separator = if matches!(kind, 2 | 4) { " " } else { "-" };
+      let text = fold(name);
+      let text = self.emoji.replace(&text, "");
+      let text = self.pipe.replace(&text, separator);
+      let text = self.other.replace(&text, separator);
+      let text = self.dashes.replace(&text, "-");
+      let text = self.edges.replace(&text, "");
+      if text.is_empty() { name.to_owned() } else { text }
+   }
+}
+
+/// A channel whose name the plugin would change.
+struct Entry {
+   /// The channel object as Discord sent it, with its `guild_id`.
+   json:  String,
+   name:  String,
+   clean: String,
+   kind:  i64,
+   /// Whether Discord was last handed the cleaned name.
+   shown: bool,
+}
+
+#[derive(Default)]
+struct State {
+   cleaner:       Option<Cleaner>,
+   channels:      HashMap<u64, Entry>,
+   kept:          HashSet<u64>,
+   listed:        HashSet<u64>,
+   subscriptions: Vec<Subscription>,
+   interceptors:  Vec<Interceptor>,
+   actions:       Vec<Action>,
+}
+
+impl State {
+   fn ignored(&self, id: u64) -> bool {
+      self.kept.contains(&id) || self.listed.contains(&id)
+   }
+
+   /// Records `channel` and cleans its name in place unless it is ignored.
+   fn visit(&mut self, channel: &Value, guild: Option<u64>) {
+      if channel.kind() != Kind::Object {
+         return;
+      }
+      let Some(id) = channel.get("id").and_then(|id| id.unsigned()) else {
+         return;
+      };
+      let Some(name) = channel.get("name").and_then(|name| name.text()) else {
+         return;
+      };
+      let kind = channel.get("type").and_then(|kind| kind.integer()).unwrap_or(0);
+      let Some(cleaner) = &self.cleaner else {
+         return;
+      };
+      let clean = cleaner.clean(&name, kind);
+      if clean == name {
+         self.channels.remove(&id);
+         return;
+      }
+      let mut json = channel.to_text();
+      if let Some(guild) = guild
+         && channel.get("guild_id").is_none()
+         && let Some(copy) = Value::parse(&json)
+         && copy.set("guild_id", &quote(&guild.to_string()))
+      {
+         json = copy.to_text();
+      }
+      let shown = !self.ignored(id) && channel.set("name", &quote(&clean));
+      self.channels.insert(id, Entry {
+         json,
+         name,
+         clean,
+         kind,
+         shown,
+      });
+   }
+
+   fn visit_list(&mut self, list: Option<Value>, guild: Option<u64>) {
+      for channel in list.map(|list| list.items()).unwrap_or_default() {
+         self.visit(&channel, guild);
+      }
+   }
+
+   fn visit_guild(&mut self, guild: &Value) {
+      let id = guild.get("id").and_then(|id| id.unsigned());
+      self.visit_list(guild.get("channels"), id);
+      self.visit_list(guild.get("threads"), id);
+   }
+
+   fn visit_payload(&mut self, event: &str, json: &Value) {
+      match event {
+         "READY" => {
+            for guild in json.get("guilds").map(|list| list.items()).unwrap_or_default() {
+               self.visit_guild(&guild);
+            }
+            self.visit_list(json.get("private_channels"), None);
+         },
+         "GUILD_CREATE" => self.visit_guild(json),
+         "THREAD_LIST_SYNC" => {
+            let guild = json.get("guild_id").and_then(|id| id.unsigned());
+            self.visit_list(json.get("threads"), guild);
+         },
+         _ => {
+            let guild = json.get("guild_id").and_then(|id| id.unsigned());
+            self.visit(json, guild);
+         },
+      }
+   }
+
+   /// Hands Discord the name `id` should show now, if that changed.
+   fn refresh(&mut self, id: u64) {
+      let want = !self.ignored(id);
+      let Some(entry) = self.channels.get_mut(&id) else {
+         return;
+      };
+      if entry.shown == want {
+         return;
+      }
+      let Some(copy) = Value::parse(&entry.json) else {
+         return;
+      };
+      let name = if want { &entry.clean } else { &entry.name };
+      if !copy.set("name", &quote(name)) {
+         return;
+      }
+      let event = if matches!(entry.kind, 10..=12) { "THREAD_UPDATE" } else { "CHANNEL_UPDATE" };
+      match enqueue(event, &copy.to_text()) {
+         Ok(()) => entry.shown = want,
+         Err(err) => write(Level::Warn, &format!("redrawing channel {id}: {}", err.name())),
+      }
+   }
+
+   fn refresh_all(&mut self) {
+      let ids: Vec<u64> = self.channels.keys().copied().collect();
+      for id in ids {
+         self.refresh(id);
+      }
+   }
+}
+
+thread_local! {
+   static STATE: RefCell<State> = RefCell::new(State::default());
+}
+
+fn quote(text: &str) -> String {
+   let mut out = String::with_capacity(text.len() + 2);
+   out.push('"');
+   for c in text.chars() {
+      match c {
+         '"' => out.push_str("\\\""),
+         '\\' => out.push_str("\\\\"),
+         '\n' => out.push_str("\\n"),
+         '\r' => out.push_str("\\r"),
+         '\t' => out.push_str("\\t"),
+         c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+         c => out.push(c),
+      }
+   }
+   out.push('"');
+   out
+}
+
+fn parse_listed(raw: &str) -> HashSet<u64> {
+   raw.split(',').filter_map(|id| id.trim().parse().ok()).collect()
+}
+
+fn load_kept() -> HashSet<u64> {
+   storage::get(KEPT)
+      .and_then(|text| Value::parse(&text))
+      .map(|list| list.items().iter().filter_map(Value::unsigned).collect())
+      .unwrap_or_default()
+}
+
+fn save_kept(kept: &HashSet<u64>) {
+   let list: Vec<String> = kept.iter().map(|id| quote(&id.to_string())).collect();
+   if let Err(err) = storage::set(KEPT, &format!("[{}]", list.join(","))) {
+      write(Level::Warn, &format!("saving kept channels: {err:?}"));
+   }
+}
+
+/// The channel a `/channels/{id}` path names, without sub-paths.
+fn channel_of(path: &str) -> Option<u64> {
+   let rest = path.strip_prefix("/channels/")?;
+   let rest = rest.split('?').next()?;
+   rest.trim_end_matches('/').parse().ok()
+}
+
+fn path_route(method: Option<Method>, prefix: &str, suffix: Option<&str>) -> Route {
+   Route {
+      method,
+      endpoint: Endpoint::Path(PathPattern {
+         prefix: prefix.to_owned(),
+         suffix: suffix.map(str::to_owned),
+      }),
+   }
+}
+
+fn menu_row(label: &str) -> MenuAction {
+   MenuAction {
+      row:         Choice {
+         label:  label.to_owned(),
+         icon:   None,
+         danger: false,
+      },
+      priority:    0,
+      conditional: true,
+      children:    Vec::new(),
+   }
+}
+
+struct CleanChannelName;
+
+#[sunbird_sdk::plugin(
+   tags: Hook,
+   settings: Options,
+   grants: [rewrite, discord_write],
+   description: "Removes emoji and decoration from channel names",
+   version: "1.0.0",
+   author: "Cindercord",
+)]
+impl Plugin for CleanChannelName {
+   async fn init() -> Result<(), String> {
+      let cleaner = Cleaner::new()?;
+      let all = Filter {
+         channel: None,
+         guild:   None,
+         author:  None,
+      };
+      let mut subscriptions = Vec::new();
+      for event in REQUIRED {
+         let subscription = intercept(Hook::Gateway.into(), event, all)
+            .map_err(|err| format!("{event} is not hooked: {}", err.name()))?;
+         subscriptions.push(subscription);
+      }
+      for event in OPTIONAL {
+         match intercept(Hook::Gateway.into(), event, all) {
+            Ok(subscription) => subscriptions.push(subscription),
+            Err(err) => write(Level::Info, &format!("{event} is not hooked: {}", err.name())),
+         }
+      }
+      let interceptors = vec![
+         intercept_requests(
+            Hook::Request.into(),
+            &path_route(Some(Method::Patch), "/channels/", None),
+         ),
+         intercept_responses(
+            Hook::Response.into(),
+            &path_route(Some(Method::Patch), "/channels/", None),
+         ),
+         intercept_responses(
+            Hook::Response.into(),
+            &path_route(Some(Method::Get), "/channels/", None),
+         ),
+         intercept_responses(
+            Hook::Response.into(),
+            &path_route(Some(Method::Get), "/guilds/", Some("/channels")),
+         ),
+      ];
+      let mut actions = Vec::new();
+      for (hook, label) in [(Hook::Keep, "Keep Original Name"), (Hook::Clean, "Clean Channel Name")] {
+         match add_menu_action(hook.into(), MenuTarget::Channel, &menu_row(label)) {
+            Ok(action) => actions.push(action),
+            Err(err) => write(Level::Info, &format!("no channel menu row: {}", err.name())),
+         }
+      }
+      let listed = parse_listed(&Options::load().ignored_channels);
+      STATE.with_borrow_mut(|state| {
+         state.cleaner = Some(cleaner);
+         state.kept = load_kept();
+         state.listed = listed;
+         state.subscriptions = subscriptions;
+         state.interceptors = interceptors;
+         state.actions = actions;
+      });
+      Ok(())
+   }
+
+   fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
+      let event = payload.event();
+      let json = payload.json();
+      STATE.with_borrow_mut(|state| state.visit_payload(&event, &json));
+      Verdict::Keep
+   }
+
+   /// Channel settings save the name they were opened with, so a cleaned name
+   /// would rename the channel. Put the real one back.
+   fn discord_request(_tag: Hook, request: Request, body: &Body) -> RequestVerdict {
+      let Some(id) = channel_of(&request.path) else {
+         return RequestVerdict::Keep;
+      };
+      let Some(json) = body.json() else {
+         return RequestVerdict::Keep;
+      };
+      let Some(sent) = json.get("name").and_then(|name| name.text()) else {
+         return RequestVerdict::Keep;
+      };
+      let original = STATE.with_borrow(|state| {
+         let entry = state.channels.get(&id)?;
+         (entry.shown && sent == entry.clean).then(|| entry.name.clone())
+      });
+      if let Some(original) = original
+         && !json.set("name", &quote(&original))
+      {
+         write(Level::Warn, &format!("could not restore the name of channel {id}"));
+      }
+      RequestVerdict::Keep
+   }
+
+   async fn discord_rewrite_response(
+      _tag: Hook,
+      request: Request,
+      status: u16,
+      body: &Body,
+   ) -> Option<Response> {
+      if !(200..300).contains(&status) {
+         return None;
+      }
+      let list = request.path.starts_with("/guilds/");
+      if !list && channel_of(&request.path).is_none() {
+         return None;
+      }
+      let json = body.json()?;
+      STATE.with_borrow_mut(|state| {
+         if list {
+            if json.kind() == Kind::Array {
+               state.visit_list(Some(json), None);
+            }
+         } else {
+            let guild = json.get("guild_id").and_then(|id| id.unsigned());
+            state.visit(&json, guild);
+         }
+      });
+      None
+   }
+
+   fn menu_action_visible(tag: Hook, target: MenuTarget, id: u64) -> bool {
+      if target != MenuTarget::Channel {
+         return false;
+      }
+      STATE.with_borrow(|state| {
+         state.channels.contains_key(&id)
+            && match tag {
+               Hook::Keep => !state.ignored(id),
+               Hook::Clean => state.ignored(id),
+               _ => false,
+            }
+      })
+   }
+
+   async fn menu_action(tag: Hook, _child: Option<u32>, target: MenuTarget, id: u64) {
+      if target != MenuTarget::Channel {
+         return;
+      }
+      STATE.with_borrow_mut(|state| {
+         match tag {
+            Hook::Keep => {
+               state.kept.insert(id);
+            },
+            Hook::Clean => {
+               if state.listed.contains(&id) {
+                  toast("Listed in the plugin's settings");
+                  return;
+               }
+               state.kept.remove(&id);
+            },
+            _ => return,
+         }
+         save_kept(&state.kept);
+         state.refresh(id);
+      });
+   }
+
+   async fn setting_changed(_key: OptionsKey, settings: Options) {
+      let listed = parse_listed(&settings.ignored_channels);
+      STATE.with_borrow_mut(|state| {
+         state.listed = listed;
+         state.refresh_all();
+      });
+   }
+}
