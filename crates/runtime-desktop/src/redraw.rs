@@ -256,6 +256,8 @@ pub unsafe fn observe_app(app: *mut c_void) {
       if let Some(wake) = transport::Wake::new() {
          let _ = WAKE.set(wake);
       }
+      #[cfg(windows)]
+      crate::window_size::watch();
    }
 }
 

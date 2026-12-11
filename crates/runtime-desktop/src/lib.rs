@@ -129,6 +129,8 @@ mod show_poll_vote_counts;
 mod skip_blocked_profile_prompt;
 mod spotify_premium;
 mod tweak_patches;
+#[cfg(windows)]
+mod window_size;
 
 use std::{
    collections::HashMap,
