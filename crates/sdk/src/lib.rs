@@ -402,7 +402,15 @@ names! {
       Sections = "sections",
       /// Filter: payload `{user, guild?}`, answer `[{id, title, lines: [markup]}]`.
       Tabs = "tabs",
-      /// Filter: payload `{user, guild?}`, answer `[{id, label, icon?}]`.
+      /// Filter: payload `{user, guild?}`, answer
+      /// `[{id, label, icon?, place?, swatch?, corner?, tooltip?, surfaces?}]`.
+      /// `place` is `"row"` (default, a button under the card), `"banner"` (a
+      /// small pill on the banner's `corner`, `"left"` or `"right"`) or
+      /// `"actions"` (a square icon button after the full profile's More
+      /// button); `swatch` is a 0xRRGGBB colour dot drawn in place of the
+      /// icon; `tooltip` shows above a pill or square on hover; `surfaces`
+      /// limits a pill or square to the `"popout"`, `"modal"` (full profile)
+      /// and/or `"sidebar"` (DM panel) cards, all when absent.
       Buttons = "buttons",
       /// Filter: payload `{user, guild?}`, answer `[{id, label, danger?}]`.
       OverflowRows = "overflow-rows",
@@ -410,7 +418,8 @@ names! {
       NicknameIcons = "nickname-icons",
       /// Filter: payload `{user, badge, tooltip}`, answer `{tooltip}`.
       BadgeTooltip = "badge-tooltip",
-      /// Event: payload `{what: "button"|"overflow"|"badge"|"role"|"avatar"|"banner", id, user, guild?}`.
+      /// Event: payload `{what: "button"|"overflow"|"badge"|"role"|"avatar"|"banner", id, user, guild?, mouse?}`,
+      /// `mouse` `"left"` or `"right"` for buttons.
       Pressed = "pressed",
    }
 }

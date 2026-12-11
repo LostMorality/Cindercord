@@ -245,7 +245,11 @@ fn hook(image: &'static Image<'static>, bar: &HoverBar, poster: &PosterStar) {
    );
 }
 
-fn install_tooltips(ix: &crate::located::LazyIndex<'_>) {
+/// Locates Mana's `Clickable` for [`with_tooltip`]; later calls are no-ops.
+pub(crate) fn install_tooltips(ix: &crate::located::LazyIndex<'_>) {
+   if CLICKABLE.get().is_some() {
+      return;
+   }
    let found =
       crate::located::get("clickable::clickable", || clickable::clickable(ix)).and_then(|found| {
          let div = gpui::layout().map(|layout| layout.div.size);
@@ -432,7 +436,7 @@ unsafe extern "C" fn draw(
 fn element(button: &Button, slot: u64) -> Option<RawAnyElement> {
    let cell = icon_button(button, slot)?;
    match CLICKABLE.get() {
-      Some(found) => Some(tooltipped(cell, button, found)),
+      Some(found) => Some(tooltipped(cell, &button.id.to_string(), &button.tooltip, found)),
       None => gpui::div_any(cell),
    }
 }
@@ -475,15 +479,25 @@ fn icon_button(button: &Button, slot: u64) -> Option<RawDiv> {
    Some(cell)
 }
 
-/// `cell` inside a Mana `Clickable` labeled with the button's tooltip, shown
-/// above it.
-fn tooltipped(cell: RawDiv, button: &Button, found: &clickable::Clickable) -> RawAnyElement {
+/// Whether [`with_tooltip`] can wrap anything.
+pub(crate) fn has_tooltips() -> bool {
+   CLICKABLE.get().is_some()
+}
+
+/// `cell` inside a Mana `Clickable` showing `tooltip` above it, or `None`
+/// when no `Clickable` was located.
+pub(crate) fn with_tooltip(cell: RawDiv, id: &str, tooltip: &str) -> Option<RawAnyElement> {
+   CLICKABLE.get().map(|found| tooltipped(cell, id, tooltip, found))
+}
+
+/// `cell` inside a Mana `Clickable` labeled with `tooltip`, shown above it.
+fn tooltipped(cell: RawDiv, id: &str, tooltip: &str, found: &clickable::Clickable) -> RawAnyElement {
    type NewFn = unsafe extern "C" fn(*mut u8, *const u8, usize, *mut gpui::SharedString) -> *mut u8;
    type IntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut u8) -> *mut RawAnyElement;
    let mut inner = std::mem::MaybeUninit::<RawAnyElement>::uninit();
    write_any(cell, inner.as_mut_ptr());
-   let id = gpui::intern_str(&format!("sunbird-hover-{}", button.id));
-   let mut label = gpui::SharedString::from_str(&button.tooltip);
+   let id = gpui::intern_str(&format!("sunbird-hover-{id}"));
+   let mut label = gpui::SharedString::from_str(tooltip);
    let mut built = gpui::Scratch::<CLICKABLE_CAP>::zeroed();
    let mut out = std::mem::MaybeUninit::<RawAnyElement>::uninit();
    // SAFETY: `found` was located and checked at install: `new` builds a

@@ -12,6 +12,7 @@ use crate::{
       Func,
       Index,
       Op,
+      Reg,
       Value,
       flow,
    },
@@ -56,20 +57,7 @@ pub fn probe(ix: &Index<'_>) -> Found<String> {
 /// `QUICK_DM`, and the user id field, the one field of `self` the body hands
 /// a lookup right after its builder, which the builder also passes on.
 pub fn profile(ix: &Index<'_>) -> Found<Profile> {
-   let bodies = ix
-      .text(QUICK_DM)
-      .into_iter()
-      .flat_map(|at| ix.loads_of(at..at + 1))
-      .filter_map(|(site, _)| ix.function(site))
-      .filter(|body| {
-         body
-            .callers()
-            .one("")
-            .is_ok_and(|render| render.size() <= MAX_RENDER)
-      })
-      .map(|body| body.start)
-      .collect::<Vec<_>>();
-   let body = ix.func(crate::one("the profile body", &bodies)?)?;
+   let body = profile_body(ix)?;
    let render = body.callers().one("the profile body's caller")?;
    if !render.calls().contains(&body.start) {
       return Err(format!(
@@ -85,6 +73,25 @@ pub fn profile(ix: &Index<'_>) -> Found<Profile> {
       this,
       user,
    })
+}
+
+/// The profile's body: the one function loading `QUICK_DM` with one small
+/// caller, the render.
+fn profile_body<'a>(ix: &'a Index<'_>) -> Found<Func<'a>> {
+   let bodies = ix
+      .text(QUICK_DM)
+      .into_iter()
+      .flat_map(|at| ix.loads_of(at..at + 1))
+      .filter_map(|(site, _)| ix.function(site))
+      .filter(|body| {
+         body
+            .callers()
+            .one("")
+            .is_ok_and(|render| render.size() <= MAX_RENDER)
+      })
+      .map(|body| body.start)
+      .collect::<Vec<_>>();
+   ix.func(crate::one("the profile body", &bodies)?)
 }
 
 /// Which argument of `render` it hands the body as its sixth, `&self`.
@@ -129,33 +136,11 @@ fn stack_pointer(ix: &Index<'_>) -> Found<u8> {
 fn user_field(ix: &Index<'_>, body: &Func<'_>) -> Found<isize> {
    let steps = body.flat_steps();
    let first = ix.isa.slot_arg(0).ok_or("no register for self")?;
-   let builder = body
-      .calls_at()
-      .into_iter()
-      .find(|&(_, callee)| {
-         ix.func(callee).is_ok_and(|func| {
-            func.size() >= MIN_BUILDER
-               && func
-                  .callers()
-                  .one("")
-                  .is_ok_and(|caller| caller.start == body.start)
-         })
-      })
-      .ok_or_else(|| format!("{:#x} calls no builder of its own", body.start))?;
+   let (builder, this) = builder_self(ix, body)?;
    let at = steps
       .iter()
       .position(|step| step.at == builder.0)
       .ok_or("the builder call is not a step")?;
-   let this = steps[..at]
-      .iter()
-      .rev()
-      .find_map(|step| {
-         match step.op {
-            Op::Move { dst, src } if dst == first => Some(src),
-            _ => None,
-         }
-      })
-      .ok_or_else(|| format!("{:#x} hands its builder no register", builder.0))?;
    let after = &steps[at + 1..];
    let user = after
       .iter()
@@ -184,6 +169,41 @@ fn user_field(ix: &Index<'_>, body: &Func<'_>) -> Found<isize> {
       ));
    }
    Ok(user)
+}
+
+/// The body's own builder call `(site, builder)` and the register holding
+/// `self` that the body hands it as its first argument after `out`.
+fn builder_self(ix: &Index<'_>, body: &Func<'_>) -> Found<((usize, usize), Reg)> {
+   let steps = body.flat_steps();
+   let first = ix.isa.slot_arg(0).ok_or("no register for self")?;
+   let builder = body
+      .calls_at()
+      .into_iter()
+      .find(|&(_, callee)| {
+         ix.func(callee).is_ok_and(|func| {
+            func.size() >= MIN_BUILDER
+               && func
+                  .callers()
+                  .one("")
+                  .is_ok_and(|caller| caller.start == body.start)
+         })
+      })
+      .ok_or_else(|| format!("{:#x} calls no builder of its own", body.start))?;
+   let at = steps
+      .iter()
+      .position(|step| step.at == builder.0)
+      .ok_or("the builder call is not a step")?;
+   let this = steps[..at]
+      .iter()
+      .rev()
+      .find_map(|step| {
+         match step.op {
+            Op::Move { dst, src } if dst == first => Some(src),
+            _ => None,
+         }
+      })
+      .ok_or_else(|| format!("{:#x} hands its builder no register", builder.0))?;
+   Ok((builder, this))
 }
 
 /// The fields of `self`, `func`'s first argument after `out`, that it passes
@@ -222,6 +242,123 @@ fn passed_fields(ix: &Index<'_>, func: &Func<'_>) -> Found<Vec<isize>> {
    Ok(passed)
 }
 
+/// The id prefix of the profile's More (`...`) button.
+const MORE_TRIGGER: &[u8] = b"prof-more-trigger";
+/// Steps between the More button's build and the call taking it as a child.
+const MAX_CHILD_GAP: usize = 24;
+/// The child call converts the element, pushes it and moves the parent out.
+const CHILD_CALLS: usize = 3;
+const MAX_CHILD: usize = 0x100;
+
+/// Where the profile's action row (Message, Add Friend, More) takes its More
+/// button as a child.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ProfileActions {
+   /// Each `parent.child(more)` call, hooked to push more children after it.
+   pub sites: Vec<usize>,
+   /// `fn(out, parent, child) -> out`, moving the parent with `child` added.
+   pub child: usize,
+   /// `fn(parent, &mut AnyElement)`, pushing an element onto the parent.
+   pub push:  usize,
+}
+
+pub fn probe_actions(ix: &Index<'_>) -> Found<String> {
+   let found = actions(ix)?;
+   Ok(format!(
+      "child {:#x} at {:#x?}, push {:#x}",
+      found.child, found.sites, found.push
+   ))
+}
+
+pub fn actions(ix: &Index<'_>) -> Found<ProfileActions> {
+   if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+      return Err(format!("no profile action row layout for {:?}", ix.isa));
+   }
+   let mut builders = ix
+      .text(MORE_TRIGGER)
+      .into_iter()
+      .flat_map(|at| ix.loads_of(at..at + 1))
+      .filter_map(|(site, _)| ix.function(site))
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   builders.sort_unstable();
+   builders.dedup();
+   let more = crate::one("the More button builder", &builders)?;
+   let row = ix.func(more)?.callers().one("the action row")?;
+   let (out, third) = (
+      ix.isa.arg(0).ok_or("no register for the return slot")?,
+      ix.isa.arg(2).ok_or("no third argument register")?,
+   );
+   let steps = row.steps();
+   let mut candidates = Vec::new();
+   let mut child = None;
+   for (index, step) in steps.iter().enumerate() {
+      if step.op != Op::Call(more) {
+         continue;
+      }
+      let Some(slot) = steps[..index].iter().rev().take(8).find_map(|step| {
+         match step.op {
+            Op::Offset { reg, base, offset } if reg == out => Some((base, offset)),
+            _ => None,
+         }
+      }) else {
+         continue;
+      };
+      let after = &steps[index + 1..];
+      let Some(next) = after
+         .iter()
+         .take(MAX_CHILD_GAP)
+         .position(|step| matches!(step.op, Op::Call(_)))
+      else {
+         continue;
+      };
+      let Op::Call(target) = after[next].op else {
+         continue;
+      };
+      // The element goes in straight from the builder's slot, or copied to
+      // another slot of the same frame when the builder returns an option.
+      // Only the straight hand-offs name the child call; the copied ones
+      // count when they go to the same call.
+      let exact = after[..next].iter().any(|step| {
+         matches!(step.op, Op::Offset { reg, base, offset } if reg == third && (base, offset) == slot)
+      });
+      let copied = after[..next].iter().any(|step| {
+         matches!(step.op, Op::Offset { reg, base, .. } if reg == third && base == slot.0)
+      });
+      if exact {
+         if child.is_some_and(|known| known != target) {
+            return Err(format!(
+               "the More button goes to {target:#x} and {:#x}",
+               child.unwrap_or_default()
+            ));
+         }
+         child = Some(target);
+      }
+      if exact || copied {
+         candidates.push((target, after[next].at));
+      }
+   }
+   let sites = candidates
+      .into_iter()
+      .filter(|&(target, _)| Some(target) == child)
+      .map(|(_, at)| at)
+      .collect::<Vec<_>>();
+   let child = child.ok_or_else(|| format!("{:#x} takes no More button as a child", row.start))?;
+   let body = ix.func(child)?;
+   if body.size() > MAX_CHILD {
+      return Err(format!("{child:#x} is too big for a child call"));
+   }
+   let calls = body.calls();
+   if calls.len() != CHILD_CALLS {
+      return Err(format!("{child:#x} makes {} calls, not {CHILD_CALLS}", calls.len()));
+   }
+   Ok(ProfileActions {
+      sites,
+      child,
+      push: calls[1],
+   })
+}
+
 #[cfg(all(test, feature = "file"))]
 mod tests {
    use crate::{
@@ -247,4 +384,103 @@ mod tests {
       assert!(found.this < 3);
       assert!(found.user >= super::MIN_FIELD);
    }
+}
+
+/// The element id of the profile's banner.
+const BANNER_ID: &[u8] = b"profile-banner";
+/// The variant byte picks the card's look in a jump table, then its layout,
+/// so the body tests it more than any other byte of `self`.
+const MIN_VARIANT_USES: usize = 4;
+
+/// Where the profile's body builds its banner, and which card it draws.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ProfileBanner {
+   /// The body's call of the banner builder,
+   /// `fn(out: &mut Div, &ProfileView, ..) -> out`.
+   pub site:    usize,
+   /// The banner builder.
+   pub builder: usize,
+   /// The byte of `ProfileView` saying which card it is: 0 the popout, 1 the
+   /// full profile modal, 2 the DM side panel.
+   pub variant: isize,
+}
+
+/// What `sigscan` prints for the banner locator.
+pub fn probe_banner(ix: &Index<'_>) -> Found<String> {
+   let found = banner(ix)?;
+   Ok(format!(
+      "builder {:#x} called at {:#x}, variant at self+{:#x}",
+      found.builder, found.site, found.variant
+   ))
+}
+
+/// The body's one call of the one function loading `"profile-banner"`, and
+/// the byte of `self` the body tests most, which the full profile's layout
+/// is picked on (`cmp byte [self+variant], 1`).
+pub fn banner(ix: &Index<'_>) -> Found<ProfileBanner> {
+   let body = profile_body(ix)?;
+   let builders = ix
+      .text(BANNER_ID)
+      .into_iter()
+      .flat_map(|at| ix.loads_of(at..at + 1))
+      .filter_map(|(site, _)| ix.function(site))
+      .map(|func| func.start)
+      .collect::<std::collections::BTreeSet<_>>();
+   // The card's layout, which the banner is handed to, loads banner ids of
+   // its own, so the banner builder is the first of them the body calls,
+   // and only once.
+   let mut sites = body
+      .calls_at()
+      .into_iter()
+      .filter(|(_, callee)| builders.contains(callee))
+      .collect::<Vec<_>>();
+   sites.sort_unstable();
+   let &(site, builder) = sites
+      .first()
+      .ok_or_else(|| format!("{:#x} builds no banner", body.start))?;
+   if sites.iter().filter(|&&(_, callee)| callee == builder).count() != 1 {
+      return Err(format!("the body calls the banner builder {builder:#x} more than once"));
+   }
+   let (_, this) = builder_self(ix, &body)?;
+   let mut uses = std::collections::BTreeMap::<isize, (usize, bool)>::new();
+   for step in body.flat_steps() {
+      let (offset, modal) = match step.op {
+         Op::CmpMem {
+            base,
+            offset,
+            size: 1,
+            value,
+         } if base == this => (offset, value == 1),
+         Op::Load {
+            base,
+            offset,
+            size: 1,
+            ..
+         } if base == this => (offset, false),
+         _ => continue,
+      };
+      if offset < MIN_FIELD {
+         continue;
+      }
+      let entry = uses.entry(offset).or_default();
+      entry.0 += 1;
+      entry.1 |= modal;
+   }
+   let mut ranked = uses.into_iter().collect::<Vec<_>>();
+   ranked.sort_unstable_by(|a, b| b.1.0.cmp(&a.1.0));
+   let (variant, (count, modal)) = *ranked
+      .first()
+      .ok_or_else(|| format!("{:#x} tests no byte of self", body.start))?;
+   let runner_up = ranked.get(1).map_or(0, |(_, (count, _))| *count);
+   if count < MIN_VARIANT_USES || count <= runner_up || !modal {
+      return Err(format!(
+         "no variant byte: self+{variant:#x} is tested {count} times (next {runner_up}), \
+          against 1: {modal}"
+      ));
+   }
+   Ok(ProfileBanner {
+      site,
+      builder,
+      variant,
+   })
 }

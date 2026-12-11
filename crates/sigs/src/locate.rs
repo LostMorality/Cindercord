@@ -2110,6 +2110,18 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "profile actions",
+      families: DESKTOP,
+      run:      profile::probe_actions,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "profile banner",
+      families: DESKTOP,
+      run:      profile::probe_banner,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "audio playback",
       families: DESKTOP,
       run:      audio::probe,

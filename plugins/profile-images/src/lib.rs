@@ -26,6 +26,7 @@ use sunbird::plugin::{
       ButtonStyle,
       Choice,
       Component,
+      choose,
       Dialog,
       DialogSize,
       Image,
@@ -63,6 +64,17 @@ const TAG_PROBE: u32 = 401;
 const BUTTON_AVATAR: &str = "avatar";
 const BUTTON_BANNER: &str = "banner";
 const MAX_IMAGES: usize = 99;
+/// The original's icons, 24x24 paths filled in the current colour.
+const PERSON_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#fff" fill-rule="evenodd" d="M12 23a11 11 0 1 0 0-22 11 11 0 0 0 0 22Zm0-2a8.96 8.96 0 0 0 6.36-2.63C17.08 16.33 14.73 15 12 15s-5.08 1.33-6.36 3.37A8.96 8.96 0 0 0 12 21Zm0-8a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/></svg>"##;
+const PICTURE_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#fff" fill-rule="evenodd" d="M2 6a4 4 0 0 1 4-4h12a4 4 0 0 1 4 4v12a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V6Zm4-2a2 2 0 0 0-2 2v8.59l3.3-3.3a1 1 0 0 1 1.4 0L14 16.59l2.3-2.3a1 1 0 0 1 1.4 0L20 16.6V6a2 2 0 0 0-2-2H6Zm11 4.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Z"/></svg>"##;
+
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
+enum Corner {
+   #[choice(value = "right", label = "Top right")]
+   Right,
+   #[choice(value = "left", label = "Top left")]
+   Left,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
 enum Prefer {
@@ -128,6 +140,41 @@ struct Options {
    #[setting(key = "bannerButton", title = "Banners", description = "Show banners", default = true)]
    banners:         bool,
    #[setting(
+      key = "profileRow",
+      title = "Profile row buttons",
+      description = "Square buttons next to the ... button on profiles",
+      default = true
+   )]
+   profile_row:     bool,
+   #[setting(
+      key = "pillsPopout",
+      title = "Pills in popouts",
+      description = "Pills on the banner of profile popouts",
+      default = true
+   )]
+   pills_popout:    bool,
+   #[setting(
+      key = "pillsModal",
+      title = "Pills in full profile",
+      description = "Pills on the banner of the full profile",
+      default = true
+   )]
+   pills_modal:     bool,
+   #[setting(
+      key = "pillsSidebar",
+      title = "Pills in DM sidebar",
+      description = "Pills on the banner of the DM profile panel",
+      default = true
+   )]
+   pills_sidebar:   bool,
+   #[setting(
+      key = "pillCorner",
+      title = "Pill corner",
+      description = "Which top corner of the banner the pills sit in",
+      default = Corner::Right
+   )]
+   pill_corner:     Corner,
+   #[setting(
       key = "decoration",
       title = "Decoration",
       description = "Show the avatar decoration",
@@ -187,6 +234,8 @@ struct Picture {
 struct Probe {
    guild:      Option<u64>,
    has_banner: bool,
+   /// The accent colour shown in place of a missing banner, 0xRRGGBB.
+   color:      Option<u32>,
 }
 
 #[derive(Default)]
@@ -334,11 +383,19 @@ async fn guild_pictures(guild: u64) -> Result<Vec<Picture>, String> {
    Ok(icon.into_iter().chain(banner).collect())
 }
 
-/// One button of the `profile` surface.
+/// One button of the `profile` surface: a pill over the banner or a square
+/// in the action row.
 #[derive(sunbird_sdk::ToJson)]
 struct ProfileButton {
-   id:    String,
-   label: String,
+   id:     String,
+   label:  String,
+   place:  String,
+   icon:   Option<String>,
+   swatch: Option<u32>,
+   corner: String,
+   tooltip: String,
+   /// The cards a pill shows on: `popout`, `modal`, `sidebar`.
+   surfaces: Vec<String>,
 }
 
 fn payload_user(payload: &Value) -> Option<u64> {
@@ -368,25 +425,74 @@ fn profile_buttons(payload: &str) -> Option<String> {
    if probe.is_none() && options.banners {
       defer(TAG_PROBE, user);
    }
+   let cards = [
+      ("popout", options.pills_popout),
+      ("modal", options.pills_modal),
+      ("sidebar", options.pills_sidebar),
+   ]
+   .into_iter()
+   .filter(|&(_, on)| on)
+   .map(|(card, _)| card.to_owned())
+   .collect::<Vec<_>>();
+   let pills = !cards.is_empty();
+   let corner = match options.pill_corner {
+      Corner::Right => "right",
+      Corner::Left => "left",
+   };
+   // The banner's look: its picture, its colour, or nothing. Until the
+   // profile is looked up it is taken to have one, like the original.
+   let known = probe.flatten();
+   let banner = if !options.banners {
+      None
+   } else if known.is_none_or(|probe| probe.has_banner) {
+      Some((None, "BANNER".to_owned()))
+   } else {
+      match (options.no_banner, known.and_then(|probe| probe.color)) {
+         (NoBanner::Color, Some(rgb)) => Some((Some(rgb), format!("#{rgb:06x}"))),
+         _ => None,
+      }
+   };
    let mut buttons = Vec::new();
-   if options.avatars {
-      buttons.push(ProfileButton {
-         id:    BUTTON_AVATAR.to_owned(),
-         label: "View Avatar".to_owned(),
-      });
-   }
-   if options.banners {
-      let has_banner = probe.flatten().is_none_or(|probe| probe.has_banner);
-      let label = match (has_banner, options.no_banner) {
-         (true, _) => Some("View Banner"),
-         (false, NoBanner::Color) => Some("Copy Banner Colour"),
-         (false, NoBanner::Hide) => None,
+   let mut add = |place: &str, id: &str, label: &str, icon: &str, swatch: Option<u32>| {
+      // The full profile already has the row's Avatar square, like the
+      // original, which drops that pill there.
+      let surfaces = if place == "actions" {
+         vec!["modal".to_owned()]
+      } else if id == BUTTON_AVATAR && options.profile_row {
+         cards.iter().filter(|card| *card != "modal").cloned().collect()
+      } else {
+         cards.clone()
       };
-      if let Some(label) = label {
-         buttons.push(ProfileButton {
-            id:    BUTTON_BANNER.to_owned(),
-            label: label.to_owned(),
-         });
+      if surfaces.is_empty() {
+         return;
+      }
+      let tooltip = match (id, swatch) {
+         (BUTTON_AVATAR, _) => "View avatar".to_owned(),
+         (_, Some(rgb)) => format!("No banner. Colour #{rgb:06x}, click to copy"),
+         _ => "View banner".to_owned(),
+      };
+      buttons.push(ProfileButton {
+         id: id.to_owned(),
+         label: label.to_owned(),
+         place: place.to_owned(),
+         icon: swatch.is_none().then(|| icon.to_owned()),
+         swatch,
+         corner: corner.to_owned(),
+         tooltip,
+         surfaces,
+      });
+   };
+   for (place, on) in [("banner", pills), ("actions", options.profile_row)] {
+      if !on {
+         continue;
+      }
+      if options.avatars {
+         let label = if place == "banner" { "AVATAR" } else { "Avatar" };
+         add(place, BUTTON_AVATAR, label, PERSON_ICON, None);
+      }
+      if let Some((swatch, label)) = &banner {
+         let label = if place == "banner" || swatch.is_some() { label.as_str() } else { "Banner" };
+         add(place, BUTTON_BANNER, label, PICTURE_ICON, *swatch);
       }
    }
    (!buttons.is_empty()).then(|| buttons.to_json())
@@ -396,14 +502,17 @@ fn profile_buttons(payload: &str) -> Option<String> {
 /// redraws that profile's buttons.
 async fn probe(user: u64) {
    let guild = current_place().guild;
-   let has_banner = match user_pictures(user, guild).await {
-      Ok((pictures, _)) => pictures.iter().any(|picture| picture.wide),
+   let (has_banner, color) = match user_pictures(user, guild).await {
+      Ok((pictures, color)) => (
+         pictures.iter().any(|picture| picture.wide),
+         color.and_then(|hex| u32::from_str_radix(hex.trim_start_matches('#'), 16).ok()),
+      ),
       Err(_) => {
          STATE.with_borrow_mut(|state| state.probes.remove(&user));
          return;
       },
    };
-   STATE.with_borrow_mut(|state| state.probes.insert(user, Some(Probe { guild, has_banner })));
+   STATE.with_borrow_mut(|state| state.probes.insert(user, Some(Probe { guild, has_banner, color })));
    let _ = call(
       Surface::Profile.name(),
       ProfileOp::Refresh.name(),
@@ -424,6 +533,7 @@ async fn pressed(payload: &str) {
       Some(BUTTON_BANNER) => true,
       _ => return,
    };
+   let right = payload.get("mouse").and_then(|mouse| mouse.text()).as_deref() == Some("right");
    let (pictures, color) = match user_pictures(user, current_place().guild).await {
       Ok(loaded) => loaded,
       Err(err) => {
@@ -435,6 +545,17 @@ async fn pressed(payload: &str) {
       .into_iter()
       .filter(|picture| picture.wide == banner)
       .collect::<Vec<_>>();
+   if right {
+      menu(pictures, color.filter(|_| banner)).await;
+      return;
+   }
+   // Left click views the avatars without the decoration, as the original's
+   // gallery does; the decoration is in the right-click menu.
+   let pictures = if banner {
+      pictures
+   } else {
+      pictures.into_iter().filter(|picture| picture.label != "Decoration").collect()
+   };
    if pictures.is_empty() {
       match color.filter(|_| banner) {
          Some(hex) => {
@@ -450,6 +571,75 @@ async fn pressed(payload: &str) {
       if let Err(err) = show(title, pictures, None) {
          toast(&format!("Couldn't open the viewer: {}", err.name()));
       }
+   }
+}
+
+/// The original's right-click menu: View each image, then Copy Link or Open in
+/// Browser for it, and Copy Colour without a banner.
+async fn menu(pictures: Vec<Picture>, color: Option<String>) {
+   let mut rows = pictures
+      .iter()
+      .map(|picture| {
+         Choice {
+            label:  format!("View {}", picture.label),
+            icon:   None,
+            danger: false,
+         }
+      })
+      .collect::<Vec<_>>();
+   if let Some(hex) = &color {
+      rows.push(Choice {
+         label:  format!("Copy Colour {hex}"),
+         icon:   None,
+         danger: false,
+      });
+   }
+   if rows.is_empty() {
+      toast("Nothing to show");
+      return;
+   }
+   let Some(index) = choose(None, None, rows).await.map(|index| index as usize) else {
+      return;
+   };
+   let Some(picture) = pictures.get(index) else {
+      if let Some(hex) = color {
+         copy(&hex);
+         toast(&format!("Copied the banner colour {hex}"));
+      }
+      return;
+   };
+   let choices = ["View", "Copy Link", "Open in Browser"]
+      .iter()
+      .map(|label| {
+         Choice {
+            label:  (*label).to_owned(),
+            icon:   None,
+            danger: false,
+         }
+      })
+      .collect();
+   match choose(Some(picture.label.clone()), None, choices).await {
+      Some(0) => {
+         let viewed = pictures
+            .iter()
+            .filter(|other| other.label != "Decoration" || picture.label == "Decoration")
+            .cloned()
+            .collect::<Vec<_>>();
+         let at = viewed.iter().position(|other| other.label == picture.label).unwrap_or(0);
+         if !view(&viewed, at) && open_url(&picture.original).is_err() {
+            toast("Couldn't open the browser");
+         }
+      },
+      Some(1) => {
+         copy(&picture.original);
+         toast("Copied the link");
+      },
+      Some(2) => {
+         if open_url(&picture.original).is_err() {
+            toast("Couldn't open the browser");
+         }
+      },
+      _ => {},
    }
 }
 
@@ -605,7 +795,7 @@ struct ProfileImages;
    grants: [discord_read, surfaces],
    platform: "desktop",
    description: "View someone's avatar, banner and decoration, or a server's icon and banner, full size from the menu on them",
-   version: "1.2.0",
+   version: "1.4.0",
    author: "Cindercord",
 )]
 impl Plugin for ProfileImages {

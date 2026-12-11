@@ -6,8 +6,12 @@
 //! under the profile card in the popout, the full profile and the DM sidebar:
 //! their `sections` (a heading and lines each), the `nickname-icons` in one
 //! row, and a row of buttons, the plugins' `buttons` and one per `tabs` entry.
-//! A button press fires `pressed` with `what: "button"`; a tab's button opens
-//! the tab's lines in a page. Plugins answer on a worker thread and what they
+//! A button with `place: "banner"` draws as a small pill over the banner's
+//! corner instead, and one with `place: "actions"` as a square icon button in
+//! the profile's action row, after Discord's More button. Both also draw on
+//! the signed-in user's own profile, which gets no row of buttons.
+//! A button press fires `pressed` with `what: "button"` and `mouse: "left"` or
+//! `"right"`; a tab's button opens the tab's lines in a page. Plugins answer on a worker thread and what they
 //! return is kept per user, so the profile never waits on them.
 //!
 //! Not hooked on this build, so refused as unhooked: the `open` operation,
@@ -15,6 +19,7 @@
 //! badge and role presses.
 
 use std::{
+   cell::Cell,
    collections::HashMap,
    ffi::c_void,
    panic::AssertUnwindSafe,
@@ -77,6 +82,24 @@ type RenderFn = unsafe extern "C" fn(
    *mut c_void,
 ) -> *mut RawAnyElement;
 
+/// `fn(out, parent, child) -> out`: the action row's `child` call, moving the
+/// parent out with the More button added.
+type ChildFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
+/// `fn(parent, &mut AnyElement)`, pushing an element onto that parent.
+type PushFn = unsafe extern "C" fn(*mut u8, *mut RawAnyElement);
+/// The banner builder, `fn(out: &mut Div, &ProfileView, ..) -> out`; the
+/// trailing stack arguments are forwarded whether it reads them or not.
+type BannerFn = unsafe extern "C" fn(
+   *mut u8,
+   *mut u8,
+   *mut u8,
+   *mut u8,
+   *mut u8,
+   *mut u8,
+   *mut u8,
+   *mut u8,
+) -> *mut u8;
+
 const FONT_PX: f32 = 14.0;
 const FONT_WEIGHT: f32 = 500.0;
 const MAX_CACHE_ENTRIES: usize = 1024;
@@ -87,6 +110,32 @@ const MAX_LINES: usize = 32;
 const MAX_TEXT: usize = 2000;
 /// Presses kept for buttons on screen, the oldest overwritten first.
 const PRESS_SLOTS: usize = 512;
+/// Longest pill or action label drawn, in chars.
+const MAX_LABEL: usize = 21;
+/// Banner pills: inset from the card's top and side, and the right side's
+/// room for Discord's own corner buttons (More, the sidebar's two icons, the
+/// full profile's close button).
+const PILL_TOP: f32 = 10.0;
+const PILL_SIDE: f32 = 10.0;
+/// Clears Discord's own buttons in the banner's top right corner (More and
+/// the close or edit button), which sit within 50 px of the edge.
+const PILL_RIGHT: f32 = 60.0;
+/// Tooltips are wider than labels but still one line.
+const MAX_TOOLTIP: usize = 120;
+const PILL_HEIGHT: f32 = 22.0;
+const PILL_PAD: f32 = 9.0;
+const PILL_GAP: f32 = 6.0;
+const PILL_FONT: f32 = 10.0;
+const PILL_ICON: f32 = 12.0;
+const SWATCH: f32 = 10.0;
+/// Action row squares, Discord's small secondary icon buttons.
+const SQUARE: f32 = 32.0;
+const SQUARE_ICON: f32 = 16.0;
+const SQUARE_RADIUS: f32 = 8.0;
+/// `MouseDownEvent::button`'s byte and its values.
+const MOUSE_BUTTON: usize = 0x10;
+const MOUSE_LEFT: u8 = 2;
+const MOUSE_RIGHT: u8 = 3;
 
 /// The kinds this build draws or fires.
 const SECTIONS: &str = "sections";
@@ -116,6 +165,28 @@ static WARNED: AtomicBool = AtomicBool::new(false);
 static PRESSES: LazyLock<Mutex<Presses>> = LazyLock::new(|| Mutex::new(Presses::default()));
 
 static PRESS_VTBL: RcFnVtbl = RcFnVtbl::for_u64(press_callback as *const c_void);
+static CHIP_VTBL: RcFnVtbl = RcFnVtbl::zst(chip_press as *const c_void);
+/// `parent.child(more)` in the action row, and Discord's push onto that
+/// parent.
+static CHILD: OnceLock<ChildFn> = OnceLock::new();
+static PUSH: OnceLock<PushFn> = OnceLock::new();
+/// The banner builder's call, when hooked.
+static BANNER: OnceLock<BannerFn> = OnceLock::new();
+/// Where `ProfileView` keeps which card it is, or -1 when not located.
+static VARIANT_FIELD: AtomicIsize = AtomicIsize::new(-1);
+/// The last card variant logged, so a new one is logged once.
+static LOGGED_VARIANT: AtomicIsize = AtomicIsize::new(-1);
+
+thread_local! {
+   /// The user whose profile is rendering on this thread, 0 outside a render.
+   static RENDERING: Cell<u64> = const { Cell::new(0) };
+   /// Whether this render built an action row with a More button.
+   static ACTION_ROW: Cell<bool> = const { Cell::new(false) };
+   /// Which card the render on this thread draws, see [`Surface`].
+   static CARD: Cell<Card> = const { Cell::new(Card::Unknown) };
+   /// The render on this thread drew its pills in the banner.
+   static IN_BANNER: Cell<bool> = const { Cell::new(false) };
+}
 
 enum Entry {
    Pending,
@@ -128,11 +199,15 @@ struct Additions {
    /// Rows of pieces: each section's heading, then its lines.
    rows:    Vec<Vec<Piece>>,
    buttons: Vec<Button>,
+   /// Pills over the banner's corner.
+   pills:   Vec<Chip>,
+   /// Squares in the action row after Discord's More button.
+   actions: Vec<Chip>,
 }
 
 impl Additions {
    fn is_empty(&self) -> bool {
-      self.rows.is_empty() && self.buttons.is_empty()
+      self.rows.is_empty() && self.buttons.is_empty() && self.pills.is_empty() && self.actions.is_empty()
    }
 
    /// Whether both draw the same. Buttons compare by label alone, since each
@@ -152,6 +227,72 @@ impl Additions {
             .iter()
             .zip(&other.buttons)
             .all(|(a, b)| a.label == b.label && a.tab == b.tab)
+         && Chip::same_list(&self.pills, &other.pills)
+         && Chip::same_list(&self.actions, &other.actions)
+   }
+}
+
+/// A banner pill or an action row square.
+#[derive(Clone)]
+struct Chip {
+   label:  String,
+   icon:   Option<&'static str>,
+   /// 0xRRGGBB.
+   swatch: Option<u32>,
+   /// The pill sits in the banner's left corner.
+   left:   bool,
+   /// The press table slot id the chip's listener carries.
+   action: u64,
+   /// Shown above the chip on hover.
+   tooltip: Option<String>,
+   /// The cards a pill shows on, all when `None`.
+   cards: Option<Vec<Card>>,
+}
+
+impl Chip {
+   fn same_list(a: &[Self], b: &[Self]) -> bool {
+      a.len() == b.len()
+         && a.iter().zip(b).all(|(a, b)| {
+            a.label == b.label
+               && a.icon == b.icon
+               && a.swatch == b.swatch
+               && a.left == b.left
+               && a.tooltip == b.tooltip
+               && a.cards == b.cards
+         })
+   }
+
+   fn shows_on(&self, card: Card) -> bool {
+      self.cards.as_ref().is_none_or(|cards| cards.contains(&card))
+   }
+}
+
+/// Which profile card a render draws, from `ProfileView`'s variant byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Card {
+   Popout,
+   Modal,
+   Sidebar,
+   Unknown,
+}
+
+impl Card {
+   fn from_variant(variant: u8) -> Self {
+      match variant {
+         0 => Self::Popout,
+         1 => Self::Modal,
+         2 => Self::Sidebar,
+         _ => Self::Unknown,
+      }
+   }
+
+   fn parse(name: &str) -> Option<Self> {
+      match name {
+         "popout" => Some(Self::Popout),
+         "modal" => Some(Self::Modal),
+         "sidebar" => Some(Self::Sidebar),
+         _ => None,
+      }
    }
 }
 
@@ -231,7 +372,78 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          found.this,
          found.user
       );
+      install_actions(image, ix);
+      install_banner(image, ix);
    }
+   crate::hover_bar::install_tooltips(ix);
+}
+
+/// Hooks the body's banner build, so pills sit on the banner itself in
+/// every card, and reads which card each render draws.
+fn install_banner(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let found = match crate::located::get("profile::banner", || {
+      phoenix_sigs::locate::profile::banner(ix)
+   }) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("profile: banner: {err}, pills float over the card");
+         return;
+      },
+   };
+   VARIANT_FIELD.store(found.variant, Ordering::Release);
+   if !crate::modal::can_listen() || gpui::layout().is_none() {
+      return;
+   }
+   // SAFETY: runs before Discord's threads, and the detour has the call's
+   // ABI.
+   if let Some(original) = unsafe {
+      crate::hook_call::<BannerFn>(image, found.site, banner as *const () as usize, "profile banner")
+   } {
+      let _ = BANNER.set(original);
+      log::info!(
+         "profile: banner {:#x} hooked at {:#x}, card variant at self+{:#x}",
+         found.builder,
+         found.site,
+         found.variant
+      );
+   }
+}
+
+/// Hooks the action row's `child` calls that take the More button, so
+/// `place: "actions"` buttons follow it.
+fn install_actions(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   if !crate::modal::can_listen() {
+      log::warn!("profile: no mouse listeners, action row buttons draw as pills");
+      return;
+   }
+   let found = match crate::located::get("profile::actions", || {
+      phoenix_sigs::locate::profile::actions(ix)
+   }) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("profile: action row: {err}");
+         return;
+      },
+   };
+   // SAFETY: `push` is Discord's push onto the row's parent type, taking the
+   // parent and an `AnyElement` to move in.
+   let push = unsafe { std::mem::transmute::<usize, PushFn>(found.push) };
+   let _ = PUSH.set(push);
+   for &site in &found.sites {
+      // SAFETY: runs before Discord's threads, and the detour has the child
+      // call's ABI.
+      if let Some(original) = unsafe {
+         crate::hook_call::<ChildFn>(image, site, more_child as *const () as usize, "profile actions")
+      } {
+         let _ = CHILD.set(original);
+      }
+   }
+   log::info!(
+      "profile: action row child {:#x} hooked at {:#x?}, push {:#x}",
+      found.child,
+      found.sites,
+      found.push
+   );
 }
 
 /// Runs a `profile` operation. Never fires listeners: a JS caller holds the
@@ -392,8 +604,27 @@ struct Tab {
 
 #[derive(Deserialize)]
 struct ButtonAnswer {
-   id:    String,
-   label: String,
+   id:     String,
+   label:  String,
+   /// `"row"` (the default), `"banner"` or `"actions"`.
+   #[serde(default)]
+   place:  Option<String>,
+   /// SVG source, a URL or a Mana icon name, drawn before the label.
+   #[serde(default)]
+   icon:   Option<String>,
+   /// 0xRRGGBB, a round colour swatch drawn before the label.
+   #[serde(default)]
+   swatch: Option<u32>,
+   /// `"left"` or `"right"` (the default): the banner corner a pill sits in.
+   #[serde(default)]
+   corner: Option<String>,
+   /// Shown above a pill or square on hover.
+   #[serde(default)]
+   tooltip: Option<String>,
+   /// `"popout"`, `"modal"` and/or `"sidebar"`: the cards a pill shows on,
+   /// all when absent.
+   #[serde(default)]
+   surfaces: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -563,11 +794,9 @@ fn gather(user: u64) -> Additions {
 
    // The signed-in user's own card is also the account popout's, which lays
    // `ProfileView` out in a box the row cannot be anchored in: it spilled
-   // under the popout, across the window. Their own profile gets no buttons;
-   // plugins offer theirs for yourself elsewhere (a menu row or a setting).
-   if phoenix_runtime::account::current_user() == Some(user) {
-      return additions;
-   }
+   // under the popout, across the window. Their own profile gets no row of
+   // buttons; banner pills and action squares float inside the card.
+   let own = phoenix_runtime::account::current_user() == Some(user);
    let mut presses = PRESSES.lock().unwrap_or_else(PoisonError::into_inner);
    for button in answers(BUTTONS, &payload)
       .iter()
@@ -575,15 +804,56 @@ fn gather(user: u64) -> Additions {
       .flatten()
       .take(MAX_ITEMS)
    {
+      let place = button.place.as_deref().unwrap_or("row");
+      if own && place == "row" {
+         continue;
+      }
+      let label = plain(&button.label);
+      let icon = button
+         .icon
+         .as_deref()
+         .and_then(|icon| crate::icons::path(&icon_spec(icon)));
       let action = presses.add(Press::Button {
          id: button.id,
          user,
       });
-      additions.buttons.push(Button {
-         label: plain(&button.label),
-         action,
-         tab: false,
-      });
+      match place {
+         "banner" | "actions" => {
+            let chip = Chip {
+               label: label.chars().take(MAX_LABEL).collect(),
+               icon,
+               swatch: button.swatch.map(|rgb| rgb & 0x00FF_FFFF),
+               left: button.corner.as_deref() == Some("left"),
+               action,
+               tooltip: button
+                  .tooltip
+                  .as_deref()
+                  .map(str::trim)
+                  .filter(|tip| !tip.is_empty())
+                  .map(|tip| tip.chars().take(MAX_TOOLTIP).collect()),
+               cards: button
+                  .surfaces
+                  .as_ref()
+                  .map(|names| names.iter().filter_map(|name| Card::parse(name)).collect()),
+            };
+            if place == "banner" {
+               additions.pills.push(chip);
+            } else {
+               additions.actions.push(chip);
+            }
+         },
+         _ => {
+            additions.buttons.push(Button {
+               label,
+               action,
+               tab: false,
+            });
+         },
+      }
+   }
+   if own {
+      drop(presses);
+      return additions;
    }
    for tab in answers(TABS, &payload)
       .iter()
@@ -709,19 +979,29 @@ extern "C" fn render(
    // The jump is written just before `ORIGINAL` is set, all before Discord
    // runs.
    let original = *ORIGINAL.wait();
+   let user = user_of([a, b, c]).unwrap_or(0);
+   RENDERING.with(|cell| cell.set(user));
+   ACTION_ROW.with(|cell| cell.set(false));
+   IN_BANNER.with(|cell| cell.set(false));
+   CARD.with(|cell| cell.set(card_of([a, b, c])));
    // SAFETY: the trampoline runs the original with Discord's arguments.
    let returned = unsafe { original(out, a, b, c) };
-   let _ = std::panic::catch_unwind(AssertUnwindSafe(|| decorate(out, [a, b, c])));
+   RENDERING.with(|cell| cell.set(0));
+   let row = ACTION_ROW.with(Cell::take);
+   let in_banner = IN_BANNER.with(Cell::take);
+   let card = CARD.with(Cell::get);
+   let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+      decorate(out, [a, b, c], row, in_banner, card);
+   }));
    returned
 }
 
-/// Draws the plugins' additions under the profile `out` holds.
-fn decorate(out: *mut RawAnyElement, args: [*mut c_void; 3]) {
-   let Some(this) = args.get(THIS_ARG.load(Ordering::Acquire)).copied() else {
-      return;
-   };
+/// The shown user's id, read from the `&ProfileView` among the render's
+/// arguments.
+fn user_of(args: [*mut c_void; 3]) -> Option<u64> {
+   let this = args.get(THIS_ARG.load(Ordering::Acquire)).copied()?;
    if this.is_null() {
-      return;
+      return None;
    }
    // SAFETY: `ProfileView` keeps the shown user's id at the decoded field.
    let user = unsafe {
@@ -731,9 +1011,124 @@ fn decorate(out: *mut RawAnyElement, args: [*mut c_void; 3]) {
          .cast::<u64>()
          .read_unaligned()
    };
-   if user < MIN_SNOWFLAKE {
-      return;
+   (user >= MIN_SNOWFLAKE).then_some(user)
+}
+
+/// Which card the render draws, from the variant byte of `&ProfileView`.
+fn card_of(args: [*mut c_void; 3]) -> Card {
+   let field = VARIANT_FIELD.load(Ordering::Acquire);
+   let Some(this) = args.get(THIS_ARG.load(Ordering::Acquire)).copied() else {
+      return Card::Unknown;
+   };
+   if field < 0 || this.is_null() {
+      return Card::Unknown;
    }
+   // SAFETY: `ProfileView` keeps its variant byte at the located field.
+   let variant = unsafe { this.cast::<u8>().offset(field).read() };
+   if LOGGED_VARIANT.swap(isize::from(variant), Ordering::AcqRel) != isize::from(variant) {
+      log::info!("profile: drawing card variant {variant} ({:?})", Card::from_variant(variant));
+   }
+   Card::from_variant(variant)
+}
+
+/// The banner builder, then the shown user's pills for this card pushed
+/// into the banner's `Div`, in its top corners.
+unsafe extern "C" fn banner(
+   out: *mut u8,
+   a: *mut u8,
+   b: *mut u8,
+   c: *mut u8,
+   d: *mut u8,
+   e: *mut u8,
+   f: *mut u8,
+   g: *mut u8,
+) -> *mut u8 {
+   // The call is hooked just before `BANNER` is set, all before Discord runs.
+   let original = *BANNER.wait();
+   // SAFETY: the original with Discord's own arguments.
+   let returned = unsafe { original(out, a, b, c, d, e, f, g) };
+   let _ = std::panic::catch_unwind(|| {
+      let user = RENDERING.with(Cell::get);
+      if user == 0 || out.is_null() || !active() {
+         return;
+      }
+      let Some(size) = gpui::layout().map(|layout| layout.div.size) else {
+         return;
+      };
+      let Some(additions) = cached(user) else {
+         return;
+      };
+      let card = CARD.with(Cell::get);
+      let pills = additions
+         .pills
+         .iter()
+         .filter(|chip| chip.shows_on(card))
+         .cloned()
+         .collect::<Vec<_>>();
+      IN_BANNER.with(|cell| cell.set(true));
+      if pills.is_empty() || size > std::mem::size_of::<gpui::RawDiv>() {
+         return;
+      }
+      let mut div = gpui::RawDiv::zeroed();
+      // SAFETY: `out` holds the banner's `Div`, `size` bytes, which moves out
+      // here and back, with the pills pushed, below.
+      unsafe { std::ptr::copy_nonoverlapping(out, div.as_mut_ptr(), size) };
+      for corner in corners(user, &pills) {
+         div = gpui::push_div(div, corner);
+      }
+      // SAFETY: as above.
+      unsafe { std::ptr::copy_nonoverlapping(div.as_mut_ptr(), out, size) };
+   });
+   returned
+}
+
+/// What the plugins added for `user`, when already known, without asking.
+fn cached(user: u64) -> Option<Additions> {
+   match CACHE.read().ok()?.get(user)? {
+      Entry::Ready(additions) => Some(additions.clone()),
+      Entry::Pending => None,
+   }
+}
+
+/// The action row's `parent.child(more)`, then the shown user's action
+/// squares pushed after the More button.
+unsafe extern "C" fn more_child(out: *mut u8, parent: *mut u8, child: *mut u8) -> *mut u8 {
+   // The call is hooked just before `CHILD` is set, all before Discord runs.
+   let original = *CHILD.wait();
+   // SAFETY: the original with Discord's own arguments.
+   let returned = unsafe { original(out, parent, child) };
+   let _ = std::panic::catch_unwind(|| {
+      let user = RENDERING.with(Cell::get);
+      if user == 0 || out.is_null() {
+         return;
+      }
+      ACTION_ROW.with(|cell| cell.set(true));
+      let (Some(push), Some(additions)) = (PUSH.get(), cached(user)) else {
+         return;
+      };
+      for (index, chip) in additions.actions.iter().enumerate() {
+         let id = format!("sunbird-action-{user}-{index}");
+         if let Some(mut any) = square(user, index, chip).and_then(|cell| chip_element(cell, &id, chip)) {
+            // SAFETY: `out` holds the row's parent the original moved out,
+            // and `push` moves the element into it.
+            unsafe { push(out, &raw mut any) };
+         }
+      }
+   });
+   returned
+}
+
+/// Draws the plugins' additions under the profile `out` holds.
+fn decorate(
+   out: *mut RawAnyElement,
+   args: [*mut c_void; 3],
+   action_row: bool,
+   in_banner: bool,
+   card: Card,
+) {
+   let Some(user) = user_of(args) else {
+      return;
+   };
    SHOWN.store(user, Ordering::Release);
    if !active() {
       return;
@@ -749,7 +1144,248 @@ fn decorate(out: *mut RawAnyElement, args: [*mut c_void; 3]) {
    }
    if !additions.buttons.is_empty() {
       wrap_with_buttons(out, drawn, user, &additions.buttons);
+      drawn = true;
    }
+   // Without an action row to hold them, action squares float as pills.
+   let mut pills = if in_banner {
+      Vec::new()
+   } else {
+      additions.pills.into_iter().filter(|chip| chip.shows_on(card)).collect()
+   };
+   if !action_row || CHILD.get().is_none() {
+      pills.extend(additions.actions.into_iter().filter(|chip| chip.shows_on(card)));
+   }
+   if !pills.is_empty() && drawn {
+      wrap_with_pills(out, user, &pills);
+   }
+}
+
+/// Floats `pills` over the top corners of the element `out` holds.
+fn wrap_with_pills(out: *mut RawAnyElement, user: u64, pills: &[Chip]) {
+   let Some(mut outer) = gpui::v_stack(0.0) else {
+      return;
+   };
+   // SAFETY: takes the rendered element out of `out`; it or the stack
+   // holding it goes back before returning.
+   let mut orig = unsafe { std::ptr::read(out) };
+   if !gpui::push_any(&mut outer, &mut orig) {
+      // SAFETY: puts the element back where it was taken from.
+      unsafe { std::ptr::write(out, orig) };
+      return;
+   }
+   for corner in corners(user, pills) {
+      outer = gpui::push_div(outer, corner);
+   }
+   gpui::write_any(outer, out);
+}
+
+/// `pills` in absolutely placed rows for the top left and right corners of
+/// the element they are pushed into.
+fn corners(user: u64, pills: &[Chip]) -> Vec<gpui::RawDiv> {
+   let (Some(mut left), Some(mut right)) = (gpui::h_row(PILL_GAP, false), gpui::h_row(PILL_GAP, false))
+   else {
+      return Vec::new();
+   };
+   let (mut lefts, mut rights) = (0, 0);
+   for (index, chip) in pills.iter().enumerate() {
+      let id = format!("sunbird-pill-{user}-{index}");
+      let Some(mut drawn) = pill(user, index, chip).and_then(|row| chip_element(row, &id, chip)) else {
+         continue;
+      };
+      let (row, count) = if chip.left {
+         (&mut left, &mut lefts)
+      } else {
+         (&mut right, &mut rights)
+      };
+      if gpui::push_any(row, &mut drawn) {
+         *count += 1;
+      }
+   }
+   let mut placed = Vec::new();
+   for (mut corner, count, on_left) in [(left, lefts, true), (right, rights, false)] {
+      if count == 0 {
+         continue;
+      }
+      gpui::style_div(&mut corner, |s| {
+         s.set(s.at.position, gpui::POSITION_ABSOLUTE);
+         s.length(s.at.inset[0], gpui::zoomed(PILL_TOP));
+         if on_left {
+            s.length(s.at.inset[3], gpui::zoomed(PILL_SIDE));
+         } else {
+            s.length(s.at.inset[1], gpui::zoomed(PILL_RIGHT));
+         }
+      });
+      placed.push(corner);
+   }
+   placed
+}
+
+/// `div` as an element, inside a tooltip `Clickable` when the chip has a
+/// tooltip and one was located.
+fn chip_element(div: gpui::RawDiv, id: &str, chip: &Chip) -> Option<RawAnyElement> {
+   match chip.tooltip.as_deref() {
+      Some(tip) if crate::hover_bar::has_tooltips() => crate::hover_bar::with_tooltip(div, id, tip),
+      _ => gpui::div_any(div),
+   }
+}
+
+/// White text `px` high at `weight`.
+fn text_div(text: &str, px: f32, weight: f32, color: [f32; 4]) -> Option<gpui::RawDiv> {
+   let mut div = gpui::raw_div()?;
+   gpui::style_div(&mut div, |s| {
+      s.length(s.at.font_size, gpui::zoomed(px));
+      s.length(s.at.line_height, gpui::zoomed(px + 2.0));
+      s.hsla(s.at.text_color, color);
+      if let Some(field) = s.at.font_weight {
+         s.float(field, weight);
+      }
+   });
+   let mut any = gpui::str_to_any(text)?;
+   gpui::push_any(&mut div, &mut any).then_some(div)
+}
+
+/// A round colour swatch `px` across, ringed in faint white.
+fn swatch(rgb: u32, px: f32) -> Option<gpui::RawDiv> {
+   let mut dot = gpui::raw_div()?;
+   gpui::style_div(&mut dot, |s| {
+      s.lengths(&s.at.size, gpui::zoomed(px));
+      s.lengths(&s.at.corner_radii, gpui::zoomed(px / 2.0));
+      s.lengths(&s.at.border_widths, gpui::gpui_px(1.0));
+      s.hsla(s.at.border_color, [0.0, 0.0, 1.0, 0.35]);
+      s.solid_background(gpui::argb_to_hsla(0xFF00_0000 | rgb));
+   });
+   Some(dot)
+}
+
+/// Makes `div` pressable: the pointing hand, and a listener firing the
+/// chip's press with the mouse button.
+fn pressable(div: &mut gpui::RawDiv, id: &str, action: u64, hover: [f32; 4]) {
+   gpui::pointing(div);
+   #[cfg(all(windows, x86_desktop))]
+   gpui::hover_background(div, id, hover);
+   #[cfg(not(all(windows, x86_desktop)))]
+   let _ = (id, hover);
+   let data = usize::try_from(action).unwrap_or(0) as *mut u8;
+   if !data.is_null() {
+      crate::modal::listen_mouse_down(div, data, &CHIP_VTBL);
+   }
+}
+
+/// A banner pill: icon or swatch, then the label, white on translucent black.
+fn pill(user: u64, index: usize, chip: &Chip) -> Option<gpui::RawDiv> {
+   const WHITE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+   let mut row = gpui::h_row(5.0, false)?;
+   gpui::style_div(&mut row, |s| {
+      s.length(s.at.size[1], gpui::zoomed(PILL_HEIGHT));
+      s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui::zoomed(PILL_PAD));
+      s.lengths(&s.at.corner_radii, gpui::zoomed(PILL_HEIGHT / 2.0));
+      s.lengths(&s.at.border_widths, gpui::gpui_px(1.0));
+      s.hsla(s.at.border_color, [0.0, 0.0, 1.0, 0.15]);
+      s.solid_background([0.0, 0.0, 0.0, 0.45]);
+      s.hsla(s.at.text_color, WHITE);
+   });
+   if let Some(rgb) = chip.swatch {
+      if let Some(dot) = swatch(rgb, SWATCH) {
+         row = gpui::push_div(row, dot);
+      }
+   } else if let Some(path) = chip.icon
+      && let Some(mut icon) = gpui::svg_any(path, gpui::zoomed(PILL_ICON), WHITE)
+   {
+      gpui::push_any(&mut row, &mut icon);
+   }
+   if !chip.label.is_empty()
+      && let Some(text) = text_div(&chip.label, PILL_FONT, 700.0, WHITE)
+   {
+      row = gpui::push_div(row, text);
+   }
+   pressable(
+      &mut row,
+      &format!("sunbird-pill-{user}-{index}"),
+      chip.action,
+      [0.0, 0.0, 0.0, 0.65],
+   );
+   Some(row)
+}
+
+/// An action row square: the chip's icon (or swatch, else its label's first
+/// letter) on Discord's secondary button look.
+fn square(user: u64, index: usize, chip: &Chip) -> Option<gpui::RawDiv> {
+   let palette = crate::mana_theme::sunbird_palette();
+   let text = crate::mana_theme::color_to_hsla(palette.text, None);
+   let icon_color = crate::mana_theme::color_to_hsla(palette.icon, None);
+   let [h, s_, l, _] = text;
+   let pad = (SQUARE - SQUARE_ICON) / 2.0 - 1.0;
+   let mut cell = gpui::h_row(0.0, false)?;
+   gpui::style_div(&mut cell, |s| {
+      s.lengths(&s.at.size, gpui::zoomed(SQUARE));
+      s.lengths(&s.at.min_size, gpui::zoomed(SQUARE));
+      s.lengths(&s.at.padding, gpui::zoomed(pad));
+      s.lengths(&s.at.corner_radii, gpui::zoomed(SQUARE_RADIUS));
+      s.lengths(&s.at.border_widths, gpui::gpui_px(1.0));
+      s.hsla(s.at.border_color, crate::mana_theme::color_to_hsla(palette.border, None));
+      s.solid_background([h, s_, l, 0.08]);
+   });
+   if let Some(rgb) = chip.swatch {
+      if let Some(dot) = swatch(rgb, SQUARE_ICON) {
+         cell = gpui::push_div(cell, dot);
+      }
+   } else if let Some(path) = chip.icon
+      && let Some(mut icon) = gpui::svg_any(path, gpui::zoomed(SQUARE_ICON), icon_color)
+   {
+      gpui::push_any(&mut cell, &mut icon);
+   } else if let Some(first) = chip.label.chars().next()
+      && let Some(letter) = text_div(&first.to_string(), 13.0, 600.0, text)
+   {
+      cell = gpui::push_div(cell, letter);
+   }
+   pressable(
+      &mut cell,
+      &format!("sunbird-action-{user}-{index}"),
+      chip.action,
+      [h, s_, l, 0.16],
+   );
+   Some(cell)
+}
+
+/// A pill's or square's mouse-down listener, with the Rust ABI of the
+/// `Fn::call` slot it fills (see `composer::popup::chip_press`). `data` is the
+/// chip's press id.
+unsafe fn chip_press(
+   data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != crate::modal::PHASE_BUBBLE || !crate::modal::hovered(hitbox, window) {
+         return;
+      }
+      // SAFETY: GPUI hands listeners its live MouseDownEvent.
+      let button = if event.is_null() {
+         MOUSE_LEFT
+      } else {
+         unsafe { event.add(MOUSE_BUTTON).read() }
+      };
+      let mouse = match button {
+         MOUSE_LEFT => "left",
+         MOUSE_RIGHT => "right",
+         _ => return,
+      };
+      // The press is the chip's alone, not the card's or the banner's under
+      // it.
+      // SAFETY: GPUI hands mouse listeners the live `&mut App`.
+      unsafe { crate::modal::stop_propagation(app) };
+      let press = PRESSES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .get(data.addr() as u64);
+      if let Some(Press::Button { id, user }) = press {
+         let payload = pressed_payload_with(mouse, &id, user);
+         std::thread::spawn(move || surfaces::emit(Surface::Profile, PRESSED, &payload));
+      }
+   });
 }
 
 /// Puts a row of `buttons` under the element `out` holds, or alone without
@@ -833,7 +1469,14 @@ unsafe extern "C" fn press_callback(
 
 /// The `pressed` event's payload.
 fn pressed_payload(what: &str, id: &str, user: u64) -> String {
-   serde_json::json!({ "what": what, "id": id, "user": user.to_string() }).to_string()
+   serde_json::json!({ "what": what, "id": id, "user": user.to_string(), "mouse": "left" })
+      .to_string()
+}
+
+/// A pill's or square's `pressed` payload, naming the mouse button.
+fn pressed_payload_with(mouse: &str, id: &str, user: u64) -> String {
+   serde_json::json!({ "what": "button", "id": id, "user": user.to_string(), "mouse": mouse })
+      .to_string()
 }
 
 #[cfg(test)]
@@ -928,6 +1571,25 @@ mod tests {
       assert_eq!(pressed["id"], "wave");
       assert_eq!(pressed["user"], "80351110224678912");
       assert!(pressed.get("guild").is_none());
+      assert_eq!(pressed["mouse"], "left");
+      let right: serde_json::Value =
+         serde_json::from_str(&pressed_payload_with("right", "avatar", 80_351_110_224_678_912))
+            .unwrap();
+      assert_eq!((right["what"].as_str(), right["mouse"].as_str()), (Some("button"), Some("right")));
+   }
+
+   #[test]
+   fn buttons_name_their_place() {
+      let buttons = parse_list::<ButtonAnswer>(
+         r##"[{"id":"a","label":"AVATAR","place":"banner","corner":"left"},
+             {"id":"b","label":"#0f0f0e","place":"actions","swatch":986894},
+             {"id":"c","label":"Wave"}]"##,
+      )
+      .unwrap();
+      assert_eq!(buttons[0].place.as_deref(), Some("banner"));
+      assert_eq!(buttons[0].corner.as_deref(), Some("left"));
+      assert_eq!(buttons[1].swatch, Some(0x0F_0F0E));
+      assert!(buttons[2].place.is_none() && buttons[2].swatch.is_none());
    }
 
    #[test]
