@@ -272,8 +272,13 @@ fn floating(popup: Option<&Popup>, lines: &[(String, Tone)]) -> Option<RawDiv> {
    style_div(&mut column, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);
       s.length(s.at.inset[2], gpui::fraction(1.0));
-      s.length(s.at.inset[1], gpui_px(0.0));
-      s.lengths(&[s.at.padding[2]], gpui_px(4.0));
+      // Left-aligned like a keyboard's suggestion bar, clear of the toasts
+      // stacked at the bottom right.
+      s.length(s.at.inset[3], gpui_px(0.0));
+      // A panel of its own so the lines stay readable over the messages.
+      s.solid_background(mana_theme::color_to_hsla(palette.bg_surface, None));
+      s.lengths(&s.at.corner_radii, gpui_px(8.0));
+      s.pad_xy(6.0, 4.0);
    });
    if let Some(popup) = popup {
       let mut list = v_stack(0.0)?;
