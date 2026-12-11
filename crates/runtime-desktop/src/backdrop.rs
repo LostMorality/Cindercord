@@ -36,7 +36,7 @@ use phoenix_themes::Wallpaper;
 
 use crate::notices;
 
-mod d3d;
+pub(crate) mod d3d;
 pub mod material;
 pub mod surface;
 pub mod wallpaper;
@@ -62,9 +62,26 @@ pub fn drawn() -> bool {
 }
 
 /// Whether something Cindercord draws itself shows under the surfaces: a
-/// wallpaper picture painted at least once, or a window material.
+/// loaded wallpaper picture, or a window material.
+///
+/// A loaded picture counts before its first paint: the renderer skips the
+/// clear the picture is painted after wherever opaque surfaces cover the
+/// damage, so solid surfaces would keep it from ever painting. One that
+/// can't paint is dropped after a few draws, and the surfaces turn solid.
 pub fn painted() -> bool {
-   wallpaper::drawn() || material::active()
+   wallpaper::shown().is_some() || material::active()
+}
+
+/// The loaded wallpaper's average colour, which popouts are laid over as the
+/// original lays them over the picture itself.
+pub fn tint() -> Option<[u8; 3]> {
+   wallpaper::shown().map(|shown| shown.tint)
+}
+
+/// Whether the renderer must clear every damaged rect, even ones an opaque
+/// quad covers, because the picture is painted after that clear.
+pub fn wants_clear() -> bool {
+   wallpaper::shown().is_some()
 }
 
 /// Whether a plugin asked for a window material.

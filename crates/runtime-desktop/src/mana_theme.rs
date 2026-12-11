@@ -96,6 +96,8 @@ static HOOKS: OnceLock<Hooks> = OnceLock::new();
 /// `pool_set`'s trampoline, published like [`ORIG_SET_GLOBAL`].
 static ORIG_POOL_SET: AtomicUsize = AtomicUsize::new(0);
 static PENDING_APPLY: AtomicBool = AtomicBool::new(false);
+/// The next flush repaints every pixel, as a radius change does.
+static REPAINT_ALL: AtomicBool = AtomicBool::new(false);
 /// Whether a plugin holds the theme's surfaces opaque even with a backdrop
 /// drawing under them.
 static SOLID_SURFACES: AtomicBool = AtomicBool::new(false);
@@ -1234,6 +1236,22 @@ pub fn read_token(name: &str) -> Option<Color> {
    Some(Color::from_rgba_u32(unsafe { ptr.read() }))
 }
 
+/// An opaque fill for a layer that covers the whole app, as Settings does,
+/// while the theme's surfaces are see-through for something drawn under
+/// them: there the app under the layer would show through its panels, where
+/// the original hides the app behind it. `None` while surfaces are solid.
+pub fn floor_color() -> Option<[f32; 4]> {
+   if SOLID_SURFACES.load(Ordering::Acquire)
+      || !(crate::backdrop::painted() || crate::backdrop::drawn())
+   {
+      return None;
+   }
+   if STATE.lock().unwrap_or_else(PoisonError::into_inner).active_spec.is_none() {
+      return None;
+   }
+   Some(color_to_hsla(read_token(LOWEST_BACKGROUND)?, Some(1.0)))
+}
+
 /// Snapshot of live theme status and key resolved tokens for `/themes/tokens`.
 #[must_use]
 pub fn debug_tokens(requested: Option<&[String]>) -> DebugTokens {
@@ -1343,6 +1361,17 @@ pub fn backdrop_changed() {
    }
 }
 
+/// Repaints the whole window at the next flush, even pixels no primitive
+/// changed in, so a picture painted after the clear reaches all of it.
+pub fn repaint_all() {
+   crate::gpui_theme::radius::damage_all();
+   if HOOKS.get().is_some() {
+      REPAINT_ALL.store(true, Ordering::Release);
+      PENDING_APPLY.store(true, Ordering::Release);
+      crate::modal::force_redraw();
+   }
+}
+
 /// Drains any pending off-thread theme change on the GPUI UI thread with live
 /// `&mut App` (`app`). Called from `overlay_render_detour` and `section_detour`.
 ///
@@ -1391,7 +1420,8 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
       let (colors, mode, hits, radius) =
          build_active_colors(hooks, &base.colors, base_mode, state.active_spec.as_ref());
       let radius_bits = sync_radius_scale(radius);
-      let radius_changed = radius_bits != state.flushed_radius_bits;
+      let radius_changed =
+         radius_bits != state.flushed_radius_bits || REPAINT_ALL.swap(false, Ordering::AcqRel);
       // Avoid replacing an unmodified theme on a no-op clear or a theme whose
       // custom variables matched zero Mana tokens and did not change radius.
       if hits == 0 && !state.patched_installed && !radius_changed {
@@ -1882,6 +1912,10 @@ fn build_active_colors(
    let flatten_surfaces = !flatten_all
       && (solid || !(spec.shader || painted))
       && resolved.has_translucent_surfaces();
+   if painted {
+      // Pixels outside this draw's damage keep the surfaces as they were.
+      crate::gpui_theme::radius::damage_all();
+   }
    let opaque;
    if flatten_all || flatten_surfaces {
       let lowest = lookup_token_mut(hooks.get_mut, &mut table, LOWEST_BACKGROUND)
@@ -1893,6 +1927,15 @@ fn build_active_colors(
          resolved.opaque_surfaces(lowest)
       };
       resolved = &opaque;
+   }
+   // Under a picture, menus and popouts lie on the app rather than on the
+   // picture as in the original, so they are laid over its average colour.
+   let popouts;
+   if painted && !flatten_all {
+      if let Some([r, g, b]) = crate::backdrop::tint() {
+         popouts = resolved.opaque_popouts(Color::rgb(r, g, b));
+         resolved = &popouts;
+      }
    }
    let mut hits = 0usize;
    for (name, color) in &resolved.tokens {

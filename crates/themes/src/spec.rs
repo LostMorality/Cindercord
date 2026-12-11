@@ -215,6 +215,40 @@ impl ResolvedPalette {
    }
 }
 
+/// Popout and menu fills, which the original lays over the wallpaper
+/// picture rather than over the app under them.
+pub const POPOUT_TOKENS: &[&str] = &[
+   "background-surface-higher",
+   "background-surface-highest",
+   "background-floating",
+   "bg-surface-overlay",
+];
+
+impl ResolvedPalette {
+   /// This palette with its see-through popout fills laid over `picture`, the
+   /// wallpaper's average colour, so the app under a menu does not show.
+   #[must_use]
+   pub fn opaque_popouts(&self, picture: Color) -> Self {
+      let picture = picture.with_alpha(u8::MAX);
+      let tokens = self
+         .tokens
+         .iter()
+         .map(|(name, &color)| {
+            let laid = if color.a < u8::MAX && POPOUT_TOKENS.contains(&name.as_str()) {
+               lay_over(picture, color)
+            } else {
+               color
+            };
+            (name.clone(), laid)
+         })
+         .collect();
+      Self {
+         tokens,
+         ..self.clone()
+      }
+   }
+}
+
 /// `color` laid over opaque `under` by its alpha, opaque.
 fn lay_over(under: Color, color: Color) -> Color {
    if color.a == u8::MAX {
@@ -499,5 +533,22 @@ mod tests {
          (0x7F..=0x81).contains(&high.r) && high.a == u8::MAX,
          "{high:?}"
       );
+   }
+
+   #[test]
+   fn opaque_popouts_lays_only_popout_fills_over_the_picture() {
+      let resolved = ThemeSpec::parse_css(
+         ":root { --background-surface-higher: #00000099; --background-surface-high: #00000033; \
+          --background-base-lowest: #00000066; }",
+      )
+      .resolve(ThemeMode::Dark);
+      let laid = resolved.opaque_popouts(Color::rgb(100, 100, 100));
+      let higher = laid.tokens["background-surface-higher"];
+      assert!(higher.a == u8::MAX && (39..=41).contains(&higher.r), "{higher:?}");
+      assert_eq!(
+         laid.tokens["background-surface-high"],
+         resolved.tokens["background-surface-high"]
+      );
+      assert_eq!(laid.tokens[LOWEST_BACKGROUND], resolved.tokens[LOWEST_BACKGROUND]);
    }
 }

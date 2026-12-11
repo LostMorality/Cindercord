@@ -151,6 +151,42 @@ pub unsafe fn window_focus(window: *const c_void) -> u64 {
    }
 }
 
+/// Gives `window`'s focus back to `channel`'s message box, as a press on
+/// something floating over it would otherwise leave it elsewhere. GPUI
+/// works out focus and blur events from this field on its next draw, as
+/// `Window::focus` relies on.
+///
+/// # Safety
+///
+/// `window` is the live `&mut Window` a mouse event is being dispatched to.
+pub unsafe fn refocus(window: *const c_void, channel: u64) -> bool {
+   let Some(focus) = FOCUS.get() else { return false };
+   let Some(id) = PANES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .rev()
+      .find(|pane| pane.channel == channel && pane.focus != 0)
+      .map(|pane| pane.focus)
+   else {
+      return false;
+   };
+   if window.is_null() {
+      return false;
+   }
+   // SAFETY: the caller's live `Window`; `Option<FocusId>` at `focused` is
+   // the bare id when set, as `window_focus` reads it.
+   unsafe {
+      window
+         .cast::<u8>()
+         .cast_mut()
+         .add(focus.focused)
+         .cast::<u64>()
+         .write_unaligned(id);
+   }
+   true
+}
+
 unsafe extern "C" fn changed(pane: usize, cx: usize) {
    let orig = *CHANGE.wait();
    // SAFETY: forwards the pane and Context unchanged.

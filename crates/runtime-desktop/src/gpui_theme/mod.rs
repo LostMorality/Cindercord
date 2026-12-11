@@ -14,7 +14,7 @@ use std::path::{
 use phoenix_hook::image::Image;
 
 mod geometry;
-mod radius;
+pub(crate) mod radius;
 
 /// Whether native libraries' draw callbacks run, as the renderer draw is
 /// hooked.

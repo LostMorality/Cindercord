@@ -305,6 +305,10 @@ names! {
       SetHoldShortcut = "set-hold-shortcut",
       /// Args `{items: [string]|null, selected?, title?}`, answers `null`.
       SetPopup = "set-popup",
+      /// Args `{chips: [{text, kind?: "plain"|"primary"|"fix"|"literal"|"undo", hint?}]|null}`,
+      /// answers `null`. A row of chips over the box that takes no keys;
+      /// presses arrive as `popup` events.
+      SetStrip = "set-strip",
    }
 }
 
@@ -325,7 +329,9 @@ names! {
       SendContext = "send-context",
       /// Event: payload `{id, down: bool}`.
       Hold = "hold",
-      /// Event: payload `{action: "pick", index, item} | {action: "dismiss"}`.
+      /// Event: payload `{action: "pick", index, item} | {action: "dismiss"}`,
+      /// or `{action: "chip"|"context", index, item}` for a strip chip pressed or
+      /// right-clicked.
       Popup = "popup",
    }
 }

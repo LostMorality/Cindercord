@@ -22,6 +22,7 @@ mod composer;
 mod config;
 mod context_menu;
 mod counts;
+mod cred_watch;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod ctrl_enter;
 mod discord;
@@ -657,6 +658,7 @@ pub fn open_gate_only(home: &Path) -> Result<(), Error> {
 
 /// Starts phoenix inside Desktop Phoenix, on what [`prepare`] hooked.
 pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
+   cred_watch::install(&home);
    safe_mode::begin(&home);
    mana_theme::load_persisted(&home);
    // `recovery` stages plugins for the loader it installs on every OS.

@@ -67,6 +67,7 @@ use sunbird_sdk::{
 const SEND_TAG: u32 = 1;
 const DRAFT_TAG: u32 = 2;
 const KEY_TAG: u32 = 3;
+const POPUP_TAG: u32 = 4;
 
 const LEARNED_KEY: &str = "learned";
 const REVERTS_KEY: &str = "reverts";
@@ -161,6 +162,12 @@ struct LastFix {
    sep:      String,
 }
 
+/// A row of a chip's right-click menu.
+enum MenuAction {
+   Add(String),
+   Block(String),
+}
+
 /// The draft as the composer reports it.
 struct Draft {
    text:      String,
@@ -193,7 +200,9 @@ struct State {
    /// Words kept as typed for this message, by view key.
    kept:         HashSet<String>,
    dismissed:    Option<String>,
-   overlay_on:   bool,
+   strip_on:     bool,
+   /// What the open right-click menu's rows do.
+   menu:         Vec<MenuAction>,
    _hook:        SendHook,
    _listeners:   Vec<Listener>,
 }
@@ -538,12 +547,17 @@ fn replace_range(start: usize, end: usize, text: &str) -> bool {
    call(Surface::Composer.name(), ComposerOp::ReplaceRange.name(), &args).is_ok()
 }
 
-fn set_overlay(line: Option<&str>) {
-   let args = match line {
-      Some(line) => format!("{{\"text\":{},\"tone\":\"normal\"}}", quote(line)),
-      None => "{\"text\":null}".to_owned(),
-   };
-   let _ = call(Surface::Composer.name(), ComposerOp::SetOverlay.name(), &args);
+/// Shows the chips (`[{text, kind, hint}]` JSON) over the box, or with
+/// `None` hides them.
+fn set_strip(chips: Option<&str>) {
+   let args = format!("{{\"chips\":{}}}", chips.unwrap_or("null"));
+   let _ = call(Surface::Composer.name(), ComposerOp::SetStrip.name(), &args);
+}
+
+fn set_menu(title: &str, items: &[String]) {
+   let items = items.iter().map(|item| quote(item)).collect::<Vec<_>>().join(",");
+   let args = format!("{{\"title\":{},\"items\":[{items}]}}", quote(title));
+   let _ = call(Surface::Composer.name(), ComposerOp::SetPopup.name(), &args);
 }
 
 /// The word around a collapsed caret, and the text on its line either side.
@@ -824,47 +838,119 @@ impl State {
       Some(view(slots, 1))
    }
 
-   /// The strip's one line: slots, the highlighted one in brackets, kept
-   /// words in quotes, and the key that takes the highlighted one.
+   /// The strip's chips as `set-strip` JSON: kept words in quotes, the
+   /// highlighted one marked, and the key that takes it on that chip.
    fn strip(&self, view: &View) -> String {
-      let mut parts = Vec::with_capacity(view.slots.len());
-      for (i, slot) in view.slots.iter().enumerate() {
-         let label = match slot.kind {
-            SlotKind::Literal => format!("\u{201c}{}\u{201d}", slot.insert),
-            SlotKind::Undo => format!("\u{21b6} \u{201c}{}\u{201d}", slot.insert),
-            _ => slot.insert.clone(),
-         };
-         let label = if i == view.primary { format!("[{label}]") } else { label };
-         parts.push(if self.options.key_hints && view.slots.len() > 1 {
-            format!("{} {label}", i + 1)
-         } else {
-            label
-         });
-      }
-      let mut line = parts.join("   ");
-      if self.options.key_hints {
-         let hint = match view.slots[view.primary].kind {
-            SlotKind::Fix => "Space",
-            SlotKind::Undo => "Backspace",
-            _ => "Ctrl Space",
-         };
-         line.push_str("   \u{b7} ");
-         line.push_str(hint);
-         if view.slots.len() > 1 {
-            line.push_str(", Alt+number");
-         }
-      }
-      line
+      let chips: Vec<String> = view
+         .slots
+         .iter()
+         .enumerate()
+         .map(|(i, slot)| {
+            let label = match slot.kind {
+               SlotKind::Literal => format!("\u{201c}{}\u{201d}", slot.insert),
+               SlotKind::Undo => format!("\u{21b6} \u{201c}{}\u{201d}", slot.insert),
+               _ => slot.insert.clone(),
+            };
+            let kind = match slot.kind {
+               SlotKind::Literal => "literal",
+               SlotKind::Undo => "undo",
+               SlotKind::Fix if i == view.primary => "fix",
+               _ if i == view.primary => "primary",
+               _ => "plain",
+            };
+            let hint = if self.options.key_hints && i == view.primary {
+               quote(match slot.kind {
+                  SlotKind::Fix => "Space",
+                  SlotKind::Undo => "Backspace",
+                  _ => "Ctrl Space",
+               })
+            } else {
+               "null".to_owned()
+            };
+            format!("{{\"text\":{},\"kind\":\"{kind}\",\"hint\":{hint}}}", quote(&label))
+         })
+         .collect();
+      format!("[{}]", chips.join(","))
    }
 
    /// Shows the strip for `draft`, or hides it.
    fn refresh(&mut self, draft: &Draft) {
-      let line = self.view(draft).map(|view| self.strip(&view));
-      if line.is_none() && !self.overlay_on {
+      let chips = self.view(draft).map(|view| self.strip(&view));
+      if chips.is_none() && !self.strip_on {
          return;
       }
-      self.overlay_on = line.is_some();
-      set_overlay(line.as_deref());
+      self.strip_on = chips.is_some();
+      set_strip(chips.as_deref());
+   }
+
+   /// Closes the right-click menu, as the original's closes on any other
+   /// click or key.
+   fn close_menu(&mut self) {
+      if !self.menu.is_empty() {
+         self.menu.clear();
+         set_menu("", &[]);
+      }
+   }
+
+   /// A strip chip pressed: picks it, or with the right button opens the
+   /// original's menu to keep or block its word.
+   fn chip(&mut self, draft: &Draft, index: usize, right: bool) {
+      self.close_menu();
+      let Some(view) = self.view(draft) else {
+         return;
+      };
+      let Some(slot) = view.slots.get(index) else {
+         return;
+      };
+      if !right {
+         if self.apply(draft, &view, index) {
+            self.last_fix = None;
+         }
+         return;
+      }
+      let word = slot.insert.clone();
+      let stored = learned_form(&word);
+      let mut items = Vec::new();
+      self.menu.clear();
+      let keeps = matches!(slot.kind, SlotKind::Literal | SlotKind::Undo);
+      if keeps && !self.engine.is_known(&word) && !self.engine.is_known(&stored) {
+         items.push(format!("Add \u{201c}{stored}\u{201d} to dictionary"));
+         self.menu.push(MenuAction::Add(stored));
+      }
+      if matches!(slot.kind, SlotKind::Fix | SlotKind::Suggestion | SlotKind::Prediction) {
+         items.push(format!("Never suggest \u{201c}{word}\u{201d}"));
+         self.menu.push(MenuAction::Block(word.clone()));
+      }
+      if items.is_empty() {
+         return;
+      }
+      set_menu("Autocorrect", &items);
+   }
+
+   /// A row of the right-click menu picked.
+   fn menu_pick(&mut self, index: usize) {
+      let actions = std::mem::take(&mut self.menu);
+      match actions.into_iter().nth(index) {
+         Some(MenuAction::Add(word)) => {
+            self.add_word(word.clone());
+            toast(&format!("Added \u{201c}{word}\u{201d} to your dictionary"));
+         },
+         Some(MenuAction::Block(word)) => {
+            let mut list = text_setting(NEVER_SUGGEST);
+            if !list_words(&list).iter().any(|held| engine::normalize(held) == engine::normalize(&word)) {
+               if !list.is_empty() && !list.ends_with('\n') {
+                  list.push('\n');
+               }
+               list.push_str(&word);
+               if !settings::set(NEVER_SUGGEST, &Value::Text(list)) {
+                  warn_save("never-suggest list", Err::<(), _>("the setting was refused"));
+               }
+               apply_words(self);
+            }
+            toast(&format!("Won\u{2019}t suggest \u{201c}{word}\u{201d} again"));
+         },
+         None => {},
+      }
    }
 
    fn count_fix(&mut self) {
@@ -1005,6 +1091,7 @@ impl State {
       if self.options.mode == Mode::Off || (draft.editing && !self.options.edit_messages) {
          return false;
       }
+      self.close_menu();
       let mods = key.ctrl || key.alt || key.meta;
       let space = self.auto_space.take();
 
@@ -1152,6 +1239,7 @@ impl Plugin for Autocorrect {
       let listeners = vec![
          listen(DRAFT_TAG, composer, ComposerKind::DraftChanged.name(), "null"),
          listen(KEY_TAG, composer, ComposerKind::Key.name(), "null"),
+         listen(POPUP_TAG, composer, ComposerKind::Popup.name(), "null"),
       ]
       .into_iter()
       .collect::<Result<Vec<_>, _>>()
@@ -1174,7 +1262,8 @@ impl Plugin for Autocorrect {
          auto_space: None,
          kept: HashSet::new(),
          dismissed: None,
-         overlay_on: false,
+         strip_on: false,
+         menu: Vec::new(),
          _hook: hook_send(SEND_TAG),
          _listeners: listeners,
       };
@@ -1248,6 +1337,31 @@ impl Plugin for Autocorrect {
    }
 
    async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
+      if tag == POPUP_TAG {
+         let Some(event) = Json::parse(&payload) else {
+            return;
+         };
+         let action = event.get("action").and_then(|action| action.text()).unwrap_or_default();
+         let index = event.get("index").and_then(|n| n.unsigned()).and_then(|n| usize::try_from(n).ok());
+         let draft = current_draft();
+         STATE.with_borrow_mut(|state| {
+            let Some(state) = state.as_mut() else {
+               return;
+            };
+            match (action.as_str(), index) {
+               ("pick", Some(index)) => state.menu_pick(index),
+               ("dismiss", _) => state.menu.clear(),
+               (pressed @ ("chip" | "context"), Some(index)) => {
+                  let right = pressed == "context";
+                  if let Some(draft) = &draft {
+                     state.chip(draft, index, right);
+                  }
+               },
+               _ => {},
+            }
+         });
+         return;
+      }
       if tag != DRAFT_TAG {
          return;
       }

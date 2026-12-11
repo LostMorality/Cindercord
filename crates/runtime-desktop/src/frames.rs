@@ -10,6 +10,7 @@ pub use imp::{
    present_again,
    set_animating,
    set_animating_by,
+   set_whole_frames,
 };
 
 /// Who wants frames kept running. Frames stop only once no one does, so one
@@ -53,6 +54,9 @@ pub const fn set_animating_by(_owner: Animator, _on: bool) -> bool {
 
 #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
 pub const fn present_again(_pace_with_display: bool) {}
+
+#[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
+pub const fn set_whole_frames(_on: bool) {}
 
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 mod imp {
@@ -152,7 +156,7 @@ mod imp {
          *owners &= !owner.bit();
          if *owners == 0 && ANIMATING.load(Ordering::Acquire) {
             ANIMATING.store(false, Ordering::Release);
-            sync_damage_tracking(false);
+            sync_damage_tracking(WHOLE.load(Ordering::Acquire));
          }
          return true;
       }
@@ -164,6 +168,24 @@ mod imp {
       sync_damage_tracking(true);
       start_pump();
       true
+   }
+
+   /// Whether every frame must redraw the whole window, set by
+   /// [`set_whole_frames`].
+   static WHOLE: AtomicBool = AtomicBool::new(false);
+
+   /// Has GPUI redraw the whole window on every frame it draws, without
+   /// asking for more frames. A picture painted under the surfaces needs it:
+   /// redrawing only what changed lays see-through surfaces over the last
+   /// frame's pixels wherever the clear before them is skipped, which
+   /// darkens and tears the picture in patches.
+   pub fn set_whole_frames(on: bool) {
+      if FOUND.get().is_none() {
+         return;
+      }
+      let _owners = ANIMATORS.lock().unwrap_or_else(PoisonError::into_inner);
+      WHOLE.store(on, Ordering::Release);
+      sync_damage_tracking(on || ANIMATING.load(Ordering::Acquire));
    }
 
    pub fn present_again(pace_with_display: bool) {

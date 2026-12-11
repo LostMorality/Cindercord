@@ -18,9 +18,14 @@
 
 #[cfg(all(windows, x86_desktop))]
 pub use imp::{
+   adopt,
    cleared_in,
    install,
 };
+
+/// Hooks the clears renderer `renderer`'s own context calls.
+#[cfg(not(all(windows, x86_desktop)))]
+pub const fn adopt(_renderer: usize) {}
 
 /// Whether a hooked clear ran in renderer draw `serial` on this thread.
 #[cfg(not(all(windows, x86_desktop)))]
@@ -54,6 +59,8 @@ mod imp {
          PoisonError,
          atomic::{
             AtomicPtr,
+            AtomicU32,
+            AtomicUsize,
             Ordering,
          },
       },
@@ -162,7 +169,7 @@ mod imp {
    /// Damaged rectangles painted one by one; more paint the whole target.
    const MAX_RECTS: usize = 64;
    /// Distinct `d3d11.dll` functions hooked per method.
-   const MAX_VARIANTS: usize = 6;
+   const MAX_VARIANTS: usize = 8;
 
    const SHADER: &str = r"
 cbuffer Wallpaper : register(b0) { float4 map; float4 tint; };
@@ -468,6 +475,8 @@ float4 ps_main(Pixel pixel) : SV_Target {
       rtv_3, view_3, 3;
       rtv_4, view_4, 4;
       rtv_5, view_5, 5;
+      rtv_6, view_6, 6;
+      rtv_7, view_7, 7;
    }
 
    /// Runs the original `ClearRenderTargetView`, then [`after_clear`].
@@ -535,7 +544,15 @@ float4 ps_main(Pixel pixel) : SV_Target {
       let Some(serial) = draw_serial() else {
          return;
       };
-      if rtv.is_null() || CLEARED.get() == serial {
+      if rtv.is_null() {
+         return;
+      }
+      // GPUI also clears its atlases and offscreen layers mid-draw; only the
+      // swap chain's buffer is the window itself.
+      if !is_back_buffer(rtv) {
+         return;
+      }
+      if CLEARED.get() == serial {
          return;
       }
       CLEARED.set(serial);
@@ -577,6 +594,12 @@ float4 ps_main(Pixel pixel) : SV_Target {
       };
       let read = |context: &Com| {
          let context1 = context.query(&IID_CONTEXT1)?;
+         // SAFETY: a live context; IUnknown's first method.
+         let query = unsafe { method(context1.get(), QUERY_INTERFACE) } as usize;
+         let mut queries = CONTEXT_QUERIES.lock().unwrap_or_else(PoisonError::into_inner);
+         if !queries.contains(&query) {
+            queries.push(query);
+         }
          // SAFETY: both are live contexts with the full method tables.
          unsafe {
             Some((
@@ -622,18 +645,28 @@ float4 ps_main(Pixel pixel) : SV_Target {
       }
    }
 
-   /// Hooks each of `functions` with the next free detour.
+   /// The functions hooked so far per method, `(ClearRenderTargetView,
+   /// ClearView)`, each in the detour slot of its index.
+   static HOOKED: Mutex<(Vec<usize>, Vec<usize>)> = Mutex::new((Vec::new(), Vec::new()));
+
+   /// Hooks each of `functions` not in `hooked` with the next free detour.
    fn hook_all(
       functions: &[usize],
+      hooked: &mut Vec<usize>,
       detours: &[usize; MAX_VARIANTS],
       originals: &'static [AtomicPtr<c_void>; MAX_VARIANTS],
       what: &str,
-   ) -> Result<usize, String> {
-      if functions.len() > MAX_VARIANTS {
-         return Err(format!("{} {what} functions, more than expected", functions.len()));
-      }
-      let mut hooked = 0;
-      for (index, &function) in functions.iter().enumerate() {
+   ) -> usize {
+      let mut count = 0;
+      for &function in functions {
+         if hooked.contains(&function) {
+            continue;
+         }
+         let index = hooked.len();
+         if index == MAX_VARIANTS {
+            log::warn!("backdrop: {what} at {function:#x} left alone, every detour is taken");
+            continue;
+         }
          if !in_d3d11(function) {
             log::warn!("backdrop: {what} at {function:#x} is outside d3d11.dll, left alone");
             continue;
@@ -647,11 +680,160 @@ float4 ps_main(Pixel pixel) : SV_Target {
          // signature, and the detour reads its original from the slot sunhook
          // fills before the jump goes in.
          match unsafe { Inline::attach_into(target, detour, &originals[index]) } {
-            Ok(_) => hooked += 1,
+            Ok(_) => {
+               hooked.push(function);
+               count += 1;
+            },
             Err(err) => log::warn!("backdrop: hooking {what} at {function:#x}: {err}"),
          }
       }
-      Ok(hooked)
+      count
+   }
+
+   /// Hooks `(ClearRenderTargetView, ClearView)` functions not hooked yet.
+   fn hook_clears(rtvs: &[usize], views: &[usize]) -> (usize, usize) {
+      let rtv_detours = RTV_DETOURS.map(|detour| detour as *const () as usize);
+      let view_detours = VIEW_DETOURS.map(|detour| detour as *const () as usize);
+      let mut hooked = HOOKED.lock().unwrap_or_else(PoisonError::into_inner);
+      let (rtv_hooked, view_hooked) = &mut *hooked;
+      (
+         hook_all(rtvs, rtv_hooked, &rtv_detours, &RTV_ORIGINALS, "ClearRenderTargetView"),
+         hook_all(views, view_hooked, &view_detours, &VIEW_ORIGINALS, "ClearView"),
+      )
+   }
+
+   /// Whether `len` bytes at `addr` are committed, readable memory.
+   fn readable(addr: usize, len: usize) -> bool {
+      #[repr(C)]
+      struct Basic {
+         base: usize,
+         allocation_base: usize,
+         allocation_protect: u32,
+         partition: u16,
+         region_size: usize,
+         state: u32,
+         protect: u32,
+         kind: u32,
+      }
+      #[link(name = "kernel32")]
+      unsafe extern "system" {
+         fn VirtualQuery(addr: *const c_void, info: *mut Basic, len: usize) -> usize;
+      }
+      const COMMIT: u32 = 0x1000;
+      const READABLE: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
+      const GUARD: u32 = 0x100;
+      if !(0x10000..0x7fff_ffff_0000).contains(&addr) || addr % 8 != 0 {
+         return false;
+      }
+      // SAFETY: zeroed is a valid `Basic`, filled in by VirtualQuery.
+      let mut info: Basic = unsafe { std::mem::zeroed() };
+      // SAFETY: an out pointer of the size passed.
+      let got = unsafe {
+         VirtualQuery(
+            std::ptr::with_exposed_provenance(addr),
+            &raw mut info,
+            size_of::<Basic>(),
+         )
+      };
+      got != 0
+         && info.state == COMMIT
+         && info.protect & READABLE != 0
+         && info.protect & GUARD == 0
+         && addr + len <= info.base + info.region_size
+   }
+
+   /// The `QueryInterface` functions throwaway immediate contexts have, which
+   /// tell a context in the renderer apart from anything else.
+   static CONTEXT_QUERIES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+   /// Where in GPUI's renderer its `ID3D11DeviceContext1` sits, once found.
+   static CONTEXT_AT: AtomicUsize = AtomicUsize::new(0);
+   /// Renderers searched for it, so a layout without one stops costing.
+   static SEARCHES: AtomicU32 = AtomicU32::new(0);
+   /// The clears the context called through at the last draw.
+   static SEEN: (AtomicUsize, AtomicUsize) = (AtomicUsize::new(0), AtomicUsize::new(0));
+
+   /// How far into the renderer its context is looked for.
+   const RENDERER_SPAN: usize = 0x2000;
+
+   /// The offset of the first pointer in `renderer` to a Direct3D 11
+   /// immediate context, found with `QueryInterface`.
+   fn find_context(renderer: usize) -> Option<usize> {
+      let queries = CONTEXT_QUERIES.lock().unwrap_or_else(PoisonError::into_inner).clone();
+      if queries.is_empty() {
+         return None;
+      }
+      let span = (0..=RENDERER_SPAN)
+         .rev()
+         .step_by(8)
+         .find(|&span| readable(renderer, span))?;
+      (0..span).step_by(8).find(|&offset| {
+         // SAFETY: `renderer..renderer + span` is readable.
+         let object = unsafe { std::ptr::with_exposed_provenance::<usize>(renderer + offset).read() };
+         if !readable(object, 8) {
+            return false;
+         }
+         // SAFETY: checked readable just above.
+         let table = unsafe { std::ptr::with_exposed_provenance::<usize>(object).read() };
+         if !readable(table, (CLEAR_VIEW + 1) * 8) {
+            return false;
+         }
+         // SAFETY: as above.
+         let query = unsafe { std::ptr::with_exposed_provenance::<usize>(table).read() };
+         if !queries.contains(&query) {
+            return false;
+         }
+         let object = Com(std::ptr::with_exposed_provenance_mut(object));
+         let found = object.query(&IID_CONTEXT1).is_some_and(|context1| context1.get() == object.get());
+         // The renderer holds this reference; it isn't ours to release.
+         std::mem::forget(object);
+         found
+      })
+   }
+
+   /// Hooks the clear functions renderer `renderer`'s own immediate context
+   /// calls through. Direct3D 11 swaps a context's "amortized" entries for
+   /// specialized ones while it draws, which no throwaway device shows, so
+   /// this runs as each outermost renderer draw starts and ends, on the
+   /// drawing thread, and hooks every new entry it sees.
+   pub fn adopt(renderer: usize) {
+      if !matches!(INSTALLED.get(), Some(Ok(()))) || renderer == 0 {
+         return;
+      }
+      let mut at = CONTEXT_AT.load(Ordering::Relaxed);
+      if at == 0 {
+         if SEARCHES.fetch_add(1, Ordering::Relaxed) >= 4 {
+            return;
+         }
+         let Some(found) = find_context(renderer) else {
+            log::warn!("backdrop: no Direct3D context found in the renderer");
+            return;
+         };
+         at = found;
+         CONTEXT_AT.store(at, Ordering::Relaxed);
+         log::info!("backdrop: renderer context at +{at:#x}");
+      }
+      // SAFETY: the renderer is mid-draw and holds its context at `at`.
+      let context = unsafe { std::ptr::with_exposed_provenance::<Ptr>(renderer + at).read() };
+      if context.is_null() {
+         return;
+      }
+      // SAFETY: a live ID3D11DeviceContext1, whose table has both methods.
+      let (rtv, view) = unsafe {
+         (method(context, CLEAR_RENDER_TARGET_VIEW) as usize, method(context, CLEAR_VIEW) as usize)
+      };
+      if SEEN.0.load(Ordering::Relaxed) == rtv && SEEN.1.load(Ordering::Relaxed) == view {
+         return;
+      }
+      let (rtvs, views) = hook_clears(&[rtv], &[view]);
+      if rtvs + views > 0 {
+         log::info!("backdrop: hooked the renderer's own clears ({rtv:#x}, {view:#x})");
+         // Clears before this one missed the picture; draw all of it again.
+         if wallpaper::shown().is_some() {
+            crate::mana_theme::repaint_all();
+         }
+      }
+      SEEN.0.store(rtv, Ordering::Relaxed);
+      SEEN.1.store(view, Ordering::Relaxed);
    }
 
    fn install_once() -> Result<(), String> {
@@ -674,10 +856,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
       if rtvs.is_empty() {
          return Err("no Direct3D 11 device could be made to find its clears".to_owned());
       }
-      let rtv_detours = RTV_DETOURS.map(|detour| detour as *const () as usize);
-      let view_detours = VIEW_DETOURS.map(|detour| detour as *const () as usize);
-      let rtv = hook_all(&rtvs, &rtv_detours, &RTV_ORIGINALS, "ClearRenderTargetView")?;
-      let view = hook_all(&views, &view_detours, &VIEW_ORIGINALS, "ClearView")?;
+      let (rtv, view) = hook_clears(&rtvs, &views);
       if rtv == 0 {
          return Err("ClearRenderTargetView couldn't be hooked".to_owned());
       }
@@ -1033,6 +1212,34 @@ float4 ps_main(Pixel pixel) : SV_Target {
    }
 
    /// Draws `shown` into `rtv` inside `rects` (all of it when empty).
+   /// `IDXGIResource`.
+   const IID_DXGI_RESOURCE: Guid = Guid(0x035f_3ab4, 0x482e, 0x4e50, [
+      0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8, 0x96, 0x0b,
+   ]);
+   /// `IDXGIResource::GetUsage`.
+   const DXGI_RESOURCE_GET_USAGE: usize = 9;
+   /// `DXGI_USAGE_BACK_BUFFER`.
+   const USAGE_BACK_BUFFER: u32 = 0x40;
+
+   /// Whether `rtv` draws into a swap chain's buffer, that is, a window.
+   fn is_back_buffer(rtv: Ptr) -> bool {
+      // The tests draw into a plain texture standing in for the window.
+      if cfg!(test) {
+         return true;
+      }
+      let rtv = std::mem::ManuallyDrop::new(Com(rtv));
+      let mut resource = null_mut();
+      // SAFETY: ID3D11View::GetResource on the live view, AddRef-ing it.
+      unsafe { com!(rtv.get(), VIEW_GET_RESOURCE, (*mut Ptr), &raw mut resource) };
+      let Some(dxgi) = Com::new(resource).and_then(|r| r.query(&IID_DXGI_RESOURCE)) else {
+         return false;
+      };
+      let mut usage = 0u32;
+      // SAFETY: IDXGIResource::GetUsage into a DXGI_USAGE (a UINT).
+      let hr = unsafe { com!(dxgi.get(), DXGI_RESOURCE_GET_USAGE, (*mut u32) -> i32, &raw mut usage) };
+      hr >= 0 && usage & USAGE_BACK_BUFFER != 0
+   }
+
    fn paint(context: Ptr, rtv: Ptr, rects: &[Rect], shown: &Shown) -> Result<(), String> {
       let rtv = std::mem::ManuallyDrop::new(Com(rtv));
       let mut view = ViewDesc::default();

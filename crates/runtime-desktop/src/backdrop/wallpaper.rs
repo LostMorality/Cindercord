@@ -121,6 +121,32 @@ pub struct Shown {
    pub position:   [f32; 2],
    pub opacity:    f32,
    pub started:    Instant,
+   /// The first frame's average colour as painted over black, what a
+   /// see-through popout laid over the picture mostly shows.
+   pub tint:       [u8; 3],
+}
+
+/// `picture`'s first frame averaged, its premultiplied pixels laid over black
+/// and dimmed by `opacity`.
+fn average(picture: &Picture, opacity: f32) -> [u8; 3] {
+   let Some(frame) = picture.frames.first() else {
+      return [0; 3];
+   };
+   let pixels = frame.rgba.len() / 4;
+   let step = (pixels / 65_536).max(1);
+   let mut sum = [0u64; 3];
+   let mut count = 0u64;
+   for px in frame.rgba.chunks_exact(4).step_by(step) {
+      for (total, &channel) in sum.iter_mut().zip(px) {
+         *total += u64::from(channel);
+      }
+      count += 1;
+   }
+   if count == 0 {
+      return [0; 3];
+   }
+   let opacity = opacity.clamp(0.0, 1.0);
+   sum.map(|total| ((total / count) as f32 * opacity).round().clamp(0.0, 255.0) as u8)
 }
 
 impl Shown {
@@ -180,7 +206,9 @@ pub fn shown() -> Option<Arc<Shown>> {
 }
 
 fn set_shown(shown: Option<Arc<Shown>>) {
+   let whole = shown.is_some();
    *SHOWN.write().unwrap_or_else(PoisonError::into_inner) = shown;
+   crate::frames::set_whole_frames(whole);
 }
 
 /// Whether a picture shows and has been painted under the surfaces.
@@ -315,6 +343,7 @@ fn load_and_show(generation: u64, request: &Request) {
             picture.height,
             picture.frames.len()
          );
+         let tint = average(&picture, request.opacity);
          set_shown(Some(Arc::new(Shown {
             generation,
             picture,
@@ -322,9 +351,12 @@ fn load_and_show(generation: u64, request: &Request) {
             position: request.position,
             opacity: request.opacity,
             started: Instant::now(),
+            tint,
          })));
          state.status = Status::Ready;
          drop(state);
+         // Popouts are laid over the picture's tint once it is known.
+         super::notify();
          if shown().is_some_and(|shown| shown.picture.animated()) {
             super::animate(true);
          }
@@ -408,6 +440,8 @@ pub fn painted(generation: u64) {
    if PAINTED.swap(generation, Ordering::AcqRel) != generation {
       log::info!("backdrop: wallpaper drawn under the window");
       super::notify();
+      // The first paint may cover only the damaged part of the window.
+      crate::mana_theme::repaint_all();
    }
 }
 
@@ -451,6 +485,7 @@ pub fn show_for_test(picture: Picture, size: WallpaperSize, position: [f32; 2], 
    state.generation += 1;
    state.status = Status::Ready;
    let generation = state.generation;
+   let tint = average(&picture, opacity);
    set_shown(Some(Arc::new(Shown {
       generation,
       picture,
@@ -458,6 +493,7 @@ pub fn show_for_test(picture: Picture, size: WallpaperSize, position: [f32; 2], 
       position,
       opacity,
       started: Instant::now(),
+      tint,
    })));
    generation
 }

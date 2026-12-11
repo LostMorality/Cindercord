@@ -932,6 +932,17 @@ pub struct SceneDraw {
    /// index. Only Phoenix's Windows renderer has them.
    #[serde(default)]
    pub clips:   Option<usize>,
+   /// The check Phoenix's Windows `draw` makes before clearing the damaged
+   /// rect, `fn(&[Bounds], &Bounds) -> bool`: whether one opaque quad covers
+   /// all of it. When it does, `draw` skips the clear and paints the quads
+   /// over last frame's pixels.
+   #[serde(default)]
+   pub covered: Option<usize>,
+   /// Byte offset in the renderer of the frame's damage, an `Option` of one
+   /// rect whose `u32` tag `draw` tests right before the covered check. A
+   /// `None` tag makes `draw` clear and repaint the whole window.
+   #[serde(default)]
+   pub damage: Option<u32>,
 }
 
 /// Locates the GPUI renderer's `draw(&mut self, scene: &Scene)` and
@@ -1040,10 +1051,14 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
    let shadows = shadows.filter(|&at| {
       isize::try_from(at + 8).is_ok_and(|ptr| reads(&[ptr, ptr + 8])) && shadow_layout_confirmed(ix)
    });
-   let (entry, clips) = if matches!(ix.isa, Isa::X86_64 { win64: true }) {
-      (scene_entry(ix, draw, scene_arg), clip_shapes(ix, &draw))
+   let (entry, clips, (covered, damage)) = if matches!(ix.isa, Isa::X86_64 { win64: true }) {
+      (
+         scene_entry(ix, draw, scene_arg),
+         clip_shapes(ix, &draw),
+         clear_covered(ix, &draw).map_or((None, None), |(at, damage)| (Some(at), damage)),
+      )
    } else {
-      (draw.start, None)
+      (draw.start, None, (None, None))
    };
    Ok(SceneDraw {
       draw: draw.start,
@@ -1051,7 +1066,73 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
       quads,
       shadows,
       clips,
+      covered,
+      damage,
    })
+}
+
+/// The covered-damage check `draw` calls before its clear: a direct call
+/// whose `bool` result is copied out of `eax` and flipped with `xor r8, 1`
+/// (`skip clear = !covered`), into a small leaf that walks 32-byte `i64`
+/// rects (`shl rax, 5`).
+///
+/// Also returns the renderer offset of the damage tag: the last
+/// `test byte [reg + disp32], 1` in the 0x40 bytes before the call.
+fn clear_covered(ix: &Index<'_>, draw: &Func<'_>) -> Option<(usize, Option<u32>)> {
+   let body = ix.image.read(draw.start, draw.end - draw.start)?;
+   let mut found = Vec::new();
+   for at in 0..body.len().saturating_sub(5) {
+      if body[at] != 0xE8 {
+         continue;
+      }
+      let rel = i32::from_le_bytes(body[at + 1..at + 5].try_into().ok()?);
+      let after = &body[at + 5..];
+      // `mov r32, eax`: `89 C0+r` or `41 89 C0+r`.
+      let mov = match after {
+         [0x89, m, ..] if m & 0xF8 == 0xC0 => 2,
+         [0x41, 0x89, m, ..] if m & 0xF8 == 0xC0 => 3,
+         _ => continue,
+      };
+      // `xor r8, 1`: `80 F0+r 01`, with a REX prefix for r8b..r15b/sil/dil.
+      let flips = match &after[mov..] {
+         [0x80, m, 0x01, ..] if m & 0xF8 == 0xF0 => true,
+         [0x40..=0x4F, 0x80, m, 0x01, ..] if m & 0xF8 == 0xF0 => true,
+         _ => false,
+      };
+      if !flips {
+         continue;
+      }
+      let Some(target) = (draw.start + at + 5).checked_add_signed(rel as isize) else {
+         continue;
+      };
+      let Ok(func) = ix.func(target) else {
+         continue;
+      };
+      let len = func.end - func.start;
+      let walks_rects = (0x10..0x100).contains(&len)
+         && func.calls().is_empty()
+         && ix
+            .image
+            .read(func.start, len)
+            .is_some_and(|code| code.windows(4).any(|w| w == [0x48, 0xC1, 0xE0, 0x05]));
+      if walks_rects {
+         found.push((target, damage_tag(&body[at.saturating_sub(0x40)..at])));
+      }
+   }
+   found.sort_unstable();
+   found.dedup();
+   one("covered-damage check", &found).ok()
+}
+
+/// The displacement of the last `test byte [reg + disp32], 1` (`F6 80+r
+/// disp32 01`, `rsp` excluded) in `code`, a small positive field offset.
+fn damage_tag(code: &[u8]) -> Option<u32> {
+   code
+      .windows(7)
+      .filter(|w| w[0] == 0xF6 && w[1] & 0xF8 == 0x80 && w[1] != 0x84 && w[6] == 0x01)
+      .filter_map(|w| u32::try_from(i32::from_le_bytes(w[2..6].try_into().ok()?)).ok())
+      .filter(|&disp| (0x10..0x10000).contains(&disp))
+      .last()
 }
 
 /// Whether `draw` or one of its direct callees scales quad indices by
@@ -1507,6 +1588,8 @@ fn scene_draw_metal(ix: &Index<'_>) -> Found<SceneDraw> {
       draw: draw.start,
       entry: draw.start,
       clips: None,
+      covered: None,
+      damage: None,
       quads,
       shadows: None,
    })

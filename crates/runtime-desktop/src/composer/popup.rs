@@ -37,6 +37,10 @@ use crate::{
 
 /// `Position::Absolute`, as `gpui` draws its accent bars.
 const POSITION_ABSOLUTE: u8 = 1;
+/// Taffy's `AlignItems::FlexStart` and `JustifyContent::Center`, numbered
+/// as `gpui::h_row` sets `Center` 4 and `SpaceBetween` 6.
+const ALIGN_START: u8 = 2;
+const JUSTIFY_CENTER: u8 = 4;
 /// The most rows a popup shows, as Discord's own suggestion list.
 pub const MAX_ROWS: usize = 10;
 /// The longest row or line drawn, in characters.
@@ -92,8 +96,68 @@ pub enum Nav {
    Dismissed(String),
 }
 
+/// How a strip chip looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipKind {
+   /// A plain suggestion.
+   Plain,
+   /// The highlighted one, which the accept key takes.
+   Primary,
+   /// The highlighted fix, which the next space makes.
+   Fix,
+   /// The word as typed, muted.
+   Literal,
+   /// Puts back the word the last fix replaced, muted.
+   Undo,
+}
+
+impl ChipKind {
+   pub fn parse(name: Option<&str>) -> Option<Self> {
+      match name {
+         None | Some("plain") => Some(Self::Plain),
+         Some("primary") => Some(Self::Primary),
+         Some("fix") => Some(Self::Fix),
+         Some("literal") => Some(Self::Literal),
+         Some("undo") => Some(Self::Undo),
+         Some(_) => None,
+      }
+   }
+
+   const fn highlighted(self) -> bool {
+      matches!(self, Self::Primary | Self::Fix)
+   }
+
+   const fn muted(self) -> bool {
+      matches!(self, Self::Literal | Self::Undo)
+   }
+}
+
+/// One chip of a strip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chip {
+   pub text: String,
+   pub kind: ChipKind,
+   /// The key that takes it, drawn as a small key cap.
+   pub hint: Option<String>,
+}
+
+/// A row of chips over the message box, like a phone keyboard's suggestion
+/// bar. Unlike the popup it takes no keys, so typing goes on as usual.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Strip {
+   plugin:  String,
+   channel: u64,
+   chips:   Vec<Chip>,
+}
+
+/// The most chips a strip shows.
+pub const MAX_CHIPS: usize = 6;
+/// The longest chip text, in characters, as the original's 11rem cap.
+const MAX_CHIP_CHARS: usize = 24;
+
 static LINES: Mutex<Vec<Line>> = Mutex::new(Vec::new());
 static POPUP: Mutex<Option<Popup>> = Mutex::new(None);
+static STRIP: Mutex<Option<Strip>> = Mutex::new(None);
 
 fn clip(text: &str) -> String {
    text.chars().take(MAX_CHARS).collect()
@@ -137,6 +201,40 @@ pub fn set_popup(plugin: &str, channel: u64, title: Option<&str>, items: &[Strin
    super::buttons::invalidate_composers();
 }
 
+/// Sets or, with no chips, clears `plugin`'s strip on `channel`. Another
+/// plugin's strip is replaced.
+pub fn set_strip(plugin: &str, channel: u64, chips: Vec<Chip>) {
+   let mut strip = STRIP.lock().unwrap_or_else(PoisonError::into_inner);
+   let next = (!chips.is_empty()).then(|| Strip {
+      plugin: plugin.to_owned(),
+      channel,
+      chips: chips
+         .into_iter()
+         .take(MAX_CHIPS)
+         .map(|chip| {
+            let mut text: String = chip.text.chars().take(MAX_CHIP_CHARS).collect();
+            if chip.text.chars().count() > MAX_CHIP_CHARS {
+               text.push('\u{2026}');
+            }
+            Chip {
+               text,
+               hint: chip.hint.map(|hint| hint.chars().take(16).collect()),
+               ..chip
+            }
+         })
+         .collect(),
+   });
+   if next.is_none() && strip.as_ref().is_some_and(|open| open.plugin != plugin) {
+      return;
+   }
+   if *strip == next {
+      return;
+   }
+   *strip = next;
+   drop(strip);
+   super::buttons::invalidate_composers();
+}
+
 /// Drops what `plugin` floats, when it stops.
 pub fn forget(plugin: &str) {
    let lines = {
@@ -153,7 +251,15 @@ pub fn forget(plugin: &str) {
       }
       open
    };
-   if lines || popup {
+   let strip = {
+      let mut strip = STRIP.lock().unwrap_or_else(PoisonError::into_inner);
+      let open = strip.as_ref().is_some_and(|open| open.plugin == plugin);
+      if open {
+         *strip = None;
+      }
+      open
+   };
+   if lines || popup || strip {
       super::buttons::invalidate_composers();
    }
 }
@@ -226,6 +332,18 @@ fn click(index: usize) {
    super::surface::picked(&picked.0, Some((picked.1, &picked.2)));
 }
 
+/// A press on strip chip `index`, with the right button or not.
+fn chip_click(index: usize, right: bool) {
+   let picked = {
+      let strip = STRIP.lock().unwrap_or_else(PoisonError::into_inner);
+      let Some(strip) = strip.as_ref().filter(|strip| index < strip.chips.len()) else {
+         return;
+      };
+      (strip.plugin.clone(), strip.chips[index].text.clone())
+   };
+   super::surface::chip_pressed(&picked.0, index, &picked.1, right);
+}
+
 /// Floats the popup and lines set for `channel` above the bar element in
 /// `sret`.
 pub fn decorate(sret: *mut RawAnyElement, channel: u64) {
@@ -241,10 +359,15 @@ pub fn decorate(sret: *mut RawAnyElement, channel: u64) {
       .filter(|line| line.channel == channel)
       .map(|line| (line.text.clone(), line.tone))
       .collect();
-   if popup.is_none() && lines.is_empty() {
+   let strip = STRIP
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone()
+      .filter(|strip| strip.channel == channel);
+   if popup.is_none() && lines.is_empty() && strip.is_none() {
       return;
    }
-   let Some(float) = floating(popup.as_ref(), &lines) else {
+   let Some(float) = floating(popup.as_ref(), strip.as_ref(), &lines) else {
       return;
    };
    let Some(mut wrap) = raw_div() else { return };
@@ -266,24 +389,34 @@ pub fn decorate(sret: *mut RawAnyElement, channel: u64) {
 }
 
 /// The absolutely placed column above the bar.
-fn floating(popup: Option<&Popup>, lines: &[(String, Tone)]) -> Option<RawDiv> {
+/// Discord's floating surface, as the original strip and menus use, kept
+/// near opaque so a see-through theme over a wallpaper can't wash it out.
+fn floating_background() -> [f32; 4] {
+   let color = ["background-surface-highest", "background-floating"]
+      .iter()
+      .find_map(|name| mana_theme::read_token(name))
+      .unwrap_or_else(|| mana_theme::sunbird_palette().bg_surface);
+   let [h, s, l, a] = mana_theme::color_to_hsla(color, None);
+   [h, s, l, a.max(0.92)]
+}
+
+fn floating(popup: Option<&Popup>, strip: Option<&Strip>, lines: &[(String, Tone)]) -> Option<RawDiv> {
    let palette = mana_theme::sunbird_palette();
-   let mut column = v_stack(4.0)?;
+   let mut column = v_stack(6.0)?;
    style_div(&mut column, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);
+      // 6px clear of the box, as the original strip.
       s.length(s.at.inset[2], gpui::fraction(1.0));
+      s.length(s.at.padding[2], gpui_px(6.0));
       // Left-aligned like a keyboard's suggestion bar, clear of the toasts
       // stacked at the bottom right.
       s.length(s.at.inset[3], gpui_px(0.0));
-      // A panel of its own so the lines stay readable over the messages.
-      s.solid_background(mana_theme::color_to_hsla(palette.bg_surface, None));
-      s.lengths(&s.at.corner_radii, gpui_px(8.0));
-      s.pad_xy(6.0, 4.0);
+      s.set(s.at.align_items, ALIGN_START);
    });
    if let Some(popup) = popup {
       let mut list = v_stack(0.0)?;
       style_div(&mut list, |s| {
-         s.solid_background(mana_theme::color_to_hsla(palette.bg_surface, None));
+         s.solid_background(floating_background());
          s.lengths(&s.at.corner_radii, gpui_px(8.0));
          s.lengths(&s.at.padding, gpui_px(4.0));
          s.length(s.at.min_size[0], gpui_px(240.0));
@@ -308,17 +441,114 @@ fn floating(popup: Option<&Popup>, lines: &[(String, Tone)]) -> Option<RawDiv> {
       }
       column = push_div(column, list);
    }
-   for (text, tone) in lines {
-      let color = match tone {
-         Tone::Normal => mana_theme::color_to_hsla(palette.text_muted, None),
-         Tone::Warning => gpui::argb_to_hsla(WARNING),
-         Tone::Danger => mana_theme::color_to_hsla(palette.danger, None),
-      };
-      let mut line = text_div(text, color, 12.0)?;
-      style_div(&mut line, |s| s.pad_xy(4.0, 0.0));
-      column = push_div(column, line);
+   if let Some(strip) = strip {
+      column = push_div(column, strip_row(strip)?);
+   }
+   if !lines.is_empty() {
+      // A panel of its own so the lines stay readable over the messages.
+      let mut panel = v_stack(2.0)?;
+      style_div(&mut panel, |s| {
+         s.solid_background(floating_background());
+         s.lengths(&s.at.corner_radii, gpui_px(8.0));
+         s.pad_xy(6.0, 4.0);
+      });
+      for (text, tone) in lines {
+         let color = match tone {
+            Tone::Normal => mana_theme::color_to_hsla(palette.text_muted, None),
+            Tone::Warning => gpui::argb_to_hsla(WARNING),
+            Tone::Danger => mana_theme::color_to_hsla(palette.danger, None),
+         };
+         let mut line = text_div(text, color, 12.0)?;
+         style_div(&mut line, |s| s.pad_xy(4.0, 0.0));
+         panel = push_div(panel, line);
+      }
+      column = push_div(column, panel);
    }
    Some(column)
+}
+
+/// The strip, drawn as the original autocorrect's: a 32px pill with a
+/// subtle border, chips split by thin rules, the highlighted chip tinted
+/// with a 2px accent line under a fix, and a key cap on the chip the key
+/// takes.
+fn strip_row(strip: &Strip) -> Option<RawDiv> {
+   let palette = mana_theme::sunbird_palette();
+   let hsla = |color, alpha| mana_theme::color_to_hsla(color, alpha);
+   let mut row = gpui::h_row(2.0, false)?;
+   style_div(&mut row, |s| {
+      s.length(s.at.size[1], gpui_px(32.0));
+      s.lengths(&s.at.padding, gpui_px(3.0));
+      s.lengths(&s.at.border_widths, gpui_px(1.0));
+      s.hsla(s.at.border_color, hsla(palette.border, Some(0.6)));
+      s.lengths(&s.at.corner_radii, gpui_px(8.0));
+      s.solid_background(floating_background());
+   });
+   let hover = gpui::supports_hover_style();
+   for (index, chip) in strip.chips.iter().enumerate() {
+      // The rule between two chips, left out beside a highlighted one as
+      // the original hides it there.
+      if index > 0 && !chip.kind.highlighted() && !strip.chips[index - 1].kind.highlighted() {
+         let mut rule = raw_div()?;
+         style_div(&mut rule, |s| {
+            s.length(s.at.size[0], gpui_px(1.0));
+            s.length(s.at.size[1], gpui_px(16.0));
+            s.solid_background(hsla(palette.border, None));
+         });
+         row = push_div(row, rule);
+      }
+      let color = if chip.kind.muted() {
+         hsla(palette.text_muted, None)
+      } else {
+         hsla(palette.text, None)
+      };
+      let mut cell = gpui::h_row(6.0, false)?;
+      style_div(&mut cell, |s| {
+         s.length(s.at.size[1], gpui::fraction(1.0));
+         s.length(s.at.min_size[0], gpui_px(64.0));
+         s.length(s.at.max_size[0], gpui_px(176.0));
+         s.pad_xy(12.0, 0.0);
+         s.set(s.at.justify_content, JUSTIFY_CENTER);
+         s.lengths(&s.at.corner_radii, gpui_px(5.0));
+         match chip.kind {
+            ChipKind::Fix => {
+               s.solid_background(hsla(palette.accent, Some(0.22)));
+               s.length(s.at.border_widths[2], gpui_px(2.0));
+               s.hsla(s.at.border_color, hsla(palette.accent, None));
+            },
+            ChipKind::Primary => s.solid_background(hsla(palette.text, Some(0.08))),
+            _ => {},
+         }
+      });
+      if hover {
+         gpui::hover_style(&mut cell, &format!("phoenix-chip-{index}"), |s| {
+            s.solid_background(hsla(palette.text, Some(if chip.kind.highlighted() { 0.14 } else { 0.06 })));
+         });
+      }
+      let mut label = text_div(&chip.text, color, 14.0)?;
+      style_div(&mut label, |s| {
+         if let Some(field) = s.at.font_weight {
+            s.float(field, if chip.kind.highlighted() { 600.0 } else { 500.0 });
+         }
+         s.length(s.at.line_height, gpui_px(18.0));
+      });
+      cell = push_div(cell, label);
+      if let Some(hint) = &chip.hint {
+         let mut cap = text_div(hint, hsla(palette.text_muted, None), 10.0)?;
+         style_div(&mut cap, |s| {
+            s.length(s.at.line_height, gpui_px(14.0));
+            s.pad_xy(4.0, 0.0);
+            s.lengths(&s.at.corner_radii, gpui_px(3.0));
+            s.solid_background(hsla(palette.text, Some(0.1)));
+         });
+         cell = push_div(cell, cap);
+      }
+      gpui::pointing(&mut cell);
+      // Chip `index` rides in the data pointer, one past it so it is never
+      // null.
+      modal::listen_mouse_down(&mut cell, ptr::without_provenance_mut(index + 1), &CHIP_VTBL);
+      row = push_div(row, cell);
+   }
+   Some(row)
 }
 
 fn text_div(text: &str, color: [f32; 4], size: f32) -> Option<RawDiv> {
@@ -346,6 +576,47 @@ static ROW_VTBL: RcFnVtbl = RcFnVtbl {
 
 const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
 
+/// A press on a strip chip.
+static CHIP_VTBL: RcFnVtbl = RcFnVtbl {
+   drop_in_place: noop_drop as *const c_void,
+   size:          0,
+   align:         1,
+   call_once:     chip_press as *const c_void,
+   call_mut:      chip_press as *const c_void,
+   call:          chip_press as *const c_void,
+   extra:         ptr::null(),
+};
+
+/// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
+unsafe fn chip_press(
+   data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   /// `MouseDownEvent::button`'s byte, as `composer::mouse_press` reads it.
+   const BUTTON: usize = 0x10;
+   const RIGHT: u8 = 3;
+   let _ = panic::catch_unwind(|| {
+      if phase == modal::PHASE_BUBBLE && modal::hovered(hitbox, window) {
+         // SAFETY: GPUI hands listeners its live MouseDownEvent.
+         let right = !event.is_null() && unsafe { event.add(BUTTON).read() } == RIGHT;
+         // The strip floats over the messages; keep the press from opening
+         // the menu of the message under it too.
+         // SAFETY: GPUI hands mouse listeners the live `&mut App`.
+         unsafe { modal::stop_propagation(app) };
+         let channel = STRIP.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|strip| strip.channel);
+         if let Some(channel) = channel {
+            // SAFETY: GPUI hands mouse listeners the live `&mut Window`.
+            unsafe { super::draft::refocus(window, channel) };
+         }
+         chip_click(data.addr() - 1, right);
+      }
+   });
+}
+
 /// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
 unsafe fn row_press(
    data: *const u8,
@@ -353,10 +624,17 @@ unsafe fn row_press(
    phase: u8,
    hitbox: *const c_void,
    window: *const c_void,
-   _app: *mut u8,
+   app: *mut u8,
 ) {
    let _ = panic::catch_unwind(|| {
       if phase == modal::PHASE_BUBBLE && modal::hovered(hitbox, window) {
+         // SAFETY: GPUI hands mouse listeners the live `&mut App`.
+         unsafe { modal::stop_propagation(app) };
+         let channel = POPUP.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|popup| popup.channel);
+         if let Some(channel) = channel {
+            // SAFETY: GPUI hands mouse listeners the live `&mut Window`.
+            unsafe { super::draft::refocus(window, channel) };
+         }
          click(data.addr() - 1);
       }
    });
@@ -405,5 +683,14 @@ mod tests {
       assert_eq!(Tone::parse(None), Some(Tone::Normal));
       assert_eq!(Tone::parse(Some("danger")), Some(Tone::Danger));
       assert_eq!(Tone::parse(Some("loud")), None);
+   }
+
+   #[test]
+   fn chip_kinds_parse() {
+      assert_eq!(ChipKind::parse(None), Some(ChipKind::Plain));
+      assert_eq!(ChipKind::parse(Some("fix")), Some(ChipKind::Fix));
+      assert!(ChipKind::Fix.highlighted() && ChipKind::Primary.highlighted());
+      assert!(ChipKind::Undo.muted() && !ChipKind::Plain.muted());
+      assert_eq!(ChipKind::parse(Some("loud")), None);
    }
 }

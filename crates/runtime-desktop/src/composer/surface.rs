@@ -44,6 +44,8 @@ use serde_json::{
 
 use super::popup::{
    self,
+   Chip,
+   ChipKind,
    Nav,
    Tone,
 };
@@ -206,6 +208,39 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
          popup::set_popup(call.plugin, channel, title, &items, selected);
          Ok("null".to_owned())
       },
+      "set-strip" => {
+         let channel = drawn()?;
+         let chips = match args.get("chips") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(chips)) if chips.len() <= popup::MAX_CHIPS => {
+               chips
+                  .iter()
+                  .map(|chip| {
+                     let text = chip
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty() && text.len() <= MAX_TEXT)
+                        .ok_or(SurfaceError::Invalid)?;
+                     let kind = ChipKind::parse(chip.get("kind").and_then(Value::as_str))
+                        .ok_or(SurfaceError::Invalid)?;
+                     let hint = match chip.get("hint") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(hint)) if hint.len() <= 32 => Some(hint.clone()),
+                        Some(_) => return Err(SurfaceError::Invalid),
+                     };
+                     Ok(Chip {
+                        text: text.to_owned(),
+                        kind,
+                        hint,
+                     })
+                  })
+                  .collect::<Result<Vec<_>, _>>()?
+            },
+            Some(_) => return Err(SurfaceError::Invalid),
+         };
+         popup::set_strip(call.plugin, channel, chips);
+         Ok("null".to_owned())
+      },
       "set-hold-shortcut" => {
          let id = match args.get("id") {
             Some(Value::String(id)) => id.clone(),
@@ -363,6 +398,14 @@ pub(super) fn picked(plugin: &str, row: Option<(usize, &str)>) {
       Some((index, item)) => json!({ "action": "pick", "index": index, "item": item }),
       None => json!({ "action": "dismiss" }),
    };
+   send("popup", Some(plugin.to_owned()), payload.to_string());
+}
+
+/// Tells `plugin`'s `popup` listeners that strip chip `index` was pressed,
+/// right-clicked when `right`.
+pub(super) fn chip_pressed(plugin: &str, index: usize, item: &str, right: bool) {
+   let action = if right { "context" } else { "chip" };
+   let payload = json!({ "action": action, "index": index, "item": item });
    send("popup", Some(plugin.to_owned()), payload.to_string());
 }
 

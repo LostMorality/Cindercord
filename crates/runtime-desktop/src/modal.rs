@@ -2919,7 +2919,17 @@ unsafe extern "C" fn settings_layer_detour(
          let notices = unsafe { crate::notices::build(window, app) };
          (scrim, notices)
       });
-      if scrim.is_none() && notices.is_none() {
+      let floor = crate::mana_theme::floor_color().and_then(|color| {
+         let mut floor = gpui::raw_div()?;
+         gpui::style_div(&mut floor, |s| {
+            s.set(s.at.position, POSITION_ABSOLUTE);
+            s.lengths(&s.at.inset, gpui_px(0.0));
+            s.lengths(&s.at.size, W_FULL);
+            s.solid_background(color);
+         });
+         Some(floor)
+      });
+      if scrim.is_none() && notices.is_none() && floor.is_none() {
          return;
       }
       if scrim.is_some() {
@@ -2933,6 +2943,9 @@ unsafe extern "C" fn settings_layer_detour(
          s.lengths(&s.at.inset, gpui_px(0.0));
          s.lengths(&s.at.size, W_FULL);
       });
+      if let Some(floor) = floor {
+         over = gpui::push_div(over, floor);
+      }
       // SAFETY: takes the rendered Settings `AnyElement` out of `sret`; a
       // replacement is written back below either way.
       let mut settings = unsafe { ptr::read(sret) };

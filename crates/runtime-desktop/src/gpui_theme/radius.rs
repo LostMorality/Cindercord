@@ -35,6 +35,49 @@ pub fn renderer_draw() -> Option<u64> {
    (DEPTH.get() == 1).then(|| SERIAL.get())
 }
 
+/// Renderer offset of `draw`'s damage tag, 0 until located.
+#[cfg(windows)]
+static DAMAGE_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Outermost draws still to run with the whole window damaged.
+#[cfg(windows)]
+static FULL_DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Makes the next renderer draws clear and repaint the whole window rather
+/// than only the damaged rect.
+pub fn damage_all() {
+   #[cfg(windows)]
+   FULL_DRAWS.store(3, std::sync::atomic::Ordering::Release);
+}
+
+/// Drops the damage rect of the draw of `renderer` starting now, if a full
+/// repaint is pending.
+#[cfg(windows)]
+fn take_full_draw(renderer: usize) {
+   use std::sync::atomic::Ordering;
+   let at = DAMAGE_AT.load(Ordering::Acquire);
+   if at == 0 {
+      return;
+   }
+   // A partial draw goes into a piece of the window's composition surface
+   // at an offset only the compositor knows, so a wallpaper painted there
+   // would land shifted. Under a wallpaper every draw covers the window.
+   if !crate::backdrop::wants_clear() {
+      if FULL_DRAWS.load(Ordering::Acquire) == 0 {
+         return;
+      }
+      FULL_DRAWS.fetch_sub(1, Ordering::AcqRel);
+   }
+   let tag = (renderer + at) as *mut u32;
+   // SAFETY: `renderer` is the live renderer whose draw starts on this
+   // thread, and `at` its `Option` damage rect's tag; `None` (0) is a valid
+   // value that means "the whole window".
+   unsafe {
+      if tag.read_volatile() == 1 {
+         tag.write_volatile(0);
+      }
+   }
+}
+
 /// Tells native libraries a draw of `renderer` starts, and that it ended when
 /// dropped.
 #[cfg(any(x86_desktop, arm64_desktop))]
@@ -49,6 +92,11 @@ impl NativeDraw {
          SERIAL.set(SERIAL.get().wrapping_add(1));
       }
       phoenix_runtime::native::draw(renderer, true);
+      #[cfg(windows)]
+      if depth == 1 {
+         crate::backdrop::d3d::adopt(renderer);
+         take_full_draw(renderer);
+      }
       Self(renderer)
    }
 }
@@ -59,6 +107,8 @@ impl Drop for NativeDraw {
       phoenix_runtime::native::draw(self.0, false);
       let depth = DEPTH.get();
       if depth == 1 {
+         #[cfg(windows)]
+         crate::backdrop::d3d::adopt(self.0);
          crate::backdrop::draw_ended(SERIAL.get());
       }
       DEPTH.set(depth.saturating_sub(1));
@@ -308,6 +358,28 @@ mod abi {
       unsafe { orig(a0, a1, a2, a3) }
    }
 
+   pub type CoveredFn = unsafe extern "C" fn(usize, usize) -> u8;
+
+   static ORIG_COVERED: OnceLock<CoveredFn> = OnceLock::new();
+
+   pub fn set_covered_orig(at: usize) {
+      // SAFETY: `at` runs the hooked check's displaced prologue.
+      let _ = ORIG_COVERED.set(unsafe { std::mem::transmute::<usize, CoveredFn>(at) });
+   }
+
+   /// Reports the damage as uncovered while a wallpaper wants the clear it
+   /// is painted after, so `draw` never skips it.
+   pub unsafe extern "C" fn covered_detour(rects: usize, bounds: usize) -> u8 {
+      if crate::backdrop::wants_clear() {
+         return 0;
+      }
+      let Some(orig) = ORIG_COVERED.get().copied() else {
+         return 0;
+      };
+      // SAFETY: forwarding the check's own arguments.
+      unsafe { orig(rects, bounds) }
+   }
+
    pub unsafe extern "C" fn entry_detour(a0: usize, a1: usize, a2: usize, a3: usize) -> usize {
       let Some(orig) = ORIG_ENTRY.get().copied() else {
          return 0;
@@ -374,6 +446,20 @@ pub(super) fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>
          );
       },
       Err(err) => log::warn!("desktop themes: hooking renderer draw: {err}"),
+   }
+   #[cfg(windows)]
+   if let Some(covered) = found.covered {
+      // SAFETY: `covered` is the leaf `draw` calls with `(rects, bounds)`.
+      match unsafe { image.hook_entry(covered, abi::covered_detour as *const () as usize) } {
+         Ok(trampoline) => {
+            abi::set_covered_orig(trampoline);
+            log::info!("desktop themes: hooked damage cover check @ {covered:#x}");
+            if let Some(damage) = found.damage {
+               DAMAGE_AT.store(damage as usize, std::sync::atomic::Ordering::Release);
+            }
+         },
+         Err(err) => log::warn!("desktop themes: hooking damage cover check: {err}"),
+      }
    }
    #[cfg(windows)]
    if found.entry != found.draw {
