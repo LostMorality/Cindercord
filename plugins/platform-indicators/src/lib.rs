@@ -261,6 +261,15 @@ impl Platform {
       }
    }
 
+   /// The original's icon size in message headers, in px.
+   fn px(self, console: Console) -> f64 {
+      match (self, console) {
+         (Self::Mobile, _) => 17.0,
+         (Self::Embedded, Console::Suncord) => 24.0,
+         _ => 20.0,
+      }
+   }
+
    /// The name the original's tooltip gives.
    fn tooltip(self) -> &'static str {
       match self {
@@ -270,24 +279,26 @@ impl Platform {
    }
 }
 
+/// The share of the host's icon box a usual 20 px icon fills; the art is
+/// centred in the box both ways.
 #[derive(Clone, Copy)]
 struct Place {
    size: f64,
-   top:  f64,
 }
 
-const HEADER: Place = Place {
-   size: 20.0 / 24.0,
-   top:  0.04,
-};
+/// The original's 20 px icons in the header's 22 px box, which is the name's
+/// line, so they sit centred on it with a pixel free on each side.
+const HEADER: Place = Place { size: 20.0 / 22.0 };
 
 fn svg(platform: Platform, place: Place) -> String {
-   let (path, (x, y, w, h)) = platform.art(Options::load().console_icon);
-   let view = h / place.size;
+   let console = Options::load().console_icon;
+   let (path, (x, y, w, h)) = platform.art(console);
+   let size = (place.size * platform.px(console) / 20.0).min(1.0);
+   let view = w.max(h) / size;
    let bounds = format!(
       "{} {} {} {}",
       x - (view - w) / 2.0,
-      y - place.top * view,
+      y - (view - h) / 2.0,
       view,
       view
    );
@@ -322,10 +333,7 @@ fn nickname_icons(payload: &str) -> Option<String> {
    }
    let bot = STATE.with_borrow(|state| state.bots.contains(&user));
    let presence = shown(user, bot)?;
-   let place = Place {
-      size: 1.0,
-      top:  0.0,
-   };
+   let place = Place { size: 1.0 };
    let icons = presence
       .devices()
       .into_iter()
@@ -850,10 +858,7 @@ impl Plugin for PlatformIndicators {
    fn render(tag: Hook, id: u64) -> Option<Rendered> {
       match tag {
          Hook::MemberList => {
-            render(Place {
-               size: 1.0,
-               top:  0.0,
-            })(id)
+            render(Place { size: 1.0 })(id)
          },
          Hook::MessageHeaders => render(HEADER)(id),
          _ => None,

@@ -68,11 +68,16 @@ type LineHeightFn = unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void;
 /// Room for the leaf, which is 0x38 bytes on builds so far; a larger one turns
 /// the feature off.
 const LEAF_WORDS: usize = 32;
-/// The box each header icon gets, in px. Plugins place the shape inside it
-/// with their SVG's viewBox. Discord scales node SVG sizes by its zoom itself
-/// (the icon measured 1.5 times as large at 150%), so this stays in px where
-/// GPUI rows use rems.
-const ICON_SIZE: f32 = 24.0;
+/// The box each header icon gets, in px: the name's line height
+/// ([`header::NameStyle::height`]), so the box is the text line itself. A
+/// taller box made the row taller than the name, which the row then centred
+/// at a fractional offset (1.5 device px at 150%); GPUI snaps icons and glyphs
+/// to device pixels apart, so icons bobbed a pixel against the name as the
+/// row's fraction changed. Plugins place the shape inside it with their SVG's
+/// viewBox. Discord scales node SVG sizes by its zoom itself (the icon
+/// measured 1.5 times as large at 150%), so this stays in px where GPUI rows
+/// use rems.
+const ICON_SIZE: f32 = 22.0;
 /// One detour per header builder.
 const SITES: usize = header::MAX_HEADER_BUILDERS;
 
@@ -614,7 +619,13 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
    let Ok(drawn) = std::panic::catch_unwind(|| drawn(symbols, SITE, frame)) else {
       return node;
    };
-   append_drawn(&symbols.nodes, node, drawn, ICON_SIZE)
+   let icon_size = symbols
+      .nodes
+      .text
+      .as_ref()
+      .and_then(|fns| fns.style.as_ref())
+      .map_or(ICON_SIZE, |style| style.height);
+   append_drawn(&symbols.nodes, node, drawn, icon_size, true)
 }
 
 /// Appends `drawn` to `node` as the member list's name builder hook does, its
@@ -627,21 +638,27 @@ pub fn append_to_node(
    icon_size: f32,
 ) -> *mut c_void {
    SYMBOLS.get().map_or(node, |symbols| {
-      append_drawn(&symbols.nodes, node, drawn, icon_size)
+      append_drawn(&symbols.nodes, node, drawn, icon_size, false)
    })
 }
 
 /// Appends the decorations' icons to `node` in `icon_size` px boxes, or their
-/// text where they drew none, and returns the node's handle.
+/// text where they drew none, and returns the node's handle. With
+/// `pad_icons`, icons also get a space after them, before text or whatever
+/// follows: the header's name carries the gap before the next thing in the
+/// row (the guild tag), so icons placed after the name would otherwise touch
+/// it. Member rows space their children themselves.
 fn append_drawn(
    nodes: &Nodes,
    mut node: *mut c_void,
    drawn: Vec<RenderedAccessory>,
    icon_size: f32,
+   pad_icons: bool,
 ) -> *mut c_void {
    // The name keeps its own gap, so only text right after other text needs one.
    // SVG leaves keep none, so icons right after any text get a space first.
    let mut after_text = false;
+   let mut after_icons = false;
    let mut first = true;
    for item in drawn {
       if let Some(fns) = &nodes.text
@@ -650,22 +667,24 @@ fn append_drawn(
       {
          node = append_text(node, nodes.child_node, fns, " ", None);
          if node.is_null() {
-            break;
+            return node;
          }
       }
       first = false;
       node = match &nodes.text {
          Some(fns) if item.icons.is_empty() && !item.text.is_empty() => {
-            let text = if after_text {
+            let text = if after_text || (pad_icons && after_icons) {
                format!(" {}", item.text)
             } else {
                item.text
             };
             after_text = true;
+            after_icons = false;
             append_text(node, nodes.child_node, fns, &text, item.color)
          },
          _ => {
             after_text = false;
+            after_icons = !item.icons.is_empty();
             append_icons(
                node,
                nodes.svg_new,
@@ -681,8 +700,14 @@ fn append_drawn(
          },
       };
       if node.is_null() {
-         break;
+         return node;
       }
+   }
+   if pad_icons
+      && after_icons
+      && let Some(fns) = &nodes.text
+   {
+      node = append_text(node, nodes.child_node, fns, " ", None);
    }
    node
 }
@@ -905,7 +930,7 @@ pub mod arm64 {
       icon_size: f32,
    ) -> *mut c_void {
       SYMBOLS.get().map_or(node, |symbols| {
-         append_drawn(&symbols.nodes, node, drawn, icon_size)
+         append_drawn(&symbols.nodes, node, drawn, icon_size, false)
       })
    }
 
