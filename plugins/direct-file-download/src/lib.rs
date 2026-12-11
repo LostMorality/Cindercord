@@ -1,8 +1,8 @@
 //! Saves Discord attachments straight into the Downloads folder from the
-//! image and link context menus, the way Equicord's DirectFileDownload makes
-//! the download buttons save rather than open the browser. Only Discord's own
-//! file hosts over `https` are saved; anything that cannot be saved opens in
-//! the browser, as the original falls back to.
+//! image, link and message context menus, the way Equicord's
+//! DirectFileDownload makes the download buttons save rather than open the
+//! browser. Only Discord's own file hosts over `https` are saved; anything
+//! that cannot be saved opens in the browser, as the original falls back to.
 
 use std::cell::RefCell;
 
@@ -35,11 +35,15 @@ use sunbird_sdk::{
 /// The hosts the original lets through.
 const ALLOWED_HOSTS: [&str; 2] = ["cdn.discordapp.com", "media.discordapp.net"];
 
-/// The row's id in both menus.
+/// The row's id in every menu.
 const ROW: &str = "save";
 
 /// The menus the row goes on, by listener tag pair `(rows, pressed)`.
-const TARGETS: [(&str, u32, u32); 2] = [("image", 0, 1), ("link", 2, 3)];
+const TARGETS: [(&str, u32, u32); 3] = [("image", 0, 1), ("link", 2, 3), ("message", 4, 5)];
+
+/// File endings Discord shows inline, for attachments without a content type.
+const MEDIA_EXTENSIONS: [&str; 12] =
+   ["png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "mp4", "webm", "mov", "m4v", "mkv"];
 
 thread_local! {
    static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
@@ -57,14 +61,135 @@ fn allowed(url: &str) -> Option<&str> {
       .then_some(url)
 }
 
-/// The link a menu on `target` was opened on, from its payload.
-fn link_of(payload: &str) -> Option<String> {
-   let payload = Value::parse(payload)?;
-   let target = payload.get("target")?.text()?;
-   let context = payload.get("context")?;
-   let key = if target == "image" { "src" } else { "url" };
-   let url = context.get(key)?.text()?;
-   allowed(&url).map(str::to_owned)
+fn text_at(value: &Value, key: &str) -> Option<String> {
+   value.get(key)?.text()
+}
+
+/// Whether an attachment shows inline as an image or video.
+fn is_media(attachment: &Value) -> bool {
+   if let Some(kind) = text_at(attachment, "content_type") {
+      return kind.starts_with("image/") || kind.starts_with("video/");
+   }
+   text_at(attachment, "filename")
+      .and_then(|name| {
+         name
+            .rsplit_once('.')
+            .map(|(_, ext)| MEDIA_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+      })
+      .unwrap_or(false)
+}
+
+/// The first of `keys` on `value` that is a saveable link.
+fn first_allowed(value: &Value, keys: &[&str]) -> Option<String> {
+   keys
+      .iter()
+      .find_map(|key| text_at(value, key).filter(|url| allowed(url).is_some()))
+}
+
+/// The message's attachments (media or not, by `media`) and, with media, its
+/// embeds' images and videos, as saveable links.
+fn message_files(message: &Value, media: bool) -> Vec<String> {
+   let mut urls = Vec::new();
+   let attachments = message.get("attachments").map(|list| list.items()).unwrap_or_default();
+   for attachment in attachments.iter().filter(|attachment| is_media(attachment) == media) {
+      if let Some(url) = first_allowed(attachment, &["url", "proxy_url"]) {
+         urls.push(url);
+      }
+   }
+   if media {
+      for embed in message.get("embeds").map(|list| list.items()).unwrap_or_default() {
+         for key in ["image", "video", "thumbnail"] {
+            if let Some(url) = embed.get(key).and_then(|part| first_allowed(&part, &["url", "proxy_url"])) {
+               urls.push(url);
+               break;
+            }
+         }
+      }
+   }
+   let mut seen = std::collections::HashSet::new();
+   urls.retain(|url| seen.insert(url.clone()));
+   urls
+}
+
+/// The files a menu on the payload's target can save. An image without its
+/// own link (GIF uploads, embed images) falls back to the message's media;
+/// the message menu offers its non-media attachments (file cards).
+fn files_of(payload: &Value) -> Vec<String> {
+   let Some(target) = text_at(payload, "target") else {
+      return Vec::new();
+   };
+   let Some(context) = payload.get("context") else {
+      return Vec::new();
+   };
+   let own = |key: &str| text_at(&context, key).filter(|url| allowed(url).is_some());
+   match target.as_str() {
+      "link" => own("url").into_iter().collect(),
+      // An image with a link of its own saves only that, or nothing when it is
+      // not a Discord file; the message's media would be a different file.
+      "image" if text_at(&context, "src").is_some() => own("src").into_iter().collect(),
+      "image" => context
+         .get("message")
+         .map(|message| message_files(&message, true))
+         .unwrap_or_default(),
+      "message" => context
+         .get("message")
+         .map(|message| message_files(&message, false))
+         .unwrap_or_default(),
+      _ => Vec::new(),
+   }
+}
+
+/// Longest submenu label, so file names fit the menu.
+const NAME_MAX: usize = 21;
+
+/// `name` cut to [`NAME_MAX`] characters, keeping its file ending.
+fn short_name(name: &str) -> String {
+   if name.chars().count() <= NAME_MAX {
+      return name.to_owned();
+   }
+   let ext = name
+      .rsplit_once('.')
+      .map(|(_, ext)| ext)
+      .filter(|ext| !ext.is_empty() && ext.chars().count() <= 5)
+      .map(|ext| format!(".{ext}"))
+      .unwrap_or_default();
+   let keep = NAME_MAX - 1 - ext.chars().count();
+   let stem: String = name.chars().take(keep).collect();
+   format!("{}…{ext}", stem.trim_end())
+}
+
+fn json_text(text: &str) -> String {
+   let mut out = String::with_capacity(text.len() + 2);
+   out.push('"');
+   for ch in text.chars() {
+      match ch {
+         '"' => out.push_str("\\\""),
+         '\\' => out.push_str("\\\\"),
+         ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+         ch => out.push(ch),
+      }
+   }
+   out.push('"');
+   out
+}
+
+/// The rows for `files`: one row, with a submenu by file name when there are
+/// several.
+fn rows_for(target: &str, files: &[String]) -> String {
+   if files.is_empty() {
+      return "[]".to_owned();
+   }
+   let label = if target == "message" { "Save file" } else { "Save to Downloads" };
+   if files.len() == 1 {
+      return format!(r#"[{{"id":"{ROW}","label":"{label}"}}]"#);
+   }
+   let children = files
+      .iter()
+      .enumerate()
+      .map(|(at, url)| format!(r#"{{"id":"{at}","label":{}}}"#, json_text(&short_name(&file_name(url)))))
+      .collect::<Vec<_>>()
+      .join(",");
+   format!(r#"[{{"id":"{ROW}","label":"{label}","children":[{children}]}}]"#)
 }
 
 fn hex(byte: u8) -> Option<u8> {
@@ -150,8 +275,8 @@ struct DirectFileDownload;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [surfaces, http, files],
-   description: "Directly download files from Discord instead of opening them in the browser: Save to Downloads in the image and file link menus",
-   version: "0.2.0",
+   description: "Directly download files from Discord instead of opening them in the browser: Save to Downloads in the image and file link menus, Save file in the message menu",
+   version: "0.3.0",
    author: "Cindercord",
 )]
 impl Plugin for DirectFileDownload {
@@ -181,28 +306,27 @@ impl Plugin for DirectFileDownload {
    }
 
    fn surface_filter(_tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
-      let rows = if link_of(&payload).is_some() {
-         format!(r#"[{{"id":"{ROW}","label":"Save to Downloads"}}]"#)
-      } else {
-         "[]".to_owned()
+      let Some(payload) = Value::parse(&payload) else {
+         return Some("[]".to_owned());
       };
-      Some(rows)
+      let target = text_at(&payload, "target").unwrap_or_default();
+      Some(rows_for(&target, &files_of(&payload)))
    }
 
    async fn surface_event(_tag: u32, _area: String, _kind: String, payload: String) {
-      let pressed = Value::parse(&payload);
-      if pressed
-         .as_ref()
-         .and_then(|pressed| pressed.get("id"))
-         .and_then(|id| id.text())
-         .as_deref()
-         != Some(ROW)
-      {
+      let Some(pressed) = Value::parse(&payload) else {
+         return;
+      };
+      if text_at(&pressed, "id").as_deref() != Some(ROW) {
          return;
       }
-      match link_of(&payload) {
-         Some(url) => save_attachment(&url).await,
-         None => toast("That link isn't a Discord file"),
+      let files = files_of(&pressed);
+      let at = text_at(&pressed, "child")
+         .and_then(|child| child.parse::<usize>().ok())
+         .unwrap_or(0);
+      match files.get(at) {
+         Some(url) => save_attachment(url).await,
+         None => toast("That isn't a Discord file"),
       }
    }
 }
@@ -218,6 +342,19 @@ mod tests {
       assert!(allowed("http://cdn.discordapp.com/a").is_none());
       assert!(allowed("https://cdn.discordapp.com.evil.test/a").is_none());
       assert!(allowed("https://evil.test/cdn.discordapp.com/a").is_none());
+   }
+
+   #[test]
+   fn short_names() {
+      assert_eq!(short_name("cat.gif"), "cat.gif");
+      assert_eq!(short_name("a_very_long_file_name_here.png"), "a_very_long_file….png");
+      assert_eq!(short_name("a_very_long_file_name_here.png").chars().count(), NAME_MAX);
+      assert_eq!(short_name("abcdefghijklmnopqrstuvwxyz").chars().count(), NAME_MAX);
+   }
+
+   #[test]
+   fn json_texts() {
+      assert_eq!(json_text("a\"b\\c\n"), r#""a\"b\\c\u000a""#);
    }
 
    #[test]

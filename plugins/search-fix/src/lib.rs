@@ -20,7 +20,7 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::Api;
 
-/// Discord refuses search pages past this offset.
+/// Discord has refused search pages past this offset.
 const MAX_OFFSET: u64 = 5000;
 const DEFAULT_LIMIT: u64 = 25;
 
@@ -164,11 +164,11 @@ impl Plugin for SearchFix {
    async fn discord_rewrite_response(
       _tag: u32,
       request: Request,
-      _status: u16,
-      _body: &Body,
+      status: u16,
+      body: &Body,
    ) -> Option<Response> {
       let offset = query_value(&request, "offset")?.parse::<u64>().ok()?;
-      if offset <= MAX_OFFSET {
+      if offset <= MAX_OFFSET || ((200..300).contains(&status) && !body.messages().is_empty()) {
          return None;
       }
       match refetch(&request).await {

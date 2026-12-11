@@ -567,6 +567,8 @@ pub enum PageKind {
       placeholder: String,
       search:      bool,
       multiline:   bool,
+      /// Bumped each time the plugin sets the text, so a drawn box takes it.
+      set:         u32,
    },
    Scroll {
       max_height: Option<u32>,

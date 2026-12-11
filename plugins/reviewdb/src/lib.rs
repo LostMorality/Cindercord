@@ -632,7 +632,7 @@ fn column(gap: Space, align: Align) -> Node {
       .unwrap_or_else(|_| Node::create(0, &Component::Column(stack(gap, align))).unwrap())
 }
 
-fn ensure_ui(user: u64) -> Result<(), String> {
+fn ensure_ui(user: u64, title: &str) -> Result<(), String> {
    let need =
       PROFILES.with_borrow(|profiles| profiles.get(&user).is_none_or(|known| known.ui.is_none()));
    if !need {
@@ -648,7 +648,7 @@ fn ensure_ui(user: u64) -> Result<(), String> {
          let page = Node::create(PAGE_TAG, &Component::Column(stack(Space::Md, Align::Stretch)))
             .map_err(|err| err.name().to_owned())?;
          page.insert(&root, None);
-         let mounted = open_page("User Reviews", &page);
+         let mounted = open_page(title, &page);
          if let Some((before, _)) = PAGE.replace(Some((user, page)))
             && before != user
          {
@@ -1361,9 +1361,14 @@ fn forget_ui(user: u64) {
 
 /// Opens the reviews of `id` (a user or a server) on a page of its own, as
 /// the original's reviews modal.
-async fn open_reviews(id: u64) {
+async fn open_reviews(id: u64, title: &str) {
    forget_ui(id);
-   if let Err(err) = ensure_ui(id) {
+   PROFILES.with_borrow_mut(|profiles| {
+      if let Some(known) = profiles.get_mut(&id) {
+         known.loaded = false;
+      }
+   });
+   if let Err(err) = ensure_ui(id, title) {
       write(Level::Warn, &format!("reviews page: {err}"));
       toast("Couldn't open the reviews");
       return;
@@ -1545,6 +1550,21 @@ impl Plugin for ReviewDb {
    }
 
    async fn setting_changed(key: String, value: SettingValue) {
+      if key == "disableAds" || key == "disableWarnings" {
+         let shown = PROFILES.with_borrow_mut(|profiles| {
+            profiles
+               .iter_mut()
+               .filter_map(|(user, known)| {
+                  known.loaded = false;
+                  known.ui.is_some().then_some(*user)
+               })
+               .collect::<Vec<_>>()
+         });
+         for user in shown {
+            refresh(user).await;
+         }
+         return;
+      }
       if key == "token"
          && let SettingValue::Text(text) = value
          && !text.trim().is_empty()
@@ -1568,8 +1588,10 @@ impl Plugin for ReviewDb {
    }
 
    async fn menu_action(tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
-      if tag == USER_MENU_TAG || tag == GUILD_MENU_TAG {
-         open_reviews(id).await;
+      if tag == USER_MENU_TAG {
+         open_reviews(id, "User Reviews").await;
+      } else if tag == GUILD_MENU_TAG {
+         open_reviews(id, "Server Reviews").await;
       }
    }
 
@@ -1598,7 +1620,7 @@ impl Plugin for ReviewDb {
          return;
       }
       if let Some(user) = payload.get("user").and_then(|user| user.text()).and_then(|user| user.parse().ok()) {
-         open_reviews(user).await;
+         open_reviews(user, "User Reviews").await;
       }
    }
 
@@ -1611,7 +1633,7 @@ impl Plugin for ReviewDb {
       }
       match event {
          Event::Opened(user) => {
-            if let Err(err) = ensure_ui(user) {
+            if let Err(err) = ensure_ui(user, "User Reviews") {
                write(Level::Warn, &format!("show tab: {err}"));
             }
             let _ = refresh(user).await;

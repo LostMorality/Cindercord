@@ -126,6 +126,29 @@ fn button(label: &str, primary: bool, on_press: impl Fn() + Send + Sync + 'stati
    }
 }
 
+/// `url` with a Discord CDN `size` raised to the largest, so Copy Link and
+/// Open in Browser give the full picture the page may show smaller.
+fn full_size(url: &str) -> String {
+   const CDNS: [&str; 2] = ["https://cdn.discordapp.com/", "https://media.discordapp.net/"];
+   let Some((base, query)) = url.split_once('?') else {
+      return url.to_owned();
+   };
+   if !CDNS.iter().any(|cdn| base.starts_with(cdn)) {
+      return url.to_owned();
+   }
+   let query = query
+      .split('&')
+      .map(|pair| {
+         match pair.strip_prefix("size=") {
+            Some(size) if !size.is_empty() && size.bytes().all(|b| b.is_ascii_digit()) => "size=4096",
+            _ => pair,
+         }
+      })
+      .collect::<Vec<_>>()
+      .join("&");
+   format!("{base}?{query}")
+}
+
 /// Runs `with` on the item on screen, if page `page` is still the viewer.
 fn with_current(page: u64, with: impl FnOnce(&MediaItem)) {
    let item = shown()
@@ -198,14 +221,14 @@ fn spec(page: u64, tree: u64, items: &[MediaItem], index: usize) -> PageModalSpe
    }
    footer.push(button("Copy Link", false, move || {
       with_current(page, |item| {
-         if let Err(err) = phoenix_ui_desktop::copy(&item.url) {
+         if let Err(err) = phoenix_ui_desktop::copy(&full_size(&item.url)) {
             log::warn!("media viewer: copy: {err}");
          }
       });
    }));
    footer.push(button("Open in Browser", true, move || {
       with_current(page, |item| {
-         if let Err(err) = phoenix_ui_desktop::open_url(&item.url) {
+         if let Err(err) = phoenix_ui_desktop::open_url(&full_size(&item.url)) {
             log::warn!("media viewer: open {}: {err}", item.url);
          }
       });
@@ -272,6 +295,16 @@ pub fn lens_removed(_id: u64) {}
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn full_size_raises_cdn_sizes_only() {
+      assert_eq!(
+         full_size("https://cdn.discordapp.com/avatars/1/a.webp?size=1024&animated=true"),
+         "https://cdn.discordapp.com/avatars/1/a.webp?size=4096&animated=true"
+      );
+      assert_eq!(full_size("https://example.com/a.png?size=512"), "https://example.com/a.png?size=512");
+      assert_eq!(full_size("https://cdn.discordapp.com/a.png"), "https://cdn.discordapp.com/a.png");
+   }
 
    #[test]
    fn fit_keeps_small_pictures() {

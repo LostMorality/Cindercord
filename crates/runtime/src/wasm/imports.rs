@@ -2207,6 +2207,7 @@ impl Guest {
       }
       data.made = made;
       data.typed = None;
+      data.set = data.set.wrapping_add(1);
       drop(data);
       pages::redraw(&tree);
       Ok(())
@@ -2364,7 +2365,10 @@ impl ui::HostNode for Guest {
       let Ok(tree) = self.tree(&node) else {
          return;
       };
-      lock(&tree).typed = Some(text);
+      let mut data = lock(&tree);
+      data.typed = Some(text);
+      data.set = data.set.wrapping_add(1);
+      drop(data);
       pages::redraw(&tree);
    }
 

@@ -401,6 +401,9 @@ struct NicknameIcon {
    icon:    String,
    #[serde(default)]
    tooltip: Option<String>,
+   /// 0xRRGGBB, else the icon takes the row's muted colour.
+   #[serde(default)]
+   color:   Option<u32>,
 }
 
 /// A filter answer of `T`s, at most [`MAX_ITEMS`], `None` when it is not
@@ -473,7 +476,7 @@ fn icon_piece(icon: &NicknameIcon) -> Option<Piece> {
       Icon {
          frames:   std::sync::Arc::from([path]),
          frame_ms: 1000,
-         color:    None,
+         color:    icon.color.map(|rgb| 0xFF00_0000 | (rgb & 0x00FF_FFFF)),
          uri:      None,
          radius:   0,
       }

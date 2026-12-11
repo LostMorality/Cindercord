@@ -7,6 +7,7 @@ use exports::sunbird::plugin::ui_handler;
 use sunbird::plugin::{
    discord_write::command,
    json::Value,
+   types::Icon,
    log::{
       Level,
       write,
@@ -25,6 +26,13 @@ use sunbird_sdk::Slot;
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
+   #[setting(
+      key = "compact",
+      title = "Compact button",
+      description = "Show a small text button instead of a server list icon",
+      default = false
+   )]
+   compact:               bool,
    #[setting(
       key = "includeMuted",
       title = "Include muted servers",
@@ -51,16 +59,23 @@ struct GuildArg {
    guild_id: String,
 }
 
+const DOUBLE_CHECK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M16.7 7.3a1 1 0 0 1 0 1.4l-8 8a1 1 0 0 1-1.4 0l-4-4a1 1 0 1 1 1.4-1.4L8 14.58l7.3-7.3a1 1 0 0 1 1.4 0Z"/><path fill="currentColor" d="M21.7 7.3a1 1 0 0 1 0 1.4l-8 8a1 1 0 0 1-1.4 0l-1.5-1.5a1 1 0 1 1 1.4-1.4l.8.8 7.3-7.3a1 1 0 0 1 1.4 0Z"/></svg>"#;
+
+struct Mount {
+   node:     Node,
+   _mounted: Mounted,
+}
+
 thread_local! {
-   static BUTTON: RefCell<Option<Mounted>> = const { RefCell::new(None) };
+   static BUTTON: RefCell<Option<Mount>> = const { RefCell::new(None) };
    static BUSY: Cell<bool> = const { Cell::new(false) };
 }
 
-fn look() -> Component {
+fn look(compact: bool) -> Component {
    Component::Button(Button {
       label:    "Read All".to_owned(),
-      icon:     None,
-      style:    ButtonStyle::Secondary,
+      icon:     (!compact).then(|| Icon::Svg(DOUBLE_CHECK.to_owned())),
+      style:    if compact { ButtonStyle::Secondary } else { ButtonStyle::Icon },
       active:   false,
       disabled: false,
    })
@@ -92,12 +107,18 @@ async fn is_muted(guild_id: &str) -> Result<bool, String> {
 async fn read_all() -> Result<(), String> {
    // `list_unread_channels` leaves out muted channels and servers, pinged or
    // not, so it cannot say which servers to mark.
+   let options = Options::load();
    let raw = command("list_guilds".to_owned(), "{}".to_owned()).await?;
    let servers = Value::parse(&raw)
       .ok_or("servers are not JSON")?
       .items()
       .into_iter()
       .filter(|server| {
+         // Muted servers and channels never show as unread here, so with
+         // them included every server is a candidate.
+         if options.include_muted {
+            return true;
+         }
          let unread = server.get("unread").and_then(|unread| unread.boolean()) == Some(true);
          unread
             || server
@@ -121,7 +142,6 @@ async fn read_all() -> Result<(), String> {
       })
       .count();
 
-   let options = Options::load();
    let blacklist = options
       .blacklisted_guild_ids
       .split(',')
@@ -178,10 +198,14 @@ async fn read_all() -> Result<(), String> {
    } else {
       format!(" ({skipped} skipped)")
    };
-   toast(&format!(
-      "Marked {} as read{suffix}",
-      plural(count, "server")
-   ));
+   if options.include_muted {
+      toast(&format!("Marked every server as read{suffix}"));
+   } else {
+      toast(&format!(
+         "Marked {} as read{suffix}",
+         plural(count, "server")
+      ));
+   }
    Ok(())
 }
 
@@ -192,14 +216,19 @@ struct ReadAll;
    grants: [discord_write],
    settings: Options,
    description: "Adds a button under Home in the server list that marks every server as read (Desktop)",
-   version: "1.1.1",
+   version: "1.2.0",
    author: "acasamit, toxin.zero",
 )]
 impl Plugin for ReadAll {
    async fn init() -> Result<(), String> {
-      let node = Node::create(0, &look())?;
+      let node = Node::create(0, &look(Options::load().compact))?;
       match mount(Slot::ServerList.name(), &node) {
-         Ok(mounted) => BUTTON.set(Some(mounted)),
+         Ok(mounted) => {
+            BUTTON.set(Some(Mount {
+               node,
+               _mounted: mounted,
+            }))
+         },
          Err(err) => {
             write(
                Level::Info,
@@ -208,6 +237,14 @@ impl Plugin for ReadAll {
          },
       }
       Ok(())
+   }
+
+   async fn setting_changed(_key: OptionsKey, options: Options) {
+      BUTTON.with_borrow(|button| {
+         if let Some(button) = button {
+            let _ = button.node.update(&look(options.compact));
+         }
+      });
    }
 
    async fn ui_event(_tag: u32, event: ui_handler::Event, _place: sunbird::plugin::types::Place) {

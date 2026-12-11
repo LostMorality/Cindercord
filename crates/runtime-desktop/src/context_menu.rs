@@ -298,7 +298,7 @@ static WASM_ACTIONS: RwLock<Vec<ActionMeta>> = RwLock::new(Vec::new());
 
 /// Maps an opaque click token stored inside `RcInner::action_id` to the
 /// `(action_id, message_id, channel_id)` to invoke when the user clicks it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct PendingClick {
    action: u64,
    target: Target,
@@ -311,10 +311,21 @@ struct ClickTable<T = PendingClick> {
    map:   HashMap<u64, T>,
 }
 
-impl<T> ClickTable<T> {
+impl<T: PartialEq> ClickTable<T> {
    /// Keeps `value` under a fresh token, forgetting the oldest past
-   /// [`MAX_PENDING_CLICKS`].
+   /// [`MAX_PENDING_CLICKS`]. A value already held keeps its token and
+   /// becomes the newest, since an open menu registers its rows again every
+   /// frame while a submenu built once on opening must stay clickable.
    fn insert(&mut self, value: T) -> u64 {
+      if let Some(at) = self
+         .order
+         .iter()
+         .rposition(|token| self.map.get(token) == Some(&value))
+         && let Some(token) = self.order.remove(at)
+      {
+         self.order.push_back(token);
+         return token;
+      }
       let token = NEXT_CLICK_TOKEN.fetch_add(1, Ordering::Relaxed);
       while self.order.len() >= MAX_PENDING_CLICKS {
          if let Some(old) = self.order.pop_front() {
@@ -337,7 +348,7 @@ static CLICKS: LazyLock<Mutex<ClickTable>> = LazyLock::new(|| {
 static WORKER_TX: OnceLock<mpsc::Sender<PendingClick>> = OnceLock::new();
 
 /// A plugin submenu's children, found again when its builder runs.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct PendingSubmenu {
    parent: u64,
    target: Target,
@@ -984,6 +995,17 @@ unsafe fn read_text(ptr: *const u8, len: usize) -> Option<String> {
    std::str::from_utf8(bytes).ok().map(str::to_owned)
 }
 
+/// Whether `url` names a picture file, as the links of embed pictures do.
+fn image_link(url: &str) -> bool {
+   let path = url.split(['?', '#']).next().unwrap_or(url);
+   let Some((_, extension)) = path.rsplit_once('.') else {
+      return false;
+   };
+   ["png", "jpg", "jpeg", "gif", "webp", "avif", "bmp"]
+      .iter()
+      .any(|known| extension.eq_ignore_ascii_case(known))
+}
+
 /// The `menus` targets of the message menu `input` is for: the message, and
 /// the link or image in it the menu opened on.
 ///
@@ -1000,6 +1022,7 @@ unsafe fn message_opened(input: *const u8, message_id: u64, channel_id: u64) -> 
          // SAFETY: `offset` is a field of `input` `sigs` decoded.
          unsafe { input.offset(offset).cast::<u64>().read_unaligned() }
       };
+      let mut link = None;
       if word(extras.link) != u64::MAX {
          let ptr = ptr::with_exposed_provenance::<u8>(word(extras.link + 8) as usize);
          let len = usize::try_from(word(extras.link + 0x10)).unwrap_or(usize::MAX);
@@ -1008,6 +1031,7 @@ unsafe fn message_opened(input: *const u8, message_id: u64, channel_id: u64) -> 
             // SAFETY: the kind byte follows the `&str`.
             let kind = unsafe { input.offset(extras.link + 0x18).read() };
             targets.push("link");
+            link = Some(url.clone());
             context.insert("url".to_owned(), url.into());
             context.insert("link_kind".to_owned(), kind.into());
          }
@@ -1037,6 +1061,10 @@ unsafe fn message_opened(input: *const u8, message_id: u64, channel_id: u64) -> 
                context.insert("src".to_owned(), url.into());
             }
          }
+      } else if let Some(url) = link.filter(|url| image_link(url)) {
+         // Embed pictures leave the media field unset and only carry their link.
+         targets.push("image");
+         context.insert("src".to_owned(), url.into());
       }
    }
    let message = serde_json::from_str::<serde_json::Value>(&message_json(message_id, channel_id))
@@ -2352,4 +2380,30 @@ fn press_item(
    // SAFETY: `vec` is the builder's `Vec<MenuItem>`, whose items stay allocated.
    unsafe { (*vec).len = 0 };
    true
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn a_row_registered_again_keeps_its_token() {
+      let mut table = ClickTable {
+         order: VecDeque::new(),
+         map:   HashMap::new(),
+      };
+      let row = |action| PendingClick {
+         action,
+         target: Target::Guild(7),
+      };
+      let child = table.insert(row(1));
+      for _ in 0..MAX_PENDING_CLICKS * 2 {
+         for action in 2..12 {
+            table.insert(row(action));
+         }
+      }
+      assert_eq!(table.order.len(), 11);
+      assert!(table.map.get(&child) == Some(&row(1)));
+      assert_eq!(table.insert(row(1)), child);
+   }
 }

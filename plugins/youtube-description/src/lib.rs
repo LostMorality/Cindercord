@@ -25,7 +25,9 @@ use sunbird::plugin::{
       Subscription,
       subscribe,
    },
+   host::defer,
    json::Value,
+   stores::find_message,
    ui::{
       Action,
       Choice as UiChoice,
@@ -44,41 +46,58 @@ use sunbird_sdk::{
 };
 
 const PREVIEW_CHARS: usize = 20;
-const MAX_MESSAGES: usize = 2000;
+const MAX_MESSAGES: usize = 4000;
+/// Discord sends at most ten embeds on a message.
+const MAX_VIDEOS: usize = 10;
 const COLLAPSED: u32 = 0;
 const EXPANDED: u32 = 1;
+const LOOKUP: u32 = 0;
+const TOGGLE_ONLY: u32 = 0;
 
 #[derive(Default)]
 struct Descriptions {
-   texts:    HashMap<u64, String>,
+   texts:    HashMap<u64, Vec<String>>,
+   seen:     HashSet<u64>,
    order:    VecDeque<u64>,
-   expanded: HashSet<u64>,
+   pending:  HashSet<u64>,
+   expanded: HashSet<(u64, usize)>,
 }
 
 impl Descriptions {
-   fn put(&mut self, id: u64, text: String) -> bool {
-      match self.texts.insert(id, text.clone()) {
-         Some(previous) => previous != text,
-         None => {
-            self.order.push_back(id);
-            while self.order.len() > MAX_MESSAGES {
-               if let Some(oldest) = self.order.pop_front() {
-                  self.texts.remove(&oldest);
-                  self.expanded.remove(&oldest);
-               }
+   fn put(&mut self, id: u64, texts: Vec<String>) -> bool {
+      self.pending.remove(&id);
+      if self.seen.insert(id) {
+         self.order.push_back(id);
+         while self.order.len() > MAX_MESSAGES {
+            if let Some(oldest) = self.order.pop_front() {
+               self.seen.remove(&oldest);
+               self.texts.remove(&oldest);
+               self.expanded.retain(|(key, _)| *key != oldest);
             }
-            true
-         },
+         }
       }
+      if texts.is_empty() {
+         if self.texts.remove(&id).is_none() {
+            return false;
+         }
+         self.expanded.retain(|(key, _)| *key != id);
+         return true;
+      }
+      let count = texts.len();
+      let changed = self.texts.insert(id, texts.clone()).is_none_or(|previous| previous != texts);
+      self.expanded.retain(|(key, slot)| *key != id || *slot < count);
+      changed
    }
 
-   fn drop_id(&mut self, id: u64) -> bool {
-      if self.texts.remove(&id).is_none() {
-         return false;
-      }
-      self.order.retain(|key| *key != id);
-      self.expanded.remove(&id);
-      true
+   fn long_slots(&self, id: u64) -> Vec<usize> {
+      self.texts.get(&id).map_or_else(Vec::new, |texts| {
+         texts
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| is_long(text))
+            .map(|(slot, _)| slot)
+            .collect()
+      })
    }
 }
 
@@ -86,9 +105,8 @@ struct Hooks {
    _create:    Subscription,
    _update:    Subscription,
    _history:   Interceptor,
-   _action:    Action,
-   collapsed:  Decorator,
-   expanded:   Decorator,
+   _actions:   Vec<Action>,
+   decorators: Vec<Decorator>,
 }
 
 thread_local! {
@@ -99,48 +117,47 @@ thread_local! {
 fn redraw(id: u64) {
    HOOKS.with_borrow(|hooks| {
       if let Some(hooks) = hooks.as_ref() {
-         hooks.collapsed.invalidate(Some(id));
-         hooks.expanded.invalidate(Some(id));
+         for decorator in &hooks.decorators {
+            decorator.invalidate(Some(id));
+         }
       }
    });
 }
 
-/// None when the JSON carries no `embeds` key (a partial update); otherwise the joined
-/// descriptions of its video embeds, which may be empty.
-fn video_descriptions(json: &Value) -> Option<String> {
+/// None when the JSON carries no `embeds` key (a partial update); otherwise the
+/// descriptions of its video embeds in order, which may be none.
+fn video_descriptions(json: &Value) -> Option<Vec<String>> {
    let embeds = json.get("embeds")?;
-   let texts = embeds
-      .items()
-      .into_iter()
-      .filter(|embed| {
-         embed
-            .get("type")
-            .and_then(|kind| kind.text())
-            .is_some_and(|kind| kind == "video")
-      })
-      .filter_map(|embed| embed.get("description").and_then(|text| text.text()))
-      .map(|text| text.trim().to_owned())
-      .filter(|text| !text.is_empty())
-      .collect::<Vec<_>>();
-   Some(texts.join("\n\n"))
+   Some(
+      embeds
+         .items()
+         .into_iter()
+         .filter(|embed| {
+            embed
+               .get("type")
+               .and_then(|kind| kind.text())
+               .is_some_and(|kind| kind == "video")
+         })
+         .filter_map(|embed| embed.get("description").and_then(|text| text.text()))
+         .map(|text| text.trim().to_owned())
+         .filter(|text| !text.is_empty())
+         .take(MAX_VIDEOS)
+         .collect(),
+   )
+}
+
+fn record_json(id: u64, json: &Value) {
+   let Some(texts) = video_descriptions(json) else {
+      return;
+   };
+   if STATE.with_borrow_mut(|state| state.put(id, texts)) {
+      redraw(id);
+   }
 }
 
 fn record(message: &Message) {
-   let Some(id) = message.id() else {
-      return;
-   };
-   let Some(text) = video_descriptions(&message.json()) else {
-      return;
-   };
-   let changed = STATE.with_borrow_mut(|state| {
-      if text.is_empty() {
-         state.drop_id(id)
-      } else {
-         state.put(id, text)
-      }
-   });
-   if changed {
-      redraw(id);
+   if let Some(id) = message.id() {
+      record_json(id, &message.json());
    }
 }
 
@@ -169,12 +186,37 @@ fn piece(text: String) -> Rendered {
    }
 }
 
+fn row(label: String) -> MessageAction {
+   MessageAction {
+      row:         UiChoice {
+         label,
+         icon: None,
+         danger: false,
+      },
+      priority:    0,
+      conditional: true,
+      children:    vec![],
+   }
+}
+
+/// The description slot action `tag` toggles on message `id`, if it shows there.
+fn slot_for(tag: u32, id: u64) -> Option<usize> {
+   let longs = STATE.with_borrow(|state| state.long_slots(id));
+   match tag {
+      TOGGLE_ONLY => (longs.len() == 1).then(|| longs[0]),
+      numbered => {
+         let slot = usize::try_from(numbered).ok()? - 1;
+         (longs.len() > 1 && longs.contains(&slot)).then_some(slot)
+      },
+   }
+}
+
 struct YoutubeDescription;
 
 #[sunbird_sdk::plugin(
    grants: [gateway, discord_read],
-   description: "Shows the description of video embeds under the message, shortened until you expand it from the message menu",
-   version: "0.1.0",
+   description: "Shows the description of each video embed under the message, shortened until you expand it from the message menu",
+   version: "0.2.0",
    author: "Cindercord",
 )]
 impl Plugin for YoutubeDescription {
@@ -192,25 +234,37 @@ impl Plugin for YoutubeDescription {
          method:   Some(Method::Get),
          endpoint: Api::Messages.into(),
       });
-      let collapsed = decorate(COLLAPSED, Decoration::MessageContent.name(), 0)?;
-      let expanded = decorate(EXPANDED, Decoration::MessageContentMarkup.name(), 0)?;
-      let action = add_message_action(0, &MessageAction {
-         row:         UiChoice {
-            label:  "Toggle description".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-         priority:    0,
-         conditional: true,
-         children:    vec![],
-      })?;
+      let mut decorators = Vec::with_capacity(MAX_VIDEOS * 2);
+      for slot in 0..MAX_VIDEOS {
+         let base = u32::try_from(slot * 2).unwrap_or_default();
+         let priority = i32::try_from(slot).unwrap_or_default();
+         decorators.push(decorate(
+            base + COLLAPSED,
+            Decoration::MessageContent.name(),
+            priority,
+         )?);
+         decorators.push(decorate(
+            base + EXPANDED,
+            Decoration::MessageContentMarkup.name(),
+            priority,
+         )?);
+      }
+      let mut actions = vec![add_message_action(
+         TOGGLE_ONLY,
+         &row("Toggle description".to_owned()),
+      )?];
+      for slot in 1..=MAX_VIDEOS {
+         actions.push(add_message_action(
+            u32::try_from(slot).unwrap_or_default(),
+            &row(format!("Toggle description {slot}")),
+         )?);
+      }
       HOOKS.set(Some(Hooks {
          _create: create,
          _update: update,
          _history: history,
-         _action: action,
-         collapsed,
-         expanded,
+         _actions: actions,
+         decorators,
       }));
       Ok(())
    }
@@ -230,44 +284,61 @@ impl Plugin for YoutubeDescription {
       }
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
-      let Some(id) = message.id() else {
-         return false;
-      };
-      let cached = STATE.with_borrow(|state| state.texts.get(&id).map(|text| is_long(text)));
-      match cached {
-         Some(long) => long,
-         None => {
-            record(message);
-            STATE.with_borrow(|state| state.texts.get(&id).is_some_and(|text| is_long(text)))
-         },
-      }
-   }
-
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
-      let Some(id) = message.id() else {
+   async fn deferred(_tag: u32, id: u64) {
+      if STATE.with_borrow(|state| state.seen.contains(&id)) {
          return;
-      };
-      record(message);
-      let toggled = STATE.with_borrow_mut(|state| {
-         if !state.texts.get(&id).is_some_and(|text| is_long(text)) {
-            return false;
-         }
-         if !state.expanded.remove(&id) {
-            state.expanded.insert(id);
-         }
-         true
-      });
-      if toggled {
+      }
+      let texts = find_message(id)
+         .await
+         .and_then(|message| video_descriptions(&message.json()))
+         .unwrap_or_default();
+      if STATE.with_borrow_mut(|state| !state.seen.contains(&id) && state.put(id, texts)) {
          redraw(id);
       }
    }
 
+   fn action_visible(tag: u32, message: &Message) -> bool {
+      let Some(id) = message.id() else {
+         return false;
+      };
+      if !STATE.with_borrow(|state| state.texts.contains_key(&id)) {
+         record(message);
+      }
+      slot_for(tag, id).is_some()
+   }
+
+   async fn message_action(tag: u32, _child: Option<u32>, message: &Message) {
+      let Some(id) = message.id() else {
+         return;
+      };
+      record(message);
+      let Some(slot) = slot_for(tag, id) else {
+         return;
+      };
+      STATE.with_borrow_mut(|state| {
+         if !state.expanded.remove(&(id, slot)) {
+            state.expanded.insert((id, slot));
+         }
+      });
+      redraw(id);
+   }
+
    fn render(tag: u32, id: u64) -> Option<Rendered> {
+      let slot = usize::try_from(tag / 2).ok()?;
+      let kind = tag % 2;
+      let lookup = STATE.with_borrow_mut(|state| {
+         !state.seen.contains(&id) && slot == 0 && kind == COLLAPSED && state.pending.insert(id)
+      });
+      if lookup {
+         defer(LOOKUP, id);
+      }
       STATE.with_borrow(|state| {
-         let text = state.texts.get(&id)?;
-         let open = !is_long(text) || state.expanded.contains(&id);
-         match tag {
+         if !state.seen.contains(&id) {
+            return None;
+         }
+         let text = state.texts.get(&id)?.get(slot)?;
+         let open = !is_long(text) || state.expanded.contains(&(id, slot));
+         match kind {
             EXPANDED if open => Some(piece(text.clone())),
             COLLAPSED if !open => Some(piece(preview(text))),
             _ => None,

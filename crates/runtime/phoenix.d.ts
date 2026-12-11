@@ -1874,6 +1874,10 @@ declare namespace Phoenix {
     /// "Message forwarded!" toast instead. Available on Desktop Phoenix builds with a
     /// recognized forward dialog.
     stayAfterForward?(): Remover;
+    /// Rounds relative times like "2 years ago" down, so 1.6 years reads "a year ago", until
+    /// the returned function runs. Does nothing on builds where Discord's code for it was not
+    /// found. Desktop Phoenix only.
+    floorRelativeTime?(): Remover;
     /// Whether one of Discord's windows is in front with the keyboard focus: false while it is
     /// minimized or another app is in front. Desktop Phoenix on Windows only.
     isFocused?(): boolean;

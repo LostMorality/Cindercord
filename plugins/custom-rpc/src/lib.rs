@@ -21,6 +21,7 @@ use sunbird::plugin::{
    discord_write::{
       Write,
       WriteMethod,
+      command,
       send,
    },
    files::save,
@@ -705,12 +706,20 @@ async fn apply() {
    redraw_preview();
    match call(Surface::Presence.name(), PresenceOp::SetActivity.name(), &args) {
       Ok(_) => {},
-      Err(UiError::NotFoundInThisBuild) => {
-         if !WARNED.replace(true) {
-            toast("CustomRPC: shows with your next presence update");
-         }
-      },
+      // Desktop has no presence surface, and it needs a grant this plugin
+      // lacks. Have the client send its presence again so `gateway_send`
+      // adds the activity to it now.
+      Err(UiError::NotFoundInThisBuild | UiError::Refused) => republish().await,
       Err(err) => write(Level::Warn, &format!("set-activity: {}", err.name())),
+   }
+}
+
+async fn republish() {
+   if let Err(err) = command("publish_presence".to_owned(), "{}".to_owned()).await {
+      if !WARNED.replace(true) {
+         write(Level::Warn, &format!("publish_presence: {err}"));
+         toast("CustomRPC: shows with your next presence update");
+      }
    }
 }
 
@@ -913,19 +922,94 @@ fn redraw_preview() {
       let Some(preview) = state.page.as_ref().and_then(|page| page.preview.as_ref()) else {
          return;
       };
-      let value = match &state.activity {
+      let (value, style) = match &state.activity {
          Some(activity) => {
-            Value::parse(activity).map_or_else(|| activity.clone(), |value| value.to_pretty_text())
+            (
+               Value::parse(activity).map_or_else(|| activity.clone(), |value| card_text(&value)),
+               TextStyle::Body,
+            )
          },
-         None if !Options::load().enable_presence => "Presence is turned off.".to_owned(),
-         None => "Nothing to show: the profile needs an application name.".to_owned(),
+         None if !Options::load().enable_presence => {
+            ("Presence is turned off.".to_owned(), TextStyle::Muted)
+         },
+         None => {
+            (
+               "Nothing to show: the profile needs an application name.".to_owned(),
+               TextStyle::Muted,
+            )
+         },
       };
       let _ = preview.update(&Component::Text(Text {
          value,
-         style: TextStyle::Code,
+         style,
          color: None,
       }));
    });
+}
+
+/// The activity as the profile card shows it, one line per part.
+fn card_text(activity: &Value) -> String {
+   let field = |value: &Value, key: &str| {
+      value
+         .get(key)
+         .and_then(|value| value.text())
+         .filter(|text| !text.is_empty())
+   };
+   let verb = match activity.get("type").and_then(|kind| kind.integer()) {
+      Some(1) => "Streaming",
+      Some(2) => "Listening to",
+      Some(3) => "Watching",
+      Some(5) => "Competing in",
+      _ => "Playing",
+   };
+   let mut lines = vec![format!("{verb} {}", field(activity, "name").unwrap_or_default())];
+   lines.extend(field(activity, "details"));
+   let party = activity
+      .get("party")
+      .and_then(|party| party.get("size"))
+      .map(|size| size.items())
+      .and_then(|size| Some((size.first()?.integer()?, size.get(1)?.integer()?)));
+   match (field(activity, "state"), party) {
+      (Some(state), Some((size, max))) => lines.push(format!("{state} ({size} of {max})")),
+      (Some(state), None) => lines.push(state),
+      (None, Some((size, max))) => lines.push(format!("{size} of {max}")),
+      (None, None) => {},
+   }
+   if let Some(assets) = activity.get("assets") {
+      lines.extend(field(&assets, "large_text"));
+   }
+   if let Some(stamps) = activity.get("timestamps") {
+      let at = i64::try_from(now()).unwrap_or(i64::MAX);
+      let stamp = |key: &str| stamps.get(key).and_then(|value| value.integer());
+      match (stamp("start"), stamp("end")) {
+         (_, Some(end)) if end > at => lines.push(format!("{} left", clock(end - at))),
+         (Some(start), _) => lines.push(format!("{} elapsed", clock(at.saturating_sub(start)))),
+         _ => {},
+      }
+   }
+   let buttons = activity
+      .get("buttons")
+      .map(|list| list.items())
+      .unwrap_or_default()
+      .iter()
+      .filter_map(|label| label.text())
+      .map(|label| format!("[{label}]"))
+      .collect::<Vec<_>>();
+   if !buttons.is_empty() {
+      lines.push(buttons.join("  "));
+   }
+   lines.join("\n")
+}
+
+/// `millis` as `h:mm:ss`, or `m:ss` under an hour.
+fn clock(millis: i64) -> String {
+   let seconds = millis.max(0) / 1000;
+   let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+   if hours > 0 {
+      format!("{hours}:{minutes:02}:{seconds:02}")
+   } else {
+      format!("{minutes}:{seconds:02}")
+   }
 }
 
 /// Puts the selected profile's values back into every box on the page.

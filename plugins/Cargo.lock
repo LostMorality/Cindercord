@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "direct-file-download"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "youtube-description"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sunbird-sdk",
 ]

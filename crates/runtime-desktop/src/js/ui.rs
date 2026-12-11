@@ -1647,6 +1647,12 @@ fn stay_after_forward<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Fun
    hold_handle(ctx, plugin, Hold::StayAfterForward)
 }
 
+/// `phoenix.ui.floorRelativeTime`: relative times round down while any plugin
+/// holds it.
+fn floor_relative_time<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
+   hold_handle(ctx, plugin, Hold::FloorRelativeTime)
+}
+
 fn spotify_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
    let object = Object::new(ctx.clone())?;
    for (name, tweak) in [
@@ -2460,7 +2466,11 @@ fn add_server_list_button<'js>(
             if let Some(label) = label
                && held(&ctx)
             {
-               server_list::set(Button { id, label });
+               server_list::set(Button {
+                  id,
+                  label,
+                  icon: None,
+               });
             }
             Ok(())
          },
@@ -2475,7 +2485,11 @@ fn add_server_list_button<'js>(
       .borrow_mut()
       .push((id, plugin.to_owned(), on_press));
    drop(registry);
-   server_list::set(Button { id, label });
+   server_list::set(Button {
+      id,
+      label,
+      icon: None,
+   });
    Ok(remove)
 }
 
@@ -2998,6 +3012,13 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          })?,
       )?;
    }
+   let floor_owner = plugin.to_owned();
+   ui.set(
+      "floorRelativeTime",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+         floor_relative_time(&ctx, &floor_owner)
+      })?,
+   )?;
    let shortcut_owner = plugin.to_owned();
    ui.set(
       "addShortcut",
@@ -3236,7 +3257,7 @@ pub fn intercept_send_body(
       };
       let value = match typed {
          Outcome::Unknown => original.clone(),
-         Outcome::Nothing => return RequestAction::Drop,
+         Outcome::Nothing => return canceled_send(&payload, channel_id, &original),
          Outcome::Send(text) => text,
       };
       let value = match ctx {
@@ -3245,7 +3266,7 @@ pub fn intercept_send_body(
       };
       let Some(value) = value.and_then(|value| phoenix_runtime::wasm_on_send(value, Some(channel_id)))
       else {
-         return RequestAction::Drop;
+         return canceled_send(&payload, channel_id, &original);
       };
       if value == original {
          return RequestAction::Pass;
@@ -3256,6 +3277,69 @@ pub fn intercept_send_body(
       serde_json::to_vec(&payload).map_or(RequestAction::Pass, RequestAction::Replace)
    };
    engine.map_or_else(|| run_body(None), |engine| engine.with(|ctx| run_body(Some(&ctx))))
+}
+
+/// How long a canceled send's stand-in stays before it is taken off, so
+/// Discord has its response first.
+const CANCELED_FOR: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Answers a send a hook or command canceled as if Discord took it, then takes
+/// the message off again. A failed send would leave its row red and add
+/// Discord's "could not be delivered" message. Without the send's nonce or the
+/// signed-in user to answer with, the request just fails.
+fn canceled_send(payload: &serde_json::Value, channel_id: &str, content: &str) -> RequestAction {
+   let nonce = match payload.get("nonce") {
+      Some(serde_json::Value::String(nonce)) => nonce.clone(),
+      Some(serde_json::Value::Number(nonce)) => nonce.to_string(),
+      _ => return RequestAction::Drop,
+   };
+   if nonce.is_empty() || !nonce.bytes().all(|byte| byte.is_ascii_digit()) {
+      return RequestAction::Drop;
+   }
+   let me = phoenix_runtime::state()
+      .and_then(|state| phoenix_runtime::store::database(&state.files_dir()).ok())
+      .and_then(|database| phoenix_runtime::store::meta(&database, "me").ok().flatten())
+      .and_then(|me| serde_json::from_str::<serde_json::Value>(&me).ok())
+      .filter(serde_json::Value::is_object);
+   let Some(author) = me else {
+      return RequestAction::Drop;
+   };
+   let message = serde_json::json!({
+      "id": nonce,
+      "nonce": nonce,
+      "channel_id": channel_id,
+      "content": content,
+      "type": 0,
+      "flags": 0,
+      "tts": false,
+      "mention_everyone": false,
+      "mentions": [],
+      "mention_roles": [],
+      "attachments": [],
+      "embeds": [],
+      "components": [],
+      "pinned": false,
+      "timestamp": phoenix_runtime::local::timestamp_now(),
+      "edited_timestamp": null,
+      "author": author,
+   });
+   let Ok(body) = serde_json::to_vec(&message) else {
+      return RequestAction::Drop;
+   };
+   let channel = channel_id.to_owned();
+   let removal = std::thread::Builder::new()
+      .name("sunbird-canceled-send".to_owned())
+      .spawn(move || {
+         std::thread::sleep(CANCELED_FOR);
+         if !phoenix_runtime::local::delete(&channel, &nonce) {
+            log::warn!("canceled send: no MESSAGE_DELETE handler, the message stays");
+         }
+      });
+   if let Err(err) = removal {
+      log::error!("canceled send: {err}");
+      return RequestAction::Drop;
+   }
+   RequestAction::Respond { status: 200, body }
 }
 
 /// The context `onSend` hooks and commands get for a message to `channel_id`.

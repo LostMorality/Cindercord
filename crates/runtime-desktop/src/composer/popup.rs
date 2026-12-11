@@ -2,9 +2,9 @@
 //! rows are clicked or picked with the arrows and Tab or Enter, and a line
 //! of text per plugin, like a character count.
 //!
-//! Both sit over the chat bar's button row's right edge, positioned
-//! absolutely so the bar keeps its own layout, and draw only on the
-//! channel they were set for.
+//! Both sit over the chat bar, the popup on the left and the lines on the
+//! right, positioned absolutely so the bar keeps its own layout, and draw
+//! only on the channel they were set for.
 
 use std::{
    ffi::c_void,
@@ -367,8 +367,21 @@ pub fn decorate(sret: *mut RawAnyElement, channel: u64) {
    if popup.is_none() && lines.is_empty() && strip.is_none() {
       return;
    }
-   let Some(float) = floating(popup.as_ref(), strip.as_ref(), &lines) else {
-      return;
+   let float = if popup.is_some() || strip.is_some() {
+      let Some(float) = floating(popup.as_ref(), strip.as_ref()) else {
+         return;
+      };
+      Some(float)
+   } else {
+      None
+   };
+   let side = if lines.is_empty() {
+      None
+   } else {
+      let Some(side) = line_panel(&lines) else {
+         return;
+      };
+      Some(side)
    };
    let Some(mut wrap) = raw_div() else { return };
    // Like the bar `buttons::decorate` wraps: as wide as its parent allows.
@@ -385,7 +398,10 @@ pub fn decorate(sret: *mut RawAnyElement, channel: u64) {
       unsafe { ptr::write(sret, bar) };
       return;
    }
-   write_any(push_div(wrap, float), sret);
+   for float in [float, side].into_iter().flatten() {
+      wrap = push_div(wrap, float);
+   }
+   write_any(wrap, sret);
 }
 
 /// The absolutely placed column above the bar.
@@ -400,7 +416,7 @@ fn floating_background() -> [f32; 4] {
    [h, s, l, a.max(0.92)]
 }
 
-fn floating(popup: Option<&Popup>, strip: Option<&Strip>, lines: &[(String, Tone)]) -> Option<RawDiv> {
+fn floating(popup: Option<&Popup>, strip: Option<&Strip>) -> Option<RawDiv> {
    let palette = mana_theme::sunbird_palette();
    let mut column = v_stack(6.0)?;
    style_div(&mut column, |s| {
@@ -444,27 +460,38 @@ fn floating(popup: Option<&Popup>, strip: Option<&Strip>, lines: &[(String, Tone
    if let Some(strip) = strip {
       column = push_div(column, strip_row(strip)?);
    }
-   if !lines.is_empty() {
-      // A panel of its own so the lines stay readable over the messages.
-      let mut panel = v_stack(2.0)?;
-      style_div(&mut panel, |s| {
-         s.solid_background(floating_background());
-         s.lengths(&s.at.corner_radii, gpui_px(8.0));
-         s.pad_xy(6.0, 4.0);
-      });
-      for (text, tone) in lines {
-         let color = match tone {
-            Tone::Normal => mana_theme::color_to_hsla(palette.text_muted, None),
-            Tone::Warning => gpui::argb_to_hsla(WARNING),
-            Tone::Danger => mana_theme::color_to_hsla(palette.danger, None),
-         };
-         let mut line = text_div(text, color, 12.0)?;
-         style_div(&mut line, |s| s.pad_xy(4.0, 0.0));
-         panel = push_div(panel, line);
-      }
-      column = push_div(column, panel);
-   }
    Some(column)
+}
+
+/// The plugins' lines, like a character count, over the bar's right end where
+/// the original draws its counter, clear of the message text on the left.
+fn line_panel(lines: &[(String, Tone)]) -> Option<RawDiv> {
+   let palette = mana_theme::sunbird_palette();
+   let mut column = v_stack(2.0)?;
+   style_div(&mut column, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.length(s.at.inset[2], gpui::fraction(1.0));
+      s.length(s.at.inset[1], gpui_px(0.0));
+      s.length(s.at.padding[2], gpui_px(6.0));
+   });
+   // A panel of its own so the lines stay readable over the messages.
+   let mut panel = v_stack(2.0)?;
+   style_div(&mut panel, |s| {
+      s.solid_background(floating_background());
+      s.lengths(&s.at.corner_radii, gpui_px(8.0));
+      s.pad_xy(6.0, 4.0);
+   });
+   for (text, tone) in lines {
+      let color = match tone {
+         Tone::Normal => mana_theme::color_to_hsla(palette.text_muted, None),
+         Tone::Warning => gpui::argb_to_hsla(WARNING),
+         Tone::Danger => mana_theme::color_to_hsla(palette.danger, None),
+      };
+      let mut line = text_div(text, color, 12.0)?;
+      style_div(&mut line, |s| s.pad_xy(4.0, 0.0));
+      panel = push_div(panel, line);
+   }
+   Some(push_div(column, panel))
 }
 
 /// The strip, drawn as the original autocorrect's: a 32px pill with a

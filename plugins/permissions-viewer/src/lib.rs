@@ -38,6 +38,8 @@ use sunbird::plugin::{
       Choice,
       Component,
       Decorator,
+      MenuAction,
+      MenuTarget,
       MessageAction,
       Mounted,
       Node,
@@ -47,6 +49,7 @@ use sunbird::plugin::{
       Stack,
       Text,
       TextStyle,
+      add_menu_action,
       add_message_action,
       add_profile_section,
       copy,
@@ -67,6 +70,9 @@ enum Hook {
    Copy,
    Section,
    Profile,
+   GuildMenu,
+   ChannelMenu,
+   UserMenu,
 }
 
 /// Which roles come first in the lists.
@@ -243,6 +249,15 @@ fn big(value: &Value) -> u64 {
    value.unsigned().unwrap_or(0)
 }
 
+fn overwrite_kind(overwrite: &Value) -> Option<u64> {
+   let kind = overwrite.get("type")?;
+   kind.unsigned().or_else(|| match kind.text()?.as_str() {
+      "role" => Some(0),
+      "member" => Some(1),
+      _ => None,
+   })
+}
+
 fn big_optional(value: Option<Value>) -> u64 {
    value.as_ref().map(big).unwrap_or(0)
 }
@@ -300,14 +315,7 @@ fn unix_days(year: i64, month: i64, day: i64) -> Option<i64> {
    Some(julian - 2_440_588)
 }
 
-fn compute(
-   guild_id: u64,
-   user_id: u64,
-   guild: &Value,
-   member: &Value,
-   overwrites: Option<&[Value]>,
-   now_ms: u64,
-) -> Permissions {
+fn guild_roles(guild: &Value) -> Vec<Role> {
    let list = match guild.get("roles") {
       Some(value) if value.kind() == sunbird::plugin::json::Kind::Array => value.items(),
       Some(value) if value.kind() == sunbird::plugin::json::Kind::Object => {
@@ -319,7 +327,7 @@ fn compute(
       },
       _ => Vec::new(),
    };
-   let all_roles: Vec<Role> = list
+   list
       .iter()
       .filter_map(|item| {
          let id = big(&item.get("id")?);
@@ -339,7 +347,18 @@ fn compute(
             permissions,
          })
       })
-      .collect();
+      .collect()
+}
+
+fn compute(
+   guild_id: u64,
+   user_id: u64,
+   guild: &Value,
+   member: &Value,
+   overwrites: Option<&[Value]>,
+   now_ms: u64,
+) -> Permissions {
+   let all_roles = guild_roles(guild);
 
    let everyone = all_roles.iter().find(|role| role.id == guild_id).cloned();
 
@@ -445,7 +464,7 @@ fn compute(
       let mut denied_by = HashMap::new();
       for role in &roles {
          if let Some(o) = overwrites.iter().find(|o| {
-            o.get("type").and_then(|ty| ty.unsigned()) == Some(0)
+            overwrite_kind(o) == Some(0)
                && big_optional(o.get("id")) == role.id
          }) {
             let role_allow = big_optional(o.get("allow"));
@@ -472,7 +491,7 @@ fn compute(
       });
 
       if let Some(member_overwrite) = overwrites.iter().find(|o| {
-         o.get("type").and_then(|ty| ty.unsigned()) == Some(1)
+         overwrite_kind(o) == Some(1)
             && big_optional(o.get("id")) == user_id
       }) {
          step(
@@ -630,6 +649,7 @@ const SUMMARY_LIMIT: usize = 256;
 thread_local! {
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
    static ACTION: RefCell<Option<sunbird::plugin::ui::Action>> = const { RefCell::new(None) };
+   static MENUS: RefCell<Vec<sunbird::plugin::ui::Action>> = const { RefCell::new(Vec::new()) };
    static SECTION: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    /// The `profile` surface's buttons and pressed hooks, where the host has them.
    static PROFILE_HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
@@ -759,14 +779,16 @@ async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, Stri
       channel_id
    };
 
-   let overwrites = row_value(
-      "channel_overwrites",
-      &format!("{}:{}", pad(guild_id), pad(source)),
-   )
-   .await?
-   .filter(|value| value.kind() == sunbird::plugin::json::Kind::Array)
-   .map(|value| value.items())
-   .unwrap_or_default();
+   let source_value = if source == channel_id {
+      Value::parse(&channel_raw)
+   } else {
+      row_value("channels", &format!("{}:{}", pad(guild_id), pad(source))).await?
+   };
+   let overwrites = source_value
+      .and_then(|value| value.get("permission_overwrites"))
+      .filter(|value| value.kind() == sunbird::plugin::json::Kind::Array)
+      .map(|value| value.items())
+      .unwrap_or_default();
 
    let permissions = compute(
       guild_id,
@@ -782,6 +804,137 @@ async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, Stri
       member,
       permissions,
    })
+}
+
+fn guild_name(guild: &Value) -> String {
+   guild
+      .get("properties")
+      .and_then(|properties| properties.get("name"))
+      .or_else(|| guild.get("name"))
+      .and_then(|name| name.text())
+      .unwrap_or_else(|| "Server".to_owned())
+}
+
+fn bit_lines(value: u64, mark: &str) -> Vec<String> {
+   GROUPS
+      .iter()
+      .flat_map(|(_, perms)| perms.iter())
+      .filter(|(bit, _)| value & (1 << bit) != 0)
+      .map(|(_, name)| format!("{mark} {name}"))
+      .collect()
+}
+
+/// Every role of the server and what it grants, for the server's menu.
+async fn guild_page(guild_id: u64) -> Result<(String, Vec<Section>), String> {
+   let guild = row_value("guilds", &pad(guild_id))
+      .await?
+      .ok_or("This server is not in Phoenix's cache.")?;
+   let mut roles = guild_roles(&guild);
+   roles.sort_by_key(|role| std::cmp::Reverse(role.position));
+   let sections = roles
+      .iter()
+      .map(|role| {
+         let name = if role.id == guild_id { EVERYONE } else { role.name.as_str() };
+         let text = if role.permissions & (1 << ADMINISTRATOR) != 0 {
+            "Administrator, has every permission".to_owned()
+         } else {
+            let lines = bit_lines(role.permissions, "✅");
+            if lines.is_empty() { "No permissions".to_owned() } else { lines.join("\n") }
+         };
+         Section {
+            title: name.to_owned(),
+            text,
+         }
+      })
+      .collect();
+   Ok((format!("Permissions · {}", guild_name(&guild)), sections))
+}
+
+/// The channel's overwrites, one section per role or member, for the
+/// channel's menu.
+async fn channel_page(channel_id: u64) -> Result<(String, Vec<Section>), String> {
+   let rows = sql(
+      "SELECT k, CAST(v AS TEXT) AS v FROM channels WHERE k LIKE ? LIMIT 1".to_owned(),
+      vec![format!("%:{}", pad(channel_id))],
+   )
+   .await?;
+   let key = parse_cell_text(&rows, "k").ok_or("This channel is not in Phoenix's cache.")?;
+   let guild_id = unpad(key.split(':').next().unwrap_or(""));
+   if guild_id == 0 {
+      return Err("Permissions only exist in servers.".to_owned());
+   }
+   let channel = parse_cell_text(&rows, "v")
+      .and_then(|text| Value::parse(&text))
+      .ok_or("channel is not JSON")?;
+   let channel_name = channel
+      .get("name")
+      .and_then(|name| name.text())
+      .unwrap_or_else(|| "channel".to_owned());
+   let roles = match row_value("guilds", &pad(guild_id)).await? {
+      Some(guild) => guild_roles(&guild),
+      None => Vec::new(),
+   };
+   // A thread has no overwrites of its own; it follows its parent channel's.
+   let thread_parent = channel
+      .get("type")
+      .and_then(|kind| kind.unsigned())
+      .filter(|kind| u32::try_from(*kind).is_ok_and(|kind| THREADS.contains(&kind)))
+      .and_then(|_| channel.get("parent_id"))
+      .map(|parent| big(&parent))
+      .filter(|parent| *parent != 0);
+   let parent = match thread_parent {
+      Some(parent) => row_value("channels", &format!("{}:{}", pad(guild_id), pad(parent))).await?,
+      None => None,
+   };
+   let mut overwrites: Vec<(u64, u32, Value)> = parent
+      .as_ref()
+      .unwrap_or(&channel)
+      .get("permission_overwrites")
+      .filter(|value| value.kind() == sunbird::plugin::json::Kind::Array)
+      .map(|value| value.items())
+      .unwrap_or_default()
+      .into_iter()
+      .filter_map(|overwrite| {
+         let id = big_optional(overwrite.get("id"));
+         let position = roles.iter().find(|role| role.id == id).map(|role| role.position);
+         let is_member = overwrite_kind(&overwrite) == Some(1);
+         let rank = if id == guild_id {
+            u32::MAX
+         } else if is_member {
+            0
+         } else {
+            position.unwrap_or(0).saturating_add(1)
+         };
+         (id != 0).then_some((id, rank, overwrite))
+      })
+      .collect();
+   overwrites.sort_by_key(|(_, rank, _)| std::cmp::Reverse(*rank));
+   let mut sections = Vec::new();
+   for (id, _, overwrite) in &overwrites {
+      let title = if *id == guild_id {
+         EVERYONE.to_owned()
+      } else if overwrite_kind(overwrite) == Some(1) {
+         author_name(&cached_user(*id).await)
+      } else {
+         roles
+            .iter()
+            .find(|role| role.id == *id)
+            .map_or_else(|| format!("Role {id}"), |role| role.name.clone())
+      };
+      let mut lines = bit_lines(big_optional(overwrite.get("allow")), "✅");
+      lines.extend(bit_lines(big_optional(overwrite.get("deny")), "❌"));
+      sections.push(Section {
+         title,
+         text: if lines.is_empty() { "No changes".to_owned() } else { lines.join("\n") },
+      });
+   }
+   if sections.is_empty() {
+      sections.push(Section {
+         title: String::new(),
+         text:  "This channel has no permission overwrites; it follows the server's roles.".to_owned(),
+      });
+   }
+   Ok((format!("Permissions · #{channel_name}"), sections))
 }
 
 struct Loaded {
@@ -855,7 +1008,7 @@ async fn show_for(channel_id: u64, author: &Author) {
 
 /// Someone's names from the user cache, for a profile that isn't a message.
 async fn cached_user(id: u64) -> Author {
-   let user = row_value("users", &id.to_string()).await.ok().flatten();
+   let user = row_value("users", &pad(id)).await.ok().flatten();
    let field = |key: &str| {
       user
          .as_ref()
@@ -926,6 +1079,30 @@ impl Plugin for PermissionsViewer {
       })
       .map_err(|err| err.name())?;
       ACTION.set(Some(action));
+      let menus = [
+         (Hook::GuildMenu, MenuTarget::Guild),
+         (Hook::ChannelMenu, MenuTarget::Channel),
+         (Hook::UserMenu, MenuTarget::User),
+      ]
+      .into_iter()
+      .filter_map(|(tag, target)| {
+         add_menu_action(u32::from(tag), target, &MenuAction {
+            row:         Choice {
+               label:  "View Permissions".to_owned(),
+               icon:   Some(Icon::Mana("PaperLock".to_owned())),
+               danger: false,
+            },
+            priority:    0,
+            conditional: false,
+            children:    vec![],
+         })
+         .inspect_err(|err| {
+            write(Level::Warn, &format!("permissions-viewer: no menu row: {}", err.name()));
+         })
+         .ok()
+      })
+      .collect();
+      MENUS.set(menus);
       // A View Permissions button on profiles, like the original's; without
       // the surface, a summary section stands in.
       let hooks = listen_profile();
@@ -994,6 +1171,31 @@ impl Plugin for PermissionsViewer {
       };
 
       show_for(channel_id, &author).await;
+   }
+
+   async fn menu_action(tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
+      let shown = match tag {
+         Hook::GuildMenu => guild_page(id).await,
+         Hook::ChannelMenu => channel_page(id).await,
+         Hook::UserMenu => {
+            let Some(channel_id) = current_place().channel else {
+               toast("Open a server channel first");
+               return;
+            };
+            show_for(channel_id, &cached_user(id).await).await;
+            return;
+         },
+         _ => return,
+      };
+      let (title, sections) = shown.unwrap_or_else(|reason| {
+         ("Permissions".to_owned(), vec![Section {
+            title: String::new(),
+            text:  reason,
+         }])
+      });
+      if let Err(err) = open(&title, &sections) {
+         write(Level::Warn, &format!("permissions-viewer: open page failed: {err}"));
+      }
    }
 
    fn surface_filter(tag: Hook, _area: String, kind: String, _payload: String) -> Option<String> {

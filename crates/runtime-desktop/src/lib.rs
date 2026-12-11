@@ -60,6 +60,8 @@ mod js;
 mod keep_image_links;
 #[cfg(target_os = "macos")]
 mod krisp;
+#[cfg(windows)]
+mod link_open;
 mod located;
 mod looks;
 pub mod mana_theme;
@@ -666,6 +668,8 @@ pub fn open_gate_only(home: &Path) -> Result<(), Error> {
 /// Starts phoenix inside Desktop Phoenix, on what [`prepare`] hooked.
 pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    cred_watch::install(&home);
+   #[cfg(windows)]
+   link_open::install();
    safe_mode::begin(&home);
    mana_theme::load_persisted(&home);
    // `recovery` stages plugins for the loader it installs on every OS.
@@ -833,6 +837,25 @@ fn remove_build_expiry(image: &Image<'static>, ix: &crate::located::LazyIndex<'_
    }
 }
 
+/// The server `channel` is in, remembered for the last channel asked about,
+/// since `here` runs on every draw. A miss is asked again after a while, as
+/// the channel may not be cached yet.
+fn here_guild(database: &Path, channel: u64) -> Option<u64> {
+   const RETRY: Duration = Duration::from_secs(3);
+   static LAST: Mutex<Option<(PathBuf, u64, Option<u64>, std::time::Instant)>> = Mutex::new(None);
+   let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some((path, known, guild, at)) = last.as_ref()
+      && *known == channel
+      && path == database
+      && (guild.is_some() || at.elapsed() < RETRY)
+   {
+      return *guild;
+   }
+   let guild = phoenix_runtime::markup::channel_guild(database, channel);
+   *last = Some((database.to_path_buf(), channel, guild, std::time::Instant::now()));
+   guild
+}
+
 impl Platform for Desktop {
    fn send(&self, request: &Request) -> Result<Response, FetchError> {
       fetch::send(request)
@@ -964,7 +987,11 @@ impl Platform for Desktop {
                toolbar::set(id, icon, label, 0);
             }
          },
-         Some(MountSlot::ServerList) => server_list::set(server_list::Button { id, label }),
+         Some(MountSlot::ServerList) => server_list::set(server_list::Button {
+            id,
+            label,
+            icon: button.icon.as_ref().and_then(icons::path),
+         }),
          Some(MountSlot::GifPicker) => gif_picker::set_button(
             buttons::Button {
                id,
@@ -1223,9 +1250,10 @@ impl Platform for Desktop {
          channel_id: String,
       }
 
-      let Some(database) = phoenix_runtime::state()
-         .and_then(|state| store::database(&state.files_dir()).ok())
-      else {
+      let Some(files) = phoenix_runtime::state().map(|state| state.files_dir()) else {
+         return Here::default();
+      };
+      let Ok(database) = store::database(&files) else {
          return Here::default();
       };
       #[cfg(any(x86_desktop, arm64_desktop))]
@@ -1233,13 +1261,19 @@ impl Platform for Desktop {
       #[cfg(not(any(x86_desktop, arm64_desktop)))]
       let drawn = None::<u64>;
       let meta = |key| store::meta(&database, key).ok().flatten();
+      let channel = drawn.map(|channel| channel.to_string()).or_else(|| {
+         meta("selected")
+            .and_then(|raw| serde_json::from_str::<Selected>(&raw).ok())
+            .map(|selected| selected.channel_id)
+      });
+      let guild = channel
+         .as_deref()
+         .and_then(|channel| channel.parse().ok())
+         .and_then(|channel| here_guild(&database, channel))
+         .map(|guild| guild.to_string());
       Here {
-         channel: drawn.map(|channel| channel.to_string()).or_else(|| {
-            meta("selected")
-               .and_then(|raw| serde_json::from_str::<Selected>(&raw).ok())
-               .map(|selected| selected.channel_id)
-         }),
-         guild:   None,
+         channel,
+         guild,
          me:      meta("me")
             .and_then(|raw| serde_json::from_str::<Me>(&raw).ok())
             .map(|me| me.id),

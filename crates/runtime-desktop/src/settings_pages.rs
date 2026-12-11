@@ -5,7 +5,8 @@
 //! `add-page` rows join the Cindercord category of Discord's settings sidebar
 //! ([`crate::settings`] pushes them after its own tabs). A row's click sends
 //! `page-opened` to the plugin that added it, which shows the page with
-//! `ui.open-page`. `open` opens Cindercord's settings, or a plugin page by id.
+//! `ui.open-page`. `open` opens Cindercord's settings, on one of its tabs
+//! with `tab`, or a plugin page by id.
 //! The settings header button and the channel settings hooks are not located
 //! in this build, so their operations and events answer
 //! `not-found-in-this-build`.
@@ -74,6 +75,10 @@ struct RemovePage {
 struct Open {
    #[serde(default)]
    page: Option<String>,
+   /// One of Cindercord's own tabs to open on, by id (`"sunbird-themes"` or
+   /// `"themes"`) or title.
+   #[serde(default)]
+   tab:  Option<String>,
 }
 
 /// Runs `call`, answering JSON.
@@ -89,7 +94,7 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       },
       "open" => {
          let args: Open = if call.args.trim() == "null" { Open::default() } else { parse(call.args)? };
-         open(call.plugin, args.page.as_deref())?;
+         open(call.plugin, args.page.as_deref(), args.tab.as_deref())?;
       },
       other => return Err(unhooked(Surface::SettingsPages, other)),
    }
@@ -189,10 +194,21 @@ fn remove_page(plugin: &str, id: &str) {
    }
 }
 
-/// Opens Cindercord's settings, or sends `page-opened` for the plugin's page
-/// `page`.
-fn open(plugin: &str, page: Option<&str>) -> Result<(), SurfaceError> {
+/// Opens Cindercord's settings, on its tab `tab` when given, or sends
+/// `page-opened` for the plugin's page `page`.
+fn open(plugin: &str, page: Option<&str>, tab: Option<&str>) -> Result<(), SurfaceError> {
    let Some(id) = page else {
+      if let Some(tab) = tab {
+         let tab = crate::gpui::Tab::ALL
+            .into_iter()
+            .find(|t| {
+               t.id() == tab
+                  || t.id().strip_prefix("sunbird-") == Some(tab)
+                  || t.title().eq_ignore_ascii_case(tab)
+            })
+            .ok_or(SurfaceError::Invalid)?;
+         crate::gpui::select_tab(tab);
+      }
       return if crate::settings::open_cindercord() {
          Ok(())
       } else {

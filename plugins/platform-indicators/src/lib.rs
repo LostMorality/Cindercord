@@ -301,6 +301,7 @@ fn svg(platform: Platform, place: Place) -> String {
 struct NicknameIcon {
    icon:    String,
    tooltip: String,
+   color:   u32,
 }
 
 /// The `nickname-icons` answer for the profile in `payload`: one icon per
@@ -335,6 +336,7 @@ fn nickname_icons(payload: &str) -> Option<String> {
          NicknameIcon {
             icon:    art,
             tooltip: platform.tooltip().to_owned(),
+            color:   status.color() & 0x00FF_FFFF,
          }
       })
       .collect::<Vec<_>>();
@@ -644,7 +646,7 @@ struct PlatformIndicators;
 #[sunbird_sdk::plugin(
    grants: [gateway, discord_write, http, surfaces],
    description: "Shows which devices people are online from: desktop, mobile, web or console",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "yuax",
    tags: Hook,
    settings: Options,

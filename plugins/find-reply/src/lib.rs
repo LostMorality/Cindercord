@@ -1,9 +1,6 @@
 use std::{
    cell::RefCell,
-   collections::{
-      HashSet,
-      VecDeque,
-   },
+   collections::HashSet,
 };
 
 use sunbird::plugin::{
@@ -21,26 +18,17 @@ use sunbird::plugin::{
    ui::{
       Action,
       Choice,
-      Decorator,
       HoverAction,
       HoverButton,
       MessageAction,
-      Piece,
-      Rendered,
       add_hover_button,
       add_message_action,
-      decorate,
       open_url,
       toast,
    },
 };
-use sunbird_sdk::Decoration;
 
 const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path d="M 7 3 L 7 11 C 7 11 7 12 6 12 L 5 12 C 4 12 4 12 4.983 13.115 L 8.164 17.036 C 9 18 9 18 9.844 17.018 L 12.991 13.277 C 14 12 14 12 13.006 11.985 L 12 12 C 12 12 11 12 11 11 L 11 3 C 11 2 11 2 10 2 L 8 2 C 7 2 7 2 7 3"/></svg>"#;
-/// Links drawn under one message.
-const MAX_LINKS: usize = 10;
-/// Messages whose found replies stay drawn.
-const MAX_SHOWN: usize = 20;
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
@@ -63,7 +51,6 @@ struct Options {
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
    Find,
-   Results,
    Jump,
 }
 
@@ -76,36 +63,18 @@ struct Cached {
    reply_author: Option<u64>,
 }
 
-struct Shown {
+/// The message last pressed on and the reply it opened, so pressing
+/// again on the same message goes on to the next.
+struct Cycle {
    message: u64,
-   text:    String,
+   last:    u64,
 }
 
 #[derive(Default)]
 struct State {
-   action:    Option<Action>,
-   jump:      Option<HoverAction>,
-   decorator: Option<Decorator>,
-   markup:    bool,
-   shown:     VecDeque<Shown>,
-}
-
-impl State {
-   fn show(&mut self, message: u64, text: Option<String>) {
-      self.shown.retain(|shown| shown.message != message);
-      if let Some(text) = text {
-         if self.shown.len() >= MAX_SHOWN
-            && let Some(old) = self.shown.pop_front()
-            && let Some(decorator) = &self.decorator
-         {
-            decorator.invalidate(Some(old.message));
-         }
-         self.shown.push_back(Shown { message, text });
-      }
-      if let Some(decorator) = &self.decorator {
-         decorator.invalidate(Some(message));
-      }
-   }
+   action: Option<Action>,
+   jump:   Option<HoverAction>,
+   cycle:  Option<Cycle>,
 }
 
 thread_local! {
@@ -233,25 +202,6 @@ async fn earlier_by_author(channel: u64, target: u64, author: u64) -> HashSet<u6
       .collect()
 }
 
-fn links(guild: Option<u64>, channel: u64, replies: &[u64]) -> String {
-   let guild = guild.map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
-   let head = if replies.len() == 1 {
-      "Reply:".to_owned()
-   } else {
-      format!("{} replies:", replies.len())
-   };
-   let mut text = head;
-   for reply in replies.iter().take(MAX_LINKS) {
-      text.push_str(&format!(
-         " https://discord.com/channels/{guild}/{channel}/{reply}"
-      ));
-   }
-   if replies.len() > MAX_LINKS {
-      text.push_str(&format!(" and {} more", replies.len() - MAX_LINKS));
-   }
-   text
-}
-
 /// The replies to `message` the search finds, with where they are, or `None`
 /// after telling the user why there are none to read.
 async fn search(message: &Message) -> Option<(Option<u64>, u64, u64, Vec<u64>)> {
@@ -278,38 +228,54 @@ async fn search(message: &Message) -> Option<(Option<u64>, u64, u64, Vec<u64>)> 
    Some((guild, channel, id, replies))
 }
 
-/// Opens the earliest reply, like Equicord's Jump to Reply, and lists the rest
-/// under the message.
+/// Opens the earliest reply, like Equicord's Jump to Reply. Pressing again on
+/// the same message opens the next one, standing in for its reply navigator.
 async fn jump(message: &Message) {
    let Some((guild, channel, id, replies)) = search(message).await else {
       return;
    };
-   let Some(&first) = replies.first() else {
-      STATE.with_borrow_mut(|state| state.show(id, None));
+   if replies.is_empty() {
+      STATE.with_borrow_mut(|state| state.cycle = None);
       toast("Couldn't find a reply.");
       return;
-   };
+   }
+   // Goes on from the reply opened last, not its index: opening a reply loads
+   // more of the channel, so the list can grow between presses.
+   let at = STATE.with_borrow(|state| {
+      state
+         .cycle
+         .as_ref()
+         .filter(|cycle| cycle.message == id)
+         .and_then(|cycle| replies.iter().position(|&reply| reply > cycle.last))
+         .unwrap_or(0)
+   });
+   let reply = replies[at];
    let place = guild.map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
-   if let Err(err) = open_url(&format!("discord://-/channels/{place}/{channel}/{first}")) {
+   if let Err(err) = open_url(&format!("discord://-/channels/{place}/{channel}/{reply}")) {
       write(Level::Warn, &format!("opening reply: {}", err.name()));
       toast("Failed to jump to the reply.");
       return;
    }
    if replies.len() > 1 {
-      let text = links(guild, channel, &replies);
-      STATE.with_borrow_mut(|state| state.show(id, Some(text)));
       toast(&format!(
-         "Jumped to the first of {} replies, the links under the message go to each.",
+         "Reply {} of {}, press again for the next.",
+         at + 1,
          replies.len()
       ));
    }
+   STATE.with_borrow_mut(|state| {
+      state.cycle = Some(Cycle {
+         message: id,
+         last:    reply,
+      });
+   });
 }
 
 struct FindReply;
 
 #[sunbird_sdk::plugin(
    grants: [gateway],
-   description: "Finds the replies to a message in the channel and links them under it",
+   description: "Jumps to the earliest reply to a message in the channel",
    version: "0.1.0",
    author: "Cindercord",
    tags: Hook,
@@ -317,22 +283,6 @@ struct FindReply;
 )]
 impl Plugin for FindReply {
    async fn init() -> Result<(), String> {
-      let (decorator, markup) = match decorate(
-         Hook::Results.into(),
-         Decoration::MessageContentMarkup.name(),
-         0,
-      ) {
-         Ok(decorator) => (decorator, true),
-         Err(err) => {
-            write(
-               Level::Info,
-               &format!("no markup line, links show as text: {}", err.name()),
-            );
-            let decorator = decorate(Hook::Results.into(), Decoration::MessageContent.name(), 0)
-               .map_err(|err| format!("no line under messages: {}", err.name()))?;
-            (decorator, false)
-         },
-      };
       let action = add_message_action(Hook::Find.into(), &MessageAction {
          row:         Choice {
             label:  "Find Reply".to_owned(),
@@ -362,58 +312,11 @@ impl Plugin for FindReply {
       STATE.with_borrow_mut(|state| {
          state.action = Some(action);
          state.jump = jump;
-         state.decorator = Some(decorator);
-         state.markup = markup;
       });
       Ok(())
    }
 
-   async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
-      if tag == Hook::Jump {
-         jump(message).await;
-         return;
-      }
-      let Some((guild, channel, id, replies)) = search(message).await else {
-         return;
-      };
-      if replies.is_empty() {
-         STATE.with_borrow_mut(|state| state.show(id, None));
-         toast("Couldn't find a reply.");
-         return;
-      }
-      let text = links(guild, channel, &replies);
-      let markup = STATE.with_borrow(|state| state.markup);
-      STATE.with_borrow_mut(|state| state.show(id, Some(text)));
-      toast(&if !markup {
-         format!("Found {}, listed under the message.", replies.len())
-      } else if replies.len() == 1 {
-         "Found a reply, click the link under the message.".to_owned()
-      } else {
-         format!(
-            "Found {} replies, the links under the message go to each.",
-            replies.len()
-         )
-      });
-   }
-
-   fn render(tag: Hook, id: u64) -> Option<Rendered> {
-      if tag != Hook::Results {
-         return None;
-      }
-      let text = STATE.with_borrow(|state| {
-         state
-            .shown
-            .iter()
-            .find(|shown| shown.message == id)
-            .map(|shown| shown.text.clone())
-      })?;
-      Some(Rendered {
-         pieces: vec![Piece {
-            text,
-            color: None,
-            icons: Vec::new(),
-         }],
-         tint:   None,
-      })
+   async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
+      jump(message).await;
    }
 }

@@ -110,8 +110,11 @@ thread_local! {
 /// The gamepad, slashed and red (like Vencord's) while activity is hidden.
 fn button(shown: bool) -> Component {
    let old = Options::load().old_icon;
+   // Vencord's old icon keeps the gamepad its normal color when hidden.
    let (label, style) = if shown {
       ("Disable Game Activity", ButtonStyle::Icon)
+   } else if old {
+      ("Enable Game Activity", ButtonStyle::Icon)
    } else {
       ("Enable Game Activity", ButtonStyle::Danger)
    };

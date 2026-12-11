@@ -124,7 +124,7 @@ pub struct Shown {
 }
 
 /// What a press token stands for.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Press {
    plugin:  String,
    target:  &'static str,
@@ -220,6 +220,8 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
 pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
    match listener.kind.as_str() {
       "rows" | "pressed" => {},
+      #[cfg(windows)]
+      crate::link_open::KIND => return Ok(()),
       kind => return Err(unhooked(Surface::Menus, kind)),
    }
    let target = target_of(&listener.options)?;
@@ -321,7 +323,21 @@ struct Presses {
 }
 
 impl Presses {
+   /// The token `press` already has, else a new one. Discord rebuilds an open
+   /// menu over and over, and a row keeps its element id, and with it its
+   /// hover and keyboard focus, only while its token stays the same.
    fn insert(&mut self, press: Press) -> u64 {
+      if let Some(token) = self
+         .order
+         .iter()
+         .rev()
+         .copied()
+         .find(|token| self.map.get(token) == Some(&press))
+      {
+         self.order.retain(|kept| *kept != token);
+         self.order.push_back(token);
+         return token;
+      }
       let token = TOKEN_BASE + self.next;
       self.next = (self.next + 1) % TOKEN_BASE;
       if self.order.len() >= PRESSES_MAX
@@ -664,17 +680,22 @@ mod tests {
          order: VecDeque::new(),
          map:   HashMap::new(),
       };
-      let entry = Press {
-         plugin:  String::new(),
-         target:  "user",
-         key:     0,
-         id:      String::new(),
-         child:   None,
-         context: Arc::from("{}"),
+      let entry = |key| {
+         Press {
+            plugin: String::new(),
+            target: "user",
+            key,
+            id: String::new(),
+            child: None,
+            context: Arc::from("{}"),
+         }
       };
-      for _ in 0..PRESSES_MAX + 3 {
-         assert!(presses.insert(entry.clone()) >= TOKEN_BASE);
+      for key in 0..PRESSES_MAX as u64 + 3 {
+         assert!(presses.insert(entry(key)) >= TOKEN_BASE);
       }
+      assert_eq!(presses.map.len(), PRESSES_MAX);
+      let again = presses.insert(entry(PRESSES_MAX as u64));
+      assert_eq!(presses.insert(entry(PRESSES_MAX as u64)), again);
       assert_eq!(presses.map.len(), PRESSES_MAX);
       assert!(!super::press(TOKEN_BASE - 1));
    }

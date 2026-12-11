@@ -41,12 +41,17 @@ pub fn themes_dir() -> PathBuf {
    )
 }
 
-/// Applies `file` from the themes folder and saves it for the next start.
+/// Applies `file` from the themes folder. A wasm plugin's sits over the saved
+/// theme; anyone else's is saved for the next start.
 pub fn apply_file(owner: Owner, file: &str) -> Result<(), String> {
    if !mana_theme::is_supported() {
       return Err("themes are not supported on this build".to_owned());
    }
-   mana_theme::apply_file(&themes_dir(), file)?;
+   if matches!(owner, Owner::Wasm(_)) {
+      mana_theme::show_file(&themes_dir(), file)?;
+   } else {
+      mana_theme::apply_file(&themes_dir(), file)?;
+   }
    *THEME.lock().unwrap_or_else(PoisonError::into_inner) = Some(Theme {
       owner,
       file: Some(file.to_owned()),
@@ -56,8 +61,10 @@ pub fn apply_file(owner: Owner, file: &str) -> Result<(), String> {
 
 /// Shows `css` until something replaces it. Returns whether it themes anything.
 pub fn set_css(owner: Owner, css: &str) -> bool {
+   if !matches!(owner, Owner::Wasm(_)) {
+      mana_theme::forget_saved();
+   }
    *THEME.lock().unwrap_or_else(PoisonError::into_inner) = Some(Theme { owner, file: None });
-   mana_theme::forget_saved();
    gpui_theme::set_css(css)
 }
 
@@ -100,7 +107,10 @@ pub fn release(owner: &Owner) {
       .unwrap_or_else(PoisonError::into_inner)
       .as_ref()
       .is_some_and(|theme| &theme.owner == owner);
-   if theme {
+   if theme && matches!(owner, Owner::Wasm(_)) {
+      *THEME.lock().unwrap_or_else(PoisonError::into_inner) = None;
+      mana_theme::restore_persisted();
+   } else if theme {
       clear_theme();
    }
    let fonts = FONTS.lock().unwrap_or_else(PoisonError::into_inner).as_ref() == Some(owner);

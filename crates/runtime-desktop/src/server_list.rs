@@ -56,6 +56,8 @@ use crate::{
 pub struct Button {
    pub id:    u64,
    pub label: String,
+   /// An SVG path drawn in place of the label.
+   pub icon:  Option<&'static str>,
 }
 
 /// `fn(out, &Rail, index, u32, bool, window, cx) -> out`, with one more
@@ -97,6 +99,8 @@ const CURSOR_POINTING_HAND: u8 = 5;
 /// A server's icon is this wide, and so are the buttons.
 const BUTTON_PX: f32 = 48.0;
 const FONT_PX: f32 = 11.0;
+const ICON_PX: f32 = 22.0;
+const ICON_PILL_PX: f32 = 40.0;
 const SEMIBOLD: f32 = 600.0;
 
 static ORIGINAL: OnceLock<ItemFn> = OnceLock::new();
@@ -293,6 +297,17 @@ fn pill(button: &Button) -> Option<RawDiv> {
       &format!("sunbird-server-list-button-{}", button.id),
       color_to_hsla(palette.bg_surface.mix(palette.text, 0.10), None),
    );
+   let icon = button
+      .icon
+      .and_then(|path| gpui::svg_any(path, gpui_px(ICON_PX), color_to_hsla(palette.text_muted, None)));
+   if let Some(mut icon) = icon {
+      style_div(&mut pill, |s| s.length(s.at.size[1], gpui_px(ICON_PILL_PX)));
+      if !push_any(&mut pill, &mut icon) {
+         return None;
+      }
+      modal::listen_mouse_down(&mut pill, button.id as *mut u8, &PRESS_VTBL);
+      return Some(pill);
+   }
    let mut label = raw_div()?;
    style_div(&mut label, |s| {
       s.length(s.at.font_size, gpui_px(FONT_PX));

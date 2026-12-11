@@ -782,6 +782,7 @@ fn field(key: u32, text: String, placeholder: String) -> PageNode {
          placeholder,
          search: false,
          multiline: false,
+         set: 0,
       })
    } else {
       let value = if text.is_empty() { placeholder } else { text };

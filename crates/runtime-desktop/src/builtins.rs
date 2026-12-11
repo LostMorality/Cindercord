@@ -107,6 +107,9 @@ const SECTION_APP: usize = 1;
 const ID: &str = "-sunbird-";
 /// How long Discord's UI thread waits for a plugin; a slower one sends late.
 const RUN_WAIT: Duration = Duration::from_millis(250);
+/// How long a keystroke waits for its suggestions, so the list it builds shows
+/// them rather than the previous keystroke's.
+const SUGGEST_WAIT: Duration = Duration::from_millis(120);
 /// Executor tags: send the `String` after it, a picker already open (which
 /// leaves the draft alone), and an error.
 const SEND: usize = 0;
@@ -584,7 +587,7 @@ fn current() -> Option<&'static Generation> {
          .iter()
          .filter(|parameter| parameter.suggested)
       {
-         refresh(&command.name, &parameter.name, String::new());
+         refresh(&command.name, &parameter.name, String::new(), false);
       }
    }
    *current = Some((version, built));
@@ -1159,8 +1162,10 @@ unsafe extern "C" fn push<const N: usize>(acc: *mut u8, option: *const u8) -> Wo
 }
 
 /// Asks the plugin for values of `parameter` as `typed` is typed, off
-/// Discord's threads, for the next time the list is built.
-fn refresh(command: &str, parameter: &str, typed: String) {
+/// Discord's threads, for the next time the list is built. `wait` holds the
+/// caller up to [`SUGGEST_WAIT`] for the answer, so the list built next
+/// already has it.
+fn refresh(command: &str, parameter: &str, typed: String, wait: bool) {
    let key = (command.to_owned(), parameter.to_owned());
    let picked = OFFERED
       .lock()
@@ -1192,11 +1197,16 @@ fn refresh(command: &str, parameter: &str, typed: String) {
    drop(suggested);
    let channel = Some(SUBMITTED.get()).filter(|&channel| channel != 0);
    if let Some(asks) = ASKS.get_or_init(suggester) {
-      let _ = asks.send((key, typed, channel));
+      let (answered, waiting) = mpsc::channel();
+      if asks.send((key, typed, channel, answered)).is_ok() && wait {
+         let _ = waiting.recv_timeout(SUGGEST_WAIT);
+      }
    }
 }
 
-type Ask = ((String, String), String, Option<u64>);
+/// What to ask, and who waits for the answer; dropping it unanswered ends the
+/// wait.
+type Ask = ((String, String), String, Option<u64>, mpsc::Sender<()>);
 static ASKS: OnceLock<Option<mpsc::Sender<Ask>>> = OnceLock::new();
 
 /// One thread asking plugins for suggestions off Discord's threads, skipping
@@ -1214,7 +1224,7 @@ fn suggester() -> Option<mpsc::Sender<Ask>> {
    std::thread::Builder::new()
       .name("sunbird-suggest".to_owned())
       .spawn(move || {
-         for (key, typed, channel) in queued {
+         for (key, typed, channel, answered) in queued {
             if !asking(&key, &typed) {
                continue;
             }
@@ -1226,6 +1236,8 @@ fn suggester() -> Option<mpsc::Sender<Ask>> {
             {
                *kept = values;
             }
+            drop(suggested);
+            let _ = answered.send(());
          }
       })
       .inspect_err(|err| log::error!("built-in commands: {err}"))
@@ -1307,7 +1319,7 @@ unsafe extern "C" fn matcher(
             &parameter.name,
             command.parameters.iter().map(|other| other.name.as_str()),
          );
-         refresh(&command.name, &parameter.name, value.to_owned());
+         refresh(&command.name, &parameter.name, value.to_owned(), true);
       }
       let section = host_string(SECTION)?;
       Some((located, entry, command, rest, section))

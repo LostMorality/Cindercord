@@ -94,6 +94,8 @@ const FRIEND: u64 = 1;
 const BLOCKED: u64 = 2;
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 const USER_CHUNK: usize = 400;
+/// The original's `.vc-gp-scroller` height.
+const BODY_HEIGHT: u32 = 334;
 const AVATAR_SIZE: u32 = 24;
 
 #[derive(Clone)]
@@ -136,7 +138,8 @@ struct Page {
    _mounted:   Mounted,
    guild:      u64,
    generation: u64,
-   root:       Node,
+   _root:      Node,
+   frame:      Node,
    tabs:       Tabs,
    body:       Option<Node>,
    tab:        usize,
@@ -702,9 +705,9 @@ fn show_tab(page: &mut Page, tab: usize) {
    match build_body(page.data.as_ref(), tab) {
       Ok(body) => {
          if let Some(old) = page.body.take() {
-            page.root.remove(&old);
+            page.frame.remove(&old);
          }
-         page.root.insert(&body, None);
+         page.frame.insert(&body, None);
          page.body = Some(body);
       },
       Err(err) => write(Level::Warn, &format!("drawing tab {tab}: {err}")),
@@ -752,6 +755,24 @@ async fn open(guild: u64) -> Result<(), String> {
    let tabs = make_tabs(&tab_row)?;
    root.insert(&tab_row, None);
 
+   // A zero-wide picture as tall as the scroll keeps every tab the same height, like the
+   // original's fixed-height body, so the page doesn't resize and move between tabs.
+   let body_row = node(&Component::Row(stack(Space::None, Align::Start)))?;
+   body_row.insert(
+      &node(&Component::Image(Image {
+         url:    "https://cdn.discordapp.com/embed/avatars/0.png".to_owned(),
+         width:  0,
+         height: BODY_HEIGHT,
+      }))?,
+      None,
+   );
+   let frame = node(&Component::Scroll(Scroll {
+      max_height: Some(BODY_HEIGHT),
+      columns:    1,
+   }))?;
+   body_row.insert(&frame, None);
+   root.insert(&body_row, None);
+
    let mounted = open_page("Server Info", &root).map_err(|err| err.name().to_owned())?;
    let generation = GENERATION.get() + 1;
    GENERATION.set(generation);
@@ -759,7 +780,8 @@ async fn open(guild: u64) -> Result<(), String> {
       _mounted: mounted,
       guild,
       generation,
-      root,
+      _root: root,
+      frame,
       tabs,
       body: None,
       tab: 0,

@@ -21,7 +21,7 @@
 
 import { createElement } from "./react";
 import { HookHost, LABEL_MAX, claimActionLabel, fitLabel, isEl, primeAccessories, marker, markerName, resolve, shortLabel, toText, walk, warnOnce, type El } from "./render";
-import { fromContext, sampleMessage, toUser, type MessageModel } from "./message";
+import { fromContext, sampleMessage, toMessage, toUser, type MessageModel } from "./message";
 import { ChannelStore, GuildStore, SelectedGuildStore, UserStore, Channel, channelOf, noteContext } from "./stores";
 import { state } from "./state";
 
@@ -193,10 +193,10 @@ function runPatch(
 // The props Discord's message menu is opened with (Equicord hands them to a patch as its second
 // argument): the message and its channel are always set there, so a channel the cache hasn't
 // seen yet is still a channel record here.
-function menuProps(message: MessageModel): Record<string, unknown> {
+function menuProps(message: MessageModel, href = true): Record<string, unknown> {
   const guildId = typeof message.guild_id === "string" ? message.guild_id : undefined;
   const channel = channelOf(message.channel_id, guildId);
-  const url = /https?:\/\/[^\s<>)]+/.exec(message.content)?.[0];
+  const url = href ? /https?:\/\/[^\s<>)]+/.exec(message.content)?.[0] : undefined;
   return {
     message,
     msg: message,
@@ -336,18 +336,88 @@ function registerRows<C>(s: Surface<C>): () => void {
   };
 }
 
+// The sample once bare and once with its link already embedded, so a patch that shows one row or
+// its opposite ("Show Embed" / "Remove Embed") registers both.
+function messageProbe(patch: NavContextMenuPatchCallback, pluginName: string, href = true): Row[] {
+  const channelId = state.selectedChannelId ?? "0";
+  const rows = runPatch(patch, menuProps(sampleMessage(channelId), href), pluginName);
+  const keys = new Set(rows.map((r) => r.key));
+  for (const row of runPatch(patch, menuProps(sampleMessage(channelId, true), href), pluginName)) {
+    if (!keys.has(row.key)) rows.push(row);
+  }
+  return rows;
+}
+
+/** The rows a patch adds only because a link was right clicked (`itemHref` set). */
+function linkOnlyRows(patch: NavContextMenuPatchCallback, props: Record<string, unknown>, pluginName: string): Row[] {
+  const bare = new Set(runPatch(patch, { ...props, itemHref: undefined }, pluginName).map((r) => r.key));
+  return runPatch(patch, props, pluginName).filter((r) => !bare.has(r.key));
+}
+
+// Discord's message menu opened on a link is the host's "link" menu target, which says which link
+// it was. A patch whose rows hang on `itemHref` shows those rows there, for that link, as the
+// original does; null when this build has no link target.
+function addLinkRows(patch: NavContextMenuPatchCallback, pluginName: string): (() => void) | null {
+  const surfaces = phoenix.surfaces;
+  if (!surfaces) return null;
+  const propsOf = (ctx: SurfaceRowsPayload["context"]) => {
+    const message = toMessage(ctx.message, { id: ctx.message_id, channelId: ctx.channel_id });
+    return { ...menuProps(message, false), itemHref: ctx.url, itemSrc: ctx.src };
+  };
+  const rowsFor = (ctx: SurfaceRowsPayload["context"]) => (ctx.url ? linkOnlyRows(patch, propsOf(ctx), pluginName) : []);
+  const shown = new Set<string>();
+  const removers: Array<() => void> = [];
+  try {
+    removers.push(surfaces.on("menus", "rows", (payload: SurfaceRowsPayload) => answer(shown, rowsFor(payload.context ?? {})), { target: "link" }));
+    removers.push(
+      surfaces.on(
+        "menus",
+        "pressed",
+        (payload: SurfaceRowsPayload) => {
+          if (!shown.has(payload.id ?? "")) return;
+          const ctx = payload.context ?? {};
+          primeAccessories({ messageId: ctx.message_id ?? "", channelId: ctx.channel_id ?? null, message: ctx.message } as unknown as Phoenix.MessageContext);
+          const path = payload.child ? [payload.id ?? "", payload.child] : [payload.id ?? ""];
+          press(findRow(rowsFor(ctx), path), pluginName, "That option is not available for this link");
+        },
+        { target: "link" },
+      ),
+    );
+  } catch {
+    for (const r of removers.splice(0)) r();
+    return null;
+  }
+  return () => {
+    for (const r of removers.splice(0)) {
+      try {
+        r();
+      } catch { /* already gone */ }
+    }
+  };
+}
+
 /** Registers a "message" menu patch as Phoenix message actions. Returns the remover. */
 export function addMessageMenuPatch(patch: NavContextMenuPatchCallback, pluginName: string): () => void {
-  return registerRows<Phoenix.MessageContext>({
+  const channelId = state.selectedChannelId ?? "0";
+  const onLinks = [false, true].some((embedded) => linkOnlyRows(patch, menuProps(sampleMessage(channelId, embedded)), pluginName).length > 0);
+  const linked = onLinks ? addLinkRows(patch, pluginName) : null;
+  const href = !linked;
+  const off = registerRows<Phoenix.MessageContext>({
     pluginName,
-    probe: runPatch(patch, menuProps(sampleMessage(state.selectedChannelId ?? "0")), pluginName),
-    rowsFor: (ctx) => runPatch(patch, menuProps(ctxMessage(ctx)), pluginName),
+    probe: messageProbe(patch, pluginName, href),
+    rowsFor: (ctx) => runPatch(patch, menuProps(ctxMessage(ctx), href), pluginName),
     add: (options) => phoenix.ui.addMessageAction(options as Parameters<Phoenix.Ui["addMessageAction"]>[0]),
     claim: (label) => claimActionLabel(pluginName, label),
     before: primeAccessories,
     relabel: false,
     missing: "That option is not available for this message",
   });
+  return linked
+    ? () => {
+        off();
+        linked();
+      }
+    : off;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -570,6 +640,23 @@ interface SurfaceRowsPayload {
   context: { message_id?: string; channel_id?: string; url?: string; src?: string; message?: unknown };
 }
 
+// A plugin's `pressed` listeners on one target all hear each of its presses there, so each answers
+// only for the rows it showed last.
+/** A patch's rows as a `menus` surface answers them, noting their ids in `shown`. */
+function answer(shown: Set<string>, rows: Row[]) {
+  const out = rows
+    .filter((r) => r.action || r.sub.length)
+    .map((r) => ({
+      id: r.key,
+      label: r.label,
+      danger: r.danger || undefined,
+      children: r.sub.length ? r.sub.map((c) => ({ id: c.key, label: c.label })) : undefined,
+    }));
+  shown.clear();
+  for (const r of out) shown.add(r.id);
+  return out;
+}
+
 /** The props an image or link menu patch gets, from what the host read off the menu. */
 function surfaceProps(navId: string, ctx: SurfaceRowsPayload["context"]): Record<string, unknown> {
   const url = ctx.src ?? ctx.url;
@@ -597,6 +684,7 @@ function addSurfaceMenuPatch(patch: NavContextMenuPatchCallback, navId: string, 
     return () => {};
   }
   const rowsFor = (ctx: SurfaceRowsPayload["context"]) => runPatch(patch, surfaceProps(navId, ctx), pluginName, () => []);
+  const shown = new Set<string>();
   const removers: Array<() => void> = [];
   try {
     removers.push(
@@ -604,14 +692,7 @@ function addSurfaceMenuPatch(patch: NavContextMenuPatchCallback, navId: string, 
         "menus",
         "rows",
         (payload: SurfaceRowsPayload) =>
-          rowsFor(payload.context ?? {})
-            .filter((r) => r.action || r.sub.length)
-            .map((r) => ({
-              id: r.key,
-              label: r.label,
-              danger: r.danger || undefined,
-              children: r.sub.length ? r.sub.map((c) => ({ id: c.key, label: c.label })) : undefined,
-            })),
+          answer(shown, rowsFor(payload.context ?? {})),
         { target },
       ),
     );
@@ -620,6 +701,7 @@ function addSurfaceMenuPatch(patch: NavContextMenuPatchCallback, navId: string, 
         "menus",
         "pressed",
         (payload: SurfaceRowsPayload) => {
+          if (!shown.has(payload.id ?? "")) return;
           const path = payload.child ? [payload.id ?? "", payload.child] : [payload.id ?? ""];
           press(findRow(rowsFor(payload.context ?? {}), path), pluginName, `That option is not available for this ${target}`);
         },

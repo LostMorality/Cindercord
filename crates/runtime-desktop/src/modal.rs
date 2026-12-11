@@ -1052,6 +1052,8 @@ struct PageFieldState {
    refill: bool,
    /// The value last set, so the first read can tell it from a user edit.
    written: Option<String>,
+   /// The plugin's last `set` count drawn, which refills the box when it moves.
+   set:     u32,
 }
 
 /// Page text boxes by section id, kept while Discord runs.
@@ -1159,6 +1161,7 @@ fn ensure_page_field(
          seen: String::new(),
          refill: true,
          written: None,
+         set: 0,
       });
    }
    Some(entity)
@@ -3523,6 +3526,7 @@ fn build_page_body(
                initial,
                placeholder: "",
                multiline: *multiline,
+               set: 0,
                on_change,
             };
             let block = field_block(window, app, label, description.as_deref(), &field)?;
@@ -3632,6 +3636,7 @@ impl Tree<'_> {
       div
    }
 
+   #[expect(clippy::too_many_lines, reason = "one arm per node kind")]
    fn build(&self, node: &PageNode) -> Option<RawDiv> {
       match &node.kind {
          PageKind::Row { gap, align, wrap } => {
@@ -3692,8 +3697,9 @@ impl Tree<'_> {
             text,
             placeholder,
             multiline,
+            set,
             ..
-         } => self.input(node, text, placeholder, *multiline),
+         } => self.input(node, text, placeholder, *multiline, *set),
          PageKind::Toggle { label, on } => {
             let on_event = Arc::clone(self.on_event);
             let key = node.key;
@@ -4022,6 +4028,7 @@ impl Tree<'_> {
       text: &str,
       placeholder: &str,
       multiline: bool,
+      set: u32,
    ) -> Option<RawDiv> {
       let on_event = Arc::clone(self.on_event);
       let key = node.key;
@@ -4034,6 +4041,7 @@ impl Tree<'_> {
          // A GPUI field keeps its placeholder as a static `SharedString`.
          placeholder: gpui::intern_str(placeholder),
          multiline,
+         set,
          on_change: &on_change,
       };
       // SAFETY: called while the overlay renders on the GPUI main thread,
@@ -4089,6 +4097,8 @@ struct PageFieldSpec<'a> {
    initial:     &'a str,
    placeholder: &'static str,
    multiline:   bool,
+   /// The plugin's `set` count for the box's text.
+   set:         u32,
    on_change:   &'a Arc<dyn Fn(String) + Send + Sync>,
 }
 
@@ -4141,6 +4151,7 @@ unsafe fn page_field(
       initial,
       placeholder,
       multiline,
+      set,
       on_change,
    } = *spec;
    let tf = FIELD_SYM.get()?;
@@ -4149,10 +4160,9 @@ unsafe fn page_field(
    let (entity, refill) = {
       let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
       let field = fields.get_mut(id)?;
-      let refill = field.refill;
-      if refill {
-         field.refill = false;
-      }
+      let refill = field.refill || field.set != set;
+      field.refill = false;
+      field.set = set;
       let entity = field.entity;
       drop(fields);
       (entity, refill)

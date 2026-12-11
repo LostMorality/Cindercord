@@ -46,6 +46,7 @@ use sunbird::plugin::{
    },
 };
 use sunbird_sdk::{
+   SettingsPagesOp,
    Slot,
    Surface,
 };
@@ -517,6 +518,25 @@ fn open_plugin(index: usize) {
    }
 }
 
+/// Has Discord's settings open on Cindercord's Themes tab: at once while they
+/// are open, else the next time they open, which the toast says, as the
+/// toolbox can't open them itself.
+fn manage_themes() {
+   let on_tab = call(
+      Surface::SettingsPages.name(),
+      SettingsPagesOp::Open.name(),
+      r#"{"tab":"themes"}"#,
+   );
+   let opened = match on_tab {
+      Ok(_) => Ok(()),
+      Err(_) => open_settings(),
+   };
+   match opened {
+      Ok(()) => toast("Themes open in User Settings > Cindercord"),
+      Err(err) => toast(&format!("Couldn't open settings: {err}")),
+   }
+}
+
 fn define_settings() {
    settings::define(&[Spec {
       key:         "showPluginMenu".to_owned(),
@@ -584,11 +604,7 @@ impl Plugin for EquicordToolbox {
             }
          },
          (TAG_SEARCH, Event::Input(query) | Event::Submit(query)) => search(&query),
-         (TAG_MANAGE_THEMES, Event::Press) => {
-            if let Err(err) = open_settings() {
-               toast(&format!("Couldn't open settings: {err}"));
-            }
-         },
+         (TAG_MANAGE_THEMES, Event::Press) => manage_themes(),
          (tag, Event::Toggled(on)) if (TAG_THEME..TAG_PLUGIN_SETTINGS).contains(&tag) => {
             flip_theme((tag - TAG_THEME) as usize, on);
          },

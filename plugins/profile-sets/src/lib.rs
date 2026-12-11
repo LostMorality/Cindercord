@@ -426,16 +426,23 @@ async fn save_current(index: Option<usize>) {
          return;
       },
    };
-   let saved = STATE.with_borrow_mut(|state| {
+   let (saved, updated) = STATE.with_borrow_mut(|state| {
       state.presets = load(me);
-      match index.filter(|&index| index < state.presets.len()) {
-         Some(index) => state.presets[index] = preset,
-         None => state.presets.push(preset),
-      }
-      save(me, &state.presets)
+      let updated = match index.filter(|&index| index < state.presets.len()) {
+         Some(index) => {
+            state.presets[index] = preset;
+            true
+         },
+         None => {
+            state.presets.push(preset);
+            false
+         },
+      };
+      (save(me, &state.presets), updated)
    });
    if saved {
-      status(&format!("Saved \"{name}\"."));
+      let done = if updated { "Updated" } else { "Saved" };
+      status(&format!("{done} \"{name}\"."));
       STATE.with_borrow(|state| {
          if let Some(page) = &state.page
             && index.is_none()
@@ -486,7 +493,7 @@ struct ProfileSets;
 #[sunbird_sdk::plugin(
    grants: [discord_write, http],
    description: "Save your profile as presets and switch between them",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cindercord",
    warning: "Loading a preset changes your profile; Nitro-only parts fail without Nitro",
 )]

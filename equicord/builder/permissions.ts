@@ -333,6 +333,10 @@ export function scanPermissions(g: Graph): PermissionScan {
       if (/\.updateSetting\s*\(/.test(src)) startOff(`${where} changes your account settings`);
     }
     if (/addInterceptor\s*\(/.test(src)) need("gateway", `${where} intercepts gateway events`);
+    // Analytics patches (NoTrack) become request blocks (phoenix.discord.onRequest).
+    if (/find\s*:\s*(?:'"AnalyticsTrackingStore"'|["']AnalyticsActionHandlers\.handle["']|["']\.METRICS_V2["'])/.test(src)) {
+      need("discord-write", `${where} blocks analytics`);
+    }
 
     // The host's player reads links and files only for plugins with `http`.
     if (importedNames(src, AUDIO_PLAYER).size) need("http", `${where} plays sounds from links or files`);

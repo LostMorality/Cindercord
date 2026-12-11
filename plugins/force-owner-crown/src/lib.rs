@@ -100,6 +100,8 @@ struct State {
    guilds:      HashMap<u64, Guild>,
    current:     Option<u64>,
    min_members: u64,
+   /// Discord's own crown is forced, so the member list needs no drawn one.
+   native:      bool,
    members:     Option<Decorator>,
    headers:     Option<Decorator>,
    hooks:       Vec<Subscription>,
@@ -254,6 +256,31 @@ fn unavailable(json: &Value) -> bool {
    json.get("unavailable").and_then(|flag| flag.boolean()) == Some(true)
 }
 
+/// Holds Discord's own crown in large servers when `wanted`, and whether it is
+/// held. Discord shows that one in the member list only, so message headers
+/// still get a drawn crown.
+fn hold_native(wanted: bool) -> bool {
+   if !wanted {
+      return HELD.with_borrow(Option::is_some);
+   }
+   if HELD.with_borrow(Option::is_some) {
+      return true;
+   }
+   match take(Tweak::ForceOwnerCrown.name()) {
+      Ok(held) => {
+         HELD.set(Some(held));
+         true
+      },
+      Err(err) => {
+         write(
+            Level::Info,
+            &format!("drawing the crown itself: {}", err.name()),
+         );
+         false
+      },
+   }
+}
+
 struct ForceOwnerCrown;
 
 #[sunbird_sdk::plugin(
@@ -266,24 +293,8 @@ struct ForceOwnerCrown;
 )]
 impl Plugin for ForceOwnerCrown {
    async fn init() -> Result<(), String> {
-      let native = match take(Tweak::ForceOwnerCrown.name()) {
-         Ok(held) => {
-            HELD.set(Some(held));
-            true
-         },
-         Err(err) => {
-            write(
-               Level::Info,
-               &format!("drawing the crown itself: {}", err.name()),
-            );
-            false
-         },
-      };
-      // Discord's own crown shows everywhere it would; drawing one too would
-      // show two.
-      if native {
-         return Ok(());
-      }
+      let options = Options::load();
+      let native = hold_native(options.member_list);
       let all = Filter {
          channel: None,
          guild:   None,
@@ -301,12 +312,12 @@ impl Plugin for ForceOwnerCrown {
             Err(err) => write(Level::Warn, &format!("{event} is not tracked: {err:?}")),
          }
       }
-      let options = Options::load();
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
+         state.native = native;
          state.min_members = min_members(options.min_members);
          state.current = current_place().guild;
-         state.show(Hook::MemberList, options.member_list);
+         state.show(Hook::MemberList, options.member_list && !native);
          state.show(Hook::MessageHeaders, options.message_headers);
       });
       sunbird::plugin::host::defer(Hook::Watch.into(), 0);
@@ -380,12 +391,15 @@ impl Plugin for ForceOwnerCrown {
    }
 
    async fn setting_changed(key: OptionsKey, options: Options) {
-      if HELD.with_borrow(Option::is_some) {
-         return;
-      }
       STATE.with_borrow_mut(|state| {
          match key {
-            OptionsKey::MemberList => state.show(Hook::MemberList, options.member_list),
+            OptionsKey::MemberList => {
+               if !options.member_list {
+                  HELD.set(None);
+               }
+               state.native = hold_native(options.member_list);
+               state.show(Hook::MemberList, options.member_list && !state.native);
+            },
             OptionsKey::MessageHeaders => state.show(Hook::MessageHeaders, options.message_headers),
             OptionsKey::MinMembers => {
                state.min_members = min_members(options.min_members);

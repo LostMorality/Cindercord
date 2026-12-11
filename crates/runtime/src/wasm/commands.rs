@@ -449,7 +449,7 @@ fn named(name: &str) -> Option<(String, Vec<String>)> {
    Some((normalize_name(&command)?, path))
 }
 
-/// Runs the wasm slash command `name` with `input` in `channel`, toasting its
+/// Runs the wasm slash command `name` with `input` in `channel`, showing its
 /// reply or why `input` doesn't fit; `None` when no wasm plugin registered it.
 #[must_use]
 pub fn run(name: &str, input: Input<'_>, channel: Option<u64>) -> Option<CommandOutcome> {
@@ -478,6 +478,7 @@ pub fn run(name: &str, input: Input<'_>, channel: Option<u64>) -> Option<Command
       },
    };
    let place = place(channel);
+   let guild = place.guild;
    let (tx, rx) = mpsc::sync_channel(1);
    session.run(Box::new(move |accessor, instance| {
       Box::pin(async move {
@@ -522,13 +523,31 @@ pub fn run(name: &str, input: Input<'_>, channel: Option<u64>) -> Option<Command
    Some(match rx.recv_timeout(COMMAND_TIMEOUT).ok().flatten() {
       Some(Outcome::Send(text)) if !text.is_empty() => CommandOutcome::Send(text),
       Some(Outcome::Reply(reply)) => {
-         if !reply.is_empty() {
+         if !reply.is_empty() && !reply_locally(&reply, channel, guild) {
             crate::toast(&reply);
          }
          CommandOutcome::Nothing
       },
       Some(Outcome::None | Outcome::Send(_)) | None => CommandOutcome::Nothing,
    })
+}
+
+/// Shows a command's reply in `channel` as an ephemeral bot message, as
+/// Discord's own commands answer. False when there is nowhere to show it.
+fn reply_locally(reply: &str, channel: Option<u64>, guild: Option<u64>) -> bool {
+   let Some(channel) = channel else {
+      return false;
+   };
+   let guild = guild.map(|guild| guild.to_string());
+   let Ok(embeds) = serde_json::value::RawValue::from_string("[]".to_owned()) else {
+      return false;
+   };
+   let options = crate::local::Options {
+      author:   "Phoenix",
+      guild_id: guild.as_deref(),
+      embeds:   &embeds,
+   };
+   crate::local::add(&channel.to_string(), reply, &options).is_some()
 }
 
 fn place(channel: Option<u64>) -> Place {

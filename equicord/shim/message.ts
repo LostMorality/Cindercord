@@ -183,13 +183,13 @@ export function fromContext(ctx: { messageId?: string; channelId?: string | null
 }
 
 /** A made-up message for probing what a menu or popover would show. */
-export function sampleMessage(channelId: string): MessageModel {
+export function sampleMessage(channelId: string, embedded = false): MessageModel {
   return toMessage({
     id: "1000000000000000001",
     channel_id: channelId,
     content: "Sample: 5 km, 10 lbs, 72°F, 3 inches, aGVsbG8gd29ybGQ= https://example.com/page",
     author: { id: "1000000000000000002", username: "sample", discriminator: "0" },
-    embeds: [],
+    embeds: embedded ? [{ type: "link", url: "https://example.com/page", title: "Example" }] : [],
     attachments: [],
     mentions: [],
     timestamp: new Date().toISOString(),

@@ -43,6 +43,7 @@ use sunbird::plugin::{
       Button,
       ButtonStyle,
       Component,
+      Image,
       Input,
       InputStyle,
       Mounted,
@@ -245,6 +246,7 @@ struct Page {
    animation: Option<Node>,
    word:      Option<Node>,
    preview:   Option<Node>,
+   parts:     Vec<Node>,
    status:    Option<Node>,
 }
 
@@ -426,17 +428,35 @@ fn choices(list: &[&str], selected: usize, word: bool) -> Select {
 }
 
 fn preview_text(state: &State) -> String {
-   let emojis = if state.draft.emojis.len() == 3 {
-      state.draft.emojis.iter().map(emoji_text).collect::<Vec<_>>().join(" ")
-   } else {
-      "• • •".to_owned()
-   };
    let animation = ANIMATIONS[state.draft.animation];
-   format!(
-      "{emojis}  {} is {}…  ({animation})",
-      state.name,
-      WORDS[state.draft.word]
-   )
+   format!("{} is {}…  ({animation})", state.name, WORDS[state.draft.word])
+}
+
+/// The preview's emoji, custom ones drawn as their pictures.
+fn preview_parts(state: &State) -> Vec<Component> {
+   if state.draft.emojis.len() != 3 {
+      return vec![text("• • •", TextStyle::Body)];
+   }
+   state
+      .draft
+      .emojis
+      .iter()
+      .map(|emoji| {
+         match emoji {
+            Emoji::Custom(id, animated) => {
+               Component::Image(Image {
+                  url:    format!(
+                     "https://cdn.discordapp.com/emojis/{id}.{}?size=48",
+                     if *animated { "gif" } else { "webp" }
+                  ),
+                  width:  22,
+                  height: 22,
+               })
+            },
+            Emoji::Unicode(name) => text(name, TextStyle::Body),
+         }
+      })
+      .collect()
 }
 
 fn set_status(value: &str) {
@@ -448,12 +468,23 @@ fn set_status(value: &str) {
 }
 
 fn redraw() {
-   STATE.with_borrow(|state| {
-      let Some(page) = &state.page else {
+   STATE.with_borrow_mut(|state| {
+      let mut components = preview_parts(state);
+      components.push(text(&preview_text(state), TextStyle::Body));
+      let Some(page) = state.page.as_mut() else {
          return;
       };
-      if let Some(node) = &page.preview {
-         let _ = node.update(&text(&preview_text(state), TextStyle::Body));
+      let Some(row) = &page.preview else {
+         return;
+      };
+      for part in page.parts.drain(..) {
+         row.remove(&part);
+      }
+      for component in &components {
+         if let Ok(part) = Node::create(TAG_PAGE, component) {
+            row.insert(&part, None);
+            page.parts.push(part);
+         }
       }
    });
 }
@@ -506,7 +537,7 @@ async fn open() -> Result<(), String> {
          None,
       );
    }
-   let preview = Node::create(TAG_PAGE, &text("", TextStyle::Body)).map_err(ui)?;
+   let preview = Node::create(TAG_PAGE, &Component::Row(stack(Space::Sm, Align::Center))).map_err(ui)?;
    root.insert(&preview, None);
    root.insert(
       &Node::create(TAG_PAGE, &text(
@@ -566,6 +597,7 @@ async fn open() -> Result<(), String> {
          animation: Some(animation),
          word: Some(word),
          preview: Some(preview),
+         parts: Vec::new(),
          status: Some(status),
       });
    });

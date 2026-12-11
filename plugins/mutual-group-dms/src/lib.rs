@@ -68,6 +68,13 @@ const OPEN_BASE: u32 = 1000;
 const GROUP_DM: u64 = 3;
 const ICON_PX: u32 = 40;
 
+/// What a profile shows: bots get nothing, like the original.
+#[derive(Clone, Copy)]
+enum Count {
+   Bot,
+   Groups(usize),
+}
+
 struct Group {
    id:           u64,
    name:         String,
@@ -90,7 +97,7 @@ thread_local! {
    /// The `profile` surface's buttons and pressed hooks, where the host has them.
    static PROFILE_HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    /// Mutual group counts by user, `None` while one is being counted.
-   static COUNTS: RefCell<HashMap<u64, Option<usize>>> = RefCell::new(HashMap::new());
+   static COUNTS: RefCell<HashMap<u64, Option<Count>>> = RefCell::new(HashMap::new());
 }
 
 fn text_cell(rows: &Rows, row: usize, column: usize) -> Option<String> {
@@ -167,6 +174,19 @@ fn recipient_ids(channel: &Value) -> Vec<u64> {
       .iter()
       .filter_map(|user| user.get("id")?.unsigned())
       .collect()
+}
+
+async fn is_bot(user: u64) -> Result<bool, String> {
+   let rows = sql(
+      "SELECT CAST(v AS TEXT) FROM users WHERE k = ? LIMIT 1".to_owned(),
+      vec![format!("{user:020}")],
+   )
+   .await?;
+   Ok(json_rows(&rows)
+      .first()
+      .and_then(|user| user.get("bot"))
+      .and_then(|bot| bot.boolean())
+      .unwrap_or(false))
 }
 
 /// Group DMs that `user` is in, newest activity first.
@@ -319,6 +339,10 @@ async fn build(user: u64) -> Result<(Node, String, Vec<u64>), String> {
       root.insert(&text("This is you".to_owned(), TextStyle::Muted)?, None);
       return Ok((root, "Mutual Groups".to_owned(), Vec::new()));
    }
+   if is_bot(user).await.unwrap_or(false) {
+      root.insert(&text("Bots aren't in group chats".to_owned(), TextStyle::Muted)?, None);
+      return Ok((root, "Mutual Groups".to_owned(), Vec::new()));
+   }
    let groups = fill(&root, user, mutual_groups(user).await)?;
    Ok((root, count_text(groups.len()), groups))
 }
@@ -384,6 +408,25 @@ fn profile_buttons(payload: &str) -> Option<String> {
    if current_user() == Some(user) {
       return None;
    }
+   let count = known(user);
+   if matches!(count, Some(Count::Bot)) {
+      return None;
+   }
+   let label = match count {
+      Some(Count::Groups(count)) => count_text(count),
+      _ => "Mutual Groups".to_owned(),
+   };
+   Some(
+      vec![ProfileButton {
+         id: BUTTON.to_owned(),
+         label,
+      }]
+      .to_json(),
+   )
+}
+
+/// `user`'s count, `None` while unknown, which asks for it.
+fn known(user: u64) -> Option<Count> {
    let count = COUNTS.with_borrow_mut(|counts| {
       match counts.get(&user) {
          Some(count) => Some(*count),
@@ -399,21 +442,19 @@ fn profile_buttons(payload: &str) -> Option<String> {
    if count.is_none() {
       defer(COUNT, user);
    }
-   let label = count.flatten().map_or_else(|| "Mutual Groups".to_owned(), count_text);
-   Some(
-      vec![ProfileButton {
-         id: BUTTON.to_owned(),
-         label,
-      }]
-      .to_json(),
-   )
+   count.flatten()
 }
 
 /// Counts `user`'s mutual groups for the profile button, then redraws it.
 async fn count(user: u64) {
-   match mutual_groups(user).await {
-      Ok(groups) => {
-         COUNTS.with_borrow_mut(|counts| counts.insert(user, Some(groups.len())));
+   let counted = match is_bot(user).await {
+      Ok(true) => Ok(Count::Bot),
+      Ok(false) => mutual_groups(user).await.map(|groups| Count::Groups(groups.len())),
+      Err(err) => Err(err),
+   };
+   match counted {
+      Ok(count) => {
+         COUNTS.with_borrow_mut(|counts| counts.insert(user, Some(count)));
          let _ = call(
             Surface::Profile.name(),
             ProfileOp::Refresh.name(),
@@ -493,7 +534,10 @@ impl Plugin for MutualGroupDms {
    }
 
    fn menu_action_visible(tag: u32, target: MenuTarget, id: u64) -> bool {
-      tag == MENU && matches!(target, MenuTarget::User) && current_user() != Some(id)
+      tag == MENU
+         && matches!(target, MenuTarget::User)
+         && current_user() != Some(id)
+         && !matches!(known(id), Some(Count::Bot))
    }
 
    async fn menu_action(tag: u32, _child: Option<u32>, target: MenuTarget, id: u64) {

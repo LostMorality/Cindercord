@@ -127,6 +127,7 @@ export function definePlugin(def: PluginDef): PluginDef {
     return def;
   }
   running = true;
+  blockAnalytics(def);
 
   // Equicord plugins that declare slash commands list them on the def; register each.
   // Static import; the runtime<->commands cycle is safe because both bindings are used only
@@ -164,6 +165,62 @@ export function definePlugin(def: PluginDef): PluginDef {
   // (notifiers, loggers) do all their work there.
   subscribeFlux(def);
   return def;
+}
+
+// NoTrack's webpack patches, as request blocks: the AnalyticsTrackingStore patches stop POST
+// /science (all of it, or all but the events isBadgeEvent keeps) and the METRICS_V2 one stops
+// POST /metrics/v2. Each patch's predicate is checked per request, so a settings change applies
+// without a restart. Answering 204 instead of dropping keeps the client from queueing a retry.
+interface WebPatch {
+  find?: unknown;
+  predicate?: () => boolean;
+}
+function blockAnalytics(def: PluginDef) {
+  const patches = Array.isArray(def.patches) ? (def.patches as WebPatch[]) : [];
+  const live = (find: string) => {
+    const patch = patches.find((p) => p && p.find === find);
+    if (!patch) return undefined;
+    return () => {
+      try {
+        return typeof patch.predicate !== "function" || patch.predicate.call(def) !== false;
+      } catch {
+        return false;
+      }
+    };
+  };
+  const all = live("AnalyticsActionHandlers.handle");
+  const badges = live('"AnalyticsTrackingStore"');
+  const metrics = live(".METRICS_V2");
+  if (!all && !badges && !metrics) return;
+  const onRequest = (phoenix.discord as { onRequest?: Phoenix.Discord["onRequest"] } | undefined)?.onRequest;
+  if (typeof onRequest !== "function") {
+    phoenix.log.warn(`[${def.name}] analytics stay on: this plugin needs discord-write`);
+    return;
+  }
+  const done = { response: { status: 204 } };
+  if (all || badges) {
+    const isBadgeEvent = def.isBadgeEvent as ((type: unknown, properties: unknown) => boolean) | undefined;
+    const remove = onRequest({ method: "POST", pathPrefix: "/science" }, (req) => {
+      if (all?.()) return done;
+      if (!badges?.()) return undefined;
+      const body = req.json<{ events?: Array<{ type?: unknown; properties?: unknown }> }>();
+      if (!body || !Array.isArray(body.events) || typeof isBadgeEvent !== "function") return done;
+      const events = body.events.filter((e) => {
+        try {
+          return !!e && isBadgeEvent.call(def, e.type, e.properties);
+        } catch {
+          return false;
+        }
+      });
+      if (!events.length) return done;
+      return events.length === body.events.length ? undefined : { body: { ...body, events } };
+    });
+    onCleanup(remove);
+  }
+  if (metrics) {
+    const remove = onRequest({ method: "POST", pathPrefix: "/metrics/v2" }, () => (metrics() ? done : undefined));
+    onCleanup(remove);
+  }
 }
 
 // The UI parts of a definition, as Equicord's PluginManager.startPlugin adds them.

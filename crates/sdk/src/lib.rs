@@ -397,7 +397,7 @@ names! {
       Buttons = "buttons",
       /// Filter: payload `{user, guild?}`, answer `[{id, label, danger?}]`.
       OverflowRows = "overflow-rows",
-      /// Filter: payload `{user, guild?}`, answer `[{icon, tooltip?}]`.
+      /// Filter: payload `{user, guild?}`, answer `[{icon, tooltip?, color?}]`, `color` as 0xRRGGBB.
       NicknameIcons = "nickname-icons",
       /// Filter: payload `{user, badge, tooltip}`, answer `{tooltip}`.
       BadgeTooltip = "badge-tooltip",
@@ -421,6 +421,8 @@ names! {
       Rows = "rows",
       /// Event: payload `{target, id, child?, context}`.
       Pressed = "pressed",
+      /// Filter: payload `{url}` for a web link Discord is about to open, answer `{url}` with an app link to open instead (options: `null`).
+      OpenLink = "open-link",
    }
 }
 
@@ -573,7 +575,8 @@ names! {
       AddHeaderButton = "add-header-button",
       /// Args `{id}`, answers `null`.
       RemoveHeaderButton = "remove-header-button",
-      /// Args `{page?}`, answers `null`.
+      /// Args `{page?, tab?}`, answers `null`. `tab` is one of Cindercord's
+      /// own tabs (`"themes"`, `"plugins"`, ...).
       Open = "open",
    }
 }

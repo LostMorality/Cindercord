@@ -11,6 +11,10 @@ use std::{
    },
    fmt::Write as _,
    path::Path,
+   sync::atomic::{
+      AtomicBool,
+      Ordering,
+   },
 };
 
 use crate::store::{
@@ -1103,26 +1107,67 @@ impl Clock {
    }
 }
 
+/// Set while the `floor-relative-time` tweak is held, so relative timestamps
+/// drawn here round down like Discord's own.
+pub static FLOOR_RELATIVE: AtomicBool = AtomicBool::new(false);
+
 fn relative(secs: i64, now: i64) -> String {
    const DAY: u64 = 86_400;
    let delta = secs.saturating_sub(now);
    let span = delta.unsigned_abs();
-   let round = |unit: u64| span.saturating_add(unit / 2) / unit;
-   // moment.js's wording and thresholds, which Discord's timestamps use.
-   let text = match span {
-      0..45 => "a few seconds".to_owned(),
-      45..90 => "a minute".to_owned(),
-      90..2_700 => format!("{} minutes", round(60)),
-      2_700..5_400 => "an hour".to_owned(),
-      5_400..79_200 => format!("{} hours", round(3_600)),
-      79_200..129_600 => "a day".to_owned(),
-      129_600..2_246_400 => format!("{} days", round(DAY)),
-      2_246_400..3_888_000 => "a month".to_owned(),
-      3_888_000..27_648_000 => format!("{} months", round(30 * DAY)),
-      27_648_000..47_347_200 => "a year".to_owned(),
-      _ => format!("{} years", round(365 * DAY)),
+   let text = if FLOOR_RELATIVE.load(Ordering::Relaxed) {
+      floored(span)
+   } else {
+      let round = |unit: u64| span.saturating_add(unit / 2) / unit;
+      // moment.js's wording and thresholds, which Discord's timestamps use.
+      match span {
+         0..45 => "a few seconds".to_owned(),
+         45..90 => "a minute".to_owned(),
+         90..2_700 => format!("{} minutes", round(60)),
+         2_700..5_400 => "an hour".to_owned(),
+         5_400..79_200 => format!("{} hours", round(3_600)),
+         79_200..129_600 => "a day".to_owned(),
+         129_600..2_246_400 => format!("{} days", round(DAY)),
+         2_246_400..3_888_000 => "a month".to_owned(),
+         3_888_000..27_648_000 => format!("{} months", round(30 * DAY)),
+         27_648_000..47_347_200 => "a year".to_owned(),
+         _ => format!("{} years", round(365 * DAY)),
+      }
    };
    if delta >= 0 { format!("in {text}") } else { format!("{text} ago") }
+}
+
+/// moment.js's wording with `relativeTimeRounding(Math.floor)`.
+fn floored(span: u64) -> String {
+   const DAY: u64 = 86_400;
+   let (minutes, hours, days) = (span / 60, span / 3_600, span / DAY);
+   // moment's month and year lengths: 146,097 days are 4,800 months.
+   let wide = u128::from(span);
+   let months = wide * 4_800 / (146_097 * u128::from(DAY));
+   let years = wide * 400 / (146_097 * u128::from(DAY));
+   if span < 45 {
+      "a few seconds".to_owned()
+   } else if minutes <= 1 {
+      "a minute".to_owned()
+   } else if minutes < 45 {
+      format!("{minutes} minutes")
+   } else if hours <= 1 {
+      "an hour".to_owned()
+   } else if hours < 22 {
+      format!("{hours} hours")
+   } else if days <= 1 {
+      "a day".to_owned()
+   } else if days < 26 {
+      format!("{days} days")
+   } else if months <= 1 {
+      "a month".to_owned()
+   } else if months < 11 {
+      format!("{months} months")
+   } else if years <= 1 {
+      "a year".to_owned()
+   } else {
+      format!("{years} years")
+   }
 }
 
 /// Seconds east of UTC in the local time zone at `secs`, 0 where unknown.
@@ -1493,6 +1538,19 @@ mod tests {
       assert!(hour12_locale("C"));
       assert!(!hour12_locale("en_GB.UTF-8"));
       assert!(!hour12_locale("de_DE@euro"));
+   }
+
+   #[test]
+   fn floored_relative() {
+      const DAY: u64 = 86_400;
+      assert_eq!(floored(DAY * 584), "a year");
+      assert_eq!(floored(DAY * 949), "2 years");
+      assert_eq!(floored(9_360), "2 hours");
+      assert_eq!(floored(DAY * 2774), "7 years");
+      assert_eq!(floored(100), "a minute");
+      assert_eq!(floored(DAY * 45), "a month");
+      assert_eq!(floored(DAY * 332), "10 months");
+      assert_eq!(floored(DAY * 730), "a year");
    }
 
    #[test]

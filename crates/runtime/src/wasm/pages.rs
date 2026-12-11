@@ -86,6 +86,8 @@ pub struct NodeData {
    /// What the user typed into an input or picked in a select, which
    /// replaces the plugin's text or pick until the plugin sets it again.
    pub(crate) typed:     Option<String>,
+   /// How many times the plugin set the node's text or pick.
+   pub(crate) set:       u32,
    pub(crate) highlight: bool,
 }
 
@@ -102,6 +104,7 @@ impl NodeData {
          mounted: None,
          page: None,
          typed: None,
+         set: 0,
          highlight: false,
       }))
    }
@@ -296,6 +299,7 @@ fn kind(data: &NodeData, component: &ui::Component) -> PageKind {
             placeholder: input.placeholder.clone(),
             search:      input.style == ui::InputStyle::Search,
             multiline:   input.multiline,
+            set:         data.set,
          }
       },
       ui::Component::Scroll(scroll) => {

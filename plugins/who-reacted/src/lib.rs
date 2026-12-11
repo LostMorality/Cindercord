@@ -258,8 +258,13 @@ async fn on_reaction(payload: &Payload) {
    }) else {
       return;
    };
-   let message = match get(format!("/channels/{channel}/messages/{id}")).await {
-      Ok(response) if response.status == 200 => Value::parse(&response.body),
+   let message = match get(format!("/channels/{channel}/messages?limit=1&around={id}")).await {
+      Ok(response) if response.status == 200 => Value::parse(&response.body).and_then(|list| {
+         list
+            .items()
+            .into_iter()
+            .find(|found| found.get("id").and_then(|found| found.unsigned()) == Some(id))
+      }),
       Ok(response) => {
          write(Level::Warn, &format!("re-reading {id}: HTTP {}", response.status));
          None

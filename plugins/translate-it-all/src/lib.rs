@@ -92,6 +92,8 @@ const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 96 960 
 
 /// The search result menu row's id.
 const SEARCH_ROW: &str = "translate";
+/// Ahead of other plugins' rows, the nearest the host places a row to Copy Text.
+const TRANSLATE_PRIORITY: i32 = -100;
 
 const LANGUAGES: &[(&str, &str)] = &[
    ("auto", "Detect language"),
@@ -1358,17 +1360,17 @@ impl Plugin for TranslateItAll {
          Err(_) => decorate(Hook::Notes.into(), Decoration::MessageContent.name(), 0)?,
       };
       DECORATOR.set(Some(decorator));
-      let action = |label: &str| {
+      let action = |label: &str, priority| {
          MessageAction {
             row:         row(label),
-            priority:    0,
+            priority,
             conditional: true,
             children:    Vec::new(),
          }
       };
       ACTIONS.set(vec![
-         add_message_action(Hook::Translate.into(), &action("Translate"))?,
-         add_message_action(Hook::Hide.into(), &action("Hide translation"))?,
+         add_message_action(Hook::Translate.into(), &action("Translate", TRANSLATE_PRIORITY))?,
+         add_message_action(Hook::Hide.into(), &action("Hide translation", TRANSLATE_PRIORITY + 1))?,
       ]);
       match add_hover_button(Hook::Hover.into(), &HoverButton {
          row:         Choice {

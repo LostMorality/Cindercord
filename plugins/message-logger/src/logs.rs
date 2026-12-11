@@ -217,12 +217,23 @@ fn matches(row: &Row, query: &str) -> bool {
    })
 }
 
+/// A delete of a message that was never cached: kept only so desktop can mark the row, with
+/// nothing worth listing.
+fn placeholder(entry: &Entry) -> bool {
+   entry.author.is_none()
+      && entry.message.is_none()
+      && entry.content.is_empty()
+      && entry.attachments.is_empty()
+      && entry.changes.is_empty()
+}
+
 fn collect(tab: Option<Tab>, query: &str, newest: bool) -> Vec<Row> {
    let (seen, account) = STATE.with_borrow(|state| {
       let seen: Vec<(u64, Entry)> = state
          .seen
          .iter()
          .filter(|(_, entry)| entry.deleted_at.is_some() || !entry.changes.is_empty())
+         .filter(|(_, entry)| !placeholder(entry))
          .map(|(id, entry)| (*id, entry.clone()))
          .collect();
       (seen, state.account)

@@ -59,6 +59,8 @@ const COMPLETED_WITHIN_MS: u64 = 5_000;
 const NO_SOUND: &str = "none";
 
 const HIDE: &str = "hide";
+const TAG_CLAIMED: u32 = 1;
+const CLAIMED_PATH: &str = "/quests/@me/claimed";
 /// The setting before the alerts were split, read when a split switch was never set.
 const LEGACY_NOTIFY: &str = "notify";
 
@@ -187,7 +189,7 @@ struct Known {
 }
 
 thread_local! {
-   static HOOK: RefCell<Option<Interceptor>> = const { RefCell::new(None) };
+   static HOOKS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
    static STATUS: RefCell<Option<Subscription>> = const { RefCell::new(None) };
    /// The preview playing from the settings page: its alert and the audio surface's id.
    static PREVIEW: Cell<Option<(Alert, u64)>> = const { Cell::new(None) };
@@ -615,7 +617,7 @@ struct Questify;
 #[sunbird_sdk::plugin(
    grants: [discord_write, gateway, surfaces],
    description: "Notifies you of finished and new quests with alert sounds, and hides the ones you don't want",
-   version: "0.2.0",
+   version: "0.2.1",
    author: "Glitxh, based on Equicord's Questify by Etorix",
 )]
 impl Plugin for Questify {
@@ -628,7 +630,14 @@ impl Plugin for Questify {
             suffix: Some("/@me".to_owned()),
          }),
       });
-      HOOK.set(Some(hook));
+      let claimed = intercept_responses(TAG_CLAIMED, &Route {
+         method:   Some(Method::Get),
+         endpoint: Endpoint::Path(Pattern {
+            prefix: CLAIMED_PATH.to_owned(),
+            suffix: Some("/claimed".to_owned()),
+         }),
+      });
+      HOOKS.set(vec![hook, claimed]);
       let all = Filter {
          channel: None,
          guild:   None,
@@ -663,7 +672,7 @@ impl Plugin for Questify {
    }
 
    async fn discord_rewrite_response(
-      _tag: u32,
+      tag: u32,
       _request: Request,
       status: u16,
       body: &Body,
@@ -672,6 +681,21 @@ impl Plugin for Questify {
          return None;
       }
       let json = body.json()?;
+      if tag == TAG_CLAIMED {
+         if hide() == Hide::None {
+            return None;
+         }
+         if json.get("quests").is_some() {
+            json.set("quests", "[]");
+            return None;
+         }
+         return (json.kind() == JsonKind::Array).then(|| {
+            Response {
+               status,
+               body: "[]".to_owned(),
+            }
+         });
+      }
       let quests = json.get("quests")?.items();
       let excluded = json.get("excluded_quests").map(|list| list.items());
       if let Some(me) = current_user() {

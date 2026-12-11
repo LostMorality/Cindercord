@@ -47,6 +47,10 @@ use sunbird::plugin::{
       intercept,
    },
    storage,
+   stores::{
+      Cell,
+      sql,
+   },
    surfaces::{
       Listener,
       listen,
@@ -438,6 +442,31 @@ impl State {
       entry.shown.then(|| entry.name.clone())
    }
 
+   /// Records a channel the cache already held when the plugin started, so a
+   /// plugin turned on after READY still cleans it. `key` is the cache's
+   /// `guild:channel` key, both padded.
+   fn seed(&mut self, key: &str, raw: &str) {
+      let mut parts = key.split(':').map(|part| part.trim_start_matches('0').parse::<u64>().ok());
+      let guild = parts.next().flatten().filter(|&guild| guild != 0);
+      let Some(Some(id)) = parts.next() else {
+         return;
+      };
+      if self.channels.contains_key(&id) {
+         return;
+      }
+      let Some(channel) = Value::parse(raw) else {
+         return;
+      };
+      if channel.get("id").is_none() && !channel.set("id", &quote(&id.to_string())) {
+         return;
+      }
+      self.visit(&channel, guild);
+      if let Some(entry) = self.channels.get_mut(&id) {
+         entry.shown = false;
+      }
+      self.refresh(id);
+   }
+
    fn refresh_all(&mut self) {
       let ids: Vec<u64> = self.channels.keys().copied().collect();
       for id in ids {
@@ -448,6 +477,28 @@ impl State {
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
+}
+
+async fn seed_from_cache() {
+   let rows = match sql(
+      "SELECT k, CAST(v AS TEXT) FROM channels".to_owned(),
+      Vec::new(),
+   )
+   .await
+   {
+      Ok(rows) => rows,
+      Err(err) => {
+         write(Level::Info, &format!("cached channels not read: {err}"));
+         return;
+      },
+   };
+   STATE.with_borrow_mut(|state| {
+      for row in &rows.rows {
+         if let [Cell::Text(key), Cell::Text(raw), ..] = row.as_slice() {
+            state.seed(key, raw);
+         }
+      }
+   });
 }
 
 fn quote(text: &str) -> String {
@@ -609,6 +660,7 @@ impl Plugin for CleanChannelName {
          state.actions = actions;
          state.editing = editing;
       });
+      seed_from_cache().await;
       Ok(())
    }
 

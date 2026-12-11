@@ -58,9 +58,15 @@ use sunbird::plugin::{
       Snowflake,
    },
    ui::{
+      Action,
+      Choice,
       Decorator,
+      MenuTarget,
+      MessageAction,
       Piece,
       Rendered,
+      add_menu_action,
+      add_message_action,
       decorate,
       toast,
    },
@@ -168,6 +174,9 @@ enum Hook {
    LogsMore,
    LogsExport,
    LogsClear,
+   ClearMessage,
+   ToggleHighlight,
+   ClearChannel,
 }
 
 const RED: u32 = 0xFFF23F43;
@@ -230,6 +239,8 @@ thread_local! {
    static INTERCEPTORS: RefCell<Vec<sunbird::plugin::discord::Interceptor>> = const { RefCell::new(Vec::new()) };
    static HISTORY: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static DELETED: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
+   static PLAIN: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
 }
 
 struct State {
@@ -575,7 +586,8 @@ fn ensure_account() {
 }
 
 fn clock(at: u64) -> String {
-   let secs = at / 1000;
+   let offset = i64::from(sunbird::plugin::host::local_offset(at).unwrap_or(0));
+   let secs = u64::try_from(i64::try_from(at / 1000).unwrap_or(i64::MAX / 2) + offset).unwrap_or(0);
    let hour = (secs / 3600) % 24;
    let minute = (secs / 60) % 60;
    format!("{hour:02}:{minute:02}")
@@ -652,6 +664,77 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
       });
    }
    true
+}
+
+fn redraw(id: u64) {
+   HISTORY.with_borrow(|decorator| {
+      if let Some(decorator) = decorator.as_ref() {
+         decorator.invalidate(Some(id));
+      }
+   });
+   DELETED.with_borrow(|decorator| {
+      if let Some(decorator) = decorator.as_ref() {
+         decorator.invalidate(Some(id));
+      }
+   });
+}
+
+/// Forgets the history of `ids`. Kept deleted messages leave the chat too, through a delete
+/// Discord's handler gets directly.
+fn clear_history(ids: &[u64]) {
+   let removed = STATE.with_borrow_mut(|state| {
+      ids.iter()
+         .filter_map(|id| state.seen.remove(id).map(|entry| (*id, entry)))
+         .collect::<Vec<_>>()
+   });
+   for (id, entry) in &removed {
+      PLAIN.with_borrow_mut(|plain| plain.remove(id));
+      redraw(*id);
+      if entry.deleted_at.is_none() {
+         continue;
+      }
+      let Some(channel) = entry.channel else {
+         continue;
+      };
+      let guild = entry
+         .guild
+         .map_or_else(String::new, |guild| format!(",\"guild_id\":\"{guild}\""));
+      let payload = format!("{{\"id\":\"{id}\",\"channel_id\":\"{channel}\"{guild}}}");
+      if enqueue(Event::MessageDelete.name(), &payload).is_err() {
+         write(Level::Warn, "Could not remove a deleted message");
+      }
+   }
+   if !removed.is_empty() {
+      save();
+   }
+}
+
+fn history_of(id: u64) -> Option<Entry> {
+   STATE.with_borrow(|state| state.seen.get(&id).filter(|entry| has_history(entry)).cloned())
+}
+
+fn channel_history(channel: u64) -> Vec<u64> {
+   STATE.with_borrow(|state| {
+      state
+         .seen
+         .iter()
+         .filter(|(_, entry)| entry.channel == Some(channel) && has_history(entry))
+         .map(|(id, _)| *id)
+         .collect()
+   })
+}
+
+fn menu_row(label: &str, danger: bool) -> MessageAction {
+   MessageAction {
+      row:         Choice {
+         label: label.to_owned(),
+         icon: None,
+         danger,
+      },
+      priority:    0,
+      conditional: true,
+      children:    Vec::new(),
+   }
 }
 
 fn clear_saved() {
@@ -829,6 +912,26 @@ impl Plugin for MessageLogger {
       });
       INTERCEPTORS.set(vec![messages_get, delete_confirm]);
       HOOKS.set(hooks);
+
+      let mut actions = Vec::new();
+      for (tag, label, danger) in [
+         (Hook::ToggleHighlight, "Toggle Highlight", false),
+         (Hook::ClearMessage, "Clear Message History", true),
+      ] {
+         match add_message_action(tag.into(), &menu_row(label, danger)) {
+            Ok(action) => actions.push(action),
+            Err(err) => write(Level::Info, &format!("no message menu row: {}", err.name())),
+         }
+      }
+      match add_menu_action(
+         Hook::ClearChannel.into(),
+         MenuTarget::Channel,
+         &menu_row("Clear Message Log", true),
+      ) {
+         Ok(action) => actions.push(action),
+         Err(err) => write(Level::Info, &format!("no channel menu row: {}", err.name())),
+      }
+      ACTIONS.set(actions);
 
       define_settings();
       read_account();
@@ -1052,10 +1155,11 @@ impl Plugin for MessageLogger {
                return None;
             }
             let text = history_text(&entry);
+            let plain = PLAIN.with_borrow(|plain| plain.contains(&id));
             Some(Rendered {
                pieces: vec![Piece {
                   text,
-                  color: if entry.deleted_at.is_some() {
+                  color: if entry.deleted_at.is_some() && !plain {
                      Some(RED)
                   } else {
                      None
@@ -1067,6 +1171,9 @@ impl Plugin for MessageLogger {
          },
          Hook::Deleted => {
             let at = entry.deleted_at?;
+            if PLAIN.with_borrow(|plain| plain.contains(&id)) {
+               return None;
+            }
             Some(Rendered {
                pieces: vec![Piece {
                   text:  format!("Deleted · {}", clock(at)),
@@ -1226,6 +1333,45 @@ impl Plugin for MessageLogger {
 
    async fn ui_event(tag: Hook, event: ui_handler::Event, _place: Place) {
       logs::event(tag, event).await;
+   }
+
+   fn action_visible(tag: Hook, message: &Message) -> bool {
+      let Some(entry) = message.id().and_then(history_of) else {
+         return false;
+      };
+      match tag {
+         Hook::ToggleHighlight => entry.deleted_at.is_some(),
+         Hook::ClearMessage => true,
+         _ => false,
+      }
+   }
+
+   async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
+      let Some(id) = message.id() else {
+         return;
+      };
+      match tag {
+         Hook::ToggleHighlight => {
+            PLAIN.with_borrow_mut(|plain| {
+               if !plain.remove(&id) {
+                  plain.insert(id);
+               }
+            });
+            redraw(id);
+         },
+         Hook::ClearMessage => clear_history(&[id]),
+         _ => {},
+      }
+   }
+
+   fn menu_action_visible(tag: Hook, _target: MenuTarget, id: u64) -> bool {
+      tag == Hook::ClearChannel && !channel_history(id).is_empty()
+   }
+
+   async fn menu_action(tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
+      if tag == Hook::ClearChannel {
+         clear_history(&channel_history(id));
+      }
    }
 }
 

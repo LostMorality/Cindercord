@@ -198,28 +198,28 @@ fn own_name(name: &str) -> bool {
    name.eq_ignore_ascii_case(env!("CARGO_PKG_NAME"))
 }
 
-/// A card for `plugin`: its switch, name, badge, description and settings
-/// button. `index` numbers the switch and the button.
+/// A card for `plugin`: a head row with its switch, name, badge and settings
+/// button, and the description under it, so a long one wraps instead of
+/// pushing the button away. `index` numbers the switch and the button.
 fn card(
    plugin: &Listed,
    badge: &str,
    index: u32,
    detail: Option<String>,
 ) -> Result<(Node, Option<Node>), UiError> {
-   let card = Node::create(TAG_INERT, &Component::Row(stack(Space::Md, Align::Center)))?;
+   let card = Node::create(
+      TAG_INERT,
+      &Component::Column(stack(Space::Xs, Align::Stretch)),
+   )?;
+   let head = Node::create(TAG_INERT, &Component::Row(stack(Space::Sm, Align::Center)))?;
    let switch = if plugin.supported && !own_name(&plugin.name) {
       let switch = Node::create(TAG_TOGGLE + index, &toggle(plugin.enabled))?;
-      card.insert(&switch, None);
+      head.insert(&switch, None);
       Some(switch)
    } else {
       None
    };
-   let about = Node::create(
-      TAG_INERT,
-      &Component::Column(stack(Space::Xs, Align::Start)),
-   )?;
-   let head = Node::create(TAG_INERT, &Component::Row(stack(Space::Sm, Align::Center)))?;
-   head.insert(&text(plugin.title.clone(), TextStyle::Label)?, None);
+   head.insert(&text(display_name(plugin), TextStyle::Label)?, None);
    head.insert(
       &Node::create_badge(TAG_INERT, &Badge {
          text:  badge.to_owned(),
@@ -227,36 +227,47 @@ fn card(
       })?,
       None,
    );
-   about.insert(&head, None);
+   if plugin.has_settings {
+      head.insert(
+         &button(TAG_SETTINGS + index, "Settings", ButtonStyle::Secondary)?,
+         None,
+      );
+   }
+   card.insert(&head, None);
    if !plugin.description.is_empty() {
-      about.insert(&text(plugin.description.clone(), TextStyle::Muted)?, None);
+      card.insert(&text(plugin.description.clone(), TextStyle::Muted)?, None);
    }
    if let Some(detail) = detail {
-      about.insert(&text(detail, TextStyle::Muted)?, None);
+      card.insert(&text(detail, TextStyle::Muted)?, None);
    }
    if !plugin.supported {
-      about.insert(
+      card.insert(
          &text("Not available in this build", TextStyle::Muted)?,
          None,
       );
    }
-   card.insert(&about, None);
-   if plugin.has_settings {
-      card.insert(
-         &Node::create(
-            TAG_SETTINGS + index,
-            &Component::Button(Button {
-               label:    "Settings".to_owned(),
-               icon:     None,
-               style:    ButtonStyle::Secondary,
-               active:   false,
-               disabled: false,
-            }),
-         )?,
-         None,
-      );
-   }
    Ok((card, switch))
+}
+
+/// The store's title, or for a plugin without one its id in words, like
+/// "quest-runner" as "Quest Runner".
+fn display_name(plugin: &Listed) -> String {
+   if plugin.title != plugin.name {
+      return plugin.title.clone();
+   }
+   plugin
+      .name
+      .split(['-', '_'])
+      .filter(|word| !word.is_empty())
+      .map(|word| {
+         let mut chars = word.chars();
+         chars
+            .next()
+            .map(|first| first.to_uppercase().chain(chars).collect::<String>())
+            .unwrap_or_default()
+      })
+      .collect::<Vec<_>>()
+      .join(" ")
 }
 
 /// Asks what is new and opens the dialog when anything is.

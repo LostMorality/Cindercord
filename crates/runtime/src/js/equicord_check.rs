@@ -783,6 +783,117 @@ fn a_modal_picker_and_menu_rows_work_like_discord() {
    assert!(rows.iter().any(|r| r["embeds"] == 1 && r["shown"] == true), "{report}");
 }
 
+const FIXTURE_LINK: &str = r#"import definePlugin from "@utils/types";
+import { insertTextIntoChatInputBox } from "@utils/discord";
+import { Menu } from "@webpack/common";
+
+export default definePlugin({
+    name: "Linky",
+    description: "a test plugin",
+    authors: [],
+    contextMenus: {
+        message(children, props) {
+            if (props.itemSrc || !props.itemHref) return;
+            children.push(<Menu.MenuItem id="vc-link" label="Show Embed" action={() => insertTextIntoChatInputBox(props.itemHref)} />);
+        },
+    },
+});
+"#;
+
+/// The build of `FIXTURE_LINK` started on a `phoenix` with a `menus` surface,
+/// asked for its message rows and for its link rows on the second of two links.
+const LINK_RUN: &str = r#"(source) => {
+   const noop = () => {};
+   const out = { copied: [], actions: [], rows: null };
+   const actions = [];
+   const listeners = {};
+   const ui = {
+      copy: (text) => { out.copied.push(text); },
+      toast: noop,
+      choose: async () => -1,
+      addMessageAction: (o) => { actions.push(o); return noop; },
+   };
+   const surfaces = {
+      call: () => null,
+      on: (area, kind, handler, options) => {
+         if (area !== "menus") throw new Error(`${area} ${kind}: not-found-in-this-build`);
+         listeners[`${kind}:${options?.target}`] = handler;
+         return noop;
+      },
+   };
+   const fallback = (target) => new Proxy(target, { get: (t, k) => (k in t ? t[k] : () => noop) });
+   const phoenix = fallback({
+      platform: "windows",
+      log: { info: noop, warn: noop, error: noop, debug: noop },
+      storage: { get: () => undefined, set: noop, delete: noop, keys: () => [] },
+      settings: { define: () => ({}) },
+      onUnload: noop,
+      fail: noop,
+      sleep: async () => {},
+      fetch: async () => { throw new Error("offline"); },
+      on: noop,
+      enqueue: noop,
+      surfaces,
+      messages: fallback({ onSend: () => noop, addLocal: () => "1", runSendHooks: (t) => t }),
+      commands: { register: () => noop, list: () => [] },
+      ui: fallback(ui),
+      discord: fallback({ get: async () => ({ ok: false, status: 0, json: () => null, text: () => "" }) }),
+   });
+   Function("phoenix", source)(phoenix);
+   const message = { id: "9", channel_id: "5", type: 0, flags: 0, content: "https://a.x/ and https://b.x/", author: { id: "3", username: "a", discriminator: "0" }, attachments: [], embeds: [], mentions: [], timestamp: "2026-12-05T12:00:00.000000+00:00" };
+   return () => {
+      const ctx = { channelId: "5", messageId: "9", currentUserId: null, reply: () => "", message };
+      for (const a of actions) out.actions.push({ label: a.label, shown: !!a.visible?.(ctx) });
+      const context = { message_id: "9", channel_id: "5", url: "https://b.x/", message };
+      out.rows = listeners["rows:link"]?.({ target: "link", context }) ?? null;
+      const id = out.rows?.[0]?.id;
+      listeners["pressed:link"]?.({ target: "link", id, context });
+      return JSON.stringify(out);
+   };
+}"#;
+
+#[test]
+fn a_link_row_acts_on_the_link_right_clicked() {
+   let answer = on_build_thread(|| {
+      let (files, read) = fixture_tsx("src/userplugins/linky", FIXTURE_LINK);
+      let request = request("src/userplugins/linky", "Linky", "a test plugin", &files, "fixture");
+      run_build(read, &request, Duration::from_secs(120))
+   })
+   .expect("the build runs");
+   assert_eq!(answer["ok"], true, "{answer}");
+   let source = answer["source"].as_str().expect("a source").to_owned();
+   let report = on_build_thread(move || {
+      let runtime = Runtime::new().expect("runtime");
+      runtime.set_max_stack_size(512 * 1024);
+      let context = Context::full(&runtime).expect("context");
+      let report = context.with(|ctx| {
+         lockdown(&ctx, Vec::new()).catch(&ctx).expect("lockdown");
+         let run = ctx.eval::<Function<'_>, _>(LINK_RUN).catch(&ctx).expect("fake phoenix");
+         let report = run
+            .call::<_, Function<'_>>((source,))
+            .catch(&ctx)
+            .expect("the plugin starts");
+         rquickjs::Persistent::save(&ctx, report)
+      });
+      while runtime.execute_pending_job().unwrap_or(false) {}
+      context.with(|ctx| {
+         report
+            .restore(&ctx)
+            .expect("report")
+            .call::<_, String>(())
+            .catch(&ctx)
+            .expect("report runs")
+      })
+   });
+   let report: serde_json::Value = serde_json::from_str(&report).expect("JSON");
+   // The row waits for a link right click instead of taking the message's
+   // first link, and then acts on that link.
+   let actions = report["actions"].as_array().expect("actions");
+   assert!(actions.iter().all(|a| a["shown"] == false), "{report}");
+   assert_eq!(report["rows"][0]["label"], "Show Embed", "{report}");
+   assert_eq!(report["copied"][0], "https://b.x/", "{report}");
+}
+
 const FIXTURE_LABELS: &str = r#"import { ChatBarButton } from "@api/ChatButtons";
 import { findGroupChildrenByChildId } from "@api/ContextMenu";
 import { definePluginSettings } from "@api/Settings";

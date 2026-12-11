@@ -29,6 +29,8 @@ const MAX_MS: f64 = 8.64e15;
 const QUERY: &str = "query";
 /// Names tried in order, in case another plugin holds the first.
 const NAMES: [&str; 2] = ["time", "timestamp"];
+/// Discord's longest choice name and value.
+const MAX_LABEL: usize = 100;
 
 const MONTHS: [&str; 12] = [
    "January",
@@ -441,6 +443,41 @@ fn parse_query(query: &str) -> Option<Vec<Row>> {
    parse_duration(&query).or_else(|| parse_zoned_time(&query))
 }
 
+/// A picked row's value, `<index> query`, so its time is worked out when the
+/// command runs rather than when the list was built.
+fn picked_row(text: &str) -> Option<String> {
+   let (index, query) = text.strip_prefix('<')?.split_once("> ")?;
+   let index: usize = index.parse().ok()?;
+   parse_query(query)?.get(index).map(Row::mention)
+}
+
+/// `row`'s value as [`picked_row`] reads it, or its mention as is when that
+/// would pass Discord's longest choice value.
+fn picked_value(index: usize, query: &str, row: &Row) -> String {
+   let value = format!("<{index}> {query}");
+   if value.chars().count() > MAX_LABEL {
+      row.mention()
+   } else {
+      value
+   }
+}
+
+/// The list filters its rows by what is typed, so each starts with it.
+fn label(query: &str, row: &Row) -> String {
+   let mut label = match row.note {
+      Some(note) => format!("{query} · {} · {note}", preview(row)),
+      None => format!("{query} · {}", preview(row)),
+   };
+   if label.len() > MAX_LABEL {
+      let mut end = MAX_LABEL;
+      while !label.is_char_boundary(end) {
+         end -= 1;
+      }
+      label.truncate(end);
+   }
+   label
+}
+
 /// A mention typed or picked as is, like `<t:1700000000:R>`.
 fn is_mention(text: &str) -> bool {
    let Some(inner) = text
@@ -519,18 +556,16 @@ impl Plugin for BetterTimeMention {
       _arguments: Vec<Argument>,
       _place: Place,
    ) -> Vec<Suggestion> {
-      parse_query(&typed)
+      let query = typed.trim();
+      parse_query(query)
          .unwrap_or_default()
          .iter()
          .take(25)
-         .map(|row| {
-            let label = match row.note {
-               Some(note) => format!("{} · {note}", preview(row)),
-               None => preview(row),
-            };
+         .enumerate()
+         .map(|(index, row)| {
             Suggestion {
-               label,
-               value: row.mention(),
+               label: label(query, row),
+               value: picked_value(index, query, row),
             }
          })
          .collect()
@@ -540,6 +575,8 @@ impl Plugin for BetterTimeMention {
       let query = query_of(&arguments);
       let mention = if is_mention(&query) {
          query
+      } else if let Some(mention) = picked_row(&query) {
+         mention
       } else {
          match parse_query(&query).and_then(|rows| rows.first().map(Row::mention)) {
             Some(mention) => mention,

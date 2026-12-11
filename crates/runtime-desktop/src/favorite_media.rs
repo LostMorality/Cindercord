@@ -432,7 +432,18 @@ extern "C" fn animated(
       return false;
    }
    // SAFETY: the builder passes a live, initialized URL slice.
-   still_image(unsafe { std::slice::from_raw_parts(url, len) })
+   let url = unsafe { std::slice::from_raw_parts(url, len) };
+   if !still_image(url) {
+      return false;
+   }
+   // A linked image's GIF metadata is Discord's own, built from either URL, so
+   // both are marked ours to keep the GIF badge off it.
+   promote(url);
+   if !proxy.is_null() && proxy_len != 0 && proxy_len <= 64 * 1024 {
+      // SAFETY: as above, for the second URL.
+      promote(unsafe { std::slice::from_raw_parts(proxy, proxy_len) });
+   }
+   true
 }
 
 fn still_image(url: &[u8]) -> bool {

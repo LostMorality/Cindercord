@@ -136,6 +136,15 @@ pub fn delete(channel_id: &str, id: &str) -> bool {
    true
 }
 
+/// Now as a message timestamp, like `2026-11-22T12:30:00.000Z`.
+#[must_use]
+pub fn timestamp_now() -> String {
+   let now = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .unwrap_or_default();
+   iso8601(now.as_secs(), now.subsec_millis())
+}
+
 /// `2026-11-22T12:30:00.000Z` for a Unix time.
 fn iso8601(secs: u64, millis: u32) -> String {
    let days = secs / 86_400;

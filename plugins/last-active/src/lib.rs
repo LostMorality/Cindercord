@@ -205,7 +205,18 @@ impl Plugin for LastActive {
                toast("Channel information not available.");
                return;
             };
-            jump(place.guild, channel, id).await;
+            let guild = match place.guild {
+               Some(guild) => Some(guild),
+               None => match guild_of(channel).await {
+                  Ok(guild) => guild,
+                  Err(err) => {
+                     write(Level::Warn, &format!("looking up channel {channel}: {err}"));
+                     toast("Channel information not available.");
+                     return;
+                  },
+               },
+            };
+            jump(guild, channel, id).await;
          },
       }
    }

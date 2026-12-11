@@ -13,7 +13,7 @@ struct Options {
       key = "keepActivityWhenIdle",
       title = "Keep activity while idle",
       description = "Keep showing what you listen to when you go idle",
-      default = true,
+      default = false,
       tweak = SpotifyKeepActivityWhenIdle
    )]
    keep_activity_when_idle: bool,

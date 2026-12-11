@@ -7,6 +7,10 @@ use sunbird::plugin::{
       Kind,
       Value,
    },
+   settings::{
+      self,
+      Value as SettingValue,
+   },
    types::Place,
    ui::{
       Action,
@@ -25,6 +29,7 @@ use sunbird::plugin::{
       Stack,
       Text,
       TextStyle,
+      Toggle,
       UiError,
       add_menu_action,
       open_dialog,
@@ -35,14 +40,34 @@ use sunbird::plugin::{
 const TAG_MENU: u32 = 0;
 const TAG_DIALOG: u32 = 1;
 const TAG_INERT: u32 = 2;
+const TAG_REVEAL: u32 = 3;
 /// Discord's ids for the two badges that only keep counting while you pay for them.
 const SUBSCRIPTION_BADGES: [u64; 2] = [1, 12];
 const ICON: u32 = 48;
+const TIER_ICON: u32 = 20;
+
+#[derive(sunbird_sdk::Settings)]
+struct Options {
+   #[setting(
+      key = "revealLocked",
+      title = "Reveal locked tiers",
+      description = "Shows the art of locked tiers the way it looks once unlocked",
+      default = false
+   )]
+   reveal_locked: bool,
+}
+
+struct Shown {
+   _mounted: Mounted,
+   root:     Node,
+   column:   Node,
+   badges:   Vec<Badge>,
+}
 
 #[derive(Default)]
 struct State {
    menu:   Option<Action>,
-   dialog: Option<(Mounted, Node)>,
+   dialog: Option<Shown>,
 }
 
 thread_local! {
@@ -184,13 +209,25 @@ fn tier_line(tier: &Tier) -> String {
    line
 }
 
-fn show(list: &[Badge]) -> Result<(), UiError> {
-   let root = Node::create(TAG_DIALOG, &Component::Scroll(Scroll {
-      max_height: Some(600),
-      columns:    1,
-   }))?;
+/// One tier's line, led by its art when it is unlocked or `reveal` is on.
+fn tier_row(tier: &Tier, reveal: bool) -> Result<Node, UiError> {
+   let style = if tier.owned { TextStyle::Body } else { TextStyle::Muted };
+   let line = Node::create(TAG_INERT, &text(tier_line(tier), style))?;
+   let Some(url) = tier.icon.clone().filter(|_| tier.owned || reveal) else {
+      return Ok(line);
+   };
+   let row = Node::create(TAG_INERT, &Component::Row(stack(Space::Xs, Align::Center)))?;
+   row.insert(&Node::create(TAG_INERT, &Component::Image(Image { url, width: TIER_ICON, height: TIER_ICON }))?, None);
+   row.insert(&line, None);
+   Ok(row)
+}
+
+fn badge_list(list: &[Badge], reveal: bool) -> Result<Node, UiError> {
    let column = Node::create(TAG_INERT, &Component::Column(stack(Space::Lg, Align::Stretch)))?;
-   root.insert(&column, None);
+   column.insert(&Node::create(TAG_REVEAL, &Component::Toggle(Toggle {
+      label: "Reveal locked tiers".to_owned(),
+      on:    reveal,
+   }))?, None);
    for badge in list {
       let block = Node::create(TAG_INERT, &Component::Row(stack(Space::Md, Align::Start)))?;
       if let Some(url) = badge.tiers.iter().find(|tier| tier.current).and_then(|tier| tier.icon.clone()).or_else(|| badge.icon.clone()) {
@@ -202,12 +239,38 @@ fn show(list: &[Badge]) -> Result<(), UiError> {
          about.insert(&Node::create(TAG_INERT, &text(format!("Badge {}, no tiers", badge.id), TextStyle::Muted))?, None);
       }
       for tier in &badge.tiers {
-         let style = if tier.owned { TextStyle::Body } else { TextStyle::Muted };
-         about.insert(&Node::create(TAG_INERT, &text(tier_line(tier), style))?, None);
+         about.insert(&tier_row(tier, reveal)?, None);
       }
       block.insert(&about, None);
       column.insert(&block, None);
    }
+   Ok(column)
+}
+
+/// Redraws the open dialog's list after the reveal switch changed.
+fn redraw(reveal: bool) {
+   STATE.with_borrow_mut(|state| {
+      let Some(shown) = state.dialog.as_mut() else {
+         return;
+      };
+      match badge_list(&shown.badges, reveal) {
+         Ok(column) => {
+            shown.root.remove(&shown.column);
+            shown.root.insert(&column, None);
+            shown.column = column;
+         },
+         Err(err) => toast(&format!("Couldn't redraw the badges: {}", err.name())),
+      }
+   });
+}
+
+fn show(list: Vec<Badge>) -> Result<(), UiError> {
+   let root = Node::create(TAG_DIALOG, &Component::Scroll(Scroll {
+      max_height: Some(600),
+      columns:    1,
+   }))?;
+   let column = badge_list(&list, Options::load().reveal_locked)?;
+   root.insert(&column, None);
    let owned = list.iter().filter(|badge| badge.tiers.iter().any(|tier| tier.owned)).count();
    let mounted = open_dialog(
       &Dialog {
@@ -218,7 +281,14 @@ fn show(list: &[Badge]) -> Result<(), UiError> {
       &root,
       None,
    )?;
-   STATE.with_borrow_mut(|state| state.dialog = Some((mounted, root)));
+   STATE.with_borrow_mut(|state| {
+      state.dialog = Some(Shown {
+         _mounted: mounted,
+         root,
+         column,
+         badges: list,
+      });
+   });
    Ok(())
 }
 
@@ -227,6 +297,7 @@ struct BadgeTierViewer;
 #[sunbird_sdk::plugin(
    grants: [discord_read],
    platform: "desktop",
+   settings: Options,
    description: "Adds Badge tiers to the menu on people, showing every tier of their badges, which are unlocked and what the locked ones take",
    version: "0.1.0",
    author: "Cindercord",
@@ -255,7 +326,7 @@ impl Plugin for BadgeTierViewer {
       match badges(id).await {
          Ok(list) if list.is_empty() => toast("No tiered badges to show"),
          Ok(list) => {
-            if let Err(err) = show(&list) {
+            if let Err(err) = show(list) {
                toast(&format!("Couldn't open the badges: {}", err.name()));
             }
          },
@@ -264,8 +335,19 @@ impl Plugin for BadgeTierViewer {
    }
 
    async fn ui_event(tag: u32, event: Event, _place: Place) {
-      if tag == TAG_DIALOG && matches!(event, Event::Dismissed) {
-         STATE.with_borrow_mut(|state| state.dialog = None);
+      match (tag, event) {
+         (TAG_DIALOG, Event::Dismissed) => STATE.with_borrow_mut(|state| state.dialog = None),
+         (TAG_REVEAL, Event::Toggled(on)) => {
+            if !settings::set("revealLocked", &SettingValue::Switch(on)) {
+               toast("Couldn't save the switch");
+            }
+            redraw(on);
+         },
+         _ => {},
       }
+   }
+
+   async fn setting_changed(_key: OptionsKey, options: Options) {
+      redraw(options.reveal_locked);
    }
 }

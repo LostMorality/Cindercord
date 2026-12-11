@@ -210,7 +210,23 @@ export {
   closeAllModals,
 } from "./components";
 export const useStateFromStores = <T>(_stores: unknown[], getter: () => T): T => getter();
-export const moment = stub("moment");
+// moment.relativeTimeRounding(Math.floor) (DontRoundMyTimestamps) maps to the native tweak that
+// rounds Discord's relative times down; any other rounding function puts it back.
+let floorRelease: (() => void) | undefined;
+function relativeTimeRounding(fn?: unknown): unknown {
+  if (fn === undefined) return floorRelease ? Math.floor : Math.round;
+  if (typeof fn !== "function") return false;
+  if (fn === Math.floor) {
+    floorRelease ??= phoenix.ui.floorRelativeTime?.();
+    return floorRelease !== undefined;
+  }
+  floorRelease?.();
+  floorRelease = undefined;
+  return true;
+}
+export const moment = new Proxy(stub("moment") as object, {
+  get: (t, prop, r) => (prop === "relativeTimeRounding" ? relativeTimeRounding : Reflect.get(t, prop, r)),
+});
 export const hljs = stub("hljs");
 export const lodash = stub("lodash");
 export const i18n = { getLocale: () => "en-US", Messages: new Proxy({}, { get: (_t, k) => (typeof k === "string" ? k : undefined) }) } as Record<string, unknown>;

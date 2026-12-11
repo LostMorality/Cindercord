@@ -806,6 +806,27 @@ pub fn apply_file(themes_dir: &Path, file: &str) -> Result<bool, String> {
    Ok(true)
 }
 
+/// Shows a theme file from `themes_dir` over the saved theme, following edits
+/// to it, without touching `themes.json`, so [`restore_persisted`] brings the
+/// saved theme back (used by wasm plugins).
+pub fn show_file(themes_dir: &Path, file: &str) -> Result<(), String> {
+   let (parsed, stamp) = read_theme_file_stamped(themes_dir, file)?;
+   let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+   let parsed = parsed.with_picked(state.config.picked(file));
+   let Some(cached) = CachedSpec::from_spec(&parsed) else {
+      return Err(format!("theme {file} sets no supported tokens"));
+   };
+   let gen_id = commit_generation(&mut state);
+   state.ephemeral_active = true;
+   sync_radius_scale_for_state(&state, Some(&cached));
+   state.active_spec = Some(cached);
+   drop(state);
+   let watch = make_watch(themes_dir.to_owned(), file, false, gen_id, stamp);
+   publish_watch(gen_id, watch);
+   request_apply();
+   Ok(())
+}
+
 /// Drops the saved active theme from `themes.json`, keeping quick CSS, so a
 /// theme a plugin replaced or cleared stays off at the next startup.
 pub fn forget_saved() {

@@ -461,9 +461,14 @@ fn save_learned(engine: &Engine) {
    warn_save("learned words", storage::set(LEARNED_KEY, &learned.to_json()));
 }
 
+/// A text value saved as a JSON string.
+fn saved_text(saved: String) -> Option<String> {
+   Json::parse(&saved).and_then(String::from_json)
+}
+
 /// Undone fixes, one `typed\tfixed\tcount` per line.
 fn load_reverts(engine: &mut Engine) {
-   let Some(saved) = storage::get(REVERTS_KEY) else {
+   let Some(saved) = storage::get(REVERTS_KEY).and_then(saved_text) else {
       return;
    };
    let list = saved
@@ -486,11 +491,11 @@ fn save_reverts(engine: &Engine) {
          Some(format!("{typed}\t{fixed}\t{count}"))
       })
       .collect();
-   warn_save("undone fixes", storage::set(REVERTS_KEY, &text.join("\n")));
+   warn_save("undone fixes", storage::set(REVERTS_KEY, &text.join("\n").to_json()));
 }
 
 fn save_added(added: &[String]) {
-   warn_save("added words", storage::set(ADDED_KEY, &added.join("\n")));
+   warn_save("added words", storage::set(ADDED_KEY, &added.join("\n").to_json()));
 }
 
 fn save_fixed(fixed: u64) {
@@ -728,6 +733,7 @@ impl State {
       if self.dismissed.as_deref() == Some(key.as_str()) {
          return None;
       }
+      self.dismissed = None;
       let view = |slots: Vec<Slot>, primary: usize| View {
          slots,
          primary,
@@ -1249,6 +1255,7 @@ impl Plugin for Autocorrect {
       load_learned(&mut engine);
       load_reverts(&mut engine);
       let added = storage::get(ADDED_KEY)
+         .and_then(saved_text)
          .map(|saved| saved.lines().filter(|word| list_word(word)).map(str::to_owned).collect())
          .unwrap_or_default();
       let mut state = State {

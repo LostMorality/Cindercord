@@ -301,8 +301,8 @@ struct OpenInApp;
 #[sunbird_sdk::plugin(
    settings: Options,
    grants: [apps, surfaces],
-   description: "Opens Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat (VRCX) and Telegram links in their apps, from the link's right-click menu, Open in app in the message menu or /openinapp. Clicking a link still opens the browser",
-   version: "0.3.0",
+   description: "Opens Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat (VRCX) and Telegram links in their apps, from the link's right-click menu, Open in app in the message menu or /openinapp. Clicking a link opens it in its app too",
+   version: "0.4.0",
    author: "Cindercord",
 )]
 impl Plugin for OpenInApp {
@@ -324,11 +324,20 @@ impl Plugin for OpenInApp {
          listen(1, menus, MenusKind::Pressed.name(), options).map(|pressed| vec![rows, pressed])
       });
       match link_menu {
-         Ok(listeners) => LISTENERS.set(listeners),
+         Ok(listeners) => LISTENERS.with_borrow_mut(|all| all.extend(listeners)),
          Err(err) => {
             write(
                Level::Info,
                &format!("no row on the link menu: {}", err.name()),
+            )
+         },
+      }
+      match listen(2, menus, MenusKind::OpenLink.name(), "null") {
+         Ok(clicks) => LISTENERS.with_borrow_mut(|all| all.push(clicks)),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("clicked links open in the browser: {}", err.name()),
             )
          },
       }
@@ -387,7 +396,12 @@ impl Plugin for OpenInApp {
       }
    }
 
-   fn surface_filter(_tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
+   fn surface_filter(tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
+      if tag == 2 {
+         let url = Value::parse(&payload)?.get("url")?.text()?;
+         let link = convert(url.trim(), &Options::load())?;
+         return Some(format!(r#"{{"url":{}}}"#, quote(&link.link)));
+      }
       Some(match menu_link(&payload) {
          Some(link) => {
             format!(

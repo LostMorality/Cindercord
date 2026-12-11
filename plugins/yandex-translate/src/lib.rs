@@ -72,6 +72,7 @@ thread_local! {
    static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static HOOK: RefCell<Option<Subscription>> = const { RefCell::new(None) };
    static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static MARKUP: RefCell<bool> = const { RefCell::new(false) };
 }
 
 /// Yandex wants a client id per install; any 32 hex digits do, so it is
@@ -298,6 +299,21 @@ async fn yandex(text: &str, target: &str) -> Result<Translation, String> {
    })
 }
 
+/// Keeps host-side text from turning into markup in the markup decoration.
+fn plain(text: &str) -> String {
+   if !MARKUP.with_borrow(|markup| *markup) {
+      return text.to_owned();
+   }
+   let mut out = String::with_capacity(text.len());
+   for c in text.chars() {
+      if matches!(c, '\\' | '*' | '_' | '~' | '|' | '`' | '<' | '>' | ':' | '#' | '@' | '[' | ']') {
+         out.push('\\');
+      }
+      out.push(c);
+   }
+   out
+}
+
 fn show_under(id: u64, text: String) {
    NOTES.with_borrow_mut(|notes| {
       notes.retain(|(key, _)| *key != id);
@@ -327,7 +343,7 @@ async fn translate_message(id: u64, content: &str, quiet: bool) {
          if quiet {
             write(Level::Warn, &format!("translating {id}: {err}"));
          } else {
-            show_under(id, format!("Translation failed: {err}"));
+            show_under(id, format!("Translation failed: {}", plain(&err)));
          }
          return;
       },
@@ -359,7 +375,11 @@ impl Plugin for YandexTranslate {
          guild:   None,
          author:  None,
       })?;
-      let decorator = decorate(0, Decoration::MessageContent.name(), 0)?;
+      let (decorator, markup) = match decorate(0, Decoration::MessageContentMarkup.name(), 0) {
+         Ok(decorator) => (decorator, true),
+         Err(_) => (decorate(0, Decoration::MessageContent.name(), 0)?, false),
+      };
+      MARKUP.set(markup);
       let action = add_message_action(0, &MessageAction {
          row:         UiChoice {
             label:  "Yandex Translate".to_owned(),

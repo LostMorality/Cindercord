@@ -200,6 +200,36 @@ fn has_community(guild: &Json) -> bool {
       })
 }
 
+/// Whether the cached server has channel opt-in, which only community servers
+/// have; unknown servers count as without.
+async fn cached_community(guild_id: u64) -> bool {
+   let rows = match sql(
+      "SELECT CAST(v AS TEXT) FROM guilds WHERE k = ? LIMIT 1".to_owned(),
+      vec![format!("{guild_id:020}")],
+   )
+   .await
+   {
+      Ok(rows) => rows,
+      Err(err) => {
+         write(Level::Warn, &format!("could not read guild {guild_id}: {err}"));
+         return false;
+      },
+   };
+   rows
+      .rows
+      .first()
+      .and_then(|row| row.first())
+      .and_then(|cell| {
+         match cell {
+            Cell::Text(text) => Some(text.clone()),
+            Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+            _ => None,
+         }
+      })
+      .and_then(|text| Json::parse(&text))
+      .is_some_and(|guild| has_community(&guild))
+}
+
 fn parse_snowflake_text(text: &str) -> Option<u64> {
    let tail = text.split(':').next_back().unwrap_or(text);
    if tail.is_empty() || !tail.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -536,7 +566,8 @@ impl Plugin for NewGuildSettings {
       }
       sync_account().await;
       let account = STATE.with_borrow(|state| state.self_id);
-      if apply_guild_settings(id, account, true).await {
+      let community = cached_community(id).await;
+      if apply_guild_settings(id, account, community).await {
          toast("Applied NewGuildSettings");
       } else {
          toast("Couldn't apply NewGuildSettings");

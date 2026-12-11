@@ -20,6 +20,18 @@ use exports::sunbird::plugin::{
    ui_handler,
 };
 use sunbird::plugin::{
+   commands::{
+      Choice,
+      ChoiceValue,
+      Command,
+      CommandOption,
+      CommandShape,
+      Invocation,
+      OptionKind,
+      OptionValue,
+      Outcome,
+      declare_command,
+   },
    discord::{
       Interceptor,
       Method,
@@ -50,10 +62,18 @@ use sunbird::plugin::{
    },
    plugins::open_settings,
    rewrite::intercept,
+   settings::{
+      Value as SettingValue,
+      set as set_setting,
+   },
    storage,
    stores::{
       self,
       sql,
+   },
+   surfaces::{
+      Listener,
+      listen,
    },
    types::{
       Icon,
@@ -71,8 +91,10 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    Api,
+   ComposerKind,
    Event,
    Slot,
+   Surface,
 };
 
 /// Storage: the chat bar's global flip, while it differs from the setting.
@@ -86,6 +108,8 @@ const TYPING_TAG: u32 = 1;
 const SEND_TAG: u32 = 2;
 const GATEWAY_TAG: u32 = 3;
 const OTHERS_TAG: u32 = 4;
+const CONTEXT_TAG: u32 = 5;
+const COMMAND_TAG: u32 = 6;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
 enum Action {
@@ -185,6 +209,20 @@ struct Options {
       default = Action::Channel
    )]
    click:              Action,
+   #[setting(
+      key = "chatIconRightClickAction",
+      title = "Button right click",
+      description = "What right clicking the chat bar button does",
+      default = Action::Global
+   )]
+   right_click:        Action,
+   #[setting(
+      key = "chatIconMiddleClickAction",
+      title = "Button middle click",
+      description = "What middle clicking the chat bar button does",
+      default = Action::Settings
+   )]
+   middle_click:       Action,
 }
 
 // A filled glyph filling the chat bar's 20px box, a little past Mana's 16px
@@ -233,6 +271,8 @@ struct State {
    _send:     Option<SendHook>,
    _gateway:  Vec<Subscription>,
    _others:   Option<Subscription>,
+   _context:  Option<Listener>,
+   _command:  Option<Command>,
 }
 
 /// The composer button and the mount that keeps it drawn.
@@ -458,6 +498,104 @@ fn act(action: Action, place: &Place) {
    });
 }
 
+/// Takes freshly loaded `options`: the typing hooks, the button and its look.
+fn apply(state: &mut State, options: Options) {
+   let show_button = options.show_button;
+   state.options = Some(options);
+   sync_others(state);
+   if show_button && state.button.is_none() {
+      mount_button(state);
+   } else if !show_button {
+      state.button = None;
+   }
+   state.refresh();
+}
+
+/// The original's switches `/silent-typing` sets, by option name.
+const COMMAND_SWITCHES: [(&str, &str, &str); 5] = [
+   (
+      "chat-bar-indicators",
+      "hideChatBoxTypingIndicators",
+      "Hide other users' typing indicators from above the chat bar",
+   ),
+   (
+      "members-list-indicators",
+      "hideMembersListTypingIndicators",
+      "Hide other users' typing indicators from the members list",
+   ),
+   (
+      "dm-list-indicators",
+      "hideDmListTypingIndicators",
+      "Hide typing indicators on conversations in the DM list",
+   ),
+   ("chat-icon", "chatIcon", "Show the Silent typing button in the chat bar"),
+   (
+      "default-hidden",
+      "defaultHidden",
+      "Whether to hide typing in DMs, channels and servers by default",
+   ),
+];
+
+fn command_shape() -> CommandShape {
+   let place = |name: &str, value: &str| Choice {
+      name:  name.to_owned(),
+      value: ChoiceValue::Text(value.to_owned()),
+   };
+   let mut options = vec![CommandOption {
+      name: "toggle".to_owned(),
+      description: "Toggle it globally, for the channel, or for the server".to_owned(),
+      kind: OptionKind::Text,
+      required: false,
+      choices: vec![
+         place("Global", "global"),
+         place("Channel", "channel"),
+         place("Guild", "guild"),
+      ],
+      ..Default::default()
+   }];
+   options.extend(COMMAND_SWITCHES.iter().map(|(name, _, description)| {
+      CommandOption {
+         name: (*name).to_owned(),
+         description: (*description).to_owned(),
+         kind: OptionKind::Boolean,
+         required: false,
+         ..Default::default()
+      }
+   }));
+   CommandShape::Options(options)
+}
+
+fn run_command(invocation: &Invocation, place: &Place) -> String {
+   let mut updated = false;
+   for argument in &invocation.arguments {
+      match (argument.name.as_str(), &argument.value) {
+         ("toggle", OptionValue::Text(location)) => {
+            let action = match location.as_str() {
+               "global" => Action::Global,
+               "guild" => Action::Guild,
+               _ => Action::Channel,
+            };
+            act(action, place);
+            updated = true;
+         },
+         (name, OptionValue::Boolean(on)) => {
+            if let Some((_, key, _)) = COMMAND_SWITCHES.iter().find(|(option, ..)| *option == name)
+               && set_setting(key, &SettingValue::Switch(*on))
+            {
+               updated = true;
+            }
+         },
+         _ => {},
+      }
+   }
+   if updated {
+      STATE.with_borrow_mut(|state| apply(state, Options::load()));
+      "Silent typing settings updated.".to_owned()
+   } else {
+      "No changes made to silent typing settings.".to_owned()
+   }
+}
+
 /// The server and channel ids Discord already cached.
 async fn seed_channels() {
    let query = "SELECT k, json_extract(CAST(v AS TEXT), '$.guild_id') FROM channels";
@@ -530,7 +668,7 @@ struct SilentTyping;
 
 #[sunbird_sdk::plugin(
    settings: Options,
-   grants: [discord_write, gateway, rewrite, messages, plugins],
+   grants: [discord_write, gateway, rewrite, messages, plugins, surfaces],
    description: "Hide that you are typing, everywhere or in the places you pick",
    version: "2.0.0",
    author: "mantikafasi, TANK-49",
@@ -563,6 +701,20 @@ impl Plugin for SilentTyping {
             .filter_map(|event| subscribe(GATEWAY_TAG, event.name(), all).ok())
             .collect();
          sync_others(state);
+         match listen(CONTEXT_TAG, Surface::Composer.name(), ComposerKind::ButtonContext.name(), "null") {
+            Ok(listener) => state._context = Some(listener),
+            Err(err) => write(Level::Info, &format!("no button right click: {}", err.name())),
+         }
+         match declare_command(
+            COMMAND_TAG,
+            "silent-typing",
+            "Hide your typing indicator from chat",
+            None,
+            &command_shape(),
+         ) {
+            Ok(command) => state._command = Some(command),
+            Err(err) => write(Level::Info, &format!("no /silent-typing: {err:?}")),
+         }
       });
       seed_channels().await;
       Ok(())
@@ -646,16 +798,38 @@ impl Plugin for SilentTyping {
             state.global = None;
             storage::delete(GLOBAL_KEY);
          }
-         let show_button = options.show_button;
-         state.options = Some(options);
-         sync_others(state);
-         if show_button && state.button.is_none() {
-            mount_button(state);
-         } else if !show_button {
-            state.button = None;
-         }
-         state.refresh();
+         apply(state, options);
       });
+   }
+
+   async fn surface_event(tag: u32, _area: String, kind: String, payload: String) {
+      if tag != CONTEXT_TAG || kind != ComposerKind::ButtonContext.name() {
+         return;
+      }
+      let Some(payload) = Value::parse(&payload) else { return };
+      if payload.get("tag").and_then(|tag| tag.unsigned()) != Some(u64::from(BUTTON_TAG)) {
+         return;
+      }
+      let channel = payload
+         .get("channel")
+         .and_then(|channel| channel.text())
+         .and_then(|channel| channel.parse::<u64>().ok());
+      let (action, guild) = STATE.with_borrow(|state| {
+         let options = state.options();
+         let action = match payload.get("mouse").and_then(|mouse| mouse.text()).as_deref() {
+            Some("right") => Some(options.right_click),
+            Some("middle") => Some(options.middle_click),
+            _ => None,
+         };
+         (action, channel.and_then(|channel| state.guild_of.get(&channel).copied().flatten()))
+      });
+      if let Some(action) = action {
+         act(action, &Place { channel, guild });
+      }
+   }
+
+   async fn invoked(_tag: u32, invocation: Invocation, place: Place) -> Outcome {
+      Outcome::Reply(run_command(&invocation, &place))
    }
 
    async fn ui_event(tag: u32, event: ui_handler::Event, place: Place) {

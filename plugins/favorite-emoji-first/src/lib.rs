@@ -11,18 +11,30 @@ use std::{
    collections::BTreeSet,
 };
 
+use exports::sunbird::plugin::messages_handler;
 use sunbird::plugin::{
-   discord::get,
+   discord::{
+      RequestError,
+      get,
+   },
    gateway::{
       Filter,
       Payload,
       Subscription,
       subscribe,
    },
+   host::{
+      defer,
+      sleep,
+   },
    json::Value,
    log::{
       Level,
       write,
+   },
+   messages::{
+      SendHook,
+      hook_send,
    },
    stores::{
       self,
@@ -32,6 +44,7 @@ use sunbird::plugin::{
       Listener,
       listen,
    },
+   types::Place,
    ui::{
       Completion,
       Completions,
@@ -46,6 +59,10 @@ use sunbird_sdk::{
 
 const AUTOCOMPLETE_TAG: u32 = 0;
 const GATEWAY_TAG: u32 = 1;
+const FETCH_TAG: u32 = 2;
+/// How long to wait for Discord's session when the plugin starts before it.
+const SESSION_WAIT_MS: u32 = 2_000;
+const SESSION_TRIES: u32 = 90;
 
 /// `FrecencyUserSettings`, settings type 2.
 const FRECENCY: u64 = 2;
@@ -71,11 +88,14 @@ struct Options {
 struct State {
    /// The favorites as Discord saves them: custom emoji ids and emoji names.
    saved:     Vec<String>,
-   /// Every favorite's name, lowercased, as autocomplete rows show it.
+   /// Favorite custom emojis' names, lowercased, as autocomplete rows show them.
    favorites: BTreeSet<String>,
-   /// Each alias, lowercased, in the order written.
-   aliases:   Vec<String>,
+   /// Favorite emojis (not custom ones) by name, lowercased.
+   unicode:   BTreeSet<String>,
+   /// Each alias, lowercased, with its emoji, in the order written.
+   aliases:   Vec<(String, String)>,
    _rows:     Option<Completions>,
+   _send:     Option<SendHook>,
    _listener: Option<Listener>,
    _gateway:  Vec<Subscription>,
 }
@@ -219,7 +239,7 @@ fn apply_aliases(options: &Options) {
    STATE.with_borrow_mut(|state| {
       state._rows = None;
       state._rows = rows;
-      state.aliases = aliases.into_iter().map(|(alias, _)| alias).collect();
+      state.aliases = aliases;
    });
 }
 
@@ -228,11 +248,12 @@ fn apply_aliases(options: &Options) {
 async fn resolve() {
    let saved = STATE.with_borrow(|state| state.saved.clone());
    let ids: BTreeSet<u64> = saved.iter().filter_map(|entry| entry.parse().ok()).collect();
-   let mut names: BTreeSet<String> = saved
+   let unicode: BTreeSet<String> = saved
       .iter()
       .filter(|entry| entry.parse::<u64>().is_err())
       .map(|entry| bare(entry))
       .collect();
+   let mut names = BTreeSet::new();
    if !ids.is_empty() {
       let query = "SELECT json_extract(e.value, '$.id'), json_extract(e.value, '$.name') \
                    FROM guilds, json_each(json_extract(CAST(guilds.v AS TEXT), '$.emojis')) AS e";
@@ -255,30 +276,100 @@ async fn resolve() {
          Err(err) => write(Level::Warn, &format!("reading server emojis: {err}")),
       }
    }
-   STATE.with_borrow_mut(|state| state.favorites = names);
+   STATE.with_borrow_mut(|state| {
+      state.favorites = names;
+      state.unicode = unicode;
+   });
 }
 
-/// Reads the favorites from Discord's saved frecency settings.
-async fn fetch() {
+/// Reads the favorites from Discord's saved frecency settings. False when
+/// Discord has no session to ask with yet.
+async fn fetch() -> bool {
    let response = match get(format!("/users/@me/settings-proto/{FRECENCY}")).await {
       Ok(response) if (200..300).contains(&response.status) => response,
       Ok(response) => {
          write(Level::Warn, &format!("reading favorites: HTTP {}", response.status));
-         return;
+         return true;
       },
+      Err(RequestError::NoSessionYet) => return false,
       Err(err) => {
          write(Level::Warn, &format!("reading favorites: {err:?}"));
-         return;
+         return true;
       },
    };
    let Some(proto) = Value::parse(&response.body).and_then(|body| body.get("settings")?.text()) else {
-      return;
+      return true;
    };
    match favorites_in(&proto) {
       Some(found) => STATE.with_borrow_mut(|state| state.saved = found.unwrap_or_default()),
       None => write(Level::Warn, "reading favorites: the settings did not parse"),
    }
    resolve().await;
+   true
+}
+
+/// Fetches once Discord has signed in, when the plugin starts before that.
+async fn fetch_when_ready() {
+   for _ in 0..SESSION_TRIES {
+      if fetch().await {
+         return;
+      }
+      sleep(SESSION_WAIT_MS).await;
+   }
+   write(Level::Warn, "reading favorites: no session to read them with");
+}
+
+/// Discord's emoji names (and so aliases): letters, digits and `_`, 2 to 32.
+fn emoji_name(name: &str) -> bool {
+   (2..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// `text` with each `:alias:`, and each custom emoji Discord picked for an
+/// alias's name, swapped for the alias's emoji.
+fn with_aliases(text: &str, aliases: &[(String, String)]) -> String {
+   let target = |name: &str| {
+      let name = name.to_lowercase();
+      aliases
+         .iter()
+         .find(|(alias, _)| *alias == name)
+         .map(|(_, emoji)| emoji.as_str())
+   };
+   let mut out = String::with_capacity(text.len());
+   let mut rest = text;
+   while let Some(at) = rest.find([':', '<']) {
+      out.push_str(&rest[..at]);
+      let tail = &rest[at..];
+      let custom = tail
+         .strip_prefix("<a:")
+         .or_else(|| tail.strip_prefix("<:"))
+         .and_then(|inner| {
+            let (name, after) = inner.split_once(':')?;
+            let (id, _) = after.split_once('>')?;
+            (emoji_name(name) && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+               .then(|| (name, tail.len() - after.len() + id.len() + 1))
+         });
+      if let Some((name, len)) = custom {
+         match target(name) {
+            Some(emoji) if !emoji.eq_ignore_ascii_case(&tail[..len]) => out.push_str(emoji),
+            _ => out.push_str(&tail[..len]),
+         }
+         rest = &tail[len..];
+         continue;
+      }
+      if let Some(inner) = tail.strip_prefix(':')
+         && let Some((name, _)) = inner.split_once(':')
+         && emoji_name(name)
+      {
+         out.push_str(target(name).unwrap_or(&tail[..name.len() + 2]));
+         rest = &inner[name.len() + 1..];
+         continue;
+      }
+      let step = tail.chars().next().map_or(1, char::len_utf8);
+      out.push_str(&tail[..step]);
+      rest = &tail[step..];
+   }
+   out.push_str(rest);
+   out
 }
 
 /// The order of `items` with aliases matching `query` and favorites first,
@@ -291,12 +382,19 @@ fn sorted(query: &str, items: &[Value]) -> Option<Vec<String>> {
             id if id.text().is_some() => id.text()?,
             id => id.unsigned()?.to_string(),
          };
-         let name = item.get("name").and_then(|name| name.text()).map(|name| bare(&name)).unwrap_or_default();
-         let alias = state.aliases.iter().find(|alias| alias.starts_with(query) && **alias == name);
+         let label = item.get("name").and_then(|name| name.text()).unwrap_or_default();
+         let name = bare(&label);
+         // Discord marks same-named custom emojis `~1`, `~2`; an emoji keeps its bare name.
+         let plain = label.trim().trim_matches(':').to_lowercase() == name;
+         let alias = state
+            .aliases
+            .iter()
+            .find(|(alias, _)| alias.starts_with(query) && *alias == name);
+         let favorite = state.favorites.contains(&name) || plain && state.unicode.contains(&name);
          let bucket = match alias {
-            Some(alias) if alias == query => 0,
+            Some((alias, _)) if alias == query => 0,
             Some(_) => 1,
-            None if state.favorites.contains(&name) => 0,
+            None if favorite => 0,
             None => 2,
          };
          buckets[bucket].push(id);
@@ -316,7 +414,7 @@ struct FavoriteEmojiFirst;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    settings: Options,
-   grants: [surfaces, discord_read, gateway],
+   grants: [surfaces, discord_read, gateway, messages],
    description: "Puts your favorite emojis first in emoji autocomplete, and adds emoji aliases (Desktop)",
    version: "1.0.0",
    author: "Cindercord",
@@ -335,17 +433,48 @@ impl Plugin for FavoriteEmojiFirst {
          guild:   None,
          author:  None,
       };
-      let hooks = [Event::UserSettingsProtoUpdate, Event::GuildEmojisUpdate]
+      let hooks = [Event::Ready, Event::UserSettingsProtoUpdate, Event::GuildEmojisUpdate]
          .into_iter()
          .filter_map(|event| subscribe(GATEWAY_TAG, event.name(), all).ok())
          .collect();
       STATE.with_borrow_mut(|state| {
          state._listener = Some(listener);
          state._gateway = hooks;
+         state._send = Some(hook_send(0));
       });
       apply_aliases(&Options::load());
-      fetch().await;
+      defer(FETCH_TAG, 0);
       Ok(())
+   }
+
+   async fn deferred(tag: u32, _id: u64) {
+      if tag == FETCH_TAG {
+         fetch_when_ready().await;
+      }
+   }
+
+   fn send(_tag: u32, text: String, _place: Place) -> messages_handler::Verdict {
+      let replaced = STATE.with_borrow(|state| {
+         (!state.aliases.is_empty() && text.contains(':')).then(|| {
+            // Text inside backticks is code, so it keeps its `:alias:` as typed.
+            text
+               .split('`')
+               .enumerate()
+               .map(|(at, part)| {
+                  if at % 2 == 0 {
+                     with_aliases(part, &state.aliases)
+                  } else {
+                     part.to_owned()
+                  }
+               })
+               .collect::<Vec<_>>()
+               .join("`")
+         })
+      });
+      match replaced {
+         Some(replaced) if replaced != text => messages_handler::Verdict::Replace(replaced),
+         _ => messages_handler::Verdict::Keep,
+      }
    }
 
    async fn setting_changed(_key: OptionsKey, options: Options) {
@@ -355,6 +484,9 @@ impl Plugin for FavoriteEmojiFirst {
    async fn gateway_event(_tag: u32, payload: &Payload) {
       let json = payload.json();
       match payload.event().as_str() {
+         "READY" => {
+            fetch().await;
+         },
          "USER_SETTINGS_PROTO_UPDATE" => {
             let Some(settings) = json.get("settings") else {
                return;

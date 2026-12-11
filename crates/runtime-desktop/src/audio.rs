@@ -14,7 +14,7 @@
 //! - `record-start {device?, format? "ogg"|"wav"}` → `{id}`: mono 48 kHz from
 //!   the microphone, kept until `record-stop`.
 //! - `record-stop {id, data?}` → `{path, format, duration_ms, waveform: [u8],
-//!   data?}`, `data` the file's bytes in base64 when asked (at most
+//!   data?}`, `data` the file's bytes in base64 when asked (left out past
 //!   [`MAX_DATA`] bytes, for plugins that upload it): Ogg
 //!   Opus through Discord's own libopus (as Discord's voice messages are), or
 //!   WAV when asked or when libopus is not found in this build.
@@ -1085,10 +1085,13 @@ mod windows {
          use base64::Engine as _;
          let bytes =
             fs::read(&path).map_err(|err| failed(op, format!("{}: {err}", path.display())))?;
-         if bytes.len() > super::MAX_DATA {
-            return Err(failed(op, format!("the recording is over {} bytes", super::MAX_DATA)));
+         // The take is already on disk: one too big to upload keeps its path
+         // and drops only `data`, rather than failing the whole stop.
+         if bytes.len() <= super::MAX_DATA {
+            answer["data"] = json!(base64::prelude::BASE64_STANDARD.encode(bytes));
+         } else {
+            log::warn!("audio {op}: the recording is over {} bytes, no data", super::MAX_DATA);
          }
-         answer["data"] = json!(base64::prelude::BASE64_STANDARD.encode(bytes));
       }
       Ok(answer.to_string())
    }
