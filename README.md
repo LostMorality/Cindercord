@@ -4,6 +4,8 @@ Cindercord adds plugins and themes to Discord Phoenix, Discord's new native desk
 
 Built on Sunbird (github.com/sunbird-tools/sunbird) and Equicord (github.com/Equicord).
 
+The Android version (translator and plugins for Discord Phoenix on phones) is in [mobile/](mobile/).
+
 It ships as two files:
 
 - `Cindercord.exe`, the launcher. It installs itself to `%LOCALAPPDATA%\Cindercord\`, keeps itself and the DLL up to date, and starts Discord Phoenix with Cindercord loaded.
