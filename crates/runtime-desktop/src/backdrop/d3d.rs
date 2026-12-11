@@ -625,7 +625,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
       let Some(serial) = draw_serial() else {
          return;
       };
-      if CLEARED.get() == serial || !is_back_buffer(rtv) {
+      if CLEARED.get() == serial || !is_back_buffer(rtv) || !themed_target() {
          return;
       }
       if !GRAB_WANTED.swap(false, Ordering::AcqRel) {
@@ -763,6 +763,11 @@ float4 ps_main(Pixel pixel) : SV_Target {
          return;
       }
       CLEARED.set(serial);
+      // Discord's in-game overlay is its own window drawn by this renderer;
+      // it stays see-through over the game.
+      if !themed_target() {
+         return;
+      }
       let Some(shown) = wallpaper::shown() else {
          if let Some(gpu) = GPU.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
             gpu.texture = None;
@@ -1445,6 +1450,111 @@ float4 ps_main(Pixel pixel) : SV_Target {
       // SAFETY: IDXGIResource::GetUsage into a DXGI_USAGE (a UINT).
       let hr = unsafe { com!(dxgi.get(), DXGI_RESOURCE_GET_USAGE, (*mut u32) -> i32, &raw mut usage) };
       hr >= 0 && usage & USAGE_BACK_BUFFER != 0
+   }
+
+   #[link(name = "user32")]
+   unsafe extern "system" {
+      fn IsWindow(hwnd: isize) -> i32;
+      fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+      fn GetClassNameW(hwnd: isize, name: *mut u16, max: i32) -> i32;
+      fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+   }
+
+   const GWL_EXSTYLE: i32 = -20;
+   /// How much of GPUI's renderer is searched for its window handle.
+   const RENDERER_SCAN: usize = 0x400;
+   /// Failed searches before giving up and painting every window.
+   const MAX_WINDOW_SEARCHES: u32 = 64;
+   /// One past the renderer offset of its window handle, 0 until found.
+   static HWND_AT: AtomicUsize = AtomicUsize::new(0);
+   static WINDOW_SEARCHES: AtomicU32 = AtomicU32::new(0);
+   static SKIP_LOGGED: AtomicBool = AtomicBool::new(false);
+
+   /// Whether `hwnd` is a live window of this process.
+   fn our_window(hwnd: usize) -> bool {
+      if !(0x1_0000..=u32::MAX as usize).contains(&hwnd) {
+         return false;
+      }
+      let mut pid = 0u32;
+      // SAFETY: Win32 queries that accept any handle value.
+      unsafe {
+         IsWindow(hwnd.cast_signed()) != 0
+            && GetWindowThreadProcessId(hwnd.cast_signed(), &raw mut pid) != 0
+            && pid == std::process::id()
+      }
+   }
+
+   fn gpui_window(hwnd: usize) -> bool {
+      if !our_window(hwnd) {
+         return false;
+      }
+      let mut class = [0u16; 32];
+      // SAFETY: a buffer of the length passed.
+      let n = unsafe { GetClassNameW(hwnd.cast_signed(), class.as_mut_ptr(), 32) };
+      class
+         .get(..usize::try_from(n).unwrap_or_default())
+         .is_some_and(|name| String::from_utf16_lossy(name) == "Zed::Window")
+   }
+
+   /// Reads the pointer-sized field at `renderer + offset`.
+   fn field(renderer: usize, offset: usize) -> Option<usize> {
+      let at = renderer.checked_add(offset)?;
+      // SAFETY: `readable` checked the field is committed, readable memory.
+      readable(at, 8).then(|| unsafe {
+         std::ptr::with_exposed_provenance::<usize>(at).read_volatile()
+      })
+   }
+
+   /// The window GPUI's `renderer` draws into: its `hwnd` field, found once
+   /// by searching the renderer for a handle to one of this process's GPUI
+   /// windows.
+   fn window_of(renderer: usize) -> Option<usize> {
+      let at = HWND_AT.load(Ordering::Acquire);
+      if at != 0 {
+         return field(renderer, at - 1).filter(|&hwnd| our_window(hwnd));
+      }
+      if WINDOW_SEARCHES.fetch_add(1, Ordering::Relaxed) >= MAX_WINDOW_SEARCHES {
+         return None;
+      }
+      let mut len = RENDERER_SCAN;
+      while len >= 0x40 && !readable(renderer, len) {
+         len /= 2;
+      }
+      let found = (0..len.max(0x40))
+         .step_by(8)
+         .find(|&offset| field(renderer, offset).is_some_and(gpui_window));
+      match found {
+         Some(offset) => {
+            HWND_AT.store(offset + 1, Ordering::Release);
+            log::info!("backdrop: the renderer keeps its window at +{offset:#x}");
+            field(renderer, offset)
+         },
+         None => {
+            if WINDOW_SEARCHES.load(Ordering::Relaxed) == MAX_WINDOW_SEARCHES {
+               log::warn!(
+                  "backdrop: no window handle in Discord's renderer; the wallpaper may \
+                   also land on the in-game overlay"
+               );
+            }
+            None
+         },
+      }
+   }
+
+   /// Whether the window the running draw targets should get the wallpaper:
+   /// not Discord's in-game overlay. A draw whose window can't be told is
+   /// painted, as before windows were told apart.
+   fn themed_target() -> bool {
+      let Some(hwnd) = crate::gpui_theme::drawing_renderer().and_then(window_of) else {
+         return true;
+      };
+      // SAFETY: a Win32 query on a window of this process.
+      let ex = unsafe { GetWindowLongPtrW(hwnd.cast_signed(), GWL_EXSTYLE) } as u32;
+      let themed = crate::backdrop::themes_window(ex);
+      if !themed && !SKIP_LOGGED.swap(true, Ordering::Relaxed) {
+         log::info!("backdrop: leaving overlay window {hwnd:#x} (ex style {ex:#x}) unpainted");
+      }
+      themed
    }
 
    fn paint(context: Ptr, rtv: Ptr, rects: &[Rect], shown: &Shown) -> Result<(), String> {

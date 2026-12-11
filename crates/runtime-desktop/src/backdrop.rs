@@ -55,6 +55,27 @@ static ANIMATED_DRAWS: AtomicU32 = AtomicU32::new(0);
 /// freeze the picture for long.
 const ANIMATE_EVERY: u32 = 120;
 
+/// `WS_EX_TOPMOST`.
+const EX_TOPMOST: u32 = 0x8;
+/// `WS_EX_TRANSPARENT`: clicks pass through.
+const EX_TRANSPARENT: u32 = 0x20;
+/// `WS_EX_TOOLWINDOW`.
+const EX_TOOLWINDOW: u32 = 0x80;
+/// `WS_EX_NOACTIVATE`.
+const EX_NOACTIVATE: u32 = 0x0800_0000;
+
+/// Whether a GPUI window with extended style `ex_style` gets the theme's
+/// wallpaper and window material. Discord's in-game overlay (the keybind
+/// hint, "Discord sees your game", chat toasts) is a click-through,
+/// never-activated, topmost tool window drawn over the game: painting it
+/// would put an opaque wallpaper block over the game. The main window and
+/// popouts are ordinary activatable windows.
+#[must_use]
+pub const fn themes_window(ex_style: u32) -> bool {
+   let overlay_tool = EX_TOOLWINDOW | EX_TOPMOST;
+   ex_style & (EX_TRANSPARENT | EX_NOACTIVATE) == 0 && ex_style & overlay_tool != overlay_tool
+}
+
 /// Whether a native library draws behind the window, so translucent
 /// surfaces have something opaque under them.
 pub fn drawn() -> bool {
@@ -318,5 +339,25 @@ pub fn check() {
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
          .remove(&reason);
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::themes_window;
+
+   #[test]
+   fn overlay_windows_are_not_themed() {
+      // Styles read off a live client: the main window, then the in-game
+      // overlay (topmost, tool, transparent, layered, no-activate).
+      assert!(themes_window(0x0024_0100));
+      assert!(!themes_window(0x0828_00a8));
+      // Any one overlay trait alone is enough to skip, bar topmost or tool.
+      assert!(!themes_window(0x20));
+      assert!(!themes_window(0x0800_0000));
+      assert!(!themes_window(0x88));
+      assert!(themes_window(0x8));
+      assert!(themes_window(0x80));
+      assert!(themes_window(0));
    }
 }

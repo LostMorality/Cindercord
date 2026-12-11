@@ -27,6 +27,14 @@ thread_local! {
    static DEPTH: Cell<u32> = const { Cell::new(0) };
    /// Counts this thread's outermost renderer draws.
    static SERIAL: Cell<u64> = const { Cell::new(0) };
+   /// The renderer of this thread's outermost draw, 0 outside one.
+   static RENDERER: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The renderer (GPUI's per-window `DirectXRenderer`) of the outermost draw
+/// this thread is running, `None` outside one.
+pub fn drawing_renderer() -> Option<usize> {
+   Some(RENDERER.get()).filter(|&renderer| renderer != 0 && DEPTH.get() >= 1)
 }
 
 /// The serial of the outermost renderer draw this thread is running, `None`
@@ -90,6 +98,7 @@ impl NativeDraw {
       DEPTH.set(depth);
       if depth == 1 {
          SERIAL.set(SERIAL.get().wrapping_add(1));
+         RENDERER.set(renderer);
       }
       phoenix_runtime::native::draw(renderer, true);
       #[cfg(windows)]
@@ -110,6 +119,7 @@ impl Drop for NativeDraw {
          #[cfg(windows)]
          crate::backdrop::d3d::adopt(self.0);
          crate::backdrop::draw_ended(SERIAL.get());
+         RENDERER.set(0);
       }
       DEPTH.set(depth.saturating_sub(1));
    }

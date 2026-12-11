@@ -181,7 +181,10 @@ mod imp {
       fn EnumWindows(cb: unsafe extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
       fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
       fn GetClassNameW(hwnd: isize, name: *mut u16, max: i32) -> i32;
+      fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
    }
+
+   const GWL_EXSTYLE: i32 = -20;
 
    #[link(name = "kernel32")]
    unsafe extern "system" {
@@ -250,7 +253,11 @@ mod imp {
          GetClassNameW(hwnd, class.as_mut_ptr(), 32)
       };
       let n = usize::try_from(n).unwrap_or_default();
+      // SAFETY: a Win32 query on a handle EnumWindows passed.
+      let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+      // Discord's in-game overlay stays clear over the game.
       if pid == walk.pid
+         && crate::backdrop::themes_window(ex)
          && class
             .get(..n)
             .is_some_and(|name| String::from_utf16_lossy(name) == "Zed::Window")

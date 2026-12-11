@@ -29,6 +29,12 @@ pub fn renderer_draw() -> Option<u64> {
    radius::renderer_draw()
 }
 
+/// The renderer of the outermost draw this thread is running.
+#[must_use]
+pub fn drawing_renderer() -> Option<usize> {
+   radius::drawing_renderer()
+}
+
 /// Installs the cross-platform `--radius-scale` Scene hook during `prepare()`.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    radius::install(image, ix);
