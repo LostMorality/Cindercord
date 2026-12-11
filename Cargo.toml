@@ -75,7 +75,7 @@ wasmtime                = { default-features = false, features = [
 ], version = "51" }
 wasmparser              = { default-features = false, features = [ "component-model", "std" ], version = "0.263" }
 wit-component           = "0.263"
-wit-parser              = "0.263"
+wit-parser              = "0.264"
 zip                     = { default-features = false, version = "9" }
 
 [workspace.lints.rust]
