@@ -1463,7 +1463,7 @@ struct ReviewDb;
 #[sunbird_sdk::plugin(
    grants: [discord_write, http, surfaces],
    description: "Read and write reviews of people and servers with ReviewDB, from their profile or the menu on them",
-   version: "0.2.5",
+   version: "0.2.6",
    author: "mantikafasi",
 )]
 impl Plugin for ReviewDb {
@@ -1512,6 +1512,12 @@ impl Plugin for ReviewDb {
                "Only if logging in with Discord doesn't work: paste a token here".to_owned(),
             ),
             kind:        Kind::Secret(String::new()),
+         },
+         Spec {
+            key:         "mine".to_owned(),
+            title:       "View my reviews".to_owned(),
+            description: Some("Reviews people left on your profile".to_owned()),
+            kind:        Kind::Button(None),
          },
          Spec {
             key:         "login".to_owned(),
@@ -1583,6 +1589,10 @@ impl Plugin for ReviewDb {
             reload_all().await;
          },
          "blocks" => show_blocks().await,
+         "mine" => match me().await {
+            Ok(id) => open_reviews(id, "My Reviews").await,
+            Err(err) => toast(&err),
+         },
          _ => {},
       }
    }

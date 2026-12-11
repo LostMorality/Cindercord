@@ -330,13 +330,20 @@ async fn load_row(index: usize) {
    });
 }
 
+/// Whether the profile in a `profile` surface payload is the signed-in
+/// user's own, where this button means nothing.
+fn is_me(payload: &str) -> bool {
+   let user = (|| sunbird::plugin::json::Value::parse(payload)?.get("user")?.text()?.parse::<u64>().ok())();
+   user.is_some_and(|user| sunbird::plugin::host::current_user() == Some(user))
+}
+
 struct BetterMutualServers;
 
 #[sunbird_sdk::plugin(
    grants: [discord_read, surfaces],
    platform: "desktop",
    description: "Adds a Mutual Servers button on profiles (or the menu on people), listing the servers you share with your nickname, roles and join date in each",
-   version: "0.2.0",
+   version: "0.2.1",
    author: "Cindercord",
 )]
 impl Plugin for BetterMutualServers {
@@ -369,8 +376,8 @@ impl Plugin for BetterMutualServers {
       }
    }
 
-   fn surface_filter(tag: u32, _area: String, kind: String, _payload: String) -> Option<String> {
-      (tag == TAG_PROFILE && kind == ProfileKind::Buttons.name())
+   fn surface_filter(tag: u32, _area: String, kind: String, payload: String) -> Option<String> {
+      (tag == TAG_PROFILE && kind == ProfileKind::Buttons.name() && !is_me(&payload))
          .then(|| format!("[{{\"id\":\"{BUTTON}\",\"label\":\"Mutual Servers\"}}]"))
    }
 

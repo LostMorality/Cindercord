@@ -1055,6 +1055,13 @@ fn listen_profile() -> Vec<Listener> {
    }
 }
 
+/// Whether the profile in a `profile` surface payload is the signed-in
+/// user's own, where this button means nothing.
+fn is_me(payload: &str) -> bool {
+   let user = (|| sunbird::plugin::json::Value::parse(payload)?.get("user")?.text()?.parse::<u64>().ok())();
+   user.is_some_and(|user| sunbird::plugin::host::current_user() == Some(user))
+}
+
 struct PermissionsViewer;
 
 #[sunbird_sdk::plugin(
@@ -1062,7 +1069,7 @@ struct PermissionsViewer;
    tags: Hook,
    settings: Options,
    description: "Shows someone's roles and permissions on a server and in a channel",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "yuax",
 )]
 impl Plugin for PermissionsViewer {
@@ -1198,8 +1205,8 @@ impl Plugin for PermissionsViewer {
       }
    }
 
-   fn surface_filter(tag: Hook, _area: String, kind: String, _payload: String) -> Option<String> {
-      (tag == Hook::Profile && kind == ProfileKind::Buttons.name())
+   fn surface_filter(tag: Hook, _area: String, kind: String, payload: String) -> Option<String> {
+      (tag == Hook::Profile && kind == ProfileKind::Buttons.name() && !is_me(&payload))
          .then(|| format!("[{{\"id\":\"{BUTTON}\",\"label\":\"View Permissions\"}}]"))
    }
 

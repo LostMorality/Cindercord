@@ -561,6 +561,13 @@ fn gather(user: u64) -> Additions {
          }),
    );
 
+   // The signed-in user's own card is also the account popout's, which lays
+   // `ProfileView` out in a box the row cannot be anchored in: it spilled
+   // under the popout, across the window. Their own profile gets no buttons;
+   // plugins offer theirs for yourself elsewhere (a menu row or a setting).
+   if phoenix_runtime::account::current_user() == Some(user) {
+      return additions;
+   }
    let mut presses = PRESSES.lock().unwrap_or_else(PoisonError::into_inner);
    for button in answers(BUTTONS, &payload)
       .iter()
