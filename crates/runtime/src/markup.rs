@@ -971,7 +971,7 @@ pub fn message_place(database: &Path, id: u64) -> Option<(u64, Option<u64>)> {
 pub fn channel_guild(database: &Path, channel: u64) -> Option<u64> {
    let rows = store::query(
       database,
-      "SELECT k FROM channels WHERE k LIKE ? LIMIT 1",
+      "SELECT k FROM channels WHERE k LIKE ? ORDER BY k DESC LIMIT 1",
       &[format!("%:{channel:0>20}")],
    )
    .ok()?;

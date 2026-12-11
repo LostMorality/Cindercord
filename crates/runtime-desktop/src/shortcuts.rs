@@ -98,7 +98,9 @@ pub struct Modifiers {
    pub alt:   bool,
 }
 
-/// Matches GPUI's key name without allocating or waiting for a plugin.
+/// Matches GPUI's key name without allocating or waiting for a plugin, and
+/// whether the key is used up. A shortcut without Ctrl or Alt only watches:
+/// its plugin hears it and Discord still gets the key, as typed text.
 pub fn take(key: &str, mods: Modifiers, held: bool) -> bool {
    let shortcut = KEYS
       .lock()
@@ -111,7 +113,16 @@ pub fn take(key: &str, mods: Modifiers, held: bool) -> bool {
             && shortcut.alt == mods.alt
       })
       .map(|(shortcut, _)| shortcut.clone());
-   shortcut.is_some_and(|shortcut| held || worker().send(shortcut).is_ok())
+   shortcut.is_some_and(|shortcut| {
+      let watching = !shortcut.ctrl && !shortcut.alt;
+      if watching {
+         if !held {
+            let _ = worker().send(shortcut);
+         }
+         return false;
+      }
+      held || worker().send(shortcut).is_ok()
+   })
 }
 
 fn worker() -> &'static mpsc::Sender<Shortcut> {
@@ -354,7 +365,9 @@ pub mod linux {
          std::thread::spawn(phoenix_ui_desktop::open_devtools);
          true
       } else {
-         (shortcut.ctrl || shortcut.alt) && super::take_legacy(shortcut)
+         // Shortcuts without Ctrl or Alt only watch: `take` reports them and
+         // leaves the key to Discord.
+         super::take_legacy(shortcut)
       };
       if taken {
          HELD.store(code, Ordering::Relaxed);

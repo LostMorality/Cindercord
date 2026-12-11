@@ -111,9 +111,71 @@ fn message_files(message: &Value, media: bool) -> Vec<String> {
    urls
 }
 
-/// The files a menu on the payload's target can save. An image without its
-/// own link (GIF uploads, embed images) falls back to the message's media;
-/// the message menu offers its non-media attachments (file cards).
+/// Whether `text` is a web address at all, as opposed to a file name or
+/// other text the native menu hands over in place of one.
+fn web_link(text: &str) -> bool {
+   let lower = text.get(..8).unwrap_or(text).to_ascii_lowercase();
+   lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+thread_local! {
+   /// The last picture source no file was found for, logged once.
+   static UNSAVED_SRC: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn note_unsaved(src: &str) {
+   UNSAVED_SRC.with_borrow_mut(|last| {
+      if last != src {
+         src.clone_into(last);
+         let shown: String = src.chars().take(200).collect();
+         write(Level::Info, &format!("no Discord file for the picture source {shown:?}"));
+      }
+   });
+}
+
+/// The files the picture menu saves. Its own Discord link first; a source
+/// that is no web link (GIF uploads, embed pictures) is matched by file name
+/// against the message's media, or offers all of them; an outside picture
+/// saves nothing. A saveable link the menu also opened on has its own row
+/// with the same file, so the picture adds none then.
+fn image_files(context: &Value) -> Vec<String> {
+   if text_at(context, "url").is_some_and(|url| allowed(&url).is_some()) {
+      return Vec::new();
+   }
+   let src = text_at(context, "src");
+   if let Some(src) = src.as_deref() {
+      if allowed(src).is_some() {
+         return vec![src.to_owned()];
+      }
+      if web_link(src) {
+         note_unsaved(src);
+         return Vec::new();
+      }
+   }
+   let media = context
+      .get("message")
+      .map(|message| message_files(&message, true))
+      .unwrap_or_default();
+   if let Some(src) = src.as_deref() {
+      if media.is_empty() {
+         note_unsaved(src);
+      }
+      let wanted = file_name(src);
+      let same = media
+         .iter()
+         .filter(|url| file_name(url).eq_ignore_ascii_case(&wanted))
+         .cloned()
+         .collect::<Vec<_>>();
+      if same.len() == 1 {
+         return same;
+      }
+   }
+   media
+}
+
+/// The files a menu on the payload's target can save: see [`image_files`]
+/// for pictures; the message menu offers its non-media attachments (file
+/// cards).
 fn files_of(payload: &Value) -> Vec<String> {
    let Some(target) = text_at(payload, "target") else {
       return Vec::new();
@@ -121,16 +183,12 @@ fn files_of(payload: &Value) -> Vec<String> {
    let Some(context) = payload.get("context") else {
       return Vec::new();
    };
-   let own = |key: &str| text_at(&context, key).filter(|url| allowed(url).is_some());
    match target.as_str() {
-      "link" => own("url").into_iter().collect(),
-      // An image with a link of its own saves only that, or nothing when it is
-      // not a Discord file; the message's media would be a different file.
-      "image" if text_at(&context, "src").is_some() => own("src").into_iter().collect(),
-      "image" => context
-         .get("message")
-         .map(|message| message_files(&message, true))
-         .unwrap_or_default(),
+      "link" => text_at(&context, "url")
+         .filter(|url| allowed(url).is_some())
+         .into_iter()
+         .collect(),
+      "image" => image_files(&context),
       "message" => context
          .get("message")
          .map(|message| message_files(&message, false))
@@ -276,7 +334,7 @@ struct DirectFileDownload;
    platform: "desktop",
    grants: [surfaces, http, files],
    description: "Directly download files from Discord instead of opening them in the browser: Save to Downloads in the image and file link menus, Save file in the message menu",
-   version: "0.3.0",
+   version: "0.3.1",
    author: "Cindercord",
 )]
 impl Plugin for DirectFileDownload {
@@ -364,5 +422,43 @@ mod tests {
          "my file.zip"
       );
       assert_eq!(file_name("https://cdn.discordapp.com/"), "attachment");
+   }
+
+   fn files(target: &str, context: &str) -> Vec<String> {
+      let payload = format!(r#"{{"target":"{target}","context":{context}}}"#);
+      files_of(&Value::parse(&payload).expect("test payload"))
+   }
+
+   const GIFS: &str = r#"{"attachments":[
+      {"filename":"one.gif","content_type":"image/gif","url":"https://cdn.discordapp.com/attachments/1/2/one.gif"},
+      {"filename":"two.gif","content_type":"image/gif","url":"https://cdn.discordapp.com/attachments/1/3/two.gif"},
+      {"filename":"b3test.txt","content_type":"text/plain","url":"https://cdn.discordapp.com/attachments/1/4/b3test.txt"}]}"#;
+
+   #[test]
+   fn picture_without_a_link_offers_the_media() {
+      let context = format!(r#"{{"message":{GIFS}}}"#);
+      assert_eq!(files("image", &context).len(), 2);
+      let context = format!(r#"{{"src":"image/gif","message":{GIFS}}}"#);
+      assert_eq!(files("image", &context).len(), 2);
+      let context = format!(r#"{{"src":"two.gif","message":{GIFS}}}"#);
+      assert_eq!(files("image", &context), ["https://cdn.discordapp.com/attachments/1/3/two.gif"]);
+      assert_eq!(files("message", &context), ["https://cdn.discordapp.com/attachments/1/4/b3test.txt"]);
+   }
+
+   #[test]
+   fn outside_picture_saves_nothing() {
+      let context = format!(r#"{{"src":"https://evil.test/a.png","message":{GIFS}}}"#);
+      assert!(files("image", &context).is_empty());
+   }
+
+   #[test]
+   fn link_and_picture_add_one_row() {
+      let link = "https://cdn.discordapp.com/attachments/1/2/one.gif";
+      let context = format!(r#"{{"url":"{link}","src":"{link}","message":{GIFS}}}"#);
+      assert_eq!(files("link", &context), [link]);
+      assert!(files("image", &context).is_empty());
+      let context = format!(r#"{{"url":"https://evil.test/a.png","src":"{link}"}}"#);
+      assert!(files("link", &context).is_empty());
+      assert_eq!(files("image", &context), [link]);
    }
 }

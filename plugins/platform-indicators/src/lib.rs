@@ -373,8 +373,11 @@ fn mobile() -> bool {
    )
 }
 
-fn asset(platform: Platform, status: Status) -> String {
-   let ext = if mobile() { "png" } else { "svg" };
+/// The icon for `platform` in `status`'s colour. Raster for profile badges,
+/// which Discord fetches and decodes as PNG like its own badge icons, and on
+/// phones.
+fn asset(platform: Platform, status: Status, raster: bool) -> String {
+   let ext = if raster || mobile() { "png" } else { "svg" };
    format!(
       "https://assets.sunbird.tools/plugins/platform-indicators/{}-{}.{ext}",
       match platform {
@@ -577,7 +580,7 @@ fn render(place: Place) -> impl Fn(u64) -> Option<Rendered> {
             sunbird::plugin::ui::Glyph {
                art:   sunbird::plugin::ui::GlyphArt::Svg(svg(*platform, place)),
                color: Some(status.color()),
-               uri:   Some(asset(*platform, status)),
+               uri:   Some(asset(*platform, status, false)),
             }
          })
          .collect();
@@ -657,7 +660,7 @@ struct PlatformIndicators;
 #[sunbird_sdk::plugin(
    grants: [gateway, discord_write, http, surfaces],
    description: "Shows which devices people are online from: desktop, mobile, web or console",
-   version: "1.0.3",
+   version: "1.0.4",
    author: "yuax",
    tags: Hook,
    settings: Options,
@@ -918,9 +921,9 @@ impl Plugin for PlatformIndicators {
                ),
                icon:            format!(
                   "phx_u_{}",
-                  to_hex(&asset(*platform, presence.platforms[platform]))
+                  to_hex(&asset(*platform, presence.platforms[platform], true))
                ),
-               simple_icon_url: asset(*platform, presence.platforms[platform]),
+               simple_icon_url: asset(*platform, presence.platforms[platform], true),
             }
          })
          .collect::<Vec<_>>();

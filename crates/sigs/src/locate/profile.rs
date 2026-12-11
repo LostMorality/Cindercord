@@ -6,6 +6,8 @@
 //! builds into an `AnyElement`. Hooking that small function puts the plugins'
 //! sections, buttons and nickname icons under the whole profile card.
 
+use std::collections::HashMap;
+
 use crate::{
    Found,
    index::{
@@ -30,6 +32,8 @@ const SIXTH_ARG: isize = 0x28;
 /// Fields of `ProfileView` sit past its header and theme state, well into the
 /// struct.
 const MIN_FIELD: isize = 0x100;
+/// The body picks its layout and parts of it on the view byte many times.
+const MIN_VIEW_TESTS: usize = 4;
 
 /// What draws a user's profile.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -42,14 +46,21 @@ pub struct Profile {
    pub this:   usize,
    /// Where `ProfileView` keeps the shown user's id.
    pub user:   isize,
+   /// Where `ProfileView` keeps which profile it draws, one byte: the body
+   /// lays out [`FULL_PROFILE`] as the full profile modal, with Discord's own
+   /// sections inside its card, and the popout and DM sidebar apart.
+   pub view:   isize,
 }
+
+/// The `view` byte of the full profile modal.
+pub const FULL_PROFILE: u8 = 1;
 
 /// What `sigscan` prints for this locator.
 pub fn probe(ix: &Index<'_>) -> Found<String> {
    let found = profile(ix)?;
    Ok(format!(
-      "render {:#x}, self is argument {}, user id at self+{:#x}",
-      found.render, found.this, found.user
+      "render {:#x}, self is argument {}, user id at self+{:#x}, view at self+{:#x}",
+      found.render, found.this, found.user, found.view
    ))
 }
 
@@ -66,12 +77,14 @@ pub fn profile(ix: &Index<'_>) -> Found<Profile> {
       ));
    }
    let this = this_argument(ix, &render)?;
-   let user = user_field(ix, &body)?;
+   let (user, this_reg) = user_field(ix, &body)?;
+   let view = view_field(&body, this_reg, user)?;
    crate::locate::entry_hookable(ix, render.start)?;
    Ok(Profile {
       render: render.start,
       this,
       user,
+      view,
    })
 }
 
@@ -132,8 +145,8 @@ fn stack_pointer(ix: &Index<'_>) -> Found<u8> {
 /// The user id field: the body hands its builder `self` in the builder's
 /// first argument after `out`, then loads one field of that register into the
 /// first argument of a call, the profile store's lookup. The builder must pass
-/// the same field on as well.
-fn user_field(ix: &Index<'_>, body: &Func<'_>) -> Found<isize> {
+/// the same field on as well. Also the register the body keeps `self` in.
+fn user_field(ix: &Index<'_>, body: &Func<'_>) -> Found<(isize, u8)> {
    let steps = body.flat_steps();
    let first = ix.isa.slot_arg(0).ok_or("no register for self")?;
    let (builder, this) = builder_self(ix, body)?;
@@ -168,7 +181,65 @@ fn user_field(ix: &Index<'_>, body: &Func<'_>) -> Found<isize> {
          "the body looks up self+{user:#x}, its builder passes {passed:#x?}"
       ));
    }
-   Ok(user)
+   Ok((user, this))
+}
+
+/// The view byte: the one-byte field of `self` the body tests most, read or
+/// compared in place, which it also tests against [`FULL_PROFILE`] to pick
+/// the full profile's layout.
+fn view_field(body: &Func<'_>, this: u8, user: isize) -> Found<isize> {
+   let steps = body.flat_steps();
+   let mut tested: HashMap<isize, (usize, bool)> = HashMap::new();
+   for (index, step) in steps.iter().enumerate() {
+      let (offset, full) = match step.op {
+         Op::CmpMem {
+            base,
+            offset,
+            size: 1,
+            value,
+         } if base == this => (offset, value == u64::from(FULL_PROFILE)),
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size: 1,
+         } if base == this => {
+            let full = steps[index + 1..].iter().take(6).any(|next| {
+               matches!(next.op, Op::Cmp { reg: tested, value } if tested == reg
+                  && value == u64::from(FULL_PROFILE))
+            });
+            (offset, full)
+         },
+         _ => continue,
+      };
+      if offset < MIN_FIELD || offset == user {
+         continue;
+      }
+      let entry = tested.entry(offset).or_default();
+      entry.0 += 1;
+      entry.1 |= full;
+   }
+   let mut ranked = tested
+      .into_iter()
+      .filter(|&(_, (_, full))| full)
+      .map(|(offset, (count, _))| (count, offset))
+      .collect::<Vec<_>>();
+   ranked.sort_unstable_by(|a, b| b.cmp(a));
+   let (count, offset) = *ranked
+      .first()
+      .ok_or_else(|| format!("{:#x} tests no view byte of self", body.start))?;
+   if count < MIN_VIEW_TESTS {
+      return Err(format!("{:#x} tests self+{offset:#x} only {count} times", body.start));
+   }
+   if let Some(&(next, other)) = ranked.get(1)
+      && next >= count
+   {
+      return Err(format!(
+         "{:#x} tests self+{offset:#x} {count} times and self+{other:#x} {next}",
+         body.start
+      ));
+   }
+   Ok(offset)
 }
 
 /// The body's own builder call `(site, builder)` and the register holding
@@ -383,6 +454,7 @@ mod tests {
       println!("{}", super::probe(&ix).unwrap());
       assert!(found.this < 3);
       assert!(found.user >= super::MIN_FIELD);
+      assert!(found.view >= super::MIN_FIELD);
    }
 }
 

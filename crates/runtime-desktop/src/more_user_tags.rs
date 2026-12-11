@@ -16,10 +16,17 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
    }));
 }
 
+/// Tags already drawn keep their text until their row builds again, and
+/// rows Discord keeps as cached views only do on a forced redraw.
 pub fn acquire() -> bool {
-   PATCH.acquire()
+   let held = PATCH.acquire();
+   if held {
+      crate::accessories::invalidate_discord_windows();
+   }
+   held
 }
 
 pub fn release() {
    PATCH.release();
+   crate::accessories::invalidate_discord_windows();
 }

@@ -2717,10 +2717,25 @@ pub fn append_pieces(div: *mut c_void, pieces: &[Piece], lead: f32) -> bool {
       return false;
    }
    let b = Builder::new(sym);
-   let mut row = inline_row(&b, pieces, NAME_PIECE_PX);
-   if lead > 0.0 {
-      b.style_div(&mut row, |s| s.length(s.at.padding[3], zoomed(lead)));
-   }
+   const OVERFLOW_HIDDEN: u8 = 2;
+   /// How much faster than the name the pieces give way in a narrow row.
+   const YIELD: f32 = 1000.0;
+   let mut pieces_row = inline_row(&b, pieces, NAME_PIECE_PX);
+   // The pieces keep their own width: squeezed, a tag with a space (VC MOD)
+   // would wrap onto a second line and grow out of the row.
+   b.style_div(&mut pieces_row, |s| s.float(s.at.flex_shrink, 0.0));
+   // The name and Discord's own icons after it, the owner's crown among them,
+   // keep their room: in a narrow row the box around the pieces gives way
+   // first and clips them instead of squeezing the name away.
+   let mut row = b.push_div(b.h_row_gap(gpui_px(0.0), false), pieces_row);
+   b.style_div(&mut row, |s| {
+      s.length(s.at.min_size[0], gpui_px(0.0));
+      s.float(s.at.flex_shrink, YIELD);
+      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+      if lead > 0.0 {
+         s.length(s.at.padding[3], zoomed(lead));
+      }
+   });
    let mut any = MaybeUninit::<RawAnyElement>::uninit();
    b.write_any(row, any.as_mut_ptr());
    // SAFETY: `div` is a live `Div` that `Div::child` just returned, whose
@@ -2769,6 +2784,26 @@ pub fn wrap_with_rows(
    }
    b.write_any(outer, sret);
    true
+}
+
+/// `rows` of inline pieces in a column `gap_px` apart, as [`wrap_with_rows`]
+/// puts them.
+pub fn rows_stack(
+   rows: &[Vec<Piece>],
+   gap_px: f32,
+   font_px: f32,
+   weight: Option<f32>,
+) -> Option<RawDiv> {
+   let sym = SYMBOLS.get()?;
+   if sym.str_into_any.is_none() || rows.is_empty() {
+      return None;
+   }
+   let b = Builder::new(sym);
+   let mut stack = b.v_stack(gap_px);
+   for pieces in rows {
+      stack = b.push_div(stack, inline_row_weighted(&b, pieces, font_px, weight));
+   }
+   Some(stack)
 }
 
 /// Replaces the `AnyElement` at `slot` with a row of `start` pieces, it, and

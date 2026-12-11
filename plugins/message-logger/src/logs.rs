@@ -1,5 +1,5 @@
-//! The logs page: every deleted and edited message the logger holds, searchable, plus an export
-//! of all of it to a JSON file.
+//! The logs dialog, as the original's "Open Logs" modal: Deleted, Edited and Ghost Pinged tabs, a
+//! filter, a menu on each log, sorting and clearing, plus an export of all of it to a JSON file.
 
 use std::cell::RefCell;
 
@@ -11,11 +11,19 @@ use crate::sunbird::plugin::{
       Level,
       write,
    },
+   settings::{
+      self as plugin_settings,
+      Value as SettingValue,
+   },
+   types::Icon,
    ui::{
       Align,
       Button,
       ButtonStyle,
+      Choice,
       Component,
+      Dialog,
+      DialogSize,
       Input,
       InputStyle,
       Mounted,
@@ -25,7 +33,10 @@ use crate::sunbird::plugin::{
       Stack,
       Text,
       TextStyle,
-      open_page,
+      choose,
+      copy,
+      open_dialog,
+      open_url,
       toast,
    },
 };
@@ -33,32 +44,33 @@ use crate::sunbird::plugin::{
 use crate::{
    Entry,
    Hook,
+   Options,
    STATE,
-   clear_saved,
+   clear_history,
    ensure_account,
+   has_history,
    last_at,
 };
 
-/// Rows drawn at once; "Show more" adds this many again.
-const PAGE_ROWS: usize = 100;
 const DELETED_COLOR: u32 = 0xF23F43;
 const EXPORT_NAME: &str = "message-logger-logs.json";
+const LIST_HEIGHT: u32 = 520;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
    Deleted,
    Edited,
-   GhostPings,
+   GhostPinged,
 }
 
 impl Tab {
-   const ALL: [Tab; 3] = [Tab::Deleted, Tab::Edited, Tab::GhostPings];
+   const ALL: [Tab; 3] = [Tab::Deleted, Tab::Edited, Tab::GhostPinged];
 
    fn label(self) -> &'static str {
       match self {
          Tab::Deleted => "Deleted",
          Tab::Edited => "Edited",
-         Tab::GhostPings => "Ghost Pings",
+         Tab::GhostPinged => "Ghost Pinged",
       }
    }
 
@@ -66,31 +78,33 @@ impl Tab {
       match self {
          Tab::Deleted => Hook::LogsDeleted,
          Tab::Edited => Hook::LogsEdited,
-         Tab::GhostPings => Hook::LogsGhost,
+         Tab::GhostPinged => Hook::LogsGhost,
       }
    }
 
-   fn empty(self) -> &'static str {
+   /// The two tabs the empty message points to, as the original's.
+   fn others(self) -> (Tab, Tab) {
       match self {
-         Tab::Deleted => "No deleted messages logged.",
-         Tab::Edited => "No edited messages logged.",
-         Tab::GhostPings => "No ghost pings logged.",
+         Tab::Deleted => (Tab::Edited, Tab::GhostPinged),
+         Tab::Edited => (Tab::GhostPinged, Tab::Deleted),
+         Tab::GhostPinged => (Tab::Deleted, Tab::Edited),
       }
    }
 }
 
 struct Page {
-   _mounted:   Mounted,
-   root:       Node,
-   tabs:       Vec<Node>,
-   sort:       Node,
-   clear:      Node,
-   body:       Option<Node>,
-   tab:        Tab,
-   query:      String,
-   newest:     bool,
-   shown:      usize,
-   clear_armed: bool,
+   _mounted:    Mounted,
+   root:        Node,
+   tabs:        Vec<Node>,
+   sort:        Node,
+   clear_shown: Node,
+   body:        Option<Node>,
+   tab:         Tab,
+   query:       String,
+   newest:      bool,
+   shown:       usize,
+   /// The logs drawn, in order, so a row's menu button finds its log.
+   visible:     Vec<(u64, Entry)>,
 }
 
 thread_local! {
@@ -99,10 +113,10 @@ thread_local! {
 
 /// One logged message, flattened for drawing, searching and export.
 struct Row {
-   id:      u64,
-   entry:   Entry,
-   author:  String,
-   at:      u64,
+   id:     u64,
+   entry:  Entry,
+   author: String,
+   at:     u64,
 }
 
 fn node(tag: Hook, component: &Component) -> Result<Node, String> {
@@ -125,31 +139,45 @@ fn text(value: &str, style: TextStyle, color: Option<u32>) -> Result<Node, Strin
    }))
 }
 
-fn button(label: &str, style: ButtonStyle, active: bool) -> Button {
+fn button(label: &str, style: ButtonStyle, active: bool, disabled: bool) -> Button {
    Button {
       label: label.to_owned(),
       icon: None,
       style,
       active,
-      disabled: false,
+      disabled,
    }
 }
 
 fn tab_button(tab: Tab, current: Tab) -> Button {
    let active = tab == current;
-   button(tab.label(), if active { ButtonStyle::Primary } else { ButtonStyle::Secondary }, active)
+   button(
+      tab.label(),
+      if active { ButtonStyle::Primary } else { ButtonStyle::Ghost },
+      active,
+      false,
+   )
 }
 
 fn sort_label(newest: bool) -> &'static str {
-   if newest { "Oldest first" } else { "Newest first" }
+   if newest { "Sort Oldest First" } else { "Sort Newest First" }
 }
 
-fn clear_label(armed: bool) -> &'static str {
-   if armed { "Press again to clear" } else { "Clear all logs" }
+fn clear_shown_button(count: usize) -> Button {
+   button("Clear Visible Logs", ButtonStyle::Secondary, false, count == 0)
 }
 
-/// `ms` as `YYYY-MM-DD HH:MM` in the device's time zone.
-fn date_time(ms: u64) -> String {
+fn logs_at_once() -> usize {
+   let wanted = Options::load().logs_at_once;
+   if wanted.is_finite() && wanted >= 1.0 {
+      // Clamped first, so the cast can't truncate.
+      wanted.min(10_000.0) as usize
+   } else {
+      100
+   }
+}
+
+fn civil(ms: u64) -> (i64, i64, i64, i64) {
    let offset = i64::from(local_offset(ms).unwrap_or(0));
    let secs = i64::try_from(ms / 1000).unwrap_or(i64::MAX / 2) + offset;
    let days = secs.div_euclid(86_400);
@@ -163,7 +191,20 @@ fn date_time(ms: u64) -> String {
    let day = doy - (153 * mp + 2) / 5 + 1;
    let month = if mp < 10 { mp + 3 } else { mp - 9 };
    let year = yoe + era * 400 + i64::from(month <= 2);
-   format!("{year:04}-{month:02}-{day:02} {:02}:{:02}", of_day / 3600, of_day / 60 % 60)
+   (year, month, day, of_day)
+}
+
+/// `ms` in the device's time zone, as Discord writes a message's time: `12/11/2026 10:55 AM`.
+fn date_time(ms: u64) -> String {
+   let (year, month, day, of_day) = civil(ms);
+   let hour = of_day / 3600;
+   let minute = of_day / 60 % 60;
+   let half = if hour < 12 { "AM" } else { "PM" };
+   let hour12 = match hour % 12 {
+      0 => 12,
+      hour => hour,
+   };
+   format!("{month:02}/{day:02}/{year} {hour12}:{minute:02} {half}")
 }
 
 fn author_name(entry: &Entry) -> String {
@@ -183,32 +224,60 @@ fn pings(entry: &Entry, account: Option<u64>) -> bool {
    let Some(account) = account else {
       return false;
    };
-   entry.author != Some(account)
-      && (entry.content.contains(&format!("<@{account}>"))
-         || entry.content.contains(&format!("<@!{account}>")))
+   if entry.author == Some(account) {
+      return false;
+   }
+   let everyone = entry
+      .message
+      .as_deref()
+      .and_then(Value::parse)
+      .and_then(|message| message.get("mention_everyone")?.boolean())
+      .unwrap_or(false);
+   everyone
+      || entry.content.contains(&format!("<@{account}>"))
+      || entry.content.contains(&format!("<@!{account}>"))
 }
 
+/// One tab per log, as the original files each under one status: a deleted ping is only a
+/// ghost ping, and a deleted edit is only deleted.
 fn in_tab(tab: Tab, entry: &Entry, account: Option<u64>) -> bool {
+   let deleted = entry.deleted_at.is_some();
+   let ghost = deleted && pings(entry, account);
    match tab {
-      Tab::Deleted => entry.deleted_at.is_some(),
-      Tab::Edited => entry.changes.iter().any(|change| !change.removed),
-      Tab::GhostPings => entry.deleted_at.is_some() && pings(entry, account),
+      Tab::Deleted => deleted && !ghost,
+      Tab::Edited => !deleted && entry.changes.iter().any(|change| !change.removed),
+      Tab::GhostPinged => ghost,
    }
 }
 
-/// `from:<user>`, `in:<channel>` and `server:<id>` narrow by id; other words must all appear in
-/// the text, the author or an id.
+const IMAGE_EXTENSIONS: [&str; 7] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp"];
+
+/// The original's filter: `user:`/`from:`, `channel:`/`in:`, `server:`/`guild:` and `message:`
+/// narrow by id, `has:attachment` and `has:image` by attachments; other words must all appear
+/// in the text or the author.
 fn matches(row: &Row, query: &str) -> bool {
    query.split_whitespace().all(|word| {
       let word = word.to_lowercase();
-      let id_is = |prefix: &str, id: Option<u64>| {
-         word.strip_prefix(prefix).map(|wanted| id.is_some_and(|id| id.to_string() == wanted))
-      };
-      if let Some(hit) = id_is("from:", row.entry.author)
-         .or_else(|| id_is("in:", row.entry.channel))
-         .or_else(|| id_is("server:", row.entry.guild))
-      {
-         return hit;
+      if let Some((key, value)) = word.split_once(':') {
+         let id_is = |id: Option<u64>| id.is_some_and(|id| id.to_string() == value);
+         match key {
+            "from" | "user" => return id_is(row.entry.author),
+            "in" | "channel" => return id_is(row.entry.channel),
+            "server" | "guild" => return id_is(row.entry.guild),
+            "message" => return row.id.to_string() == value,
+            "has" => {
+               let images = row.entry.attachments.iter().any(|attachment| {
+                  let name = attachment.filename.to_lowercase();
+                  IMAGE_EXTENSIONS.iter().any(|ext| name.ends_with(ext))
+               });
+               match value {
+                  "attachment" | "file" => return !row.entry.attachments.is_empty(),
+                  "image" => return images,
+                  _ => {},
+               }
+            },
+            _ => {},
+         }
       }
       row.entry.content.to_lowercase().contains(&word)
          || row.author.to_lowercase().contains(&word)
@@ -253,78 +322,92 @@ fn collect(tab: Option<Tab>, query: &str, newest: bool) -> Vec<Row> {
    rows
 }
 
-fn draw_row(row: &Row, tab: Tab) -> Result<Node, String> {
+fn draw_row(row: &Row, tab: Tab, index: usize) -> Result<Node, String> {
    let item = node(Hook::LogsStatic, &Component::Column(stack(Space::Xs, Align::Stretch)))?;
-   let mut place = Vec::new();
-   if let Some(channel) = row.entry.channel {
-      place.push(format!("<#{channel}>"));
-   }
+   let top = node(Hook::LogsStatic, &Component::Row(stack(Space::Sm, Align::Center)))?;
+   top.insert(&text(&row.author, TextStyle::Label, None)?, None);
    if row.at > 0 {
-      place.push(date_time(row.at));
+      top.insert(&text(&date_time(row.at), TextStyle::Muted, None)?, None);
    }
-   let header = if place.is_empty() {
-      row.author.clone()
-   } else {
-      format!("{} · {}", row.author, place.join(" · "))
-   };
-   item.insert(&text(&header, TextStyle::Label, None)?, None);
-   let content = if row.entry.content.is_empty() {
-      "(no text)".to_owned()
-   } else {
-      row.entry.content.clone()
-   };
+   let menu = node(
+      Hook::LogsRow(u32::try_from(index).unwrap_or_default()),
+      &Component::Button(Button {
+         label:    "Message Logger".to_owned(),
+         icon:     Some(Icon::Mana("MoreHorizontal".to_owned())),
+         style:    ButtonStyle::Icon,
+         active:   false,
+         disabled: false,
+      }),
+   )?;
+   top.insert(&menu, None);
+   item.insert(&top, None);
    let deleted = row.entry.deleted_at.is_some() && tab != Tab::Edited;
-   item.insert(&text(&content, TextStyle::Body, deleted.then_some(DELETED_COLOR))?, None);
-   for attachment in &row.entry.attachments {
-      item.insert(&text(&format!("Attachment: {}", attachment.filename), TextStyle::Muted, None)?, None);
-   }
-   for change in &row.entry.changes {
-      let line = if change.removed {
-         format!("Removed {} · {}", change.text, date_time(change.at))
-      } else if change.text.is_empty() {
+   // The edits come first and the text last, as the original draws a message's history.
+   for change in row.entry.changes.iter().filter(|change| !change.removed) {
+      let line = if change.text.is_empty() {
          format!("(empty) · edited {}", date_time(change.at))
       } else {
          format!("{} · edited {}", change.text, date_time(change.at))
       };
       item.insert(&text(&line, TextStyle::Muted, None)?, None);
    }
+   if !row.entry.content.is_empty() {
+      item.insert(&text(&row.entry.content, TextStyle::Body, deleted.then_some(DELETED_COLOR))?, None);
+   }
+   for attachment in &row.entry.attachments {
+      item.insert(
+         &text(
+            &format!("Attachment: {}", attachment.filename),
+            TextStyle::Muted,
+            deleted.then_some(DELETED_COLOR),
+         )?,
+         None,
+      );
+   }
+   for change in row.entry.changes.iter().filter(|change| change.removed) {
+      item.insert(
+         &text(&format!("Removed {} · {}", change.text, date_time(change.at)), TextStyle::Muted, None)?,
+         None,
+      );
+   }
    Ok(item)
 }
 
-fn draw_body(page: &Page) -> Result<Node, String> {
+fn any_logs() -> bool {
+   STATE.with_borrow(|state| state.seen.values().any(|entry| has_history(entry) && !placeholder(entry)))
+}
+
+fn draw_body(page: &mut Page) -> Result<Node, String> {
    let scroll = node(Hook::LogsStatic, &Component::Scroll(Scroll {
-      max_height: None,
+      max_height: Some(LIST_HEIGHT),
       columns:    1,
    }))?;
    let list = node(Hook::LogsStatic, &Component::Column(stack(Space::Md, Align::Stretch)))?;
    let rows = collect(Some(page.tab), &page.query, page.newest);
+   page.visible.clear();
+   // As the original: "Empty eh" when nothing is logged at all, over the tab's own empty note.
+   if !any_logs() {
+      list.insert(&text("Empty eh", TextStyle::Heading, None)?, None);
+   }
    if rows.is_empty() {
-      let empty = if page.query.trim().is_empty() {
-         page.tab.empty()
-      } else {
-         "Nothing matches the search."
-      };
-      list.insert(&text(empty, TextStyle::Muted, None)?, None);
-   } else {
+      let (next, last) = page.tab.others();
+      list.insert(&text(&format!("No results in {}.", page.tab.label()), TextStyle::Heading, None)?, None);
       list.insert(
-         &text(&format!("{} logged", rows.len()), TextStyle::Muted, None)?,
+         &text(&format!("Maybe try {} or {}", next.label(), last.label()), TextStyle::Body, None)?,
          None,
       );
    }
-   for row in rows.iter().take(page.shown) {
-      list.insert(&draw_row(row, page.tab)?, None);
+   for (index, row) in rows.iter().take(page.shown).enumerate() {
+      list.insert(&draw_row(row, page.tab, index)?, None);
+      page.visible.push((row.id, row.entry.clone()));
    }
    if rows.len() > page.shown {
-      let more = node(
-         Hook::LogsMore,
-         &Component::Button(button(
-            &format!("Show more ({} left)", rows.len() - page.shown),
-            ButtonStyle::Secondary,
-            false,
-         )),
-      )?;
-      list.insert(&more, None);
+      list.insert(
+         &node(Hook::LogsMore, &Component::Button(button("Load More", ButtonStyle::Secondary, false, false)))?,
+         None,
+      );
    }
+   let _ = page.clear_shown.update(&Component::Button(clear_shown_button(page.visible.len())));
    scroll.insert(&list, None);
    Ok(scroll)
 }
@@ -342,22 +425,28 @@ fn redraw(page: &mut Page) {
    }
 }
 
-/// Opens the logs page, or brings the open one up to date.
-pub fn open() {
+fn redraw_open() {
+   PAGE.with_borrow_mut(|page| {
+      if let Some(page) = page {
+         redraw(page);
+      }
+   });
+}
+
+/// Opens the logs, filtered by `query` when given, as the original's "Open Logs For".
+pub fn open(query: Option<String>) {
    ensure_account();
-   if let Err(err) = try_open() {
+   if let Err(err) = try_open(query.unwrap_or_default()) {
       write(Level::Warn, &format!("opening the logs: {err}"));
       toast(&format!("Couldn't open the logs: {err}"));
    }
 }
 
-fn try_open() -> Result<(), String> {
+fn try_open(query: String) -> Result<(), String> {
    PAGE.set(None);
+   let newest = Options::load().sort_newest;
    let root = node(Hook::LogsRoot, &Component::Column(stack(Space::Md, Align::Stretch)))?;
-   let bar = node(Hook::LogsStatic, &Component::Row(Stack {
-      wrap: true,
-      ..stack(Space::Sm, Align::Center)
-   }))?;
+   let bar = node(Hook::LogsStatic, &Component::Row(stack(Space::Sm, Align::Center)))?;
    let mut tabs = Vec::new();
    for tab in Tab::ALL {
       let tab_node = node(tab.tag(), &Component::Button(tab_button(tab, Tab::Deleted)))?;
@@ -365,54 +454,154 @@ fn try_open() -> Result<(), String> {
       tabs.push(tab_node);
    }
    root.insert(&bar, None);
-
-   let tools = node(Hook::LogsStatic, &Component::Row(Stack {
-      wrap: true,
-      ..stack(Space::Sm, Align::Center)
-   }))?;
-   let search = node(Hook::LogsSearch, &Component::Input(Input {
-      initial:     String::new(),
-      placeholder: "Search (from:id in:id server:id)".to_owned(),
-      style:       InputStyle::Search,
+   let filter = node(Hook::LogsSearch, &Component::Input(Input {
+      initial:     query.clone(),
+      placeholder: "Filter Messages".to_owned(),
+      style:       InputStyle::Plain,
       multiline:   false,
    }))?;
-   tools.insert(&search, None);
-   let sort = node(Hook::LogsSort, &Component::Button(button(sort_label(true), ButtonStyle::Secondary, false)))?;
-   tools.insert(&sort, None);
-   let export_button =
-      node(Hook::LogsExport, &Component::Button(button("Export logs", ButtonStyle::Secondary, false)))?;
-   tools.insert(&export_button, None);
-   let clear = node(Hook::LogsClear, &Component::Button(button(clear_label(false), ButtonStyle::Danger, false)))?;
-   tools.insert(&clear, None);
-   root.insert(&tools, None);
+   root.insert(&filter, None);
 
-   let mounted = open_page("Message Logs", &root).map_err(|err| err.name().to_owned())?;
+   let footer = node(Hook::LogsStatic, &Component::Row(stack(Space::Sm, Align::Center)))?;
+   let sort = node(
+      Hook::LogsSort,
+      &Component::Button(button(sort_label(newest), ButtonStyle::Secondary, false, false)),
+   )?;
+   footer.insert(&sort, None);
+   let clear_shown = node(Hook::LogsClearVisible, &Component::Button(clear_shown_button(0)))?;
+   footer.insert(&clear_shown, None);
+   let clear_all = node(
+      Hook::LogsClear,
+      &Component::Button(button("Clear All Logs", ButtonStyle::Danger, false, false)),
+   )?;
+   footer.insert(&clear_all, None);
+
+   let mounted = open_dialog(
+      &Dialog {
+         title:    "Message Logger".to_owned(),
+         subtitle: None,
+         size:     DialogSize::Large,
+      },
+      &root,
+      Some(&footer),
+   )
+   .map_err(|err| err.name().to_owned())?;
    let mut page = Page {
       _mounted: mounted,
       root,
       tabs,
       sort,
-      clear,
+      clear_shown,
       body: None,
       tab: Tab::Deleted,
-      query: String::new(),
-      newest: true,
-      shown: PAGE_ROWS,
-      clear_armed: false,
+      query,
+      newest,
+      shown: logs_at_once(),
+      visible: Vec::new(),
    };
    redraw(&mut page);
    PAGE.set(Some(page));
    Ok(())
 }
 
-fn disarm_clear(page: &mut Page) {
-   if page.clear_armed {
-      page.clear_armed = false;
-      let _ = page.clear.update(&Component::Button(button(clear_label(false), ButtonStyle::Danger, false)));
+/// Asks before clearing, as the original's alert.
+async fn confirm(body: String) -> bool {
+   choose(Some("Clear Logs".to_owned()), Some(body), vec![
+      Choice {
+         label:  "Clear".to_owned(),
+         icon:   None,
+         danger: true,
+      },
+      Choice {
+         label:  "Cancel".to_owned(),
+         icon:   None,
+         danger: false,
+      },
+   ])
+   .await
+      == Some(0)
+}
+
+const ROW_ACTIONS: [&str; 6] = [
+   "Jump To Message",
+   "Copy Content",
+   "Copy User ID",
+   "Copy Message ID",
+   "Copy Channel ID",
+   "Copy Server ID",
+];
+
+/// The original's right-click menu on a log, from the row's menu button.
+async fn row_menu(index: u32) {
+   let Some((id, entry)) = PAGE.with_borrow(|page| {
+      page.as_ref()?.visible.get(usize::try_from(index).ok()?).cloned()
+   }) else {
+      return;
+   };
+   let mut rows: Vec<(usize, Choice)> = ROW_ACTIONS
+      .iter()
+      .enumerate()
+      .filter(|(at, _)| match at {
+         2 => entry.author.is_some(),
+         4 | 0 => entry.channel.is_some(),
+         5 => entry.guild.is_some(),
+         _ => true,
+      })
+      .map(|(at, label)| {
+         (at, Choice {
+            label:  (*label).to_owned(),
+            icon:   None,
+            danger: false,
+         })
+      })
+      .collect();
+   rows.push((ROW_ACTIONS.len(), Choice {
+      label:  "Delete Log".to_owned(),
+      icon:   None,
+      danger: true,
+   }));
+   let (actions, choices): (Vec<usize>, Vec<Choice>) = rows.into_iter().unzip();
+   let Some(picked) = choose(None, None, choices).await else {
+      return;
+   };
+   let Some(action) = usize::try_from(picked).ok().and_then(|at| actions.get(at).copied()) else {
+      return;
+   };
+   let copied = |value: &str| {
+      copy(value);
+      toast("Copied to clipboard!");
+   };
+   let copy_id = |value: Option<u64>| {
+      if let Some(value) = value {
+         copied(&value.to_string());
+      }
+   };
+   match action {
+      0 => {
+         let Some(channel) = entry.channel else {
+            return;
+         };
+         let place = entry.guild.map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
+         if let Err(err) = open_url(&format!("discord://-/channels/{place}/{channel}/{id}")) {
+            write(Level::Warn, &format!("jumping to a log: {}", err.name()));
+            toast("Failed to jump to the message.");
+            return;
+         }
+         PAGE.set(None);
+      },
+      1 => copied(&entry.content),
+      2 => copy_id(entry.author),
+      3 => copy_id(Some(id)),
+      4 => copy_id(entry.channel),
+      5 => copy_id(entry.guild),
+      _ => {
+         clear_history(&[id]);
+         redraw_open();
+      },
    }
 }
 
-/// Handles input on the logs page. Returns false for tags the page does not own.
+/// Handles input in the logs. Returns false for tags the logs do not own.
 pub async fn event(tag: Hook, event: crate::ui_handler::Event) -> bool {
    use crate::ui_handler::Event;
 
@@ -424,11 +613,11 @@ pub async fn event(tag: Hook, event: crate::ui_handler::Event) -> bool {
          let Some(tab) = Tab::ALL.into_iter().find(|tab| tab.tag() == tag) else {
             return true;
          };
+         let shown = logs_at_once();
          PAGE.with_borrow_mut(|page| {
             if let Some(page) = page {
-               disarm_clear(page);
                page.tab = tab;
-               page.shown = PAGE_ROWS;
+               page.shown = shown;
                for (node, each) in page.tabs.iter().zip(Tab::ALL) {
                   let _ = node.update(&Component::Button(tab_button(each, tab)));
                }
@@ -442,54 +631,58 @@ pub async fn event(tag: Hook, event: crate::ui_handler::Event) -> bool {
                && page.query != query
             {
                page.query = query;
-               page.shown = PAGE_ROWS;
                redraw(page);
             }
          });
       },
       (Hook::LogsSort, Event::Press) => {
-         PAGE.with_borrow_mut(|page| {
-            if let Some(page) = page {
-               disarm_clear(page);
-               page.newest = !page.newest;
-               let _ = page
-                  .sort
-                  .update(&Component::Button(button(sort_label(page.newest), ButtonStyle::Secondary, false)));
-               redraw(page);
-            }
+         let newest = PAGE.with_borrow_mut(|page| {
+            let page = page.as_mut()?;
+            page.newest = !page.newest;
+            let _ = page.sort.update(&Component::Button(button(
+               sort_label(page.newest),
+               ButtonStyle::Secondary,
+               false,
+               false,
+            )));
+            redraw(page);
+            Some(page.newest)
          });
-      },
-      (Hook::LogsMore, Event::Press) => {
-         PAGE.with_borrow_mut(|page| {
-            if let Some(page) = page {
-               page.shown += PAGE_ROWS;
-               redraw(page);
-            }
-         });
-      },
-      (Hook::LogsExport, Event::Press) => export().await,
-      (Hook::LogsClear, Event::Press) => {
-         let confirmed = PAGE.with_borrow_mut(|page| {
-            let Some(page) = page else {
-               return false;
-            };
-            if page.clear_armed {
-               return true;
-            }
-            page.clear_armed = true;
-            let _ = page.clear.update(&Component::Button(button(clear_label(true), ButtonStyle::Danger, true)));
-            false
-         });
-         if confirmed {
-            clear_saved();
-            PAGE.with_borrow_mut(|page| {
-               if let Some(page) = page {
-                  disarm_clear(page);
-                  redraw(page);
-               }
-            });
+         if let Some(newest) = newest {
+            let _ = plugin_settings::set("sortNewest", &SettingValue::Switch(newest));
          }
       },
+      (Hook::LogsMore, Event::Press) => {
+         let more = logs_at_once();
+         PAGE.with_borrow_mut(|page| {
+            if let Some(page) = page {
+               page.shown += more;
+               redraw(page);
+            }
+         });
+      },
+      (Hook::LogsClearVisible, Event::Press) => {
+         let ids: Vec<u64> = PAGE.with_borrow(|page| {
+            page.as_ref().map(|page| page.visible.iter().map(|(id, _)| *id).collect()).unwrap_or_default()
+         });
+         if ids.is_empty() {
+            return true;
+         }
+         if confirm(format!("Are you sure you want to clear {} logs", ids.len())).await {
+            clear_history(&ids);
+            redraw_open();
+         }
+      },
+      (Hook::LogsClear, Event::Press) => {
+         if confirm("Are you sure you want to clear all the logs".to_owned()).await {
+            let ids: Vec<u64> = STATE.with_borrow(|state| {
+               state.seen.iter().filter(|(_, entry)| has_history(entry)).map(|(id, _)| *id).collect()
+            });
+            clear_history(&ids);
+            redraw_open();
+         }
+      },
+      (Hook::LogsRow(index), Event::Press) => row_menu(index).await,
       (
          Hook::LogsRoot
          | Hook::LogsStatic
@@ -499,8 +692,9 @@ pub async fn event(tag: Hook, event: crate::ui_handler::Event) -> bool {
          | Hook::LogsSearch
          | Hook::LogsSort
          | Hook::LogsMore
-         | Hook::LogsExport
-         | Hook::LogsClear,
+         | Hook::LogsClearVisible
+         | Hook::LogsClear
+         | Hook::LogsRow(_),
          _,
       ) => {},
       _ => return false,

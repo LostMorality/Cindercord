@@ -267,6 +267,8 @@ struct Picker {
    server_name: String,
    skip:        bool,
    overflow:    bool,
+   skip_toggle: Node,
+   overflow_toggle: Node,
 }
 
 struct View {
@@ -1342,18 +1344,14 @@ async fn open_picker(title: &str, items: Vec<Item>, preselect: bool) -> Result<(
       ))?,
       None,
    );
-   root.insert(
-      &toggle(TAG_SKIP, "Skip duplicates", options.skip_duplicates)?,
-      None,
-   );
-   root.insert(
-      &toggle(
-         TAG_OVERFLOW,
-         "Overflow servers",
-         options.create_overflow_servers,
-      )?,
-      None,
-   );
+   let skip_toggle = toggle(TAG_SKIP, SKIP_LABEL, options.skip_duplicates)?;
+   root.insert(&skip_toggle, None);
+   let overflow_toggle = toggle(
+      TAG_OVERFLOW,
+      OVERFLOW_LABEL,
+      options.create_overflow_servers,
+   )?;
+   root.insert(&overflow_toggle, None);
    root.insert(&ui(Node::create(TAG_STATIC, &Component::Divider))?, None);
 
    let job = job_section(&root)?;
@@ -1369,6 +1367,8 @@ async fn open_picker(title: &str, items: Vec<Item>, preselect: bool) -> Result<(
          server_name,
          skip: options.skip_duplicates,
          overflow: options.create_overflow_servers,
+         skip_toggle,
+         overflow_toggle,
       }),
       job,
    }));
@@ -1487,6 +1487,25 @@ fn set_all(on: bool) {
    });
 }
 
+const SKIP_LABEL: &str = "Skip duplicates";
+const OVERFLOW_LABEL: &str = "Overflow servers";
+
+/// Moves an open picker's switch to a setting changed on the settings page.
+fn follow_setting(key: OptionsKey, options: &Options) {
+   with_picker(|picker| match key {
+      OptionsKey::SkipDuplicates => {
+         picker.skip = options.skip_duplicates;
+         set_toggle(&picker.skip_toggle, SKIP_LABEL, picker.skip);
+      },
+      OptionsKey::CreateOverflowServers => {
+         picker.overflow = options.create_overflow_servers;
+         set_toggle(&picker.overflow_toggle, OVERFLOW_LABEL, picker.overflow);
+      },
+      _ => {},
+   });
+   refresh();
+}
+
 fn with_picker(update: impl FnOnce(&mut Picker)) {
    VIEW.with_borrow_mut(|view| {
       if let Some(picker) = view.as_mut().and_then(|view| view.picker.as_mut()) {
@@ -1593,6 +1612,10 @@ impl Plugin for BulkExpressionCloner {
          write(Level::Warn, &format!("clone menu failed: {err}"));
          toast(&format!("Couldn't open the cloner: {err}"));
       }
+   }
+
+   async fn setting_changed(key: OptionsKey, settings: Options) {
+      follow_setting(key, &settings);
    }
 
    async fn account_switched(_user: u64) {

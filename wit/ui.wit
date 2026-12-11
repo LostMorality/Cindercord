@@ -135,11 +135,12 @@ interface ui {
       wrong-kind,
       /// The platform tried and the OS refused, for example a clipboard in use.
       failed,
-      /// An argument the host can't use, like a shortcut without ctrl or alt.
+      /// An argument the host can't use, like a shortcut without a key.
       invalid,
    }
 
-   /// A letter or digit, or a GPUI key name on a supported build, held with Ctrl or Alt.
+   /// A letter or digit, or a GPUI key name on a supported build, with its modifiers. Without
+   /// ctrl or alt the shortcut only watches: the key still reaches Discord and the message box.
    record shortcut {
       key: string,
       ctrl: bool,

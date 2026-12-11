@@ -1258,7 +1258,7 @@ impl Platform for Desktop {
 
       #[derive(serde::Deserialize)]
       struct Selected {
-         channel_id: String,
+         channel_id: Option<String>,
       }
 
       let Some(files) = phoenix_runtime::state().map(|state| state.files_dir()) else {
@@ -1272,11 +1272,20 @@ impl Platform for Desktop {
       #[cfg(not(any(x86_desktop, arm64_desktop)))]
       let drawn = None::<u64>;
       let meta = |key| store::meta(&database, key).ok().flatten();
-      let channel = drawn.map(|channel| channel.to_string()).or_else(|| {
+      let selected = || {
          meta("selected")
             .and_then(|raw| serde_json::from_str::<Selected>(&raw).ok())
-            .map(|selected| selected.channel_id)
-      });
+            .map(|selected| selected.channel_id.filter(|id| !id.is_empty()))
+      };
+      // Windows reads the store with its WAL, so `selected` is the channel
+      // open right now, and none on Friends or Home. The message box drawn
+      // last can be a profile's "Message @user" box (a DM) or one left
+      // behind, so it only stands in where `selected` lags.
+      let channel = if cfg!(windows) {
+         selected().unwrap_or_else(|| drawn.map(|channel| channel.to_string()))
+      } else {
+         drawn.map(|channel| channel.to_string()).or_else(|| selected().flatten())
+      };
       let guild = channel
          .as_deref()
          .and_then(|channel| channel.parse().ok())

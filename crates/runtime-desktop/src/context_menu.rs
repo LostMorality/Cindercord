@@ -1036,13 +1036,14 @@ unsafe fn message_opened(input: *const u8, message_id: u64, channel_id: u64) -> 
             context.insert("link_kind".to_owned(), kind.into());
          }
       }
-      if word(extras.media) != u64::MAX - 1 {
-         targets.push("image");
-         let attachment = ptr::with_exposed_provenance::<u8>(word(extras.attachment) as usize);
-         if !attachment.is_null() {
+      // The attachment the menu is on: an upload, or the picture of an embed.
+      // Discord's "Copy Media Link" prefers its URL over the link's.
+      let attachment = ptr::with_exposed_provenance::<u8>(word(extras.attachment) as usize);
+      let attachment_url = (!attachment.is_null())
+         .then(|| {
             // SAFETY: a set attachment pointer is a live attachment with the
             // kind and URL `sigs` decoded.
-            let url = unsafe {
+            unsafe {
                let kind = attachment
                   .offset(extras.attachment_kind)
                   .cast::<u32>()
@@ -1056,13 +1057,20 @@ unsafe fn message_opened(input: *const u8, message_id: u64, channel_id: u64) -> 
                   .cast::<*const u8>()
                   .read_unaligned();
                (kind & !1 != 2).then(|| read_text(ptr, len)).flatten()
-            };
-            if let Some(url) = url {
-               context.insert("src".to_owned(), url.into());
             }
+         })
+         .flatten();
+      if word(extras.media) != u64::MAX - 1 {
+         targets.push("image");
+         if let Some(url) = attachment_url {
+            context.insert("src".to_owned(), url.into());
          }
-      } else if let Some(url) = link.filter(|url| image_link(url)) {
-         // Embed pictures leave the media field unset and only carry their link.
+      } else if let Some(url) = attachment_url
+         .filter(|url| image_link(url))
+         .or_else(|| link.filter(|url| image_link(url)))
+      {
+         // Uploaded GIFs and embed pictures leave the media field unset; the
+         // picture is the attachment the menu is on, or else its link.
          targets.push("image");
          context.insert("src".to_owned(), url.into());
       }

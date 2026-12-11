@@ -53,21 +53,28 @@ use sunbird::plugin::{
    },
    storage,
    types::{
+      Icon,
       Place,
       Platform,
       Snowflake,
    },
    ui::{
       Action,
+      Button,
+      ButtonStyle,
       Choice,
+      Component,
       Decorator,
       MenuTarget,
       MessageAction,
+      Mounted,
+      Node,
       Piece,
       Rendered,
       add_menu_action,
       add_message_action,
       decorate,
+      mount,
       toast,
    },
 };
@@ -75,6 +82,7 @@ use sunbird_sdk::{
    Api,
    Decoration,
    Event,
+   Slot,
 };
 
 #[derive(sunbird_sdk::Settings)]
@@ -150,9 +158,30 @@ struct Options {
       default = 30.0
    )]
    days_to_keep:         f64,
+   #[setting(
+      key = "showLogsButton",
+      title = "Show logs button",
+      description = "Show the Open Logs button in the top right of the channel header",
+      default = true
+   )]
+   show_logs_button:     bool,
+   #[setting(
+      key = "sortNewest",
+      title = "Sort newest first",
+      description = "Sort logs by newest",
+      default = true
+   )]
+   sort_newest:          bool,
+   #[setting(
+      key = "messagesToDisplayAtOnceInLogs",
+      title = "Logs shown at once",
+      description = "Number of messages to display at once in logs, and to load with Load More",
+      default = 100.0
+   )]
+   logs_at_once:         f64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hook {
    History,
    Deleted,
@@ -172,11 +201,80 @@ enum Hook {
    LogsSearch,
    LogsSort,
    LogsMore,
-   LogsExport,
+   LogsClearVisible,
    LogsClear,
    ClearMessage,
    ToggleHighlight,
    ClearChannel,
+   HeaderLogs,
+   LoggerMessage,
+   LoggerUser,
+   LoggerChannel,
+   LoggerGuild,
+   /// The menu button of the `n`th row drawn in the logs.
+   LogsRow(u32),
+}
+
+impl Hook {
+   const PLAIN: [Hook; 28] = [
+      Hook::History,
+      Hook::Deleted,
+      Hook::Create,
+      Hook::Update,
+      Hook::Delete,
+      Hook::Bulk,
+      Hook::Ready,
+      Hook::MessagesGet,
+      Hook::DeleteConfirm,
+      Hook::Restore,
+      Hook::LogsRoot,
+      Hook::LogsStatic,
+      Hook::LogsDeleted,
+      Hook::LogsEdited,
+      Hook::LogsGhost,
+      Hook::LogsSearch,
+      Hook::LogsSort,
+      Hook::LogsMore,
+      Hook::LogsClearVisible,
+      Hook::LogsClear,
+      Hook::ClearMessage,
+      Hook::ToggleHighlight,
+      Hook::ClearChannel,
+      Hook::HeaderLogs,
+      Hook::LoggerMessage,
+      Hook::LoggerUser,
+      Hook::LoggerChannel,
+      Hook::LoggerGuild,
+   ];
+   /// Where the logs' row tags start, clear of the plain ones.
+   const ROWS: u32 = 0x1000;
+}
+
+impl From<Hook> for u32 {
+   fn from(tag: Hook) -> Self {
+      match tag {
+         Hook::LogsRow(n) => Hook::ROWS.saturating_add(n),
+         plain => Hook::PLAIN
+            .iter()
+            .position(|each| *each == plain)
+            .and_then(|at| u32::try_from(at).ok())
+            .unwrap_or(u32::MAX),
+      }
+   }
+}
+
+impl TryFrom<u32> for Hook {
+   type Error = u32;
+
+   fn try_from(tag: u32) -> Result<Self, u32> {
+      if tag >= Hook::ROWS && tag != u32::MAX {
+         return Ok(Hook::LogsRow(tag - Hook::ROWS));
+      }
+      usize::try_from(tag)
+         .ok()
+         .and_then(|at| Hook::PLAIN.get(at).copied())
+         .ok_or(tag)
+   }
 }
 
 const RED: u32 = 0xFFF23F43;
@@ -241,6 +339,7 @@ thread_local! {
    static DELETED: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    static PLAIN: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+   static HEADER: RefCell<Option<(Node, Mounted)>> = const { RefCell::new(None) };
 }
 
 struct State {
@@ -737,6 +836,157 @@ fn menu_row(label: &str, danger: bool) -> MessageAction {
    }
 }
 
+/// The rows of the "Message Logger" submenu on a message. They are fixed when the row is added,
+/// so each blacklist row adds the id, or takes it back out when it is already there.
+/// Server, user, channel: the original's order.
+const MESSAGE_LOGGER_ROWS: [&str; 7] = [
+   "Open Logs",
+   "Open Logs For Server",
+   "Open Logs For User",
+   "Open Logs For Channel",
+   "Blacklist Server",
+   "Blacklist User",
+   "Blacklist Channel",
+];
+
+/// The original's `LogsIcon`, a receipt.
+const LOGS_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" clip-rule="evenodd" d="M21 21.93V2.07a1 1 0 0 0-1.27-.97l-2.5.7a3 3 0 0 1-1.46.04l-3.12-.7a3 3 0 0 0-1.3 0l-3.12.7a3 3 0 0 1-1.45-.04l-2.51-.7A1 1 0 0 0 3 2.07v19.86a1 1 0 0 0 1.27.97l2.5-.7a3 3 0 0 1 1.46-.04l3.12.7a3 3 0 0 0 1.3 0l3.12-.7a3 3 0 0 1 1.45.04l2.51.7a1 1 0 0 0 1.27-.97ZM7 8a1 1 0 0 1 1-1h8a1 1 0 1 1 0 2H8a1 1 0 0 1-1-1Zm1 3a1 1 0 0 0 0 2h8a1 1 0 1 0 0-2H8Zm-1 5a1 1 0 0 1 1-1h3a1 1 0 0 1 0 2H8a1 1 0 0 1-1-1Zm8-1a1 1 0 0 0 0 2h1a1 1 0 1 0 0-2h-1Z"/></svg>"#;
+
+#[derive(Clone, Copy)]
+enum IdKind {
+   User,
+   Channel,
+   Server,
+}
+
+impl IdKind {
+   fn of(target: MenuTarget) -> IdKind {
+      match target {
+         MenuTarget::User => IdKind::User,
+         MenuTarget::Channel => IdKind::Channel,
+         MenuTarget::Guild => IdKind::Server,
+      }
+   }
+
+   fn name(self) -> &'static str {
+      match self {
+         IdKind::User => "User",
+         IdKind::Channel => "Channel",
+         IdKind::Server => "Server",
+      }
+   }
+
+   /// The ignore list the original's blacklist maps to.
+   fn key(self) -> &'static str {
+      match self {
+         IdKind::User => "ignoreUsers",
+         IdKind::Channel => "ignoreChannels",
+         IdKind::Server => "ignoreGuilds",
+      }
+   }
+
+   fn list(self, options: &Options) -> String {
+      match self {
+         IdKind::User => options.ignore_users.clone(),
+         IdKind::Channel => options.ignore_channels.clone(),
+         IdKind::Server => options.ignore_guilds.clone(),
+      }
+   }
+
+   /// The logs search that narrows to `id`, as the original's "Open Logs For".
+   fn query(self, id: u64) -> String {
+      match self {
+         IdKind::User => format!("user:{id}"),
+         IdKind::Channel => format!("channel:{id}"),
+         IdKind::Server => format!("server:{id}"),
+      }
+   }
+}
+
+fn blacklisted(kind: IdKind, id: u64) -> bool {
+   excluded_id(&kind.list(&Options::load()), Some(id))
+}
+
+/// Adds `id` to the matching ignore list, or takes it out when it is already there.
+fn toggle_blacklist(kind: IdKind, id: u64) {
+   use sunbird::plugin::settings::Value as SettingValue;
+
+   let list = kind.list(&Options::load());
+   let had = excluded_id(&list, Some(id));
+   let wanted = id.to_string();
+   let mut ids: Vec<&str> = list
+      .split(|c: char| c == ',' || c.is_ascii_whitespace())
+      .filter(|value| !value.is_empty() && *value != wanted)
+      .collect();
+   if !had {
+      ids.push(&wanted);
+   }
+   if !sunbird::plugin::settings::set(kind.key(), &SettingValue::Text(ids.join(", "))) {
+      toast("Couldn't change the blacklist");
+      return;
+   }
+   if had {
+      toast(&format!("Removed {} From Blacklist", kind.name()));
+   } else {
+      toast(&format!("Blacklisted {}", kind.name()));
+   }
+}
+
+/// The submenu rows for a user, channel or server menu, saying what the blacklist row will do.
+fn target_rows(target: MenuTarget, listed: bool) -> Vec<String> {
+   let kind = IdKind::of(target);
+   vec![
+      "Open Logs".to_owned(),
+      format!("Open Logs For {}", kind.name()),
+      if listed {
+         format!("Unblacklist {}", kind.name())
+      } else {
+         format!("Blacklist {}", kind.name())
+      },
+   ]
+}
+
+fn plain_rows(labels: Vec<String>) -> Vec<Choice> {
+   labels
+      .into_iter()
+      .map(|label| Choice {
+         label,
+         icon: None,
+         danger: false,
+      })
+      .collect()
+}
+
+/// The original's "Open Logs" button, top right of the channel header.
+fn place_header(show: bool) {
+   if !show {
+      HEADER.set(None);
+      return;
+   }
+   if HEADER.with_borrow(Option::is_some) {
+      return;
+   }
+   let button = Node::create(
+      Hook::HeaderLogs.into(),
+      &Component::Button(Button {
+         label:    "Open Logs".to_owned(),
+         icon:     Some(Icon::Svg(LOGS_ICON.to_owned())),
+         style:    ButtonStyle::Icon,
+         active:   false,
+         disabled: false,
+      }),
+   );
+   let placed = button.map_err(|err| err.name().to_owned()).and_then(|button| {
+      mount(Slot::HeaderActions.name(), &button)
+         .map(|mounted| (button, mounted))
+         .map_err(|err| err.name().to_owned())
+   });
+   match placed {
+      Ok(placed) => HEADER.set(Some(placed)),
+      Err(err) => write(Level::Info, &format!("no logs button in the header: {err}")),
+   }
+}
+
 fn clear_saved() {
    let ids = STATE.with_borrow_mut(|state| {
       let mut ids = Vec::new();
@@ -931,7 +1181,41 @@ impl Plugin for MessageLogger {
          Ok(action) => actions.push(action),
          Err(err) => write(Level::Info, &format!("no channel menu row: {}", err.name())),
       }
+      let logger = |children: &[&str]| MessageAction {
+         row:         Choice {
+            label:  "Message Logger".to_owned(),
+            icon:   None,
+            danger: false,
+         },
+         priority:    0,
+         conditional: false,
+         children:    children
+            .iter()
+            .map(|label| Choice {
+               label:  (*label).to_owned(),
+               icon:   None,
+               danger: false,
+            })
+            .collect(),
+      };
+      match add_message_action(Hook::LoggerMessage.into(), &logger(&MESSAGE_LOGGER_ROWS)) {
+         Ok(action) => actions.push(action),
+         Err(err) => write(Level::Info, &format!("no message logger submenu: {}", err.name())),
+      }
+      for (tag, target) in [
+         (Hook::LoggerUser, MenuTarget::User),
+         (Hook::LoggerChannel, MenuTarget::Channel),
+         (Hook::LoggerGuild, MenuTarget::Guild),
+      ] {
+         let rows = target_rows(target, false);
+         let labels: Vec<&str> = rows.iter().map(String::as_str).collect();
+         match add_menu_action(tag.into(), target, &logger(&labels)) {
+            Ok(action) => actions.push(action),
+            Err(err) => write(Level::Info, &format!("no logger submenu: {}", err.name())),
+         }
+      }
       ACTIONS.set(actions);
+      place_header(options.show_logs_button);
 
       define_settings();
       read_account();
@@ -1305,6 +1589,7 @@ impl Plugin for MessageLogger {
             }
          },
          OptionsKey::DaysToKeep => save(),
+         OptionsKey::ShowLogsButton => place_header(Options::load().show_logs_button),
          OptionsKey::IgnoreSelf
          | OptionsKey::IgnoreBots
          | OptionsKey::IgnoreUsers
@@ -1325,13 +1610,19 @@ impl Plugin for MessageLogger {
    async fn setting_pressed(key: String) {
       match key.as_str() {
          "clearSaved" => clear_saved(),
-         "openLogs" => logs::open(),
+         "openLogs" => logs::open(None),
          "exportLogs" => logs::export().await,
          _ => {},
       }
    }
 
    async fn ui_event(tag: Hook, event: ui_handler::Event, _place: Place) {
+      if tag == Hook::HeaderLogs {
+         if matches!(event, ui_handler::Event::Press) {
+            logs::open(None);
+         }
+         return;
+      }
       logs::event(tag, event).await;
    }
 
@@ -1346,7 +1637,7 @@ impl Plugin for MessageLogger {
       }
    }
 
-   async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
+   async fn message_action(tag: Hook, child: Option<u32>, message: &Message) {
       let Some(id) = message.id() else {
          return;
       };
@@ -1360,17 +1651,64 @@ impl Plugin for MessageLogger {
             redraw(id);
          },
          Hook::ClearMessage => clear_history(&[id]),
+         Hook::LoggerMessage => {
+            let author = message.author().and_then(|author| author.id());
+            let Some(child) = child.filter(|child| *child > 0) else {
+               logs::open(None);
+               return;
+            };
+            let picked = match child % 3 {
+               1 => message.guild().map(|id| (IdKind::Server, id)),
+               2 => author.map(|id| (IdKind::User, id)),
+               _ => message.channel().map(|id| (IdKind::Channel, id)),
+            };
+            let Some((kind, target)) = picked else {
+               toast(match child % 3 {
+                  1 => "Not in a server",
+                  2 => "Unknown author",
+                  _ => "Unknown channel",
+               });
+               return;
+            };
+            if child >= 4 {
+               toggle_blacklist(kind, target);
+            } else {
+               logs::open(Some(kind.query(target)));
+            }
+         },
          _ => {},
       }
    }
 
    fn menu_action_visible(tag: Hook, _target: MenuTarget, id: u64) -> bool {
-      tag == Hook::ClearChannel && !channel_history(id).is_empty()
+      match tag {
+         Hook::ClearChannel => !channel_history(id).is_empty(),
+         Hook::LoggerUser | Hook::LoggerChannel | Hook::LoggerGuild => true,
+         _ => false,
+      }
    }
 
-   async fn menu_action(tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
-      if tag == Hook::ClearChannel {
-         clear_history(&channel_history(id));
+   fn menu_children(tag: Hook, target: MenuTarget, id: u64) -> Vec<Choice> {
+      match tag {
+         Hook::LoggerUser | Hook::LoggerChannel | Hook::LoggerGuild => {
+            plain_rows(target_rows(target, blacklisted(IdKind::of(target), id)))
+         },
+         _ => Vec::new(),
+      }
+   }
+
+   async fn menu_action(tag: Hook, child: Option<u32>, target: MenuTarget, id: u64) {
+      match tag {
+         Hook::ClearChannel => clear_history(&channel_history(id)),
+         Hook::LoggerUser | Hook::LoggerChannel | Hook::LoggerGuild => {
+            let kind = IdKind::of(target);
+            match child {
+               Some(1) => logs::open(Some(kind.query(id))),
+               Some(2) => toggle_blacklist(kind, id),
+               _ => logs::open(None),
+            }
+         },
+         _ => {},
       }
    }
 }
@@ -1460,6 +1798,32 @@ fn define_settings() {
          title:       "Days to keep saved history".to_owned(),
          description: Some("0 keeps it until newer history pushes it out".to_owned()),
          kind:        Kind::Number(30.0),
+      },
+      Spec {
+         key:         "showLogsButton".to_owned(),
+         title:       "Show logs button".to_owned(),
+         description: Some("Show the Open Logs button in the top right of the channel header".to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default: true,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "sortNewest".to_owned(),
+         title:       "Sort newest first".to_owned(),
+         description: Some("Sort logs by newest".to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default: true,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "messagesToDisplayAtOnceInLogs".to_owned(),
+         title:       "Logs shown at once".to_owned(),
+         description: Some(
+            "Number of messages to display at once in logs, and to load with Load More".to_owned(),
+         ),
+         kind:        Kind::Number(100.0),
       },
       Spec {
          key:         "openLogs".to_owned(),

@@ -38,14 +38,16 @@ thread_local! {
    static STATE: RefCell<State> = RefCell::default();
 }
 
-/// `M:SS`, or `H:MM:SS` past an hour.
+/// Equicord's stopwatch format: `MM:SS`, `HH:MM:SS` past an hour and
+/// `D:HH:MM:SS` past a day.
 fn format(ms: u64) -> String {
    let seconds = ms / 1000;
-   let minutes = seconds / 60;
-   if minutes >= 60 {
-      format!("{}:{:02}:{:02}", minutes / 60, minutes % 60, seconds % 60)
-   } else {
-      format!("{minutes}:{:02}", seconds % 60)
+   let (days, hours) = (seconds / 86_400, seconds / 3600 % 24);
+   let (minutes, seconds) = (seconds / 60 % 60, seconds % 60);
+   match (days, hours) {
+      (0, 0) => format!("{minutes:02}:{seconds:02}"),
+      (0, _) => format!("{hours:02}:{minutes:02}:{seconds:02}"),
+      _ => format!("{days}:{hours:02}:{minutes:02}:{seconds:02}"),
    }
 }
 
@@ -87,7 +89,7 @@ struct CallTimer;
    platform: "desktop",
    grants: [gateway],
    description: "Shows how long you have been in a voice call (Desktop, after a restart)",
-   version: "0.3.0",
+   version: "0.3.1",
    author: "pieter0101",
 )]
 impl Plugin for CallTimer {

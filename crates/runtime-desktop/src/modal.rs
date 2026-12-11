@@ -3188,6 +3188,8 @@ const POSITION_ABSOLUTE: u8 = 1;
 /// Corners of the opaque floor under a modal card on a see-through theme:
 /// rounder than the card's, so none pokes out past it.
 const CARD_FLOOR_RADIUS: f32 = 12.0;
+/// Opacity of a page button its plugin disabled, as Discord fades its own.
+const DISABLED_OPACITY: f32 = 0.5;
 const DISPLAY_FLEX: u8 = 1;
 const ALIGN_CENTER: u8 = 4;
 const ALIGN_START: u8 = 2;
@@ -4218,7 +4220,12 @@ impl Tree<'_> {
             on_event(PageEvent::Pressed(key));
          }
       }));
-      let wrap = gpui::raw_div()?;
+      let mut wrap = gpui::raw_div()?;
+      if disabled {
+         // Discord's native button has no disabled look, so it is faded as
+         // the client's own disabled buttons are; presses already do nothing.
+         gpui::style_div(&mut wrap, |s| s.float(s.at.opacity, DISABLED_OPACITY));
+      }
       Some(push_modal_button(wrap, &self.id(node), label, variant, BtnSize::Small, action))
    }
 
@@ -4805,6 +4812,28 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       any.assume_init()
    };
 
+   // A theme whose modal surface is see-through leaves the card see-through,
+   // with the chat showing through its text under a scrim that only dims it.
+   // An opaque floor right under the modal keeps it solid. It wraps the modal
+   // itself, inside the scale and fade, so it always has the card's size and
+   // moves with it; its corners stay inside the card's own.
+   let modal_any = match crate::mana_theme::card_floor_color() {
+      Some(floor) => {
+         let mut backed = gpui::raw_div()?;
+         gpui::style_div(&mut backed, |s| {
+            s.set(s.at.display, DISPLAY_FLEX);
+            s.solid_background(floor);
+            s.lengths(&s.at.corner_radii, gpui_px(CARD_FLOOR_RADIUS));
+         });
+         let mut modal_any = modal_any;
+         if !gpui::push_any(&mut backed, &mut modal_any) {
+            return None;
+         }
+         gpui::div_any(backed)?
+      },
+      None => modal_any,
+   };
+
    let alpha = progress.clamp(0.0, 1.0);
    let mut scrim = gpui::raw_div()?;
    gpui::style_div(&mut scrim, |s| {
@@ -4817,8 +4846,6 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       s.solid_background([0.0, 0.0, 0.0, 0.68 * alpha]);
    });
    let mut card = gpui::raw_div()?;
-   // The card's own opacity, which already fades a floor painted on it.
-   let mut card_faded = false;
    // Keep ScaleFade mounted at progress 1.0 once settled so layout does not shift.
    let mut wrapped = match wrap_scale_fade(modal_any, progress, instance_id) {
       Ok(scaled) => {
@@ -4826,27 +4853,15 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          scaled
       },
       Err(raw) => {
-         card_faded = alpha < 1.0;
          gpui::style_div(&mut card, |s| {
             s.set(s.at.display, DISPLAY_FLEX);
-            if card_faded {
+            if alpha < 1.0 {
                s.float(s.at.opacity, alpha);
             }
          });
          raw
       },
    };
-   // A theme whose surfaces are see-through over its backdrop leaves the
-   // modal's card see-through too, with the chat showing through it under a
-   // scrim that only dims it. An opaque floor under the card keeps it solid,
-   // as Settings' floor does; its corners stay inside the card's own.
-   if let Some(floor) = crate::mana_theme::floor_color() {
-      let floor_alpha = if card_faded { floor[3] } else { floor[3] * alpha };
-      gpui::style_div(&mut card, |s| {
-         s.solid_background([floor[0], floor[1], floor[2], floor_alpha]);
-         s.lengths(&s.at.corner_radii, gpui_px(CARD_FLOOR_RADIUS));
-      });
-   }
    if !gpui::push_any(&mut card, &mut wrapped) {
       return None;
    }

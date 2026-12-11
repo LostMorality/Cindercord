@@ -57,6 +57,11 @@ static PENDING: Mutex<Vec<Edit>> = Mutex::new(Vec::new());
 /// is drawn. Linux and macOS read the store without its WAL, where the
 /// `selected` row lags until Phoenix checkpoints.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
+/// The channel whose message box each window drew last, active or not, by the
+/// window's address. A press on a chat bar button names its window, so it acts
+/// on that bar's channel even while Discord is in the background, where
+/// [`DRAWN`] keeps the channel from before.
+static BY_WINDOW: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
 
 struct Edit {
    channel: u64,
@@ -220,6 +225,31 @@ pub fn drawn_channel() -> Option<u64> {
    Some(DRAWN.load(Ordering::Relaxed)).filter(|&channel| channel != 0)
 }
 
+/// The channel whose message box `window` (a `&Window` GPUI hands a
+/// listener) drew last, if it drew one.
+pub fn window_channel(window: usize) -> Option<u64> {
+   BY_WINDOW
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .find(|&&(drawn_in, _)| drawn_in == window)
+      .map(|&(_, channel)| channel)
+}
+
+fn record_window(window: usize, channel: u64) {
+   /// Windows are few; a closed one's slot is reused by the next to draw.
+   const MAX: usize = 16;
+   let mut windows = BY_WINDOW.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(slot) = windows.iter_mut().find(|(drawn_in, _)| *drawn_in == window) {
+      slot.1 = channel;
+      return;
+   }
+   if windows.len() >= MAX {
+      windows.remove(0);
+   }
+   windows.push((window, channel));
+}
+
 fn request(
    channel: u64,
    change: Change,
@@ -272,6 +302,9 @@ type Insert = unsafe extern "C" fn(*const u8, *mut c_void, *const BorrowedString
 pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize) {
    let Some(input) = INPUT.get() else { return };
    UI_THREAD.get_or_init(|| thread::current().id());
+   if channel != 0 {
+      record_window(window, channel as u64);
+   }
    let window = ptr::with_exposed_provenance::<*const usize>(window);
    // SAFETY: the located Rc is owned by the live Window. Its two reference
    // counts precede the activation byte, read on the only thread that sets it.

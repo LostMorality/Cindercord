@@ -733,7 +733,7 @@ fn toggle_preview(on: bool) {
          toast("Record something to preview it");
          return;
       };
-      let args = format!("{{\"file\":\"{}\",\"volume\":100}}", escape_json(&take.path));
+      let args = format!("{{\"file\":{},\"volume\":100}}", escape_json(&take.path));
       match call("audio", "play", &args) {
          Ok(answer) => {
             recorder.playing = audio_id(&answer);

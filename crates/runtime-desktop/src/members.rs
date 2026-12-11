@@ -179,6 +179,12 @@ impl Decorations {
          }
       }
       self.place.redraw();
+      if id.is_none() {
+         // Rows Discord keeps as cached views only build again on a forced
+         // redraw, so a decorator's setting change or restart would leave
+         // what it drew before on every row that didn't change itself.
+         crate::accessories::invalidate_discord_windows();
+      }
    }
 
    pub fn set_active_count(&'static self, count: usize) {

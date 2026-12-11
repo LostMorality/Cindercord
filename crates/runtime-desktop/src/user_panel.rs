@@ -351,9 +351,18 @@ fn spacer(px: f32) -> Option<RawDiv> {
 
 /// Panel `index`: its title over its subtitle, then its buttons spread across
 /// the width, set off from what follows by a line in the theme's border color.
-/// It has no background of its own, so it shows the account area's.
+/// The stack spans the server list as well as the channel list, and only the
+/// account row paints a background there, so the card fills itself with the
+/// theme's surface color like Discord's own cards in the stack; see-through,
+/// the server icons and their badges show through its text.
 fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
    let palette = mana_theme::sunbird_palette();
+   // Near opaque, as the composer's floating strip, so a see-through theme
+   // can't wash it out.
+   let surface = {
+      let [h, s, l, a] = mana_theme::color_to_hsla(palette.bg_surface, None);
+      [h, s, l, a.max(0.92)]
+   };
    let line = mana_theme::color_to_hsla(palette.border, None);
    let icon = mana_theme::color_to_hsla(palette.icon, None);
    let accent = mana_theme::color_to_hsla(palette.accent, None);
@@ -370,6 +379,7 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
       s.lengths(&s.at.padding, gpui_px(8.0));
       s.length(s.at.border_widths[2], gpui_px(1.0));
       s.hsla(s.at.border_color, line);
+      s.solid_background(surface);
    });
    card = push_div(card, heading(panel)?);
    if let Some(progress) = &panel.progress {

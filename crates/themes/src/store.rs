@@ -28,6 +28,9 @@ pub struct ThemeConfig {
    pub active:    Option<String>,
    #[serde(default, skip_serializing_if = "String::is_empty")]
    pub quick_css: String,
+   /// Quick CSS kept but not applied, as Equicord's "Enable QuickCSS" off.
+   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+   pub quick_css_off: bool,
    /// What was picked for each theme's `@param`s, by file. A theme keeps
    /// its own while another shows.
    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -35,6 +38,12 @@ pub struct ThemeConfig {
 }
 
 impl ThemeConfig {
+   /// The quick CSS to layer on the theme: none while it is turned off.
+   #[must_use]
+   pub fn live_quick_css(&self) -> &str {
+      if self.quick_css_off { "" } else { &self.quick_css }
+   }
+
    /// What was picked for `file`'s `@param`s.
    #[must_use]
    pub fn picked(&self, file: &str) -> Picked {
@@ -200,8 +209,8 @@ pub fn load_active_spec(themes_dir: &Path, config: &ThemeConfig) -> Option<Theme
          let spec = ThemeSpec::parse_file(file, &raw).ok()?;
          Some(spec.with_picked(config.picked(file)))
       });
-   let quick = (!config.quick_css.trim().is_empty())
-      .then(|| ThemeSpec::parse_css(&config.quick_css));
+   let quick = (!config.live_quick_css().trim().is_empty())
+      .then(|| ThemeSpec::parse_css(config.live_quick_css()));
    let combined = match (base, quick) {
       (Some(base), Some(quick)) => base.merge(&quick),
       (Some(base), None) => base,
@@ -389,6 +398,7 @@ mod tests {
       let mut cfg = ThemeConfig {
          active:    Some("dracula.theme.css".to_owned()),
          quick_css: "--accent-color: #bd93f9;".to_owned(),
+         quick_css_off: false,
          settings:  BTreeMap::new(),
       };
       save_config(&cfg_path, &cfg).expect("save");
@@ -427,6 +437,7 @@ mod tests {
       let cfg = ThemeConfig {
          active:    Some("ink.theme.css".to_owned()),
          quick_css: String::new(),
+         quick_css_off: false,
          settings:  BTreeMap::from([(
             "ink.theme.css".to_owned(),
             Picked::from([("bg".to_owned(), serde_json::json!("#101010"))]),

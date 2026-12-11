@@ -206,6 +206,17 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
             unsafe { (DROP_EVENT.wait())(event) };
             return (false, true);
          }
+      } else if !ctrl && alt == 0 && !extra_modifier && (1..=32).contains(&len) && !ptr.is_null() {
+         // Shortcuts without Ctrl or Alt only watch, so the key goes on to Discord.
+         // SAFETY: the key string owns len live bytes until the event is dropped.
+         let key = unsafe { std::slice::from_raw_parts(ptr, len) };
+         if let Ok(key) = std::str::from_utf8(key) {
+            let _ = shortcuts::take(key, Modifiers {
+               ctrl: false,
+               shift: shift == 1,
+               alt: false,
+            }, held != 0);
+         }
       }
    }
    // A key-down's paste already went through the composer's own filter.

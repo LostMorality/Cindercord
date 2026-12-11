@@ -157,6 +157,17 @@ impl Kind<'_> {
                Some(Chosen::Text(value)) if options.iter().any(|choice| choice.value == *value) => {
                   value.clone()
                },
+               // Equicord keeps a select's number or boolean option as it is,
+               // and an imported choice arrives that way; the shim's options
+               // are their `String(value)`.
+               Some(Chosen::Number(number))
+                  if options.iter().any(|choice| choice.value == number.to_string()) =>
+               {
+                  number.to_string()
+               },
+               Some(Chosen::Switch(on)) if options.iter().any(|choice| choice.value == on.to_string()) => {
+                  on.to_string()
+               },
                _ => default.clone(),
             };
             Control::Select {

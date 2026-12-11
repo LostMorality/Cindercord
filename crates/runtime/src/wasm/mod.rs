@@ -764,8 +764,14 @@ impl Host {
       session.run(Box::new(move |accessor, instance| {
          Box::pin(async move {
             let started = instance.lifecycle.call_init(accessor).await?;
-            if let Err(message) = started {
-               accessor.with(|mut access| access.get().refused = Some(message));
+            match started {
+               Ok(()) => {
+                  let name = accessor.with(|mut access| access.get().plugin.name.clone());
+                  decorations::started(&name);
+               },
+               Err(message) => {
+                  accessor.with(|mut access| access.get().refused = Some(message));
+               },
             }
             Ok(())
          })

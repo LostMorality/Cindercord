@@ -1,17 +1,16 @@
-//! A toolbox button in the channel header. It opens a page with the themes
-//! (a switch each, and a way to the Themes settings) and, unless turned off,
-//! a searchable list of the plugins that are on with their on/off settings as
-//! checkboxes and a button to each plugin's settings, through the
-//! `plugin-store` surface.
+//! Equicord's toolbox: a button in the channel header that opens its quick
+//! menu. The menu has the same entries in the same order as Equicord's:
+//! Themes (Enable QuickCSS, Edit QuickCSS, Manage Themes and a checkbox per
+//! theme), Plugins (unless turned off: a search, then each plugin that is on
+//! with its on/off and pick-one settings and Open Settings), then the quick
+//! actions other plugins add. Desktop has no popout menus, so submenus open
+//! in place with a Back row.
 
 use std::cell::RefCell;
 
 use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
-   json::{
-      Kind as JsonKind,
-      Value,
-   },
+   json::Value,
    plugins::open_settings,
    settings::{
       self,
@@ -34,11 +33,12 @@ use sunbird::plugin::{
       InputStyle,
       Mounted,
       Node,
+      Select,
+      SelectEntry,
       Space,
       Stack,
       Text,
       TextStyle,
-      Toggle,
       UiError,
       mount,
       open_page,
@@ -46,6 +46,7 @@ use sunbird::plugin::{
    },
 };
 use sunbird_sdk::{
+   PluginStoreOp,
    SettingsPagesOp,
    Slot,
    Surface,
@@ -53,43 +54,134 @@ use sunbird_sdk::{
 
 const TAG_INERT: u32 = 0;
 const TAG_HEADER: u32 = 1;
+const TAG_SEARCH: u32 = 3;
+const TAG_CSS: u32 = 4;
 /// Each page gets a fresh tag from here on, so the dismissal of a replaced
 /// page is told apart from the one showing.
 const TAG_PAGES: u32 = 500;
 const PAGE_SPAN: u32 = 400;
-const TAG_SEARCH: u32 = 3;
-const TAG_MANAGE_THEMES: u32 = 4;
-const TAG_THEME: u32 = 1000;
-const TAG_PLUGIN_SETTINGS: u32 = 3000;
-/// Checkbox `j` of plugin `i` is `TAG_OPTION + i * OPTIONS + j`.
-const TAG_OPTION: u32 = 10_000;
-const OPTIONS: u32 = 100;
+/// Row `i` of the view showing is `TAG_ACTIONS + i`.
+const TAG_ACTIONS: u32 = 10_000;
+const TITLE: &str = "Equicord Toolbox";
 
-/// A theme on the page.
-struct Theme {
-   file:   String,
-   on:     bool,
-   toggle: Node,
+/// Equicord's toolbox icon.
+const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 443 443"><path d="M221.5.6C99.2.6,0,99.7,0,222.1s99.2,221.5,221.5,221.5,221.5-99.2,221.5-221.5S343.8.6,221.5.6ZM221.5,363.3c-78.3,0-141.8-63.5-141.8-141.8s63.5-141.8,141.8-141.8,141.8,63.5,141.8,141.8-63.5,141.8-141.8,141.8Z"/><path d="M438.3,175C421,90.1,354.7,23.1,269.9,5.1,145-21.3,33.1,57.6,6.2,169.5c-3.4,14.1,4.6,28.5,18.4,33.1l2.7.9c24.7,8.2,51.8-4.7,60.4-29.3,19.4-55.6,72.5-95.4,134.9-95,44.3.3,84.1,21.2,109.9,53.7l-63.3,29.5c-7.9-7-17.5-12.5-28.5-15.7-35.6-10.3-73.8,7.7-88.5,41.7-17.2,39.8,3.3,85.4,43.9,99.4,37.9,13,79.7-6.9,93.5-44.5,2.6-7.2,4.1-14.5,4.4-21.8l66-30.8c1.8,8.2,2.9,16.6,3.2,25.2,1.2,34-9.6,65.5-28.5,90.5-17.8,23.6-10.5,57.4,15.7,71.1l1.3.7c10.4,5.5,23.3,3.4,31.4-5.2,46.8-49.9,70.8-121.4,55.2-198Z"/><path transform="translate(319.7 -16.5) rotate(65)" d="M172.8,152.7h0c17.7,0,32,14.3,32,32v148h-64v-148c0-17.7,14.3-32,32-32Z"/></svg>"#;
+
+/// What a quick action of another plugin does.
+#[derive(Clone, Copy)]
+enum Quick {
+   /// Presses the plugin's button setting `key`.
+   Press(&'static str),
+   /// A checkbox on the plugin's switch setting `key`.
+   Switch(&'static str),
 }
 
-/// A plugin that is on, with its on/off settings.
+/// The quick actions Equicord's plugins add to the toolbox, by plugin name
+/// (lowercase, letters and digits only), as `(label, what it does)`.
+const QUICK: [(&[&str], &[(&str, Quick)]); 3] = [
+   (&["messagelogger", "messageloggerenhanced"], &[(
+      "Message Logger",
+      Quick::Press("openLogs"),
+   )]),
+   (&["profilesets"], &[("Open Profile Sets", Quick::Press("open"))]),
+   (&["customrpc"], &[("Show Custom RPC", Quick::Switch("enablePresence"))]),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+   Root,
+   Themes,
+   QuickCss,
+   Plugins,
+   Plugin(usize),
+}
+
+/// What a row of the view showing does.
+#[derive(Clone)]
+enum Action {
+   Go(View),
+   QuickCssOn,
+   SaveQuickCss,
+   ManageThemes,
+   Theme(usize),
+   /// Switch setting `key` of plugin `plugin`.
+   Switch {
+      plugin: String,
+      key:    String,
+   },
+   /// Option `choice` of pick setting `option` of plugin entry `entry`, as
+   /// a checkbox where radio rows can't be drawn.
+   Pick {
+      entry:  usize,
+      option: usize,
+      choice: usize,
+   },
+   /// The radio rows of pick setting `option` of plugin entry `entry`.
+   Radio {
+      entry:  usize,
+      option: usize,
+   },
+   OpenSettings(String),
+   Press {
+      plugin: String,
+      key:    String,
+   },
+}
+
+#[derive(Clone)]
+enum OptionKind {
+   Switch(bool),
+   Select {
+      choices: Vec<(String, String)>,
+      chosen:  String,
+   },
+}
+
+#[derive(Clone)]
+struct PluginOption {
+   key:  String,
+   kind: OptionKind,
+}
+
+/// A plugin that is on, with the settings the menu shows.
+#[derive(Clone)]
 struct Entry {
    name:    String,
-   title:   String,
-   options: Vec<(String, bool)>,
+   /// The name as Equicord's menu shows it.
+   shown:   String,
+   options: Vec<PluginOption>,
+}
+
+#[derive(Clone)]
+struct Theme {
+   file: String,
+   on:   bool,
+}
+
+struct Page {
+   tag:      u32,
+   root:     Node,
+   body:     Node,
+   _mounted: Mounted,
 }
 
 #[derive(Default)]
 struct State {
-   header:  Option<(Node, Mounted)>,
-   page:    Option<(u32, Node, Mounted)>,
+   header:  Option<Node>,
+   mounted: Option<Mounted>,
+   page:    Option<Page>,
    opened:  u32,
+   view:    Option<View>,
+   actions: Vec<Action>,
+   /// The checkboxes of the view showing by action index, with their labels.
+   checks:  Vec<(usize, Node, String)>,
    themes:  Vec<Theme>,
-   entries: Vec<Entry>,
-   /// The plugin list under the search box, rebuilt as it is typed in.
-   list:    Option<Node>,
-   section: Option<Node>,
-   checks:  Vec<(u32, Node)>,
+   /// `None` until the Plugins view first loads them for this page.
+   entries: Option<Vec<Entry>>,
+   search:  String,
+   /// The plugin rows under the search box, rebuilt as it is typed in.
+   list:    Option<(Node, Node)>,
+   css:     String,
 }
 
 thread_local! {
@@ -114,7 +206,7 @@ fn json_string(value: &str) -> String {
 fn surface_error(err: UiError) -> String {
    match err {
       UiError::NotFoundInThisBuild | UiError::NotOnThisPlatform => {
-         "this build has no plugin store".to_owned()
+         "this build doesn't have it".to_owned()
       },
       UiError::Refused => "the plugin store refused it".to_owned(),
       UiError::Invalid => "the plugin store didn't take it".to_owned(),
@@ -122,8 +214,8 @@ fn surface_error(err: UiError) -> String {
    }
 }
 
-fn store(op: &str, args: &str) -> Result<Value, String> {
-   let answer = call(Surface::PluginStore.name(), op, args).map_err(surface_error)?;
+fn store(op: PluginStoreOp, args: &str) -> Result<Value, String> {
+   let answer = call(Surface::PluginStore.name(), op.name(), args).map_err(surface_error)?;
    Value::parse(&answer).ok_or_else(|| "the plugin store gave an answer that isn't JSON".to_owned())
 }
 
@@ -134,7 +226,7 @@ fn show_plugins() -> bool {
    )
 }
 
-/// `camelCase` and `snake_case` keys as words: `showPluginMenu` is
+/// A setting key as Equicord's toolbox labels it: `showPluginMenu` is
 /// "Show Plugin Menu".
 fn label(key: &str) -> String {
    let mut out = String::with_capacity(key.len() + 4);
@@ -158,12 +250,42 @@ fn label(key: &str) -> String {
    out
 }
 
-fn stack(gap: Space, align: Align) -> Stack {
-   Stack {
-      gap,
-      align,
-      wrap: false,
+/// `name` lowercase, letters and digits only.
+fn squash(name: &str) -> String {
+   name
+      .chars()
+      .filter(char::is_ascii_alphanumeric)
+      .map(|c| c.to_ascii_lowercase())
+      .collect()
+}
+
+/// A plugin's name as Equicord writes it: the store's title for a translated
+/// Equicord plugin, else its id in one word, `custom-rpc` as `CustomRPC`.
+fn shown_name(item: &Value, name: &str) -> String {
+   if let Some(title) = item
+      .get("title")
+      .and_then(|title| title.text())
+      .filter(|title| !title.is_empty() && title != name)
+   {
+      return title;
    }
+   name
+      .split(['-', '_', ' '])
+      .filter(|word| !word.is_empty())
+      .map(|word| match word {
+         "rpc" | "nsfw" | "url" | "api" | "css" => word.to_ascii_uppercase(),
+         "urls" => "URLs".to_owned(),
+         "dms" => "DMs".to_owned(),
+         "dm" => "DM".to_owned(),
+         _ => {
+            let mut chars = word.chars();
+            chars
+               .next()
+               .map(|first| first.to_uppercase().chain(chars).collect())
+               .unwrap_or_default()
+         },
+      })
+      .collect()
 }
 
 fn text(value: impl Into<String>, style: TextStyle) -> Result<Node, UiError> {
@@ -177,141 +299,468 @@ fn text(value: impl Into<String>, style: TextStyle) -> Result<Node, UiError> {
    )
 }
 
-fn button(tag: u32, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
+fn column(tag: u32, gap: Space) -> Result<Node, UiError> {
    Node::create(
       tag,
-      &Component::Button(Button {
-         label: label.to_owned(),
-         icon: None,
-         style,
-         active: false,
-         disabled: false,
+      &Component::Column(Stack {
+         gap,
+         align: Align::Stretch,
+         wrap: false,
       }),
    )
 }
 
-fn toggle(on: bool) -> Component {
-   Component::Toggle(Toggle {
-      label: String::new(),
-      on,
+fn divider() -> Result<Node, UiError> {
+   Node::create(TAG_INERT, &Component::Divider)
+}
+
+fn button_component(label: &str, style: ButtonStyle) -> Component {
+   Component::Button(Button {
+      label: label.to_owned(),
+      icon: None,
+      style,
+      active: false,
+      disabled: false,
    })
 }
 
-fn load_entries() -> Result<Vec<Entry>, String> {
-   let list = store("list", "{}")?;
-   let mut entries = Vec::new();
+fn header_component(active: bool) -> Component {
+   Component::Button(Button {
+      label: TITLE.to_owned(),
+      icon: Some(Icon::Svg(ICON.to_owned())),
+      style: ButtonStyle::Icon,
+      active,
+      disabled: false,
+   })
+}
+
+/// A view being built: its rows' actions and checkboxes.
+#[derive(Default)]
+struct Built {
+   actions: Vec<Action>,
+   checks:  Vec<(usize, Node, String)>,
+   list:    Option<(Node, Node)>,
+}
+
+impl Built {
+   fn tag(&mut self, action: Action) -> (u32, usize) {
+      let index = self.actions.len();
+      self.actions.push(action);
+      (TAG_ACTIONS + u32::try_from(index).unwrap_or(0), index)
+   }
+
+   fn row(&mut self, parent: &Node, label: &str, action: Action) -> Result<(), UiError> {
+      let (tag, _) = self.tag(action);
+      parent.insert(&Node::create(tag, &button_component(label, ButtonStyle::Ghost))?, None);
+      Ok(())
+   }
+
+   /// A row that opens a submenu.
+   fn submenu(&mut self, parent: &Node, label: &str, view: View) -> Result<(), UiError> {
+      self.row(parent, &format!("{label}  \u{203a}"), Action::Go(view))
+   }
+
+   fn check(&mut self, parent: &Node, label: &str, on: bool, action: Action) -> Result<(), UiError> {
+      let (tag, index) = self.tag(action);
+      let node = Node::create_checkbox(tag, &Checkbox {
+         label:   label.to_owned(),
+         checked: on,
+      })?;
+      parent.insert(&node, None);
+      self.checks.push((index, node, label.to_owned()));
+      Ok(())
+   }
+
+   fn back(&mut self, parent: &Node, to: View) -> Result<(), UiError> {
+      self.row(parent, "\u{2039}  Back", Action::Go(to))
+   }
+}
+
+/// One quick action row: its label, what it does and, for a checkbox,
+/// whether it is ticked.
+type QuickRow = (&'static str, Quick, bool);
+
+/// The other plugins' quick actions, for the plugins that are on, by name:
+/// each plugin's id, its shown name and its rows.
+fn quick_groups() -> Vec<(String, String, Vec<QuickRow>)> {
+   let Ok(list) = store(PluginStoreOp::List, "{}") else {
+      return Vec::new();
+   };
+   let mut groups = Vec::new();
    for item in list.items() {
-      let flag = |key: &str| {
-         item
-            .get(key)
-            .and_then(|value| value.boolean())
-            .unwrap_or(false)
-      };
       let Some(name) = item.get("name").and_then(|name| name.text()) else {
          continue;
       };
-      if !flag("enabled") || !flag("has_settings") || name.ends_with("API") || name.ends_with("Api")
+      if !item
+         .get("enabled")
+         .and_then(|on| on.boolean())
+         .unwrap_or(false)
       {
          continue;
       }
-      let title = item
-         .get("title")
-         .and_then(|title| title.text())
-         .filter(|title| !title.is_empty())
-         .unwrap_or_else(|| name.clone());
-      let Ok(values) = store(
-         "get-settings",
-         &format!("{{\"plugin\":{}}}", json_string(&name)),
-      ) else {
+      let squashed = squash(&name);
+      let Some((_, rows)) = QUICK
+         .iter()
+         .find(|(names, _)| names.contains(&squashed.as_str()))
+      else {
          continue;
       };
-      let options = values
-         .entries()
-         .into_iter()
-         .filter(|(_, value)| value.kind() == JsonKind::Boolean)
-         .filter_map(|(key, value)| Some((key, value.boolean()?)))
-         .take(OPTIONS as usize)
-         .collect::<Vec<_>>();
+      let values = rows
+         .iter()
+         .any(|(_, quick)| matches!(quick, Quick::Switch(_)))
+         .then(|| {
+            store(
+               PluginStoreOp::GetSettings,
+               &format!("{{\"plugin\":{}}}", json_string(&name)),
+            )
+            .ok()
+         })
+         .flatten();
+      let rows = rows
+         .iter()
+         .map(|(label, quick)| {
+            let on = match quick {
+               Quick::Switch(key) => values
+                  .as_ref()
+                  .and_then(|values| values.get(key))
+                  .and_then(|on| on.boolean())
+                  .unwrap_or(false),
+               Quick::Press(_) => false,
+            };
+            (*label, *quick, on)
+         })
+         .collect::<Vec<QuickRow>>();
+      groups.push((shown_name(&item, &name), name, rows));
+   }
+   groups.sort_by_key(|(shown, ..)| shown.to_lowercase());
+   groups
+      .into_iter()
+      .map(|(shown, name, rows)| (name, shown, rows))
+      .collect()
+}
+
+fn build_root(body: &Node, built: &mut Built) -> Result<(), UiError> {
+   built.submenu(body, "Themes", View::Themes)?;
+   if show_plugins() {
+      built.submenu(body, "Plugins", View::Plugins)?;
+   }
+   for (plugin, shown, rows) in quick_groups() {
+      body.insert(&divider()?, None);
+      body.insert(&text(shown, TextStyle::Muted)?, None);
+      for (label, quick, on) in rows {
+         match quick {
+            Quick::Press(key) => {
+               built.row(body, label, Action::Press {
+                  plugin: plugin.clone(),
+                  key:    key.to_owned(),
+               })?;
+            },
+            Quick::Switch(key) => {
+               built.check(body, label, on, Action::Switch {
+                  plugin: plugin.clone(),
+                  key:    key.to_owned(),
+               })?;
+            },
+         }
+      }
+   }
+   Ok(())
+}
+
+fn load_themes() -> Vec<Theme> {
+   store(PluginStoreOp::Themes, "{}")
+      .map(|list| {
+         list
+            .items()
+            .into_iter()
+            .filter_map(|item| {
+               Some(Theme {
+                  file: item.get("name")?.text()?,
+                  on:   item
+                     .get("enabled")
+                     .and_then(|on| on.boolean())
+                     .unwrap_or(false),
+               })
+            })
+            .collect()
+      })
+      .unwrap_or_default()
+}
+
+fn build_themes(body: &Node, built: &mut Built) -> Result<Vec<Theme>, UiError> {
+   built.back(body, View::Root)?;
+   let css_on = store(PluginStoreOp::QuickCss, "{}")
+      .ok()
+      .and_then(|answer| answer.get("enabled")?.boolean())
+      .unwrap_or(true);
+   built.check(body, "Enable QuickCSS", css_on, Action::QuickCssOn)?;
+   built.row(body, "Edit QuickCSS", Action::Go(View::QuickCss))?;
+   built.row(body, "Manage Themes", Action::ManageThemes)?;
+   let themes = load_themes();
+   if !themes.is_empty() {
+      body.insert(&divider()?, None);
+   }
+   for (index, theme) in themes.iter().enumerate() {
+      built.check(body, &theme.file, theme.on, Action::Theme(index))?;
+   }
+   Ok(themes)
+}
+
+fn build_quick_css(body: &Node, built: &mut Built) -> Result<String, UiError> {
+   built.back(body, View::Themes)?;
+   let css = store(PluginStoreOp::QuickCss, "{}")
+      .ok()
+      .and_then(|answer| answer.get("css")?.text())
+      .unwrap_or_default();
+   body.insert(
+      &Node::create(
+         TAG_CSS,
+         &Component::Input(Input {
+            initial:     css.clone(),
+            placeholder: "QuickCSS".to_owned(),
+            style:       InputStyle::Plain,
+            multiline:   true,
+         }),
+      )?,
+      None,
+   );
+   let (tag, _) = built.tag(Action::SaveQuickCss);
+   body.insert(
+      &Node::create(tag, &button_component("Save", ButtonStyle::Primary))?,
+      None,
+   );
+   Ok(css)
+}
+
+fn option_of(item: &Value) -> Option<PluginOption> {
+   let key = item.get("key")?.text()?;
+   let choices = || {
+      item
+         .get("options")
+         .map(|options| {
+            options
+               .items()
+               .into_iter()
+               .filter_map(|choice| {
+                  let value = choice.get("value")?.text()?;
+                  let label = choice
+                     .get("label")
+                     .and_then(|label| label.text())
+                     .filter(|label| !label.is_empty())
+                     .unwrap_or_else(|| value.clone());
+                  Some((value, label))
+               })
+               .collect::<Vec<_>>()
+         })
+         .unwrap_or_default()
+   };
+   let value = item.get("value");
+   let kind = match item.get("kind")?.text()?.as_str() {
+      "switch" => OptionKind::Switch(value?.boolean()?),
+      "select" => OptionKind::Select {
+         choices: choices(),
+         chosen:  value.and_then(|value| value.text()).unwrap_or_default(),
+      },
+      // Equicord's menu has no multi-pick settings, so they stay out.
+      _ => return None,
+   };
+   if let OptionKind::Select { choices, .. } = &kind
+      && choices.is_empty()
+   {
+      return None;
+   }
+   Some(PluginOption { key, kind })
+}
+
+fn load_options(name: &str) -> Vec<PluginOption> {
+   store(
+      PluginStoreOp::Options,
+      &format!("{{\"plugin\":{}}}", json_string(name)),
+   )
+   .map(|list| list.items().iter().filter_map(option_of).collect())
+   .unwrap_or_default()
+}
+
+/// The plugins that are on, past the APIs, with the settings the menu shows,
+/// by name, as Equicord lists them.
+fn load_entries() -> Result<Vec<Entry>, String> {
+   let list = store(PluginStoreOp::List, "{}")?;
+   let mut entries = Vec::new();
+   for item in list.items() {
+      let Some(name) = item.get("name").and_then(|name| name.text()) else {
+         continue;
+      };
+      let on = item
+         .get("enabled")
+         .and_then(|on| on.boolean())
+         .unwrap_or(false);
+      let shown = shown_name(&item, &name);
+      if !on || shown.ends_with("API") {
+         continue;
+      }
+      let options = load_options(&name);
       if options.is_empty() {
          continue;
       }
       entries.push(Entry {
          name,
-         title,
+         shown,
          options,
       });
    }
-   entries.sort_by_key(|entry| entry.title.to_lowercase());
+   entries.sort_by_cached_key(|entry| entry.shown.to_lowercase());
    Ok(entries)
 }
 
-/// The plugin cards for `query`, and their checkboxes by tag.
-fn plugin_list(entries: &[Entry], query: &str) -> Result<(Node, Vec<(u32, Node)>), UiError> {
-   let query = query.trim().to_lowercase();
-   let list = Node::create(
-      TAG_INERT,
-      &Component::Column(stack(Space::Md, Align::Stretch)),
-   )?;
-   let mut checks = Vec::new();
-   let mut shown = 0;
+fn build_plugin_list(entries: &[Entry], query: &str, built: &mut Built) -> Result<Node, UiError> {
+   let query = query.to_lowercase();
+   let list = column(TAG_INERT, Space::None)?;
+   let mut count = 0;
    for (index, entry) in entries.iter().enumerate() {
-      if !query.is_empty()
-         && !entry.title.to_lowercase().contains(&query)
-         && !entry.name.to_lowercase().contains(&query)
-      {
+      if !entry.shown.to_lowercase().contains(&query) {
          continue;
       }
-      shown += 1;
-      let index = u32::try_from(index).unwrap_or(0);
-      let card = Node::create(
-         TAG_INERT,
-         &Component::Column(stack(Space::Xs, Align::Stretch)),
-      )?;
-      let head = Node::create(TAG_INERT, &Component::Row(stack(Space::Sm, Align::Center)))?;
-      head.insert(&text(entry.title.clone(), TextStyle::Label)?, None);
-      head.insert(
-         &button(
-            TAG_PLUGIN_SETTINGS + index,
-            "Open Settings",
-            ButtonStyle::Ghost,
-         )?,
-         None,
-      );
-      card.insert(&head, None);
-      let boxes = Node::create(
-         TAG_INERT,
-         &Component::Row(Stack {
-            gap:   Space::Md,
-            align: Align::Center,
-            wrap:  true,
+      count += 1;
+      built.submenu(&list, &entry.shown, View::Plugin(index))?;
+   }
+   if count == 0 {
+      list.insert(&text("No plugin matches that.", TextStyle::Muted)?, None);
+   }
+   Ok(list)
+}
+
+fn build_plugins(
+   body: &Node,
+   built: &mut Built,
+   entries: &[Entry],
+   query: &str,
+) -> Result<(), UiError> {
+   built.back(body, View::Root)?;
+   body.insert(
+      &Node::create(
+         TAG_SEARCH,
+         &Component::Input(Input {
+            initial:     query.to_owned(),
+            placeholder: "Search plugins".to_owned(),
+            style:       InputStyle::Search,
+            multiline:   false,
          }),
-      )?;
-      for (slot, (key, on)) in entry.options.iter().enumerate() {
-         let tag = TAG_OPTION + index * OPTIONS + u32::try_from(slot).unwrap_or(0);
-         let check = Node::create_checkbox(tag, &Checkbox {
-            label:   label(key),
-            checked: *on,
-         })?;
-         boxes.insert(&check, None);
-         checks.push((tag, check));
+      )?,
+      None,
+   );
+   body.insert(&divider()?, None);
+   let holder = column(TAG_INERT, Space::None)?;
+   let list = build_plugin_list(entries, query, built)?;
+   holder.insert(&list, None);
+   body.insert(&holder, None);
+   built.list = Some((holder, list));
+   Ok(())
+}
+
+fn build_plugin(body: &Node, built: &mut Built, entry: &Entry, index: usize) -> Result<(), UiError> {
+   built.back(body, View::Plugins)?;
+   body.insert(&text(entry.shown.clone(), TextStyle::Label)?, None);
+   for (slot, option) in entry.options.iter().enumerate() {
+      match &option.kind {
+         OptionKind::Switch(on) => {
+            built.check(body, &label(&option.key), *on, Action::Switch {
+               plugin: entry.name.clone(),
+               key:    option.key.clone(),
+            })?;
+         },
+         OptionKind::Select { choices, chosen } => {
+            body.insert(&text(label(&option.key), TextStyle::Muted)?, None);
+            // Equicord's menu draws a pick-one setting as radio rows.
+            let (tag, _) = built.tag(Action::Radio {
+               entry:  index,
+               option: slot,
+            });
+            let radio = Node::create_radio(tag, &Select {
+               entries:  choices
+                  .iter()
+                  .map(|(value, name)| {
+                     SelectEntry {
+                        value: value.clone(),
+                        label: name.clone(),
+                     }
+                  })
+                  .collect(),
+               selected: Some(chosen.clone()),
+            });
+            if let Ok(radio) = radio {
+               body.insert(&radio, None);
+               continue;
+            }
+            for (choice, (value, name)) in choices.iter().enumerate() {
+               built.check(body, name, value == chosen, Action::Pick {
+                  entry: index,
+                  option: slot,
+                  choice,
+               })?;
+            }
+         },
       }
-      card.insert(&boxes, None);
-      list.insert(&card, None);
    }
-   if shown == 0 {
-      list.insert(
-         &text(
-            if query.is_empty() {
-               "No plugin that is on has on/off settings."
-            } else {
-               "No plugin matches that."
-            },
-            TextStyle::Muted,
-         )?,
-         None,
-      );
+   body.insert(&divider()?, None);
+   built.row(
+      body,
+      "Open Settings",
+      Action::OpenSettings(entry.name.clone()),
+   )
+}
+
+/// Shows `view` in the open page.
+fn show(view: View) -> Result<(), String> {
+   if STATE.with_borrow(|state| state.page.is_none()) {
+      return Ok(());
    }
-   Ok((list, checks))
+   if matches!(view, View::Plugins | View::Plugin(_))
+      && STATE.with_borrow(|state| state.entries.is_none())
+   {
+      let entries = load_entries()?;
+      STATE.with_borrow_mut(|state| state.entries = Some(entries));
+   }
+   let (entries, query) = STATE.with_borrow(|state| {
+      (
+         state.entries.clone().unwrap_or_default(),
+         state.search.clone(),
+      )
+   });
+   let body = column(TAG_INERT, Space::Xs)?;
+   let mut built = Built::default();
+   let mut themes = None;
+   let mut css = None;
+   match view {
+      View::Root => build_root(&body, &mut built)?,
+      View::Themes => themes = Some(build_themes(&body, &mut built)?),
+      View::QuickCss => css = Some(build_quick_css(&body, &mut built)?),
+      View::Plugins => build_plugins(&body, &mut built, &entries, &query)?,
+      View::Plugin(index) => {
+         let Some(entry) = entries.get(index) else {
+            return show(View::Plugins);
+         };
+         build_plugin(&body, &mut built, entry, index)?;
+      },
+   }
+   STATE.with_borrow_mut(|state| {
+      let Some(page) = state.page.as_mut() else {
+         return;
+      };
+      page.root.remove(&page.body);
+      page.root.insert(&body, None);
+      page.body = body;
+      state.view = Some(view);
+      state.actions = built.actions;
+      state.checks = built.checks;
+      state.list = built.list;
+      if let Some(themes) = themes {
+         state.themes = themes;
+      }
+      if let Some(css) = css {
+         state.css = css;
+      }
+   });
+   Ok(())
 }
 
 fn open() -> Result<(), String> {
@@ -319,231 +768,313 @@ fn open() -> Result<(), String> {
       state.opened = (state.opened + 1) % PAGE_SPAN;
       TAG_PAGES + state.opened
    });
-   let root = Node::create(tag, &Component::Column(stack(Space::Md, Align::Stretch)))?;
-
-   root.insert(&text("Themes", TextStyle::Heading)?, None);
-   let mut themes = Vec::new();
-   match store("themes", "{}") {
-      Ok(list) => {
-         for (index, item) in list.items().into_iter().enumerate() {
-            let Some(file) = item.get("name").and_then(|name| name.text()) else {
-               continue;
-            };
-            let title = item
-               .get("title")
-               .and_then(|title| title.text())
-               .filter(|title| !title.is_empty())
-               .unwrap_or_else(|| file.clone());
-            let on = item
-               .get("enabled")
-               .and_then(|on| on.boolean())
-               .unwrap_or(false);
-            let row = Node::create(TAG_INERT, &Component::Row(stack(Space::Md, Align::Center)))?;
-            let switch = Node::create(TAG_THEME + u32::try_from(index).unwrap_or(0), &toggle(on))?;
-            row.insert(&switch, None);
-            row.insert(&text(title, TextStyle::Body)?, None);
-            root.insert(&row, None);
-            themes.push(Theme {
-               file,
-               on,
-               toggle: switch,
-            });
-         }
-         if themes.is_empty() {
-            root.insert(&text("No themes installed.", TextStyle::Muted)?, None);
-         }
-      },
-      Err(err) => {
-         root.insert(
-            &text(format!("Couldn't list themes: {err}"), TextStyle::Muted)?,
-            None,
-         )
-      },
-   }
-   root.insert(
-      &button(TAG_MANAGE_THEMES, "Manage Themes", ButtonStyle::Secondary)?,
-      None,
-   );
-
-   let mut entries = Vec::new();
-   let mut section = None;
-   let mut list = None;
-   let mut checks = Vec::new();
-   if show_plugins() {
-      root.insert(&Node::create(TAG_INERT, &Component::Divider)?, None);
-      root.insert(&text("Plugins", TextStyle::Heading)?, None);
-      root.insert(
-         &Node::create(
-            TAG_SEARCH,
-            &Component::Input(Input {
-               initial:     String::new(),
-               placeholder: "Search plugins".to_owned(),
-               style:       InputStyle::Search,
-               multiline:   false,
-            }),
-         )?,
-         None,
-      );
-      entries = load_entries()?;
-      let holder = Node::create(
-         TAG_INERT,
-         &Component::Column(stack(Space::None, Align::Stretch)),
-      )?;
-      let (cards, boxes) = plugin_list(&entries, "")?;
-      holder.insert(&cards, None);
-      root.insert(&holder, None);
-      section = Some(holder);
-      list = Some(cards);
-      checks = boxes;
-   }
-
-   let old = STATE.with_borrow_mut(|state| state.page.take());
-   drop(old);
-   let mounted = open_page("Equicord Toolbox", &root)?;
+   let root = column(tag, Space::None)?;
+   let body = column(TAG_INERT, Space::Xs)?;
+   root.insert(&body, None);
+   close();
+   let mounted = open_page(TITLE, &root)?;
    STATE.with_borrow_mut(|state| {
-      state.page = Some((tag, root, mounted));
-      state.themes = themes;
-      state.entries = entries;
-      state.section = section;
-      state.list = list;
-      state.checks = checks;
+      state.page = Some(Page {
+         tag,
+         root,
+         body,
+         _mounted: mounted,
+      });
+      state.entries = None;
+      state.search.clear();
+      if let Some(header) = &state.header {
+         let _ = header.update(&header_component(true));
+      }
    });
-   Ok(())
+   show(View::Root)
+}
+
+/// Closes the menu, as Equicord's does after a row that leaves it.
+fn close() {
+   let old = STATE.with_borrow_mut(|state| {
+      state.actions.clear();
+      state.checks.clear();
+      state.list = None;
+      state.view = None;
+      if let Some(header) = &state.header {
+         let _ = header.update(&header_component(false));
+      }
+      state.page.take()
+   });
+   drop(old);
 }
 
 fn search(query: &str) {
    STATE.with_borrow_mut(|state| {
-      let (Some(section), Some(old)) = (state.section.as_ref(), state.list.as_ref()) else {
+      query.clone_into(&mut state.search);
+      if state.view != Some(View::Plugins) {
+         return;
+      }
+      let Some((holder, old)) = state.list.take() else {
          return;
       };
-      let Ok((cards, boxes)) = plugin_list(&state.entries, query) else {
-         return;
+      let entries = state.entries.clone().unwrap_or_default();
+      // Only the plugin rows are rebuilt: the rows above keep their tags.
+      let keep = state
+         .actions
+         .iter()
+         .position(|action| matches!(action, Action::Go(View::Plugin(_))))
+         .unwrap_or(state.actions.len());
+      let mut built = Built {
+         actions: state.actions[..keep].to_vec(),
+         ..Built::default()
       };
-      section.remove(old);
-      section.insert(&cards, None);
-      state.list = Some(cards);
-      state.checks = boxes;
-   });
-}
-
-fn flip_theme(index: usize, on: bool) {
-   let Some((file, was)) = STATE.with_borrow(|state| {
-      state
-         .themes
-         .get(index)
-         .map(|theme| (theme.file.clone(), theme.on))
-   }) else {
-      return;
-   };
-   if was == on {
-      return;
-   }
-   let args = format!("{{\"name\":{},\"enabled\":{on}}}", json_string(&file));
-   let result = store("set-theme", &args);
-   if let Err(err) = &result {
-      toast(&format!("Couldn't switch the theme: {err}"));
-   }
-   let worked = result.is_ok();
-   STATE.with_borrow_mut(|state| {
-      // Turning one theme on replaces the one showing.
-      for (other, theme) in state.themes.iter_mut().enumerate() {
-         let now = if other == index {
-            if worked { on } else { was }
-         } else if worked && on {
-            false
-         } else {
-            theme.on
-         };
-         if now != theme.on || other == index {
-            theme.on = now;
-            let _ = theme.toggle.update(&toggle(now));
-         }
+      match build_plugin_list(&entries, query, &mut built) {
+         Ok(list) => {
+            holder.remove(&old);
+            holder.insert(&list, None);
+            state.actions = built.actions;
+            state.list = Some((holder, list));
+         },
+         Err(_) => state.list = Some((holder, old)),
       }
    });
 }
 
-fn set_option(tag: u32, on: bool) {
-   let offset = tag - TAG_OPTION;
-   let (index, slot) = ((offset / OPTIONS) as usize, (offset % OPTIONS) as usize);
-   let Some((name, key)) = STATE.with_borrow(|state| {
-      let entry = state.entries.get(index)?;
-      Some((entry.name.clone(), entry.options.get(slot)?.0.clone()))
-   }) else {
-      return;
-   };
-   let args = format!(
-      "{{\"plugin\":{},\"settings\":{{{}:{on}}}}}",
-      json_string(&name),
-      json_string(&key)
-   );
-   let now = match store("set-settings", &args) {
-      Ok(_) => on,
-      Err(err) => {
-         toast(&format!("Couldn't change {}: {err}", label(&key)));
-         !on
-      },
-   };
-   STATE.with_borrow_mut(|state| {
-      if let Some(option) = state
-         .entries
-         .get_mut(index)
-         .and_then(|entry| entry.options.get_mut(slot))
-      {
-         option.1 = now;
-      }
-      if now != on
-         && let Some((_, check)) = state.checks.iter().find(|(check_tag, _)| *check_tag == tag)
-      {
-         let _ = check.update_checkbox(&Checkbox {
-            label:   label(&key),
-            checked: now,
+/// Sets the checkbox of action `index` in the view showing to `on`.
+fn set_check(index: usize, on: bool) {
+   STATE.with_borrow(|state| {
+      if let Some((_, node, label)) = state.checks.iter().find(|(at, ..)| *at == index) {
+         let _ = node.update_checkbox(&Checkbox {
+            label:   label.clone(),
+            checked: on,
          });
       }
    });
 }
 
-fn open_plugin(index: usize) {
-   let Some(name) =
-      STATE.with_borrow(|state| state.entries.get(index).map(|entry| entry.name.clone()))
-   else {
+fn set_switch(index: usize, plugin: &str, key: &str, on: bool) {
+   let args = format!(
+      "{{\"plugin\":{},\"settings\":{{{}:{on}}}}}",
+      json_string(plugin),
+      json_string(key)
+   );
+   if let Err(err) = store(PluginStoreOp::SetSettings, &args) {
+      toast(&format!("Couldn't change {}: {err}", label(key)));
+      set_check(index, !on);
+      return;
+   }
+   STATE.with_borrow_mut(|state| {
+      let Some(entry) = state
+         .entries
+         .as_mut()
+         .and_then(|entries| entries.iter_mut().find(|entry| entry.name == plugin))
+      else {
+         return;
+      };
+      if let Some(option) = entry.options.iter_mut().find(|option| option.key == key) {
+         option.kind = OptionKind::Switch(on);
+      }
+   });
+}
+
+fn pick(entry: usize, option: usize, choice: usize) {
+   let Some((name, key, value)) = STATE.with_borrow(|state| {
+      let entry = state.entries.as_ref()?.get(entry)?;
+      let option = entry.options.get(option)?;
+      let value = match &option.kind {
+         OptionKind::Select { choices, .. } => json_string(&choices.get(choice)?.0),
+         OptionKind::Switch(_) => return None,
+      };
+      Some((entry.name.clone(), option.key.clone(), value))
+   }) else {
       return;
    };
-   if let Err(err) = store(
-      "open-settings",
-      &format!("{{\"plugin\":{}}}", json_string(&name)),
-   ) {
-      toast(&format!(
-         "Couldn't open its settings ({err}). Open Cindercord's Plugins tab once, then try again"
-      ));
+   let args = format!(
+      "{{\"plugin\":{},\"settings\":{{{}:{value}}}}}",
+      json_string(&name),
+      json_string(&key)
+   );
+   if let Err(err) = store(PluginStoreOp::SetSettings, &args) {
+      toast(&format!("Couldn't change {}: {err}", label(&key)));
+   }
+   // Redrawn from what the plugin holds now, so a pick-one setting shows
+   // one tick and a failed change shows the old one.
+   let options = load_options(&name);
+   STATE.with_borrow_mut(|state| {
+      if let Some(held) = state
+         .entries
+         .as_mut()
+         .and_then(|entries| entries.get_mut(entry))
+      {
+         held.options = options;
+      }
+   });
+   if let Err(err) = show(View::Plugin(entry)) {
+      toast(&format!("Couldn't redraw the toolbox: {err}"));
    }
 }
 
-/// Has Discord's settings open on Cindercord's Themes tab: at once while they
-/// are open, else the next time they open, which the toast says, as the
-/// toolbox can't open them itself.
+/// Radio row `value` of the pick setting behind action `index` was picked.
+fn radio(index: usize, value: &str) {
+   let Some((entry, option, choice)) = STATE.with_borrow(|state| {
+      let Some(Action::Radio { entry, option }) = state.actions.get(index) else {
+         return None;
+      };
+      let held = state.entries.as_ref()?.get(*entry)?.options.get(*option)?;
+      let OptionKind::Select { choices, .. } = &held.kind else {
+         return None;
+      };
+      let choice = choices.iter().position(|(at, _)| at == value)?;
+      Some((*entry, *option, choice))
+   }) else {
+      return;
+   };
+   pick(entry, option, choice);
+}
+
+/// The action index of theme `theme`'s checkbox in the Themes view.
+fn theme_action(theme: usize) -> Option<usize> {
+   STATE.with_borrow(|state| {
+      state
+         .actions
+         .iter()
+         .position(|action| matches!(action, Action::Theme(at) if *at == theme))
+   })
+}
+
+fn flip_theme(index: usize, on: bool) {
+   let Some(file) = STATE.with_borrow(|state| {
+      state
+         .themes
+         .get(index)
+         .map(|theme| theme.file.clone())
+   }) else {
+      return;
+   };
+   let args = format!("{{\"name\":{},\"enabled\":{on}}}", json_string(&file));
+   if let Err(err) = store(PluginStoreOp::SetTheme, &args) {
+      toast(&format!("Couldn't switch the theme: {err}"));
+      if let Some(at) = theme_action(index) {
+         set_check(at, !on);
+      }
+      return;
+   }
+   // Desktop shows one theme at a time: turning one on turns the others off.
+   let others = STATE.with_borrow_mut(|state| {
+      let mut others = Vec::new();
+      for (at, theme) in state.themes.iter_mut().enumerate() {
+         if at == index {
+            theme.on = on;
+         } else if on && theme.on {
+            theme.on = false;
+            others.push(at);
+         }
+      }
+      others
+   });
+   for theme in others {
+      if let Some(at) = theme_action(theme) {
+         set_check(at, false);
+      }
+   }
+}
+
+fn quick_css_on(index: usize, on: bool) {
+   if let Err(err) = store(
+      PluginStoreOp::SetQuickCss,
+      &format!("{{\"enabled\":{on}}}"),
+   ) {
+      toast(&format!("Couldn't change QuickCSS: {err}"));
+      set_check(index, !on);
+   }
+}
+
+fn save_quick_css() {
+   let css = STATE.with_borrow(|state| state.css.clone());
+   match store(
+      PluginStoreOp::SetQuickCss,
+      &format!("{{\"css\":{}}}", json_string(&css)),
+   ) {
+      Ok(_) => {
+         toast("QuickCSS saved");
+         if let Err(err) = show(View::Themes) {
+            toast(&format!("Couldn't redraw the toolbox: {err}"));
+         }
+      },
+      Err(err) => toast(&format!("Couldn't save QuickCSS: {err}")),
+   }
+}
+
+/// Opens Cindercord's Themes tab in Discord's settings. The menu closes
+/// first, so the settings aren't left under it.
 fn manage_themes() {
+   close();
    let on_tab = call(
       Surface::SettingsPages.name(),
       SettingsPagesOp::Open.name(),
       r#"{"tab":"themes"}"#,
    );
-   let opened = match on_tab {
-      Ok(_) => Ok(()),
-      Err(_) => open_settings(),
+   if on_tab.is_err()
+      && let Err(err) = open_settings()
+   {
+      toast(&format!("Couldn't open the Themes tab: {err}"));
+   }
+}
+
+fn open_plugin_settings(name: &str) {
+   close();
+   if let Err(err) = store(
+      PluginStoreOp::OpenSettings,
+      &format!("{{\"plugin\":{}}}", json_string(name)),
+   ) {
+      toast(&format!("Couldn't open {name}'s settings: {err}"));
+   }
+}
+
+fn press(plugin: &str, key: &str) {
+   close();
+   if let Err(err) = store(
+      PluginStoreOp::Press,
+      &format!(
+         "{{\"plugin\":{},\"key\":{}}}",
+         json_string(plugin),
+         json_string(key)
+      ),
+   ) {
+      toast(&format!("{plugin}: {err}"));
+   }
+}
+
+fn act(index: usize, on: Option<bool>) {
+   let Some(action) = STATE.with_borrow(|state| state.actions.get(index).cloned()) else {
+      return;
    };
-   match opened {
-      Ok(()) => toast("Themes open in User Settings > Cindercord"),
-      Err(err) => toast(&format!("Couldn't open settings: {err}")),
+   match (action, on) {
+      (Action::Go(view), None) => {
+         if let Err(err) = show(view) {
+            toast(&format!("Couldn't open that: {err}"));
+         }
+      },
+      (Action::QuickCssOn, Some(on)) => quick_css_on(index, on),
+      (Action::SaveQuickCss, None) => save_quick_css(),
+      (Action::ManageThemes, None) => manage_themes(),
+      (Action::Theme(theme), Some(on)) => flip_theme(theme, on),
+      (Action::Switch { plugin, key }, Some(on)) => set_switch(index, &plugin, &key, on),
+      (
+         Action::Pick {
+            entry,
+            option,
+            choice,
+         },
+         Some(_),
+      ) => pick(entry, option, choice),
+      (Action::OpenSettings(name), None) => open_plugin_settings(&name),
+      (Action::Press { plugin, key }, None) => press(&plugin, &key),
+      _ => {},
    }
 }
 
 fn define_settings() {
    settings::define(&[Spec {
       key:         "showPluginMenu".to_owned(),
-      title:       "Show plugin menu".to_owned(),
-      description: Some(
-         "Show the plugins that are on, with their on/off settings, in the toolbox".to_owned(),
-      ),
+      title:       "Show Plugin Menu".to_owned(),
+      description: Some("Show the plugins menu in the toolbox".to_owned()),
       kind:        Kind::Switch(SwitchSpec {
          default: true,
          holds:   None,
@@ -556,62 +1087,55 @@ struct EquicordToolbox;
 #[sunbird_sdk::plugin(
    grants: [surfaces, plugins],
    platform: "desktop",
-   description: "Adds a toolbox button to the channel header with quick switches for your themes and the settings of the plugins that are on",
-   version: "1.0.0",
+   description: "Adds a button next to the inbox button in the channel header that houses Equicord quick actions",
+   version: "1.1.0",
    author: "Cindercord",
 )]
 impl Plugin for EquicordToolbox {
    async fn init() -> Result<(), String> {
       define_settings();
-      let button = Node::create(
-         TAG_HEADER,
-         &Component::Button(Button {
-            label:    "Equicord Toolbox".to_owned(),
-            icon:     Some(Icon::Mana("PuzzlePiece".to_owned())),
-            style:    ButtonStyle::Icon,
-            active:   false,
-            disabled: false,
-         }),
-      )?;
+      let button = Node::create(TAG_HEADER, &header_component(false))?;
       let mounted = mount(Slot::HeaderActions.name(), &button)?;
-      STATE.with_borrow_mut(|state| state.header = Some((button, mounted)));
+      STATE.with_borrow_mut(|state| {
+         state.header = Some(button);
+         state.mounted = Some(mounted);
+      });
       Ok(())
    }
 
    async fn ui_event(tag: u32, event: Event, _place: Place) {
       match (tag, event) {
-         (tag, Event::Dismissed) => {
-            let old = STATE.with_borrow_mut(|state| {
-               if state
-                  .page
-                  .as_ref()
-                  .is_none_or(|(showing, ..)| *showing != tag)
-               {
-                  return None;
-               }
-               state.themes.clear();
-               state.entries.clear();
-               state.checks.clear();
-               state.list = None;
-               state.section = None;
-               state.page.take()
+         (tag, Event::Dismissed) if (TAG_PAGES..TAG_PAGES + PAGE_SPAN).contains(&tag) => {
+            let showing = STATE.with_borrow(|state| {
+               state.page.as_ref().is_some_and(|page| page.tag == tag)
             });
-            drop(old);
+            if showing {
+               close();
+            }
          },
          (TAG_HEADER, Event::Press) => {
-            if let Err(err) = open() {
+            // A second press closes it, as the header button toggles
+            // Equicord's popout.
+            if STATE.with_borrow(|state| state.page.is_some()) {
+               close();
+            } else if let Err(err) = open() {
+               close();
                toast(&format!("Couldn't open the toolbox: {err}"));
             }
          },
          (TAG_SEARCH, Event::Input(query) | Event::Submit(query)) => search(&query),
-         (TAG_MANAGE_THEMES, Event::Press) => manage_themes(),
-         (tag, Event::Toggled(on)) if (TAG_THEME..TAG_PLUGIN_SETTINGS).contains(&tag) => {
-            flip_theme((tag - TAG_THEME) as usize, on);
+         (TAG_CSS, Event::Input(css)) => STATE.with_borrow_mut(|state| state.css = css),
+         (TAG_CSS, Event::Submit(css)) => {
+            STATE.with_borrow_mut(|state| state.css = css);
+            save_quick_css();
          },
-         (tag, Event::Press) if (TAG_PLUGIN_SETTINGS..TAG_OPTION).contains(&tag) => {
-            open_plugin((tag - TAG_PLUGIN_SETTINGS) as usize);
+         (tag, Event::Press) if tag >= TAG_ACTIONS => act((tag - TAG_ACTIONS) as usize, None),
+         (tag, Event::Input(value)) if tag >= TAG_ACTIONS => {
+            radio((tag - TAG_ACTIONS) as usize, &value);
          },
-         (tag, Event::Toggled(on)) if tag >= TAG_OPTION => set_option(tag, on),
+         (tag, Event::Toggled(on)) if tag >= TAG_ACTIONS => {
+            act((tag - TAG_ACTIONS) as usize, Some(on));
+         },
          _ => {},
       }
    }

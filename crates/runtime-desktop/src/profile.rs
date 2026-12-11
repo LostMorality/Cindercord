@@ -3,7 +3,8 @@
 //!
 //! The detour on `ProfileView`'s render, which
 //! [`phoenix_sigs::locate::profile::profile`] finds, draws what plugins add
-//! under the profile card in the popout, the full profile and the DM sidebar:
+//! under the profile card in the popout and the DM sidebar (not the full
+//! profile, whose card is the modal itself and lists Discord's own sections):
 //! their `sections` (a heading and lines each), the `nickname-icons` in one
 //! row, and a row of buttons, the plugins' `buttons` and one per `tabs` entry.
 //! A button with `place: "banner"` draws as a small pill over the banner's
@@ -151,9 +152,15 @@ static ORIGINAL: OnceLock<RenderFn> = OnceLock::new();
 static THIS_ARG: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// Where `ProfileView` keeps the shown user's id.
 static USER_FIELD: AtomicIsize = AtomicIsize::new(0);
+/// Where `ProfileView` keeps which profile it draws.
+static VIEW_FIELD: AtomicIsize = AtomicIsize::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
 /// The last profile drawn, 0 before any.
 static SHOWN: AtomicU64 = AtomicU64::new(0);
+/// The channel on screen when the cached additions were asked for. Plugins
+/// answer for the place they are in (a Roles button only inside a server), so
+/// a profile opened in a DM must not keep its answer in a server.
+static PLACE: AtomicU64 = AtomicU64::new(0);
 static CACHE: LazyLock<RwLock<BoundedCache<Entry>>> =
    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES)));
 /// Bumped whenever the cache is dropped, so additions rendered before are
@@ -359,6 +366,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    };
    THIS_ARG.store(found.this, Ordering::Release);
    USER_FIELD.store(found.user, Ordering::Release);
+   VIEW_FIELD.store(found.view, Ordering::Release);
    // SAFETY: runs before Discord's threads, and the detour has the render's
    // ABI.
    if let Some(original) = unsafe {
@@ -367,10 +375,11 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       let _ = ORIGINAL.set(original);
       HOOKED.store(true, Ordering::Release);
       log::info!(
-         "profile: hooked @ {:#x}, self is argument {}, user id at self+{:#x}",
+         "profile: hooked @ {:#x}, self is argument {}, user id at self+{:#x}, view at self+{:#x}",
          found.render,
          found.this,
-         found.user
+         found.user,
+         found.view
       );
       install_actions(image, ix);
       install_banner(image, ix);
@@ -527,6 +536,18 @@ fn clear_cache() {
    }
    if shown().is_some() {
       invalidate();
+   }
+}
+
+/// Drops every cached answer when the channel on screen changed since they
+/// were asked for.
+fn follow_place() {
+   #[cfg(any(x86_desktop, arm64_desktop))]
+   let place = crate::composer::input::drawn_channel().unwrap_or(0);
+   #[cfg(not(any(x86_desktop, arm64_desktop)))]
+   let place = 0_u64;
+   if PLACE.swap(place, Ordering::AcqRel) != place {
+      clear_cache();
    }
 }
 
@@ -1133,18 +1154,17 @@ fn decorate(
    if !active() {
       return;
    }
+   follow_place();
    let Some(additions) = lookup(user) else {
       return;
    };
    // An element's first word is a pointer, so 0 is no element.
    // SAFETY: the original filled what `out` points to.
    let mut drawn = unsafe { out.cast::<usize>().read_unaligned() } != 0;
-   if !additions.rows.is_empty() {
-      drawn |= gpui::wrap_with_rows(out, drawn, &additions.rows, FONT_PX, Some(FONT_WEIGHT));
-   }
-   if !additions.buttons.is_empty() {
-      wrap_with_buttons(out, drawn, user, &additions.buttons);
-      drawn = true;
+   if !full_profile(args)
+      && let Some(panel) = panel(user, &additions)
+   {
+      drawn |= wrap_with_panel(out, drawn, panel);
    }
    // Without an action row to hold them, action squares float as pills.
    let mut pills = if in_banner {
@@ -1158,6 +1178,104 @@ fn decorate(
    if !pills.is_empty() && drawn {
       wrap_with_pills(out, user, &pills);
    }
+}
+
+/// Whether the render draws the full profile. Its card is the modal itself,
+/// sized by it, with Discord's own sections (Member Since, Friends Since,
+/// mutuals) inside: a panel under the card lands outside the modal, over the
+/// chat.
+fn full_profile(args: [*mut c_void; 3]) -> bool {
+   let Some(this) = args.get(THIS_ARG.load(Ordering::Acquire)).copied() else {
+      return false;
+   };
+   if this.is_null() {
+      return false;
+   }
+   // SAFETY: `ProfileView` keeps which profile it draws in the decoded byte.
+   let view = unsafe {
+      this
+         .cast::<u8>()
+         .offset(VIEW_FIELD.load(Ordering::Acquire))
+         .read()
+   };
+   view == phoenix_sigs::locate::profile::FULL_PROFILE
+}
+
+/// Puts `panel` under the element `out` holds, or alone without `drawn`.
+/// Whether `out` holds an element after.
+///
+/// The full profile's card sits in a modal of fixed height, so a panel only
+/// stacked under it runs out of the modal's bottom over the chat. The stack is
+/// held to its parent's height instead (no limit where the parent grows with
+/// it, as in the popout and the DM sidebar), the panel keeps its height, and
+/// the profile gives up what's left over, cut off at its own bottom.
+fn wrap_with_panel(out: *mut RawAnyElement, drawn: bool, mut panel: gpui::RawDiv) -> bool {
+   const OVERFLOW_HIDDEN: u8 = 2;
+   let Some(mut outer) = gpui::v_stack(PANEL_GAP) else {
+      return drawn;
+   };
+   gpui::style_div(&mut outer, |s| {
+      s.length(s.at.max_size[1], gpui::W_FULL);
+      s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
+   });
+   gpui::style_div(&mut panel, |s| s.float(s.at.flex_shrink, 0.0));
+   if drawn {
+      let Some(mut held) = gpui::v_stack(0.0) else {
+         return true;
+      };
+      gpui::style_div(&mut held, |s| {
+         s.float(s.at.flex_shrink, 1.0);
+         s.length(s.at.min_size[1], gpui::gpui_px(0.0));
+         s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
+      });
+      // SAFETY: takes the rendered element out of `out`; it or the new stack
+      // holding it goes back before returning.
+      let mut orig = unsafe { std::ptr::read(out) };
+      if !gpui::push_any(&mut held, &mut orig) {
+         // SAFETY: puts the element back where it was taken from.
+         unsafe { std::ptr::write(out, orig) };
+         return true;
+      }
+      outer = gpui::push_div(outer, held);
+   }
+   gpui::write_any(gpui::push_div(outer, panel), out);
+   true
+}
+
+/// Gap between the profile card and the plugins' panel under it.
+const PANEL_GAP: f32 = 8.0;
+/// Space inside the panel around what it holds.
+const PANEL_PAD: f32 = 12.0;
+const PANEL_RADIUS: f32 = 8.0;
+
+/// The plugins' rows and buttons in one panel as wide as the card above it.
+///
+/// The popout only paints its card's own box, so what is stacked under the
+/// card would otherwise sit bare over whatever is behind the popout, looking
+/// like it is outside it. The panel gets the card's own fill, and being as
+/// wide as the card, its buttons wrap at the card's edge instead of running
+/// past it.
+fn panel(user: u64, additions: &Additions) -> Option<gpui::RawDiv> {
+   let mut panel = gpui::v_stack(8.0)?;
+   gpui::style_div(&mut panel, |s| {
+      s.lengths(&s.at.padding, gpui::gpui_px(PANEL_PAD));
+      s.length(s.at.size[0], gpui::W_FULL);
+      s.length(s.at.min_size[0], gpui::gpui_px(0.0));
+      s.lengths(&s.at.corner_radii, gpui::gpui_px(PANEL_RADIUS));
+      if let Some(fill) = crate::mana_theme::card_fill() {
+         s.solid_background(fill);
+      }
+   });
+   let mut filled = false;
+   if let Some(rows) = gpui::rows_stack(&additions.rows, 6.0, FONT_PX, Some(FONT_WEIGHT)) {
+      panel = gpui::push_div(panel, rows);
+      filled = true;
+   }
+   if let Some(row) = buttons_row(user, &additions.buttons) {
+      panel = gpui::push_div(panel, row);
+      filled = true;
+   }
+   filled.then_some(panel)
 }
 
 /// Floats `pills` over the top corners of the element `out` holds.
@@ -1388,12 +1506,16 @@ unsafe fn chip_press(
    });
 }
 
-/// Puts a row of `buttons` under the element `out` holds, or alone without
-/// `drawn`.
-fn wrap_with_buttons(out: *mut RawAnyElement, drawn: bool, user: u64, buttons: &[Button]) {
-   let Some(mut row) = gpui::h_wrap(8.0) else {
-      return;
-   };
+/// The plugins' `buttons`, wrapping onto more lines at the panel's edge.
+fn buttons_row(user: u64, buttons: &[Button]) -> Option<gpui::RawDiv> {
+   if buttons.is_empty() {
+      return None;
+   }
+   let mut row = gpui::h_wrap(8.0)?;
+   gpui::style_div(&mut row, |s| {
+      s.length(s.at.size[0], gpui::W_FULL);
+      s.length(s.at.min_size[0], gpui::gpui_px(0.0));
+   });
    for (index, button) in buttons.iter().enumerate() {
       let variant = if button.tab {
          BtnVariant::Secondary
@@ -1411,20 +1533,7 @@ fn wrap_with_buttons(out: *mut RawAnyElement, drawn: bool, user: u64, buttons: &
          row = gpui::push_raw_button(row, built);
       }
    }
-   let Some(mut outer) = gpui::v_stack(8.0) else {
-      return;
-   };
-   if drawn {
-      // SAFETY: takes the rendered element out of `out`; it or the new stack
-      // holding it goes back before returning.
-      let mut orig = unsafe { std::ptr::read(out) };
-      if !gpui::push_any(&mut outer, &mut orig) {
-         // SAFETY: puts the element back where it was taken from.
-         unsafe { std::ptr::write(out, orig) };
-         return;
-      }
-   }
-   gpui::write_any(gpui::push_div(outer, row), out);
+   Some(row)
 }
 
 /// Mana `Button::on_click` calls `Fn::call(&self, event, window, app)`.

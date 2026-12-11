@@ -76,6 +76,10 @@ use sunbird::plugin::{
       toast,
    },
 };
+use sunbird_sdk::{
+   MenusKind,
+   Surface,
+};
 
 const TAG_GUILD_MENU: u32 = 1;
 const TAG_EMOJIS: u32 = 2;
@@ -99,6 +103,9 @@ const TAG_SAVE_ONE_BASE: u32 = 200_000;
 /// Listener tags for the `audio` surface.
 const LISTEN_ENDED: u32 = 1;
 const LISTEN_FAILED: u32 = 2;
+/// Listener tags for the server menu rows on the `menus` surface.
+const LISTEN_ROWS: u32 = 3;
+const LISTEN_PRESSED: u32 = 4;
 /// Where the picker's volume slider keeps its value, over the setting until the setting changes.
 const PREVIEW_VOLUME_KEY: &str = "previewVolume";
 const DEFAULT_PREVIEW_VOLUME: f64 = 50.0;
@@ -108,6 +115,15 @@ const CHILD_ALL: u32 = 1;
 const CHILD_SAVE: u32 = 2;
 const CHILD_DEFAULTS: u32 = 3;
 const CHILD_PROGRESS: u32 = 4;
+
+/// The server menu row's id, and its children's, on the `menus` surface.
+const GUILD_ROW: &str = "clone-sounds";
+const CHILD_ID_PICK: &str = "pick";
+const CHILD_ID_ALL: &str = "all";
+const CHILD_ID_SAVE: &str = "save";
+const CHILD_ID_DEFAULTS: &str = "defaults";
+const CHILD_ID_PROGRESS: &str = "progress";
+const CHILD_ID_CANCEL: &str = "cancel";
 
 const MAX_SOUND_BYTES: usize = 512 * 1024;
 const NEW_GUILD_SOUND_SLOTS: u32 = 8;
@@ -291,6 +307,8 @@ thread_local! {
    static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
    static JOB: RefCell<Option<Job>> = const { RefCell::new(None) };
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
+   /// The server menu's `menus` surface listeners.
+   static MENU_LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    /// Set while sounds are being saved to the PC, so a second save doesn't start.
    static SAVING: Cell<bool> = const { Cell::new(false) };
    /// Set when the picker's save toggle is switched off mid-save.
@@ -1827,6 +1845,130 @@ async fn save_one(index: usize) {
    save_sounds(vec![item], &name).await;
 }
 
+/// The fixed server menu row, for a client without the `menus` surface.
+fn fixed_guild_row() -> Result<Action, String> {
+   ui(add_menu_action(TAG_GUILD_MENU, MenuTarget::Guild, &MenuAction {
+      row:         Choice {
+         label:  "Clone Sounds".to_owned(),
+         icon:   None,
+         danger: false,
+      },
+      priority:    0,
+      conditional: false,
+      children:    [
+         "Pick Sounds…",
+         "Clone All Sounds…",
+         "Save All Sounds…",
+         "Discord Defaults…",
+         "View Clone Progress",
+      ]
+      .into_iter()
+      .map(|label| {
+         Choice {
+            label:  label.to_owned(),
+            icon:   None,
+            danger: false,
+         }
+      })
+      .collect(),
+   }))
+}
+
+/// The Clone Sounds row with the submenu Equicord's shows right now: the
+/// progress row once a clone has run, and a cancel row while one runs.
+fn guild_rows() -> String {
+   let running = job_running();
+   let ran = JOB.with_borrow(Option::is_some);
+   let mut children = vec![
+      format!(r#"{{"id":"{CHILD_ID_PICK}","label":"Pick Sounds…"}}"#),
+      format!(r#"{{"id":"{CHILD_ID_ALL}","label":"Clone All Sounds…"}}"#),
+      format!(r#"{{"id":"{CHILD_ID_SAVE}","label":"Save All Sounds…"}}"#),
+      format!(r#"{{"id":"{CHILD_ID_DEFAULTS}","label":"Discord Defaults…"}}"#),
+   ];
+   if ran {
+      let label = if running { "View Clone Progress" } else { "View Last Clone" };
+      children.push(format!(r#"{{"id":"{CHILD_ID_PROGRESS}","label":"{label}"}}"#));
+   }
+   if running {
+      children.push(format!(r#"{{"id":"{CHILD_ID_CANCEL}","label":"Cancel Running Clone"}}"#));
+   }
+   format!(
+      r#"[{{"id":"{GUILD_ROW}","label":"Clone Sounds","children":[{}]}}]"#,
+      children.join(",")
+   )
+}
+
+/// Runs a press on the server menu row from the `menus` surface.
+async fn guild_row_pressed(payload: &str) {
+   let Some(pressed) = Json::parse(payload) else {
+      return;
+   };
+   if pressed.get("id").and_then(|id| id.text()).as_deref() != Some(GUILD_ROW) {
+      return;
+   }
+   let Some(guild) = pressed
+      .get("context")
+      .and_then(|context| context.get("guild_id"))
+      .and_then(|id| id.unsigned())
+   else {
+      return;
+   };
+   let child = match pressed.get("child").and_then(|child| child.text()).as_deref() {
+      None | Some(CHILD_ID_PICK) => CHILD_PICK,
+      Some(CHILD_ID_ALL) => CHILD_ALL,
+      Some(CHILD_ID_SAVE) => CHILD_SAVE,
+      Some(CHILD_ID_DEFAULTS) => CHILD_DEFAULTS,
+      Some(CHILD_ID_PROGRESS) => CHILD_PROGRESS,
+      Some(CHILD_ID_CANCEL) => {
+         if job_running() {
+            cancel_job();
+            refresh();
+            toast("Cancelling the sound clone");
+         }
+         return;
+      },
+      Some(_) => return,
+   };
+   guild_menu(guild, Some(child)).await;
+}
+
+/// Opens what server menu entry `child` asks for on `guild`.
+async fn guild_menu(guild: u64, child: Option<u32>) {
+   let result = match child {
+      Some(CHILD_PROGRESS) => open_progress(),
+      Some(CHILD_SAVE) => {
+         match guild_items(guild).await {
+            Ok((_, items)) if items.is_empty() => {
+               toast("This server has no soundboard sounds");
+               Ok(())
+            },
+            Ok((name, items)) => {
+               save_sounds(items, &name).await;
+               Ok(())
+            },
+            Err(err) => Err(err),
+         }
+      },
+      Some(CHILD_DEFAULTS) => {
+         match default_items().await {
+            Ok(items) => open_picker("Discord Defaults", items, false).await,
+            Err(err) => Err(err),
+         }
+      },
+      None | Some(CHILD_PICK | CHILD_ALL) => {
+         match guild_items(guild).await {
+            Ok((name, items)) => open_picker(&name, items, child == Some(CHILD_ALL)).await,
+            Err(err) => Err(err),
+         }
+      },
+      Some(_) => Ok(()),
+   };
+   if let Err(err) = result {
+      write(Level::Warn, &format!("sound cloner menu failed: {err}"));
+      toast(&format!("Couldn't open the sound cloner: {err}"));
+   }
+}
+
 struct SoundboardCloner;
 
 #[sunbird_sdk::plugin(
@@ -1839,33 +1981,26 @@ struct SoundboardCloner;
 )]
 impl Plugin for SoundboardCloner {
    async fn init() -> Result<(), String> {
-      let guild_row = add_menu_action(TAG_GUILD_MENU, MenuTarget::Guild, &MenuAction {
-         row:         Choice {
-            label:  "Clone Sounds".to_owned(),
-            icon:   None,
-            danger: false,
+      // The `menus` surface builds the submenu as the server menu opens, so it
+      // shows the rows Equicord's does right then; the fixed row is the
+      // fallback where the surface is missing.
+      let menus = Surface::Menus.name();
+      let options = r#"{"target":"guild"}"#;
+      let surface = listen(LISTEN_ROWS, menus, MenusKind::Rows.name(), options).and_then(|rows| {
+         listen(LISTEN_PRESSED, menus, MenusKind::Pressed.name(), options).map(|pressed| vec![rows, pressed])
+      });
+      match surface {
+         Ok(listeners) => MENU_LISTENERS.set(listeners),
+         Err(err) => {
+            write(Level::Info, &format!("server menu surface: {}; using the fixed row", err.name()));
+            ACTIONS.set(vec![fixed_guild_row()?]);
          },
-         priority:    0,
-         conditional: false,
-         children:    [
-            "Pick Sounds",
-            "Clone All Sounds",
-            "Save All Sounds",
-            "Discord Defaults",
-            "Clone Progress",
-         ]
-            .into_iter()
-            .map(|label| {
-               Choice {
-                  label:  label.to_owned(),
-                  icon:   None,
-                  danger: false,
-               }
-            })
-            .collect(),
-      })?;
-      ACTIONS.set(vec![guild_row]);
+      }
       Ok(())
+   }
+
+   fn surface_filter(tag: u32, _area: String, _kind: String, _payload: String) -> Option<String> {
+      (tag == LISTEN_ROWS).then(guild_rows)
    }
 
    async fn account_switched(_user: u64) {
@@ -1879,39 +2014,7 @@ impl Plugin for SoundboardCloner {
       if tag != TAG_GUILD_MENU || !matches!(target, MenuTarget::Guild) {
          return;
       }
-      let result = match child {
-         Some(CHILD_PROGRESS) => open_progress(),
-         Some(CHILD_SAVE) => {
-            match guild_items(id).await {
-               Ok((_, items)) if items.is_empty() => {
-                  toast("This server has no soundboard sounds");
-                  Ok(())
-               },
-               Ok((name, items)) => {
-                  save_sounds(items, &name).await;
-                  Ok(())
-               },
-               Err(err) => Err(err),
-            }
-         },
-         Some(CHILD_DEFAULTS) => {
-            match default_items().await {
-               Ok(items) => open_picker("Discord Defaults", items, false).await,
-               Err(err) => Err(err),
-            }
-         },
-         None | Some(CHILD_PICK | CHILD_ALL) => {
-            match guild_items(id).await {
-               Ok((name, items)) => open_picker(&name, items, child == Some(CHILD_ALL)).await,
-               Err(err) => Err(err),
-            }
-         },
-         Some(_) => Ok(()),
-      };
-      if let Err(err) = result {
-         write(Level::Warn, &format!("sound cloner menu failed: {err}"));
-         toast(&format!("Couldn't open the sound cloner: {err}"));
-      }
+      guild_menu(id, child).await;
    }
 
    async fn ui_event(tag: u32, event: Event, _place: Place) {
@@ -1964,8 +2067,10 @@ impl Plugin for SoundboardCloner {
    }
 
    async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
-      if matches!(tag, LISTEN_ENDED | LISTEN_FAILED) {
-         preview_over(&payload);
+      match tag {
+         LISTEN_ENDED | LISTEN_FAILED => preview_over(&payload),
+         LISTEN_PRESSED => guild_row_pressed(&payload).await,
+         _ => {},
       }
    }
 

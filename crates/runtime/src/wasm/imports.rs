@@ -2576,7 +2576,8 @@ impl ui::Host for Guest {
       shortcut: ui::Shortcut,
    ) -> Result<Resource<Mounted>, ui::UiError> {
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
-      if shortcut.key.is_empty() || (!shortcut.ctrl && !shortcut.alt) {
+      // Without ctrl or alt it only watches, so typed text still reaches Discord.
+      if shortcut.key.is_empty() {
          return Err(ui::UiError::Invalid);
       }
       let id = next_id();
@@ -2864,6 +2865,27 @@ pub fn pressed(id: u64) {
    send_mounted(id, None, UiEvent::Press);
 }
 
+/// Sends a press to the plugin that mounted the button with platform id `id`,
+/// drawn in `channel`'s chat bar. The press's place is that channel, not the
+/// one the client last selected, which can lag behind or name another window.
+pub fn pressed_in(id: u64, channel: Option<u64>) {
+   let Some(channel) = channel else {
+      return pressed(id);
+   };
+   let here = place_here();
+   let guild = if here.channel == Some(channel) {
+      here.guild
+   } else {
+      crate::state()
+         .and_then(|state| crate::store::database(&state.files_dir()).ok())
+         .and_then(|database| crate::markup::channel_guild(&database, channel))
+   };
+   send_mounted_at(id, None, UiEvent::Press, Place {
+      channel: Some(channel),
+      guild,
+   });
+}
+
 /// The key of shortcut `id` was let go after a press.
 pub fn released(id: u64) {
    send_mounted(id, None, UiEvent::Dismissed);
@@ -2896,13 +2918,19 @@ pub fn menu_toggled(id: u64, tag: u32, on: bool) {
 }
 
 fn send_mounted(id: u64, row: Option<u32>, event: UiEvent) {
+   if !lock(&MOUNTS).contains_key(&id) {
+      return;
+   }
+   send_mounted_at(id, row, event, place_here());
+}
+
+fn send_mounted_at(id: u64, row: Option<u32>, event: UiEvent, place: Place) {
    let Some((session, tag)) = lock(&MOUNTS)
       .get(&id)
       .and_then(|mount| Some((mount.session.upgrade()?, row.unwrap_or(mount.tag))))
    else {
       return;
    };
-   let place = place_here();
    session.run(Box::new(move |accessor, exports| {
       Box::pin(async move {
          match exports.ui.as_ref() {

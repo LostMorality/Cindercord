@@ -163,17 +163,28 @@ async fn member_ids(guild: &str, role: &str) -> Result<Vec<String>, String> {
    Ok(ids)
 }
 
-/// Display names for `ids` from the user cache; ids it doesn't know stay out.
+/// The name the original shows for a user object: the global name, else the username.
+fn display_name(user: &Value) -> Option<String> {
+   field(user, "global_name").or_else(|| field(user, "username"))
+}
+
+/// Display names for `ids` from the user cache, whose keys are ids padded to 20 digits; ids it
+/// doesn't know stay out.
 async fn cached_names(ids: &[String]) -> HashMap<String, String> {
-   if ids.is_empty() {
+   let keys = ids
+      .iter()
+      .filter_map(|id| id.parse::<u64>().ok())
+      .map(|id| format!("{id:020}"))
+      .collect::<Vec<_>>();
+   if keys.is_empty() {
       return HashMap::new();
    }
-   let marks = vec!["?"; ids.len()].join(",");
+   let marks = vec!["?"; keys.len()].join(",");
    let query = format!(
       "SELECT k, COALESCE(json_extract(CAST(v AS TEXT), '$.global_name'), \
        json_extract(CAST(v AS TEXT), '$.username')) AS name FROM users WHERE k IN ({marks})"
    );
-   let Ok(rows) = sql(query, ids.to_vec()).await else {
+   let Ok(rows) = sql(query, keys).await else {
       return HashMap::new();
    };
    let column = |name: &str| rows.columns.iter().position(|column| column == name);
@@ -191,23 +202,44 @@ async fn cached_names(ids: &[String]) -> HashMap<String, String> {
    rows
       .rows
       .iter()
-      .filter_map(|row| Some((cell(row.get(key))?, cell(row.get(name)).filter(|name| !name.is_empty())?)))
+      .filter_map(|row| {
+         let id = cell(row.get(key))?.trim().parse::<u64>().ok()?;
+         let name = cell(row.get(name)).filter(|name| !name.is_empty())?;
+         Some((id.to_string(), name))
+      })
       .collect()
+}
+
+/// Names for the `ids` the user cache lacks, read from the server's member list, as the
+/// original's `requestMembersById` loads them into the user store. Ids that fail stay out.
+async fn fetched_names(guild: &str, ids: &[&String]) -> HashMap<String, String> {
+   let mut names = HashMap::new();
+   for id in ids {
+      let member = body(format!("/guilds/{guild}/members/{id}")).await.ok();
+      let mut name = member.as_ref().and_then(|member| member.get("user")).as_ref().and_then(display_name);
+      if name.is_none() {
+         name = body(format!("/users/{id}")).await.ok().as_ref().and_then(display_name);
+      }
+      if let Some(name) = name {
+         names.insert((*id).clone(), name);
+      }
+   }
+   names
 }
 
 /// The members line under a role: up to 20 names, then "and N more".
 async fn members_line(guild: &str, role: &str) -> Result<String, String> {
    let ids = member_ids(guild, role).await?;
-   if ids.is_empty() {
-      return Ok("Nobody has this role".to_owned());
-   }
    let shown = &ids[..ids.len().min(SHOWN)];
-   let names = cached_names(shown).await;
-   let mut line = shown
-      .iter()
-      .map(|id| names.get(id).cloned().unwrap_or_else(|| format!("User {id}")))
-      .collect::<Vec<_>>()
-      .join(", ");
+   let mut names = cached_names(shown).await;
+   let missing = shown.iter().filter(|id| !names.contains_key(*id)).collect::<Vec<_>>();
+   if !missing.is_empty() {
+      names.extend(fetched_names(guild, &missing).await);
+   }
+   let mut line = shown.iter().filter_map(|id| names.get(id).cloned()).collect::<Vec<_>>().join(", ");
+   if line.is_empty() {
+      line.push_str("No members found.");
+   }
    if ids.len() > SHOWN {
       line.push_str(&format!(" and {} more", ids.len() - SHOWN));
    }

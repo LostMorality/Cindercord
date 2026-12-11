@@ -82,6 +82,10 @@ use crate::{
 pub const ORIGIN: &str = "https://raw.githubusercontent.com/Equicord/Equibored/main/plugins.json";
 const MIRROR: &str = "https://cdn.jsdelivr.net/gh/Equicord/Equibored@main/plugins.json";
 const DATA_API: &str = "https://data.jsdelivr.com/v1/packages/gh/Equicord/Equicord";
+/// GitHub's answers for when jsDelivr's listing API does not respond (it
+/// times out for hours at a time while its CDN keeps serving files).
+const GITHUB_TAGS: &str = "https://api.github.com/repos/Equicord/Equicord/git/matching-refs/tags/20";
+const GITHUB_TREE: &str = "https://api.github.com/repos/Equicord/Equicord/git/trees/";
 /// The builder: sucrase, resolver, linker and emitter, ending in
 /// `return CindercordBuilder;`. Made by `equicord/build.mjs`.
 pub const BUILDER: &str = include_str!("../assets/equicord/builder.js");
@@ -387,21 +391,27 @@ fn load_list(force: bool) -> (Vec<Entry>, Origin) {
 
 /// The newest dated release, remembered in `release.txt`.
 fn fetch_tag() -> Option<String> {
-   let body = match get_limited(DATA_API, MAX_VERSIONS) {
-      Ok(body) => body,
-      Err(Download::TooLarge) => {
-         log::warn!("[equicord] release: answer too large");
-         return None;
-      },
-      Err(Download::Failed(err)) => {
-         log::warn!("[equicord] release: {err}");
-         return None;
-      },
-   };
-   let Some(tag) = list::newest_tag(&body) else {
-      log::warn!("[equicord] release: no dated version in {DATA_API}");
-      return None;
-   };
+   let sources: [(&str, fn(&[u8]) -> Option<String>); 2] =
+      [(DATA_API, list::newest_tag), (GITHUB_TAGS, list::newest_tag_ref)];
+   let tag = sources.into_iter().find_map(|(url, newest)| {
+      match get_limited(url, MAX_VERSIONS) {
+         Ok(body) => {
+            let tag = newest(&body);
+            if tag.is_none() {
+               log::warn!("[equicord] release: no dated version in {url}");
+            }
+            tag
+         },
+         Err(Download::TooLarge) => {
+            log::warn!("[equicord] release: {url}: answer too large");
+            None
+         },
+         Err(Download::Failed(err)) => {
+            log::warn!("[equicord] release: {err}");
+            None
+         },
+      }
+   })?;
    if let Some(dir) = dir() {
       write(&dir.join("release.txt"), tag.as_bytes());
    }
@@ -429,23 +439,39 @@ fn files_for(tag: &str) -> Result<String, &'static str> {
    {
       return Ok(text);
    }
-   let url = format!("{DATA_API}@{tag}?structure=flat");
-   let body = get_limited(&url, MAX_FLAT).map_err(|err| {
-      match err {
-         Download::TooLarge => "too-big",
-         Download::Failed(err) => {
+   let sources: [(String, fn(&[u8]) -> Result<String, ListingError>); 2] = [
+      (format!("{DATA_API}@{tag}?structure=flat"), list::file_list),
+      (format!("{GITHUB_TREE}{tag}?recursive=1"), list::tree_list),
+   ];
+   let mut failure = "network";
+   let mut text = None;
+   for (url, listing) in sources {
+      let body = match get_limited(&url, MAX_FLAT) {
+         Ok(body) => body,
+         Err(Download::TooLarge) => {
+            log::warn!("[equicord] {url}: larger than {MAX_FLAT} bytes");
+            failure = "too-big";
+            continue;
+         },
+         Err(Download::Failed(err)) => {
             log::warn!("[equicord] files: {err}");
-            "network"
+            continue;
+         },
+      };
+      match listing(&body) {
+         Ok(listed) => {
+            text = Some(listed);
+            break;
+         },
+         Err(err) => {
+            log::warn!("[equicord] {url}: {err:?}");
+            if err == ListingError::TooBig {
+               failure = "too-big";
+            }
          },
       }
-   })?;
-   let text = list::file_list(&body).map_err(|err| {
-      log::warn!("[equicord] {url}: {err:?}");
-      match err {
-         ListingError::TooBig => "too-big",
-         ListingError::NotAListing => "network",
-      }
-   })?;
+   }
+   let text = text.ok_or(failure)?;
    write(&path, text.as_bytes());
    if let Ok(entries) = fs::read_dir(&dir) {
       for entry in entries.flatten() {
@@ -814,7 +840,7 @@ fn build(entry: &Entry, tag: &str, files: &str) -> Result<BuildResult, &'static 
    let json = builder::build(
       BUILDER,
       request,
-      builder::platform_fetcher(),
+      fetcher(),
       builder::LIMITS,
       cancel,
    )
@@ -853,6 +879,26 @@ fn build(entry: &Entry, tag: &str, files: &str) -> Result<BuildResult, &'static 
       result.stubs.join(", ")
    );
    Ok(result)
+}
+
+/// The platform fetcher, asking raw.githubusercontent.com for a source file
+/// jsDelivr's CDN did not serve (no answer or a 5xx).
+fn fetcher() -> builder::Fetcher {
+   let platform = builder::platform_fetcher();
+   Arc::new(move |url: &str| {
+      let first = platform(url);
+      let failed = match &first {
+         Ok((status, _)) => *status >= 500,
+         Err(err) => !err.contains("larger than"),
+      };
+      match list::raw_github_url(url) {
+         Some(raw) if failed => {
+            log::warn!("[equicord] {url} failed, trying {raw}");
+            platform(&raw).or(first)
+         },
+         _ => first,
+      }
+   })
 }
 
 /// Fails as "renamed" when the plugin `result` built is installed already

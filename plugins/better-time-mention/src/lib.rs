@@ -19,6 +19,10 @@ use sunbird::plugin::{
       local_offset,
       now,
    },
+   stores::{
+      Cell,
+      sql,
+   },
    types::Place,
    ui::insert_composer,
 };
@@ -63,6 +67,90 @@ enum Hook {
 
 thread_local! {
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
+   /// Whether Discord's language writes the month first in a short date, as
+   /// American English does, and when that was last read.
+   static MONTH_FIRST: RefCell<Option<(bool, u64)>> = const { RefCell::new(None) };
+}
+
+/// How long the language read from Discord's settings is trusted.
+const LOCALE_TTL_MS: u64 = 60_000;
+
+/// Reads a protobuf varint at the start of `bytes`, and its length.
+fn varint(bytes: &[u8]) -> Option<(u64, usize)> {
+   let mut value = 0u64;
+   for (index, byte) in bytes.iter().enumerate().take(10) {
+      value |= u64::from(byte & 0x7f) << (7 * index);
+      if byte & 0x80 == 0 {
+         return Some((value, index + 1));
+      }
+   }
+   None
+}
+
+/// The bytes of the first length-delimited field `number` in protobuf
+/// message `bytes`.
+fn proto_field(mut bytes: &[u8], number: u64) -> Option<&[u8]> {
+   while !bytes.is_empty() {
+      let (key, used) = varint(bytes)?;
+      bytes = &bytes[used..];
+      let size = match key & 7 {
+         0 => varint(bytes)?.1,
+         1 => 8,
+         5 => 4,
+         2 => {
+            let (len, used) = varint(bytes)?;
+            let len = usize::try_from(len).ok()?;
+            let body = bytes.get(used..used.checked_add(len)?)?;
+            if key >> 3 == number {
+               return Some(body);
+            }
+            used + len
+         },
+         _ => return None,
+      };
+      bytes = bytes.get(size..)?;
+   }
+   None
+}
+
+/// Discord's language from its preloaded settings proto:
+/// `localization` (12) holds `locale` (1), a string value (1).
+fn proto_locale(settings: &[u8]) -> Option<String> {
+   let localization = proto_field(settings, 12)?;
+   let locale = proto_field(localization, 1)?;
+   let text = proto_field(locale, 1)?;
+   String::from_utf8(text.to_vec()).ok().filter(|text| !text.is_empty())
+}
+
+/// Whether `locale` writes a short date month first, like Discord's `en-US`.
+fn month_first(locale: &str) -> bool {
+   locale.eq_ignore_ascii_case("en-US")
+}
+
+/// Reads Discord's language again once [`LOCALE_TTL_MS`] has passed.
+async fn refresh_locale() {
+   let fresh = MONTH_FIRST.with_borrow(|cached| {
+      cached.is_some_and(|(_, at)| now().saturating_sub(at) < LOCALE_TTL_MS)
+   });
+   if fresh {
+      return;
+   }
+   let rows = sql(
+      "SELECT v FROM user_settings_proto WHERE k = 'settings.preloaded' LIMIT 1".to_owned(),
+      Vec::new(),
+   )
+   .await;
+   let locale = rows.ok().and_then(|rows| {
+      match rows.rows.first()?.first()? {
+         Cell::Blob(bytes) => proto_locale(bytes),
+         _ => None,
+      }
+   });
+   // Without a readable setting, keep the last answer, or day first.
+   let first = locale.as_deref().map(month_first).or_else(|| {
+      MONTH_FIRST.with_borrow(|cached| cached.map(|(first, _)| first))
+   });
+   MONTH_FIRST.set(Some((first.unwrap_or(false), now())));
 }
 
 /// One timestamp mention offered for a query.
@@ -173,7 +261,11 @@ fn preview(row: &Row) -> String {
    let weekday = WEEKDAYS[usize::try_from((days + 4).rem_euclid(7)).unwrap_or(0)];
    let short_time = format!("{:02}:{:02}", seconds / 3600, seconds / 60 % 60);
    let long_time = format!("{short_time}:{:02}", seconds % 60);
-   let short_date = format!("{day:02}/{month:02}/{year}");
+   let short_date = if MONTH_FIRST.with_borrow(|cached| cached.is_some_and(|(first, _)| first)) {
+      format!("{month:02}/{day:02}/{year}")
+   } else {
+      format!("{day:02}/{month:02}/{year}")
+   };
    match row.format {
       't' => short_time,
       'T' => long_time,
@@ -509,9 +601,9 @@ fn query_of(arguments: &[Argument]) -> String {
 struct BetterTimeMention;
 
 #[sunbird_sdk::plugin(
-   grants: [],
+   grants: [gateway],
    description: "Adds /time, which turns durations like 24m or 2 hours and zoned times like UTC 02:45, 0300 GMT+2 or Europe/Berlin 15:00 into timestamp mentions",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cindercord",
    tags: Hook,
 )]
@@ -556,6 +648,7 @@ impl Plugin for BetterTimeMention {
       _arguments: Vec<Argument>,
       _place: Place,
    ) -> Vec<Suggestion> {
+      refresh_locale().await;
       let query = typed.trim();
       let rows = parse_query(query).unwrap_or_default();
       // Discord only sends a value its list holds, so what was typed is

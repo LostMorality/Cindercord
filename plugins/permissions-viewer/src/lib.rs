@@ -748,7 +748,7 @@ async fn cached_author(message_id: u64) -> Option<Author> {
 
 async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, String> {
    let rows = sql(
-      "SELECT k, CAST(v AS TEXT) AS v FROM channels WHERE k LIKE ? LIMIT 1".to_owned(),
+      "SELECT k, CAST(v AS TEXT) AS v FROM channels WHERE k LIKE ? ORDER BY k DESC LIMIT 1".to_owned(),
       vec![format!("%:{}", pad(channel_id))],
    )
    .await?;
@@ -854,7 +854,7 @@ async fn guild_page(guild_id: u64) -> Result<(String, Vec<Section>), String> {
 /// channel's menu.
 async fn channel_page(channel_id: u64) -> Result<(String, Vec<Section>), String> {
    let rows = sql(
-      "SELECT k, CAST(v AS TEXT) AS v FROM channels WHERE k LIKE ? LIMIT 1".to_owned(),
+      "SELECT k, CAST(v AS TEXT) AS v FROM channels WHERE k LIKE ? ORDER BY k DESC LIMIT 1".to_owned(),
       vec![format!("%:{}", pad(channel_id))],
    )
    .await?;

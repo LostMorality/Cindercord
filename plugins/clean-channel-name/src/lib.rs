@@ -42,6 +42,10 @@ use sunbird::plugin::{
       Pattern,
       PatternFlags,
    },
+   settings::{
+      self,
+      Value as SettingValue,
+   },
    rewrite::{
       enqueue,
       intercept,
@@ -61,7 +65,6 @@ use sunbird::plugin::{
       MenuAction,
       MenuTarget,
       add_menu_action,
-      toast,
    },
 };
 use sunbird_sdk::{
@@ -91,8 +94,14 @@ enum Hook {
    Editing,
 }
 
-/// Channels kept by the channel menu, as a JSON array of id strings.
+/// Channels an older version kept from its channel menu, as a JSON array of
+/// id strings. They move into the setting, where Equicord's menu puts them.
 const KEPT: &str = "kept";
+const IGNORED_KEY: &str = "ignoredChannels";
+/// The real names of the channels the plugin cleans, as a JSON object of id
+/// to name. Discord caches channels as the plugin handed them, cleaned, so a
+/// plugin turned on again after READY learns their real names here.
+const ORIGINALS: &str = "originals";
 
 /// Events that must be hooked for the plugin to do its job.
 const REQUIRED: [&str; 4] = [
@@ -313,8 +322,11 @@ struct Entry {
 struct State {
    cleaner:       Option<Cleaner>,
    channels:      HashMap<u64, Entry>,
-   kept:          HashSet<u64>,
    listed:        HashSet<u64>,
+   /// The real names of the channels in [`ORIGINALS`].
+   originals:     HashMap<u64, String>,
+   /// Whether [`Self::originals`] changed since it was saved.
+   unsaved:       bool,
    subscriptions: Vec<Subscription>,
    interceptors:  Vec<Interceptor>,
    actions:       Vec<Action>,
@@ -323,7 +335,7 @@ struct State {
 
 impl State {
    fn ignored(&self, id: u64) -> bool {
-      self.kept.contains(&id) || self.listed.contains(&id)
+      self.listed.contains(&id)
    }
 
    /// Records `channel` and cleans its name in place unless it is ignored.
@@ -347,7 +359,12 @@ impl State {
       let clean = cleaner.clean(&name, kind);
       if clean == name {
          self.channels.remove(&id);
+         self.unsaved |= self.originals.remove(&id).is_some();
          return;
+      }
+      if self.originals.get(&id) != Some(&name) {
+         self.originals.insert(id, name.clone());
+         self.unsaved = true;
       }
       let mut json = channel.to_text();
       if let Some(guild) = guild
@@ -460,11 +477,42 @@ impl State {
       if channel.get("id").is_none() && !channel.set("id", &quote(&id.to_string())) {
          return;
       }
+      // The cache holds the name as Discord was last handed it, so a cleaned
+      // one stands for the real name saved when it was cleaned.
+      if let (Some(cached), Some(original), Some(cleaner)) = (
+         channel.get("name").and_then(|name| name.text()),
+         self.originals.get(&id),
+         &self.cleaner,
+      ) {
+         let kind = channel.get("type").and_then(|kind| kind.integer()).unwrap_or(0);
+         if cached != *original
+            && cleaner.clean(original, kind) == cached
+            && !channel.set("name", &quote(original))
+         {
+            return;
+         }
+      }
       self.visit(&channel, guild);
       if let Some(entry) = self.channels.get_mut(&id) {
          entry.shown = false;
       }
       self.refresh(id);
+   }
+
+   fn save_originals(&mut self) {
+      if !self.unsaved {
+         return;
+      }
+      self.unsaved = false;
+      let mut ids: Vec<&u64> = self.originals.keys().collect();
+      ids.sort_unstable();
+      let fields: Vec<String> = ids
+         .into_iter()
+         .map(|id| format!("{}:{}", quote(&id.to_string()), quote(&self.originals[id])))
+         .collect();
+      if let Err(err) = storage::set(ORIGINALS, &format!("{{{}}}", fields.join(","))) {
+         write(Level::Warn, &format!("saving real channel names: {err:?}"));
+      }
    }
 
    fn refresh_all(&mut self) {
@@ -498,6 +546,7 @@ async fn seed_from_cache() {
             state.seed(key, raw);
          }
       }
+      state.save_originals();
    });
 }
 
@@ -525,18 +574,50 @@ fn parse_listed(raw: &str) -> HashSet<u64> {
       .collect()
 }
 
-fn load_kept() -> HashSet<u64> {
-   storage::get(KEPT)
-      .and_then(|text| Value::parse(&text))
-      .map(|list| list.items().iter().filter_map(Value::unsigned).collect())
-      .unwrap_or_default()
+/// `raw`'s ids with `id` taken out when `ignored`, else added at the end, as
+/// Equicord's "Keep Original Name" checkbox writes the setting.
+fn toggled(raw: &str, id: u64, ignored: bool) -> String {
+   let id = id.to_string();
+   let mut list: Vec<&str> = raw.split(',').map(str::trim).filter(|part| !part.is_empty()).collect();
+   if ignored {
+      list.retain(|part| *part != id);
+   } else {
+      list.push(&id);
+   }
+   list.join(",")
 }
 
-fn save_kept(kept: &HashSet<u64>) {
-   let list: Vec<String> = kept.iter().map(|id| quote(&id.to_string())).collect();
-   if let Err(err) = storage::set(KEPT, &format!("[{}]", list.join(","))) {
-      write(Level::Warn, &format!("saving kept channels: {err:?}"));
+/// Moves the ids an older version kept into the setting, returning it.
+fn migrate_kept(raw: String) -> String {
+   let Some(kept) = storage::get(KEPT).and_then(|text| Value::parse(&text)) else {
+      return raw;
+   };
+   let listed = parse_listed(&raw);
+   let mut merged = raw.clone();
+   for id in kept.items().iter().filter_map(Value::unsigned) {
+      if !listed.contains(&id) && !parse_listed(&merged).contains(&id) {
+         merged = toggled(&merged, id, false);
+      }
    }
+   if merged != raw && !settings::set(IGNORED_KEY, &SettingValue::Text(merged.clone())) {
+      write(Level::Warn, "moving kept channels into Ignored channels failed");
+      return raw;
+   }
+   storage::delete(KEPT);
+   merged
+}
+
+fn load_originals() -> HashMap<u64, String> {
+   storage::get(ORIGINALS)
+      .and_then(|text| Value::parse(&text))
+      .map(|object| {
+         object
+            .entries()
+            .into_iter()
+            .filter_map(|(id, name)| Some((id.parse().ok()?, name.text()?)))
+            .collect()
+      })
+      .unwrap_or_default()
 }
 
 /// The channel a `/channels/{id}` path names, without sub-paths.
@@ -650,10 +731,10 @@ impl Plugin for CleanChannelName {
          );
       })
       .ok();
-      let listed = parse_listed(&Options::load().ignored_channels);
+      let listed = parse_listed(&migrate_kept(Options::load().ignored_channels));
       STATE.with_borrow_mut(|state| {
          state.cleaner = Some(cleaner);
-         state.kept = load_kept();
+         state.originals = load_originals();
          state.listed = listed;
          state.subscriptions = subscriptions;
          state.interceptors = interceptors;
@@ -676,7 +757,10 @@ impl Plugin for CleanChannelName {
    fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
       let event = payload.event();
       let json = payload.json();
-      STATE.with_borrow_mut(|state| state.visit_payload(&event, &json));
+      STATE.with_borrow_mut(|state| {
+         state.visit_payload(&event, &json);
+         state.save_originals();
+      });
       Verdict::Keep
    }
 
@@ -730,6 +814,7 @@ impl Plugin for CleanChannelName {
             let guild = json.get("guild_id").and_then(|id| id.unsigned());
             state.visit(&json, guild);
          }
+         state.save_originals();
       });
       None
    }
@@ -738,13 +823,13 @@ impl Plugin for CleanChannelName {
       if target != MenuTarget::Channel {
          return false;
       }
+      // Equicord's checkbox is on every channel's menu, cleaned or not.
       STATE.with_borrow(|state| {
-         state.channels.contains_key(&id)
-            && match tag {
-               Hook::Keep => !state.ignored(id),
-               Hook::Clean => state.ignored(id),
-               _ => false,
-            }
+         match tag {
+            Hook::Keep => !state.ignored(id),
+            Hook::Clean => state.ignored(id),
+            _ => false,
+         }
       })
    }
 
@@ -752,21 +837,19 @@ impl Plugin for CleanChannelName {
       if target != MenuTarget::Channel {
          return;
       }
+      if !matches!(tag, Hook::Keep | Hook::Clean) {
+         return;
+      }
+      // The row flips the channel in the setting, as Equicord's checkbox does.
+      let raw = Options::load().ignored_channels;
+      let ignored = parse_listed(&raw).contains(&id);
+      let list = toggled(&raw, id, ignored);
+      if !settings::set(IGNORED_KEY, &SettingValue::Text(list.clone())) {
+         write(Level::Warn, &format!("saving Ignored channels for {id} failed"));
+         return;
+      }
       STATE.with_borrow_mut(|state| {
-         match tag {
-            Hook::Keep => {
-               state.kept.insert(id);
-            },
-            Hook::Clean => {
-               if state.listed.contains(&id) {
-                  toast("Listed in the plugin's settings");
-                  return;
-               }
-               state.kept.remove(&id);
-            },
-            _ => return,
-         }
-         save_kept(&state.kept);
+         state.listed = parse_listed(&list);
          state.refresh(id);
       });
    }

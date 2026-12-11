@@ -700,7 +700,9 @@ pub mod buttons {
                MIDDLE => Some(super::surface::ContextButton::Middle),
                _ => None,
             };
-            let taken = context.is_some_and(|mouse| super::surface::button_context(id, mouse));
+            let channel = bar_channel(window);
+            let taken =
+               context.is_some_and(|mouse| super::surface::button_context(id, mouse, channel));
             // A middle click no one takes does nothing, as on Discord's own buttons.
             if !taken && context != Some(super::surface::ContextButton::Middle) {
                // GPUI draws the picker over the toast a press may raise, so it
@@ -709,10 +711,25 @@ pub mod buttons {
                if crate::gif_picker::holds(id) {
                   crate::gpui_shortcuts::press_after_input(b"g");
                }
-               let _ = worker().send(id);
+               let _ = worker().send((id, channel));
             }
          }
       });
+   }
+
+   /// The channel of the chat bar drawn in `window`, the `&Window` GPUI hands
+   /// a listener.
+   #[cfg(any(x86_desktop, arm64_desktop))]
+   fn bar_channel(window: *const c_void) -> Option<u64> {
+      if window.is_null() {
+         return None;
+      }
+      super::input::window_channel(window.addr())
+   }
+
+   #[cfg(not(any(x86_desktop, arm64_desktop)))]
+   const fn bar_channel(_window: *const c_void) -> Option<u64> {
+      None
    }
 
    unsafe extern "C" fn detour(
@@ -836,7 +853,7 @@ pub mod buttons {
    unsafe extern "C" fn press(
       id: *const u64,
       _event: *const c_void,
-      _window: *mut c_void,
+      window: *mut c_void,
       _app: *mut c_void,
    ) {
       if id.is_null() {
@@ -845,19 +862,20 @@ pub mod buttons {
       // SAFETY: GPUI passes a pointer to the `u64` payload of the `Rc` that
       // `build_raw_button` allocated.
       let id = unsafe { *id };
-      let _ = worker().send(id);
+      let _ = worker().send((id, bar_channel(window.cast_const())));
    }
 
-   fn worker() -> &'static mpsc::Sender<u64> {
-      static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
+   /// Presses, by button id and the channel of the bar the button sat in.
+   fn worker() -> &'static mpsc::Sender<(u64, Option<u64>)> {
+      static WORKER: OnceLock<mpsc::Sender<(u64, Option<u64>)>> = OnceLock::new();
       WORKER.get_or_init(|| {
-         let (tx, rx) = mpsc::channel::<u64>();
+         let (tx, rx) = mpsc::channel::<(u64, Option<u64>)>();
          let _ = std::thread::Builder::new()
             .name("sunbird-composer".to_owned())
             .spawn(move || {
-               while let Ok(id) = rx.recv() {
+               while let Ok((id, channel)) = rx.recv() {
                   if id & OWNED != 0 {
-                     imports::pressed(id);
+                     imports::pressed_in(id, channel);
                   } else if let Some(engine) = phoenix_runtime::engine() {
                      js::ui::press_composer_button(&engine, id);
                   }

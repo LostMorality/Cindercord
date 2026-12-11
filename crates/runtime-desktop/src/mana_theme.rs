@@ -668,7 +668,7 @@ fn reload_watched(watched: &WatchedTheme) -> Result<(bool, Option<FileStamp>), S
    let (quick_css, picked) = {
       let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
       (
-         state.config.quick_css.clone(),
+         state.config.live_quick_css().to_owned(),
          state.config.picked(&watched.file),
       )
    };
@@ -787,10 +787,10 @@ pub fn apply_file(themes_dir: &Path, file: &str) -> Result<bool, String> {
    if !parsed.is_active() {
       return Err(format!("theme {file} sets no supported tokens"));
    }
-   let combined = if state.config.quick_css.trim().is_empty() {
+   let combined = if state.config.live_quick_css().trim().is_empty() {
       parsed
    } else {
-      parsed.merge(&ThemeSpec::parse_css(&state.config.quick_css))
+      parsed.merge(&ThemeSpec::parse_css(state.config.live_quick_css()))
    };
    let cached = CachedSpec::from_spec(&combined);
    let gen_id = commit_generation(&mut state);
@@ -888,6 +888,28 @@ pub fn restore_persisted() {
 ///
 /// While `themes.json` can't show, it only saves it.
 pub fn set_quick_css(css: &str) -> Result<(), String> {
+   edit_quick_css(|cfg| css.clone_into(&mut cfg.quick_css))
+}
+
+/// Turns quick CSS on or off, keeping the text, as Equicord's "Enable
+/// QuickCSS" does.
+pub fn set_quick_css_on(on: bool) -> Result<(), String> {
+   edit_quick_css(|cfg| cfg.quick_css_off = !on)
+}
+
+/// Whether quick CSS is applied.
+#[must_use]
+pub fn quick_css_on() -> bool {
+   !STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .config
+      .quick_css_off
+}
+
+/// Runs `edit` on the quick CSS part of the config, saves it and applies it
+/// layered on the active persisted theme.
+fn edit_quick_css(edit: impl Fn(&mut ThemeConfig)) -> Result<(), String> {
    for _ in 0..3 {
       let (home, mut cfg) = {
          let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -896,7 +918,8 @@ pub fn set_quick_css(css: &str) -> Result<(), String> {
          };
          (home, state.config.clone())
       };
-      css.clone_into(&mut cfg.quick_css);
+      let before = (cfg.quick_css.clone(), cfg.quick_css_off);
+      edit(&mut cfg);
       let themes_dir = home.join("themes");
       let initial_stamp = cfg
          .active
@@ -913,10 +936,12 @@ pub fn set_quick_css(css: &str) -> Result<(), String> {
       if state.home.as_deref() != Some(home.as_path())
          || state.config.active != cfg.active
          || picks_moved
+         || state.config.quick_css != before.0
+         || state.config.quick_css_off != before.1
       {
          continue;
       }
-      css.clone_into(&mut state.config.quick_css);
+      edit(&mut state.config);
       let apply_now = if state.ephemeral_active || !saved_shown() {
          None
       } else {
@@ -1016,10 +1041,10 @@ fn show_settings() -> Result<(), String> {
       let themes_dir = home.join("themes");
       let (spec, initial_stamp) = read_theme_file_stamped(&themes_dir, file)?;
       let spec = spec.with_picked(cfg.picked(file));
-      let spec = if cfg.quick_css.trim().is_empty() {
+      let spec = if cfg.live_quick_css().trim().is_empty() {
          spec
       } else {
-         spec.merge(&ThemeSpec::parse_css(&cfg.quick_css))
+         spec.merge(&ThemeSpec::parse_css(cfg.live_quick_css()))
       };
       let cached = CachedSpec::from_spec(&spec);
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1027,7 +1052,7 @@ fn show_settings() -> Result<(), String> {
          return Ok(());
       }
       if state.config.settings.get(file) != cfg.settings.get(file)
-         || state.config.quick_css != cfg.quick_css
+         || state.config.live_quick_css() != cfg.live_quick_css()
       {
          continue;
       }
@@ -1267,6 +1292,24 @@ pub fn floor_color() -> Option<[f32; 4]> {
    {
       return None;
    }
+   if STATE.lock().unwrap_or_else(PoisonError::into_inner).active_spec.is_none() {
+      return None;
+   }
+   Some(color_to_hsla(read_token(LOWEST_BACKGROUND)?, Some(1.0)))
+}
+
+/// The fill of a profile card or modal, opaque, from the live tokens with
+/// or without a theme.
+pub fn card_fill() -> Option<[f32; 4]> {
+   Some(color_to_hsla(read_token(LOWEST_BACKGROUND)?, Some(1.0)))
+}
+
+/// An opaque fill under a modal card while a theme is showing. A theme's
+/// modal surface can be see-through for its backdrop, and a card over the
+/// chat would then show the chat through its text, where the original card
+/// hides what is under it. Unlike [`floor_color`] this does not wait for a
+/// backdrop to draw: the chat under the card is what shows through.
+pub fn card_floor_color() -> Option<[f32; 4]> {
    if STATE.lock().unwrap_or_else(PoisonError::into_inner).active_spec.is_none() {
       return None;
    }
@@ -2152,6 +2195,7 @@ mod tests {
          &ThemeConfig {
             active:    Some("base.theme.css".to_owned()),
             quick_css: String::new(),
+            quick_css_off: false,
             settings:  std::collections::BTreeMap::new(),
          },
       )
@@ -2198,6 +2242,7 @@ mod tests {
       let config = ThemeConfig {
          active:    Some("base.theme.css".to_owned()),
          quick_css: String::new(),
+         quick_css_off: false,
          settings:  std::collections::BTreeMap::new(),
       };
       save_config(&tmp.join("themes.json"), &config).expect("save config");

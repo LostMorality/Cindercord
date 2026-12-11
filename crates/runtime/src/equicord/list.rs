@@ -701,11 +701,50 @@ pub fn file_list(body: &[u8]) -> Result<String, ListingError> {
    }
 
    let flat = serde_json::from_slice::<Flat>(body).map_err(|_| ListingError::NotAListing)?;
-   let mut paths = flat
-      .files
-      .into_iter()
-      .filter_map(|file| serde_json::from_value::<File>(file).ok())
-      .map(|file| file.name.trim_start_matches('/').to_owned())
+   kept_paths(
+      flat
+         .files
+         .into_iter()
+         .filter_map(|file| serde_json::from_value::<File>(file).ok())
+         .map(|file| file.name),
+   )
+}
+
+/// [`file_list`] from GitHub's recursive tree answer
+/// (`{"tree": [{"path": "...", "type": "blob"}], "truncated": false}`), the
+/// fallback when jsDelivr's listing API does not answer. A truncated tree is
+/// refused: it would leave files out.
+pub fn tree_list(body: &[u8]) -> Result<String, ListingError> {
+   #[derive(Deserialize)]
+   struct Node {
+      path:  String,
+      #[serde(rename = "type")]
+      kind:  String,
+   }
+   #[derive(Deserialize)]
+   struct Tree {
+      tree:      Vec<serde_json::Value>,
+      #[serde(default)]
+      truncated: bool,
+   }
+
+   let tree = serde_json::from_slice::<Tree>(body).map_err(|_| ListingError::NotAListing)?;
+   if tree.truncated {
+      return Err(ListingError::TooBig);
+   }
+   kept_paths(
+      tree
+         .tree
+         .into_iter()
+         .filter_map(|node| serde_json::from_value::<Node>(node).ok())
+         .filter(|node| node.kind == "blob")
+         .map(|node| node.path),
+   )
+}
+
+fn kept_paths(names: impl Iterator<Item = String>) -> Result<String, ListingError> {
+   let mut paths = names
+      .map(|name| name.trim_start_matches('/').to_owned())
       .filter(|path| listed_ok(path) && EXTENSIONS.iter().any(|ending| path.ends_with(ending)))
       .collect::<Vec<String>>();
    paths.sort();
@@ -716,6 +755,37 @@ pub fn file_list(body: &[u8]) -> Result<String, ListingError> {
    }
    Ok(text)
 }
+
+/// The newest `YYYY-MM-DD` tag in GitHub's `git/matching-refs/tags/...`
+/// answer (`[{"ref": "refs/tags/..."}]`), the fallback for [`newest_tag`].
+#[must_use]
+pub fn newest_tag_ref(body: &[u8]) -> Option<String> {
+   #[derive(Deserialize)]
+   struct Ref {
+      #[serde(rename = "ref")]
+      name: String,
+   }
+
+   serde_json::from_slice::<Vec<serde_json::Value>>(body)
+      .ok()?
+      .into_iter()
+      .filter_map(|value| serde_json::from_value::<Ref>(value).ok())
+      .filter_map(|tag| tag.name.strip_prefix("refs/tags/").map(str::to_owned))
+      .filter(|tag| dated(tag))
+      .max()
+}
+
+/// `path` of release `tag` on raw.githubusercontent.com, for a source file
+/// [`CDN`] did not serve. `None` for any other URL.
+#[must_use]
+pub fn raw_github_url(cdn_url: &str) -> Option<String> {
+   let rest = cdn_url.strip_prefix(CDN)?;
+   let (tag, path) = rest.split_once('/')?;
+   (dated(tag) && listed_ok(path)).then(|| format!("{RAW_GITHUB}{tag}/{path}"))
+}
+
+/// Where [`raw_github_url`] points.
+pub const RAW_GITHUB: &str = "https://raw.githubusercontent.com/Equicord/Equicord/";
 
 /// What a built plugin's header says about where it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1106,9 +1176,9 @@ mod tests {
       assert_eq!(entries.len(), 400, "nothing hidden or doubled");
       let count = |status| entries.iter().filter(|entry| entry.status == status).count();
       assert_eq!(count(Status::Full), 4);
-      assert_eq!(count(Status::Partial), 22);
+      assert_eq!(count(Status::Partial), 24);
       assert_eq!(count(Status::Untested), 0);
-      assert_eq!(count(Status::Unavailable), 374);
+      assert_eq!(count(Status::Unavailable), 372);
    }
 
    #[test]
@@ -1282,6 +1352,21 @@ mod tests {
       assert!(cached_files_ok(&list));
       assert!(!cached_files_ok("README.md"));
       assert_eq!(file_list(b"[]"), Err(ListingError::NotAListing));
+      let tree = br#"{"tree":[{"path":"src/plugins/a/index.ts","type":"blob"},{"path":"src/plugins/a","type":"tree"},
+         {"path":"packages/discord-types/enums/x.ts","type":"blob"},{"path":"README.md","type":"blob"}],"truncated":false}"#;
+      assert_eq!(tree_list(tree).as_deref(), Ok(list.as_str()));
+      assert_eq!(tree_list(br#"{"tree":[],"truncated":true}"#), Err(ListingError::TooBig));
+      assert_eq!(
+         newest_tag_ref(br#"[{"ref":"refs/tags/2026-12-04"},{"ref":"refs/tags/2026-12-05"},{"ref":"refs/tags/v1.2"}]"#)
+            .as_deref(),
+         Some("2026-12-05")
+      );
+      assert_eq!(
+         raw_github_url(&format!("{CDN}2026-12-05/src/plugins/a/index.ts")).as_deref(),
+         Some("https://raw.githubusercontent.com/Equicord/Equicord/2026-12-05/src/plugins/a/index.ts")
+      );
+      assert_eq!(raw_github_url("https://example.com/x"), None);
+      assert_eq!(raw_github_url(&format!("{CDN}2026-12-05/src/../x.ts")), None);
    }
 
    #[test]

@@ -185,6 +185,13 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       },
       "themes" => Ok(themes()),
       "set-theme" => set_theme(&args),
+      "options" => options(&caller, &args),
+      "press" => press_setting(&caller, &args),
+      "quick-css" => Ok(json!({
+         "css": crate::mana_theme::quick_css(),
+         "enabled": crate::mana_theme::quick_css_on(),
+      })),
+      "set-quick-css" => set_quick_css(&args),
       other => return Err(unhooked(Surface::PluginStore, other)),
    }?;
    Ok(answer.to_string())
@@ -1403,6 +1410,97 @@ fn set_theme(args: &Value) -> Result<Value, SurfaceError> {
          }
       } else if crate::looks::active_file().as_deref() == Some(file.as_str()) {
          crate::looks::clear_theme();
+      }
+      crate::settings::refresh();
+   }));
+   Ok(Value::Null)
+}
+
+/// `plugin`'s settings as a quick menu draws them, in order: each with its
+/// key, title, kind (`switch`, `select`, `multi`, `button`, or `other` for
+/// the ones a menu leaves out), value and, for selects, the options.
+fn options(caller: &Caller, args: &Value) -> Result<Value, SurfaceError> {
+   let name = text_arg(args, "plugin")?;
+   let plugins = installed(caller)?;
+   let plugin = named(&plugins, name).ok_or(SurfaceError::Invalid)?;
+   let choices = |options: &[phoenix_runtime::Choice]| {
+      options
+         .iter()
+         .map(|choice| json!({ "value": choice.value, "label": choice.label }))
+         .collect::<Vec<_>>()
+   };
+   Ok(Value::Array(
+      plugin
+         .settings
+         .iter()
+         .map(|setting| {
+            let mut out = json!({
+               "key": setting.key,
+               "title": setting.title,
+            });
+            let (kind, value, options) = match &setting.control {
+               Control::Switch(on) => ("switch", Value::Bool(*on), None),
+               Control::Select { options, chosen } => {
+                  ("select", Value::from(chosen.as_str()), Some(choices(options)))
+               },
+               Control::Multi { options, chosen } => {
+                  ("multi", json!(chosen), Some(choices(options)))
+               },
+               Control::Button => ("button", Value::Null, None),
+               _ => ("other", Value::Null, None),
+            };
+            out["kind"] = Value::from(kind);
+            out["value"] = value;
+            if let Some(options) = options {
+               out["options"] = Value::Array(options);
+            }
+            out
+         })
+         .collect(),
+   ))
+}
+
+/// Presses button setting `key` of `plugin`, which must be on, as its
+/// settings page does.
+fn press_setting(caller: &Caller, args: &Value) -> Result<Value, SurfaceError> {
+   let name = text_arg(args, "plugin")?;
+   let key = text_arg(args, "key")?;
+   let plugins = installed(caller)?;
+   let plugin = named(&plugins, name).ok_or(SurfaceError::Invalid)?;
+   if !plugin.state.is_on() {
+      return Err(SurfaceError::Refused);
+   }
+   if !plugin
+      .settings
+      .iter()
+      .any(|setting| setting.key == key && setting.control == Control::Button)
+   {
+      return Err(SurfaceError::Invalid);
+   }
+   let (plugin, key) = (plugin.name.clone(), key.to_owned());
+   submit(Box::new(move || phoenix_runtime::press(&plugin, &key)));
+   Ok(Value::Null)
+}
+
+/// Args `{css?: string, enabled?: bool}`: saves quick CSS and whether it is
+/// applied. Saving writes `themes.json`, so it runs on the worker.
+fn set_quick_css(args: &Value) -> Result<Value, SurfaceError> {
+   let css = args.get("css").map(|css| css.as_str().map(str::to_owned));
+   let enabled = args.get("enabled").map(Value::as_bool);
+   if css.as_ref().is_some_and(Option::is_none) || enabled.is_some_and(|on| on.is_none()) {
+      return Err(SurfaceError::Invalid);
+   }
+   let (css, enabled) = (css.flatten(), enabled.flatten());
+   if css.is_none() && enabled.is_none() {
+      return Err(SurfaceError::Invalid);
+   }
+   submit(Box::new(move || {
+      let saved = css
+         .map_or(Ok(()), |css| crate::mana_theme::set_quick_css(&css))
+         .and_then(|()| enabled.map_or(Ok(()), crate::mana_theme::set_quick_css_on));
+      if let Err(err) = saved {
+         log::warn!("plugin-store: quick CSS: {err}");
+         phoenix_runtime::toast(&format!("Couldn't save QuickCSS: {err}"));
       }
       crate::settings::refresh();
    }));

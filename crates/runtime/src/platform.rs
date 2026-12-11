@@ -440,7 +440,8 @@ pub struct WasmDecorator {
    pub title:      String,
 }
 
-/// A GPUI key name held with Ctrl or Alt.
+/// A GPUI key name, with its modifiers. Without Ctrl or Alt it only watches:
+/// the key still reaches Discord.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortcutSpec {
    pub key:   Arc<str>,

@@ -529,6 +529,15 @@ names! {
       Themes = "themes",
       /// Args `{name, enabled: bool}`, answers `null`.
       SetTheme = "set-theme",
+      /// Args `{plugin}`, answers `[{key, title, kind, value, options?}]`, `kind` one of
+      /// `switch`, `select`, `multi`, `button` or `other`.
+      Options = "options",
+      /// Args `{plugin, key}`: presses a button setting of a plugin that is on. Answers `null`.
+      Press = "press",
+      /// Answers `{css, enabled}`.
+      QuickCss = "quick-css",
+      /// Args `{css?, enabled?: bool}`, answers `null`.
+      SetQuickCss = "set-quick-css",
    }
 }
 

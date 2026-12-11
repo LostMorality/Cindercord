@@ -85,10 +85,12 @@ fn wanted(message: &Message) -> Vec<Attachment> {
       .collect()
 }
 
-/// The file's bytes, from Discord's media proxy first and the original link
-/// after.
+/// The file's bytes, from the original CDN link first. The media proxy
+/// (media.discordapp.net) can hand back a re-encoded copy, so it is only the
+/// fallback. A native client has no CORS limit, unlike the web original that
+/// had to go through the proxy.
 async fn download(attachment: &Attachment) -> Result<Vec<u8>, String> {
-   let sources = [attachment.proxy_url(), attachment.url()];
+   let sources = [attachment.url(), attachment.proxy_url()];
    let mut last = "no link".to_owned();
    for url in sources.into_iter().flatten() {
       let response = fetch(Request {

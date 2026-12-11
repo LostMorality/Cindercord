@@ -169,6 +169,22 @@ impl ui::HostDecorator for Guest {
    }
 }
 
+/// Asks again for what plugin `plugin` draws, once its `init` has returned.
+/// Items drawn while it was starting were asked while its store was held,
+/// so they came back empty and stayed cached that way.
+pub(crate) fn started(plugin: &str) {
+   let decorators = lock(&REGISTRATIONS)
+      .iter()
+      .filter(|registration| registration.decorator.plugin == plugin)
+      .map(|registration| registration.decorator.clone())
+      .collect::<Vec<_>>();
+   if let Some(platform) = crate::platform() {
+      for decorator in &decorators {
+         platform.redecorate(decorator, None);
+      }
+   }
+}
+
 #[must_use]
 pub fn active(decoration: Decoration) -> bool {
    COUNTS[slot(decoration)].load(Ordering::Acquire) > 0

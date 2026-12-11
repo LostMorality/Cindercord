@@ -1841,7 +1841,7 @@ mod tests {
       let extras = super::message_extras(&ix, menu.build_fn).unwrap();
       println!("message extras {extras:x?}");
       let targets = super::target_menus(&ix, menu.layout.size).unwrap();
-      let location = super::user_location(&ix, targets.user).unwrap();
+      let location = super::user_location(&ix, targets.user.unwrap().build).unwrap();
       println!("user location {location:x?}");
       assert!(extras.link != extras.media);
       assert_eq!(location.arg, 4);

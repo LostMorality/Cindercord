@@ -429,8 +429,9 @@ impl ContextButton {
 /// that it was right- or middle-clicked, answering whether any listens. A
 /// wasm plugin's button goes only to that plugin, with its node's `tag`; a JS
 /// plugin's button goes to every JS listener, as JS buttons have no owner on
-/// this side.
-pub(super) fn button_context(button: u64, mouse: ContextButton) -> bool {
+/// this side. `channel` is the channel of the bar the button sat in, when
+/// known.
+pub(super) fn button_context(button: u64, mouse: ContextButton, channel: Option<u64>) -> bool {
    if !surfaces::any(AREA, "button-context") {
       return false;
    }
@@ -457,7 +458,7 @@ pub(super) fn button_context(button: u64, mouse: ContextButton) -> bool {
    if plugins.is_empty() {
       return false;
    }
-   let channel = drawn().ok().map(|channel| channel.to_string());
+   let channel = channel.or_else(|| drawn().ok()).map(|channel| channel.to_string());
    let tag = owner.map(|(_, tag)| tag);
    let payload =
       json!({ "button": button, "tag": tag, "mouse": mouse.name(), "channel": channel }).to_string();
