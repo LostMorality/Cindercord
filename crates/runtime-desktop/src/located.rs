@@ -259,6 +259,11 @@ pub static GPUI: Locator<Gpui> = Locator::new("locate::gpui::gpui", |ix| gpui::g
 #[cfg(any(x86_desktop, arm64_desktop))]
 pub static COMPOSER_INPUT: Locator<gpui::composer_input::ComposerInput> =
    Locator::new("gpui::composer_input", |ix| gpui::composer_input::locate(ix));
+#[cfg(x86_desktop)]
+pub static COMPOSER_DRAFT: Locator<phoenix_sigs::locate::composer::ComposerDraft> =
+   Locator::new("composer::composer_draft", |ix| {
+      phoenix_sigs::locate::composer::composer_draft(ix)
+   });
 #[cfg(any(x86_desktop, target_os = "macos"))]
 pub static RICH_TEXT_FOCUS: Locator<gpui::composer_input::RichTextFocus> =
    Locator::new("gpui::composer_input::focus", |ix| gpui::composer_input::focus(ix));
@@ -407,6 +412,12 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &ACCESS_GATE,
       #[cfg(any(x86_desktop, arm64_desktop))]
       &COMPOSER_INPUT,
+      // Decodes the chat bar's render and the caret's focus code, which other
+      // features hook before the composer installs.
+      #[cfg(x86_desktop)]
+      &COMPOSER_DRAFT,
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      &RICH_TEXT_FOCUS,
       &TEXT_FIELDS,
       &ANIMATION_FRAME,
       #[cfg(any(x86_desktop, target_os = "macos"))]

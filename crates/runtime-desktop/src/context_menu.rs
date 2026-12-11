@@ -971,6 +971,9 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
          return;
       },
    };
+   // Read before the user menu's builder is hooked: the locator decodes its
+   // code, which the hook overwrites.
+   let user_location = crate::located::get("menu::user_location", || user_location(ix, menus.user));
    // The rows steps come first: without one a builder's detour has nothing to
    // append to. Windows shares one or two steps across the three menus while
    // Linux can compile one per menu, and ShadowHook refuses a second hook on
@@ -1032,7 +1035,7 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       }
    }
    if TARGET_ORIG[0].get().is_some() {
-      match crate::located::get("menu::user_location", || user_location(ix, menus.user)) {
+      match user_location {
          // The detour forwards the first stack argument as `s0`.
          Ok(location) if location.arg == 4 => {
             let _ = USER_LOCATION.set(location);

@@ -20,7 +20,6 @@ use phoenix_hook::image::Image;
 use phoenix_sigs::locate::{
    composer::{
       ComposerDraft,
-      composer_draft,
    },
    gpui::composer_input::RichTextFocus,
 };
@@ -79,7 +78,7 @@ impl Draft {
 /// Locates the draft and hooks its observer, from the composer buttons'
 /// install once the message box's insertion is found.
 pub(super) fn install(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
-   let found = match located::get("composer::composer_draft", || composer_draft(ix)) {
+   let found = match located::COMPOSER_DRAFT.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("composer draft: {err}, the draft stays unread");
