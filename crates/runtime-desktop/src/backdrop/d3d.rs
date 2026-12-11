@@ -632,6 +632,12 @@ float4 ps_main(Pixel pixel) : SV_Target {
          return;
       }
       let done = read_back(context, rtv);
+      // A flip-discard buffer can come back empty before its clear; try the
+      // next frame instead of handing out a blank picture.
+      if done.as_ref().is_ok_and(|grab| grab.bgra.iter().all(|&byte| byte == 0)) {
+         GRAB_WANTED.store(true, Ordering::Release);
+         return;
+      }
       *GRABBED.lock().unwrap_or_else(PoisonError::into_inner) = Some(done);
       GRAB_READY.notify_all();
    }
