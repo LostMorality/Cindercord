@@ -12,7 +12,9 @@ interface tweaks {
    /// stay strings so a new switch never changes this interface. A name this host doesn't know is
    /// `not-found-in-this-build`. Desktop also knows `solid-surfaces`, `no-onboarding-delay`,
    /// `no-push-to-talk`, `no-unblock-to-jump`, `keep-image-links`, `floor-relative-time`,
-   /// `forward-to-self` and `alt-krisp`.
+   /// `forward-to-self`, `alt-krisp` and the round 2 names in the SDK's `Tweak` list (like
+   /// `bypass-pin-prompt` and `menu-quick-reactions-N`), which answer `not-found-in-this-build`
+   /// until their patch lands.
    take: func(tweak: string) -> result<held, ui-error>;
    /// Hides the views with accessibility id `id`, like `composer.gift`. Desktop knows that one,
    /// `dm.call` (which there takes the DM header's video call button with it), and the DM list's

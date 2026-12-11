@@ -30,12 +30,24 @@ use sunbird::plugin::{
       sql,
    },
    types::Platform,
+   ui::{
+      Action,
+      Choice,
+      MenuAction,
+      MenuTarget,
+      add_menu_action,
+      toast,
+   },
 };
 use sunbird_sdk::Event;
 
 // Only guilds joined within this window of the local clock count as newly
 // joined.
 const RECENT_JOIN_MS: u64 = 120_000;
+/// User guild settings flag for "Show All Channels".
+const OPT_IN_CHANNELS_OFF: u64 = 1 << 13;
+/// User guild settings flag for showing only the channels picked in onboarding.
+const OPT_IN_CHANNELS_ON: u64 = 1 << 14;
 
 #[derive(Clone, Copy, sunbird_sdk::Choice)]
 enum MessageNotifications {
@@ -109,6 +121,20 @@ struct Options {
    )]
    events:              bool,
    #[setting(
+      key = "showAllChannels",
+      title = "Show all channels",
+      description = "Show all channels in new servers that use onboarding, rather than only the ones you picked",
+      default = true
+   )]
+   show_all_channels:   bool,
+   #[setting(
+      key = "mobilePush",
+      title = "Mute mobile push",
+      description = "Turn off mobile push notifications for new servers",
+      default = true
+   )]
+   mobile_push:         bool,
+   #[setting(
       key = "hideMutedChannels",
       title = "Hide muted channels",
       description = "Automatically hide muted channels in new servers",
@@ -128,16 +154,23 @@ struct GuildSettingsPatch {
    suppress_roles:        bool,
    mute_scheduled_events: bool,
    notify_highlights:     u8,
+   mobile_push:           bool,
    hide_muted_channels:   bool,
    #[json(skip_if_none)]
    message_notifications: Option<u8>,
 }
 
-#[derive(Clone, Copy, sunbird_sdk::Tag)]
+#[derive(sunbird_sdk::ToJson)]
+struct FlagsPatch {
+   flags: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
    Ready,
    GuildCreate,
    GuildDelete,
+   Menu,
 }
 
 #[derive(Default)]
@@ -151,6 +184,20 @@ struct State {
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
    static SUBSCRIPTIONS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   static MENU_ROW: RefCell<Option<Action>> = const { RefCell::new(None) };
+}
+
+fn has_community(guild: &Json) -> bool {
+   guild
+      .get("properties")
+      .and_then(|props| props.get("features"))
+      .or_else(|| guild.get("features"))
+      .is_some_and(|features| {
+         features
+            .items()
+            .iter()
+            .any(|feature| feature.text().as_deref() == Some("COMMUNITY"))
+      })
 }
 
 fn parse_snowflake_text(text: &str) -> Option<u64> {
@@ -341,7 +388,43 @@ fn parse_iso8601_ms(input: &str) -> Option<u64> {
    u64::try_from(total_ms).ok()
 }
 
-async fn apply_guild_settings(guild_id: u64, expected_account: Option<u64>) -> bool {
+/// The server's settings as Discord answers the PATCH, when the reply is JSON.
+async fn patch(guild_id: u64, body: String) -> Result<Option<Json>, String> {
+   let request = Write {
+      method: WriteMethod::Patch,
+      path:   format!("/users/@me/guilds/{guild_id}/settings"),
+      body:   Some(body),
+   };
+   match send(request).await {
+      Ok(response) if (200..300).contains(&response.status) => {
+         Ok(Json::parse(&response.body))
+      },
+      Ok(response) => Err(format!("HTTP {}", response.status)),
+      Err(err) => Err(err.name().to_owned()),
+   }
+}
+
+/// Turns on "Show All Channels" like the original's toggle, which it only flips while the
+/// server shows just the onboarding picks. `community` stands in for that when the server's
+/// settings carry neither flag yet.
+async fn show_all_channels(guild_id: u64, settings: Option<&Json>, community: bool) {
+   let flags = settings
+      .and_then(|settings| settings.get("flags"))
+      .and_then(|flags| flags.unsigned())
+      .unwrap_or(0);
+   if flags & OPT_IN_CHANNELS_OFF != 0 || (flags & OPT_IN_CHANNELS_ON == 0 && !community) {
+      return;
+   }
+   let body = FlagsPatch {
+      flags: (flags & !OPT_IN_CHANNELS_ON) | OPT_IN_CHANNELS_OFF,
+   }
+   .to_json();
+   if let Err(err) = patch(guild_id, body).await {
+      write(Level::Warn, &format!("failed to show all channels in guild {guild_id}: {err}"));
+   }
+}
+
+async fn apply_guild_settings(guild_id: u64, expected_account: Option<u64>, community: bool) -> bool {
    let options = Options::load();
    let message_notifications = options.messages.api_value();
    if !options.guild
@@ -349,6 +432,8 @@ async fn apply_guild_settings(guild_id: u64, expected_account: Option<u64>) -> b
       && !options.role
       && !options.highlights
       && !options.events
+      && !options.mobile_push
+      && !options.show_all_channels
       && !options.hide_muted_channels
       && message_notifications.is_none()
    {
@@ -364,36 +449,21 @@ async fn apply_guild_settings(guild_id: u64, expected_account: Option<u64>) -> b
       mute_scheduled_events: options.events,
       // Discord highlight levels: 1 = disabled, 0 = default.
       notify_highlights: u8::from(options.highlights),
+      mobile_push: !options.mobile_push,
       hide_muted_channels: options.hide_muted_channels,
       message_notifications,
    }
    .to_json();
 
-   let request = Write {
-      method: WriteMethod::Patch,
-      path:   format!("/users/@me/guilds/{guild_id}/settings"),
-      body:   Some(body),
-   };
-   match send(request).await {
-      Ok(response) if (200..300).contains(&response.status) => true,
-      Ok(response) => {
-         write(
-            Level::Warn,
-            &format!(
-               "failed to apply settings to guild {guild_id}: HTTP {}",
-               response.status
-            ),
-         );
-         false
+   match patch(guild_id, body).await {
+      Ok(settings) => {
+         if options.show_all_channels {
+            show_all_channels(guild_id, settings.as_ref(), community).await;
+         }
+         true
       },
       Err(err) => {
-         write(
-            Level::Warn,
-            &format!(
-               "failed to apply settings to guild {guild_id}: {}",
-               err.name()
-            ),
-         );
+         write(Level::Warn, &format!("failed to apply settings to guild {guild_id}: {err}"));
          false
       },
    }
@@ -405,8 +475,8 @@ struct NewGuildSettings;
    tags: Hook,
    settings: Options,
    grants: [gateway, discord_write],
-   description: "Automatically applies mute and notification settings when joining new servers",
-   version: "0.1.0",
+   description: "Automatically applies mute and notification settings when joining new servers, or to any server from its right-click menu",
+   version: "0.2.0",
    author: "RedBoardDev",
 )]
 impl Plugin for NewGuildSettings {
@@ -444,7 +514,33 @@ impl Plugin for NewGuildSettings {
          all,
       )?);
       SUBSCRIPTIONS.set(hooks);
+      let menu = add_menu_action(Hook::Menu.into(), MenuTarget::Guild, &MenuAction {
+         row:         Choice {
+            label:  "Apply NewGuildSettings".to_owned(),
+            icon:   None,
+            danger: false,
+         },
+         priority:    0,
+         conditional: false,
+         children:    Vec::new(),
+      })
+      .map_err(|err| write(Level::Info, &format!("no menu row on servers: {}", err.name())))
+      .ok();
+      MENU_ROW.set(menu);
       Ok(())
+   }
+
+   async fn menu_action(tag: Hook, _child: Option<u32>, target: MenuTarget, id: u64) {
+      if tag != Hook::Menu || !matches!(target, MenuTarget::Guild) || id == 0 {
+         return;
+      }
+      sync_account().await;
+      let account = STATE.with_borrow(|state| state.self_id);
+      if apply_guild_settings(id, account, true).await {
+         toast("Applied NewGuildSettings");
+      } else {
+         toast("Couldn't apply NewGuildSettings");
+      }
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {
@@ -500,6 +596,7 @@ impl Plugin for NewGuildSettings {
             };
             let is_recent = now().abs_diff(joined_ms) <= RECENT_JOIN_MS;
             let owner_id = guild_owner(&json);
+            let community = has_community(&json);
 
             let expected_account = STATE.with_borrow_mut(|state| {
                if state.known_guilds.contains(&guild_id) || state.in_flight.contains(&guild_id) {
@@ -518,7 +615,7 @@ impl Plugin for NewGuildSettings {
                return;
             };
 
-            let applied = apply_guild_settings(guild_id, expected_account).await;
+            let applied = apply_guild_settings(guild_id, expected_account, community).await;
             STATE.with_borrow_mut(|state| {
                if state.self_id == expected_account {
                   state.in_flight.remove(&guild_id);
@@ -528,6 +625,7 @@ impl Plugin for NewGuildSettings {
                }
             });
          },
+         Hook::Menu => {},
          Hook::GuildDelete => {
             sync_account().await;
             if json.get("unavailable").and_then(|value| value.boolean()) == Some(true) {

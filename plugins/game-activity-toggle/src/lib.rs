@@ -5,24 +5,40 @@ use std::cell::{
 
 use exports::sunbird::plugin::ui_handler;
 use sunbird::plugin::{
-   discord_write::command,
+   discord::get,
+   discord_write::{
+      Write,
+      WriteMethod,
+      command,
+      send,
+   },
    gateway::{
       Filter,
       Payload,
       Subscription,
       subscribe,
    },
+   host::current_user,
    json::Value,
+   log::{
+      Level,
+      write,
+   },
    types::{
       Icon,
       Place,
    },
    ui::{
+      Action,
       Button,
       ButtonStyle,
+      Choice,
       Component,
+      MenuAction,
+      MenuTarget,
       Mounted,
       Node,
+      add_menu_action,
       mount,
       toast,
    },
@@ -33,13 +49,54 @@ use sunbird_sdk::{
 };
 
 // Vencord's gameActivityToggle icon.
-const GAMEPAD: &str = "M3.06 20.4q-1.53 0-2.37-1.065T.06 16.74l1.26-9q.27-1.8 1.605-2.97T6.06 3.6h11.88q1.8 0 3.135 1.17t1.605 2.97l1.26 9q.21 1.53-.63 2.595T20.94 20.4q-.63 0-1.17-.225T18.78 19.5l-2.7-2.7H7.92l-2.7 2.7q-.45.45-.99.675t-1.17.225Zm14.94-7.2q.51 0 .855-.345T19.2 12q0-.51-.345-.855T18 10.8q-.51 0-.855.345T16.8 12q0 .51.345 .855T18 13.2Zm-2.4-3.6q.51 0 .855-.345T16.8 8.4q0-.51-.345-.855T15.6 7.2q-.51 0-.855.345T14.4 8.4q0 .51.345 .855T15.6 9.6ZM6.9 13.2h1.8v-2.1h2.1v-1.8h-2.1v-2.1h-1.8v2.1h-2.1v1.8h2.1v2.1Z";
-const SLASH: &str = r##"<mask id="gap"><rect fill="#fff" width="24" height="24"/><path d="M23.27 4.73 19.27 .73 -.27 20.27 3.73 24.27Z"/></mask><path d="M22.7 2.7a1 1 0 0 0-1.4-1.4l-20 20a1 1 0 1 0 1.4 1.4Z"/>"##;
+const GAMEPAD: &str =
+   "M3.06 20.4q-1.53 0-2.37-1.065T.06 16.74l1.26-9q.27-1.8 1.605-2.97T6.06 3.6h11.88q1.8 0 3.135 1.17t1.605 2.97l1.26 9q.21 1.53-.63 2.595T20.94 20.4q-.63 0-1.17-.225T18.78 19.5l-2.7-2.7H7.92l-2.7 2.7q-.45.45-.99.675t-1.17.225Zm14.94-7.2q.51 0 .855-.345T19.2 12q0-.51-.345-.855T18 10.8q-.51 0-.855.345T16.8 12q0 .51.345 .855T18 13.2Zm-2.4-3.6q.51 0 .855-.345T16.8 8.4q0-.51-.345-.855T15.6 7.2q-.51 0-.855.345T14.4 8.4q0 .51.345 .855T15.6 9.6ZM6.9 13.2h1.8v-2.1h2.1v-1.8h-2.1v-2.1h-1.8v2.1h-2.1v1.8h2.1v2.1Z";
+/// The slash and the gap cut around it, in the current and in the pre-redesign
+/// style.
+const SLASH: &str = "M22.7 2.7a1 1 0 0 0-1.4-1.4l-20 20a1 1 0 1 0 1.4 1.4Z";
+const GAP: &str = "M23.27 4.73 19.27 .73 -.27 20.27 3.73 24.27Z";
+const OLD_SLASH: &str = "M23 2.27 21.73 1 1 21.73 2.27 23 23 2.27Z";
+const OLD_GAP: &str = "M23.27 4.54 19.46.73 .73 19.46 4.54 23.27 23.27 4.54Z";
+/// Discord's gateway event for a change to the account's connections.
+const CONNECTIONS_UPDATE: &str = "USER_CONNECTIONS_UPDATE";
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
    Press,
    Refresh,
+   Connections,
+   Spotify,
+}
+
+#[derive(sunbird_sdk::Settings)]
+struct Options {
+   #[setting(
+      key = "oldIcon",
+      title = "Old icon",
+      description = "Use the old icon style before Discord icon redesign",
+      default = false
+   )]
+   old_icon: bool,
+}
+
+/// A Spotify account linked to this one.
+#[derive(Clone)]
+struct Spotify {
+   id:    String,
+   name:  String,
+   /// Whether its listening shows as activity.
+   shown: bool,
+}
+
+#[derive(Default)]
+struct State {
+   button:         Option<(Node, Mounted)>,
+   hooks:          Vec<Subscription>,
+   menu:           Option<Action>,
+   spotify:        Vec<Spotify>,
+   /// Bumped by each connection change, so a list read that started before one
+   /// is dropped.
+   spotify_writes: u32,
 }
 
 thread_local! {
@@ -47,25 +104,49 @@ thread_local! {
    static SHOWN: Cell<Option<bool>> = const { Cell::new(None) };
    /// Bumped by each write, so a read that started before one is dropped.
    static WRITES: Cell<u32> = const { Cell::new(0) };
-   static STATE: RefCell<Option<(Node, Mounted, Vec<Subscription>)>> = const { RefCell::new(None) };
+   static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
 /// The gamepad, slashed and red (like Vencord's) while activity is hidden.
 fn button(shown: bool) -> Component {
-   let (label, style, slash, mask) = if shown {
-      ("Hide game activity", ButtonStyle::Icon, "", "")
+   let old = Options::load().old_icon;
+   let (label, style) = if shown {
+      ("Disable Game Activity", ButtonStyle::Icon)
    } else {
-      ("Show game activity", ButtonStyle::Danger, SLASH, r#" mask="url(#gap)""#)
+      ("Enable Game Activity", ButtonStyle::Danger)
+   };
+   let (slash, gap) = if old {
+      (OLD_SLASH, OLD_GAP)
+   } else {
+      (SLASH, GAP)
+   };
+   let svg = if shown {
+      format!(
+         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{GAMEPAD}"/></svg>"#
+      )
+   } else {
+      format!(
+         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><mask id="gap"><rect fill="#fff" width="24" height="24"/><path d="{gap}"/></mask><path d="{slash}"/><path mask="url(#gap)" d="{GAMEPAD}"/></svg>"##
+      )
    };
    Component::Button(Button {
       label: label.to_owned(),
-      icon: Some(Icon::Svg(format!(
-         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{slash}<path{mask} d="{GAMEPAD}"/></svg>"#
-      ))),
+      icon: Some(Icon::Svg(svg)),
       style,
       active: false,
       disabled: false,
    })
+}
+
+fn redraw() {
+   let Some(shown) = SHOWN.get() else {
+      return;
+   };
+   STATE.with_borrow(|state| {
+      if let Some((node, _)) = &state.button {
+         let _ = node.update(&button(shown));
+      }
+   });
 }
 
 /// Redraws from Discord's own copy of the setting.
@@ -85,19 +166,128 @@ async fn refresh() {
       return;
    };
    SHOWN.set(Some(shown));
-   STATE.with_borrow(|state| {
-      if let Some((node, ..)) = state {
-         let _ = node.update(&button(shown));
+   redraw();
+}
+
+/// Rereads the account's Spotify connections that are still linked.
+async fn load_spotify() {
+   let writes = STATE.with_borrow(|state| state.spotify_writes);
+   let response = match get("/users/@me/connections".to_owned()).await {
+      Ok(response) if (200..300).contains(&response.status) => response,
+      Ok(response) => {
+         write(
+            Level::Info,
+            &format!("connections: HTTP {}", response.status),
+         );
+         return;
+      },
+      Err(err) => {
+         write(Level::Info, &format!("connections: {err:?}"));
+         return;
+      },
+   };
+   let Some(list) = Value::parse(&response.body) else {
+      return;
+   };
+   let spotify = list
+      .items()
+      .into_iter()
+      .filter(|account| {
+         account.get("type").and_then(|kind| kind.text()).as_deref() == Some("spotify")
+            && !account
+               .get("revoked")
+               .and_then(|revoked| revoked.boolean())
+               .unwrap_or(false)
+      })
+      .filter_map(|account| {
+         Some(Spotify {
+            id:    account.get("id")?.text()?,
+            name:  account
+               .get("name")
+               .and_then(|name| name.text())
+               .unwrap_or_default(),
+            shown: account
+               .get("show_activity")
+               .and_then(|shown| shown.boolean())
+               .unwrap_or(true),
+         })
+      })
+      .collect();
+   STATE.with_borrow_mut(|state| {
+      if state.spotify_writes == writes {
+         state.spotify = spotify;
       }
    });
+}
+
+/// The rows under "Share Spotify Activity", one per linked account.
+fn spotify_rows() -> Vec<Choice> {
+   STATE.with_borrow(|state| {
+      let single = state.spotify.len() == 1;
+      state
+         .spotify
+         .iter()
+         .map(|account| {
+            let state = if account.shown { "On" } else { "Off" };
+            let label = if single {
+               format!("Share Spotify Activity: {state}")
+            } else {
+               format!("{}: {state}", account.name)
+            };
+            Choice {
+               label,
+               icon: None,
+               danger: false,
+            }
+         })
+         .collect()
+   })
+}
+
+/// Flips whether linked Spotify account `index` shows as activity, as Discord's
+/// own `setShowActivity` does.
+async fn toggle_spotify(index: usize) {
+   let Some(account) = STATE.with_borrow(|state| state.spotify.get(index).cloned()) else {
+      return;
+   };
+   let show = !account.shown;
+   STATE.with_borrow_mut(|state| state.spotify_writes = state.spotify_writes.wrapping_add(1));
+   let result = send(Write {
+      method: WriteMethod::Patch,
+      path:   format!("/users/@me/connections/spotify/{}", account.id),
+      body:   Some(format!(r#"{{"show_activity":{show}}}"#)),
+   })
+   .await;
+   match result {
+      Ok(response) if (200..300).contains(&response.status) => {
+         // The update takes a while to come back, so show it now.
+         STATE.with_borrow_mut(|state| {
+            if let Some(local) = state
+               .spotify
+               .iter_mut()
+               .find(|local| local.id == account.id)
+            {
+               local.shown = show;
+            }
+         });
+      },
+      Ok(response) => {
+         toast(&format!(
+            "Could not change Spotify activity (HTTP {})",
+            response.status
+         ))
+      },
+      Err(err) => toast(&format!("Could not change Spotify activity ({err:?})")),
+   }
 }
 
 struct GameActivityToggle;
 
 #[sunbird_sdk::plugin(
+   settings: Options,
    grants: [discord_write, gateway],
-   description: "Adds a game activity button next to Mute button (Desktop)",
-   version: "1.0.0",
+   description: "Adds a button next to the mic and deafen button to toggle game activity. Right click yourself to toggle Spotify activity (Desktop)",
+   version: "1.1.0",
    author: "yeongaori",
    platform: "desktop",
    tags: Hook,
@@ -111,18 +301,65 @@ impl Plugin for GameActivityToggle {
          guild:   None,
          author:  None,
       };
-      // Builds without USER_SETTINGS_PROTO_UPDATE only catch outside changes at READY.
-      let hooks = [Event::Ready, Event::UserSettingsProtoUpdate]
+      // Builds without USER_SETTINGS_PROTO_UPDATE only catch outside changes at
+      // READY.
+      let mut hooks: Vec<Subscription> = [Event::Ready, Event::UserSettingsProtoUpdate]
          .into_iter()
          .filter_map(|event| subscribe(Hook::Refresh.into(), event.name(), all).ok())
          .collect();
-      STATE.set(Some((node, mounted, hooks)));
+      match subscribe(Hook::Connections.into(), CONNECTIONS_UPDATE, all) {
+         Ok(hook) => hooks.push(hook),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("{CONNECTIONS_UPDATE} is not tracked: {err:?}"),
+            )
+         },
+      }
+      let menu = add_menu_action(Hook::Spotify.into(), MenuTarget::User, &MenuAction {
+         row:         Choice {
+            label:  "Share Spotify Activity".to_owned(),
+            icon:   None,
+            danger: false,
+         },
+         priority:    0,
+         conditional: true,
+         children:    vec![Choice {
+            label:  "Share Spotify Activity".to_owned(),
+            icon:   None,
+            danger: false,
+         }],
+      })
+      .map_err(|err| {
+         write(
+            Level::Info,
+            &format!("no Spotify row on people: {}", err.name()),
+         )
+      })
+      .ok();
+      STATE.with_borrow_mut(|state| {
+         state.button = Some((node, mounted));
+         state.hooks = hooks;
+         state.menu = menu;
+      });
       refresh().await;
+      load_spotify().await;
       Ok(())
    }
 
-   async fn gateway_event(_tag: Hook, _payload: &Payload) {
-      refresh().await;
+   async fn setting_changed(_key: OptionsKey, _options: Options) {
+      redraw();
+   }
+
+   async fn gateway_event(tag: Hook, _payload: &Payload) {
+      if tag == Hook::Connections {
+         load_spotify().await;
+      } else {
+         refresh().await;
+         if tag == Hook::Refresh {
+            load_spotify().await;
+         }
+      }
    }
 
    async fn ui_event(_tag: Hook, event: ui_handler::Event, _place: Place) {
@@ -142,5 +379,29 @@ impl Plugin for GameActivityToggle {
             toast(&format!("Could not change game activity ({err})"));
          },
       }
+   }
+
+   fn menu_action_visible(_tag: Hook, target: MenuTarget, id: u64) -> bool {
+      target == MenuTarget::User
+         && current_user() == Some(id)
+         && STATE.with_borrow(|state| !state.spotify.is_empty())
+   }
+
+   fn menu_children(_tag: Hook, target: MenuTarget, _id: u64) -> Vec<Choice> {
+      if target == MenuTarget::User {
+         spotify_rows()
+      } else {
+         Vec::new()
+      }
+   }
+
+   async fn menu_action(_tag: Hook, child: Option<u32>, target: MenuTarget, id: u64) {
+      if target != MenuTarget::User || current_user() != Some(id) {
+         return;
+      }
+      let index = child
+         .and_then(|child| usize::try_from(child).ok())
+         .unwrap_or(0);
+      toggle_spotify(index).await;
    }
 }

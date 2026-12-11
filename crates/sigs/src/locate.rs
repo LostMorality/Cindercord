@@ -131,6 +131,42 @@ pub mod no_onboarding_delay;
 pub mod alt_krisp;
 #[cfg(desktop_locators)]
 pub mod no_unblock_to_jump;
+#[cfg(desktop_locators)]
+pub mod hover_bar;
+#[cfg(desktop_locators)]
+pub mod bypass_pin_prompt;
+#[cfg(desktop_locators)]
+pub mod skip_blocked_profile_prompt;
+#[cfg(desktop_locators)]
+pub mod cancel_friend_request;
+#[cfg(desktop_locators)]
+pub mod no_forward_nsfw_check;
+#[cfg(desktop_locators)]
+pub mod show_poll_vote_counts;
+#[cfg(desktop_locators)]
+pub mod advanced_permissions;
+#[cfg(desktop_locators)]
+pub mod no_permission_lockout;
+#[cfg(desktop_locators)]
+pub mod no_onboarding_requirements;
+#[cfg(desktop_locators)]
+pub mod spotify_premium;
+#[cfg(desktop_locators)]
+pub mod normalize_message_links;
+#[cfg(desktop_locators)]
+pub mod more_user_tags;
+#[cfg(desktop_locators)]
+pub mod no_default_hang_status;
+#[cfg(desktop_locators)]
+pub mod muted_servers_activity_badge;
+#[cfg(desktop_locators)]
+pub mod no_modal_animation;
+#[cfg(desktop_locators)]
+pub mod no_adopt_tag_prompt;
+#[cfg(desktop_locators)]
+pub mod no_quests_on_startup;
+#[cfg(desktop_locators)]
+pub mod menu_quick_reactions;
 
 use phoenix_hook::{
    arm64::Insn,
@@ -183,6 +219,17 @@ impl CodePatch {
       patch.shipped[..len].copy_from_slice(shipped);
       patch.patched[..len].copy_from_slice(patched);
       Ok(patch)
+   }
+
+   /// [`Self::at`] for a patch that changes several bytes a thread must see
+   /// all at once, so they have to share an aligned 8-byte word, which
+   /// `write_code` swaps whole.
+   pub(crate) fn whole(ix: &Index<'_>, site: usize, patched: &[u8]) -> Found<Self> {
+      let last = site + patched.len().saturating_sub(1);
+      if site / 8 != last / 8 {
+         return Err(format!("patch {site:#x}..={last:#x} straddles a word"));
+      }
+      Self::at(ix, site, patched)
    }
 }
 
@@ -1781,6 +1828,114 @@ pub const LOCATORS: &[Locator] = &[
       name:     "no unblock to jump",
       families: DESKTOP,
       run:      |ix| no_unblock_to_jump::jump_gates(ix).map(|patches| format!("{patches:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "pin prompt",
+      families: DESKTOP,
+      run:      bypass_pin_prompt::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "blocked profile prompt",
+      families: DESKTOP,
+      run:      skip_blocked_profile_prompt::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "friend request button",
+      families: DESKTOP,
+      run:      cancel_friend_request::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "forward NSFW check",
+      families: DESKTOP,
+      run:      no_forward_nsfw_check::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "poll vote counts",
+      families: DESKTOP,
+      run:      show_poll_vote_counts::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "advanced permissions",
+      families: DESKTOP,
+      run:      advanced_permissions::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "permission lockout check",
+      families: DESKTOP,
+      run:      no_permission_lockout::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "onboarding requirements check",
+      families: DESKTOP,
+      run:      no_onboarding_requirements::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "Spotify premium check",
+      families: DESKTOP,
+      run:      spotify_premium::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "message link host",
+      families: DESKTOP,
+      run:      normalize_message_links::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "user tags",
+      families: DESKTOP,
+      run:      more_user_tags::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "default hang status",
+      families: DESKTOP,
+      run:      no_default_hang_status::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "muted server badge",
+      families: DESKTOP,
+      run:      muted_servers_activity_badge::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "modal animation",
+      families: DESKTOP,
+      run:      no_modal_animation::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "adopt tag prompt",
+      families: DESKTOP,
+      run:      no_adopt_tag_prompt::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "quests on startup",
+      families: DESKTOP,
+      run:      no_quests_on_startup::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "menu quick reactions",
+      families: DESKTOP,
+      run:      menu_quick_reactions::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "hover bar",
+      families: DESKTOP,
+      run:      hover_bar::probe,
    },
 ];
 

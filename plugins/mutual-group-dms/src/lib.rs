@@ -18,9 +18,15 @@ use sunbird::plugin::{
    },
    types::Place,
    ui::{
+      Action,
       Align,
+      Button,
+      ButtonStyle,
+      Choice,
       Component,
       Image,
+      MenuAction,
+      MenuTarget,
       Mounted,
       Node,
       ProfileTab,
@@ -28,12 +34,19 @@ use sunbird::plugin::{
       Stack,
       Text,
       TextStyle,
+      add_menu_action,
       add_profile_tab,
+      open_page,
+      open_url,
+      toast,
    },
 };
 
 const TAB: u32 = 1;
 const PAGE: u32 = 2;
+const MENU: u32 = 3;
+/// Each group's Open button is tagged this plus its index in the list shown.
+const OPEN_BASE: u32 = 1000;
 const GROUP_DM: u64 = 3;
 const ICON_PX: u32 = 40;
 
@@ -45,9 +58,17 @@ struct Group {
    last_message: u64,
 }
 
+/// The list on screen: its nodes, kept alive while it shows, and the group ids by row.
+struct Shown {
+   _root:    Node,
+   _mounted: Mounted,
+   groups:   Vec<u64>,
+}
+
 thread_local! {
    static TAB_HANDLE: RefCell<Option<ProfileTab>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<(Node, Mounted)>> = const { RefCell::new(None) };
+   static MENU_ROW: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
 }
 
 fn text_cell(rows: &Rows, row: usize, column: usize) -> Option<String> {
@@ -207,7 +228,7 @@ fn count_text(count: usize) -> String {
    format!("{lead} Mutual Group{}", if count == 1 { "" } else { "s" })
 }
 
-fn group_row(group: &Group) -> Result<Node, String> {
+fn group_row(index: usize, group: &Group) -> Result<Node, String> {
    let row = node(&Component::Row(stack(Space::Md, Align::Center)))?;
    if let Some(url) = &group.icon {
       let image = node(&Component::Image(Image {
@@ -221,16 +242,30 @@ fn group_row(group: &Group) -> Result<Node, String> {
    details.insert(&text(group.name.clone(), TextStyle::Label)?, None);
    details.insert(&text(format!("{} Members", group.members), TextStyle::Muted)?, None);
    row.insert(&details, None);
+   let tag = OPEN_BASE + u32::try_from(index).map_err(|_| "too many groups".to_owned())?;
+   let open = Node::create(
+      tag,
+      &Component::Button(Button {
+         label:    "Open".to_owned(),
+         icon:     None,
+         style:    ButtonStyle::Secondary,
+         active:   false,
+         disabled: false,
+      }),
+   )
+   .map_err(|err| err.name().to_owned())?;
+   row.insert(&open, None);
    Ok(row)
 }
 
-fn fill(root: &Node, user: u64, groups: Result<Vec<Group>, String>) -> Result<(), String> {
+/// Fills `root` with the list and returns the ids of the groups it lists, in order.
+fn fill(root: &Node, user: u64, groups: Result<Vec<Group>, String>) -> Result<Vec<u64>, String> {
    let groups = match groups {
       Ok(groups) => groups,
       Err(err) => {
          write(Level::Warn, &format!("group DMs for {user}: {err}"));
          root.insert(&text("Couldn't read your group chats".to_owned(), TextStyle::Muted)?, None);
-         return Ok(());
+         return Ok(Vec::new());
       },
    };
    root.insert(&text(count_text(groups.len()), TextStyle::Heading)?, None);
@@ -239,62 +274,129 @@ fn fill(root: &Node, user: u64, groups: Result<Vec<Group>, String>) -> Result<()
          &text("You don't have any group chats in common".to_owned(), TextStyle::Muted)?,
          None,
       );
-      return Ok(());
+      return Ok(Vec::new());
    }
    let list = node(&Component::Scroll(sunbird::plugin::ui::Scroll {
       max_height: None,
       columns:    1,
    }))?;
    let column = node(&Component::Column(stack(Space::Sm, Align::Stretch)))?;
-   for group in &groups {
-      column.insert(&group_row(group)?, None);
+   for (index, group) in groups.iter().enumerate() {
+      column.insert(&group_row(index, group)?, None);
    }
    list.insert(&column, None);
    root.insert(&list, None);
-   Ok(())
+   Ok(groups.iter().map(|group| group.id).collect())
 }
 
-async fn open(user: u64) -> Result<(), String> {
+/// Builds the list for `user`, with its count as the title the original gives its tab.
+async fn build(user: u64) -> Result<(Node, String, Vec<u64>), String> {
    let root = Node::create(PAGE, &Component::Column(stack(Space::Md, Align::Stretch)))
       .map_err(|err| err.name().to_owned())?;
    if current_user() == Some(user) {
       root.insert(&text("This is you".to_owned(), TextStyle::Muted)?, None);
-   } else {
-      fill(&root, user, mutual_groups(user).await)?;
+      return Ok((root, "Mutual Groups".to_owned(), Vec::new()));
    }
+   let groups = fill(&root, user, mutual_groups(user).await)?;
+   Ok((root, count_text(groups.len()), groups))
+}
+
+/// The list as the profile tab's page.
+async fn open_tab(user: u64) -> Result<(), String> {
+   let (root, _, groups) = build(user).await?;
    let mounted = TAB_HANDLE
       .with_borrow(|tab| tab.as_ref().map(|tab| tab.show(user, &root)))
       .ok_or("no profile tab")?
       .map_err(|err| err.name().to_owned())?;
-   SHOWN.set(Some((root, mounted)));
+   SHOWN.set(Some(Shown {
+      _root: root,
+      _mounted: mounted,
+      groups,
+   }));
    Ok(())
+}
+
+/// The list as a page of its own, from the row on people's context menu.
+async fn open_from_menu(user: u64) -> Result<(), String> {
+   let (root, title, groups) = build(user).await?;
+   let mounted = open_page(&title, &root).map_err(|err| err.name().to_owned())?;
+   SHOWN.set(Some(Shown {
+      _root: root,
+      _mounted: mounted,
+      groups,
+   }));
+   Ok(())
+}
+
+/// Opens group `index` of the list on screen and closes the list, as the original's rows do.
+fn open_group(index: usize) {
+   let Some(channel) = SHOWN.with_borrow(|shown| shown.as_ref()?.groups.get(index).copied()) else {
+      return;
+   };
+   match open_url(&format!("discord://-/channels/@me/{channel}")) {
+      Ok(()) => {
+         SHOWN.take();
+      },
+      Err(err) => {
+         write(Level::Warn, &format!("opening group {channel}: {}", err.name()));
+         toast("Couldn't open the group chat");
+      },
+   }
 }
 
 struct MutualGroupDms;
 
 #[sunbird_sdk::plugin(
    grants: [gateway],
-   description: "Shows the group chats you share with someone in a Mutual Groups tab on their profile",
-   version: "1.0.0",
+   description: "Shows the group chats you share with someone in a Mutual Groups tab on their profile and in their right-click menu",
+   version: "1.1.0",
    author: "Cindercord",
 )]
 impl Plugin for MutualGroupDms {
    async fn init() -> Result<(), String> {
       let tab = add_profile_tab(TAB, "Mutual Groups", 0).map_err(|err| err.name().to_owned())?;
       TAB_HANDLE.set(Some(tab));
+      let menu = add_menu_action(MENU, MenuTarget::User, &MenuAction {
+         row:         Choice {
+            label:  "Mutual Groups".to_owned(),
+            icon:   None,
+            danger: false,
+         },
+         priority:    0,
+         conditional: true,
+         children:    Vec::new(),
+      })
+      .map_err(|err| write(Level::Info, &format!("no menu row on people: {}", err.name())))
+      .ok();
+      MENU_ROW.set(menu);
       Ok(())
+   }
+
+   fn menu_action_visible(tag: u32, target: MenuTarget, id: u64) -> bool {
+      tag == MENU && matches!(target, MenuTarget::User) && current_user() != Some(id)
+   }
+
+   async fn menu_action(tag: u32, _child: Option<u32>, target: MenuTarget, id: u64) {
+      if tag != MENU || !matches!(target, MenuTarget::User) {
+         return;
+      }
+      if let Err(err) = open_from_menu(id).await {
+         write(Level::Warn, &format!("mutual groups page: {err}"));
+         toast("Couldn't show mutual groups");
+      }
    }
 
    async fn ui_event(tag: u32, event: Event, _place: Place) {
       match (tag, event) {
          (TAB, Event::Opened(user)) => {
-            if let Err(err) = open(user).await {
+            if let Err(err) = open_tab(user).await {
                write(Level::Warn, &format!("mutual groups tab: {err}"));
             }
          },
          (PAGE, Event::Dismissed) => {
             SHOWN.take();
          },
+         (tag, Event::Press) if tag >= OPEN_BASE => open_group((tag - OPEN_BASE) as usize),
          _ => {},
       }
    }

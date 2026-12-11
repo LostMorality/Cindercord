@@ -320,7 +320,38 @@ impl Platform for Mobile {
          | Tweak::KeepImageLinks
          | Tweak::FloorRelativeTime
          | Tweak::ForwardToSelf
-         | Tweak::AltKrisp => Err(UiRefusal::NotOnThisPlatform),
+         | Tweak::AltKrisp
+         | Tweak::BypassPinPrompt
+         | Tweak::SkipBlockedProfilePrompt
+         | Tweak::CancelFriendRequest
+         | Tweak::NoForwardNsfwCheck
+         | Tweak::ShowPollVoteCounts
+         | Tweak::ForceOwnerCrown
+         | Tweak::AdvancedPermissions
+         | Tweak::HideSimplifiedPermissions
+         | Tweak::NoPermissionLockout
+         | Tweak::NoOnboardingRequirements
+         | Tweak::SortFriendRequests
+         | Tweak::FriendRequestDates
+         | Tweak::SpotifyPremium
+         | Tweak::NormalizeMessageLinks
+         | Tweak::MoreUserTags
+         | Tweak::NoDefaultHangStatus
+         | Tweak::MutedServersActivityBadge
+         | Tweak::NoModalAnimation
+         | Tweak::NoMirroredCamera
+         | Tweak::RemoveActivitySection
+         | Tweak::ShowAllBadges
+         | Tweak::HideMutedVoiceIndicator
+         | Tweak::RemoveChannelSuggestions
+         | Tweak::NoAdoptTagPrompt
+         | Tweak::RestoreFileDownloadButton
+         | Tweak::ForceRoleIcon
+         | Tweak::AccountStandingButton
+         | Tweak::FixCodeblockGap
+         | Tweak::NoMaskedUrlPaste
+         | Tweak::NoQuestsOnStartup
+         | Tweak::MenuQuickReactions(_) => Err(UiRefusal::NotOnThisPlatform),
       }
    }
 

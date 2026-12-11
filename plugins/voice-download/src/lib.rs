@@ -1,9 +1,20 @@
-use std::cell::RefCell;
+use std::cell::{
+   Cell,
+   RefCell,
+};
 
 use sunbird::plugin::{
    entities::{
+      Attachment,
       Message,
       MessageFlags,
+   },
+   files::save,
+   http::{
+      Method,
+      Request,
+      fetch,
+      open_url,
    },
    log::{
       Level,
@@ -14,45 +25,106 @@ use sunbird::plugin::{
       Choice,
       MessageAction,
       add_message_action,
-      open_url,
       toast,
    },
 };
 
 thread_local! {
    static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   /// Set while a download runs, so a second press doesn't start another.
+   static BUSY: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The voice clip's link: the first audio attachment of a voice message.
-fn voice_url(message: &Message) -> Option<String> {
+/// The name Discord's web client gives a downloaded voice message.
+const DEFAULT_NAME: &str = "voice-message.ogg";
+
+/// The voice clip: the first audio attachment of a voice message.
+fn voice_clip(message: &Message) -> Option<Attachment> {
    if !message.flags().contains(MessageFlags::IS_VOICE_MESSAGE) {
       return None;
    }
    let attachments = message.attachments();
-   attachments
+   let index = attachments
       .iter()
-      .find(|attachment| {
+      .position(|attachment| {
          attachment
             .content_type()
             .is_some_and(|kind| kind.starts_with("audio/"))
       })
-      .or_else(|| attachments.first())
-      .and_then(|attachment| attachment.url())
+      .unwrap_or(0);
+   attachments.into_iter().nth(index)
+}
+
+/// The saved file's name: the attachment's own when it ends in `.ogg`, else the default, so a
+/// sender can't make the clip land in Downloads as something runnable.
+fn file_name(attachment: &Attachment) -> String {
+   attachment
+      .filename()
+      .filter(|name| name.to_ascii_lowercase().ends_with(".ogg"))
+      .unwrap_or_else(|| DEFAULT_NAME.to_owned())
+}
+
+/// The clip's bytes, from Discord's media proxy first and the original link after.
+async fn download(attachment: &Attachment) -> Result<Vec<u8>, String> {
+   let mut last = "no link".to_owned();
+   for url in [attachment.proxy_url(), attachment.url()].into_iter().flatten() {
+      let response = fetch(Request {
+         method: Method::Get,
+         url,
+         headers: Vec::new(),
+         body: None,
+      })
+      .await;
+      match response {
+         Ok(response) if response.status == 200 => return Ok(response.body),
+         Ok(response) => last = format!("HTTP {}", response.status),
+         Err(err) => last = err.into(),
+      }
+   }
+   Err(last)
+}
+
+/// Saves the clip to Downloads. When that fails it opens the clip in the browser, which is what
+/// the original does on Discord's desktop app.
+async fn save_clip(attachment: &Attachment) {
+   let name = file_name(attachment);
+   let failure = match download(attachment).await {
+      Ok(bytes) => match save(name.clone(), bytes).await {
+         Ok(path) => {
+            toast(&format!("Saved to {path}"));
+            return;
+         },
+         Err(err) => format!("saving {name}: {err}"),
+      },
+      Err(err) => format!("downloading {name}: {err}"),
+   };
+   write(Level::Warn, &failure);
+   let Some(url) = attachment.url() else {
+      toast("Couldn't save the voice message");
+      return;
+   };
+   match open_url(&url) {
+      Ok(()) => toast("Couldn't save it, opened it in your browser"),
+      Err(err) => {
+         write(Level::Warn, &format!("opening the voice message: {}", err.name()));
+         toast("Couldn't save the voice message");
+      },
+   }
 }
 
 struct VoiceDownload;
 
 #[sunbird_sdk::plugin(
-   grants: [],
-   description: "Adds a download to voice messages, which opens the clip in your browser",
-   version: "1.0.0",
+   grants: [http, files],
+   description: "Adds a download to voice messages, which saves the clip to your Downloads folder",
+   version: "1.1.0",
    author: "Cindercord",
 )]
 impl Plugin for VoiceDownload {
    async fn init() -> Result<(), String> {
       let action = add_message_action(0, &MessageAction {
          row:         Choice {
-            label:  "Download voice clip".to_owned(),
+            label:  "Download voice message".to_owned(),
             icon:   None,
             danger: false,
          },
@@ -65,16 +137,18 @@ impl Plugin for VoiceDownload {
    }
 
    fn action_visible(_tag: u32, message: &Message) -> bool {
-      voice_url(message).is_some()
+      voice_clip(message).is_some()
    }
 
    async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
-      let Some(url) = voice_url(message) else {
+      let Some(attachment) = voice_clip(message) else {
          return;
       };
-      if let Err(err) = open_url(&url) {
-         write(Level::Warn, &format!("opening the voice clip: {}", err.name()));
-         toast("Couldn't open the voice clip");
+      if BUSY.replace(true) {
+         toast("Already saving a voice message");
+         return;
       }
+      save_clip(&attachment).await;
+      BUSY.set(false);
    }
 }

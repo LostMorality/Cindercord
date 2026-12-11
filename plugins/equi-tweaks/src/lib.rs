@@ -1,5 +1,8 @@
 use std::cell::RefCell;
 
+mod equi_tweaks_1;
+mod equi_tweaks_2;
+
 use exports::sunbird::plugin::messages_handler;
 use sunbird::plugin::{
    discord::{
@@ -40,6 +43,76 @@ struct Options {
       default = false
    )]
    no_onboarding: bool,
+   #[setting(
+      key = "noModalAnimation",
+      title = "No modal animation",
+      description = "Removes the 300ms animation when opening or closing dialogs. Restart Discord to apply",
+      default = false
+   )]
+   no_modal_animation: bool,
+   #[setting(
+      key = "noMirroredCamera",
+      title = "No mirrored camera",
+      description = "Stops your own camera preview from being mirrored. Restart Discord to apply",
+      default = false
+   )]
+   no_mirrored_camera: bool,
+   #[setting(
+      key = "removeActivitySection",
+      title = "Remove activity section",
+      description = "Removes the activity section above the member list. Restart Discord to apply",
+      default = false
+   )]
+   remove_activity_section: bool,
+   #[setting(
+      key = "showAllBadges",
+      title = "Show all badges",
+      description = "Shows every profile badge instead of collapsing the rest behind +n. Restart Discord to apply",
+      default = false
+   )]
+   show_all_badges: bool,
+   #[setting(
+      key = "hideVoiceIndicatorForMutedChannels",
+      title = "Hide muted voice indicator",
+      description = "Hides the server list voice indicator when every active voice channel is muted. Restart Discord to apply",
+      default = false
+   )]
+   hide_muted_voice_indicator: bool,
+   #[setting(
+      key = "removeChannelSuggestions",
+      title = "Remove channel suggestions",
+      description = "Removes the Suggested channels category from the server sidebar. Restart Discord to apply",
+      default = false
+   )]
+   remove_channel_suggestions: bool,
+   #[setting(
+      key = "disableAdoptTagPrompt",
+      title = "No adopt tag prompt",
+      description = "Stops the prompt to adopt a server tag. Restart Discord to apply",
+      default = false
+   )]
+   no_adopt_tag_prompt: bool,
+   #[setting(
+      key = "restoreFileDownloadButton",
+      title = "File download button",
+      description = "Adds back the Download button at the top right of files. Restart Discord to apply",
+      default = false
+   )]
+   restore_file_download_button: bool,
+   #[setting(
+      key = "forceRoleIcon",
+      title = "Force role icons",
+      description = "Shows role icons next to names in compact mode. Restart Discord to apply",
+      default = false
+   )]
+   force_role_icon: bool,
+   #[setting(
+      key = "accountStandingButton",
+      title = "Account standing button",
+      description = "Shows an Account Standing button in the header bar. Restart Discord to apply",
+      default = false
+   )]
+   account_standing_button: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
@@ -107,6 +180,9 @@ impl Plugin for EquiTweaks {
             suffix: Some("/onboarding".to_owned()),
          }),
       });
+      let options = Options::load();
+      equi_tweaks_1::hold(&options);
+      equi_tweaks_2::hold(&options);
       HOOKS.set(Some(Hooks {
          _send:       hook_send(Hook::Send.into()),
          _onboarding: onboarding,

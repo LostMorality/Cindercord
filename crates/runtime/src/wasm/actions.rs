@@ -28,6 +28,7 @@ use crate::{
    TapModifiers,
    WasmAction,
    WasmGifAction,
+   WasmHoverButton,
    wasm::{
       Guest,
       bindings::sunbird::plugin::ui,
@@ -88,6 +89,26 @@ impl Drop for GifAction {
 
 impl ui::HostGifAction for Guest {
    fn drop(&mut self, action: Resource<GifAction>) -> wasmtime::Result<()> {
+      self.table.delete(action)?;
+      Ok(())
+   }
+}
+
+/// A plugin's hover bar button. It shares the message row's registry, so
+/// [`asked`] and [`press`] reach it by id.
+pub struct HoverAction(u64);
+
+impl Drop for HoverAction {
+   fn drop(&mut self) {
+      lock(&REGISTRATIONS).retain(|registration| registration.id != self.0);
+      if let Some(platform) = crate::platform() {
+         platform.hover_button_removed(self.0);
+      }
+   }
+}
+
+impl ui::HostHoverAction for Guest {
+   fn drop(&mut self, action: Resource<HoverAction>) -> wasmtime::Result<()> {
       self.table.delete(action)?;
       Ok(())
    }
@@ -185,6 +206,32 @@ impl Guest {
          .table
          .push(GifAction(action))
          .map_err(|_| ui::UiError::Failed)
+   }
+
+   pub(crate) fn add_hover_button(
+      &mut self,
+      tag: u32,
+      button: ui::HoverButton,
+   ) -> Result<Resource<HoverAction>, ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let button = WasmHoverButton {
+         id:          next_id(),
+         plugin:      self.plugin.name.clone(),
+         row:         self.choice(button.row)?,
+         priority:    button.priority,
+         conditional: button.conditional,
+      };
+      platform.hover_button_added(&button).map_err(refusal)?;
+      let Ok(resource) = self.table.push(HoverAction(button.id)) else {
+         platform.hover_button_removed(button.id);
+         return Err(ui::UiError::Failed);
+      };
+      lock(&REGISTRATIONS).push(Registration {
+         id:      button.id,
+         session: self.session.clone(),
+         tag,
+      });
+      Ok(resource)
    }
 
    pub(crate) fn choices(&self, options: Vec<ui::Choice>) -> Result<Vec<ChoiceSpec>, ui::UiError> {

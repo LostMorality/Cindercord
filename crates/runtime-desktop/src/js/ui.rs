@@ -21,6 +21,9 @@ use std::{
 use phoenix_runtime::{
    ChoiceSpec,
    IconSpec,
+   MediaItem,
+   MediaKind,
+   MediaLens,
    MenuTarget,
    arguments::Input,
    discord::RequestAction,
@@ -76,6 +79,7 @@ use crate::{
       self,
       Hold,
    },
+   hover_bar,
    icons,
    js::{
       Desktop,
@@ -84,6 +88,7 @@ use crate::{
          Outcome,
       },
    },
+   media_viewer,
    members::Place,
    modal::{
       self,
@@ -126,6 +131,15 @@ pub struct DesktopMember<'js> {
    pub render:   Function<'js>,
    /// Where a channel decoration draws in its row.
    pub side:     Side,
+}
+
+/// One `phoenix.ui.addHoverBarButton` button.
+#[derive(Clone)]
+pub struct DesktopHoverButton<'js> {
+   pub id:          u64,
+   pub plugin:      String,
+   pub on_click:    Function<'js>,
+   pub should_show: Option<Function<'js>>,
 }
 
 #[derive(Clone)]
@@ -1706,6 +1720,248 @@ fn add_header_button<'js>(
    Ok(remove)
 }
 
+/// An icon string from a JS plugin: inline `<svg`, an `http(s)` image the
+/// plugin may load, or else a Mana icon name.
+fn js_icon(ctx: &Ctx<'_>, plugin: &str, icon: &str) -> Option<IconSpec> {
+   let icon = icon.trim();
+   if icon.is_empty() {
+      None
+   } else if icon.starts_with("<svg") {
+      Some(IconSpec::Svg(icon.to_owned()))
+   } else if icon.contains("://") {
+      web_image(ctx, plugin, icon).then(|| IconSpec::Url(icon.to_owned()))
+   } else {
+      Some(IconSpec::Mana(icon.to_owned()))
+   }
+}
+
+/// `phoenix.ui.addHoverBarButton`: a button in the bar over the message under
+/// the pointer. `tooltip` (or `label`) names it, `shouldShow(ctx)` may hide it
+/// per message, and `onClick(ctx)` gets the same message context as message
+/// actions. Returns a remove function, one that does nothing where the bar
+/// isn't hooked.
+fn add_hover_bar_button<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   let icon = options.get::<_, Option<String>>("icon")?;
+   let tooltip = match options.get::<_, Option<String>>("tooltip")? {
+      Some(tooltip) => tooltip,
+      None => options
+         .get::<_, Option<String>>("label")?
+         .unwrap_or_default(),
+   };
+   let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
+   let danger = options.get::<_, Option<bool>>("danger")?.unwrap_or(false);
+   let on_click = options.get::<_, Function<'js>>("onClick")?;
+   let should_show = options.get::<_, Option<Function<'js>>>("shouldShow")?;
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return noop_handle(ctx);
+   };
+   let id = hover_bar::next_js_id();
+   let button = hover_bar::Button {
+      id,
+      plugin: plugin.to_owned(),
+      icon: icon.as_deref().and_then(|icon| js_icon(ctx, plugin, icon)),
+      tooltip,
+      danger,
+      priority,
+      conditional: should_show.is_some(),
+      owner: hover_bar::Owner::Js,
+   };
+   if hover_bar::add(button).is_err() {
+      return noop_handle(ctx);
+   }
+   registry.hover_buttons.borrow_mut().push(DesktopHoverButton {
+      id,
+      plugin: plugin.to_owned(),
+      on_click,
+      should_show,
+   });
+   drop(registry);
+   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+         registry
+            .hover_buttons
+            .borrow_mut()
+            .retain(|button| button.id != id);
+      }
+      hover_bar::removed(id);
+   })?;
+   remove.set("update", Function::new(ctx.clone(), || {})?)?;
+   remove.set("close", Function::new(ctx.clone(), || {})?)?;
+   Ok(remove)
+}
+
+/// Drops the hover bar buttons `plugin` added.
+pub fn unload_hover_buttons(registry: &Desktop<'_>, plugin: &str) {
+   registry.hover_buttons.borrow_mut().retain(|button| {
+      let held = button.plugin == plugin;
+      if held {
+         hover_bar::removed(button.id);
+      }
+      !held
+   });
+}
+
+fn hover_button<'js>(ctx: &Ctx<'js>, id: u64) -> Option<DesktopHoverButton<'js>> {
+   let registry = ctx.userdata::<Desktop<'js>>()?;
+   let found = registry
+      .hover_buttons
+      .borrow()
+      .iter()
+      .find(|button| button.id == id)
+      .cloned();
+   found
+}
+
+/// Whether JS hover bar button `id` shows on message `message_id` in
+/// `channel_id`: its `shouldShow`, true without one, false when it throws.
+pub fn hover_button_visible(engine: &Engine, id: u64, message_id: u64, channel_id: u64) -> bool {
+   engine.with(|ctx| {
+      let Some(button) = hover_button(&ctx, id) else {
+         return false;
+      };
+      let Some(should_show) = button.should_show else {
+         return true;
+      };
+      let Ok(arg) = build_message_context(&ctx, message_id, channel_id, true) else {
+         return false;
+      };
+      match should_show.call::<_, Value<'_>>((arg,)).catch(&ctx) {
+         Ok(shown) => shown
+            .as_bool()
+            .unwrap_or(!shown.is_null() && !shown.is_undefined()),
+         Err(err) => {
+            log::error!("[{}] addHoverBarButton shouldShow: {err}", button.plugin);
+            false
+         },
+      }
+   })
+}
+
+/// Runs the `onClick` of JS hover bar button `id` on message `message_id`
+/// in `channel_id`.
+pub fn press_hover_button(engine: &Engine, id: u64, message_id: u64, channel_id: u64) {
+   engine.with(|ctx| {
+      let Some(button) = hover_button(&ctx, id) else {
+         return;
+      };
+      let Ok(arg) = build_message_context(&ctx, message_id, channel_id, true) else {
+         return;
+      };
+      if let Err(err) = button.on_click.call::<_, Value<'_>>((arg,)).catch(&ctx) {
+         log::error!("[{}] addHoverBarButton onClick: {err}", button.plugin);
+      }
+   });
+}
+
+/// `phoenix.ui.openMediaViewer({ items, index })`: opens Discord's media
+/// viewer on `items` (`{ url, kind: "image" | "video", width, height }`,
+/// `kind` defaulting to image) at `index`. True when it opened. Every url
+/// must be an `http(s)` image the plugin may load.
+fn open_media_viewer(ctx: &Ctx<'_>, plugin: &str, options: &Object<'_>) -> rquickjs::Result<bool> {
+   let list = options.get::<_, Array<'_>>("items")?;
+   let index = options.get::<_, Option<u32>>("index")?.unwrap_or(0);
+   let mut items = Vec::with_capacity(list.len());
+   for item in list.iter::<Object<'_>>() {
+      let item = item?;
+      let url = item.get::<_, String>("url")?;
+      if !web_image(ctx, plugin, &url) {
+         log::warn!("[{plugin}] openMediaViewer: {url} is not an image this plugin may load");
+         return Ok(false);
+      }
+      let kind = match item.get::<_, Option<String>>("kind")?.as_deref() {
+         None | Some("image") => MediaKind::Image,
+         Some("video") => MediaKind::Video,
+         Some(other) => {
+            log::warn!("[{plugin}] openMediaViewer: unknown kind {other:?}");
+            return Ok(false);
+         },
+      };
+      items.push(MediaItem {
+         url,
+         kind,
+         width: item.get::<_, Option<u32>>("width")?,
+         height: item.get::<_, Option<u32>>("height")?,
+      });
+   }
+   let Ok(index) = usize::try_from(index) else {
+      return Ok(false);
+   };
+   if index >= items.len() {
+      return Ok(false);
+   }
+   Ok(media_viewer::open(&items, index).is_ok())
+}
+
+/// `phoenix.ui.setMediaLens({ zoom, size, square, nearestNeighbour,
+/// invertScroll, zoomSpeed, saveZoom })`: the media viewer's magnifier while
+/// the plugin holds it. Defaults: zoom 2, size 100, zoomSpeed 0.5,
+/// invertScroll and saveZoom true. Returns a remove function, one that does
+/// nothing where the viewer isn't hooked.
+fn set_media_lens<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   let lens = MediaLens {
+      zoom:              options.get::<_, Option<f32>>("zoom")?.unwrap_or(2.0),
+      size:              options.get::<_, Option<u32>>("size")?.unwrap_or(100),
+      square:            options.get::<_, Option<bool>>("square")?.unwrap_or(false),
+      nearest_neighbour: options
+         .get::<_, Option<bool>>("nearestNeighbour")?
+         .unwrap_or(false),
+      invert_scroll:     options
+         .get::<_, Option<bool>>("invertScroll")?
+         .unwrap_or(true),
+      zoom_speed:        options.get::<_, Option<f32>>("zoomSpeed")?.unwrap_or(0.5),
+      save_zoom:         options.get::<_, Option<bool>>("saveZoom")?.unwrap_or(true),
+   };
+   if !(lens.zoom.is_finite() && lens.zoom >= 1.0)
+      || !(lens.zoom_speed.is_finite() && lens.zoom_speed >= 0.0)
+      || lens.size == 0
+   {
+      return noop_handle(ctx);
+   }
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return noop_handle(ctx);
+   };
+   let id = hover_bar::next_js_id();
+   if media_viewer::lens_added(id, lens).is_err() {
+      return noop_handle(ctx);
+   }
+   registry
+      .media_lenses
+      .borrow_mut()
+      .push((id, plugin.to_owned()));
+   drop(registry);
+   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+         registry
+            .media_lenses
+            .borrow_mut()
+            .retain(|(held, _)| *held != id);
+      }
+      media_viewer::lens_removed(id);
+   })?;
+   remove.set("update", Function::new(ctx.clone(), || {})?)?;
+   remove.set("close", Function::new(ctx.clone(), || {})?)?;
+   Ok(remove)
+}
+
+/// Drops the media lenses `plugin` set.
+pub fn unload_media_lenses(registry: &Desktop<'_>, plugin: &str) {
+   registry.media_lenses.borrow_mut().retain(|(id, owner)| {
+      let held = owner == plugin;
+      if held {
+         media_viewer::lens_removed(*id);
+      }
+      !held
+   });
+}
+
 /// Runs the `onPress` of header button `id`.
 pub fn press_header_button(engine: &Engine, id: u64) {
    engine.with(|ctx| {
@@ -2759,6 +3015,27 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       "addHeaderButton",
       Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
          add_header_button(&ctx, &header_owner, &options)
+      })?,
+   )?;
+   let hover_owner = plugin.to_owned();
+   ui.set(
+      "addHoverBarButton",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         add_hover_bar_button(&ctx, &hover_owner, &options)
+      })?,
+   )?;
+   let media_owner = plugin.to_owned();
+   ui.set(
+      "openMediaViewer",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         open_media_viewer(&ctx, &media_owner, &options)
+      })?,
+   )?;
+   let lens_owner = plugin.to_owned();
+   ui.set(
+      "setMediaLens",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         set_media_lens(&ctx, &lens_owner, &options)
       })?,
    )?;
    let composer_owner = plugin.to_owned();

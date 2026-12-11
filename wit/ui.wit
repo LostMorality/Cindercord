@@ -297,6 +297,48 @@ interface ui {
    /// Dropping it takes the row down.
    resource gif-action;
 
+   /// A button in the bar Desktop shows over the message under the pointer. `row.label` is its
+   /// tooltip and `row.icon` draws it; `danger` tints it. A press reaches
+   /// `ui-handler.on-message-action` with no child.
+   record hover-button {
+      row: choice,
+      priority: s32,
+      /// Asks `ui-handler.action-visible` for each message the bar opens on.
+      conditional: bool,
+   }
+
+   /// Dropping it takes the button down.
+   resource hover-action;
+
+   enum media-kind { image, video }
+
+   /// One picture or video for `open-media`.
+   record media-item {
+      url: string,
+      kind: media-kind,
+      /// The size it is drawn at, when known. The viewer measures it otherwise.
+      width: option<u32>,
+      height: option<u32>,
+   }
+
+   /// How the media viewer's magnifier behaves while a plugin holds it, like ImageZoom.
+   record media-lens {
+      /// How much the lens enlarges, at least 1.
+      zoom: f32,
+      /// The lens's width and height in pixels.
+      size: u32,
+      /// A square lens in place of a round one.
+      square: bool,
+      /// Enlarges without smoothing, for pixel art.
+      nearest-neighbour: bool,
+      /// Scrolling down zooms in.
+      invert-scroll: bool,
+      /// How far one scroll step changes `zoom`.
+      zoom-speed: f32,
+      /// Keeps the zoom a scroll set for the next picture.
+      save-zoom: bool,
+   }
+
    /// A row in the message box's `:` autocomplete.
    record completion {
       /// What the text after `:` matches by prefix, like `jolly`.
@@ -376,6 +418,13 @@ interface ui {
    /// A row in the menu a right click on a GIF in the GIF picker opens. Its tag gets
    /// `gif-handler.on-gif-action`. Desktop only.
    add-gif-action: func(tag: u32, row: choice) -> result<gif-action, ui-error>;
+   /// A button in the message hover bar, by its tag. Desktop only.
+   add-hover-button: func(tag: u32, button: hover-button) -> result<hover-action, ui-error>;
+   /// Opens Discord's media viewer on `items` at `index`. Every url needs the plugin's image
+   /// grant for its host. Desktop only.
+   open-media: func(items: list<media-item>, index: u32) -> result<_, ui-error>;
+   /// Puts `lens` on the media viewer until the handle drops. The newest lens wins. Desktop only.
+   set-media-lens: func(lens: media-lens) -> result<mounted, ui-error>;
    /// Rows in the message box's `:` autocomplete, matched by name. Desktop only.
    /// Up to 1024 rows per plugin, with nonempty names of at most 256 bytes and inserts
    /// of at most 2048 bytes. The host can also refuse rows when its shared list is full.

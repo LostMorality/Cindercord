@@ -1622,6 +1622,42 @@ declare namespace Phoenix {
     imageShape?: "circle" | "square";
   }
 
+  interface HoverBarButtonOptions {
+    /// Inline SVG source, an `http(s)` image the plugin may load, or a Mana icon name.
+    icon?: string;
+    /// The button's tooltip. `label` works too.
+    tooltip?: string;
+    label?: string;
+    danger?: boolean;
+    /// Higher sits further left.
+    priority?: number;
+    /// Hides the button on messages it returns false for.
+    shouldShow?(ctx: MessageContext): boolean;
+    onClick(ctx: MessageContext): void;
+  }
+
+  interface MediaViewerItem {
+    url: string;
+    kind?: "image" | "video";
+    width?: number;
+    height?: number;
+  }
+
+  interface MediaLensOptions {
+    /// 2 by default, at least 1.
+    zoom?: number;
+    /// The lens's width and height in pixels, 100 by default.
+    size?: number;
+    square?: boolean;
+    nearestNeighbour?: boolean;
+    /// Scrolling down zooms in. True by default.
+    invertScroll?: boolean;
+    /// 0.5 by default.
+    zoomSpeed?: number;
+    /// Keeps a scrolled zoom for the next picture. True by default.
+    saveZoom?: boolean;
+  }
+
   /// Plugin UI next to Phoenix's own. Plugin callbacks run off the UI threads, so drawn results
   /// land a moment after the screen they belong to. Everything goes away when the plugin is
   /// turned off.
@@ -1630,6 +1666,14 @@ declare namespace Phoenix {
     /// member list button (where Discord shows one), with `label` as its tooltip and `icon` mapped
     /// to Mana's icon of that name (`res://ic_mana_panel_open` is `PanelOpen`); `tint` is ignored.
     addHeaderButton(options: ButtonOptions): ButtonRemover;
+    /// In the bar over the message under the pointer, Desktop Phoenix only. Builds whose bar is
+    /// not hooked return a remover that does nothing.
+    addHoverBarButton(options: HoverBarButtonOptions): ButtonRemover;
+    /// Opens Discord's media viewer on `items` at `index` (0 by default). Every url must be an
+    /// image the plugin may load. False when it did not open. Desktop Phoenix only.
+    openMediaViewer(options: { items: MediaViewerItem[]; index?: number }): boolean;
+    /// The media viewer's magnifier while held; the newest wins. Desktop Phoenix only.
+    setMediaLens(options: MediaLensOptions): ButtonRemover;
     /// In the message box, left of the emoji button. On Desktop Phoenix too when `icon` is SVG
     /// source, drawn in the bar's icon color, or in `tint` while it is set; a `res://` icon shows
     /// `label` instead.

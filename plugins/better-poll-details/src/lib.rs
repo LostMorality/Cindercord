@@ -25,9 +25,17 @@ use sunbird::plugin::{
       now,
    },
    json::Value,
+   log::{
+      Level,
+      write,
+   },
    stores::{
       Cell,
       sql,
+   },
+   tweaks::{
+      Held,
+      take,
    },
    ui::{
       Decorator,
@@ -40,6 +48,7 @@ use sunbird_sdk::{
    Api,
    Decoration,
    Event,
+   Tweak,
 };
 
 /// Messages remembered at once, the oldest dropped first.
@@ -70,6 +79,9 @@ struct Poll {
 
 #[derive(Default)]
 struct State {
+   /// The client's own vote counts, held while enabled. The drawn line is
+   /// only the fallback for builds without them.
+   _held:     Option<Held>,
    decorator: Option<Decorator>,
    _hooks:    Vec<Subscription>,
    _history:  Vec<Interceptor>,
@@ -262,6 +274,13 @@ struct BetterPollDetails;
 )]
 impl Plugin for BetterPollDetails {
    async fn init() -> Result<(), String> {
+      match take(Tweak::ShowPollVoteCounts.name()) {
+         Ok(held) => {
+            STATE.with_borrow_mut(|state| state._held = Some(held));
+            return Ok(());
+         },
+         Err(err) => write(Level::Info, &format!("drawing the counts itself: {}", err.name())),
+      }
       let decorator = decorate(Hook::Line.into(), Decoration::MessageContent.name(), 0)?;
       let all = Filter {
          channel: None,

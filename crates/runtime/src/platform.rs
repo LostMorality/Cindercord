@@ -181,12 +181,79 @@ pub enum Tweak {
    /// The noise suppression popout's Krisp switch turns noise suppression off
    /// in place of falling back to Standard.
    AltKrisp,
+   /// Pinning and unpinning a message skip Discord's confirm dialog.
+   BypassPinPrompt,
+   /// Opening a blocked user's profile skips the prompt asking whether to view it.
+   SkipBlockedProfilePrompt,
+   /// A profile you sent a friend request to offers to cancel it in place of a disabled Pending
+   /// button.
+   CancelFriendRequest,
+   /// Forwarding skips the client's NSFW channel check.
+   NoForwardNsfwCheck,
+   /// Polls show their vote counts wherever the client asks `can_show_vote_counts`.
+   ShowPollVoteCounts,
+   /// The server owner's crown shows in large servers too.
+   ForceOwnerCrown,
+   /// A channel's permission page opens on its advanced view.
+   AdvancedPermissions,
+   /// A channel's permission page leaves out the simplified permissions card.
+   HideSimplifiedPermissions,
+   /// Role and permission edits skip the lockout prevention check ("Pretty sure you don't want to
+   /// do this").
+   NoPermissionLockout,
+   /// Channel and permission edits skip the check that keeps a server compatible with onboarding.
+   NoOnboardingRequirements,
+   /// Pending friend requests list newest first.
+   SortFriendRequests,
+   /// Each pending friend request shows the date it arrived.
+   FriendRequestDates,
+   /// The client takes the linked Spotify account as Premium, so Listen Along works on a free one.
+   SpotifyPremium,
+   /// Copy Message Link copies a discord.com link whichever build (PTB, Canary) runs.
+   NormalizeMessageLinks,
+   /// Names show tags for owners, administrators, moderators and the like, drawn like Discord's BOT
+   /// and APP tags.
+   MoreUserTags,
+   /// Joining voice no longer sets the automatic default hang status. One you pick yourself stays.
+   NoDefaultHangStatus,
+   /// Muted servers keep their activity badge in the server list.
+   MutedServersActivityBadge,
+   /// Dialogs open and close without their 300 ms animation.
+   NoModalAnimation,
+   /// Your own camera preview is not mirrored.
+   NoMirroredCamera,
+   /// The activity section above the member list is gone.
+   RemoveActivitySection,
+   /// Profiles show every badge in place of collapsing the rest behind +n.
+   ShowAllBadges,
+   /// The server list's voice indicator hides when every active voice channel is muted.
+   HideMutedVoiceIndicator,
+   /// The server sidebar leaves out the Suggested channels category.
+   RemoveChannelSuggestions,
+   /// The prompt to adopt a server tag no longer shows.
+   NoAdoptTagPrompt,
+   /// File attachments show a Download button at their top right.
+   RestoreFileDownloadButton,
+   /// Role icons show next to names in compact mode.
+   ForceRoleIcon,
+   /// The header bar has an Account Standing button.
+   AccountStandingButton,
+   /// No gap between a code block and the text under it.
+   FixCodeblockGap,
+   /// Pasting a link over selected text pastes the link, not a masked link.
+   NoMaskedUrlPaste,
+   /// Discord no longer opens Quests when it starts.
+   NoQuestsOnStartup,
+   /// The message context menu quick reaction row shows this many reactions, 1 to 42.
+   MenuQuickReactions(u8),
 }
 
 /// The name of [`Tweak::QuickReactions`] before its count, like
 /// `quick-reactions-5`.
 const QUICK_REACTIONS: &str = "quick-reactions-";
 const SOUND_VOLUME: &str = "sound-volume-";
+/// The name of [`Tweak::MenuQuickReactions`] before its count.
+const MENU_QUICK_REACTIONS: &str = "menu-quick-reactions-";
 
 /// The names wasm plugins take tweaks by, in `tweaks.take`.
 impl FromStr for Tweak {
@@ -223,9 +290,42 @@ impl FromStr for Tweak {
          "floor-relative-time" => Self::FloorRelativeTime,
          "forward-to-self" => Self::ForwardToSelf,
          "alt-krisp" => Self::AltKrisp,
+         "bypass-pin-prompt" => Self::BypassPinPrompt,
+         "skip-blocked-profile-prompt" => Self::SkipBlockedProfilePrompt,
+         "cancel-friend-request" => Self::CancelFriendRequest,
+         "no-forward-nsfw-check" => Self::NoForwardNsfwCheck,
+         "show-poll-vote-counts" => Self::ShowPollVoteCounts,
+         "force-owner-crown" => Self::ForceOwnerCrown,
+         "advanced-permissions" => Self::AdvancedPermissions,
+         "hide-simplified-permissions" => Self::HideSimplifiedPermissions,
+         "no-permission-lockout" => Self::NoPermissionLockout,
+         "no-onboarding-requirements" => Self::NoOnboardingRequirements,
+         "sort-friend-requests" => Self::SortFriendRequests,
+         "friend-request-dates" => Self::FriendRequestDates,
+         "spotify-premium" => Self::SpotifyPremium,
+         "normalize-message-links" => Self::NormalizeMessageLinks,
+         "more-user-tags" => Self::MoreUserTags,
+         "no-default-hang-status" => Self::NoDefaultHangStatus,
+         "muted-servers-activity-badge" => Self::MutedServersActivityBadge,
+         "no-modal-animation" => Self::NoModalAnimation,
+         "no-mirrored-camera" => Self::NoMirroredCamera,
+         "remove-activity-section" => Self::RemoveActivitySection,
+         "show-all-badges" => Self::ShowAllBadges,
+         "hide-muted-voice-indicator" => Self::HideMutedVoiceIndicator,
+         "remove-channel-suggestions" => Self::RemoveChannelSuggestions,
+         "no-adopt-tag-prompt" => Self::NoAdoptTagPrompt,
+         "restore-file-download-button" => Self::RestoreFileDownloadButton,
+         "force-role-icon" => Self::ForceRoleIcon,
+         "account-standing-button" => Self::AccountStandingButton,
+         "fix-codeblock-gap" => Self::FixCodeblockGap,
+         "no-masked-url-paste" => Self::NoMaskedUrlPaste,
+         "no-quests-on-startup" => Self::NoQuestsOnStartup,
          _ => {
             if let Some(percent) = name.strip_prefix(SOUND_VOLUME) {
                return percent.parse().map(Self::SoundVolume).map_err(drop);
+            }
+            if let Some(count) = name.strip_prefix(MENU_QUICK_REACTIONS) {
+               return count.parse().map(Self::MenuQuickReactions).map_err(drop);
             }
             let count = name.strip_prefix(QUICK_REACTIONS).ok_or(())?;
             return count.parse().map(Self::QuickReactions).map_err(drop);
@@ -595,6 +695,48 @@ pub struct WasmGifAction {
    pub id:     u64,
    pub plugin: String,
    pub row:    ChoiceSpec,
+}
+
+/// A wasm or JS plugin's button in the message hover bar. Pressing it
+/// reaches [`crate::wasm_action_press`] with no child, and a conditional
+/// one asks [`crate::wasm_action_asked`].
+#[derive(Clone, Debug)]
+pub struct WasmHoverButton {
+   pub id:          u64,
+   pub plugin:      String,
+   /// The label is the tooltip.
+   pub row:         ChoiceSpec,
+   pub priority:    i32,
+   pub conditional: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+   Image,
+   Video,
+}
+
+/// One picture or video for [`Platform::open_media`].
+#[derive(Clone, Debug)]
+pub struct MediaItem {
+   pub url:    String,
+   pub kind:   MediaKind,
+   pub width:  Option<u32>,
+   pub height: Option<u32>,
+}
+
+/// How the media viewer's magnifier behaves while a plugin holds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediaLens {
+   /// At least 1.
+   pub zoom:              f32,
+   /// Width and height in pixels.
+   pub size:              u32,
+   pub square:            bool,
+   pub nearest_neighbour: bool,
+   pub invert_scroll:     bool,
+   pub zoom_speed:        f32,
+   pub save_zoom:         bool,
 }
 
 /// The GIF a picker menu row was pressed on.
@@ -1064,6 +1206,26 @@ pub trait Platform: Sync {
    }
 
    fn gif_action_removed(&self, _action: &WasmGifAction) {}
+
+   /// Adds `button` to the message hover bar.
+   fn hover_button_added(&self, _button: &WasmHoverButton) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn hover_button_removed(&self, _id: u64) {}
+
+   /// Opens the client's media viewer on `items` at `index`, which is in
+   /// range and `items` nonempty.
+   fn open_media(&self, _items: &[MediaItem], _index: usize) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Puts `lens` on the media viewer as `id`. The newest lens wins.
+   fn media_lens_added(&self, _id: u64, _lens: MediaLens) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn media_lens_removed(&self, _id: u64) {}
 
    /// Adds `completions` to the message box's `:` autocomplete.
    fn completions_added(&self, _completions: WasmCompletions) -> Result<(), UiRefusal> {

@@ -5,7 +5,7 @@
 // plugin's .catch or try/catch runs on a refused request. restRequest resolves either way, for
 // the shim's own callers that look at `ok` themselves.
 
-import { state } from "./state";
+import { pressRowAction, state } from "./state";
 import { rememberFetched } from "./stores";
 
 interface RestOpts {
@@ -169,6 +169,12 @@ export const MessageActions = {
   _sendMessage(channelId: string, message: { content: string }) {
     return this.sendMessage(channelId, message);
   },
+  // Opens the edit box: from a message click listener the clicked row's own Edit, elsewhere
+  // nothing Phoenix can reach.
+  startEditMessage(_channelId: string, _messageId: string, _content?: string) {
+    if (!pressRowAction("message.actions.edit")) phoenix.log.warn("[MessageActions] startEditMessage only works from a message click");
+  },
+  endEditMessage() {},
 };
 
 // Plain words for why Discord refused a message, from its status and its error body.

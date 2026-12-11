@@ -1,5 +1,8 @@
 use std::{
-   cell::RefCell,
+   cell::{
+      Cell,
+      RefCell,
+   },
    collections::{
       HashSet,
       VecDeque,
@@ -17,7 +20,9 @@ use sunbird::plugin::{
       WriteMethod,
       send,
    },
+   files::save,
    host::{
+      local_offset,
       now,
       sleep,
    },
@@ -74,13 +79,15 @@ const TAG_SERVER_NAME: u32 = 7;
 const TAG_SKIP: u32 = 8;
 const TAG_OVERFLOW: u32 = 9;
 const TAG_RUN: u32 = 10;
+const TAG_SAVE: u32 = 11;
 const TAG_STATIC: u32 = 500;
 const TAG_SOUND_BASE: u32 = 1000;
 
 const CHILD_PICK: u32 = 0;
 const CHILD_ALL: u32 = 1;
-const CHILD_DEFAULTS: u32 = 2;
-const CHILD_PROGRESS: u32 = 3;
+const CHILD_SAVE: u32 = 2;
+const CHILD_DEFAULTS: u32 = 3;
+const CHILD_PROGRESS: u32 = 4;
 
 const MAX_SOUND_BYTES: usize = 512 * 1024;
 const NEW_GUILD_SOUND_SLOTS: u32 = 8;
@@ -90,6 +97,7 @@ const MAX_RETRIES: u32 = 20;
 const NEW_DESTINATION: &str = "new";
 const DEFAULT_SERVER_NAME: &str = "Sound Vault";
 const RUN_LABEL: &str = "Clone selected";
+const SAVE_LABEL: &str = "Save selected";
 
 const ERR_MAX_GUILDS: i64 = 30001;
 const ERR_MISSING_ACCESS: i64 = 50001;
@@ -222,6 +230,8 @@ struct Picker {
    selected:    Vec<bool>,
    toggles:     Vec<Node>,
    summary:     Node,
+   save:        Node,
+   title:       String,
    destination: Option<String>,
    server_name: String,
    skip:        bool,
@@ -250,6 +260,10 @@ thread_local! {
    static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
    static JOB: RefCell<Option<Job>> = const { RefCell::new(None) };
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
+   /// Set while sounds are being saved to the PC, so a second save doesn't start.
+   static SAVING: Cell<bool> = const { Cell::new(false) };
+   /// Set when the picker's save toggle is switched off mid-save.
+   static SAVE_CANCEL: Cell<bool> = const { Cell::new(false) };
 }
 
 struct ApiError {
@@ -452,14 +466,11 @@ fn emoji_url(id: u64) -> String {
    format!("https://cdn.discordapp.com/emojis/{id}.webp?size=32")
 }
 
-/// The sound file as a data URI, refused over Discord's 512 KB upload limit.
-async fn download(item: &Item) -> Result<String, String> {
-   if job_cancelled() {
-      return Err("Cancelled".to_owned());
-   }
+/// A sound file's bytes and type (`audio/ogg` or `audio/mpeg`), by the header or the bytes.
+async fn fetch_sound(id: u64) -> Result<(Vec<u8>, &'static str), String> {
    let response = fetch(HttpRequest {
       method:  HttpMethod::Get,
-      url:     sound_url(item.id),
+      url:     sound_url(id),
       headers: vec![],
       body:    None,
    })
@@ -471,13 +482,6 @@ async fn download(item: &Item) -> Result<String, String> {
    if response.body.is_empty() {
       return Err("Downloaded file is empty".to_owned());
    }
-   if response.body.len() > MAX_SOUND_BYTES {
-      return Err(format!(
-         "File is {} KB, Discord allows {} KB",
-         response.body.len().div_ceil(1024),
-         MAX_SOUND_BYTES / 1024
-      ));
-   }
    let header = response
       .headers
       .iter()
@@ -485,11 +489,277 @@ async fn download(item: &Item) -> Result<String, String> {
       .and_then(|(_, value)| value.split(';').next())
       .map(|value| value.trim().to_ascii_lowercase());
    let mime = match header.as_deref() {
-      Some(kind @ ("audio/ogg" | "audio/mpeg")) => kind.to_owned(),
-      _ if response.body.starts_with(b"OggS") => "audio/ogg".to_owned(),
-      _ => "audio/mpeg".to_owned(),
+      Some("audio/ogg") => "audio/ogg",
+      Some("audio/mpeg") => "audio/mpeg",
+      _ if response.body.starts_with(b"OggS") => "audio/ogg",
+      _ => "audio/mpeg",
    };
-   Ok(format!("data:{mime};base64,{}", base64(&response.body)))
+   Ok((response.body, mime))
+}
+
+/// The sound file as a data URI, refused over Discord's 512 KB upload limit.
+async fn download(item: &Item) -> Result<String, String> {
+   if job_cancelled() {
+      return Err("Cancelled".to_owned());
+   }
+   let (bytes, mime) = fetch_sound(item.id).await?;
+   if bytes.len() > MAX_SOUND_BYTES {
+      return Err(format!(
+         "File is {} KB, Discord allows {} KB",
+         bytes.len().div_ceil(1024),
+         MAX_SOUND_BYTES / 1024
+      ));
+   }
+   Ok(format!("data:{mime};base64,{}", base64(&bytes)))
+}
+
+fn extension(mime: &str) -> &'static str {
+   if mime == "audio/ogg" { "ogg" } else { "mp3" }
+}
+
+/// A name that is safe as a path part inside the zip: characters Windows refuses become `_`,
+/// trailing dots and spaces go, and reserved device names get a `_`.
+fn zip_part_name(raw: &str, fallback: &str) -> String {
+   let replaced = raw
+      .chars()
+      .map(|ch| if "<>:\"/\\|?*".contains(ch) || ch.is_control() { '_' } else { ch })
+      .collect::<String>();
+   let mut name = replaced.trim().trim_end_matches(['.', ' ']).chars().take(80).collect::<String>();
+   if name.is_empty() {
+      return fallback.to_owned();
+   }
+   let upper = name.to_ascii_uppercase();
+   let device = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+      || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+         && upper.len() == 4
+         && upper.as_bytes()[3].is_ascii_digit());
+   if device {
+      name.push('_');
+   }
+   name
+}
+
+/// The name a saved file gets: letters, digits, `_` and `-` only, so it is safe everywhere.
+fn saved_file_name(stem: &str, ext: &str, fallback: &str) -> String {
+   let mut clean = String::new();
+   for ch in stem.chars() {
+      if ch.is_ascii_alphanumeric() || ch == '-' {
+         clean.push(ch);
+      } else if !clean.ends_with('_') {
+         clean.push('_');
+      }
+   }
+   let clean = clean.trim_matches('_').chars().take(80).collect::<String>();
+   let stem = if clean.chars().any(|ch| ch.is_ascii_alphanumeric()) { clean } else { fallback.to_owned() };
+   format!("{stem}.{ext}")
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+   let mut crc = !0u32;
+   for &byte in bytes {
+      crc ^= u32::from(byte);
+      for _ in 0..8 {
+         crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+      }
+   }
+   !crc
+}
+
+/// The local time now as an MS-DOS date and time, which zip entries carry.
+fn dos_now() -> (u16, u16) {
+   let ms = now();
+   let offset = local_offset(ms).map_or(0, i64::from);
+   let secs = i64::try_from(ms / 1000).unwrap_or(0) + offset;
+   let days = secs.div_euclid(86_400);
+   let rest = secs.rem_euclid(86_400);
+   let z = days + 719_468;
+   let era = z.div_euclid(146_097);
+   let doe = z - era * 146_097;
+   let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+   let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+   let mp = (5 * doy + 2) / 153;
+   let day = doy - (153 * mp + 2) / 5 + 1;
+   let month = if mp < 10 { mp + 3 } else { mp - 9 };
+   let year = yoe + era * 400 + i64::from(month <= 2);
+   if !(1980..=2107).contains(&year) {
+      return (0x21, 0);
+   }
+   let date = ((year - 1980) << 9) | (month << 5) | day;
+   let time = ((rest / 3600) << 11) | (((rest % 3600) / 60) << 5) | ((rest % 60) / 2);
+   (u16::try_from(date).unwrap_or(0x21), u16::try_from(time).unwrap_or(0))
+}
+
+/// An uncompressed zip of `files`, as the original saves several sounds. Sounds are already
+/// compressed, so storing them loses nothing.
+fn zip(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
+   let too_big = || "The sounds are too big to zip".to_owned();
+   let (date, time) = dos_now();
+   let mut out = Vec::new();
+   let mut central = Vec::new();
+   for (path, data) in files {
+      let offset = u32::try_from(out.len()).map_err(|_| too_big())?;
+      let size = u32::try_from(data.len()).map_err(|_| too_big())?;
+      let name_len = u16::try_from(path.len()).map_err(|_| too_big())?;
+      let crc = crc32(data);
+      let flags: u16 = if path.is_ascii() { 0 } else { 0x0800 };
+      let mut fields = Vec::with_capacity(26);
+      fields.extend_from_slice(&10u16.to_le_bytes());
+      fields.extend_from_slice(&flags.to_le_bytes());
+      fields.extend_from_slice(&0u16.to_le_bytes());
+      fields.extend_from_slice(&time.to_le_bytes());
+      fields.extend_from_slice(&date.to_le_bytes());
+      fields.extend_from_slice(&crc.to_le_bytes());
+      fields.extend_from_slice(&size.to_le_bytes());
+      fields.extend_from_slice(&size.to_le_bytes());
+      fields.extend_from_slice(&name_len.to_le_bytes());
+      fields.extend_from_slice(&0u16.to_le_bytes());
+
+      out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+      out.extend_from_slice(&fields);
+      out.extend_from_slice(path.as_bytes());
+      out.extend_from_slice(data);
+
+      central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+      central.extend_from_slice(&20u16.to_le_bytes());
+      central.extend_from_slice(&fields);
+      central.extend_from_slice(&0u16.to_le_bytes());
+      central.extend_from_slice(&0u16.to_le_bytes());
+      central.extend_from_slice(&0u16.to_le_bytes());
+      central.extend_from_slice(&0u32.to_le_bytes());
+      central.extend_from_slice(&offset.to_le_bytes());
+      central.extend_from_slice(path.as_bytes());
+   }
+   let count = u16::try_from(files.len()).map_err(|_| too_big())?;
+   let central_offset = u32::try_from(out.len()).map_err(|_| too_big())?;
+   let central_size = u32::try_from(central.len()).map_err(|_| too_big())?;
+   out.extend_from_slice(&central);
+   out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+   out.extend_from_slice(&0u16.to_le_bytes());
+   out.extend_from_slice(&0u16.to_le_bytes());
+   out.extend_from_slice(&count.to_le_bytes());
+   out.extend_from_slice(&count.to_le_bytes());
+   out.extend_from_slice(&central_size.to_le_bytes());
+   out.extend_from_slice(&central_offset.to_le_bytes());
+   out.extend_from_slice(&0u16.to_le_bytes());
+   Ok(out)
+}
+
+/// Turns the picker's save toggle on or off, when the picker is open.
+fn show_saving(on: bool) {
+   VIEW.with_borrow(|view| {
+      if let Some(picker) = view.as_ref().and_then(|view| view.picker.as_ref()) {
+         set_toggle(&picker.save, SAVE_LABEL, on);
+      }
+   });
+}
+
+/// Saves sounds to the Downloads folder: one sound as its own file, several as one zip with a
+/// folder named after `source`, as the original's Save to PC does.
+async fn save_sounds(items: Vec<Item>, source: &str) {
+   if items.is_empty() {
+      toast("Pick at least one sound to save");
+      show_saving(false);
+      return;
+   }
+   if SAVING.replace(true) {
+      toast("Already saving sounds");
+      return;
+   }
+   SAVE_CANCEL.set(false);
+   show_saving(true);
+   save_sounds_inner(&items, source).await;
+   SAVING.set(false);
+   show_saving(false);
+}
+
+async fn save_sounds_inner(items: &[Item], source: &str) {
+   if let [item] = items {
+      let result = match fetch_sound(item.id).await {
+         Ok((bytes, mime)) => {
+            let name = saved_file_name(&item.name, extension(mime), &format!("sound_{}", item.id));
+            save(name, bytes).await
+         },
+         Err(err) => Err(err),
+      };
+      match result {
+         Ok(path) => toast(&format!("Saved to {path}")),
+         Err(err) => {
+            write(Level::Warn, &format!("saving a sound failed: {err}"));
+            toast(&format!("Couldn't save: {err}"));
+         },
+      }
+      return;
+   }
+
+   toast(&format!("Downloading {} sounds", items.len()));
+   let folder = zip_part_name(source, "Server");
+   let mut used = HashSet::new();
+   let mut files = Vec::with_capacity(items.len());
+   let mut failed = 0usize;
+   for item in items {
+      if SAVE_CANCEL.get() {
+         toast("Save cancelled");
+         return;
+      }
+      match fetch_sound(item.id).await {
+         Ok((bytes, mime)) => {
+            let ext = extension(mime);
+            let base = format!("{folder}/{}", zip_part_name(&item.name, "sound"));
+            let mut path = format!("{base}.{ext}");
+            let mut n = 2;
+            while !used.insert(path.to_lowercase()) {
+               path = format!("{base} ({n}).{ext}");
+               n += 1;
+            }
+            files.push((path, bytes));
+         },
+         Err(err) => {
+            failed += 1;
+            write(Level::Warn, &format!("couldn't download sound {}: {err}", item.id));
+         },
+      }
+   }
+   if SAVE_CANCEL.get() {
+      toast("Save cancelled");
+      return;
+   }
+   if files.is_empty() {
+      toast("Couldn't save: none of the sounds could be downloaded");
+      return;
+   }
+   let saved = files.len();
+   let result = match zip(&files) {
+      Ok(bytes) => save(saved_file_name(source, "zip", "Soundboard_Sounds"), bytes).await,
+      Err(err) => Err(err),
+   };
+   match result {
+      Ok(path) if failed > 0 => {
+         toast(&format!(
+            "Zipped {saved} of {} sounds to {path}. {failed} couldn't be downloaded.",
+            items.len()
+         ));
+      },
+      Ok(path) => toast(&format!("Saved to {path}")),
+      Err(err) => {
+         write(Level::Warn, &format!("saving sounds failed: {err}"));
+         toast(&format!("Couldn't save: {err}"));
+      },
+   }
+}
+
+/// The sounds ticked in the open picker, with the picker's title.
+fn picked_sounds() -> Option<(Vec<Item>, String)> {
+   VIEW.with_borrow(|view| {
+      let picker = view.as_ref()?.picker.as_ref()?;
+      let items = picker
+         .items
+         .iter()
+         .zip(&picker.selected)
+         .filter(|(_, on)| **on)
+         .map(|(item, _)| item.clone())
+         .collect();
+      Some((items, picker.title.clone()))
+   })
 }
 
 fn sanitize_sound_name(raw: &str) -> String {
@@ -1146,6 +1416,8 @@ async fn open_picker(title: &str, items: Vec<Item>, preselect: bool) -> Result<(
    let bulk = ui(Node::create(TAG_STATIC, &Component::Row(stack(Space::Sm, Align::Center, true))))?;
    bulk.insert(&button(TAG_SELECT_ALL, "Select all")?, None);
    bulk.insert(&button(TAG_SELECT_NONE, "Select none")?, None);
+   let save_toggle = toggle(TAG_SAVE, SAVE_LABEL, SAVING.get())?;
+   bulk.insert(&save_toggle, None);
    root.insert(&bulk, None);
 
    let grid = ui(Node::create(
@@ -1220,6 +1492,8 @@ async fn open_picker(title: &str, items: Vec<Item>, preselect: bool) -> Result<(
          selected,
          toggles,
          summary,
+         save: save_toggle,
+         title: title.to_owned(),
          destination,
          server_name,
          skip: options.skip_duplicates,
@@ -1293,9 +1567,9 @@ struct SoundboardCloner;
 
 #[sunbird_sdk::plugin(
    settings: Options,
-   grants: [discord_write, http],
-   description: "Copy soundboard sounds from any server you're in, or Discord's defaults, into servers you manage, making new servers when slots run out. Right-click a server and pick Clone Sounds.",
-   version: "1.0.0",
+   grants: [discord_write, http, files],
+   description: "Copy soundboard sounds from any server you're in, or Discord's defaults, into servers you manage, making new servers when slots run out. Right-click a server and pick Clone Sounds. Sounds can also be saved to your PC.",
+   version: "1.1.0",
    author: "Cindercord",
    platform: "desktop",
 )]
@@ -1309,7 +1583,13 @@ impl Plugin for SoundboardCloner {
          },
          priority:    0,
          conditional: false,
-         children:    ["Pick Sounds", "Clone All Sounds", "Discord Defaults", "Clone Progress"]
+         children:    [
+            "Pick Sounds",
+            "Clone All Sounds",
+            "Save All Sounds",
+            "Discord Defaults",
+            "Clone Progress",
+         ]
             .into_iter()
             .map(|label| {
                Choice {
@@ -1337,6 +1617,19 @@ impl Plugin for SoundboardCloner {
       }
       let result = match child {
          Some(CHILD_PROGRESS) => open_progress(),
+         Some(CHILD_SAVE) => {
+            match guild_items(id).await {
+               Ok((_, items)) if items.is_empty() => {
+                  toast("This server has no soundboard sounds");
+                  Ok(())
+               },
+               Ok((name, items)) => {
+                  save_sounds(items, &name).await;
+                  Ok(())
+               },
+               Err(err) => Err(err),
+            }
+         },
          Some(CHILD_DEFAULTS) => {
             match default_items().await {
                Ok(items) => open_picker("Discord Defaults", items, false).await,
@@ -1370,6 +1663,16 @@ impl Plugin for SoundboardCloner {
          (TAG_EMOJIS, Event::Toggled(on)) => with_picker(|picker| picker.emojis = on),
          (TAG_OVERFLOW, Event::Toggled(on)) => with_picker(|picker| picker.overflow = on),
          (TAG_RUN, Event::Toggled(true)) => start_job().await,
+         (TAG_SAVE, Event::Toggled(true)) => {
+            if let Some((items, title)) = picked_sounds() {
+               save_sounds(items, &title).await;
+            }
+         },
+         (TAG_SAVE, Event::Toggled(false)) => {
+            if SAVING.get() {
+               SAVE_CANCEL.set(true);
+            }
+         },
          (TAG_RUN, Event::Toggled(false)) => {
             cancel_job();
             refresh();

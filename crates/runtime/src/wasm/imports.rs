@@ -51,6 +51,9 @@ use crate::{
    Decoration,
    Holding,
    IconSpec,
+   MediaItem,
+   MediaKind,
+   MediaLens,
    MenuEntry,
    MountSlot,
    PageControl,
@@ -1691,6 +1694,7 @@ pub enum Mounted {
    DoubleTap(u64),
    Page(u64),
    FolderIcon(u64),
+   MediaLens(u64),
 }
 
 impl Mounted {
@@ -1719,6 +1723,11 @@ impl Drop for Mounted {
          Self::FolderIcon(id) => {
             if let Some(platform) = crate::platform() {
                platform.unmount(id);
+            }
+         },
+         Self::MediaLens(id) => {
+            if let Some(platform) = crate::platform() {
+               platform.media_lens_removed(id);
             }
          },
       }
@@ -2517,6 +2526,65 @@ impl ui::Host for Guest {
       row: ui::Choice,
    ) -> Result<Resource<crate::wasm::actions::GifAction>, ui::UiError> {
       self.add_gif_action(tag, row)
+   }
+
+   fn add_hover_button(
+      &mut self,
+      tag: u32,
+      button: ui::HoverButton,
+   ) -> Result<Resource<crate::wasm::actions::HoverAction>, ui::UiError> {
+      self.add_hover_button(tag, button)
+   }
+
+   fn open_media(&mut self, items: Vec<ui::MediaItem>, index: u32) -> Result<(), ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let index = usize::try_from(index).map_err(|_| ui::UiError::Failed)?;
+      if index >= items.len() {
+         return Err(ui::UiError::Failed);
+      }
+      let mut media = Vec::with_capacity(items.len());
+      for item in items {
+         if !web_url(&item.url) {
+            return Err(ui::UiError::Failed);
+         }
+         if !self.plugin.permissions.image(&item.url) {
+            return Err(ui::UiError::Refused);
+         }
+         media.push(MediaItem {
+            url:    item.url,
+            kind:   match item.kind {
+               ui::MediaKind::Image => MediaKind::Image,
+               ui::MediaKind::Video => MediaKind::Video,
+            },
+            width:  item.width,
+            height: item.height,
+         });
+      }
+      platform.open_media(&media, index).map_err(refusal)
+   }
+
+   fn set_media_lens(&mut self, lens: ui::MediaLens) -> Result<Resource<Mounted>, ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let sane = |value: f32, least: f32| value.is_finite() && value >= least;
+      if !sane(lens.zoom, 1.0) || !sane(lens.zoom_speed, 0.0) || lens.size == 0 {
+         return Err(ui::UiError::Failed);
+      }
+      let id = next_id();
+      platform
+         .media_lens_added(id, MediaLens {
+            zoom:              lens.zoom,
+            size:              lens.size,
+            square:            lens.square,
+            nearest_neighbour: lens.nearest_neighbour,
+            invert_scroll:     lens.invert_scroll,
+            zoom_speed:        lens.zoom_speed,
+            save_zoom:         lens.save_zoom,
+         })
+         .map_err(refusal)?;
+      self
+         .table
+         .push(Mounted::MediaLens(id))
+         .map_err(|_| ui::UiError::Failed)
    }
 
    fn add_completions(

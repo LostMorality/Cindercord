@@ -1,22 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Equicord's context menu API (PORT-PLAN 2.1 #4). Discord's menus are React trees that plugins
-// patch by pushing Menu.MenuItem elements into a group; Phoenix has a native message menu that
-// takes rows through phoenix.ui.addMessageAction. So a "message" menu patch is run against a
-// stand-in of Discord's message menu (its groups and the ids plugins look for: copy-text, reply,
-// copy-native-link, ...) and every row it adds becomes a Phoenix message action:
-//   - at registration, the patch runs once on a sample message to learn its rows (labels);
-//   - visible(ctx) runs it again on the real message and checks the row is still there;
+// patch by pushing Menu.MenuItem elements into a group; Phoenix has native menus that take rows:
+// the message menu through phoenix.ui.addMessageAction, and the menus on a person, a channel and
+// a server through phoenix.ui.addMenuAction. So a patch is run against a stand-in of the Discord
+// menu it was written for (its groups and the ids plugins look for: copy-text, reply,
+// user-profile, mark-channel-read, privacy, ...) and every row it adds becomes a Phoenix row:
+//   - at registration, the patch runs once on a sample (message, user, channel or server) to
+//     learn its rows (labels);
+//   - visible(ctx) runs it again on the real one and checks the row is still there;
 //   - onPress(ctx) runs it again and calls that row's `action`;
 //   - rows the sample did not show (a "Remove" that only appears once something was added) go
 //     under one row named after the plugin, which runs the only one or offers a choice.
-// Submenus become Phoenix submenus. Menus other than "message" have no Phoenix surface and are
-// logged once. ContextMenuApi.openContextMenu (a menu a plugin opens itself) becomes a
-// phoenix.ui.choose list of the rows.
+// Submenus become Phoenix submenus. The navIds Discord opens on a person (user-context and the
+// profile's menus), a channel (channel-context, thread-context, gdm-context,
+// channel-category-context) and a server (guild-context, guild-header-popout) map onto those
+// three Phoenix menus; a channel's type picks which of its navIds a channel menu runs, as Discord
+// opens a different menu per type. Other menus have no Phoenix surface and are logged once.
+// ContextMenuApi.openContextMenu (a menu a plugin opens itself) becomes a phoenix.ui.choose list
+// of the rows.
 
 import { createElement } from "./react";
 import { HookHost, LABEL_MAX, claimActionLabel, fitLabel, isEl, primeAccessories, marker, markerName, resolve, shortLabel, toText, walk, warnOnce, type El } from "./render";
-import { fromContext, sampleMessage, type MessageModel } from "./message";
-import { channelOf, noteContext } from "./stores";
+import { fromContext, sampleMessage, toUser, type MessageModel } from "./message";
+import { ChannelStore, GuildStore, SelectedGuildStore, UserStore, Channel, channelOf, noteContext } from "./stores";
 import { state } from "./state";
 
 type Children = unknown[];
@@ -155,9 +161,17 @@ function rowsOf(tree: unknown, pluginName: string): Row[] {
   return rows;
 }
 
-/** Runs a menu patch on a fresh menu and returns the rows it added. Hooks run, effects don't stay. */
-function runPatch(patch: NavContextMenuPatchCallback, props: Record<string, unknown>, pluginName: string): Row[] {
-  const children = messageMenuBaseline();
+/**
+ * Runs a menu patch on a fresh copy of a menu (`baseline`) and returns the rows it added. Hooks
+ * run, effects don't stay.
+ */
+function runPatch(
+  patch: NavContextMenuPatchCallback,
+  props: Record<string, unknown>,
+  pluginName: string,
+  baseline: () => Children = messageMenuBaseline,
+): Row[] {
+  const children = baseline();
   const host = new HookHost(() => {});
   try {
     host.render(() =>
@@ -167,7 +181,7 @@ function runPatch(patch: NavContextMenuPatchCallback, props: Record<string, unkn
       }),
     );
   } catch (e) {
-    warnOnce(`${pluginName}: a message menu patch failed`, e);
+    warnOnce(`${pluginName}: a ${String(props.navId ?? "message")} menu patch failed`, e);
     return [];
   } finally {
     host.dispose();
@@ -213,9 +227,9 @@ function findRow(rows: Row[], path: string[]): Row | undefined {
   return hit;
 }
 
-function press(row: Row | undefined, pluginName: string) {
+function press(row: Row | undefined, pluginName: string, missing = "That option is not available for this message") {
   if (!row?.action) {
-    phoenix.ui.toast("That option is not available for this message");
+    phoenix.ui.toast(missing);
     return;
   }
   try {
@@ -228,48 +242,87 @@ function press(row: Row | undefined, pluginName: string) {
   }
 }
 
-/** Registers a "message" menu patch as Phoenix message actions. Returns the remover. */
-export function addMessageMenuPatch(patch: NavContextMenuPatchCallback, pluginName: string): () => void {
-  const rowsFor = (ctx: Phoenix.MessageContext) => runPatch(patch, menuProps(ctxMessage(ctx)), pluginName);
-  const probe = runPatch(patch, menuProps(sampleMessage(state.selectedChannelId ?? "0")), pluginName);
+/** A Phoenix menu row as both addMessageAction and addMenuAction take it, for context `C`. */
+interface RowOptions<C> {
+  label: string;
+  danger?: boolean;
+  visible?(ctx: C): boolean;
+  onPress?(ctx: C): void;
+  children?: { label: string; danger?: boolean; onPress(ctx: C): void }[];
+  relabel?(ctx: C): (string | { label: string; danger?: boolean })[];
+}
+
+interface Surface<C> {
+  pluginName: string;
+  /** The rows the sample showed, registered by label. */
+  probe: Row[];
+  /** The rows the patch adds for the real thing the menu is on. */
+  rowsFor(ctx: C): Row[];
+  add(options: RowOptions<C>): () => void;
+  /** Whether a row's label is still free (false: another surface of the plugin shows it). */
+  claim(label: string): boolean;
+  /** Runs before a press. */
+  before?(ctx: C): void;
+  /** Ask the rows for submenu labels as the submenu opens (addMenuAction only). */
+  relabel: boolean;
+  missing: string;
+}
+
+/** Turns the rows of a patch into Phoenix rows on one surface. Returns the remover. */
+function registerRows<C>(s: Surface<C>): () => void {
   const removers: Array<() => void> = [];
   const seen = new Set<string>();
-  for (const row of probe) {
+  const run = (ctx: C, path: string[]) => {
+    s.before?.(ctx);
+    press(findRow(s.rowsFor(ctx), path), s.pluginName, s.missing);
+  };
+  for (const row of s.probe) {
     if (seen.has(row.key)) continue;
     seen.add(row.key);
-    if (!claimActionLabel(pluginName, row.label)) continue;
+    if (!s.claim(row.label)) continue;
     const key = row.key;
-    const options: Parameters<Phoenix.Ui["addMessageAction"]>[0] = {
+    const options: RowOptions<C> = {
       label: row.label,
       danger: row.danger,
-      visible: (ctx) => !!findRow(rowsFor(ctx), [key]),
+      visible: (ctx) => !!findRow(s.rowsFor(ctx), [key]),
     };
     if (row.sub.length) {
-      options.children = row.sub.map((child) => ({
+      const subs = row.sub;
+      options.children = subs.map((child) => ({
         label: child.label,
         danger: child.danger,
-        onPress: (ctx: Phoenix.MessageContext) => (primeAccessories(ctx), press(findRow(rowsFor(ctx), [key, child.key]), pluginName)),
+        onPress: (ctx: C) => run(ctx, [key, child.key]),
       }));
+      // A checkbox row inside says what pressing it does for this one ("Turn off ...").
+      if (s.relabel) {
+        options.relabel = (ctx) => {
+          const now = findRow(s.rowsFor(ctx), [key])?.sub ?? [];
+          return subs.map((child) => {
+            const hit = now.find((r) => r.key === child.key) ?? child;
+            return { label: hit.label, danger: hit.danger };
+          });
+        };
+      }
     } else {
-      options.onPress = (ctx) => (primeAccessories(ctx), press(findRow(rowsFor(ctx), [key]), pluginName));
+      options.onPress = (ctx) => run(ctx, [key]);
     }
-    removers.push(phoenix.ui.addMessageAction(options));
+    removers.push(s.add(options));
   }
   // Rows the sample did not show (all of them, when the patch looks for something the sample
   // lacks): one row named after the plugin, shown where the patch adds such rows, that runs the
   // only one or offers a choice.
-  const unseen = (ctx: Phoenix.MessageContext) => rowsFor(ctx).filter((r) => !seen.has(r.key));
+  const unseen = (ctx: C) => s.rowsFor(ctx).filter((r) => !seen.has(r.key));
   removers.push(
-    phoenix.ui.addMessageAction({
-      label: shortLabel(pluginName, pluginName),
+    s.add({
+      label: shortLabel(s.pluginName, s.pluginName),
       visible: (ctx) => unseen(ctx).length > 0,
       onPress: (ctx) => {
-        primeAccessories(ctx);
+        s.before?.(ctx);
         const rows = unseen(ctx).filter((r) => r.action);
-        if (rows.length === 1) return press(rows[0], pluginName);
-        if (!rows.length) return press(undefined, pluginName);
-        void phoenix.ui.choose({ title: pluginName, options: rows.map((r) => r.label) }).then((i) => {
-          if (i >= 0) press(rows[i], pluginName);
+        if (rows.length === 1) return press(rows[0], s.pluginName, s.missing);
+        if (!rows.length) return press(undefined, s.pluginName, s.missing);
+        void phoenix.ui.choose({ title: s.pluginName, options: rows.map((r) => r.label) }).then((i) => {
+          if (i >= 0) press(rows[i], s.pluginName, s.missing);
         });
       },
     }),
@@ -283,41 +336,356 @@ export function addMessageMenuPatch(patch: NavContextMenuPatchCallback, pluginNa
   };
 }
 
-// addContextMenuPatch keeps Equicord's registry; the runtime turns "message" patches into rows.
+/** Registers a "message" menu patch as Phoenix message actions. Returns the remover. */
+export function addMessageMenuPatch(patch: NavContextMenuPatchCallback, pluginName: string): () => void {
+  return registerRows<Phoenix.MessageContext>({
+    pluginName,
+    probe: runPatch(patch, menuProps(sampleMessage(state.selectedChannelId ?? "0")), pluginName),
+    rowsFor: (ctx) => runPatch(patch, menuProps(ctxMessage(ctx)), pluginName),
+    add: (options) => phoenix.ui.addMessageAction(options as Parameters<Phoenix.Ui["addMessageAction"]>[0]),
+    claim: (label) => claimActionLabel(pluginName, label),
+    before: primeAccessories,
+    relabel: false,
+    missing: "That option is not available for this message",
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// The menus on a person, a channel and a server -> phoenix.ui.addMenuAction
+
+type Target = "user" | "channel" | "guild";
+
+/** Discord's navIds for the menus Phoenix has a row list for, by the Phoenix menu they map to. */
+const NAV_TARGETS: Record<string, Target> = {
+  "user-context": "user",
+  "user-profile-actions": "user",
+  "user-profile-overflow-menu": "user",
+  "channel-context": "channel",
+  "thread-context": "channel",
+  "gdm-context": "channel",
+  "channel-category-context": "channel",
+  "guild-context": "guild",
+  "guild-header-popout": "guild",
+};
+
+// The menu a person or server row runs when the patch was registered for several: the right
+// click menu first, the profile's or the server header's when that is all it has.
+const USER_NAVS = ["user-context", "user-profile-actions", "user-profile-overflow-menu"];
+const GUILD_NAVS = ["guild-context", "guild-header-popout"];
+
+const SAMPLE_USER = "1000000000000000002";
+const SAMPLE_CHANNEL = "1000000000000000003";
+const SAMPLE_GUILD = "1000000000000000004";
+
+/** The menu Discord opens on a channel of this type, or null for a DM (that one is the person's). */
+function channelNav(type: number | undefined): string | null {
+  switch (type) {
+    case 1:
+      return null;
+    case 3:
+      return "gdm-context";
+    case 4:
+      return "channel-category-context";
+    case 10:
+    case 11:
+    case 12:
+      return "thread-context";
+    default:
+      return "channel-context";
+  }
+}
+
+function channelTypeOf(navId: string): number {
+  return navId === "gdm-context" ? 3 : navId === "channel-category-context" ? 4 : navId === "thread-context" ? 11 : 0;
+}
+
+function guildOf(id: string): Record<string, unknown> & { id: string } {
+  return (GuildStore.getGuild(id) as (Record<string, unknown> & { id: string }) | undefined) ?? { id, name: "", ownerId: "", owner_id: "" };
+}
+
+const group = (...items: El[]) => createElement(Menu.MenuGroup, null, ...items) as El;
+
+/** Discord's menu on a person, as far as plugins look into it. */
+function userMenuBaseline(userId: string): Children {
+  return [
+    group(
+      baseItem("user-profile", "Profile"),
+      baseItem("mention", "Mention"),
+      baseItem("message-user", "Message"),
+      baseItem("call", "Call"),
+      baseItem("note", "Add Note"),
+      baseItem("close-dm", "Close DM"),
+    ),
+    group(baseItem("invite-to-server", "Invite to Server"), baseItem("remove-friend", "Remove Friend"), baseItem("block", "Block")),
+    group(baseItem("roles", "Roles")),
+    group(baseItem(`devmode-copy-id-${userId}`, "Copy User ID")),
+  ];
+}
+
+/** Discord's menu on a channel (a thread, a group DM, a category), as far as plugins look into it. */
+function channelMenuBaseline(navId: string, channelId: string): Children {
+  const last =
+    navId === "gdm-context"
+      ? group(baseItem("change-icon", "Change Icon"), baseItem("leave-channel", "Leave Group"))
+      : group(baseItem("edit-channel", "Edit Channel"), baseItem("delete-channel", "Delete Channel"));
+  return [
+    group(baseItem("mark-channel-read", "Mark As Read")),
+    group(baseItem("favorite", "Favorite"), baseItem("channel-copy-link", "Copy Link")),
+    group(baseItem("mute-channel", "Mute Channel"), baseItem("channel-notifications", "Notification Settings")),
+    last,
+    group(baseItem(`devmode-copy-id-${channelId}`, "Copy Channel ID")),
+  ];
+}
+
+/** Discord's menu on a server (and the server header's), as far as plugins look into it. */
+function guildMenuBaseline(guildId: string): Children {
+  return [
+    group(baseItem("mark-guild-read", "Mark As Read")),
+    group(baseItem("invite-people", "Invite People")),
+    group(baseItem("mute-guild", "Mute Server"), baseItem("guild-notifications", "Notification Settings"), baseItem("hide-muted-channels", "Hide Muted Channels")),
+    group(baseItem("privacy", "Privacy Settings"), baseItem("guild-settings", "Server Settings")),
+    group(baseItem("leave-guild", "Leave Server")),
+    group(baseItem(`devmode-copy-id-${guildId}`, "Copy Server ID")),
+  ];
+}
+
+/** What one target menu row needs: which navId fits an id, and that menu's props and baseline. */
+interface TargetMenu {
+  /** The navId this patch runs for the thing `id` is, or null when it has none for it. */
+  navFor(id: string): string | null;
+  /** `guildId` is the menu's own, for a channel the cache hasn't seen. */
+  props(navId: string, id: string, guildId?: string): Record<string, unknown>;
+  baseline(navId: string, id: string): Children;
+  /** The id the registration probe runs on, for `navId`. */
+  sample(navId: string): string;
+}
+
+function targetMenu(target: Target, navIds: Set<string>): TargetMenu {
+  const firstOf = (order: string[]) => order.find((n) => navIds.has(n)) ?? null;
+  const common = (navId: string) => ({ navId, target: null, onClose() {}, onSelect: undefined });
+  if (target === "user") {
+    return {
+      navFor: () => firstOf(USER_NAVS),
+      props: (navId, id) => {
+        const user = toUser(UserStore.getUser(id) ?? { id, username: id === SAMPLE_USER ? "user" : "" })!;
+        const guildId = SelectedGuildStore.getGuildId() ?? undefined;
+        // A DM's menu has the DM as its channel; in a server, the open channel.
+        const dmId = guildId ? undefined : ChannelStore.getDMFromUserId(id);
+        const channel = dmId ? channelOf(dmId) : state.selectedChannelId ? channelOf(state.selectedChannelId, guildId) : undefined;
+        return { ...common(navId), user, guildId, channel, channelId: channel?.id, userId: id };
+      },
+      baseline: (_navId, id) => userMenuBaseline(id),
+      sample: () => SAMPLE_USER,
+    };
+  }
+  if (target === "guild") {
+    return {
+      navFor: () => firstOf(GUILD_NAVS),
+      props: (navId, id) => ({ ...common(navId), guild: guildOf(id), guildId: id }),
+      baseline: (_navId, id) => guildMenuBaseline(id),
+      sample: () => state.selectedGuildId ?? SAMPLE_GUILD,
+    };
+  }
+  const samples = new Map<string, Channel>();
+  const channelFor = (navId: string, id: string, guildId?: string): Channel => {
+    if (id !== SAMPLE_CHANNEL) return channelOf(id, guildId);
+    let c = samples.get(navId);
+    if (!c) {
+      c = new Channel(SAMPLE_CHANNEL);
+      c.type = channelTypeOf(navId);
+      c.name = "general";
+      if (c.type !== 3) c.guild_id = state.selectedGuildId ?? SAMPLE_GUILD;
+      samples.set(navId, c);
+    }
+    return c;
+  };
+  return {
+    navFor: (id) => {
+      const nav = channelNav(channelOf(id).type);
+      return nav && navIds.has(nav) ? nav : null;
+    },
+    props: (navId, id, hint) => {
+      const channel = channelFor(navId, id, hint);
+      const guildId = typeof channel.guild_id === "string" ? channel.guild_id : undefined;
+      return { ...common(navId), channel, channelId: channel.id, guild: guildId ? guildOf(guildId) : undefined, guildId };
+    },
+    baseline: (navId, id) => channelMenuBaseline(navId, id),
+    sample: () => SAMPLE_CHANNEL,
+  };
+}
+
+/** Registers a patch for the navIds of one target menu as Phoenix menu rows. Returns the remover. */
+function addTargetMenuPatch(patch: NavContextMenuPatchCallback, target: Target, navIds: Set<string>, pluginName: string): () => void {
+  const add = phoenix.ui.addMenuAction;
+  if (typeof add !== "function") {
+    warnOnce("menus on people, channels and servers need a newer Phoenix");
+    return () => {};
+  }
+  const menu = targetMenu(target, navIds);
+  const rowsOn = (navId: string, id: string, guildId?: string) =>
+    runPatch(patch, menu.props(navId, id, guildId), pluginName, () => menu.baseline(navId, id));
+  // The sample runs every navId the patch was registered for, so a row only one of them shows
+  // (a group DM's) still gets its own row.
+  const probe: Row[] = [];
+  for (const navId of navIds) {
+    for (const row of rowsOn(navId, menu.sample(navId))) if (!probe.some((r) => r.key === row.key)) probe.push(row);
+  }
+  const labels = new Set<string>();
+  return registerRows<Phoenix.MenuContext>({
+    pluginName,
+    probe,
+    rowsFor: (ctx) => {
+      noteContext({ currentUserId: ctx.currentUserId });
+      const navId = menu.navFor(ctx.id);
+      return navId ? rowsOn(navId, ctx.id, ctx.guildId) : [];
+    },
+    add: (options) => add({ target, ...options } as Parameters<NonNullable<Phoenix.Ui["addMenuAction"]>>[0]),
+    claim: (label) => {
+      const key = label.trim().toLowerCase();
+      if (labels.has(key)) return false;
+      labels.add(key);
+      return true;
+    },
+    relabel: true,
+    missing: target === "user" ? "That option is not available for this person" : `That option is not available for this ${target === "guild" ? "server" : "channel"}`,
+  });
+}
+
+// addContextMenuPatch keeps Equicord's registry; "message" patches become message rows, and the
+// navIds in NAV_TARGETS rows of the menu they map to. One patch registered for several navIds of
+// one menu (user-context and user-profile-actions, channel-context and gdm-context) is one set of
+// rows that runs the navId fitting what the menu was opened on.
 const patches = new Map<string, Set<NavContextMenuPatchCallback>>();
 const live = new Map<NavContextMenuPatchCallback, () => void>();
+interface TargetGroup {
+  navIds: Set<string>;
+  owner: string;
+  remove?: () => void;
+}
+const targetGroups = new Map<NavContextMenuPatchCallback, Map<Target, TargetGroup>>();
 let ownerName = "Plugin";
 
 export function setMenuOwner(name: string) {
   ownerName = name || ownerName;
 }
 
+// A profile's menus and the server header's are their own menus on Discord but the same Phoenix
+// menu as the right click one, so a plugin patching both (with a patch each) would show its rows
+// twice: the patch for the right click menu wins there.
+const SECONDARY_NAVS = new Set(["user-profile-actions", "user-profile-overflow-menu", "guild-header-popout"]);
+const isPrimary = (g: TargetGroup) => [...g.navIds].some((n) => !SECONDARY_NAVS.has(n));
+
+/** Whether another patch of the same plugin covers `target`'s right click menu, which `g` doesn't. */
+function shadowed(patch: NavContextMenuPatchCallback, target: Target, g: TargetGroup): boolean {
+  if (isPrimary(g)) return false;
+  for (const [other, byTarget] of targetGroups) {
+    const o = other !== patch ? byTarget.get(target) : undefined;
+    if (o && o.owner === g.owner && isPrimary(o)) return true;
+  }
+  return false;
+}
+
+/** The same plugin's patches on `target` that only cover secondary navIds. */
+function secondaries(patch: NavContextMenuPatchCallback, target: Target, owner: string): NavContextMenuPatchCallback[] {
+  const out: NavContextMenuPatchCallback[] = [];
+  for (const [other, byTarget] of targetGroups) {
+    const o = other !== patch ? byTarget.get(target) : undefined;
+    if (o && o.owner === owner && !isPrimary(o)) out.push(other);
+  }
+  return out;
+}
+
+/** Registers the patch's rows on `target` again, for the navIds it now has there. */
+function syncTarget(patch: NavContextMenuPatchCallback, target: Target, cascade = true) {
+  const byTarget = targetGroups.get(patch);
+  const g = byTarget?.get(target);
+  if (!byTarget || !g) return;
+  try {
+    g.remove?.();
+  } catch { /* already gone */ }
+  g.remove = undefined;
+  // This one taking or giving up the right click menu changes whether the plugin's profile or
+  // header patches show.
+  const others = cascade ? secondaries(patch, target, g.owner) : [];
+  if (!g.navIds.size) {
+    byTarget.delete(target);
+    if (!byTarget.size) targetGroups.delete(patch);
+    for (const o of others) syncTarget(o, target, false);
+    return;
+  }
+  for (const o of others) syncTarget(o, target, false);
+  if (shadowed(patch, target, g)) return;
+  try {
+    g.remove = addTargetMenuPatch(patch, target, g.navIds, g.owner);
+  } catch (e) {
+    phoenix.log.error(`[${g.owner}] ${target} menu patch failed to register:`, String(e));
+  }
+}
+
 export function addContextMenuPatch(navId: string | string[], patch: NavContextMenuPatchCallback) {
+  const touched = new Set<Target>();
   for (const id of Array.isArray(navId) ? navId : [navId]) {
     let set = patches.get(id);
     if (!set) patches.set(id, (set = new Set()));
     if (set.has(patch)) continue;
     set.add(patch);
+    const target = NAV_TARGETS[id];
     if (id === "message") {
       try {
         live.set(patch, addMessageMenuPatch(patch, ownerName));
       } catch (e) {
         phoenix.log.error(`[${ownerName}] message menu patch failed to register:`, String(e));
       }
+    } else if (target) {
+      let byTarget = targetGroups.get(patch);
+      if (!byTarget) targetGroups.set(patch, (byTarget = new Map()));
+      let g = byTarget.get(target);
+      if (!g) byTarget.set(target, (g = { navIds: new Set(), owner: ownerName }));
+      g.navIds.add(id);
+      touched.add(target);
     } else {
-      warnOnce(`the "${id}" menu has no Phoenix equivalent; only the message menu is supported`);
+      warnOnce(`the "${id}" menu has no Phoenix equivalent; only the message, person, channel and server menus are`);
     }
   }
+  for (const target of touched) queueSync(patch, target);
+}
+
+// A plugin's contextMenus add one navId at a time; its rows on a menu register once, after the
+// last of them.
+const pendingSyncs = new Map<NavContextMenuPatchCallback, Set<Target>>();
+let syncQueued = false;
+function queueSync(patch: NavContextMenuPatchCallback, target: Target) {
+  let set = pendingSyncs.get(patch);
+  if (!set) pendingSyncs.set(patch, (set = new Set()));
+  set.add(target);
+  if (syncQueued) return;
+  syncQueued = true;
+  void Promise.resolve().then(() => {
+    syncQueued = false;
+    const due = [...pendingSyncs];
+    pendingSyncs.clear();
+    for (const [p, targets] of due) for (const t of targets) syncTarget(p, t);
+  });
 }
 
 export function removeContextMenuPatch(navId: string | string[], patch: NavContextMenuPatchCallback): boolean {
   let removed = false;
+  const touched = new Set<Target>();
   for (const id of Array.isArray(navId) ? navId : [navId]) {
     removed = patches.get(id)?.delete(patch) || removed;
+    const target = NAV_TARGETS[id];
     if (id === "message") {
       live.get(patch)?.();
       live.delete(patch);
+    } else if (target) {
+      const g = targetGroups.get(patch)?.get(target);
+      if (g?.navIds.delete(id)) touched.add(target);
     }
+  }
+  // Removing is at once: a plugin being stopped must not leave rows behind.
+  for (const target of touched) {
+    pendingSyncs.get(patch)?.delete(target);
+    syncTarget(patch, target);
   }
   return removed;
 }

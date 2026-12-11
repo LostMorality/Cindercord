@@ -7,9 +7,20 @@
 //! put that picture in, so the parsed wallpaper says what the theme wants and
 //! the host decides whether it can show it.
 
-use std::collections::BTreeMap;
+use std::{
+   collections::BTreeMap,
+   sync::Arc,
+};
 
-use crate::color::parse_number;
+use crate::{
+   color::parse_number,
+   images::{
+      DataImage,
+      ImageTable,
+      ThemeImage,
+      first_image,
+   },
+};
 
 /// The longest wallpaper URL kept, so a `data:` blob or junk never travels.
 const MAX_URL_LEN: usize = 2048;
@@ -49,8 +60,11 @@ pub enum WallpaperSize {
 /// A theme's window wallpaper.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Wallpaper {
-   /// An `https` URL; other schemes are never kept.
+   /// An `https` URL; other schemes are never kept. Empty when the picture
+   /// came inline as [`Wallpaper::data`].
    pub url:      String,
+   /// The picture's bytes when the theme inlined it as a `data:` URI.
+   pub data:     Option<Arc<DataImage>>,
    pub filter:   WallpaperFilter,
    pub size:     WallpaperSize,
    /// Which point of the picture stays in view when it is cropped, each axis
@@ -207,7 +221,25 @@ pub fn parse_position(value: &str) -> [f32; 2] {
 /// `https` picture.
 #[must_use]
 pub fn parse_wallpaper(vars: &BTreeMap<String, String>) -> Option<Wallpaper> {
-   let url = https_url(first(vars, &["--background-image", "--app-background-image"])?)?;
+   parse_wallpaper_with(vars, &ImageTable::new())
+}
+
+/// [`parse_wallpaper`] that also takes an inlined picture from `images`, and
+/// system24's `--background-image: on` switch with its
+/// `--background-image-url`.
+#[must_use]
+pub fn parse_wallpaper_with(vars: &BTreeMap<String, String>, images: &ImageTable) -> Option<Wallpaper> {
+   let value = first(vars, &["--background-image", "--app-background-image"])?;
+   let value = if value.trim().eq_ignore_ascii_case("on") {
+      first(vars, &["--background-image-url"])?
+   } else {
+      value
+   };
+   let (url, data) = match first_image(value, images)? {
+      ThemeImage::Url(url) => (https_url(&format!("url({url})"))?, None),
+      ThemeImage::Data(image) if image.kind.is_image() => (String::new(), Some(image)),
+      ThemeImage::Data(_) => return None,
+   };
    let filter = first(vars, &["--background-filter"]).map_or_else(WallpaperFilter::default, parse_filter);
    let size = match first(vars, &["--background-size"]).map(str::trim) {
       Some(size) if size.eq_ignore_ascii_case("contain") => WallpaperSize::Contain,
@@ -216,6 +248,7 @@ pub fn parse_wallpaper(vars: &BTreeMap<String, String>) -> Option<Wallpaper> {
    let position = first(vars, &["--background-position"]).map_or([0.5, 0.5], parse_position);
    Some(Wallpaper {
       url,
+      data,
       filter,
       size,
       position,
@@ -277,7 +310,7 @@ pub fn parse_families(value: &str) -> Vec<String> {
 #[must_use]
 pub fn parse_fonts(vars: &BTreeMap<String, String>) -> ThemeFonts {
    ThemeFonts {
-      main: first(vars, &["--main-font", "--font-primary"]).map_or_else(Vec::new, parse_families),
+      main: first(vars, &["--main-font", "--font", "--font-primary"]).map_or_else(Vec::new, parse_families),
       code: first(vars, &["--code-font", "--font-code"]).map_or_else(Vec::new, parse_families),
    }
 }

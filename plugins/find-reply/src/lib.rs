@@ -22,11 +22,15 @@ use sunbird::plugin::{
       Action,
       Choice,
       Decorator,
+      HoverAction,
+      HoverButton,
       MessageAction,
       Piece,
       Rendered,
+      add_hover_button,
       add_message_action,
       decorate,
+      open_url,
       toast,
    },
 };
@@ -60,6 +64,7 @@ struct Options {
 enum Hook {
    Find,
    Results,
+   Jump,
 }
 
 /// A message the search looked at, as the client cached it.
@@ -79,6 +84,7 @@ struct Shown {
 #[derive(Default)]
 struct State {
    action:    Option<Action>,
+   jump:      Option<HoverAction>,
    decorator: Option<Decorator>,
    markup:    bool,
    shown:     VecDeque<Shown>,
@@ -127,12 +133,13 @@ fn cached(json: &Value) -> Option<Cached> {
    })
 }
 
-/// The channel's cached messages after `after`, oldest first: what the client has loaded,
-/// like Discord's own message store that Equicord's version searches.
+/// The channel's cached messages after `after`, oldest first: what the client
+/// has loaded, like Discord's own message store that Equicord's version
+/// searches.
 async fn later_messages(channel: u64, after: u64) -> Result<Vec<Cached>, String> {
    let rows = sql(
-      "SELECT CAST(v AS TEXT) FROM messages \
-       WHERE CAST(json_extract(CAST(v AS TEXT), '$.channel_id') AS TEXT) = ?"
+      "SELECT CAST(v AS TEXT) FROM messages WHERE CAST(json_extract(CAST(v AS TEXT), \
+       '$.channel_id') AS TEXT) = ?"
          .to_owned(),
       vec![channel.to_string()],
    )
@@ -196,12 +203,13 @@ fn find_replies(
       .collect()
 }
 
-/// The author's own messages up to and including `target`, which later replies can point at.
+/// The author's own messages up to and including `target`, which later replies
+/// can point at.
 async fn earlier_by_author(channel: u64, target: u64, author: u64) -> HashSet<u64> {
    let rows = sql(
-      "SELECT CAST(v AS TEXT) FROM messages \
-       WHERE CAST(json_extract(CAST(v AS TEXT), '$.channel_id') AS TEXT) = ? \
-       AND CAST(json_extract(CAST(v AS TEXT), '$.author.id') AS TEXT) = ?"
+      "SELECT CAST(v AS TEXT) FROM messages WHERE CAST(json_extract(CAST(v AS TEXT), \
+       '$.channel_id') AS TEXT) = ? AND CAST(json_extract(CAST(v AS TEXT), '$.author.id') AS \
+       TEXT) = ?"
          .to_owned(),
       vec![channel.to_string(), author.to_string()],
    )
@@ -234,12 +242,67 @@ fn links(guild: Option<u64>, channel: u64, replies: &[u64]) -> String {
    };
    let mut text = head;
    for reply in replies.iter().take(MAX_LINKS) {
-      text.push_str(&format!(" https://discord.com/channels/{guild}/{channel}/{reply}"));
+      text.push_str(&format!(
+         " https://discord.com/channels/{guild}/{channel}/{reply}"
+      ));
    }
    if replies.len() > MAX_LINKS {
       text.push_str(&format!(" and {} more", replies.len() - MAX_LINKS));
    }
    text
+}
+
+/// The replies to `message` the search finds, with where they are, or `None`
+/// after telling the user why there are none to read.
+async fn search(message: &Message) -> Option<(Option<u64>, u64, u64, Vec<u64>)> {
+   let (Some(id), Some(channel)) = (message.id(), message.channel()) else {
+      toast("Couldn't find a reply.");
+      return None;
+   };
+   let guild = message.guild();
+   let author = message.author().and_then(|author| author.id());
+   let options = Options::load();
+   let messages = match later_messages(channel, id).await {
+      Ok(messages) => messages,
+      Err(err) => {
+         write(Level::Warn, &format!("reading cached messages: {err}"));
+         toast("Couldn't read messages.");
+         return None;
+      },
+   };
+   let earlier = match author {
+      Some(author) if options.include_author => earlier_by_author(channel, id, author).await,
+      _ => HashSet::from([id]),
+   };
+   let replies = find_replies(id, author, &earlier, &messages, &options);
+   Some((guild, channel, id, replies))
+}
+
+/// Opens the earliest reply, like Equicord's Jump to Reply, and lists the rest
+/// under the message.
+async fn jump(message: &Message) {
+   let Some((guild, channel, id, replies)) = search(message).await else {
+      return;
+   };
+   let Some(&first) = replies.first() else {
+      STATE.with_borrow_mut(|state| state.show(id, None));
+      toast("Couldn't find a reply.");
+      return;
+   };
+   let place = guild.map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
+   if let Err(err) = open_url(&format!("discord://-/channels/{place}/{channel}/{first}")) {
+      write(Level::Warn, &format!("opening reply: {}", err.name()));
+      toast("Failed to jump to the reply.");
+      return;
+   }
+   if replies.len() > 1 {
+      let text = links(guild, channel, &replies);
+      STATE.with_borrow_mut(|state| state.show(id, Some(text)));
+      toast(&format!(
+         "Jumped to the first of {} replies, the links under the message go to each.",
+         replies.len()
+      ));
+   }
 }
 
 struct FindReply;
@@ -254,19 +317,22 @@ struct FindReply;
 )]
 impl Plugin for FindReply {
    async fn init() -> Result<(), String> {
-      let (decorator, markup) =
-         match decorate(Hook::Results.into(), Decoration::MessageContentMarkup.name(), 0) {
-            Ok(decorator) => (decorator, true),
-            Err(err) => {
-               write(
-                  Level::Info,
-                  &format!("no markup line, links show as text: {}", err.name()),
-               );
-               let decorator = decorate(Hook::Results.into(), Decoration::MessageContent.name(), 0)
-                  .map_err(|err| format!("no line under messages: {}", err.name()))?;
-               (decorator, false)
-            },
-         };
+      let (decorator, markup) = match decorate(
+         Hook::Results.into(),
+         Decoration::MessageContentMarkup.name(),
+         0,
+      ) {
+         Ok(decorator) => (decorator, true),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("no markup line, links show as text: {}", err.name()),
+            );
+            let decorator = decorate(Hook::Results.into(), Decoration::MessageContent.name(), 0)
+               .map_err(|err| format!("no line under messages: {}", err.name()))?;
+            (decorator, false)
+         },
+      };
       let action = add_message_action(Hook::Find.into(), &MessageAction {
          row:         Choice {
             label:  "Find Reply".to_owned(),
@@ -278,35 +344,38 @@ impl Plugin for FindReply {
          children:    Vec::new(),
       })
       .map_err(|err| format!("no message action: {}", err.name()))?;
+      let jump = match add_hover_button(Hook::Jump.into(), &HoverButton {
+         row:         Choice {
+            label:  "Jump to Reply".to_owned(),
+            icon:   Some(Icon::Svg(ICON.to_owned())),
+            danger: false,
+         },
+         priority:    0,
+         conditional: false,
+      }) {
+         Ok(jump) => Some(jump),
+         Err(err) => {
+            write(Level::Info, &format!("no hover bar button: {}", err.name()));
+            None
+         },
+      };
       STATE.with_borrow_mut(|state| {
          state.action = Some(action);
+         state.jump = jump;
          state.decorator = Some(decorator);
          state.markup = markup;
       });
       Ok(())
    }
 
-   async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
-      let (Some(id), Some(channel)) = (message.id(), message.channel()) else {
-         toast("Couldn't find a reply.");
+   async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
+      if tag == Hook::Jump {
+         jump(message).await;
+         return;
+      }
+      let Some((guild, channel, id, replies)) = search(message).await else {
          return;
       };
-      let guild = message.guild();
-      let author = message.author().and_then(|author| author.id());
-      let options = Options::load();
-      let messages = match later_messages(channel, id).await {
-         Ok(messages) => messages,
-         Err(err) => {
-            write(Level::Warn, &format!("reading cached messages: {err}"));
-            toast("Couldn't read messages.");
-            return;
-         },
-      };
-      let earlier = match author {
-         Some(author) if options.include_author => earlier_by_author(channel, id, author).await,
-         _ => HashSet::from([id]),
-      };
-      let replies = find_replies(id, author, &earlier, &messages, &options);
       if replies.is_empty() {
          STATE.with_borrow_mut(|state| state.show(id, None));
          toast("Couldn't find a reply.");

@@ -11,6 +11,7 @@ use std::{
       Arc,
       Mutex,
       PoisonError,
+      Once,
       atomic::{
          AtomicBool,
          AtomicU64,
@@ -41,6 +42,10 @@ use phoenix_themes::{
    ParamKind,
    Picked,
    ThemeSpec,
+   equicord::{
+      self,
+      Activation,
+   },
    import::{
       self,
       MAX_THEME_BYTES,
@@ -49,6 +54,7 @@ use phoenix_themes::{
       parse_hex,
       to_hex,
    },
+   imports,
    read_contained_theme,
 };
 use serde_json::Value;
@@ -109,6 +115,7 @@ fn report(result: Result<String, String>) {
 pub(super) fn toggle(file: String, on: bool) {
    std::thread::spawn(move || {
       let result = if on {
+         fetch_missing_imports(&file);
          looks::apply_file(Owner::Settings, &file).map(|()| format!("Theme {file} on"))
       } else if looks::active_file().as_deref() == Some(file.as_str()) {
          looks::clear_theme();
@@ -180,9 +187,103 @@ pub(super) fn delete(file: String) {
 /// Checks `bytes` imported as `name` and saves them into the themes folder.
 fn save(name: &str, bytes: &[u8]) -> Result<String, String> {
    let theme = import::prepare(name, bytes).map_err(|err| format!("Not imported: {err}"))?;
-   let replaced = import::save(&looks::themes_dir(), &theme).map_err(|err| err.to_string())?;
+   let dir = looks::themes_dir();
+   let replaced = import::save(&dir, &theme).map_err(|err| err.to_string())?;
    let verb = if replaced { "Updated" } else { "Imported" };
-   Ok(format!("{verb} {}", theme.file))
+   let base = name.starts_with("https://").then_some(name);
+   let fetched = std::str::from_utf8(bytes).map_or_else(
+      |_| imports::FetchReport::default(),
+      |text| imports::fetch_imports(text, base, &dir.join(imports::CACHE_DIR), true, &fetch_bytes),
+   );
+   Ok(match fetched.failed.len() {
+      0 => format!("{verb} {}", theme.file),
+      n => format!("{verb} {}, but {n} of its @imports didn't download", theme.file),
+   })
+}
+
+/// Fetches the theme files `file` pulls in with `@import` that aren't cached
+/// yet, so the theme shows whole when it's turned on.
+fn fetch_missing_imports(file: &str) {
+   let dir = looks::themes_dir();
+   if let Ok(text) = phoenix_themes::read_contained_raw(&dir, file) {
+      imports::fetch_imports(&text, None, &dir.join(imports::CACHE_DIR), false, &fetch_bytes);
+   }
+}
+
+/// GETs `url` over HTTPS without Discord's session; anything but a 2xx is
+/// an error.
+fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
+   if !url.starts_with("https://") {
+      return Err("links must start with https://".to_owned());
+   }
+   let request = Request {
+      url:              url.to_owned(),
+      method:           "GET".to_owned(),
+      headers:          Vec::new(),
+      body:             None,
+      follow_redirects: false,
+   };
+   let response =
+      fetch::send_within(request, |next| next.starts_with("https://")).map_err(|err| err.to_string())?;
+   if !(200..300).contains(&response.status) {
+      return Err(format!("HTTP {}", response.status));
+   }
+   Ok(response.body)
+}
+
+static EQUICORD_SYNC: Once = Once::new();
+
+/// Once per session, copies the themes set up in Equicord (its themes
+/// folder and theme links) into the themes folder and follows its choice
+/// of theme when that changed. Equicord's own files are only read.
+pub(crate) fn sync_on_start() {
+   EQUICORD_SYNC.call_once(|| {
+      std::thread::spawn(sync_equicord);
+   });
+}
+
+fn sync_equicord() {
+   let Some(root) = equicord::equicord_dir().filter(|dir| dir.join("settings").join("settings.json").is_file())
+   else {
+      return;
+   };
+   let synced = match equicord::sync(&root, &looks::themes_dir(), &fetch_bytes) {
+      Ok(synced) => synced,
+      Err(err) => {
+         log::warn!("sunbird themes: Equicord sync: {err}");
+         return;
+      },
+   };
+   for (what, why) in &synced.skipped {
+      log::info!("sunbird themes: Equicord sync skipped {what}: {why}");
+   }
+   let applied = match &synced.activation {
+      Activation::Turn(file) if looks::active_file().as_deref() != Some(file.as_str()) => {
+         Some(looks::apply_file(Owner::Settings, file).map(|()| format!(", turned on {file} like Equicord")))
+      },
+      Activation::Off => {
+         let from_equicord = looks::active_file()
+            .is_some_and(|active| equicord::local_themes(&root).contains(&active));
+         from_equicord.then(|| {
+            looks::clear_theme();
+            Ok(", turned the theme off like Equicord".to_owned())
+         })
+      },
+      _ => None,
+   };
+   if synced.copied.is_empty() && applied.is_none() {
+      return;
+   }
+   let copied = match synced.copied.len() {
+      0 => "Equicord themes up to date".to_owned(),
+      1 => format!("Copied {} from Equicord", synced.copied[0]),
+      n => format!("Copied {n} themes from Equicord"),
+   };
+   report(match applied {
+      None => Ok(copied),
+      Some(Ok(turned)) => Ok(format!("{copied}{turned}")),
+      Some(Err(err)) => Err(format!("{copied}, but turning its theme on failed: {err}")),
+   });
 }
 
 pub(super) fn import_file() {
@@ -218,22 +319,8 @@ pub(super) fn import_url() {
 }
 
 fn download(url: &str) -> Result<String, String> {
-   if !url.starts_with("https://") {
-      return Err("Theme links must start with https://".to_owned());
-   }
-   let request = Request {
-      url:              url.to_owned(),
-      method:           "GET".to_owned(),
-      headers:          Vec::new(),
-      body:             None,
-      follow_redirects: false,
-   };
-   let response = fetch::send_within(request, |next| next.starts_with("https://"))
-      .map_err(|err| format!("Downloading the theme: {err}"))?;
-   if !(200..300).contains(&response.status) {
-      return Err(format!("Downloading the theme: HTTP {}", response.status));
-   }
-   save(url, &response.body)
+   let body = fetch_bytes(url).map_err(|err| format!("Downloading the theme: {err}"))?;
+   save(url, &body)
 }
 
 pub(super) fn open_folder() {
@@ -722,6 +809,7 @@ const fn node(key: u32, kind: PageKind) -> PageNode {
 
 /// The import buttons and the last action's result, then a card per theme.
 pub(super) fn render_tab(b: &Builder, root: RawDiv) -> RawDiv {
+   sync_on_start();
    let supported = mana_theme::is_supported();
    let root = b.push_div(root, toolbar(b, supported));
    let active = looks::active_file();

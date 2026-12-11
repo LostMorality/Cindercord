@@ -24,6 +24,10 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   tweaks::{
+      Held,
+      take,
+   },
    ui::{
       Action,
       Choice,
@@ -33,7 +37,10 @@ use sunbird::plugin::{
       toast,
    },
 };
-use sunbird_sdk::Event;
+use sunbird_sdk::{
+   Event,
+   Tweak,
+};
 
 /// Discord's relationship type for a friend request the user sent.
 const OUTGOING_REQUEST: i64 = 4;
@@ -49,7 +56,7 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
-   outgoing: HashSet<u64>,
+   outgoing:  HashSet<u64>,
    in_flight: HashSet<u64>,
 }
 
@@ -57,6 +64,7 @@ thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
    static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
    static SUBSCRIPTIONS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
 }
 
 fn relationship_user(entry: &Json) -> Option<u64> {
@@ -97,7 +105,12 @@ async fn load_relationships() {
       },
       // READY reloads the list once the session is up.
       Err(RequestError::NoSessionYet) => {},
-      Err(err) => write(Level::Warn, &format!("could not list relationships: {}", err.name())),
+      Err(err) => {
+         write(
+            Level::Warn,
+            &format!("could not list relationships: {}", err.name()),
+         )
+      },
    }
 }
 
@@ -116,9 +129,8 @@ fn apply_relationship(entry: &Json) {
 }
 
 async fn cancel(user: u64) {
-   let started = STATE.with_borrow_mut(|state| {
-      state.outgoing.contains(&user) && state.in_flight.insert(user)
-   });
+   let started =
+      STATE.with_borrow_mut(|state| state.outgoing.contains(&user) && state.in_flight.insert(user));
    if !started {
       return;
    }
@@ -146,7 +158,10 @@ async fn cancel(user: u64) {
       },
       Ok(response) => toast(&format!("Couldn't cancel (HTTP {})", response.status)),
       Err(err) => {
-         write(Level::Warn, &format!("cancel friend request failed: {}", err.name()));
+         write(
+            Level::Warn,
+            &format!("cancel friend request failed: {}", err.name()),
+         );
          toast("Couldn't reach Discord");
       },
    }
@@ -164,6 +179,17 @@ struct CancelFriendRequest;
 )]
 impl Plugin for CancelFriendRequest {
    async fn init() -> Result<(), String> {
+      // Turns the profile's Pending button into a cancel button where the
+      // build has one to patch; the menu action below works either way.
+      match take(Tweak::CancelFriendRequest.name()) {
+         Ok(held) => HELD.set(Some(held)),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("Profile Pending button not patched here: {}", err.name()),
+            );
+         },
+      }
       let all = Filter {
          channel: None,
          guild:   None,

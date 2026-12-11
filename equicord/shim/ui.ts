@@ -13,7 +13,7 @@
 import { createElement } from "./react";
 import { HookHost, addAccessoryPrimer, claimActionLabel, find, primeAccessories, resetActionLabels, firstSvg, iconSvg, isEl, marker, markerName, resolve, shortLabel, toRendered, toText, warnOnce, type El } from "./render";
 import { fromContext, sampleMessage, toUser, type MessageModel } from "./message";
-import { ChannelStore, channelOf, noteContext, UserStore } from "./stores";
+import { ChannelStore, GuildMemberStore, MessageStore, channelOf, noteContext, UserStore } from "./stores";
 import { state } from "./state";
 
 type Props = Record<string, unknown>;
@@ -90,8 +90,9 @@ export type MessagePopoverButtonFactory = (message: MessageModel) => MessagePopo
 
 const popovers = new Map<string, () => void>();
 
-export function addMessagePopoverButton(id: string, render: MessagePopoverButtonFactory, _icon?: unknown) {
+export function addMessagePopoverButton(id: string, render: MessagePopoverButtonFactory, icon?: unknown) {
   removeMessagePopoverButton(id);
+  addHoverBarButton(id, render, icon);
   const item = (ctx: Phoenix.MessageContext) => {
     noteContext(ctx);
     try {
@@ -145,6 +146,46 @@ export function addMessagePopoverButton(id: string, render: MessagePopoverButton
 export function removeMessagePopoverButton(id: string) {
   popovers.get(id)?.();
   popovers.delete(id);
+  hoverButtons.get(id)?.();
+  hoverButtons.delete(id);
+}
+
+const hoverButtons = new Map<string, () => void>();
+
+/** The same button in the bar over the hovered message, where Equicord draws it. The message
+ *  menu row stays: the bar is only hooked on some builds. */
+function addHoverBarButton(id: string, render: MessagePopoverButtonFactory, icon?: unknown) {
+  const ui = phoenix.ui as Partial<Phoenix.Ui>;
+  if (typeof ui.addHoverBarButton !== "function") return;
+  const item = (ctx: Phoenix.MessageContext) => {
+    noteContext(ctx);
+    try {
+      return render(fromContext(ctx));
+    } catch (e) {
+      warnOnce(`${id}: a message button failed`, e);
+      return null;
+    }
+  };
+  let probe: MessagePopoverButtonItem | null = null;
+  try {
+    probe = render(sampleMessage(state.selectedChannelId ?? "0"));
+  } catch { /* the tooltip falls back to the button's id */ }
+  const rawLabel = probe?.label;
+  const tooltip = (typeof rawLabel === "string" ? rawLabel : isEl(rawLabel) ? toText(resolve(rawLabel)) : "") || id;
+  const svg = iconSvg(probe?.icon ?? icon);
+  const remove = ui.addHoverBarButton({
+    icon: svg?.svg,
+    tooltip,
+    danger: !!probe?.dangerous,
+    shouldShow: (ctx) => item(ctx) != null,
+    onClick: (ctx) => {
+      primeAccessories(ctx);
+      const b = item(ctx);
+      if (!b) return;
+      callSafely(id, "message button", b.onClick, fakeEvent());
+    },
+  });
+  hoverButtons.set(id, keep(remove));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -297,6 +338,16 @@ class Hosts {
 }
 
 const accessories = new Map<string, () => void>();
+const accessoryRemovers = new Set<Phoenix.Remover>();
+
+/** Draws a message's accessories again (MessageUpdater's updateMessage re-renders the message). */
+export function redrawMessage(messageId: string) {
+  for (const r of accessoryRemovers) {
+    try {
+      r.update?.(messageId);
+    } catch { /* removed meanwhile */ }
+  }
+}
 
 export function addMessageAccessory(id: string, render: (props: Props) => unknown, _position?: number) {
   removeMessageAccessory(id);
@@ -322,12 +373,14 @@ export function addMessageAccessory(id: string, render: (props: Props) => unknow
     },
   });
   const r = remover;
+  accessoryRemovers.add(r);
   const unprime = addAccessoryPrimer((ctx) => {
     if (!hosts.has(ctx.messageId)) draw(ctx);
   });
   accessories.set(
     id,
     keep(() => {
+      accessoryRemovers.delete(r);
       unprime();
       hosts.dispose();
       r();
@@ -345,6 +398,15 @@ export function removeMessageAccessory(id: string) {
 
 const decorations = new Map<string, () => void>();
 
+/** The newest cached message `userId` sent in `channelId`. */
+function latestBy(channelId: string, userId: string): MessageModel | undefined {
+  const list = MessageStore.getMessages(channelId).toArray();
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i]?.author?.id === userId) return list[i];
+  }
+  return undefined;
+}
+
 export function addMessageDecoration(id: string, render: (props: Props) => unknown) {
   removeMessageDecoration(id);
   const add = phoenix.ui.addMessageHeaderDecoration;
@@ -359,11 +421,17 @@ export function addMessageDecoration(id: string, render: (props: Props) => unkno
       const raw = UserStore.getUser(userId) ?? { id: userId, username: "" };
       const author = toUser(raw)!;
       const channelId = state.selectedChannelId ?? "0";
-      const message = { ...sampleMessage(channelId), author, content: "", id: "0" };
+      const channel = channelOf(channelId, state.selectedGuildId);
+      // Phoenix asks once per author, not per message: the author's latest message in the open
+      // channel stands for theirs, or a blank one when none is cached.
+      const message = latestBy(channelId, userId) ?? { ...sampleMessage(channelId), author, content: "", id: "0" };
+      const guildId = typeof channel.guild_id === "string" ? channel.guild_id : undefined;
+      // getNick reads only what is cached (getMember would start caching every member).
+      const nick = guildId ? GuildMemberStore.getNick(guildId, userId) : undefined;
       const props = {
-        author: { nick: author.globalName ?? author.username, colorString: undefined, iconRoleId: undefined },
+        author: { nick: nick ?? author.globalName ?? author.username, colorString: undefined, iconRoleId: undefined },
         message,
-        channel: channelOf(channelId),
+        channel,
         compact: false,
         decorations: [null, []],
       };
@@ -458,11 +526,15 @@ function renderButtonEl(render: Fn, props: Props, names: string[]): El | undefin
   }
 }
 
-export function addHeaderBarButton(id: string, render: Fn, priority = 0) {
-  removeHeaderBarButton(id);
+// Equicord keeps the header bar's and the channel toolbar's buttons apart; Desktop Phoenix has
+// the one channel toolbar, so both land there, under their own keys.
+function addToolbarButton(key: string, id: string, render: Fn, priority: number) {
+  headerButtons.get(key)?.();
+  headerButtons.delete(key);
   const el = renderButtonEl(render, {}, ["HeaderBarButton", "ChannelToolbarButton"]);
   if (!el) return;
-  const label = shortLabel(el.props.tooltip ?? el.props["aria-label"], id, 21);
+  const labelOf = (e: El | null | undefined) => shortLabel(e?.props.tooltip ?? e?.props["aria-label"], id, 21);
+  let label = labelOf(el);
   // The channel toolbar takes only Mana's res:// icons, so the plugin's own icon can't show.
   const r = phoenix.ui.addHeaderButton({
     icon: "res://ic_mana_puzzle_piece_plus",
@@ -472,16 +544,33 @@ export function addHeaderBarButton(id: string, render: Fn, priority = 0) {
       noteContext(ctx);
       const now = renderButtonEl(render, {}, ["HeaderBarButton", "ChannelToolbarButton"]);
       callSafely(id, "header button", now?.props.onClick, fakeEvent());
+      // A toggle's tooltip says what the next press does.
+      const next = labelOf(renderButtonEl(render, {}, ["HeaderBarButton", "ChannelToolbarButton"]));
+      if (next !== label) {
+        label = next;
+        try {
+          r.update?.({ label });
+        } catch { /* removed meanwhile */ }
+      }
     },
   });
-  headerButtons.set(id, keep(r));
+  headerButtons.set(key, keep(r));
+}
+
+export function addHeaderBarButton(id: string, render: Fn, priority = 0) {
+  addToolbarButton(`header:${id}`, id, render, priority);
 }
 export function removeHeaderBarButton(id: string) {
-  headerButtons.get(id)?.();
-  headerButtons.delete(id);
+  headerButtons.get(`header:${id}`)?.();
+  headerButtons.delete(`header:${id}`);
 }
-export const addChannelToolbarButton = addHeaderBarButton;
-export const removeChannelToolbarButton = removeHeaderBarButton;
+export function addChannelToolbarButton(id: string, render: Fn, priority = 0) {
+  addToolbarButton(`toolbar:${id}`, id, render, priority);
+}
+export function removeChannelToolbarButton(id: string) {
+  headerButtons.get(`toolbar:${id}`)?.();
+  headerButtons.delete(`toolbar:${id}`);
+}
 
 const userAreaButtons = new Map<string, () => void>();
 

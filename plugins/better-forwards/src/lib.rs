@@ -60,8 +60,9 @@ struct Options {
    #[setting(
       key = "resendOnFail",
       title = "Resend on fail",
-      description = "Resends a forward that Discord refused as text with links to its files. Could cause pings or spam",
-      default = true
+      description = "Resends a forward that Discord refused as text with links to its files, and skips the NSFW check (Desktop). Could cause pings or spam",
+      default = true,
+      tweak = NoForwardNsfwCheck
    )]
    resend_on_fail:       bool,
    #[setting(

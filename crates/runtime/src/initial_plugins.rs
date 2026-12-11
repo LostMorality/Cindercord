@@ -1,6 +1,6 @@
-//! Android website selections and migration of plugins embedded by older
-//! patchers. Completion belongs to app data so removing an installed file never
-//! opts it in again.
+//! Android website selections, the desktop default set and migration of
+//! plugins embedded by older patchers. Completion belongs to app data so
+//! removing an installed file never opts it in again.
 
 use std::{
    collections::BTreeMap,
@@ -26,7 +26,7 @@ use crate::{
 
 const RECORD: &str = "initial-plugins.json";
 
-#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Status {
    Pending,
@@ -110,6 +110,115 @@ pub fn prepare(home: &Path, selected: Vec<String>, legacy: Vec<Plugin>) -> Resul
          atomic_file::replace(&path, &bytes).map_err(io_error(&path))?;
       }
       entries.insert(name, Status::Complete);
+   }
+   save(home, &entries)
+}
+
+/// Catalog plugins a desktop install starts with, the ports of the Equicord
+/// plugins a desktop user expects out of the box. Each is offered once:
+/// uninstalling one marks it complete, so it never comes back on its own.
+pub const DESKTOP_DEFAULTS: &[&str] = &[
+   "call-timer",
+   "disable-call-idle",
+   "favorite-anything",
+   "game-activity-toggle",
+   "gif-provider-switcher",
+   "global-badges",
+   "message-logger",
+   "more-quick-reactions",
+   "new-guild-settings",
+   "permissions-viewer",
+   "platform-indicators",
+   "questify",
+   "read-all",
+   "relationship-notifier",
+   "reviewdb",
+   "show-timeout-duration",
+   "silent-typing",
+   "spotify-tweaks",
+   "valid-user",
+   "view-icons",
+];
+
+/// Plugins built with `// @enabled false` that a desktop install turns on
+/// once. A later switch by the user, either way, is never overridden.
+pub const DESKTOP_ENABLED: &[&str] = &["eq-PingNotifications", "eq-ShowMessageEmbeds"];
+
+/// Record key that marks a [`DESKTOP_ENABLED`] entry as applied. The colon
+/// keeps it apart from catalog names, which never contain one.
+fn enabled_key(name: &str) -> String {
+   format!("enabled:{name}")
+}
+
+/// Desktop counterpart of the Android selection: queues [`DESKTOP_DEFAULTS`]
+/// for [`start_downloads`] and applies [`DESKTOP_ENABLED`]. Called before
+/// either engine scans the plugin directory or reads `plugins.json`.
+pub fn prepare_desktop(home: &Path) -> Result<(), Error> {
+   prepare(
+      home,
+      DESKTOP_DEFAULTS
+         .iter()
+         .map(|&name| name.to_owned())
+         .collect(),
+      Vec::new(),
+   )?;
+   enable_once(home, DESKTOP_ENABLED)
+}
+
+/// Adds each of `names` to `plugins.json`'s `enabled` list unless the user
+/// already chose either way, once per name.
+fn enable_once(home: &Path, names: &[&str]) -> Result<(), Error> {
+   let _guard = file_lock();
+   let mut entries = record(home)?;
+   let todo: Vec<&str> = names
+      .iter()
+      .copied()
+      .filter(|name| !entries.contains_key(&enabled_key(name)))
+      .collect();
+   if todo.is_empty() {
+      return Ok(());
+   }
+   let path = home.join("plugins.json");
+   let mut choices = match fs::read(&path) {
+      Ok(bytes) => {
+         serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|err| Error::PluginSetup(format!("plugins.json: {err}")))?
+      },
+      Err(err) if err.kind() == ErrorKind::NotFound => serde_json::json!({}),
+      Err(err) => return Err(io_error(&path)(err)),
+   };
+   let Some(object) = choices.as_object_mut() else {
+      return Err(Error::PluginSetup("plugins.json is not an object".into()));
+   };
+   let listed = |object: &serde_json::Map<String, serde_json::Value>, key: &str, name: &str| {
+      object
+         .get(key)
+         .and_then(serde_json::Value::as_array)
+         .is_some_and(|list| list.iter().any(|item| item.as_str() == Some(name)))
+   };
+   let mut changed = false;
+   for &name in &todo {
+      if !listed(object, "enabled", name) && !listed(object, "disabled", name) {
+         let list = object
+            .entry("enabled")
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+         let Some(list) = list.as_array_mut() else {
+            return Err(Error::PluginSetup(
+               "plugins.json enabled is not a list".into(),
+            ));
+         };
+         list.push(serde_json::Value::String(name.to_owned()));
+         list.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+         changed = true;
+      }
+   }
+   if changed {
+      let bytes =
+         serde_json::to_vec(&choices).map_err(|err| Error::PluginSetup(err.to_string()))?;
+      atomic_file::replace(&path, &bytes).map_err(io_error(&path))?;
+   }
+   for name in todo {
+      entries.insert(enabled_key(name), Status::Complete);
    }
    save(home, &entries)
 }
@@ -224,6 +333,49 @@ mod tests {
       })
       .unwrap();
       assert!(prepare(&home, vec!["../bad".into()], Vec::new()).is_err());
+      fs::remove_dir_all(home).unwrap();
+   }
+
+   #[test]
+   fn desktop_defaults_queue_once_and_enable_respects_user_choices() {
+      let home = std::env::temp_dir().join(format!("sunbird-desktop-{}", std::process::id()));
+      let choices = home.join("plugins.json");
+      atomic_file::replace(
+         &choices,
+         br#"{"disabled":["eq-ShowMessageEmbeds"],"enabled":["quest-runner"],"staff":false}"#,
+      )
+      .unwrap();
+      let present = home.join("plugins/read-all.wasm");
+      atomic_file::replace(&present, b"fixture").unwrap();
+      prepare_desktop(&home).unwrap();
+      let entries = record(&home).unwrap();
+      assert_eq!(entries.get("call-timer"), Some(&Status::Pending));
+      assert_eq!(entries.get("read-all"), Some(&Status::Complete));
+      assert!(DESKTOP_DEFAULTS.iter().all(|name| catalog_name(name)));
+      let saved: serde_json::Value = serde_json::from_slice(&fs::read(&choices).unwrap()).unwrap();
+      assert_eq!(
+         saved["enabled"],
+         serde_json::json!(["eq-PingNotifications", "quest-runner"])
+      );
+      assert_eq!(
+         saved["disabled"],
+         serde_json::json!(["eq-ShowMessageEmbeds"])
+      );
+      assert_eq!(saved["staff"], serde_json::json!(false));
+
+      // The user turns it off and uninstalls a default: neither comes back.
+      atomic_file::replace(&choices, br#"{"disabled":["eq-PingNotifications"]}"#).unwrap();
+      finish_pending(&home, "call-timer").unwrap();
+      prepare_desktop(&home).unwrap();
+      let saved: serde_json::Value = serde_json::from_slice(&fs::read(&choices).unwrap()).unwrap();
+      assert_eq!(
+         saved,
+         serde_json::json!({"disabled": ["eq-PingNotifications"]})
+      );
+      assert_eq!(
+         record(&home).unwrap().get("call-timer"),
+         Some(&Status::Complete)
+      );
       fs::remove_dir_all(home).unwrap();
    }
 

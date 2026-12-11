@@ -181,9 +181,18 @@ const download = async (url: string, what: string): Promise<Buffer> => {
   if (!response.ok) throw new Error(`${what}: ${url} answered ${response.status}`);
   return Buffer.from(await response.arrayBuffer());
 };
-const releases: { repo: string; tag: string; sha256: string }[] = JSON.parse(
+// `vendored` names plugins of a pinned release whose source was copied into plugins/ to build against this
+// tree's SDK: the in-tree crate ships and the release's prebuilt file is skipped. Each must exist in plugins/.
+const releases: { repo: string; tag: string; sha256: string; vendored?: string[] }[] = JSON.parse(
   readFileSync(fileURLToPath(new URL('../external.json', import.meta.url)), 'utf8'),
 );
+const vendored = new Set<string>();
+for (const { repo, vendored: names = [] } of releases) {
+  for (const name of names) {
+    if (!existsSync(`${root}plugins/${name}/Cargo.toml`)) throw new Error(`${repo}: vendored ${name} has no plugins/${name}/Cargo.toml`);
+    vendored.add(name);
+  }
+}
 const needExternals = !dev || only.some((name) => !existsSync(`${root}plugins/${name}`));
 const externals: ExternalPin[] = [];
 for (const { repo, tag, sha256 } of needExternals ? releases : []) {
@@ -202,6 +211,7 @@ for (const { repo, tag, sha256 } of needExternals ? releases : []) {
     ) {
       throw new Error(`${repo}: ${assets}external.json has an invalid plugin entry`);
     }
+    if (vendored.has(item.name)) continue;
     externals.push({ name: item.name, url: item.url, sha256: item.sha256 });
   }
 }

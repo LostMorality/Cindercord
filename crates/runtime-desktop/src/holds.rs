@@ -41,6 +41,7 @@ use crate::{
    },
    stream,
    super_reactions,
+   tweak_patches::Patch,
    user_link,
 };
 
@@ -76,6 +77,8 @@ pub enum Hold {
    FloorRelativeTime,
    ForwardToSelf,
    AltKrisp,
+   /// A round 2 tweak, see [`crate::tweak_patches`].
+   Patch(Patch),
 }
 
 struct Held {
@@ -118,6 +121,7 @@ impl Hold {
          Self::FloorRelativeTime => "relative times",
          Self::ForwardToSelf => "forward picker",
          Self::AltKrisp => "Krisp switch",
+         Self::Patch(patch) => patch.what(),
       }
    }
 }
@@ -200,6 +204,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::FloorRelativeTime => floor_relative_time::acquire(),
       Hold::ForwardToSelf => forward_to_self::acquire(),
       Hold::AltKrisp => alt_krisp::ready(),
+      Hold::Patch(patch) => patch.acquire(),
       Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 | Hold::SolidSurfaces => true,
    };
    note(owner, hold, taken);
@@ -252,6 +257,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          Hold::KeepImageLinks => keep_image_links::release(),
          Hold::FloorRelativeTime => floor_relative_time::release(),
          Hold::ForwardToSelf => forward_to_self::release(),
+         Hold::Patch(patch) => patch.release(),
          Hold::OpenUnloadedUsers => user_link::release(),
          Hold::ExpandRoles => roles::release(),
          #[cfg(all(target_os = "linux", x86_desktop))]

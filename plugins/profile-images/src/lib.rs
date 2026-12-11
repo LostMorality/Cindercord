@@ -15,6 +15,8 @@ use sunbird::plugin::{
       Dialog,
       DialogSize,
       Image,
+      MediaItem,
+      MediaKind,
       MenuAction,
       MenuTarget,
       Mounted,
@@ -29,6 +31,7 @@ use sunbird::plugin::{
       copy,
       current_place,
       open_dialog,
+      open_media,
       open_url,
       toast,
    },
@@ -340,7 +343,7 @@ fn show(title: &str, pictures: Vec<Picture>, color: Option<String>) -> Result<()
          None,
       );
       let actions = Node::create(TAG_INERT, &Component::Row(stack(Space::Sm, Align::Center)))?;
-      actions.insert(&Node::create(TAG_OPEN + index, &button("Open in browser", ButtonStyle::Secondary))?, None);
+      actions.insert(&Node::create(TAG_OPEN + index, &button("Open full size", ButtonStyle::Secondary))?, None);
       actions.insert(&Node::create(TAG_COPY + index, &button("Copy link", ButtonStyle::Secondary))?, None);
       block.insert(&actions, None);
       column.insert(&block, None);
@@ -366,6 +369,31 @@ fn show(title: &str, pictures: Vec<Picture>, color: Option<String>) -> Result<()
       state.dialog = Some((mounted, root));
    });
    Ok(())
+}
+
+/// Opens `pictures` in Discord's media viewer at `index`. False where this build
+/// has no viewer API, so the caller falls back to the dialog or the browser.
+fn view(pictures: &[Picture], index: usize) -> bool {
+   let items = pictures
+      .iter()
+      .map(|picture| {
+         MediaItem {
+            url:    picture.url.clone(),
+            kind:   MediaKind::Image,
+            width:  None,
+            height: None,
+         }
+      })
+      .collect::<Vec<_>>();
+   let index = u32::try_from(index).unwrap_or(0);
+   match open_media(&items, index) {
+      Ok(()) => true,
+      Err(UiError::NotFoundInThisBuild | UiError::NotOnThisPlatform) => false,
+      Err(err) => {
+         toast(&format!("Couldn't open the viewer: {}", err.name()));
+         true
+      },
+   }
 }
 
 fn row(label: &str) -> MenuAction {
@@ -411,7 +439,7 @@ struct ProfileImages;
    grants: [discord_read],
    platform: "desktop",
    description: "View someone's avatar, banner and decoration, or a server's icon and banner, full size from the menu on them",
-   version: "1.0.0",
+   version: "1.1.0",
    author: "Cindercord",
 )]
 impl Plugin for ProfileImages {
@@ -440,6 +468,7 @@ impl Plugin for ProfileImages {
       };
       match result {
          Ok((_, pictures, None)) if pictures.is_empty() => toast("Nothing to show"),
+         Ok((_, pictures, None)) if view(&pictures, 0) => {},
          Ok((title, pictures, color)) => {
             if let Err(err) = show(title, pictures, color) {
                toast(&format!("Couldn't open the viewer: {}", err.name()));
@@ -470,11 +499,12 @@ impl Plugin for ProfileImages {
          _ => return,
       };
       let index = (tag - base) as usize;
-      let Some(picture) = STATE.with_borrow(|state| state.pictures.get(index).cloned()) else { return };
+      let pictures = STATE.with_borrow(|state| state.pictures.clone());
+      let Some(picture) = pictures.get(index) else { return };
       if copying {
          copy(&picture.original);
          toast("Copied the link");
-      } else if open_url(&picture.original).is_err() {
+      } else if !view(&pictures, index) && open_url(&picture.original).is_err() {
          toast("Couldn't open the browser");
       }
    }

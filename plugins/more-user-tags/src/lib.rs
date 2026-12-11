@@ -23,6 +23,7 @@ use sunbird::plugin::{
       write,
    },
    settings::{
+      Hold,
       Kind,
       Spec,
       SwitchSpec,
@@ -45,6 +46,7 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    Decoration,
    Event,
+   Tweak,
 };
 
 const ADMINISTRATOR: u64 = 1 << 3;
@@ -59,7 +61,7 @@ const MOVE_MEMBERS: u64 = 1 << 24;
 const MANAGE_ROLES: u64 = 1 << 28;
 const MODERATE_MEMBERS: u64 = 1 << 40;
 
-const TAG_COLOR: u32 = 0xff5865f2;
+const TAG_COLOR: u32 = 0xFF5865F2;
 const MIN_SNOWFLAKE: u64 = 1 << 22;
 const WATCH_MS: u32 = 700;
 const WEBHOOK_SCAN: u32 = 25;
@@ -137,9 +139,9 @@ enum Hook {
 
 #[derive(Clone)]
 struct TagSetting {
-   text:      String,
-   in_chat:   bool,
-   in_lists:  bool,
+   text:     String,
+   in_chat:  bool,
+   in_lists: bool,
 }
 
 #[derive(Clone)]
@@ -184,23 +186,24 @@ fn here() -> Spot {
 
 #[derive(Default)]
 struct State {
-   guilds:    HashMap<u64, Option<Guild>>,
-   channels:  HashMap<u64, Vec<Overwrite>>,
+   guilds:   HashMap<u64, Option<Guild>>,
+   channels: HashMap<u64, Vec<Overwrite>>,
    /// Role ids per `(guild, user)`, `None` when the cache has no member row.
-   members:   HashMap<(u64, u64), Option<Vec<u64>>>,
-   bots:      HashMap<u64, bool>,
-   webhooks:  HashMap<u64, WebhookSeen>,
-   /// Users whose channel was scanned for webhook messages, per `(channel, user)`.
-   scanned:   HashSet<(u64, u64)>,
-   pending:   Vec<(Spot, u64)>,
-   queued:    HashSet<(Spot, u64)>,
-   place:     Option<Spot>,
+   members:  HashMap<(u64, u64), Option<Vec<u64>>>,
+   bots:     HashMap<u64, bool>,
+   webhooks: HashMap<u64, WebhookSeen>,
+   /// Users whose channel was scanned for webhook messages, per `(channel,
+   /// user)`.
+   scanned:  HashSet<(u64, u64)>,
+   pending:  Vec<(Spot, u64)>,
+   queued:   HashSet<(Spot, u64)>,
+   place:    Option<Spot>,
 }
 
 struct Held {
-   author:   Option<Decorator>,
-   members:  Option<Decorator>,
-   _hooks:   Vec<Subscription>,
+   author:  Option<Decorator>,
+   members: Option<Decorator>,
+   _hooks:  Vec<Subscription>,
 }
 
 thread_local! {
@@ -239,6 +242,15 @@ fn specs() -> Vec<Spec> {
          "Show the Webhook tag in followed channels like announcements",
          false,
       ),
+      Spec {
+         key:         "noAppsAllowed".to_owned(),
+         title:       "BOT, not APP".to_owned(),
+         description: Some("Show Discord's APP tag as BOT again (Desktop)".to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default: false,
+            holds:   Some(Hold::Tweak(Tweak::MoreUserTags.name().to_owned())),
+         }),
+      },
    ];
    for tag in &TAGS {
       specs.push(Spec {
@@ -310,8 +322,15 @@ fn bits(value: Option<Value>) -> u64 {
    value.and_then(|value| value.unsigned()).unwrap_or(0)
 }
 
-/// Discord's permission resolution: owner, then base roles, then channel overwrites.
-fn permissions(guild_id: u64, guild: &Guild, user: u64, roles: &[u64], overwrites: &[Overwrite]) -> u64 {
+/// Discord's permission resolution: owner, then base roles, then channel
+/// overwrites.
+fn permissions(
+   guild_id: u64,
+   guild: &Guild,
+   user: u64,
+   roles: &[u64],
+   overwrites: &[Overwrite],
+) -> u64 {
    if user == guild.owner {
       return u64::MAX;
    }
@@ -327,7 +346,10 @@ fn permissions(guild_id: u64, guild: &Guild, user: u64, roles: &[u64], overwrite
       base |= everyone.allow;
    }
    let (mut allow, mut deny) = (0, 0);
-   for overwrite in overwrites.iter().filter(|overwrite| roles.contains(&overwrite.id)) {
+   for overwrite in overwrites
+      .iter()
+      .filter(|overwrite| roles.contains(&overwrite.id))
+   {
       allow |= overwrite.allow;
       deny |= overwrite.deny;
    }
@@ -382,9 +404,7 @@ fn pick(place: Spot, user: u64, in_chat: bool, options: &Options) -> Lookup {
          }
          // With the Owner tag off, the owner would match every permission tag.
          let owner_setting = &options.tags[1];
-         if owner
-            && (in_chat && !owner_setting.in_chat || !in_chat && !owner_setting.in_lists)
-         {
+         if owner && (in_chat && !owner_setting.in_chat || !in_chat && !owner_setting.in_lists) {
             continue;
          }
          let hit = match tag.rule {
@@ -445,8 +465,11 @@ fn text_cell(cell: Option<&Cell>) -> Option<String> {
 }
 
 async fn row_json(table: &str, key: String) -> Result<Option<Value>, String> {
-   let rows = sql(format!("SELECT CAST(v AS TEXT) FROM {table} WHERE k = ? LIMIT 1"), vec![key])
-      .await?;
+   let rows = sql(
+      format!("SELECT CAST(v AS TEXT) FROM {table} WHERE k = ? LIMIT 1"),
+      vec![key],
+   )
+   .await?;
    Ok(rows
       .rows
       .first()
@@ -494,7 +517,10 @@ fn role_ids(member: &Value) -> Vec<u64> {
 }
 
 async fn load_guild(guild: u64) -> Result<(), String> {
-   let parsed = row_json("guilds", format!("{guild:020}")).await?.as_ref().and_then(parse_guild);
+   let parsed = row_json("guilds", format!("{guild:020}"))
+      .await?
+      .as_ref()
+      .and_then(parse_guild);
    STATE.with_borrow_mut(|state| state.guilds.insert(guild, parsed));
    Ok(())
 }
@@ -539,13 +565,13 @@ async fn load_member(guild: u64, user: u64) -> Result<(), String> {
 
 fn is_followed(message: &Value) -> bool {
    message.get("type").and_then(|kind| kind.unsigned()) == Some(0)
-      && message.get("message_reference").is_some_and(|reference| {
-         !matches!(reference.kind(), sunbird::plugin::json::Kind::Null)
-      })
+      && message
+         .get("message_reference")
+         .is_some_and(|reference| !matches!(reference.kind(), sunbird::plugin::json::Kind::Null))
 }
 
-/// Webhook authors carry the `0000` discriminator; bot replies to interactions also carry a
-/// `webhook_id` and are no webhooks.
+/// Webhook authors carry the `0000` discriminator; bot replies to interactions
+/// also carry a `webhook_id` and are no webhooks.
 fn webhook_message(message: &Value) -> Option<bool> {
    message.get("webhook_id")?.unsigned()?;
    let author = message.get("author")?;
@@ -565,11 +591,15 @@ fn note_webhook(state: &mut State, user: u64, followed: bool) {
 async fn scan_webhooks(channel: u64, user: u64) -> Result<(), String> {
    let rows = sql(
       format!(
-         "SELECT CAST(v AS TEXT) FROM messages WHERE k > ? AND k < ? \
-          AND json_extract(CAST(v AS TEXT), '$.author.id') = ? \
-          AND json_extract(CAST(v AS TEXT), '$.webhook_id') IS NOT NULL LIMIT {WEBHOOK_SCAN}"
+         "SELECT CAST(v AS TEXT) FROM messages WHERE k > ? AND k < ? AND json_extract(CAST(v AS \
+          TEXT), '$.author.id') = ? AND json_extract(CAST(v AS TEXT), '$.webhook_id') IS NOT NULL \
+          LIMIT {WEBHOOK_SCAN}"
       ),
-      vec![format!("{channel:020}:"), format!("{channel:020};"), user.to_string()],
+      vec![
+         format!("{channel:020}:"),
+         format!("{channel:020};"),
+         user.to_string(),
+      ],
    )
    .await?;
    let found: Vec<bool> = rows
@@ -596,8 +626,12 @@ async fn load(place: Spot, user: u64) -> Result<(), String> {
       (
          state.guilds.contains_key(&guild),
          state.members.contains_key(&(guild, user)),
-         place.channel.is_none_or(|channel| state.channels.contains_key(&channel)),
-         place.channel.is_none_or(|channel| state.scanned.contains(&(channel, user))),
+         place
+            .channel
+            .is_none_or(|channel| state.channels.contains_key(&channel)),
+         place
+            .channel
+            .is_none_or(|channel| state.scanned.contains(&(channel, user))),
       )
    });
    if !has_guild {
@@ -613,7 +647,10 @@ async fn load(place: Spot, user: u64) -> Result<(), String> {
       if !has_scan {
          // Members are never webhooks, so only strangers cost a scan.
          let member = STATE.with_borrow(|state| {
-            state.members.get(&(guild, user)).is_some_and(Option::is_some)
+            state
+               .members
+               .get(&(guild, user))
+               .is_some_and(Option::is_some)
          });
          if member {
             STATE.with_borrow_mut(|state| state.scanned.insert((channel, user)));
@@ -647,7 +684,8 @@ async fn drain() {
    }
 }
 
-/// Decorations are kept per user, so a tag drawn in one server would show in the next.
+/// Decorations are kept per user, so a tag drawn in one server would show in
+/// the next.
 async fn watch() {
    loop {
       let place = here();
@@ -665,11 +703,17 @@ async fn watch() {
 
 fn on_message(payload: &Payload) {
    let json = payload.json();
-   let Some(author) = json.get("author").and_then(|author| author.get("id")).and_then(|id| id.unsigned())
+   let Some(author) = json
+      .get("author")
+      .and_then(|author| author.get("id"))
+      .and_then(|id| id.unsigned())
    else {
       return;
    };
-   let bot = json.get("author").and_then(|author| author.get("bot")).and_then(|bot| bot.boolean());
+   let bot = json
+      .get("author")
+      .and_then(|author| author.get("bot"))
+      .and_then(|bot| bot.boolean());
    let webhook = webhook_message(&json);
    let guild = payload.guild();
    let roles = json.get("member").map(|member| role_ids(&member));
@@ -704,23 +748,32 @@ fn on_change(payload: &Payload) {
    let guild = payload
       .guild()
       .or_else(|| json.get("guild_id").and_then(|id| id.unsigned()))
-      .or_else(|| (payload.event() == "GUILD_UPDATE").then(|| json.get("id")?.unsigned()).flatten());
+      .or_else(|| {
+         (payload.event() == "GUILD_UPDATE")
+            .then(|| json.get("id")?.unsigned())
+            .flatten()
+      });
    let Some(guild) = guild else {
       return;
    };
-   let user = json.get("user").and_then(|user| user.get("id")).and_then(|id| id.unsigned());
-   STATE.with_borrow_mut(|state| match (payload.event().as_str(), user) {
-      ("GUILD_MEMBER_UPDATE", Some(user)) => {
-         state.members.insert((guild, user), Some(role_ids(&json)));
-      },
-      ("CHANNEL_UPDATE", _) => {
-         if let Some(channel) = json.get("id").and_then(|id| id.unsigned()) {
-            state.channels.remove(&channel);
-         }
-      },
-      _ => {
-         state.guilds.remove(&guild);
-      },
+   let user = json
+      .get("user")
+      .and_then(|user| user.get("id"))
+      .and_then(|id| id.unsigned());
+   STATE.with_borrow_mut(|state| {
+      match (payload.event().as_str(), user) {
+         ("GUILD_MEMBER_UPDATE", Some(user)) => {
+            state.members.insert((guild, user), Some(role_ids(&json)));
+         },
+         ("CHANNEL_UPDATE", _) => {
+            if let Some(channel) = json.get("id").and_then(|id| id.unsigned()) {
+               state.channels.remove(&channel);
+            }
+         },
+         _ => {
+            state.guilds.remove(&guild);
+         },
+      }
    });
    invalidate(user);
 }

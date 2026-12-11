@@ -153,6 +153,96 @@ names! {
       /// The noise suppression popout's Krisp switch turns noise suppression off in place of
       /// falling back to Standard. x86-64 desktop.
       AltKrisp = "alt-krisp",
+      /// Pinning and unpinning a message skip Discord's confirm dialog. Desktop; not found in this
+      /// build until its patch lands.
+      BypassPinPrompt = "bypass-pin-prompt",
+      /// Opening a blocked user's profile skips the prompt asking whether to view it. Desktop; not
+      /// found in this build until its patch lands.
+      SkipBlockedProfilePrompt = "skip-blocked-profile-prompt",
+      /// A profile you sent a friend request to offers to cancel it in place of a disabled Pending
+      /// button. Desktop; not found in this build until its patch lands.
+      CancelFriendRequest = "cancel-friend-request",
+      /// Forwarding skips the client's NSFW channel check. Desktop; not found in this build until
+      /// its patch lands.
+      NoForwardNsfwCheck = "no-forward-nsfw-check",
+      /// Polls show their vote counts wherever the client asks `can_show_vote_counts`. Desktop; not
+      /// found in this build until its patch lands.
+      ShowPollVoteCounts = "show-poll-vote-counts",
+      /// The server owner's crown shows in large servers too. Desktop; not found in this build
+      /// until its patch lands.
+      ForceOwnerCrown = "force-owner-crown",
+      /// A channel's permission page opens on its advanced view. Desktop; not found in this build
+      /// until its patch lands.
+      AdvancedPermissions = "advanced-permissions",
+      /// A channel's permission page leaves out the simplified permissions card. Desktop; not found
+      /// in this build until its patch lands.
+      HideSimplifiedPermissions = "hide-simplified-permissions",
+      /// Role and permission edits skip the lockout prevention check ("Pretty sure you don't want
+      /// to do this"). Desktop; not found in this build until its patch lands.
+      NoPermissionLockout = "no-permission-lockout",
+      /// Channel and permission edits skip the check that keeps a server compatible with
+      /// onboarding. Desktop; not found in this build until its patch lands.
+      NoOnboardingRequirements = "no-onboarding-requirements",
+      /// Pending friend requests list newest first. Desktop; not found in this build until its
+      /// patch lands.
+      SortFriendRequests = "sort-friend-requests",
+      /// Each pending friend request shows the date it arrived. Desktop; not found in this build
+      /// until its patch lands.
+      FriendRequestDates = "friend-request-dates",
+      /// The client takes the linked Spotify account as Premium, so Listen Along works on a free
+      /// one. Desktop; not found in this build until its patch lands.
+      SpotifyPremium = "spotify-premium",
+      /// Copy Message Link copies a discord.com link whichever build (PTB, Canary) runs. Desktop;
+      /// not found in this build until its patch lands.
+      NormalizeMessageLinks = "normalize-message-links",
+      /// Names show tags for owners, administrators, moderators and the like, drawn like Discord's
+      /// BOT and APP tags. Desktop; not found in this build until its patch lands.
+      MoreUserTags = "more-user-tags",
+      /// Joining voice no longer sets the automatic default hang status. One you pick yourself
+      /// stays. Desktop; not found in this build until its patch lands.
+      NoDefaultHangStatus = "no-default-hang-status",
+      /// Muted servers keep their activity badge in the server list. Desktop; not found in this
+      /// build until its patch lands.
+      MutedServersActivityBadge = "muted-servers-activity-badge",
+      /// Dialogs open and close without their 300 ms animation. Desktop; not found in this build
+      /// until its patch lands.
+      NoModalAnimation = "no-modal-animation",
+      /// Your own camera preview is not mirrored. Desktop; not found in this build until its patch
+      /// lands.
+      NoMirroredCamera = "no-mirrored-camera",
+      /// The activity section above the member list is gone. Desktop; not found in this build until
+      /// its patch lands.
+      RemoveActivitySection = "remove-activity-section",
+      /// Profiles show every badge in place of collapsing the rest behind +n. Desktop; not found in
+      /// this build until its patch lands.
+      ShowAllBadges = "show-all-badges",
+      /// The server list's voice indicator hides when every active voice channel is muted. Desktop;
+      /// not found in this build until its patch lands.
+      HideMutedVoiceIndicator = "hide-muted-voice-indicator",
+      /// The server sidebar leaves out the Suggested channels category. Desktop; not found in this
+      /// build until its patch lands.
+      RemoveChannelSuggestions = "remove-channel-suggestions",
+      /// The prompt to adopt a server tag no longer shows. Desktop; not found in this build until
+      /// its patch lands.
+      NoAdoptTagPrompt = "no-adopt-tag-prompt",
+      /// File attachments show a Download button at their top right. Desktop; not found in this
+      /// build until its patch lands.
+      RestoreFileDownloadButton = "restore-file-download-button",
+      /// Role icons show next to names in compact mode. Desktop; not found in this build until its
+      /// patch lands.
+      ForceRoleIcon = "force-role-icon",
+      /// The header bar has an Account Standing button. Desktop; not found in this build until its
+      /// patch lands.
+      AccountStandingButton = "account-standing-button",
+      /// No gap between a code block and the text under it. Desktop; not found in this build until
+      /// its patch lands.
+      FixCodeblockGap = "fix-codeblock-gap",
+      /// Pasting a link over selected text pastes the link, not a masked link. Desktop; not found
+      /// in this build until its patch lands.
+      NoMaskedUrlPaste = "no-masked-url-paste",
+      /// Discord no longer opens Quests when it starts. Desktop; not found in this build until its
+      /// patch lands.
+      NoQuestsOnStartup = "no-quests-on-startup",
    }
 }
 
@@ -161,6 +251,13 @@ names! {
 #[must_use]
 pub fn quick_reactions(count: u8) -> String {
    format!("quick-reactions-{count}")
+}
+
+/// The `tweaks.take` name that shows `count` quick reactions (1 to 42) in
+/// Desktop's message context menu.
+#[must_use]
+pub fn menu_quick_reactions(count: u8) -> String {
+   format!("menu-quick-reactions-{count}")
 }
 
 /// The `tweaks.take` name that plays Discord's own sounds (notifications,

@@ -55,6 +55,9 @@ fn strip_theme_ext(file: &str) -> Option<&str> {
       Some(&file[..file.len() - ".theme.css".len()])
    } else if lower.ends_with(".theme.json") {
       Some(&file[..file.len() - ".theme.json".len()])
+   } else if lower.ends_with(".css") {
+      // Plain `.css` themes, as Equicord and Vencord keep them.
+      Some(&file[..file.len() - ".css".len()])
    } else {
       None
    }
@@ -76,6 +79,19 @@ pub fn valid_theme_file(file: &str) -> bool {
 /// Reads a validated theme file inside `dir`, canonicalizing both `dir` and
 /// the target path so symlinks cannot escape the themes directory.
 pub fn read_contained_theme(dir: &Path, file: &str) -> Result<String, String> {
+   let raw = read_contained_raw(dir, file)?;
+   if file.to_ascii_lowercase().ends_with(".json") || !raw.contains("@import") {
+      return Ok(raw);
+   }
+   let cache = fs::canonicalize(dir)
+      .map_err(|err| format!("reading themes dir: {err}"))?
+      .join(crate::imports::CACHE_DIR);
+   Ok(crate::imports::inline_cached(&raw, None, &cache))
+}
+
+/// Reads `file` inside `dir` as [`read_contained_theme`] does, with its
+/// `@import`s left as written.
+pub fn read_contained_raw(dir: &Path, file: &str) -> Result<String, String> {
    if !valid_theme_file(file) {
       return Err(format!("invalid theme file {file}"));
    }
@@ -112,8 +128,8 @@ pub fn list_themes(dir: &Path) -> Vec<InstalledTheme> {
          let stem = strip_theme_ext(&file)?.to_owned();
          let mut meta = fs::read_to_string(&canonical_file)
             .ok()
-            .and_then(|raw| ThemeSpec::parse_file(&file, &raw).ok())
-            .map_or_default(|spec| spec.meta);
+            .and_then(|raw| ThemeSpec::parse_meta(&file, &raw))
+            .unwrap_or_default();
          if meta.name.is_empty() {
             meta.name = stem;
          }
@@ -351,7 +367,8 @@ mod tests {
       assert!(!valid_theme_file(".theme.css"));
       assert!(!valid_theme_file("../escape.theme.css"));
       assert!(!valid_theme_file("sub/a.theme.css"));
-      assert!(!valid_theme_file("plain.css"));
+      assert!(valid_theme_file("plain.css"));
+      assert!(!valid_theme_file("notes.txt"));
 
       let dir = temp_dir("store");
       let themes_dir = dir.join("themes");

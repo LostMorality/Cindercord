@@ -613,6 +613,11 @@ function messageView(channelId: string) {
     forEach: (fn: (m: unknown, i: number) => void) => list().forEach(fn),
     filter: (fn: (m: unknown) => boolean) => list().filter(fn),
     map: <T>(fn: (m: unknown) => T) => list().map(fn),
+    some: (fn: (m: unknown) => boolean) => list().some(fn),
+    every: (fn: (m: unknown) => boolean) => list().every(fn),
+    find: (fn: (m: unknown) => boolean) => list().find(fn),
+    findNewest: (fn: (m: unknown) => boolean) => list().reverse().find(fn),
+    reduce: <T>(fn: (acc: T, m: unknown) => T, init: T) => list().reduce(fn, init),
     first: () => list()[0],
     last: () => list().at(-1),
     get: (id: string) => {

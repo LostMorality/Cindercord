@@ -1,0 +1,140 @@
+//! The round 2 tweaks, registered before their patches: one module per
+//! tweak, each with `install`, `acquire` and `release` like
+//! [`crate::no_unblock_to_jump`]. [`crate::holds`] holds them as
+//! [`crate::holds::Hold::Patch`].
+
+use crate::{
+   health::feature,
+   located::LazyIndex,
+   advanced_permissions,
+   bypass_pin_prompt,
+   cancel_friend_request,
+   menu_quick_reactions,
+   more_user_tags,
+   muted_servers_activity_badge,
+   no_adopt_tag_prompt,
+   no_default_hang_status,
+   no_forward_nsfw_check,
+   no_modal_animation,
+   no_onboarding_requirements,
+   no_permission_lockout,
+   no_quests_on_startup,
+   normalize_message_links,
+   show_poll_vote_counts,
+   skip_blocked_profile_prompt,
+   spotify_premium,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Patch {
+   BypassPinPrompt,
+   SkipBlockedProfilePrompt,
+   CancelFriendRequest,
+   NoForwardNsfwCheck,
+   ShowPollVoteCounts,
+   AdvancedPermissions,
+   NoPermissionLockout,
+   NoOnboardingRequirements,
+   SpotifyPremium,
+   NormalizeMessageLinks,
+   MoreUserTags,
+   NoDefaultHangStatus,
+   MutedServersActivityBadge,
+   NoModalAnimation,
+   NoAdoptTagPrompt,
+   NoQuestsOnStartup,
+   /// The count shown.
+   MenuQuickReactions(u8),
+}
+
+impl Patch {
+   /// What the patch changes, for a plugin whose hold this build lacks.
+   pub const fn what(self) -> &'static str {
+      match self {
+         Self::BypassPinPrompt => "pin prompt",
+         Self::SkipBlockedProfilePrompt => "blocked profile prompt",
+         Self::CancelFriendRequest => "friend request button",
+         Self::NoForwardNsfwCheck => "forward NSFW check",
+         Self::ShowPollVoteCounts => "poll vote counts",
+         Self::AdvancedPermissions => "advanced permissions",
+         Self::NoPermissionLockout => "permission lockout check",
+         Self::NoOnboardingRequirements => "onboarding requirements check",
+         Self::SpotifyPremium => "Spotify premium check",
+         Self::NormalizeMessageLinks => "message link host",
+         Self::MoreUserTags => "user tags",
+         Self::NoDefaultHangStatus => "default hang status",
+         Self::MutedServersActivityBadge => "muted server badge",
+         Self::NoModalAnimation => "modal animation",
+         Self::NoAdoptTagPrompt => "adopt tag prompt",
+         Self::NoQuestsOnStartup => "quests on startup",
+         Self::MenuQuickReactions(_) => "menu quick reactions",
+      }
+   }
+
+   /// Turns the patch on for one more hold. False where this build lacks it.
+   pub fn acquire(self) -> bool {
+      match self {
+         Self::BypassPinPrompt => bypass_pin_prompt::acquire(),
+         Self::SkipBlockedProfilePrompt => skip_blocked_profile_prompt::acquire(),
+         Self::CancelFriendRequest => cancel_friend_request::acquire(),
+         Self::NoForwardNsfwCheck => no_forward_nsfw_check::acquire(),
+         Self::ShowPollVoteCounts => show_poll_vote_counts::acquire(),
+         Self::AdvancedPermissions => advanced_permissions::acquire(),
+         Self::NoPermissionLockout => no_permission_lockout::acquire(),
+         Self::NoOnboardingRequirements => no_onboarding_requirements::acquire(),
+         Self::SpotifyPremium => spotify_premium::acquire(),
+         Self::NormalizeMessageLinks => normalize_message_links::acquire(),
+         Self::MoreUserTags => more_user_tags::acquire(),
+         Self::NoDefaultHangStatus => no_default_hang_status::acquire(),
+         Self::MutedServersActivityBadge => muted_servers_activity_badge::acquire(),
+         Self::NoModalAnimation => no_modal_animation::acquire(),
+         Self::NoAdoptTagPrompt => no_adopt_tag_prompt::acquire(),
+         Self::NoQuestsOnStartup => no_quests_on_startup::acquire(),
+         Self::MenuQuickReactions(count) => menu_quick_reactions::acquire(count),
+      }
+   }
+
+   /// Drops one hold [`Patch::acquire`] took.
+   pub fn release(self) {
+      match self {
+         Self::BypassPinPrompt => bypass_pin_prompt::release(),
+         Self::SkipBlockedProfilePrompt => skip_blocked_profile_prompt::release(),
+         Self::CancelFriendRequest => cancel_friend_request::release(),
+         Self::NoForwardNsfwCheck => no_forward_nsfw_check::release(),
+         Self::ShowPollVoteCounts => show_poll_vote_counts::release(),
+         Self::AdvancedPermissions => advanced_permissions::release(),
+         Self::NoPermissionLockout => no_permission_lockout::release(),
+         Self::NoOnboardingRequirements => no_onboarding_requirements::release(),
+         Self::SpotifyPremium => spotify_premium::release(),
+         Self::NormalizeMessageLinks => normalize_message_links::release(),
+         Self::MoreUserTags => more_user_tags::release(),
+         Self::NoDefaultHangStatus => no_default_hang_status::release(),
+         Self::MutedServersActivityBadge => muted_servers_activity_badge::release(),
+         Self::NoModalAnimation => no_modal_animation::release(),
+         Self::NoAdoptTagPrompt => no_adopt_tag_prompt::release(),
+         Self::NoQuestsOnStartup => no_quests_on_startup::release(),
+         Self::MenuQuickReactions(count) => menu_quick_reactions::release(count),
+      }
+   }
+}
+
+/// Finds every round 2 patch's sites, from [`crate::prepare`].
+pub fn install(ix: &LazyIndex<'_>) {
+   feature("bypass_pin_prompt", || bypass_pin_prompt::install(ix));
+   feature("skip_blocked_profile_prompt", || skip_blocked_profile_prompt::install(ix));
+   feature("cancel_friend_request", || cancel_friend_request::install(ix));
+   feature("no_forward_nsfw_check", || no_forward_nsfw_check::install(ix));
+   feature("show_poll_vote_counts", || show_poll_vote_counts::install(ix));
+   feature("advanced_permissions", || advanced_permissions::install(ix));
+   feature("no_permission_lockout", || no_permission_lockout::install(ix));
+   feature("no_onboarding_requirements", || no_onboarding_requirements::install(ix));
+   feature("spotify_premium", || spotify_premium::install(ix));
+   feature("normalize_message_links", || normalize_message_links::install(ix));
+   feature("more_user_tags", || more_user_tags::install(ix));
+   feature("no_default_hang_status", || no_default_hang_status::install(ix));
+   feature("muted_servers_activity_badge", || muted_servers_activity_badge::install(ix));
+   feature("no_modal_animation", || no_modal_animation::install(ix));
+   feature("no_adopt_tag_prompt", || no_adopt_tag_prompt::install(ix));
+   feature("no_quests_on_startup", || no_quests_on_startup::install(ix));
+   feature("menu_quick_reactions", || menu_quick_reactions::install(ix));
+}

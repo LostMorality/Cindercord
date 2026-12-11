@@ -19,6 +19,10 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   tweaks::{
+      Held,
+      take,
+   },
    stores::{
       Cell,
       sql,
@@ -36,6 +40,7 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    Decoration,
    Event,
+   Tweak,
 };
 
 /// Discord's owner crown color, #F0B232.
@@ -159,6 +164,8 @@ impl State {
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
+   /// The client's own crown in large servers, held while enabled.
+   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
 }
 
 fn min_members(raw: f64) -> u64 {
@@ -251,6 +258,15 @@ struct ForceOwnerCrown;
 )]
 impl Plugin for ForceOwnerCrown {
    async fn init() -> Result<(), String> {
+      match take(Tweak::ForceOwnerCrown.name()) {
+         Ok(held) => HELD.set(Some(held)),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("drawing the crown itself: {}", err.name()),
+            )
+         },
+      }
       let all = Filter {
          channel: None,
          guild:   None,

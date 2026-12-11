@@ -15,8 +15,10 @@ use crate::{
    store::valid_theme_file,
 };
 
-/// The largest theme accepted. Real themes are a few kilobytes of variables.
-pub const MAX_THEME_BYTES: usize = 1 << 20;
+/// The largest theme accepted. Most are a few kilobytes of variables, but
+/// themes that inline their wallpaper and animations as base64 run to
+/// several megabytes.
+pub const MAX_THEME_BYTES: usize = 16 << 20;
 
 /// File stems longer than this are cut, so a long URL cannot make a name the
 /// file system refuses.
@@ -127,7 +129,10 @@ pub fn prepare(name: &str, bytes: &[u8]) -> Result<Imported, ImportError> {
    };
    let spec =
       ThemeSpec::parse_file(kind, text).map_err(|reason| ImportError::Invalid { reason })?;
-   if !spec.is_active() {
+   // A sheet that only `@import`s its colors (most `BetterDiscord` themes
+   // do) is checked again once its imports are cached.
+   let imports = !is_json(name) && !crate::imports::find_imports(text, None).is_empty();
+   if !spec.is_active() && !imports {
       return Err(ImportError::NoTokens);
    }
    let file = theme_file_name(name, &spec.meta.name);

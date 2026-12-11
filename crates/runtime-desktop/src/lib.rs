@@ -42,6 +42,7 @@ mod forward_to_self;
 mod frames;
 mod gateway_send;
 mod gif_menu;
+mod hover_bar;
 #[cfg(any(x86_desktop, arm64_desktop))]
 mod gif_paste;
 mod gif_picker;
@@ -59,6 +60,7 @@ mod keep_image_links;
 mod located;
 mod looks;
 pub mod mana_theme;
+mod media_viewer;
 mod managed;
 mod markup;
 mod members;
@@ -108,6 +110,26 @@ mod version_info;
 mod views;
 #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
 
+// Round 2 tweaks, registered in `tweak_patches`.
+mod advanced_permissions;
+mod bypass_pin_prompt;
+mod cancel_friend_request;
+mod menu_quick_reactions;
+mod more_user_tags;
+mod muted_servers_activity_badge;
+mod no_adopt_tag_prompt;
+mod no_default_hang_status;
+mod no_forward_nsfw_check;
+mod no_modal_animation;
+mod no_onboarding_requirements;
+mod no_permission_lockout;
+mod no_quests_on_startup;
+mod normalize_message_links;
+mod show_poll_vote_counts;
+mod skip_blocked_profile_prompt;
+mod spotify_premium;
+mod tweak_patches;
+
 use std::{
    collections::HashMap,
    ffi::c_void,
@@ -136,6 +158,8 @@ use phoenix_runtime::{
    IconSpec,
    Look,
    LookError,
+   MediaItem,
+   MediaLens,
    MountSlot,
    Notice,
    PageEvent,
@@ -156,6 +180,7 @@ use phoenix_runtime::{
    WasmCompletions,
    WasmDecorator,
    WasmGifAction,
+   WasmHoverButton,
    WasmTab,
    account::FrontAccount,
    discord::{
@@ -192,6 +217,7 @@ use crate::{
    composer::buttons,
    counts::Count,
    holds::Hold,
+   tweak_patches::Patch,
 };
 use crate::os::{
    DesktopOs,
@@ -524,6 +550,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("keep_image_links", || keep_image_links::install(&ix));
    feature("floor_relative_time", || floor_relative_time::install(&ix));
    feature("alt_krisp", || alt_krisp::install(&image, &ix));
+   tweak_patches::install(&ix);
+   feature("hover_bar", || hover_bar::install(&ix));
    feature("user_link", || user_link::install(&ix));
    feature("reactions", || reactions::install(&ix));
    feature("super_reactions", || super_reactions::install(&image, &ix));
@@ -620,6 +648,9 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    mana_theme::load_persisted(&home);
    // `recovery` stages plugins for the loader it installs on every OS.
    phoenix_runtime::update::adopt_staged(&home, &home.join("plugins"));
+   if let Err(err) = phoenix_runtime::initial_plugins::prepare_desktop(&home) {
+      log::warn!("default plugins: {err}");
+   }
    let prepared = PREPARED
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -1088,6 +1119,43 @@ impl Platform for Desktop {
          Tweak::FloorRelativeTime => Hold::FloorRelativeTime,
          Tweak::ForwardToSelf => Hold::ForwardToSelf,
          Tweak::AltKrisp => Hold::AltKrisp,
+         Tweak::BypassPinPrompt => Hold::Patch(Patch::BypassPinPrompt),
+         Tweak::SkipBlockedProfilePrompt => Hold::Patch(Patch::SkipBlockedProfilePrompt),
+         Tweak::CancelFriendRequest => Hold::Patch(Patch::CancelFriendRequest),
+         Tweak::NoForwardNsfwCheck => Hold::Patch(Patch::NoForwardNsfwCheck),
+         Tweak::ShowPollVoteCounts => Hold::Patch(Patch::ShowPollVoteCounts),
+         Tweak::AdvancedPermissions => Hold::Patch(Patch::AdvancedPermissions),
+         Tweak::NoPermissionLockout => Hold::Patch(Patch::NoPermissionLockout),
+         Tweak::NoOnboardingRequirements => Hold::Patch(Patch::NoOnboardingRequirements),
+         Tweak::SpotifyPremium => Hold::Patch(Patch::SpotifyPremium),
+         Tweak::NormalizeMessageLinks => Hold::Patch(Patch::NormalizeMessageLinks),
+         Tweak::MoreUserTags => Hold::Patch(Patch::MoreUserTags),
+         Tweak::NoDefaultHangStatus => Hold::Patch(Patch::NoDefaultHangStatus),
+         Tweak::MutedServersActivityBadge => Hold::Patch(Patch::MutedServersActivityBadge),
+         Tweak::NoModalAnimation => Hold::Patch(Patch::NoModalAnimation),
+         Tweak::NoAdoptTagPrompt => Hold::Patch(Patch::NoAdoptTagPrompt),
+         Tweak::NoQuestsOnStartup => Hold::Patch(Patch::NoQuestsOnStartup),
+         // Not located in any build yet: answered without a patch module.
+         Tweak::AccountStandingButton
+         | Tweak::FixCodeblockGap
+         | Tweak::ForceOwnerCrown
+         | Tweak::ForceRoleIcon
+         | Tweak::FriendRequestDates
+         | Tweak::HideMutedVoiceIndicator
+         | Tweak::HideSimplifiedPermissions
+         | Tweak::NoMaskedUrlPaste
+         | Tweak::NoMirroredCamera
+         | Tweak::RemoveActivitySection
+         | Tweak::RemoveChannelSuggestions
+         | Tweak::RestoreFileDownloadButton
+         | Tweak::ShowAllBadges
+         | Tweak::SortFriendRequests => {
+            return Err(UiRefusal::NotFoundInThisBuild);
+         },
+         Tweak::MenuQuickReactions(count) if (1..=menu_quick_reactions::MOST).contains(&count) => {
+            Hold::Patch(Patch::MenuQuickReactions(count))
+         },
+         Tweak::MenuQuickReactions(_) => return Err(UiRefusal::Failed),
       };
       holds::take(plugin, hold)
          .map(Holding::Tweak)
@@ -1317,6 +1385,10 @@ impl Platform for Desktop {
          return;
       };
       let _ = std::fs::create_dir_all(state.plugins_dir());
+      phoenix_runtime::initial_plugins::start_downloads();
+      // Equicord theme sync reads its folder and fetches theme links off the
+      // UI thread, so the Themes tab is current before it is first opened.
+      gpui::themes::sync_on_start();
       // Any local process could reach the shell's `/eval` and the session, so
       // it only listens once DevTools is opened, and only for holders of this
       // start's token. `SUNBIRD_DEVTOOLS` starts it at launch, for `dev.ps1`.
@@ -1697,6 +1769,26 @@ impl Platform for Desktop {
 
    fn gif_action_removed(&self, action: &WasmGifAction) {
       gif_menu::removed(action.id);
+   }
+
+   fn hover_button_added(&self, button: &WasmHoverButton) -> Result<(), UiRefusal> {
+      hover_bar::added(button)
+   }
+
+   fn hover_button_removed(&self, id: u64) {
+      hover_bar::removed(id);
+   }
+
+   fn open_media(&self, items: &[MediaItem], index: usize) -> Result<(), UiRefusal> {
+      media_viewer::open(items, index)
+   }
+
+   fn media_lens_added(&self, id: u64, lens: MediaLens) -> Result<(), UiRefusal> {
+      media_viewer::lens_added(id, lens)
+   }
+
+   fn media_lens_removed(&self, id: u64) {
+      media_viewer::lens_removed(id);
    }
 
    fn completions_added(&self, rows: WasmCompletions) -> Result<(), UiRefusal> {

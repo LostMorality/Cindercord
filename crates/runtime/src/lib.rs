@@ -103,6 +103,9 @@ pub use platform::{
    IconSpec,
    Look,
    LookError,
+   MediaItem,
+   MediaKind,
+   MediaLens,
    MenuEntry,
    MenuTarget,
    MountSlot,
@@ -134,6 +137,7 @@ pub use platform::{
    WasmCompletions,
    WasmDecorator,
    WasmGifAction,
+   WasmHoverButton,
    WasmTab,
 };
 

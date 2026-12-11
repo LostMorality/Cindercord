@@ -1308,6 +1308,15 @@ const STAND_IN: &str = r#"((ui, events) => {
             case "addServerListButton":
                if (typeof o.onPress === "function") run("pressed", () => { o.onPress(); return "ok"; });
                break;
+            case "addHoverBarButton":
+               out.label = typeof o.tooltip === "string" ? o.tooltip : (typeof o.label === "string" ? o.label : null);
+               out.icon = typeof o.icon === "string" ? (o.icon.startsWith("<svg") ? "svg" : o.icon.slice(0, 40)) : null;
+               if (typeof o.shouldShow === "function") run("visible", () => o.shouldShow(ctx()));
+               break;
+            case "addMenuAction":
+               out.target = o.target ?? null;
+               if (Array.isArray(o.children)) out.children = o.children.map((c) => c && c.label);
+               break;
             default:
                out.options = short(o);
          }
@@ -1325,7 +1334,9 @@ const UI_METHODS: &[&str] = &[
    "addChannelDecoration",
    "addComposerButton",
    "addHeaderButton",
+   "addHoverBarButton",
    "addMemberDecoration",
+   "addMenuAction",
    "addMessageAccessory",
    "addMessageAction",
    "addMessageHeaderDecoration",

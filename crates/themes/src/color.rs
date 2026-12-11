@@ -312,7 +312,9 @@ fn named_css_color(name: &str) -> Option<Color> {
 }
 
 /// Parses `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb[a]()`, `hsl[a]()`,
-/// `transparent`, and common CSS named colors.
+/// `transparent`, common CSS named colors, and through
+/// [`color_fn`](crate::color_fn) `calc()` channels, relative colours,
+/// `color-mix()`, `hwb()`, `oklab()` and `oklch()`.
 #[must_use]
 pub fn parse_css_color(raw: &str) -> Option<Color> {
    let lower = raw.trim().to_ascii_lowercase();
@@ -338,8 +340,9 @@ pub fn parse_css_color(raw: &str) -> Option<Color> {
       let [r, g, b, a] = u32::from_str_radix(&expanded, 16).ok()?.to_be_bytes();
       return Some(Color::rgba(r, g, b, a));
    }
-   if lower.starts_with("rgb(") || lower.starts_with("rgba(") {
-      let args = color_args(&lower)?;
+   if (lower.starts_with("rgb(") || lower.starts_with("rgba("))
+      && let Some(args) = color_args(&lower)
+   {
       let ch = |i: usize| -> u8 {
          let (v, unit) = args[i];
          if unit == "%" {
@@ -355,16 +358,16 @@ pub fn parse_css_color(raw: &str) -> Option<Color> {
          channel_to_u8(alpha_arg(&args)),
       ));
    }
-   if lower.starts_with("hsl(") || lower.starts_with("hsla(") {
-      let args = color_args(&lower)?;
-      let (hue, unit) = args[0];
-      let turns = match unit {
-         "turn" => hue,
-         "grad" => hue / 400.0,
-         "rad" => hue / std::f32::consts::TAU,
-         "" | "deg" => hue / 360.0,
-         _ => return None,
-      };
+   if (lower.starts_with("hsl(") || lower.starts_with("hsla("))
+      && let Some(args) = color_args(&lower)
+      && let Some(turns) = match args[0] {
+         (hue, "turn") => Some(hue),
+         (hue, "grad") => Some(hue / 400.0),
+         (hue, "rad") => Some(hue / std::f32::consts::TAU),
+         (hue, "" | "deg") => Some(hue / 360.0),
+         _ => None,
+      }
+   {
       let hsla = Hsla {
          h: turns.rem_euclid(1.0),
          s: clamp01(args[1].0 / 100.0),
@@ -373,5 +376,5 @@ pub fn parse_css_color(raw: &str) -> Option<Color> {
       };
       return Some(Color::from_hsla(hsla));
    }
-   None
+   crate::color_fn::parse_function(&lower)
 }

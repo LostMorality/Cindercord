@@ -5,6 +5,8 @@
 // client handled the event, like a Flux store would), and keep a local listener set so
 // plugin-driven dispatch() still reaches plugin subscribers.
 
+import { pressRowAction } from "./state";
+
 export type FluxAction = { type: string; [k: string]: unknown };
 export type FluxCallback = (action: FluxAction) => void;
 
@@ -217,6 +219,8 @@ export const FluxDispatcher = {
     // A message a plugin made up (createBotMessage) is shown with messages.addLocal/updateLocal,
     // which needs no gateway access and never reaches Discord.
     if (showLocal(action)) return Promise.resolve();
+    // A reply started from a message click listener: the clicked row's own Reply.
+    if (action.type === "CREATE_PENDING_REPLY" && pressRowAction("message.actions.reply")) return Promise.resolve();
     // Client-only actions (DELETE_PENDING_REPLY, ...) have no gateway event to feed.
     if (STAND_INS[action.type]) return Promise.resolve();
     const sig = (phoenix.gateway as Record<string, unknown>)[actionToGatewayKey(action.type)];

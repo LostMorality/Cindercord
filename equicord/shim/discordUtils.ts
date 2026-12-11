@@ -4,11 +4,13 @@
 //   copyWithToast         -> phoenix.ui.copy + toast
 //   insertTextIntoChatInputBox -> copy + toast (Phoenix can't type into the message box)
 //   openImageModal / openPrivateChannel / openUserProfile / openInviteModal -> phoenix.ui.openUrl
-//   updateMessage         -> phoenix.messages.updateLocal (what this device shows)
+//   updateMessage         -> phoenix.messages.updateLocal (what this device shows), then the
+//                            message's accessories are drawn again
 
 import { MessageActions, restRequest } from "./rest";
 import { ChannelStore, GuildStore, SelectedChannelStore, SelectedGuildStore, UserStore } from "./stores";
 import { warnOnce } from "./render";
+import { redrawMessage } from "./ui";
 
 type Raw = Record<string, unknown>;
 
@@ -182,5 +184,7 @@ export function updateMessage(channelId: string, messageId: string, fields?: Raw
   } catch (e) {
     phoenix.log.warn("[messages] could not update a message:", String(e));
   }
+  // Equicord's updateMessage also draws the message again, so accessories read the new state.
+  redrawMessage(messageId);
 }
 

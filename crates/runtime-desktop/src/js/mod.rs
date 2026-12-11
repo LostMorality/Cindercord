@@ -31,6 +31,7 @@ use crate::{
       ui::{
          DesktopAccessory,
          DesktopAction,
+         DesktopHoverButton,
          DesktopMember,
       },
    },
@@ -74,6 +75,10 @@ pub struct Desktop<'js> {
    pub double_taps:      RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addHeaderButton` handlers by id and plugin.
    pub header_buttons:   RefCell<Vec<(u64, String, Function<'js>)>>,
+   /// `phoenix.ui.addHoverBarButton` buttons.
+   pub hover_buttons:    RefCell<Vec<DesktopHoverButton<'js>>>,
+   /// `phoenix.ui.setMediaLens` lenses by id and plugin.
+   pub media_lenses:     RefCell<Vec<(u64, String)>>,
    /// `phoenix.ui.addComposerButton` presses by id and plugin.
    pub composer_buttons: RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addServerListButton` presses by id and plugin.
@@ -193,6 +198,8 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
 
    ui::unload_composer_buttons(&registry, name);
    ui::unload_rail_buttons(&registry, name);
+   ui::unload_hover_buttons(&registry, name);
+   ui::unload_media_lenses(&registry, name);
 
    registry
       .shortcuts

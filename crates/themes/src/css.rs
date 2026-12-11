@@ -49,11 +49,31 @@ pub struct ThemeMeta {
 /// `:root` vs `.theme-dark` vs `.theme-light` selector blocks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedCss {
-   pub meta:  ThemeMeta,
-   pub root:  BTreeMap<String, String>,
-   pub dark:  BTreeMap<String, String>,
-   pub light: BTreeMap<String, String>,
+   pub meta:       ThemeMeta,
+   pub root:       BTreeMap<String, String>,
+   pub dark:       BTreeMap<String, String>,
+   pub light:      BTreeMap<String, String>,
+   /// Its `@font-face` rules, nested ones and imported sheets' included.
+   pub font_faces: Vec<FontFace>,
+   /// Whether it holds an `@container ... style()` query, which needs the
+   /// custom properties to evaluate.
+   style_queries:  bool,
 }
+
+/// One `@font-face` rule.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FontFace {
+   pub family:        String,
+   /// Every `url()` in its `src`, in order, unfiltered.
+   pub sources:       Vec<String>,
+   pub weight:        Option<String>,
+   pub style:         Option<String>,
+   pub unicode_range: Option<String>,
+}
+
+/// The most `@font-face` rules kept from one sheet; Google Fonts emits one
+/// per weight, style and script subset.
+const MAX_FONT_FACES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scope {
@@ -161,6 +181,10 @@ fn classify_compound(compound: &str, depth: usize) -> Option<Scope> {
          .or_else(|| lower.strip_prefix(":where("))
          .or_else(|| lower.strip_prefix(":matches("))
          .and_then(|rest| rest.strip_suffix(')'));
+      // `.theme-dark:not(.custom-user-profile-theme)` still scopes to dark.
+      if lower.starts_with(":not(") && lower.ends_with(')') {
+         continue;
+      }
       if let Some(inner) = inner {
          match classify_list(inner, depth + 1)? {
             Scope::Dark => has_dark = true,
@@ -306,6 +330,20 @@ fn strip_comments_and_meta(css: &str) -> (String, ThemeMeta) {
 
 /// Extracts `--name: value` declarations from a single declaration block body.
 fn parse_declarations(body: &str, out: &mut BTreeMap<String, String>) {
+   for_each_declaration(body, |name, value| {
+      if !name.starts_with("--") {
+         return;
+      }
+      let val = strip_important(value);
+      if !val.is_empty() {
+         out.insert(name.to_ascii_lowercase(), val.to_owned());
+      }
+   });
+}
+
+/// Calls `found(name, value)` for each `name: value` declaration in a block
+/// body, names trimmed and values raw.
+fn for_each_declaration(body: &str, mut found: impl FnMut(&str, &str)) {
    let mut pos = 0;
    let bytes = body.as_bytes();
    while pos < bytes.len() {
@@ -352,14 +390,10 @@ fn parse_declarations(body: &str, out: &mut BTreeMap<String, String>) {
          continue;
       };
       let name = body[start..colon].trim();
-      if !name.starts_with("--") || name.contains([' ', '\t', '\r', '\n', '{', '}', '(', ')']) {
+      if name.is_empty() || name.contains([' ', '\t', '\r', '\n', '{', '}', '(', ')']) {
          continue;
       }
-      let raw_val = body[colon + 1..end].trim();
-      let val = strip_important(raw_val);
-      if !val.is_empty() {
-         out.insert(name.to_ascii_lowercase(), val.to_owned());
-      }
+      found(name, body[colon + 1..end].trim());
    }
 }
 
@@ -430,6 +464,12 @@ pub fn has_background_shader(css: &str) -> bool {
    })
 }
 
+/// Reads only `css`'s header metadata.
+#[must_use]
+pub fn parse_meta(css: &str) -> ThemeMeta {
+   strip_comments_and_meta(css).1
+}
+
 /// Parses `.theme.css` into header metadata and scoped custom property maps.
 #[must_use]
 pub fn parse_css(css: &str) -> ParsedCss {
@@ -438,20 +478,102 @@ pub fn parse_css(css: &str) -> ParsedCss {
       meta,
       ..ParsedCss::default()
    };
-   let found_block = parse_blocks(&clean, 0, None, &mut parsed);
+   let found_block = parse_blocks(&clean, 0, None, None, &mut parsed);
 
    // Support bare `--var: val;` quick-css snippets without a selector block.
    if !found_block {
       parse_declarations(&clean, &mut parsed.root);
    }
 
+   // `@container ... style(--colors: on)` rules (midnight and system24 keep
+   // their whole Discord mapping behind one) read the first pass's values,
+   // then the sheet is read again in order with the matching ones applied.
+   if parsed.style_queries {
+      let mut known = parsed.root.clone();
+      known.extend(parsed.dark.iter().map(|(k, v)| (k.clone(), v.clone())));
+      let mut second = ParsedCss {
+         meta: std::mem::take(&mut parsed.meta),
+         ..ParsedCss::default()
+      };
+      parse_blocks(&clean, 0, None, Some(&known), &mut second);
+      second.style_queries = true;
+      return second;
+   }
+
    parsed
+}
+
+/// Whether `@container` prelude `prelude` holds and the body applies: a plain
+/// size query never matches the client, a `style()` query is evaluated
+/// against `known` and needs every `and`-joined test to hold.
+fn container_matches(prelude: &str, known: &BTreeMap<String, String>) -> bool {
+   let lower = prelude.to_ascii_lowercase();
+   if lower.contains(" or ") || lower.contains("not ") || !lower.contains("style(") {
+      return false;
+   }
+   let mut rest = lower.as_str();
+   let mut tested = false;
+   while let Some(at) = rest.find("style(") {
+      let after = &rest[at + 6..];
+      let Some(close) = after.find(')') else {
+         return false;
+      };
+      let test = &after[..close];
+      rest = &after[close + 1..];
+      let Some((name, want)) = test.split_once(':') else {
+         return false;
+      };
+      let have = known
+         .get(name.trim())
+         .map(|value| value.trim().trim_matches(['"', '\'']).to_ascii_lowercase());
+      if have.as_deref() != Some(want.trim().trim_matches(['"', '\''])) {
+         return false;
+      }
+      tested = true;
+   }
+   tested
+}
+
+/// Reads one `@font-face` body.
+fn parse_font_face(body: &str) -> Option<FontFace> {
+   let mut face = FontFace::default();
+   for_each_declaration(body, |name, value| {
+      match name.to_ascii_lowercase().as_str() {
+         "font-family" => {
+            face.family = value.trim().trim_matches(['"', '\'']).trim().to_owned();
+         },
+         "src" => {
+            let mut rest = value;
+            while let Some(at) = rest.to_ascii_lowercase().find("url(") {
+               let after = &rest[at + 4..];
+               let Some(close) = after.find(')') else {
+                  break;
+               };
+               let url = after[..close].trim().trim_matches(['"', '\'']).trim();
+               if !url.is_empty() && face.sources.len() < 8 {
+                  face.sources.push(url.to_owned());
+               }
+               rest = &after[close + 1..];
+            }
+         },
+         "font-weight" => face.weight = Some(value.trim().to_owned()),
+         "font-style" => face.style = Some(value.trim().to_owned()),
+         "unicode-range" => face.unicode_range = Some(value.trim().to_owned()),
+         _ => {},
+      }
+   });
+   let ok = !face.family.is_empty()
+      && face.family.len() <= 128
+      && !face.family.chars().any(char::is_control)
+      && !face.sources.is_empty();
+   ok.then_some(face)
 }
 
 fn parse_blocks(
    clean: &str,
    depth: usize,
    forced_scope: Option<Scope>,
+   known: Option<&BTreeMap<String, String>>,
    parsed: &mut ParsedCss,
 ) -> bool {
    if depth > MAX_MEDIA_DEPTH {
@@ -523,17 +645,39 @@ fn parse_blocks(
       // Honor `@media (prefers-color-scheme: dark|light)` up to `MAX_MEDIA_DEPTH`
       // without re-stripping comments, and skip other at-rules.
       if selector.starts_with('@') {
-         if depth < MAX_MEDIA_DEPTH
-            && body.contains('{')
-            && let Some(media_scope) = classify_media(selector)
-         {
+         let lower = selector.to_ascii_lowercase();
+         if lower.starts_with("@font-face") {
+            if parsed.font_faces.len() < MAX_FONT_FACES
+               && let Some(face) = parse_font_face(body)
+            {
+               parsed.font_faces.push(face);
+            }
+            continue;
+         }
+         if depth >= MAX_MEDIA_DEPTH || !body.contains('{') {
+            continue;
+         }
+         if lower.starts_with("@supports") || lower.starts_with("@layer") {
+            parse_blocks(body, depth + 1, forced_scope, known, parsed);
+            continue;
+         }
+         if lower.starts_with("@container") {
+            if lower.contains("style(") {
+               parsed.style_queries = true;
+               if known.is_some_and(|known| container_matches(&selector[10..], known)) {
+                  parse_blocks(body, depth + 1, forced_scope, known, parsed);
+               }
+            }
+            continue;
+         }
+         if let Some(media_scope) = classify_media(selector) {
             let combined = match (forced_scope, media_scope) {
                (None, s) => Some(s),
                (Some(prev), s) if prev == s => Some(s),
                _ => None,
             };
             if let Some(next_scope) = combined {
-               parse_blocks(body, depth + 1, Some(next_scope), parsed);
+               parse_blocks(body, depth + 1, Some(next_scope), known, parsed);
             }
          }
          continue;

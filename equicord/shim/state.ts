@@ -53,3 +53,32 @@ export function pendingReply(channelId?: string): PendingReply | null {
   if (!sending.known) throw NEED_REPLY;
   return sending.reply;
 }
+
+// The message row a click listener is running for, and how to press its menu items.
+let rowPress: ((action: string) => void) | null = null;
+
+/** Runs `fn` as a message click listener on a row whose menu items `press` presses. */
+export function duringRowPress<T>(press: ((action: string) => void) | null, fn: () => T): T {
+  const outer = rowPress;
+  rowPress = press;
+  try {
+    return fn();
+  } finally {
+    rowPress = outer;
+  }
+}
+
+/**
+ * Presses the clicked row's message menu item (`"message.actions.reply"`) while a click listener
+ * runs. False outside one, where Phoenix can't reach a message row's menu.
+ */
+export function pressRowAction(action: string): boolean {
+  if (!rowPress) return false;
+  try {
+    rowPress(action);
+    return true;
+  } catch (e) {
+    phoenix.log.warn("[MessageEvents] could not press", action, String(e));
+    return false;
+  }
+}

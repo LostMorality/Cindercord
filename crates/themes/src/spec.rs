@@ -1,6 +1,9 @@
 //! Normalized [`ThemeSpec`] and mode-resolved [`ResolvedPalette`].
 
-use std::collections::BTreeMap;
+use std::{
+   collections::BTreeMap,
+   sync::Arc,
+};
 
 use crate::{
    aliases::build_token_map,
@@ -9,10 +12,17 @@ use crate::{
       parse_number,
    },
    css::{
+      FontFace,
       ThemeMeta,
       ThemeMode,
       parse_css,
       resolve_all_vars,
+   },
+   images::{
+      self,
+      DATA_SCHEME,
+      ImageTable,
+      ThemeImage,
    },
    manifest::ThemeManifest,
    params::Picked,
@@ -20,7 +30,7 @@ use crate::{
       ThemeFonts,
       Wallpaper,
       parse_fonts,
-      parse_wallpaper,
+      parse_wallpaper_with,
    },
 };
 
@@ -39,6 +49,11 @@ pub struct ThemeSpec {
    /// What was picked for its `@param`s, which [`ThemeSpec::resolve`] gives
    /// its CSS as `--param-<name>`.
    pub picked:       Picked,
+   /// Pictures and fonts it inlined as `data:` URIs, by the key its
+   /// `url(sunbird-data:<key>)` values name.
+   pub images:       ImageTable,
+   /// Its `@font-face` rules.
+   pub font_faces:   Vec<FontFace>,
 }
 
 /// Fully resolved token table and controls for a concrete [`ThemeMode`].
@@ -51,6 +66,68 @@ pub struct ResolvedPalette {
    pub wallpaper:    Option<Wallpaper>,
    /// Its `--main-font` and `--code-font` families.
    pub fonts:        ThemeFonts,
+   /// Every custom property naming a picture (`--home-icon`, cursors,
+   /// popout and modal images), by name.
+   pub images:       BTreeMap<String, ThemeImage>,
+   /// The `@font-face` files behind [`ResolvedPalette::fonts`], first usable
+   /// source of each face.
+   pub font_files:   Vec<FontFile>,
+}
+
+/// One downloadable or inlined font file a theme's families need.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontFile {
+   pub family: String,
+   pub weight: Option<String>,
+   pub style:  Option<String>,
+   pub source: ThemeImage,
+}
+
+/// Whether a face's `unicode-range` covers Latin text, so only the subset a
+/// UI needs is fetched from a Google Fonts sheet.
+fn covers_latin(range: Option<&str>) -> bool {
+   range.is_none_or(|range| {
+      range
+         .split(',')
+         .map(|part| part.trim().to_ascii_lowercase())
+         .any(|part| part.starts_with("u+0000") || part.starts_with("u+0-") || part == "u+0041")
+   })
+}
+
+fn font_files(faces: &[FontFace], fonts: &ThemeFonts, table: &ImageTable) -> Vec<FontFile> {
+   let wanted = |family: &str| {
+      fonts
+         .main
+         .iter()
+         .chain(&fonts.code)
+         .any(|name| name.eq_ignore_ascii_case(family))
+   };
+   faces
+      .iter()
+      .filter(|face| wanted(&face.family) && covers_latin(face.unicode_range.as_deref()))
+      .filter_map(|face| {
+         let source = face.sources.iter().find_map(|src| {
+            if let Some(key) = src.strip_prefix(DATA_SCHEME) {
+               return table
+                  .get(key)
+                  .map(|image| ThemeImage::Data(Arc::clone(image)));
+            }
+            let https = src.len() <= 2048
+               && src
+                  .get(..8)
+                  .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+               && !src.contains(|c: char| c.is_whitespace() || c.is_control());
+            https.then(|| ThemeImage::Url(src.clone()))
+         })?;
+         Some(FontFile {
+            family: face.family.clone(),
+            weight: face.weight.clone(),
+            style: face.style.clone(),
+            source,
+         })
+      })
+      .take(32)
+      .collect()
 }
 
 impl ResolvedPalette {
@@ -194,7 +271,8 @@ impl ThemeSpec {
    /// Parses a `.theme.css` stylesheet.
    #[must_use]
    pub fn parse_css(css: &str) -> Self {
-      let parsed = parse_css(css);
+      let (css, images) = images::extract(css);
+      let parsed = parse_css(&css);
       let radius_scale = extract_radius_scale(&parsed.root);
       Self {
          meta: parsed.meta,
@@ -202,8 +280,10 @@ impl ThemeSpec {
          dark: parsed.dark,
          light: parsed.light,
          radius_scale,
-         has_shader: crate::css::has_background_shader(css),
+         has_shader: crate::css::has_background_shader(&css),
          picked: Picked::new(),
+         images,
+         font_faces: parsed.font_faces,
       }
    }
 
@@ -240,6 +320,17 @@ impl ThemeSpec {
       }
    }
 
+   /// Only the header metadata of a theme file, without decoding its
+   /// colors or inlined pictures. `None` when a `.theme.json` is invalid.
+   #[must_use]
+   pub fn parse_meta(file_name: &str, content: &str) -> Option<ThemeMeta> {
+      if file_name.to_ascii_lowercase().ends_with(".theme.json") {
+         Self::parse_json(content).ok().map(|spec| spec.meta)
+      } else {
+         Some(crate::css::parse_meta(content))
+      }
+   }
+
    /// Layers `overlay` (such as user quick-css) on top of `self`.
    #[must_use]
    pub fn merge(&self, overlay: &Self) -> Self {
@@ -272,6 +363,13 @@ impl ThemeSpec {
          out.radius_scale = overlay.radius_scale;
       }
       out.has_shader |= overlay.has_shader;
+      out.images.extend(
+         overlay
+            .images
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v))),
+      );
+      out.font_faces.extend(overlay.font_faces.iter().cloned());
       out
    }
 
@@ -293,12 +391,15 @@ impl ThemeSpec {
       let resolved_vars = resolve_all_vars(&raw);
       let radius_scale = extract_radius_scale(&resolved_vars).or(self.radius_scale);
       let tokens = build_token_map(&resolved_vars, mode);
+      let fonts = parse_fonts(&resolved_vars);
       ResolvedPalette {
          mode,
          tokens,
          radius_scale,
-         wallpaper: parse_wallpaper(&resolved_vars),
-         fonts: parse_fonts(&resolved_vars),
+         wallpaper: parse_wallpaper_with(&resolved_vars, &self.images),
+         font_files: font_files(&self.font_faces, &fonts, &self.images),
+         fonts,
+         images: images::images_by_var(&resolved_vars, &self.images),
       }
    }
 

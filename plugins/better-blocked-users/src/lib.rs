@@ -28,6 +28,10 @@ use sunbird::plugin::{
       Kind,
       Spec,
    },
+   tweaks::{
+      Held as TweakHold,
+      take,
+   },
    types::{
       Icon,
       Place,
@@ -72,7 +76,8 @@ impl Blocked {
       self.global.as_deref().unwrap_or(&self.username)
    }
 
-   /// Equicord's filter: the exact id, or a part of the username or display name.
+   /// Equicord's filter: the exact id, or a part of the username or display
+   /// name.
    fn matches(&self, search: &str) -> bool {
       search.is_empty()
          || self.id.to_string() == search
@@ -105,9 +110,11 @@ thread_local! {
    static HELD: RefCell<Held> = RefCell::new(Held::default());
    static NEXT_TAG: Cell<u32> = const { Cell::new(16) };
    static LOADING: Cell<bool> = const { Cell::new(false) };
+   static SKIP_PROMPT: RefCell<Option<TweakHold>> = const { RefCell::new(None) };
 }
 
-/// Fresh tags for each page build, so a press on a list that was replaced finds nothing.
+/// Fresh tags for each page build, so a press on a list that was replaced finds
+/// nothing.
 fn tags(count: u32) -> Option<u32> {
    NEXT_TAG.with(|next| {
       let base = next.get();
@@ -165,7 +172,8 @@ fn parse_blocked(body: &str) -> Option<Vec<Blocked>> {
             .and_then(|id| id.unsigned())
             .or_else(|| user.as_ref()?.get("id")?.unsigned())?;
          let field = |key: &str| {
-            user.as_ref()?
+            user
+               .as_ref()?
                .get(key)?
                .text()
                .filter(|text| !text.is_empty())
@@ -221,8 +229,14 @@ fn rows(users: &[Blocked], search: &str) -> Option<(Node, u32, Vec<Blocked>)> {
       names.insert(&label(&handle, TextStyle::Muted)?, None);
       row.insert(&names, None);
       let base = first + ROW_ACTIONS * index;
-      row.insert(&button(base, "Copy ID", Some("Id"), ButtonStyle::Secondary)?, None);
-      row.insert(&button(base + 1, "Unblock", None, ButtonStyle::Danger)?, None);
+      row.insert(
+         &button(base, "Copy ID", Some("Id"), ButtonStyle::Secondary)?,
+         None,
+      );
+      row.insert(
+         &button(base + 1, "Unblock", None, ButtonStyle::Danger)?,
+         None,
+      );
       list.insert(&row, None);
    }
    Some((list, first, shown))
@@ -341,7 +355,12 @@ async fn unblock(user: Blocked) {
          redraw();
          toast(&format!("Unblocked {name}"));
       },
-      Ok(response) => toast(&format!("Could not unblock {name} (HTTP {})", response.status)),
+      Ok(response) => {
+         toast(&format!(
+            "Could not unblock {name} (HTTP {})",
+            response.status
+         ))
+      },
       Err(err) => toast(&format!("Could not unblock {name} ({err:?})")),
    }
 }
@@ -351,7 +370,9 @@ fn row_target(tag: u32) -> Option<(Blocked, u32)> {
    HELD.with_borrow(|held| {
       let page = held.page.as_ref()?;
       let offset = tag.checked_sub(page.first_row)?;
-      let user = page.shown.get(usize::try_from(offset / ROW_ACTIONS).ok()?)?;
+      let user = page
+         .shown
+         .get(usize::try_from(offset / ROW_ACTIONS).ok()?)?;
       Some((user.clone(), offset % ROW_ACTIONS))
    })
 }
@@ -360,7 +381,7 @@ struct BetterBlockedUsers;
 
 #[sunbird_sdk::plugin(
    grants: [discord_write],
-   description: "A searchable list of the users you blocked, with unblock and copy ID buttons",
+   description: "A searchable list of the users you blocked, and their profiles open without the \"view anyway?\" prompt",
    version: "1.0.0",
    author: "Cindercord",
 )]
@@ -369,7 +390,9 @@ impl Plugin for BetterBlockedUsers {
       settings::define(&[Spec {
          key:         OPEN_KEY.to_owned(),
          title:       "Blocked users".to_owned(),
-         description: Some("Search and unblock the users you blocked. /blocked opens it too".to_owned()),
+         description: Some(
+            "Search and unblock the users you blocked. /blocked opens it too".to_owned(),
+         ),
          kind:        Kind::Button(Some(Icon::Mana("MagnifyingGlass".to_owned()))),
       }]);
       let command = declare(
@@ -382,6 +405,18 @@ impl Plugin for BetterBlockedUsers {
       .inspect_err(|err| log_write(Level::Warn, &format!("/blocked is unavailable ({err:?})")))
       .ok();
       HELD.with_borrow_mut(|held| held._command = command);
+      match take(sunbird_sdk::Tweak::SkipBlockedProfilePrompt.name()) {
+         Ok(tweak) => SKIP_PROMPT.set(Some(tweak)),
+         Err(err) => {
+            log_write(
+               Level::Warn,
+               &format!(
+                  "Blocked profiles still ask before opening here: {}",
+                  err.name()
+               ),
+            );
+         },
+      }
       Ok(())
    }
 

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // @api/Commands -> phoenix.commands. Equicord passes parsed option arrays to execute();
-// Phoenix passes one raw string, which parseArgs turns into those arrays (see there).
+// Declared options are handed to phoenix.commands.register, which lists their fields and passes
+// the values back by name; a command Phoenix can't declare them for gets the raw text, which
+// parseArgs turns into those arrays (see there).
 
 import { isThenable, replyOf, runSendHooks } from "./messageEvents";
 import { reportUnsent, sendOrFail } from "./rest";
@@ -34,6 +36,7 @@ export interface CommandOption {
   type?: ApplicationCommandOptionType;
   required?: boolean;
   options?: CommandOption[];
+  choices?: { label?: string; name: string; displayName?: string; value: string | number | boolean }[];
 }
 export interface CommandArgument {
   name: string;
@@ -302,52 +305,202 @@ function sendsReply(cmd: Command): boolean {
 // (CustomCommands deletes a tag's command this way).
 const live = new Map<string, () => void>();
 
+// ---------------------------------------------------------------------------------------------
+// Declared options -> phoenix.commands.register's own, so Discord's command list shows their
+// fields (and choices) and hands the values back by name in ctx.options.
+
+type NativeOption = NonNullable<Parameters<Phoenix.Commands["register"]>[0]["options"]>[number];
+type NativeSub = NonNullable<Parameters<Phoenix.Commands["register"]>[0]["subcommands"]>[number];
+
+const NATIVE_TYPES: Partial<Record<ApplicationCommandOptionType, NativeOption["type"]>> = {
+  [ApplicationCommandOptionType.STRING]: "text",
+  [ApplicationCommandOptionType.INTEGER]: "integer",
+  [ApplicationCommandOptionType.BOOLEAN]: "boolean",
+  [ApplicationCommandOptionType.USER]: "user",
+  [ApplicationCommandOptionType.CHANNEL]: "channel",
+  [ApplicationCommandOptionType.ROLE]: "role",
+  [ApplicationCommandOptionType.MENTIONABLE]: "mentionable",
+  [ApplicationCommandOptionType.NUMBER]: "number",
+  [ApplicationCommandOptionType.ATTACHMENT]: "attachment",
+};
+
+/** Discord's rules for an option's name: lowercase, no spaces, at most 32 characters. */
+function nativeName(name: string): string {
+  return String(name ?? "")
+    .toLowerCase()
+    .replace(/\s+/g, "-")
+    .replace(/[^\p{L}\p{N}_-]/gu, "")
+    .slice(0, 32);
+}
+
+const fitText = (s: unknown, max: number) => {
+  const t = String(s ?? "").trim();
+  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+};
+
+interface ChoiceLike {
+  name?: unknown;
+  label?: unknown;
+  displayName?: unknown;
+  value?: unknown;
+}
+
+/** One declared option the way Phoenix takes it, or null when Phoenix has no such type. */
+function nativeOption(o: CommandOption): NativeOption | null {
+  const type = NATIVE_TYPES[(o.type ?? ApplicationCommandOptionType.STRING) as ApplicationCommandOptionType];
+  const name = nativeName(o.name);
+  if (!type || !name) return null;
+  const out: NativeOption = { name, description: fitText(o.description || o.name, 100), type, required: !!o.required };
+  const raw = o.choices as ChoiceLike[] | undefined;
+  if ((type === "text" || type === "integer" || type === "number") && Array.isArray(raw) && raw.length) {
+    const choices = raw.slice(0, 25).map((c) => ({
+      name: fitText(c.label ?? c.displayName ?? c.name ?? c.value, 100),
+      value: c.value as string | number,
+    }));
+    const fit = (v: unknown) => (type === "text" ? typeof v === "string" : typeof v === "number" && Number.isFinite(v));
+    if (choices.every((c) => c.name && fit(c.value))) out.choices = choices;
+  }
+  const extra = o as { minValue?: unknown; maxValue?: unknown; minLength?: unknown; maxLength?: unknown; channelTypes?: unknown };
+  if (type === "integer" || type === "number") {
+    if (typeof extra.minValue === "number") out.minValue = extra.minValue;
+    if (typeof extra.maxValue === "number") out.maxValue = extra.maxValue;
+  }
+  if (type === "text") {
+    if (typeof extra.minLength === "number") out.minLength = extra.minLength;
+    if (typeof extra.maxLength === "number") out.maxLength = extra.maxLength;
+  }
+  if (type === "channel" && Array.isArray(extra.channelTypes) && extra.channelTypes.every((t) => typeof t === "number")) {
+    out.channelTypes = extra.channelTypes as number[];
+  }
+  return out;
+}
+
+/** Options for Phoenix, required ones first as Discord wants them; null if any can't be shown. */
+function nativeOptions(options: CommandOption[] | undefined): NativeOption[] | null {
+  const list = (options ?? []).map(nativeOption);
+  if (list.some((o) => !o) || list.length > 25) return null;
+  const names = new Set(list.map((o) => o!.name));
+  if (names.size !== list.length) return null;
+  return [...list.filter((o) => o!.required), ...list.filter((o) => !o!.required)] as NativeOption[];
+}
+
+function nativeSubcommands(options: CommandOption[]): NativeSub[] | null {
+  const out: NativeSub[] = [];
+  for (const o of options.slice(0, 25)) {
+    const name = nativeName(o.name);
+    if (!name) return null;
+    const description = fitText(o.description || o.name, 100);
+    if (o.type === ApplicationCommandOptionType.SUB_COMMAND_GROUP) {
+      const subs = nativeSubcommands(o.options ?? []);
+      if (!subs?.length || subs.some((s) => "subcommands" in s)) return null;
+      out.push({ name, description, subcommands: subs as Phoenix.Subcommand[] });
+    } else {
+      const inner = nativeOptions(o.options);
+      if (!inner) return null;
+      out.push({ name, description, options: inner });
+    }
+  }
+  return out;
+}
+
+/** What to declare to Phoenix for `cmd`, or null to leave it a plain-text command. */
+function nativeDeclaration(cmd: Command): { options: NativeOption[] } | { subcommands: NativeSub[] } | null {
+  const options = cmd.options;
+  if (!Array.isArray(options) || !options.length) return null;
+  if (options.every(isGroup)) {
+    const subcommands = nativeSubcommands(options);
+    return subcommands?.length ? { subcommands } : null;
+  }
+  if (options.some(isGroup)) return null;
+  const native = nativeOptions(options);
+  return native ? { options: native } : null;
+}
+
+/** Equicord's argument for one option from Phoenix's value of it. */
+function argumentOf(o: CommandOption, value: unknown): CommandArgument {
+  const type = (o.type ?? ApplicationCommandOptionType.STRING) as ApplicationCommandOptionType;
+  return { name: o.name, type, value };
+}
+
+/**
+ * Equicord's argument list from Phoenix's values by name (`ctx.options`) and the subcommand path
+ * (`ctx.subcommand`), in declared order like Discord's, or null when they don't match the
+ * declared options (so the typed text is parsed instead).
+ */
+function argumentsFrom(options: CommandOption[], values: Record<string, unknown>, path: string[]): CommandArgument[] | null {
+  if (options.length && options.every(isGroup)) {
+    const [head, ...rest] = path;
+    const sub = options.find((o) => nativeName(o.name) === head);
+    if (!sub) return null;
+    const inner = argumentsFrom(sub.options ?? [], values, rest);
+    if (!inner) return null;
+    return [{ name: sub.name, type: sub.type!, value: "", options: inner }];
+  }
+  if (path.length) return null;
+  const args: CommandArgument[] = [];
+  for (const o of options) {
+    const v = values[nativeName(o.name)];
+    if (v === undefined || v === null || v === "") continue;
+    args.push(argumentOf(o, v));
+  }
+  return args;
+}
+
 export function registerCommand(cmd: Command, _pluginName?: string) {
   live.get(cmd.name)?.();
-  const native = phoenix.commands.register({
-    name: cmd.name,
-    description: cmd.description ?? "",
-    execute: (raw, ctx) => {
-      const channelId = ctx.channelId ?? "";
-      // Typed in the open channel's message box.
-      noteChannel(channelId || null);
-      const cctx: CommandContext = { channel: { id: channelId } };
-      phoenix.log.info(`[Commands] /${cmd.name} ran`);
-      // Discord's option fields refuse these before the command runs.
-      const { args, problems } = parseCommand(cmd.options, raw);
-      const refused = problemText(cmd.name, problems);
-      if (refused) {
-        phoenix.log.info(`[Commands] /${cmd.name} not run: its options were not filled in right`);
-        if (channelId) {
-          try {
-            sendBotMessage(channelId, { content: refused });
-          } catch (e) {
-            phoenix.log.error(`[Commands] /${cmd.name}: could not say why:`, String(e));
-          }
+  const declared = nativeDeclaration(cmd);
+  const execute = (raw: string, ctx: Phoenix.CommandContext) => {
+    const channelId = ctx.channelId ?? "";
+    // Typed in the open channel's message box.
+    noteChannel(channelId || null);
+    const cctx: CommandContext = { channel: { id: channelId } };
+    phoenix.log.info(`[Commands] /${cmd.name} ran`);
+    // Discord's option fields refuse these before the command runs.
+    // Declared options come back by name; Phoenix already refused values that don't fit.
+    const byName = declared && ctx.options ? argumentsFrom(cmd.options ?? [], ctx.options, ctx.subcommand ?? []) : null;
+    const { args, problems } = byName ? { args: byName, problems: { missing: [], bad: [] } as ArgProblems } : parseCommand(cmd.options, raw);
+    const refused = problemText(cmd.name, problems);
+    if (refused) {
+      phoenix.log.info(`[Commands] /${cmd.name} not run: its options were not filled in right`);
+      if (channelId) {
+        try {
+          sendBotMessage(channelId, { content: refused });
+        } catch (e) {
+          phoenix.log.error(`[Commands] /${cmd.name}: could not say why:`, String(e));
         }
-        return undefined;
       }
-      // A command typed in a reply answers that message, as it would on Equicord
-      // (PendingReplyStore); one picked from Discord's list has no reply we can see.
-      const reply = channelId && ctx.replyBody ? replyOf(channelId, ctx.replyBody as Record<string, unknown>) : null;
-      let result: unknown;
-      try {
-        result = duringSend(channelId, reply, () => cmd.execute(args, cctx));
-      } catch (e) {
-        reportFailure(cmd.name, channelId, e);
-        return undefined;
-      }
-      const sends = sendsReply(cmd);
-      if (isThenable(result)) {
-        void finishLater(cmd.name, channelId, result, sends);
-        return undefined;
-      }
-      if (!sends) return undefined;
-      if (typeof result === "string") return result;
-      const text = outgoing(result);
-      return text === undefined ? undefined : { content: text };
-    },
-  });
+      return undefined;
+    }
+    // A command typed in a reply answers that message, as it would on Equicord
+    // (PendingReplyStore); one picked from Discord's list has no reply we can see.
+    const reply = channelId && ctx.replyBody ? replyOf(channelId, ctx.replyBody as Record<string, unknown>) : null;
+    let result: unknown;
+    try {
+      result = duringSend(channelId, reply, () => cmd.execute(args, cctx));
+    } catch (e) {
+      reportFailure(cmd.name, channelId, e);
+      return undefined;
+    }
+    const sends = sendsReply(cmd);
+    if (isThenable(result)) {
+      void finishLater(cmd.name, channelId, result, sends);
+      return undefined;
+    }
+    if (!sends) return undefined;
+    if (typeof result === "string") return result;
+    const text = outgoing(result);
+    return text === undefined ? undefined : { content: text };
+  };
+  const base = { name: cmd.name, description: fitText(cmd.description, 100), execute };
+  let native: () => void;
+  try {
+    native = phoenix.commands.register(declared ? { ...base, ...declared } : base);
+  } catch (e) {
+    if (!declared) throw e;
+    // Options Phoenix refuses: the command still works from typed text, as it did before.
+    phoenix.log.warn(`[Commands] /${cmd.name}: its options can't be listed (${String(e)}); it takes typed text`);
+    native = phoenix.commands.register(base);
+  }
   const remove = () => {
     if (live.get(cmd.name) === remove) live.delete(cmd.name);
     offCleanup(remove);

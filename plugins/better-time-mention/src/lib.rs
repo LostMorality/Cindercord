@@ -1,3 +1,6 @@
+mod posix;
+mod zones;
+
 use std::cell::RefCell;
 
 use sunbird::plugin::{
@@ -78,6 +81,8 @@ impl Row {
 enum Zone {
    /// Minutes east of UTC.
    Fixed(i64),
+   /// An IANA zone like `Europe/Berlin`.
+   Named(posix::Rule),
    /// The device's own time zone.
    Local,
 }
@@ -95,6 +100,7 @@ impl Zone {
    fn minutes(self, ms: i64) -> i64 {
       match self {
          Self::Fixed(minutes) => minutes,
+         Self::Named(rule) => rule.offset(ms.div_euclid(1000)) / 60,
          Self::Local => device_offset(ms) / 60,
       }
    }
@@ -228,7 +234,10 @@ fn parse_duration(query: &str) -> Option<Vec<Row>> {
       }
       let mut end = whole;
       if rest[end..].starts_with('.') {
-         let fraction = rest[end + 1..].bytes().take_while(u8::is_ascii_digit).count();
+         let fraction = rest[end + 1..]
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
          if fraction == 0 {
             return None;
          }
@@ -256,14 +265,19 @@ fn leading_digits(text: &str) -> usize {
    text.bytes().take_while(u8::is_ascii_digit).count()
 }
 
-/// Hours and minutes from a run of digits like `9`, `14`, `930` or `1430`, then the rest.
+/// Hours and minutes from a run of digits like `9`, `14`, `930` or `1430`, then
+/// the rest.
 fn split_clock(text: &str) -> Option<(i64, Option<i64>, &str)> {
    let count = leading_digits(text);
    if let Some(after) = text[count..].strip_prefix(':') {
       if !(1..=2).contains(&count) || leading_digits(after) != 2 {
          return None;
       }
-      return Some((text[..count].parse().ok()?, Some(after[..2].parse().ok()?), &after[2..]));
+      return Some((
+         text[..count].parse().ok()?,
+         Some(after[..2].parse().ok()?),
+         &after[2..],
+      ));
    }
    let hour_digits = match count {
       1 | 2 => count,
@@ -302,9 +316,41 @@ fn parse_clock(text: &str) -> Option<(Clock, &str)> {
    ))
 }
 
-/// `UTC`, `GMT`, `UTC+2`, `GMT-05:30` or `utc+0530`, then the rest.
+/// An IANA zone name like `europe/berlin` or `etc/gmt+5`, then the rest.
+fn parse_named_zone(text: &str) -> Option<(Zone, &str)> {
+   let length = text
+      .bytes()
+      .take_while(|byte| byte.is_ascii_alphanumeric() || b"_+-/".contains(byte))
+      .count();
+   let (name, rest) = text.split_at(length);
+   let mut segments = name.split('/');
+   let area = segments.next()?;
+   let area_ok = !area.is_empty()
+      && area
+         .bytes()
+         .all(|byte| byte.is_ascii_alphabetic() || byte == b'_');
+   let mut located = 0;
+   for segment in segments {
+      if segment.is_empty() {
+         return None;
+      }
+      located += 1;
+   }
+   if !area_ok || located == 0 {
+      return None;
+   }
+   Some((Zone::Named(posix::zone(name)?), rest))
+}
+
+/// `UTC`, `GMT`, `UTC+2`, `GMT-05:30`, `utc+0530` or an IANA zone like
+/// `Europe/Berlin`, then the rest.
 fn parse_zone(text: &str) -> Option<(Zone, &str)> {
-   let rest = text.strip_prefix("utc").or_else(|| text.strip_prefix("gmt"))?;
+   let Some(rest) = text
+      .strip_prefix("utc")
+      .or_else(|| text.strip_prefix("gmt"))
+   else {
+      return parse_named_zone(text);
+   };
    let trimmed = rest.trim_start();
    let sign = match trimmed.as_bytes().first() {
       Some(b'+') => 1,
@@ -319,8 +365,8 @@ fn parse_zone(text: &str) -> Option<(Zone, &str)> {
    Some((Zone::Fixed(sign * (hours * 60 + minutes)), rest))
 }
 
-/// A time of day in a zone, with or without the zone first: `UTC 02:45`, `0300 GMT+2`,
-/// or a bare `15:00` in this device's zone.
+/// A time of day in a zone, with or without the zone first: `UTC 02:45`, `0300
+/// GMT+2`, `Europe/Berlin 15:00`, or a bare `15:00` in this device's zone.
 fn parse_zoned(query: &str) -> Option<(Zone, Clock)> {
    if let Some((zone, rest)) = parse_zone(query) {
       let (clock, rest) = parse_clock(rest.trim_start())?;
@@ -355,7 +401,8 @@ fn parse_zoned_time(query: &str) -> Option<Vec<Row>> {
    let now = now_ms();
    let zone_now = now + zone.minutes(now) * 60_000;
    let local = zone_now - zone_now.rem_euclid(DAY_MS) + (hour * 60 + minute) * 60_000;
-   // The offset that holds at the wall time itself, across a daylight saving change.
+   // The offset that holds at the wall time itself, across a daylight saving
+   // change.
    let at = |day: i64| {
       let wall = local + day * DAY_MS;
       let before = zone.minutes(wall - DAY_MS);
@@ -369,7 +416,11 @@ fn parse_zoned_time(query: &str) -> Option<Vec<Row>> {
    };
    let today = at(0);
    let next = if today < now { at(1) } else { today };
-   #[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation, reason = "near now")]
+   #[expect(
+      clippy::cast_precision_loss,
+      clippy::cast_possible_truncation,
+      reason = "near now"
+   )]
    let mut rows = vec![Row {
       at:     (next as f64 / 1000.0).round() as i64,
       format: 't',
@@ -392,7 +443,10 @@ fn parse_query(query: &str) -> Option<Vec<Row>> {
 
 /// A mention typed or picked as is, like `<t:1700000000:R>`.
 fn is_mention(text: &str) -> bool {
-   let Some(inner) = text.strip_prefix("<t:").and_then(|inner| inner.strip_suffix('>')) else {
+   let Some(inner) = text
+      .strip_prefix("<t:")
+      .and_then(|inner| inner.strip_suffix('>'))
+   else {
       return false;
    };
    let (number, format) = inner.split_once(':').unwrap_or((inner, "f"));
@@ -419,7 +473,7 @@ struct BetterTimeMention;
 
 #[sunbird_sdk::plugin(
    grants: [],
-   description: "Adds /time, which turns durations like 24m or 2 hours and zoned times like UTC 02:45 or 0300 GMT+2 into timestamp mentions",
+   description: "Adds /time, which turns durations like 24m or 2 hours and zoned times like UTC 02:45, 0300 GMT+2 or Europe/Berlin 15:00 into timestamp mentions",
    version: "1.0.0",
    author: "Cindercord",
    tags: Hook,
@@ -428,7 +482,9 @@ impl Plugin for BetterTimeMention {
    async fn init() -> Result<(), String> {
       let parameters = [Parameter {
          name:        QUERY.to_owned(),
-         description: "A duration like 2h 30m, or a time like UTC 15:00 or 3pm GMT+2".to_owned(),
+         description: "A duration like 2h 30m, or a time like UTC 15:00, 3pm GMT+2 or \
+                       Europe/Berlin 15:00"
+            .to_owned(),
          kind:        ParameterKind::Text,
          required:    true,
       }];
@@ -489,7 +545,8 @@ impl Plugin for BetterTimeMention {
             Some(mention) => mention,
             None => {
                return Outcome::Reply(format!(
-                  "Couldn't read a time from \"{query}\". Try 2h 30m, -1d, UTC 15:00 or 3pm GMT+2."
+                  "Couldn't read a time from \"{query}\". Try 2h 30m, -1d, UTC 15:00, 3pm GMT+2 \
+                   or Europe/Berlin 15:00."
                ));
             },
          }

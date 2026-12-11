@@ -12,6 +12,10 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   tweaks::{
+      Held,
+      take,
+   },
    ui::{
       Action,
       Choice,
@@ -20,6 +24,7 @@ use sunbird::plugin::{
       toast,
    },
 };
+use sunbird_sdk::Tweak;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
@@ -28,6 +33,7 @@ enum Hook {
 }
 
 thread_local! {
+   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -37,7 +43,12 @@ fn pinned(message: &Message) -> Option<bool> {
    if json.kind() != Kind::Object {
       return None;
    }
-   Some(json.get("pinned").and_then(|value| value.boolean()).unwrap_or(false))
+   Some(
+      json
+         .get("pinned")
+         .and_then(|value| value.boolean())
+         .unwrap_or(false),
+   )
 }
 
 fn row(label: &str, priority: i32) -> MessageAction {
@@ -70,13 +81,21 @@ async fn set_pinned(message: &Message, pin: bool) {
       return;
    };
    let request = Write {
-      method: if pin { WriteMethod::Put } else { WriteMethod::Delete },
+      method: if pin {
+         WriteMethod::Put
+      } else {
+         WriteMethod::Delete
+      },
       path:   format!("/channels/{channel}/pins/{id}"),
       body:   None,
    };
    match send(request).await {
       Ok(response) if (200..300).contains(&response.status) => {
-         toast(if pin { "Message pinned" } else { "Message unpinned" });
+         toast(if pin {
+            "Message pinned"
+         } else {
+            "Message unpinned"
+         });
       },
       Ok(response) => toast(&failure_text(response.status, pin)),
       Err(err) => {
@@ -91,17 +110,31 @@ struct BypassPinPrompt;
 #[sunbird_sdk::plugin(
    tags: Hook,
    grants: [discord_write],
-   description: "Adds message menu rows that pin or unpin without the confirmation prompt",
+   description: "Pins and unpins messages without the confirmation prompt",
    version: "0.1.0",
    author: "Cindercord",
 )]
 impl Plugin for BypassPinPrompt {
    async fn init() -> Result<(), String> {
+      // The client's own Pin and Unpin skip the dialog while the tweak is held,
+      // and the menu rows below stand in where this build has no site for it.
+      match take(Tweak::BypassPinPrompt.name()) {
+         Ok(held) => {
+            HELD.set(Some(held));
+            return Ok(());
+         },
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!(
+                  "Pin prompt not patched here ({}), adding menu rows instead",
+                  err.name()
+               ),
+            );
+         },
+      }
       let pin = add_message_action(Hook::Pin.into(), &row("Pin without prompt", 10))?;
-      let unpin = add_message_action(
-         Hook::Unpin.into(),
-         &row("Unpin without prompt", 10),
-      )?;
+      let unpin = add_message_action(Hook::Unpin.into(), &row("Unpin without prompt", 10))?;
       ACTIONS.set(vec![pin, unpin]);
       Ok(())
    }

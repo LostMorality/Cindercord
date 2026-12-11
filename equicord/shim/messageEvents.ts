@@ -5,8 +5,9 @@
 
 import { reportUnsent, sendOrFail } from "./rest";
 import { onCleanup } from "./runtime";
-import { duringSend, NEED_REPLY, type PendingReply } from "./state";
+import { duringRowPress, duringSend, NEED_REPLY, type PendingReply } from "./state";
 import { channelOf, MessageStore, noteContext } from "./stores";
+import { fromContext } from "./message";
 
 export interface MessageObject {
   content: string;
@@ -357,12 +358,90 @@ export function removePreEditListener(listener: EditListener): boolean {
   return editListeners.delete(listener);
 }
 
-// Message clicks / other MessageEvents hooks are no-ops for now.
-export function addClickListener() {
-  phoenix.log.warn("[MessageEvents] click listeners are not supported on Phoenix yet");
-  return () => {};
+// Message clicks. Phoenix reports a double click (desktop) on a message row as "rowDoubleTap";
+// listeners get it as Equicord's click with `detail: 2`. While they run, a reply
+// (CREATE_PENDING_REPLY) or MessageActions.startEditMessage presses the row's own Reply or Edit.
+// Single clicks and the clicked element are not reported.
+export type MessageClickListener = (message: unknown, channel: unknown, event: unknown) => void;
+
+const clickListeners = new Set<MessageClickListener>();
+let clickHook: (() => void) | null = null;
+
+function clickEvent() {
+  const target = {
+    nodeType: 1,
+    tagName: "DIV",
+    parentElement: null,
+    classList: { contains: () => false },
+    closest: () => null,
+    getAttribute: () => null,
+    matches: () => false,
+  };
+  return {
+    type: "click",
+    detail: 2,
+    button: 0,
+    buttons: 0,
+    altKey: false,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    target,
+    currentTarget: target,
+    defaultPrevented: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+    stopPropagation() {},
+  };
 }
-export function removeClickListener() {}
+
+function onRowDoubleTap(ev: Phoenix.ViewEvent) {
+  if (!ev.messageId || !ev.channelId || !clickListeners.size) return;
+  noteContext({ channelId: ev.channelId, currentUserId: ev.currentUserId });
+  // The cached copy may be newer than the row's, as Equicord's _handleClick prefers.
+  const message =
+    MessageStore.getMessage(ev.channelId, ev.messageId) ?? fromContext({ message: ev.message, messageId: ev.messageId, channelId: ev.channelId });
+  const channel = channelOf(ev.channelId);
+  duringRowPress(ev.press ?? null, () => {
+    for (const listener of [...clickListeners]) {
+      try {
+        listener(message, channel, clickEvent());
+      } catch (e) {
+        phoenix.log.error("[MessageEvents] a click listener failed:", e instanceof Error ? `${e.name}: ${e.message}` : String(e));
+      }
+    }
+  });
+}
+
+export function addClickListener(listener: MessageClickListener) {
+  if (typeof listener !== "function") return listener;
+  clickListeners.add(listener);
+  if (!clickHook) {
+    try {
+      const off = phoenix.ui.onEvent("rowDoubleTap", (ev) => {
+        onRowDoubleTap(ev);
+      });
+      clickHook = () => off();
+    } catch (e) {
+      phoenix.log.warn("[MessageEvents] message clicks are not reported here:", String(e));
+    }
+  }
+  onCleanup(() => removeClickListener(listener));
+  return listener;
+}
+
+export function removeClickListener(listener: MessageClickListener): boolean {
+  const had = clickListeners.delete(listener);
+  if (!clickListeners.size && clickHook) {
+    const off = clickHook;
+    clickHook = null;
+    try {
+      off();
+    } catch { /* already gone */ }
+  }
+  return had;
+}
 
 // Current Equicord names for the same listeners.
 export {

@@ -36,6 +36,10 @@ struct Options {
    tidal:   bool,
    #[setting(key = "itunes", title = "iTunes", description = "Open Apple Music links in the iTunes app", default = true)]
    itunes:  bool,
+   #[setting(key = "vrcx", title = "VRCX", description = "Open VRChat links in the VRCX app", default = true)]
+   vrcx:    bool,
+   #[setting(key = "telegram", title = "Telegram", description = "Open Telegram links in the Telegram app", default = true)]
+   telegram: bool,
 }
 
 const LINK: &str = "link";
@@ -123,14 +127,30 @@ fn itunes(url: &str) -> Option<String> {
    }
 }
 
+fn vrcx(url: &str) -> Option<String> {
+   let rest = url.strip_prefix("https://vrchat.com/home/")?;
+   let rest = rest.split('#').next().unwrap_or(rest);
+   let (kind, id) = rest.split_once('/')?;
+   (["user", "avatar", "world", "group"].contains(&kind) && !id.is_empty())
+      .then(|| format!("vrcx://{kind}/{id}"))
+}
+
+fn telegram(url: &str) -> Option<String> {
+   let name = url.strip_prefix("https://t.me/")?;
+   (!name.is_empty() && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+      .then(|| format!("tg://resolve?domain={name}"))
+}
+
 /// The app link for a web link the settings let through.
 fn convert(url: &str, options: &Options) -> Option<AppLink> {
-   let rules: [(&'static str, bool, fn(&str) -> Option<String>); 5] = [
+   let rules: [(&'static str, bool, fn(&str) -> Option<String>); 7] = [
       ("Spotify", options.spotify, spotify),
       ("Steam", options.steam, steam),
       ("Epic Games", options.epic, epic),
       ("Tidal", options.tidal, tidal),
       ("iTunes", options.itunes, itunes),
+      ("VRCX", options.vrcx, vrcx),
+      ("Telegram", options.telegram, telegram),
    ];
    rules
       .iter()
@@ -169,8 +189,8 @@ struct OpenInApp;
 #[sunbird_sdk::plugin(
    settings: Options,
    grants: [apps],
-   description: "Opens Spotify, Steam, Epic Games, Tidal and Apple Music links in their apps, from Open in app in the message menu or /openinapp. Clicking a link still opens the browser",
-   version: "0.1.0",
+   description: "Opens Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat (VRCX) and Telegram links in their apps, from Open in app in the message menu or /openinapp. Clicking a link still opens the browser",
+   version: "0.2.0",
    author: "Cindercord",
 )]
 impl Plugin for OpenInApp {
@@ -188,11 +208,11 @@ impl Plugin for OpenInApp {
       ACTION.set(Some(action));
       let parameters = [Parameter {
          name:        LINK.to_owned(),
-         description: "A Spotify, Steam, Epic Games, Tidal or Apple Music link".to_owned(),
+         description: "A Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat or Telegram link".to_owned(),
          kind:        ParameterKind::Text,
          required:    true,
       }];
-      match declare(1, "openinapp", "Opens a music or game store link in its app", None, &parameters) {
+      match declare(1, "openinapp", "Opens a music, game store, VRChat or Telegram link in its app", None, &parameters) {
          Ok(command) => COMMAND.set(Some(command)),
          Err(DeclareError::NotOnThisPlatform) => {},
          Err(DeclareError::Taken) => return Err("/openinapp is taken".to_owned()),
@@ -253,8 +273,8 @@ impl Plugin for OpenInApp {
          },
          None => {
             Outcome::Reply(
-               "That isn't a Spotify, Steam, Epic Games, Tidal or Apple Music link, or its app is \
-                off in settings"
+               "That isn't a Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat or Telegram link, \
+                or its app is off in settings"
                   .to_owned(),
             )
          },

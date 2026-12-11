@@ -5,8 +5,12 @@
 
 pub mod aliases;
 pub mod color;
+mod color_fn;
 pub mod css;
+pub mod equicord;
+pub mod images;
 pub mod import;
+pub mod imports;
 pub mod manifest;
 pub mod params;
 pub mod spec;
@@ -19,8 +23,14 @@ pub use color::{
    parse_css_color,
 };
 pub use css::{
+   FontFace,
    ThemeMeta,
    ThemeMode,
+};
+pub use images::{
+   DataImage,
+   ImageKind,
+   ThemeImage,
 };
 pub use manifest::ThemeManifest;
 pub use params::{
@@ -29,6 +39,7 @@ pub use params::{
    Picked,
 };
 pub use spec::{
+   FontFile,
    ResolvedPalette,
    ThemeSpec,
 };
@@ -44,6 +55,7 @@ pub use store::{
    list_themes,
    load_active_spec,
    load_config,
+   read_contained_raw,
    read_contained_theme,
    save_config,
    valid_theme_file,

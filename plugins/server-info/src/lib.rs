@@ -82,7 +82,16 @@ const TAG_TABS: u32 = 3;
 const TAG_TAB_BUTTON: u32 = 10;
 const TAG_STATIC: u32 = 0;
 
-const TAB_NAMES: [&str; 4] = ["Server Info", "Friends", "Mutual Members", "Blocked Users"];
+const TAB_NAMES: [&str; 5] = [
+   "Server Info",
+   "Friends",
+   "Mutual Members",
+   "Blocked Users",
+   "Ignored Users",
+];
+/// Discord's relationship types for a friend and a blocked user.
+const FRIEND: u64 = 1;
+const BLOCKED: u64 = 2;
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 const USER_CHUNK: usize = 400;
 const AVATAR_SIZE: u32 = 24;
@@ -106,7 +115,16 @@ struct Data {
    friends: Vec<Person>,
    mutual:  Vec<(Person, u64)>,
    blocked: Vec<Person>,
+   ignored: Vec<Person>,
    notes:   Vec<String>,
+}
+
+/// One of the account's relationships.
+struct Relationship {
+   id:      u64,
+   kind:    u64,
+   /// None when the source did not say.
+   ignored: Option<bool>,
 }
 
 enum Tabs {
@@ -302,25 +320,48 @@ async fn mutual_counts(guild: u64) -> Result<Vec<(u64, u64)>, String> {
       .collect())
 }
 
-/// `(user, type)` for each relationship, from the cache, else from Discord.
-async fn relationships() -> Result<Vec<(u64, u64)>, String> {
+fn relationship_from_json(item: &Value) -> Option<Relationship> {
+   Some(Relationship {
+      id:      item.get("id")?.unsigned()?,
+      kind:    item.get("type")?.unsigned()?,
+      ignored: Some(item.get("user_ignored").and_then(|ignored| ignored.boolean()).unwrap_or(false)),
+   })
+}
+
+/// Each relationship, from the cache, else from Discord. Discord is asked too when the cache does
+/// not say who is ignored.
+async fn relationships() -> Result<Vec<Relationship>, String> {
    let query = "SELECT COALESCE(json_extract(CAST(v AS TEXT), '$.user_id'), \
-                json_extract(CAST(v AS TEXT), '$.id')), json_extract(CAST(v AS TEXT), '$.type') \
-                FROM relationships";
+                json_extract(CAST(v AS TEXT), '$.id')), json_extract(CAST(v AS TEXT), '$.type'), \
+                json_extract(CAST(v AS TEXT), '$.user_ignored') FROM relationships";
    match sql(query.to_owned(), Vec::new()).await {
-      Ok(rows) => Ok(rows
-         .rows
-         .iter()
-         .filter_map(|row| Some((cell_u64(row.first())?, cell_u64(row.get(1))?)))
-         .collect()),
+      Ok(rows) => {
+         let cached: Vec<Relationship> = rows
+            .rows
+            .iter()
+            .filter_map(|row| {
+               Some(Relationship {
+                  id:      cell_u64(row.first())?,
+                  kind:    cell_u64(row.get(1))?,
+                  ignored: cell_u64(row.get(2)).map(|ignored| ignored != 0),
+               })
+            })
+            .collect();
+         if cached.is_empty() || cached.iter().any(|relationship| relationship.ignored.is_some()) {
+            return Ok(cached);
+         }
+         match fetch_json("/users/@me/relationships").await {
+            Ok(json) => Ok(json.items().iter().filter_map(relationship_from_json).collect()),
+            Err(err) => {
+               write(Level::Debug, &format!("ignored users unknown: {err}"));
+               Ok(cached)
+            },
+         }
+      },
       Err(err) => {
          write(Level::Debug, &format!("relationship cache: {err}, asking Discord"));
          let json = fetch_json("/users/@me/relationships").await?;
-         Ok(json
-            .items()
-            .iter()
-            .filter_map(|item| Some((item.get("id")?.unsigned()?, item.get("type")?.unsigned()?)))
-            .collect())
+         Ok(json.items().iter().filter_map(relationship_from_json).collect())
       },
    }
 }
@@ -423,19 +464,23 @@ async fn load(guild: u64) -> Data {
          HashSet::new()
       },
    };
-   let (friend_ids, blocked_ids) = match relationships().await {
+   let (friend_ids, blocked_ids, ignored_ids) = match relationships().await {
       Ok(list) => {
-         let pick = |kind: u64| -> Vec<u64> {
+         let pick = |wanted: &dyn Fn(&Relationship) -> bool| -> Vec<u64> {
             list.iter()
-               .filter(|(id, typ)| *typ == kind && members.contains(id))
-               .map(|(id, _)| *id)
+               .filter(|relationship| wanted(relationship) && members.contains(&relationship.id))
+               .map(|relationship| relationship.id)
                .collect()
          };
-         (pick(1), pick(2))
+         (
+            pick(&|relationship| relationship.kind == FRIEND),
+            pick(&|relationship| relationship.kind == BLOCKED),
+            pick(&|relationship| relationship.ignored == Some(true)),
+         )
       },
       Err(err) => {
          notes.push(format!("Relationships unavailable: {err}"));
-         (Vec::new(), Vec::new())
+         (Vec::new(), Vec::new(), Vec::new())
       },
    };
    let mutual_ids = match mutual_counts(guild).await {
@@ -446,7 +491,8 @@ async fn load(guild: u64) -> Data {
       },
    };
 
-   let mut wanted: Vec<u64> = friend_ids.iter().chain(&blocked_ids).copied().collect();
+   let mut wanted: Vec<u64> =
+      friend_ids.iter().chain(&blocked_ids).chain(&ignored_ids).copied().collect();
    wanted.extend(mutual_ids.iter().map(|(id, _)| *id));
    wanted.sort_unstable();
    wanted.dedup();
@@ -457,11 +503,13 @@ async fn load(guild: u64) -> Data {
 
    let mut friends: Vec<Person> = friend_ids.iter().map(|id| person_or_id(&people, *id)).collect();
    let mut blocked: Vec<Person> = blocked_ids.iter().map(|id| person_or_id(&people, *id)).collect();
+   let mut ignored: Vec<Person> = ignored_ids.iter().map(|id| person_or_id(&people, *id)).collect();
    let mut mutual: Vec<(Person, u64)> =
       mutual_ids.iter().map(|(id, count)| (person_or_id(&people, *id), *count)).collect();
    mutual.sort_by(|a, b| b.1.cmp(&a.1));
    sort_people(&mut friends, |person| person);
    sort_people(&mut blocked, |person| person);
+   sort_people(&mut ignored, |person| person);
    sort_people(&mut mutual, |(person, _)| person);
 
    Data {
@@ -469,6 +517,7 @@ async fn load(guild: u64) -> Data {
       friends,
       mutual,
       blocked,
+      ignored,
       notes,
    }
 }
@@ -493,13 +542,14 @@ fn stack(gap: Space, align: Align) -> Stack {
    }
 }
 
-fn tab_labels(data: Option<&Data>) -> [String; 4] {
+fn tab_labels(data: Option<&Data>) -> [String; 5] {
    let count = |n: usize| data.map_or_else(String::new, |_| format!(" ({n})"));
    [
       TAB_NAMES[0].to_owned(),
       format!("{}{}", TAB_NAMES[1], count(data.map_or(0, |data| data.friends.len()))),
       format!("{}{}", TAB_NAMES[2], count(data.map_or(0, |data| data.mutual.len()))),
       format!("{}{}", TAB_NAMES[3], count(data.map_or(0, |data| data.blocked.len()))),
+      format!("{}{}", TAB_NAMES[4], count(data.map_or(0, |data| data.ignored.len()))),
    ]
 }
 
@@ -632,10 +682,15 @@ fn build_body(data: Option<&Data>, tab: usize) -> Result<Node, String> {
          data.mutual.iter().map(|(person, count)| (person, Some(format!("{count} servers")))),
          "No cached members share another server with you.",
       )?,
-      _ => people_list(
+      3 => people_list(
          &body,
          data.blocked.iter().map(|person| (person, None)),
          "No blocked users in this server's cached members.",
+      )?,
+      _ => people_list(
+         &body,
+         data.ignored.iter().map(|person| (person, None)),
+         "No ignored users in this server's cached members.",
       )?,
    }
    Ok(body)
@@ -732,7 +787,7 @@ struct ServerInfo;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [gateway, discord_read],
-   description: "Adds Server Info to the server menu: details, friends, mutual members and blocked users in the server",
+   description: "Adds Server Info to the server menu: details, friends, mutual members, blocked and ignored users in the server",
    version: "1.0.0",
    author: "Cindercord",
    settings: Options,
@@ -772,7 +827,7 @@ impl Plugin for ServerInfo {
             return;
          },
          (TAG_TABS, Event::Input(value)) => value.parse::<usize>().ok(),
-         (tag, Event::Press) if (TAG_TAB_BUTTON..TAG_TAB_BUTTON + 4).contains(&tag) => {
+         (tag, Event::Press) if (TAG_TAB_BUTTON..TAG_TAB_BUTTON + 5).contains(&tag) => {
             usize::try_from(tag - TAG_TAB_BUTTON).ok()
          },
          _ => None,

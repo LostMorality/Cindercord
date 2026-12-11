@@ -5,11 +5,12 @@
 
 import { registerCommand } from "./commands";
 import { FluxDispatcher, type FluxCallback } from "./flux";
-import { addPreSendListener, addPreEditListener, type MessageObject } from "./messageEvents";
+import { addClickListener, addPreSendListener, addPreEditListener, type MessageObject } from "./messageEvents";
 import { bindPluginSettings } from "./settings";
 import { addContextMenuPatch, removeContextMenuPatch, setMenuOwner, type NavContextMenuPatchCallback } from "./menu";
 import {
   addChatBarButton,
+  addChannelToolbarButton,
   addHeaderBarButton,
   addMemberListDecorator,
   addMessageAccessory,
@@ -151,6 +152,10 @@ export function definePlugin(def: PluginDef): PluginDef {
   if (typeof obme === "function") {
     addPreEditListener((cid: string, mid: string, msg: MessageObject) => obme.call(def, cid, mid, msg));
   }
+  const omc = (def as { onMessageClick?: Function }).onMessageClick;
+  if (typeof omc === "function") {
+    addClickListener((message: unknown, channel: unknown, event: unknown) => omc.call(def, message, channel, event));
+  }
 
   wireUi(def);
 
@@ -202,9 +207,10 @@ function wireUi(def: PluginDef) {
   if (typeof def.renderMemberListDecorator === "function") {
     step("member list decoration", () => addMemberListDecorator(name, bound(def.renderMemberListDecorator) as never));
   }
-  const header = def.headerBarButton as { render?: unknown; priority?: number } | undefined;
+  const header = def.headerBarButton as { render?: unknown; priority?: number; location?: string } | undefined;
   if (header && typeof header.render === "function") {
-    step("header button", () => addHeaderBarButton(name, bound(header.render) as never, header.priority ?? 0));
+    const add = header.location === "channeltoolbar" ? addChannelToolbarButton : addHeaderBarButton;
+    step("header button", () => add(name, bound(header.render) as never, header.priority ?? 0));
   }
   const userArea = def.userAreaButton as { render?: unknown; priority?: number; icon?: unknown } | undefined;
   if (userArea && typeof userArea.render === "function") {

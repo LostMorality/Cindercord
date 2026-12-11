@@ -24,6 +24,9 @@ pub(crate) fn is_control_var(name: &str) -> bool {
          | "--background-shading-percent"
          | "--main-font"
          | "--code-font"
+         | "--font"
+         | "--colors"
+         | "--background-image-url"
    )
 }
 
@@ -44,6 +47,11 @@ fn is_alias_only(name: &str) -> bool {
          | "--accent"
          | "--accent-1"
          | "--accent-2"
+         | "--accent-3"
+         | "--accent-4"
+         | "--accent-5"
+         | "--text-0"
+         | "--text-5"
          | "--ui-border-color"
          | "--text-1"
          | "--text-2"
@@ -461,6 +469,125 @@ fn expand_text_and_borders(
    }
 }
 
+/// Whether `vars` follow refact0r's `midnight`/`system24` palette, where
+/// `--bg-4` is the darkest frame, `--bg-3` the chat and `--text-0`..`--text-5`
+/// run from inverse to faintest. Its numbering runs opposite to the generic
+/// `--bg-1`..`--bg-4` aliases.
+fn is_midnight_family(vars: &BTreeMap<String, String>) -> bool {
+   vars.contains_key("--bg-4")
+      && vars.contains_key("--bg-3")
+      && (vars.contains_key("--text-5") || vars.contains_key("--text-0"))
+}
+
+/// `midnight.css`'s own mapping of its palette onto Discord's surfaces, for
+/// when its stylesheet is not cached (its rules sit behind
+/// `@container root style(--colors: on)`, which overrides these when read).
+fn expand_midnight(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String, Color>) {
+   let Some(frame) = pick(vars, &["--bg-4"]) else {
+      return;
+   };
+   let chat = pick(vars, &["--bg-3"]).unwrap_or(frame);
+   let raised = pick(vars, &["--bg-2"]).unwrap_or_else(|| chat.shift_lightness(0.05));
+   let clicked = pick(vars, &["--bg-1"]).unwrap_or_else(|| raised.shift_lightness(0.05));
+   let hover = pick(vars, &["--hover"]).unwrap_or_else(|| raised.with_alpha(170));
+   let active = pick(vars, &["--active"]).unwrap_or_else(|| clicked.with_alpha(200));
+   put(tokens, Some(frame), &[
+      "background-base-lowest",
+      "bg-base-tertiary",
+      "background-tertiary",
+      "background-base-lower",
+      "bg-base-secondary",
+      "background-secondary",
+      "background-secondary-alt",
+      "background-base-low",
+      "home-background",
+      "modal-background",
+      "modal-footer-background",
+      "card-secondary-bg",
+   ]);
+   put(tokens, Some(chat), &[
+      "background-primary",
+      "bg-base-primary",
+      "chat-background-default",
+      "background-surface-high",
+      "background-surface-higher",
+      "background-surface-highest",
+      "background-floating",
+      "bg-surface-overlay",
+      "bg-surface-raised",
+      "input-background-default",
+      "card-background-default",
+      "card-primary-bg",
+      "channeltextarea-background",
+      "chat-input-container-background",
+      "background-code",
+   ]);
+   put(tokens, Some(raised.with_alpha(128)), &["background-mod-subtle"]);
+   put(tokens, Some(raised), &["background-mod-normal"]);
+   put(tokens, Some(clicked), &["background-mod-strong"]);
+   put(tokens, Some(hover), &["background-modifier-hover"]);
+   put(tokens, Some(active), &["background-modifier-active", "background-modifier-selected"]);
+}
+
+fn expand_midnight_text(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String, Color>) {
+   let strong = pick(vars, &["--text-2", "--text-1"]);
+   let normal = pick(vars, &["--text-3", "--text-2"]);
+   let subtle = pick(vars, &["--text-4", "--text-3"]);
+   let muted = pick(vars, &["--text-5", "--text-4"]);
+   put(tokens, strong, &[
+      "text-strong",
+      "header-primary",
+      "interactive-text-active",
+      "interactive-text-hover",
+      "interactive-icon-hover",
+      "interactive-icon-active",
+      "icon-strong",
+      "redesign-channel-name-text",
+      "tab-label-text-focused",
+   ]);
+   put(tokens, normal, &["text-default", "text-normal", "control-secondary-text-default"]);
+   put(tokens, subtle, &[
+      "text-subtle",
+      "header-secondary",
+      "icon-default",
+      "interactive-text-default",
+      "channels-default",
+      "icon-subtle",
+   ]);
+   put(tokens, muted, &[
+      "text-muted",
+      "interactive-text-muted",
+      "icon-muted",
+      "input-placeholder-text-default",
+   ]);
+   put(tokens, pick(vars, &["--accent-1"]), &["text-link", "text-brand", "icon-link"]);
+   if let Some(accent) = pick(vars, &["--accent-2"]) {
+      let hover = pick(vars, &["--accent-3"]).unwrap_or(accent);
+      put(tokens, Some(accent), &[
+         "background-brand",
+         "brand-500",
+         "button-filled-brand-background",
+         "control-primary-background-default",
+      ]);
+      put(tokens, Some(hover), &[
+         "brand-560",
+         "button-filled-brand-background-hover",
+         "control-primary-background-hover",
+      ]);
+   }
+   if let Some(border) = pick(vars, &["--border", "--border-light"]) {
+      put(tokens, Some(border), &[
+         "border-subtle",
+         "border-normal",
+         "app-border-frame",
+         "background-modifier-accent",
+         "input-border-default",
+      ]);
+      put(tokens, Some(border.with_alpha(border.a / 2)), &["border-faint"]);
+      put(tokens, pick(vars, &["--border-hover"]).or(Some(border)), &["border-strong"]);
+   }
+}
+
 /// Expands high-level aliases first, then applies every explicit `--<token>`
 /// color override on top so direct Mana tokens always take precedence.
 #[must_use]
@@ -469,10 +596,17 @@ pub fn build_token_map(
    mode: ThemeMode,
 ) -> BTreeMap<String, Color> {
    let mut tokens = BTreeMap::new();
-   expand_surfaces(resolved_vars, mode, &mut tokens);
-   expand_shading(resolved_vars, &mut tokens);
-   expand_accent(resolved_vars, &mut tokens);
-   expand_text_and_borders(resolved_vars, mode, &mut tokens);
+   if is_midnight_family(resolved_vars) {
+      expand_midnight(resolved_vars, &mut tokens);
+      expand_shading(resolved_vars, &mut tokens);
+      expand_accent(resolved_vars, &mut tokens);
+      expand_midnight_text(resolved_vars, &mut tokens);
+   } else {
+      expand_surfaces(resolved_vars, mode, &mut tokens);
+      expand_shading(resolved_vars, &mut tokens);
+      expand_accent(resolved_vars, &mut tokens);
+      expand_text_and_borders(resolved_vars, mode, &mut tokens);
+   }
    expand_status_and_feedback(resolved_vars, &mut tokens);
    expand_discord_vars(resolved_vars, &mut tokens);
 
