@@ -300,6 +300,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    };
    if install_entry(image, ix, page_offset) {
       let _ = MODE.set(Mode::Entry);
+      phoenix_runtime::wasm::plugins::set_settings_opener(open_for_plugin);
       log::info!("desktop settings: Cindercord has its own entry, page {PHOENIX_PAGE} stays Phoenix");
    } else {
       relabel(image, ix, page_offset);
@@ -1130,6 +1131,16 @@ fn open() {
    PENDING.store(true, Ordering::Release);
    OPEN.store(true, Ordering::Release);
    refresh();
+}
+
+/// `plugins.open-settings`: shows Cindercord in Discord's settings, now while
+/// they are open or else when they next open.
+fn open_for_plugin() -> bool {
+   if !matches!(MODE.get(), Some(Mode::Entry)) {
+      return false;
+   }
+   open();
+   true
 }
 
 pub fn refresh() {

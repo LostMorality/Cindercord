@@ -1,0 +1,358 @@
+//! `files`, saving into the user's Downloads folder, and `apps`, opening the
+//! app links Equicord's OpenInApp makes.
+
+use std::{
+   fs::OpenOptions,
+   io::{
+      self,
+      Write as _,
+   },
+   path::{
+      Path,
+      PathBuf,
+   },
+};
+
+use wasmtime::component::{
+   Accessor,
+   HasSelf,
+};
+
+use crate::wasm::{
+   Guest,
+   bindings::sunbird::plugin::{
+      apps,
+      files,
+      ui,
+   },
+   imports::{
+      owner,
+      refusal,
+   },
+   session::off_thread,
+};
+
+/// The most `files.save` writes at once.
+pub const MAX_SAVE: usize = 100 * 1024 * 1024;
+/// Characters a saved name keeps, its extension included.
+const MAX_NAME: usize = 180;
+/// The highest ` (n)` tried before giving up on a name.
+const MAX_COPIES: u32 = 9999;
+
+impl files::Host for Guest {}
+
+impl<T: Send> files::HostWithStore<T> for HasSelf<Guest> {
+   async fn save(
+      accessor: &Accessor<T, Self>,
+      name: String,
+      bytes: Vec<u8>,
+   ) -> Result<String, String> {
+      if bytes.len() > MAX_SAVE {
+         return Err(format!("{} bytes is over the {MAX_SAVE} byte limit", bytes.len()));
+      }
+      let plugin = owner(accessor);
+      let saved = off_thread(&plugin, move || {
+         let dir = downloads().ok_or_else(|| "no Downloads folder".to_owned())?;
+         save_into(&dir, &name, &bytes).map_err(|err| err.to_string())
+      })
+      .await
+      .ok_or_else(|| "no thread".to_owned())??;
+      log::info!("[{}] saved {}", plugin.name, saved.display());
+      Ok(saved.to_string_lossy().into_owned())
+   }
+}
+
+/// `name` as a file name any desktop file system takes: its last path part,
+/// without control characters or ones Windows refuses, reserved device names
+/// or trailing dots and spaces.
+#[must_use]
+pub fn sanitize(name: &str) -> String {
+   let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+   let cleaned = last
+      .chars()
+      .map(|ch| {
+         if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            '_'
+         } else {
+            ch
+         }
+      })
+      .collect::<String>();
+   let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+   let mut name = if trimmed.is_empty() || trimmed.chars().all(|ch| ch == '.') {
+      "download".to_owned()
+   } else {
+      trimmed.to_owned()
+   };
+   if reserved(name.split('.').next().unwrap_or_default()) {
+      name = format!("_{name}");
+   }
+   if name.chars().count() > MAX_NAME {
+      let (stem, extension) = split(&name);
+      let keep = MAX_NAME.saturating_sub(extension.chars().count()).max(1);
+      name = stem.chars().take(keep).collect::<String>() + extension;
+   }
+   name
+}
+
+/// `name`'s stem and its extension with the dot, which a leading dot alone
+/// doesn't start.
+fn split(name: &str) -> (&str, &str) {
+   match name.rfind('.') {
+      Some(at) if at > 0 && at + 1 < name.len() => name.split_at(at),
+      _ => (name, ""),
+   }
+}
+
+/// Windows device names, which no file may be called, whatever follows the
+/// first dot.
+fn reserved(stem: &str) -> bool {
+   let upper = stem.trim_end().to_ascii_uppercase();
+   matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+      || ["COM", "LPT"].iter().any(|prefix| {
+         upper.strip_prefix(prefix).is_some_and(|digit| {
+            digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit() && digit != "0"
+         })
+      })
+}
+
+/// Writes `bytes` into `dir` under `name` sanitized, adding ` (1)`, ` (2)` and
+/// so on to a taken name, and returns the path written.
+pub fn save_into(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+   std::fs::create_dir_all(dir)?;
+   let name = sanitize(name);
+   let (stem, extension) = split(&name);
+   for copy in 0..=MAX_COPIES {
+      let candidate = if copy == 0 {
+         name.clone()
+      } else {
+         format!("{stem} ({copy}){extension}")
+      };
+      let path = dir.join(candidate);
+      // `create_new` fails on a taken name, so a file written meanwhile is
+      // never overwritten.
+      let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+         Ok(file) => file,
+         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+         Err(err) => return Err(err),
+      };
+      if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+         drop(file);
+         let _ = std::fs::remove_file(&path);
+         return Err(err);
+      }
+      return Ok(path);
+   }
+   Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{name} and {MAX_COPIES} copies exist")))
+}
+
+/// The user's Downloads folder, as Explorer has it.
+#[cfg(windows)]
+#[must_use]
+pub fn downloads() -> Option<PathBuf> {
+   use std::{
+      ffi::{
+         OsString,
+         c_void,
+      },
+      os::windows::ffi::OsStringExt as _,
+      ptr,
+   };
+
+   #[repr(C)]
+   struct Guid {
+      data1: u32,
+      data2: u16,
+      data3: u16,
+      data4: [u8; 8],
+   }
+
+   /// `FOLDERID_Downloads`
+   static DOWNLOADS: Guid = Guid {
+      data1: 0x374D_E290,
+      data2: 0x123F,
+      data3: 0x4565,
+      data4: [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B],
+   };
+
+   #[link(name = "shell32")]
+   unsafe extern "system" {
+      fn SHGetKnownFolderPath(
+         id: *const Guid,
+         flags: u32,
+         token: *mut c_void,
+         path: *mut *mut u16,
+      ) -> i32;
+   }
+
+   #[link(name = "ole32")]
+   unsafe extern "system" {
+      fn CoTaskMemFree(memory: *mut c_void);
+   }
+
+   let mut path = ptr::null_mut::<u16>();
+   // SAFETY: `DOWNLOADS` is a valid KNOWNFOLDERID, a null token means the
+   // current user, and `path` receives a buffer the call allocates.
+   let result =
+      unsafe { SHGetKnownFolderPath(&raw const DOWNLOADS, 0, ptr::null_mut(), &raw mut path) };
+   let found = (result >= 0 && !path.is_null()).then(|| {
+      // SAFETY: on success `path` is a NUL-terminated UTF-16 string.
+      let len = (0..).take_while(|&at| unsafe { *path.add(at) } != 0).count();
+      // SAFETY: the `len` units before the NUL are initialized.
+      let units = unsafe { std::slice::from_raw_parts(path, len) };
+      PathBuf::from(OsString::from_wide(units))
+   });
+   // SAFETY: the buffer is the call's to free with `CoTaskMemFree`, even on
+   // failure, and freeing null does nothing.
+   unsafe { CoTaskMemFree(path.cast()) };
+   found
+      .filter(|path| path.is_absolute())
+      .or_else(|| std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Downloads")))
+}
+
+/// The user's Downloads folder: `XDG_DOWNLOAD_DIR`, else the one
+/// `user-dirs.dirs` names, else `~/Downloads`.
+#[cfg(not(windows))]
+#[must_use]
+pub fn downloads() -> Option<PathBuf> {
+   let home = std::env::var_os("HOME").map(PathBuf::from)?;
+   if let Some(dir) = std::env::var_os("XDG_DOWNLOAD_DIR").map(PathBuf::from)
+      && dir.is_absolute()
+   {
+      return Some(dir);
+   }
+   let config = std::env::var_os("XDG_CONFIG_HOME")
+      .map(PathBuf::from)
+      .filter(|dir| dir.is_absolute())
+      .unwrap_or_else(|| home.join(".config"));
+   let named = std::fs::read_to_string(config.join("user-dirs.dirs"))
+      .ok()
+      .and_then(|dirs| {
+         dirs.lines().find_map(|line| {
+            let value = line.trim().strip_prefix("XDG_DOWNLOAD_DIR=")?.trim_matches('"');
+            value
+               .strip_prefix("$HOME/")
+               .map(|rest| home.join(rest))
+               .or_else(|| value.starts_with('/').then(|| PathBuf::from(value)))
+         })
+      });
+   Some(named.unwrap_or_else(|| home.join("Downloads")))
+}
+
+/// The link starts the apps take, each with what may follow it.
+const APP_LINKS: [(&str, fn(&str) -> bool); 7] = [
+   ("spotify:", path_only),
+   ("steam://openurl/https://", steam_page),
+   ("com.epicgames.launcher://store/", path_only),
+   ("tidal://", path_only),
+   ("itunes://music.apple.com/", path_only),
+   ("vrcx://", path_only),
+   ("tg://resolve?domain=", path_only),
+];
+
+/// A rest made only of what an app link's path or query holds.
+fn path_only(rest: &str) -> bool {
+   !rest.is_empty()
+      && rest.chars().all(|ch| {
+         ch.is_ascii_alphanumeric() || matches!(ch, '/' | ':' | '-' | '_' | '.' | '%' | '?' | '=' | '&' | '~' | '+')
+      })
+}
+
+/// A Steam page on the hosts OpenInApp hands Steam.
+fn steam_page(rest: &str) -> bool {
+   let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+   matches!(
+      host.to_ascii_lowercase().as_str(),
+      "steamcommunity.com" | "store.steampowered.com" | "help.steampowered.com"
+   ) && path_only(rest)
+}
+
+/// Whether `url` is one of the app links `apps.open-app-url` opens.
+#[must_use]
+pub fn app_link(url: &str) -> bool {
+   url.len() <= 2048
+      && APP_LINKS.iter().any(|(start, rest)| {
+         url.get(..start.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(start))
+            && url.get(start.len()..).is_some_and(rest)
+      })
+}
+
+impl apps::Host for Guest {
+   fn open_app_url(&mut self, url: String) -> Result<(), ui::UiError> {
+      if !app_link(&url) {
+         return Err(ui::UiError::Refused);
+      }
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .open_url(&url)
+         .map_err(refusal)
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn names_lose_paths_and_bad_characters() {
+      assert_eq!(sanitize("../../evil.exe"), "evil.exe");
+      assert_eq!(sanitize(r"C:\Windows\a:b?.png"), "a_b_.png");
+      assert_eq!(sanitize("  trailing. . "), "trailing");
+      assert_eq!(sanitize(""), "download");
+      assert_eq!(sanitize(".."), "download");
+      assert_eq!(sanitize("con.txt"), "_con.txt");
+      assert_eq!(sanitize("COM1"), "_COM1");
+      assert_eq!(sanitize("com10.txt"), "com10.txt");
+      assert_eq!(sanitize("nul.tar.gz"), "_nul.tar.gz");
+      assert_eq!(sanitize("a\u{0}b\nc.txt"), "a_b_c.txt");
+      let long = format!("{}.png", "x".repeat(400));
+      let cut = sanitize(&long);
+      assert_eq!(cut.chars().count(), MAX_NAME);
+      assert!(cut.ends_with(".png"));
+   }
+
+   #[test]
+   fn saves_never_overwrite() {
+      let dir = std::env::temp_dir().join(format!("sunbird-save-test-{}", std::process::id()));
+      let _ = std::fs::remove_dir_all(&dir);
+      let first = save_into(&dir, "pic.png", b"one").unwrap();
+      let second = save_into(&dir, "pic.png", b"two").unwrap();
+      let third = save_into(&dir, "sub/pic.png", b"three").unwrap();
+      assert_eq!(first.file_name().unwrap(), "pic.png");
+      assert_eq!(second.file_name().unwrap(), "pic (1).png");
+      assert_eq!(third.file_name().unwrap(), "pic (2).png");
+      assert_eq!(std::fs::read(&first).unwrap(), b"one");
+      assert_eq!(std::fs::read(&second).unwrap(), b"two");
+      let dotfile = save_into(&dir, ".hidden", b"x").unwrap();
+      let again = save_into(&dir, ".hidden", b"y").unwrap();
+      assert_eq!(dotfile.file_name().unwrap(), ".hidden");
+      assert_eq!(again.file_name().unwrap(), ".hidden (1)");
+      let _ = std::fs::remove_dir_all(&dir);
+   }
+
+   #[test]
+   fn only_app_links_open() {
+      assert!(app_link("spotify://track/4uLU6hMCjMI75M1A2tKUQC"));
+      assert!(app_link("spotify:user:someone"));
+      assert!(app_link("steam://openurl/https://store.steampowered.com/app/620/"));
+      assert!(app_link("com.epicgames.launcher://store/p/fortnite"));
+      assert!(app_link("tidal://track/12345"));
+      assert!(app_link("itunes://music.apple.com/us/album/name/123"));
+      assert!(app_link("tg://resolve?domain=durov"));
+      assert!(!app_link("steam://run/730"));
+      assert!(!app_link("steam://openurl/https://evil.example/"));
+      assert!(!app_link("file:///C:/Windows/System32/calc.exe"));
+      assert!(!app_link("ms-settings:"));
+      assert!(!app_link("spotify:"));
+      assert!(!app_link("spotify:track x"));
+      assert!(!app_link("https://open.spotify.com/track/1"));
+   }
+
+   #[test]
+   fn downloads_is_absolute() {
+      if let Some(dir) = downloads() {
+         assert!(dir.is_absolute());
+      }
+   }
+}

@@ -12,6 +12,7 @@ use std::sync::{
 
 #[cfg(all(target_os = "linux", x86_desktop))] use crate::wheel;
 use crate::{
+   alt_krisp,
    avatar_viewer,
    call_buttons,
    call_idle::{
@@ -23,7 +24,13 @@ use crate::{
       self,
       Count,
    },
+   floor_relative_time,
    forward,
+   forward_to_self,
+   keep_image_links,
+   no_onboarding_delay,
+   no_push_to_talk,
+   no_unblock_to_jump,
    reactions,
    roles,
    sidebar,
@@ -61,6 +68,14 @@ pub enum Hold {
    NoMessageFade,
    CtrlEnterSend,
    GifPaste,
+   SolidSurfaces,
+   NoOnboardingDelay,
+   NoPushToTalk,
+   NoUnblockToJump,
+   KeepImageLinks,
+   FloorRelativeTime,
+   ForwardToSelf,
+   AltKrisp,
 }
 
 struct Held {
@@ -95,6 +110,14 @@ impl Hold {
          Self::NoMessageFade => "message fade",
          Self::CtrlEnterSend => "message box keys",
          Self::GifPaste => "GIF picker",
+         Self::SolidSurfaces => "theme surfaces",
+         Self::NoOnboardingDelay => "onboarding cover",
+         Self::NoPushToTalk => "voice activity permission",
+         Self::NoUnblockToJump => "jump to blocked messages",
+         Self::KeepImageLinks => "image link text",
+         Self::FloorRelativeTime => "relative times",
+         Self::ForwardToSelf => "forward picker",
+         Self::AltKrisp => "Krisp switch",
       }
    }
 }
@@ -170,7 +193,14 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::SuperReactions => super_reactions::ready(),
       Hold::HiddenCalls => call_buttons::ready(),
       Hold::HiddenRow(_) => composer::buttons::ids_hooked(),
-      Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 => true,
+      Hold::NoOnboardingDelay => no_onboarding_delay::acquire(),
+      Hold::NoPushToTalk => no_push_to_talk::acquire(),
+      Hold::NoUnblockToJump => no_unblock_to_jump::acquire(),
+      Hold::KeepImageLinks => keep_image_links::acquire(),
+      Hold::FloorRelativeTime => floor_relative_time::acquire(),
+      Hold::ForwardToSelf => forward_to_self::acquire(),
+      Hold::AltKrisp => alt_krisp::ready(),
+      Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 | Hold::SolidSurfaces => true,
    };
    note(owner, hold, taken);
    if !taken {
@@ -216,6 +246,12 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
             sidebar::collapse(false);
          },
          Hold::StayAfterForward => forward::release(),
+         Hold::NoOnboardingDelay => no_onboarding_delay::release(),
+         Hold::NoPushToTalk => no_push_to_talk::release(),
+         Hold::NoUnblockToJump => no_unblock_to_jump::release(),
+         Hold::KeepImageLinks => keep_image_links::release(),
+         Hold::FloorRelativeTime => floor_relative_time::release(),
+         Hold::ForwardToSelf => forward_to_self::release(),
          Hold::OpenUnloadedUsers => user_link::release(),
          Hold::ExpandRoles => roles::release(),
          #[cfg(all(target_os = "linux", x86_desktop))]
@@ -238,6 +274,8 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::HiddenCalls
          | Hold::HiddenRow(_)
          | Hold::NoF1
+         | Hold::SolidSurfaces
+         | Hold::AltKrisp
          | Hold::SoundVolume(_)
          | Hold::HiddenCount(_)
          | Hold::CallIdleOff(_) => {},
@@ -286,4 +324,6 @@ fn apply(held: &[Held]) {
       if let Hold::HiddenRow(row) = entry.hold { Some(row) } else { None }
    }));
    phoenix_ui_desktop::take_f1(held.iter().any(|entry| entry.hold == Hold::NoF1));
+   alt_krisp::enable(held.iter().any(|entry| entry.hold == Hold::AltKrisp));
+   crate::mana_theme::set_solid_surfaces(held.iter().any(|entry| entry.hold == Hold::SolidSurfaces));
 }

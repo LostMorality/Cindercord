@@ -13,7 +13,18 @@ use crate::{
 
 /// Non-color control variables that must never be passed as Mana color tokens.
 pub(crate) fn is_control_var(name: &str) -> bool {
-   name == "--radius-scale"
+   matches!(
+      name,
+      "--radius-scale"
+         | "--background-image"
+         | "--background-filter"
+         | "--background-position"
+         | "--background-size"
+         | "--background-attachment"
+         | "--background-shading-percent"
+         | "--main-font"
+         | "--code-font"
+   )
 }
 
 /// High-level shorthand aliases that expand to semantic families rather than
@@ -38,6 +49,23 @@ fn is_alias_only(name: &str) -> bool {
          | "--text-2"
          | "--text-3"
          | "--text-4"
+         | "--main-color"
+         | "--hover-color"
+         | "--success-color"
+         | "--danger-color"
+         | "--online-color"
+         | "--idle-color"
+         | "--dnd-color"
+         | "--streaming-color"
+         | "--offline-color"
+         | "--normal-text"
+         | "--muted-text"
+         | "--focus-color"
+         | "--background-shading"
+         | "--card-shading"
+         | "--popout-shading"
+         | "--modal-shading"
+         | "--input-shading"
    )
 }
 
@@ -145,11 +173,12 @@ fn expand_accent(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String, 
       "--brand-500",
       "--accent-1",
       "--accent-2",
+      "--main-color",
    ]) else {
       return;
    };
    let dir = if accent.to_hsla().l > 0.55 { -1.0 } else { 1.0 };
-   let hover = accent.shift_lightness(0.06 * dir);
+   let hover = pick(vars, &["--hover-color"]).unwrap_or_else(|| accent.shift_lightness(0.06 * dir));
    let active = accent.shift_lightness(0.11 * dir);
    let on_accent = accent.readable_foreground();
    let mention_bg = accent.with_alpha(52);
@@ -173,9 +202,159 @@ fn expand_accent(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String, 
       ("mention-foreground", accent),
       ("mention-background", mention_bg),
       ("focus-primary", accent),
+      ("icon-link", accent),
+      ("border-focus", accent),
    ] {
       tokens.insert(name.to_owned(), color);
    }
+}
+
+/// Inserts `color` (when set) under every token in `names`.
+fn put(tokens: &mut BTreeMap<String, Color>, color: Option<Color>, names: &[&str]) {
+   if let Some(color) = color {
+      for name in names {
+         tokens.insert((*name).to_owned(), color);
+      }
+   }
+}
+
+/// `ClearVision`'s settings and the status/feedback colors other
+/// `BetterDiscord` themes set: success, danger, focus, and the four statuses
+/// Discord's native client has tokens for (it has none for streaming).
+fn expand_status_and_feedback(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String, Color>) {
+   let positive = pick(vars, &["--success-color", "--text-positive", "--status-positive"]);
+   put(tokens, positive, &[
+      "status-positive",
+      "text-feedback-positive",
+      "icon-feedback-positive",
+      "background-feedback-positive",
+      "border-feedback-positive",
+   ]);
+
+   if let Some(danger) = pick(vars, &["--danger-color", "--status-danger", "--text-danger"]) {
+      let dir = if danger.to_hsla().l > 0.55 { -1.0 } else { 1.0 };
+      let on_danger = danger.readable_foreground();
+      for (name, color) in [
+         ("status-danger", danger),
+         ("text-feedback-critical", danger),
+         ("icon-feedback-critical", danger),
+         ("background-feedback-critical", danger),
+         ("border-feedback-critical", danger),
+         ("background-feedback-notification", danger),
+         ("badge-critical-background", danger),
+         ("control-critical-primary-background-default", danger),
+         ("control-critical-primary-background-hover", danger.shift_lightness(0.06 * dir)),
+         ("control-critical-primary-background-active", danger.shift_lightness(0.11 * dir)),
+         ("control-critical-primary-text-default", on_danger),
+         ("control-critical-primary-text-hover", on_danger),
+         ("control-critical-primary-text-active", on_danger),
+         ("control-critical-primary-icon-default", on_danger),
+         ("control-critical-primary-icon-hover", on_danger),
+         ("control-critical-primary-icon-active", on_danger),
+      ] {
+         tokens.insert(name.to_owned(), color);
+      }
+   }
+
+   put(tokens, pick(vars, &["--text-warning", "--status-warning"]), &[
+      "status-warning",
+      "text-feedback-warning",
+      "icon-feedback-warning",
+   ]);
+
+   for (keys, names) in [
+      (
+         &["--online-color", "--status-online", "--status-green-560"][..],
+         &["status-online", "icon-status-online", "text-status-online"][..],
+      ),
+      (
+         &["--idle-color", "--status-idle", "--status-yellow-500"],
+         &["icon-status-idle", "text-status-idle"],
+      ),
+      (
+         &["--dnd-color", "--status-dnd", "--status-red-500"],
+         &["icon-status-dnd", "text-status-dnd"],
+      ),
+      (
+         &["--offline-color", "--status-offline", "--status-grey-500"],
+         &["icon-status-offline", "text-status-offline"],
+      ),
+   ] {
+      put(tokens, pick(vars, keys), names);
+   }
+
+   put(tokens, pick(vars, &["--focus-color", "--focus-primary"]), &["border-focus"]);
+}
+
+/// Discord web variable names `BetterDiscord` and Vencord themes set that the
+/// native client names differently, onto its Mana tokens.
+fn expand_discord_vars(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String, Color>) {
+   const MAP: &[(&str, &[&str])] = &[
+      ("--interactive-normal", &[
+         "interactive-text-default",
+         "interactive-icon-default",
+      ]),
+      ("--interactive-hover", &[
+         "interactive-text-hover",
+         "interactive-icon-hover",
+      ]),
+      ("--interactive-active", &[
+         "interactive-text-active",
+         "interactive-icon-active",
+      ]),
+      ("--header-primary", &["text-strong"]),
+      ("--text-link", &["icon-link"]),
+      ("--background-modifier-hover", &["interactive-background-hover"]),
+      ("--background-modifier-active", &["interactive-background-active"]),
+      ("--background-modifier-selected", &["interactive-background-selected"]),
+      ("--background-mentioned", &["message-mentioned-background-default"]),
+      ("--background-mentioned-hover", &["message-mentioned-background-hover"]),
+      ("--input-background", &["input-background-default"]),
+      ("--deprecated-card-bg", &["card-background-default"]),
+      ("--modal-footer-background", &["modal-footer-background"]),
+      ("--button-danger-background", &["control-critical-primary-background-default"]),
+      ("--button-danger-background-hover", &["control-critical-primary-background-hover"]),
+      ("--button-danger-background-active", &["control-critical-primary-background-active"]),
+   ];
+   for (key, names) in MAP {
+      put(tokens, pick(vars, &[key]), names);
+   }
+}
+
+/// `ClearVision`'s shading: translucent tints its `main.css` lays over the
+/// wallpaper. The app shading goes on the lowest background, and the panels
+/// above it stay clear so it shows once; cards, popouts, modals and inputs add
+/// their own. With no wallpaper drawing, the host flattens these over
+/// Discord's own lowest background.
+fn expand_shading(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String, Color>) {
+   if let Some(app) = pick(vars, &["--background-shading"]) {
+      tokens.insert("background-base-lowest".to_owned(), app);
+      for name in [
+         "background-base-lower",
+         "background-base-low",
+         "background-secondary",
+         "chat-background-default",
+         "home-background",
+      ] {
+         tokens.insert(name.to_owned(), app.with_alpha(0));
+      }
+   }
+   put(tokens, pick(vars, &["--card-shading"]), &[
+      "card-background-default",
+      "background-surface-high",
+   ]);
+   put(tokens, pick(vars, &["--popout-shading"]), &[
+      "background-surface-higher",
+      "background-surface-highest",
+   ]);
+   put(tokens, pick(vars, &["--modal-shading"]), &[
+      "modal-background",
+      "modal-footer-background",
+   ]);
+   put(tokens, pick(vars, &["--input-shading"]), &[
+      "input-background-default",
+      "channeltextarea-background",
+   ]);
 }
 
 fn expand_text_and_borders(
@@ -183,7 +362,13 @@ fn expand_text_and_borders(
    mode: ThemeMode,
    tokens: &mut BTreeMap<String, Color>,
 ) {
-   if let Some(normal) = pick(vars, &["--text-normal", "--text-primary", "--text-1", "--text-2"]) {
+   if let Some(normal) = pick(vars, &[
+      "--text-normal",
+      "--text-primary",
+      "--normal-text",
+      "--text-1",
+      "--text-2",
+   ]) {
       let strong = match mode {
          ThemeMode::Dark => normal.shift_lightness(0.06),
          ThemeMode::Light => normal.shift_lightness(-0.06),
@@ -229,6 +414,8 @@ fn expand_text_and_borders(
    if let Some(muted) = pick(vars, &[
       "--text-muted",
       "--text-secondary",
+      "--muted-text",
+      "--header-secondary",
       "--text-3",
       "--text-4",
    ]) {
@@ -283,8 +470,11 @@ pub fn build_token_map(
 ) -> BTreeMap<String, Color> {
    let mut tokens = BTreeMap::new();
    expand_surfaces(resolved_vars, mode, &mut tokens);
+   expand_shading(resolved_vars, &mut tokens);
    expand_accent(resolved_vars, &mut tokens);
    expand_text_and_borders(resolved_vars, mode, &mut tokens);
+   expand_status_and_feedback(resolved_vars, &mut tokens);
+   expand_discord_vars(resolved_vars, &mut tokens);
 
    for (raw_key, raw_val) in resolved_vars {
       if is_control_var(raw_key) || is_alias_only(raw_key) {
@@ -299,4 +489,179 @@ pub fn build_token_map(
    }
 
    tokens
+}
+
+#[cfg(test)]
+mod tests {
+   use crate::{
+      Color,
+      ThemeMode,
+      ThemeSpec,
+      parse_css_color,
+   };
+
+   /// `ClearVision` v7's settings blocks, as its `BetterDiscord` theme file ships
+   /// them (comments dropped).
+   const CLEARVISION: &str = r#"
+@import url("https://clearvision.github.io/ClearVision-v7/main.css");
+:root {
+  --main-color: #2780e6;
+  --hover-color: #1e63b3;
+  --success-color: #43b581;
+  --danger-color: #982929;
+  --online-color: #43b581;
+  --idle-color: #faa61a;
+  --dnd-color: #982929;
+  --streaming-color: #593695;
+  --offline-color: #808080;
+  --background-shading-percent: 100%;
+  --background-image: url(https://clearvision.github.io/images/sapphire.jpg);
+  --background-position: center;
+  --background-size: cover;
+  --background-attachment: fixed;
+  --background-filter: saturate(calc(var(--saturation-factor, 1) * 1));
+  --user-popout-image: var(--background-image);
+  --home-icon: url(https://clearvision.github.io/icons/discord.svg);
+  --home-size: cover;
+  --main-font: "gg sans", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --code-font: Consolas, "gg mono", "Liberation Mono", Menlo, Courier, monospace;
+  --channel-normal: var(--interactive-text-default);
+  --channel-selected-bg: var(--main-color);
+  --channel-unread: var(--main-color);
+  --focus-color: var(--main-color);
+}
+:is(.theme-light, .theme-dark .theme-light) {
+  --background-shading: rgba(252, 252, 252, 0.3);
+  --card-shading: rgba(252, 252, 252, 0.3);
+  --popout-shading: rgba(252, 252, 252, 0.7);
+  --modal-shading: rgba(252, 252, 252, 0.5);
+  --input-shading: rgba(0, 0, 0, 0.3);
+  --normal-text: #36363c;
+  --muted-text: #75757e;
+}
+:is(.theme-dark, .theme-light .theme-dark) {
+  --background-shading: rgba(0, 0, 0, 0.4);
+  --card-shading: rgba(0, 0, 0, 0.2);
+  --popout-shading: rgba(0, 0, 0, 0.6);
+  --modal-shading: rgba(0, 0, 0, 0.4);
+  --input-shading: rgba(255, 255, 255, 0.05);
+  --normal-text: #d8d8db;
+  --muted-text: #aeaeb4;
+}
+:is(.theme-darker, .theme-light .theme-darker) {
+  --background-shading: rgba(0, 0, 0, 0.6);
+  --normal-text: #fbfbfb;
+}
+:is(.theme-midnight, .theme-light .theme-midnight) {
+  --background-shading: rgba(0, 0, 0, 0.8);
+  --normal-text: #dcdcde;
+}
+"#;
+
+   fn hex(value: &str) -> Color {
+      parse_css_color(value).unwrap()
+   }
+
+   #[test]
+   fn clearvision_settings_reach_mana_tokens() {
+      let spec = ThemeSpec::parse_css(CLEARVISION);
+      let dark = spec.resolve(ThemeMode::Dark);
+      let t = &dark.tokens;
+      assert_eq!(t["background-brand"], hex("#2780e6"));
+      assert_eq!(t["text-link"], hex("#2780e6"));
+      assert_eq!(t["control-primary-background-hover"], hex("#1e63b3"));
+      assert_eq!(t["border-focus"], hex("#2780e6"));
+      assert_eq!(t["text-feedback-positive"], hex("#43b581"));
+      assert_eq!(t["status-danger"], hex("#982929"));
+      assert_eq!(t["control-critical-primary-background-default"], hex("#982929"));
+      assert_eq!(t["icon-status-online"], hex("#43b581"));
+      assert_eq!(t["icon-status-idle"], hex("#faa61a"));
+      assert_eq!(t["text-status-dnd"], hex("#982929"));
+      assert_eq!(t["icon-status-offline"], hex("#808080"));
+      // The plain `.theme-dark` (Ash) block wins over Dark and Onyx.
+      assert_eq!(t["text-default"], hex("#d8d8db"));
+      assert_eq!(t["text-muted"], hex("#aeaeb4"));
+      assert_eq!(t["background-base-lowest"], hex("rgba(0, 0, 0, 0.4)"));
+      assert_eq!(t["background-base-low"].a, 0);
+      assert_eq!(t["background-surface-higher"], hex("rgba(0, 0, 0, 0.6)"));
+      assert_eq!(t["modal-background"], hex("rgba(0, 0, 0, 0.4)"));
+      assert_eq!(t["input-background-default"], hex("rgba(255, 255, 255, 0.05)"));
+      // Settings that aren't colors never become tokens.
+      for name in ["main-color", "background-image", "home-icon", "main-font", "channel-normal"] {
+         assert!(!t.contains_key(name), "{name}");
+      }
+
+      let light = spec.resolve(ThemeMode::Light);
+      assert_eq!(light.tokens["text-default"], hex("#36363c"));
+      assert_eq!(
+         light.tokens["background-base-lowest"],
+         hex("rgba(252, 252, 252, 0.3)")
+      );
+
+      let wallpaper = dark.wallpaper.as_ref().unwrap();
+      assert_eq!(wallpaper.url, "https://clearvision.github.io/images/sapphire.jpg");
+      assert_eq!(dark.fonts.main, Vec::<String>::new());
+      assert_eq!(dark.fonts.code[0], "Consolas");
+   }
+
+   #[test]
+   fn clearvision_flattens_opaque_over_discords_lowest() {
+      let dark = ThemeSpec::parse_css(CLEARVISION).resolve(ThemeMode::Dark);
+      assert!(dark.has_translucent_surfaces());
+      let discord_lowest = Color::rgb(0x12, 0x12, 0x14);
+      let solid = dark.opaque_surfaces(discord_lowest);
+      assert!(!solid.has_translucent_surfaces());
+      let lowest = solid.tokens["background-base-lowest"];
+      assert_eq!(lowest.a, u8::MAX);
+      assert!(lowest.r < 0x12 && lowest.r > 0, "{lowest:?}");
+      // Clear panels take the lowest background, not black.
+      assert_eq!(solid.tokens["background-base-low"], lowest);
+      // Overlay tints stay translucent.
+      assert!(solid.tokens["mention-background"].a < u8::MAX);
+   }
+
+   #[test]
+   fn shipped_clearvision_reads_its_settings() {
+      let mut spec = ThemeSpec::parse_css(include_str!("../../../web/themes/clearvision.theme.css"));
+      assert_eq!(spec.meta.name, "ClearVision V7");
+      assert_eq!(spec.meta.params.len(), 4);
+      let dark = spec.resolve(ThemeMode::Dark);
+      assert_eq!(dark.tokens["background-brand"], hex("#2780e6"));
+      assert_eq!(dark.tokens["control-primary-background-hover"], hex("#1e63b3"));
+      assert_eq!(dark.tokens["background-base-lowest"], hex("rgba(0, 0, 0, 0.4)"));
+      assert_eq!(
+         dark.wallpaper.as_ref().unwrap().url,
+         "https://clearvision.github.io/images/sapphire.jpg"
+      );
+
+      spec.picked.insert("main".to_owned(), serde_json::json!("#ff0000"));
+      spec.picked.insert("shading".to_owned(), serde_json::json!(0.8));
+      spec.picked.insert("wallpaper".to_owned(), serde_json::json!("none"));
+      let picked = spec.resolve(ThemeMode::Dark);
+      assert_eq!(picked.tokens["background-brand"], hex("#ff0000"));
+      assert_eq!(picked.tokens["border-focus"], hex("#ff0000"));
+      assert_eq!(picked.tokens["background-base-lowest"], hex("rgba(0, 0, 0, 0.8)"));
+      assert!(picked.wallpaper.is_none());
+   }
+
+   #[test]
+   fn common_discord_vars_map_to_native_names() {
+      let spec = ThemeSpec::parse_css(
+         ":root { --interactive-normal: #b9bbbe; --interactive-hover: #dcddde; \
+          --interactive-active: #ffffff; --header-primary: #fefefe; --header-secondary: #b0b0b0; \
+          --background-modifier-hover: rgba(79, 84, 92, 0.16); --background-modifier-selected: \
+          rgba(79, 84, 92, 0.32); --channels-default: #8e9297; --text-link: #00b0f4; }",
+      );
+      let t = spec.resolve(ThemeMode::Dark).tokens;
+      assert_eq!(t["interactive-text-default"], hex("#b9bbbe"));
+      assert_eq!(t["interactive-icon-hover"], hex("#dcddde"));
+      assert_eq!(t["interactive-text-active"], hex("#ffffff"));
+      assert_eq!(t["text-strong"], hex("#fefefe"));
+      assert_eq!(t["text-muted"], hex("#b0b0b0"));
+      assert_eq!(t["interactive-background-hover"], hex("rgba(79, 84, 92, 0.16)"));
+      assert_eq!(t["interactive-background-selected"], hex("rgba(79, 84, 92, 0.32)"));
+      assert_eq!(t["channels-default"], hex("#8e9297"));
+      assert_eq!(t["text-link"], hex("#00b0f4"));
+      assert_eq!(t["icon-link"], hex("#00b0f4"));
+   }
 }

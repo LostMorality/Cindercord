@@ -248,8 +248,26 @@ struct FrameOp {
    op: u32,
 }
 
+/// What the JS hooks, then the wasm hooks, do to a frame the client sends.
 #[must_use]
 pub fn observe_send(frame_json: &str) -> SendAction {
+   let js = observe_js_send(frame_json);
+   if !crate::wasm::outgoing::any() {
+      return js;
+   }
+   match js {
+      SendAction::Drop => SendAction::Drop,
+      SendAction::Pass => crate::wasm::outgoing::on_frame(frame_json),
+      SendAction::Replace(json) => {
+         match crate::wasm::outgoing::on_frame(&json) {
+            SendAction::Pass => SendAction::Replace(json),
+            action => action,
+         }
+      },
+   }
+}
+
+fn observe_js_send(frame_json: &str) -> SendAction {
    if SEND_HOOK_COUNT.load(Ordering::Acquire) == 0 || IN_JS.get() {
       return SendAction::Pass;
    }

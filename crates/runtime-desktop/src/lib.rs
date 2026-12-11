@@ -5,6 +5,7 @@
 #![cfg(any(windows, target_os = "macos", target_os = "linux"))]
 
 mod accessories;
+mod alt_krisp;
 mod avatar_viewer;
 mod backdrop;
 mod badges;
@@ -34,8 +35,10 @@ mod emoji;
 #[cfg(x86_desktop)]
 mod favorite_media;
 mod fetch;
+mod floor_relative_time;
 mod folder_icons;
 mod forward;
+mod forward_to_self;
 mod frames;
 mod gateway_send;
 mod gif_menu;
@@ -52,6 +55,7 @@ mod health;
 mod holds;
 mod icons;
 mod js;
+mod keep_image_links;
 mod located;
 mod looks;
 pub mod mana_theme;
@@ -62,10 +66,14 @@ mod message;
 #[cfg(x86_desktop)]
 mod message_fade;
 mod modal;
+mod no_onboarding_delay;
+mod no_push_to_talk;
+mod no_unblock_to_jump;
 mod notices;
 mod observers;
 mod onboarding;
 mod os;
+mod patch_hold;
 mod pending_delete;
 mod reactions;
 mod ready;
@@ -509,6 +517,13 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("spotify", || spotify::install(&ix));
    feature("sidebar", || sidebar::install(&image, &ix));
    feature("forward", || forward::install(&ix));
+   feature("forward_to_self", || forward_to_self::install(&ix));
+   feature("no_onboarding_delay", || no_onboarding_delay::install(&ix));
+   feature("no_push_to_talk", || no_push_to_talk::install(&ix));
+   feature("no_unblock_to_jump", || no_unblock_to_jump::install(&ix));
+   feature("keep_image_links", || keep_image_links::install(&ix));
+   feature("floor_relative_time", || floor_relative_time::install(&ix));
+   feature("alt_krisp", || alt_krisp::install(&image, &ix));
    feature("user_link", || user_link::install(&ix));
    feature("reactions", || reactions::install(&ix));
    feature("super_reactions", || super_reactions::install(&image, &ix));
@@ -1065,6 +1080,14 @@ impl Platform for Desktop {
             return Err(UiRefusal::NotOnThisPlatform);
          },
          Tweak::NoF1 => Hold::NoF1,
+         Tweak::SolidSurfaces => Hold::SolidSurfaces,
+         Tweak::NoOnboardingDelay => Hold::NoOnboardingDelay,
+         Tweak::NoPushToTalk => Hold::NoPushToTalk,
+         Tweak::NoUnblockToJump => Hold::NoUnblockToJump,
+         Tweak::KeepImageLinks => Hold::KeepImageLinks,
+         Tweak::FloorRelativeTime => Hold::FloorRelativeTime,
+         Tweak::ForwardToSelf => Hold::ForwardToSelf,
+         Tweak::AltKrisp => Hold::AltKrisp,
       };
       holds::take(plugin, hold)
          .map(Holding::Tweak)

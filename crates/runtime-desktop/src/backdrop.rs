@@ -5,6 +5,10 @@
 //! transparent and the desktop shows through, so [`drawn`] lets
 //! `mana_theme` show the surfaces opaque until a native library says it
 //! draws, and [`check`] tells the user once why none does.
+//!
+//! A theme that asks for a wallpaper picture (`--background-image`) gets its
+//! surfaces laid opaque over Discord's own background, since nothing in the
+//! native client draws one; [`check`] says so once.
 
 use std::{
    collections::BTreeSet,
@@ -61,10 +65,25 @@ enum Reason {
    Failed(String),
    /// Its library stopped drawing, with the reason it gave.
    Stopped(String),
+   /// The theme asks for a wallpaper picture, which nothing draws.
+   Wallpaper,
 }
 
 impl Reason {
+   const fn title(&self) -> &'static str {
+      match self {
+         Self::Wallpaper => "Theme background picture isn't drawn",
+         _ => "Theme shader isn't drawing",
+      }
+   }
+
    fn body(&self) -> String {
+      if *self == Self::Wallpaper {
+         return "This theme sets a background picture, which Discord's desktop app can't show \
+                 behind its window yet. The theme shows its surfaces solid over Discord's own \
+                 background instead."
+            .to_owned();
+      }
       let why = match self {
          Self::PluginOff => {
             "shader-background is off, and it draws this theme's background shader.".to_owned()
@@ -76,6 +95,7 @@ impl Reason {
          },
          Self::Failed(err) => format!("shader-background didn't start: {err}"),
          Self::Stopped(reason) => format!("The background shader stopped drawing. {reason}"),
+         Self::Wallpaper => String::new(),
       };
       format!("{why} Until it draws, the theme shows its surfaces opaque.")
    }
@@ -84,7 +104,10 @@ impl Reason {
 /// Why no shader draws under the theme showing, when one should and a
 /// reason is known. `None` while one draws or is still starting.
 fn reason() -> Option<Reason> {
-   if !crate::mana_theme::background_shader() || drawn() {
+   if !crate::mana_theme::background_shader() {
+      return crate::mana_theme::wants_wallpaper().then_some(Reason::Wallpaper);
+   }
+   if drawn() {
       return None;
    }
    let plugin = phoenix_runtime::plugins()
@@ -133,7 +156,7 @@ pub fn check() {
    };
    let shown = notices::show(notices::Notice {
       source: "Cindercord".to_owned(),
-      title: "Theme shader isn't drawing".to_owned(),
+      title: reason.title().to_owned(),
       body: Some(reason.body()),
       accent: None,
       duration: None,

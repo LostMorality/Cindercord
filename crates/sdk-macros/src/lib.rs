@@ -52,6 +52,10 @@ enum Grant {
    Http,
    Messages,
    Native,
+   Files,
+   Apps,
+   Plugins,
+   GatewaySend,
 }
 
 impl Grant {
@@ -64,10 +68,15 @@ impl Grant {
          "http" => Ok(Self::Http),
          "messages" => Ok(Self::Messages),
          "native" => Ok(Self::Native),
+         "files" => Ok(Self::Files),
+         "apps" => Ok(Self::Apps),
+         "plugins" => Ok(Self::Plugins),
+         "gateway_send" => Ok(Self::GatewaySend),
          _ => {
             Err(syn::Error::new(
                ident.span(),
-               "not a grant: gateway, rewrite, discord_read, discord_write, http, messages, native",
+               "not a grant: gateway, rewrite, discord_read, discord_write, http, messages, \
+                native, files, apps, plugins, gateway_send",
             ))
          },
       }
@@ -82,6 +91,10 @@ impl Grant {
          Self::Http => "with-http",
          Self::Messages => "with-messages",
          Self::Native => "with-native",
+         Self::Files => "with-files",
+         Self::Apps => "with-apps",
+         Self::Plugins => "with-plugins",
+         Self::GatewaySend => "with-gateway-send",
       }
    }
 }
@@ -239,6 +252,7 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
    let discord = has(|grant| matches!(grant, Grant::DiscordRead | Grant::DiscordWrite));
    let write = has(|grant| matches!(grant, Grant::DiscordWrite));
    let messages = has(|grant| matches!(grant, Grant::Messages));
+   let gateway_send = has(|grant| matches!(grant, Grant::GatewaySend));
 
    let handlers = quote!(exports::sunbird::plugin);
    let imports = quote!(sunbird::plugin);
@@ -831,6 +845,36 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
                ) -> bool {
                   Tag::try_from(tag)
                      .is_ok_and(|tag| <#ty as Plugin>::sticker_picked(tag, sticker, place))
+               }
+            }
+         },
+      },
+      Handler {
+         export:  "gateway-send-handler",
+         grant:   Some(("gateway_send", gateway_send)),
+         methods: &["gateway_frame"],
+         items:   quote! {
+            /// A frame with an opcode hooked by `gateway_send::hook_frames`, as the client
+            /// sends it. `data` is its `d` as JSON.
+            fn gateway_frame(
+               _tag: Tag,
+               _op: u32,
+               _data: String,
+            ) -> #handlers::gateway_send_handler::FrameVerdict {
+               #handlers::gateway_send_handler::FrameVerdict::Keep
+            }
+         },
+         forward: quote! {
+            impl #handlers::gateway_send_handler::Guest for SunbirdExports {
+               fn on_frame(
+                  tag: u32,
+                  op: u32,
+                  data: String,
+               ) -> #handlers::gateway_send_handler::FrameVerdict {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return #handlers::gateway_send_handler::FrameVerdict::Keep;
+                  };
+                  <#ty as Plugin>::gateway_frame(tag, op, data)
                }
             }
          },

@@ -20,10 +20,13 @@ pub mod commands;
 pub mod decorations;
 pub mod endpoint;
 pub mod entities;
+pub mod files;
 pub mod imports;
 pub mod json;
+pub mod outgoing;
 pub mod pages;
 pub mod picks;
+pub mod plugins;
 pub mod regex;
 pub mod session;
 pub mod tabs;
@@ -157,7 +160,7 @@ impl Manifest {
 }
 
 /// One interface a plugin may import, and the grant that allows it.
-const GRANTED: [(&str, Option<Permission>); 22] = [
+const GRANTED: [(&str, Option<Permission>); 26] = [
    ("types", None),
    ("entities", None),
    ("host", None),
@@ -178,6 +181,10 @@ const GRANTED: [(&str, Option<Permission>); 22] = [
    ("http", Some(Permission::Http)),
    ("messages", Some(Permission::Messages)),
    ("native", Some(Permission::Native)),
+   ("files", Some(Permission::Http)),
+   ("apps", Some(Permission::Http)),
+   ("plugins", Some(Permission::Hooks)),
+   ("gateway-send", Some(Permission::Hooks)),
    ("lifecycle", None),
    ("settings-handler", None),
 ];
@@ -233,6 +240,7 @@ pub struct Exports {
    option_hints:  Option<handlers::option_suggestions_handler::Guest>,
    gif:           Option<handlers::gif_handler::Guest>,
    account:       Option<handlers::account_handler::Guest>,
+   gateway_send:  Option<handlers::gateway_send_handler::Guest>,
 }
 
 use bindings::exports::sunbird::plugin as handlers;
@@ -268,6 +276,7 @@ impl Exports {
          option_hints:  optional!(option_suggestions_handler),
          gif:           optional!(gif_handler),
          account:       optional!(account_handler),
+         gateway_send:  optional!(gateway_send_handler),
       })
    }
 }

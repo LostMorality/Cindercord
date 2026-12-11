@@ -16,6 +16,12 @@ use crate::{
    },
    manifest::ThemeManifest,
    params::Picked,
+   wallpaper::{
+      ThemeFonts,
+      Wallpaper,
+      parse_fonts,
+      parse_wallpaper,
+   },
 };
 
 /// Platform-agnostic theme specification before resolving against Discord's
@@ -41,13 +47,20 @@ pub struct ResolvedPalette {
    pub mode:         ThemeMode,
    pub tokens:       BTreeMap<String, Color>,
    pub radius_scale: Option<f32>,
+   /// The picture it wants behind the window, from `--background-image`.
+   pub wallpaper:    Option<Wallpaper>,
+   /// Its `--main-font` and `--code-font` families.
+   pub fonts:        ThemeFonts,
 }
 
 impl ResolvedPalette {
    #[must_use]
    #[allow(clippy::missing_const_for_fn)] // BTreeMap::is_empty is not const on stable
    pub fn is_active(&self) -> bool {
-      !self.tokens.is_empty() || self.radius_scale.is_some()
+      !self.tokens.is_empty()
+         || self.radius_scale.is_some()
+         || self.wallpaper.is_some()
+         || !self.fonts.is_empty()
    }
 
    /// This palette with every translucent token laid over an opaque
@@ -77,11 +90,90 @@ impl ResolvedPalette {
          })
          .collect();
       Self {
-         mode: self.mode,
          tokens,
-         radius_scale: self.radius_scale,
+         ..self.clone()
       }
    }
+
+   /// Whether any surface the window could show through is translucent.
+   #[must_use]
+   pub fn has_translucent_surfaces(&self) -> bool {
+      self
+         .tokens
+         .iter()
+         .any(|(name, color)| color.a < u8::MAX && is_surface_token(name))
+   }
+
+   /// This palette with its translucent surfaces laid over `backdrop` (the
+   /// lowest background Discord would draw), leaving hover, selection and
+   /// other overlay tints translucent. For a theme meant to show a picture or
+   /// shader through its surfaces when nothing draws one, so the desktop
+   /// never shows through Discord. Its lowest background is laid over
+   /// `backdrop` first and every other surface over that.
+   #[must_use]
+   pub fn opaque_surfaces(&self, backdrop: Color) -> Self {
+      let backdrop = backdrop.with_alpha(u8::MAX);
+      let base = self
+         .tokens
+         .get(LOWEST_BACKGROUND)
+         .map_or(backdrop, |&lowest| lay_over(backdrop, lowest));
+      let tokens = self
+         .tokens
+         .iter()
+         .map(|(name, &color)| {
+            let laid = if name == LOWEST_BACKGROUND {
+               base
+            } else if color.a < u8::MAX && is_surface_token(name) {
+               lay_over(base, color)
+            } else {
+               color
+            };
+            (name.clone(), laid)
+         })
+         .collect();
+      Self {
+         tokens,
+         ..self.clone()
+      }
+   }
+}
+
+/// `color` laid over opaque `under` by its alpha, opaque.
+fn lay_over(under: Color, color: Color) -> Color {
+   if color.a == u8::MAX {
+      return color;
+   }
+   under
+      .with_alpha(u8::MAX)
+      .mix(color.with_alpha(u8::MAX), f32::from(color.a) / 255.0)
+      .with_alpha(u8::MAX)
+}
+
+/// Whether Mana token `name` fills a panel, window, card, popout, modal or
+/// input.
+///
+/// A translucent value there lets whatever is behind it show. Hover,
+/// selection, mention and other overlay tints are not surfaces.
+#[must_use]
+pub fn is_surface_token(name: &str) -> bool {
+   const SURFACES: &[&str] = &[
+      "background-secondary",
+      "background-accent",
+      "chat-background-default",
+      "home-background",
+      "card-background-default",
+      "channel-background-default",
+      "modal-background",
+      "modal-footer-background",
+      "input-background-default",
+      "channeltextarea-background",
+      "chat-input-container-background",
+   ];
+   name.starts_with("background-base-")
+      || name.starts_with("background-surface-")
+      || name.starts_with("bg-base-")
+      || name.starts_with("bg-surface-")
+      || SURFACES.contains(&name)
 }
 
 /// The token under every other surface, which shader-background also clears
@@ -205,6 +297,8 @@ impl ThemeSpec {
          mode,
          tokens,
          radius_scale,
+         wallpaper: parse_wallpaper(&resolved_vars),
+         fonts: parse_fonts(&resolved_vars),
       }
    }
 

@@ -30,9 +30,13 @@ pub mod favorite_media;
 #[cfg(desktop_locators)]
 pub mod serde_layout;
 #[cfg(desktop_locators)]
+pub mod floor_relative_time;
+#[cfg(desktop_locators)]
 pub mod folder_icon;
 #[cfg(desktop_locators)]
 pub mod forward;
+#[cfg(desktop_locators)]
+pub mod forward_to_self;
 #[cfg(desktop_locators)]
 pub mod frames;
 #[cfg(desktop_locators)]
@@ -117,6 +121,16 @@ pub mod mana_theme;
 mod metallib;
 #[cfg(desktop_locators)]
 pub mod select;
+#[cfg(desktop_locators)]
+pub mod no_push_to_talk;
+#[cfg(desktop_locators)]
+pub mod keep_image_links;
+#[cfg(desktop_locators)]
+pub mod no_onboarding_delay;
+#[cfg(desktop_locators)]
+pub mod alt_krisp;
+#[cfg(desktop_locators)]
+pub mod no_unblock_to_jump;
 
 use phoenix_hook::{
    arm64::Insn,
@@ -731,6 +745,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "stay after forward",
       families: DESKTOP,
       run:      |ix| forward::stay_after_forward(ix).map(|patch| format!("{patch:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "forward to self",
+      families: DESKTOP,
+      run:      |ix| forward_to_self::forward_to_self(ix).map(|patches| format!("{patches:x?}")),
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -1404,6 +1424,18 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "floor relative time",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.image.format == phoenix_hook::image::Format::Pe {
+            floor_relative_time::floor_rounding(ix).map(|patches| format!("{patches:x?}"))
+         } else {
+            Ok("not a Windows build".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "call idle",
       families: DESKTOP,
       run:      |ix| {
@@ -1712,6 +1744,43 @@ pub const LOCATORS: &[Locator] = &[
       name:     "resolve font",
       families: DESKTOP,
       run:      |ix| resolve_font(ix).and_then(|func| hookable(ix, func.start)),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "no push to talk",
+      families: DESKTOP,
+      run:      |ix| no_push_to_talk::use_vad_gate(ix).map(|patch| format!("{patch:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "keep image links",
+      families: DESKTOP,
+      run:      |ix| keep_image_links::keep_links(ix).map(|patch| format!("{patch:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "no onboarding delay",
+      families: DESKTOP,
+      run:      |ix| no_onboarding_delay::cover_delay(ix).map(|patch| format!("{patch:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "alt krisp switch",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = alt_krisp::alt_krisp(ix)?;
+         Ok(format!(
+            "on change {}, set flags {:#x}",
+            hookable(ix, found.on_change)?,
+            found.set_flags
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "no unblock to jump",
+      families: DESKTOP,
+      run:      |ix| no_unblock_to_jump::jump_gates(ix).map(|patches| format!("{patches:x?}")),
    },
 ];
 

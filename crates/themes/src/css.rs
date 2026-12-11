@@ -55,10 +55,14 @@ pub struct ParsedCss {
    pub light: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scope {
    Both,
    Dark,
+   /// Only `.theme-darker` / `.theme-midnight`: read into the dark block,
+   /// but never over what a plain `.theme-dark` block set, since the native
+   /// client has a single dark mode and themes order those blocks freely.
+   DarkVariant,
    Light,
 }
 
@@ -81,78 +85,169 @@ fn is_global_token(token: &str) -> bool {
    )
 }
 
-/// Splits a compound selector (like `:root.theme-dark` or `html.theme-light`)
-/// into its constituent simple tokens and classifies its scope, or returns
-/// `None` if it targets a component (such as `.sidebar` or `.chat`).
-fn classify_single_selector(selector: &str) -> Option<Scope> {
-   let trimmed = selector.trim();
-   if trimmed.is_empty() {
-      return None;
-   }
-   // Reject combinators (`>`, `+`, `~`, or descendant whitespace) unless every
-   // segment is itself a global root/theme wrapper (e.g. `html body.theme-dark`).
-   let mut has_dark = false;
-   let mut has_light = false;
-   let mut any_token = false;
-   for part in trimmed.split_ascii_whitespace() {
-      if matches!(part, ">" | "+" | "~") {
-         return None;
-      }
-      // Split compound tokens at `.`, `#`, `:` boundaries.
-      let lower = part.to_ascii_lowercase();
-      let mut start = 0usize;
-      let bytes = lower.as_bytes();
-      for i in 1..bytes.len() {
-         if matches!(bytes[i], b'.' | b'#' | b':') {
-            let tok = &lower[start..i];
-            if !is_global_token(tok) {
-               return None;
-            }
-            has_dark |= matches!(tok, ".theme-dark" | ".theme-darker" | ".theme-midnight");
-            has_light |= tok == ".theme-light";
-            start = i;
+/// How deep `:is()` / `:where()` may nest before a selector is ignored.
+const MAX_SELECTOR_DEPTH: usize = 4;
+
+/// Splits `s` on top-level occurrences of `split`, keeping quoted text and
+/// parenthesized groups such as `:is(a, b)` whole.
+fn split_top_level(s: &str, split: impl Fn(u8) -> bool) -> Vec<&str> {
+   let bytes = s.as_bytes();
+   let mut parts = Vec::new();
+   let mut depth = 0usize;
+   let mut quote: Option<u8> = None;
+   let mut start = 0;
+   let mut i = 0;
+   while i < bytes.len() {
+      let b = bytes[i];
+      if let Some(q) = quote {
+         if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+         }
+         if b == q {
+            quote = None;
+         }
+      } else {
+         match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && split(b) => {
+               parts.push(&s[start..i]);
+               start = i + 1;
+            },
+            _ => {},
          }
       }
-      let last = &lower[start..];
-      if !is_global_token(last) {
-         return None;
-      }
-      has_dark |= matches!(last, ".theme-dark" | ".theme-darker" | ".theme-midnight");
-      has_light |= last == ".theme-light";
-      any_token = true;
+      i += 1;
    }
-   if !any_token {
-      return None;
-   }
-   match (has_dark, has_light) {
-      (true, false) => Some(Scope::Dark),
-      (false, true) => Some(Scope::Light),
-      _ => Some(Scope::Both),
-   }
+   parts.push(&s[start..]);
+   parts
 }
 
-/// Classifies a comma-separated selector list by unioning the scopes of all
-/// global/theme selectors in the list (skipping component-only rules).
-fn classify_selector(selector_list: &str) -> Option<Scope> {
+/// Classifies one compound selector (`:root.theme-dark`, `html`,
+/// `:is(.theme-dark, .theme-light .theme-dark)`), or returns `None` if any of
+/// its simple tokens targets a component.
+fn classify_compound(compound: &str, depth: usize) -> Option<Scope> {
+   let bytes = compound.as_bytes();
+   let mut has_dark = false;
+   let mut has_variant = false;
+   let mut has_light = false;
+   let mut start = 0usize;
+   let mut paren = 0usize;
+   let mut tokens = Vec::new();
+   for (i, &b) in bytes.iter().enumerate() {
+      match b {
+         b'(' => paren += 1,
+         b')' => paren = paren.saturating_sub(1),
+         // `::` pseudo-elements stay one token.
+         b'.' | b'#' | b':'
+            if paren == 0 && i > start && !(b == b':' && bytes[i - 1] == b':' && i - 1 == start) =>
+         {
+            tokens.push(&compound[start..i]);
+            start = i;
+         },
+         _ => {},
+      }
+   }
+   if paren != 0 {
+      return None;
+   }
+   tokens.push(&compound[start..]);
+   for tok in tokens {
+      let lower = tok.to_ascii_lowercase();
+      let inner = lower
+         .strip_prefix(":is(")
+         .or_else(|| lower.strip_prefix(":where("))
+         .or_else(|| lower.strip_prefix(":matches("))
+         .and_then(|rest| rest.strip_suffix(')'));
+      if let Some(inner) = inner {
+         match classify_list(inner, depth + 1)? {
+            Scope::Dark => has_dark = true,
+            Scope::DarkVariant => has_variant = true,
+            Scope::Light => has_light = true,
+            Scope::Both => {},
+         }
+         continue;
+      }
+      if !is_global_token(&lower) {
+         return None;
+      }
+      has_dark |= lower == ".theme-dark";
+      has_variant |= matches!(lower.as_str(), ".theme-darker" | ".theme-midnight");
+      has_light |= lower == ".theme-light";
+   }
+   Some(match (has_dark, has_variant, has_light) {
+      (true, _, false) => Scope::Dark,
+      (false, true, false) => Scope::DarkVariant,
+      (false, false, true) => Scope::Light,
+      _ => Scope::Both,
+   })
+}
+
+/// Classifies a single complex selector (no top-level commas). Descendant
+/// chains of global wrappers are allowed (`html body.theme-dark`); the
+/// innermost theme class decides the scope, so `.theme-light .theme-dark`
+/// (a dark island inside light mode) is dark. Sibling and child combinators
+/// target components and are rejected.
+fn classify_single_selector(selector: &str, depth: usize) -> Option<Scope> {
+   let trimmed = selector.trim();
+   if trimmed.is_empty() || depth > MAX_SELECTOR_DEPTH {
+      return None;
+   }
+   let mut scope = Scope::Both;
+   let mut any_token = false;
+   for part in split_top_level(trimmed, |b| b.is_ascii_whitespace()) {
+      if part.is_empty() {
+         continue;
+      }
+      if part.contains(['>', '+', '~']) && !part.contains('(') {
+         return None;
+      }
+      match classify_compound(part, depth)? {
+         Scope::Both => {},
+         inner => scope = inner,
+      }
+      any_token = true;
+   }
+   any_token.then_some(scope)
+}
+
+/// Unions the scopes of every global/theme selector in a top-level
+/// comma-separated list, skipping component-only entries.
+fn classify_list(selector_list: &str, depth: usize) -> Option<Scope> {
+   if depth > MAX_SELECTOR_DEPTH {
+      return None;
+   }
    let mut want_dark = false;
+   let mut want_variant = false;
    let mut want_light = false;
-   for part in selector_list.split(',') {
-      match classify_single_selector(part) {
+   for part in split_top_level(selector_list, |b| b == b',') {
+      match classify_single_selector(part, depth) {
          Some(Scope::Both) => {
             want_dark = true;
             want_light = true;
          },
          Some(Scope::Dark) => want_dark = true,
+         Some(Scope::DarkVariant) => want_variant = true,
          Some(Scope::Light) => want_light = true,
          None => {},
       }
    }
-   match (want_dark, want_light) {
-      (true, true) => Some(Scope::Both),
-      (true, false) => Some(Scope::Dark),
-      (false, true) => Some(Scope::Light),
-      (false, false) => None,
+   match (want_dark, want_variant, want_light) {
+      (true, _, true) | (_, true, true) => Some(Scope::Both),
+      (true, _, false) => Some(Scope::Dark),
+      (false, true, false) => Some(Scope::DarkVariant),
+      (false, false, true) => Some(Scope::Light),
+      (false, false, false) => None,
    }
+}
+
+/// Classifies a comma-separated selector list by unioning the scopes of all
+/// global/theme selectors in the list (skipping component-only rules).
+/// `:is()`, `:where()` and `:matches()` are unwrapped.
+fn classify_selector(selector_list: &str) -> Option<Scope> {
+   classify_list(selector_list, 0)
 }
 /// Strips `/* ... */` comments while reading `@name`, `@description`,
 /// `@author`, `@version`, `@source`, `@mode` and `@param` tags.
@@ -450,20 +545,35 @@ fn parse_blocks(
       let effective = match (forced_scope, sel_scope) {
          (None, s) => Some(s),
          (Some(f), Scope::Both) => Some(f),
+         (Some(Scope::Dark), Scope::DarkVariant) => Some(Scope::DarkVariant),
          (Some(f), s) if f == s => Some(f),
          _ => None,
       };
       let Some(scope) = effective else {
          continue;
       };
-      let target = match scope {
-         Scope::Both => &mut parsed.root,
-         Scope::Dark => &mut parsed.dark,
-         Scope::Light => &mut parsed.light,
-      };
-      parse_declarations(body, target);
+      read_scoped(body, scope, parsed);
    }
    found_block
+}
+
+/// Reads a rule's declarations into the map for `scope`. A darker or
+/// midnight variant only fills what plain `.theme-dark` left unset.
+fn read_scoped(body: &str, scope: Scope, parsed: &mut ParsedCss) {
+   let target = match scope {
+      Scope::Both => &mut parsed.root,
+      Scope::Dark => &mut parsed.dark,
+      Scope::Light => &mut parsed.light,
+      Scope::DarkVariant => {
+         let mut variant = BTreeMap::new();
+         parse_declarations(body, &mut variant);
+         for (name, value) in variant {
+            parsed.dark.entry(name).or_insert(value);
+         }
+         return;
+      },
+   };
+   parse_declarations(body, target);
 }
 
 const MAX_VAR_DEPTH: usize = 16;
@@ -637,4 +747,62 @@ fn split_top_level_comma(s: &str) -> (&str, Option<&str>) {
       i += 1;
    }
    (s, None)
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn is_blocks_split_on_top_level_commas() {
+      let parsed = parse_css(
+         ":is(.theme-dark, .theme-light .theme-dark) { --normal-text: #dcddde; }
+          :is(.theme-light, .theme-dark .theme-light) { --normal-text: #2e3338; }",
+      );
+      assert_eq!(parsed.dark.get("--normal-text").map(String::as_str), Some("#dcddde"));
+      assert_eq!(parsed.light.get("--normal-text").map(String::as_str), Some("#2e3338"));
+      assert!(parsed.root.is_empty());
+   }
+
+   #[test]
+   fn darker_and_midnight_never_override_plain_dark() {
+      let parsed = parse_css(
+         ":is(.theme-dark, .theme-light .theme-dark) { --shade: #111; }
+          :is(.theme-darker, .theme-light .theme-darker) { --shade: #222; --only: #333; }
+          .theme-midnight { --shade: #444; }",
+      );
+      assert_eq!(parsed.dark.get("--shade").map(String::as_str), Some("#111"));
+      assert_eq!(parsed.dark.get("--only").map(String::as_str), Some("#333"));
+      let first = parse_css(".theme-midnight { --shade: #444; } .theme-dark { --shade: #111; }");
+      assert_eq!(first.dark.get("--shade").map(String::as_str), Some("#111"));
+      let alone = parse_css(".theme-darker { --shade: #222; }");
+      assert_eq!(alone.dark.get("--shade").map(String::as_str), Some("#222"));
+   }
+
+   #[test]
+   fn where_and_compound_wrappers_unwrap() {
+      assert_eq!(classify_selector(":where(:root)"), Some(Scope::Both));
+      assert_eq!(classify_selector("html:is(.theme-dark)"), Some(Scope::Dark));
+      assert_eq!(classify_selector(":root, :is(.theme-light)"), Some(Scope::Both));
+      assert_eq!(classify_selector(":is(.theme-light, .theme-dark .theme-light)"), Some(Scope::Light));
+      assert_eq!(classify_selector(".theme-dark, .theme-light"), Some(Scope::Both));
+   }
+
+   #[test]
+   fn component_selectors_stay_rejected() {
+      assert_eq!(classify_selector(".sidebar"), None);
+      assert_eq!(classify_selector(":is(.sidebar, .chat)"), None);
+      assert_eq!(classify_selector(".theme-dark .sidebar"), None);
+      assert_eq!(classify_selector("html > body"), None);
+      assert_eq!(classify_selector(":is(.theme-dark"), None);
+      // A component entry in the list doesn't hide the global one.
+      assert_eq!(classify_selector(".chat, :is(.theme-dark)"), Some(Scope::Dark));
+   }
+
+   #[test]
+   fn nesting_depth_is_bounded() {
+      let deep = format!("{}:root{}", ":is(".repeat(12), ")".repeat(12));
+      assert_eq!(classify_selector(&deep), None);
+      assert_eq!(classify_selector(":is(:is(:root))"), Some(Scope::Both));
+   }
 }

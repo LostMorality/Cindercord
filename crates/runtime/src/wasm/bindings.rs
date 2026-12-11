@@ -24,6 +24,7 @@ wasmtime::component::bindgen!({
       "sunbird:plugin/entities.message": crate::wasm::entities::Entity,
       "sunbird:plugin/entities.user": crate::wasm::entities::Entity,
       "sunbird:plugin/gateway.payload": crate::wasm::imports::Payload,
+      "sunbird:plugin/gateway-send.frame-hook": crate::wasm::outgoing::FrameHook,
       "sunbird:plugin/json.value": crate::wasm::entities::Entity,
       "sunbird:plugin/gateway.subscription": crate::wasm::imports::Subscription,
       "sunbird:plugin/messages.pick-hook": crate::wasm::picks::PickHook,

@@ -11,6 +11,7 @@ pub mod manifest;
 pub mod params;
 pub mod spec;
 pub mod store;
+pub mod wallpaper;
 
 pub use color::{
    Color,
@@ -30,6 +31,12 @@ pub use params::{
 pub use spec::{
    ResolvedPalette,
    ThemeSpec,
+};
+pub use wallpaper::{
+   ThemeFonts,
+   Wallpaper,
+   WallpaperFilter,
+   WallpaperSize,
 };
 pub use store::{
    InstalledTheme,

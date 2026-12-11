@@ -1,0 +1,42 @@
+package sunbird:plugin@0.1.0;
+
+/// Needs the `http` grant.
+interface files {
+   /// Writes `bytes` into the user's Downloads folder and returns the path it wrote. The host
+   /// keeps only the file name of `name`, swaps characters the file system refuses for `_`, and
+   /// never overwrites: a taken name gets ` (1)`, ` (2)` and so on before its extension. At most
+   /// 100 MiB.
+   save: async func(name: string, bytes: list<u8>) -> result<string, string>;
+}
+
+/// Needs the `http` grant.
+interface apps {
+   use ui.{ui-error};
+
+   /// Opens `url` in the app its scheme belongs to. Only the links Equicord's OpenInApp makes
+   /// pass: `spotify:`, `steam://openurl/https://`, `com.epicgames.launcher://store/`,
+   /// `tidal://`, `itunes://music.apple.com/`, `vrcx://` and `tg://resolve?`. Anything else is
+   /// `refused`, and web links go through `http.open-url`.
+   open-app-url: func(url: string) -> result<_, ui-error>;
+}
+
+/// Needs the `hooks` grant. Every installed plugin, JS and wasm alike, by its file name.
+interface plugins {
+   record plugin-info {
+      name: string,
+      /// The name to show, when it differs from `name`.
+      display-name: option<string>,
+      description: option<string>,
+      enabled: bool,
+      /// False where the plugin can't run on this platform, so toggling it does nothing.
+      supported: bool,
+   }
+
+   all: func() -> list<plugin-info>;
+   /// Turns plugin `name` on or off and remembers it, as its switch in settings would. A plugin
+   /// can't turn itself off. The switch flips after this returns.
+   set-enabled: func(name: string, enabled: bool) -> result<_, string>;
+   /// Selects Cindercord's page in Discord's settings: at once while they are open, else when
+   /// they next open. Desktop only.
+   open-settings: func() -> result<_, string>;
+}

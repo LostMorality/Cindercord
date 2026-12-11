@@ -312,7 +312,15 @@ impl Platform for Mobile {
          | Tweak::WheelLineHeight
          | Tweak::NoAnimationMessageFade
          | Tweak::CtrlEnterSend
-         | Tweak::GifPaste => Err(UiRefusal::NotOnThisPlatform),
+         | Tweak::GifPaste
+         | Tweak::SolidSurfaces
+         | Tweak::NoOnboardingDelay
+         | Tweak::NoPushToTalk
+         | Tweak::NoUnblockToJump
+         | Tweak::KeepImageLinks
+         | Tweak::FloorRelativeTime
+         | Tweak::ForwardToSelf
+         | Tweak::AltKrisp => Err(UiRefusal::NotOnThisPlatform),
       }
    }
 

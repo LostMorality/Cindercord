@@ -5,14 +5,64 @@
 //! and `gg sans mono` the code font, so a change shows once text is laid out
 //! again. Families the system can't find fall back to its UI font, as GPUI
 //! does for any font.
+//!
+//! A theme's `--main-font` and `--code-font` sit under what a plugin set:
+//! they apply only to a role no plugin chose a family for.
 
 use std::sync::{
+   Mutex,
    PoisonError,
    RwLock,
 };
 
 /// The main and code families, empty for Discord's own.
 static FONTS: RwLock<(&'static str, &'static str)> = RwLock::new(("", ""));
+/// The theme showing's main and code families, under [`FONTS`].
+static THEME_FONTS: RwLock<(&'static str, &'static str)> = RwLock::new(("", ""));
+/// The family lists [`THEME_FONTS`] was picked from, so an unchanged theme
+/// doesn't enumerate the system's fonts again.
+static THEME_LISTS: Mutex<(Vec<String>, Vec<String>)> = Mutex::new((Vec::new(), Vec::new()));
+
+/// The first of `wanted` the system has, by the name GPUI finds it by.
+fn first_installed(wanted: &[String], installed: &[String]) -> &'static str {
+   wanted
+      .iter()
+      .find_map(|family| {
+         installed
+            .iter()
+            .find(|known| known.eq_ignore_ascii_case(family))
+      })
+      .map_or("", |family| crate::gpui::intern_str(family))
+}
+
+/// Sets the theme's families from its preference lists, each the first one
+/// installed; empty lists keep Discord's.
+pub fn set_theme(main: &[String], mono: &[String]) {
+   {
+      let mut lists = THEME_LISTS.lock().unwrap_or_else(PoisonError::into_inner);
+      if lists.0 == main && lists.1 == mono {
+         return;
+      }
+      *lists = (main.to_vec(), mono.to_vec());
+   }
+   let picked = if main.is_empty() && mono.is_empty() {
+      ("", "")
+   } else {
+      let installed = families();
+      (first_installed(main, &installed), first_installed(mono, &installed))
+   };
+   *THEME_FONTS.write().unwrap_or_else(PoisonError::into_inner) = picked;
+}
+
+/// The families text resolves to: a plugin's, else the theme's, per role.
+fn effective() -> (&'static str, &'static str) {
+   let set = *FONTS.read().unwrap_or_else(PoisonError::into_inner);
+   let theme = *THEME_FONTS.read().unwrap_or_else(PoisonError::into_inner);
+   (
+      if set.0.is_empty() { theme.0 } else { set.0 },
+      if set.1.is_empty() { theme.1 } else { set.1 },
+   )
+}
 
 /// Sets both families, `""` keeping Discord's.
 pub fn set(main: &str, mono: &str) {
@@ -468,15 +518,12 @@ mod fontconfig {
 }
 
 mod hook {
-   use std::sync::{
-      OnceLock,
-      PoisonError,
-   };
+   use std::sync::OnceLock;
 
    use phoenix_hook::image::Image;
    use phoenix_sigs::locate;
 
-   use super::FONTS;
+   use super::effective;
    use crate::gpui::SharedString;
 
    /// `TextSystem::resolve_font(&self, &Font) -> FontId`.
@@ -559,7 +606,7 @@ mod hook {
 
    /// `resolve_font(self, font)`: rewrites `font.family`, its first field.
    extern "C" fn on_resolve_font(system: *const u8, family: *mut SharedString) -> usize {
-      let fonts = *FONTS.read().unwrap_or_else(PoisonError::into_inner);
+      let fonts = effective();
       // A panic must not unwind into the text system.
       let _ = std::panic::catch_unwind(|| {
          if fonts == ("", "") || family.is_null() {

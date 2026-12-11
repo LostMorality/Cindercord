@@ -160,6 +160,27 @@ pub enum Tweak {
    QuickReactions(u8),
    /// Discord's own sounds play at this percentage of their volume.
    SoundVolume(u8),
+   /// The theme's translucent surfaces show opaque, laid over Discord's own
+   /// background, even with a backdrop drawing under them.
+   SolidSurfaces,
+   /// A server's onboarding leaves its welcome cover at once instead of after
+   /// 3 seconds.
+   NoOnboardingDelay,
+   /// Voice channels without the Use Voice Activity permission no longer force
+   /// push to talk. Client side only.
+   NoPushToTalk,
+   /// Jumping to a message by a blocked, ignored or likely-spam user goes
+   /// ahead without the unblock dialog.
+   NoUnblockToJump,
+   /// A message that is one link to an inline image or GIF keeps its text.
+   KeepImageLinks,
+   /// Relative times round down, so 1.6 years reads "a year ago".
+   FloorRelativeTime,
+   /// The forward picker lists the current channel among its destinations.
+   ForwardToSelf,
+   /// The noise suppression popout's Krisp switch turns noise suppression off
+   /// in place of falling back to Standard.
+   AltKrisp,
 }
 
 /// The name of [`Tweak::QuickReactions`] before its count, like
@@ -194,6 +215,14 @@ impl FromStr for Tweak {
          "no-animation-message-fade" => Self::NoAnimationMessageFade,
          "ctrl-enter-send" => Self::CtrlEnterSend,
          "gif-paste" => Self::GifPaste,
+         "solid-surfaces" => Self::SolidSurfaces,
+         "no-onboarding-delay" => Self::NoOnboardingDelay,
+         "no-push-to-talk" => Self::NoPushToTalk,
+         "no-unblock-to-jump" => Self::NoUnblockToJump,
+         "keep-image-links" => Self::KeepImageLinks,
+         "floor-relative-time" => Self::FloorRelativeTime,
+         "forward-to-self" => Self::ForwardToSelf,
+         "alt-krisp" => Self::AltKrisp,
          _ => {
             if let Some(percent) = name.strip_prefix(SOUND_VOLUME) {
                return percent.parse().map(Self::SoundVolume).map_err(drop);

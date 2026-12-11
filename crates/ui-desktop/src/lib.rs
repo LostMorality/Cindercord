@@ -410,15 +410,55 @@ pub fn pick_plugin_file() -> Option<(String, Vec<u8>)> {
    Some((name, bytes))
 }
 
-/// Opens `url` in the system's default browser / handler.
+/// Opens `url` in the system's default browser / handler. Takes web links,
+/// `discord://` and the app links of [`app_link`], nothing else.
 pub fn open_url(url: &str) -> Result<(), Error> {
-   if !url.starts_with("https://") && !url.starts_with("http://") && !url.starts_with("discord://")
+   if !url.starts_with("https://")
+      && !url.starts_with("http://")
+      && !url.starts_with("discord://")
+      && !app_link(url)
    {
       return Err(Error::Platform {
          message: format!("refusing to open non-web URL: {url}"),
       });
    }
    Os::open(url)
+}
+
+/// Whether `url` is a link Equicord's OpenInApp hands an app: Spotify, a Steam
+/// store or community page, the Epic store, Tidal, Apple Music, VRCX or a
+/// Telegram name. The runtime's `apps.open-app-url` checks the same list.
+#[must_use]
+pub fn app_link(url: &str) -> bool {
+   fn path_only(rest: &str) -> bool {
+      !rest.is_empty()
+         && rest.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+               || matches!(ch, '/' | ':' | '-' | '_' | '.' | '%' | '?' | '=' | '&' | '~' | '+')
+         })
+   }
+   fn steam_page(rest: &str) -> bool {
+      let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+      matches!(
+         host.to_ascii_lowercase().as_str(),
+         "steamcommunity.com" | "store.steampowered.com" | "help.steampowered.com"
+      ) && path_only(rest)
+   }
+   const LINKS: [(&str, fn(&str) -> bool); 7] = [
+      ("spotify:", path_only),
+      ("steam://openurl/https://", steam_page),
+      ("com.epicgames.launcher://store/", path_only),
+      ("tidal://", path_only),
+      ("itunes://music.apple.com/", path_only),
+      ("vrcx://", path_only),
+      ("tg://resolve?domain=", path_only),
+   ];
+   url.len() <= 2048
+      && LINKS.iter().any(|(start, rest)| {
+         url.get(..start.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(start))
+            && url.get(start.len()..).is_some_and(rest)
+      })
 }
 
 type InApp = Box<dyn Fn(&str, Option<&str>) -> bool + Send + Sync>;

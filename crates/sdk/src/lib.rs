@@ -133,6 +133,26 @@ names! {
       /// A GIF chosen in the picker goes into the message box as its link instead of being
       /// sent. Desktop.
       GifPaste = "gif-paste",
+      /// The theme's see-through surfaces show opaque over Discord's own background. Desktop.
+      SolidSurfaces = "solid-surfaces",
+      /// A server's onboarding leaves its welcome cover at once instead of after 3 seconds.
+      /// x86-64 desktop.
+      NoOnboardingDelay = "no-onboarding-delay",
+      /// Voice channels without the Use Voice Activity permission no longer force push to talk.
+      /// Client side only: the server can still keep others from hearing you. x86-64 desktop.
+      NoPushToTalk = "no-push-to-talk",
+      /// Jumping to a message by a blocked, ignored or likely-spam user goes ahead without the
+      /// unblock dialog. x86-64 desktop.
+      NoUnblockToJump = "no-unblock-to-jump",
+      /// A message that is one link to an inline image or GIF keeps its text. x86-64 desktop.
+      KeepImageLinks = "keep-image-links",
+      /// Relative times round down, so 1.6 years reads "a year ago". Windows.
+      FloorRelativeTime = "floor-relative-time",
+      /// The forward picker lists the current channel among its destinations. x86-64 desktop.
+      ForwardToSelf = "forward-to-self",
+      /// The noise suppression popout's Krisp switch turns noise suppression off in place of
+      /// falling back to Standard. x86-64 desktop.
+      AltKrisp = "alt-krisp",
    }
 }
 

@@ -96,6 +96,9 @@ static HOOKS: OnceLock<Hooks> = OnceLock::new();
 /// `pool_set`'s trampoline, published like [`ORIG_SET_GLOBAL`].
 static ORIG_POOL_SET: AtomicUsize = AtomicUsize::new(0);
 static PENDING_APPLY: AtomicBool = AtomicBool::new(false);
+/// Whether a plugin holds the theme's surfaces opaque even with a backdrop
+/// drawing under them.
+static SOLID_SURFACES: AtomicBool = AtomicBool::new(false);
 /// Lock-free active `--radius-scale` factor (`f32::NAN` bits = unset), synced
 /// from the resolved active mode's palette.
 static RADIUS_SCALE: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
@@ -1301,6 +1304,31 @@ pub fn background_shader() -> bool {
       .is_some_and(|spec| spec.shader)
 }
 
+/// Holds the theme's translucent surfaces opaque, laid over Discord's own
+/// lowest background, even when a backdrop draws under them.
+pub fn set_solid_surfaces(solid: bool) {
+   if SOLID_SURFACES.swap(solid, Ordering::AcqRel) != solid
+      && STATE
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .active_spec
+         .is_some()
+   {
+      request_apply();
+   }
+}
+
+/// Whether the theme showing wants a wallpaper behind the window, which the
+/// native client can't draw, so its surfaces show flattened instead.
+pub fn wants_wallpaper() -> bool {
+   STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .active_spec
+      .as_ref()
+      .is_some_and(|spec| spec.dark.wallpaper.is_some() || spec.light.wallpaper.is_some())
+}
+
 /// Applies the theme showing again when it has a background shader, after
 /// whether one draws changed.
 pub fn backdrop_changed() {
@@ -1336,6 +1364,19 @@ pub unsafe fn flush_pending(app: *mut c_void) {
 }
 
 fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
+   let fonts = {
+      let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+      let base_mode = state
+         .base
+         .as_ref()
+         .map_or(state.active_mode, |base| base.base_mode);
+      state
+         .active_spec
+         .as_ref()
+         .map(|spec| spec.for_mode(base_mode).fonts.clone())
+         .unwrap_or_default()
+   };
+   crate::gpui_font::set_theme(&fonts.main, &fonts.code);
    let built = {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
       let Some(base) = &state.base else {
@@ -1823,14 +1864,26 @@ fn build_active_colors(
       return (table, base_mode, 0, None);
    };
    let mut resolved = spec.for_mode(base_mode);
-   // Its surfaces are translucent for the shader under them, and with none
-   // drawing the window behind Discord would show through instead.
+   // Its surfaces are translucent for a shader or wallpaper under them, and
+   // with none drawing the window behind Discord would show through instead.
+   // Nothing draws a wallpaper natively, so a theme without a shader always
+   // gets its surfaces laid over Discord's own lowest background.
+   let solid = SOLID_SURFACES.load(Ordering::Acquire);
+   let backdrop_missing = solid || !crate::backdrop::drawn();
+   let flatten_all = spec.shader && backdrop_missing;
+   let flatten_surfaces = !flatten_all
+      && (solid || !spec.shader)
+      && resolved.has_translucent_surfaces();
    let opaque;
-   if spec.shader && !crate::backdrop::drawn() {
+   if flatten_all || flatten_surfaces {
       let lowest = lookup_token_mut(hooks.get_mut, &mut table, LOWEST_BACKGROUND)
          // SAFETY: `lookup_token_mut` verified `ptr` is 4-aligned and inside `table`.
          .map_or(Color::rgb(0, 0, 0), |ptr| Color::from_rgba_u32(unsafe { ptr.read() }));
-      opaque = resolved.opaque(lowest);
+      opaque = if flatten_all {
+         resolved.opaque(lowest)
+      } else {
+         resolved.opaque_surfaces(lowest)
+      };
       resolved = &opaque;
    }
    let mut hits = 0usize;

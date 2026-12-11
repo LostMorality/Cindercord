@@ -94,3 +94,26 @@ interface rewrite-handler {
 
    on-event: func(tag: u32, payload: borrow<payload>) -> verdict;
 }
+
+/// Needs the `hooks` grant. Frames the client sends to the gateway, before they go out.
+interface gateway-send {
+   resource frame-hook;
+
+   /// Runs `gateway-send-handler.on-frame` with `tag` for every frame with opcode `op` the client
+   /// sends, until the hook drops. Identify (2) and resume (6) carry the session's token and are
+   /// refused.
+   hook-frames: func(tag: u32, op: u32) -> result<frame-hook, string>;
+}
+
+interface gateway-send-handler {
+   variant frame-verdict {
+      keep,
+      /// The frame never goes out.
+      drop,
+      /// The frame goes out with this JSON as its `d`.
+      replace(string),
+   }
+
+   /// `data` is the frame's `d` as JSON. Runs on the gateway's thread, so keep it short.
+   on-frame: func(tag: u32, op: u32, data: string) -> frame-verdict;
+}
