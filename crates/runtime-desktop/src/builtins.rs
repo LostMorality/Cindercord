@@ -215,9 +215,11 @@ struct Generation {
 
 /// Suggestions by command and parameter, with the text they were asked about.
 static SUGGESTED: Mutex<Option<Suggested>> = Mutex::new(None);
-/// Each listed suggestion's value by command, option and label.
+/// Each listed suggestion's value by command, option and label, and whether
+/// the row is the very text it was suggested for, as label and value, as a
+/// plugin's row for sending what was typed as is.
 static OFFERED: Mutex<Option<Offered>> = Mutex::new(None);
-type Offered = HashMap<(String, String, String), String>;
+type Offered = HashMap<(String, String, String), (String, bool)>;
 const MOST_OFFERED: usize = 4096;
 type Suggested = HashMap<(String, String), (String, Vec<Suggestion>)>;
 
@@ -1038,12 +1040,12 @@ fn offers(command: &str, parameter: &Parameter) -> Vec<Choice> {
       return parameter.choices.clone();
    }
    let key = (command.to_owned(), parameter.name.clone());
-   let Some(values) = SUGGESTED
+   let Some((asked, values)) = SUGGESTED
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .as_ref()
       .and_then(|suggested| suggested.get(&key))
-      .map(|(_, values)| values.clone())
+      .cloned()
    else {
       return Vec::new();
    };
@@ -1052,10 +1054,14 @@ fn offers(command: &str, parameter: &Parameter) -> Vec<Choice> {
    if offered.len() > MOST_OFFERED {
       offered.clear();
    }
+   let asked = asked.trim();
    offered.extend(values.iter().map(|value| {
       (
          (key.0.clone(), key.1.clone(), value.label.clone()),
-         value.value.clone(),
+         (
+            value.value.clone(),
+            value.label == asked && value.value == value.label,
+         ),
       )
    }));
    drop(guard);
@@ -1177,15 +1183,20 @@ fn refresh(command: &str, parameter: &str, typed: String, wait: bool) {
    let cached = suggested.get_or_insert_with(HashMap::new);
    // A pick leaves its label as the text, and Discord only takes a value its
    // choices still list, so the pick stays listed first.
-   if let Some(value) = picked {
-      let (_, values) = cached.entry(key).or_default();
+   if let Some((value, echo)) = picked {
+      let (_, values) = cached.entry(key.clone()).or_default();
       values.retain(|kept| kept.label != typed);
       values.insert(0, Suggestion {
-         label: typed,
+         label: typed.clone(),
          value,
       });
       values.truncate(MAX_CHOICES);
-      return;
+      // A row labelled with the text it was suggested for is typed as often
+      // as picked, so the plugin is still asked about the text and its rows
+      // replace these; its answer lists that row again.
+      if !echo {
+         return;
+      }
    }
    if cached.get(&key).is_some_and(|(asked, _)| *asked == typed) {
       return;
@@ -1832,7 +1843,7 @@ fn chosen(command: &str, mut arguments: Vec<Argument>) -> Vec<Argument> {
             offered.get(&(command.to_owned(), argument.name.clone(), text.clone()))
          })
       {
-         text.clone_from(value);
+         text.clone_from(&value.0);
       }
    }
    drop(offered);

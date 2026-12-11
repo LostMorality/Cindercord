@@ -189,6 +189,10 @@ pub enum Tweak {
    /// The noise suppression popout's Krisp switch turns noise suppression off
    /// in place of falling back to Standard.
    AltKrisp,
+   /// The GIF picker's "Search Klipy" line names Tenor.
+   GifSearchTenor,
+   /// The GIF picker's "Search Klipy" line names Giphy.
+   GifSearchGiphy,
    /// Pinning and unpinning a message skip Discord's confirm dialog.
    BypassPinPrompt,
    /// Opening a blocked user's profile skips the prompt asking whether to view it.
@@ -252,6 +256,8 @@ pub enum Tweak {
    NoMaskedUrlPaste,
    /// Discord no longer opens Quests when it starts.
    NoQuestsOnStartup,
+   /// The typing bar shows the plain dots, not the typer's custom typing style.
+   PlainTypingDots,
    /// Settings opens without its slide-in animation and delay.
    NoSettingsAnimation,
    /// The message context menu quick reaction row shows this many reactions, 1 to 42.
@@ -300,6 +306,8 @@ impl FromStr for Tweak {
          "floor-relative-time" => Self::FloorRelativeTime,
          "forward-to-self" => Self::ForwardToSelf,
          "alt-krisp" => Self::AltKrisp,
+         "gif-search-tenor" => Self::GifSearchTenor,
+         "gif-search-giphy" => Self::GifSearchGiphy,
          "bypass-pin-prompt" => Self::BypassPinPrompt,
          "skip-blocked-profile-prompt" => Self::SkipBlockedProfilePrompt,
          "cancel-friend-request" => Self::CancelFriendRequest,
@@ -330,6 +338,7 @@ impl FromStr for Tweak {
          "fix-codeblock-gap" => Self::FixCodeblockGap,
          "no-masked-url-paste" => Self::NoMaskedUrlPaste,
          "no-quests-on-startup" => Self::NoQuestsOnStartup,
+         "plain-typing-dots" => Self::PlainTypingDots,
          "no-settings-animation" => Self::NoSettingsAnimation,
          _ => {
             if let Some(percent) = name.strip_prefix(SOUND_VOLUME) {
@@ -397,6 +406,9 @@ pub struct Rendered {
    pub priority: i32,
    pub pieces:   Vec<Piece>,
    pub tint:     Option<u32>,
+   /// The decorator that drew it, when it asked to be pressable. A press
+   /// reaches [`crate::wasm_decoration_pressed`].
+   pub press:    Option<u64>,
 }
 
 impl Rendered {
@@ -1430,6 +1442,11 @@ pub trait Platform: Sync {
    fn decorator_added(&self, _decorator: &WasmDecorator) {}
 
    fn decorator_removed(&self, _decorator: &WasmDecorator) {}
+
+   /// Whether what decorators draw at `decoration` can be pressed here.
+   fn pressable_decorations(&self, _decoration: Decoration) -> bool {
+      false
+   }
 
    /// Adds `tab` to profiles. Opening it reaches [`crate::wasm_tab_opened`].
    fn tab_added(&self, _tab: &WasmTab) -> Result<(), UiRefusal> {

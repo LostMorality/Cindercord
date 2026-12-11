@@ -111,7 +111,8 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
    let layout = KEY_DOWN.wait();
    let mut copy = false;
    // SAFETY: the locator validated the live PlatformInput tag and key-down fields.
-   if !event.is_null() && unsafe { event.cast::<u32>().read_unaligned() } == layout.tag {
+   let key_down = !event.is_null() && unsafe { event.cast::<u32>().read_unaligned() } == layout.tag;
+   if key_down {
       // SAFETY: key-down owns the string and five modifier bytes at these offsets.
       let (ptr, len, control, alt, shift, platform, held) = unsafe {
          (
@@ -207,8 +208,14 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
          }
       }
    }
+   // A key-down's paste already went through the composer's own filter.
+   #[cfg(all(x86_desktop, windows))]
+   // SAFETY: the host's live window, which outlives `original` below.
+   let pointer = (!key_down).then(|| unsafe { crate::clipboard_paste::Dispatching::enter(window) });
    // SAFETY: forwards the host's live window, owned event, and app unchanged.
    let mut result = unsafe { original(window, event, app) };
+   #[cfg(all(x86_desktop, windows))]
+   drop(pointer);
    // SAFETY: this dispatcher's app stays live until it returns.
    if copy && !result.1 && unsafe { crate::selectable::copy(app) } {
       result.1 = true;

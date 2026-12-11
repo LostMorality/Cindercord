@@ -85,15 +85,22 @@ enum Hook {
    SearchRows,
    /// Presses on those rows.
    SearchPressed,
+   /// Rows on the message menu, placed after Copy Text.
+   MessageRows,
+   /// Presses on those rows.
+   MessagePressed,
 }
 
 /// The original's icon, for the hover bar.
 const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 96 960 960" fill="currentColor"><path d="m475 976 181-480h82l186 480h-87l-41-126H604l-47 126h-82Zm151-196h142l-70-194h-2l-70 194Zm-466 76-55-55 204-204q-38-44-67.5-88.5T190 416h87q17 33 37.5 62.5T361 539q45-47 75-97.5T487 336H40v-80h280v-80h80v80h280v80H567q-22 69-58.5 135.5T419 598l98 99-30 81-127-122-200 200Z"/><path d="M830.17 136.44c-11.55 0-20.84 8.71-20.84 19.53v66.22h-66.22c-10.82 0-19.53 9.29-19.53 20.84s8.71 20.84 19.53 20.84h66.22v66.22c0 10.82 9.3 19.53 20.84 19.53s20.84-8.71 20.84-19.53v-66.22h66.22c10.82 0 19.53-9.3 19.53-20.84s-8.71-20.84-19.53-20.84h-66.22v-66.22c0-10.82-9.29-19.53-20.84-19.53Z"/></svg>"#;
 
-/// The search result menu row's id.
+/// The Translate row's id, on the message and search result menus.
 const SEARCH_ROW: &str = "translate";
-/// Ahead of other plugins' rows, the nearest the host places a row to Copy Text.
+/// Ahead of other plugins' rows, for a host that cannot place the row after
+/// Copy Text.
 const TRANSLATE_PRIORITY: i32 = -100;
+/// The id Discord gives its Copy Text row, which the original's row follows.
+const COPY_TEXT: &str = "copy-text";
 
 const LANGUAGES: &[(&str, &str)] = &[
    ("auto", "Detect language"),
@@ -1263,7 +1270,7 @@ fn json_text(message: &Json) -> String {
       .unwrap_or_default()
 }
 
-/// The message a search result menu was opened on, with its text.
+/// The message a message or search result menu was opened on, with its text.
 fn search_message(payload: &str) -> Option<(u64, String)> {
    let context = Json::parse(payload)?.get("context")?;
    let message = context.get("message")?;
@@ -1344,7 +1351,7 @@ struct TranslateItAll;
 #[sunbird_sdk::plugin(
    grants: [gateway, http, surfaces],
    description: "Translate messages with Google or Yandex Translate, plus Toki Pona, Sitelen Pona and Shavian",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "Cindercord",
    tags: Hook,
 )]
@@ -1368,10 +1375,45 @@ impl Plugin for TranslateItAll {
             children:    Vec::new(),
          }
       };
-      ACTIONS.set(vec![
-         add_message_action(Hook::Translate.into(), &action("Translate", TRANSLATE_PRIORITY))?,
-         add_message_action(Hook::Hide.into(), &action("Hide translation", TRANSLATE_PRIORITY + 1))?,
-      ]);
+      let menus = Surface::Menus.name();
+      // The message menu's Translate row goes right after Copy Text where the
+      // host can place a `menus` row there; elsewhere it is a message action.
+      let message_options = r#"{"target":"message"}"#;
+      let message_rows = listen(
+         Hook::MessageRows.into(),
+         menus,
+         MenusKind::Rows.name(),
+         message_options,
+      )
+      .and_then(|rows| {
+         listen(
+            Hook::MessagePressed.into(),
+            menus,
+            MenusKind::Pressed.name(),
+            message_options,
+         )
+         .map(|pressed| vec![rows, pressed])
+      });
+      let mut actions = Vec::new();
+      let mut listeners = match message_rows {
+         Ok(listeners) => listeners,
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("Translate stays a message action: {}", err.name()),
+            );
+            actions.push(add_message_action(
+               Hook::Translate.into(),
+               &action("Translate", TRANSLATE_PRIORITY),
+            )?);
+            Vec::new()
+         },
+      };
+      actions.push(add_message_action(
+         Hook::Hide.into(),
+         &action("Hide translation", TRANSLATE_PRIORITY + 1),
+      )?);
+      ACTIONS.set(actions);
       match add_hover_button(Hook::Hover.into(), &HoverButton {
          row:         Choice {
             label:  "Translate".to_owned(),
@@ -1384,7 +1426,6 @@ impl Plugin for TranslateItAll {
          Ok(button) => HOVER.set(Some(button)),
          Err(err) => write(Level::Info, &format!("no hover bar button: {}", err.name())),
       }
-      let menus = Surface::Menus.name();
       let options = r#"{"target":"search-result"}"#;
       let search = listen(
          Hook::SearchRows.into(),
@@ -1402,7 +1443,7 @@ impl Plugin for TranslateItAll {
          .map(|pressed| vec![rows, pressed])
       });
       match search {
-         Ok(listeners) => LISTENERS.set(listeners),
+         Ok(search) => listeners.extend(search),
          Err(err) => {
             write(
                Level::Info,
@@ -1410,6 +1451,7 @@ impl Plugin for TranslateItAll {
             )
          },
       }
+      LISTENERS.set(listeners);
       HOOKS.set(Some(subscribe(
          Hook::Updates.into(),
          Event::MessageUpdate.name(),
@@ -1449,11 +1491,13 @@ impl Plugin for TranslateItAll {
       }
    }
 
-   fn surface_filter(_tag: Hook, _area: String, _kind: String, payload: String) -> Option<String> {
-      Some(if search_message(&payload).is_some() {
-         format!(r#"[{{"id":"{SEARCH_ROW}","label":"Translate"}}]"#)
-      } else {
+   fn surface_filter(tag: Hook, _area: String, _kind: String, payload: String) -> Option<String> {
+      Some(if search_message(&payload).is_none() {
          "[]".to_owned()
+      } else if matches!(tag, Hook::MessageRows) {
+         format!(r#"[{{"id":"{SEARCH_ROW}","label":"Translate","after":"{COPY_TEXT}"}}]"#)
+      } else {
+         format!(r#"[{{"id":"{SEARCH_ROW}","label":"Translate"}}]"#)
       })
    }
 

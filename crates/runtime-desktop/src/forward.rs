@@ -68,6 +68,13 @@ fn write(patch: &CodePatch, on: bool) -> bool {
    // aligned arm64 instruction, so a thread entering it runs the old or the
    // new instruction whole.
    unsafe { apply_all(&state.image, std::slice::from_ref(patch), on) }
+      .inspect(|()| {
+         log::info!(
+            "stay after forward: {} at {:#x}",
+            if on { "patched" } else { "restored" },
+            patch.site
+         );
+      })
       .inspect_err(|err| log::error!("stay after forward: {err}"))
       .is_ok()
 }

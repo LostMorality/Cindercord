@@ -5,7 +5,6 @@ use std::{
    env,
    ffi::{
       CStr,
-      CString,
       c_void,
    },
    fs,
@@ -254,20 +253,10 @@ fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, Taken, GatewayRegis
    let path = stand_in
       .canonicalize()
       .map_err(|err| failed(err.to_string()))?;
-   let name =
-      CString::new(path.as_os_str().as_encoded_bytes()).map_err(|err| failed(err.to_string()))?;
-   // SAFETY: `name` is a NUL-terminated path, and the library stays loaded.
-   let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
-   if handle.is_null() {
-      // SAFETY: dlerror returns a NUL-terminated message after a failed dlopen.
-      let message = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy();
-      return Err(failed(message.into_owned()));
-   }
+   let library = Library::open(&path).map_err(failed)?;
    let symbol = |name: &CStr| {
-      // SAFETY: `handle` is a loaded library and `name` is NUL-terminated.
-      let symbol = unsafe { libc::dlsym(handle, name.as_ptr()) };
-      (!symbol.is_null())
-         .then_some(symbol)
+      library
+         .symbol(name)
          .ok_or_else(|| failed(format!("no {}", name.to_string_lossy())))
    };
    // SAFETY: the stand-in exports these symbols with these signatures.
@@ -297,4 +286,63 @@ fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, Taken, GatewayRegis
       })
       .collect();
    Ok((receive, taken, GatewayRegistry::from_entries(entries)))
+}
+
+/// A shared library that stays loaded for the rest of the process.
+struct Library(*mut c_void);
+
+#[cfg(unix)]
+impl Library {
+   fn open(path: &Path) -> Result<Self, String> {
+      let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|err| err.to_string())?;
+      // SAFETY: `name` is a NUL-terminated path, and the library is never
+      // unloaded.
+      let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+      if handle.is_null() {
+         // SAFETY: dlerror returns a NUL-terminated message after a failed
+         // dlopen.
+         let message = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy();
+         return Err(message.into_owned());
+      }
+      Ok(Self(handle))
+   }
+
+   fn symbol(&self, name: &CStr) -> Option<*mut c_void> {
+      // SAFETY: `self.0` is a loaded library and `name` is NUL-terminated.
+      let symbol = unsafe { libc::dlsym(self.0, name.as_ptr()) };
+      (!symbol.is_null()).then_some(symbol)
+   }
+}
+
+#[cfg(windows)]
+impl Library {
+   fn open(path: &Path) -> Result<Self, String> {
+      use std::os::windows::ffi::OsStrExt as _;
+
+      #[link(name = "kernel32")]
+      unsafe extern "system" {
+         fn LoadLibraryW(name: *const u16) -> *mut c_void;
+      }
+
+      // canonicalize gives a `\\?\` path, which LoadLibraryW accepts.
+      let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+      // SAFETY: `name` is a NUL-terminated wide path, and the library is never
+      // unloaded.
+      let handle = unsafe { LoadLibraryW(name.as_ptr()) };
+      if handle.is_null() {
+         return Err(std::io::Error::last_os_error().to_string());
+      }
+      Ok(Self(handle))
+   }
+
+   fn symbol(&self, name: &CStr) -> Option<*mut c_void> {
+      #[link(name = "kernel32")]
+      unsafe extern "system" {
+         fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+      }
+
+      // SAFETY: `self.0` is a loaded module and `name` is NUL-terminated.
+      let symbol = unsafe { GetProcAddress(self.0, name.as_ptr().cast()) };
+      (!symbol.is_null()).then_some(symbol)
+   }
 }

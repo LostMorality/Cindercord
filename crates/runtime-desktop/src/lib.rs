@@ -33,6 +33,7 @@ mod discord_version;
 mod edge_scroll;
 mod double_click;
 mod emoji;
+mod equicord_import;
 #[cfg(x86_desktop)]
 mod favorite_media;
 mod fetch;
@@ -47,9 +48,12 @@ mod hover_bar;
 #[cfg(any(x86_desktop, arm64_desktop))]
 mod gif_paste;
 mod gif_picker;
+mod gif_search_label;
 mod gpui;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod gpui_shortcuts;
+#[cfg(all(x86_desktop, windows))]
+mod clipboard_paste;
 mod gpui_font;
 mod gpui_theme;
 mod headers;
@@ -140,6 +144,7 @@ mod no_onboarding_requirements;
 mod no_permission_lockout;
 mod no_quests_on_startup;
 mod normalize_message_links;
+mod plain_typing_dots;
 mod show_poll_vote_counts;
 mod skip_blocked_profile_prompt;
 mod spotify_premium;
@@ -556,6 +561,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("composer", || composer::install(&ix));
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
    feature("gif_picker", || gif_picker::install(&image, &ix));
+   feature("gif_search_label", || gif_search_label::install(&image, &ix));
    feature("user_panel", || user_panel::install(&image, &ix));
    if X86_CODE {
       views::install(&ix);
@@ -584,6 +590,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("sticker", || sticker::install(&image, &ix));
    #[cfg(any(x86_desktop, arm64_desktop))]
    feature("gif_paste", || gif_paste::install(&image, &ix));
+   #[cfg(all(x86_desktop, windows))]
+   feature("clipboard_paste", || clipboard_paste::install(&image, &ix));
    feature("stream", || stream::install(&image, &ix));
    #[cfg(all(target_os = "linux", x86_desktop))]
    feature("wheel", || wheel::install(&image, &ix));
@@ -1168,6 +1176,8 @@ impl Platform for Desktop {
          Tweak::FloorRelativeTime => Hold::FloorRelativeTime,
          Tweak::ForwardToSelf => Hold::ForwardToSelf,
          Tweak::AltKrisp => Hold::AltKrisp,
+         Tweak::GifSearchTenor => Hold::GifSearchLabel(gif_search_label::Label::Tenor),
+         Tweak::GifSearchGiphy => Hold::GifSearchLabel(gif_search_label::Label::Giphy),
          Tweak::BypassPinPrompt => Hold::Patch(Patch::BypassPinPrompt),
          Tweak::SkipBlockedProfilePrompt => Hold::Patch(Patch::SkipBlockedProfilePrompt),
          Tweak::CancelFriendRequest => Hold::Patch(Patch::CancelFriendRequest),
@@ -1184,6 +1194,7 @@ impl Platform for Desktop {
          Tweak::NoModalAnimation => Hold::Patch(Patch::NoModalAnimation),
          Tweak::NoAdoptTagPrompt => Hold::Patch(Patch::NoAdoptTagPrompt),
          Tweak::NoQuestsOnStartup => Hold::Patch(Patch::NoQuestsOnStartup),
+         Tweak::PlainTypingDots => Hold::Patch(Patch::PlainTypingDots),
          Tweak::NoSettingsAnimation => Hold::Patch(Patch::NoSettingsAnimation),
          // Not located in any build yet: answered without a patch module.
          Tweak::FixCodeblockGap
@@ -1436,6 +1447,10 @@ impl Platform for Desktop {
       // SAFETY: every registry handler takes the store state first, and this
       // runs inside one.
       unsafe { staff::apply(store) };
+   }
+
+   fn before_plugins(&self, home: &Path) {
+      equicord_import::run(home);
    }
 
    fn started(&self, _first_run: bool, _plugins: &[String]) {
@@ -1890,6 +1905,12 @@ impl Platform for Desktop {
 
    fn decorator_removed(&self, decorator: &WasmDecorator) {
       redecorate(decorator.decoration, None);
+   }
+
+   fn pressable_decorations(&self, decoration: Decoration) -> bool {
+      matches!(decoration, Decoration::ChannelStart | Decoration::ChannelEnd)
+         && channels::hooked()
+         && modal::can_listen()
    }
 
    fn tab_added(&self, tab: &WasmTab) -> Result<(), UiRefusal> {

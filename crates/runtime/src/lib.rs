@@ -765,6 +765,17 @@ pub fn wasm_button_pressed(id: u64) {
    wasm::imports::pressed(id);
 }
 
+/// The key of wasm shortcut `id` was let go after it was pressed.
+pub fn wasm_shortcut_released(id: u64) {
+   wasm::imports::released(id);
+}
+
+/// A press on what pressable wasm decorator `decorator` drew on item `id`.
+/// Call it off Discord's UI thread.
+pub fn wasm_decoration_pressed(decorator: u64, id: u64) {
+   wasm::decorations::press(decorator, id);
+}
+
 /// The mount slots wasm plugin `plugin` has a button in.
 #[must_use]
 pub fn wasm_slots(plugin: &str) -> Vec<MountSlot> {

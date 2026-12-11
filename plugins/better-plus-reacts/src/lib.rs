@@ -40,6 +40,11 @@ use sunbird_sdk::Event;
 
 /// Discord returns at most this many messages per page.
 const MAX_BACK: usize = 100;
+/// The host answers a dropped send with a stand-in message and queues its
+/// removal 400 ms later, run on the next gateway event. Writing after that
+/// makes the reaction's own event the one that takes the stand-in off, so it
+/// goes at once even in a channel with nothing else going on.
+const AFTER_STAND_IN_MS: u32 = 600;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
@@ -273,6 +278,7 @@ async fn react(pending: Pending) {
    };
    let Some(emoji) = emoji else {
       // Not an emoji after all, so it goes out as the text it was.
+      sleep(AFTER_STAND_IN_MS).await;
       let body = format!(r#"{{"content":{}}}"#, pending.text.to_json());
       if let Err(err) = send(Write {
          method: WriteMethod::Post,
@@ -292,6 +298,7 @@ async fn react(pending: Pending) {
          return;
       },
    };
+   sleep(AFTER_STAND_IN_MS).await;
    let path = format!(
       "/channels/{}/messages/{message}/reactions/{}/@me",
       pending.channel,

@@ -27,6 +27,10 @@ use crate::{
    floor_relative_time,
    forward,
    forward_to_self,
+   gif_search_label::{
+      self,
+      Label,
+   },
    keep_image_links,
    no_onboarding_delay,
    no_push_to_talk,
@@ -77,6 +81,7 @@ pub enum Hold {
    FloorRelativeTime,
    ForwardToSelf,
    AltKrisp,
+   GifSearchLabel(Label),
    /// A round 2 tweak, see [`crate::tweak_patches`].
    Patch(Patch),
 }
@@ -121,6 +126,7 @@ impl Hold {
          Self::FloorRelativeTime => "relative times",
          Self::ForwardToSelf => "forward picker",
          Self::AltKrisp => "Krisp switch",
+         Self::GifSearchLabel(_) => "GIF search line",
          Self::Patch(patch) => patch.what(),
       }
    }
@@ -204,6 +210,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::FloorRelativeTime => floor_relative_time::acquire(),
       Hold::ForwardToSelf => forward_to_self::acquire(),
       Hold::AltKrisp => alt_krisp::ready(),
+      Hold::GifSearchLabel(_) => gif_search_label::ready(),
       Hold::Patch(patch) => patch.acquire(),
       Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 | Hold::SolidSurfaces => true,
    };
@@ -282,6 +289,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::NoF1
          | Hold::SolidSurfaces
          | Hold::AltKrisp
+         | Hold::GifSearchLabel(_)
          | Hold::SoundVolume(_)
          | Hold::HiddenCount(_)
          | Hold::CallIdleOff(_) => {},
@@ -331,5 +339,9 @@ fn apply(held: &[Held]) {
    }));
    phoenix_ui_desktop::take_f1(held.iter().any(|entry| entry.hold == Hold::NoF1));
    alt_krisp::enable(held.iter().any(|entry| entry.hold == Hold::AltKrisp));
+   // The newest hold wins, like the quick reaction count.
+   gif_search_label::set(held.iter().rev().find_map(|entry| {
+      if let Hold::GifSearchLabel(label) = entry.hold { Some(label) } else { None }
+   }));
    crate::mana_theme::set_solid_surfaces(held.iter().any(|entry| entry.hold == Hold::SolidSurfaces));
 }

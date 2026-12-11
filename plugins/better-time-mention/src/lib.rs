@@ -557,10 +557,14 @@ impl Plugin for BetterTimeMention {
       _place: Place,
    ) -> Vec<Suggestion> {
       let query = typed.trim();
-      parse_query(query)
-         .unwrap_or_default()
+      let rows = parse_query(query).unwrap_or_default();
+      // Discord only sends a value its list holds, so what was typed is
+      // listed as is too, for Enter without picking a row. Its value is the
+      // text, which the command reads as the first row's time.
+      let echo = (!rows.is_empty() || is_mention(query)) && query.chars().count() <= MAX_LABEL;
+      let mut suggestions = rows
          .iter()
-         .take(25)
+         .take(if echo { 24 } else { 25 })
          .enumerate()
          .map(|(index, row)| {
             Suggestion {
@@ -568,7 +572,14 @@ impl Plugin for BetterTimeMention {
                value: picked_value(index, query, row),
             }
          })
-         .collect()
+         .collect::<Vec<_>>();
+      if echo {
+         suggestions.push(Suggestion {
+            label: query.to_owned(),
+            value: query.to_owned(),
+         });
+      }
+      suggestions
    }
 
    async fn command_with(_tag: Hook, arguments: Vec<Argument>, _place: Place) -> Outcome {

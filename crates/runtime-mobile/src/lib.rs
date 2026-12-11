@@ -321,6 +321,8 @@ impl Platform for Mobile {
          | Tweak::FloorRelativeTime
          | Tweak::ForwardToSelf
          | Tweak::AltKrisp
+         | Tweak::GifSearchTenor
+         | Tweak::GifSearchGiphy
          | Tweak::BypassPinPrompt
          | Tweak::SkipBlockedProfilePrompt
          | Tweak::CancelFriendRequest
@@ -351,6 +353,7 @@ impl Platform for Mobile {
          | Tweak::FixCodeblockGap
          | Tweak::NoMaskedUrlPaste
          | Tweak::NoQuestsOnStartup
+         | Tweak::PlainTypingDots
          | Tweak::NoSettingsAnimation
          | Tweak::MenuQuickReactions(_) => Err(UiRefusal::NotOnThisPlatform),
       }

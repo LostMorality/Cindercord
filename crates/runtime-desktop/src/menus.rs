@@ -82,6 +82,9 @@ const ROWS_MAX: usize = 32;
 const LABEL_MAX: usize = 100;
 /// Pending presses kept, oldest dropped first.
 const PRESSES_MAX: usize = 512;
+/// The longest native row id [`Row::after`] names; Discord's ids are short
+/// and inline.
+const AFTER_MAX: usize = 32;
 /// Press tokens start here, past the ones [`crate::context_menu`] hands out.
 const TOKEN_BASE: u64 = 1 << 60;
 
@@ -92,8 +95,18 @@ pub struct Row {
    pub label:    String,
    #[serde(default)]
    pub danger:   bool,
+   /// A Mana icon name (`ReactionPlus`) or mobile drawable
+   /// (`ic_mana_reaction_plus`). Without one the row shows the plugin
+   /// puzzle piece, like plugin action rows.
+   #[serde(default)]
+   pub icon:     Option<String>,
    #[serde(default)]
    pub children: Vec<Child>,
+   /// The id Discord gives one of its own rows (`copy-text`), to place this
+   /// row right after it rather than with the plugin rows at the end. A menu
+   /// without that row gets it at the end.
+   #[serde(default)]
+   pub after:    Option<String>,
 }
 
 /// A row in a [`Row`]'s submenu.
@@ -101,6 +114,10 @@ pub struct Row {
 pub struct Child {
    pub id:    String,
    pub label: String,
+   /// As [`Row::icon`], but a child without one shows none, like
+   /// Discord's own submenu rows.
+   #[serde(default)]
+   pub icon:  Option<String>,
 }
 
 /// A menu being built: the targets it is on, most specific last, and the
@@ -120,7 +137,18 @@ pub struct Shown {
    pub token:    u64,
    pub label:    String,
    pub danger:   bool,
-   pub children: Vec<(u64, String)>,
+   pub icon:     Option<String>,
+   pub children: Vec<ShownChild>,
+   /// [`Row::after`].
+   pub after:    Option<String>,
+}
+
+/// A [`Shown`] row's submenu row.
+#[derive(Clone, Debug)]
+pub struct ShownChild {
+   pub token: u64,
+   pub label: String,
+   pub icon:  Option<String>,
 }
 
 /// What a press token stands for.
@@ -374,6 +402,11 @@ fn parse_rows(json: &str) -> Option<Vec<Row>> {
          continue;
       }
       row.label = clip(&row.label);
+      row.icon = icon_name(row.icon.take());
+      row.after = row
+         .after
+         .take()
+         .filter(|id| !id.is_empty() && id.len() <= AFTER_MAX);
       budget -= 1;
       let mut child_ids = HashSet::new();
       row.children.retain(|child| {
@@ -383,10 +416,18 @@ fn parse_rows(json: &str) -> Option<Vec<Row>> {
       budget -= row.children.len();
       for child in &mut row.children {
          child.label = clip(&child.label);
+         child.icon = icon_name(child.icon.take());
       }
       kept.push(row);
    }
    Some(kept)
+}
+
+/// `icon` trimmed, or `None` when blank.
+fn icon_name(icon: Option<String>) -> Option<String> {
+   let icon = icon?;
+   let icon = icon.trim();
+   (!icon.is_empty()).then(|| icon.to_owned())
 }
 
 fn clip(label: &str) -> String {
@@ -466,7 +507,11 @@ pub fn rows(opened: &Opened) -> Vec<Shown> {
                      child: Some(child.id.clone()),
                      ..press.clone()
                   });
-                  (token, child.label.clone())
+                  ShownChild {
+                     token,
+                     label: child.label.clone(),
+                     icon: child.icon.clone(),
+                  }
                })
                .collect();
             press.child = None;
@@ -474,7 +519,9 @@ pub fn rows(opened: &Opened) -> Vec<Shown> {
                token: presses.insert(press),
                label: row.label,
                danger: row.danger,
+               icon: row.icon,
                children,
+               after: row.after,
             });
          }
       }
@@ -625,8 +672,30 @@ mod tests {
       assert!(rows[0].danger);
       assert_eq!(rows[0].children.len(), 1);
       assert_eq!(rows[1].label.chars().count(), LABEL_MAX + 1);
+      assert_eq!(rows[0].icon, None);
+   }
+
+   #[test]
+   fn rows_keep_their_icons() {
+      let json = r#"[{"id":"a","label":"A","icon":" ReactionPlus ","children":[
+         {"id":"c","label":"C","icon":"ic_mana_copy"},{"id":"d","label":"D","icon":"  "}]}]"#;
+      let rows = parse_rows(json).unwrap();
+      assert_eq!(rows[0].icon.as_deref(), Some("ReactionPlus"));
+      assert_eq!(rows[0].children[0].icon.as_deref(), Some("ic_mana_copy"));
+      assert_eq!(rows[0].children[1].icon, None);
       assert!(parse_rows("{}").is_none());
       assert_eq!(parse_rows("[]"), Some(Vec::new()));
+   }
+
+   #[test]
+   fn rows_keep_a_short_after() {
+      let long = "x".repeat(AFTER_MAX + 1);
+      let rows = parse_rows(&format!(
+         r#"[{{"id":"a","label":"A","after":"copy-text"}},{{"id":"b","label":"B","after":""}},{{"id":"c","label":"C","after":"{long}"}},{{"id":"d","label":"D"}}]"#
+      ))
+      .unwrap();
+      let after: Vec<_> = rows.iter().map(|row| row.after.as_deref()).collect();
+      assert_eq!(after, [Some("copy-text"), None, None, None]);
    }
 
    #[test]

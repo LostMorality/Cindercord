@@ -1,7 +1,11 @@
 //! The `menus` surface's `open-link` filter: a web link Discord opens through
 //! `ShellExecuteW`, like a clicked link in a message, goes to the listeners
 //! first, and one may answer an app link (`apps.open-app-url`'s list) to open
-//! instead, as Equicord's `OpenInApp` sends Spotify links to Spotify.
+//! instead, as Equicord's `OpenInApp` sends Spotify links to Spotify. A
+//! listener may also answer `{"resolve":true}` for a shortlink
+//! (`spotify.link`, `s.team`): the host follows its redirects with `HEAD`
+//! requests on the opener thread and asks again with where it lands, opening
+//! that page in the browser when no listener takes it.
 //!
 //! Without listeners every call passes straight through. With them, the link
 //! is opened from a thread of its own after the plugins answer, so Discord's
@@ -158,25 +162,132 @@ unsafe extern "system" fn shell_execute_detour(
 
 #[derive(Deserialize)]
 struct Answer {
-   url: String,
+   #[serde(default)]
+   url:     Option<String>,
+   #[serde(default)]
+   resolve: bool,
 }
 
-/// The app link a listener answers for `url`, if one does.
-fn rewritten(url: &str) -> Option<String> {
+/// What the listeners answer for a link.
+#[derive(Debug, PartialEq, Eq)]
+enum Asked {
+   /// An app link to open instead.
+   App(String),
+   /// A shortlink whose redirect target should be asked about instead.
+   Resolve,
+   Nothing,
+}
+
+/// What the listeners answer for `url`: an app link wins over a resolve
+/// request.
+fn ask(url: &str) -> Asked {
    let payload = serde_json::json!({ "url": url }).to_string();
-   crate::surfaces::of(Surface::Menus, KIND)
+   let answers = crate::surfaces::of(Surface::Menus, KIND)
       .iter()
       .filter_map(|listener| crate::surfaces::fire_filter(listener, &payload))
       .filter_map(|answer| serde_json::from_str::<Answer>(&answer).ok())
-      .map(|answer| answer.url)
-      .find(|link| link != url && phoenix_ui_desktop::app_link(link))
+      .collect::<Vec<Answer>>();
+   pick(url, &answers, phoenix_ui_desktop::app_link)
+}
+
+fn pick(url: &str, answers: &[Answer], app_link: impl Fn(&str) -> bool) -> Asked {
+   if let Some(link) = answers
+      .iter()
+      .filter_map(|answer| answer.url.as_deref())
+      .find(|link| *link != url && app_link(link))
+   {
+      return Asked::App(link.to_owned());
+   }
+   if answers.iter().any(|answer| answer.resolve) {
+      Asked::Resolve
+   } else {
+      Asked::Nothing
+   }
+}
+
+/// Redirects followed for a shortlink, as Equicord's `resolveRedirect`.
+const MAX_HOPS: usize = 5;
+
+/// Where a `Location` header on `from` points: absolute `https` links as
+/// they are, `/path` ones on `from`'s origin. `None` for anything else, or a
+/// target that isn't a public web link.
+fn redirect_target(from: &str, location: &str) -> Option<String> {
+   let location = location.trim();
+   let target = if location
+      .get(..8)
+      .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+   {
+      location.to_owned()
+   } else if location.starts_with('/') && !location.starts_with("//") {
+      let authority = from.find("://")? + 3;
+      let rest = &from[authority..];
+      let end = authority + rest.find(['/', '?', '#']).unwrap_or(rest.len());
+      format!("{}{location}", &from[..end])
+   } else {
+      return None;
+   };
+   is_web(&target).then_some(target)
+}
+
+/// Where the shortlink `url` lands after at most [`MAX_HOPS`] redirects;
+/// `url` itself when it doesn't redirect or the lookup fails.
+fn resolve(url: &str) -> String {
+   let mut current = url.to_owned();
+   for _ in 0..MAX_HOPS {
+      let request = phoenix_runtime::fetch::Request {
+         url:              current.clone(),
+         method:           "HEAD".to_owned(),
+         headers:          Vec::new(),
+         body:             None,
+         follow_redirects: false,
+      };
+      let response = match crate::fetch::send(&request) {
+         Ok(response) => response,
+         Err(err) => {
+            log::warn!("link open: could not resolve a shortlink: {err}");
+            break;
+         },
+      };
+      if !(300..400).contains(&response.status) {
+         break;
+      }
+      let next = response
+         .headers
+         .iter()
+         .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+         .and_then(|(_, location)| redirect_target(&current, location));
+      match next {
+         Some(next) if next != current => current = next,
+         _ => break,
+      }
+   }
+   current
+}
+
+/// The link to open for `url`: an app link a listener answers, directly or
+/// for where a shortlink lands, else the page itself.
+fn target(url: &str) -> String {
+   match ask(url) {
+      Asked::App(link) => link,
+      Asked::Nothing => url.to_owned(),
+      Asked::Resolve => {
+         let landed = resolve(url);
+         if landed == url {
+            return landed;
+         }
+         match ask(&landed) {
+            Asked::App(link) => link,
+            Asked::Resolve | Asked::Nothing => landed,
+         }
+      },
+   }
 }
 
 /// Opens `url`, or the app link a plugin answers for it, as Discord asked.
 fn open(url: &str, show_cmd: i32) {
    /// `COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE`.
    const COINIT: u32 = 0x2 | 0x4;
-   let target = rewritten(url).unwrap_or_else(|| url.to_owned());
+   let target = target(url);
    let operation: Vec<u16> = "open".encode_utf16().chain([0]).collect();
    let file: Vec<u16> = target.encode_utf16().chain([0]).collect();
    // SAFETY: initializes COM for this new thread only, undone below when it
@@ -199,5 +310,65 @@ fn open(url: &str, show_cmd: i32) {
    }
    if result <= 32 {
       log::warn!("link open: ShellExecuteW failed with code {result}");
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn answer(url: Option<&str>, resolve: bool) -> Answer {
+      Answer {
+         url: url.map(str::to_owned),
+         resolve,
+      }
+   }
+
+   #[test]
+   fn answers_parse() {
+      let plain = serde_json::from_str::<Answer>(r#"{"url":"spotify://track/1"}"#).unwrap();
+      assert_eq!(plain.url.as_deref(), Some("spotify://track/1"));
+      assert!(!plain.resolve);
+      let resolve = serde_json::from_str::<Answer>(r#"{"resolve":true}"#).unwrap();
+      assert!(resolve.resolve && resolve.url.is_none());
+   }
+
+   #[test]
+   fn app_link_wins_over_resolve() {
+      let app = |link: &str| link.starts_with("spotify://");
+      let url = "https://spotify.link/x";
+      assert_eq!(
+         pick(url, &[answer(None, true), answer(Some("spotify://track/1"), false)], app),
+         Asked::App("spotify://track/1".to_owned())
+      );
+      assert_eq!(pick(url, &[answer(None, true)], app), Asked::Resolve);
+      assert_eq!(pick(url, &[answer(Some(url), false)], app), Asked::Nothing);
+      assert_eq!(pick(url, &[answer(Some("https://evil"), false)], app), Asked::Nothing);
+   }
+
+   #[test]
+   fn redirect_targets() {
+      let from = "https://s.team/a/730";
+      assert_eq!(
+         redirect_target(from, "https://store.steampowered.com/app/730/").as_deref(),
+         Some("https://store.steampowered.com/app/730/")
+      );
+      assert_eq!(
+         redirect_target(from, "/a/731").as_deref(),
+         Some("https://s.team/a/731")
+      );
+      assert_eq!(
+         redirect_target("https://s.team", "/x").as_deref(),
+         Some("https://s.team/x")
+      );
+      assert_eq!(
+         redirect_target("http://s.team/a", "/b").as_deref(),
+         Some("http://s.team/b")
+      );
+      assert_eq!(redirect_target(from, "//other.example/x"), None);
+      assert_eq!(redirect_target(from, "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"), None);
+      assert_eq!(redirect_target(from, "http://store.steampowered.com/"), None);
+      assert_eq!(redirect_target(from, "https://127.0.0.1/x"), None);
+      assert_eq!(redirect_target(from, "steam://run/730"), None);
    }
 }

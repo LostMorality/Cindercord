@@ -20,6 +20,7 @@ use sunbird::plugin::{
    host::{
       current_user,
       now,
+      running_on,
       sleep,
    },
    json::Value,
@@ -34,6 +35,7 @@ use sunbird::plugin::{
    types::{
       Icon,
       Place,
+      Platform,
    },
    ui::{
       Action,
@@ -61,8 +63,8 @@ const MANAGE_CHANNELS: u64 = 1 << 4;
 const MANAGE_THREADS: u64 = 1 << 34;
 /// Discord's thread channel types: announcement, public and private threads.
 const THREADS: [u64; 3] = [10, 11, 12];
-/// Discord tells a held key from a press, so the hotkey arms the trash for a
-/// short while rather than for as long as it is held.
+/// How long a press arms the trash where the host cannot report the hotkey's
+/// release. On Windows the trash shows for as long as the hotkey is held.
 const ARM_MS: u64 = 5_000;
 const RED: u32 = 0xffed4245;
 const TRASH: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M14.25 1c.41 0 .75.34.75.75V3h5.25c.41 0 .75.34.75.75v.5c0 .41-.34.75-.75.75H3.75A.75.75 0 0 1 3 4.25v-.5c0-.41.34-.75.75-.75H9V1.75c0-.41.34-.75.75-.75h4.5Z"/><path fill-rule="evenodd" clip-rule="evenodd" d="M5.06 7a1 1 0 0 0-1 1.06l.76 12.13a3 3 0 0 0 3 2.81h8.36a3 3 0 0 0 3-2.81l.75-12.13a1 1 0 0 0-1-1.06H5.07ZM11 12a1 1 0 1 0-2 0v6a1 1 0 1 0 2 0v-6Zm3-1a1 1 0 1 1 1 1v6a1 1 0 1 1-2 0v-6a1 1 0 0 1 1-1Z"/></svg>"#;
@@ -134,6 +136,14 @@ thread_local! {
    static GUILDS: RefCell<HashMap<u64, GuildPerms>> = RefCell::new(HashMap::new());
    static ARMED_UNTIL: StdCell<u64> = const { StdCell::new(0) };
    static ARM_COUNT: StdCell<u64> = const { StdCell::new(0) };
+   /// Whether a press on the trash icon reaches the plugin, which then needs
+   /// no Delete Now row.
+   static PRESSABLE: StdCell<bool> = const { StdCell::new(false) };
+}
+
+/// Whether the host sends `dismissed` once the hotkey is let go.
+fn reports_release() -> bool {
+   running_on() == Platform::Windows
 }
 
 fn request_error(err: RequestError) -> &'static str {
@@ -414,7 +424,8 @@ fn shows_for(channel: u64) -> bool {
 async fn arm() {
    let count = ARM_COUNT.get() + 1;
    ARM_COUNT.set(count);
-   ARMED_UNTIL.set(now() + ARM_MS);
+   let held = reports_release();
+   ARMED_UNTIL.set(if held { u64::MAX } else { now() + ARM_MS });
    if let (Some(guild), Some(user)) = (current_place().guild, current_user()) {
       match load_guild(guild, user).await {
          Ok(perms) => {
@@ -424,10 +435,32 @@ async fn arm() {
       }
    }
    invalidate();
+   if held {
+      return;
+   }
    sleep(ARM_MS as u32).await;
    if ARM_COUNT.get() == count {
       ARMED_UNTIL.set(0);
       invalidate();
+   }
+}
+
+fn disarm() {
+   ARM_COUNT.set(ARM_COUNT.get() + 1);
+   if ARMED_UNTIL.replace(0) != 0 {
+      invalidate();
+   }
+}
+
+async fn delete_channel(id: u64) {
+   if !IN_FLIGHT.with_borrow_mut(|pending| pending.insert(id)) {
+      return;
+   }
+   let result = delete(id).await;
+   IN_FLIGHT.with_borrow_mut(|pending| pending.remove(&id));
+   if let Err(reason) = result {
+      write(Level::Warn, &format!("deleting channel {id}: {reason}"));
+      toast(&format!("Delete failed: {reason}"));
    }
 }
 
@@ -437,13 +470,32 @@ struct FastDeleteChannels;
    platform: "desktop",
    settings: Options,
    grants: [discord_write, gateway],
-   description: "Press the hotkey (Ctrl+Shift+Z) to show a trash icon and a Delete Now row on channels you can manage",
-   version: "1.1.0",
+   description: "Hold the hotkey (Ctrl+Shift+Z) to show a trash icon on channels you can manage; click it to delete the channel",
+   version: "1.2.0",
    author: "Cindercord",
    tags: Hook,
 )]
 impl Plugin for FastDeleteChannels {
    async fn init() -> Result<(), String> {
+      match decorate(Hook::Trash.into(), Decoration::ChannelEnd.name(), 0) {
+         Ok(decorator) => {
+            match decorator.set_pressable(true) {
+               Ok(()) => PRESSABLE.set(true),
+               Err(err) => {
+                  write(
+                     Level::Info,
+                     &format!("trash icon not clickable here ({}), adding Delete Now", err.name()),
+                  );
+               },
+            }
+            DECORATOR.set(Some(decorator));
+         },
+         Err(err) => write(Level::Info, &format!("no trash icon on channel rows: {}", err.name())),
+      }
+      bind_key();
+      if PRESSABLE.get() {
+         return Ok(());
+      }
       let row = MenuAction {
          row:         Choice {
             label:  "Delete Now".to_owned(),
@@ -457,11 +509,6 @@ impl Plugin for FastDeleteChannels {
       let action = add_menu_action(Hook::Delete.into(), MenuTarget::Channel, &row)
          .map_err(|err| format!("no menu row on channels: {}", err.name()))?;
       ACTION.set(Some(action));
-      match decorate(Hook::Trash.into(), Decoration::ChannelEnd.name(), 0) {
-         Ok(decorator) => DECORATOR.set(Some(decorator)),
-         Err(err) => write(Level::Info, &format!("no trash icon on channel rows: {}", err.name())),
-      }
-      bind_key();
       Ok(())
    }
 
@@ -469,9 +516,18 @@ impl Plugin for FastDeleteChannels {
       bind_key();
    }
 
-   async fn ui_event(tag: Hook, event: Event, _place: Place) {
-      if tag == Hook::Key && matches!(event, Event::Press) {
-         arm().await;
+   async fn ui_event(tag: Hook, event: Event, place: Place) {
+      match (tag, event) {
+         (Hook::Key, Event::Press) => arm().await,
+         (Hook::Key, Event::Dismissed) => disarm(),
+         (Hook::Trash, Event::Press) => {
+            if let Some(channel) = place.channel
+               && shows_for(channel)
+            {
+               delete_channel(channel).await;
+            }
+         },
+         _ => {},
       }
    }
 
@@ -501,14 +557,6 @@ impl Plugin for FastDeleteChannels {
       if tag != Hook::Delete || target != MenuTarget::Channel {
          return;
       }
-      if !IN_FLIGHT.with_borrow_mut(|pending| pending.insert(id)) {
-         return;
-      }
-      let result = delete(id).await;
-      IN_FLIGHT.with_borrow_mut(|pending| pending.remove(&id));
-      if let Err(reason) = result {
-         write(Level::Warn, &format!("deleting channel {id}: {reason}"));
-         toast(&format!("Delete failed: {reason}"));
-      }
+      delete_channel(id).await;
    }
 }

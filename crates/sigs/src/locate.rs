@@ -126,6 +126,8 @@ pub mod no_push_to_talk;
 #[cfg(desktop_locators)]
 pub mod keep_image_links;
 #[cfg(desktop_locators)]
+pub mod gif_search_label;
+#[cfg(desktop_locators)]
 pub mod no_onboarding_delay;
 #[cfg(desktop_locators)]
 pub mod alt_krisp;
@@ -156,6 +158,8 @@ pub mod normalize_message_links;
 #[cfg(desktop_locators)]
 pub mod more_user_tags;
 #[cfg(desktop_locators)]
+pub mod clipboard;
+#[cfg(desktop_locators)]
 pub mod no_default_hang_status;
 #[cfg(desktop_locators)]
 pub mod muted_servers_activity_badge;
@@ -165,6 +169,8 @@ pub mod no_modal_animation;
 pub mod no_adopt_tag_prompt;
 #[cfg(desktop_locators)]
 pub mod no_quests_on_startup;
+#[cfg(desktop_locators)]
+pub mod plain_typing_dots;
 #[cfg(desktop_locators)]
 pub mod menu_quick_reactions;
 #[cfg(desktop_locators)]
@@ -1397,6 +1403,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "profile layer",
+      families: DESKTOP,
+      run:      |ix| modal::profile_layer(ix).map(|func| format!("{func:#x}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "animation frame",
       families: DESKTOP,
       run:      |ix| modal::animation_frame(ix).map(|func| format!("{func:#x}")),
@@ -1927,6 +1939,20 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "gif search label",
+      families: DESKTOP,
+      run:      |ix| {
+         if matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+            gif_search_label::gif_search_label(ix).and_then(|found| {
+               hookable(ix, found.message).map(|hooked| format!("{hooked}, plain tag {:#x}", found.plain))
+            })
+         } else {
+            Ok("not an x86-64 build".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "keep image links",
       families: DESKTOP,
       run:      |ix| keep_image_links::keep_links(ix).map(|patch| format!("{patch:x?}")),
@@ -2024,6 +2050,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "clipboard read",
+      families: DESKTOP,
+      run:      clipboard::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "default hang status",
       families: DESKTOP,
       run:      no_default_hang_status::probe,
@@ -2051,6 +2083,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "quests on startup",
       families: DESKTOP,
       run:      no_quests_on_startup::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "typing styles",
+      families: DESKTOP,
+      run:      plain_typing_dots::probe,
    },
    #[cfg(desktop_locators)]
    Locator {

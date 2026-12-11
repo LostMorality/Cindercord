@@ -1746,10 +1746,43 @@ fn action_item(syms: &MenuSymbols, action: &ActionMeta, target: Target) -> Optio
 }
 
 /// Appends the rows `menus` listeners add to the menu `opened` describes,
-/// after a separator unless the menu ends on one.
+/// after a separator unless the menu ends on one. A row naming one of
+/// Discord's own rows in `after` goes right after that row instead, when the
+/// menu has it.
 fn append_surface_rows(syms: &MenuSymbols, vec: *mut RawMenuVec, opened: &crate::menus::Opened) {
    let rows = crate::menus::rows(opened);
    if rows.is_empty() {
+      return;
+   }
+   let (placed, appended): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| {
+      row.after
+         .as_deref()
+         .is_some_and(|id| item_index(syms, vec, id).is_some())
+   });
+   // Rows already placed after each native row, so the next one goes below
+   // them.
+   let mut below = HashMap::<String, usize>::new();
+   for row in &placed {
+      let Some(after) = row.after.as_deref() else {
+         continue;
+      };
+      let Some(at) = item_index(syms, vec, after) else {
+         continue;
+      };
+      let taken = below.entry(after.to_owned()).or_default();
+      // SAFETY: `vec` is the live `Vec<MenuItem>` the builder filled.
+      let before = unsafe { (*vec).len };
+      push_surface_row(syms, vec, row);
+      // SAFETY: as above; the push only appended.
+      let pushed = unsafe { (*vec).len }.saturating_sub(before);
+      if pushed > 0 {
+         // SAFETY: as above, and `at + 1 + taken` is within the items that were
+         // there before the push.
+         unsafe { move_tail(syms, vec, (at + 1 + *taken).min(before), pushed) };
+         *taken += pushed;
+      }
+   }
+   if appended.is_empty() {
       return;
    }
    // SAFETY: `vec` is the live `Vec<MenuItem>` the builder filled; its last
@@ -1778,50 +1811,126 @@ fn append_surface_rows(syms: &MenuSymbols, vec: *mut RawMenuVec, opened: &crate:
       // SAFETY: `vec_push` copies one `MenuItem`, which fits `sep`.
       unsafe { (syms.vec_push)(vec, &raw mut sep) };
    }
-   for row in rows {
-      let item = if row.children.is_empty() {
-         token_item(syms, row.token, &row.label, row.danger)
-      } else if let Some(item) = syms
-         .submenu
-         .and_then(|submenu| surface_submenu_item(syms, &submenu, &row))
-      {
-         Some(item)
-      } else {
-         // Without one of Discord's submenus to copy, the children go flat.
-         for (token, label) in &row.children {
-            if let Some(mut item) = token_item(syms, *token, label, row.danger) {
-               // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
-               unsafe { (syms.vec_push)(vec, &raw mut item) };
-            }
-         }
-         None
-      };
-      if let Some(mut item) = item {
-         // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
-         unsafe { (syms.vec_push)(vec, &raw mut item) };
-      }
+   for row in &appended {
+      push_surface_row(syms, vec, row);
    }
 }
 
-/// What [`finish_item`] needs of a `menus` row: its label and color, its
-/// press token standing in for the id.
-fn token_meta(token: u64, label: &str, danger: bool) -> ActionMeta {
+/// Pushes the native items of one `menus` row onto `vec`.
+fn push_surface_row(syms: &MenuSymbols, vec: *mut RawMenuVec, row: &crate::menus::Shown) {
+   let item = if row.children.is_empty() {
+      token_item(syms, &TokenRow {
+         token:  row.token,
+         label:  &row.label,
+         danger: row.danger,
+         icon:   row.icon.as_deref(),
+         child:  false,
+      })
+   } else if let Some(item) = syms
+      .submenu
+      .and_then(|submenu| surface_submenu_item(syms, &submenu, row))
+   {
+      Some(item)
+   } else {
+      // Without one of Discord's submenus to copy, the children go flat,
+      // drawn as the menu's own rows.
+      for child in &row.children {
+         let flat = TokenRow {
+            token:  child.token,
+            label:  &child.label,
+            danger: row.danger,
+            icon:   child.icon.as_deref(),
+            child:  false,
+         };
+         if let Some(mut item) = token_item(syms, &flat) {
+            // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
+            unsafe { (syms.vec_push)(vec, &raw mut item) };
+         }
+      }
+      None
+   };
+   if let Some(mut item) = item {
+      // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
+      unsafe { (syms.vec_push)(vec, &raw mut item) };
+   }
+}
+
+/// The index of the item Discord gave id `id` in the menu `vec`, read from
+/// the inline id [`inline_id_offset`] found.
+fn item_index(syms: &MenuSymbols, vec: *const RawMenuVec, id: &str) -> Option<usize> {
+   let id_at = syms.id_offset?;
+   let len = u8::try_from(id.len()).ok()?;
+   let size = syms.layout.size;
+   if vec.is_null() || id_at + 1 + id.len() > size {
+      return None;
+   }
+   // SAFETY: `vec` is a live `Vec<MenuItem>`, items `size` bytes apart.
+   let items = unsafe {
+      let held = &*vec;
+      if held.ptr.is_null() || held.len == 0 {
+         return None;
+      }
+      std::slice::from_raw_parts(held.ptr.cast::<u8>(), held.len * size)
+   };
+   items.chunks_exact(size).position(|item| {
+      item.get(id_at) == Some(&len) && item.get(id_at + 1..id_at + 1 + id.len()) == Some(id.as_bytes())
+   })
+}
+
+/// Moves the last `count` items of `vec` to index `to`, shifting the items
+/// from `to` on down. Items are plain Rust values, so moving their bytes moves
+/// them.
+///
+/// # Safety
+///
+/// `vec` is a live `Vec<MenuItem>` of items `syms.layout.size` bytes apart.
+unsafe fn move_tail(syms: &MenuSymbols, vec: *mut RawMenuVec, to: usize, count: usize) {
+   let size = syms.layout.size;
+   // SAFETY: the caller's guarantee.
+   let held = unsafe { &mut *vec };
+   if held.ptr.is_null() || count == 0 || to + count > held.len {
+      return;
+   }
+   // SAFETY: the items from `to` to the end are initialized and owned by the
+   // vector.
+   let tail = unsafe {
+      std::slice::from_raw_parts_mut(held.ptr.cast::<u8>().add(to * size), (held.len - to) * size)
+   };
+   tail.rotate_right(count * size);
+}
+
+/// A `menus` row as [`token_item`] draws it.
+struct TokenRow<'a> {
+   /// The press token, which stands in for the row's id.
+   token:  u64,
+   label:  &'a str,
+   danger: bool,
+   icon:   Option<&'a str>,
+   /// Whether it sits in a submenu, where a row without an icon shows none
+   /// instead of the puzzle piece.
+   child:  bool,
+}
+
+/// What [`finish_item`] needs of a `menus` row.
+fn token_meta(row: &TokenRow<'_>) -> ActionMeta {
    ActionMeta {
-      id: token,
-      label: label.to_owned(),
-      icon: None,
-      danger,
+      id: row.token,
+      label: row.label.to_owned(),
+      icon: row.icon.map(str::to_owned),
+      danger: row.danger,
       priority: 0,
       has_visible: false,
-      parent: None,
+      // Only read by `finish_item` to tell submenu rows apart.
+      parent: row.child.then_some(row.token),
       owner: Owner::Js,
       kind: MenuTarget::Message,
    }
 }
 
-/// A native `MenuItem::Action` whose press sends `token` to
+/// A native `MenuItem::Action` whose press sends `row.token` to
 /// [`crate::menus::press`].
-fn token_item(syms: &MenuSymbols, token: u64, label: &str, danger: bool) -> Option<RawMenuItem> {
+fn token_item(syms: &MenuSymbols, row: &TokenRow<'_>) -> Option<RawMenuItem> {
+   let token = row.token;
    let rc_ptr = gpui::alloc_rc_u64(token)
       .or_else(|| (!crate::X86_CODE).then(|| gpui::pinned_rc_u64(token)))?;
    let at = &syms.layout;
@@ -1830,12 +1939,20 @@ fn token_item(syms: &MenuSymbols, token: u64, label: &str, danger: bool) -> Opti
    item.put(at.on_click_tag, 0u64);
    item.put(at.on_click, rc_ptr);
    item.put(at.on_click + 8, &raw const MENU_ACTION_VTBL);
-   Some(finish_item(syms, item, at.props, &token_meta(token, label, danger)))
+   Some(finish_item(syms, item, at.props, &token_meta(row)))
 }
 
-/// `menus` submenus' children by submenu token, as `(press token, label,
-/// danger)`.
-static SURFACE_SUBMENUS: LazyLock<Mutex<ClickTable<Vec<(u64, String, bool)>>>> =
+/// A `menus` submenu's child row, kept until the submenu opens.
+#[derive(Clone, PartialEq, Eq)]
+struct SurfaceChild {
+   token:  u64,
+   label:  String,
+   danger: bool,
+   icon:   Option<String>,
+}
+
+/// `menus` submenus' children by submenu token.
+static SURFACE_SUBMENUS: LazyLock<Mutex<ClickTable<Vec<SurfaceChild>>>> =
    LazyLock::new(|| {
       Mutex::new(ClickTable {
          order: VecDeque::new(),
@@ -1878,7 +1995,14 @@ fn surface_submenu_item(
    let children = row
       .children
       .iter()
-      .map(|(token, label)| (*token, label.clone(), row.danger))
+      .map(|child| {
+         SurfaceChild {
+            token:  child.token,
+            label:  child.label.clone(),
+            danger: row.danger,
+            icon:   child.icon.clone(),
+         }
+      })
       .collect();
    let token = SURFACE_SUBMENUS
       .lock()
@@ -1895,7 +2019,13 @@ fn surface_submenu_item(
       syms,
       item,
       submenu.props,
-      &token_meta(row.token, &row.label, row.danger),
+      &token_meta(&TokenRow {
+         token:  row.token,
+         label:  &row.label,
+         danger: row.danger,
+         icon:   row.icon.as_deref(),
+         child:  false,
+      }),
    ))
 }
 
@@ -1931,8 +2061,15 @@ unsafe extern "C" fn build_surface_submenu(
       else {
          return;
       };
-      for (press, label, danger) in &children {
-         if let Some(mut item) = token_item(syms, *press, label, *danger) {
+      for child in &children {
+         let row = TokenRow {
+            token:  child.token,
+            label:  &child.label,
+            danger: child.danger,
+            icon:   child.icon.as_deref(),
+            child:  true,
+         };
+         if let Some(mut item) = token_item(syms, &row) {
             // SAFETY: `out` is the empty `Vec<MenuItem>` written above, grown
             // by Discord's own push.
             unsafe { (syms.vec_push)(out, &raw mut item) };
@@ -2338,19 +2475,15 @@ fn press_item(
 ) -> bool {
    type CallFn = unsafe extern "C" fn(*const u8, *const u8, *mut c_void, *mut c_void);
 
-   let (Some(id_at), Ok(len)) = (syms.id_offset, u8::try_from(id.len())) else {
-      return false;
-   };
    let at = &syms.layout;
-   // SAFETY: `vec` is the `Vec<MenuItem>` the builder just returned, items
-   // `at.size` bytes apart.
-   let items = unsafe { std::slice::from_raw_parts((*vec).ptr.cast::<u8>(), (*vec).len * at.size) };
-   let Some(item) = items.chunks_exact(at.size).find(|item| {
-      item.get(id_at) == Some(&len)
-         && item.get(id_at + 1..id_at + 1 + id.len()) == Some(id.as_bytes())
-   }) else {
+   let Some(index) = item_index(syms, vec, id) else {
       log::warn!("double click: the menu has no {id:?}");
       return false;
+   };
+   // SAFETY: `vec` is the `Vec<MenuItem>` the builder just returned, items
+   // `at.size` bytes apart, and `index` is one of them.
+   let item = unsafe {
+      std::slice::from_raw_parts((*vec).ptr.cast::<u8>().add(index * at.size), at.size)
    };
    let word = |offset: usize| {
       item.get(offset..offset + 8).map_or(0, |bytes| {

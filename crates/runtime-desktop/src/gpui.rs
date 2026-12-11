@@ -10,7 +10,10 @@
 
 use std::{
    cell::Cell,
-   collections::HashSet,
+   collections::{
+      HashMap,
+      HashSet,
+   },
    ffi::c_void,
    mem::MaybeUninit,
    ptr,
@@ -2099,6 +2102,8 @@ pub struct Piece {
    pub text:  String,
    pub color: Option<u32>,
    pub icons: Vec<Icon>,
+   /// The pressable wasm decorator that drew it and the item it drew on.
+   pub press: Option<(u64, u64)>,
 }
 
 /// An icon a plugin rendered: asset paths from [`crate::icons::register`], one
@@ -2544,6 +2549,15 @@ fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Opti
    let icon_size = zoomed(size);
    let mut row = b.h_row_gap(zoomed(4.0), false);
    for piece in pieces {
+      if let Some(press) = piece.press {
+         let mut inner = inline_row_weighted(b, std::slice::from_ref(&Piece {
+            press: None,
+            ..piece.clone()
+         }), font_px, weight);
+         pressable_piece(&mut inner, press);
+         row = b.push_div(row, inner);
+         continue;
+      }
       let hsla = piece.color.map_or_else(accessory_muted, argb_to_hsla);
       if let Some(svg) = SVG.get().filter(|_| !piece.icons.is_empty()) {
          let mut icons = b.h_row_gap(zoomed(2.0), false);
@@ -2581,6 +2595,94 @@ fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Opti
       }
    }
    row
+}
+
+/// The pressable pieces' `(decorator, item)` by the index their listeners
+/// carry, so a press finds them again without GPUI owning any data. Rows draw
+/// every frame, so a pair already listed keeps its index. Indices are never
+/// handed out twice, so a listener left from before the table started over
+/// finds nothing rather than another channel.
+static PRESSABLE: LazyLock<Mutex<PressTable>> = LazyLock::new(|| Mutex::new(PressTable::default()));
+
+#[derive(Default)]
+struct PressTable {
+   next:  usize,
+   pairs: HashMap<usize, (u64, u64)>,
+   index: HashMap<(u64, u64), usize>,
+}
+
+/// A press on a pressable decoration piece, see [`element_press`].
+static PIECE_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(piece_press as *const c_void);
+
+/// Makes `div` send a press to `press`'s decorator, under a pointing hand.
+/// The press stops there, so the row under it does not open the channel.
+fn pressable_piece(div: &mut RawDiv, press: (u64, u64)) {
+   /// Pairs kept before the table starts over; old rows redraw within a
+   /// frame and list theirs again.
+   const MOST: usize = 4096;
+   if !crate::modal::can_listen() {
+      return;
+   }
+   let at = {
+      let mut table = PRESSABLE.lock().unwrap_or_else(PoisonError::into_inner);
+      if let Some(&at) = table.index.get(&press) {
+         at
+      } else {
+         if table.pairs.len() >= MOST {
+            table.pairs.clear();
+            table.index.clear();
+         }
+         let at = table.next;
+         table.next = table.next.wrapping_add(1) & (usize::MAX >> 1);
+         table.pairs.insert(at, press);
+         table.index.insert(press, at);
+         at
+      }
+   };
+   if crate::modal::listen_mouse_down(div, (at + 1) as *mut u8, &PIECE_PRESS_VTBL) {
+      pointing(div);
+   }
+}
+
+/// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
+unsafe fn piece_press(
+   data: *const u8,
+   _event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   static WORKER: OnceLock<std::sync::mpsc::Sender<(u64, u64)>> = OnceLock::new();
+   let _ = std::panic::catch_unwind(|| {
+      if phase != crate::modal::PHASE_BUBBLE || !crate::modal::hovered(hitbox, window) {
+         return;
+      }
+      let at = (data as usize).wrapping_sub(1);
+      let Some(press) = PRESSABLE
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .pairs
+         .get(&at)
+         .copied()
+      else {
+         return;
+      };
+      // SAFETY: GPUI hands mouse listeners the live `&mut App`.
+      unsafe { crate::modal::stop_propagation(app) };
+      let worker = WORKER.get_or_init(|| {
+         let (tx, rx) = std::sync::mpsc::channel::<(u64, u64)>();
+         let _ = std::thread::Builder::new()
+            .name("sunbird-decoration-press".to_owned())
+            .spawn(move || {
+               while let Ok((decorator, item)) = rx.recv() {
+                  phoenix_runtime::wasm_decoration_pressed(decorator, item);
+               }
+            });
+         tx
+      });
+      let _ = worker.send(press);
+   });
 }
 
 thread_local! {

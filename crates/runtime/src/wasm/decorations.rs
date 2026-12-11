@@ -22,7 +22,10 @@ use crate::{
    WasmDecorator,
    wasm::{
       Guest,
-      bindings::sunbird::plugin::ui,
+      bindings::{
+         exports::sunbird::plugin::ui_handler::Event as UiEvent,
+         sunbird::plugin::ui,
+      },
       lock,
       session::Session,
    },
@@ -32,6 +35,8 @@ struct Registration {
    decorator: WasmDecorator,
    session:   Weak<Session>,
    tag:       u32,
+   /// Set through `decorator.set-pressable`.
+   pressable: bool,
 }
 
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
@@ -111,6 +116,7 @@ impl Guest {
          decorator: decorator.clone(),
          session: self.session.clone(),
          tag,
+         pressable: false,
       });
       if let Some(platform) = crate::platform() {
          platform.decorator_added(&decorator);
@@ -126,6 +132,35 @@ impl ui::HostDecorator for Guest {
       {
          platform.redecorate(&decorator.0, id);
       }
+   }
+
+   fn set_pressable(
+      &mut self,
+      decorator: Resource<Decorator>,
+      on: bool,
+   ) -> Result<(), ui::UiError> {
+      let decorator = self
+         .table
+         .get(&decorator)
+         .map_err(|_| ui::UiError::Failed)?
+         .0
+         .clone();
+      if on
+         && !(matches!(decorator.decoration, Decoration::ChannelStart | Decoration::ChannelEnd)
+            && crate::platform().is_some_and(|platform| {
+               platform.pressable_decorations(decorator.decoration)
+            }))
+      {
+         return Err(ui::UiError::NotOnThisPlatform);
+      }
+      let changed = lock(&REGISTRATIONS)
+         .iter_mut()
+         .find(|registration| registration.decorator.id == decorator.id)
+         .is_some_and(|registration| std::mem::replace(&mut registration.pressable, on) != on);
+      if changed && let Some(platform) = crate::platform() {
+         platform.redecorate(&decorator, None);
+      }
+      Ok(())
    }
 
    fn drop(&mut self, decorator: Resource<Decorator>) -> wasmtime::Result<()> {
@@ -164,7 +199,7 @@ pub fn render(decoration: Decoration, id: u64) -> Vec<Rendered> {
 /// decorators, so the lock goes before calling them.
 #[must_use]
 pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
-   let (session, tag, priority) = lock(&REGISTRATIONS)
+   let (session, tag, priority, pressable) = lock(&REGISTRATIONS)
       .iter()
       .find(|registration| registration.decorator.id == decorator)
       .map(|registration| {
@@ -172,6 +207,7 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
             registration.session.clone(),
             registration.tag,
             registration.decorator.priority,
+            registration.pressable,
          )
       })?;
    let rendered = session.upgrade()?.blocking(async |accessor, exports| {
@@ -196,7 +232,30 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
       priority,
       pieces,
       tint: rendered.tint,
+      press: pressable.then_some(decorator),
    })
+}
+
+/// Sends `press` to the tag of pressable `decorator`, with the item `id` it
+/// drew on as the place's channel. Call it off Discord's UI thread.
+pub fn press(decorator: u64, id: u64) {
+   let Some((session, tag)) = lock(&REGISTRATIONS)
+      .iter()
+      .find(|registration| registration.decorator.id == decorator && registration.pressable)
+      .and_then(|registration| Some((registration.session.upgrade()?, registration.tag)))
+   else {
+      return;
+   };
+   let mut place = crate::wasm::imports::place_here();
+   place.channel = Some(id);
+   session.run(Box::new(move |accessor, exports| {
+      Box::pin(async move {
+         match exports.ui.as_ref() {
+            Some(handler) => handler.call_on_event(accessor, tag, UiEvent::Press, place).await,
+            None => Ok(()),
+         }
+      })
+   }));
 }
 
 impl From<ui::Glyph> for Glyph {

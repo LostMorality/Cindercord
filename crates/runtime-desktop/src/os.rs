@@ -53,6 +53,12 @@ pub trait DesktopOs {
    /// Whether the primary mouse button is down right now, where the OS says.
    fn primary_held() -> Option<bool>;
 
+   /// Whether `shortcut`'s key (a GPUI key name) and every modifier it
+   /// requires are down right now, where the OS says.
+   fn shortcut_held(_shortcut: &phoenix_runtime::ShortcutSpec) -> Option<bool> {
+      None
+   }
+
    /// Called on the UI thread before a double click reaches plugins.
    fn tap_modifiers() -> phoenix_runtime::TapModifiers;
 
@@ -181,6 +187,23 @@ mod windows {
          Some(state < 0)
       }
 
+      /// `GetAsyncKeyState`, which sees a release wherever focus went.
+      fn shortcut_held(shortcut: &phoenix_runtime::ShortcutSpec) -> Option<bool> {
+         let key = virtual_key(&shortcut.key)?;
+         let down = |key: i32| {
+            // SAFETY: no preconditions.
+            unsafe { GetAsyncKeyState(key) < 0 }
+         };
+         // A digit shortcut also fires from the number pad.
+         let numpad = (0x30..=0x39).contains(&key) && down(key - 0x30 + 0x60);
+         Some(
+            (down(key) || numpad)
+               && (!shortcut.ctrl || down(0x11))
+               && (!shortcut.shift || down(0x10))
+               && (!shortcut.alt || down(0x12)),
+         )
+      }
+
       fn hung() -> bool {
          let mut found = (std::process::id(), false);
          // SAFETY: `hung_window` reads and writes `found` only during this
@@ -188,6 +211,42 @@ mod windows {
          unsafe { EnumWindows(hung_window, (&raw mut found).addr().cast_signed()) };
          found.1
       }
+   }
+
+   /// The virtual key of GPUI key name `key`, for the keys shortcuts take.
+   fn virtual_key(key: &str) -> Option<i32> {
+      let bytes = key.as_bytes();
+      if let [byte] = bytes {
+         return match byte {
+            b'a'..=b'z' => Some(i32::from(byte.to_ascii_uppercase())),
+            b'A'..=b'Z' | b'0'..=b'9' => Some(i32::from(*byte)),
+            _ => None,
+         };
+      }
+      if let Some(number) = key.strip_prefix('f')
+         && let Ok(number) = number.parse::<i32>()
+         && (1..=24).contains(&number)
+      {
+         return Some(0x6F + number);
+      }
+      Some(match key {
+         "backspace" => 0x08,
+         "tab" => 0x09,
+         "enter" => 0x0D,
+         "escape" => 0x1B,
+         "space" => 0x20,
+         "pageup" => 0x21,
+         "pagedown" => 0x22,
+         "end" => 0x23,
+         "home" => 0x24,
+         "left" => 0x25,
+         "up" => 0x26,
+         "right" => 0x27,
+         "down" => 0x28,
+         "insert" => 0x2D,
+         "delete" => 0x2E,
+         _ => return None,
+      })
    }
 
    /// Sets the flag in `lparam`'s `(pid, hung)` when `hwnd` is one of that

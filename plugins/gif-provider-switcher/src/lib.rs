@@ -30,6 +30,10 @@ use sunbird::plugin::{
       write,
    },
    storage,
+   tweaks::{
+      Held,
+      take,
+   },
    types::{
       Place,
       Platform,
@@ -44,7 +48,10 @@ use sunbird::plugin::{
       mount,
    },
 };
-use sunbird_sdk::Slot;
+use sunbird_sdk::{
+   Slot,
+   Tweak,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
 enum Provider {
@@ -85,6 +92,17 @@ impl Provider {
          write(Level::Warn, &format!("gif provider: not saved: {err:?}"));
       }
       redraw(self);
+      label(self);
+   }
+
+   /// The tweak that names this provider in the search box, Klipy's own line
+   /// needing none.
+   const fn label(self) -> Option<Tweak> {
+      match self {
+         Self::Tenor => Some(Tweak::GifSearchTenor),
+         Self::Giphy => Some(Tweak::GifSearchGiphy),
+         Self::Klipy => None,
+      }
    }
 }
 
@@ -181,6 +199,8 @@ struct Menu {
 }
 
 thread_local! {
+   /// The provider the search box names and the hold doing it.
+   static LABEL: RefCell<Option<(Provider, Option<Held>)>> = const { RefCell::new(None) };
    static INTERCEPTORS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
    static MENU: RefCell<Option<Menu>> = const { RefCell::new(None) };
 }
@@ -202,6 +222,32 @@ fn toggle(current: Provider, provider: Provider) -> Component {
       label: provider.name().to_owned(),
       on:    current == provider,
    })
+}
+
+/// Renames the picker's "Search Klipy" line after `provider`, like the
+/// original's placeholder. Builds without the line's hook keep Klipy's name.
+fn label(provider: Provider) {
+   if !matches!(running_on(), Platform::Windows | Platform::Linux | Platform::Macos) {
+      return;
+   }
+   LABEL.with_borrow_mut(|held| {
+      if held.as_ref().is_some_and(|(shown, _)| *shown == provider) {
+         return;
+      }
+      // The old hold goes first, so the new one is the only one left.
+      *held = None;
+      let hold = provider.label().and_then(|tweak| {
+         take(tweak.name())
+            .map_err(|err| {
+               write(
+                  Level::Info,
+                  &format!("the GIF search box keeps saying Klipy: {}", err.name()),
+               );
+            })
+            .ok()
+      });
+      *held = Some((provider, hold));
+   });
 }
 
 fn redraw(current: Provider) {
@@ -661,6 +707,7 @@ impl Plugin for GifProviderSwitcher {
          Platform::Windows | Platform::Linux | Platform::Macos
       ) {
          let current = Provider::current();
+         label(current);
          let node = Node::create(Hook::Menu.into(), &menu_button())?;
          // The picker draws these as the button's dropdown.
          let mut rows = Vec::new();

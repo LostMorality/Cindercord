@@ -60,6 +60,14 @@ struct Leading {
 thread_local! {
    static LEADING: std::cell::Cell<Option<Leading>> = const { std::cell::Cell::new(None) };
 }
+/// Set once the row's label call is hooked, so decorations draw in rows.
+static HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether channel rows draw decorations on this build.
+pub fn hooked() -> bool {
+   HOOKED.load(Ordering::Acquire)
+}
+
 /// The row's frame slots for targeted redraw and animated typing dots.
 static ARGS: OnceLock<channel::RenderArgs> = OnceLock::new();
 
@@ -154,7 +162,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    // sets the fourth argument register, which the three-argument setter does
    // not read.
    match unsafe { image.hook_call(row.site, &frame, label_detour as *const () as usize) } {
-      Ok(_) => log::info!("desktop channels: hooked the channel name @ {:#x}", row.site),
+      Ok(_) => {
+         HOOKED.store(true, Ordering::Release);
+         log::info!("desktop channels: hooked the channel name @ {:#x}", row.site);
+      },
       Err(err) => log::warn!("desktop channels: channel name hook failed: {err}"),
    }
    match row.start {
@@ -351,12 +362,14 @@ fn pieces_for(channel_id: u64) -> Option<Pieces> {
       .iter()
       .filter(|item| !item.text.is_empty() || !item.icons.is_empty())
    {
+      let mut piece = item.piece();
+      piece.press = item.press.map(|decorator| (decorator, channel_id));
       match item.side {
          Side::Leading => &mut pieces.leading,
          Side::Start => &mut pieces.start,
          Side::End => &mut pieces.end,
       }
-      .push(item.piece());
+      .push(piece);
    }
    let drawn = !pieces.leading.is_empty() || !pieces.start.is_empty() || !pieces.end.is_empty();
    drawn.then_some(pieces)
@@ -400,6 +413,7 @@ mod arm64 {
             // SAFETY: `orig` runs the setter through an sret thunk with
             // `LabelFn`'s ABI.
             let _ = ORIG_SETTER.set(unsafe { std::mem::transmute::<usize, LabelFn>(orig) });
+            super::HOOKED.store(true, std::sync::atomic::Ordering::Release);
             log::info!(
                "desktop channels: hooked the label setter {:#x} for the call @ {:#x}",
                row.setter,

@@ -309,6 +309,30 @@ fn shifted_args(ix: &Index<'_>, thunk: &Func<'_>) -> Option<usize> {
    (shifted.len() == high - low + 1).then_some(high + 1 - sret)
 }
 
+/// The render that draws the open profile popout, `fn(sret: *mut
+/// Option<AnyElement>, this, cx: &mut Context<_>, captures)`, its window
+/// behind `captures`.
+///
+/// From 2383 the overlay list draws every overlay but a profile, and this other
+/// caller of [`overlay_draw`] draws the profile popout, above the list and so
+/// above modals drawn there.
+pub fn profile_layer(ix: &Index<'_>) -> Found<usize> {
+   /// `sret` and three arguments, all in registers.
+   const ARGS: usize = 4;
+   let draw = overlay_draw(ix)?;
+   let dialogs = ix.text(b"overlay-dialog");
+   let layer = draw
+      .callers()
+      .filter(|caller| !caller.loads().iter().any(|target| dialogs.contains(target)))
+      .one("profile overlay render")?;
+   if let Some(args) = stack_arity(ix, &layer)
+      && args > ARGS
+   {
+      return Err(format!("profile overlay render takes {args} arguments"));
+   }
+   Ok(layer.start)
+}
+
 /// The one loader of `nav-overlay-popout-layer`, which draws an overlay and its
 /// `backdrop`.
 fn overlay_draw<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {

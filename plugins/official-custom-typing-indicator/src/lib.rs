@@ -4,9 +4,9 @@
 //! Discord only keeps the style when the save says it comes from the phone
 //! app, so the save swaps the request headers for the Android app's through
 //! the `presence` surface's `set-super-properties`, and puts them back after.
-//! Drawing other people's styles in the typing line needs a typing-line hook
-//! this host doesn't have, so `showOthers` only takes effect where Discord
-//! draws them itself.
+//! Discord's typing bar draws other people's styles itself; with `showOthers`
+//! off the plugin holds the host's `plain-typing-dots` tweak, which makes the
+//! bar draw the plain dots and "is typing" for everyone.
 
 use std::cell::{
    Cell,
@@ -30,6 +30,10 @@ use sunbird::plugin::{
    },
    host::now,
    json::Value,
+   log::{
+      Level,
+      write,
+   },
    settings::{
       Kind,
       Spec,
@@ -37,6 +41,10 @@ use sunbird::plugin::{
       define,
    },
    surfaces::call,
+   tweaks::{
+      Held,
+      take,
+   },
    types::Place,
    ui::{
       Align,
@@ -62,6 +70,7 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    PresenceOp,
    Surface,
+   Tweak,
 };
 
 const PRESENCE_OP: u32 = 3;
@@ -117,8 +126,31 @@ struct Options {
                      everywhere, also where Discord draws styles itself.",
       default = true
    )]
-   #[allow(dead_code, reason = "Discord reads it where it draws styles; nothing here draws them")]
    show_others: bool,
+}
+
+thread_local! {
+   static PLAIN: RefCell<Option<Held>> = const { RefCell::new(None) };
+}
+
+/// Holds the plain dots tweak while `show_others` is off, logging why when it
+/// is missing.
+fn sync_plain(show_others: bool) {
+   let held = if show_others {
+      None
+   } else {
+      take(Tweak::PlainTypingDots.name())
+         .inspect_err(|err| {
+            write(
+               Level::Warn,
+               &format!("Typing styles still show here: {}", err.name()),
+            );
+         })
+         .ok()
+   };
+   // The new hold is counted before the old one is dropped, so the patch
+   // stays in while `show_others` stays off.
+   PLAIN.with_borrow_mut(|plain| *plain = held);
 }
 
 fn define_settings() {
@@ -657,7 +689,7 @@ struct OfficialCustomTypingIndicator;
    settings: Options,
    grants: [discord_write, gateway_send, surfaces],
    description: "Discord's own Nitro Custom Typing Indicator, now on desktop (Desktop)",
-   version: "1.0.0",
+   version: "1.1.0",
    author: "Cindercord",
 )]
 impl Plugin for OfficialCustomTypingIndicator {
@@ -668,10 +700,13 @@ impl Plugin for OfficialCustomTypingIndicator {
       let frames = intercept(TAG_FRAME, PRESENCE_OP)
          .map_err(|err| format!("can't reach the request headers: {err:?}"))?;
       STATE.with_borrow_mut(|state| state.frames = Some(frames));
+      sync_plain(Options::load().show_others);
       Ok(())
    }
 
-   async fn setting_changed(_key: OptionsKey, _options: Options) {}
+   async fn setting_changed(_key: OptionsKey, options: Options) {
+      sync_plain(options.show_others);
+   }
 
    async fn setting_pressed(key: String) {
       if key == EDIT_KEY

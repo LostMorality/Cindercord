@@ -131,13 +131,71 @@ fn worker() -> &'static mpsc::Sender<Shortcut> {
                   .filter(|(_, held)| held == &shortcut)
                   .map(|(id, _)| *id)
                   .collect::<Vec<_>>();
-               for id in ids {
+               for &id in &ids {
                   phoenix_runtime::wasm_button_pressed(id);
+               }
+               if !ids.is_empty() {
+                  watch_release(shortcut);
                }
             }
          });
       tx
    })
+}
+
+/// Shortcuts whose release a watcher waits for.
+static WATCHED: Mutex<Vec<Shortcut>> = Mutex::new(Vec::new());
+
+/// Sends `dismissed` to the wasm shortcuts holding `shortcut` once its key or
+/// a modifier it requires is let go, where the OS can tell. One watcher runs
+/// per shortcut, polling the key state off Discord's threads, and gives up
+/// after [`LONGEST`] so a key the OS never reports released cannot keep it.
+fn watch_release(shortcut: Shortcut) {
+   use crate::os::{
+      DesktopOs,
+      Os,
+   };
+   const POLL: std::time::Duration = std::time::Duration::from_millis(40);
+   const LONGEST: std::time::Duration = std::time::Duration::from_secs(600);
+   if Os::shortcut_held(&shortcut).is_none() {
+      return;
+   }
+   {
+      let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+      if watched.contains(&shortcut) {
+         return;
+      }
+      watched.push(shortcut.clone());
+   }
+   let watching = shortcut.clone();
+   let spawned = std::thread::Builder::new()
+      .name("sunbird-shortcut-release".to_owned())
+      .spawn(move || {
+         let start = std::time::Instant::now();
+         while Os::shortcut_held(&watching) == Some(true) && start.elapsed() < LONGEST {
+            std::thread::sleep(POLL);
+         }
+         WATCHED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|held| held != &watching);
+         let ids = WASM
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, held)| held == &watching)
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+         for id in ids {
+            phoenix_runtime::wasm_shortcut_released(id);
+         }
+      });
+   if spawned.is_err() {
+      WATCHED
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .retain(|held| held != &shortcut);
+   }
 }
 
 /// Linux GPUI reads keys from libwayland-client and libxcb, both shared

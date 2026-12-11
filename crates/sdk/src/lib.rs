@@ -193,6 +193,12 @@ names! {
       /// The noise suppression popout's Krisp switch turns noise suppression off in place of
       /// falling back to Standard. x86-64 desktop.
       AltKrisp = "alt-krisp",
+      /// The GIF picker's "Search Klipy" line names Tenor, in the user's language. The newest
+      /// hold of the two wins. x86-64 desktop.
+      GifSearchTenor = "gif-search-tenor",
+      /// The GIF picker's "Search Klipy" line names Giphy, in the user's language. x86-64
+      /// desktop.
+      GifSearchGiphy = "gif-search-giphy",
       /// Pinning and unpinning a message skip Discord's confirm dialog. Desktop; not found in this
       /// build until its patch lands.
       BypassPinPrompt = "bypass-pin-prompt",
@@ -283,6 +289,9 @@ names! {
       /// Discord no longer opens Quests when it starts. Desktop; not found in this build until its
       /// patch lands.
       NoQuestsOnStartup = "no-quests-on-startup",
+      /// The typing bar shows the plain dots, not the typer's custom typing style. Desktop; not
+      /// found in this build until its patch lands.
+      PlainTypingDots = "plain-typing-dots",
       /// Settings opens without its slide-in animation and delay. Desktop; not found in this
       /// build until its patch lands.
       NoSettingsAnimation = "no-settings-animation",
@@ -417,11 +426,11 @@ names! {
 names! {
    /// `menus` event kinds for `surfaces::listen`.
    MenusKind {
-      /// Filter: payload `{target, context}  (options: {target})`, answer `[{id, label, danger?, children?: [{id, label}]}]`.
+      /// Filter: payload `{target, context}  (options: {target})`, answer `[{id, label, danger?, icon?, children?: [{id, label, icon?}]}]`; `icon` is a Mana icon name like `ReactionPlus`, a top-level row without one shows the plugin puzzle piece.
       Rows = "rows",
       /// Event: payload `{target, id, child?, context}`.
       Pressed = "pressed",
-      /// Filter: payload `{url}` for a web link Discord is about to open, answer `{url}` with an app link to open instead (options: `null`).
+      /// Filter: payload `{url}` for a web link Discord is about to open, answer `{url}` with an app link to open instead, or `{resolve: true}` for a shortlink the host follows redirects of and asks about again (options: `null`).
       OpenLink = "open-link",
    }
 }

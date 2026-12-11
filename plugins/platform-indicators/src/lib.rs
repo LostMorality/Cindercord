@@ -82,7 +82,7 @@ struct Options {
    #[setting(
       key = "profileBadges",
       title = "Profile badges",
-      description = "As badges on profiles, where this client can't draw next to the name",
+      description = "Next to the name as profile badges; off shows them under the card",
       default = true
    )]
    profile_badges:  bool,
@@ -314,7 +314,10 @@ fn nickname_icons(payload: &str) -> Option<String> {
       }
       state.profiled.insert(user);
    });
-   if !Options::load().profiles {
+   let options = Options::load();
+   // The badges stand next to the name; the row under the card only stands in
+   // for them while they are off.
+   if !options.profiles || options.profile_badges {
       return None;
    }
    let bot = STATE.with_borrow(|state| state.bots.contains(&user));
@@ -683,8 +686,8 @@ impl Plugin for PlatformIndicators {
          }),
       });
       RESPONSES.set(vec![profile]);
-      // Next to the name on profiles, like the original; without the surface
-      // the profile badges stand in.
+      // Under the profile card while the profile badges, next to the name,
+      // are off.
       let listener = listen(
          Hook::Profile.into(),
          Surface::Profile.name(),
@@ -867,7 +870,7 @@ impl Plugin for PlatformIndicators {
          return None;
       }
       let options = Options::load();
-      if !options.profiles || !options.profile_badges || STATE.with_borrow(|state| state.profile.is_some()) {
+      if !options.profiles || !options.profile_badges {
          return None;
       }
       let text = body.text()?;
@@ -940,8 +943,7 @@ impl Plugin for PlatformIndicators {
             update();
             refresh_profile(None);
          },
-         OptionsKey::Profiles => refresh_profile(None),
-         _ => {},
+         OptionsKey::Profiles | OptionsKey::ProfileBadges => refresh_profile(None),
       }
    }
 }

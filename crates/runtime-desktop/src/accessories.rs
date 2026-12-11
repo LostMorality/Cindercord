@@ -119,6 +119,9 @@ pub struct RenderedAccessory {
    /// `text` as Discord markup with the names it shows, drawn in its place
    /// under a message.
    pub markup:     Option<Arc<crate::markup::Prepared>>,
+   /// The wasm decorator that drew it, when a press on it reaches that
+   /// decorator.
+   pub press:      Option<u64>,
 }
 
 /// Where a channel decoration draws in its row.
@@ -147,6 +150,7 @@ impl RenderedAccessory {
          side,
          header: false,
          markup: None,
+         press: rendered.press,
       }
    }
 
@@ -180,6 +184,7 @@ impl RenderedAccessory {
          text:  piece.text.clone(),
          color: piece.color,
          icons: piece.icons.iter().take(8).filter_map(icon_of).collect(),
+         press: None,
       }
    }
 
@@ -188,6 +193,7 @@ impl RenderedAccessory {
          text:  self.text.clone(),
          color: self.color,
          icons: self.icons.clone(),
+         press: None,
       }
    }
 }

@@ -650,6 +650,36 @@ static ORIG_SETTINGS_LAYER: OnceLock<SettingsLayerFn> = OnceLock::new();
 /// last frame otherwise), so deciding this per frame made the modal flash
 /// between the two.
 static IN_SETTINGS: AtomicBool = AtomicBool::new(false);
+/// The profile popout's render, `fn(sret: *mut Option<AnyElement>, this, cx,
+/// captures) -> sret`, from [`modal::profile_layer`].
+type ProfileLayerFn = unsafe extern "C" fn(
+   *mut RawAnyElement,
+   *mut c_void,
+   *mut c_void,
+   *mut c_void,
+) -> *mut RawAnyElement;
+static ORIG_PROFILE_LAYER: OnceLock<ProfileLayerFn> = OnceLock::new();
+/// Whether the open modal is drawn over the profile popout, which Discord draws
+/// above the workspace's overlays. Set by the popout's render while both are
+/// open, cleared when it renders without a popout or the modal closes.
+static IN_PROFILE: AtomicBool = AtomicBool::new(false);
+/// Workspace overlay renders since the popout last drew the modal. The popout
+/// render may stop running once no popout is open, so after
+/// [`PROFILE_MISSES`] of them the workspace draws the modal again.
+static PROFILE_MISSED: AtomicUsize = AtomicUsize::new(0);
+const PROFILE_MISSES: usize = 3;
+/// Where `captures` holds the popout render's `&mut Window`: what it passes
+/// `overlay_draw` as the window (2383+ Windows builds). Only trusted while it
+/// matches the window the workspace overlays last drew in.
+const PROFILE_WINDOW_AT: usize = 0x20;
+/// The window and `App` `Workspace::render_overlays` last ran with.
+static LAST_WINDOW: AtomicUsize = AtomicUsize::new(0);
+static LAST_APP: AtomicUsize = AtomicUsize::new(0);
+/// Logged once: the popout render's window or app did not match.
+static PROFILE_MISMATCH: AtomicBool = AtomicBool::new(false);
+/// When a profile popout that can take the modal last rendered, like
+/// [`SETTINGS_AT`].
+static PROFILE_AT: AtomicU64 = AtomicU64::new(0);
 /// When Settings last rendered, in ms since [`gpui::now_ms`]'s start.
 static SETTINGS_AT: AtomicU64 = AtomicU64::new(0);
 /// Settings this recently rendered may still be open: the press that opens a
@@ -1515,6 +1545,11 @@ pub unsafe fn stop_propagation(app: *mut u8) -> bool {
    true
 }
 
+/// Whether [`listen_mouse_down`] can add listeners on this build.
+pub fn can_listen() -> bool {
+   DISMISS_SYM.get().is_some()
+}
+
 /// `div`'s `Box<Interactivity>`, once the dismiss locators found where it is.
 pub fn interactivity(div: &mut RawDiv) -> Option<*mut u8> {
    let sym = DISMISS_SYM.get()?;
@@ -2355,6 +2390,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    };
    let _ = ORIG_OVERLAY_RENDER.set(orig);
    install_settings_layer(image, ix);
+   install_profile_layer(image, ix);
    install_transitions(ix);
    crate::notices::enable(ANIMATION_FRAME.get().is_some());
    log::info!(
@@ -2388,6 +2424,34 @@ fn install_settings_layer(image: &Image<'static>, ix: &LazyIndex<'_>) {
    } {
       let _ = ORIG_SETTINGS_LAYER.set(orig);
       log::info!("desktop modal: hooked Settings layer @ {func:#x}");
+   }
+}
+
+/// Hooks the profile popout's render, so modals opened from a profile popout
+/// (its plugin buttons) draw above it instead of under it.
+fn install_profile_layer(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let located = crate::located::get("modal::profile_layer", || {
+      phoenix_sigs::locate::modal::profile_layer(ix)
+   });
+   let func = match located {
+      Ok(func) => func,
+      Err(err) => {
+         log::warn!("desktop modal: {err}, modals stay under the profile popout");
+         return;
+      },
+   };
+   // SAFETY: from `prepare`, before Discord's threads run; the detour has the
+   // popout render's sret signature with its three arguments.
+   if let Some(orig) = unsafe {
+      crate::hook_sret::<ProfileLayerFn>(
+         image,
+         func,
+         profile_layer_detour as *const () as usize,
+         "desktop modal: profile popout hook failed",
+      )
+   } {
+      let _ = ORIG_PROFILE_LAYER.set(orig);
+      log::info!("desktop modal: hooked the profile popout render @ {func:#x}");
    }
 }
 
@@ -2775,6 +2839,8 @@ unsafe extern "C" fn overlay_render_detour(
       unsafe { crate::redraw::observe_app(app) };
       app
    };
+   LAST_WINDOW.store(window.expose_provenance(), Ordering::Release);
+   LAST_APP.store(app.expose_provenance(), Ordering::Release);
    #[cfg(any(x86_desktop, target_os = "macos"))]
    // SAFETY: the workspace overlay receives the live Window on GPUI's UI thread.
    unsafe { crate::redraw::capture(crate::redraw::Target::Overlays, window) };
@@ -2842,7 +2908,13 @@ fn push_overlay(sret: *mut RawVecAny, div: RawDiv) {
 /// Whether Settings drew within [`SETTINGS_RECENT_MS`], drawing the overlays
 /// over itself. Redraws once that passes, in case it closed.
 fn settings_drawn_recently() -> bool {
-   let at = SETTINGS_AT.load(Ordering::Acquire);
+   drawn_recently(&SETTINGS_AT)
+}
+
+/// Whether the layer that stamps `at` drew within [`SETTINGS_RECENT_MS`].
+/// Redraws once that passes, in case it closed.
+fn drawn_recently(at: &AtomicU64) -> bool {
+   let at = at.load(Ordering::Acquire);
    if at == 0 || gpui::now_ms().saturating_sub(at) >= SETTINGS_RECENT_MS {
       return false;
    }
@@ -2859,7 +2931,16 @@ fn settings_drawn_recently() -> bool {
 fn push_modal(sret: *mut RawVecAny, window: *mut c_void, cx: *mut c_void) {
    if !MODAL_OPEN.load(Ordering::Acquire) {
       IN_SETTINGS.store(false, Ordering::Release);
+      IN_PROFILE.store(false, Ordering::Release);
       return;
+   }
+   if IN_PROFILE.load(Ordering::Acquire) {
+      if PROFILE_MISSED.fetch_add(1, Ordering::AcqRel) + 1 < PROFILE_MISSES {
+         return;
+      }
+      // ponytail: a popout GPUI only replays (never re-renders) for this many
+      // workspace renders gets the modal drawn in both places.
+      IN_PROFILE.store(false, Ordering::Release);
    }
    // ponytail: closing Settings under an open modal hides the modal until
    // Settings opens again or the modal is replaced; nothing tells this render
@@ -2875,6 +2956,11 @@ fn push_modal(sret: *mut RawVecAny, window: *mut c_void, cx: *mut c_void) {
    if settings_drawn_recently() {
       return;
    }
+   // Likewise while a profile popout that draws the modal over itself was
+   // just on screen: the press that opens a modal from it renders it first.
+   if drawn_recently(&PROFILE_AT) {
+      return;
+   }
 
    let _ = std::panic::catch_unwind(|| {
       // SAFETY: `[cx]` is `*mut App` inside `Context<Workspace>`.
@@ -2885,6 +2971,117 @@ fn push_modal(sret: *mut RawVecAny, window: *mut c_void, cx: *mut c_void) {
          MODAL_RENDERED.store(true, Ordering::Release);
       }
    });
+}
+
+unsafe extern "C" fn profile_layer_detour(
+   sret: *mut RawAnyElement,
+   this: *mut c_void,
+   cx: *mut c_void,
+   captures: *mut c_void,
+) -> *mut RawAnyElement {
+   let Some(orig) = ORIG_PROFILE_LAYER.get().copied() else {
+      return sret;
+   };
+   // SAFETY: Discord's own render first, with its own arguments.
+   let out = unsafe { orig(sret, this, cx, captures) };
+   let _ = std::panic::catch_unwind(|| {
+      // SAFETY: the arguments Discord just rendered the popout with.
+      unsafe { draw_over_profile(sret, cx, captures) };
+   });
+   out
+}
+
+/// Moves the open modal over the profile popout the render left in `sret`,
+/// wrapping both in one full-window layer, like [`settings_layer_detour`].
+///
+/// # Safety
+///
+/// `sret`, `cx` and `captures` are what the popout render was just called
+/// with: an `Option<AnyElement>` (all zero first word when no popout is open),
+/// a `Context` whose first word is the `App`, and the closure state it reads
+/// its window from.
+unsafe fn draw_over_profile(sret: *mut RawAnyElement, cx: *mut c_void, captures: *mut c_void) {
+   let modal = MODAL_OPEN.load(Ordering::Acquire);
+   let drop_modal = || {
+      if IN_PROFILE.swap(false, Ordering::AcqRel) && modal {
+         refresh_overlays();
+      }
+   };
+   // SAFETY: the render wrote all of `sret`; `None` has a zero first word.
+   let shown = !sret.is_null() && unsafe { sret.cast::<usize>().read_unaligned() } != 0;
+   if !shown || cx.is_null() || captures.is_null() {
+      drop_modal();
+      return;
+   }
+   // SAFETY: the render read both words itself before drawing.
+   let (app, window) = unsafe {
+      (
+         cx.cast::<usize>().read_unaligned(),
+         captures
+            .cast::<u8>()
+            .add(PROFILE_WINDOW_AT)
+            .cast::<usize>()
+            .read_unaligned(),
+      )
+   };
+   let last_app = LAST_APP.load(Ordering::Acquire);
+   if app == 0 || app != last_app || window != LAST_WINDOW.load(Ordering::Acquire) {
+      if last_app != 0 && !PROFILE_MISMATCH.swap(true, Ordering::AcqRel) {
+         log::warn!(
+            "desktop modal: the profile popout drew with another window or app, modals stay \
+             under it"
+         );
+      }
+      drop_modal();
+      return;
+   }
+   let window = ptr::with_exposed_provenance_mut::<c_void>(window);
+   let app = ptr::with_exposed_provenance_mut::<c_void>(app);
+   // Registered before any modal opens, so the redraw that opening one asks
+   // for reaches this popout, which the workspace now leaves the modal to.
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   // SAFETY: the window and app of this UI-thread render, checked above.
+   unsafe {
+      crate::redraw::observe_app(app);
+      crate::redraw::capture(crate::redraw::Target::Overlays, window);
+   }
+   // The popout can take the modal: the workspace leaves it to this render.
+   PROFILE_AT.store(gpui::now_ms().max(1), Ordering::Release);
+   if !modal {
+      IN_PROFILE.store(false, Ordering::Release);
+      return;
+   }
+   let scrim = gpui::with_app(app, || {
+      let scrim = build_overlay(window, app);
+      if scrim.is_some() {
+         register_dismiss("sunbird-modal-over-profile", window, app);
+      }
+      scrim
+   });
+   let Some(scrim) = scrim else {
+      return;
+   };
+   let Some(mut over) = gpui::raw_div() else {
+      return;
+   };
+   gpui::style_div(&mut over, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.lengths(&s.at.inset, gpui_px(0.0));
+      s.lengths(&s.at.size, W_FULL);
+   });
+   // SAFETY: takes the popout's `AnyElement` out of `sret`; a replacement is
+   // written back below either way.
+   let mut popout = unsafe { ptr::read(sret) };
+   if !gpui::push_any(&mut over, &mut popout) {
+      // SAFETY: puts the untouched popout back.
+      unsafe { ptr::write(sret, popout) };
+      return;
+   }
+   over = gpui::push_div(over, scrim);
+   gpui::write_any(over, sret);
+   PROFILE_MISSED.store(0, Ordering::Release);
+   IN_PROFILE.store(true, Ordering::Release);
+   MODAL_RENDERED.store(true, Ordering::Release);
 }
 
 unsafe extern "C" fn settings_layer_detour(
@@ -2911,7 +3108,7 @@ unsafe extern "C" fn settings_layer_detour(
    // SAFETY: Discord's own render first, with its own arguments.
    let out = unsafe { orig(sret, layer, window, cx) };
    SETTINGS_AT.store(gpui::now_ms().max(1), Ordering::Release);
-   let modal = MODAL_OPEN.load(Ordering::Acquire);
+   let modal = MODAL_OPEN.load(Ordering::Acquire) && !IN_PROFILE.load(Ordering::Acquire);
    if !modal {
       IN_SETTINGS.store(false, Ordering::Release);
    }
@@ -2988,6 +3185,9 @@ const OVERFLOW_SCROLL: u8 = 3;
 /// this clears that with a few pixels to spare.
 const SLIDER_BUBBLE_ROOM: f32 = 20.0;
 const POSITION_ABSOLUTE: u8 = 1;
+/// Corners of the opaque floor under a modal card on a see-through theme:
+/// rounder than the card's, so none pokes out past it.
+const CARD_FLOOR_RADIUS: f32 = 12.0;
 const DISPLAY_FLEX: u8 = 1;
 const ALIGN_CENTER: u8 = 4;
 const ALIGN_START: u8 = 2;
@@ -4617,6 +4817,8 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       s.solid_background([0.0, 0.0, 0.0, 0.68 * alpha]);
    });
    let mut card = gpui::raw_div()?;
+   // The card's own opacity, which already fades a floor painted on it.
+   let mut card_faded = false;
    // Keep ScaleFade mounted at progress 1.0 once settled so layout does not shift.
    let mut wrapped = match wrap_scale_fade(modal_any, progress, instance_id) {
       Ok(scaled) => {
@@ -4624,15 +4826,27 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          scaled
       },
       Err(raw) => {
+         card_faded = alpha < 1.0;
          gpui::style_div(&mut card, |s| {
             s.set(s.at.display, DISPLAY_FLEX);
-            if alpha < 1.0 {
+            if card_faded {
                s.float(s.at.opacity, alpha);
             }
          });
          raw
       },
    };
+   // A theme whose surfaces are see-through over its backdrop leaves the
+   // modal's card see-through too, with the chat showing through it under a
+   // scrim that only dims it. An opaque floor under the card keeps it solid,
+   // as Settings' floor does; its corners stay inside the card's own.
+   if let Some(floor) = crate::mana_theme::floor_color() {
+      let floor_alpha = if card_faded { floor[3] } else { floor[3] * alpha };
+      gpui::style_div(&mut card, |s| {
+         s.solid_background([floor[0], floor[1], floor[2], floor_alpha]);
+         s.lengths(&s.at.corner_radii, gpui_px(CARD_FLOOR_RADIUS));
+      });
+   }
    if !gpui::push_any(&mut card, &mut wrapped) {
       return None;
    }

@@ -49,8 +49,13 @@ def main [
    ^($target | path join release plugin-pack) --dev ...$tested --out $"($out | path join plugins)/"
       | ignore
 
+   let stand_in = match $nu.os-info.name {
+      windows => "stand_in.dll"
+      macos => "libstand_in.dylib"
+      _ => "libstand_in.so"
+   }
    with-env {
-      SUNBIRD_STAND_IN: ($target | path join release libstand_in.so)
+      SUNBIRD_STAND_IN: ($target | path join release $stand_in)
       SUNBIRD_EVENTS: ($out | path join events)
       SUNBIRD_PLUGINS: ($out | path join plugins)
    } {

@@ -2864,6 +2864,11 @@ pub fn pressed(id: u64) {
    send_mounted(id, None, UiEvent::Press);
 }
 
+/// The key of shortcut `id` was let go after a press.
+pub fn released(id: u64) {
+   send_mounted(id, None, UiEvent::Dismissed);
+}
+
 /// The slots `plugin` has a button in.
 #[must_use]
 pub fn slots(plugin: &str) -> Vec<MountSlot> {

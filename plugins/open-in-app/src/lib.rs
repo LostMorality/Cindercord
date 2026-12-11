@@ -225,6 +225,19 @@ fn telegram(url: &str) -> Option<String> {
    .then(|| format!("tg://resolve?domain={name}"))
 }
 
+/// Whether `url` is a shortlink of an app the settings let through, which
+/// the host follows to where it lands before asking again, as Equicord's
+/// `shortlinkMatch`.
+fn shortlink(url: &str, options: &Options) -> bool {
+   let rules: [(bool, &str); 2] = [
+      (options.spotify, "spotify.link"),
+      (options.steam, "s.team"),
+   ];
+   rules.iter().any(|(on, host)| {
+      *on && segments(url, &[host]).is_some_and(|parts| !parts.is_empty())
+   })
+}
+
 /// The app link for a web link the settings let through.
 fn convert(url: &str, options: &Options) -> Option<AppLink> {
    let rules: [(&'static str, bool, fn(&str) -> Option<String>); 7] = [
@@ -302,7 +315,7 @@ struct OpenInApp;
    settings: Options,
    grants: [apps, surfaces],
    description: "Opens Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat (VRCX) and Telegram links in their apps, from the link's right-click menu, Open in app in the message menu or /openinapp. Clicking a link opens it in its app too",
-   version: "0.4.0",
+   version: "0.5.0",
    author: "Cindercord",
 )]
 impl Plugin for OpenInApp {
@@ -399,7 +412,12 @@ impl Plugin for OpenInApp {
    fn surface_filter(tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
       if tag == 2 {
          let url = Value::parse(&payload)?.get("url")?.text()?;
-         let link = convert(url.trim(), &Options::load())?;
+         let url = url.trim();
+         let options = Options::load();
+         if shortlink(url, &options) {
+            return Some(r#"{"resolve":true}"#.to_owned());
+         }
+         let link = convert(url, &options)?;
          return Some(format!(r#"{{"url":{}}}"#, quote(&link.link)));
       }
       Some(match menu_link(&payload) {
