@@ -2,8 +2,8 @@
 //! `muted-servers-activity-badge` tweak
 //! ([`phoenix_sigs::locate::muted_servers_activity_badge`]).
 //!
-//! The mute test is not located yet, so nothing is installed and taking the
-//! tweak answers `not-found-in-this-build`.
+//! The patch skips the guild mute test that empties a server's media state,
+//! so a muted server's voice, video, stream and event badge still shows.
 
 use phoenix_sigs::locate::muted_servers_activity_badge;
 

@@ -3,8 +3,11 @@
 //! ([`phoenix_sigs::locate::cancel_friend_request`]).
 //!
 //! This client's outgoing request button is a relationship menu trigger, not
-//! a disabled button, so the locator finds nothing to patch and taking the
-//! tweak answers `not-found-in-this-build`; the plugin's menu action cancels.
+//! a disabled button, so there is nothing to patch and taking the tweak
+//! answers `not-found-in-this-build`; the plugin's profile button and user
+//! menu action cancel instead. That shape is logged as expected rather than
+//! as a failed patch, so patch health only flags a build where the button
+//! changed and a patch should be looked for again.
 
 use phoenix_sigs::locate::cancel_friend_request;
 
@@ -14,10 +17,22 @@ static PATCH: PatchHold = PatchHold::new("friend request button");
 
 /// Finds this build's sites, from [`crate::prepare`].
 pub fn install(ix: &crate::located::LazyIndex<'_>) {
-   PATCH.install(crate::located::get(
-      "cancel_friend_request::pending_button",
-      || cancel_friend_request::pending_button(ix),
-   ));
+   let found = crate::located::get("cancel_friend_request::pending_button", || {
+      cancel_friend_request::pending_button(ix)
+   });
+   if found.is_err()
+      && let Ok(trigger) =
+         crate::located::get("cancel_friend_request::relationship_trigger", || {
+            cancel_friend_request::relationship_trigger(ix)
+         })
+   {
+      log::info!(
+         "friend request button: {trigger:#x} is a relationship menu trigger, nothing to patch; \
+          the plugin's profile button cancels instead"
+      );
+      return;
+   }
+   PATCH.install(found);
 }
 
 pub fn acquire() -> bool {

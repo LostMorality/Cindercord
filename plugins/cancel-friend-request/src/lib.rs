@@ -51,8 +51,11 @@ use sunbird_sdk::{
 /// Discord's relationship type for a friend request the user sent.
 const OUTGOING_REQUEST: i64 = 4;
 
-/// The id of the row this plugin adds to a profile's overflow menu.
-const OVERFLOW_ROW: &str = "cancel-friend-request";
+/// The id of the button and overflow row this plugin adds to a profile.
+const CANCEL_ID: &str = "cancel-friend-request";
+
+/// The button's JSON, as the `profile/buttons` filter answers it.
+const PROFILE_BUTTONS: &str = r#"[{"id":"cancel-friend-request","label":"Cancel Friend Request"}]"#;
 
 /// The row's JSON, as the `profile/overflow-rows` filter answers it.
 const OVERFLOW_ROWS: &str =
@@ -65,6 +68,7 @@ enum Hook {
    RelationshipAdd,
    RelationshipUpdate,
    RelationshipRemove,
+   ProfileButtons,
    ProfileRows,
    ProfilePressed,
 }
@@ -81,6 +85,8 @@ thread_local! {
    static SUBSCRIPTIONS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
    static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+   /// The `profile/buttons` listener, taken again to redraw open profiles.
+   static BUTTONS: RefCell<Option<Listener>> = const { RefCell::new(None) };
 }
 
 /// The user a `profile` surface payload is about.
@@ -95,28 +101,81 @@ fn is_outgoing(user: u64) -> bool {
    STATE.with_borrow(|state| state.outgoing.contains(&user))
 }
 
-/// Adds the cancel row to the profile's overflow menu, B4's `profile`
-/// surface, where the host has it. The user context menu action works either
-/// way, so a host without it only logs.
+fn listen_buttons() -> Result<Listener, String> {
+   listen(
+      Hook::ProfileButtons.into(),
+      Surface::Profile.name(),
+      ProfileKind::Buttons.name(),
+      "null",
+   )
+   .map_err(|err| err.name().to_owned())
+}
+
+/// Adds a Cancel Friend Request button under the profile of anyone with an
+/// outgoing request, and the overflow row where the host has that menu. The
+/// user context menu action works either way, so a host without the profile
+/// surface only logs.
 fn listen_profile() {
    let area = Surface::Profile.name();
-   let mut held = Vec::with_capacity(2);
-   for (tag, kind) in [
-      (Hook::ProfileRows, ProfileKind::OverflowRows),
-      (Hook::ProfilePressed, ProfileKind::Pressed),
-   ] {
-      match listen(tag.into(), area, kind.name(), "null") {
-         Ok(listener) => held.push(listener),
-         Err(err) => {
-            write(
-               Level::Info,
-               &format!("Profile overflow row not added here: {}", err.name()),
-            );
-            return;
-         },
-      }
+   let buttons = match listen_buttons() {
+      Ok(listener) => listener,
+      Err(err) => {
+         write(
+            Level::Info,
+            &format!("Profile button not added here: {err}"),
+         );
+         return;
+      },
+   };
+   let pressed = match listen(
+      Hook::ProfilePressed.into(),
+      area,
+      ProfileKind::Pressed.name(),
+      "null",
+   ) {
+      Ok(listener) => listener,
+      Err(err) => {
+         write(
+            Level::Info,
+            &format!("Profile button not added here: {}", err.name()),
+         );
+         return;
+      },
+   };
+   let mut held = vec![pressed];
+   // Optional: the desktop host has no overflow rows yet, and the button
+   // already covers the profile.
+   if let Ok(rows) = listen(
+      Hook::ProfileRows.into(),
+      area,
+      ProfileKind::OverflowRows.name(),
+      "null",
+   ) {
+      held.push(rows);
    }
+   BUTTONS.set(Some(buttons));
    LISTENERS.set(held);
+}
+
+/// Redraws open profiles after the outgoing requests changed: the host keeps
+/// what plugins answered per user until a `buttons` listener comes or goes.
+fn refresh_profiles() {
+   if BUTTONS.with_borrow(Option::is_none) {
+      return;
+   }
+   match listen_buttons() {
+      Ok(fresh) => drop(BUTTONS.replace(Some(fresh))),
+      Err(err) => {
+         write(Level::Warn, &format!("could not redraw profiles: {err}"));
+      },
+   }
+}
+
+/// Changes the outgoing set with `change`, redrawing profiles when it moved.
+fn update_outgoing(change: impl FnOnce(&mut HashSet<u64>) -> bool) {
+   if STATE.with_borrow_mut(|state| change(&mut state.outgoing)) {
+      refresh_profiles();
+   }
 }
 
 fn relationship_user(entry: &Json) -> Option<u64> {
@@ -139,7 +198,11 @@ fn replace_outgoing(list: &Json) {
       .filter(|entry| relationship_type(entry) == Some(OUTGOING_REQUEST))
       .filter_map(relationship_user)
       .collect::<HashSet<_>>();
-   STATE.with_borrow_mut(|state| state.outgoing = outgoing);
+   update_outgoing(|current| {
+      let changed = *current != outgoing;
+      *current = outgoing;
+      changed
+   });
 }
 
 async fn load_relationships() {
@@ -171,11 +234,11 @@ fn apply_relationship(entry: &Json) {
       return;
    };
    let outgoing = relationship_type(entry) == Some(OUTGOING_REQUEST);
-   STATE.with_borrow_mut(|state| {
+   update_outgoing(|current| {
       if outgoing {
-         state.outgoing.insert(user);
+         current.insert(user)
       } else {
-         state.outgoing.remove(&user);
+         current.remove(&user)
       }
    });
 }
@@ -197,15 +260,11 @@ async fn cancel(user: u64) {
    });
    match result {
       Ok(response) if (200..300).contains(&response.status) => {
-         STATE.with_borrow_mut(|state| {
-            state.outgoing.remove(&user);
-         });
+         update_outgoing(|current| current.remove(&user));
          toast("Friend request cancelled");
       },
       Ok(response) if response.status == 404 => {
-         STATE.with_borrow_mut(|state| {
-            state.outgoing.remove(&user);
-         });
+         update_outgoing(|current| current.remove(&user));
          toast("That request no longer exists");
       },
       Ok(response) => toast(&format!("Couldn't cancel (HTTP {})", response.status)),
@@ -284,9 +343,11 @@ impl Plugin for CancelFriendRequest {
    }
 
    async fn account_switched(_user: u64) {
-      STATE.with_borrow_mut(|state| {
-         state.outgoing.clear();
-         state.in_flight.clear();
+      STATE.with_borrow_mut(|state| state.in_flight.clear());
+      update_outgoing(|current| {
+         let changed = !current.is_empty();
+         current.clear();
+         changed
       });
       load_relationships().await;
    }
@@ -304,12 +365,10 @@ impl Plugin for CancelFriendRequest {
          Hook::RelationshipAdd | Hook::RelationshipUpdate => apply_relationship(&json),
          Hook::RelationshipRemove => {
             if let Some(user) = relationship_user(&json) {
-               STATE.with_borrow_mut(|state| {
-                  state.outgoing.remove(&user);
-               });
+               update_outgoing(|current| current.remove(&user));
             }
          },
-         Hook::Cancel | Hook::ProfileRows | Hook::ProfilePressed => {},
+         Hook::Cancel | Hook::ProfileButtons | Hook::ProfileRows | Hook::ProfilePressed => {},
       }
    }
 
@@ -326,8 +385,14 @@ impl Plugin for CancelFriendRequest {
    }
 
    fn surface_filter(tag: Hook, _area: String, _kind: String, payload: String) -> Option<String> {
-      (tag == Hook::ProfileRows && payload_user(&payload).is_some_and(is_outgoing))
-         .then(|| OVERFLOW_ROWS.to_owned())
+      let answer = match tag {
+         Hook::ProfileButtons => PROFILE_BUTTONS,
+         Hook::ProfileRows => OVERFLOW_ROWS,
+         _ => return None,
+      };
+      payload_user(&payload)
+         .is_some_and(is_outgoing)
+         .then(|| answer.to_owned())
    }
 
    async fn surface_event(tag: Hook, _area: String, _kind: String, payload: String) {
@@ -337,9 +402,9 @@ impl Plugin for CancelFriendRequest {
       let Some(json) = Json::parse(&payload) else {
          return;
       };
-      let overflow = json.get("what").and_then(|what| what.text()).as_deref() == Some("overflow");
-      let ours = json.get("id").and_then(|id| id.text()).as_deref() == Some(OVERFLOW_ROW);
-      if overflow
+      let what = json.get("what").and_then(|what| what.text());
+      let ours = json.get("id").and_then(|id| id.text()).as_deref() == Some(CANCEL_ID);
+      if matches!(what.as_deref(), Some("button" | "overflow"))
          && ours
          && let Some(user) = json.get("user").and_then(|user| user.unsigned())
       {

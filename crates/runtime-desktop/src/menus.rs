@@ -44,7 +44,7 @@ use serde::Deserialize;
 use crate::surfaces::unhooked;
 
 /// Every target name a plugin can listen on, hooked in this build or not.
-pub const TARGETS: [&str; 15] = [
+pub const TARGETS: [&str; 16] = [
    "message",
    "image",
    "link",
@@ -60,12 +60,12 @@ pub const TARGETS: [&str; 15] = [
    "gdm",
    "category",
    "guild",
+   "search-result",
 ];
 
 /// Equicord menus Discord's native client builds without a hook this build
 /// has found, refused as not found rather than as invalid.
-const UNHOOKED: [&str; 5] = [
-   "search-result",
+const UNHOOKED: [&str; 4] = [
    "textarea",
    "expression-picker",
    "settings-cog",
@@ -145,6 +145,8 @@ pub struct Hooked {
    pub user_location: bool,
    pub channel:       bool,
    pub guild:         bool,
+   /// The menu a message search result opens.
+   pub search_result: bool,
 }
 
 static HOOKED: OnceLock<Hooked> = OnceLock::new();
@@ -171,6 +173,7 @@ pub fn supported(target: &str) -> bool {
       },
       "channel" | "thread" | "dm" | "gdm" | "category" => hooked.channel,
       "guild" => hooked.guild,
+      "search-result" => hooked.search_result,
       _ => false,
    }
 }
@@ -622,6 +625,10 @@ mod tests {
    #[test]
    fn targets_from_options() {
       assert_eq!(target_of(r#"{"target":"image"}"#), Ok("image"));
+      assert_eq!(
+         target_of(r#"{"target":"search-result"}"#),
+         Ok("search-result")
+      );
       assert_eq!(target_of(r#"{"target":"nope"}"#), Err(SurfaceError::Invalid));
       assert_eq!(target_of("null"), Err(SurfaceError::Invalid));
       assert_eq!(

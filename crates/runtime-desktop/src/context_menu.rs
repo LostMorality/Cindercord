@@ -198,6 +198,8 @@ thread_local! {
 static EXTRAS: OnceLock<MessageExtras> = OnceLock::new();
 /// Where the user menu's options hold the list it opened from.
 static USER_LOCATION: OnceLock<UserLocation> = OnceLock::new();
+/// The search result menu's original builder and `Message::id`'s offset.
+static SEARCH_MENU: OnceLock<(BuildMenuFn, usize)> = OnceLock::new();
 
 /// Whether this build hooked the menu for `target`.
 pub fn supports(target: MenuTarget) -> bool {
@@ -760,6 +762,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       menu.layout,
    );
    install_target_menus(image, ix);
+   install_search_menu(image, ix);
    crate::menus::set_hooked(crate::menus::Hooked {
       message:       true,
       extras:        EXTRAS.get().is_some(),
@@ -767,7 +770,115 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       user_location: USER_LOCATION.get().is_some(),
       channel:       TARGET_ORIG[1].get().is_some(),
       guild:         TARGET_ORIG[2].get().is_some(),
+      search_result: SEARCH_MENU.get().is_some(),
    });
+}
+
+/// Hooks the menu message search results open, for the `search-result`
+/// target. Its rows are the message menu's `MenuItem`s, so the message menu's
+/// constructors make the added ones.
+fn install_search_menu(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let menu = match crate::located::SEARCH_RESULT_MENU.get(ix) {
+      Ok(menu) => menu,
+      Err(err) => {
+         log::warn!("desktop context menu: {err}, no rows on search results");
+         return;
+      },
+   };
+   // SAFETY: runs from `prepare` before Discord threads execute; the builder
+   // returns `Vec<MenuItem>` through its return slot and takes at most eight
+   // arguments, which `menu::search_result_menu` checked, and the detour
+   // forwards all eight.
+   if let Some(orig) = unsafe {
+      crate::hook::<BuildMenuFn>(
+         image,
+         menu.build,
+         search_menu_detour as *const () as usize,
+         "desktop context menu: search result menu hook failed",
+      )
+   } {
+      let _ = SEARCH_MENU.set((orig, menu.message_id_offset));
+      log::info!(
+         "desktop context menu: hooked the search result menu @ {:#x} (id +{:#x})",
+         menu.build,
+         menu.message_id_offset,
+      );
+   }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn search_menu_detour(
+   sret: *mut RawMenuVec,
+   message: *const c_void,
+   a2: usize,
+   a3: usize,
+   s0: u64,
+   s1: u64,
+   s2: u64,
+   s3: u64,
+) -> *mut RawMenuVec {
+   let Some(&(orig, id_at)) = SEARCH_MENU.get() else {
+      return sret;
+   };
+   // The message is read before the builder runs, which may drop it.
+   let opened = (crate::menus::wanted_on("search-result") && !message.is_null())
+      .then(|| {
+         MENU_SYMS.get().and_then(|syms| {
+            // SAFETY: `message` is the live `Message` the result is for; both
+            // offsets were decoded from builders that read them off it.
+            unsafe { search_opened(message.cast(), id_at, syms.channel_id_offset) }
+         })
+      })
+      .flatten();
+   // SAFETY: forwards all arguments verbatim to the original menu builder.
+   let out = unsafe { orig(sret, message, a2, a3, s0, s1, s2, s3) };
+   if let (Some(opened), Some(syms)) = (&opened, MENU_SYMS.get())
+      && !sret.is_null()
+   {
+      let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+         append_surface_rows(syms, sret, opened);
+      }));
+   }
+   out
+}
+
+/// The `search-result` target of the search result menu opened on `message`.
+///
+/// # Safety
+///
+/// `message` is a live `Message` with its id at `id_at` and its channel id at
+/// `channel_at`.
+unsafe fn search_opened(
+   message: *const u8,
+   id_at: usize,
+   channel_at: usize,
+) -> Option<crate::menus::Opened> {
+   // SAFETY: the caller's guarantee.
+   let (id, channel) = unsafe {
+      (
+         message.add(id_at).cast::<u64>().read_unaligned(),
+         message.add(channel_at).cast::<u64>().read_unaligned(),
+      )
+   };
+   if id == 0 {
+      return None;
+   }
+   // SAFETY: the caller's guarantee.
+   unsafe { remember_message(message, id) };
+   let message = serde_json::from_str::<serde_json::Value>(&message_json(id, channel))
+      .unwrap_or(serde_json::Value::Null);
+   let mut context = serde_json::Map::new();
+   context.insert("message_id".to_owned(), id.to_string().into());
+   context.insert("channel_id".to_owned(), channel.to_string().into());
+   if let Some(author) = message.pointer("/author/id").filter(|id| id.is_string()) {
+      context.insert("author_id".to_owned(), author.clone());
+   }
+   context.insert("message".to_owned(), message);
+   Some(crate::menus::Opened {
+      targets: vec!["search-result"],
+      key:     id,
+      context: serde_json::Value::Object(context).to_string(),
+   })
 }
 
 #[allow(clippy::too_many_arguments)]
