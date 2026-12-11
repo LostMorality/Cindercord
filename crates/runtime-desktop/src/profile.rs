@@ -743,7 +743,7 @@ fn decorate(out: *mut RawAnyElement, args: [*mut c_void; 3]) {
 /// Puts a row of `buttons` under the element `out` holds, or alone without
 /// `drawn`.
 fn wrap_with_buttons(out: *mut RawAnyElement, drawn: bool, user: u64, buttons: &[Button]) {
-   let Some(mut row) = gpui::h_row(8.0, false) else {
+   let Some(mut row) = gpui::h_wrap(8.0) else {
       return;
    };
    for (index, button) in buttons.iter().enumerate() {

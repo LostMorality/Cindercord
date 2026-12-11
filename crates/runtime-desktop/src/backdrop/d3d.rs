@@ -20,8 +20,23 @@
 pub use imp::{
    adopt,
    cleared_in,
+   grab,
    install,
 };
+
+/// A finished frame read back from the window, for the debug server.
+#[cfg(not(all(windows, x86_desktop)))]
+pub struct Grab {
+   pub width:  u32,
+   pub height: u32,
+   pub bgra:   Vec<u8>,
+}
+
+/// Reads the window's next finished frame.
+#[cfg(not(all(windows, x86_desktop)))]
+pub fn grab(_timeout: std::time::Duration) -> Result<Grab, String> {
+   Err("frame grabs are only hooked on Windows".to_owned())
+}
 
 /// Hooks the clears renderer `renderer`'s own context calls.
 #[cfg(not(all(windows, x86_desktop)))]
@@ -54,10 +69,12 @@ mod imp {
          null_mut,
       },
       sync::{
+         Condvar,
          Mutex,
          OnceLock,
          PoisonError,
          atomic::{
+            AtomicBool,
             AtomicPtr,
             AtomicU32,
             AtomicUsize,
@@ -491,6 +508,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
       rtv: Ptr,
       color: *const [f32; 4],
    ) {
+      let _ = std::panic::catch_unwind(AssertUnwindSafe(|| before_clear(context, rtv)));
       let entry = original.load(Ordering::Acquire);
       if !entry.is_null() {
          // SAFETY: the function hooked, called with what was passed.
@@ -512,6 +530,14 @@ float4 ps_main(Pixel pixel) : SV_Target {
       rects: *const Rect,
       count: u32,
    ) {
+      let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+         if GRAB_WANTED.load(Ordering::Acquire) && !view.is_null() {
+            let view = std::mem::ManuallyDrop::new(Com(view));
+            if let Some(rtv) = view.query(&IID_RTV) {
+               before_clear(context, rtv.get());
+            }
+         }
+      }));
       let entry = original.load(Ordering::Acquire);
       if !entry.is_null() {
          // SAFETY: the function hooked, called with what was passed.
@@ -536,6 +562,181 @@ float4 ps_main(Pixel pixel) : SV_Target {
             after_clear(context, rtv.get(), rects);
          }
       }));
+   }
+
+   /// A finished frame read back from the window's buffer: premultiplied
+   /// BGRA rows, top first.
+   pub struct Grab {
+      pub width:  u32,
+      pub height: u32,
+      pub bgra:   Vec<u8>,
+   }
+
+   static GRAB_WANTED: AtomicBool = AtomicBool::new(false);
+   static GRABBED: Mutex<Option<Result<Grab, String>>> = Mutex::new(None);
+   static GRAB_READY: Condvar = Condvar::new();
+
+   #[repr(C)]
+   struct MappedSubresource {
+      data:        *mut u8,
+      pitch:       u32,
+      depth_pitch: u32,
+   }
+
+   /// Reads the window's buffer at the start of its next draw, which still
+   /// holds a whole earlier frame, asking for frames until one comes or
+   /// `timeout` passes.
+   pub fn grab(timeout: std::time::Duration) -> Result<Grab, String> {
+      use crate::os::{
+         DesktopOs,
+         Os,
+      };
+      let deadline = std::time::Instant::now() + timeout;
+      GRABBED.lock().unwrap_or_else(PoisonError::into_inner).take();
+      GRAB_WANTED.store(true, Ordering::Release);
+      loop {
+         Os::request_frames();
+         let slot = GRABBED.lock().unwrap_or_else(PoisonError::into_inner);
+         let now = std::time::Instant::now();
+         if now >= deadline {
+            GRAB_WANTED.store(false, Ordering::Release);
+            drop(slot);
+            return GRABBED
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .take()
+               .unwrap_or_else(|| Err("the window drew no frame in time".to_owned()));
+         }
+         let wait = (deadline - now).min(std::time::Duration::from_millis(100));
+         let (mut slot, _) =
+            GRAB_READY.wait_timeout(slot, wait).unwrap_or_else(PoisonError::into_inner);
+         if let Some(done) = slot.take() {
+            return done;
+         }
+      }
+   }
+
+   /// Copies the window's buffer out before the first clear of a draw, when
+   /// a grab is waiting.
+   fn before_clear(context: Ptr, rtv: Ptr) {
+      if rtv.is_null() || !GRAB_WANTED.load(Ordering::Acquire) {
+         return;
+      }
+      let Some(serial) = draw_serial() else {
+         return;
+      };
+      if CLEARED.get() == serial || !is_back_buffer(rtv) {
+         return;
+      }
+      if !GRAB_WANTED.swap(false, Ordering::AcqRel) {
+         return;
+      }
+      let done = read_back(context, rtv);
+      *GRABBED.lock().unwrap_or_else(PoisonError::into_inner) = Some(done);
+      GRAB_READY.notify_all();
+   }
+
+   fn read_back(context: Ptr, rtv: Ptr) -> Result<Grab, String> {
+      const MAP: usize = 14;
+      const UNMAP: usize = 15;
+      const COPY_RESOURCE: usize = 47;
+      const MAP_READ: u32 = 1;
+      const USAGE_STAGING: u32 = 3;
+      const CPU_READ: u32 = 0x20000;
+      const FORMATS_BGRA: [u32; 2] = [87, 91];
+      const FORMATS_RGBA: [u32; 2] = [28, 29];
+      let rtv = std::mem::ManuallyDrop::new(Com(rtv));
+      let (mut resource, mut device) = (null_mut(), null_mut());
+      // SAFETY: ID3D11View and ID3D11DeviceChild methods on the live view,
+      // each AddRef-ing what it hands out.
+      unsafe {
+         com!(rtv.get(), VIEW_GET_RESOURCE, (*mut Ptr), &raw mut resource);
+         com!(rtv.get(), GET_DEVICE, (*mut Ptr), &raw mut device);
+      }
+      let resource = Com::new(resource).ok_or("the view has no texture")?;
+      let device = Com::new(device).ok_or("the view has no device")?;
+      let mut desc = Texture2dDesc::default();
+      // SAFETY: the back buffer is a 2D texture; GetDesc fills `desc`.
+      unsafe { com!(resource.get(), TEXTURE2D_GET_DESC, (*mut Texture2dDesc), &raw mut desc) };
+      let swap = if FORMATS_BGRA.contains(&desc.format) {
+         false
+      } else if FORMATS_RGBA.contains(&desc.format) {
+         true
+      } else {
+         return Err(format!("the window's format {} isn't 8-bit colour", desc.format));
+      };
+      if desc.sample_count != 1 || desc.width == 0 || desc.height == 0 {
+         return Err("the window's buffer is multisampled or empty".to_owned());
+      }
+      let staging_desc = Texture2dDesc {
+         width: desc.width,
+         height: desc.height,
+         mip_levels: 1,
+         array_size: 1,
+         format: desc.format,
+         sample_count: 1,
+         usage: USAGE_STAGING,
+         cpu_access: CPU_READ,
+         ..Texture2dDesc::default()
+      };
+      let mut out = null_mut();
+      // SAFETY: a description and out pointer for the call.
+      let hr = unsafe {
+         com!(
+            device.get(),
+            CREATE_TEXTURE2D,
+            (*const Texture2dDesc, *const SubresourceData, *mut Ptr) -> i32,
+            &raw const staging_desc,
+            null(),
+            &raw mut out,
+         )
+      };
+      let staging = created(hr, out, "grab texture")?;
+      let mut mapped = MappedSubresource {
+         data:        null_mut(),
+         pitch:       0,
+         depth_pitch: 0,
+      };
+      // SAFETY: the drawing thread's own context copies between two textures
+      // of one size and format, then maps the CPU-readable one.
+      let hr = unsafe {
+         com!(context, COPY_RESOURCE, (Ptr, Ptr), staging.get(), resource.get());
+         com!(
+            context,
+            MAP,
+            (Ptr, u32, u32, u32, *mut MappedSubresource) -> i32,
+            staging.get(),
+            0,
+            MAP_READ,
+            0,
+            &raw mut mapped,
+         )
+      };
+      if hr < 0 || mapped.data.is_null() {
+         return Err(format!("mapping the grab failed: {hr:#x}"));
+      }
+      let (width, height) = (desc.width as usize, desc.height as usize);
+      let mut bgra = Vec::with_capacity(width * height * 4);
+      for row in 0..height {
+         // SAFETY: the mapped texture holds `height` rows `pitch` apart, each
+         // at least `width` pixels long.
+         let line = unsafe {
+            std::slice::from_raw_parts(mapped.data.add(row * mapped.pitch as usize), width * 4)
+         };
+         bgra.extend_from_slice(line);
+      }
+      // SAFETY: unmaps what was mapped above.
+      unsafe { com!(context, UNMAP, (Ptr, u32), staging.get(), 0) };
+      if swap {
+         for pixel in bgra.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+         }
+      }
+      Ok(Grab {
+         width: desc.width,
+         height: desc.height,
+         bgra,
+      })
    }
 
    /// Paints the picture after the first clear of an outermost renderer

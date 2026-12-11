@@ -627,6 +627,20 @@ pub fn premultiply(rgba: &mut [u8]) {
    }
 }
 
+/// Straight RGBA rows, top first, as a PNG file.
+pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+   let mut out = Vec::new();
+   {
+      let mut encoder = png::Encoder::new(&mut out, width, height);
+      encoder.set_color(png::ColorType::Rgba);
+      encoder.set_depth(png::BitDepth::Eight);
+      encoder.set_compression(png::Compression::Fast);
+      let mut writer = encoder.write_header().map_err(|err| err.to_string())?;
+      writer.write_image_data(rgba).map_err(|err| err.to_string())?;
+   }
+   Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;

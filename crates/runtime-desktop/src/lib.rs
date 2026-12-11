@@ -1675,6 +1675,13 @@ impl Platform for Desktop {
                Err(err) => Some(remote::err("409 Conflict", &err)),
             }
          },
+         #[cfg(windows)]
+         ("GET", "/ui/screen") => {
+            let holes = remote::query_param(&request.query, "holes").is_some_and(|v| v == "1");
+            Some(grab_png(holes))
+         },
+         #[cfg(windows)]
+         ("GET", "/ui/holes") => Some(grab_holes()),
          #[cfg(all(target_os = "macos", debug_assertions))]
          ("GET", "/ui/screen") => Some(screen()),
          #[cfg(all(target_os = "macos", debug_assertions))]
@@ -1688,6 +1695,10 @@ impl Platform for Desktop {
          ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
           /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css, GET \
           /ui/screen, POST /ui/input"
+      } else if cfg!(windows) {
+         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
+          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css, GET \
+          /ui/screen[?holes=1], GET /ui/holes"
       } else {
          ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
           /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css"
@@ -1877,6 +1888,132 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
          }
       },
    }
+}
+
+/// Below this alpha a pixel of the window lets what's behind it through.
+#[cfg(windows)]
+const SEE_THROUGH: u8 = 250;
+
+/// `GET /ui/screen`: the window's last whole frame as GPUI drew it, alpha
+/// included, so it works while the window is covered. With `holes`, every
+/// see-through pixel is painted magenta.
+#[cfg(windows)]
+fn grab_png(holes: bool) -> remote::Reply {
+   let grab = match backdrop::d3d::grab(std::time::Duration::from_secs(3)) {
+      Ok(grab) => grab,
+      Err(err) => return remote::err("503 Service Unavailable", &err),
+   };
+   let mut rgba = Vec::with_capacity(grab.bgra.len());
+   for pixel in grab.bgra.chunks_exact(4) {
+      let [b, g, r, a] = [pixel[0], pixel[1], pixel[2], pixel[3]];
+      if holes && a < SEE_THROUGH {
+         rgba.extend_from_slice(&[255, 0, 255, 255]);
+         continue;
+      }
+      let straight = |c: u8| {
+         if a == 0 {
+            0
+         } else {
+            ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8
+         }
+      };
+      rgba.extend_from_slice(&[straight(r), straight(g), straight(b), a]);
+   }
+   match phoenix_themes::decode::encode_png(grab.width, grab.height, &rgba) {
+      Ok(png) => ("200 OK", "image/png", png),
+      Err(err) => remote::err("500 Internal Server Error", &err),
+   }
+}
+
+/// `GET /ui/holes`: where the window's last frame lets the desktop through,
+/// as 16-pixel cells joined into rectangles.
+#[cfg(windows)]
+fn grab_holes() -> remote::Reply {
+   const CELL: usize = 16;
+   #[derive(serde::Serialize)]
+   struct Region {
+      x:      usize,
+      y:      usize,
+      w:      usize,
+      h:      usize,
+      pixels: usize,
+   }
+   #[derive(serde::Serialize)]
+   struct Holes {
+      width:              u32,
+      height:             u32,
+      see_through_pixels: usize,
+      regions:            Vec<Region>,
+   }
+   let grab = match backdrop::d3d::grab(std::time::Duration::from_secs(3)) {
+      Ok(grab) => grab,
+      Err(err) => return remote::err("503 Service Unavailable", &err),
+   };
+   let (width, height) = (grab.width as usize, grab.height as usize);
+   let (cols, rows) = (width.div_ceil(CELL), height.div_ceil(CELL));
+   let mut counts = vec![0usize; cols * rows];
+   let mut total = 0;
+   for y in 0..height {
+      for x in 0..width {
+         if grab.bgra[(y * width + x) * 4 + 3] < SEE_THROUGH {
+            counts[(y / CELL) * cols + x / CELL] += 1;
+            total += 1;
+         }
+      }
+   }
+   let mut seen = vec![false; counts.len()];
+   let mut regions = Vec::new();
+   for start in 0..counts.len() {
+      if counts[start] == 0 || seen[start] {
+         continue;
+      }
+      seen[start] = true;
+      let mut stack = vec![start];
+      let (mut x0, mut y0, mut x1, mut y1, mut pixels) = (usize::MAX, usize::MAX, 0, 0, 0);
+      while let Some(cell) = stack.pop() {
+         let (cx, cy) = (cell % cols, cell / cols);
+         x0 = x0.min(cx);
+         y0 = y0.min(cy);
+         x1 = x1.max(cx);
+         y1 = y1.max(cy);
+         pixels += counts[cell];
+         let mut visit = |nx: usize, ny: usize| {
+            let next = ny * cols + nx;
+            if counts[next] > 0 && !seen[next] {
+               seen[next] = true;
+               stack.push(next);
+            }
+         };
+         if cx > 0 {
+            visit(cx - 1, cy);
+         }
+         if cx + 1 < cols {
+            visit(cx + 1, cy);
+         }
+         if cy > 0 {
+            visit(cx, cy - 1);
+         }
+         if cy + 1 < rows {
+            visit(cx, cy + 1);
+         }
+      }
+      let (x, y) = (x0 * CELL, y0 * CELL);
+      regions.push(Region {
+         x,
+         y,
+         w: ((x1 + 1) * CELL).min(width) - x,
+         h: ((y1 + 1) * CELL).min(height) - y,
+         pixels,
+      });
+   }
+   regions.sort_by(|a, b| b.pixels.cmp(&a.pixels));
+   regions.truncate(64);
+   remote::ok_json(&Holes {
+      width: grab.width,
+      height: grab.height,
+      see_through_pixels: total,
+      regions,
+   })
 }
 
 #[cfg(all(target_os = "macos", debug_assertions))]

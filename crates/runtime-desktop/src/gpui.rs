@@ -1684,6 +1684,16 @@ pub fn h_row(gap_px: f32, space_between: bool) -> Option<RawDiv> {
    Some(Builder::new(sym).h_row(gap_px, space_between))
 }
 
+/// A row that wraps onto more lines instead of running past its parent.
+pub fn h_wrap(gap_px: f32) -> Option<RawDiv> {
+   const FLEX_WRAP: u8 = 1;
+   let sym = SYMBOLS.get()?;
+   let b = Builder::new(sym);
+   let mut row = b.h_row(gap_px, false);
+   b.style_div(&mut row, |s| s.set(s.at.flex_wrap, FLEX_WRAP));
+   Some(row)
+}
+
 /// [`Builder::dropdown`] for pages built outside this module, whose
 /// `clickable` adds its own press listener with [`pointing`].
 pub fn dropdown(
