@@ -3695,14 +3695,25 @@ impl Tree<'_> {
             let action = register_modal_action(ModalAction::Switch(Arc::new(move |on| {
                on_event(PageEvent::Toggled(key, on));
             })));
-            gpui::build_raw_switch(
+            let switch = gpui::build_raw_switch(
                &self.id(node),
                label,
                None,
                *on,
                &raw const MODAL_SWITCH_VTBL,
                action,
-            )
+            )?;
+            if !label.is_empty() {
+               return Some(switch);
+            }
+            // Mana's switch row fills its parent, so a bare switch beside text
+            // in a row took the free width and pushed the text to the far end.
+            let mut wrap = gpui::raw_div()?;
+            gpui::style_div(&mut wrap, |s| {
+               s.length(s.at.size[0], gpui_px(44.0));
+               s.float(s.at.flex_shrink, 0.0);
+            });
+            Some(gpui::push_div(wrap, switch))
          },
          PageKind::Icon(icon @ (IconSpec::Svg(_) | IconSpec::Mana(_))) => {
             let path = crate::icons::path(icon)?;
