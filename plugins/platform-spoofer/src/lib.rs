@@ -10,13 +10,13 @@
 use std::cell::RefCell;
 
 use exports::sunbird::plugin::{
-   gateway_send_handler::FrameVerdict,
+   gateway_send_handler::Verdict as FrameVerdict,
    ui_handler::Event,
 };
 use sunbird::plugin::{
    gateway_send::{
-      FrameHook,
-      hook_frames,
+      SendHook,
+      intercept,
    },
    host::current_user,
    json::Value,
@@ -259,7 +259,7 @@ struct Options {
 #[derive(Default)]
 struct State {
    identify: Option<Listener>,
-   frames:   Option<FrameHook>,
+   frames:   Option<SendHook>,
    button:   Option<(Node, Mounted)>,
    menu:     Option<Action>,
 }
@@ -446,8 +446,8 @@ impl Plugin for PlatformSpoofer {
    async fn init() -> Result<(), String> {
       // The presence surface asks for the frame hook's grant; op 3 frames pass
       // through untouched.
-      let frames = hook_frames(TAG_FRAME, PRESENCE_OP)
-         .map_err(|err| format!("can't watch presence updates: {err}"))?;
+      let frames = intercept(TAG_FRAME, PRESENCE_OP)
+         .map_err(|err| format!("can't watch presence updates: {err:?}"))?;
       let identify = listen(
          TAG_IDENTIFY,
          Surface::Presence.name(),
@@ -511,7 +511,7 @@ impl Plugin for PlatformSpoofer {
       Some(format!("{{\"properties\":{}}}", properties.to_text()))
    }
 
-   fn gateway_frame(_tag: u32, _op: u32, _data: String) -> FrameVerdict {
+   fn gateway_send(_tag: u32, _op: u32, _data: String) -> FrameVerdict {
       FrameVerdict::Keep
    }
 

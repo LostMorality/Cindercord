@@ -58,6 +58,8 @@ mod holds;
 mod icons;
 mod js;
 mod keep_image_links;
+#[cfg(target_os = "macos")]
+mod krisp;
 mod located;
 mod looks;
 pub mod mana_theme;
@@ -105,6 +107,9 @@ mod titlebar;
 mod toolbar;
 mod user_link;
 mod user_panel;
+#[cfg(windows)]
+#[path = "../../inject/src/channel.rs"]
+mod channel;
 #[cfg(windows)]
 #[path = "../../inject/src/version_info.rs"]
 mod version_info;
@@ -591,6 +596,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
    feature("window_frames", || frames::install(&ix));
    feature("os_redraw", || Os::install(&image, &ix));
+   #[cfg(target_os = "macos")]
+   feature("krisp", || krisp::install(&image));
    #[cfg(target_os = "linux")]
    feature("shortcuts", shortcuts::linux::install);
    let walked = located::get("registry::gateway", || {
@@ -1320,6 +1327,10 @@ impl Platform for Desktop {
       recovery::restart().map_err(LookError::Failed)
    }
 
+   fn drawn_message(&self, id: u64) -> Option<Arc<str>> {
+      rows::json(id)
+   }
+
    fn native_query(&self, what: &str) -> Option<String> {
       #[cfg(target_os = "linux")]
       if let Some(target) = what.strip_prefix("window-input:") {
@@ -1876,7 +1887,8 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
    match decoration {
       Decoration::MessageContent
       | Decoration::MessageHeader
-      | Decoration::MessageContentMarkup => accessories::redecorate(id),
+      | Decoration::MessageContentMarkup
+      | Decoration::MessageText => accessories::redecorate(id),
       Decoration::ServerTooltip => server_tooltip::redecorate(id),
       Decoration::ProfileSection => profile::redecorate(id),
       Decoration::MemberName

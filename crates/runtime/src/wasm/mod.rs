@@ -23,7 +23,6 @@ pub mod entities;
 pub mod files;
 pub mod imports;
 pub mod json;
-pub mod outgoing;
 pub mod pages;
 pub mod picks;
 pub mod plugins;
@@ -185,7 +184,7 @@ const GRANTED: [(&str, Option<Permission>); 27] = [
    ("files", Some(Permission::Http)),
    ("apps", Some(Permission::Http)),
    ("plugins", Some(Permission::Hooks)),
-   ("gateway-send", Some(Permission::Hooks)),
+   ("gateway-send", Some(Permission::GatewaySend)),
    // Areas that need a permission check it per call (`surfaces::Host::call`).
    ("surfaces", None),
    ("lifecycle", None),

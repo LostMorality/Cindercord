@@ -717,6 +717,36 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "gateway-send-handler",
+         grant:   Some(("gateway_send", gateway_send)),
+         methods: &["gateway_send"],
+         items:   quote! {
+            /// A frame the client is about to send, with an opcode
+            /// `gateway_send::intercept` hooked. `d` is its `d` as JSON. Desktop only.
+            fn gateway_send(
+               _tag: Tag,
+               _op: u32,
+               _d: String,
+            ) -> #handlers::gateway_send_handler::Verdict {
+               #handlers::gateway_send_handler::Verdict::Keep
+            }
+         },
+         forward: quote! {
+            impl #handlers::gateway_send_handler::Guest for SunbirdExports {
+               fn on_send(
+                  tag: u32,
+                  op: u32,
+                  d: String,
+               ) -> #handlers::gateway_send_handler::Verdict {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return #handlers::gateway_send_handler::Verdict::Keep;
+                  };
+                  <#ty as Plugin>::gateway_send(tag, op, d)
+               }
+            }
+         },
+      },
+      Handler {
          export:  "discord-handler",
          grant:   Some(("discord_read", discord)),
          methods: &["discord_response"],
@@ -854,36 +884,6 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
-         export:  "gateway-send-handler",
-         grant:   Some(("gateway_send", gateway_send)),
-         methods: &["gateway_frame"],
-         items:   quote! {
-            /// A frame with an opcode hooked by `gateway_send::hook_frames`, as the client
-            /// sends it. `data` is its `d` as JSON.
-            fn gateway_frame(
-               _tag: Tag,
-               _op: u32,
-               _data: String,
-            ) -> #handlers::gateway_send_handler::FrameVerdict {
-               #handlers::gateway_send_handler::FrameVerdict::Keep
-            }
-         },
-         forward: quote! {
-            impl #handlers::gateway_send_handler::Guest for SunbirdExports {
-               fn on_frame(
-                  tag: u32,
-                  op: u32,
-                  data: String,
-               ) -> #handlers::gateway_send_handler::FrameVerdict {
-                  let Ok(tag) = Tag::try_from(tag) else {
-                     return #handlers::gateway_send_handler::FrameVerdict::Keep;
-                  };
-                  <#ty as Plugin>::gateway_frame(tag, op, data)
-               }
-            }
-         },
-      },
-      Handler {
          export:  "surfaces-handler",
          grant:   Some(("surfaces", surfaces)),
          methods: &["surface_filter", "surface_event"],
@@ -988,6 +988,9 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
    }
    if gateway || discord {
       errors.push(quote!(#imports::entities::EditError));
+   }
+   if gateway_send {
+      errors.push(quote!(#imports::gateway_send::SendError));
    }
    let require_http = has(|grant| matches!(grant, Grant::Http)).then(|| {
       quote!(#imports::http::require_grant();)

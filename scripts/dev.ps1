@@ -80,8 +80,19 @@ function Forward-DebugShell {
 # beside its plugins.
 function Get-DebugHeaders {
    if (-not $Desktop) { return @{} }
-   $tokenFile = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\cindercord\debug-shell-token"
-   if (-not (Test-Path $tokenFile)) { return @{} }
+   # The loader writes the token under the running install's data folder:
+   # DiscordPhoenix for the official install, <channel>\phoenix for a Discord
+   # channel install. Take the most recently written, which is the live one.
+   $roots = @("DiscordPhoenix\cindercord")
+   foreach ($ch in 'Discord', 'DiscordCanary', 'DiscordPTB', 'DiscordDevelopment') {
+      $roots += "$ch\phoenix\cindercord"
+   }
+   $tokenFile = $roots |
+      ForEach-Object { Join-Path $env:LOCALAPPDATA "$_\debug-shell-token" } |
+      Where-Object { Test-Path $_ } |
+      Sort-Object { (Get-Item $_).LastWriteTime } -Descending |
+      Select-Object -First 1
+   if (-not $tokenFile) { return @{} }
    @{ "X-Sunbird-Token" = (Get-Content $tokenFile -Raw).Trim() }
 }
 

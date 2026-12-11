@@ -47,6 +47,9 @@ interface gateway {
 
 /// Needs the `gateway` grant. Read-only SQL over the client's own cache, at most 10000 rows.
 interface stores {
+   use types.{snowflake};
+   use entities.{message};
+
    variant cell {
       null,
       integer(s64),
@@ -63,6 +66,9 @@ interface stores {
 
    /// `args` bind to `?` as text.
    sql: async func(query: string, args: list<string>) -> result<rows, string>;
+   /// Message `id` as Discord last drew it in chat, which holds messages the cache never stored,
+   /// else as the cache holds it. Desktop keeps drawn messages while a plugin decorates them.
+   find-message: async func(id: snowflake) -> option<message>;
 }
 
 interface gateway-handler {
@@ -95,25 +101,32 @@ interface rewrite-handler {
    on-event: func(tag: u32, payload: borrow<payload>) -> verdict;
 }
 
-/// Needs the `hooks` grant. Frames the client sends to the gateway, before they go out.
+/// Needs the `gateway-send` grant. Only Desktop runs these hooks; on phones `intercept` succeeds
+/// and the handler is never called.
 interface gateway-send {
-   resource frame-hook;
+   enum send-error {
+      /// Identify (2) and Resume (6) carry the session's credentials and are never hooked.
+      refused,
+   }
 
-   /// Runs `gateway-send-handler.on-frame` with `tag` for every frame with opcode `op` the client
-   /// sends, until the hook drops. Identify (2) and resume (6) carry the session's token and are
-   /// refused.
-   hook-frames: func(tag: u32, op: u32) -> result<frame-hook, string>;
+   /// Unhooks when dropped.
+   resource send-hook;
+
+   /// Hands each frame the client sends with opcode `op` to `gateway-send-handler.on-send`
+   /// before it goes out, after the `phoenix.gateway.onSend` hooks of JS plugins. A plugin whose
+   /// store stays busy for 20 ms, that runs past 100 ms of CPU, or that traps, lets the frame go
+   /// out as the hooks before it left it.
+   intercept: func(tag: u32, op: u32) -> result<send-hook, send-error>;
 }
 
 interface gateway-send-handler {
-   variant frame-verdict {
+   variant verdict {
       keep,
-      /// The frame never goes out.
-      drop,
-      /// The frame goes out with this JSON as its `d`.
+      /// The frame's new `d`, as JSON. A value that is not JSON keeps the frame.
       replace(string),
+      drop,
    }
 
-   /// `data` is the frame's `d` as JSON. Runs on the gateway's thread, so keep it short.
-   on-frame: func(tag: u32, op: u32, data: string) -> frame-verdict;
+   /// `d` is the frame's `d` as JSON, as the hooks before this one left it.
+   on-send: func(tag: u32, op: u32, d: string) -> verdict;
 }

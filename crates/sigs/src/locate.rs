@@ -662,7 +662,14 @@ pub const LOCATORS: &[Locator] = &[
    Locator {
       name:     "composer buttons",
       families: DESKTOP,
-      run:      |ix| composer::composer_buttons(ix).map(|func| format!("{func:#x}")),
+      run:      |ix| {
+         let bar = composer::composer_buttons(ix)?;
+         let emoji = composer::composer_emoji(ix, bar)?;
+         Ok(emoji.map_or_else(
+            || format!("{bar:#x}"),
+            |emoji| format!("{bar:#x}, emoji button {emoji:#x}"),
+         ))
+      },
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -700,6 +707,19 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "header text",
+      families: DESKTOP,
+      run:      |ix| {
+         if !redraw_desktop(ix) {
+            return Ok("unsupported desktop target".to_owned());
+         }
+         header::message_header(ix)
+            .and_then(|found| header::node_text(ix, &found))
+            .map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "composer gift",
       families: DESKTOP,
       run:      |ix| composer::composer_gift(ix).map(|patch| format!("{patch:x?}")),
@@ -720,6 +740,7 @@ pub const LOCATORS: &[Locator] = &[
                found.set_value,
                match found.set_value_arg {
                   fields::ValueArg::Borrowed => "",
+                  fields::ValueArg::Windowless => " (no window)",
                   fields::ValueArg::Promoted => " (data, len)",
                },
                found.layout,
@@ -899,7 +920,15 @@ pub const LOCATORS: &[Locator] = &[
             Ok("arm64 not supported yet".to_owned())
          } else {
             let item = menu::message_context_menu(ix)?.layout.size;
-            menu::target_menus(ix, item).map(|menus| format!("{menus:x?}"))
+            // The runtime hooks whichever menus it finds, but a new build
+            // that loses one should still miss here.
+            let menus = menu::target_menus(ix, item)?;
+            for (what, menu) in
+               [("person", &menus.user), ("channel", &menus.channel), ("server", &menus.guild)]
+            {
+               menu.as_ref().map_err(|err| format!("{what} menu: {err}"))?;
+            }
+            Ok(format!("{menus:x?}"))
          }
       },
    },
@@ -919,7 +948,7 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| {
          let item = menu::message_context_menu(ix)?.layout.size;
          let menus = menu::target_menus(ix, item)?;
-         menu::user_location(ix, menus.user).map(|found| format!("{found:x?}"))
+         menu::user_location(ix, menus.user?.build).map(|found| format!("{found:x?}"))
       },
    },
    Locator {
@@ -1032,9 +1061,42 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "video HTTP source check",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.image.format == phoenix_hook::image::Format::Elf
+            && matches!(ix.isa, crate::index::Isa::X86_64 { win64: false })
+         {
+            video::http_source_check(ix).map(|patch| format!("{patch:x?}"))
+         } else {
+            Ok("not a Linux x86-64 build".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "member row",
       families: DESKTOP,
       run:      |ix| rows::member_row(ix).map(|row| format!("{row:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "member node row",
+      families: DESKTOP,
+      run:      |ix| {
+         match rows::member_row(ix)? {
+            rows::MemberRow {
+               func,
+               name: rows::MemberName::Calls { .. },
+               ..
+            } => rows::node_row(ix, func).map(|row| format!("{row:x?}")),
+            rows::MemberRow {
+               name: rows::MemberName::Builder { .. },
+               ..
+            } => Ok("rows are nodes".to_owned()),
+            _ => Ok("not located on arm64".to_owned()),
+         }
+      },
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -1203,7 +1265,14 @@ pub const LOCATORS: &[Locator] = &[
          settings::settings_visibility(ix).map(|guards| {
             guards
                .iter()
-               .map(|guard| format!("{:#x} (imm8 {:#x})", guard.cmp, guard.imm8()))
+               .map(|guard| {
+                  format!(
+                     "{:#x} (imm8 {:#x}, page {})",
+                     guard.cmp,
+                     guard.imm8(),
+                     guard.page()
+                  )
+               })
                .collect::<Vec<_>>()
                .join(", ")
          })
@@ -1535,8 +1604,9 @@ pub const LOCATORS: &[Locator] = &[
          let found = counts::pending_counts(ix)?;
          let badges = found
             .badges
-            .iter()
-            .map(|&badge| hookable(ix, badge))
+            .funcs()
+            .into_iter()
+            .map(|badge| hookable(ix, badge))
             .collect::<Found<Vec<String>>>()?;
          Ok(format!(
             "badges {}, friend requests {}, message requests {:#x}",

@@ -8,6 +8,9 @@
 //! loader lock. Plugins come from the bundle stored beside this library (when
 //! present) plus `$PHOENIX_HOME/plugins`.
 
+#[cfg(windows)]
+#[path = "../../inject/src/channel.rs"]
+mod channel;
 #[cfg(target_os = "android")] mod faults;
 
 use std::{
@@ -256,20 +259,11 @@ fn home() -> PathBuf {
    }
    #[cfg(windows)]
    {
-      // Sits directly in the running Discord's data folder so its parent
-      // matches Phoenix's `store/<account>/cache.sqlite` root. Discord's own
-      // installs (`%LOCALAPPDATA%\DiscordPTB\phoenix-<version>`) keep their
-      // data in the `phoenix` folder beside the app; the dev build keeps it
-      // in `%LOCALAPPDATA%\DiscordPhoenix`.
-      let installed = env::current_exe().ok().and_then(|exe| {
-         let app = exe.parent()?;
-         let named = app.file_name()?.to_str()?.to_ascii_lowercase();
-         named
-            .starts_with("phoenix-")
-            .then(|| app.parent().map(|root| root.join("phoenix")))
-            .flatten()
-      });
-      installed
+      // Sits directly under Phoenix's data folder so its parent matches the
+      // `store/<account>/cache.sqlite` root.
+      env::current_exe()
+         .ok()
+         .and_then(|exe| channel::data_dir(exe.parent()?))
          .unwrap_or_else(|| {
             env::var_os("LOCALAPPDATA")
                .filter(|dir| !dir.is_empty())

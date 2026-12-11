@@ -3,9 +3,9 @@
 //!
 //! All patches are build-independent anchor lookups run from [`crate::prepare`]
 //! before Discord's threads:
-//! 1. `is_page_visible`'s range guard (`pages 9..=24`) is lowered to `9..=23`,
-//!    so page 24 (`Other -> Phoenix`) falls through to `return true` and shows
-//!    with Discord's own label and content.
+//! 1. `is_page_visible`'s range guard (`pages 9..=24`, `9..=25` on 2.0.101321)
+//!    is lowered by one, so the last page (`Other -> Phoenix`) falls through to
+//!    `return true` and shows with Discord's own label and content.
 //! 2. The sidebar's entry push gets a **Cindercord Settings** category with native
 //!    rows built by Log Out's constructor, inserted after Experience, and
 //!    `host::section` (the one loader of the Privacy and Notifications pages'
@@ -40,6 +40,7 @@ use std::{
       OnceLock,
       atomic::{
          AtomicBool,
+         AtomicU8,
          AtomicU16,
          AtomicUsize,
          Ordering,
@@ -63,9 +64,13 @@ use crate::gpui::{
    Tab,
 };
 
-/// The last flag-gated settings page, `Other -> Phoenix` (`24`, from `sub #9;
-/// cmp #0xf`), which the fallback takes over.
-const PHOENIX_PAGE: u8 = 24;
+/// The last flag-gated settings page, `Other -> Phoenix` (24 up to 2.0.100825,
+/// 25 on 2.0.101321), which the fallback takes over.
+static PHOENIX_PAGE: AtomicU8 = AtomicU8::new(0);
+
+fn phoenix_page() -> u8 {
+   PHOENIX_PAGE.load(Ordering::Acquire)
+}
 
 /// The largest sidebar entry and click closure Cindercord's row is built in.
 const MAX_ENTRY: usize = 0x200;
@@ -288,8 +293,7 @@ pub fn hooked() -> bool {
 /// Shows page 24, hooks `host::section`, and adds the Cindercord entry, or takes
 /// page 24 over where the entry can't be added.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   patch_page_visibility(image, ix);
-   if !gpui::locate(ix) {
+   if !patch_page_visibility(image, ix) || !gpui::locate(ix) {
       return;
    }
    gpui::locate_select(ix);
@@ -303,7 +307,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    if install_entry(image, ix, page_offset) {
       let _ = MODE.set(Mode::Entry);
       phoenix_runtime::wasm::plugins::set_settings_opener(open_for_plugin);
-      log::info!("desktop settings: Cindercord has its own entry, page {PHOENIX_PAGE} stays Phoenix");
+      log::info!(
+         "desktop settings: Cindercord has its own entry, page {} stays Phoenix",
+         phoenix_page()
+      );
    } else {
       relabel(image, ix, page_offset);
    }
@@ -344,7 +351,7 @@ fn relabel(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, page_offs
    match written {
       Ok(()) => {
          let _ = MODE.set(Mode::TakeOver);
-         log::info!("desktop settings: page {PHOENIX_PAGE} is Cindercord");
+         log::info!("desktop settings: page {} is Cindercord", phoenix_page());
       },
       Err(err) => {
          log::warn!("desktop settings: relabel failed: {err}");
@@ -352,7 +359,7 @@ fn relabel(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, page_offs
       },
    }
    if !hook_page_name(image, ix, page_offset) {
-      log::warn!("desktop settings: page {PHOENIX_PAGE} is labeled Cinder");
+      log::warn!("desktop settings: page {} is labeled Cinder", phoenix_page());
    }
 }
 
@@ -403,7 +410,7 @@ unsafe extern "C" fn page_name_detour(sret: *mut c_void, page: u8) -> *mut c_voi
    let Some(title) = TITLE.get() else {
       return sret;
    };
-   if page != PHOENIX_PAGE {
+   if page != phoenix_page() {
       // SAFETY: forwards the arguments to the original function.
       return unsafe { (title.name)(sret, page) };
    }
@@ -418,19 +425,22 @@ unsafe extern "C" fn page_name_detour(sret: *mut c_void, page: u8) -> *mut c_voi
    unsafe { (title.translate)(sret, KEY.as_ptr(), KEY.len(), HASH, &raw const default) }
 }
 
-fn patch_page_visibility(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+/// Shows the last gated page and records it as [`PHOENIX_PAGE`]. False when
+/// the guard is not found, since the page is unknown then.
+fn patch_page_visibility(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) -> bool {
    let Some(guards) = found(crate::located::get("locate::settings_visibility", || {
       locate::settings_visibility(ix)
    })) else {
-      return;
+      return false;
    };
-   // Tightening `cmp r8d, 0xf` -> `0x0e` excludes page 24 (`24 - 9 = 15`) from
-   // the gated switch so `is_page_visible(24)` returns `true` unconditionally.
+   // Lowering the span by one leaves the last page out of the gated switch,
+   // so `is_page_visible` returns `true` for it unconditionally.
    for guard in guards {
+      PHOENIX_PAGE.store(guard.page(), Ordering::Release);
       let written = if let Isa::X86_64 { .. } = Isa::HOST {
          // SAFETY: single-byte immediate patch in `.text` executed from
          // `DllMain`.
-         unsafe { image.write_code(guard.imm8(), &[0x0E]) }
+         unsafe { image.write_code(guard.imm8(), &[guard.span - 1]) }
       } else {
          let Some(cmp) = image.read_u32(guard.cmp) else {
             log::warn!(
@@ -439,16 +449,23 @@ fn patch_page_visibility(image: &Image<'static>, ix: &crate::located::LazyIndex<
             );
             continue;
          };
-         let lowered = locate::VisibilityGuard::lowered(cmp).to_le_bytes();
+         let lowered = guard.lowered(cmp).to_le_bytes();
          // SAFETY: one-instruction patch from `prepare`, before Discord's
          // threads run.
          unsafe { image.write_code(guard.cmp, &lowered) }
       };
       match written {
-         Ok(()) => log::info!("desktop settings: page 24 visible @ {:#x}", guard.cmp),
+         Ok(()) => {
+            log::info!(
+               "desktop settings: page {} visible @ {:#x}",
+               guard.page(),
+               guard.cmp
+            );
+         },
          Err(err) => log::warn!("desktop settings: visibility patch failed: {err}"),
       }
    }
+   true
 }
 
 /// Hooks `host::section` and returns the active page's offset in its state.
@@ -952,14 +969,14 @@ fn select_phoenix(state: *mut c_void, cx: *mut c_void) {
    // SAFETY: `state` is the live `HostState` the sidebar renders, holding the
    // page byte at the offset `host::section` reads.
    let page = unsafe { *state.cast::<u8>().add(PAGE_OFFSET.load(Ordering::Acquire)) };
-   if page == PHOENIX_PAGE {
+   if page == phoenix_page() {
       return;
    }
    SELECTING.set(true);
    // SAFETY: the sidebar render runs inside `HostState`'s update, which hands
    // it `&mut HostState` and that entity's `Context`, what the setter takes;
    // the render reads the page only after this returns.
-   unsafe { setter(state, PHOENIX_PAGE, cx) };
+   unsafe { setter(state, phoenix_page(), cx) };
    SELECTING.set(false);
 }
 
@@ -1231,7 +1248,7 @@ unsafe extern "C" fn section_detour(
       let page = unsafe { *host_state.cast::<u8>().add(offset) };
       let show = match MODE.get().copied() {
          Some(Mode::Entry) => OPEN.load(Ordering::Acquire),
-         Some(Mode::TakeOver) => page == PHOENIX_PAGE,
+         Some(Mode::TakeOver) => page == phoenix_page(),
          None => false,
       };
       if show {

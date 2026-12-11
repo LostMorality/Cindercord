@@ -14,7 +14,7 @@ use std::cell::{
 };
 
 use exports::sunbird::plugin::{
-   gateway_send_handler::FrameVerdict,
+   gateway_send_handler::Verdict as FrameVerdict,
    ui_handler::Event,
 };
 use sunbird::plugin::{
@@ -25,8 +25,8 @@ use sunbird::plugin::{
       send,
    },
    gateway_send::{
-      FrameHook,
-      hook_frames,
+      SendHook,
+      intercept,
    },
    host::now,
    json::Value,
@@ -250,7 +250,7 @@ struct Page {
 
 #[derive(Default)]
 struct State {
-   frames: Option<FrameHook>,
+   frames: Option<SendHook>,
    page:   Option<Page>,
    saved:  Option<Style>,
    draft:  Style,
@@ -633,8 +633,8 @@ impl Plugin for OfficialCustomTypingIndicator {
       define_settings();
       // The presence surface asks for the frame hook's grant; op 3 frames pass
       // through untouched.
-      let frames = hook_frames(TAG_FRAME, PRESENCE_OP)
-         .map_err(|err| format!("can't reach the request headers: {err}"))?;
+      let frames = intercept(TAG_FRAME, PRESENCE_OP)
+         .map_err(|err| format!("can't reach the request headers: {err:?}"))?;
       STATE.with_borrow_mut(|state| state.frames = Some(frames));
       Ok(())
    }
@@ -649,7 +649,7 @@ impl Plugin for OfficialCustomTypingIndicator {
       }
    }
 
-   fn gateway_frame(_tag: u32, _op: u32, _data: String) -> FrameVerdict {
+   fn gateway_send(_tag: u32, _op: u32, _data: String) -> FrameVerdict {
       FrameVerdict::Keep
    }
 

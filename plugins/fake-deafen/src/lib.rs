@@ -11,13 +11,13 @@ use std::cell::{
 };
 
 use exports::sunbird::plugin::{
-   gateway_send_handler::FrameVerdict,
+   gateway_send_handler::Verdict as FrameVerdict,
    ui_handler::Event,
 };
 use sunbird::plugin::{
    gateway_send::{
-      FrameHook,
-      hook_frames,
+      SendHook,
+      intercept,
    },
    json::Value,
    log::{
@@ -109,7 +109,7 @@ struct Options {
 
 #[derive(Default)]
 struct State {
-   frames:     Option<FrameHook>,
+   frames:     Option<SendHook>,
    deafen:     Option<(Node, Mounted)>,
    mute:       Option<(Node, Mounted)>,
    deafen_key: Option<Mounted>,
@@ -316,8 +316,8 @@ struct FakeDeafen;
 )]
 impl Plugin for FakeDeafen {
    async fn init() -> Result<(), String> {
-      let frames = hook_frames(Hook::Frame.into(), VOICE_STATE_OP)
-         .map_err(|err| format!("can't rewrite voice state frames: {err}"))?;
+      let frames = intercept(Hook::Frame.into(), VOICE_STATE_OP)
+         .map_err(|err| format!("can't rewrite voice state frames: {err:?}"))?;
       STATE.with_borrow_mut(|state| state.frames = Some(frames));
       sync();
       Ok(())
@@ -327,7 +327,7 @@ impl Plugin for FakeDeafen {
       sync();
    }
 
-   fn gateway_frame(tag: Hook, op: u32, data: String) -> FrameVerdict {
+   fn gateway_send(tag: Hook, op: u32, data: String) -> FrameVerdict {
       if tag != Hook::Frame || op != VOICE_STATE_OP {
          return FrameVerdict::Keep;
       }

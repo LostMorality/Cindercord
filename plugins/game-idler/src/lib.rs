@@ -12,14 +12,14 @@ use std::cell::{
 };
 
 use exports::sunbird::plugin::{
-   gateway_send_handler::FrameVerdict,
+   gateway_send_handler::Verdict as FrameVerdict,
    ui_handler::Event,
 };
 use sunbird::plugin::{
    discord::get,
    gateway_send::{
-      FrameHook,
-      hook_frames,
+      SendHook,
+      intercept,
    },
    host::{
       defer,
@@ -185,7 +185,7 @@ struct Browser {
 
 #[derive(Default)]
 struct State {
-   frames:     Option<FrameHook>,
+   frames:     Option<SendHook>,
    apps:       Option<Vec<App>>,
    /// The activities going out, with the time each game started.
    activities: Vec<(String, u64)>,
@@ -693,8 +693,8 @@ struct GameIdler;
 impl Plugin for GameIdler {
    async fn init() -> Result<(), String> {
       define_settings();
-      let frames = hook_frames(TAG_FRAME, PRESENCE_OP)
-         .map_err(|err| format!("can't add games to presence updates: {err}"))?;
+      let frames = intercept(TAG_FRAME, PRESENCE_OP)
+         .map_err(|err| format!("can't add games to presence updates: {err:?}"))?;
       STATE.with_borrow_mut(|state| state.frames = Some(frames));
       update_rotation(false).await;
       apply().await;
@@ -721,7 +721,7 @@ impl Plugin for GameIdler {
       }
    }
 
-   fn gateway_frame(tag: u32, op: u32, data: String) -> FrameVerdict {
+   fn gateway_send(tag: u32, op: u32, data: String) -> FrameVerdict {
       if tag != TAG_FRAME || op != PRESENCE_OP {
          return FrameVerdict::Keep;
       }

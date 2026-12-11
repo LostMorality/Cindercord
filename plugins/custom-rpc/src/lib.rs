@@ -13,7 +13,7 @@ use std::cell::{
 };
 
 use exports::sunbird::plugin::{
-   gateway_send_handler::FrameVerdict,
+   gateway_send_handler::Verdict as FrameVerdict,
    ui_handler::Event,
 };
 use sunbird::plugin::{
@@ -25,8 +25,8 @@ use sunbird::plugin::{
    },
    files::save,
    gateway_send::{
-      FrameHook,
-      hook_frames,
+      SendHook,
+      intercept,
    },
    host::{
       current_user,
@@ -439,7 +439,7 @@ struct Page {
 struct State {
    profiles:  Vec<Profile>,
    selected:  String,
-   frames:    Option<FrameHook>,
+   frames:    Option<SendHook>,
    menu:      Option<sunbird::plugin::ui::Action>,
    page:      Option<Page>,
    /// The activity put into presence updates, as JSON.
@@ -1490,8 +1490,8 @@ impl Plugin for CustomRpc {
    async fn init() -> Result<(), String> {
       define_settings();
       load();
-      let frames = hook_frames(TAG_FRAME, PRESENCE_OP)
-         .map_err(|err| format!("can't add to presence updates: {err}"))?;
+      let frames = intercept(TAG_FRAME, PRESENCE_OP)
+         .map_err(|err| format!("can't add to presence updates: {err:?}"))?;
       let menu = add_menu_action(TAG_MENU, MenuTarget::User, &MenuAction {
          row:         Choice {
             label:  "Custom RPC".to_owned(),
@@ -1525,7 +1525,7 @@ impl Plugin for CustomRpc {
       }
    }
 
-   fn gateway_frame(tag: u32, op: u32, data: String) -> FrameVerdict {
+   fn gateway_send(tag: u32, op: u32, data: String) -> FrameVerdict {
       if tag != TAG_FRAME || op != PRESENCE_OP {
          return FrameVerdict::Keep;
       }

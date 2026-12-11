@@ -229,6 +229,7 @@ pub const fn right_words(right: Permission) -> &'static str {
       Permission::DiscordWrite => "act on Discord as you",
       Permission::Http => "reach other websites",
       Permission::Messages => "read and change what you send",
+      Permission::GatewaySend => "change what Discord sends, like your status",
       Permission::Hooks => "reach everything",
       Permission::Native => "run its own code, unchecked",
    }
