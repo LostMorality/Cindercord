@@ -51,8 +51,27 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 struct Edit {
    channel: u64,
-   text:    Arc<String>,
-   done:    mpsc::Sender<()>,
+   change:  Arc<Change>,
+   done:    mpsc::Sender<bool>,
+}
+
+/// An edit of a message box's draft. Offsets are UTF-16, as plugins give
+/// them.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Change {
+   /// Replaces the selection, as typing does.
+   Insert(String),
+   /// Replaces `start..end`.
+   Replace {
+      start: usize,
+      end:   usize,
+      text:  String,
+   },
+   /// Replaces the whole draft, then selects `selection` when given.
+   Set {
+      text:      String,
+      selection: Option<(usize, usize)>,
+   },
 }
 
 pub(super) fn install(ix: &located::LazyIndex<'_>) {
@@ -79,10 +98,33 @@ pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
       .ok_or(UiRefusal::Failed)?;
    request(
       channel,
-      text,
+      Change::Insert(text.to_owned()),
       Duration::from_secs(1),
       super::buttons::invalidate_composers,
    )
+}
+
+/// Runs `change` on the message box the active window drew last, waiting
+/// for its next draw, or queues it there when called on GPUI's own thread,
+/// which that draw needs.
+pub fn edit(change: Change) -> Result<(), UiRefusal> {
+   INPUT.get().ok_or(UiRefusal::NotFoundInThisBuild)?;
+   let channel = drawn_channel().ok_or(UiRefusal::Failed)?;
+   if UI_THREAD.get().is_none_or(|id| *id == thread::current().id()) {
+      push(channel, change);
+      return Ok(());
+   }
+   request(
+      channel,
+      change,
+      Duration::from_secs(1),
+      super::buttons::invalidate_composers,
+   )
+}
+
+/// The pane's editor `Entity`, once located.
+pub(super) fn editor_offset() -> Option<usize> {
+   INPUT.get().map(|input| input.editor)
 }
 
 pub fn located() -> bool {
@@ -92,13 +134,18 @@ pub fn located() -> bool {
 /// Inserts `text` into `channel`'s message box when it next draws, for
 /// GPUI's own thread, which [`insert`] refuses since it waits on that draw.
 pub fn queue(channel: u64, text: &str) {
+   push(channel, Change::Insert(text.to_owned()));
+}
+
+/// Queues `change` for `channel`'s next draw without waiting for it.
+pub(super) fn push(channel: u64, change: Change) {
    let (done, _) = mpsc::channel();
    PENDING
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .push(Edit {
          channel,
-         text: Arc::new(text.to_owned()),
+         change: Arc::new(change),
          done,
       });
    super::buttons::invalidate_composers();
@@ -111,28 +158,29 @@ pub fn drawn_channel() -> Option<u64> {
 
 fn request(
    channel: u64,
-   text: &str,
+   change: Change,
    timeout: Duration,
    redraw: impl FnOnce(),
 ) -> Result<(), UiRefusal> {
    let (done, reply) = mpsc::channel();
-   let text = Arc::new(text.to_owned());
+   let change = Arc::new(change);
    PENDING
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .push(Edit {
          channel,
-         text: Arc::clone(&text),
+         change: Arc::clone(&change),
          done,
       });
    redraw();
-   if reply.recv_timeout(timeout).is_ok() {
-      return Ok(());
+   let outcome = |done: bool| if done { Ok(()) } else { Err(UiRefusal::Failed) };
+   if let Ok(done) = reply.recv_timeout(timeout) {
+      return outcome(done);
    }
    let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
    if let Some(index) = pending
       .iter()
-      .position(|edit| Arc::ptr_eq(&edit.text, &text))
+      .position(|edit| Arc::ptr_eq(&edit.change, &change))
    {
       pending.remove(index);
       return Err(UiRefusal::Failed);
@@ -140,7 +188,7 @@ fn request(
    // The render already claimed this edit. Report its actual outcome, so
    // retrying a timeout can never insert the same text twice.
    drop(pending);
-   reply.recv().map_err(|_| UiRefusal::Failed)
+   reply.recv().map_err(|_| UiRefusal::Failed).and_then(outcome)
 }
 
 /// The host borrows its String and synchronously copies the selected bytes.
@@ -171,6 +219,11 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       return;
    }
    DRAWN.store(channel as u64, Ordering::Relaxed);
+   #[cfg(x86_desktop)]
+   // SAFETY: forwarded from the caller; the render returned its leases.
+   unsafe {
+      super::draft::drawn(pane, channel as u64, cx);
+   }
    let pane = ptr::with_exposed_provenance::<u8>(pane);
    #[cfg(any(x86_desktop, target_os = "macos"))]
    crate::ctrl_enter::message_box_drawn(
@@ -196,15 +249,103 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
          std::mem::transmute::<usize, Insert>(input.insert),
       )
    };
+   let mut changed = false;
    for edit in edits {
-      let string = BorrowedString {
-         capacity: edit.text.capacity(),
-         bytes:    edit.text.as_ptr(),
-         len:      edit.text.len(),
-      };
-      // SAFETY: the located helper borrows the buffer for this call, updates
-      // the editor through GPUI and drops its own Context before returning.
-      unsafe { insert(editor, app, &raw const string) };
-      let _ = edit.done.send(());
+      // SAFETY: as above, one edit at a time on GPUI's thread.
+      let done = unsafe { run(&edit.change, editor, app, insert) };
+      changed |= done;
+      let _ = edit.done.send(done);
    }
+   #[cfg(x86_desktop)]
+   if changed {
+      // SAFETY: as above.
+      unsafe { super::draft::drawn(pane.addr(), channel as u64, cx.addr()) };
+   }
+   #[cfg(not(x86_desktop))]
+   let _ = changed;
+}
+
+/// Inserts `text` over the editor's selection through GPUI.
+///
+/// # Safety
+///
+/// As for [`run`].
+unsafe fn put(editor: *const u8, app: *mut c_void, insert: Insert, text: &str) {
+   let string = BorrowedString {
+      capacity: text.len(),
+      bytes:    text.as_ptr(),
+      len:      text.len(),
+   };
+   // SAFETY: the located helper borrows the buffer for this call, updates
+   // the editor through GPUI and drops its own Context before returning.
+   unsafe { insert(editor, app, &raw const string) };
+}
+
+/// Runs `change` on the pane's editor, answering whether it did.
+///
+/// # Safety
+///
+/// `editor` is a live pane's editor `Entity` and `app` its App, on GPUI's
+/// thread after the pane's render released its leases.
+unsafe fn run(change: &Change, editor: *const u8, app: *mut c_void, insert: Insert) -> bool {
+   if let Change::Insert(text) = change {
+      // SAFETY: forwarded from the caller.
+      unsafe { put(editor, app, insert, text) };
+      return true;
+   }
+   #[cfg(x86_desktop)]
+   {
+      use super::draft;
+      let Some(offset) = editor_offset() else { return false };
+      let pane = editor.addr() - offset;
+      let app = app.cast::<u8>();
+      // SAFETY: the pane is live and its editor not leased.
+      let state = unsafe { draft::state(pane, app) };
+      // SAFETY: a live state the lookup just answered.
+      if state.is_null() || unsafe { draft::composing(state) } {
+         return false;
+      }
+      // SAFETY: as above.
+      let Some((current, ..)) = (unsafe { draft::text_of(state) }) else {
+         return false;
+      };
+      let (range, text, after) = match change {
+         Change::Insert(_) => unreachable!("inserted above"),
+         Change::Replace { start, end, text } => {
+            let (Some(start), Some(end)) = (draft::byte_at(&current, *start), draft::byte_at(&current, *end))
+            else {
+               return false;
+            };
+            if start > end {
+               return false;
+            }
+            ((start, end), text, None)
+         },
+         Change::Set { text, selection } => ((0, current.len()), text, *selection),
+      };
+      // SAFETY: char boundaries of the live state's text.
+      unsafe { draft::select(state, range.0, range.1) };
+      // SAFETY: forwarded from the caller.
+      unsafe { put(editor, app.cast(), insert, text) };
+      if let Some((start, end)) = after {
+         // SAFETY: GPUI's insert returned the editor.
+         let state = unsafe { draft::state(pane, app) };
+         if state.is_null() {
+            return true;
+         }
+         // SAFETY: as above.
+         let Some((now, ..)) = (unsafe { draft::text_of(state) }) else {
+            return true;
+         };
+         if let (Some(start), Some(end)) = (draft::byte_at(&now, start), draft::byte_at(&now, end))
+            && start <= end
+         {
+            // SAFETY: char boundaries of the live state's text.
+            unsafe { draft::select(state, start, end) };
+         }
+      }
+      true
+   }
+   #[cfg(not(x86_desktop))]
+   false
 }

@@ -22,7 +22,15 @@ use sunbird::plugin::{
       define,
       get,
    },
+   surfaces::call,
 };
+use sunbird_sdk::{
+   BackdropOp,
+   Surface,
+};
+
+/// Window materials behind Discord's windows, by setting value and label.
+const MATERIALS: [(&str, &str); 3] = [("none", "Off"), ("mica", "Mica"), ("acrylic", "Acrylic")];
 
 /// Background tertiary, secondary, primary and elevated, then accent, text, muted text, border.
 const PRESETS: [(&str, bool, [&str; 8]); 3] = [
@@ -105,6 +113,26 @@ fn define_page(files: Vec<Choice>) {
          }),
       },
       Spec {
+         key:         "material".to_owned(),
+         title:       "Window material".to_owned(),
+         description: Some(
+            "Windows 11 Mica or acrylic behind the window, seen through see-through themes"
+               .to_owned(),
+         ),
+         kind:        Kind::Select(Select {
+            options: MATERIALS
+               .iter()
+               .map(|(value, label)| {
+                  Choice {
+                     value: (*value).to_owned(),
+                     label: (*label).to_owned(),
+                  }
+               })
+               .collect(),
+            default: "none".to_owned(),
+         }),
+      },
+      Spec {
          key:         "openThemesDir".to_owned(),
          title:       "Open themes folder".to_owned(),
          description: None,
@@ -120,13 +148,33 @@ fn chosen() -> String {
    }
 }
 
+fn set_material(material: &str) {
+   if !MATERIALS.iter().any(|(value, _)| *value == material) {
+      return;
+   }
+   let args = format!("{{\"material\":\"{material}\"}}");
+   if let Err(err) = call(Surface::Backdrop.name(), BackdropOp::SetMaterial.name(), &args) {
+      // Off on a host without materials is already what it shows.
+      if material != "none" {
+         write(Level::Warn, &format!("window material {material}: {}", err.name()));
+      }
+   }
+}
+
+fn chosen_material() -> String {
+   match get("material") {
+      Value::Text(material) => material,
+      _ => "none".to_owned(),
+   }
+}
+
 struct DesktopThemes;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [],
+   grants: [surfaces],
    description: "Live .theme.css themes on Desktop Phoenix",
-   version: "0.2.0",
+   version: "0.3.0",
    author: "sh-ayu",
 )]
 impl Plugin for DesktopThemes {
@@ -150,12 +198,18 @@ impl Plugin for DesktopThemes {
             .collect(),
       );
       apply(&chosen());
+      let material = chosen_material();
+      if material != "none" {
+         set_material(&material);
+      }
       Ok(())
    }
 
    async fn setting_changed(key: String, value: Value) {
-      if let ("theme", Value::Text(theme)) = (key.as_str(), value) {
-         apply(&theme);
+      match (key.as_str(), value) {
+         ("theme", Value::Text(theme)) => apply(&theme),
+         ("material", Value::Text(material)) => set_material(&material),
+         _ => {},
       }
    }
 

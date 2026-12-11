@@ -13,6 +13,15 @@ use sunbird::plugin::{
       declare,
    },
    entities::Message,
+   json::Value,
+   log::{
+      Level,
+      write,
+   },
+   surfaces::{
+      Listener,
+      listen,
+   },
    types::Place,
    ui::{
       Action,
@@ -23,30 +32,73 @@ use sunbird::plugin::{
       toast,
    },
 };
+use sunbird_sdk::{
+   MenusKind,
+   Surface,
+};
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
-   #[setting(key = "spotify", title = "Spotify", description = "Open Spotify links in the Spotify app", default = true)]
-   spotify: bool,
-   #[setting(key = "steam", title = "Steam", description = "Open Steam store and community links in Steam", default = true)]
-   steam:   bool,
-   #[setting(key = "epic", title = "Epic Games", description = "Open Epic Games Store links in the Epic Games Launcher", default = true)]
-   epic:    bool,
-   #[setting(key = "tidal", title = "Tidal", description = "Open Tidal links in the Tidal app", default = true)]
-   tidal:   bool,
-   #[setting(key = "itunes", title = "iTunes", description = "Open Apple Music links in the iTunes app", default = true)]
-   itunes:  bool,
-   #[setting(key = "vrcx", title = "VRCX", description = "Open VRChat links in the VRCX app", default = true)]
-   vrcx:    bool,
-   #[setting(key = "telegram", title = "Telegram", description = "Open Telegram links in the Telegram app", default = true)]
+   #[setting(
+      key = "spotify",
+      title = "Spotify",
+      description = "Open Spotify links in the Spotify app",
+      default = true
+   )]
+   spotify:  bool,
+   #[setting(
+      key = "steam",
+      title = "Steam",
+      description = "Open Steam store and community links in Steam",
+      default = true
+   )]
+   steam:    bool,
+   #[setting(
+      key = "epic",
+      title = "Epic Games",
+      description = "Open Epic Games Store links in the Epic Games Launcher",
+      default = true
+   )]
+   epic:     bool,
+   #[setting(
+      key = "tidal",
+      title = "Tidal",
+      description = "Open Tidal links in the Tidal app",
+      default = true
+   )]
+   tidal:    bool,
+   #[setting(
+      key = "itunes",
+      title = "iTunes",
+      description = "Open Apple Music links in the iTunes app",
+      default = true
+   )]
+   itunes:   bool,
+   #[setting(
+      key = "vrcx",
+      title = "VRCX",
+      description = "Open VRChat links in the VRCX app",
+      default = true
+   )]
+   vrcx:     bool,
+   #[setting(
+      key = "telegram",
+      title = "Telegram",
+      description = "Open Telegram links in the Telegram app",
+      default = true
+   )]
    telegram: bool,
 }
 
 const LINK: &str = "link";
 
+/// The link menu row's id.
+const OPEN_ROW: &str = "open-in-app";
+
 thread_local! {
    static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
+   static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
 }
 
 /// One web link an app opens, with the app link it becomes.
@@ -67,24 +119,44 @@ fn segments<'url>(url: &'url str, hosts: &[&str]) -> Option<Vec<&'url str>> {
    if !hosts.iter().any(|known| host.eq_ignore_ascii_case(known)) {
       return None;
    }
-   Some(bare(path).split('/').filter(|part| !part.is_empty()).collect())
+   Some(
+      bare(path)
+         .split('/')
+         .filter(|part| !part.is_empty())
+         .collect(),
+   )
 }
 
 fn spotify(url: &str) -> Option<String> {
    let mut parts = segments(url, &["open.spotify.com"])?;
-   if parts.first().is_some_and(|first| first.starts_with("intl-") && first.len() == 7) {
+   if parts
+      .first()
+      .is_some_and(|first| first.starts_with("intl-") && first.len() == 7)
+   {
       parts.remove(0);
    }
    let [kind, id, ..] = parts.as_slice() else {
       return None;
    };
-   ["track", "album", "artist", "playlist", "user", "episode", "prerelease"]
-      .contains(kind)
-      .then(|| format!("spotify://{kind}/{id}"))
+   [
+      "track",
+      "album",
+      "artist",
+      "playlist",
+      "user",
+      "episode",
+      "prerelease",
+   ]
+   .contains(kind)
+   .then(|| format!("spotify://{kind}/{id}"))
 }
 
 fn steam(url: &str) -> Option<String> {
-   let parts = segments(url, &["steamcommunity.com", "store.steampowered.com", "help.steampowered.com"])?;
+   let parts = segments(url, &[
+      "steamcommunity.com",
+      "store.steampowered.com",
+      "help.steampowered.com",
+   ])?;
    if parts.is_empty() {
       return None;
    }
@@ -106,14 +178,23 @@ fn tidal(url: &str) -> Option<String> {
    let [kind, id, ..] = parts.as_slice() else {
       return None;
    };
-   let known = ["track", "album", "artist", "playlist", "user", "video", "mix"].contains(kind);
-   let hex = id.chars().take_while(|ch| ch.is_ascii_hexdigit() || *ch == '-').collect::<String>();
+   let known = [
+      "track", "album", "artist", "playlist", "user", "video", "mix",
+   ]
+   .contains(kind);
+   let hex = id
+      .chars()
+      .take_while(|ch| ch.is_ascii_hexdigit() || *ch == '-')
+      .collect::<String>();
    (known && !hex.is_empty()).then(|| format!("tidal://{kind}/{hex}"))
 }
 
 fn itunes(url: &str) -> Option<String> {
    let mut parts = segments(url, &["music.apple.com", "geo.music.apple.com"])?;
-   if parts.first().is_some_and(|first| first.len() == 2 && first.chars().all(|ch| ch.is_ascii_lowercase())) {
+   if parts
+      .first()
+      .is_some_and(|first| first.len() == 2 && first.chars().all(|ch| ch.is_ascii_lowercase()))
+   {
       parts.remove(0);
    }
    let kind = *parts.first()?;
@@ -137,8 +218,11 @@ fn vrcx(url: &str) -> Option<String> {
 
 fn telegram(url: &str) -> Option<String> {
    let name = url.strip_prefix("https://t.me/")?;
-   (!name.is_empty() && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
-      .then(|| format!("tg://resolve?domain={name}"))
+   (!name.is_empty()
+      && name
+         .chars()
+         .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+   .then(|| format!("tg://resolve?domain={name}"))
 }
 
 /// The app link for a web link the settings let through.
@@ -160,7 +244,8 @@ fn convert(url: &str, options: &Options) -> Option<AppLink> {
 
 /// Every `https://` link in `text`, as Discord would cut it.
 fn links(text: &str) -> impl Iterator<Item = &str> {
-   text.split(|ch: char| ch.is_whitespace() || matches!(ch, '<' | '>' | '(' | ')' | '"' | '|'))
+   text
+      .split(|ch: char| ch.is_whitespace() || matches!(ch, '<' | '>' | '(' | ')' | '"' | '|'))
       .filter_map(|word| word.find("https://").map(|at| &word[at..]))
       .map(|link| link.trim_end_matches(['.', ',', '!', '*', '_', '~', '`']))
 }
@@ -168,7 +253,11 @@ fn links(text: &str) -> impl Iterator<Item = &str> {
 fn app_links(message: &Message) -> Vec<AppLink> {
    let options = Options::load();
    let content = message.content().unwrap_or_default();
-   let embedded = message.embeds().into_iter().filter_map(|embed| embed.url()).collect::<Vec<_>>();
+   let embedded = message
+      .embeds()
+      .into_iter()
+      .filter_map(|embed| embed.url())
+      .collect::<Vec<_>>();
    let mut found: Vec<AppLink> = Vec::new();
    for url in links(&content).chain(embedded.iter().map(String::as_str)) {
       if let Some(link) = convert(url, &options)
@@ -181,16 +270,39 @@ fn app_links(message: &Message) -> Vec<AppLink> {
 }
 
 fn open(link: &AppLink) -> Result<(), String> {
-   open_app_url(&link.link).map_err(|err| format!("Couldn't open {}: {}", link.app, err.name()))
+   open_app_url(&link.link).map_err(|err| format!("Couldn't open {}: {}", link.app, err.name()))?;
+   toast("Opened link in native app");
+   Ok(())
+}
+
+/// The app link for the link a link menu was opened on.
+fn menu_link(payload: &str) -> Option<AppLink> {
+   let url = Value::parse(payload)?.get("context")?.get("url")?.text()?;
+   convert(url.trim(), &Options::load())
+}
+
+fn quote(text: &str) -> String {
+   let mut out = String::with_capacity(text.len() + 2);
+   out.push('"');
+   for ch in text.chars() {
+      match ch {
+         '"' => out.push_str("\\\""),
+         '\\' => out.push_str("\\\\"),
+         ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+         ch => out.push(ch),
+      }
+   }
+   out.push('"');
+   out
 }
 
 struct OpenInApp;
 
 #[sunbird_sdk::plugin(
    settings: Options,
-   grants: [apps],
-   description: "Opens Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat (VRCX) and Telegram links in their apps, from Open in app in the message menu or /openinapp. Clicking a link still opens the browser",
-   version: "0.2.0",
+   grants: [apps, surfaces],
+   description: "Opens Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat (VRCX) and Telegram links in their apps, from the link's right-click menu, Open in app in the message menu or /openinapp. Clicking a link still opens the browser",
+   version: "0.3.0",
    author: "Cindercord",
 )]
 impl Plugin for OpenInApp {
@@ -206,13 +318,34 @@ impl Plugin for OpenInApp {
          children:    Vec::new(),
       })?;
       ACTION.set(Some(action));
+      let menus = Surface::Menus.name();
+      let options = r#"{"target":"link"}"#;
+      let link_menu = listen(0, menus, MenusKind::Rows.name(), options).and_then(|rows| {
+         listen(1, menus, MenusKind::Pressed.name(), options).map(|pressed| vec![rows, pressed])
+      });
+      match link_menu {
+         Ok(listeners) => LISTENERS.set(listeners),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("no row on the link menu: {}", err.name()),
+            )
+         },
+      }
       let parameters = [Parameter {
          name:        LINK.to_owned(),
-         description: "A Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat or Telegram link".to_owned(),
+         description: "A Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat or Telegram link"
+            .to_owned(),
          kind:        ParameterKind::Text,
          required:    true,
       }];
-      match declare(1, "openinapp", "Opens a music, game store, VRChat or Telegram link in its app", None, &parameters) {
+      match declare(
+         1,
+         "openinapp",
+         "Opens a music, game store, VRChat or Telegram link in its app",
+         None,
+         &parameters,
+      ) {
          Ok(command) => COMMAND.set(Some(command)),
          Err(DeclareError::NotOnThisPlatform) => {},
          Err(DeclareError::Taken) => return Err("/openinapp is taken".to_owned()),
@@ -230,10 +363,12 @@ impl Plugin for OpenInApp {
       let index = if found.len() > 1 {
          let options = found
             .iter()
-            .map(|link| Choice {
-               label:  format!("{}: {}", link.app, link.link),
-               icon:   None,
-               danger: false,
+            .map(|link| {
+               Choice {
+                  label:  format!("{}: {}", link.app, link.link),
+                  icon:   None,
+                  danger: false,
+               }
             })
             .collect();
          let Some(index) = choose(Some("Which link?".to_owned()), None, options).await else {
@@ -249,6 +384,35 @@ impl Plugin for OpenInApp {
       };
       if let Err(err) = open(link) {
          toast(&err);
+      }
+   }
+
+   fn surface_filter(_tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
+      Some(match menu_link(&payload) {
+         Some(link) => {
+            format!(
+               r#"[{{"id":"{OPEN_ROW}","label":{}}}]"#,
+               quote(&format!("Open in {}", link.app))
+            )
+         },
+         None => "[]".to_owned(),
+      })
+   }
+
+   async fn surface_event(_tag: u32, _area: String, _kind: String, payload: String) {
+      let id = Value::parse(&payload)
+         .and_then(|pressed| pressed.get("id"))
+         .and_then(|id| id.text());
+      if id.as_deref() != Some(OPEN_ROW) {
+         return;
+      }
+      match menu_link(&payload) {
+         Some(link) => {
+            if let Err(err) = open(&link) {
+               toast(&err);
+            }
+         },
+         None => toast("No link an app opens"),
       }
    }
 
@@ -273,8 +437,8 @@ impl Plugin for OpenInApp {
          },
          None => {
             Outcome::Reply(
-               "That isn't a Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat or Telegram link, \
-                or its app is off in settings"
+               "That isn't a Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat or Telegram \
+                link, or its app is off in settings"
                   .to_owned(),
             )
          },

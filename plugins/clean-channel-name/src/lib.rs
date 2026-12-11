@@ -47,6 +47,10 @@ use sunbird::plugin::{
       intercept,
    },
    storage,
+   surfaces::{
+      Listener,
+      listen,
+   },
    ui::{
       Action,
       Choice,
@@ -56,7 +60,11 @@ use sunbird::plugin::{
       toast,
    },
 };
-use sunbird_sdk::Event;
+use sunbird_sdk::{
+   Event,
+   SettingsPagesKind,
+   Surface,
+};
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
@@ -76,6 +84,7 @@ enum Hook {
    Response,
    Keep,
    Clean,
+   Editing,
 }
 
 /// Channels kept by the channel menu, as a JSON array of id strings.
@@ -198,7 +207,11 @@ fn fold(name: &str) -> String {
          0xFF01..=0xFF5E => out.push(shifted('!', code - 0xFF01)),
          0x1D400..=0x1D6A3 => {
             let index = (code - 0x1D400) % 52;
-            out.push(if index < 26 { shifted('A', index) } else { shifted('a', index - 26) });
+            out.push(if index < 26 {
+               shifted('A', index)
+            } else {
+               shifted('a', index - 26)
+            });
          },
          0x1D7CE..=0x1D7FF => out.push(shifted('0', (code - 0x1D7CE) % 10)),
          0x24B6..=0x24CF => out.push(shifted('A', code - 0x24B6)),
@@ -273,7 +286,11 @@ impl Cleaner {
       let text = self.other.replace(&text, separator);
       let text = self.dashes.replace(&text, "-");
       let text = self.edges.replace(&text, "");
-      if text.is_empty() { name.to_owned() } else { text }
+      if text.is_empty() {
+         name.to_owned()
+      } else {
+         text
+      }
    }
 }
 
@@ -297,6 +314,7 @@ struct State {
    subscriptions: Vec<Subscription>,
    interceptors:  Vec<Interceptor>,
    actions:       Vec<Action>,
+   editing:       Option<Listener>,
 }
 
 impl State {
@@ -315,7 +333,10 @@ impl State {
       let Some(name) = channel.get("name").and_then(|name| name.text()) else {
          return;
       };
-      let kind = channel.get("type").and_then(|kind| kind.integer()).unwrap_or(0);
+      let kind = channel
+         .get("type")
+         .and_then(|kind| kind.integer())
+         .unwrap_or(0);
       let Some(cleaner) = &self.cleaner else {
          return;
       };
@@ -357,7 +378,11 @@ impl State {
    fn visit_payload(&mut self, event: &str, json: &Value) {
       match event {
          "READY" => {
-            for guild in json.get("guilds").map(|list| list.items()).unwrap_or_default() {
+            for guild in json
+               .get("guilds")
+               .map(|list| list.items())
+               .unwrap_or_default()
+            {
                self.visit_guild(&guild);
             }
             self.visit_list(json.get("private_channels"), None);
@@ -390,11 +415,27 @@ impl State {
       if !copy.set("name", &quote(name)) {
          return;
       }
-      let event = if matches!(entry.kind, 10..=12) { "THREAD_UPDATE" } else { "CHANNEL_UPDATE" };
+      let event = if matches!(entry.kind, 10..=12) {
+         "THREAD_UPDATE"
+      } else {
+         "CHANNEL_UPDATE"
+      };
       match enqueue(event, &copy.to_text()) {
          Ok(()) => entry.shown = want,
-         Err(err) => write(Level::Warn, &format!("redrawing channel {id}: {}", err.name())),
+         Err(err) => {
+            write(
+               Level::Warn,
+               &format!("redrawing channel {id}: {}", err.name()),
+            )
+         },
       }
+   }
+
+   /// The real name of `id` while Discord shows it cleaned, for the box in
+   /// its channel settings.
+   fn original(&self, id: u64) -> Option<String> {
+      let entry = self.channels.get(&id)?;
+      entry.shown.then(|| entry.name.clone())
    }
 
    fn refresh_all(&mut self) {
@@ -428,7 +469,9 @@ fn quote(text: &str) -> String {
 }
 
 fn parse_listed(raw: &str) -> HashSet<u64> {
-   raw.split(',').filter_map(|id| id.trim().parse().ok()).collect()
+   raw.split(',')
+      .filter_map(|id| id.trim().parse().ok())
+      .collect()
 }
 
 fn load_kept() -> HashSet<u64> {
@@ -480,7 +523,7 @@ struct CleanChannelName;
 #[sunbird_sdk::plugin(
    tags: Hook,
    settings: Options,
-   grants: [rewrite, discord_write],
+   grants: [rewrite, discord_write, surfaces],
    description: "Removes emoji and decoration from channel names",
    version: "1.0.0",
    author: "Cindercord",
@@ -502,7 +545,12 @@ impl Plugin for CleanChannelName {
       for event in OPTIONAL {
          match intercept(Hook::Gateway.into(), event, all) {
             Ok(subscription) => subscriptions.push(subscription),
-            Err(err) => write(Level::Info, &format!("{event} is not hooked: {}", err.name())),
+            Err(err) => {
+               write(
+                  Level::Info,
+                  &format!("{event} is not hooked: {}", err.name()),
+               )
+            },
          }
       }
       let interceptors = vec![
@@ -524,12 +572,33 @@ impl Plugin for CleanChannelName {
          ),
       ];
       let mut actions = Vec::new();
-      for (hook, label) in [(Hook::Keep, "Keep Original Name"), (Hook::Clean, "Clean Channel Name")] {
+      for (hook, label) in [
+         (Hook::Keep, "Keep Original Name"),
+         (Hook::Clean, "Clean Channel Name"),
+      ] {
          match add_menu_action(hook.into(), MenuTarget::Channel, &menu_row(label)) {
             Ok(action) => actions.push(action),
             Err(err) => write(Level::Info, &format!("no channel menu row: {}", err.name())),
          }
       }
+      // Equicord shows the real name while the channel is being edited.
+      // Without the hook, saving still keeps it (see `discord_request`).
+      let editing = listen(
+         Hook::Editing.into(),
+         Surface::SettingsPages.name(),
+         SettingsPagesKind::ChannelName.name(),
+         "null",
+      )
+      .inspect_err(|err| {
+         write(
+            Level::Info,
+            &format!(
+               "channel settings show the cleaned name here: {}",
+               err.name()
+            ),
+         );
+      })
+      .ok();
       let listed = parse_listed(&Options::load().ignored_channels);
       STATE.with_borrow_mut(|state| {
          state.cleaner = Some(cleaner);
@@ -538,8 +607,18 @@ impl Plugin for CleanChannelName {
          state.subscriptions = subscriptions;
          state.interceptors = interceptors;
          state.actions = actions;
+         state.editing = editing;
       });
       Ok(())
+   }
+
+   fn surface_filter(tag: Hook, _area: String, kind: String, payload: String) -> Option<String> {
+      if tag != Hook::Editing || kind != SettingsPagesKind::ChannelName.name() {
+         return None;
+      }
+      let id = Value::parse(&payload)?.get("channel")?.unsigned()?;
+      let original = STATE.with_borrow(|state| state.original(id))?;
+      Some(format!("{{\"name\":{}}}", quote(&original)))
    }
 
    fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
@@ -568,7 +647,10 @@ impl Plugin for CleanChannelName {
       if let Some(original) = original
          && !json.set("name", &quote(&original))
       {
-         write(Level::Warn, &format!("could not restore the name of channel {id}"));
+         write(
+            Level::Warn,
+            &format!("could not restore the name of channel {id}"),
+         );
       }
       RequestVerdict::Keep
    }

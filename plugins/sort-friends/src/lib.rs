@@ -18,7 +18,7 @@ struct Options {
    #[setting(
       key = "showDates",
       title = "Show dates",
-      description = "Show when each friend request was sent",
+      description = "Show dates on friend requests",
       default = false,
       tweak = FriendRequestDates
    )]
@@ -35,7 +35,7 @@ struct SortFriends;
    platform: "desktop",
    settings: Options,
    grants: [],
-   description: "Sorts pending friend requests newest first, optionally with the date each was sent (Desktop)",
+   description: "Sorts friend requests by date of receipt (Desktop)",
    version: "0.1.0",
    author: "Cindercord",
 )]

@@ -48,6 +48,7 @@ pub(super) fn render_tab(
       PluginFilter::Enabled,
       PluginFilter::Disabled,
    ];
+   crate::plugin_store::set_opener(super::plugin_page::open_from_store);
    let dropdown = super::page::Dropdown {
       label:   ui.filter.label(),
       open:    ui.filter_open,

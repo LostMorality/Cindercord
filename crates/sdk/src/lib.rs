@@ -243,6 +243,9 @@ names! {
       /// Discord no longer opens Quests when it starts. Desktop; not found in this build until its
       /// patch lands.
       NoQuestsOnStartup = "no-quests-on-startup",
+      /// Settings opens without its slide-in animation and delay. Desktop; not found in this
+      /// build until its patch lands.
+      NoSettingsAnimation = "no-settings-animation",
    }
 }
 
@@ -266,6 +269,281 @@ pub fn menu_quick_reactions(count: u8) -> String {
 #[must_use]
 pub fn sound_volume(percent: u8) -> String {
    format!("sound-volume-{percent}")
+}
+
+names! {
+   /// Wave 2 host surface areas for `surfaces::call` and `surfaces::listen` (grant
+   /// `surfaces`). Arguments, answers and payloads are JSON; `presence` and `plugin-store`
+   /// also need the `hooks` permission. An area or operation a host has not hooked answers
+   /// `not-found-in-this-build`.
+   Surface {
+      Composer = "composer",
+      Profile = "profile",
+      Menus = "menus",
+      Backdrop = "backdrop",
+      Presence = "presence",
+      PluginStore = "plugin-store",
+      Audio = "audio",
+      SettingsPages = "settings-pages",
+   }
+}
+
+names! {
+   /// `composer` operations for `surfaces::call`.
+   ComposerOp {
+      /// Args `{}`, answers `{channel, text, selection: [start, end], editing: bool, thread: bool}`.
+      GetDraft = "get-draft",
+      /// Args `{text, selection?: [start, end]}`, answers `null`.
+      SetDraft = "set-draft",
+      /// Args `{start, end, text}`, answers `null`.
+      ReplaceRange = "replace-range",
+      /// Args `{text}`, answers `null`.
+      Insert = "insert",
+      /// Args `{text: string|null, tone?: "normal"|"warning"|"danger"}`, answers `null`.
+      SetOverlay = "set-overlay",
+      /// Args `{id, keys: string|null}`, answers `null`.
+      SetHoldShortcut = "set-hold-shortcut",
+      /// Args `{items: [string]|null, selected?, title?}`, answers `null`.
+      SetPopup = "set-popup",
+   }
+}
+
+names! {
+   /// `composer` event kinds for `surfaces::listen`.
+   ComposerKind {
+      /// Event: payload `{channel, text, selection, editing}`.
+      DraftChanged = "draft-changed",
+      /// Filter: payload `{key, ctrl, shift, alt, meta, text}`, answer `{handled: bool}`.
+      Key = "key",
+      /// Filter: payload `{channel, text, html?}`, answer `{text} | {cancel: true}`.
+      Paste = "paste",
+      /// Filter: payload `{prefix, query, items: [{kind, id, name}]}`, answer `{items}`.
+      Autocomplete = "autocomplete",
+      /// Event, to the owning plugin only: payload `{button, tag, mouse: "right"|"middle", channel}`.
+      ButtonContext = "button-context",
+      /// Event: payload `{channel}`.
+      SendContext = "send-context",
+      /// Event: payload `{id, down: bool}`.
+      Hold = "hold",
+      /// Event: payload `{action: "pick", index, item} | {action: "dismiss"}`.
+      Popup = "popup",
+   }
+}
+
+names! {
+   /// `profile` operations for `surfaces::call`.
+   ProfileOp {
+      /// Args `{user, guild?}`, answers `null`.
+      Open = "open",
+      /// Args `{user?}`, answers `null`.
+      Refresh = "refresh",
+   }
+}
+
+names! {
+   /// `profile` event kinds for `surfaces::listen`.
+   ProfileKind {
+      /// Filter: payload `{user, guild?}`, answer `[{title, lines: [markup]}]`.
+      Sections = "sections",
+      /// Filter: payload `{user, guild?}`, answer `[{id, title, lines: [markup]}]`.
+      Tabs = "tabs",
+      /// Filter: payload `{user, guild?}`, answer `[{id, label, icon?}]`.
+      Buttons = "buttons",
+      /// Filter: payload `{user, guild?}`, answer `[{id, label, danger?}]`.
+      OverflowRows = "overflow-rows",
+      /// Filter: payload `{user, guild?}`, answer `[{icon, tooltip?}]`.
+      NicknameIcons = "nickname-icons",
+      /// Filter: payload `{user, badge, tooltip}`, answer `{tooltip}`.
+      BadgeTooltip = "badge-tooltip",
+      /// Event: payload `{what: "button"|"overflow"|"badge"|"role"|"avatar"|"banner", id, user, guild?}`.
+      Pressed = "pressed",
+   }
+}
+
+names! {
+   /// `menus` operations for `surfaces::call`.
+   MenusOp {
+      /// Args `{}`, answers `[target]`.
+      Targets = "targets",
+   }
+}
+
+names! {
+   /// `menus` event kinds for `surfaces::listen`.
+   MenusKind {
+      /// Filter: payload `{target, context}  (options: {target})`, answer `[{id, label, danger?, children?: [{id, label}]}]`.
+      Rows = "rows",
+      /// Event: payload `{target, id, child?, context}`.
+      Pressed = "pressed",
+   }
+}
+
+names! {
+   /// `backdrop` operations for `surfaces::call`.
+   BackdropOp {
+      /// Args `{}`, answers `{wallpaper: string|null, material}`.
+      State = "state",
+      /// Args `{source: url|path, opacity?, blur?}`, answers `null`.
+      SetWallpaper = "set-wallpaper",
+      /// Args `{}`, answers `null`.
+      ClearWallpaper = "clear-wallpaper",
+      /// Args `{material: "none"|"mica"|"acrylic"}`, answers `null`.
+      SetMaterial = "set-material",
+   }
+}
+
+names! {
+   /// `backdrop` event kinds for `surfaces::listen`.
+   BackdropKind {
+      /// Event: payload `{theme: string|null}`.
+      ThemeChanged = "theme-changed",
+   }
+}
+
+names! {
+   /// `presence` operations for `surfaces::call`.
+   PresenceOp {
+      /// Args `{activity: object|null}`, answers `null`.
+      SetActivity = "set-activity",
+      /// Args `{status?, since?, afk?}`, answers `null`.
+      SendPresence = "send-presence",
+      /// Args `{properties: object|null}`, answers `null`.
+      SetIdentifyProperties = "set-identify-properties",
+      /// Args `{properties: object|null}`, answers `null`.
+      SetSuperProperties = "set-super-properties",
+      /// Args `{self_mute?, self_deaf?}`, answers `null`.
+      SetVoiceState = "set-voice-state",
+      /// Args `{guild, user_ids?: [id], query?, limit?}`, answers `{nonce}`.
+      RequestMembers = "request-members",
+   }
+}
+
+names! {
+   /// `presence` event kinds for `surfaces::listen`.
+   PresenceKind {
+      /// Filter: payload `{properties}`, answer `{properties}`.
+      Identify = "identify",
+      /// Filter: payload `{d}`, answer `{d}`.
+      VoiceState = "voice-state",
+      /// Filter: payload `{status, automatic: bool}`, answer `{status: string|null}`.
+      HangStatus = "hang-status",
+      /// Event: payload `{guild, nonce, members: [object]}`.
+      MembersChunk = "members-chunk",
+   }
+}
+
+names! {
+   /// `plugin-store` operations for `surfaces::call`.
+   PluginStoreOp {
+      /// Args `{}`, answers `[{name, enabled, kind: "wasm"|"js"|"equicord"}]`.
+      List = "list",
+      /// Args `{plugin}`, answers `object`.
+      GetSettings = "get-settings",
+      /// Args `{plugin, settings: object}`, answers `null`.
+      SetSettings = "set-settings",
+      /// Args `{plugin, enabled: bool}`, answers `null`.
+      SetEnabled = "set-enabled",
+      /// Args `{}`, answers `[{name, plugins}]`.
+      Presets = "presets",
+      /// Args `{name}`, answers `null`.
+      SavePreset = "save-preset",
+      /// Args `{name}`, answers `null`.
+      ApplyPreset = "apply-preset",
+      /// Args `{}`, answers `{json}`.
+      ExportSettings = "export-settings",
+      /// Args `{json}`, answers `null`.
+      ImportSettings = "import-settings",
+      /// Args `{url}`, answers `{plugin}`.
+      InstallUrl = "install-url",
+      /// Args `{plugin}`, answers `null`.
+      OpenSettings = "open-settings",
+      /// Args `{}`, answers `[name]`.
+      NewPlugins = "new-plugins",
+      /// Args `{}`, answers `[{name, enabled}]`.
+      Themes = "themes",
+      /// Args `{name, enabled: bool}`, answers `null`.
+      SetTheme = "set-theme",
+   }
+}
+
+names! {
+   /// `plugin-store` event kinds for `surfaces::listen`.
+   PluginStoreKind {
+      /// Event: payload `{plugin, enabled}`.
+      PluginToggled = "plugin-toggled",
+      /// Event: payload `{}`.
+      PluginsChanged = "plugins-changed",
+   }
+}
+
+names! {
+   /// `audio` operations for `surfaces::call`.
+   AudioOp {
+      /// Args `{sound?: name, file?: path, url?, volume?: 0-100}`, answers `{id}`.
+      Play = "play",
+      /// Args `{id}`, answers `null`.
+      Stop = "stop",
+      /// Args `{id}`, answers `null`.
+      Pause = "pause",
+      /// Args `{id}`, answers `null`.
+      Resume = "resume",
+      /// Args `{id, volume?, loop?, speed?}`, answers `null`.
+      Set = "set",
+      /// Args `{id, ms}`, answers `null`.
+      Seek = "seek",
+      /// Args `{id}`, answers `{position_ms, duration_ms, paused, ended}`.
+      Status = "status",
+      /// Args `{}`, answers `[name]`.
+      Sounds = "sounds",
+      /// Args `{}`, answers `[{id, name, kind: "input"|"output"}]`.
+      Devices = "devices",
+      /// Args `{device?}`, answers `{id}`.
+      RecordStart = "record-start",
+      /// Args `{id, data?: bool}`, answers `{path, format, duration_ms, waveform: [u8], data?: base64}`.
+      RecordStop = "record-stop",
+   }
+}
+
+names! {
+   /// `audio` event kinds for `surfaces::listen`.
+   AudioKind {
+      /// Event: payload `{id}`.
+      PlaybackEnded = "playback-ended",
+      /// Event: payload `{id, error}`.
+      PlaybackError = "playback-error",
+      /// Event: payload `{id, level: 0-1}`.
+      RecordLevel = "record-level",
+   }
+}
+
+names! {
+   /// `settings-pages` operations for `surfaces::call`.
+   SettingsPagesOp {
+      /// Args `{id, title, section?}`, answers `null`.
+      AddPage = "add-page",
+      /// Args `{id}`, answers `null`.
+      RemovePage = "remove-page",
+      /// Args `{id, label, icon?}`, answers `null`.
+      AddHeaderButton = "add-header-button",
+      /// Args `{id}`, answers `null`.
+      RemoveHeaderButton = "remove-header-button",
+      /// Args `{page?}`, answers `null`.
+      Open = "open",
+   }
+}
+
+names! {
+   /// `settings-pages` event kinds for `surfaces::listen`.
+   SettingsPagesKind {
+      /// Event: payload `{id}`.
+      PageOpened = "page-opened",
+      /// Event: payload `{id}`.
+      HeaderButtonPressed = "header-button-pressed",
+      /// Event: payload `{channel, guild?}`.
+      ChannelSettingsOpened = "channel-settings-opened",
+      /// Filter: payload `{channel, name}`, answer `{name}`.
+      ChannelName = "channel-name",
+   }
 }
 
 names! {

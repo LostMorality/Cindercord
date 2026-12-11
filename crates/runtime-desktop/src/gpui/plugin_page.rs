@@ -66,6 +66,18 @@ pub(super) fn open(name: &str, window: *mut c_void, app: *mut c_void) {
    }
 }
 
+/// Opens `name`'s settings page for the plugin-store surface, off Discord's
+/// UI thread: with no window to prime, its fields fill in when the page
+/// first renders. False when this build cannot show the page or no plugin
+/// is `name`.
+pub(crate) fn open_from_store(name: &str) -> bool {
+   if !supports_accessories() || page(name).is_none() {
+      return false;
+   }
+   open(name, ptr::null_mut(), ptr::null_mut());
+   true
+}
+
 /// The open plugin page's id, if it is `name`'s. A press handled after
 /// another plugin's page opened must leave that page alone.
 fn page_id(name: &str) -> Option<u64> {

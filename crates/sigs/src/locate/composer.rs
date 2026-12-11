@@ -164,3 +164,206 @@ fn none_store(ix: &Index<'_>, steps: &[Step], regs: &[Regs], after: usize) -> Fo
       .map(|index| steps[index].at)
       .ok_or_else(|| format!("gift button jumps to {after:#x}, after no None store"))
 }
+
+/// Where the chat pane reads its message box's draft, and how an edit
+/// reaches it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct ComposerDraft {
+   /// The pane's observer of its editor, `fn(&mut ChatPaneView, &mut
+   /// Context<ChatPaneView>)`, which runs after every change to the draft.
+   pub change:    usize,
+   /// GPUI's entity map lookup, `fn(&EntityMap, id: u32, version: u32)`,
+   /// answering the entity's state, null while it is leased or gone.
+   pub lookup:    usize,
+   /// The `EntityMap` inside `App`.
+   pub entities:  usize,
+   /// `RichTextState`'s text `String`: its pointer, then its length.
+   pub text:      usize,
+   /// `RichTextState`'s selection, two byte offsets into the text.
+   pub selection: usize,
+   /// `RichTextState`'s IME marked range, an `Option<Range<usize>>` whose
+   /// tag word reads 0 for `None`.
+   pub marked:    usize,
+}
+
+/// The draft's change observer, the one function of the chat pane's
+/// `pane_composer_change.rs`, and from it the entity read it repeats and the
+/// text it tests; then `RichTextState::insert_text`, which picks the marked
+/// range or else the selection before reading the text.
+pub fn composer_draft(ix: &Index<'_>) -> Found<ComposerDraft> {
+   /// How many steps into the observer its editor's address is taken.
+   const OPENING: usize = 24;
+   /// The entity read is a short wrapper around the map lookup.
+   const READ_BYTES: usize = 0x100;
+   /// How many steps `insert_text` takes to pick its range.
+   const PICK: usize = 28;
+   let (Some(this), Some(cx)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return Err("no argument registers".to_owned());
+   };
+   if !matches!(ix.isa, Isa::X86_64 { .. }) {
+      return Err("the draft observer is only read on x86-64".to_owned());
+   }
+   let editor = crate::locate::gpui::composer_input::locate(ix)?.editor;
+   let mut found = ix.source("chat\\pane_composer_change.rs");
+   if found.iter().next().is_none() {
+      found = ix.source("chat/pane_composer_change.rs");
+   }
+   let change = found.one("draft observer")?;
+   let steps = change.steps();
+   if !steps.iter().take(OPENING).any(|step| {
+      matches!(step.op, Op::Offset { base, offset, .. }
+         if base == this && offset.unsigned_abs() == editor && offset > 0)
+   }) {
+      return Err(format!(
+         "draft observer {:#x} takes no editor at +{editor:#x}",
+         change.start
+      ));
+   }
+   let mut reads = Vec::<(usize, usize, usize, usize)>::new();
+   for callee in change.calls() {
+      if reads.iter().any(|&(read, ..)| read == callee) {
+         continue;
+      }
+      let Ok(func) = ix.func(callee) else { continue };
+      if func.end - func.start > READ_BYTES {
+         continue;
+      }
+      let head = func.steps();
+      let entities = head.iter().find_map(|step| {
+         match step.op {
+            Op::Offset { base, offset, .. } if base == cx && offset > 0 => {
+               Some(offset.unsigned_abs())
+            },
+            _ => None,
+         }
+      });
+      let lookup = head.iter().find_map(|step| {
+         match step.op {
+            Op::Call(target) => Some(target),
+            _ => None,
+         }
+      });
+      let id_loads = head
+         .iter()
+         .filter(|step| {
+            matches!(step.op, Op::Load { base, offset: 0 | 4, size: 4, .. } if base == this)
+         })
+         .count();
+      if let (Some(entities), Some(lookup)) = (entities, lookup)
+         && id_loads == 2
+      {
+         let uses = change.calls().iter().filter(|&&at| at == callee).count();
+         reads.push((callee, lookup, entities, uses));
+      }
+   }
+   reads.retain(|&(.., uses)| uses >= 3);
+   let &[(read, lookup, entities, _)] = reads.as_slice() else {
+      return Err(format!("draft observer reads {} entities", reads.len()));
+   };
+   let mut lens = steps
+      .iter()
+      .enumerate()
+      .filter(|(_, step)| matches!(step.op, Op::Call(target) if target == read))
+      .filter_map(|(at, _)| {
+         // A `nop` may follow the call.
+         steps[at + 1..].iter().take(2).find_map(|step| {
+            match step.op {
+               Op::CmpMem {
+                  base: 0,
+                  offset,
+                  size: 8,
+                  value: 0,
+               } if offset >= 8 => Some(offset.unsigned_abs()),
+               _ => None,
+            }
+         })
+      })
+      .collect::<Vec<_>>();
+   lens.sort_unstable();
+   lens.dedup();
+   let &[len] = lens.as_slice() else {
+      return Err(format!("draft observer tests {} text lengths", lens.len()));
+   };
+   let text = len - 8;
+   if !steps
+      .iter()
+      .any(|step| matches!(step.op, Op::Load { base: 0, offset, size: 8, .. } if offset.unsigned_abs() == text))
+   {
+      return Err(format!("draft observer never loads the text at +{text:#x}"));
+   }
+   let picks = ix.heads(PICK, |head| {
+      let loads = |at: usize| {
+         head.iter().any(|step| {
+            matches!(step.op, Op::Load { base, offset, size: 8, .. }
+               if base == this && offset >= 0 && offset.unsigned_abs() == at)
+         })
+      };
+      let offsets = head
+         .iter()
+         .filter_map(|step| {
+            match step.op {
+               Op::Offset { base, offset, .. } if base == this && offset > 0 => {
+                  Some(offset.unsigned_abs())
+               },
+               _ => None,
+            }
+         })
+         .collect::<Vec<_>>();
+      loads(0)
+         && loads(text)
+         && loads(len)
+         && offsets.contains(&8)
+         && offsets.contains(&0x10)
+         && offsets.iter().any(|&at| at > len && offsets.contains(&(at + 8)))
+   });
+   let pick = picks.one("rich text insert")?;
+   let selection = pick
+      .head(PICK)
+      .iter()
+      .filter_map(|step| {
+         match step.op {
+            Op::Offset { base, offset, .. } if base == this && offset > 0 => {
+               Some(offset.unsigned_abs())
+            },
+            _ => None,
+         }
+      })
+      .filter(|&at| at > len)
+      .min()
+      .ok_or("rich text insert picks no selection")?;
+   Ok(ComposerDraft {
+      change: change.start,
+      lookup,
+      entities,
+      text,
+      selection,
+      marked: 0,
+   })
+}
+
+#[cfg(all(test, feature = "file"))]
+mod tests {
+   use crate::{
+      file::BinaryFile,
+      index::{
+         Index,
+         Isa,
+      },
+   };
+
+   /// Runs the draft locator on the build `SUNBIRD_DISCORD_EXE` names.
+   #[test]
+   #[ignore = "needs SUNBIRD_DISCORD_EXE"]
+   fn locates_the_draft_on_the_build() {
+      let Ok(path) = std::env::var("SUNBIRD_DISCORD_EXE") else {
+         return;
+      };
+      let data = std::fs::read(&path).unwrap();
+      let parsed = BinaryFile::parse(&path, &data).unwrap();
+      let ix = Index::new(parsed.image(), Isa::X86_64 { win64: true });
+      let found = super::composer_draft(&ix).unwrap();
+      println!("{found:x?}");
+      assert!(found.selection > found.text + 8);
+      assert_eq!(found.marked, 0);
+   }
+}

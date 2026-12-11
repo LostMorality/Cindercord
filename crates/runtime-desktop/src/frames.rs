@@ -9,7 +9,29 @@ pub use imp::{
    install,
    present_again,
    set_animating,
+   set_animating_by,
 };
+
+/// Who wants frames kept running. Frames stop only once no one does, so one
+/// owner turning animation off can't stall another's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(all(x86_desktop, any(windows, target_os = "linux"))), allow(dead_code))]
+pub enum Animator {
+   /// Native libraries, through `Platform::animate_frames`.
+   Native,
+   /// An animated backdrop picture.
+   Backdrop,
+}
+
+impl Animator {
+   #[cfg_attr(not(all(x86_desktop, any(windows, target_os = "linux"))), allow(dead_code))]
+   const fn bit(self) -> u8 {
+      match self {
+         Self::Native => 1,
+         Self::Backdrop => 2,
+      }
+   }
+}
 
 #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
 pub const fn install(_ix: &crate::located::LazyIndex<'_>) {}
@@ -21,6 +43,11 @@ pub const fn available() -> bool {
 
 #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
 pub const fn set_animating(_on: bool) -> bool {
+   false
+}
+
+#[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
+pub const fn set_animating_by(_owner: Animator, _on: bool) -> bool {
    false
 }
 
@@ -61,6 +88,9 @@ mod imp {
 
    static FOUND: OnceLock<WindowFrames> = OnceLock::new();
    static ANIMATING: AtomicBool = AtomicBool::new(false);
+   /// The [`super::Animator`] bits that want frames; guards every change of
+   /// [`ANIMATING`].
+   static ANIMATORS: Mutex<u8> = Mutex::new(0);
    static PUMPING: AtomicBool = AtomicBool::new(false);
    /// What Phoenix's damage switch held before animation turned it off.
    static DAMAGE_BEFORE: Mutex<Option<u8>> = Mutex::new(None);
@@ -109,15 +139,27 @@ mod imp {
       FOUND.get().is_some()
    }
 
+   /// [`set_animating_by`] for native libraries.
    pub fn set_animating(on: bool) -> bool {
+      set_animating_by(super::Animator::Native, on)
+   }
+
+   /// Keeps frames running while any owner wants them. Answers whether frames
+   /// can run (always true when turning off).
+   pub fn set_animating_by(owner: super::Animator, on: bool) -> bool {
+      let mut owners = ANIMATORS.lock().unwrap_or_else(PoisonError::into_inner);
       if !on {
-         ANIMATING.store(false, Ordering::Release);
-         sync_damage_tracking(false);
+         *owners &= !owner.bit();
+         if *owners == 0 && ANIMATING.load(Ordering::Acquire) {
+            ANIMATING.store(false, Ordering::Release);
+            sync_damage_tracking(false);
+         }
          return true;
       }
       if FOUND.get().is_none() || !hook_present() {
          return false;
       }
+      *owners |= owner.bit();
       ANIMATING.store(true, Ordering::Release);
       sync_damage_tracking(true);
       start_pump();

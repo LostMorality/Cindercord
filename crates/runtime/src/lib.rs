@@ -127,6 +127,11 @@ pub use platform::{
    ShortcutSpec,
    SliderMark,
    Space,
+   Surface,
+   SurfaceCall,
+   SurfaceError,
+   SurfaceListener,
+   SurfaceOwner,
    TapModifiers,
    TextStyle,
    ThemeInfo,
@@ -775,6 +780,26 @@ pub fn wasm_gif_press(action: u64, gif: PickedGif) {
    wasm::actions::gif_press(action, gif);
 }
 
+/// A fresh id for a [`SurfaceListener`], wasm or JS.
+#[must_use]
+pub fn next_surface_id() -> u64 {
+   wasm::surfaces::next_id()
+}
+
+/// What the wasm plugin behind surface listener `listener` answers to a
+/// filter event with JSON `payload`: JSON to use in place of the default, or
+/// `None` to keep it (also when the plugin could not be asked). Blocks.
+#[must_use]
+pub fn wasm_surface_filter(listener: u64, payload: &str) -> Option<String> {
+   wasm::surfaces::filter(listener, payload)
+}
+
+/// Queues an event with JSON `payload` for the wasm plugin behind surface
+/// listener `listener`.
+pub fn wasm_surface_event(listener: u64, payload: &str) {
+   wasm::surfaces::event(listener, payload);
+}
+
 /// Redraws the platform's settings pages.
 pub fn refresh_settings() {
    if let Some(platform) = platform() {
@@ -911,7 +936,7 @@ pub fn press(plugin: &str, key: &str) {
    }
 }
 
-fn save_choices() {
+pub(crate) fn save_choices() {
    if let Some(engine) = engine() {
       engine.save_choices();
    }

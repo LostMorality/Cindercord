@@ -119,6 +119,12 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    log::info!("autocomplete: hooked {target:#x}");
 }
 
+/// Whether the builder is hooked, for the `composer` surface's
+/// `autocomplete` filter.
+pub fn hooked() -> bool {
+   BUILD.get().is_some()
+}
+
 pub fn added(completions: WasmCompletions) -> Result<(), UiRefusal> {
    let (alloc, dealloc) = crate::discord::host_allocator();
    if BUILD.get().is_none() || alloc.is_none() || dealloc.is_none() {
@@ -194,6 +200,13 @@ unsafe extern "C" fn build(
       // owns on this thread.
       let _ = std::panic::catch_unwind(|| unsafe { append(found, out) });
    }
+   if !out.is_null()
+      && let Some(found) = FOUND.get()
+      && crate::surfaces::any(phoenix_runtime::Surface::Composer, "autocomplete")
+   {
+      // SAFETY: as above.
+      let _ = std::panic::catch_unwind(|| unsafe { reorder(found, out) });
+   }
    ret
 }
 
@@ -225,6 +238,68 @@ unsafe fn append(found: &Autocomplete, state: *mut u8) {
    };
    // SAFETY: the items are a `Vec` inside the state, from Discord's allocator.
    unsafe { push(found, state.add(found.items), &rows, alloc, dealloc) };
+}
+
+/// Sorts the open state's items as the `composer` surface's `autocomplete`
+/// filter answers, moving whole items so each keeps what it owns.
+///
+/// # Safety
+///
+/// As for [`append`].
+unsafe fn reorder(found: &Autocomplete, state: *mut u8) {
+   // SAFETY: an empty state initializes only the discriminant.
+   if unsafe { state.cast::<u32>().read_unaligned() } == found.none {
+      return;
+   }
+   // SAFETY: the returned state is open and the locator bounds its trigger field.
+   let trigger = unsafe { state.add(found.trigger).cast::<u32>().read_unaligned() };
+   let Some(trigger) = char::from_u32(trigger) else {
+      return;
+   };
+   // SAFETY: the query is a `String` inside the state.
+   let query = unsafe { text_at(state.add(found.query)) }.unwrap_or_default();
+   let query = query.strip_prefix(trigger).unwrap_or(&query).to_owned();
+   // SAFETY: the items are a `Vec` inside the state.
+   let raw = unsafe { read_raw(state.add(found.items)) };
+   if raw.len < 2 || raw.len > raw.cap || raw.cap > MAX_ITEMS || raw.ptr.is_null() {
+      return;
+   }
+   let size = found.item_size;
+   let labels: Vec<String> = (0..raw.len)
+      // SAFETY: every item below `len` is initialized; its label a `String`.
+      .map(|index| unsafe { text_at(raw.ptr.add(index * size + found.label)) }.unwrap_or_default())
+      .collect();
+   let Some(order) = crate::composer::surface::autocomplete_order(trigger, &query, &labels) else {
+      return;
+   };
+   if order.len() != raw.len || order.iter().enumerate().all(|(at, &from)| at == from) {
+      return;
+   }
+   let mut copy = vec![0u8; raw.len * size];
+   // SAFETY: `len` initialized items, moved out bitwise then back in the
+   // new order, each exactly once since `order` is a permutation.
+   unsafe {
+      std::ptr::copy_nonoverlapping(raw.ptr, copy.as_mut_ptr(), copy.len());
+      for (at, &from) in order.iter().enumerate() {
+         std::ptr::copy_nonoverlapping(copy.as_ptr().add(from * size), raw.ptr.add(at * size), size);
+      }
+   }
+}
+
+/// The text of the `String` at `field`, when it reads as one.
+///
+/// # Safety
+///
+/// `field` is a live `String`.
+unsafe fn text_at(field: *const u8) -> Option<String> {
+   // SAFETY: the caller's `String`, three words.
+   let raw = unsafe { read_raw(field) };
+   if raw.ptr.is_null() || raw.len > raw.cap || raw.len > MAX_QUERY * 64 {
+      return None;
+   }
+   // SAFETY: a `String`'s first `len` bytes are initialized and live with it.
+   let bytes = unsafe { std::slice::from_raw_parts(raw.ptr, raw.len) };
+   std::str::from_utf8(bytes).ok().map(str::to_owned)
 }
 
 /// The lowercased text after `:`, when there is any.

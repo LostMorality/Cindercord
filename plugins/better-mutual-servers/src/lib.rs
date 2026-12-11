@@ -7,6 +7,10 @@ use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
    discord::get,
    json::Value,
+   surfaces::{
+      Listener,
+      listen,
+   },
    types::Place,
    ui::{
       Action,
@@ -33,7 +37,19 @@ use sunbird::plugin::{
    },
 };
 
+use sunbird_sdk::{
+   ProfileKind,
+   Surface,
+};
+
 const TAG_MENU: u32 = 0;
+const TAG_PROFILE: u32 = 3;
+const BUTTON: &str = "mutual-servers";
+const MONTHS: [&str; 12] = [
+   "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+/// Role names shown before the rest fold into "+N", as the original does.
+const ROLES_SHOWN: usize = 2;
 const TAG_DIALOG: u32 = 1;
 const TAG_INERT: u32 = 2;
 const TAG_DETAILS: u32 = 1000;
@@ -50,6 +66,8 @@ struct Row {
 
 #[derive(Default)]
 struct State {
+   /// The `profile` surface's buttons and pressed hooks, where the host has them.
+   hooks:  Vec<Listener>,
    menu:   Option<Action>,
    names:  HashMap<String, String>,
    user:   u64,
@@ -183,7 +201,46 @@ fn show(user: u64, servers: Vec<(String, Option<String>)>, names: &HashMap<Strin
    Ok(())
 }
 
-/// "Joined <date>, <n> roles" and the nickname, from the profile in one server.
+/// `2023-04-01T…` as "Apr 1, 2023".
+fn joined_date(iso: &str) -> Option<String> {
+   let year = iso.get(..4)?;
+   let month = iso.get(5..7)?.parse::<usize>().ok()?;
+   let day = iso.get(8..10)?.parse::<u32>().ok()?;
+   Some(format!("{} {day}, {year}", MONTHS.get(month.checked_sub(1)?)?))
+}
+
+/// The member's role names, highest first, the first two named and the rest
+/// as "+N"; `None` without roles or when the server's roles can't be read.
+async fn role_line(guild: &str, ids: &[String]) -> Option<String> {
+   if ids.is_empty() {
+      return None;
+   }
+   let roles = body(format!("/guilds/{guild}/roles")).await.ok()?;
+   let mut named = roles
+      .items()
+      .into_iter()
+      .filter_map(|role| {
+         let id = field(&role, "id")?;
+         ids.contains(&id).then(|| {
+            let position = role.get("position").and_then(|position| position.unsigned()).unwrap_or(0);
+            (position, field(&role, "name").unwrap_or_default())
+         })
+      })
+      .collect::<Vec<_>>();
+   named.sort_by(|a, b| b.0.cmp(&a.0));
+   let mut parts = named
+      .iter()
+      .take(ROLES_SHOWN)
+      .map(|(_, name)| name.clone())
+      .collect::<Vec<_>>();
+   if ids.len() > ROLES_SHOWN {
+      parts.push(format!("+{}", ids.len() - ROLES_SHOWN));
+   }
+   Some(parts.join(", "))
+}
+
+/// "Joined <date>", the first two roles and "+N", and the nickname, from the
+/// profile in one server.
 async fn member_line(user: u64, guild: &str) -> Result<String, String> {
    let profile = body(format!("/users/{user}/profile?guild_id={guild}")).await?;
    let member = profile.get("guild_member").ok_or("not a member")?;
@@ -192,15 +249,50 @@ async fn member_line(user: u64, guild: &str) -> Result<String, String> {
       parts.push(format!("Nickname: {nick}"));
    }
    if let Some(joined) = field(&member, "joined_at") {
-      parts.push(format!("Joined {}", joined.get(..10).unwrap_or(&joined)));
+      let date = joined_date(&joined).unwrap_or_else(|| joined.get(..10).unwrap_or(&joined).to_owned());
+      parts.push(format!("Joined {date}"));
    }
-   let roles = member.get("roles").map_or(0, |roles| roles.items().len());
-   parts.push(match roles {
-      0 => "No roles".to_owned(),
-      1 => "1 role".to_owned(),
-      count => format!("{count} roles"),
+   let ids = member
+      .get("roles")
+      .map(|roles| roles.items().into_iter().filter_map(|role| role.text()).collect::<Vec<_>>())
+      .unwrap_or_default();
+   parts.push(match role_line(guild, &ids).await {
+      Some(line) => line,
+      None if ids.is_empty() => "No roles".to_owned(),
+      None if ids.len() == 1 => "1 role".to_owned(),
+      None => format!("{} roles", ids.len()),
    });
    Ok(parts.join(" · "))
+}
+
+/// Lists the servers you share with `user` in the dialog.
+async fn open_list(user: u64) {
+   let servers = match mutual(user).await {
+      Ok(servers) => servers,
+      Err(err) => {
+         toast(&format!("Couldn't load mutual servers: {err}"));
+         return;
+      },
+   };
+   if servers.is_empty() {
+      toast("No servers in common");
+      return;
+   }
+   let names = server_names().await.unwrap_or_default();
+   if let Err(err) = show(user, servers, &names) {
+      toast(&format!("Couldn't open the list: {}", err.name()));
+   }
+}
+
+/// Listens for the profile's buttons and their presses. Empty where the host
+/// has no profile surface.
+fn listen_profile() -> Vec<Listener> {
+   let buttons = listen(TAG_PROFILE, Surface::Profile.name(), ProfileKind::Buttons.name(), "null");
+   let pressed = listen(TAG_PROFILE, Surface::Profile.name(), ProfileKind::Pressed.name(), "null");
+   match (buttons, pressed) {
+      (Ok(buttons), Ok(pressed)) => vec![buttons, pressed],
+      _ => Vec::new(),
+   }
 }
 
 async fn load_row(index: usize) {
@@ -241,14 +333,21 @@ async fn load_row(index: usize) {
 struct BetterMutualServers;
 
 #[sunbird_sdk::plugin(
-   grants: [discord_read],
+   grants: [discord_read, surfaces],
    platform: "desktop",
-   description: "Adds Mutual servers to the menu on people, listing the servers you share with your nickname, roles and join date in each",
-   version: "0.1.0",
+   description: "Adds a Mutual Servers button on profiles (or the menu on people), listing the servers you share with your nickname, roles and join date in each",
+   version: "0.2.0",
    author: "Cindercord",
 )]
 impl Plugin for BetterMutualServers {
    async fn init() -> Result<(), String> {
+      // A Mutual Servers button on profiles, next to the profile's own
+      // mutual servers; without the surface, a row in the menu on people.
+      let hooks = listen_profile();
+      if !hooks.is_empty() {
+         STATE.with_borrow_mut(|state| state.hooks = hooks);
+         return Ok(());
+      }
       let action = add_menu_action(TAG_MENU, MenuTarget::User, &MenuAction {
          row:         Choice {
             label:  "Mutual servers".to_owned(),
@@ -265,23 +364,28 @@ impl Plugin for BetterMutualServers {
    }
 
    async fn menu_action(tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
-      if tag != TAG_MENU {
+      if tag == TAG_MENU {
+         open_list(id).await;
+      }
+   }
+
+   fn surface_filter(tag: u32, _area: String, kind: String, _payload: String) -> Option<String> {
+      (tag == TAG_PROFILE && kind == ProfileKind::Buttons.name())
+         .then(|| format!("[{{\"id\":\"{BUTTON}\",\"label\":\"Mutual Servers\"}}]"))
+   }
+
+   async fn surface_event(tag: u32, _area: String, kind: String, payload: String) {
+      if tag != TAG_PROFILE || kind != ProfileKind::Pressed.name() {
          return;
       }
-      let servers = match mutual(id).await {
-         Ok(servers) => servers,
-         Err(err) => {
-            toast(&format!("Couldn't load mutual servers: {err}"));
-            return;
-         },
-      };
-      if servers.is_empty() {
-         toast("No servers in common");
+      let Some(payload) = Value::parse(&payload) else { return };
+      let what = payload.get("what").and_then(|what| what.text());
+      let id = payload.get("id").and_then(|id| id.text());
+      if what.as_deref() != Some("button") || id.as_deref() != Some(BUTTON) {
          return;
       }
-      let names = server_names().await.unwrap_or_default();
-      if let Err(err) = show(id, servers, &names) {
-         toast(&format!("Couldn't open the list: {}", err.name()));
+      if let Some(user) = payload.get("user").and_then(|user| user.text()).and_then(|user| user.parse().ok()) {
+         open_list(user).await;
       }
    }
 

@@ -193,6 +193,8 @@ impl AlignedBuf {
 /// CSS or expand `var()` chains under the state lock.
 #[derive(PartialEq)]
 struct CachedSpec {
+   /// The theme's name from its metadata, for the `backdrop` surface.
+   name:   String,
    dark:   ResolvedPalette,
    light:  ResolvedPalette,
    /// Whether the theme has a `@shader background` to show through its
@@ -208,6 +210,7 @@ impl CachedSpec {
       let dark = spec.resolve(ThemeMode::Dark);
       let light = spec.resolve(ThemeMode::Light);
       (dark.is_active() || light.is_active()).then_some(Self {
+         name: spec.meta.name.clone(),
          dark,
          light,
          shader: spec.has_shader,
@@ -1318,8 +1321,8 @@ pub fn set_solid_surfaces(solid: bool) {
    }
 }
 
-/// Whether the theme showing wants a wallpaper behind the window, which the
-/// native client can't draw, so its surfaces show flattened instead.
+/// Whether the theme showing wants a wallpaper picture behind the window,
+/// which [`crate::backdrop`] paints under its surfaces.
 pub fn wants_wallpaper() -> bool {
    STATE
       .lock()
@@ -1329,10 +1332,12 @@ pub fn wants_wallpaper() -> bool {
       .is_some_and(|spec| spec.dark.wallpaper.is_some() || spec.light.wallpaper.is_some())
 }
 
-/// Applies the theme showing again when it has a background shader, after
+/// Applies the theme showing again when something can draw under it (a
+/// background shader, a wallpaper picture or a window material), after
 /// whether one draws changed.
 pub fn backdrop_changed() {
-   if background_shader() && HOOKS.get().is_some() {
+   let under = background_shader() || wants_wallpaper() || crate::backdrop::material_set();
+   if under && HOOKS.get().is_some() {
       PENDING_APPLY.store(true, Ordering::Release);
       crate::modal::force_redraw();
    }
@@ -1861,18 +1866,21 @@ fn build_active_colors(
 ) -> (AlignedBuf, ThemeMode, usize, Option<f32>) {
    let mut table = base.clone();
    let Some(spec) = spec else {
+      crate::backdrop::themed(None, None);
       return (table, base_mode, 0, None);
    };
    let mut resolved = spec.for_mode(base_mode);
-   // Its surfaces are translucent for a shader or wallpaper under them, and
-   // with none drawing the window behind Discord would show through instead.
-   // Nothing draws a wallpaper natively, so a theme without a shader always
-   // gets its surfaces laid over Discord's own lowest background.
+   crate::backdrop::themed(Some(&spec.name), resolved.wallpaper.as_ref());
+   // Its surfaces are translucent for a shader, wallpaper or window material
+   // under them, and with none drawing the window behind Discord would show
+   // through instead, so they are laid over Discord's own lowest background
+   // until one draws.
    let solid = SOLID_SURFACES.load(Ordering::Acquire);
-   let backdrop_missing = solid || !crate::backdrop::drawn();
+   let painted = !solid && crate::backdrop::painted();
+   let backdrop_missing = solid || !(crate::backdrop::drawn() || painted);
    let flatten_all = spec.shader && backdrop_missing;
    let flatten_surfaces = !flatten_all
-      && (solid || !spec.shader)
+      && (solid || !(spec.shader || painted))
       && resolved.has_translucent_surfaces();
    let opaque;
    if flatten_all || flatten_surfaces {

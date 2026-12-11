@@ -7,6 +7,7 @@ pub mod aliases;
 pub mod color;
 mod color_fn;
 pub mod css;
+pub mod decode;
 pub mod equicord;
 pub mod images;
 pub mod import;

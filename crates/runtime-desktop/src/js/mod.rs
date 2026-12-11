@@ -5,6 +5,7 @@ pub mod commands;
 pub mod fonts;
 pub mod native;
 pub mod send_hooks;
+pub mod surfaces;
 pub mod themes;
 pub mod ui;
 
@@ -89,6 +90,8 @@ pub struct Desktop<'js> {
    pub user_panels:      RefCell<Vec<(u64, String)>>,
    /// The presses of those panels' buttons.
    pub user_panel_buttons: RefCell<Vec<ui::UserPanelPress<'js>>>,
+   /// `phoenix.surfaces.on` handlers.
+   pub surfaces:         RefCell<Vec<surfaces::DesktopSurface<'js>>>,
    /// `phoenix.commands.register` commands by lowercase name.
    pub commands:         RefCell<HashMap<String, Registered<'js>>>,
 }
@@ -199,6 +202,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    ui::unload_composer_buttons(&registry, name);
    ui::unload_rail_buttons(&registry, name);
    ui::unload_hover_buttons(&registry, name);
+   surfaces::unload(&registry, name);
    ui::unload_media_lenses(&registry, name);
 
    registry

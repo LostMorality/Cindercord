@@ -1,5 +1,9 @@
-use std::cell::RefCell;
+use std::cell::{
+   Cell,
+   RefCell,
+};
 
+use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
    commands::{
       Command,
@@ -27,7 +31,32 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    types::Place,
+   ui::{
+      Action,
+      Align,
+      Choice,
+      Component,
+      MenuAction,
+      MenuTarget,
+      Mounted,
+      Node,
+      Progress,
+      Space,
+      Stack,
+      Text,
+      TextStyle,
+      Toggle,
+      UiError,
+      add_menu_action,
+      open_page,
+      toast,
+   },
 };
 
 const VOICE_MESSAGE_FLAG: u64 = 1 << 13;
@@ -39,8 +68,52 @@ const WAVEFORM_MAX_VALUE: f64 = 255.0;
 const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 const UPLOAD_NAME: &str = "voice-message.ogg";
 
+/// Node tags on the recorder page.
+const TAG_ROOT: u32 = 1;
+const TAG_RECORD: u32 = 2;
+const TAG_PREVIEW: u32 = 3;
+const TAG_STATIC: u32 = 4;
+const TAG_MENU: u32 = 5;
+/// Listener tags for the `audio` surface.
+const LISTEN_LEVEL: u32 = 1;
+const LISTEN_ENDED: u32 = 2;
+const LISTEN_FAILED: u32 = 3;
+
+const RECORD_LABEL: &str = "Record";
+const PREVIEW_LABEL: &str = "Play preview";
+
 thread_local! {
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
+   static MENU: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
+   /// Set while `record-start` or `record-stop` runs, so a second press waits its turn.
+   static BUSY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A finished recording: where the host wrote it and what it measured.
+struct Take {
+   path:        String,
+   format:      String,
+   duration_ms: u64,
+   waveform:    Vec<u8>,
+}
+
+/// The recorder page for one channel.
+struct Recorder {
+   _mounted:  Mounted,
+   _channel:  u64,
+   record:    Node,
+   preview:   Node,
+   timer:     Node,
+   level:     Node,
+   summary:   Node,
+   waveform:  Node,
+   /// The running recording's audio id and when it started.
+   recording: Option<(u64, u64)>,
+   /// The playing preview's audio id.
+   playing:   Option<u64>,
+   take:      Option<Take>,
+   _listeners: Vec<Listener>,
 }
 
 struct Audio {
@@ -314,13 +387,333 @@ async fn send_voice(channel: u64, bytes: Vec<u8>, audio: &Audio, silent: bool) -
    Ok(())
 }
 
+fn ui<T>(result: Result<T, UiError>) -> Result<T, String> {
+   result.map_err(|err| err.name().to_owned())
+}
+
+const fn stack(gap: Space, align: Align) -> Stack {
+   Stack {
+      gap,
+      align,
+      wrap: false,
+   }
+}
+
+fn text_node(value: &str, style: TextStyle) -> Result<Node, String> {
+   ui(Node::create(
+      TAG_STATIC,
+      &Component::Text(Text {
+         value: value.to_owned(),
+         style,
+         color: None,
+      }),
+   ))
+}
+
+fn set_text(node: &Node, value: &str, style: TextStyle) {
+   let _ = node.update(&Component::Text(Text {
+      value: value.to_owned(),
+      style,
+      color: None,
+   }));
+}
+
+fn set_toggle(node: &Node, label: &str, on: bool) {
+   let _ = node.update(&Component::Toggle(Toggle {
+      label: label.to_owned(),
+      on,
+   }));
+}
+
+fn set_level(node: &Node, level: f32) {
+   let _ = node.update_progress(&Progress {
+      value: level.clamp(0.0, 1.0),
+      label: "Microphone level".to_owned(),
+   });
+}
+
+/// `m:ss`, as the original's timer shows.
+fn clock(ms: u64) -> String {
+   let seconds = ms / 1000;
+   format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// The waveform as a row of block characters, 64 wide at most, standing in for the original's
+/// drawn waveform.
+fn waveform_text(waveform: &[u8]) -> String {
+   const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+   if waveform.is_empty() {
+      return String::new();
+   }
+   let width = waveform.len().min(64);
+   (0..width)
+      .map(|column| {
+         let from = column * waveform.len() / width;
+         let to = ((column + 1) * waveform.len() / width).max(from + 1);
+         let peak = waveform[from..to].iter().copied().max().unwrap_or(0);
+         BLOCKS[usize::from(peak) * (BLOCKS.len() - 1) / 255]
+      })
+      .collect()
+}
+
+fn audio_id(answer: &str) -> Option<u64> {
+   Value::parse(answer)?.get("id")?.unsigned()
+}
+
+fn with_recorder<T>(update: impl FnOnce(&mut Recorder) -> T) -> Option<T> {
+   RECORDER.with_borrow_mut(|recorder| recorder.as_mut().map(update))
+}
+
+/// Opens the recorder for `channel`: a record toggle with a live timer and level, then a
+/// preview of the take with its length and waveform, like the original's Record Voice Message
+/// modal.
+fn open_recorder(channel: u64) -> Result<(), String> {
+   close_recorder();
+   let root = ui(Node::create(TAG_ROOT, &Component::Column(stack(Space::Md, Align::Stretch))))?;
+   let controls = ui(Node::create(TAG_STATIC, &Component::Row(stack(Space::Sm, Align::Center))))?;
+   let record = ui(Node::create(
+      TAG_RECORD,
+      &Component::Toggle(Toggle {
+         label: RECORD_LABEL.to_owned(),
+         on:    false,
+      }),
+   ))?;
+   controls.insert(&record, None);
+   let timer = text_node("0:00 ----", TextStyle::Code)?;
+   controls.insert(&timer, None);
+   root.insert(&controls, None);
+   let level = ui(Node::create_progress(TAG_STATIC, &Progress {
+      value: 0.0,
+      label: "Microphone level".to_owned(),
+   }))?;
+   root.insert(&level, None);
+   root.insert(&ui(Node::create(TAG_STATIC, &Component::Divider))?, None);
+   root.insert(&text_node("Preview", TextStyle::Heading)?, None);
+   let summary = text_node("Nothing recorded yet", TextStyle::Muted)?;
+   root.insert(&summary, None);
+   let waveform = text_node("", TextStyle::Code)?;
+   root.insert(&waveform, None);
+   let preview = ui(Node::create(
+      TAG_PREVIEW,
+      &Component::Toggle(Toggle {
+         label: PREVIEW_LABEL.to_owned(),
+         on:    false,
+      }),
+   ))?;
+   root.insert(&preview, None);
+   root.insert(
+      &text_node(
+         "To send audio as a voice message, use /voicemessage with an Ogg Opus file.",
+         TextStyle::Muted,
+      )?,
+      None,
+   );
+
+   let mut listeners = Vec::with_capacity(3);
+   for (tag, kind) in [
+      (LISTEN_LEVEL, "record-level"),
+      (LISTEN_ENDED, "playback-ended"),
+      (LISTEN_FAILED, "playback-error"),
+   ] {
+      let listener = listen(tag, "audio", kind, "null").map_err(|err| format!("{kind}: {}", err.name()))?;
+      listeners.push(listener);
+   }
+   let mounted = ui(open_page("Record Voice Message", &root))?;
+   RECORDER.set(Some(Recorder {
+      _mounted: mounted,
+      _channel: channel,
+      record,
+      preview,
+      timer,
+      level,
+      summary,
+      waveform,
+      recording: None,
+      playing: None,
+      take: None,
+      _listeners: listeners,
+   }));
+   Ok(())
+}
+
+/// Stops whatever the recorder runs and forgets it.
+fn close_recorder() {
+   let Some(recorder) = RECORDER.take() else {
+      return;
+   };
+   if let Some((id, _)) = recorder.recording {
+      let discarded = call("audio", "record-stop", &format!("{{\"id\":{id}}}"));
+      if let Err(err) = discarded {
+         write(Level::Warn, &format!("stopping the recording: {}", err.name()));
+      }
+   }
+   if let Some(id) = recorder.playing {
+      let _ = call("audio", "stop", &format!("{{\"id\":{id}}}"));
+   }
+}
+
+fn stop_preview(recorder: &mut Recorder) {
+   if let Some(id) = recorder.playing.take() {
+      let _ = call("audio", "stop", &format!("{{\"id\":{id}}}"));
+   }
+   set_toggle(&recorder.preview, PREVIEW_LABEL, false);
+}
+
+fn start_recording() {
+   if BUSY.replace(true) {
+      return;
+   }
+   with_recorder(|recorder| {
+      stop_preview(recorder);
+      if recorder.recording.is_some() {
+         return;
+      }
+      match call("audio", "record-start", "{\"format\":\"ogg\"}") {
+         Ok(answer) => {
+            match audio_id(&answer) {
+               Some(id) => {
+                  recorder.recording = Some((id, now()));
+                  set_text(&recorder.timer, "0:00 RECORDING", TextStyle::Code);
+               },
+               None => set_toggle(&recorder.record, RECORD_LABEL, false),
+            }
+         },
+         Err(err) => {
+            write(Level::Warn, &format!("starting a recording: {}", err.name()));
+            toast("Couldn't start recording. Is a microphone connected?");
+            set_toggle(&recorder.record, RECORD_LABEL, false);
+         },
+      }
+   });
+   BUSY.set(false);
+}
+
+fn stop_recording() {
+   if BUSY.replace(true) {
+      return;
+   }
+   with_recorder(|recorder| {
+      let Some((id, _)) = recorder.recording.take() else {
+         return;
+      };
+      set_toggle(&recorder.record, RECORD_LABEL, false);
+      set_level(&recorder.level, 0.0);
+      let take = call("audio", "record-stop", &format!("{{\"id\":{id}}}"))
+         .map_err(|err| err.name().to_owned())
+         .and_then(|answer| {
+            let answer = Value::parse(&answer).ok_or("the recorder answered no JSON")?;
+            Ok(Take {
+               path:        answer.get("path").and_then(|path| path.text()).ok_or("no file was written")?,
+               format:      answer.get("format").and_then(|format| format.text()).unwrap_or_default(),
+               duration_ms: answer.get("duration_ms").and_then(|ms| ms.unsigned()).unwrap_or(0),
+               waveform:    answer
+                  .get("waveform")
+                  .map(|bins| {
+                     bins
+                        .items()
+                        .iter()
+                        .filter_map(|bin| bin.unsigned().and_then(|bin| u8::try_from(bin).ok()))
+                        .collect()
+                  })
+                  .unwrap_or_default(),
+            })
+         });
+      match take {
+         Ok(take) => {
+            set_text(&recorder.timer, &format!("{} ----", clock(take.duration_ms)), TextStyle::Code);
+            let kind = if take.format == "ogg" { "Ogg Opus" } else { "WAV" };
+            set_text(
+               &recorder.summary,
+               &format!("Recorded {} ({kind})", clock(take.duration_ms)),
+               TextStyle::Body,
+            );
+            set_text(&recorder.waveform, &waveform_text(&take.waveform), TextStyle::Code);
+            recorder.take = Some(take);
+         },
+         Err(err) => {
+            write(Level::Warn, &format!("stopping a recording: {err}"));
+            toast(&format!("The recording failed: {err}"));
+            set_text(&recorder.timer, "0:00 ----", TextStyle::Code);
+         },
+      }
+   });
+   BUSY.set(false);
+}
+
+fn toggle_preview(on: bool) {
+   with_recorder(|recorder| {
+      stop_preview(recorder);
+      if !on {
+         return;
+      }
+      if recorder.recording.is_some() {
+         toast("Stop recording to preview it");
+         return;
+      }
+      let Some(take) = &recorder.take else {
+         toast("Record something to preview it");
+         return;
+      };
+      let args = format!("{{\"file\":\"{}\",\"volume\":100}}", escape_json(&take.path));
+      match call("audio", "play", &args) {
+         Ok(answer) => {
+            recorder.playing = audio_id(&answer);
+            set_toggle(&recorder.preview, PREVIEW_LABEL, recorder.playing.is_some());
+         },
+         Err(err) => {
+            write(Level::Warn, &format!("previewing the recording: {}", err.name()));
+            toast("Couldn't play the recording");
+         },
+      }
+   });
+}
+
+/// A level event from the running recording: the bar and the timer follow it.
+fn recording_level(payload: &str) {
+   let Some(payload) = Value::parse(payload) else {
+      return;
+   };
+   let (Some(id), Some(level)) = (
+      payload.get("id").and_then(|id| id.unsigned()),
+      payload.get("level").and_then(|level| level.number()),
+   ) else {
+      return;
+   };
+   with_recorder(|recorder| {
+      if let Some((running, started)) = recorder.recording
+         && running == id
+      {
+         #[expect(clippy::cast_possible_truncation, reason = "a level is 0 to 1")]
+         set_level(&recorder.level, level as f32);
+         set_text(
+            &recorder.timer,
+            &format!("{} RECORDING", clock(now().saturating_sub(started))),
+            TextStyle::Code,
+         );
+      }
+   });
+}
+
+/// The preview finished or failed on its own.
+fn preview_over(payload: &str) {
+   let Some(id) = audio_id(payload) else {
+      return;
+   };
+   with_recorder(|recorder| {
+      if recorder.playing == Some(id) {
+         recorder.playing = None;
+         set_toggle(&recorder.preview, PREVIEW_LABEL, false);
+      }
+   });
+}
+
 fn shape() -> CommandShape {
    CommandShape::Options(vec![
       CommandOption {
          name: "file".to_owned(),
-         description: "An Ogg Opus audio file (.ogg / .opus)".to_owned(),
+         description: "An Ogg Opus audio file (.ogg / .opus), or leave it out to record".to_owned(),
          kind: OptionKind::Attachment,
-         required: true,
+         required: false,
          ..Default::default()
       },
       CommandOption {
@@ -336,9 +729,9 @@ fn shape() -> CommandShape {
 struct VoiceMessages;
 
 #[sunbird_sdk::plugin(
-   grants: [discord_write, http],
-   description: "Sends an Ogg Opus audio file as a voice message with /voicemessage",
-   version: "0.1.0",
+   grants: [discord_write, http, surfaces],
+   description: "Sends an Ogg Opus audio file as a voice message with /voicemessage, and records and previews voice clips from a channel's menu or /voicemessage without a file",
+   version: "0.2.0",
    author: "Cindercord",
 )]
 impl Plugin for VoiceMessages {
@@ -352,7 +745,47 @@ impl Plugin for VoiceMessages {
       )
       .map_err(|err| format!("{err:?}"))?;
       COMMAND.set(Some(command));
+      match add_menu_action(TAG_MENU, MenuTarget::Channel, &MenuAction {
+         row:         Choice {
+            label:  "Send Voice Message".to_owned(),
+            icon:   None,
+            danger: false,
+         },
+         priority:    0,
+         conditional: false,
+         children:    Vec::new(),
+      }) {
+         Ok(action) => MENU.set(Some(action)),
+         Err(err) => write(Level::Info, &format!("no channel menu row: {}", err.name())),
+      }
       Ok(())
+   }
+
+   async fn menu_action(tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+      if tag == TAG_MENU
+         && let Err(err) = open_recorder(id)
+      {
+         write(Level::Warn, &format!("opening the recorder: {err}"));
+         toast(&format!("Couldn't open the recorder: {err}"));
+      }
+   }
+
+   async fn ui_event(tag: u32, event: Event, _place: Place) {
+      match (tag, event) {
+         (TAG_ROOT, Event::Dismissed) => close_recorder(),
+         (TAG_RECORD, Event::Toggled(true)) => start_recording(),
+         (TAG_RECORD, Event::Toggled(false)) => stop_recording(),
+         (TAG_PREVIEW, Event::Toggled(on)) => toggle_preview(on),
+         _ => {},
+      }
+   }
+
+   async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
+      match tag {
+         LISTEN_LEVEL => recording_level(&payload),
+         LISTEN_ENDED | LISTEN_FAILED => preview_over(&payload),
+         _ => {},
+      }
    }
 
    async fn invoked(_tag: u32, invocation: Invocation, place: Place) -> Outcome {
@@ -369,7 +802,10 @@ impl Plugin for VoiceMessages {
          }
       }
       let Some(file) = file else {
-         return Outcome::Reply("Pick an audio file to send.".to_owned());
+         return match open_recorder(channel) {
+            Ok(()) => Outcome::None,
+            Err(err) => Outcome::Reply(format!("Couldn't open the recorder: {err}")),
+         };
       };
       let audio = match inspect(&file.bytes) {
          Ok(audio) => audio,

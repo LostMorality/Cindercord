@@ -228,6 +228,24 @@ pub fn index_url(input: &str) -> Result<String, RepoError> {
    }
 }
 
+/// Whether `input` is a GitHub repository's own page,
+/// `https://github.com/owner/repo`, which stands for the repository rather
+/// than one plugin file in it.
+#[must_use]
+pub fn is_repository_page(input: &str) -> bool {
+   let Some(rest) = input.trim().strip_prefix("https://") else {
+      return false;
+   };
+   let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+   let path = path.split(['?', '#']).next().unwrap_or_default();
+   let segments = path
+      .split('/')
+      .filter(|segment| !segment.is_empty())
+      .collect::<Vec<_>>();
+   host.eq_ignore_ascii_case("github.com")
+      && matches!(segments.as_slice(), [owner, repo] if github_name(owner) && github_name(repo))
+}
+
 /// `owner/repo` for a GitHub release index, else `url`.
 #[must_use]
 pub fn label(url: &str) -> String {
@@ -605,6 +623,18 @@ mod tests {
    use super::*;
 
    const INDEX: &str = "https://example.com/sunbird/index.json";
+
+   #[test]
+   fn tells_repository_pages_from_files() {
+      assert!(is_repository_page("https://github.com/someone/plugins"));
+      assert!(is_repository_page(" https://github.com/someone/plugins/?tab=readme "));
+      assert!(is_repository_page("https://GitHub.com/someone/plugins.git"));
+      assert!(!is_repository_page("https://github.com/someone/plugins/blob/main/a.js"));
+      assert!(!is_repository_page("https://github.com/someone"));
+      assert!(!is_repository_page("someone/plugins"));
+      assert!(!is_repository_page("http://github.com/someone/plugins"));
+      assert!(!is_repository_page("https://example.com/someone/plugins"));
+   }
 
    #[test]
    fn reads_addresses() {

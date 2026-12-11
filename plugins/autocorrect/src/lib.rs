@@ -1,16 +1,21 @@
+//! Autocorrect while typing in the message box: fixes a typo when the word
+//! ends, shows suggestions and next-word guesses in a strip over the box, and
+//! learns the words you use. Built on the `composer` surface: the strip is the
+//! box's overlay line, and every shortcut runs through its key filter.
+
 mod engine;
 
 use std::{
-   cell::{
-      Cell,
-      RefCell,
+   cell::RefCell,
+   collections::{
+      BTreeMap,
+      HashSet,
    },
-   collections::BTreeMap,
 };
 
 use engine::{
    Engine,
-   LONGEST,
+   Kind as Found,
    Sensitivity,
 };
 use exports::sunbird::plugin::messages_handler::Verdict;
@@ -38,22 +43,51 @@ use sunbird::plugin::{
       Value,
    },
    storage,
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    types::{
       Icon,
       Place,
    },
-   ui::toast,
+   ui::{
+      Choice as DialogChoice,
+      choose,
+      toast,
+   },
+};
+use sunbird_sdk::{
+   ComposerKind,
+   ComposerOp,
+   Surface,
 };
 
 const SEND_TAG: u32 = 1;
+const DRAFT_TAG: u32 = 2;
+const KEY_TAG: u32 = 3;
+
 const LEARNED_KEY: &str = "learned";
+const REVERTS_KEY: &str = "reverts";
+const ADDED_KEY: &str = "added";
+const FIXED_KEY: &str = "fixed";
 /// Learned words go to disk every few messages rather than on each one.
 const SAVE_EVERY: u32 = 5;
+/// Words read from the dictionary setting, as an import of the original.
+const IMPORT_MAX: usize = 20_000;
 
+const MODE: &str = "mode";
 const SENSITIVITY: &str = "sensitivity";
+const NEXT_WORD: &str = "nextWord";
 const CAPITALIZE: &str = "capitalizeSentences";
+const TAB_ACCEPTS: &str = "tabAccepts";
+const EDIT_MESSAGES: &str = "editMessages";
+const KEY_HINTS: &str = "keyHints";
 const LEARN: &str = "learnFromMessages";
 const DICTIONARY: &str = "dictionary";
+const NEVER_SUGGEST: &str = "neverSuggest";
+const FORGET_ADDED: &str = "forgetAdded";
 const FORGET: &str = "forget";
 
 const LAUGH: &str = r"^(?:(?:a?ha){2,}h?|(?:he){2,}h?|(?:ja){2,}|(?:ha|he|hi)+|l+o+l+(?:o+l+)*|l+m+a+o+|l+m+f+a+o+|x+d+|h+m+|u+g+h+|a+h+|o+h+|w+o+w+|b+r+u+h+|h+u+h+|m+h?m+|e+h+|a+w+|y+a+y+|o+o+f+|u+h+|e+r+m+|z+)$";
@@ -61,6 +95,10 @@ const LAUGH: &str = r"^(?:(?:a?ha){2,}h?|(?:he){2,}h?|(?:ja){2,}|(?:ha|he|hi)+|l
 const BLOCKED_NEAR: &str = "@#:<>/\\_=$%^&*+~|[]{}";
 const STRIP: [&str; 5] = [r"```[\s\S]*?```", r"`[^`]*`", r"<[^>]+>", r"https?:\/\/\S+", r"[@#:]\S+"];
 const TOKENS: &str = r"[\p{L}\p{M}\d_'’]+";
+/// Keys that end a word and fix it in "Fix typos" mode.
+const BOUNDARY: [&str; 7] = [" ", ".", ",", "!", "?", ";", ")"];
+/// Punctuation that takes the place of a picked suggestion's own space.
+const SWALLOW: [&str; 4] = [".", ",", "!", "?"];
 
 #[derive(sunbird_sdk::FromJson, sunbird_sdk::ToJson, Default)]
 struct Learned {
@@ -68,24 +106,102 @@ struct Learned {
    bigrams:  BTreeMap<String, u32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+   Auto,
+   Suggest,
+   Off,
+}
+
 struct Options {
-   sensitivity: Sensitivity,
-   capitalize:  bool,
-   learn:       bool,
+   mode:          Mode,
+   sensitivity:   Sensitivity,
+   next_word:     bool,
+   capitalize:    bool,
+   tab_accepts:   bool,
+   edit_messages: bool,
+   key_hints:     bool,
+   learn:         bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotKind {
+   Literal,
+   Fix,
+   Suggestion,
+   Typed,
+   Prediction,
+   Undo,
+}
+
+struct Slot {
+   kind:   SlotKind,
+   insert: String,
+}
+
+/// What the strip shows for the word at the caret. Offsets are UTF-16, as
+/// the composer gives them.
+struct View {
+   slots:      Vec<Slot>,
+   primary:    usize,
+   word:       String,
+   start:      usize,
+   end:        usize,
+   /// Nothing follows the word on its line, so a picked slot gets a space.
+   line_ended: bool,
+   key:        String,
+}
+
+/// The last fix made on a word boundary, undone by Backspace or Ctrl+Z
+/// while the caret still sits right after it.
+struct LastFix {
+   start:    usize,
+   original: String,
+   fixed:    String,
+   sep:      String,
+}
+
+/// The draft as the composer reports it.
+struct Draft {
+   text:      String,
+   selection: (usize, usize),
+   editing:   bool,
+}
+
+/// The word around the caret, in bytes of the draft.
+struct AtCaret {
+   word:   String,
+   start:  usize,
+   /// The draft up to the caret.
+   all:    String,
+   /// The line before the word and after it.
+   before: String,
+   after:  String,
 }
 
 struct State {
-   engine:  Engine,
-   options: Options,
-   unsaved: u32,
-   _hook:   SendHook,
+   engine:       Engine,
+   options:      Options,
+   unsaved:      u32,
+   fixed:        u64,
+   shown_fixed:  u64,
+   /// Words added by undoing a fix or keeping a word twice.
+   added:        Vec<String>,
+   last_fix:     Option<LastFix>,
+   /// Where a picked slot's own space ends.
+   auto_space:   Option<usize>,
+   /// Words kept as typed for this message, by view key.
+   kept:         HashSet<String>,
+   dismissed:    Option<String>,
+   overlay_on:   bool,
+   _hook:        SendHook,
+   _listeners:   Vec<Listener>,
 }
 
 thread_local! {
    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
    static LAUGH_PATTERN: Option<Pattern> = Pattern::parse(LAUGH, PatternFlags::empty()).ok();
    static CLEANERS: Option<(Vec<Pattern>, Pattern)> = cleaners();
-   static WARNED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn cleaners() -> Option<(Vec<Pattern>, Pattern)> {
@@ -102,6 +218,24 @@ fn is_laugh(word: &str) -> bool {
    LAUGH_PATTERN.with(|pattern| pattern.as_ref().is_some_and(|pattern| !pattern.find(word).is_empty()))
 }
 
+fn quote(text: &str) -> String {
+   let mut out = String::with_capacity(text.len() + 2);
+   out.push('"');
+   for c in text.chars() {
+      match c {
+         '"' => out.push_str("\\\""),
+         '\\' => out.push_str("\\\\"),
+         '\n' => out.push_str("\\n"),
+         '\r' => out.push_str("\\r"),
+         '\t' => out.push_str("\\t"),
+         c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+         c => out.push(c),
+      }
+   }
+   out.push('"');
+   out
+}
+
 fn switch(key: &str, default: bool) -> bool {
    match settings::get(key) {
       Value::Switch(on) => on,
@@ -109,30 +243,71 @@ fn switch(key: &str, default: bool) -> bool {
    }
 }
 
-fn read_options() -> Options {
-   let sensitivity = match settings::get(SENSITIVITY) {
-      Value::Text(value) if value == "aggressive" => Sensitivity::Aggressive,
-      _ => Sensitivity::Modest,
-   };
-   Options {
-      sensitivity,
-      capitalize: switch(CAPITALIZE, false),
-      learn: switch(LEARN, true),
-   }
-}
-
-fn dictionary() -> String {
-   match settings::get(DICTIONARY) {
+fn text_setting(key: &str) -> String {
+   match settings::get(key) {
       Value::Text(text) => text,
       _ => String::new(),
    }
 }
 
-fn apply_dictionary(engine: &mut Engine, text: &str) {
-   engine.set_user_words(text.split(|c: char| c.is_whitespace() || c == ','));
+fn read_options() -> Options {
+   let mode = match text_setting(MODE).as_str() {
+      "suggest" => Mode::Suggest,
+      "off" => Mode::Off,
+      _ => Mode::Auto,
+   };
+   let sensitivity = match text_setting(SENSITIVITY).as_str() {
+      "aggressive" => Sensitivity::Aggressive,
+      _ => Sensitivity::Modest,
+   };
+   Options {
+      mode,
+      sensitivity,
+      next_word: switch(NEXT_WORD, true),
+      capitalize: switch(CAPITALIZE, false),
+      tab_accepts: switch(TAB_ACCEPTS, false),
+      edit_messages: switch(EDIT_MESSAGES, true),
+      key_hints: switch(KEY_HINTS, true),
+      learn: switch(LEARN, true),
+   }
 }
 
-fn define_settings() {
+/// A word a list may hold: letters, apostrophes and hyphens, with a letter.
+fn list_word(word: &str) -> bool {
+   let count = word.chars().count();
+   (1..=40).contains(&count)
+      && word.chars().any(char::is_alphabetic)
+      && word
+         .chars()
+         .all(|c| c.is_alphabetic() || mark(c) || matches!(c, '\'' | '\u{2019}' | '-'))
+}
+
+/// One word per line; only the first column counts, so lists with counts,
+/// tabs or commas work, `.dic` flags (`apple/SM`) drop and a bullet is skipped.
+fn list_words(text: &str) -> Vec<String> {
+   let mut words = Vec::new();
+   for line in text.lines() {
+      let mut fields = line
+         .trim()
+         .split(['\t', ',', ';', ' ', '/'])
+         .filter(|field| !field.is_empty());
+      let Some(mut first) = fields.next() else {
+         continue;
+      };
+      if first.chars().all(|c| matches!(c, '-' | '*' | '•')) {
+         let Some(next) = fields.next() else {
+            continue;
+         };
+         first = next;
+      }
+      if list_word(first) && words.len() < IMPORT_MAX {
+         words.push(first.to_owned());
+      }
+   }
+   words
+}
+
+fn define_settings(fixed: u64) {
    let switch_spec = |key: &str, title: &str, description: &str, default: bool| Spec {
       key:         key.to_owned(),
       title:       title.to_owned(),
@@ -142,45 +317,105 @@ fn define_settings() {
          holds: None,
       }),
    };
+   let choice = |value: &str, label: &str| Choice {
+      value: value.to_owned(),
+      label: label.to_owned(),
+   };
+   let status = match fixed {
+      0 => "Using the built in starter list".to_owned(),
+      1 => "Using the built in starter list. Fixed 1 typo so far".to_owned(),
+      n => format!("Using the built in starter list. Fixed {n} typos so far"),
+   };
    settings::define(&[
+      Spec {
+         key:         MODE.to_owned(),
+         title:       "Autocorrect".to_owned(),
+         description: Some(status),
+         kind:        Kind::Select(Select {
+            options: vec![
+               choice("auto", "Fix typos when I press space"),
+               choice("suggest", "Only show suggestions"),
+               choice("off", "Off"),
+            ],
+            default: "auto".to_owned(),
+         }),
+      },
       Spec {
          key:         SENSITIVITY.to_owned(),
          title:       "How sure".to_owned(),
          description: Some("How sure it must be before it fixes a word".to_owned()),
          kind:        Kind::Select(Select {
             options: vec![
-               Choice {
-                  value: "modest".to_owned(),
-                  label: "Very sure".to_owned(),
-               },
-               Choice {
-                  value: "aggressive".to_owned(),
-                  label: "Fairly sure".to_owned(),
-               },
+               choice("modest", "Very sure (fewer fixes)"),
+               choice("aggressive", "Fairly sure (more fixes)"),
             ],
             default: "modest".to_owned(),
          }),
       },
-      switch_spec(CAPITALIZE, "Capitalize sentences", "Starts each sentence with a capital letter", false),
+      switch_spec(
+         NEXT_WORD,
+         "Guess the next word",
+         "After a space, shows words you often write next",
+         true,
+      ),
+      switch_spec(
+         CAPITALIZE,
+         "Capitalize sentences",
+         "A fixed word that starts a sentence gets a capital letter",
+         false,
+      ),
+      switch_spec(TAB_ACCEPTS, "Tab accepts", "Tab takes the highlighted suggestion", false),
+      switch_spec(EDIT_MESSAGES, "When editing", "Also works while editing a sent message", true),
+      switch_spec(KEY_HINTS, "Show key hints", "Shows which key takes the highlighted suggestion", true),
       switch_spec(
          LEARN,
          "Learn my words",
-         "Learns the words you use, so fixes fit how you write",
+         "Learns the words you use, so fixes and guesses fit how you write",
          true,
       ),
       Spec {
          key:         DICTIONARY.to_owned(),
          title:       "My words".to_owned(),
-         description: Some("Words never fixed and always suggested, one per line, written as you want them".to_owned()),
+         description: Some(
+            "Never fixed and always suggested, one per line, written as you want them. Paste a word list to import it"
+               .to_owned(),
+         ),
          kind:        Kind::Multiline(String::new()),
       },
       Spec {
+         key:         NEVER_SUGGEST.to_owned(),
+         title:       "Never suggest".to_owned(),
+         description: Some("Words never offered or used as a fix, one per line".to_owned()),
+         kind:        Kind::Multiline(String::new()),
+      },
+      Spec {
+         key:         FORGET_ADDED.to_owned(),
+         title:       "Forget words it added".to_owned(),
+         description: Some("Removes the words added because you undid a fix of them twice".to_owned()),
+         kind:        Kind::Button(Some(Icon::Mana("Trash".to_owned()))),
+      },
+      Spec {
          key:         FORGET.to_owned(),
-         title:       "Forget learned words".to_owned(),
-         description: Some("Clears what it learned from your messages".to_owned()),
+         title:       "Forget learned typing".to_owned(),
+         description: Some("Clears what it learned from your messages. Your words stay".to_owned()),
          kind:        Kind::Button(Some(Icon::Mana("Trash".to_owned()))),
       },
    ]);
+}
+
+/// Feeds the dictionary setting, the added words and the blocked list to the engine.
+fn apply_words(state: &mut State) {
+   let mut words = list_words(&text_setting(DICTIONARY));
+   words.extend(state.added.iter().cloned());
+   state.engine.set_user_words(words.iter().map(String::as_str));
+   let added: HashSet<String> = state.added.iter().map(|word| engine::normalize(word)).collect();
+   let blocked = list_words(&text_setting(NEVER_SUGGEST));
+   state.engine.set_blocked(
+      blocked
+         .iter()
+         .map(String::as_str)
+         .filter(|word| !added.contains(&engine::normalize(word))),
+   );
 }
 
 fn load_learned(engine: &mut Engine) {
@@ -202,67 +437,191 @@ fn load_learned(engine: &mut Engine) {
    engine.import_learned(learned.unigrams.into_iter().collect(), pairs);
 }
 
+fn warn_save(what: &str, result: Result<(), impl std::fmt::Debug>) {
+   if let Err(err) = result {
+      log_write(Level::Warn, &format!("Could not save {what} ({err:?})"));
+   }
+}
+
 fn save_learned(engine: &Engine) {
    let (words, pairs) = engine.learned();
    let learned = Learned {
       unigrams: words.into_iter().map(|(word, n)| (word.to_owned(), n)).collect(),
       bigrams:  pairs.into_iter().collect(),
    };
-   if let Err(err) = storage::set(LEARNED_KEY, &learned.to_json())
-      && !WARNED.replace(true)
-   {
-      log_write(Level::Warn, &format!("Could not save learned words ({err:?})"));
-   }
+   warn_save("learned words", storage::set(LEARNED_KEY, &learned.to_json()));
+}
+
+/// Undone fixes, one `typed\tfixed\tcount` per line.
+fn load_reverts(engine: &mut Engine) {
+   let Some(saved) = storage::get(REVERTS_KEY) else {
+      return;
+   };
+   let list = saved
+      .lines()
+      .filter_map(|line| {
+         let mut fields = line.split('\t');
+         let (typed, fixed, count) = (fields.next()?, fields.next()?, fields.next()?.parse().ok()?);
+         Some((format!("{typed}\0{fixed}"), count))
+      })
+      .collect();
+   engine.import_reverts(list);
+}
+
+fn save_reverts(engine: &Engine) {
+   let text: Vec<String> = engine
+      .reverts()
+      .iter()
+      .filter_map(|(key, count)| {
+         let (typed, fixed) = key.split_once('\0')?;
+         Some(format!("{typed}\t{fixed}\t{count}"))
+      })
+      .collect();
+   warn_save("undone fixes", storage::set(REVERTS_KEY, &text.join("\n")));
+}
+
+fn save_added(added: &[String]) {
+   warn_save("added words", storage::set(ADDED_KEY, &added.join("\n")));
+}
+
+fn save_fixed(fixed: u64) {
+   warn_save("the fix count", storage::set(FIXED_KEY, &fixed.to_string()));
+}
+
+/// `\p{M}` for the combining marks that matter in Latin text.
+fn mark(c: char) -> bool {
+   matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}')
 }
 
 fn is_word_char(c: char) -> bool {
-   c.is_alphabetic() || c == '\'' || c == '\u{2019}'
+   c.is_alphabetic() || mark(c) || c == '\'' || c == '\u{2019}'
 }
 
-/// Code blocks and inline code, which are never touched. An unclosed one runs to the end.
-fn protected(chars: &[char]) -> Vec<bool> {
-   let mut out = vec![false; chars.len()];
-   let fence = |at: usize| chars.get(at..at + 3).is_some_and(|s| s == ['`'; 3]);
-   let mut i = 0;
-   while i < chars.len() {
-      let end = if fence(i) {
-         (i + 3..chars.len()).find(|&j| fence(j)).map_or(chars.len(), |j| j + 3)
-      } else if chars[i] == '`' {
-         (i + 1..chars.len()).find(|&j| chars[j] == '`').map_or(chars.len(), |j| j + 1)
-      } else {
-         i += 1;
-         continue;
-      };
-      out[i..end].fill(true);
-      i = end;
+fn utf16_len(text: &str) -> usize {
+   text.chars().map(char::len_utf16).sum()
+}
+
+/// The byte where UTF-16 offset `at` falls, if on a character boundary.
+fn byte_at(text: &str, at: usize) -> Option<usize> {
+   let mut units = 0;
+   for (byte, c) in text.char_indices() {
+      if units == at {
+         return Some(byte);
+      }
+      if units > at {
+         return None;
+      }
+      units += c.len_utf16();
    }
-   out
+   (units == at).then_some(text.len())
 }
 
-/// Mentions, emoji, links, file names and the like, judged by the text around the word.
-fn blocked(before: &str, word: &str, after: &str) -> bool {
-   let near = |text: &str| text.chars().any(|c| c.is_ascii_digit() || BLOCKED_NEAR.contains(c));
-   if near(before) || near(after) {
+fn parse_draft(payload: &str) -> Option<Draft> {
+   let draft = Json::parse(payload)?;
+   let text = draft.get("text")?.text()?;
+   let selection = draft.get("selection")?.items();
+   let point = |at: usize| selection.get(at).and_then(Json::unsigned).and_then(|n| usize::try_from(n).ok());
+   Some(Draft {
+      text,
+      selection: (point(0)?, point(1)?),
+      editing: draft.get("editing").and_then(|editing| editing.boolean()).unwrap_or(false),
+   })
+}
+
+fn current_draft() -> Option<Draft> {
+   let answer = call(Surface::Composer.name(), ComposerOp::GetDraft.name(), "{}").ok()?;
+   parse_draft(&answer)
+}
+
+fn replace_range(start: usize, end: usize, text: &str) -> bool {
+   let args = format!("{{\"start\":{start},\"end\":{end},\"text\":{}}}", quote(text));
+   call(Surface::Composer.name(), ComposerOp::ReplaceRange.name(), &args).is_ok()
+}
+
+fn set_overlay(line: Option<&str>) {
+   let args = match line {
+      Some(line) => format!("{{\"text\":{},\"tone\":\"normal\"}}", quote(line)),
+      None => "{\"text\":null}".to_owned(),
+   };
+   let _ = call(Surface::Composer.name(), ComposerOp::SetOverlay.name(), &args);
+}
+
+/// The word around a collapsed caret, and the text on its line either side.
+fn at_caret(draft: &Draft) -> Option<AtCaret> {
+   let (start, end) = draft.selection;
+   if start != end {
+      return None;
+   }
+   let caret = byte_at(&draft.text, end)?;
+   let text = &draft.text;
+   let word_start = text[..caret]
+      .char_indices()
+      .rev()
+      .take_while(|(_, c)| is_word_char(*c))
+      .last()
+      .map_or(caret, |(at, _)| at);
+   let word_end = text[caret..]
+      .char_indices()
+      .find(|(_, c)| !is_word_char(*c))
+      .map_or(text.len(), |(at, _)| caret + at);
+   let line_start = text[..word_start].rfind('\n').map_or(0, |at| at + 1);
+   let line_end = text[word_end..].find('\n').map_or(text.len(), |at| word_end + at);
+   Some(AtCaret {
+      word:   text[word_start..word_end].to_owned(),
+      start:  word_start,
+      all:    text[..caret].to_owned(),
+      before: text[line_start..word_start].to_owned(),
+      after:  text[word_end..line_end].to_owned(),
+   })
+}
+
+/// Code, commands, mentions, emoji, links and file names, judged by the
+/// draft before the caret and the text touching the word.
+fn blocked_by_context(all: &str, before: &str, word: &str, after: &str) -> bool {
+   if all.trim_start().starts_with('/') {
       return true;
    }
-   let mut tail = after.chars();
+   if all.matches("```").count() % 2 == 1 {
+      return true;
+   }
+   let mut outside = String::new();
+   let mut rest = all;
+   while let Some(open) = rest.find("```") {
+      outside.push_str(&rest[..open]);
+      match rest[open + 3..].find("```") {
+         Some(close) => rest = &rest[open + 3 + close + 3..],
+         None => {
+            rest = "";
+         },
+      }
+   }
+   outside.push_str(rest);
+   if outside.matches('`').count() % 2 == 1 {
+      return true;
+   }
+
+   let touching_before = before.rsplit(char::is_whitespace).next().unwrap_or("");
+   let touching_after = after.split(char::is_whitespace).next().unwrap_or("");
+   let near = |text: &str| text.chars().any(|c| c.is_ascii_digit() || BLOCKED_NEAR.contains(c));
+   if near(touching_before) || near(touching_after) {
+      return true;
+   }
+   let mut tail = touching_after.chars();
    if tail.next() == Some('.') && tail.next().is_some_and(char::is_alphabetic) {
       return true;
    }
-   let mut head = before.chars().rev();
+   let mut head = touching_before.chars().rev();
    if head.next() == Some('.') && head.next().is_some_and(char::is_alphabetic) {
       return true;
    }
-   let chunk = format!("{before}{word}{after}").to_lowercase();
+   let chunk = format!("{touching_before}{word}{touching_after}").to_lowercase();
    chunk.contains("http:") || chunk.contains("https:") || chunk.contains("www.")
 }
 
-/// The word before the caret in the same sentence, and whether a sentence starts here.
+/// The word before in the same sentence, and whether a sentence starts here.
 fn context(before: &str) -> (Option<String>, bool) {
    let trimmed = before.trim_end();
-   let line_start = before
-      .trim_end_matches([' ', '\t'])
-      .ends_with('\n');
+   let line_start = before.trim_end_matches([' ', '\t']).ends_with('\n');
    let sentence_start = trimmed.is_empty() || trimmed.ends_with(['.', '!', '?']) || line_start;
    if sentence_start {
       return (None, true);
@@ -271,17 +630,21 @@ fn context(before: &str) -> (Option<String>, bool) {
    let start = rest
       .char_indices()
       .rev()
-      .take_while(|(_, c)| is_word_char(*c))
+      .take_while(|(_, c)| c.is_alphabetic() || matches!(c, '\'' | '\u{2019}'))
       .last()
       .map(|(at, _)| at);
    (start.map(|start| rest[start..].to_owned()), false)
 }
 
-fn looks_foreign(engine: &Engine, text: &str) -> bool {
-   let words: Vec<&str> = text
-      .split(|c: char| !is_word_char(c))
+/// Mostly unknown words: another language, where fixes would do harm.
+fn looks_foreign(engine: &Engine, all: &str) -> bool {
+   let words: Vec<&str> = all
+      .split(|c: char| !(c.is_alphabetic() || matches!(c, '\'' | '\u{2019}')))
       .filter(|word| !word.is_empty())
       .collect();
+   let Some((_, words)) = words.split_last() else {
+      return false;
+   };
    if words.len() < 6 {
       return false;
    }
@@ -289,53 +652,443 @@ fn looks_foreign(engine: &Engine, text: &str) -> bool {
    unknown * 5 > words.len() * 3
 }
 
-fn starts_lower(word: &str) -> bool {
-   word.chars().next().is_some_and(char::is_lowercase) && !word.chars().any(char::is_uppercase)
+/// A capitalized word kept as typed is learned lowercase, so "Teh" doesn't
+/// add a capital-only word.
+fn learned_form(word: &str) -> String {
+   let mut chars = word.chars();
+   let capitalized = chars.next().is_some_and(char::is_uppercase)
+      && chars.all(|c| c.is_lowercase() || matches!(c, '\'' | '\u{2019}'));
+   if capitalized { word.to_lowercase() } else { word.to_owned() }
 }
 
-fn correct(engine: &Engine, options: &Options, text: &str) -> Option<String> {
-   if looks_foreign(engine, text) {
-      return None;
-   }
-   let chars: Vec<char> = text.chars().collect();
-   let shielded = protected(&chars);
-   let mut out = String::with_capacity(text.len());
-   let mut changed = false;
-   let mut i = 0;
-   while i < chars.len() {
-      if shielded[i] || !is_word_char(chars[i]) {
-         out.push(chars[i]);
-         i += 1;
-         continue;
+impl State {
+   /// The undo of the last fix, while the caret sits right after it and the
+   /// text is unchanged; otherwise forgets it.
+   fn current_fix(&mut self, draft: &Draft, at: &AtCaret) -> Option<&LastFix> {
+      let valid = self.last_fix.as_ref().is_some_and(|fix| {
+         let done = format!("{}{}", fix.fixed, fix.sep);
+         let caret = draft.selection.1;
+         at.word.is_empty()
+            && caret == fix.start + utf16_len(&done)
+            && byte_at(&draft.text, fix.start).is_some_and(|from| draft.text[from..].starts_with(&done))
+      });
+      if !valid {
+         self.last_fix = None;
       }
-      let end = (i..chars.len())
-         .find(|&j| shielded[j] || !is_word_char(chars[j]))
-         .unwrap_or(chars.len());
-      let word: String = chars[i..end].iter().collect();
-      let chunk_start = (0..i).rev().find(|&j| chars[j].is_whitespace()).map_or(0, |j| j + 1);
-      let chunk_end = (end..chars.len()).find(|&j| chars[j].is_whitespace()).unwrap_or(chars.len());
-      let before: String = chars[chunk_start..i].iter().collect();
-      let after: String = chars[end..chunk_end].iter().collect();
-      let mut fixed = None;
-      if word.chars().count() <= LONGEST && !blocked(&before, &word, &after) {
-         let (prev, sentence_start) = context(&out);
-         let capitalize = options.capitalize && sentence_start;
-         fixed = engine.fix(&word, prev.as_deref(), options.sensitivity, capitalize);
-         if fixed.is_none() && capitalize && starts_lower(&word) && engine.is_known(&word) {
-            let mut letters = word.chars();
-            fixed = letters.next().map(|first| first.to_uppercase().chain(letters).collect());
+      self.last_fix.as_ref()
+   }
+
+   fn view(&mut self, draft: &Draft) -> Option<View> {
+      let options = &self.options;
+      if options.mode == Mode::Off || (draft.editing && !options.edit_messages) {
+         return None;
+      }
+      let at = at_caret(draft)?;
+      if at.all.trim().is_empty() && at.word.is_empty() && at.after.is_empty() {
+         self.kept.clear();
+         self.last_fix = None;
+         self.auto_space = None;
+      }
+      let start = utf16_len(&draft.text[..at.start]);
+      let end = start + utf16_len(&at.word);
+
+      if let Some(fix) = self.current_fix(draft, &at) {
+         return Some(View {
+            slots:      vec![Slot {
+               kind:   SlotKind::Undo,
+               insert: fix.original.clone(),
+            }],
+            primary:    0,
+            word:       String::new(),
+            start,
+            end,
+            line_ended: at.after.is_empty(),
+            key:        format!("undo:{}", fix.start),
+         });
+      }
+
+      let options = &self.options;
+      let engine = &self.engine;
+      let (prev, sentence_start) = context(&draft.text[..at.start]);
+      let key = format!("{start}:{}", at.word);
+      if self.dismissed.as_deref() == Some(key.as_str()) {
+         return None;
+      }
+      let view = |slots: Vec<Slot>, primary: usize| View {
+         slots,
+         primary,
+         word: at.word.clone(),
+         start,
+         end,
+         line_ended: at.after.is_empty(),
+         key: key.clone(),
+      };
+
+      if at.word.is_empty() {
+         let prev = prev.as_deref()?;
+         if !options.next_word
+            || !engine.is_known(prev)
+            || !at.before.ends_with(char::is_whitespace)
+            || !(at.after.is_empty() || at.after.starts_with(char::is_whitespace))
+            || blocked_by_context(&at.all, at.before.trim_end(), "", &at.after)
+         {
+            return None;
+         }
+         let mut slots: Vec<Slot> = engine
+            .predict(Some(prev), 3)
+            .into_iter()
+            .map(|word| Slot {
+               kind:   SlotKind::Prediction,
+               insert: word,
+            })
+            .collect();
+         if slots.is_empty() {
+            return None;
+         }
+         let primary = if slots.len() == 3 {
+            slots.swap(0, 1);
+            1
+         } else {
+            0
+         };
+         return Some(view(slots, primary));
+      }
+
+      if blocked_by_context(&at.all, &at.before, &at.word, &at.after) || draft.selection.1 != end {
+         return None;
+      }
+      let sensitivity = (options.mode == Mode::Auto).then_some(options.sensitivity);
+      let result = engine.suggest(
+         &at.word,
+         prev.as_deref(),
+         3,
+         sensitivity,
+         options.capitalize && sentence_start,
+      );
+      if result.skip {
+         return None;
+      }
+      let literal = Slot {
+         kind:   SlotKind::Literal,
+         insert: at.word.clone(),
+      };
+      let fix_allowed = options.mode == Mode::Auto && !self.kept.contains(&key) && !looks_foreign(engine, &at.all);
+
+      if let Some(fixed) = result.auto_correct.filter(|_| fix_allowed) {
+         let lower = fixed.to_lowercase();
+         let alt = result
+            .candidates
+            .iter()
+            .find(|candidate| candidate.word.to_lowercase() != lower)
+            .map(|candidate| candidate.word.clone());
+         let mut slots = vec![literal, Slot {
+            kind:   SlotKind::Fix,
+            insert: fixed,
+         }];
+         if let Some(alt) = alt {
+            slots.push(Slot {
+               kind:   SlotKind::Suggestion,
+               insert: alt,
+            });
+         }
+         return Some(view(slots, 1));
+      }
+      if result.candidates.is_empty() {
+         return None;
+      }
+      if !result.known {
+         let mut slots = vec![literal];
+         slots.extend(result.candidates.iter().take(2).map(|candidate| Slot {
+            kind:   SlotKind::Suggestion,
+            insert: candidate.word.clone(),
+         }));
+         return Some(view(slots, 1));
+      }
+
+      let typed_lower = at.word.to_lowercase();
+      let mut completions = result
+         .candidates
+         .iter()
+         .filter(|candidate| candidate.kind == Found::Completion && candidate.word.to_lowercase().starts_with(&typed_lower))
+         .map(|candidate| Slot {
+            kind:   SlotKind::Suggestion,
+            insert: candidate.word.clone(),
+         });
+      let first = completions.next()?;
+      let second = completions.next();
+      let mut slots = vec![first, Slot {
+         kind:   SlotKind::Typed,
+         insert: at.word.clone(),
+      }];
+      slots.extend(second);
+      Some(view(slots, 1))
+   }
+
+   /// The strip's one line: slots, the highlighted one in brackets, kept
+   /// words in quotes, and the key that takes the highlighted one.
+   fn strip(&self, view: &View) -> String {
+      let mut parts = Vec::with_capacity(view.slots.len());
+      for (i, slot) in view.slots.iter().enumerate() {
+         let label = match slot.kind {
+            SlotKind::Literal => format!("\u{201c}{}\u{201d}", slot.insert),
+            SlotKind::Undo => format!("\u{21b6} \u{201c}{}\u{201d}", slot.insert),
+            _ => slot.insert.clone(),
+         };
+         let label = if i == view.primary { format!("[{label}]") } else { label };
+         parts.push(if self.options.key_hints && view.slots.len() > 1 {
+            format!("{} {label}", i + 1)
+         } else {
+            label
+         });
+      }
+      let mut line = parts.join("   ");
+      if self.options.key_hints {
+         let hint = match view.slots[view.primary].kind {
+            SlotKind::Fix => "Space",
+            SlotKind::Undo => "Backspace",
+            _ => "Ctrl Space",
+         };
+         line.push_str("   \u{b7} ");
+         line.push_str(hint);
+         if view.slots.len() > 1 {
+            line.push_str(", Alt+number");
          }
       }
-      match fixed {
-         Some(fixed) => {
-            out.push_str(&fixed);
-            changed = true;
-         },
-         None => out.push_str(&word),
-      }
-      i = end;
+      line
    }
-   changed.then_some(out)
+
+   /// Shows the strip for `draft`, or hides it.
+   fn refresh(&mut self, draft: &Draft) {
+      let line = self.view(draft).map(|view| self.strip(&view));
+      if line.is_none() && !self.overlay_on {
+         return;
+      }
+      self.overlay_on = line.is_some();
+      set_overlay(line.as_deref());
+   }
+
+   fn count_fix(&mut self) {
+      self.fixed += 1;
+      save_fixed(self.fixed);
+   }
+
+   fn add_word(&mut self, word: String) {
+      if self.added.iter().any(|held| *held == word) {
+         return;
+      }
+      self.added.push(word);
+      save_added(&self.added);
+      apply_words(self);
+   }
+
+   /// Puts `insert` in place of the view's word, with a space when nothing
+   /// follows on the line.
+   fn insert_slot(&mut self, view: &View, insert: &str) -> bool {
+      let space = if view.line_ended { " " } else { "" };
+      if !replace_range(view.start, view.end, &format!("{insert}{space}")) {
+         return false;
+      }
+      if !space.is_empty() {
+         self.auto_space = Some(view.start + utf16_len(insert) + 1);
+      }
+      true
+   }
+
+   fn undo_last_fix(&mut self, draft: &Draft) -> bool {
+      let Some(at) = at_caret(draft) else {
+         return false;
+      };
+      let Some(fix) = self.current_fix(draft, &at) else {
+         return false;
+      };
+      let end = fix.start + utf16_len(&fix.fixed) + utf16_len(&fix.sep);
+      if !replace_range(fix.start, end, &format!("{}{}", fix.original, fix.sep)) {
+         return false;
+      }
+      let Some(fix) = self.last_fix.take() else {
+         return false;
+      };
+      self.fixed = self.fixed.saturating_sub(1);
+      save_fixed(self.fixed);
+      let keep = self.engine.note_revert(&fix.original, &fix.fixed);
+      save_reverts(&self.engine);
+      if keep {
+         self.add_word(learned_form(&fix.original));
+      }
+      self.kept.insert(format!("{}:{}", fix.start, fix.original));
+      true
+   }
+
+   fn apply(&mut self, draft: &Draft, view: &View, index: usize) -> bool {
+      let Some(slot) = view.slots.get(index) else {
+         return false;
+      };
+      match slot.kind {
+         SlotKind::Undo => self.undo_last_fix(draft),
+         SlotKind::Prediction => self.insert_slot(view, &slot.insert),
+         kind => {
+            if kind == SlotKind::Literal {
+               let best = &view.slots[view.primary];
+               if best.kind != SlotKind::Literal {
+                  let keep = self.engine.note_revert(&view.word, &best.insert);
+                  save_reverts(&self.engine);
+                  if keep {
+                     self.add_word(learned_form(&view.word));
+                  }
+               }
+               self.kept.insert(view.key.clone());
+            }
+            let typo = kind == SlotKind::Fix || (kind == SlotKind::Suggestion && !self.engine.is_known(&view.word));
+            let done = self.insert_slot(view, &slot.insert);
+            if done && typo {
+               self.count_fix();
+            }
+            done
+         },
+      }
+   }
+
+   fn pick(&mut self, draft: &Draft, index: Option<usize>) -> bool {
+      let Some(view) = self.view(draft) else {
+         return false;
+      };
+      // Tab and the accept shortcut never undo a fix; Backspace, Ctrl+Z and the number do.
+      if index.is_none() && view.slots[view.primary].kind == SlotKind::Undo {
+         return false;
+      }
+      self.apply(draft, &view, index.unwrap_or(view.primary))
+   }
+
+   /// Fixes the word at the caret as `sep` ends it.
+   fn auto_fix(&mut self, draft: &Draft, sep: &str) -> bool {
+      let Some(view) = self.view(draft) else {
+         return false;
+      };
+      let fix = &view.slots[view.primary];
+      if fix.kind != SlotKind::Fix || view.word.is_empty() {
+         return false;
+      }
+      // "well," and "were." are almost never "we'll," or "we're.", so
+      // contractions of real words only happen on space.
+      if sep != " " && fix.insert.contains(['\'', '\u{2019}']) && self.engine.is_known(&view.word) {
+         return false;
+      }
+      if !replace_range(view.start, view.end, &format!("{}{sep}", fix.insert)) {
+         return false;
+      }
+      self.last_fix = Some(LastFix {
+         start:    view.start,
+         original: view.word.clone(),
+         fixed:    fix.insert.clone(),
+         sep:      sep.to_owned(),
+      });
+      self.count_fix();
+      true
+   }
+
+   /// After a picked slot's own space, punctuation takes its place.
+   fn swallow_space(&mut self, draft: &Draft, typed: &str, space: Option<usize>) -> bool {
+      let Some(space) = space else {
+         return false;
+      };
+      if !SWALLOW.contains(&typed) || draft.selection != (space, space) {
+         return false;
+      }
+      let Some(at) = at_caret(draft) else {
+         return false;
+      };
+      at.word.is_empty() && at.all.ends_with(' ') && replace_range(space - 1, space, typed)
+   }
+
+   /// Handles a key in the message box; true swallows it.
+   fn key(&mut self, key: &KeyPress, draft: &Draft) -> bool {
+      if self.options.mode == Mode::Off || (draft.editing && !self.options.edit_messages) {
+         return false;
+      }
+      let mods = key.ctrl || key.alt || key.meta;
+      let space = self.auto_space.take();
+
+      let undo = (key.name == "backspace" && !mods && !key.shift)
+         || (key.name.eq_ignore_ascii_case("z") && key.ctrl && !key.meta && !key.alt && !key.shift);
+      if undo && self.last_fix.is_some() {
+         if self.undo_last_fix(draft) {
+            return true;
+         }
+         self.last_fix = None;
+         return false;
+      }
+
+      let only = |ctrl: bool, alt: bool| key.ctrl == ctrl && key.alt == alt && !key.meta && !key.shift;
+      let accept = if key.name == "space" && only(true, false) {
+         Some(None)
+      } else if let Some(digit @ ('1' | '2' | '3')) = key.name.chars().next().filter(|_| key.name.len() == 1)
+         && only(false, true)
+      {
+         Some(Some(digit as usize - '1' as usize))
+      } else if key.name == "tab" && only(false, false) && self.options.tab_accepts {
+         Some(None)
+      } else {
+         None
+      };
+      if let Some(index) = accept {
+         let done = self.pick(draft, index);
+         if index.is_some() || done {
+            self.last_fix = None;
+         }
+         return done;
+      }
+
+      self.last_fix = None;
+      let typed = key.typed();
+      if !mods && self.swallow_space(draft, typed, space) {
+         return true;
+      }
+      if key.name == "escape" && !mods {
+         if let Some(view) = self.view(draft) {
+            self.dismissed = Some(view.key);
+            self.refresh(draft);
+         }
+         return false;
+      }
+      if key.name == "enter" && !key.shift {
+         self.kept.clear();
+         return false;
+      }
+      !mods && BOUNDARY.contains(&typed) && self.options.mode == Mode::Auto && self.auto_fix(draft, typed)
+   }
+}
+
+struct KeyPress {
+   name:  String,
+   text:  Option<String>,
+   ctrl:  bool,
+   shift: bool,
+   alt:   bool,
+   meta:  bool,
+}
+
+impl KeyPress {
+   fn parse(payload: &str) -> Option<Self> {
+      let key = Json::parse(payload)?;
+      let flag = |name: &str| key.get(name).and_then(|flag| flag.boolean()).unwrap_or(false);
+      Some(Self {
+         name:  key.get("key")?.text()?,
+         text:  key.get("text").and_then(|text| text.text()),
+         ctrl:  flag("ctrl"),
+         shift: flag("shift"),
+         alt:   flag("alt"),
+         meta:  flag("meta"),
+      })
+   }
+
+   /// The character the key types, as the original's `KeyboardEvent.key`.
+   fn typed(&self) -> &str {
+      match self.text.as_deref() {
+         Some(text) if !text.is_empty() => text,
+         _ if self.name == "space" => " ",
+         _ => self.name.as_str(),
+      }
+   }
 }
 
 /// Word pairs from a sent message, as the user wrote them.
@@ -367,6 +1120,8 @@ fn message_pairs(text: &str) -> Vec<(Option<String>, String)> {
    })
 }
 
+/// Learns known words only, so a typo sent again and again never turns into
+/// a "real" word; words to keep reach the dictionary by undoing a fix twice.
 fn learn(engine: &mut Engine, text: &str) {
    let mut skipped: Option<String> = None;
    for (prev, word) in message_pairs(text) {
@@ -383,48 +1138,103 @@ fn learn(engine: &mut Engine, text: &str) {
 struct Autocorrect;
 
 #[sunbird_sdk::plugin(
-   grants: [messages],
-   description: "Fixes typos in the messages you send, and learns the words you use",
-   version: "1.0.0",
+   platform: "desktop",
+   grants: [surfaces, messages],
+   description: "Fixes typos as you type, suggests words and the next word, and learns how you write (Desktop)",
+   version: "2.0.0",
    author: "Cindercord",
 )]
 impl Plugin for Autocorrect {
    async fn init() -> Result<(), String> {
-      define_settings();
+      let fixed = storage::get(FIXED_KEY).and_then(|saved| saved.trim().parse().ok()).unwrap_or(0);
+      define_settings(fixed);
+      let composer = Surface::Composer.name();
+      let listeners = vec![
+         listen(DRAFT_TAG, composer, ComposerKind::DraftChanged.name(), "null"),
+         listen(KEY_TAG, composer, ComposerKind::Key.name(), "null"),
+      ]
+      .into_iter()
+      .collect::<Result<Vec<_>, _>>()
+      .map_err(|err| format!("{}: needs the composer surface", err.name()))?;
+
       let mut engine = Engine::new(is_laugh);
-      apply_dictionary(&mut engine, &dictionary());
       load_learned(&mut engine);
-      let hook = hook_send(SEND_TAG);
-      STATE.with_borrow_mut(|state| {
-         *state = Some(State {
-            engine,
-            options: read_options(),
-            unsaved: 0,
-            _hook: hook,
-         });
-      });
+      load_reverts(&mut engine);
+      let added = storage::get(ADDED_KEY)
+         .map(|saved| saved.lines().filter(|word| list_word(word)).map(str::to_owned).collect())
+         .unwrap_or_default();
+      let mut state = State {
+         engine,
+         options: read_options(),
+         unsaved: 0,
+         fixed,
+         shown_fixed: fixed,
+         added,
+         last_fix: None,
+         auto_space: None,
+         kept: HashSet::new(),
+         dismissed: None,
+         overlay_on: false,
+         _hook: hook_send(SEND_TAG),
+         _listeners: listeners,
+      };
+      apply_words(&mut state);
+      STATE.set(Some(state));
       Ok(())
    }
 
-   async fn setting_changed(key: String, value: Value) {
+   async fn setting_changed(key: String, _value: Value) {
+      let draft = current_draft();
       STATE.with_borrow_mut(|state| {
          let Some(state) = state.as_mut() else {
             return;
          };
-         if key == DICTIONARY {
-            let text = match value {
-               Value::Text(text) => text,
-               _ => String::new(),
-            };
-            apply_dictionary(&mut state.engine, &text);
+         if key == DICTIONARY || key == NEVER_SUGGEST {
+            apply_words(state);
          } else {
             state.options = read_options();
+         }
+         if let Some(draft) = draft {
+            state.refresh(&draft);
          }
       });
    }
 
    async fn setting_pressed(key: String) {
+      if key == FORGET_ADDED {
+         STATE.with_borrow_mut(|state| {
+            if let Some(state) = state.as_mut() {
+               state.added.clear();
+               apply_words(state);
+            }
+         });
+         storage::delete(ADDED_KEY);
+         toast("Forgot the words it added");
+         return;
+      }
       if key != FORGET {
+         return;
+      }
+      let picked = choose(
+         Some("Forget learned typing?".to_owned()),
+         Some(
+            "Clears the words and word pairs it learned from your messages. Your dictionary stays.".to_owned(),
+         ),
+         vec![
+            DialogChoice {
+               label:  "Forget".to_owned(),
+               icon:   None,
+               danger: true,
+            },
+            DialogChoice {
+               label:  "Cancel".to_owned(),
+               icon:   None,
+               danger: false,
+            },
+         ],
+      )
+      .await;
+      if picked != Some(0) {
          return;
       }
       STATE.with_borrow_mut(|state| {
@@ -434,27 +1244,59 @@ impl Plugin for Autocorrect {
          }
       });
       storage::delete(LEARNED_KEY);
-      toast("Forgot your learned words");
+      toast("Forgot your learned typing");
+   }
+
+   async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
+      if tag != DRAFT_TAG {
+         return;
+      }
+      let Some(draft) = parse_draft(&payload) else {
+         return;
+      };
+      STATE.with_borrow_mut(|state| {
+         if let Some(state) = state.as_mut() {
+            state.refresh(&draft);
+         }
+      });
+   }
+
+   fn surface_filter(tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
+      if tag != KEY_TAG {
+         return None;
+      }
+      let key = KeyPress::parse(&payload)?;
+      if matches!(key.name.as_str(), "shift" | "control" | "alt" | "platform" | "function") {
+         return None;
+      }
+      let draft = current_draft()?;
+      let handled = STATE.with_borrow_mut(|state| state.as_mut().is_some_and(|state| state.key(&key, &draft)));
+      handled.then(|| "{\"handled\":true}".to_owned())
    }
 
    fn send(_tag: u32, text: String, _place: Place) -> Verdict {
-      if text.starts_with('/') {
-         return Verdict::Keep;
-      }
-      STATE.with_borrow_mut(|state| {
-         let Some(state) = state.as_mut() else {
-            return Verdict::Keep;
-         };
-         let fixed = correct(&state.engine, &state.options, &text);
-         if state.options.learn {
-            learn(&mut state.engine, fixed.as_deref().unwrap_or(&text));
+      let fixed = STATE.with_borrow_mut(|state| {
+         let state = state.as_mut()?;
+         state.kept.clear();
+         state.last_fix = None;
+         state.auto_space = None;
+         state.dismissed = None;
+         if state.options.learn && state.options.mode != Mode::Off && !text.starts_with('/') {
+            learn(&mut state.engine, &text);
             state.unsaved += 1;
             if state.unsaved >= SAVE_EVERY {
                state.unsaved = 0;
                save_learned(&state.engine);
             }
          }
-         fixed.map_or(Verdict::Keep, Verdict::Replace)
-      })
+         (state.fixed != state.shown_fixed).then(|| {
+            state.shown_fixed = state.fixed;
+            state.fixed
+         })
+      });
+      if let Some(fixed) = fixed {
+         define_settings(fixed);
+      }
+      Verdict::Keep
    }
 }

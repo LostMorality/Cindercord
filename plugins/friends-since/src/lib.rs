@@ -27,6 +27,11 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    ui::{
       Action,
       Choice,
@@ -39,7 +44,12 @@ use sunbird::plugin::{
       add_profile_section,
    },
 };
-use sunbird_sdk::Event;
+use sunbird_sdk::{
+   Event,
+   ProfileKind,
+   ProfileOp,
+   Surface,
+};
 
 /// Discord's relationship type for a friend.
 const FRIEND: i64 = 1;
@@ -67,6 +77,8 @@ struct State {
    hooks:   Vec<Subscription>,
    menu:    Option<Action>,
    profile: Option<Decorator>,
+   /// The `profile` surface's sections hook, where the host draws one.
+   section: Option<Listener>,
 }
 
 impl State {
@@ -113,6 +125,10 @@ impl State {
       if let Some(profile) = &self.profile {
          profile.invalidate(user);
       }
+      if self.section.is_some() {
+         let args = user.map_or_else(|| "null".to_owned(), |user| format!("{{\"user\":\"{user}\"}}"));
+         let _ = call(Surface::Profile.name(), ProfileOp::Refresh.name(), &args);
+      }
    }
 
    fn label(&self, user: u64) -> Option<String> {
@@ -122,6 +138,27 @@ impl State {
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
+}
+
+/// One section of the `profile` surface's `sections` answer.
+#[derive(sunbird_sdk::ToJson)]
+struct Section {
+   title: String,
+   lines: Vec<String>,
+}
+
+/// The `sections` answer for the profile in `payload`, `None` when that
+/// user isn't a friend.
+fn section_json(payload: &str) -> Option<String> {
+   let user = Value::parse(payload)?.get("user")?.text()?.parse::<u64>().ok()?;
+   let date = STATE.with_borrow(|state| state.label(user))?;
+   Some(
+      vec![Section {
+         title: "Friends Since".to_owned(),
+         lines: vec![date],
+      }]
+      .to_json(),
+   )
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date.
@@ -216,7 +253,7 @@ async fn load() -> Result<(), String> {
 struct FriendsSince;
 
 #[sunbird_sdk::plugin(
-   grants: [gateway, discord_read],
+   grants: [gateway, discord_read, surfaces],
    description: "Shows the date you became friends with someone",
    version: "0.1.0",
    author: "Cindercord",
@@ -241,34 +278,46 @@ impl Plugin for FriendsSince {
             Err(err) => write(Level::Warn, &format!("{event} is not tracked: {err:?}")),
          }
       }
-      // Desktop: a submenu row on people, whose one entry is the date.
-      let menu = add_menu_action(Hook::Menu.into(), MenuTarget::User, &MenuAction {
-         row:         Choice {
-            label:  "Friends Since".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-         priority:    0,
-         conditional: true,
-         children:    vec![Choice {
-            label:  "Unknown".to_owned(),
-            icon:   None,
-            danger: false,
-         }],
-      })
-      .map_err(|err| write(Level::Info, &format!("no menu row on people: {}", err.name())))
-      .ok();
-      // Phones: a section on profiles.
-      let profile = add_profile_section(Hook::Profile.into(), "Friends Since", 0)
-         .map_err(|err| write(Level::Info, &format!("no profile section: {}", err.name())))
+      // A "Friends Since" section on profiles, like the original. Where the
+      // host has no profile surface: a submenu row on people (desktop) or the
+      // older profile section (phones).
+      let section = listen(Hook::Profile.into(), Surface::Profile.name(), ProfileKind::Sections.name(), "null")
+         .map_err(|err| write(Level::Info, &format!("no profile surface: {}", err.name())))
          .ok();
-      if menu.is_none() && profile.is_none() {
+      let (menu, profile) = if section.is_some() {
+         (None, None)
+      } else {
+         // Desktop: a submenu row on people, whose one entry is the date.
+         let menu = add_menu_action(Hook::Menu.into(), MenuTarget::User, &MenuAction {
+            row:         Choice {
+               label:  "Friends Since".to_owned(),
+               icon:   None,
+               danger: false,
+            },
+            priority:    0,
+            conditional: true,
+            children:    vec![Choice {
+               label:  "Unknown".to_owned(),
+               icon:   None,
+               danger: false,
+            }],
+         })
+         .map_err(|err| write(Level::Info, &format!("no menu row on people: {}", err.name())))
+         .ok();
+         // Phones: a section on profiles.
+         let profile = add_profile_section(Hook::Profile.into(), "Friends Since", 0)
+            .map_err(|err| write(Level::Info, &format!("no profile section: {}", err.name())))
+            .ok();
+         (menu, profile)
+      };
+      if section.is_none() && menu.is_none() && profile.is_none() {
          return Err("this client has no place to show the date".to_owned());
       }
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.menu = menu;
          state.profile = profile;
+         state.section = section;
       });
       defer(Hook::Load.into(), 0);
       Ok(())
@@ -299,6 +348,10 @@ impl Plugin for FriendsSince {
             _ => {},
          }
       });
+   }
+
+   fn surface_filter(tag: Hook, _area: String, kind: String, payload: String) -> Option<String> {
+      (tag == Hook::Profile && kind == ProfileKind::Sections.name()).then(|| section_json(&payload))?
    }
 
    fn render(tag: Hook, id: u64) -> Option<Rendered> {

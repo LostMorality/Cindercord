@@ -21,6 +21,7 @@ use crate::{
    no_quests_on_startup,
    normalize_message_links,
    show_poll_vote_counts,
+   settings_pages,
    skip_blocked_profile_prompt,
    spotify_premium,
 };
@@ -43,6 +44,7 @@ pub enum Patch {
    NoModalAnimation,
    NoAdoptTagPrompt,
    NoQuestsOnStartup,
+   NoSettingsAnimation,
    /// The count shown.
    MenuQuickReactions(u8),
 }
@@ -67,6 +69,7 @@ impl Patch {
          Self::NoModalAnimation => "modal animation",
          Self::NoAdoptTagPrompt => "adopt tag prompt",
          Self::NoQuestsOnStartup => "quests on startup",
+         Self::NoSettingsAnimation => "settings animation",
          Self::MenuQuickReactions(_) => "menu quick reactions",
       }
    }
@@ -90,6 +93,7 @@ impl Patch {
          Self::NoModalAnimation => no_modal_animation::acquire(),
          Self::NoAdoptTagPrompt => no_adopt_tag_prompt::acquire(),
          Self::NoQuestsOnStartup => no_quests_on_startup::acquire(),
+         Self::NoSettingsAnimation => settings_pages::acquire(),
          Self::MenuQuickReactions(count) => menu_quick_reactions::acquire(count),
       }
    }
@@ -113,6 +117,7 @@ impl Patch {
          Self::NoModalAnimation => no_modal_animation::release(),
          Self::NoAdoptTagPrompt => no_adopt_tag_prompt::release(),
          Self::NoQuestsOnStartup => no_quests_on_startup::release(),
+         Self::NoSettingsAnimation => settings_pages::release(),
          Self::MenuQuickReactions(count) => menu_quick_reactions::release(count),
       }
    }
@@ -137,4 +142,5 @@ pub fn install(ix: &LazyIndex<'_>) {
    feature("no_adopt_tag_prompt", || no_adopt_tag_prompt::install(ix));
    feature("no_quests_on_startup", || no_quests_on_startup::install(ix));
    feature("menu_quick_reactions", || menu_quick_reactions::install(ix));
+   feature("settings_pages", || settings_pages::install(ix));
 }

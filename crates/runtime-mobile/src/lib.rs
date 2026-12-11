@@ -351,6 +351,7 @@ impl Platform for Mobile {
          | Tweak::FixCodeblockGap
          | Tweak::NoMaskedUrlPaste
          | Tweak::NoQuestsOnStartup
+         | Tweak::NoSettingsAnimation
          | Tweak::MenuQuickReactions(_) => Err(UiRefusal::NotOnThisPlatform),
       }
    }

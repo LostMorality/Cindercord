@@ -237,6 +237,8 @@ struct Group {
    separator: u32,
    icons:     [u16; Tab::ALL.len()],
    clicks:    [RcFnVtbl; Tab::ALL.len()],
+   /// The plugin page rows' clicks, by [`crate::settings_pages::shown`] slot.
+   pages:     [RcFnVtbl; crate::settings_pages::MAX_PAGES],
 }
 
 pub fn has_sidebar_pages() -> bool {
@@ -503,6 +505,16 @@ fn sidebar_group(
       page_clicked::<4> as *const c_void,
       page_clicked::<5> as *const c_void,
    ];
+   let pages: [*const c_void; crate::settings_pages::MAX_PAGES] = [
+      plugin_page_clicked::<0> as *const c_void,
+      plugin_page_clicked::<1> as *const c_void,
+      plugin_page_clicked::<2> as *const c_void,
+      plugin_page_clicked::<3> as *const c_void,
+      plugin_page_clicked::<4> as *const c_void,
+      plugin_page_clicked::<5> as *const c_void,
+      plugin_page_clicked::<6> as *const c_void,
+      plugin_page_clicked::<7> as *const c_void,
+   ];
    Some(Group {
       heading,
       after: group.after,
@@ -510,6 +522,7 @@ fn sidebar_group(
       separator: group.separator,
       icons: page_icons(group.icons),
       clicks: callbacks.map(|callback| RcFnVtbl::sized(callback, size, align)),
+      pages: pages.map(|callback| RcFnVtbl::sized(callback, size, align)),
    })
 }
 
@@ -1051,6 +1064,12 @@ fn push_sunbird(push: PushFn, list: *mut c_void, rows: &Rows) {
             push_page(push, list, rows, tab, icon, click);
          }
       }
+      let puzzle = group.icons[Tab::ALL.iter().position(|&tab| tab == Tab::Plugins).unwrap_or(0)];
+      for (page, click) in crate::settings_pages::shown().iter().zip(&group.pages) {
+         let id = gpui::intern_str(&page.row_id());
+         let title = gpui::intern_str(&page.title);
+         push_row(push, list, rows, id, title, puzzle, false, click);
+      }
       // The decoded separator variant has only its tag.
       let mut separator = Scratch::<MAX_ENTRY>::zeroed();
       separator.put(0, group.separator);
@@ -1062,11 +1081,26 @@ fn push_sunbird(push: PushFn, list: *mut c_void, rows: &Rows) {
 }
 
 fn push_page(push: PushFn, list: *mut c_void, rows: &Rows, tab: Tab, icon: u16, click: &RcFnVtbl) {
-   let id = tab.id();
+   let open = OPEN.load(Ordering::Acquire) && (rows.group.is_none() || gpui::selected_tab() == tab);
+   push_row(push, list, rows, tab.id(), tab.title(), icon, open, click);
+}
+
+/// Pushes one sidebar row built by Log Out's constructor, `open` marking it
+/// selected.
+#[allow(clippy::too_many_arguments, reason = "one row's every field")]
+fn push_row(
+   push: PushFn,
+   list: *mut c_void,
+   rows: &Rows,
+   id: &'static str,
+   title: &'static str,
+   icon: u16,
+   open: bool,
+   click: &RcFnVtbl,
+) {
    let mut entry = Scratch::<MAX_ENTRY>::zeroed();
    let closure = Scratch::<MAX_CLOSURE>::zeroed();
-   let label = SharedString::from_static(tab.title());
-   let open = OPEN.load(Ordering::Acquire) && (rows.group.is_none() || gpui::selected_tab() == tab);
+   let label = SharedString::from_static(title);
    // SAFETY: the constructor fills the entry (at most `MAX_ENTRY` bytes) and
    // moves in the static label and the closure's `size` zero bytes, boxed with
    // Log Out's layout. Cindercord's vtable keeps that layout and drops nothing,
@@ -1116,6 +1150,17 @@ unsafe extern "C" fn page_clicked<const PAGE: usize>(
    crate::modal::force_redraw();
 }
 
+/// A plugin page row's click: `page-opened` to the plugin owning the page
+/// pushed in slot `SLOT`.
+unsafe extern "C" fn plugin_page_clicked<const SLOT: usize>(
+   _self: *const u64,
+   _event: *const c_void,
+   _window: *mut c_void,
+   _app: *mut c_void,
+) {
+   let _ = std::panic::catch_unwind(|| crate::settings_pages::clicked(SLOT));
+}
+
 /// The Cindercord row's click, in the shape of [`gpui`]'s button callbacks.
 unsafe extern "C" fn entry_clicked(
    _self: *const u64,
@@ -1141,6 +1186,11 @@ fn open_for_plugin() -> bool {
    }
    open();
    true
+}
+
+/// Opens Cindercord's settings for the `settings-pages` surface's `open`.
+pub fn open_cindercord() -> bool {
+   open_for_plugin()
 }
 
 pub fn refresh() {

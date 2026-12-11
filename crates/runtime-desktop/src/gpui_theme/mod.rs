@@ -22,6 +22,13 @@ pub fn draw_hooked() -> bool {
    radius::DRAW_HOOKED.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// The serial of the outermost renderer draw this thread is running, `None`
+/// outside one, inside a nested one, or where the draw isn't hooked.
+#[must_use]
+pub fn renderer_draw() -> Option<u64> {
+   radius::renderer_draw()
+}
+
 /// Installs the cross-platform `--radius-scale` Scene hook during `prepare()`.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    radius::install(image, ix);

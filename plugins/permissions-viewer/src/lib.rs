@@ -23,6 +23,10 @@ use sunbird::plugin::{
       Rows,
       sql,
    },
+   surfaces::{
+      Listener,
+      listen,
+   },
    types::{
       Icon,
       Place,
@@ -52,12 +56,40 @@ use sunbird::plugin::{
    },
 };
 
+use sunbird_sdk::{
+   ProfileKind,
+   Surface,
+};
+
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
    Page,
    Copy,
    Section,
+   Profile,
 }
+
+/// Which roles come first in the lists.
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
+enum SortOrder {
+   #[choice(value = "0", label = "Highest Role")]
+   Highest,
+   #[choice(value = "1", label = "Lowest Role")]
+   Lowest,
+}
+
+#[derive(sunbird_sdk::Settings)]
+struct Options {
+   #[setting(
+      key = "permissionsSortOrder",
+      title = "Sort order",
+      description = "The sort method used for defining which role grants a permission",
+      default = SortOrder::Highest
+   )]
+   sort_order: SortOrder,
+}
+
+const BUTTON: &str = "view-permissions";
 
 const EVERYONE: &str = "@everyone";
 const ADMINISTRATOR: u32 = 3;
@@ -323,6 +355,9 @@ fn compute(
       .filter_map(|id| all_roles.iter().find(|role| role.id == id).cloned())
       .collect();
    roles.sort_by_key(|role| std::cmp::Reverse(role.position));
+   if Options::load().sort_order == SortOrder::Lowest {
+      roles.reverse();
+   }
 
    let mut server = Granted::default();
    if let Some(everyone) = &everyone {
@@ -596,6 +631,8 @@ thread_local! {
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
    static ACTION: RefCell<Option<sunbird::plugin::ui::Action>> = const { RefCell::new(None) };
    static SECTION: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   /// The `profile` surface's buttons and pressed hooks, where the host has them.
+   static PROFILE_HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    static SUMMARY: RefCell<HashMap<(u64, u64), (String, u64)>> = RefCell::new(HashMap::new());
    static PENDING: RefCell<HashSet<(u64, u64)>> = RefCell::new(HashSet::new());
 }
@@ -789,11 +826,88 @@ fn profile_text(permissions: &Permissions) -> String {
    }
 }
 
+/// Opens the page for `author` in `channel_id`, or the reason it can't.
+async fn show_for(channel_id: u64, author: &Author) {
+   let (title, sections) = match load(channel_id, author.id, now()).await {
+      Ok(loaded) => {
+         let name = member_name(&loaded.member, author);
+         let title = format!("Permissions · {name}");
+         let sections = build_sections(
+            loaded.channel.name.as_deref().unwrap_or("channel"),
+            &name,
+            &loaded.permissions,
+         )
+         .1;
+         (title, sections)
+      },
+      Err(reason) => {
+         let sections = vec![Section {
+            title: String::new(),
+            text:  reason,
+         }];
+         (format!("Permissions · {}", author_name(author)), sections)
+      },
+   };
+   if let Err(err) = open(&title, &sections) {
+      write(Level::Warn, &format!("permissions-viewer: open page failed: {err}"));
+   }
+}
+
+/// Someone's names from the user cache, for a profile that isn't a message.
+async fn cached_user(id: u64) -> Author {
+   let user = row_value("users", &id.to_string()).await.ok().flatten();
+   let field = |key: &str| {
+      user
+         .as_ref()
+         .and_then(|user| user.get(key))
+         .and_then(|value| value.text())
+         .filter(|text| !text.is_empty())
+   };
+   Author {
+      id,
+      username: field("username").unwrap_or_else(|| format!("User {id}")),
+      global_name: field("global_name"),
+   }
+}
+
+/// A press on the profile's View Permissions button: the page for that user
+/// in the channel that's open, as the original's popout shows.
+async fn pressed(payload: &str) {
+   let Some(payload) = Value::parse(payload) else { return };
+   let what = payload.get("what").and_then(|what| what.text());
+   let id = payload.get("id").and_then(|id| id.text());
+   if what.as_deref() != Some("button") || id.as_deref() != Some(BUTTON) {
+      return;
+   }
+   let Some(user) = payload.get("user").and_then(|user| user.text()).and_then(|user| user.parse().ok())
+   else {
+      return;
+   };
+   let Some(channel_id) = current_place().channel else {
+      toast("Open a server channel first");
+      return;
+   };
+   show_for(channel_id, &cached_user(user).await).await;
+}
+
+/// Listens for the profile's buttons and their presses. Empty where the host
+/// has no profile surface.
+fn listen_profile() -> Vec<Listener> {
+   let tag = u32::from(Hook::Profile);
+   let buttons = listen(tag, Surface::Profile.name(), ProfileKind::Buttons.name(), "null");
+   let pressed = listen(tag, Surface::Profile.name(), ProfileKind::Pressed.name(), "null");
+   match (buttons, pressed) {
+      (Ok(buttons), Ok(pressed)) => vec![buttons, pressed],
+      _ => Vec::new(),
+   }
+}
+
 struct PermissionsViewer;
 
 #[sunbird_sdk::plugin(
-   grants: [gateway],
+   grants: [gateway, surfaces],
    tags: Hook,
+   settings: Options,
    description: "Shows someone's roles and permissions on a server and in a channel",
    version: "1.0.2",
    author: "yuax",
@@ -812,6 +926,13 @@ impl Plugin for PermissionsViewer {
       })
       .map_err(|err| err.name())?;
       ACTION.set(Some(action));
+      // A View Permissions button on profiles, like the original's; without
+      // the surface, a summary section stands in.
+      let hooks = listen_profile();
+      if !hooks.is_empty() {
+         PROFILE_HOOKS.set(hooks);
+         return Ok(());
+      }
       let section = add_profile_section(u32::from(Hook::Section), "Permissions", 0)
          .map_err(|err| err.name())?;
       SECTION.set(Some(section));
@@ -872,36 +993,17 @@ impl Plugin for PermissionsViewer {
          },
       };
 
-      match load(channel_id, author.id, now()).await {
-         Ok(loaded) => {
-            let name = member_name(&loaded.member, &author);
-            let title = format!("Permissions · {name}");
-            let sections = build_sections(
-               loaded.channel.name.as_deref().unwrap_or("channel"),
-               &name,
-               &loaded.permissions,
-            )
-            .1;
-            if let Err(err) = open(&title, &sections) {
-               write(
-                  Level::Warn,
-                  &format!("permissions-viewer: open page failed: {err}"),
-               );
-            }
-         },
-         Err(reason) => {
-            let title = format!("Permissions · {}", author_name(&author));
-            let sections = vec![Section {
-               title: String::new(),
-               text:  reason,
-            }];
-            if let Err(err) = open(&title, &sections) {
-               write(
-                  Level::Warn,
-                  &format!("permissions-viewer: open page failed: {err}"),
-               );
-            }
-         },
+      show_for(channel_id, &author).await;
+   }
+
+   fn surface_filter(tag: Hook, _area: String, kind: String, _payload: String) -> Option<String> {
+      (tag == Hook::Profile && kind == ProfileKind::Buttons.name())
+         .then(|| format!("[{{\"id\":\"{BUTTON}\",\"label\":\"View Permissions\"}}]"))
+   }
+
+   async fn surface_event(tag: Hook, _area: String, kind: String, payload: String) {
+      if tag == Hook::Profile && kind == ProfileKind::Pressed.name() {
+         pressed(&payload).await;
       }
    }
 

@@ -27,7 +27,10 @@ use crate::{
       Request,
       Response,
    },
-   permissions::Permissions,
+   permissions::{
+      Permission,
+      Permissions,
+   },
    remote,
    store::{
       Rows,
@@ -244,6 +247,8 @@ pub enum Tweak {
    NoMaskedUrlPaste,
    /// Discord no longer opens Quests when it starts.
    NoQuestsOnStartup,
+   /// Settings opens without its slide-in animation and delay.
+   NoSettingsAnimation,
    /// The message context menu quick reaction row shows this many reactions, 1 to 42.
    MenuQuickReactions(u8),
 }
@@ -320,6 +325,7 @@ impl FromStr for Tweak {
          "fix-codeblock-gap" => Self::FixCodeblockGap,
          "no-masked-url-paste" => Self::NoMaskedUrlPaste,
          "no-quests-on-startup" => Self::NoQuestsOnStartup,
+         "no-settings-animation" => Self::NoSettingsAnimation,
          _ => {
             if let Some(percent) = name.strip_prefix(SOUND_VOLUME) {
                return percent.parse().map(Self::SoundVolume).map_err(drop);
@@ -708,6 +714,158 @@ pub struct WasmHoverButton {
    pub row:         ChoiceSpec,
    pub priority:    i32,
    pub conditional: bool,
+}
+
+/// A wave 2 host surface (`wit/surfaces.wit`): an area of named operations
+/// and events whose arguments and payloads are JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Surface {
+   /// The message box: draft, keys, paste, popups, autocomplete (B7).
+   Composer,
+   /// Profile sections, tabs, buttons, nickname icons, badges, roles (B4).
+   Profile,
+   /// The context menus wave 1 lacked: images, links, threads... (B5).
+   Menus,
+   /// The theme backdrop: wallpaper, material (B9b).
+   Backdrop,
+   /// Presence, identify properties, voice state, member requests (B10).
+   Presence,
+   /// Plugin settings, presets, installs and the store pages (B11).
+   PluginStore,
+   /// Sound playback and the microphone (B12).
+   Audio,
+   /// Settings pages, the settings header and channel settings (B15).
+   SettingsPages,
+}
+
+impl Surface {
+   pub const ALL: [Self; 8] = [
+      Self::Composer,
+      Self::Profile,
+      Self::Menus,
+      Self::Backdrop,
+      Self::Presence,
+      Self::PluginStore,
+      Self::Audio,
+      Self::SettingsPages,
+   ];
+
+   /// The area name plugins pass.
+   #[must_use]
+   pub const fn name(self) -> &'static str {
+      match self {
+         Self::Composer => "composer",
+         Self::Profile => "profile",
+         Self::Menus => "menus",
+         Self::Backdrop => "backdrop",
+         Self::Presence => "presence",
+         Self::PluginStore => "plugin-store",
+         Self::Audio => "audio",
+         Self::SettingsPages => "settings-pages",
+      }
+   }
+
+   /// The permission every call and listener of the area needs, past the
+   /// `surfaces` import itself.
+   #[must_use]
+   pub const fn needs(self) -> Option<Permission> {
+      match self {
+         Self::Presence | Self::PluginStore => Some(Permission::Hooks),
+         Self::Composer
+         | Self::Profile
+         | Self::Menus
+         | Self::Backdrop
+         | Self::Audio
+         | Self::SettingsPages => None,
+      }
+   }
+
+   /// The permission operation `op` needs for its JSON `args` on top of
+   /// [`Self::needs`]: a sound or wallpaper read from a web address or a file
+   /// on this computer needs `http`, as the `http` and `files` imports do.
+   #[must_use]
+   pub fn op_needs(self, op: &str, args: &str) -> Option<Permission> {
+      let reaches_out = |value: Option<&serde_json::Value>| {
+         value
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|source| !source.trim_start().starts_with("data:"))
+      };
+      let args = serde_json::from_str::<serde_json::Value>(args).ok()?;
+      let needs = match (self, op) {
+         (Self::Audio, "play") => {
+            args.get("file").is_some_and(|file| !file.is_null()) || reaches_out(args.get("url"))
+         },
+         (Self::Backdrop, "set-wallpaper") => reaches_out(args.get("source")),
+         _ => false,
+      };
+      needs.then_some(Permission::Http)
+   }
+}
+
+impl FromStr for Surface {
+   type Err = ();
+
+   fn from_str(name: &str) -> Result<Self, ()> {
+      Self::ALL
+         .into_iter()
+         .find(|area| area.name() == name)
+         .ok_or(())
+   }
+}
+
+/// Why a surface call or listener was refused. Mirrors `ui-error`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceError {
+   NotOnThisPlatform,
+   NotFoundInThisBuild,
+   /// A permission or host grant the plugin lacks.
+   Refused,
+   Failed,
+   /// Arguments or options the operation can't use.
+   Invalid,
+}
+
+impl From<UiRefusal> for SurfaceError {
+   fn from(refusal: UiRefusal) -> Self {
+      match refusal {
+         UiRefusal::NotOnThisPlatform => Self::NotOnThisPlatform,
+         UiRefusal::NotFoundInThisBuild => Self::NotFoundInThisBuild,
+         UiRefusal::Failed => Self::Failed,
+      }
+   }
+}
+
+/// One `surfaces.call`: operation `op` of `area` with JSON `args`, already
+/// checked to parse and to be allowed for `plugin`.
+#[derive(Clone, Copy, Debug)]
+pub struct SurfaceCall<'a> {
+   pub plugin: &'a str,
+   pub area:   Surface,
+   pub op:     &'a str,
+   pub args:   &'a str,
+}
+
+/// Who answers a surface listener's events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceOwner {
+   /// A wasm plugin: [`crate::wasm_surface_filter`] and
+   /// [`crate::wasm_surface_event`].
+   Wasm,
+   /// A JS plugin's `phoenix.surfaces.on` handler, which the platform runs.
+   Js,
+}
+
+/// One `surfaces.listen` (or `phoenix.surfaces.on`) registration.
+#[derive(Clone, Debug)]
+pub struct SurfaceListener {
+   /// From [`crate::next_surface_id`], unique across owners.
+   pub id:      u64,
+   pub plugin:  String,
+   pub area:    Surface,
+   pub kind:    String,
+   /// JSON, `null` for none.
+   pub options: String,
+   pub owner:   SurfaceOwner,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1213,6 +1371,19 @@ pub trait Platform: Sync {
    }
 
    fn hover_button_removed(&self, _id: u64) {}
+
+   /// Runs a wave 2 surface operation and returns its JSON answer.
+   fn surface_call(&self, _call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
+      Err(SurfaceError::NotOnThisPlatform)
+   }
+
+   /// Starts sending `listener`'s events. Refusing it drops the registration.
+   fn surface_listened(&self, _listener: &SurfaceListener) -> Result<(), SurfaceError> {
+      Err(SurfaceError::NotOnThisPlatform)
+   }
+
+   /// Stops what [`Platform::surface_listened`] started.
+   fn surface_unlistened(&self, _listener: &SurfaceListener) {}
 
    /// Opens the client's media viewer on `items` at `index`, which is in
    /// range and `items` nonempty.

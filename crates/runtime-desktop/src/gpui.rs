@@ -60,7 +60,7 @@ mod general;
 pub mod hosted;
 mod markup;
 mod page;
-mod plugin_page;
+pub(crate) mod plugin_page;
 mod plugins;
 pub(crate) mod themes;
 

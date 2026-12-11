@@ -26,6 +26,11 @@ use sunbird::plugin::{
       running_on,
    },
    json::Value as Json,
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    ui::{
       Piece,
       Rendered,
@@ -35,7 +40,21 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    Decoration,
    Event,
+   ProfileKind,
+   ProfileOp,
+   Surface,
 };
+
+/// Which art the console (embedded) indicator uses.
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
+enum Console {
+   #[choice(value = "equicord", label = "Equicord")]
+   Equicord,
+   #[choice(value = "suncord", label = "Suncord")]
+   Suncord,
+   #[choice(value = "vencord", label = "Vencord")]
+   Vencord,
+}
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
@@ -53,12 +72,31 @@ struct Options {
       default = true
    )]
    message_headers: bool,
-   #[setting(key = "profileBadges", title = "Profile badges", default = true)]
+   #[setting(
+      key = "profiles",
+      title = "Show in user profiles",
+      description = "Next to the name on profiles",
+      default = true
+   )]
+   profiles:        bool,
+   #[setting(
+      key = "profileBadges",
+      title = "Profile badges",
+      description = "As badges on profiles, where this client can't draw next to the name",
+      default = true
+   )]
    profile_badges:  bool,
    #[setting(key = "ignoreBots", title = "Ignore bots", default = true)]
    ignore_bots:     bool,
    #[setting(key = "showSelf", title = "Show my own", default = true)]
    show_self:       bool,
+   #[setting(
+      key = "ConsoleIcon",
+      title = "Console icon",
+      description = "What console icon to use",
+      default = Console::Equicord
+   )]
+   console_icon:    Console,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
@@ -66,6 +104,7 @@ enum Hook {
    MemberList,
    MessageHeaders,
    ProfileBadges,
+   Profile,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -198,6 +237,37 @@ impl Platform {
          _ => (0.0, 0.0, 24.0, 24.0),
       }
    }
+
+   /// The path and its box, with the console art picked in the settings.
+   fn art(self, console: Console) -> (&'static str, (f64, f64, f64, f64)) {
+      match (self, console) {
+         (Self::Embedded, Console::Suncord) => {
+            (
+               "M7 4a6 6 0 00-6 6v4a6 6 0 006 6h10a6 6 0 006-6v-4a6 6 0 00-6-6H7zm0 11a1 1 0 01-1-1v-1H5a1 \
+                1 0 010-2h1v-1a1 1 0 012 0v1h1a1 1 0 010 2H8v1a1 1 0 01-1 1zm10-4a1 1 0 100-2 1 1 0 000 \
+                2zm1 3a1 1 0 11-2 0 1 1 0 012 0zm0-2a1 1 0 102 0 1 1 0 00-2 0zm-3 1a1 1 0 110-2 1 1 0 010 2z",
+               (0.0, 0.0, 24.0, 24.0),
+            )
+         },
+         (Self::Embedded, Console::Vencord) => {
+            (
+               "M14.8 2.7 9 3.1V47h3.3c1.7 0 6.2.3 10 .7l6.7.6V2l-4.2.2c-2.4.1-6.9.3-10 .5zm1.8 6.4c1 \
+                1.7-1.3 3.6-2.7 2.2C12.7 10.1 13.5 8 15 8c.5 0 1.2.5 1.6 1.1zM16 33c0 6-.4 10-1 10s-1-4-1-10 \
+                .4-10 1-10 1 4 1 10zm15-8v23.3l3.8-.7c2-.3 4.7-.6 6-.6H43V3h-2.2c-1.3 0-4-.3-6-.6L31 1.7V25z",
+               (0.0, 0.0, 50.0, 50.0),
+            )
+         },
+         _ => (self.icon(), self.bounds()),
+      }
+   }
+
+   /// The name the original's tooltip gives.
+   fn tooltip(self) -> &'static str {
+      match self {
+         Self::Embedded => "Embedded (Console or Game)",
+         other => other.label(),
+      }
+   }
 }
 
 #[derive(Clone, Copy)]
@@ -212,7 +282,7 @@ const HEADER: Place = Place {
 };
 
 fn svg(platform: Platform, place: Place) -> String {
-   let (x, y, w, h) = platform.bounds();
+   let (path, (x, y, w, h)) = platform.art(Options::load().console_icon);
    let view = h / place.size;
    let bounds = format!(
       "{} {} {} {}",
@@ -222,9 +292,65 @@ fn svg(platform: Platform, place: Place) -> String {
       view
    );
    format!(
-      r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{bounds}"><path d="{}"/></svg>"#,
-      platform.icon()
+      r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{bounds}"><path d="{path}"/></svg>"#
    )
+}
+
+/// One nickname icon of the `profile` surface.
+#[derive(sunbird_sdk::ToJson)]
+struct NicknameIcon {
+   icon:    String,
+   tooltip: String,
+}
+
+/// The `nickname-icons` answer for the profile in `payload`: one icon per
+/// device in its status colour, like the original's profile indicators.
+fn nickname_icons(payload: &str) -> Option<String> {
+   let user = Json::parse(payload)?.get("user")?.text()?.parse::<u64>().ok()?;
+   STATE.with_borrow_mut(|state| {
+      if state.profiled.len() > 256 {
+         state.profiled.clear();
+      }
+      state.profiled.insert(user);
+   });
+   if !Options::load().profiles {
+      return None;
+   }
+   let bot = STATE.with_borrow(|state| state.bots.contains(&user));
+   let presence = shown(user, bot)?;
+   let place = Place {
+      size: 1.0,
+      top:  0.0,
+   };
+   let icons = presence
+      .devices()
+      .into_iter()
+      .map(|platform| {
+         let status = presence.platforms[&platform];
+         let art = svg(platform, place).replacen(
+            "<svg ",
+            &format!("<svg fill=\"#{:06x}\" ", status.color() & 0x00FF_FFFF),
+            1,
+         );
+         NicknameIcon {
+            icon:    art,
+            tooltip: platform.tooltip().to_owned(),
+         }
+      })
+      .collect::<Vec<_>>();
+   (!icons.is_empty()).then(|| icons.to_json())
+}
+
+/// Redraws the open profile of `user`, or every one for `None`, when the
+/// profile surface is in use.
+fn refresh_profile(user: Option<u64>) {
+   let listening = STATE.with_borrow(|state| {
+      state.profile.is_some() && user.is_none_or(|user| state.profiled.contains(&user))
+   });
+   if listening {
+      let args = user.map_or_else(|| "null".to_owned(), |user| format!("{{\"user\":\"{user}\"}}"));
+      let _ = call(Surface::Profile.name(), ProfileOp::Refresh.name(), &args);
+   }
 }
 
 fn mobile() -> bool {
@@ -302,6 +428,10 @@ struct State {
    self_id:   Option<u64>,
    members:   Option<sunbird::plugin::ui::Decorator>,
    headers:   Option<sunbird::plugin::ui::Decorator>,
+   /// The `profile` surface's nickname-icons hook, where the host has one.
+   profile:   Option<Listener>,
+   /// Users whose profile asked for icons, so presence changes redraw them.
+   profiled:  HashSet<u64>,
 }
 
 thread_local! {
@@ -311,7 +441,7 @@ thread_local! {
 }
 
 fn set_presence(user_id: u64, presence: Option<Presence>) {
-   STATE.with_borrow_mut(|state| {
+   let changed = STATE.with_borrow_mut(|state| {
       let before = state
          .presences
          .get(&user_id)
@@ -344,7 +474,11 @@ fn set_presence(user_id: u64, presence: Option<Presence>) {
             decorator.invalidate(Some(user_id));
          }
       }
+      after != before
    });
+   if changed {
+      refresh_profile(Some(user_id));
+   }
 }
 
 fn read_presence(raw: &Json, user_id: Option<u64>) {
@@ -508,7 +642,7 @@ fn to_hex(text: &str) -> String {
 struct PlatformIndicators;
 
 #[sunbird_sdk::plugin(
-   grants: [gateway, discord_write, http],
+   grants: [gateway, discord_write, http, surfaces],
    description: "Shows which devices people are online from: desktop, mobile, web or console",
    version: "1.0.2",
    author: "yuax",
@@ -547,6 +681,16 @@ impl Plugin for PlatformIndicators {
          }),
       });
       RESPONSES.set(vec![profile]);
+      // Next to the name on profiles, like the original; without the surface
+      // the profile badges stand in.
+      let listener = listen(
+         Hook::Profile.into(),
+         Surface::Profile.name(),
+         ProfileKind::NicknameIcons.name(),
+         "null",
+      )
+      .ok();
+      STATE.with_borrow_mut(|state| state.profile = listener);
       let options = Options::load();
       sync(Hook::MemberList, options.member_list);
       sync(Hook::MessageHeaders, options.message_headers);
@@ -693,6 +837,11 @@ impl Plugin for PlatformIndicators {
       read_presence(&raw, None);
    }
 
+   fn surface_filter(tag: Hook, _area: String, kind: String, payload: String) -> Option<String> {
+      (tag == Hook::Profile && kind == ProfileKind::NicknameIcons.name())
+         .then(|| nickname_icons(&payload))?
+   }
+
    fn render(tag: Hook, id: u64) -> Option<Rendered> {
       match tag {
          Hook::MemberList => {
@@ -715,7 +864,8 @@ impl Plugin for PlatformIndicators {
       if !(200..300).contains(&status) {
          return None;
       }
-      if !Options::load().profile_badges {
+      let options = Options::load();
+      if !options.profiles || !options.profile_badges || STATE.with_borrow(|state| state.profile.is_some()) {
          return None;
       }
       let text = body.text()?;
@@ -784,7 +934,11 @@ impl Plugin for PlatformIndicators {
       match key {
          OptionsKey::MemberList => sync(Hook::MemberList, Options::load().member_list),
          OptionsKey::MessageHeaders => sync(Hook::MessageHeaders, Options::load().message_headers),
-         OptionsKey::IgnoreBots | OptionsKey::ShowSelf => update(),
+         OptionsKey::IgnoreBots | OptionsKey::ShowSelf | OptionsKey::ConsoleIcon => {
+            update();
+            refresh_profile(None);
+         },
+         OptionsKey::Profiles => refresh_profile(None),
          _ => {},
       }
    }

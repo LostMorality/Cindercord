@@ -1,6 +1,9 @@
-use std::sync::{
-   OnceLock,
-   atomic::AtomicBool,
+use std::{
+   cell::Cell,
+   sync::{
+      OnceLock,
+      atomic::AtomicBool,
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -19,6 +22,19 @@ static SCENE: OnceLock<SceneDraw> = OnceLock::new();
 /// run.
 pub static DRAW_HOOKED: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+   /// How many hooked renderer draws this thread is inside.
+   static DEPTH: Cell<u32> = const { Cell::new(0) };
+   /// Counts this thread's outermost renderer draws.
+   static SERIAL: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The serial of the outermost renderer draw this thread is running, `None`
+/// outside one or inside a nested one.
+pub fn renderer_draw() -> Option<u64> {
+   (DEPTH.get() == 1).then(|| SERIAL.get())
+}
+
 /// Tells native libraries a draw of `renderer` starts, and that it ended when
 /// dropped.
 #[cfg(any(x86_desktop, arm64_desktop))]
@@ -27,6 +43,11 @@ struct NativeDraw(usize);
 #[cfg(any(x86_desktop, arm64_desktop))]
 impl NativeDraw {
    fn enter(renderer: usize) -> Self {
+      let depth = DEPTH.get() + 1;
+      DEPTH.set(depth);
+      if depth == 1 {
+         SERIAL.set(SERIAL.get().wrapping_add(1));
+      }
       phoenix_runtime::native::draw(renderer, true);
       Self(renderer)
    }
@@ -36,6 +57,11 @@ impl NativeDraw {
 impl Drop for NativeDraw {
    fn drop(&mut self) {
       phoenix_runtime::native::draw(self.0, false);
+      let depth = DEPTH.get();
+      if depth == 1 {
+         crate::backdrop::draw_ended(SERIAL.get());
+      }
+      DEPTH.set(depth.saturating_sub(1));
    }
 }
 

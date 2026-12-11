@@ -47,13 +47,21 @@ use sunbird::plugin::{
       define,
       get,
    },
+   surfaces::{
+      Listener,
+      listen,
+   },
+   types::Icon,
    ui::{
       Action,
       Choice,
       Decorator,
+      HoverAction,
+      HoverButton,
       MessageAction,
       Piece,
       Rendered,
+      add_hover_button,
       add_message_action,
       decorate,
    },
@@ -61,6 +69,8 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    Decoration,
    Event,
+   MenusKind,
+   Surface,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
@@ -69,7 +79,19 @@ enum Hook {
    Hide,
    Notes,
    Updates,
+   /// The hover bar's Translate button.
+   Hover,
+   /// Rows on the search result menu.
+   SearchRows,
+   /// Presses on those rows.
+   SearchPressed,
 }
+
+/// The original's icon, for the hover bar.
+const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 96 960 960" fill="currentColor"><path d="m475 976 181-480h82l186 480h-87l-41-126H604l-47 126h-82Zm151-196h142l-70-194h-2l-70 194Zm-466 76-55-55 204-204q-38-44-67.5-88.5T190 416h87q17 33 37.5 62.5T361 539q45-47 75-97.5T487 336H40v-80h280v-80h80v80h280v80H567q-22 69-58.5 135.5T419 598l98 99-30 81-127-122-200 200Z"/><path d="M830.17 136.44c-11.55 0-20.84 8.71-20.84 19.53v66.22h-66.22c-10.82 0-19.53 9.29-19.53 20.84s8.71 20.84 19.53 20.84h66.22v66.22c0 10.82 9.3 19.53 20.84 19.53s20.84-8.71 20.84-19.53v-66.22h66.22c10.82 0 19.53-9.3 19.53-20.84s-8.71-20.84-19.53-20.84h-66.22v-66.22c0-10.82-9.29-19.53-20.84-19.53Z"/></svg>"#;
+
+/// The search result menu row's id.
+const SEARCH_ROW: &str = "translate";
 
 const LANGUAGES: &[(&str, &str)] = &[
    ("auto", "Detect language"),
@@ -215,7 +237,8 @@ const TOKI_API: &str = "https://aiapi.serversmp.xyz/toki";
 const SHAVIAN_DICT: &str = "https://raw.githubusercontent.com/ForkPrince/TranslatePlus/322199d5fdb1a9506591c9f4a2826338b5d67e38/shavian.json";
 const SITELEN_DICT: &str = "https://raw.githubusercontent.com/ForkPrince/TranslatePlus/5ca152b134ea11433971f21b2ef8d556d4306717/sitelen-pona.json";
 
-/// Yandex codes in Google's form where they differ. Yandex `zh` is Simplified only.
+/// Yandex codes in Google's form where they differ. Yandex `zh` is Simplified
+/// only.
 const TO_YANDEX: [(&str, &str); 3] = [("zh-CN", "zh"), ("iw", "he"), ("jw", "jv")];
 
 /// Target codes Yandex accepts, in Yandex form.
@@ -229,22 +252,150 @@ const YANDEX_TARGETS: &[&str] = &[
 ];
 
 const TOKI_WORDS: &[&str] = &[
-   "leko", "weka", "pan", "lete", "linja", "lipu", "suli", "nimi", "akesi", "misikeke", "selo",
-   "ike", "sijelo", "sona", "lili", "pimeja", "ante", "jo", "loje", "telo", "walo",
-   "kijetesantakalu", "kasi", "waso", "wile", "utala", "lukin", "sina", "lape", "ma", "pilin",
-   "jasima", "la", "olin", "pipi", "meso", "lawa", "pi", "pakala", "oko", "tan", "ken", "jaki",
-   "unpa", "esun", "seme", "sitelen", "len", "kule", "soko", "open", "ala", "tenpo", "lon",
-   "sinpin", "pini", "kokosila", "mama", "musi", "monsi", "mewika", "taso", "ona", "mun", "kiwen",
-   "tomo", "mute", "mi", "nena", "palisa", "meli", "laso", "wawa", "ale", "kipisi", "kulupu",
-   "ilo", "lupa", "nanpa", "en", "mu", "jelo", "kili", "tonsi", "moku", "ni", "kama", "pu", "poki",
-   "monsuta", "sin", "lasina", "poka", "soweli", "sewi", "elena", "epiku", "moli", "pona",
-   "lanpan", "alasa", "anu", "kute", "uta", "luka", "suno", "sama", "awen", "namako", "suwi",
-   "noka", "seli", "mije", "sike", "jan", "pali", "tawa", "inli", "nasa", "mani", "wan", "insa",
-   "nijon", "nasin", "kalama", "ijo", "toki", "anpa", "kala", "kepeken", "ko", "kon", "pana", "tu",
-   "supa", "kin", "usawi", "yupekosi", "li", "e",
+   "leko",
+   "weka",
+   "pan",
+   "lete",
+   "linja",
+   "lipu",
+   "suli",
+   "nimi",
+   "akesi",
+   "misikeke",
+   "selo",
+   "ike",
+   "sijelo",
+   "sona",
+   "lili",
+   "pimeja",
+   "ante",
+   "jo",
+   "loje",
+   "telo",
+   "walo",
+   "kijetesantakalu",
+   "kasi",
+   "waso",
+   "wile",
+   "utala",
+   "lukin",
+   "sina",
+   "lape",
+   "ma",
+   "pilin",
+   "jasima",
+   "la",
+   "olin",
+   "pipi",
+   "meso",
+   "lawa",
+   "pi",
+   "pakala",
+   "oko",
+   "tan",
+   "ken",
+   "jaki",
+   "unpa",
+   "esun",
+   "seme",
+   "sitelen",
+   "len",
+   "kule",
+   "soko",
+   "open",
+   "ala",
+   "tenpo",
+   "lon",
+   "sinpin",
+   "pini",
+   "kokosila",
+   "mama",
+   "musi",
+   "monsi",
+   "mewika",
+   "taso",
+   "ona",
+   "mun",
+   "kiwen",
+   "tomo",
+   "mute",
+   "mi",
+   "nena",
+   "palisa",
+   "meli",
+   "laso",
+   "wawa",
+   "ale",
+   "kipisi",
+   "kulupu",
+   "ilo",
+   "lupa",
+   "nanpa",
+   "en",
+   "mu",
+   "jelo",
+   "kili",
+   "tonsi",
+   "moku",
+   "ni",
+   "kama",
+   "pu",
+   "poki",
+   "monsuta",
+   "sin",
+   "lasina",
+   "poka",
+   "soweli",
+   "sewi",
+   "elena",
+   "epiku",
+   "moli",
+   "pona",
+   "lanpan",
+   "alasa",
+   "anu",
+   "kute",
+   "uta",
+   "luka",
+   "suno",
+   "sama",
+   "awen",
+   "namako",
+   "suwi",
+   "noka",
+   "seli",
+   "mije",
+   "sike",
+   "jan",
+   "pali",
+   "tawa",
+   "inli",
+   "nasa",
+   "mani",
+   "wan",
+   "insa",
+   "nijon",
+   "nasin",
+   "kalama",
+   "ijo",
+   "toki",
+   "anpa",
+   "kala",
+   "kepeken",
+   "ko",
+   "kon",
+   "pana",
+   "tu",
+   "supa",
+   "kin",
+   "usawi",
+   "yupekosi",
+   "li",
+   "e",
 ];
 
-/// Words other languages use too ("mi casa en la playa", "open it"), so they prove nothing alone.
+/// Words other languages use too ("mi casa en la playa", "open it"), so they
+/// prove nothing alone.
 const SHARED_WORDS: &[&str] = &[
    "la", "en", "mi", "ma", "ni", "pan", "open", "ken", "mama", "sin", "tan", "jan", "len", "e",
 ];
@@ -264,7 +415,8 @@ const PUNCTUATION: [(char, &str); 12] = [
    (':', ":"),
 ];
 
-/// Google takes the text in the URL and rejects long URLs, so long messages go in parts.
+/// Google takes the text in the URL and rejects long URLs, so long messages go
+/// in parts.
 const GOOGLE_MAX_ENCODED: usize = 6000;
 const MAX_ENTRIES: usize = 200;
 const FAILED: &str = "Translation failed due to an error.";
@@ -359,6 +511,8 @@ thread_local! {
    static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    static HOOKS: RefCell<Option<Subscription>> = const { RefCell::new(None) };
+   static HOVER: RefCell<Option<HoverAction>> = const { RefCell::new(None) };
+   static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
 }
 
 fn switch(key: &str, default: bool) -> bool {
@@ -482,8 +636,8 @@ fn replace_all(text: &str, source: &str, flags: PatternFlags, with: &str) -> Str
       .map_or_else(|| text.to_owned(), |pattern| pattern.replace(text, with))
 }
 
-/// Rebuilds `text` with each match of `source` swapped for what `with` makes of it and its
-/// first group.
+/// Rebuilds `text` with each match of `source` swapped for what `with` makes of
+/// it and its first group.
 fn replace_with(
    text: &str,
    source: &str,
@@ -539,7 +693,8 @@ fn get_request(url: String) -> Request {
    }
 }
 
-/// The dictionaries are large (Shavian is about 3.7 MB), so each is fetched once per session.
+/// The dictionaries are large (Shavian is about 3.7 MB), so each is fetched
+/// once per session.
 async fn dictionary(url: &'static str) -> Result<Dictionary, String> {
    if let Some(found) = DICTIONARIES.with_borrow(|map| map.get(url).cloned()) {
       return Ok(found);
@@ -574,8 +729,9 @@ fn is_toki_pona(text: &str) -> bool {
       let mut chars = word.chars();
       let named = chars.next().is_some_and(char::is_uppercase)
          && chars.next().is_some_and(char::is_lowercase);
-      // Names are capitalised and follow a head word (jan Sonja, ma Kanata), and count as
-      // neither. The head word keeps English like "Learning Toki Pona" out.
+      // Names are capitalised and follow a head word (jan Sonja, ma Kanata),
+      // and count as neither. The head word keeps English like "Learning Toki
+      // Pona" out.
       if after_toki && named {
          continue;
       }
@@ -586,13 +742,15 @@ fn is_toki_pona(text: &str) -> bool {
 }
 
 fn is_sitelen(text: &str) -> bool {
-   text.chars().any(|c| {
-      matches!(u32::from(c), 0xF1900..=0xF1988 | 0xF1990..=0xF199D | 0xF19A0..=0xF19A3)
-   })
+   text
+      .chars()
+      .any(|c| matches!(u32::from(c), 0xF1900..=0xF1988 | 0xF1990..=0xF199D | 0xF19A0..=0xF19A3))
 }
 
 fn is_shavian(text: &str) -> bool {
-   text.chars().any(|c| (0x10450..=0x1047F).contains(&u32::from(c)))
+   text
+      .chars()
+      .any(|c| (0x10450..=0x1047F).contains(&u32::from(c)))
 }
 
 fn punctuation(c: char) -> Option<&'static str> {
@@ -737,7 +895,8 @@ async fn google(target: &str, text: &str) -> Translation {
    let mut src = String::new();
    let mut out = String::new();
    for part in split_for_google(text) {
-      // Google drops whitespace at the edges, so each part's own spaces and line breaks go back.
+      // Google drops whitespace at the edges, so each part's own spaces and
+      // line breaks go back.
       let body = part.trim();
       if body.is_empty() {
          out.push_str(&part);
@@ -760,7 +919,10 @@ async fn google(target: &str, text: &str) -> Translation {
       let reply = match fetch_json(get_request(url)).await {
          Ok(json) => GoogleReply::from_json(json),
          Err(err) => {
-            write(Level::Warn, &format!("Google Translate request failed: {err}"));
+            write(
+               Level::Warn,
+               &format!("Google Translate request failed: {err}"),
+            );
             return Translation::failed(FAILED);
          },
       };
@@ -828,7 +990,12 @@ fn to_html(text: &str) -> (String, Vec<String>) {
       (r"~~(.+?)~~", "s"),
       (r"\|\|(.+?)\|\|", "mark"),
    ] {
-      html = replace_all(&html, source, PatternFlags::DOT_ALL, &format!("<{tag}>$1</{tag}>"));
+      html = replace_all(
+         &html,
+         source,
+         PatternFlags::DOT_ALL,
+         &format!("<{tag}>$1</{tag}>"),
+      );
    }
    (html, kept)
 }
@@ -894,7 +1061,8 @@ async fn yandex(target: &str, text: &str) -> Translation {
          error: false,
       };
    }
-   // Yandex has no Traditional Chinese, Hawaiian and a few more, so Google covers those.
+   // Yandex has no Traditional Chinese, Hawaiian and a few more, so Google
+   // covers those.
    if !yandex_supports(target) {
       return google(target, text).await;
    }
@@ -932,7 +1100,8 @@ async fn yandex(target: &str, text: &str) -> Translation {
       Some(200) => {},
       Some(501) => {
          return Translation::failed(&format!(
-            "Yandex Translate can't translate into \"{target}\". Change the target language in the plugin settings."
+            "Yandex Translate can't translate into \"{target}\". Change the target language in \
+             the plugin settings."
          ));
       },
       code => {
@@ -943,7 +1112,9 @@ async fn yandex(target: &str, text: &str) -> Translation {
                reply.message.unwrap_or_default()
             ),
          );
-         return Translation::failed("Yandex Translate failed. Try again later or switch to Google.");
+         return Translation::failed(
+            "Yandex Translate failed. Try again later or switch to Google.",
+         );
       },
    }
    let lang = reply.lang.unwrap_or_default();
@@ -1050,8 +1221,8 @@ fn component_text(components: Option<Json>, out: &mut Vec<String>) {
    }
 }
 
-/// The text Discord's own Copy Text uses: the forward's for forwards, the text displays for
-/// components v2.
+/// The text Discord's own Copy Text uses: the forward's for forwards, the text
+/// displays for components v2.
 fn message_text(message: &Message) -> String {
    let snapshot = message.snapshots().into_iter().next();
    let shown = snapshot.as_ref().unwrap_or(message);
@@ -1065,6 +1236,41 @@ fn message_text(message: &Message) -> String {
       .filter(|content| !content.is_empty())
       .or_else(|| message.content())
       .unwrap_or_default()
+}
+
+/// [`message_text`] for a message as JSON, as menu contexts carry it.
+fn json_text(message: &Json) -> String {
+   let snapshot = message
+      .get("message_snapshots")
+      .and_then(|snapshots| snapshots.items().into_iter().next())
+      .and_then(|snapshot| snapshot.get("message"));
+   let shown = snapshot.as_ref().unwrap_or(message);
+   let flags = shown
+      .get("flags")
+      .and_then(|flags| flags.unsigned())
+      .unwrap_or_default();
+   if flags & u64::from(MessageFlags::IS_COMPONENTS_V2.bits()) != 0 {
+      let mut out = Vec::new();
+      component_text(shown.get("components"), &mut out);
+      return out.join("\n");
+   }
+   let content = |value: &Json| value.get("content").and_then(|content| content.text());
+   content(shown)
+      .filter(|content| !content.is_empty())
+      .or_else(|| content(message))
+      .unwrap_or_default()
+}
+
+/// The message a search result menu was opened on, with its text.
+fn search_message(payload: &str) -> Option<(u64, String)> {
+   let context = Json::parse(payload)?.get("context")?;
+   let message = context.get("message")?;
+   let id = message
+      .get("id")
+      .or_else(|| context.get("message_id"))
+      .and_then(|id| id.unsigned())?;
+   let text = json_text(&message);
+   (!text.trim().is_empty()).then_some((id, text))
 }
 
 fn invalidate(id: u64) {
@@ -1134,9 +1340,9 @@ fn row(label: &str) -> Choice {
 struct TranslateItAll;
 
 #[sunbird_sdk::plugin(
-   grants: [gateway, http],
+   grants: [gateway, http, surfaces],
    description: "Translate messages with Google or Yandex Translate, plus Toki Pona, Sitelen Pona and Shavian",
-   version: "1.0.0",
+   version: "1.1.0",
    author: "Cindercord",
    tags: Hook,
 )]
@@ -1164,6 +1370,44 @@ impl Plugin for TranslateItAll {
          add_message_action(Hook::Translate.into(), &action("Translate"))?,
          add_message_action(Hook::Hide.into(), &action("Hide translation"))?,
       ]);
+      match add_hover_button(Hook::Hover.into(), &HoverButton {
+         row:         Choice {
+            label:  "Translate".to_owned(),
+            icon:   Some(Icon::Svg(ICON.to_owned())),
+            danger: false,
+         },
+         priority:    0,
+         conditional: true,
+      }) {
+         Ok(button) => HOVER.set(Some(button)),
+         Err(err) => write(Level::Info, &format!("no hover bar button: {}", err.name())),
+      }
+      let menus = Surface::Menus.name();
+      let options = r#"{"target":"search-result"}"#;
+      let search = listen(
+         Hook::SearchRows.into(),
+         menus,
+         MenusKind::Rows.name(),
+         options,
+      )
+      .and_then(|rows| {
+         listen(
+            Hook::SearchPressed.into(),
+            menus,
+            MenusKind::Pressed.name(),
+            options,
+         )
+         .map(|pressed| vec![rows, pressed])
+      });
+      match search {
+         Ok(listeners) => LISTENERS.set(listeners),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("no row on search results: {}", err.name()),
+            )
+         },
+      }
       HOOKS.set(Some(subscribe(
          Hook::Updates.into(),
          Event::MessageUpdate.name(),
@@ -1178,7 +1422,7 @@ impl Plugin for TranslateItAll {
 
    fn action_visible(tag: Hook, message: &Message) -> bool {
       match tag {
-         Hook::Translate => !message_text(message).trim().is_empty(),
+         Hook::Translate | Hook::Hover => !message_text(message).trim().is_empty(),
          Hook::Hide => {
             message
                .id()
@@ -1193,13 +1437,32 @@ impl Plugin for TranslateItAll {
          return;
       };
       match tag {
-         Hook::Translate => handle_translate(id, message_text(message)).await,
+         Hook::Translate | Hook::Hover => handle_translate(id, message_text(message)).await,
          Hook::Hide => {
             if ENTRIES.with_borrow_mut(|entries| entries.remove(id)) {
                invalidate(id);
             }
          },
          _ => {},
+      }
+   }
+
+   fn surface_filter(_tag: Hook, _area: String, _kind: String, payload: String) -> Option<String> {
+      Some(if search_message(&payload).is_some() {
+         format!(r#"[{{"id":"{SEARCH_ROW}","label":"Translate"}}]"#)
+      } else {
+         "[]".to_owned()
+      })
+   }
+
+   async fn surface_event(_tag: Hook, _area: String, _kind: String, payload: String) {
+      let id = Json::parse(&payload)
+         .and_then(|pressed| pressed.get("id"))
+         .and_then(|id| id.text());
+      if id.as_deref() == Some(SEARCH_ROW)
+         && let Some((message, text)) = search_message(&payload)
+      {
+         handle_translate(message, text).await;
       }
    }
 
@@ -1210,7 +1473,8 @@ impl Plugin for TranslateItAll {
       let Some(id) = message.id() else {
          return;
       };
-      // An update without content or components (an embed resolving) leaves the text as it was.
+      // An update without content or components (an embed resolving) leaves the
+      // text as it was.
       let json = message.json();
       if json.get("content").is_none() && json.get("components").is_none() {
          return;

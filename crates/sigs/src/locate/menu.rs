@@ -1145,3 +1145,377 @@ pub fn icon_names(image: &Image<'_>) -> Found<Vec<String>> {
    }
    Ok(names)
 }
+
+/// Where `MessageContextMenu`'s input says what inside the message the menu
+/// opened on: a link, a piece of media, an attachment. Discord builds the
+/// image and link rows ("Copy Image", "Copy Link") from these in the same
+/// builder as the message rows, so the image and link menus are the message
+/// menu with one of them set.
+#[cfg(desktop_locators)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MessageExtras {
+   /// `Option` of a link: the word here is `u64::MAX` for none, else the
+   /// link's `&str` (pointer, length) sits 8 bytes on and its kind byte
+   /// 0x18 bytes on.
+   pub link:               isize,
+   /// `Option` of the media under the pointer, `u64::MAX - 1` for none.
+   pub media:              isize,
+   /// `Option<&Attachment>`, null for none.
+   pub attachment:         isize,
+   /// In the attachment, its URL `String`'s length, with the pointer 8
+   /// bytes before it.
+   pub attachment_url_len: isize,
+   /// In the attachment, its `u32` kind; Discord offers no URL for kinds 2
+   /// and 3.
+   pub attachment_kind:    isize,
+}
+
+/// The one offset `found` holds, or why there is not exactly one.
+#[cfg(desktop_locators)]
+fn single(mut found: Vec<isize>, what: &str) -> Found<isize> {
+   found.sort_unstable();
+   found.dedup();
+   match found[..] {
+      [offset] => Ok(offset),
+      [] => Err(format!("no {what}")),
+      _ => Err(format!("{} candidates for {what}: {found:x?}", found.len())),
+   }
+}
+
+/// How many integer arguments the ISA passes in registers, the index of the
+/// first one on the stack.
+#[cfg(desktop_locators)]
+fn first_stack_arg(ix: &Index<'_>) -> usize {
+   (0..16).take_while(|&n| ix.isa.arg(n).is_some()).count()
+}
+
+/// [`MessageExtras`] in the message menu builder `build`, from the `Option`
+/// tests it runs on its input: the link's against `u64::MAX` right before it
+/// reads the link's kind byte, the media's against `u64::MAX - 1`, and the
+/// attachment pointer handed with the link to the callee that turns either
+/// into the URL "Copy Link" copies.
+#[cfg(desktop_locators)]
+pub fn message_extras(ix: &Index<'_>, build: usize) -> Found<MessageExtras> {
+   const NEAR: usize = 16;
+   const FIELDS: std::ops::Range<isize> = 0..0x400;
+   if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+      return Err("message menu extras are Windows x86-64 only".to_owned());
+   }
+   let input = ix.isa.slot_arg(0).ok_or("ISA has no input register")?;
+   let sp = ix.isa.sp();
+   let steps = ix.func(build)?.flat_steps();
+   let mut cmps = Vec::new();
+   let mut loads = Vec::new();
+   let mut index = 0;
+   flow::follow(ix.isa, &steps, input, |step, holds| {
+      let at = index;
+      index += 1;
+      match step.op {
+         Op::CmpMem {
+            base,
+            offset,
+            size: 8,
+            value,
+         } if holds(base) && FIELDS.contains(&offset) => cmps.push((at, offset, value)),
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size,
+         } if holds(base) && FIELDS.contains(&offset) => loads.push((at, reg, offset, size)),
+         _ => {},
+      }
+   });
+
+   let media = single(
+      cmps
+         .iter()
+         .filter(|&&(_, _, value)| value == u64::MAX - 1)
+         .map(|&(_, offset, _)| offset)
+         .collect(),
+      "media option test",
+   )?;
+   let links: Vec<(usize, isize)> = cmps
+      .iter()
+      .filter(|&&(_, _, value)| value == u64::MAX)
+      .filter(|&&(at, offset, _)| {
+         loads.iter().any(|&(load, _, field, size)| {
+            size == 1 && field == offset + 0x18 && load > at && load <= at + NEAR
+         })
+      })
+      .map(|&(at, offset, _)| (at, offset))
+      .collect();
+   let link = single(links.iter().map(|&(_, offset)| offset).collect(), "link option test")?;
+
+   let mut attachments = Vec::new();
+   for &(at, offset) in links.iter().filter(|&&(_, offset)| offset == link) {
+      for &(load, reg, field, size) in &loads {
+         if size != 8 || load <= at || load > at + NEAR || (offset..offset + 0x20).contains(&field) {
+            continue;
+         }
+         let after = &steps[load + 1..steps.len().min(load + 1 + NEAR)];
+         let Some(store) = after.iter().position(|step| {
+            matches!(step.op, Op::Store { value: Value::Reg(value), base, .. } if value == reg && base == sp)
+         }) else {
+            continue;
+         };
+         let Some(callee) = after[store..].iter().find_map(|step| {
+            match step.op {
+               Op::Call(callee) => Some(callee),
+               _ => None,
+            }
+         }) else {
+            continue;
+         };
+         if let Some((kind, len)) = attachment_url(ix, callee) {
+            attachments.push((field, kind, len));
+         }
+      }
+   }
+   attachments.sort_unstable();
+   attachments.dedup();
+   let [(attachment, attachment_kind, attachment_url_len)] = attachments[..] else {
+      return Err(format!(
+         "{} candidates for the attachment beside the link",
+         attachments.len()
+      ));
+   };
+   Ok(MessageExtras {
+      link,
+      media,
+      attachment,
+      attachment_url_len,
+      attachment_kind,
+   })
+}
+
+/// `(kind, url_len)` in the attachment the link callee `func` takes as its
+/// first stack argument: it reads the `u32` kind, then tests the URL's length
+/// against zero and takes the `String`'s address 0x10 bytes before it to
+/// clone it.
+#[cfg(desktop_locators)]
+fn attachment_url(ix: &Index<'_>, func: usize) -> Option<(isize, isize)> {
+   const HEAD: usize = 48;
+   let func = ix.func(func).ok()?;
+   let steps = crate::locate::framed_steps(&func);
+   let steps = &steps[..steps.len().min(HEAD)];
+   let first = first_stack_arg(ix);
+   let mut arg = None;
+   flow::walk(ix.isa, steps, |at, step, vals| {
+      if arg.is_none()
+         && let Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } = step.op
+         && let Val::Stack(slot) = vals[usize::from(base)]
+         && crate::locate::stack_arg(ix, slot + offset) == Some(first)
+      {
+         arg = Some((at, reg));
+      }
+   });
+   let (at, reg) = arg?;
+   let mut kinds = Vec::new();
+   let mut tested = Vec::new();
+   let mut addressed = Vec::new();
+   flow::follow(ix.isa, &steps[at + 1..], reg, |step, holds| {
+      match step.op {
+         Op::Load {
+            base,
+            offset,
+            size: 4,
+            ..
+         } if holds(base) => kinds.push(offset),
+         Op::CmpMem {
+            base,
+            offset,
+            size: 8,
+            value: 0,
+         } if holds(base) => tested.push(offset),
+         Op::Offset { base, offset, .. } if holds(base) => addressed.push(offset),
+         _ => {},
+      }
+   });
+   let len = single(
+      tested
+         .into_iter()
+         .filter(|&len| addressed.contains(&(len - 0x10)))
+         .collect(),
+      "attachment url",
+   )
+   .ok()?;
+   let kind = single(kinds, "attachment kind").ok()?;
+   Some((kind, len))
+}
+
+/// Where the user menu's options say which list it opened from, the
+/// analytics location (`GuildVoiceUserContextMenu`, `GroupDMUserContextMenu`
+/// ...) its caller passes as an `Option<&str>`.
+#[cfg(desktop_locators)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UserLocation {
+   /// Which integer argument points to the options.
+   pub arg:    usize,
+   /// The location's pointer in the options, null for none, with its length
+   /// 8 bytes on.
+   pub offset: isize,
+}
+
+/// The analytics locations the user menu names itself after.
+#[cfg(desktop_locators)]
+pub const USER_LOCATIONS: [&str; 7] = [
+   "GuildUserContextMenu",
+   "GuildChannelUserContextMenu",
+   "GroupDMUserContextMenu",
+   "GuildVoiceUserContextMenu",
+   "ThreadUserContextMenu",
+   "DMUserContextMenu",
+   "ContextMenu",
+];
+
+/// [`UserLocation`] in the user menu builder `build`: the options field
+/// whose word lands in the frame slot the builder fills with one of
+/// [`USER_LOCATIONS`] when the caller left it out.
+#[cfg(desktop_locators)]
+pub fn user_location(ix: &Index<'_>, build: usize) -> Found<UserLocation> {
+   if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+      return Err("the user menu location is Windows x86-64 only".to_owned());
+   }
+   let literals: HashSet<usize> = USER_LOCATIONS[..USER_LOCATIONS.len() - 1]
+      .iter()
+      .flat_map(|name| ix.text(name.as_bytes()))
+      .collect();
+   if literals.is_empty() {
+      return Err("no user menu location names".to_owned());
+   }
+   let func = ix.func(build)?;
+   let steps = crate::locate::framed_steps(&func);
+   let first = first_stack_arg(ix);
+   let mut options = 0_u32;
+   let mut field = [None::<isize>; 32];
+   let mut addr = [None::<usize>; 32];
+   let mut read = HashSet::new();
+   let mut slot_fields = HashMap::<(Reg, isize), HashSet<isize>>::new();
+   let mut slot_names = HashMap::<(Reg, isize), HashSet<usize>>::new();
+   flow::walk(ix.isa, &steps, |_, step, vals| {
+      let (from_options, from_arg) = match step.op {
+         Op::Load {
+            base,
+            offset,
+            size: 8,
+            ..
+         } => {
+            let arg = match vals[usize::from(base)] {
+               Val::Stack(slot) => crate::locate::stack_arg(ix, slot + offset),
+               _ => None,
+            };
+            (options & 1 << base != 0, arg == Some(first))
+         },
+         _ => (false, false),
+      };
+      let moved = match step.op {
+         Op::Move { src, .. } => {
+            Some((options & 1 << src != 0, field[usize::from(src)], addr[usize::from(src)]))
+         },
+         _ => None,
+      };
+      if let Op::Store {
+         value: Value::Reg(value),
+         base,
+         offset,
+         size: 8,
+      } = step.op
+      {
+         if let Some(at) = field[usize::from(value)] {
+            slot_fields.entry((base, offset)).or_default().insert(at);
+         }
+         if let Some(target) = addr[usize::from(value)]
+            && literals.contains(&target)
+         {
+            slot_names.entry((base, offset)).or_default().insert(target);
+         }
+      }
+      for reg in 0..32_u8 {
+         if step.writes & 1 << reg != 0 {
+            options &= !(1 << reg);
+            field[usize::from(reg)] = None;
+            addr[usize::from(reg)] = None;
+         }
+      }
+      match step.op {
+         Op::Load { reg, offset, .. } if from_options => {
+            read.insert(offset);
+            field[usize::from(reg)] = Some(offset);
+         },
+         Op::Load { reg, .. } if from_arg => options |= 1 << reg,
+         Op::Move { dst, .. } => {
+            if let Some((held, at, target)) = moved {
+               if held {
+                  options |= 1 << dst;
+               }
+               field[usize::from(dst)] = at;
+               addr[usize::from(dst)] = target;
+            }
+         },
+         Op::Addr { reg, target } => addr[usize::from(reg)] = Some(target),
+         _ => {},
+      }
+   });
+   let offset = single(
+      slot_fields
+         .iter()
+         .filter(|(slot, _)| slot_names.get(slot).is_some_and(|names| names.len() >= 2))
+         .flat_map(|(_, fields)| fields.iter().copied())
+         .filter(|at| read.contains(&(at + 8)))
+         .collect(),
+      "user menu location field",
+   )?;
+   Ok(UserLocation { arg: first, offset })
+}
+
+#[cfg(all(test, feature = "file", desktop_locators))]
+mod tests {
+   use crate::{
+      file::BinaryFile,
+      index::{
+         Index,
+         Isa,
+      },
+   };
+
+   #[test]
+   fn single_wants_exactly_one() {
+      assert_eq!(super::single(vec![0x30, 0x30], "x"), Ok(0x30));
+      assert!(super::single(vec![], "x").is_err());
+      assert!(super::single(vec![0x30, 0x50], "x").is_err());
+   }
+
+   #[test]
+   fn user_locations_are_distinct() {
+      let mut names = super::USER_LOCATIONS.to_vec();
+      names.sort_unstable();
+      names.dedup();
+      assert_eq!(names.len(), super::USER_LOCATIONS.len());
+   }
+
+   /// Runs the menu locators on the build `SUNBIRD_DISCORD_EXE` names.
+   #[test]
+   #[ignore = "needs SUNBIRD_DISCORD_EXE"]
+   fn locates_on_the_build() {
+      let Ok(path) = std::env::var("SUNBIRD_DISCORD_EXE") else {
+         return;
+      };
+      let data = std::fs::read(&path).unwrap();
+      let parsed = BinaryFile::parse(&path, &data).unwrap();
+      let ix = Index::new(parsed.image(), Isa::X86_64 { win64: true });
+      let menu = super::message_context_menu(&ix).unwrap();
+      let extras = super::message_extras(&ix, menu.build_fn).unwrap();
+      println!("message extras {extras:x?}");
+      let targets = super::target_menus(&ix, menu.layout.size).unwrap();
+      let location = super::user_location(&ix, targets.user).unwrap();
+      println!("user location {location:x?}");
+      assert!(extras.link != extras.media);
+      assert_eq!(location.arg, 4);
+   }
+}

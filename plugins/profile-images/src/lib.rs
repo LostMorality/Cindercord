@@ -1,9 +1,23 @@
-use std::cell::RefCell;
+use std::{
+   cell::RefCell,
+   collections::HashMap,
+};
+use sunbird_sdk::{
+   ProfileKind,
+   ProfileOp,
+   Surface,
+};
 
 use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
    discord::get,
+   host::defer,
    json::Value,
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    types::Place,
    ui::{
       Action,
@@ -44,6 +58,10 @@ const TAG_INERT: u32 = 2;
 const TAG_OPEN: u32 = 100;
 const TAG_COPY: u32 = 200;
 const TAG_COLOR: u32 = 300;
+const TAG_PROFILE: u32 = 400;
+const TAG_PROBE: u32 = 401;
+const BUTTON_AVATAR: &str = "avatar";
+const BUTTON_BANNER: &str = "banner";
 const MAX_IMAGES: usize = 99;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
@@ -163,8 +181,20 @@ struct Picture {
    wide:     bool,
 }
 
+/// What a profile's buttons need to know: whether there's a banner to show,
+/// for the place it was looked up in.
+#[derive(Clone, Copy)]
+struct Probe {
+   guild:      Option<u64>,
+   has_banner: bool,
+}
+
 #[derive(Default)]
 struct State {
+   /// The `profile` surface's buttons and pressed hooks, where the host has
+   /// them.
+   profile:   Vec<Listener>,
+   probes:    HashMap<u64, Option<Probe>>,
    user_row:  Option<Action>,
    guild_row: Option<Action>,
    pictures:  Vec<Picture>,
@@ -304,6 +334,142 @@ async fn guild_pictures(guild: u64) -> Result<Vec<Picture>, String> {
    Ok(icon.into_iter().chain(banner).collect())
 }
 
+/// One button of the `profile` surface.
+#[derive(sunbird_sdk::ToJson)]
+struct ProfileButton {
+   id:    String,
+   label: String,
+}
+
+fn payload_user(payload: &Value) -> Option<u64> {
+   payload.get("user")?.text()?.parse().ok()
+}
+
+/// The `buttons` answer for the profile in `payload`: View Avatar and View
+/// Banner, like the original's. Without a banner, the banner button follows
+/// the "No banner" setting once the profile was looked up.
+fn profile_buttons(payload: &str) -> Option<String> {
+   let user = payload_user(&Value::parse(payload)?)?;
+   let options = Options::load();
+   let guild = current_place().guild;
+   let probe = STATE.with_borrow_mut(|state| {
+      match state.probes.get(&user) {
+         Some(Some(probe)) if probe.guild == guild => Some(Some(*probe)),
+         Some(None) => Some(None),
+         _ => {
+            if state.probes.len() > 128 {
+               state.probes.clear();
+            }
+            state.probes.insert(user, None);
+            None
+         },
+      }
+   });
+   if probe.is_none() && options.banners {
+      defer(TAG_PROBE, user);
+   }
+   let mut buttons = Vec::new();
+   if options.avatars {
+      buttons.push(ProfileButton {
+         id:    BUTTON_AVATAR.to_owned(),
+         label: "View Avatar".to_owned(),
+      });
+   }
+   if options.banners {
+      let has_banner = probe.flatten().is_none_or(|probe| probe.has_banner);
+      let label = match (has_banner, options.no_banner) {
+         (true, _) => Some("View Banner"),
+         (false, NoBanner::Color) => Some("Copy Banner Colour"),
+         (false, NoBanner::Hide) => None,
+      };
+      if let Some(label) = label {
+         buttons.push(ProfileButton {
+            id:    BUTTON_BANNER.to_owned(),
+            label: label.to_owned(),
+         });
+      }
+   }
+   (!buttons.is_empty()).then(|| buttons.to_json())
+}
+
+/// Looks up whether `user` has a banner where the profile is open, then
+/// redraws that profile's buttons.
+async fn probe(user: u64) {
+   let guild = current_place().guild;
+   let has_banner = match user_pictures(user, guild).await {
+      Ok((pictures, _)) => pictures.iter().any(|picture| picture.wide),
+      Err(_) => {
+         STATE.with_borrow_mut(|state| state.probes.remove(&user));
+         return;
+      },
+   };
+   STATE.with_borrow_mut(|state| state.probes.insert(user, Some(Probe { guild, has_banner })));
+   let _ = call(
+      Surface::Profile.name(),
+      ProfileOp::Refresh.name(),
+      &format!("{{\"user\":\"{user}\"}}"),
+   );
+}
+
+/// A press on one of the profile buttons: the avatars (and decoration) or the
+/// banners in the media viewer, or the banner colour copied.
+async fn pressed(payload: &str) {
+   let Some(payload) = Value::parse(payload) else { return };
+   if payload.get("what").and_then(|what| what.text()).as_deref() != Some("button") {
+      return;
+   }
+   let Some(user) = payload_user(&payload) else { return };
+   let banner = match payload.get("id").and_then(|id| id.text()).as_deref() {
+      Some(BUTTON_AVATAR) => false,
+      Some(BUTTON_BANNER) => true,
+      _ => return,
+   };
+   let (pictures, color) = match user_pictures(user, current_place().guild).await {
+      Ok(loaded) => loaded,
+      Err(err) => {
+         toast(&format!("Couldn't load the images: {err}"));
+         return;
+      },
+   };
+   let pictures = pictures
+      .into_iter()
+      .filter(|picture| picture.wide == banner)
+      .collect::<Vec<_>>();
+   if pictures.is_empty() {
+      match color.filter(|_| banner) {
+         Some(hex) => {
+            copy(&hex);
+            toast(&format!("Copied the banner colour {hex}"));
+         },
+         None => toast("Nothing to show"),
+      }
+      return;
+   }
+   if !view(&pictures, 0) {
+      let title = if banner { "Banner" } else { "Avatar" };
+      if let Err(err) = show(title, pictures, None) {
+         toast(&format!("Couldn't open the viewer: {}", err.name()));
+      }
+   }
+}
+
+/// Listens for the profile's buttons and their presses. Empty where the host
+/// has no profile surface.
+fn listen_profile() -> Vec<Listener> {
+   let buttons = listen(TAG_PROFILE, Surface::Profile.name(), ProfileKind::Buttons.name(), "null");
+   let pressed = listen(TAG_PROFILE, Surface::Profile.name(), ProfileKind::Pressed.name(), "null");
+   match (buttons, pressed) {
+      (Ok(buttons), Ok(pressed)) => vec![buttons, pressed],
+      (Err(err), _) | (_, Err(err)) => {
+         sunbird::plugin::log::write(
+            sunbird::plugin::log::Level::Info,
+            &format!("no profile buttons, using the menu row: {}", err.name()),
+         );
+         Vec::new()
+      },
+   }
+}
+
 fn stack(gap: Space, align: Align) -> Stack {
    Stack { gap, align, wrap: false }
 }
@@ -380,8 +546,8 @@ fn view(pictures: &[Picture], index: usize) -> bool {
          MediaItem {
             url:    picture.url.clone(),
             kind:   MediaKind::Image,
-            width:  None,
-            height: None,
+            width:  Some(if picture.wide { 1024 } else { 512 }),
+            height: (!picture.wide).then_some(512),
          }
       })
       .collect::<Vec<_>>();
@@ -436,17 +602,29 @@ struct ProfileImages;
 
 #[sunbird_sdk::plugin(
    settings: Options,
-   grants: [discord_read],
+   grants: [discord_read, surfaces],
    platform: "desktop",
    description: "View someone's avatar, banner and decoration, or a server's icon and banner, full size from the menu on them",
-   version: "1.1.0",
+   version: "1.2.0",
    author: "Cindercord",
 )]
 impl Plugin for ProfileImages {
    async fn init() -> Result<(), String> {
-      let user_row = add_menu_action(TAG_USER, MenuTarget::User, &row("View Profile Images"))
-         .map_err(|err| format!("no row in the menu on people: {}", err.name()))?;
-      STATE.with_borrow_mut(|state| state.user_row = Some(user_row));
+      // View Avatar and View Banner on profiles, like the original; where the
+      // host has no profile buttons, a row in the menu on people instead.
+      let profile = listen_profile();
+      let user_row = if profile.is_empty() {
+         Some(
+            add_menu_action(TAG_USER, MenuTarget::User, &row("View Profile Images"))
+               .map_err(|err| format!("no row in the menu on people: {}", err.name()))?,
+         )
+      } else {
+         None
+      };
+      STATE.with_borrow_mut(|state| {
+         state.profile = profile;
+         state.user_row = user_row;
+      });
       sync_guild_row(Options::load().guild);
       Ok(())
    }
@@ -454,6 +632,26 @@ impl Plugin for ProfileImages {
    async fn setting_changed(key: OptionsKey, settings: Options) {
       if matches!(key, OptionsKey::Guild) {
          sync_guild_row(settings.guild);
+         return;
+      }
+      if STATE.with_borrow(|state| !state.profile.is_empty()) {
+         let _ = call(Surface::Profile.name(), ProfileOp::Refresh.name(), "null");
+      }
+   }
+
+   async fn deferred(tag: u32, id: u64) {
+      if tag == TAG_PROBE {
+         probe(id).await;
+      }
+   }
+
+   fn surface_filter(tag: u32, _area: String, kind: String, payload: String) -> Option<String> {
+      (tag == TAG_PROFILE && kind == ProfileKind::Buttons.name()).then(|| profile_buttons(&payload))?
+   }
+
+   async fn surface_event(tag: u32, _area: String, kind: String, payload: String) {
+      if tag == TAG_PROFILE && kind == ProfileKind::Pressed.name() {
+         pressed(&payload).await;
       }
    }
 

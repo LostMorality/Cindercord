@@ -21,6 +21,10 @@ use phoenix_sigs::locate::{
 
 #[cfg(any(x86_desktop, arm64_desktop))]
 pub mod input;
+#[cfg(x86_desktop)]
+pub mod draft;
+pub mod popup;
+pub mod surface;
 
 static GIFT: OnceLock<CodePatch> = OnceLock::new();
 /// Plugins holding the gift button hidden.
@@ -297,6 +301,8 @@ pub mod buttons {
       #[cfg(any(x86_desktop, arm64_desktop))]
       if ids_hooked() {
          super::input::install(ix);
+         #[cfg(x86_desktop)]
+         super::draft::install(image, ix);
       }
       install_tooltips(ix);
    }
@@ -626,15 +632,33 @@ pub mod buttons {
    /// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
    unsafe fn mouse_press(
       data: *const u8,
-      _event: *mut u8,
+      event: *mut u8,
       phase: u8,
       hitbox: *const c_void,
       window: *const c_void,
       _app: *mut u8,
    ) {
+      /// `MouseDownEvent::button`'s byte, past the two `Navigate` niches
+      /// (see `double_click.rs`): `Left` 2, `Right` 3, then `Middle` 4 in
+      /// GPUI's declaration order.
+      const BUTTON: usize = 0x10;
+      const RIGHT: u8 = 3;
+      const MIDDLE: u8 = 4;
       let _ = panic::catch_unwind(|| {
          if phase == modal::PHASE_BUBBLE && modal::hovered(hitbox, window) {
-            let _ = worker().send(data as u64);
+            // SAFETY: GPUI hands listeners its live MouseDownEvent.
+            let pressed = if event.is_null() { 0 } else { unsafe { event.add(BUTTON).read() } };
+            let context = match pressed {
+               RIGHT => Some(super::surface::ContextButton::Right),
+               MIDDLE => Some(super::surface::ContextButton::Middle),
+               _ => None,
+            };
+            let taken =
+               context.is_some_and(|mouse| super::surface::button_context(data as u64, mouse));
+            // A middle click no one takes does nothing, as on Discord's own buttons.
+            if !taken && context != Some(super::surface::ContextButton::Middle) {
+               let _ = worker().send(data as u64);
+            }
          }
       });
    }
@@ -670,6 +694,7 @@ pub mod buttons {
       #[cfg(any(x86_desktop, target_os = "macos"))]
       super::input::LIST_DRAWN.set(previous_list);
       let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(&raw mut out)));
+      let _ = panic::catch_unwind(AssertUnwindSafe(|| super::popup::decorate(&raw mut out, a1 as u64)));
       out
    }
 

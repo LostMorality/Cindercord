@@ -19,13 +19,13 @@ use sunbird::plugin::{
       Level,
       write,
    },
-   tweaks::{
-      Held,
-      take,
-   },
    stores::{
       Cell,
       sql,
+   },
+   tweaks::{
+      Held,
+      take,
    },
    ui::{
       Decorator,
@@ -46,7 +46,8 @@ use sunbird_sdk::{
 /// Discord's owner crown color, #F0B232.
 const GOLD: u32 = 0xFFF0_B232;
 const CROWN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 18h14l1.6-10.2-4.9 3.7L12 4.5l-3.7 7-4.9-3.7L5 18zm0 1.5h14V21H5z"/></svg>"#;
-/// How often the open server is checked, since the host sends no event when it changes.
+/// How often the open server is checked, since the host sends no event when it
+/// changes.
 const PLACE_POLL_MS: u32 = 400;
 
 #[derive(sunbird_sdk::Settings)]
@@ -54,21 +55,24 @@ struct Options {
    #[setting(
       key = "memberList",
       title = "Member list",
-      description = "Show the crown next to the owner in the member list",
+      description = "Draw the crown next to the owner in the member list where Discord's own \
+                     crown can't be forced in this build",
       default = true
    )]
    member_list:     bool,
    #[setting(
       key = "messageHeaders",
       title = "Message headers",
-      description = "Show the crown next to the owner's name on their messages",
-      default = true
+      description = "Also draw it next to the owner's name on their messages (Discord shows no \
+                     crown there)",
+      default = false
    )]
    message_headers: bool,
    #[setting(
       key = "minMembers",
       title = "Min server members",
-      description = "Only servers with at least this many members, so small ones where Discord shows its own crown can be left alone (0 for every server)",
+      description = "Only draw it in servers with at least this many members, so small ones where \
+                     Discord shows its own crown are left alone (0 for every server)",
       default = 0.0
    )]
    min_members:     f64,
@@ -128,8 +132,8 @@ impl State {
       }
    }
 
-   /// Takes a guild object as Discord sends it, with the owner at the top level or under
-   /// `properties`. Fields the object lacks keep what was known.
+   /// Takes a guild object as Discord sends it, with the owner at the top level
+   /// or under `properties`. Fields the object lacks keep what was known.
    fn read_guild(&mut self, json: &Value) -> Option<u64> {
       let id = json.get("id")?.unsigned()?;
       let props = json.get("properties");
@@ -209,16 +213,20 @@ fn cell_u64(cell: &Cell) -> Option<u64> {
    }
 }
 
-/// Owners and sizes of the servers the client has cached, before the gateway sends them.
+/// Owners and sizes of the servers the client has cached, before the gateway
+/// sends them.
 async fn seed_from_cache() {
-   let query = "SELECT k, \
-      COALESCE(json_extract(CAST(v AS TEXT), '$.properties.owner_id'), json_extract(CAST(v AS TEXT), '$.owner_id')), \
-      COALESCE(json_extract(CAST(v AS TEXT), '$.member_count'), json_extract(CAST(v AS TEXT), '$.properties.member_count')) \
-      FROM guilds";
+   let query = "SELECT k, COALESCE(json_extract(CAST(v AS TEXT), '$.properties.owner_id'), \
+                json_extract(CAST(v AS TEXT), '$.owner_id')), COALESCE(json_extract(CAST(v AS \
+                TEXT), '$.member_count'), json_extract(CAST(v AS TEXT), \
+                '$.properties.member_count')) FROM guilds";
    let rows = match sql(query.to_owned(), Vec::new()).await {
       Ok(rows) => rows,
       Err(err) => {
-         write(Level::Warn, &format!("could not read cached servers: {err}"));
+         write(
+            Level::Warn,
+            &format!("could not read cached servers: {err}"),
+         );
          return;
       },
    };
@@ -250,7 +258,7 @@ struct ForceOwnerCrown;
 
 #[sunbird_sdk::plugin(
    grants: [gateway],
-   description: "Shows the owner crown next to the server owner's name even in large servers",
+   description: "Force the owner crown next to usernames even if the server is large",
    version: "0.1.0",
    author: "Cindercord",
    tags: Hook,
@@ -258,14 +266,23 @@ struct ForceOwnerCrown;
 )]
 impl Plugin for ForceOwnerCrown {
    async fn init() -> Result<(), String> {
-      match take(Tweak::ForceOwnerCrown.name()) {
-         Ok(held) => HELD.set(Some(held)),
+      let native = match take(Tweak::ForceOwnerCrown.name()) {
+         Ok(held) => {
+            HELD.set(Some(held));
+            true
+         },
          Err(err) => {
             write(
                Level::Info,
                &format!("drawing the crown itself: {}", err.name()),
-            )
+            );
+            false
          },
+      };
+      // Discord's own crown shows everywhere it would; drawing one too would
+      // show two.
+      if native {
+         return Ok(());
       }
       let all = Filter {
          channel: None,
@@ -303,8 +320,8 @@ impl Plugin for ForceOwnerCrown {
          STATE.with_borrow_mut(|state| {
             if state.current != guild {
                state.current = guild;
-               // Decorations are kept per user, and the same user can own one server and not
-               // the next.
+               // Decorations are kept per user, and the same user can own one
+               // server and not the next.
                state.invalidate();
             }
          });
@@ -327,7 +344,10 @@ impl Plugin for ForceOwnerCrown {
                state.invalidate();
             },
             Hook::Guild | Hook::GuildUpdate => {
-               if state.read_guild(&json).is_some_and(|id| state.current == Some(id)) {
+               if state
+                  .read_guild(&json)
+                  .is_some_and(|id| state.current == Some(id))
+               {
                   state.invalidate();
                }
             },
@@ -360,6 +380,9 @@ impl Plugin for ForceOwnerCrown {
    }
 
    async fn setting_changed(key: OptionsKey, options: Options) {
+      if HELD.with_borrow(Option::is_some) {
+         return;
+      }
       STATE.with_borrow_mut(|state| {
          match key {
             OptionsKey::MemberList => state.show(Hook::MemberList, options.member_list),

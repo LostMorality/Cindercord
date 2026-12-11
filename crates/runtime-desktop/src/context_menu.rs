@@ -45,8 +45,12 @@ use phoenix_sigs::{
    layout,
    locate::menu::{
       MenuLayout,
+      MessageExtras,
       SubmenuLayout,
+      UserLocation,
       icon_names,
+      message_extras,
+      user_location,
    },
 };
 
@@ -156,7 +160,15 @@ thread_local! {
    /// `(rows_slot, target)` of the menu currently being built. Only the
    /// matching rows step consumes it so another menu's step cannot steal it.
    static BUILDING: std::cell::Cell<Option<(usize, Target)>> = const { std::cell::Cell::new(None) };
+   /// The `menus` surface targets of the menu [`BUILDING`] holds, when a
+   /// plugin listens on menus.
+   static OPENED: std::cell::RefCell<Option<crate::menus::Opened>> = const { std::cell::RefCell::new(None) };
 }
+
+/// Where the message menu's input holds a link, media and an attachment.
+static EXTRAS: OnceLock<MessageExtras> = OnceLock::new();
+/// Where the user menu's options hold the list it opened from.
+static USER_LOCATION: OnceLock<UserLocation> = OnceLock::new();
 
 /// Whether this build hooked the menu for `target`.
 pub fn supports(target: MenuTarget) -> bool {
@@ -540,6 +552,9 @@ unsafe extern "C" fn menu_action_callback(
    }
    // SAFETY: `data` points to `RcInner::action_id` allocated by `alloc_rc_u64`.
    let token = unsafe { ptr::read_unaligned(data) };
+   if crate::menus::press(token) {
+      return;
+   }
    let click = CLICKS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -700,6 +715,12 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       ..syms
    };
    let _ = MENU_SYMS.set(syms);
+   match crate::located::get("menu::message_extras", || message_extras(ix, menu.build_fn)) {
+      Ok(extras) => {
+         let _ = EXTRAS.set(extras);
+      },
+      Err(err) => log::warn!("desktop context menu: {err}, no image or link menu rows"),
+   }
    log::info!(
       "desktop context menu: hooked MessageContextMenu @ {:#x} (msg +{:#x}, id +{:#x}, ch +{:#x}) \
        {:x?}",
@@ -710,6 +731,14 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       menu.layout,
    );
    install_target_menus(image, ix);
+   crate::menus::set_hooked(crate::menus::Hooked {
+      message:       true,
+      extras:        EXTRAS.get().is_some(),
+      user:          TARGET_ORIG[0].get().is_some(),
+      user_location: USER_LOCATION.get().is_some(),
+      channel:       TARGET_ORIG[1].get().is_some(),
+      guild:         TARGET_ORIG[2].get().is_some(),
+   });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -729,7 +758,8 @@ unsafe extern "C" fn build_context_menu_detour(
 
    // Read `message_id` and `channel_id` BEFORE calling `orig_build`, because
    // `MessageContextMenu` takes `input` by value and drops it before returning.
-   let wanted = active(MenuTarget::Message) > 0 || double_click::pending();
+   let surface = crate::menus::wanted();
+   let wanted = active(MenuTarget::Message) > 0 || double_click::pending() || surface;
    let (message_id, channel_id) = if wanted && !input.is_null() {
       // SAFETY: `input` is a live `MessageContextMenuInput`; offsets were
       // decoded from `MessageContextMenu` and its permission check callee.
@@ -754,6 +784,10 @@ unsafe extern "C" fn build_context_menu_detour(
    } else {
       (0, 0)
    };
+   let opened = (surface && message_id != 0 && !input.is_null()).then(|| {
+      // SAFETY: `input` is still live here, as above.
+      unsafe { message_opened(input.cast(), message_id, channel_id) }
+   });
 
    let Some(orig_build) = syms.orig_build else {
       return sret;
@@ -775,17 +809,156 @@ unsafe extern "C" fn build_context_menu_detour(
       return out;
    }
 
-   if message_id == 0 || sret.is_null() || active(MenuTarget::Message) == 0 {
+   if message_id == 0 || sret.is_null() {
       return out;
    }
 
-   let _ = std::panic::catch_unwind(|| {
-      append_plugin_actions(syms, sret, Target::Message {
-         id:      message_id,
-         channel: channel_id,
-      });
-   });
+   let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      if active(MenuTarget::Message) > 0 {
+         append_plugin_actions(syms, sret, Target::Message {
+            id:      message_id,
+            channel: channel_id,
+         });
+      }
+      if let Some(opened) = &opened {
+         append_surface_rows(syms, sret, opened);
+      }
+   }));
    out
+}
+
+/// The longest string read out of a menu's input.
+const READ_MAX: usize = 8192;
+
+/// The UTF-8 text at `ptr`, `len` bytes, when both look like a string.
+///
+/// # Safety
+///
+/// A non-null `ptr` points to `len` readable bytes.
+unsafe fn read_text(ptr: *const u8, len: usize) -> Option<String> {
+   if ptr.is_null() || len == 0 || len > READ_MAX {
+      return None;
+   }
+   // SAFETY: the caller's `ptr` holds `len` bytes.
+   let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+   std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
+/// The `menus` targets of the message menu `input` is for: the message, and
+/// the link or image in it the menu opened on.
+///
+/// # Safety
+///
+/// `input` is the live `MessageContextMenuInput`.
+unsafe fn message_opened(input: *const u8, message_id: u64, channel_id: u64) -> crate::menus::Opened {
+   let mut targets = vec!["message"];
+   let mut context = serde_json::Map::new();
+   context.insert("message_id".to_owned(), message_id.to_string().into());
+   context.insert("channel_id".to_owned(), channel_id.to_string().into());
+   if let Some(extras) = EXTRAS.get() {
+      let word = |offset: isize| -> u64 {
+         // SAFETY: `offset` is a field of `input` `sigs` decoded.
+         unsafe { input.offset(offset).cast::<u64>().read_unaligned() }
+      };
+      if word(extras.link) != u64::MAX {
+         let ptr = ptr::with_exposed_provenance::<u8>(word(extras.link + 8) as usize);
+         let len = usize::try_from(word(extras.link + 0x10)).unwrap_or(usize::MAX);
+         // SAFETY: a set link is a `&str` at these fields.
+         if let Some(url) = unsafe { read_text(ptr, len) } {
+            // SAFETY: the kind byte follows the `&str`.
+            let kind = unsafe { input.offset(extras.link + 0x18).read() };
+            targets.push("link");
+            context.insert("url".to_owned(), url.into());
+            context.insert("link_kind".to_owned(), kind.into());
+         }
+      }
+      if word(extras.media) != u64::MAX - 1 {
+         targets.push("image");
+         let attachment = ptr::with_exposed_provenance::<u8>(word(extras.attachment) as usize);
+         if !attachment.is_null() {
+            // SAFETY: a set attachment pointer is a live attachment with the
+            // kind and URL `sigs` decoded.
+            let url = unsafe {
+               let kind = attachment
+                  .offset(extras.attachment_kind)
+                  .cast::<u32>()
+                  .read_unaligned();
+               let len = attachment
+                  .offset(extras.attachment_url_len)
+                  .cast::<usize>()
+                  .read_unaligned();
+               let ptr = attachment
+                  .offset(extras.attachment_url_len - 8)
+                  .cast::<*const u8>()
+                  .read_unaligned();
+               (kind & !1 != 2).then(|| read_text(ptr, len)).flatten()
+            };
+            if let Some(url) = url {
+               context.insert("src".to_owned(), url.into());
+            }
+         }
+      }
+   }
+   let message = serde_json::from_str::<serde_json::Value>(&message_json(message_id, channel_id))
+      .unwrap_or(serde_json::Value::Null);
+   context.insert("message".to_owned(), message);
+   crate::menus::Opened {
+      targets,
+      key: message_id,
+      context: serde_json::Value::Object(context).to_string(),
+   }
+}
+
+/// The `menus` targets of the user, channel or server menu `KIND` builds on
+/// `id`; `options` is the user menu's options.
+fn target_opened(kind: usize, id: u64, options: u64) -> crate::menus::Opened {
+   let mut context = serde_json::Map::new();
+   let mut targets = Vec::with_capacity(2);
+   match kind {
+      0 => {
+         targets.push("user");
+         context.insert("user_id".to_owned(), id.to_string().into());
+         let options = ptr::with_exposed_provenance::<u8>(options as usize);
+         if let Some(at) = USER_LOCATION.get()
+            && !options.is_null()
+         {
+            // SAFETY: `options` is the user menu's options struct, which holds
+            // the location `Option<&str>` at the offset `sigs` decoded.
+            let location = unsafe {
+               let ptr = options.offset(at.offset).cast::<*const u8>().read_unaligned();
+               let len = options
+                  .offset(at.offset + 8)
+                  .cast::<usize>()
+                  .read_unaligned();
+               if len <= 64 { read_text(ptr, len) } else { None }
+            };
+            if let Some(location) = location {
+               targets.extend(crate::menus::user_target(&location));
+               context.insert("location".to_owned(), location.into());
+            }
+         }
+      },
+      1 => {
+         targets.push("channel");
+         context.insert("channel_id".to_owned(), id.to_string().into());
+         let typed = ["thread", "dm", "gdm", "category"]
+            .iter()
+            .any(|target| crate::menus::wanted_on(target));
+         if typed && let Some(channel_type) = crate::menus::channel_type(id) {
+            targets.extend(crate::menus::channel_target(channel_type));
+            context.insert("type".to_owned(), channel_type.into());
+         }
+      },
+      _ => {
+         targets.push("guild");
+         context.insert("guild_id".to_owned(), id.to_string().into());
+      },
+   }
+   crate::menus::Opened {
+      targets,
+      key: id,
+      context: serde_json::Value::Object(context).to_string(),
+   }
 }
 
 /// Hooks the menus on a person, a channel and a server, which need the
@@ -858,6 +1031,21 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
          log::info!("desktop context menu: hooked the {what} menu @ {build:#x}");
       }
    }
+   if TARGET_ORIG[0].get().is_some() {
+      match crate::located::get("menu::user_location", || user_location(ix, menus.user)) {
+         // The detour forwards the first stack argument as `s0`.
+         Ok(location) if location.arg == 4 => {
+            let _ = USER_LOCATION.set(location);
+         },
+         Ok(location) => {
+            log::warn!(
+               "desktop context menu: user menu options in argument {}, no user list rows",
+               location.arg
+            );
+         },
+         Err(err) => log::warn!("desktop context menu: {err}, no user list rows"),
+      }
+   }
 }
 
 unsafe extern "C" fn target_detour<const KIND: usize>(
@@ -879,10 +1067,16 @@ unsafe extern "C" fn target_detour<const KIND: usize>(
       1 => Target::Channel(id),
       _ => Target::Guild(id),
    };
-   let held = BUILDING.replace((active(target.kind()) > 0).then_some((rows_slot, target)));
+   let opened = crate::menus::wanted()
+      .then(|| std::panic::catch_unwind(|| target_opened(KIND, id, s0)).ok())
+      .flatten();
+   let building = active(target.kind()) > 0 || opened.is_some();
+   let held = BUILDING.replace(building.then_some((rows_slot, target)));
+   let held_opened = OPENED.replace(opened);
    // SAFETY: forwards all arguments verbatim to the original builder.
    let out = unsafe { build(sret, id, a2, a3, s0, s1, s2, s3) };
    BUILDING.set(held);
+   OPENED.set(held_opened);
    out
 }
 
@@ -906,10 +1100,16 @@ unsafe extern "C" fn rows_detour<const SLOT: usize>(
       && expected == SLOT
    {
       BUILDING.set(None);
+      let opened = OPENED.take();
       if let Some(menu) = MENU_SYMS.get() {
-         let _ = std::panic::catch_unwind(|| {
-            append_plugin_actions(menu, items, target);
-         });
+         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if active(target.kind()) > 0 {
+               append_plugin_actions(menu, items, target);
+            }
+            if let Some(opened) = &opened {
+               append_surface_rows(menu, items, opened);
+            }
+         }));
       }
    }
    // SAFETY: forwards all arguments verbatim to the original rows step.
@@ -1207,6 +1407,203 @@ fn action_item(syms: &MenuSymbols, action: &ActionMeta, target: Target) -> Optio
    item.put(at.on_click, rc_ptr);
    item.put(at.on_click + 8, &raw const MENU_ACTION_VTBL);
    Some(finish_item(syms, item, at.props, action))
+}
+
+/// Appends the rows `menus` listeners add to the menu `opened` describes,
+/// after a separator unless the menu ends on one.
+fn append_surface_rows(syms: &MenuSymbols, vec: *mut RawMenuVec, opened: &crate::menus::Opened) {
+   let rows = crate::menus::rows(opened);
+   if rows.is_empty() {
+      return;
+   }
+   // SAFETY: `vec` is the live `Vec<MenuItem>` the builder filled; its last
+   // item starts with its variant tag.
+   let ends_on_separator = unsafe {
+      let held = &*vec;
+      held.len > 0
+         && syms.separator_tag.is_some_and(|tag| {
+            held
+               .ptr
+               .cast::<u8>()
+               .add((held.len - 1) * syms.layout.size)
+               .cast::<u64>()
+               .read_unaligned()
+               == tag
+         })
+   };
+   // SAFETY: as above.
+   let has_existing = unsafe { (*vec).len > 0 };
+   if has_existing
+      && !ends_on_separator
+      && let Some(tag) = syms.separator_tag
+   {
+      let mut sep = RawMenuItem::zeroed();
+      sep.put(0, tag);
+      // SAFETY: `vec_push` copies one `MenuItem`, which fits `sep`.
+      unsafe { (syms.vec_push)(vec, &raw mut sep) };
+   }
+   for row in rows {
+      let item = if row.children.is_empty() {
+         token_item(syms, row.token, &row.label, row.danger)
+      } else if let Some(item) = syms
+         .submenu
+         .and_then(|submenu| surface_submenu_item(syms, &submenu, &row))
+      {
+         Some(item)
+      } else {
+         // Without one of Discord's submenus to copy, the children go flat.
+         for (token, label) in &row.children {
+            if let Some(mut item) = token_item(syms, *token, label, row.danger) {
+               // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
+               unsafe { (syms.vec_push)(vec, &raw mut item) };
+            }
+         }
+         None
+      };
+      if let Some(mut item) = item {
+         // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
+         unsafe { (syms.vec_push)(vec, &raw mut item) };
+      }
+   }
+}
+
+/// What [`finish_item`] needs of a `menus` row: its label and color, its
+/// press token standing in for the id.
+fn token_meta(token: u64, label: &str, danger: bool) -> ActionMeta {
+   ActionMeta {
+      id: token,
+      label: label.to_owned(),
+      icon: None,
+      danger,
+      priority: 0,
+      has_visible: false,
+      parent: None,
+      owner: Owner::Js,
+      kind: MenuTarget::Message,
+   }
+}
+
+/// A native `MenuItem::Action` whose press sends `token` to
+/// [`crate::menus::press`].
+fn token_item(syms: &MenuSymbols, token: u64, label: &str, danger: bool) -> Option<RawMenuItem> {
+   let rc_ptr = gpui::alloc_rc_u64(token)
+      .or_else(|| (!crate::X86_CODE).then(|| gpui::pinned_rc_u64(token)))?;
+   let at = &syms.layout;
+   let mut item = RawMenuItem::zeroed();
+   item.put(0, at.action_tag);
+   item.put(at.on_click_tag, 0u64);
+   item.put(at.on_click, rc_ptr);
+   item.put(at.on_click + 8, &raw const MENU_ACTION_VTBL);
+   Some(finish_item(syms, item, at.props, &token_meta(token, label, danger)))
+}
+
+/// `menus` submenus' children by submenu token, as `(press token, label,
+/// danger)`.
+static SURFACE_SUBMENUS: LazyLock<Mutex<ClickTable<Vec<(u64, String, bool)>>>> =
+   LazyLock::new(|| {
+      Mutex::new(ClickTable {
+         order: VecDeque::new(),
+         map:   HashMap::new(),
+      })
+   });
+
+/// `menus` submenus' builder vtable, entering [`build_surface_submenu`].
+static SURFACE_SUBMENU_VTBL: OnceLock<Option<RcFnVtbl>> = OnceLock::new();
+
+/// A native submenu listing `row`'s children when it opens.
+fn surface_submenu_item(
+   syms: &MenuSymbols,
+   submenu: &SubmenuLayout,
+   row: &crate::menus::Shown,
+) -> Option<RawMenuItem> {
+   if submenu.props_size != syms.layout.props_size {
+      return None;
+   }
+   let vtbl = SURFACE_SUBMENU_VTBL
+      .get_or_init(|| {
+         let build = build_surface_submenu as *const () as usize;
+         let call = if crate::X86_CODE {
+            Some(build)
+         } else {
+            phoenix_hook::image::sret_callee(build)
+         }?;
+         let call = ptr::with_exposed_provenance::<c_void>(call);
+         Some(RcFnVtbl {
+            drop_in_place: ptr::null(),
+            size: size_of::<u64>(),
+            align: align_of::<u64>(),
+            call_once: call,
+            call_mut: call,
+            call,
+            extra: ptr::null(),
+         })
+      })
+      .as_ref()?;
+   let children = row
+      .children
+      .iter()
+      .map(|(token, label)| (*token, label.clone(), row.danger))
+      .collect();
+   let token = SURFACE_SUBMENUS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .insert(children);
+   let rc_ptr = gpui::alloc_rc_u64(token)
+      .or_else(|| (!crate::X86_CODE).then(|| gpui::pinned_rc_u64(token)))?;
+   let mut item = RawMenuItem::zeroed();
+   item.put(0, submenu.tag);
+   item.put(submenu.builder, rc_ptr);
+   item.put(submenu.builder + 8, ptr::from_ref(vtbl));
+   item.put(submenu.kind, submenu.kind_value);
+   Some(finish_item(
+      syms,
+      item,
+      submenu.props,
+      &token_meta(row.token, &row.label, row.danger),
+   ))
+}
+
+/// A `menus` submenu's builder, `fn(&self) -> Vec<MenuItem>`, which Discord
+/// runs when the submenu opens.
+unsafe extern "C" fn build_surface_submenu(
+   out: *mut RawMenuVec,
+   data: *const u64,
+) -> *mut RawMenuVec {
+   if out.is_null() {
+      return out;
+   }
+   // SAFETY: Discord passes the return slot, written before anything else.
+   unsafe {
+      out.write(RawMenuVec {
+         cap: 0,
+         ptr: ptr::without_provenance_mut(align_of::<u64>()),
+         len: 0,
+      });
+   }
+   let _ = std::panic::catch_unwind(|| {
+      let (Some(syms), false) = (MENU_SYMS.get(), data.is_null()) else {
+         return;
+      };
+      // SAFETY: `data` points to the token `alloc_rc_u64` stored.
+      let token = unsafe { ptr::read_unaligned(data) };
+      let Some(children) = SURFACE_SUBMENUS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .map
+         .get(&token)
+         .cloned()
+      else {
+         return;
+      };
+      for (press, label, danger) in &children {
+         if let Some(mut item) = token_item(syms, *press, label, *danger) {
+            // SAFETY: `out` is the empty `Vec<MenuItem>` written above, grown
+            // by Discord's own push.
+            unsafe { (syms.vec_push)(out, &raw mut item) };
+         }
+      }
+   });
+   out
 }
 
 /// The layout plugin submenus copy, with [`SUBMENU_VTBL`] set up for it.

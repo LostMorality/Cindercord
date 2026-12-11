@@ -73,6 +73,11 @@ world with-gateway-send {
    import gateway-send;
 }
 
+/// The wave 2 host surfaces (`surfaces.wit`). Areas that need a permission check it per call.
+world with-surfaces {
+   import surfaces;
+}
+
 /// Everything a plugin can import or export. A plugin's own world exports only the handlers it
 /// implements; the host takes each one but `lifecycle` as optional.
 world plugin {
@@ -86,6 +91,7 @@ world plugin {
    include with-apps;
    include with-plugins;
    include with-gateway-send;
+   include with-surfaces;
    export settings-handler;
    export ui-handler;
    export menu-handler;
@@ -102,4 +108,5 @@ world plugin {
    export gif-handler;
    export account-handler;
    export gateway-send-handler;
+   export surfaces-handler;
 }

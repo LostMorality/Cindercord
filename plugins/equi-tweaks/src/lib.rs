@@ -1,8 +1,5 @@
 use std::cell::RefCell;
 
-mod equi_tweaks_1;
-mod equi_tweaks_2;
-
 use exports::sunbird::plugin::messages_handler;
 use sunbird::plugin::{
    discord::{
@@ -27,7 +24,13 @@ use sunbird::plugin::{
    types::Place,
 };
 
+/// Every option is a switch. The native ones hold their tweak while on, which
+/// the host takes and lets go as the switch flips, so they need no restart.
 #[derive(sunbird_sdk::Settings)]
+#[expect(
+   dead_code,
+   reason = "the host holds the tweak behind each native switch itself"
+)]
 struct Options {
    #[setting(
       key = "noBulletPoints",
@@ -35,84 +38,94 @@ struct Options {
       description = "Stops you from typing markdown bullet points",
       default = false
    )]
-   no_bullet_points: bool,
+   no_bullet_points:             bool,
    #[setting(
       key = "noOnboarding",
       title = "Skip onboarding",
       description = "Skips the server onboarding by telling Discord it is turned off",
       default = false
    )]
-   no_onboarding: bool,
+   no_onboarding:                bool,
    #[setting(
       key = "noModalAnimation",
       title = "No modal animation",
-      description = "Removes the 300ms animation when opening or closing dialogs. Restart Discord to apply",
-      default = false
+      description = "Remove the 300ms long animation when opening or closing modals",
+      default = false,
+      tweak = NoModalAnimation
    )]
-   no_modal_animation: bool,
+   no_modal_animation:           bool,
    #[setting(
       key = "noMirroredCamera",
       title = "No mirrored camera",
-      description = "Stops your own camera preview from being mirrored. Restart Discord to apply",
-      default = false
+      description = "Prevents the camera from being mirrored on your screen",
+      default = false,
+      tweak = NoMirroredCamera
    )]
-   no_mirrored_camera: bool,
+   no_mirrored_camera:           bool,
    #[setting(
       key = "removeActivitySection",
       title = "Remove activity section",
-      description = "Removes the activity section above the member list. Restart Discord to apply",
-      default = false
+      description = "Removes the activity section above member list",
+      default = false,
+      tweak = RemoveActivitySection
    )]
-   remove_activity_section: bool,
+   remove_activity_section:      bool,
    #[setting(
       key = "showAllBadges",
       title = "Show all badges",
-      description = "Shows every profile badge instead of collapsing the rest behind +n. Restart Discord to apply",
-      default = false
+      description = "Shows every profile badge instead of collapsing the rest behind +n",
+      default = false,
+      tweak = ShowAllBadges
    )]
-   show_all_badges: bool,
+   show_all_badges:              bool,
    #[setting(
       key = "hideVoiceIndicatorForMutedChannels",
       title = "Hide muted voice indicator",
-      description = "Hides the server list voice indicator when every active voice channel is muted. Restart Discord to apply",
-      default = false
+      description = "Hide voice indicator in server list when only active channels are muted",
+      default = false,
+      tweak = HideMutedVoiceIndicator
    )]
-   hide_muted_voice_indicator: bool,
+   hide_muted_voice_indicator:   bool,
    #[setting(
       key = "removeChannelSuggestions",
       title = "Remove channel suggestions",
-      description = "Removes the Suggested channels category from the server sidebar. Restart Discord to apply",
-      default = false
+      description = "Removes the Suggested channels category from the server sidebar",
+      default = false,
+      tweak = RemoveChannelSuggestions
    )]
-   remove_channel_suggestions: bool,
+   remove_channel_suggestions:   bool,
    #[setting(
       key = "disableAdoptTagPrompt",
       title = "No adopt tag prompt",
-      description = "Stops the prompt to adopt a server tag. Restart Discord to apply",
-      default = false
+      description = "Disable the prompt to adopt tags",
+      default = false,
+      tweak = NoAdoptTagPrompt
    )]
-   no_adopt_tag_prompt: bool,
+   no_adopt_tag_prompt:          bool,
    #[setting(
       key = "restoreFileDownloadButton",
       title = "File download button",
-      description = "Adds back the Download button at the top right of files. Restart Discord to apply",
-      default = false
+      description = "Adds back the Download button at the top right corner of files",
+      default = false,
+      tweak = RestoreFileDownloadButton
    )]
    restore_file_download_button: bool,
    #[setting(
       key = "forceRoleIcon",
       title = "Force role icons",
-      description = "Shows role icons next to names in compact mode. Restart Discord to apply",
-      default = false
+      description = "Forces role icons to display next to messages in compact mode",
+      default = false,
+      tweak = ForceRoleIcon
    )]
-   force_role_icon: bool,
+   force_role_icon:              bool,
    #[setting(
       key = "accountStandingButton",
       title = "Account standing button",
-      description = "Shows an Account Standing button in the header bar. Restart Discord to apply",
-      default = false
+      description = "Show an account standing button in the header bar",
+      default = false,
+      tweak = AccountStandingButton
    )]
-   account_standing_button: bool,
+   account_standing_button:      bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
@@ -130,8 +143,8 @@ thread_local! {
    static HOOKS: RefCell<Option<Hooks>> = const { RefCell::new(None) };
 }
 
-/// Escapes a `-`, `*` or `+` that starts a line and is followed by spaces, so Discord shows it
-/// as typed instead of as a list.
+/// Escapes a `-`, `*` or `+` that starts a line and is followed by spaces, so
+/// Discord shows it as typed instead of as a list.
 fn escape_bullets(text: &str) -> Option<String> {
    let mut out = String::with_capacity(text.len() + 8);
    let mut changed = false;
@@ -166,7 +179,7 @@ struct EquiTweaks;
    platform: "desktop",
    settings: Options,
    grants: [discord_write, messages],
-   description: "Small tweaks: no markdown bullet points and skipped server onboarding",
+   description: "A collection of small tweaks and fixes for Discord (Desktop)",
    version: "1.0.0",
    author: "Cindercord",
    tags: Hook,
@@ -180,9 +193,6 @@ impl Plugin for EquiTweaks {
             suffix: Some("/onboarding".to_owned()),
          }),
       });
-      let options = Options::load();
-      equi_tweaks_1::hold(&options);
-      equi_tweaks_2::hold(&options);
       HOOKS.set(Some(Hooks {
          _send:       hook_send(Hook::Send.into()),
          _onboarding: onboarding,
@@ -206,16 +216,19 @@ impl Plugin for EquiTweaks {
       status: u16,
       body: &Body,
    ) -> Option<Response> {
-      if tag != Hook::Onboarding || !(200..300).contains(&status) || !Options::load().no_onboarding {
+      if tag != Hook::Onboarding || !(200..300).contains(&status) || !Options::load().no_onboarding
+      {
          return None;
       }
       let json = Value::parse(&body.text()?)?;
       if json.kind() != Kind::Object || json.get("enabled")?.boolean() != Some(true) {
          return None;
       }
-      json.set("enabled", "false").then(|| Response {
-         status,
-         body: json.to_text(),
+      json.set("enabled", "false").then(|| {
+         Response {
+            status,
+            body: json.to_text(),
+         }
       })
    }
 }

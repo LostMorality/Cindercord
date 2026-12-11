@@ -167,6 +167,12 @@ pub mod no_adopt_tag_prompt;
 pub mod no_quests_on_startup;
 #[cfg(desktop_locators)]
 pub mod menu_quick_reactions;
+#[cfg(desktop_locators)]
+pub mod profile;
+#[cfg(desktop_locators)]
+pub mod audio;
+#[cfg(desktop_locators)]
+pub mod settings_pages;
 
 use phoenix_hook::{
    arm64::Insn,
@@ -688,6 +694,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "composer draft",
+      families: DESKTOP,
+      run:      |ix| composer::composer_draft(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "composer gift",
       families: DESKTOP,
       run:      |ix| composer::composer_gift(ix).map(|patch| format!("{patch:x?}")),
@@ -889,6 +901,25 @@ pub const LOCATORS: &[Locator] = &[
             let item = menu::message_context_menu(ix)?.layout.size;
             menu::target_menus(ix, item).map(|menus| format!("{menus:x?}"))
          }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "menu message extras",
+      families: DESKTOP,
+      run:      |ix| {
+         let build = menu::message_context_menu(ix)?.build_fn;
+         menu::message_extras(ix, build).map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "menu user location",
+      families: DESKTOP,
+      run:      |ix| {
+         let item = menu::message_context_menu(ix)?.layout.size;
+         let menus = menu::target_menus(ix, item)?;
+         menu::user_location(ix, menus.user).map(|found| format!("{found:x?}"))
       },
    },
    Locator {
@@ -1936,6 +1967,24 @@ pub const LOCATORS: &[Locator] = &[
       name:     "hover bar",
       families: DESKTOP,
       run:      hover_bar::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "profile surface",
+      families: DESKTOP,
+      run:      profile::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "audio playback",
+      families: DESKTOP,
+      run:      audio::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "settings animation",
+      families: DESKTOP,
+      run:      settings_pages::probe,
    },
 ];
 

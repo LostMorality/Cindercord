@@ -28,6 +28,11 @@ use sunbird::plugin::{
       Kind,
       Spec,
    },
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    tweaks::{
       Held as TweakHold,
       take,
@@ -57,12 +62,23 @@ use sunbird::plugin::{
       toast,
    },
 };
+use sunbird_sdk::{
+   ProfileOp,
+   SettingsPagesKind,
+   SettingsPagesOp,
+   Surface,
+};
 
 const OPEN_KEY: &str = "open";
 const COMMAND_TAG: u32 = 1;
+const PAGE_TAG: u32 = 2;
+/// The page's id in the Cindercord section of Settings.
+const PAGE_ID: &str = "blocked";
+const TITLE: &str = "Blocked Users";
 /// Discord's relationship type for a block.
 const BLOCKED: i64 = 2;
-const ROW_ACTIONS: u32 = 2;
+/// Show User Profile, Copy ID and Unblock on every row.
+const ROW_ACTIONS: u32 = 3;
 
 #[derive(Clone)]
 struct Blocked {
@@ -103,7 +119,10 @@ struct Page {
 struct Held {
    users:    Vec<Blocked>,
    page:     Option<Page>,
+   /// The last search, kept for the next open like Equicord's.
+   search:   String,
    _command: Option<Command>,
+   _opened:  Option<Listener>,
 }
 
 thread_local! {
@@ -230,11 +249,15 @@ fn rows(users: &[Blocked], search: &str) -> Option<(Node, u32, Vec<Blocked>)> {
       row.insert(&names, None);
       let base = first + ROW_ACTIONS * index;
       row.insert(
-         &button(base, "Copy ID", Some("Id"), ButtonStyle::Secondary)?,
+         &button(base, "Show User Profile", None, ButtonStyle::Secondary)?,
          None,
       );
       row.insert(
-         &button(base + 1, "Unblock", None, ButtonStyle::Danger)?,
+         &button(base + 1, "Copy ID", Some("Id"), ButtonStyle::Secondary)?,
+         None,
+      );
+      row.insert(
+         &button(base + 2, "Unblock", None, ButtonStyle::Danger)?,
          None,
       );
       list.insert(&row, None);
@@ -243,6 +266,7 @@ fn rows(users: &[Blocked], search: &str) -> Option<(Node, u32, Vec<Blocked>)> {
 }
 
 fn open(users: Vec<Blocked>) -> Option<()> {
+   let search = HELD.with_borrow(|held| held.search.clone());
    let tag = tags(2)?;
    let root = node(tag, &Component::Column(stack(Space::Md, Align::Stretch)))?;
    root.insert(
@@ -253,8 +277,8 @@ fn open(users: Vec<Blocked>) -> Option<()> {
       &node(
          tag + 1,
          &Component::Input(Input {
-            initial:     String::new(),
-            placeholder: "Search blocked users".to_owned(),
+            initial:     search.clone(),
+            placeholder: "Search users...".to_owned(),
             style:       InputStyle::Search,
             multiline:   false,
          }),
@@ -268,11 +292,11 @@ fn open(users: Vec<Blocked>) -> Option<()> {
          columns:    1,
       }),
    )?;
-   let (list, first_row, shown) = rows(&users, "")?;
+   let (list, first_row, shown) = rows(&users, &search)?;
    scroll.insert(&list, None);
    root.insert(&scroll, None);
    // The old page goes down with its `Mounted` when this one replaces it.
-   let mounted = open_page("Blocked Users", &root).ok()?;
+   let mounted = open_page(TITLE, &root).ok()?;
    HELD.with_borrow_mut(|held| {
       held.users = users;
       held.page = Some(Page {
@@ -280,7 +304,7 @@ fn open(users: Vec<Blocked>) -> Option<()> {
          tag,
          scroll,
          list,
-         search: String::new(),
+         search,
          first_row,
          shown,
       });
@@ -365,6 +389,15 @@ async fn unblock(user: Blocked) {
    }
 }
 
+/// Opens `user`'s profile, which the skipped prompt lets through.
+fn show_profile(user: &Blocked) {
+   let args = format!("{{\"user\":\"{}\"}}", user.id);
+   if let Err(err) = call(Surface::Profile.name(), ProfileOp::Open.name(), &args) {
+      log_write(Level::Warn, &format!("opening a profile: {}", err.name()));
+      toast("Profiles can't be opened from here in this build");
+   }
+}
+
 /// The user and action a row button stands for.
 fn row_target(tag: u32) -> Option<(Blocked, u32)> {
    HELD.with_borrow(|held| {
@@ -377,11 +410,47 @@ fn row_target(tag: u32) -> Option<(Blocked, u32)> {
    })
 }
 
+/// Lists the page in Settings, beside the other plugin pages, and listens
+/// for its row. `None` where this build has no plugin pages: the settings
+/// button and `/blocked` still open it.
+fn add_page() -> Option<Listener> {
+   let args = format!("{{\"id\":\"{PAGE_ID}\",\"title\":\"{TITLE}\"}}");
+   let added = call(
+      Surface::SettingsPages.name(),
+      SettingsPagesOp::AddPage.name(),
+      &args,
+   )
+   .and_then(|_| {
+      listen(
+         PAGE_TAG,
+         Surface::SettingsPages.name(),
+         SettingsPagesKind::PageOpened.name(),
+         "null",
+      )
+   });
+   match added {
+      Ok(listener) => Some(listener),
+      Err(err) => {
+         log_write(
+            Level::Info,
+            &format!("no Blocked Users page in Settings: {}", err.name()),
+         );
+         // A page whose row can't be heard would do nothing when clicked.
+         let _ = call(
+            Surface::SettingsPages.name(),
+            SettingsPagesOp::RemovePage.name(),
+            &format!("{{\"id\":\"{PAGE_ID}\"}}"),
+         );
+         None
+      },
+   }
+}
+
 struct BetterBlockedUsers;
 
 #[sunbird_sdk::plugin(
-   grants: [discord_write],
-   description: "A searchable list of the users you blocked, and their profiles open without the \"view anyway?\" prompt",
+   grants: [discord_write, surfaces],
+   description: "A searchable list of the users you blocked in Settings, and their profiles open without the \"view anyway?\" prompt",
    version: "1.0.0",
    author: "Cindercord",
 )]
@@ -404,7 +473,11 @@ impl Plugin for BetterBlockedUsers {
       )
       .inspect_err(|err| log_write(Level::Warn, &format!("/blocked is unavailable ({err:?})")))
       .ok();
-      HELD.with_borrow_mut(|held| held._command = command);
+      let opened = add_page();
+      HELD.with_borrow_mut(|held| {
+         held._command = command;
+         held._opened = opened;
+      });
       match take(sunbird_sdk::Tweak::SkipBlockedProfilePrompt.name()) {
          Ok(tweak) => SKIP_PROMPT.set(Some(tweak)),
          Err(err) => {
@@ -426,6 +499,18 @@ impl Plugin for BetterBlockedUsers {
       }
    }
 
+   async fn surface_event(tag: u32, _area: String, kind: String, payload: String) {
+      if tag != PAGE_TAG || kind != SettingsPagesKind::PageOpened.name() {
+         return;
+      }
+      let page = Value::parse(&payload)
+         .and_then(|json| json.get("id"))
+         .and_then(|id| id.text());
+      if page.as_deref() == Some(PAGE_ID) {
+         load_and_open().await;
+      }
+   }
+
    async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
       load_and_open().await;
       Outcome::None
@@ -440,8 +525,9 @@ impl Plugin for BetterBlockedUsers {
          Event::Input(text) | Event::Submit(text) if tag == page_tag + 1 => {
             HELD.with_borrow_mut(|held| {
                if let Some(page) = held.page.as_mut() {
-                  page.search = text;
+                  page.search.clone_from(&text);
                }
+               held.search = text;
             });
             redraw();
          },
@@ -449,11 +535,13 @@ impl Plugin for BetterBlockedUsers {
             let Some((user, action)) = row_target(tag) else {
                return;
             };
-            if action == 0 {
-               copy(&user.id.to_string());
-               toast("Copied the user ID");
-            } else {
-               unblock(user).await;
+            match action {
+               0 => show_profile(&user),
+               1 => {
+                  copy(&user.id.to_string());
+                  toast("Copied the user ID");
+               },
+               _ => unblock(user).await,
             }
          },
          _ => {},

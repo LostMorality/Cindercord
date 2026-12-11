@@ -496,6 +496,48 @@ impl settings::Host for Guest {
          Control::Multi { .. } | Control::Button | Control::Notice { .. } => settings::Value::None,
       }
    }
+
+   fn set(&mut self, key: String, value: settings::Value) -> bool {
+      let Some(spec) = lock(&self.plugin.specs)
+         .iter()
+         .find(|spec| spec.key == key)
+         .cloned()
+      else {
+         return false;
+      };
+      let Some(chosen) = chosen_for(&spec.kind, value) else {
+         log::warn!("{}: setting {key} can't take that value", self.plugin.name);
+         return false;
+      };
+      lock(&self.plugin.chosen).insert(key, chosen);
+      self.sync_holds();
+      // Saving takes the JS engine, which a JS caller may hold while it waits on this plugin.
+      std::thread::spawn(|| {
+         crate::save_choices();
+         crate::refresh_settings();
+      });
+      true
+   }
+}
+
+/// What a setting of `kind` saves for `value`, `None` when it doesn't fit.
+fn chosen_for(kind: &settings::Kind, value: settings::Value) -> Option<Chosen> {
+   match (kind, value) {
+      (settings::Kind::Switch(_), settings::Value::Switch(on)) => Some(Chosen::Switch(on)),
+      (
+         settings::Kind::Text(_) | settings::Kind::Multiline(_) | settings::Kind::Secret(_),
+         settings::Value::Text(text),
+      ) => Some(Chosen::Text(text)),
+      (settings::Kind::Select(select), settings::Value::Text(text))
+         if select.options.iter().any(|option| option.value == text) =>
+      {
+         Some(Chosen::Text(text))
+      },
+      (settings::Kind::Number(_), settings::Value::Number(number)) if number.is_finite() => {
+         Some(Chosen::Number(number))
+      },
+      _ => None,
+   }
 }
 
 /// A gateway registration, either side of Discord's handler.
@@ -2666,6 +2708,16 @@ pub(crate) fn place_here() -> Place {
       channel: here.channel.and_then(|id| id.parse().ok()),
       guild:   here.guild.and_then(|id| id.parse().ok()),
    }
+}
+
+/// The plugin that mounted the button with platform id `id`, and the tag it
+/// mounted the button's node with.
+#[must_use]
+pub fn mounted_by(id: u64) -> Option<(String, u32)> {
+   let mounts = lock(&MOUNTS);
+   let mount = mounts.get(&id)?;
+   let session = mount.session.upgrade()?;
+   Some((session.shared.name.clone(), mount.tag))
 }
 
 /// Sends a press to the plugin that mounted the button with platform id `id`.

@@ -8,7 +8,10 @@ use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
    discord::get as discord_get,
    discord_write::authorize,
-   host::current_user,
+   host::{
+      current_user,
+      defer,
+   },
    log::{
       Level,
       write,
@@ -22,6 +25,11 @@ use sunbird::plugin::{
       get as get_setting,
    },
    storage,
+   surfaces::{
+      Listener,
+      call as surface_call,
+      listen,
+   },
    types::Place,
    ui::{
       Align,
@@ -32,16 +40,25 @@ use sunbird::plugin::{
       Image,
       Input,
       InputStyle,
+      MenuAction,
+      MenuTarget,
       Mounted,
       Node,
       Space,
       Stack,
       Text,
       TextStyle,
+      add_menu_action,
       add_profile_tab,
       choose,
+      open_page,
       toast,
    },
+};
+use sunbird_sdk::{
+   ProfileKind,
+   ProfileOp,
+   Surface,
 };
 
 const API: &str = "https://manti.vendicated.dev/api/reviewdb";
@@ -51,6 +68,12 @@ const PAGE_SIZE: u32 = 50;
 const MAX_LENGTH: usize = 500;
 const ERROR_COLOR: u32 = 0xF23F42;
 const TAB_TAG: u32 = 0x1000;
+const PROFILE_TAG: u32 = 0x1001;
+const USER_MENU_TAG: u32 = 0x1002;
+const GUILD_MENU_TAG: u32 = 0x1003;
+const COUNT_TAG: u32 = 0x1004;
+const PAGE_TAG: u32 = 0x1005;
+const BUTTON: &str = "user-reviews";
 
 #[derive(sunbird_sdk::FromJson, Clone, Debug)]
 struct Sender {
@@ -214,7 +237,14 @@ thread_local! {
    static PROFILES: RefCell<HashMap<u64, Known>> = RefCell::new(HashMap::new());
    static TAGS: RefCell<HashMap<u32, Action>> = RefCell::new(HashMap::new());
    static TAB: RefCell<Option<sunbird::plugin::ui::ProfileTab>> = const { RefCell::new(None) };
+   /// The `profile` surface's buttons and pressed hooks, and the View Reviews
+   /// menu rows.
+   static HOOKS: RefCell<(Vec<Listener>, Vec<sunbird::plugin::ui::Action>)> =
+      const { RefCell::new((Vec::new(), Vec::new())) };
    static DRAFTS: RefCell<HashMap<u64, String>> = RefCell::new(HashMap::new());
+   /// The reviews open on a page of their own (no profile tab): whose, and
+   /// the page's node.
+   static PAGE: RefCell<Option<(u64, Node)>> = const { RefCell::new(None) };
    static NEXT_TAG: RefCell<u32> = const { RefCell::new(0x2000) };
    static LOGINS: RefCell<u64> = const { RefCell::new(0) };
 }
@@ -611,10 +641,23 @@ fn ensure_ui(user: u64) -> Result<(), String> {
    let root = column(Space::Md, Align::Stretch);
    let loading = text_node("Loading…", TextStyle::Muted, next_tag())?;
    root.insert(&loading, None);
-   let mounted = TAB
-      .with_borrow(|tab| tab.as_ref().map(|tab| tab.show(user, &root)))
-      .ok_or("no tab")?
-      .map_err(|err| err.name().to_owned())?;
+   let shown = TAB.with_borrow(|tab| tab.as_ref().map(|tab| tab.show(user, &root)));
+   let mounted = match shown {
+      Some(shown) => shown,
+      None => {
+         let page = Node::create(PAGE_TAG, &Component::Column(stack(Space::Md, Align::Stretch)))
+            .map_err(|err| err.name().to_owned())?;
+         page.insert(&root, None);
+         let mounted = open_page("User Reviews", &page);
+         if let Some((before, _)) = PAGE.replace(Some((user, page)))
+            && before != user
+         {
+            forget_ui(before);
+         }
+         mounted
+      },
+   }
+   .map_err(|err| err.name().to_owned())?;
    PROFILES.with_borrow_mut(|profiles| {
       let known = profiles.entry(user).or_default();
       known.ui = Some(ProfileUi {
@@ -754,7 +797,11 @@ fn build_nodes(user: u64) -> Result<(), String> {
          if let Ok(title) = text_node(&review.sender.username, TextStyle::Label, next_tag()) {
             title_col.insert(&title, None);
          }
-         let subtitle = date(review.timestamp);
+         let subtitle = if settings_flag("hideTimestamps") {
+            String::new()
+         } else {
+            date(review.timestamp)
+         };
          if !subtitle.is_empty()
             && let Ok(sub) = text_node(&subtitle, TextStyle::Muted, next_tag())
          {
@@ -1303,11 +1350,114 @@ async fn check_inbox() {
    }
 }
 
+/// Drops the reviews UI held for `user`, once its page closed.
+fn forget_ui(user: u64) {
+   PROFILES.with_borrow_mut(|profiles| {
+      if let Some(known) = profiles.get_mut(&user) {
+         known.ui = None;
+      }
+   });
+}
+
+/// Opens the reviews of `id` (a user or a server) on a page of its own, as
+/// the original's reviews modal.
+async fn open_reviews(id: u64) {
+   forget_ui(id);
+   if let Err(err) = ensure_ui(id) {
+      write(Level::Warn, &format!("reviews page: {err}"));
+      toast("Couldn't open the reviews");
+      return;
+   }
+   refresh(id).await;
+   refresh_profile(id);
+}
+
+/// One button of the `profile` surface.
+#[derive(sunbird_sdk::ToJson)]
+struct ProfileButton {
+   id:    String,
+   label: String,
+}
+
+/// The `buttons` answer for the profile in `payload`: a User Reviews button
+/// with the count, standing in for the original's reviews card.
+fn profile_buttons(payload: &str) -> Option<String> {
+   let user = sunbird::plugin::json::Value::parse(payload)?
+      .get("user")?
+      .text()?
+      .parse::<u64>()
+      .ok()?;
+   let known = PROFILES.with_borrow(|profiles| {
+      profiles
+         .get(&user)
+         .and_then(|known| known.page.as_ref())
+         .map(|page| page.review_count.unwrap_or(page.reviews.len() as u32))
+   });
+   let label = match known {
+      Some(0) => "User Reviews · No reviews yet".to_owned(),
+      Some(count) => format!("User Reviews ({count})"),
+      None => {
+         defer(COUNT_TAG, user);
+         "User Reviews".to_owned()
+      },
+   };
+   Some(
+      vec![ProfileButton {
+         id: BUTTON.to_owned(),
+         label,
+      }]
+      .to_json(),
+   )
+}
+
+/// Redraws `user`'s profile buttons where the profile surface is in use.
+fn refresh_profile(user: u64) {
+   if HOOKS.with_borrow(|(listeners, _)| !listeners.is_empty()) {
+      let _ = surface_call(
+         Surface::Profile.name(),
+         ProfileOp::Refresh.name(),
+         &format!("{{\"user\":\"{user}\"}}"),
+      );
+   }
+}
+
+/// Listens for the profile's buttons and their presses. Empty where the host
+/// has no profile surface.
+fn listen_profile() -> Vec<Listener> {
+   let buttons = listen(PROFILE_TAG, Surface::Profile.name(), ProfileKind::Buttons.name(), "null");
+   let pressed = listen(PROFILE_TAG, Surface::Profile.name(), ProfileKind::Pressed.name(), "null");
+   match (buttons, pressed) {
+      (Ok(buttons), Ok(pressed)) => vec![buttons, pressed],
+      _ => Vec::new(),
+   }
+}
+
+/// The original's "View Reviews" rows on people and servers.
+fn menu_rows() -> Vec<sunbird::plugin::ui::Action> {
+   [(USER_MENU_TAG, MenuTarget::User), (GUILD_MENU_TAG, MenuTarget::Guild)]
+      .into_iter()
+      .filter_map(|(tag, target)| {
+         add_menu_action(tag, target, &MenuAction {
+            row:         UiChoice {
+               label:  "View Reviews".to_owned(),
+               icon:   None,
+               danger: false,
+            },
+            priority:    0,
+            conditional: false,
+            children:    Vec::new(),
+         })
+         .map_err(|err| write(Level::Info, &format!("no View Reviews row: {}", err.name())))
+         .ok()
+      })
+      .collect()
+}
+
 struct ReviewDb;
 
 #[sunbird_sdk::plugin(
-   grants: [discord_write, http],
-   description: "Adds a ReviewDB tab to user profiles",
+   grants: [discord_write, http, surfaces],
+   description: "Read and write reviews of people and servers with ReviewDB, from their profile or the menu on them",
    version: "0.2.5",
    author: "mantikafasi",
 )]
@@ -1327,6 +1477,15 @@ impl Plugin for ReviewDb {
             key:         "disableWarnings".to_owned(),
             title:       "Hide ReviewDB warnings".to_owned(),
             description: None,
+            kind:        Kind::Switch(SwitchSpec {
+               default: false,
+               holds:   None,
+            }),
+         },
+         Spec {
+            key:         "hideTimestamps".to_owned(),
+            title:       "Hide timestamps".to_owned(),
+            description: Some("Hide timestamps on reviews".to_owned()),
             kind:        Kind::Switch(SwitchSpec {
                default: false,
                holds:   None,
@@ -1368,10 +1527,16 @@ impl Plugin for ReviewDb {
             kind:        Kind::Button(None),
          },
       ]);
-      match add_profile_tab(TAB_TAG, "Reviews", 0) {
-         Ok(tab) => TAB.set(Some(tab)),
-         Err(err) => write(Level::Warn, &format!("tab: {}", err.name())),
+      // A User Reviews button on profiles where the host has the profile
+      // surface, else the older Reviews tab; View Reviews rows either way.
+      let listeners = listen_profile();
+      if listeners.is_empty() {
+         match add_profile_tab(TAB_TAG, "Reviews", 0) {
+            Ok(tab) => TAB.set(Some(tab)),
+            Err(err) => write(Level::Warn, &format!("tab: {}", err.name())),
+         }
       }
+      HOOKS.set((listeners, menu_rows()));
       // The tab works before Discord signs in.
       if me().await.is_ok() {
          check_inbox().await;
@@ -1402,7 +1567,48 @@ impl Plugin for ReviewDb {
       }
    }
 
+   async fn menu_action(tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+      if tag == USER_MENU_TAG || tag == GUILD_MENU_TAG {
+         open_reviews(id).await;
+      }
+   }
+
+   async fn deferred(tag: u32, id: u64) {
+      if tag != COUNT_TAG {
+         return;
+      }
+      let loaded = PROFILES.with_borrow(|profiles| profiles.get(&id).is_some_and(|known| known.page.is_some()));
+      if !loaded && load(id).await.is_ok() {
+         refresh_profile(id);
+      }
+   }
+
+   fn surface_filter(tag: u32, _area: String, kind: String, payload: String) -> Option<String> {
+      (tag == PROFILE_TAG && kind == ProfileKind::Buttons.name()).then(|| profile_buttons(&payload))?
+   }
+
+   async fn surface_event(tag: u32, _area: String, kind: String, payload: String) {
+      if tag != PROFILE_TAG || kind != ProfileKind::Pressed.name() {
+         return;
+      }
+      let Some(payload) = sunbird::plugin::json::Value::parse(&payload) else { return };
+      let what = payload.get("what").and_then(|what| what.text());
+      let id = payload.get("id").and_then(|id| id.text());
+      if what.as_deref() != Some("button") || id.as_deref() != Some(BUTTON) {
+         return;
+      }
+      if let Some(user) = payload.get("user").and_then(|user| user.text()).and_then(|user| user.parse().ok()) {
+         open_reviews(user).await;
+      }
+   }
+
    async fn ui_event(tag: u32, event: Event, _place: Place) {
+      if tag == PAGE_TAG && matches!(event, Event::Dismissed) {
+         if let Some((user, _)) = PAGE.take() {
+            forget_ui(user);
+         }
+         return;
+      }
       match event {
          Event::Opened(user) => {
             if let Err(err) = ensure_ui(user) {

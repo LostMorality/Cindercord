@@ -36,6 +36,10 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   surfaces::{
+      Listener,
+      listen,
+   },
    types::Place,
    ui::{
       Action,
@@ -67,6 +71,10 @@ use sunbird::plugin::{
       toast,
    },
 };
+use sunbird_sdk::{
+   MenusKind,
+   Surface,
+};
 
 const TAG_GUILD_MENU: u32 = 1;
 const TAG_MESSAGE: u32 = 2;
@@ -78,12 +86,21 @@ const TAG_SERVER_NAME: u32 = 7;
 const TAG_SKIP: u32 = 8;
 const TAG_OVERFLOW: u32 = 9;
 const TAG_RUN: u32 = 10;
+const TAG_SURFACE_ROWS: u32 = 11;
+const TAG_SURFACE_PRESSED: u32 = 12;
 const TAG_STATIC: u32 = 500;
 const TAG_EMOJI_BASE: u32 = 1000;
 
 const CHILD_PICK: u32 = 0;
 const CHILD_ALL: u32 = 1;
 const CHILD_PROGRESS: u32 = 2;
+
+/// The server menu row's id, and its children's, on the `menus` surface.
+const GUILD_ROW: &str = "clone";
+const CHILD_ID_PICK: &str = "pick";
+const CHILD_ID_ALL: &str = "all";
+const CHILD_ID_PROGRESS: &str = "progress";
+const CHILD_ID_CANCEL: &str = "cancel";
 
 const MAX_EMOJI_BYTES: usize = 256 * 1024;
 const NEW_GUILD_EMOJI_SLOTS: u32 = 50;
@@ -108,7 +125,8 @@ struct Options {
    #[setting(
       key = "uploadDelay",
       title = "Upload delay (ms)",
-      description = "Delay between uploads in milliseconds. Rate limits are handled automatically either way; a small delay just hits them less often.",
+      description = "Delay between uploads in milliseconds. Rate limits are handled automatically \
+                     either way; a small delay just hits them less often.",
       default = 1500.0
    )]
    upload_delay:            f64,
@@ -159,7 +177,11 @@ struct Destination {
 
 impl Destination {
    const fn free(&self, animated: bool) -> u32 {
-      if animated { self.free_animated } else { self.free_static }
+      if animated {
+         self.free_animated
+      } else {
+         self.free_static
+      }
    }
 
    const fn take_slot(&mut self, animated: bool) {
@@ -267,6 +289,7 @@ thread_local! {
    static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
    static JOB: RefCell<Option<Job>> = const { RefCell::new(None) };
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
+   static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
 }
 
 struct ApiError {
@@ -303,7 +326,11 @@ fn first_field_error(errors: &Json, path: &mut Vec<String>) -> Option<String> {
       .and_then(|first| first.get("message"))
       .and_then(|message| message.text());
    if let Some(own) = own {
-      return Some(if path.is_empty() { own } else { format!("{}: {own}", path.join(".")) });
+      return Some(if path.is_empty() {
+         own
+      } else {
+         format!("{}: {own}", path.join("."))
+      });
    }
    for (key, value) in errors.entries() {
       if key == "_errors" {
@@ -352,7 +379,8 @@ fn job_cancelled() -> bool {
    JOB.with_borrow(|job| job.as_ref().is_some_and(|job| job.cancel))
 }
 
-/// Waits `ms`, waking early when `cancellable` and the job is cancelled. False when cancelled.
+/// Waits `ms`, waking early when `cancellable` and the job is cancelled. False
+/// when cancelled.
 async fn pause(ms: u64, cancellable: bool) -> bool {
    let until = now().saturating_add(ms);
    loop {
@@ -373,8 +401,14 @@ enum Verb {
    Post,
 }
 
-/// One Discord API call, retried through rate limits. A 2xx body comes back parsed.
-async fn api(verb: Verb, path: &str, body: Option<&str>, cancellable: bool) -> Result<Json, ApiError> {
+/// One Discord API call, retried through rate limits. A 2xx body comes back
+/// parsed.
+async fn api(
+   verb: Verb,
+   path: &str,
+   body: Option<&str>,
+   cancellable: bool,
+) -> Result<Json, ApiError> {
    for attempt in 0.. {
       if cancellable && job_cancelled() {
          return Err(ApiError::cancelled());
@@ -416,12 +450,24 @@ const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz
 fn base64(bytes: &[u8]) -> String {
    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
    for chunk in bytes.chunks(3) {
-      let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+      let b = [
+         chunk[0],
+         *chunk.get(1).unwrap_or(&0),
+         *chunk.get(2).unwrap_or(&0),
+      ];
       let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
       out.push(char::from(BASE64[(n >> 18) as usize & 63]));
       out.push(char::from(BASE64[(n >> 12) as usize & 63]));
-      out.push(if chunk.len() > 1 { char::from(BASE64[(n >> 6) as usize & 63]) } else { '=' });
-      out.push(if chunk.len() > 2 { char::from(BASE64[n as usize & 63]) } else { '=' });
+      out.push(if chunk.len() > 1 {
+         char::from(BASE64[(n >> 6) as usize & 63])
+      } else {
+         '='
+      });
+      out.push(if chunk.len() > 2 {
+         char::from(BASE64[n as usize & 63])
+      } else {
+         '='
+      });
    }
    out
 }
@@ -446,12 +492,20 @@ fn json_string(text: &str) -> String {
 
 fn emoji_url(item: &Item, size: u32) -> String {
    let ext = if item.animated { "gif" } else { "png" };
-   format!("https://cdn.discordapp.com/emojis/{}.{ext}?size={size}&quality=lossless", item.id)
+   format!(
+      "https://cdn.discordapp.com/emojis/{}.{ext}?size={size}&quality=lossless",
+      item.id
+   )
 }
 
-/// The emoji as a data URI, at the largest CDN size under Discord's upload limit.
+/// The emoji as a data URI, at the largest CDN size under Discord's upload
+/// limit.
 async fn download(item: &Item) -> Result<String, String> {
-   let mime = if item.animated { "image/gif" } else { "image/png" };
+   let mime = if item.animated {
+      "image/gif"
+   } else {
+      "image/png"
+   };
    let mut size = 4096;
    while size >= 16 {
       if job_cancelled() {
@@ -476,14 +530,23 @@ async fn download(item: &Item) -> Result<String, String> {
       }
       size /= 2;
    }
-   Err(format!("Too large to fit in {} KB at any size", MAX_EMOJI_BYTES / 1024))
+   Err(format!(
+      "Too large to fit in {} KB at any size",
+      MAX_EMOJI_BYTES / 1024
+   ))
 }
 
 fn sanitize_emoji_name(raw: &str) -> String {
    let base = raw.split('~').next().unwrap_or(raw);
    let mut name = base
       .chars()
-      .map(|ch| if ch.is_ascii_alphanumeric() || ch == '_' { ch } else { '_' })
+      .map(|ch| {
+         if ch.is_ascii_alphanumeric() || ch == '_' {
+            ch
+         } else {
+            '_'
+         }
+      })
       .take(32)
       .collect::<String>();
    if !name.chars().any(|ch| ch.is_ascii_alphanumeric()) {
@@ -510,13 +573,23 @@ fn short_label(text: &str) -> String {
 }
 
 fn emoji_item(value: &Json) -> Option<Item> {
-   let id = value.get("id").and_then(|id| id.unsigned()).filter(|&id| id != 0)?;
-   let name = value.get("name").and_then(|name| name.text()).unwrap_or_else(|| "emoji".to_owned());
-   let animated = value.get("animated").and_then(|flag| flag.boolean()).unwrap_or(false);
+   let id = value
+      .get("id")
+      .and_then(|id| id.unsigned())
+      .filter(|&id| id != 0)?;
+   let name = value
+      .get("name")
+      .and_then(|name| name.text())
+      .unwrap_or_else(|| "emoji".to_owned());
+   let animated = value
+      .get("animated")
+      .and_then(|flag| flag.boolean())
+      .unwrap_or(false);
    Some(Item { id, name, animated })
 }
 
-/// Custom emojis written in message text, `<:name:id>` and `<a:name:id>`, once each.
+/// Custom emojis written in message text, `<:name:id>` and `<a:name:id>`, once
+/// each.
 fn emojis_in(content: &str) -> Vec<Item> {
    let mut items = Vec::new();
    let mut seen = HashSet::new();
@@ -540,7 +613,9 @@ fn emojis_in(content: &str) -> Vec<Item> {
          continue;
       };
       let name_ok = !name.is_empty()
-         && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '~');
+         && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '~');
       let Ok(id) = id.parse::<u64>() else {
          continue;
       };
@@ -624,7 +699,10 @@ fn summary_text(items: &[Item], selected: &[bool]) -> String {
          }
       }
    }
-   format!("{} selected: {still} static, {animated} animated", still + animated)
+   format!(
+      "{} selected: {still} static, {animated} animated",
+      still + animated
+   )
 }
 
 fn status_line(job: &Job) -> String {
@@ -644,7 +722,10 @@ fn status_line(job: &Job) -> String {
    let state = match &job.status {
       Status::Running => {
          if let Some(until) = job.waiting_until {
-            format!("Rate limited, waiting {}s", until.saturating_sub(now()).div_ceil(1000))
+            format!(
+               "Rate limited, waiting {}s",
+               until.saturating_sub(now()).div_ceil(1000)
+            )
          } else if let Some(current) = &job.current {
             format!("Cloning :{current}:")
          } else {
@@ -655,7 +736,10 @@ fn status_line(job: &Job) -> String {
       Status::Cancelled => "Cancelled".to_owned(),
       Status::Failed(reason) => format!("Stopped: {reason}"),
    };
-   format!("{state} · {}/{} processed · {counts}", job.processed, job.total)
+   format!(
+      "{state} · {}/{} processed · {counts}",
+      job.processed, job.total
+   )
 }
 
 fn refresh() {
@@ -679,7 +763,11 @@ fn refresh() {
          };
          if let Some(bar) = &nodes.progress {
             #[expect(clippy::cast_precision_loss, reason = "counts stay far below 2^24")]
-            let value = if job.total == 0 { 1.0 } else { job.processed as f32 / job.total as f32 };
+            let value = if job.total == 0 {
+               1.0
+            } else {
+               job.processed as f32 / job.total as f32
+            };
             let _ = bar.update_progress(&Progress {
                value,
                label: "Clone progress".to_owned(),
@@ -734,7 +822,10 @@ fn set_waiting(until: Option<u64>) {
 }
 
 fn slots_for(guild: &Json) -> u32 {
-   let tier = guild.get("premium_tier").and_then(|tier| tier.integer()).unwrap_or(0);
+   let tier = guild
+      .get("premium_tier")
+      .and_then(|tier| tier.integer())
+      .unwrap_or(0);
    let by_tier = match tier {
       1 => 100,
       2 => 150,
@@ -799,7 +890,10 @@ async fn create_destination(name: &str) -> Result<Destination, ApiError> {
       .get("id")
       .and_then(|id| id.unsigned())
       .ok_or_else(|| ApiError::plain("Discord didn't return the new server"))?;
-   let created = guild.get("name").and_then(|name| name.text()).unwrap_or(clean);
+   let created = guild
+      .get("name")
+      .and_then(|name| name.text())
+      .unwrap_or(clean);
    log(Outcome::Info, &format!("Created server \"{created}\""));
    Ok(Destination {
       id,
@@ -815,7 +909,11 @@ fn overflow_name(base: &str, index: u32) -> String {
       empty if empty.is_empty() => DEFAULT_SERVER_NAME.to_owned(),
       base => base,
    };
-   if index <= 1 { base } else { format!("{base} {index}") }
+   if index <= 1 {
+      base
+   } else {
+      format!("{base} {index}")
+   }
 }
 
 struct Runner {
@@ -826,7 +924,11 @@ struct Runner {
 
 impl Runner {
    async fn destination_for(&mut self, animated: bool) -> Result<Option<usize>, ApiError> {
-      if let Some(index) = self.destinations.iter().position(|dest| dest.free(animated) > 0) {
+      if let Some(index) = self
+         .destinations
+         .iter()
+         .position(|dest| dest.free(animated) > 0)
+      {
          return Ok(Some(index));
       }
       if !self.plan.overflow || self.created >= self.plan.max_overflow {
@@ -845,9 +947,15 @@ impl Runner {
       let name = sanitize_emoji_name(&item.name);
       let lower = name.to_lowercase();
       if self.plan.skip
-         && let Some(dest) = self.destinations.iter().find(|dest| dest.names.contains(&lower))
+         && let Some(dest) = self
+            .destinations
+            .iter()
+            .find(|dest| dest.names.contains(&lower))
       {
-         log(Outcome::Skipped, &format!("\"{name}\" already exists in {}", dest.name));
+         log(
+            Outcome::Skipped,
+            &format!("\"{name}\" already exists in {}", dest.name),
+         );
          return Ok(());
       }
 
@@ -868,16 +976,29 @@ impl Runner {
       loop {
          let Some(index) = self.destination_for(item.animated).await? else {
             let kind = if item.animated { "animated" } else { "static" };
-            log(Outcome::Skipped, &format!(":{name}: no free {kind} slots left"));
+            log(
+               Outcome::Skipped,
+               &format!(":{name}: no free {kind} slots left"),
+            );
             return Ok(());
          };
          let dest_id = self.destinations[index].id;
-         match api(Verb::Post, &format!("/guilds/{dest_id}/emojis"), Some(&body), true).await {
+         match api(
+            Verb::Post,
+            &format!("/guilds/{dest_id}/emojis"),
+            Some(&body),
+            true,
+         )
+         .await
+         {
             Ok(_) => {
                let dest = &mut self.destinations[index];
                dest.take_slot(item.animated);
                dest.names.insert(lower);
-               log(Outcome::Success, &format!(":{name}: cloned to {}", dest.name));
+               log(
+                  Outcome::Success,
+                  &format!(":{name}: cloned to {}", dest.name),
+               );
                return Ok(());
             },
             Err(err) if job_cancelled() => return Err(err),
@@ -1018,7 +1139,13 @@ async fn start_job() {
          .filter(|(_, on)| **on)
          .map(|(item, _)| item.clone())
          .collect::<Vec<_>>();
-      Some((items, picker.destination.clone(), picker.server_name.clone(), picker.skip, picker.overflow))
+      Some((
+         items,
+         picker.destination.clone(),
+         picker.server_name.clone(),
+         picker.skip,
+         picker.overflow,
+      ))
    });
    let Some((items, destination, server_name, skip, overflow)) = plan else {
       toast("Open the emoji picker to start a clone");
@@ -1103,12 +1230,18 @@ async fn eligible_destinations() -> Result<Vec<SelectEntry>, String> {
          continue;
       };
       let owner = guild.get("owner").and_then(|owner| owner.boolean()) == Some(true);
-      let perms = guild.get("permissions").and_then(|perms| perms.unsigned()).unwrap_or(0);
+      let perms = guild
+         .get("permissions")
+         .and_then(|perms| perms.unsigned())
+         .unwrap_or(0);
       let allowed = owner
          || perms & PERM_ADMINISTRATOR != 0
          || perms & PERM_CREATE_GUILD_EXPRESSIONS == PERM_CREATE_GUILD_EXPRESSIONS;
       if allowed {
-         let name = guild.get("name").and_then(|name| name.text()).unwrap_or_else(|| id.to_string());
+         let name = guild
+            .get("name")
+            .and_then(|name| name.text())
+            .unwrap_or_else(|| id.to_string());
          entries.push(SelectEntry {
             value: id.to_string(),
             label: name,
@@ -1130,13 +1263,19 @@ async fn open_picker(title: &str, items: Vec<Item>, preselect: bool) -> Result<(
       name => name.to_owned(),
    };
 
-   let root = ui(Node::create(TAG_ROOT, &Component::Column(stack(Space::Md, Align::Stretch, false))))?;
+   let root = ui(Node::create(
+      TAG_ROOT,
+      &Component::Column(stack(Space::Md, Align::Stretch, false)),
+   ))?;
    root.insert(&text("Emojis", TextStyle::Heading)?, None);
    let selected = vec![preselect; items.len()];
    let summary = text(&summary_text(&items, &selected), TextStyle::Muted)?;
    root.insert(&summary, None);
 
-   let bulk = ui(Node::create(TAG_STATIC, &Component::Row(stack(Space::Sm, Align::Center, true))))?;
+   let bulk = ui(Node::create(
+      TAG_STATIC,
+      &Component::Row(stack(Space::Sm, Align::Center, true)),
+   ))?;
    bulk.insert(&button(TAG_SELECT_ALL, "Select all")?, None);
    bulk.insert(&button(TAG_SELECT_NONE, "Select none")?, None);
    root.insert(&bulk, None);
@@ -1151,7 +1290,10 @@ async fn open_picker(title: &str, items: Vec<Item>, preselect: bool) -> Result<(
    let mut toggles = Vec::with_capacity(items.len());
    for (index, item) in items.iter().enumerate() {
       let tag = TAG_EMOJI_BASE + u32::try_from(index).map_err(|_| "too many emojis".to_owned())?;
-      let row = ui(Node::create(TAG_STATIC, &Component::Row(stack(Space::Sm, Align::Center, false))))?;
+      let row = ui(Node::create(
+         TAG_STATIC,
+         &Component::Row(stack(Space::Sm, Align::Center, false)),
+      ))?;
       if let Ok(image) = Node::create(
          TAG_STATIC,
          &Component::Image(Image {
@@ -1180,7 +1322,10 @@ async fn open_picker(title: &str, items: Vec<Item>, preselect: bool) -> Result<(
    root.insert(&select, None);
    if only_new {
       root.insert(
-         &text("You can't add emojis to any of your servers, so a new one is made", TextStyle::Muted)?,
+         &text(
+            "You can't add emojis to any of your servers, so a new one is made",
+            TextStyle::Muted,
+         )?,
          None,
       );
    }
@@ -1197,9 +1342,16 @@ async fn open_picker(title: &str, items: Vec<Item>, preselect: bool) -> Result<(
       ))?,
       None,
    );
-   root.insert(&toggle(TAG_SKIP, "Skip duplicates", options.skip_duplicates)?, None);
    root.insert(
-      &toggle(TAG_OVERFLOW, "Overflow servers", options.create_overflow_servers)?,
+      &toggle(TAG_SKIP, "Skip duplicates", options.skip_duplicates)?,
+      None,
+   );
+   root.insert(
+      &toggle(
+         TAG_OVERFLOW,
+         "Overflow servers",
+         options.create_overflow_servers,
+      )?,
       None,
    );
    root.insert(&ui(Node::create(TAG_STATIC, &Component::Divider))?, None);
@@ -1224,12 +1376,63 @@ async fn open_picker(title: &str, items: Vec<Item>, preselect: bool) -> Result<(
    Ok(())
 }
 
+/// The server menu's row with the original's children: the progress entry
+/// only once a clone has run, the cancel entry only while one runs.
+fn guild_rows() -> String {
+   let running = job_running();
+   let ran = JOB.with_borrow(Option::is_some);
+   let mut children = vec![
+      format!(r#"{{"id":"{CHILD_ID_PICK}","label":"Pick Emojis…"}}"#),
+      format!(r#"{{"id":"{CHILD_ID_ALL}","label":"Clone All Emojis…"}}"#),
+   ];
+   if ran {
+      let label = if running {
+         "View Clone Progress"
+      } else {
+         "View Last Clone"
+      };
+      children.push(format!(
+         r#"{{"id":"{CHILD_ID_PROGRESS}","label":"{label}"}}"#
+      ));
+   }
+   if running {
+      children.push(format!(
+         r#"{{"id":"{CHILD_ID_CANCEL}","label":"Cancel Running Clone"}}"#
+      ));
+   }
+   format!(
+      r#"[{{"id":"{GUILD_ROW}","label":"Clone Expressions","children":[{}]}}]"#,
+      children.join(",")
+   )
+}
+
+/// Opens what a server menu entry asks for.
+async fn guild_pressed(guild: u64, child: Option<&str>) -> Result<(), String> {
+   match child {
+      Some(CHILD_ID_PROGRESS) => open_progress(),
+      Some(CHILD_ID_CANCEL) => {
+         cancel_job();
+         refresh();
+         toast("Cancelling the clone");
+         Ok(())
+      },
+      None | Some(CHILD_ID_PICK | CHILD_ID_ALL) => {
+         let (name, items) = guild_items(guild).await?;
+         open_picker(&name, items, child == Some(CHILD_ID_ALL)).await
+      },
+      Some(_) => Ok(()),
+   }
+}
+
 fn open_progress() -> Result<(), String> {
    if JOB.with_borrow(Option::is_none) {
       toast("No clone has run yet");
       return Ok(());
    }
-   let root = ui(Node::create(TAG_ROOT, &Component::Column(stack(Space::Md, Align::Stretch, false))))?;
+   let root = ui(Node::create(
+      TAG_ROOT,
+      &Component::Column(stack(Space::Md, Align::Stretch, false)),
+   ))?;
    let job = job_section(&root)?;
    let mounted = ui(open_page("Bulk Clone · Progress", &root))?;
    VIEW.set(Some(View {
@@ -1242,10 +1445,19 @@ fn open_progress() -> Result<(), String> {
 }
 
 async fn guild_items(guild_id: u64) -> Result<(String, Vec<Item>), String> {
-   let emojis = api(Verb::Get, &format!("/guilds/{guild_id}/emojis"), None, false)
-      .await
-      .map_err(|err| err.message)?;
-   let items = emojis.items().iter().filter_map(emoji_item).collect::<Vec<_>>();
+   let emojis = api(
+      Verb::Get,
+      &format!("/guilds/{guild_id}/emojis"),
+      None,
+      false,
+   )
+   .await
+   .map_err(|err| err.message)?;
+   let items = emojis
+      .items()
+      .iter()
+      .filter_map(emoji_item)
+      .collect::<Vec<_>>();
    let name = match api(Verb::Get, &format!("/guilds/{guild_id}"), None, false).await {
       Ok(guild) => guild.get("name").and_then(|name| name.text()),
       Err(_) => None,
@@ -1258,11 +1470,20 @@ fn set_all(on: bool) {
       let Some(picker) = view.as_mut().and_then(|view| view.picker.as_mut()) else {
          return;
       };
-      for ((item, selected), node) in picker.items.iter().zip(&mut picker.selected).zip(&picker.toggles) {
+      for ((item, selected), node) in picker
+         .items
+         .iter()
+         .zip(&mut picker.selected)
+         .zip(&picker.toggles)
+      {
          *selected = on;
          set_toggle(node, &format!(":{}:", item.name), on);
       }
-      set_text(&picker.summary, &summary_text(&picker.items, &picker.selected), TextStyle::Muted);
+      set_text(
+         &picker.summary,
+         &summary_text(&picker.items, &picker.selected),
+         TextStyle::Muted,
+      );
    });
 }
 
@@ -1274,37 +1495,66 @@ fn with_picker(update: impl FnOnce(&mut Picker)) {
    });
 }
 
+/// The server menu row for builds without the `menus` surface: fixed
+/// children, since that menu cannot change them per opening.
+fn fixed_guild_row() -> Result<Action, String> {
+   let guild_row = add_menu_action(TAG_GUILD_MENU, MenuTarget::Guild, &MenuAction {
+      row:         Choice {
+         label:  "Clone Expressions".to_owned(),
+         icon:   None,
+         danger: false,
+      },
+      priority:    0,
+      conditional: false,
+      children:    ["Pick Emojis", "Clone All Emojis", "Clone Progress"]
+         .into_iter()
+         .map(|label| {
+            Choice {
+               label:  label.to_owned(),
+               icon:   None,
+               danger: false,
+            }
+         })
+         .collect(),
+   })?;
+   Ok(guild_row)
+}
+
 struct BulkExpressionCloner;
 
 #[sunbird_sdk::plugin(
    settings: Options,
-   grants: [discord_write, http],
+   grants: [discord_write, http, surfaces],
    description: "Clone emojis in bulk from any server or message into servers you manage, making new servers when slots run out",
-   version: "0.1.0",
+   version: "0.2.0",
    author: "Cindercord",
    platform: "desktop",
 )]
 impl Plugin for BulkExpressionCloner {
    async fn init() -> Result<(), String> {
-      let guild_row = add_menu_action(TAG_GUILD_MENU, MenuTarget::Guild, &MenuAction {
-         row:         Choice {
-            label:  "Clone Expressions".to_owned(),
-            icon:   None,
-            danger: false,
+      let menus = Surface::Menus.name();
+      let options = r#"{"target":"guild"}"#;
+      let surface =
+         listen(TAG_SURFACE_ROWS, menus, MenusKind::Rows.name(), options).and_then(|rows| {
+            listen(
+               TAG_SURFACE_PRESSED,
+               menus,
+               MenusKind::Pressed.name(),
+               options,
+            )
+            .map(|pressed| vec![rows, pressed])
+         });
+      let mut actions = Vec::new();
+      match surface {
+         Ok(listeners) => LISTENERS.set(listeners),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("server menu surface: {}; using the fixed row", err.name()),
+            );
+            actions.push(fixed_guild_row()?);
          },
-         priority:    0,
-         conditional: false,
-         children:    ["Pick Emojis", "Clone All Emojis", "Clone Progress"]
-            .into_iter()
-            .map(|label| {
-               Choice {
-                  label:  label.to_owned(),
-                  icon:   None,
-                  danger: false,
-               }
-            })
-            .collect(),
-      })?;
+      }
       let message_row = add_message_action(TAG_MESSAGE, &MessageAction {
          row:         Choice {
             label:  "Clone Emojis".to_owned(),
@@ -1315,8 +1565,34 @@ impl Plugin for BulkExpressionCloner {
          conditional: true,
          children:    Vec::new(),
       })?;
-      ACTIONS.set(vec![guild_row, message_row]);
+      actions.push(message_row);
+      ACTIONS.set(actions);
       Ok(())
+   }
+
+   fn surface_filter(_tag: u32, _area: String, _kind: String, _payload: String) -> Option<String> {
+      Some(guild_rows())
+   }
+
+   async fn surface_event(_tag: u32, _area: String, _kind: String, payload: String) {
+      let Some(pressed) = Json::parse(&payload) else {
+         return;
+      };
+      if pressed.get("id").and_then(|id| id.text()).as_deref() != Some(GUILD_ROW) {
+         return;
+      }
+      let Some(guild) = pressed
+         .get("context")
+         .and_then(|context| context.get("guild_id"))
+         .and_then(|id| id.unsigned())
+      else {
+         return;
+      };
+      let child = pressed.get("child").and_then(|child| child.text());
+      if let Err(err) = guild_pressed(guild, child.as_deref()).await {
+         write(Level::Warn, &format!("clone menu failed: {err}"));
+         toast(&format!("Couldn't open the cloner: {err}"));
+      }
    }
 
    async fn account_switched(_user: u64) {
@@ -1327,14 +1603,20 @@ impl Plugin for BulkExpressionCloner {
    }
 
    fn action_visible(tag: u32, message: &Message) -> bool {
-      tag == TAG_MESSAGE && message.content().is_some_and(|content| !emojis_in(&content).is_empty())
+      tag == TAG_MESSAGE
+         && message
+            .content()
+            .is_some_and(|content| !emojis_in(&content).is_empty())
    }
 
    async fn message_action(tag: u32, _child: Option<u32>, message: &Message) {
       if tag != TAG_MESSAGE {
          return;
       }
-      let items = message.content().map(|content| emojis_in(&content)).unwrap_or_default();
+      let items = message
+         .content()
+         .map(|content| emojis_in(&content))
+         .unwrap_or_default();
       if let Err(err) = open_picker("Message", items, true).await {
          write(Level::Warn, &format!("open picker failed: {err}"));
          toast(&format!("Couldn't open the cloner: {err}"));
@@ -1366,7 +1648,9 @@ impl Plugin for BulkExpressionCloner {
          (TAG_ROOT, Event::Dismissed) => VIEW.set(None),
          (TAG_SELECT_ALL, Event::Press) => set_all(true),
          (TAG_SELECT_NONE, Event::Press) => set_all(false),
-         (TAG_DESTINATION, Event::Input(value)) => with_picker(|picker| picker.destination = Some(value)),
+         (TAG_DESTINATION, Event::Input(value)) => {
+            with_picker(|picker| picker.destination = Some(value))
+         },
          (TAG_SERVER_NAME, Event::Input(value) | Event::Submit(value)) => {
             with_picker(|picker| picker.server_name = value);
          },
@@ -1382,7 +1666,11 @@ impl Plugin for BulkExpressionCloner {
             with_picker(|picker| {
                if let Some(selected) = picker.selected.get_mut(index) {
                   *selected = on;
-                  set_text(&picker.summary, &summary_text(&picker.items, &picker.selected), TextStyle::Muted);
+                  set_text(
+                     &picker.summary,
+                     &summary_text(&picker.items, &picker.selected),
+                     TextStyle::Muted,
+                  );
                }
             });
          },

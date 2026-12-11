@@ -39,6 +39,12 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   storage,
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    types::Place,
    ui::{
       Action,
@@ -58,6 +64,8 @@ use sunbird::plugin::{
       Scroll,
       Select,
       SelectEntry,
+      Slider,
+      SliderMark,
       Space,
       Stack,
       Text,
@@ -80,8 +88,20 @@ const TAG_SKIP: u32 = 8;
 const TAG_OVERFLOW: u32 = 9;
 const TAG_RUN: u32 = 10;
 const TAG_SAVE: u32 = 11;
+const TAG_VOLUME: u32 = 12;
 const TAG_STATIC: u32 = 500;
 const TAG_SOUND_BASE: u32 = 1000;
+/// The ▶ button of sound `n` is `TAG_PLAY_BASE + n`.
+const TAG_PLAY_BASE: u32 = 100_000;
+/// The save button of sound `n` is `TAG_SAVE_ONE_BASE + n`.
+const TAG_SAVE_ONE_BASE: u32 = 200_000;
+
+/// Listener tags for the `audio` surface.
+const LISTEN_ENDED: u32 = 1;
+const LISTEN_FAILED: u32 = 2;
+/// Where the picker's volume slider keeps its value, over the setting until the setting changes.
+const PREVIEW_VOLUME_KEY: &str = "previewVolume";
+const DEFAULT_PREVIEW_VOLUME: f64 = 50.0;
 
 const CHILD_PICK: u32 = 0;
 const CHILD_ALL: u32 = 1;
@@ -108,6 +128,13 @@ const PERM_CREATE_GUILD_EXPRESSIONS: u64 = 1 << 43;
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
+   #[setting(
+      key = "previewVolume",
+      title = "Preview volume",
+      description = "How loud sounds play when you press ▶ in the cloner, 0 to 100. Some sounds are very loud, so this starts at half.",
+      default = 50.0
+   )]
+   preview_volume:       f64,
    #[setting(
       key = "uploadDelay",
       title = "Upload delay (ms)",
@@ -229,6 +256,10 @@ struct Picker {
    items:       Vec<Item>,
    selected:    Vec<bool>,
    toggles:     Vec<Node>,
+   plays:       Vec<Node>,
+   saves:       Vec<Node>,
+   volume:      Node,
+   volume_text: Node,
    summary:     Node,
    save:        Node,
    title:       String,
@@ -264,6 +295,13 @@ thread_local! {
    static SAVING: Cell<bool> = const { Cell::new(false) };
    /// Set when the picker's save toggle is switched off mid-save.
    static SAVE_CANCEL: Cell<bool> = const { Cell::new(false) };
+   /// The playing preview: the audio surface's id and the sound's index in the picker.
+   static PREVIEW: Cell<Option<(u64, usize)>> = const { Cell::new(None) };
+   /// The sound a preview is being downloaded for, so a second press while it loads wins.
+   static PREVIEW_PENDING: Cell<Option<usize>> = const { Cell::new(None) };
+   /// Bumped on every press, so a download that finishes late knows it was overtaken.
+   static PREVIEW_TURN: Cell<u64> = const { Cell::new(0) };
+   static AUDIO_LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
 }
 
 struct ApiError {
@@ -649,6 +687,9 @@ fn show_saving(on: bool) {
    VIEW.with_borrow(|view| {
       if let Some(picker) = view.as_ref().and_then(|view| view.picker.as_ref()) {
          set_toggle(&picker.save, SAVE_LABEL, on);
+         for node in &picker.saves {
+            let _ = node.update(&save_one_button(on));
+         }
       }
    });
 }
@@ -1420,6 +1461,15 @@ async fn open_picker(title: &str, items: Vec<Item>, preselect: bool) -> Result<(
    bulk.insert(&save_toggle, None);
    root.insert(&bulk, None);
 
+   let volume_now = preview_volume();
+   let volume_row = ui(Node::create(TAG_STATIC, &Component::Row(stack(Space::Sm, Align::Center, false))))?;
+   volume_row.insert(&text("Preview volume", TextStyle::Label)?, None);
+   let volume = ui(Node::create_slider(TAG_VOLUME, &volume_slider(volume_now)))?;
+   volume_row.insert(&volume, None);
+   let volume_text = text(&volume_label(volume_now), TextStyle::Muted)?;
+   volume_row.insert(&volume_text, None);
+   root.insert(&volume_row, None);
+
    let grid = ui(Node::create(
       TAG_STATIC,
       &Component::Scroll(Scroll {
@@ -1428,8 +1478,14 @@ async fn open_picker(title: &str, items: Vec<Item>, preselect: bool) -> Result<(
       }),
    ))?;
    let mut toggles = Vec::with_capacity(items.len());
+   let mut plays = Vec::with_capacity(items.len());
+   let mut saves = Vec::with_capacity(items.len());
    for (index, item) in items.iter().enumerate() {
-      let tag = TAG_SOUND_BASE + u32::try_from(index).map_err(|_| "too many sounds".to_owned())?;
+      let offset = u32::try_from(index)
+         .ok()
+         .filter(|offset| *offset < TAG_PLAY_BASE - TAG_SOUND_BASE)
+         .ok_or_else(|| "too many sounds".to_owned())?;
+      let tag = TAG_SOUND_BASE + offset;
       let row = ui(Node::create(TAG_STATIC, &Component::Row(stack(Space::Sm, Align::Center, false))))?;
       if let Some(emoji) = item.emoji_id
          && let Ok(image) = Node::create(
@@ -1445,8 +1501,14 @@ async fn open_picker(title: &str, items: Vec<Item>, preselect: bool) -> Result<(
       }
       let switch = toggle(tag, &sound_label(item), preselect)?;
       row.insert(&switch, None);
+      let play = ui(Node::create(TAG_PLAY_BASE + offset, &play_button(false)))?;
+      row.insert(&play, None);
+      let save_one = ui(Node::create(TAG_SAVE_ONE_BASE + offset, &save_one_button(SAVING.get())))?;
+      row.insert(&save_one, None);
       grid.insert(&row, None);
       toggles.push(switch);
+      plays.push(play);
+      saves.push(save_one);
    }
    root.insert(&grid, None);
    root.insert(&ui(Node::create(TAG_STATIC, &Component::Divider))?, None);
@@ -1485,12 +1547,17 @@ async fn open_picker(title: &str, items: Vec<Item>, preselect: bool) -> Result<(
 
    let job = job_section(&root)?;
    let mounted = ui(open_page(&format!("Sound Cloner · {title}"), &root))?;
+   stop_preview();
    VIEW.set(Some(View {
       _mounted: mounted,
       picker: Some(Picker {
          items,
          selected,
          toggles,
+         plays,
+         saves,
+         volume,
+         volume_text,
          summary,
          save: save_toggle,
          title: title.to_owned(),
@@ -1563,11 +1630,208 @@ fn with_picker(update: impl FnOnce(&mut Picker)) {
    });
 }
 
+/// The preview volume, 0 to 100: the picker slider's last value, else the setting.
+fn preview_volume() -> f64 {
+   let stored = storage::get(PREVIEW_VOLUME_KEY)
+      .and_then(|json| Json::parse(&json))
+      .and_then(|value| value.number());
+   let volume = stored.unwrap_or_else(|| Options::load().preview_volume);
+   if volume.is_finite() { volume.clamp(0.0, 100.0) } else { DEFAULT_PREVIEW_VOLUME }
+}
+
+fn volume_label(volume: f64) -> String {
+   let icon = match volume {
+      v if v <= 0.0 => "🔇",
+      v if v < 50.0 => "🔉",
+      _ => "🔊",
+   };
+   format!("{icon} {}%", volume.round())
+}
+
+#[expect(clippy::cast_possible_truncation, reason = "the volume is clamped to 0-100")]
+fn volume_slider(volume: f64) -> Slider {
+   Slider {
+      min:   0.0,
+      max:   100.0,
+      step:  1.0,
+      value: volume as f32,
+      marks: [0.0, 25.0, 50.0, 75.0, 100.0]
+         .into_iter()
+         .map(|value: f32| {
+            SliderMark {
+               value,
+               label: Some(format!("{value}")),
+            }
+         })
+         .collect(),
+   }
+}
+
+/// A sound row's save button, greyed out while a save runs, as the original's is.
+fn save_one_button(saving: bool) -> Component {
+   Component::Button(Button {
+      label:    "Save".to_owned(),
+      icon:     None,
+      style:    ButtonStyle::Ghost,
+      active:   false,
+      disabled: saving,
+   })
+}
+
+fn play_button(playing: bool) -> Component {
+   Component::Button(Button {
+      label:    if playing { "■" } else { "▶" }.to_owned(),
+      icon:     None,
+      style:    ButtonStyle::Ghost,
+      active:   playing,
+      disabled: false,
+   })
+}
+
+/// Redraws sound `index`'s ▶ button, when the picker is open.
+fn show_playing(index: usize, playing: bool) {
+   VIEW.with_borrow(|view| {
+      if let Some(node) = view
+         .as_ref()
+         .and_then(|view| view.picker.as_ref())
+         .and_then(|picker| picker.plays.get(index))
+      {
+         let _ = node.update(&play_button(playing));
+      }
+   });
+}
+
+/// Listens for previews ending, once, so the ■ turns back into ▶.
+fn listen_for_previews() {
+   if AUDIO_LISTENERS.with_borrow(|listeners| !listeners.is_empty()) {
+      return;
+   }
+   let mut listeners = Vec::with_capacity(2);
+   for (tag, kind) in [(LISTEN_ENDED, "playback-ended"), (LISTEN_FAILED, "playback-error")] {
+      match listen(tag, "audio", kind, "null") {
+         Ok(listener) => listeners.push(listener),
+         Err(err) => write(Level::Warn, &format!("sound previews can't tell when they end ({kind}: {})", err.name())),
+      }
+   }
+   AUDIO_LISTENERS.set(listeners);
+}
+
+/// Stops the preview, if one plays or loads.
+fn stop_preview() {
+   PREVIEW_TURN.set(PREVIEW_TURN.get().wrapping_add(1));
+   if let Some(index) = PREVIEW_PENDING.take() {
+      show_playing(index, false);
+   }
+   if let Some((id, index)) = PREVIEW.take() {
+      let _ = call("audio", "stop", &format!("{{\"id\":{id}}}"));
+      show_playing(index, false);
+   }
+}
+
+/// ▶ on sound `index`: plays it at its own volume times the preview volume, or stops it when it
+/// is the one playing, as the original's button does.
+async fn toggle_preview(index: usize) {
+   let current = PREVIEW.get().map(|(_, at)| at).or(PREVIEW_PENDING.get());
+   stop_preview();
+   if current == Some(index) {
+      return;
+   }
+   let Some(item) = VIEW.with_borrow(|view| {
+      view.as_ref()?.picker.as_ref()?.items.get(index).cloned()
+   }) else {
+      return;
+   };
+   listen_for_previews();
+   let turn = PREVIEW_TURN.get();
+   PREVIEW_PENDING.set(Some(index));
+   show_playing(index, true);
+   let fetched = fetch_sound(item.id).await;
+   if PREVIEW_TURN.get() != turn {
+      return;
+   }
+   PREVIEW_PENDING.set(None);
+   let (bytes, mime) = match fetched {
+      Ok(sound) => sound,
+      Err(err) => {
+         write(Level::Warn, &format!("preview of {} failed: {err}", item.name));
+         show_playing(index, false);
+         return;
+      },
+   };
+   let volume = (item.volume.clamp(0.0, 1.0) * preview_volume()).clamp(0.0, 100.0);
+   let args = format!(
+      "{{\"url\":{},\"volume\":{volume}}}",
+      json_string(&format!("data:{mime};base64,{}", base64(&bytes)))
+   );
+   match call("audio", "play", &args) {
+      Ok(answer) => {
+         match Json::parse(&answer).and_then(|answer| answer.get("id")?.unsigned()) {
+            Some(id) => PREVIEW.set(Some((id, index))),
+            None => show_playing(index, false),
+         }
+      },
+      Err(err) => {
+         write(Level::Warn, &format!("preview of {} failed: {}", item.name, err.name()));
+         show_playing(index, false);
+         toast(&format!("Couldn't play {}", short_label(&item.name)));
+      },
+   }
+}
+
+/// A preview finished or failed on its own.
+fn preview_over(payload: &str) {
+   let Some(id) = Json::parse(payload).and_then(|payload| payload.get("id")?.unsigned()) else {
+      return;
+   };
+   if let Some((playing, index)) = PREVIEW.get()
+      && playing == id
+   {
+      PREVIEW.set(None);
+      show_playing(index, false);
+   }
+}
+
+/// The picker's slider moved: the preview volume follows, the playing preview included.
+fn set_preview_volume(value: &str) {
+   let Ok(volume) = value.trim().parse::<f64>() else {
+      return;
+   };
+   if !volume.is_finite() {
+      return;
+   }
+   let volume = volume.clamp(0.0, 100.0).round();
+   let _ = storage::set(PREVIEW_VOLUME_KEY, &format!("{volume}"));
+   VIEW.with_borrow(|view| {
+      if let Some(picker) = view.as_ref().and_then(|view| view.picker.as_ref()) {
+         let _ = picker.volume.update_slider(&volume_slider(volume));
+         set_text(&picker.volume_text, &volume_label(volume), TextStyle::Muted);
+      }
+   });
+   if let Some((id, index)) = PREVIEW.get() {
+      let own = VIEW.with_borrow(|view| {
+         view.as_ref()?.picker.as_ref()?.items.get(index).map(|item| item.volume)
+      });
+      let gain = (own.unwrap_or(1.0).clamp(0.0, 1.0) * volume).clamp(0.0, 100.0);
+      let _ = call("audio", "set", &format!("{{\"id\":{id},\"volume\":{gain}}}"));
+   }
+}
+
+/// Saves one sound from its row's button.
+async fn save_one(index: usize) {
+   let Some(item) = VIEW.with_borrow(|view| {
+      view.as_ref()?.picker.as_ref()?.items.get(index).cloned()
+   }) else {
+      return;
+   };
+   let name = item.name.clone();
+   save_sounds(vec![item], &name).await;
+}
+
 struct SoundboardCloner;
 
 #[sunbird_sdk::plugin(
    settings: Options,
-   grants: [discord_write, http, files],
+   grants: [discord_write, http, files, surfaces],
    description: "Copy soundboard sounds from any server you're in, or Discord's defaults, into servers you manage, making new servers when slots run out. Right-click a server and pick Clone Sounds. Sounds can also be saved to your PC.",
    version: "1.1.0",
    author: "Cindercord",
@@ -1652,7 +1916,16 @@ impl Plugin for SoundboardCloner {
 
    async fn ui_event(tag: u32, event: Event, _place: Place) {
       match (tag, event) {
-         (TAG_ROOT, Event::Dismissed) => VIEW.set(None),
+         (TAG_ROOT, Event::Dismissed) => {
+            stop_preview();
+            VIEW.set(None);
+            AUDIO_LISTENERS.set(Vec::new());
+         },
+         (TAG_VOLUME, Event::Input(value)) => set_preview_volume(&value),
+         (tag, Event::Press) if (TAG_PLAY_BASE..TAG_SAVE_ONE_BASE).contains(&tag) => {
+            toggle_preview((tag - TAG_PLAY_BASE) as usize).await;
+         },
+         (tag, Event::Press) if tag >= TAG_SAVE_ONE_BASE => save_one((tag - TAG_SAVE_ONE_BASE) as usize).await,
          (TAG_SELECT_ALL, Event::Press) => set_all(true),
          (TAG_SELECT_NONE, Event::Press) => set_all(false),
          (TAG_DESTINATION, Event::Input(value)) => with_picker(|picker| picker.destination = Some(value)),
@@ -1677,7 +1950,7 @@ impl Plugin for SoundboardCloner {
             cancel_job();
             refresh();
          },
-         (tag, Event::Toggled(on)) if tag >= TAG_SOUND_BASE => {
+         (tag, Event::Toggled(on)) if (TAG_SOUND_BASE..TAG_PLAY_BASE).contains(&tag) => {
             let index = (tag - TAG_SOUND_BASE) as usize;
             with_picker(|picker| {
                if let Some(selected) = picker.selected.get_mut(index) {
@@ -1687,6 +1960,18 @@ impl Plugin for SoundboardCloner {
             });
          },
          _ => {},
+      }
+   }
+
+   async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
+      if matches!(tag, LISTEN_ENDED | LISTEN_FAILED) {
+         preview_over(&payload);
+      }
+   }
+
+   async fn setting_changed(key: OptionsKey, _options: Options) {
+      if key == OptionsKey::PreviewVolume {
+         storage::delete(PREVIEW_VOLUME_KEY);
       }
    }
 }

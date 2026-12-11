@@ -36,6 +36,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       },
       Err(err) => log::warn!("sound volume: {err}, sounds keep their volume"),
    }
+   // The audio surface's locators need the index too, which only lives
+   // through `prepare`.
+   crate::audio::install(ix);
 }
 
 pub fn ready() -> bool {

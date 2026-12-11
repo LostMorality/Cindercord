@@ -5,7 +5,10 @@ use std::{
 
 use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
-   host::current_user,
+   host::{
+      current_user,
+      defer,
+   },
    json::Value,
    log::{
       Level,
@@ -15,6 +18,11 @@ use sunbird::plugin::{
       Cell,
       Rows,
       sql,
+   },
+   surfaces::{
+      Listener,
+      call,
+      listen,
    },
    types::Place,
    ui::{
@@ -42,9 +50,19 @@ use sunbird::plugin::{
    },
 };
 
+use sunbird_sdk::{
+   ProfileKind,
+   ProfileOp,
+   Surface,
+};
+
 const TAB: u32 = 1;
 const PAGE: u32 = 2;
 const MENU: u32 = 3;
+const PROFILE: u32 = 4;
+const COUNT: u32 = 5;
+const BUTTON: &str = "mutual-groups";
+const COUNTS_KEPT: usize = 256;
 /// Each group's Open button is tagged this plus its index in the list shown.
 const OPEN_BASE: u32 = 1000;
 const GROUP_DM: u64 = 3;
@@ -69,6 +87,10 @@ thread_local! {
    static TAB_HANDLE: RefCell<Option<ProfileTab>> = const { RefCell::new(None) };
    static MENU_ROW: RefCell<Option<Action>> = const { RefCell::new(None) };
    static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
+   /// The `profile` surface's buttons and pressed hooks, where the host has them.
+   static PROFILE_HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+   /// Mutual group counts by user, `None` while one is being counted.
+   static COUNTS: RefCell<HashMap<u64, Option<usize>>> = RefCell::new(HashMap::new());
 }
 
 fn text_cell(rows: &Rows, row: usize, column: usize) -> Option<String> {
@@ -344,16 +366,114 @@ fn open_group(index: usize) {
    }
 }
 
+/// One button of the `profile` surface.
+#[derive(sunbird_sdk::ToJson)]
+struct ProfileButton {
+   id:    String,
+   label: String,
+}
+
+fn payload_user(payload: &Value) -> Option<u64> {
+   payload.get("user")?.text()?.parse().ok()
+}
+
+/// The `buttons` answer for the profile in `payload`: one button titled with
+/// the count, as the original titles its tab. Nothing on your own profile.
+fn profile_buttons(payload: &str) -> Option<String> {
+   let user = payload_user(&Value::parse(payload)?)?;
+   if current_user() == Some(user) {
+      return None;
+   }
+   let count = COUNTS.with_borrow_mut(|counts| {
+      match counts.get(&user) {
+         Some(count) => Some(*count),
+         None => {
+            if counts.len() >= COUNTS_KEPT {
+               counts.clear();
+            }
+            counts.insert(user, None);
+            None
+         },
+      }
+   });
+   if count.is_none() {
+      defer(COUNT, user);
+   }
+   let label = count.flatten().map_or_else(|| "Mutual Groups".to_owned(), count_text);
+   Some(
+      vec![ProfileButton {
+         id: BUTTON.to_owned(),
+         label,
+      }]
+      .to_json(),
+   )
+}
+
+/// Counts `user`'s mutual groups for the profile button, then redraws it.
+async fn count(user: u64) {
+   match mutual_groups(user).await {
+      Ok(groups) => {
+         COUNTS.with_borrow_mut(|counts| counts.insert(user, Some(groups.len())));
+         let _ = call(
+            Surface::Profile.name(),
+            ProfileOp::Refresh.name(),
+            &format!("{{\"user\":\"{user}\"}}"),
+         );
+      },
+      Err(err) => {
+         COUNTS.with_borrow_mut(|counts| counts.remove(&user));
+         write(Level::Warn, &format!("group DMs for {user}: {err}"));
+      },
+   }
+}
+
+/// A press on the profile button: the list on a page, its count refreshed.
+async fn pressed(payload: &str) {
+   let Some(payload) = Value::parse(payload) else { return };
+   let what = payload.get("what").and_then(|what| what.text());
+   let id = payload.get("id").and_then(|id| id.text());
+   if what.as_deref() != Some("button") || id.as_deref() != Some(BUTTON) {
+      return;
+   }
+   let Some(user) = payload_user(&payload) else { return };
+   COUNTS.with_borrow_mut(|counts| counts.remove(&user));
+   if let Err(err) = open_from_menu(user).await {
+      write(Level::Warn, &format!("mutual groups page: {err}"));
+      toast("Couldn't show mutual groups");
+   }
+}
+
+/// Listens for the profile's buttons and their presses. Empty where the host
+/// has no profile surface.
+fn listen_profile() -> Vec<Listener> {
+   let buttons = listen(PROFILE, Surface::Profile.name(), ProfileKind::Buttons.name(), "null");
+   let pressed = listen(PROFILE, Surface::Profile.name(), ProfileKind::Pressed.name(), "null");
+   match (buttons, pressed) {
+      (Ok(buttons), Ok(pressed)) => vec![buttons, pressed],
+      (Err(err), _) | (_, Err(err)) => {
+         write(Level::Info, &format!("no profile buttons, using the tab and menu row: {}", err.name()));
+         Vec::new()
+      },
+   }
+}
+
 struct MutualGroupDms;
 
 #[sunbird_sdk::plugin(
-   grants: [gateway],
+   grants: [gateway, surfaces],
    description: "Shows the group chats you share with someone in a Mutual Groups tab on their profile and in their right-click menu",
-   version: "1.1.0",
+   version: "1.2.0",
    author: "Cindercord",
 )]
 impl Plugin for MutualGroupDms {
    async fn init() -> Result<(), String> {
+      // A "N Mutual Groups" button on profiles, standing in for the original's
+      // profile tab; without the surface, the older tab and a menu row.
+      let hooks = listen_profile();
+      if !hooks.is_empty() {
+         PROFILE_HOOKS.set(hooks);
+         return Ok(());
+      }
       let tab = add_profile_tab(TAB, "Mutual Groups", 0).map_err(|err| err.name().to_owned())?;
       TAB_HANDLE.set(Some(tab));
       let menu = add_menu_action(MENU, MenuTarget::User, &MenuAction {
@@ -383,6 +503,22 @@ impl Plugin for MutualGroupDms {
       if let Err(err) = open_from_menu(id).await {
          write(Level::Warn, &format!("mutual groups page: {err}"));
          toast("Couldn't show mutual groups");
+      }
+   }
+
+   async fn deferred(tag: u32, id: u64) {
+      if tag == COUNT {
+         count(id).await;
+      }
+   }
+
+   fn surface_filter(tag: u32, _area: String, kind: String, payload: String) -> Option<String> {
+      (tag == PROFILE && kind == ProfileKind::Buttons.name()).then(|| profile_buttons(&payload))?
+   }
+
+   async fn surface_event(tag: u32, _area: String, kind: String, payload: String) {
+      if tag == PROFILE && kind == ProfileKind::Pressed.name() {
+         pressed(&payload).await;
       }
    }
 

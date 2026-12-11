@@ -551,6 +551,95 @@ function addTargetMenuPatch(patch: NavContextMenuPatchCallback, target: Target, 
   });
 }
 
+// ---------------------------------------------------------------------------------------------
+// The menus on an image and on a link in a message -> phoenix.surfaces "menus" rows
+
+/** Discord's navIds for the menus the host's `menus` surface has a target for. */
+const SURFACE_NAVS: Record<string, "image" | "link"> = {
+  "image-context": "image",
+  "attachment-link-context": "link",
+};
+
+// Menus Discord's desktop client builds where the host has no hook yet.
+const UNHOOKED_NAVS = new Set(["textarea-context", "expression-picker", "search-results", "user-settings-cog", "dev-context", "stream-context"]);
+
+interface SurfaceRowsPayload {
+  target: string;
+  id?: string;
+  child?: string;
+  context: { message_id?: string; channel_id?: string; url?: string; src?: string; message?: unknown };
+}
+
+/** The props an image or link menu patch gets, from what the host read off the menu. */
+function surfaceProps(navId: string, ctx: SurfaceRowsPayload["context"]): Record<string, unknown> {
+  const url = ctx.src ?? ctx.url;
+  const message = ctx.message && typeof ctx.message === "object" ? fromContext(ctx.message as Phoenix.MessageContext) : undefined;
+  return {
+    navId,
+    target: null,
+    onClose() {},
+    message,
+    channel: message ? channelOf(message.channel_id) : undefined,
+    src: ctx.src,
+    href: url,
+    itemSrc: ctx.src,
+    itemHref: ctx.url ?? ctx.src,
+    attachmentUrl: url,
+  };
+}
+
+/** Registers an image or link menu patch as `menus` surface rows. Returns the remover. */
+function addSurfaceMenuPatch(patch: NavContextMenuPatchCallback, navId: string, pluginName: string): () => void {
+  const surfaces = phoenix.surfaces;
+  const target = SURFACE_NAVS[navId];
+  if (!surfaces) {
+    warnOnce(`the "${navId}" menu needs a newer Phoenix`);
+    return () => {};
+  }
+  const rowsFor = (ctx: SurfaceRowsPayload["context"]) => runPatch(patch, surfaceProps(navId, ctx), pluginName, () => []);
+  const removers: Array<() => void> = [];
+  try {
+    removers.push(
+      surfaces.on(
+        "menus",
+        "rows",
+        (payload: SurfaceRowsPayload) =>
+          rowsFor(payload.context ?? {})
+            .filter((r) => r.action || r.sub.length)
+            .map((r) => ({
+              id: r.key,
+              label: r.label,
+              danger: r.danger || undefined,
+              children: r.sub.length ? r.sub.map((c) => ({ id: c.key, label: c.label })) : undefined,
+            })),
+        { target },
+      ),
+    );
+    removers.push(
+      surfaces.on(
+        "menus",
+        "pressed",
+        (payload: SurfaceRowsPayload) => {
+          const path = payload.child ? [payload.id ?? "", payload.child] : [payload.id ?? ""];
+          press(findRow(rowsFor(payload.context ?? {}), path), pluginName, `That option is not available for this ${target}`);
+        },
+        { target },
+      ),
+    );
+  } catch (e) {
+    warnOnce(`the "${navId}" menu is not available in this Discord build`, e);
+  }
+  return () => {
+    for (const r of removers.splice(0)) {
+      try {
+        r();
+      } catch { /* already gone */ }
+    }
+  };
+}
+
+const surfaceLive = new Map<NavContextMenuPatchCallback, Map<string, () => void>>();
+
 // addContextMenuPatch keeps Equicord's registry; "message" patches become message rows, and the
 // navIds in NAV_TARGETS rows of the menu they map to. One patch registered for several navIds of
 // one menu (user-context and user-profile-actions, channel-context and gdm-context) is one set of
@@ -636,6 +725,10 @@ export function addContextMenuPatch(navId: string | string[], patch: NavContextM
       } catch (e) {
         phoenix.log.error(`[${ownerName}] message menu patch failed to register:`, String(e));
       }
+    } else if (SURFACE_NAVS[id]) {
+      let byNav = surfaceLive.get(patch);
+      if (!byNav) surfaceLive.set(patch, (byNav = new Map()));
+      byNav.set(id, addSurfaceMenuPatch(patch, id, ownerName));
     } else if (target) {
       let byTarget = targetGroups.get(patch);
       if (!byTarget) targetGroups.set(patch, (byTarget = new Map()));
@@ -643,8 +736,10 @@ export function addContextMenuPatch(navId: string | string[], patch: NavContextM
       if (!g) byTarget.set(target, (g = { navIds: new Set(), owner: ownerName }));
       g.navIds.add(id);
       touched.add(target);
+    } else if (UNHOOKED_NAVS.has(id)) {
+      warnOnce(`the "${id}" menu is not hooked on desktop yet; its rows are not shown`);
     } else {
-      warnOnce(`the "${id}" menu has no Phoenix equivalent; only the message, person, channel and server menus are`);
+      warnOnce(`the "${id}" menu has no Phoenix equivalent; only the message, image, link, person, channel and server menus are`);
     }
   }
   for (const target of touched) queueSync(patch, target);
@@ -677,6 +772,11 @@ export function removeContextMenuPatch(navId: string | string[], patch: NavConte
     if (id === "message") {
       live.get(patch)?.();
       live.delete(patch);
+    } else if (SURFACE_NAVS[id]) {
+      const byNav = surfaceLive.get(patch);
+      byNav?.get(id)?.();
+      byNav?.delete(id);
+      if (byNav && !byNav.size) surfaceLive.delete(patch);
     } else if (target) {
       const g = targetGroups.get(patch)?.get(target);
       if (g?.navIds.delete(id)) touched.add(target);

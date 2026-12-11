@@ -56,6 +56,7 @@ enum Grant {
    Apps,
    Plugins,
    GatewaySend,
+   Surfaces,
 }
 
 impl Grant {
@@ -72,11 +73,12 @@ impl Grant {
          "apps" => Ok(Self::Apps),
          "plugins" => Ok(Self::Plugins),
          "gateway_send" => Ok(Self::GatewaySend),
+         "surfaces" => Ok(Self::Surfaces),
          _ => {
             Err(syn::Error::new(
                ident.span(),
                "not a grant: gateway, rewrite, discord_read, discord_write, http, messages, \
-                native, files, apps, plugins, gateway_send",
+                native, files, apps, plugins, gateway_send, surfaces",
             ))
          },
       }
@@ -95,6 +97,7 @@ impl Grant {
          Self::Apps => "with-apps",
          Self::Plugins => "with-plugins",
          Self::GatewaySend => "with-gateway-send",
+         Self::Surfaces => "with-surfaces",
       }
    }
 }
@@ -253,6 +256,7 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
    let write = has(|grant| matches!(grant, Grant::DiscordWrite));
    let messages = has(|grant| matches!(grant, Grant::Messages));
    let gateway_send = has(|grant| matches!(grant, Grant::GatewaySend));
+   let surfaces = has(|grant| matches!(grant, Grant::Surfaces));
 
    let handlers = quote!(exports::sunbird::plugin);
    let imports = quote!(sunbird::plugin);
@@ -875,6 +879,40 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
                      return #handlers::gateway_send_handler::FrameVerdict::Keep;
                   };
                   <#ty as Plugin>::gateway_frame(tag, op, data)
+               }
+            }
+         },
+      },
+      Handler {
+         export:  "surfaces-handler",
+         grant:   Some(("surfaces", surfaces)),
+         methods: &["surface_filter", "surface_event"],
+         items:   quote! {
+            /// A filter event from a `surfaces::listen` listener: JSON to use in
+            /// place of the host's default, or `None` to keep it.
+            fn surface_filter(
+               _tag: Tag,
+               _area: String,
+               _kind: String,
+               _payload: String,
+            ) -> Option<String> {
+               None
+            }
+
+            /// An event from a `surfaces::listen` listener, `payload` as JSON.
+            async fn surface_event(_tag: Tag, _area: String, _kind: String, _payload: String) {}
+         },
+         forward: quote! {
+            impl #handlers::surfaces_handler::Guest for SunbirdExports {
+               fn filter(tag: u32, area: String, kind: String, payload: String) -> Option<String> {
+                  <#ty as Plugin>::surface_filter(Tag::try_from(tag).ok()?, area, kind, payload)
+               }
+
+               async fn on_event(tag: u32, area: String, kind: String, payload: String) {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return;
+                  };
+                  <#ty as Plugin>::surface_event(tag, area, kind, payload).await;
                }
             }
          },

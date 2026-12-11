@@ -294,6 +294,26 @@ fn expand_status_and_feedback(vars: &BTreeMap<String, String>, tokens: &mut BTre
    put(tokens, pick(vars, &["--focus-color", "--focus-primary"]), &["border-focus"]);
 }
 
+/// `ClearVision`'s channel list colours (`--channel-*`), which its `main.css`
+/// paints on channel and DM rows. Only values that resolve to a colour count:
+/// its defaults name Discord's own web variables, which leave the native
+/// colours as they are. The native client has no separate unread channel
+/// colour, so `--channel-unread` and `--channel-unread-hover` are not mapped.
+fn expand_channels(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String, Color>) {
+   put(tokens, pick(vars, &["--channel-normal"]), &["channels-default", "channel-icon"]);
+   put(tokens, pick(vars, &["--channel-muted"]), &["redesign-channel-name-muted-text"]);
+   put(tokens, pick(vars, &["--channel-hover"]), &[
+      "interactive-text-hover",
+      "interactive-icon-hover",
+   ]);
+   put(tokens, pick(vars, &["--channel-selected"]), &[
+      "interactive-text-active",
+      "interactive-icon-active",
+      "redesign-channel-name-text",
+   ]);
+   put(tokens, pick(vars, &["--channel-selected-bg"]), &["interactive-background-selected"]);
+}
+
 /// Discord web variable names `BetterDiscord` and Vencord themes set that the
 /// native client names differently, onto its Mana tokens.
 fn expand_discord_vars(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String, Color>) {
@@ -607,6 +627,7 @@ pub fn build_token_map(
       expand_accent(resolved_vars, &mut tokens);
       expand_text_and_borders(resolved_vars, mode, &mut tokens);
    }
+   expand_channels(resolved_vars, &mut tokens);
    expand_status_and_feedback(resolved_vars, &mut tokens);
    expand_discord_vars(resolved_vars, &mut tokens);
 
@@ -797,5 +818,34 @@ mod tests {
       assert_eq!(t["channels-default"], hex("#8e9297"));
       assert_eq!(t["text-link"], hex("#00b0f4"));
       assert_eq!(t["icon-link"], hex("#00b0f4"));
+   }
+
+   #[test]
+   fn channel_list_colours_reach_native_rows() {
+      let spec = ThemeSpec::parse_css(
+         ":root { --main-color: #2780e6; --channel-normal: #8a8a90; --channel-muted: #55555a; \
+          --channel-hover: #e0e0e4; --channel-selected: #ffffff; \
+          --channel-selected-bg: var(--main-color); --channel-unread: var(--main-color); }",
+      );
+      let t = spec.resolve(ThemeMode::Dark).tokens;
+      assert_eq!(t["channels-default"], hex("#8a8a90"));
+      assert_eq!(t["channel-icon"], hex("#8a8a90"));
+      assert_eq!(t["redesign-channel-name-muted-text"], hex("#55555a"));
+      assert_eq!(t["interactive-text-hover"], hex("#e0e0e4"));
+      assert_eq!(t["interactive-text-active"], hex("#ffffff"));
+      assert_eq!(t["redesign-channel-name-text"], hex("#ffffff"));
+      assert_eq!(t["interactive-background-selected"], hex("#2780e6"));
+   }
+
+   #[test]
+   fn channel_vars_naming_discord_vars_leave_native_colours() {
+      let spec = ThemeSpec::parse_css(
+         ":root { --channel-normal: var(--interactive-text-default); \
+          --channel-muted: var(--interactive-muted); --channel-selected-bg: rgba(214, 51, 74, 0.14); }",
+      );
+      let t = spec.resolve(ThemeMode::Dark).tokens;
+      assert!(!t.contains_key("channels-default"));
+      assert!(!t.contains_key("redesign-channel-name-muted-text"));
+      assert_eq!(t["interactive-background-selected"], hex("rgba(214, 51, 74, 0.14)"));
    }
 }

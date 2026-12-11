@@ -1079,6 +1079,8 @@ declare namespace Phoenix {
     readonly spotify?: Spotify;
     /// Discord's fonts swapped for installed ones on Desktop Phoenix.
     readonly fonts?: Fonts;
+    /// The round 2 wave 2 host surfaces on Desktop Phoenix (`wit/surfaces.wit`).
+    readonly surfaces?: Surfaces;
     /// Marks the plugin failed with `message` (one line, shown on its page and in the debug
     /// shell's plugin list) until it next loads, whether called during the load or later (an
     /// async start that rejected). The plugin undoes its own setup; turning it off runs its
@@ -1108,6 +1110,34 @@ declare namespace Phoenix {
     /// `main` replaces gg sans and ABC Ginto, `mono` replaces gg sans mono (code blocks).
     set(fonts: { main?: string; mono?: string }): void;
     clear(): void;
+  }
+
+  /// An area of host operations and events: `composer`, `profile`, `menus`, `backdrop`,
+  /// `presence`, `plugin-store`, `audio` or `settings-pages`. `presence` and `plugin-store`
+  /// need `hooks`. Arguments, answers and payloads are plain JSON values.
+  type SurfaceArea =
+    | "composer"
+    | "profile"
+    | "menus"
+    | "backdrop"
+    | "presence"
+    | "plugin-store"
+    | "audio"
+    | "settings-pages";
+
+  interface Surfaces {
+    /// Runs `op` of `area`. Throws `"<area> <op>: <reason>"` when refused, the reason one of
+    /// `not-on-this-platform`, `not-found-in-this-build`, `refused`, `failed` or `invalid`.
+    call(area: SurfaceArea, op: string, args?: unknown): unknown;
+    /// Listens for `kind` events of `area`. For a filter kind, what `handler` returns (anything
+    /// but `undefined`) replaces the host's default. Throws like `call` when the kind isn't
+    /// hooked. Unloading the plugin removes it too.
+    on(
+      area: SurfaceArea,
+      kind: string,
+      handler: (payload: any) => unknown,
+      options?: unknown,
+    ): () => void;
   }
 
   interface InstalledTheme {

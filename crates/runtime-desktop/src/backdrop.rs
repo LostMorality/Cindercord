@@ -6,35 +6,166 @@
 //! `mana_theme` show the surfaces opaque until a native library says it
 //! draws, and [`check`] tells the user once why none does.
 //!
-//! A theme that asks for a wallpaper picture (`--background-image`) gets its
-//! surfaces laid opaque over Discord's own background, since nothing in the
-//! native client draws one; [`check`] says so once.
+//! A theme that asks for a wallpaper picture (`--background-image`) gets it
+//! painted under GPUI's quads by [`wallpaper`] and [`d3d`], the way
+//! `ClearVision` paints `body` on Electron; until it has been painted once,
+//! its surfaces stay opaque, and [`check`] says why if it can't be. A plugin
+//! can show its own picture or a window material (Mica, acrylic) through the
+//! `backdrop` surface in [`surface`].
 
 use std::{
    collections::BTreeSet,
    sync::{
       Mutex,
       PoisonError,
+      atomic::{
+         AtomicU32,
+         Ordering,
+      },
    },
 };
 
-use phoenix_runtime::native::{
-   self,
-   Backdrop,
+use phoenix_runtime::{
+   Surface,
+   native::{
+      self,
+      Backdrop,
+   },
 };
+use phoenix_themes::Wallpaper;
 
 use crate::notices;
+
+mod d3d;
+pub mod material;
+pub mod surface;
+pub mod wallpaper;
 
 /// The plugin that draws theme background shaders.
 const SHADER_PLUGIN: &str = "shader-background";
 
 /// Why no shader draws, each shown once a run.
 static SHOWN: Mutex<BTreeSet<Reason>> = Mutex::new(BTreeSet::new());
+/// The name of the theme showing, once one was seen: `Some(None)` for none.
+static THEME: Mutex<Option<Option<String>>> = Mutex::new(None);
+/// Renderer draws since the frame pump was last asked to keep running for an
+/// animated wallpaper.
+static ANIMATED_DRAWS: AtomicU32 = AtomicU32::new(0);
+/// Draws between those asks, so a native library turning the pump off doesn't
+/// freeze the picture for long.
+const ANIMATE_EVERY: u32 = 120;
 
 /// Whether a native library draws behind the window, so translucent
 /// surfaces have something opaque under them.
 pub fn drawn() -> bool {
    native::backdrop() == Backdrop::Drawn
+}
+
+/// Whether something Cindercord draws itself shows under the surfaces: a
+/// wallpaper picture painted at least once, or a window material.
+pub fn painted() -> bool {
+   wallpaper::drawn() || material::active()
+}
+
+/// Whether a plugin asked for a window material.
+pub fn material_set() -> bool {
+   material::wanted() != material::Material::None
+}
+
+/// The theme showing is `name` (`None` for none) and wants `picture` behind
+/// the window. Called under `mana_theme`'s lock on every apply, so it only
+/// stores and hands work to other threads.
+pub fn themed(name: Option<&str>, picture: Option<&Wallpaper>) {
+   wallpaper::themed(picture);
+   material::reapply_soon();
+   let mut theme = THEME.lock().unwrap_or_else(PoisonError::into_inner);
+   let now = name.map(str::to_owned);
+   if theme.as_ref() == Some(&now) {
+      return;
+   }
+   let first = theme.is_none();
+   *theme = Some(now.clone());
+   drop(theme);
+   if first && now.is_none() {
+      return;
+   }
+   let payload = serde_json::json!({ "theme": now }).to_string();
+   // Listeners run plugin code, which never runs under a theme lock.
+   if let Err(err) = std::thread::Builder::new()
+      .name("sunbird-backdrop-theme".to_owned())
+      .spawn(move || crate::surfaces::emit(Surface::Backdrop, "theme-changed", &payload))
+   {
+      log::warn!("backdrop: {err}");
+   }
+}
+
+/// The name of the theme showing, if any.
+pub fn theme_name() -> Option<String> {
+   THEME
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone()
+      .flatten()
+}
+
+/// The outermost renderer draw `serial` of this thread ended.
+pub fn draw_ended(serial: u64) {
+   wallpaper::draw_ended(d3d::cleared_in(serial));
+   if wallpaper::shown().is_some_and(|shown| shown.picture.animated()) {
+      if ANIMATED_DRAWS.fetch_add(1, Ordering::Relaxed) % ANIMATE_EVERY == 0 {
+         crate::frames::set_animating_by(crate::frames::Animator::Backdrop, true);
+      }
+      crate::frames::present_again(true);
+   }
+}
+
+/// Keeps window frames coming while an animated picture shows, or lets them
+/// stop. Frames are left running while a native library draws, which may
+/// animate too.
+fn animate(on: bool) {
+   if on {
+      ANIMATED_DRAWS.store(1, Ordering::Relaxed);
+      if !crate::frames::set_animating_by(crate::frames::Animator::Backdrop, true) {
+         log::info!("backdrop: window frames can't be kept running, the picture moves on redraws");
+      }
+   } else if !drawn() {
+      crate::frames::set_animating_by(crate::frames::Animator::Backdrop, false);
+   }
+}
+
+/// What changed under the surfaces, told on a thread of its own so callers
+/// holding a theme, wallpaper or Direct3D lock never wait on `mana_theme`.
+fn notify() {
+   if cfg!(test) {
+      return;
+   }
+   if let Err(err) = std::thread::Builder::new()
+      .name("sunbird-backdrop-changed".to_owned())
+      .spawn(changed)
+   {
+      log::warn!("backdrop: {err}");
+   }
+}
+
+/// The main screen's size in pixels and its display scale, which a CSS
+/// `blur()` radius is measured against.
+#[cfg(windows)]
+fn screen() -> (u32, u32, f32) {
+   #[link(name = "user32")]
+   unsafe extern "system" {
+      fn GetSystemMetrics(index: i32) -> i32;
+      fn GetDpiForSystem() -> u32;
+   }
+   // SAFETY: plain queries without arguments to check.
+   let (w, h, dpi) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1), GetDpiForSystem()) };
+   let side = |value: i32, fallback: u32| u32::try_from(value).ok().filter(|v| *v > 0).unwrap_or(fallback);
+   let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+   (side(w, 1920), side(h, 1080), scale)
+}
+
+#[cfg(not(windows))]
+const fn screen() -> (u32, u32, f32) {
+   (1920, 1080, 1.0)
 }
 
 /// After a native library said whether it draws, or the user answered its
@@ -65,24 +196,24 @@ enum Reason {
    Failed(String),
    /// Its library stopped drawing, with the reason it gave.
    Stopped(String),
-   /// The theme asks for a wallpaper picture, which nothing draws.
-   Wallpaper,
+   /// The theme's wallpaper picture can't be shown, with why.
+   Wallpaper(String),
 }
 
 impl Reason {
    const fn title(&self) -> &'static str {
       match self {
-         Self::Wallpaper => "Theme background picture isn't drawn",
+         Self::Wallpaper(_) => "Theme background picture isn't drawn",
          _ => "Theme shader isn't drawing",
       }
    }
 
    fn body(&self) -> String {
-      if *self == Self::Wallpaper {
-         return "This theme sets a background picture, which Discord's desktop app can't show \
-                 behind its window yet. The theme shows its surfaces solid over Discord's own \
-                 background instead."
-            .to_owned();
+      if let Self::Wallpaper(why) = self {
+         return format!(
+            "The background picture can't be shown: {why}. The theme shows its surfaces solid \
+             over Discord's own background instead."
+         );
       }
       let why = match self {
          Self::PluginOff => {
@@ -95,7 +226,7 @@ impl Reason {
          },
          Self::Failed(err) => format!("shader-background didn't start: {err}"),
          Self::Stopped(reason) => format!("The background shader stopped drawing. {reason}"),
-         Self::Wallpaper => String::new(),
+         Self::Wallpaper(_) => String::new(),
       };
       format!("{why} Until it draws, the theme shows its surfaces opaque.")
    }
@@ -105,7 +236,7 @@ impl Reason {
 /// reason is known. `None` while one draws or is still starting.
 fn reason() -> Option<Reason> {
    if !crate::mana_theme::background_shader() {
-      return crate::mana_theme::wants_wallpaper().then_some(Reason::Wallpaper);
+      return wallpaper::failure().map(Reason::Wallpaper);
    }
    if drawn() {
       return None;

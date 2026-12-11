@@ -1,0 +1,1426 @@
+//! Paints the wallpaper into Discord's window right after GPUI clears it.
+//!
+//! GPUI's renderer draw (hooked in `gpui_theme::radius`) clears the window's
+//! render target first, through `ID3D11DeviceContext::ClearRenderTargetView`
+//! for a full frame or `ID3D11DeviceContext1::ClearView` with the damaged
+//! rectangles, and then draws its quads (vtable offsets `0x190` and `0x420`
+//! called at `0x14ea98bfc` and `0x14ea989d2` from the draw at
+//! `0x14ea985b0`, build 2.0.100825). Direct3D 11 builds each device's context
+//! vtable on the heap and rewrites its entries when multithread protection
+//! changes, so the vtables can't be patched; instead every `d3d11.dll`
+//! function those two entries point at, read from throwaway devices of every
+//! flavour and protection, is hooked at its entry. The first clear inside
+//! each outermost renderer draw is then followed by one full-screen triangle
+//! sampling the picture, under everything GPUI then draws.
+//!
+//! The triangle runs in a device context state of its own
+//! (`SwapDeviceContextState`), so none of GPUI's bindings are touched.
+
+#[cfg(all(windows, x86_desktop))]
+pub use imp::{
+   cleared_in,
+   install,
+};
+
+/// Whether a hooked clear ran in renderer draw `serial` on this thread.
+#[cfg(not(all(windows, x86_desktop)))]
+pub const fn cleared_in(_serial: u64) -> bool {
+   false
+}
+
+/// Hooks the clears the wallpaper is painted after.
+#[cfg(not(all(windows, x86_desktop)))]
+pub fn install() -> Result<(), String> {
+   Err("wallpaper pictures are drawn on Windows only so far".to_owned())
+}
+
+#[cfg(all(windows, x86_desktop))]
+mod imp {
+   use std::{
+      cell::Cell,
+      ffi::{
+         CStr,
+         c_void,
+      },
+      panic::AssertUnwindSafe,
+      ptr::{
+         NonNull,
+         null,
+         null_mut,
+      },
+      sync::{
+         Mutex,
+         OnceLock,
+         PoisonError,
+         atomic::{
+            AtomicPtr,
+            Ordering,
+         },
+      },
+   };
+
+   use phoenix_hook::Inline;
+
+   use phoenix_themes::WallpaperSize;
+
+   use crate::backdrop::wallpaper::{
+      self,
+      Shown,
+   };
+
+   type Ptr = *mut c_void;
+
+   #[repr(C)]
+   #[derive(Clone, Copy)]
+   struct Guid(u32, u16, u16, [u8; 8]);
+
+   const IID_DEVICE: Guid = Guid(0xdb6f_6ddb, 0xac77, 0x4e88, [
+      0x82, 0x53, 0x81, 0x9d, 0xf9, 0xbb, 0xf1, 0x40,
+   ]);
+   const IID_DEVICE1: Guid = Guid(0xa04b_fb29, 0x08ef, 0x43d6, [
+      0xa4, 0x9c, 0xa9, 0xbd, 0xbd, 0xcb, 0xe6, 0x86,
+   ]);
+   const IID_CONTEXT1: Guid = Guid(0xbb2c_6faa, 0xb5fb, 0x4082, [
+      0x8e, 0x6b, 0x38, 0x8b, 0x8c, 0xfa, 0x90, 0xe1,
+   ]);
+   const IID_MULTITHREAD: Guid = Guid(0x9b7e_4e00, 0x342c, 0x4106, [
+      0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0,
+   ]);
+   const IID_RTV: Guid = Guid(0xdfdb_a067, 0x0b8d, 0x4865, [
+      0x87, 0x5b, 0xd7, 0xb4, 0x51, 0x6c, 0xc1, 0x64,
+   ]);
+   const IID_TEXTURE2D: Guid = Guid(0x6f15_aaf2, 0xd208, 0x4e89, [
+      0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c,
+   ]);
+
+   // IUnknown, ID3D11DeviceChild, ID3D11View and resources.
+   const QUERY_INTERFACE: usize = 0;
+   const RELEASE: usize = 2;
+   const GET_DEVICE: usize = 3;
+   const VIEW_GET_RESOURCE: usize = 7;
+   const RTV_GET_DESC: usize = 8;
+   const TEXTURE2D_GET_DESC: usize = 10;
+   // ID3D11Device, ID3D11Device1.
+   const CREATE_BUFFER: usize = 3;
+   const CREATE_TEXTURE2D: usize = 5;
+   const CREATE_SRV: usize = 7;
+   const CREATE_VERTEX_SHADER: usize = 12;
+   const CREATE_PIXEL_SHADER: usize = 15;
+   const CREATE_BLEND_STATE: usize = 20;
+   const CREATE_RASTERIZER_STATE: usize = 22;
+   const CREATE_SAMPLER_STATE: usize = 23;
+   const GET_FEATURE_LEVEL: usize = 37;
+   const GET_CREATION_FLAGS: usize = 38;
+   const CREATE_DEVICE_CONTEXT_STATE: usize = 47;
+   // ID3D11DeviceContext, ID3D11DeviceContext1.
+   const VS_SET_CONSTANT_BUFFERS: usize = 7;
+   const PS_SET_SHADER_RESOURCES: usize = 8;
+   const PS_SET_SHADER: usize = 9;
+   const PS_SET_SAMPLERS: usize = 10;
+   const VS_SET_SHADER: usize = 11;
+   const DRAW: usize = 13;
+   const PS_SET_CONSTANT_BUFFERS: usize = 16;
+   const IA_SET_PRIMITIVE_TOPOLOGY: usize = 24;
+   const OM_SET_RENDER_TARGETS: usize = 33;
+   const OM_SET_BLEND_STATE: usize = 35;
+   const RS_SET_STATE: usize = 43;
+   const RS_SET_VIEWPORTS: usize = 44;
+   const RS_SET_SCISSOR_RECTS: usize = 45;
+   const UPDATE_SUBRESOURCE: usize = 48;
+   const CLEAR_RENDER_TARGET_VIEW: usize = 50;
+   const SWAP_DEVICE_CONTEXT_STATE: usize = 131;
+   const CLEAR_VIEW: usize = 132;
+   // ID3DBlob.
+   const BLOB_POINTER: usize = 3;
+   const BLOB_SIZE: usize = 4;
+   // ID3D11Multithread.
+   const SET_MULTITHREAD_PROTECTED: usize = 5;
+   const GET_MULTITHREAD_PROTECTED: usize = 6;
+
+   const SDK_VERSION: u32 = 7;
+   const DRIVER_HARDWARE: u32 = 1;
+   const DRIVER_WARP: u32 = 5;
+   const CREATE_SINGLETHREADED: u32 = 0x1;
+   const CREATE_BGRA_SUPPORT: u32 = 0x20;
+   const FEATURE_LEVEL_10_0: u32 = 0xa000;
+   const FORMAT_RGBA8_TYPELESS: u32 = 27;
+   const FORMAT_RGBA8_UNORM: u32 = 28;
+   const FORMAT_RGBA8_UNORM_SRGB: u32 = 29;
+   const SRGB_FORMATS: [u32; 3] = [FORMAT_RGBA8_UNORM_SRGB, 91, 93];
+   const BIND_SHADER_RESOURCE: u32 = 0x8;
+   const BIND_CONSTANT_BUFFER: u32 = 0x4;
+   const SRV_DIMENSION_TEXTURE2D: u32 = 4;
+   const TOPOLOGY_TRIANGLE_LIST: u32 = 4;
+   const BLEND_ONE: u32 = 2;
+   const BLEND_INV_SRC_ALPHA: u32 = 6;
+   const BLEND_OP_ADD: u32 = 1;
+   const FILTER_LINEAR: u32 = 0x15;
+   const ADDRESS_CLAMP: u32 = 3;
+   const COMPARISON_NEVER: u32 = 1;
+   const FILL_SOLID: u32 = 3;
+   const CULL_NONE: u32 = 1;
+   /// Damaged rectangles painted one by one; more paint the whole target.
+   const MAX_RECTS: usize = 64;
+   /// Distinct `d3d11.dll` functions hooked per method.
+   const MAX_VARIANTS: usize = 6;
+
+   const SHADER: &str = r"
+cbuffer Wallpaper : register(b0) { float4 map; float4 tint; };
+Texture2D picture : register(t0);
+SamplerState linear_clamp : register(s0);
+struct Pixel { float4 position : SV_Position; float2 uv : TEXCOORD0; };
+Pixel vs_main(uint id : SV_VertexID) {
+   float2 corner = float2((id << 1) & 2, id & 2);
+   Pixel pixel;
+   pixel.position = float4(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
+   pixel.uv = corner * map.xy + map.zw;
+   return pixel;
+}
+float4 ps_main(Pixel pixel) : SV_Target {
+   if (any(pixel.uv < 0.0) || any(pixel.uv > 1.0)) return float4(0.0, 0.0, 0.0, 0.0);
+   return picture.SampleLevel(linear_clamp, pixel.uv, 0.0) * tint.x;
+}
+";
+
+   #[repr(C)]
+   #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+   pub struct Rect {
+      pub left:   i32,
+      pub top:    i32,
+      pub right:  i32,
+      pub bottom: i32,
+   }
+
+   #[repr(C)]
+   #[derive(Default)]
+   struct Texture2dDesc {
+      width:           u32,
+      height:          u32,
+      mip_levels:      u32,
+      array_size:      u32,
+      format:          u32,
+      sample_count:    u32,
+      sample_quality:  u32,
+      usage:           u32,
+      bind_flags:      u32,
+      cpu_access:      u32,
+      misc_flags:      u32,
+   }
+
+   #[repr(C)]
+   #[derive(Default)]
+   struct ViewDesc {
+      format:    u32,
+      dimension: u32,
+      detail:    [u32; 4],
+   }
+
+   #[repr(C)]
+   struct SubresourceData {
+      bytes:       *const c_void,
+      pitch:       u32,
+      slice_pitch: u32,
+   }
+
+   #[repr(C)]
+   struct BufferDesc {
+      byte_width:   u32,
+      usage:        u32,
+      bind_flags:   u32,
+      cpu_access:   u32,
+      misc_flags:   u32,
+      struct_bytes: u32,
+   }
+
+   #[repr(C)]
+   #[derive(Clone, Copy)]
+   struct TargetBlend {
+      enable:          i32,
+      src:             u32,
+      dest:            u32,
+      op:              u32,
+      src_alpha:       u32,
+      dest_alpha:      u32,
+      op_alpha:        u32,
+      write_mask:      u8,
+   }
+
+   #[repr(C)]
+   struct BlendDesc {
+      alpha_to_coverage: i32,
+      independent:       i32,
+      targets:           [TargetBlend; 8],
+   }
+
+   #[repr(C)]
+   struct SamplerDesc {
+      filter:     u32,
+      address:    [u32; 3],
+      lod_bias:   f32,
+      anisotropy: u32,
+      comparison: u32,
+      border:     [f32; 4],
+      min_lod:    f32,
+      max_lod:    f32,
+   }
+
+   #[repr(C)]
+   struct RasterizerDesc {
+      fill:              u32,
+      cull:              u32,
+      front_ccw:         i32,
+      depth_bias:        i32,
+      depth_bias_clamp:  f32,
+      slope_bias:        f32,
+      depth_clip:        i32,
+      scissor:           i32,
+      multisample:       i32,
+      antialiased_lines: i32,
+   }
+
+   #[repr(C)]
+   struct Viewport {
+      x:         f32,
+      y:         f32,
+      width:     f32,
+      height:    f32,
+      min_depth: f32,
+      max_depth: f32,
+   }
+
+   /// The shader's constant buffer.
+   #[repr(C)]
+   #[derive(Clone, Copy, Debug, PartialEq)]
+   struct Constants {
+      /// `uv = corner * map.xy + map.zw` over the full-screen triangle.
+      map:  [f32; 4],
+      /// `x` is the opacity.
+      tint: [f32; 4],
+   }
+
+   #[link(name = "kernel32")]
+   unsafe extern "system" {
+      fn LoadLibraryW(name: *const u16) -> *mut c_void;
+      fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+   }
+
+   type CreateDevice = unsafe extern "system" fn(
+      Ptr,
+      u32,
+      Ptr,
+      u32,
+      *const u32,
+      u32,
+      u32,
+      *mut Ptr,
+      *mut u32,
+      *mut Ptr,
+   ) -> i32;
+   type Compile = unsafe extern "system" fn(
+      *const c_void,
+      usize,
+      *const u8,
+      *const c_void,
+      Ptr,
+      *const u8,
+      *const u8,
+      u32,
+      u32,
+      *mut Ptr,
+      *mut Ptr,
+   ) -> i32;
+   type ClearRtv = unsafe extern "system" fn(Ptr, Ptr, *const [f32; 4]);
+   type ClearView = unsafe extern "system" fn(Ptr, Ptr, *const [f32; 4], *const Rect, u32);
+
+   /// Reads COM method `index` of `obj` as a function of the given shape and
+   /// calls it with `obj` first.
+   macro_rules! com {
+      ($obj:expr, $index:expr, ($($ty:ty),*) $(-> $ret:ty)?, $($arg:expr),* $(,)?) => {{
+         let obj: Ptr = $obj;
+         let function: unsafe extern "system" fn(Ptr $(, $ty)*) $(-> $ret)? =
+            std::mem::transmute::<*const c_void, _>(method(obj, $index));
+         function(obj $(, $arg)*)
+      }};
+   }
+
+   /// Entry `index` of `obj`'s vtable.
+   ///
+   /// # Safety
+   ///
+   /// `obj` is a live COM object with at least `index + 1` methods.
+   unsafe fn method(obj: Ptr, index: usize) -> *const c_void {
+      // SAFETY: forwarded from the caller.
+      unsafe { *(*obj.cast::<*const *const c_void>()).add(index) }
+   }
+
+   /// An owned COM reference, released when dropped.
+   struct Com(Ptr);
+
+   // SAFETY: Direct3D 11 objects are free-threaded; only the immediate
+   // context isn't, and it is used on the thread that drew with it.
+   unsafe impl Send for Com {}
+
+   impl Com {
+      fn new(ptr: Ptr) -> Option<Self> {
+         if ptr.is_null() { None } else { Some(Self(ptr)) }
+      }
+
+      const fn get(&self) -> Ptr {
+         self.0
+      }
+
+      /// `QueryInterface` for `iid`.
+      fn query(&self, iid: &Guid) -> Option<Self> {
+         let mut out = null_mut();
+         // SAFETY: a live COM object; IUnknown's first method.
+         let hr = unsafe {
+            com!(self.0, QUERY_INTERFACE, (*const Guid, *mut Ptr) -> i32, iid, &raw mut out)
+         };
+         if hr < 0 { None } else { Self::new(out) }
+      }
+   }
+
+   impl Drop for Com {
+      fn drop(&mut self) {
+         // SAFETY: this holds one reference.
+         unsafe { com!(self.0, RELEASE, () -> u32,) };
+      }
+   }
+
+   fn wide(text: &str) -> Vec<u16> {
+      text.encode_utf16().chain(std::iter::once(0)).collect()
+   }
+
+   /// Export `name` of system DLL `dll`, loading it when needed.
+   fn export(dll: &str, name: &CStr) -> Result<*mut c_void, String> {
+      let file = wide(dll);
+      // SAFETY: a NUL-terminated name of a DLL Windows ships.
+      let module = unsafe { LoadLibraryW(file.as_ptr()) };
+      if module.is_null() {
+         return Err(format!("{dll} didn't load"));
+      }
+      // SAFETY: a loaded module and a NUL-terminated name.
+      let found = unsafe { GetProcAddress(module, name.as_ptr().cast()) };
+      if found.is_null() {
+         return Err(format!("{dll} has no {}", name.to_string_lossy()));
+      }
+      Ok(found)
+   }
+
+   static INSTALLED: OnceLock<Result<(), String>> = OnceLock::new();
+   static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
+   static BYTECODE: OnceLock<Result<(Vec<u8>, Vec<u8>), String>> = OnceLock::new();
+
+   thread_local! {
+      /// The renderer draw this thread last painted after a clear in.
+      static CLEARED: Cell<u64> = const { Cell::new(0) };
+      /// A renderer draw serial for tests, which run no renderer.
+      #[cfg(test)]
+      static TEST_DRAW: Cell<Option<u64>> = const { Cell::new(None) };
+   }
+
+   fn draw_serial() -> Option<u64> {
+      #[cfg(test)]
+      if let Some(serial) = TEST_DRAW.get() {
+         return Some(serial);
+      }
+      crate::gpui_theme::renderer_draw()
+   }
+
+   /// Whether a hooked clear ran in renderer draw `serial` on this thread.
+   pub fn cleared_in(serial: u64) -> bool {
+      CLEARED.get() == serial
+   }
+
+   /// One detour per hooked function, each calling the original sunhook
+   /// stored in its own slot.
+   macro_rules! detours {
+      ($($rtv:ident, $view:ident, $index:literal;)*) => {
+         const NO_ENTRY: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+         static RTV_ORIGINALS: [AtomicPtr<c_void>; MAX_VARIANTS] = [NO_ENTRY; MAX_VARIANTS];
+         static VIEW_ORIGINALS: [AtomicPtr<c_void>; MAX_VARIANTS] = [NO_ENTRY; MAX_VARIANTS];
+         $(
+            unsafe extern "system" fn $rtv(context: Ptr, rtv: Ptr, color: *const [f32; 4]) {
+               // SAFETY: sunhook stores the original's entry before the jump.
+               unsafe { cleared_rtv(&RTV_ORIGINALS[$index], context, rtv, color) };
+            }
+
+            unsafe extern "system" fn $view(
+               context: Ptr,
+               view: Ptr,
+               color: *const [f32; 4],
+               rects: *const Rect,
+               count: u32,
+            ) {
+               // SAFETY: as above.
+               unsafe { cleared_view(&VIEW_ORIGINALS[$index], context, view, color, rects, count) };
+            }
+         )*
+         const RTV_DETOURS: [ClearRtv; MAX_VARIANTS] = [$($rtv),*];
+         const VIEW_DETOURS: [ClearView; MAX_VARIANTS] = [$($view),*];
+      };
+   }
+
+   detours! {
+      rtv_0, view_0, 0;
+      rtv_1, view_1, 1;
+      rtv_2, view_2, 2;
+      rtv_3, view_3, 3;
+      rtv_4, view_4, 4;
+      rtv_5, view_5, 5;
+   }
+
+   /// Runs the original `ClearRenderTargetView`, then [`after_clear`].
+   ///
+   /// # Safety
+   ///
+   /// `original` holds the hooked function's entry, and the rest is what
+   /// Direct3D passed.
+   unsafe fn cleared_rtv(
+      original: &AtomicPtr<c_void>,
+      context: Ptr,
+      rtv: Ptr,
+      color: *const [f32; 4],
+   ) {
+      let entry = original.load(Ordering::Acquire);
+      if !entry.is_null() {
+         // SAFETY: the function hooked, called with what was passed.
+         unsafe { std::mem::transmute::<Ptr, ClearRtv>(entry)(context, rtv, color) };
+      }
+      let _ = std::panic::catch_unwind(AssertUnwindSafe(|| after_clear(context, rtv, &[])));
+   }
+
+   /// Runs the original `ClearView`, then [`after_clear`] for render targets.
+   ///
+   /// # Safety
+   ///
+   /// As for [`cleared_rtv`].
+   unsafe fn cleared_view(
+      original: &AtomicPtr<c_void>,
+      context: Ptr,
+      view: Ptr,
+      color: *const [f32; 4],
+      rects: *const Rect,
+      count: u32,
+   ) {
+      let entry = original.load(Ordering::Acquire);
+      if !entry.is_null() {
+         // SAFETY: the function hooked, called with what was passed.
+         unsafe {
+            std::mem::transmute::<Ptr, ClearView>(entry)(context, view, color, rects, count);
+         };
+      }
+      let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+         if draw_serial().is_none() || view.is_null() {
+            return;
+         }
+         let count = count as usize;
+         let rects = if rects.is_null() || count == 0 || count > MAX_RECTS {
+            &[][..]
+         } else {
+            // SAFETY: ClearView read `count` rectangles from `rects`.
+            unsafe { std::slice::from_raw_parts(rects, count) }
+         };
+         // ClearView takes any view; only render targets are painted.
+         let view = std::mem::ManuallyDrop::new(Com(view));
+         if let Some(rtv) = view.query(&IID_RTV) {
+            after_clear(context, rtv.get(), rects);
+         }
+      }));
+   }
+
+   /// Paints the picture after the first clear of an outermost renderer
+   /// draw.
+   fn after_clear(context: Ptr, rtv: Ptr, rects: &[Rect]) {
+      let Some(serial) = draw_serial() else {
+         return;
+      };
+      if rtv.is_null() || CLEARED.get() == serial {
+         return;
+      }
+      CLEARED.set(serial);
+      let Some(shown) = wallpaper::shown() else {
+         if let Some(gpu) = GPU.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            gpu.texture = None;
+         }
+         return;
+      };
+      match paint(context, rtv, rects, &shown) {
+         Ok(()) => wallpaper::painted(shown.generation),
+         Err(why) => wallpaper::paint_failed(shown.generation, &why),
+      }
+   }
+
+   /// The functions a throwaway device's immediate context clears through,
+   /// with multithread protection as made, on and off: `(ClearRenderTargetView,
+   /// ClearView)` pairs read while the device lives.
+   fn clears_of(create: CreateDevice, driver: u32, flags: u32) -> Vec<(usize, usize)> {
+      let (mut device, mut context, mut level) = (null_mut(), null_mut(), 0u32);
+      // SAFETY: D3D11CreateDevice with out pointers that live for the call.
+      let hr = unsafe {
+         create(
+            null_mut(),
+            driver,
+            null_mut(),
+            flags,
+            null(),
+            0,
+            SDK_VERSION,
+            &raw mut device,
+            &raw mut level,
+            &raw mut context,
+         )
+      };
+      let (Some(_device), Some(context)) = (Com::new(device), Com::new(context)) else {
+         log::info!("backdrop: no Direct3D device of driver {driver} flags {flags:#x} ({hr:#x})");
+         return Vec::new();
+      };
+      let read = |context: &Com| {
+         let context1 = context.query(&IID_CONTEXT1)?;
+         // SAFETY: both are live contexts with the full method tables.
+         unsafe {
+            Some((
+               method(context.get(), CLEAR_RENDER_TARGET_VIEW) as usize,
+               method(context1.get(), CLEAR_VIEW) as usize,
+            ))
+         }
+      };
+      let mut found: Vec<(usize, usize)> = read(&context).into_iter().collect();
+      if flags & CREATE_SINGLETHREADED == 0
+         && let Some(multithread) = context.query(&IID_MULTITHREAD)
+      {
+         // SAFETY: ID3D11Multithread::GetMultithreadProtected, to put it back.
+         let was = unsafe { com!(multithread.get(), GET_MULTITHREAD_PROTECTED, () -> i32,) };
+         for protect in [1i32, 0, was] {
+            // SAFETY: ID3D11Multithread::SetMultithreadProtected.
+            unsafe { com!(multithread.get(), SET_MULTITHREAD_PROTECTED, (i32) -> i32, protect) };
+            found.extend(read(&context));
+         }
+      }
+      found
+   }
+
+   /// Whether `addr` is in `d3d11.dll`.
+   fn in_d3d11(addr: usize) -> bool {
+      #[link(name = "kernel32")]
+      unsafe extern "system" {
+         fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut Ptr) -> i32;
+         fn GetModuleHandleW(name: *const u16) -> Ptr;
+      }
+      const FROM_ADDRESS: u32 = 0x4;
+      const UNCHANGED_REFCOUNT: u32 = 0x2;
+      let mut module = null_mut();
+      // SAFETY: lookups with an out pointer that lives for the call.
+      unsafe {
+         GetModuleHandleExW(
+            FROM_ADDRESS | UNCHANGED_REFCOUNT,
+            std::ptr::with_exposed_provenance::<u16>(addr),
+            &raw mut module,
+         ) != 0
+            && !module.is_null()
+            && module == GetModuleHandleW(wide("d3d11.dll").as_ptr())
+      }
+   }
+
+   /// Hooks each of `functions` with the next free detour.
+   fn hook_all(
+      functions: &[usize],
+      detours: &[usize; MAX_VARIANTS],
+      originals: &'static [AtomicPtr<c_void>; MAX_VARIANTS],
+      what: &str,
+   ) -> Result<usize, String> {
+      if functions.len() > MAX_VARIANTS {
+         return Err(format!("{} {what} functions, more than expected", functions.len()));
+      }
+      let mut hooked = 0;
+      for (index, &function) in functions.iter().enumerate() {
+         if !in_d3d11(function) {
+            log::warn!("backdrop: {what} at {function:#x} is outside d3d11.dll, left alone");
+            continue;
+         }
+         let target = NonNull::new(std::ptr::with_exposed_provenance_mut::<c_void>(function));
+         let detour = NonNull::new(std::ptr::with_exposed_provenance_mut::<c_void>(detours[index]));
+         let (Some(target), Some(detour)) = (target, detour) else {
+            continue;
+         };
+         // SAFETY: `function` is a d3d11.dll method of the detour's exact
+         // signature, and the detour reads its original from the slot sunhook
+         // fills before the jump goes in.
+         match unsafe { Inline::attach_into(target, detour, &originals[index]) } {
+            Ok(_) => hooked += 1,
+            Err(err) => log::warn!("backdrop: hooking {what} at {function:#x}: {err}"),
+         }
+      }
+      Ok(hooked)
+   }
+
+   fn install_once() -> Result<(), String> {
+      let create = export("d3d11.dll", c"D3D11CreateDevice")?;
+      // SAFETY: D3D11CreateDevice has this documented signature.
+      let create = unsafe { std::mem::transmute::<*mut c_void, CreateDevice>(create) };
+      let mut found = Vec::new();
+      for driver in [DRIVER_HARDWARE, DRIVER_WARP] {
+         for flags in [CREATE_BGRA_SUPPORT, CREATE_BGRA_SUPPORT | CREATE_SINGLETHREADED] {
+            found.extend(clears_of(create, driver, flags));
+         }
+      }
+      let distinct = |pick: fn(&(usize, usize)) -> usize| {
+         let mut list: Vec<usize> = found.iter().map(pick).collect();
+         list.sort_unstable();
+         list.dedup();
+         list
+      };
+      let (rtvs, views) = (distinct(|pair| pair.0), distinct(|pair| pair.1));
+      if rtvs.is_empty() {
+         return Err("no Direct3D 11 device could be made to find its clears".to_owned());
+      }
+      let rtv_detours = RTV_DETOURS.map(|detour| detour as *const () as usize);
+      let view_detours = VIEW_DETOURS.map(|detour| detour as *const () as usize);
+      let rtv = hook_all(&rtvs, &rtv_detours, &RTV_ORIGINALS, "ClearRenderTargetView")?;
+      let view = hook_all(&views, &view_detours, &VIEW_ORIGINALS, "ClearView")?;
+      if rtv == 0 {
+         return Err("ClearRenderTargetView couldn't be hooked".to_owned());
+      }
+      log::info!(
+         "backdrop: hooked {rtv}/{} ClearRenderTargetView and {view}/{} ClearView in d3d11.dll",
+         rtvs.len(),
+         views.len()
+      );
+      Ok(())
+   }
+
+   /// Hooks the clears the wallpaper is painted after, once.
+   pub fn install() -> Result<(), String> {
+      INSTALLED.get_or_init(install_once).clone()
+   }
+
+   /// Compiles the shader pair with the system's `d3dcompiler_47.dll`.
+   fn compile() -> Result<(Vec<u8>, Vec<u8>), String> {
+      let compile = export("d3dcompiler_47.dll", c"D3DCompile")?;
+      // SAFETY: D3DCompile has this documented signature.
+      let compile = unsafe { std::mem::transmute::<*mut c_void, Compile>(compile) };
+      let one = |entry: &CStr, target: &CStr| -> Result<Vec<u8>, String> {
+         let (mut code, mut errors) = (null_mut(), null_mut());
+         // SAFETY: the source and NUL-terminated names live for the call.
+         let hr = unsafe {
+            compile(
+               SHADER.as_ptr().cast(),
+               SHADER.len(),
+               c"wallpaper".as_ptr().cast(),
+               null(),
+               null_mut(),
+               entry.as_ptr().cast(),
+               target.as_ptr().cast(),
+               0,
+               0,
+               &raw mut code,
+               &raw mut errors,
+            )
+         };
+         let blob_bytes = |blob: &Com| {
+            // SAFETY: ID3DBlob's pointer and size describe its bytes.
+            unsafe {
+               let ptr = com!(blob.get(), BLOB_POINTER, () -> *const u8,);
+               let len = com!(blob.get(), BLOB_SIZE, () -> usize,);
+               std::slice::from_raw_parts(ptr, len).to_vec()
+            }
+         };
+         let errors = Com::new(errors).map(|blob| blob_bytes(&blob));
+         match Com::new(code) {
+            Some(code) if hr >= 0 => Ok(blob_bytes(&code)),
+            _ => {
+               Err(format!(
+                  "the wallpaper shader didn't compile ({hr:#x}): {}",
+                  errors.map_or_else(String::new, |text| String::from_utf8_lossy(&text)
+                     .trim_end_matches('\0')
+                     .to_owned())
+               ))
+            },
+         }
+      };
+      Ok((one(c"vs_main", c"vs_4_0")?, one(c"ps_main", c"ps_4_0")?))
+   }
+
+   /// The picture's frame on the GPU.
+   struct Texture {
+      generation: u64,
+      frame:      usize,
+      srgb:       bool,
+      texture:    Com,
+      srv:        Com,
+   }
+
+   /// What painting needs on one device.
+   struct Gpu {
+      device:   Com,
+      state:    Com,
+      vs:       Com,
+      ps:       Com,
+      sampler:  Com,
+      blend:    Com,
+      raster:   Com,
+      cbuffer:  Com,
+      constant: Option<Constants>,
+      texture:  Option<Texture>,
+   }
+
+   fn created(hr: i32, out: Ptr, what: &str) -> Result<Com, String> {
+      match Com::new(out) {
+         Some(com) if hr >= 0 => Ok(com),
+         _ => Err(format!("Direct3D didn't create the wallpaper's {what} ({hr:#x})")),
+      }
+   }
+
+   impl Gpu {
+      /// Makes everything but the texture on `device`.
+      fn new(device: Com) -> Result<Self, String> {
+         let (vs_code, ps_code) = BYTECODE.get_or_init(compile).clone()?;
+         let d = device.get();
+         // SAFETY: ID3D11Device methods on a live device, with descriptions
+         // and out pointers that live for each call.
+         unsafe {
+            let level = com!(d, GET_FEATURE_LEVEL, () -> u32,);
+            if level < FEATURE_LEVEL_10_0 {
+               return Err(format!("Discord's Direct3D device is feature level {level:#x}"));
+            }
+            let flags = com!(d, GET_CREATION_FLAGS, () -> u32,) & CREATE_SINGLETHREADED;
+            let device1 = device
+               .query(&IID_DEVICE1)
+               .ok_or("Discord's Direct3D device has no Direct3D 11.1 interface")?;
+            let mut out = null_mut();
+            let hr = com!(
+               device1.get(),
+               CREATE_DEVICE_CONTEXT_STATE,
+               (u32, *const u32, u32, u32, *const Guid, *mut u32, *mut Ptr) -> i32,
+               flags,
+               &raw const level,
+               1,
+               SDK_VERSION,
+               &IID_DEVICE as *const Guid,
+               null_mut(),
+               &raw mut out,
+            );
+            let state = created(hr, out, "context state")?;
+            let mut out = null_mut();
+            let hr = com!(
+               d,
+               CREATE_VERTEX_SHADER,
+               (*const c_void, usize, Ptr, *mut Ptr) -> i32,
+               vs_code.as_ptr().cast(),
+               vs_code.len(),
+               null_mut(),
+               &raw mut out,
+            );
+            let vs = created(hr, out, "vertex shader")?;
+            let mut out = null_mut();
+            let hr = com!(
+               d,
+               CREATE_PIXEL_SHADER,
+               (*const c_void, usize, Ptr, *mut Ptr) -> i32,
+               ps_code.as_ptr().cast(),
+               ps_code.len(),
+               null_mut(),
+               &raw mut out,
+            );
+            let ps = created(hr, out, "pixel shader")?;
+            let sampler_desc = SamplerDesc {
+               filter:     FILTER_LINEAR,
+               address:    [ADDRESS_CLAMP; 3],
+               lod_bias:   0.0,
+               anisotropy: 1,
+               comparison: COMPARISON_NEVER,
+               border:     [0.0; 4],
+               min_lod:    0.0,
+               max_lod:    f32::MAX,
+            };
+            let mut out = null_mut();
+            let hr = com!(
+               d,
+               CREATE_SAMPLER_STATE,
+               (*const SamplerDesc, *mut Ptr) -> i32,
+               &raw const sampler_desc,
+               &raw mut out,
+            );
+            let sampler = created(hr, out, "sampler")?;
+            let target = TargetBlend {
+               enable:     1,
+               src:        BLEND_ONE,
+               dest:       BLEND_INV_SRC_ALPHA,
+               op:         BLEND_OP_ADD,
+               src_alpha:  BLEND_ONE,
+               dest_alpha: BLEND_INV_SRC_ALPHA,
+               op_alpha:   BLEND_OP_ADD,
+               write_mask: 0xf,
+            };
+            let blend_desc = BlendDesc {
+               alpha_to_coverage: 0,
+               independent:       0,
+               targets:           [target; 8],
+            };
+            let mut out = null_mut();
+            let hr = com!(
+               d,
+               CREATE_BLEND_STATE,
+               (*const BlendDesc, *mut Ptr) -> i32,
+               &raw const blend_desc,
+               &raw mut out,
+            );
+            let blend = created(hr, out, "blend state")?;
+            let raster_desc = RasterizerDesc {
+               fill:              FILL_SOLID,
+               cull:              CULL_NONE,
+               front_ccw:         0,
+               depth_bias:        0,
+               depth_bias_clamp:  0.0,
+               slope_bias:        0.0,
+               depth_clip:        1,
+               scissor:           1,
+               multisample:       0,
+               antialiased_lines: 0,
+            };
+            let mut out = null_mut();
+            let hr = com!(
+               d,
+               CREATE_RASTERIZER_STATE,
+               (*const RasterizerDesc, *mut Ptr) -> i32,
+               &raw const raster_desc,
+               &raw mut out,
+            );
+            let raster = created(hr, out, "rasterizer state")?;
+            let buffer_desc = BufferDesc {
+               byte_width:   u32::try_from(size_of::<Constants>()).unwrap_or(32),
+               usage:        0,
+               bind_flags:   BIND_CONSTANT_BUFFER,
+               cpu_access:   0,
+               misc_flags:   0,
+               struct_bytes: 0,
+            };
+            let mut out = null_mut();
+            let hr = com!(
+               d,
+               CREATE_BUFFER,
+               (*const BufferDesc, *const SubresourceData, *mut Ptr) -> i32,
+               &raw const buffer_desc,
+               null(),
+               &raw mut out,
+            );
+            let cbuffer = created(hr, out, "constant buffer")?;
+            Ok(Self {
+               device,
+               state,
+               vs,
+               ps,
+               sampler,
+               blend,
+               raster,
+               cbuffer,
+               constant: None,
+               texture: None,
+            })
+         }
+      }
+
+      /// Makes or refreshes the texture for the frame of `shown` showing.
+      fn texture(&mut self, context: Ptr, shown: &Shown, srgb: bool) -> Result<Ptr, String> {
+         let frame = shown.frame_now();
+         let picture = &shown.picture;
+         let rgba = &picture
+            .frames
+            .get(frame)
+            .ok_or("the picture has no frames")?
+            .rgba;
+         let pitch = picture.width * 4;
+         let current = self
+            .texture
+            .as_ref()
+            .is_some_and(|texture| texture.generation == shown.generation && texture.srgb == srgb);
+         if !current {
+            self.texture = None;
+            let desc = Texture2dDesc {
+               width: picture.width,
+               height: picture.height,
+               mip_levels: 1,
+               array_size: 1,
+               format: FORMAT_RGBA8_TYPELESS,
+               sample_count: 1,
+               bind_flags: BIND_SHADER_RESOURCE,
+               ..Texture2dDesc::default()
+            };
+            let data = SubresourceData {
+               bytes:       rgba.as_ptr().cast(),
+               pitch,
+               slice_pitch: 0,
+            };
+            let d = self.device.get();
+            // SAFETY: ID3D11Device methods with descriptions, pixels of the
+            // stated size and out pointers that live for each call.
+            unsafe {
+               let mut out = null_mut();
+               let hr = com!(
+                  d,
+                  CREATE_TEXTURE2D,
+                  (*const Texture2dDesc, *const SubresourceData, *mut Ptr) -> i32,
+                  &raw const desc,
+                  &raw const data,
+                  &raw mut out,
+               );
+               let texture = created(hr, out, "picture texture")?;
+               let view = ViewDesc {
+                  format:    if srgb { FORMAT_RGBA8_UNORM_SRGB } else { FORMAT_RGBA8_UNORM },
+                  dimension: SRV_DIMENSION_TEXTURE2D,
+                  detail:    [0, 1, 0, 0],
+               };
+               let mut out = null_mut();
+               let hr = com!(
+                  d,
+                  CREATE_SRV,
+                  (Ptr, *const ViewDesc, *mut Ptr) -> i32,
+                  texture.get(),
+                  &raw const view,
+                  &raw mut out,
+               );
+               let srv = created(hr, out, "picture view")?;
+               self.texture = Some(Texture {
+                  generation: shown.generation,
+                  frame,
+                  srgb,
+                  texture,
+                  srv,
+               });
+            }
+         }
+         let texture = self.texture.as_mut().ok_or("the picture texture is gone")?;
+         if texture.frame != frame {
+            // SAFETY: UpdateSubresource of the whole texture from a frame of
+            // its size.
+            unsafe {
+               com!(
+                  context,
+                  UPDATE_SUBRESOURCE,
+                  (Ptr, u32, *const c_void, *const c_void, u32, u32),
+                  texture.texture.get(),
+                  0,
+                  null(),
+                  rgba.as_ptr().cast(),
+                  pitch,
+                  0,
+               );
+            }
+            texture.frame = frame;
+         }
+         Ok(texture.srv.get())
+      }
+   }
+
+   /// Where the picture lands in a `width` x `height` target: the shader's
+   /// `map` from CSS `background-size` and `background-position`.
+   fn placement(
+      target: (f32, f32),
+      picture: (f32, f32),
+      size: WallpaperSize,
+      position: [f32; 2],
+   ) -> [f32; 4] {
+      let (tw, th) = target;
+      let (pw, ph) = (picture.0.max(1.0), picture.1.max(1.0));
+      let fill = match size {
+         WallpaperSize::Cover => (tw / pw).max(th / ph),
+         WallpaperSize::Contain => (tw / pw).min(th / ph),
+      };
+      let (dw, dh) = ((pw * fill).max(1.0), (ph * fill).max(1.0));
+      let (ox, oy) = ((tw - dw) * position[0], (th - dh) * position[1]);
+      // A corner at 1.0 is the target's far edge, 0.5 of the triangle's 2.
+      [tw / dw, th / dh, -ox / dw, -oy / dh]
+   }
+
+   /// Draws `shown` into `rtv` inside `rects` (all of it when empty).
+   fn paint(context: Ptr, rtv: Ptr, rects: &[Rect], shown: &Shown) -> Result<(), String> {
+      let rtv = std::mem::ManuallyDrop::new(Com(rtv));
+      let mut view = ViewDesc::default();
+      let (mut resource, mut device) = (null_mut(), null_mut());
+      // SAFETY: ID3D11RenderTargetView and ID3D11DeviceChild methods on the
+      // live view GPUI cleared, each AddRef-ing what it hands out.
+      unsafe {
+         com!(rtv.get(), RTV_GET_DESC, (*mut ViewDesc), &raw mut view);
+         com!(rtv.get(), VIEW_GET_RESOURCE, (*mut Ptr), &raw mut resource);
+         com!(rtv.get(), GET_DEVICE, (*mut Ptr), &raw mut device);
+      }
+      let (resource, device) = (
+         Com::new(resource).ok_or("the window target has no texture")?,
+         Com::new(device).ok_or("the window target has no device")?,
+      );
+      let texture = resource
+         .query(&IID_TEXTURE2D)
+         .ok_or("the window target isn't a 2D texture")?;
+      let mut desc = Texture2dDesc::default();
+      // SAFETY: ID3D11Texture2D::GetDesc into a description of its layout.
+      unsafe { com!(texture.get(), TEXTURE2D_GET_DESC, (*mut Texture2dDesc), &raw mut desc) };
+      let srgb = SRGB_FORMATS.contains(&view.format);
+      let mut gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
+      if gpu
+         .as_ref()
+         .is_none_or(|gpu| gpu.device.get() != device.get())
+      {
+         *gpu = None;
+         *gpu = Some(Gpu::new(device)?);
+      }
+      let gpu = gpu.as_mut().ok_or("no Direct3D resources")?;
+      let context1 = std::mem::ManuallyDrop::new(Com(context))
+         .query(&IID_CONTEXT1)
+         .ok_or("Discord's Direct3D context has no Direct3D 11.1 interface")?;
+      let c = context1.get();
+      let srv = gpu.texture(c, shown, srgb)?;
+      let (width, height) = (desc.width as f32, desc.height as f32);
+      let constants = Constants {
+         map:  placement(
+            (width, height),
+            (shown.picture.width as f32, shown.picture.height as f32),
+            shown.size,
+            shown.position,
+         ),
+         tint: [shown.opacity.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+      };
+      let full = [Rect {
+         left:   0,
+         top:    0,
+         right:  i32::try_from(desc.width).unwrap_or(i32::MAX),
+         bottom: i32::try_from(desc.height).unwrap_or(i32::MAX),
+      }];
+      let rects = if rects.is_empty() { &full[..] } else { rects };
+      let viewport = Viewport {
+         x: 0.0,
+         y: 0.0,
+         width,
+         height,
+         min_depth: 0.0,
+         max_depth: 1.0,
+      };
+      let mut previous = null_mut();
+      // SAFETY: ID3D11DeviceContext(1) methods on the immediate context, on
+      // the thread drawing with it, in a context state of our own that is
+      // swapped back with GPUI's before returning. Every pointer passed
+      // lives for its call.
+      unsafe {
+         com!(
+            c,
+            SWAP_DEVICE_CONTEXT_STATE,
+            (Ptr, *mut Ptr),
+            gpu.state.get(),
+            &raw mut previous,
+         );
+         if gpu.constant != Some(constants) {
+            com!(
+               c,
+               UPDATE_SUBRESOURCE,
+               (Ptr, u32, *const c_void, *const c_void, u32, u32),
+               gpu.cbuffer.get(),
+               0,
+               null(),
+               (&raw const constants).cast(),
+               0,
+               0,
+            );
+            gpu.constant = Some(constants);
+         }
+         let target = rtv.get();
+         com!(c, OM_SET_RENDER_TARGETS, (u32, *const Ptr, Ptr), 1, &raw const target, null_mut());
+         com!(c, RS_SET_VIEWPORTS, (u32, *const Viewport), 1, &raw const viewport);
+         com!(c, RS_SET_STATE, (Ptr), gpu.raster.get());
+         let factor = [0.0f32; 4];
+         com!(
+            c,
+            OM_SET_BLEND_STATE,
+            (Ptr, *const [f32; 4], u32),
+            gpu.blend.get(),
+            &raw const factor,
+            u32::MAX,
+         );
+         com!(c, IA_SET_PRIMITIVE_TOPOLOGY, (u32), TOPOLOGY_TRIANGLE_LIST);
+         com!(c, VS_SET_SHADER, (Ptr, *const Ptr, u32), gpu.vs.get(), null(), 0);
+         com!(c, PS_SET_SHADER, (Ptr, *const Ptr, u32), gpu.ps.get(), null(), 0);
+         let cbuffer = gpu.cbuffer.get();
+         com!(c, VS_SET_CONSTANT_BUFFERS, (u32, u32, *const Ptr), 0, 1, &raw const cbuffer);
+         com!(c, PS_SET_CONSTANT_BUFFERS, (u32, u32, *const Ptr), 0, 1, &raw const cbuffer);
+         com!(c, PS_SET_SHADER_RESOURCES, (u32, u32, *const Ptr), 0, 1, &raw const srv);
+         let sampler = gpu.sampler.get();
+         com!(c, PS_SET_SAMPLERS, (u32, u32, *const Ptr), 0, 1, &raw const sampler);
+         for rect in rects {
+            com!(c, RS_SET_SCISSOR_RECTS, (u32, *const Rect), 1, rect as *const Rect);
+            com!(c, DRAW, (u32, u32), 3, 0);
+         }
+         // Our state keeps no hold on Discord's window target.
+         com!(c, OM_SET_RENDER_TARGETS, (u32, *const Ptr, Ptr), 0, null(), null_mut());
+         com!(c, SWAP_DEVICE_CONTEXT_STATE, (Ptr, *mut Ptr), previous, null_mut());
+      }
+      drop(Com::new(previous));
+      Ok(())
+   }
+
+   #[cfg(test)]
+   pub mod tests {
+      use phoenix_themes::decode::{
+         Frame,
+         Picture,
+      };
+
+      use super::*;
+
+      const CREATE_RTV: usize = 9;
+      const MAP: usize = 14;
+      const UNMAP: usize = 15;
+      const COPY_RESOURCE: usize = 47;
+      const FORMAT_BGRA8_UNORM: u32 = 87;
+      const BIND_RENDER_TARGET: u32 = 0x20;
+      const USAGE_STAGING: u32 = 3;
+      const CPU_READ: u32 = 0x20000;
+
+      #[repr(C)]
+      struct Mapped {
+         data:        *mut u8,
+         pitch:       u32,
+         depth_pitch: u32,
+      }
+
+      /// A WARP device, its context and a `width` x `height` BGRA target.
+      struct Target {
+         _device:  Com,
+         context:  Com,
+         texture:  Com,
+         staging:  Com,
+         rtv:      Com,
+         width:    u32,
+         height:   u32,
+      }
+
+      fn target(width: u32, height: u32) -> Target {
+         let create = export("d3d11.dll", c"D3D11CreateDevice").expect("d3d11");
+         // SAFETY: D3D11CreateDevice's documented signature.
+         let create = unsafe { std::mem::transmute::<*mut c_void, CreateDevice>(create) };
+         let (mut device, mut context, mut level) = (null_mut(), null_mut(), 0u32);
+         // SAFETY: out pointers that live for the call.
+         let hr = unsafe {
+            create(
+               null_mut(),
+               DRIVER_WARP,
+               null_mut(),
+               CREATE_BGRA_SUPPORT,
+               null(),
+               0,
+               SDK_VERSION,
+               &raw mut device,
+               &raw mut level,
+               &raw mut context,
+            )
+         };
+         assert!(hr >= 0, "WARP device: {hr:#x}");
+         let device = Com::new(device).expect("device");
+         let context = Com::new(context).expect("context");
+         let make = |usage: u32, bind: u32, cpu: u32| {
+            let desc = Texture2dDesc {
+               width,
+               height,
+               mip_levels: 1,
+               array_size: 1,
+               format: FORMAT_BGRA8_UNORM,
+               sample_count: 1,
+               usage,
+               bind_flags: bind,
+               cpu_access: cpu,
+               ..Texture2dDesc::default()
+            };
+            let mut out = null_mut();
+            // SAFETY: a description and out pointer for the call.
+            let hr = unsafe {
+               com!(
+                  device.get(),
+                  CREATE_TEXTURE2D,
+                  (*const Texture2dDesc, *const SubresourceData, *mut Ptr) -> i32,
+                  &raw const desc,
+                  null(),
+                  &raw mut out,
+               )
+            };
+            created(hr, out, "test texture").expect("texture")
+         };
+         let texture = make(0, BIND_RENDER_TARGET, 0);
+         let staging = make(USAGE_STAGING, 0, CPU_READ);
+         let mut out = null_mut();
+         // SAFETY: a render target texture and an out pointer.
+         let hr = unsafe {
+            com!(
+               device.get(),
+               CREATE_RTV,
+               (Ptr, *const c_void, *mut Ptr) -> i32,
+               texture.get(),
+               null(),
+               &raw mut out,
+            )
+         };
+         let rtv = created(hr, out, "test view").expect("rtv");
+         Target {
+            _device: device,
+            context,
+            texture,
+            staging,
+            rtv,
+            width,
+            height,
+         }
+      }
+
+      impl Target {
+         /// Clears through the context's own vtable, as GPUI does.
+         fn clear(&self, color: [f32; 4]) {
+            // SAFETY: ClearRenderTargetView on the live view.
+            unsafe {
+               com!(
+                  self.context.get(),
+                  CLEAR_RENDER_TARGET_VIEW,
+                  (Ptr, *const [f32; 4]),
+                  self.rtv.get(),
+                  &raw const color,
+               );
+            }
+         }
+
+         fn clear_rects(&self, color: [f32; 4], rects: &[Rect]) {
+            let context1 = self.context.query(&IID_CONTEXT1).expect("context1");
+            // SAFETY: ClearView on the live view with `rects`.
+            unsafe {
+               com!(
+                  context1.get(),
+                  CLEAR_VIEW,
+                  (Ptr, *const [f32; 4], *const Rect, u32),
+                  self.rtv.get(),
+                  &raw const color,
+                  rects.as_ptr(),
+                  u32::try_from(rects.len()).unwrap_or_default(),
+               );
+            }
+         }
+
+         /// BGRA pixels, row by row.
+         fn read(&self) -> Vec<[u8; 4]> {
+            let c = self.context.get();
+            let mut mapped = Mapped {
+               data:        null_mut(),
+               pitch:       0,
+               depth_pitch: 0,
+            };
+            let mut pixels = Vec::new();
+            // SAFETY: a copy into the staging twin, mapped for reading and
+            // read within its pitch.
+            unsafe {
+               com!(c, COPY_RESOURCE, (Ptr, Ptr), self.staging.get(), self.texture.get());
+               let hr = com!(
+                  c,
+                  MAP,
+                  (Ptr, u32, u32, u32, *mut Mapped) -> i32,
+                  self.staging.get(),
+                  0,
+                  1,
+                  0,
+                  &raw mut mapped,
+               );
+               assert!(hr >= 0, "map: {hr:#x}");
+               for y in 0..self.height {
+                  let row = mapped.data.add((y * mapped.pitch) as usize);
+                  for x in 0..self.width {
+                     let p = row.add((x * 4) as usize);
+                     pixels.push([*p, *p.add(1), *p.add(2), *p.add(3)]);
+                  }
+               }
+               com!(c, UNMAP, (Ptr, u32), self.staging.get(), 0);
+            }
+            pixels
+         }
+      }
+
+      /// A picture of opaque red on the left half and opaque blue on the
+      /// right, premultiplied already.
+      fn halves(width: u32, height: u32) -> Picture {
+         let mut rgba = Vec::new();
+         for _ in 0..height {
+            for x in 0..width {
+               rgba.extend_from_slice(if x < width / 2 {
+                  &[255, 0, 0, 255]
+               } else {
+                  &[0, 0, 255, 255]
+               });
+            }
+         }
+         Picture {
+            width,
+            height,
+            frames: vec![Frame { rgba, delay_ms: 0 }],
+         }
+      }
+
+      #[test]
+      fn placement_covers_and_centers() {
+         // A square picture covering a 2:1 target is scaled to its width and
+         // cropped evenly top and bottom.
+         let map = placement((200.0, 100.0), (50.0, 50.0), WallpaperSize::Cover, [0.5, 0.5]);
+         assert!((map[0] - 1.0).abs() < 1e-6);
+         assert!((map[1] - 0.5).abs() < 1e-6);
+         assert!(map[2].abs() < 1e-6);
+         assert!((map[3] - 0.25).abs() < 1e-6);
+         // Contained, it is scaled to the height and centered across.
+         let map = placement((200.0, 100.0), (50.0, 50.0), WallpaperSize::Contain, [0.5, 0.5]);
+         assert!((map[0] - 2.0).abs() < 1e-6);
+         assert!((map[2] + 0.5).abs() < 1e-6);
+      }
+
+      /// One test for everything touching the process-wide hooks and state.
+      #[test]
+      fn hooked_clears_paint_the_picture() {
+         install().expect("hooks");
+         let target = target(16, 8);
+         let generation = wallpaper::show_for_test(
+            halves(4, 2),
+            WallpaperSize::Cover,
+            [0.5, 0.5],
+            1.0,
+         );
+
+         // Outside a renderer draw a clear is only a clear.
+         target.clear([0.0, 0.0, 0.0, 0.0]);
+         assert!(target.read().iter().all(|p| *p == [0, 0, 0, 0]));
+
+         // Inside one, the picture is painted over the first clear: red on
+         // the left, blue on the right, opaque.
+         TEST_DRAW.set(Some(1));
+         target.clear([0.0, 0.0, 0.0, 0.0]);
+         assert!(cleared_in(1));
+         let pixels = target.read();
+         assert_eq!(pixels[0], [0, 0, 255, 255], "left is red (BGRA)");
+         assert_eq!(pixels[15], [255, 0, 0, 255], "right is blue (BGRA)");
+         assert!(wallpaper::drawn());
+         assert!(wallpaper::shown().is_some_and(|shown| shown.generation == generation));
+
+         // A second clear in the same draw is GPUI's, left alone.
+         target.clear([0.0, 1.0, 0.0, 1.0]);
+         assert_eq!(target.read()[0], [0, 255, 0, 255]);
+
+         // A damaged-rectangle clear paints only inside its rectangles.
+         TEST_DRAW.set(Some(2));
+         let rect = Rect {
+            left:   0,
+            top:    0,
+            right:  4,
+            bottom: 8,
+         };
+         target.clear_rects([0.0, 0.0, 0.0, 0.0], &[rect]);
+         let pixels = target.read();
+         assert_eq!(pixels[0], [0, 0, 255, 255], "inside the rectangle");
+         assert_eq!(pixels[8], [0, 255, 0, 255], "outside it, untouched");
+
+         // Half opacity leaves the window half see-through, premultiplied.
+         let _ = wallpaper::show_for_test(halves(4, 2), WallpaperSize::Cover, [0.5, 0.5], 0.5);
+         TEST_DRAW.set(Some(3));
+         target.clear([0.0, 0.0, 0.0, 0.0]);
+         let left = target.read()[0];
+         assert!((126..=129).contains(&left[2]) && (126..=129).contains(&left[3]), "{left:?}");
+         TEST_DRAW.set(None);
+      }
+   }
+}

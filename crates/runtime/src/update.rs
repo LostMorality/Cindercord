@@ -517,8 +517,34 @@ pub(crate) struct Site {
    /// the launchers install for each (`web/tools/bundle-plugins.ts`).
    #[serde(default)]
    discord_loaders: BTreeMap<String, DiscordLoader>,
+   /// What the release changed, for the What's-new page. Older feeds list
+   /// none.
+   #[serde(default)]
+   changelog:     Vec<ChangelogSection>,
    #[serde(flatten)]
    digests:       Digests,
+}
+
+/// One group of the release's What's-new lines, like `New plugins` or a
+/// plugin's name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct ChangelogSection {
+   pub title: String,
+   #[serde(default)]
+   pub items: Vec<String>,
+}
+
+/// The changelog the last answered check's `latest.json` carried.
+static CHANGELOG: Mutex<Vec<ChangelogSection>> = Mutex::new(Vec::new());
+
+/// What the feed's newest release changed, from the last check that
+/// answered, empty before one or when the feed lists nothing.
+#[must_use]
+pub fn changelog() -> Vec<ChangelogSection> {
+   CHANGELOG
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone()
 }
 
 /// The loader the feed keeps for a Discord build the newest one dropped.
@@ -825,6 +851,10 @@ pub fn outdated(min_sunbird: &str) -> bool {
 /// `None` means up to date.
 fn query() -> Result<Option<Update>, String> {
    let site = Site::fetch()?;
+   CHANGELOG
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone_from(&site.changelog);
    let kept = crate::platform()
       .and_then(<dyn crate::Platform>::discord_build)
       .and_then(|build| site.discord_loaders.get(&build).cloned());
@@ -1733,6 +1763,30 @@ mod tests {
       // A manifest without hashes is upstream's version.json, not ours.
       assert!(Site::parse(br#"{"loader": "1", "plugins": {}}"#).is_err());
       assert!(Site::parse(br#"{"loader": "1", "plugins": {}, "sha256": {}}"#).is_err());
+   }
+
+   #[test]
+   fn site_changelog_is_optional() {
+      let bare =
+         Site::parse(br#"{"loader": "1", "plugins": {}, "sha256": {}, "size": {}}"#).unwrap();
+      assert!(bare.changelog.is_empty());
+      let listed = Site::parse(
+         br#"{"loader": "1", "plugins": {}, "sha256": {}, "size": {}, "changelog": [{"title": "New plugins", "items": ["A: does a"]}, {"title": "Fixes"}]}"#,
+      )
+      .unwrap();
+      assert_eq!(
+         listed.changelog,
+         vec![
+            ChangelogSection {
+               title: "New plugins".to_owned(),
+               items: vec!["A: does a".to_owned()],
+            },
+            ChangelogSection {
+               title: "Fixes".to_owned(),
+               items: Vec::new(),
+            },
+         ]
+      );
    }
 
    #[test]

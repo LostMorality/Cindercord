@@ -112,6 +112,13 @@ mod views;
 
 // Round 2 tweaks, registered in `tweak_patches`.
 mod advanced_permissions;
+mod audio;
+mod menus;
+mod plugin_store;
+mod presence;
+mod profile;
+mod settings_pages;
+mod surfaces;
 mod bypass_pin_prompt;
 mod cancel_friend_request;
 mod menu_quick_reactions;
@@ -175,6 +182,9 @@ use phoenix_runtime::{
    Plugin,
    ShortcutSpec,
    Started,
+   SurfaceCall,
+   SurfaceError,
+   SurfaceListener,
    ThemeInfo,
    Tweak,
    UiRefusal,
@@ -561,6 +571,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("titlebar", || titlebar::install(&image, &ix));
    feature("toolbar", || toolbar::install(&image, &ix));
    feature("badges", || badges::install(&image, &ix));
+   feature("profile", || profile::install(&image, &ix));
    feature("emoji", || emoji::install(&image, &ix));
    feature("sticker", || sticker::install(&image, &ix));
    #[cfg(any(x86_desktop, arm64_desktop))]
@@ -1137,21 +1148,22 @@ impl Platform for Desktop {
          Tweak::NoModalAnimation => Hold::Patch(Patch::NoModalAnimation),
          Tweak::NoAdoptTagPrompt => Hold::Patch(Patch::NoAdoptTagPrompt),
          Tweak::NoQuestsOnStartup => Hold::Patch(Patch::NoQuestsOnStartup),
+         Tweak::NoSettingsAnimation => Hold::Patch(Patch::NoSettingsAnimation),
          // Not located in any build yet: answered without a patch module.
-         Tweak::AccountStandingButton
-         | Tweak::FixCodeblockGap
-         | Tweak::ForceOwnerCrown
-         | Tweak::ForceRoleIcon
-         | Tweak::FriendRequestDates
-         | Tweak::HideMutedVoiceIndicator
+         Tweak::FixCodeblockGap
          | Tweak::HideSimplifiedPermissions
          | Tweak::NoMaskedUrlPaste
          | Tweak::NoMirroredCamera
          | Tweak::RemoveActivitySection
+         | Tweak::ShowAllBadges
+         | Tweak::HideMutedVoiceIndicator
          | Tweak::RemoveChannelSuggestions
          | Tweak::RestoreFileDownloadButton
-         | Tweak::ShowAllBadges
-         | Tweak::SortFriendRequests => {
+         | Tweak::ForceRoleIcon
+         | Tweak::AccountStandingButton
+         | Tweak::ForceOwnerCrown
+         | Tweak::SortFriendRequests
+         | Tweak::FriendRequestDates => {
             return Err(UiRefusal::NotFoundInThisBuild);
          },
          Tweak::MenuQuickReactions(count) if (1..=menu_quick_reactions::MOST).contains(&count) => {
@@ -1459,6 +1471,7 @@ impl Platform for Desktop {
    fn plugins_changed(&self) {
       looks::follow_theme_plugins();
       backdrop::check_soon();
+      plugin_store::plugins_changed();
    }
 
    fn backdrop_changed(&self) {
@@ -1781,6 +1794,18 @@ impl Platform for Desktop {
       hover_bar::removed(id);
    }
 
+   fn surface_call(&self, call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
+      surfaces::call(call)
+   }
+
+   fn surface_listened(&self, listener: &SurfaceListener) -> Result<(), SurfaceError> {
+      surfaces::listened(listener)
+   }
+
+   fn surface_unlistened(&self, listener: &SurfaceListener) {
+      surfaces::unlistened(listener);
+   }
+
    fn open_media(&self, items: &[MediaItem], index: usize) -> Result<(), UiRefusal> {
       media_viewer::open(items, index)
    }
@@ -1840,7 +1865,7 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       | Decoration::MessageHeader
       | Decoration::MessageContentMarkup => accessories::redecorate(id),
       Decoration::ServerTooltip => server_tooltip::redecorate(id),
-      Decoration::ProfileSection => {},
+      Decoration::ProfileSection => profile::redecorate(id),
       Decoration::MemberName
       | Decoration::AuthorName
       | Decoration::ChannelStart

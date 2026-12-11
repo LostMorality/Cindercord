@@ -1,0 +1,304 @@
+//! The `settings-pages` surface (B15): settings pages, the settings header
+//! and channel settings. See `work/w2-contract.md` for its operations and
+//! events.
+//!
+//! `add-page` rows join the Cindercord category of Discord's settings sidebar
+//! ([`crate::settings`] pushes them after its own tabs). A row's click sends
+//! `page-opened` to the plugin that added it, which shows the page with
+//! `ui.open-page`. `open` opens Cindercord's settings, or a plugin page by id.
+//! The settings header button and the channel settings hooks are not located
+//! in this build, so their operations and events answer
+//! `not-found-in-this-build`.
+
+use std::sync::{
+   Mutex,
+   PoisonError,
+};
+
+use phoenix_runtime::{
+   Surface,
+   SurfaceCall,
+   SurfaceError,
+   SurfaceListener,
+};
+use serde::Deserialize;
+
+use crate::surfaces::{
+   self,
+   unhooked,
+};
+
+/// The most plugin pages the sidebar shows, one click callback each.
+pub const MAX_PAGES: usize = 8;
+/// The longest page title, so a row's label fits the sidebar.
+const MAX_TITLE: usize = 21;
+const MAX_ID: usize = 64;
+
+const PAGE_OPENED: &str = "page-opened";
+
+/// A plugin's settings page row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page {
+   pub plugin: String,
+   pub id:     String,
+   pub title:  String,
+}
+
+impl Page {
+   /// The sidebar row's id, unique across plugins.
+   pub fn row_id(&self) -> String {
+      format!("sunbird-page-{}-{}", self.plugin, self.id)
+   }
+}
+
+/// Every added page, in the order added.
+static PAGES: Mutex<Vec<Page>> = Mutex::new(Vec::new());
+/// The pages the sidebar last pushed, by click slot.
+static SHOWN: Mutex<Vec<Page>> = Mutex::new(Vec::new());
+
+#[derive(Deserialize)]
+struct AddPage {
+   id:      String,
+   title:   String,
+   #[serde(default)]
+   #[allow(dead_code, reason = "every page joins the Cindercord category")]
+   section: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RemovePage {
+   id: String,
+}
+
+#[derive(Deserialize, Default)]
+struct Open {
+   #[serde(default)]
+   page: Option<String>,
+}
+
+/// Runs `call`, answering JSON.
+pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
+   match call.op {
+      "add-page" => {
+         let args: AddPage = parse(call.args)?;
+         add_page(call.plugin, &args.id, &args.title)?;
+      },
+      "remove-page" => {
+         let args: RemovePage = parse(call.args)?;
+         remove_page(call.plugin, &args.id);
+      },
+      "open" => {
+         let args: Open = if call.args.trim() == "null" { Open::default() } else { parse(call.args)? };
+         open(call.plugin, args.page.as_deref())?;
+      },
+      other => return Err(unhooked(Surface::SettingsPages, other)),
+   }
+   Ok("null".to_owned())
+}
+
+/// Starts `listener`'s events, refusing kinds this build does not hook.
+pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
+   match listener.kind.as_str() {
+      PAGE_OPENED if crate::settings::has_sidebar_pages() => Ok(()),
+      PAGE_OPENED => Err(SurfaceError::NotFoundInThisBuild),
+      other => Err(unhooked(Surface::SettingsPages, other)),
+   }
+}
+
+/// Stops what [`listened`] started. Wasm plugins have no unload hook, so a
+/// plugin's last `page-opened` listener going away takes its pages with it.
+pub fn unlistened(listener: &SurfaceListener) {
+   if listener.kind != PAGE_OPENED {
+      return;
+   }
+   let still_listening = surfaces::of(Surface::SettingsPages, PAGE_OPENED)
+      .iter()
+      .any(|held| held.plugin == listener.plugin);
+   if still_listening {
+      return;
+   }
+   let removed = {
+      let mut pages = PAGES.lock().unwrap_or_else(PoisonError::into_inner);
+      let before = pages.len();
+      pages.retain(|page| page.plugin != listener.plugin);
+      pages.len() != before
+   };
+   if removed {
+      crate::settings::refresh();
+   }
+}
+
+fn parse<'a, T: Deserialize<'a>>(args: &'a str) -> Result<T, SurfaceError> {
+   serde_json::from_str(args).map_err(|err| {
+      log::warn!("settings pages: bad arguments: {err}");
+      SurfaceError::Invalid
+   })
+}
+
+/// Checks an id or title: trimmed, not empty, at most `max` characters, no
+/// control characters.
+fn checked(text: &str, max: usize) -> Result<&str, SurfaceError> {
+   let text = text.trim();
+   if text.is_empty() || text.chars().count() > max || text.chars().any(char::is_control) {
+      return Err(SurfaceError::Invalid);
+   }
+   Ok(text)
+}
+
+fn add_page(plugin: &str, id: &str, title: &str) -> Result<(), SurfaceError> {
+   if !crate::settings::has_sidebar_pages() {
+      return Err(SurfaceError::NotFoundInThisBuild);
+   }
+   let page = Page {
+      plugin: plugin.to_owned(),
+      id:     checked(id, MAX_ID)?.to_owned(),
+      title:  checked(title, MAX_TITLE)?.to_owned(),
+   };
+   upsert(&mut PAGES.lock().unwrap_or_else(PoisonError::into_inner), page)?;
+   crate::settings::refresh();
+   Ok(())
+}
+
+/// Replaces the plugin's page with the same id in place, or appends it while
+/// there is room.
+fn upsert(pages: &mut Vec<Page>, page: Page) -> Result<(), SurfaceError> {
+   if let Some(old) = pages
+      .iter_mut()
+      .find(|old| old.plugin == page.plugin && old.id == page.id)
+   {
+      *old = page;
+      return Ok(());
+   }
+   if pages.len() >= MAX_PAGES {
+      log::warn!("settings pages: {} already has {MAX_PAGES} pages", page.plugin);
+      return Err(SurfaceError::Failed);
+   }
+   pages.push(page);
+   Ok(())
+}
+
+fn remove_page(plugin: &str, id: &str) {
+   let removed = {
+      let mut pages = PAGES.lock().unwrap_or_else(PoisonError::into_inner);
+      let before = pages.len();
+      pages.retain(|page| !(page.plugin == plugin && page.id == id));
+      pages.len() != before
+   };
+   if removed {
+      crate::settings::refresh();
+   }
+}
+
+/// Opens Cindercord's settings, or sends `page-opened` for the plugin's page
+/// `page`.
+fn open(plugin: &str, page: Option<&str>) -> Result<(), SurfaceError> {
+   let Some(id) = page else {
+      return if crate::settings::open_cindercord() {
+         Ok(())
+      } else {
+         Err(SurfaceError::NotFoundInThisBuild)
+      };
+   };
+   let page = PAGES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .find(|page| page.plugin == plugin && page.id == id)
+      .cloned()
+      .ok_or(SurfaceError::Invalid)?;
+   // A call holds the plugin's engine, so the event goes from another thread.
+   std::thread::spawn(move || opened(&page));
+   Ok(())
+}
+
+/// Every page to push, oldest first, remembered by click slot.
+pub fn shown() -> Vec<Page> {
+   let pages = PAGES.lock().unwrap_or_else(PoisonError::into_inner).clone();
+   (*SHOWN.lock().unwrap_or_else(PoisonError::into_inner)).clone_from(&pages);
+   pages
+}
+
+/// The click of the row pushed in slot `slot`.
+pub fn clicked(slot: usize) {
+   let page = SHOWN
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .get(slot)
+      .cloned();
+   if let Some(page) = page {
+      // The click runs on Discord's UI thread, which a JS listener may wait on.
+      std::thread::spawn(move || opened(&page));
+   }
+}
+
+/// Sends `page-opened` to the listeners of the plugin owning `page`.
+fn opened(page: &Page) {
+   let payload = serde_json::json!({ "id": page.id }).to_string();
+   for listener in surfaces::of(Surface::SettingsPages, PAGE_OPENED) {
+      if listener.plugin == page.plugin {
+         surfaces::fire_event(&listener, &payload);
+      }
+   }
+}
+
+static NO_ANIMATION: crate::patch_hold::PatchHold =
+   crate::patch_hold::PatchHold::new("settings animation");
+
+/// Finds the `no-settings-animation` sites, from [`crate::prepare`]
+/// ([`phoenix_sigs::locate::settings_pages::settings_animation`]).
+pub fn install(ix: &crate::located::LazyIndex<'_>) {
+   NO_ANIMATION.install(crate::located::get(
+      "settings_pages::settings_animation",
+      || phoenix_sigs::locate::settings_pages::settings_animation(ix),
+   ));
+}
+
+pub fn acquire() -> bool {
+   NO_ANIMATION.acquire()
+}
+
+pub fn release() {
+   NO_ANIMATION.release();
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn page(plugin: &str, id: &str, title: &str) -> Page {
+      Page {
+         plugin: plugin.to_owned(),
+         id:     id.to_owned(),
+         title:  title.to_owned(),
+      }
+   }
+
+   #[test]
+   fn a_page_replaces_its_own_id_in_place() {
+      let mut pages = vec![page("a", "x", "One"), page("b", "x", "Two")];
+      upsert(&mut pages, page("a", "x", "Three")).unwrap();
+      assert_eq!(pages, [page("a", "x", "Three"), page("b", "x", "Two")]);
+   }
+
+   #[test]
+   fn pages_stop_at_the_slots() {
+      let mut pages = (0..MAX_PAGES)
+         .map(|n| page("a", &n.to_string(), "T"))
+         .collect::<Vec<_>>();
+      assert!(matches!(upsert(&mut pages, page("a", "new", "T")), Err(SurfaceError::Failed)));
+      assert!(upsert(&mut pages, page("a", "0", "U")).is_ok());
+   }
+
+   #[test]
+   fn titles_must_fit_the_sidebar() {
+      assert_eq!(checked("  Blocked  ", MAX_TITLE).ok(), Some("Blocked"));
+      assert!(checked("", MAX_TITLE).is_err());
+      assert!(checked("a\nb", MAX_TITLE).is_err());
+      assert!(checked(&"x".repeat(MAX_TITLE + 1), MAX_TITLE).is_err());
+   }
+
+   #[test]
+   fn row_ids_keep_plugins_apart() {
+      assert_ne!(page("a", "x", "T").row_id(), page("b", "x", "T").row_id());
+   }
+}

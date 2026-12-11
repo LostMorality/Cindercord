@@ -35,6 +35,11 @@ use sunbird::plugin::{
       Cell,
       sql,
    },
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    ui::{
       Decorator,
       Piece,
@@ -46,6 +51,9 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    Decoration,
    Event,
+   ProfileKind,
+   ProfileOp,
+   Surface,
    Tweak,
 };
 
@@ -135,6 +143,7 @@ enum Hook {
    Watch,
    Messages,
    Refresh,
+   Profile,
 }
 
 #[derive(Clone)]
@@ -201,9 +210,13 @@ struct State {
 }
 
 struct Held {
-   author:  Option<Decorator>,
-   members: Option<Decorator>,
-   _hooks:  Vec<Subscription>,
+   author:   Option<Decorator>,
+   members:  Option<Decorator>,
+   /// The `profile` surface's nickname-icons hook, where the host has one.
+   profile:  Option<Listener>,
+   /// Users whose profile asked for a tag, so changes redraw them.
+   profiled: HashSet<u64>,
+   _hooks:   Vec<Subscription>,
 }
 
 thread_local! {
@@ -309,13 +322,53 @@ fn options() -> Options {
 }
 
 fn invalidate(user: Option<u64>) {
-   HELD.with_borrow(|held| {
+   let profile = HELD.with_borrow(|held| {
+      let held = held.as_ref()?;
+      for decorator in [&held.author, &held.members].into_iter().flatten() {
+         decorator.invalidate(user);
+      }
+      let shown = user.is_none_or(|user| held.profiled.contains(&user));
+      (held.profile.is_some() && shown).then_some(())
+   });
+   if profile.is_some() {
+      let args = user.map_or_else(|| "null".to_owned(), |user| format!("{{\"user\":\"{user}\"}}"));
+      let _ = call(Surface::Profile.name(), ProfileOp::Refresh.name(), &args);
+   }
+}
+
+/// One nickname icon of the `profile` surface.
+#[derive(sunbird_sdk::ToJson)]
+struct NicknameIcon {
+   icon:    String,
+   tooltip: String,
+}
+
+/// The `nickname-icons` answer for the profile in `payload`: the user's tag
+/// in the open server, as the lists show it. The icon is left empty, so the
+/// host draws the tooltip, the tag's text, in its place.
+fn nickname_icons(payload: &str) -> Option<String> {
+   let user = Value::parse(payload)?.get("user")?.text()?.parse::<u64>().ok()?;
+   HELD.with_borrow_mut(|held| {
       if let Some(held) = held {
-         for decorator in [&held.author, &held.members].into_iter().flatten() {
-            decorator.invalidate(user);
+         if held.profiled.len() > 256 {
+            held.profiled.clear();
          }
+         held.profiled.insert(user);
       }
    });
+   let rendered = render_for(user, false)?;
+   let text = rendered
+      .pieces
+      .into_iter()
+      .map(|piece| piece.text)
+      .collect::<String>();
+   (!text.is_empty()).then(|| {
+      vec![NicknameIcon {
+         icon:    String::new(),
+         tooltip: text,
+      }]
+      .to_json()
+   })
 }
 
 fn bits(value: Option<Value>) -> u64 {
@@ -782,7 +835,7 @@ struct MoreUserTags;
 
 #[sunbird_sdk::plugin(
    tags: Hook,
-   grants: [gateway],
+   grants: [gateway, surfaces],
    description: "Adds tags for webhooks and moderator roles (owner, admin, etc.) next to names in chat and the member list",
    version: "1.0.0",
    author: "Cindercord",
@@ -818,10 +871,20 @@ impl Plugin for MoreUserTags {
             hooks.push(hook);
          }
       }
+      // Next to the name on profiles too, like the original's profile tag.
+      let profile = listen(
+         Hook::Profile.into(),
+         Surface::Profile.name(),
+         ProfileKind::NicknameIcons.name(),
+         "null",
+      )
+      .ok();
       HELD.set(Some(Held {
-         author:  author.ok(),
+         author: author.ok(),
          members: members.ok(),
-         _hooks:  hooks,
+         profile,
+         profiled: HashSet::new(),
+         _hooks: hooks,
       }));
       defer(Hook::Watch.into(), 0);
       Ok(())
@@ -838,6 +901,11 @@ impl Plugin for MoreUserTags {
    async fn setting_changed(_key: String, _value: SettingValue) {
       OPTIONS.set(Some(load_options()));
       invalidate(None);
+   }
+
+   fn surface_filter(tag: Hook, _area: String, kind: String, payload: String) -> Option<String> {
+      (matches!(tag, Hook::Profile) && kind == ProfileKind::NicknameIcons.name())
+         .then(|| nickname_icons(&payload))?
    }
 
    fn render(tag: Hook, id: u64) -> Option<Rendered> {

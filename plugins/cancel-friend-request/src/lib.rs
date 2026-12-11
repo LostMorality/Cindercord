@@ -24,6 +24,10 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   surfaces::{
+      Listener,
+      listen,
+   },
    tweaks::{
       Held,
       take,
@@ -39,11 +43,20 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    Event,
+   ProfileKind,
+   Surface,
    Tweak,
 };
 
 /// Discord's relationship type for a friend request the user sent.
 const OUTGOING_REQUEST: i64 = 4;
+
+/// The id of the row this plugin adds to a profile's overflow menu.
+const OVERFLOW_ROW: &str = "cancel-friend-request";
+
+/// The row's JSON, as the `profile/overflow-rows` filter answers it.
+const OVERFLOW_ROWS: &str =
+   r#"[{"id":"cancel-friend-request","label":"Cancel Outgoing Friend Request"}]"#;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
@@ -52,6 +65,8 @@ enum Hook {
    RelationshipAdd,
    RelationshipUpdate,
    RelationshipRemove,
+   ProfileRows,
+   ProfilePressed,
 }
 
 #[derive(Default)]
@@ -65,6 +80,43 @@ thread_local! {
    static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
    static SUBSCRIPTIONS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+   static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The user a `profile` surface payload is about.
+fn payload_user(payload: &str) -> Option<u64> {
+   Json::parse(payload)?
+      .get("user")?
+      .unsigned()
+      .filter(|&id| id != 0)
+}
+
+fn is_outgoing(user: u64) -> bool {
+   STATE.with_borrow(|state| state.outgoing.contains(&user))
+}
+
+/// Adds the cancel row to the profile's overflow menu, B4's `profile`
+/// surface, where the host has it. The user context menu action works either
+/// way, so a host without it only logs.
+fn listen_profile() {
+   let area = Surface::Profile.name();
+   let mut held = Vec::with_capacity(2);
+   for (tag, kind) in [
+      (Hook::ProfileRows, ProfileKind::OverflowRows),
+      (Hook::ProfilePressed, ProfileKind::Pressed),
+   ] {
+      match listen(tag.into(), area, kind.name(), "null") {
+         Ok(listener) => held.push(listener),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("Profile overflow row not added here: {}", err.name()),
+            );
+            return;
+         },
+      }
+   }
+   LISTENERS.set(held);
 }
 
 fn relationship_user(entry: &Json) -> Option<u64> {
@@ -171,8 +223,8 @@ struct CancelFriendRequest;
 
 #[sunbird_sdk::plugin(
    tags: Hook,
-   grants: [gateway, discord_write],
-   description: "Adds a way to cancel outgoing friend requests from a user's context menu",
+   grants: [gateway, discord_write, surfaces],
+   description: "Adds a way to cancel outgoing friend requests from profiles",
    version: "0.1.0",
    author: "Cindercord",
    platform: "desktop",
@@ -216,15 +268,16 @@ impl Plugin for CancelFriendRequest {
 
       let action = add_menu_action(Hook::Cancel.into(), MenuTarget::User, &MenuAction {
          row:         Choice {
-            label:  "Cancel Friend Request".to_owned(),
+            label:  "Cancel Outgoing Friend Request".to_owned(),
             icon:   None,
-            danger: true,
+            danger: false,
          },
          priority:    0,
          conditional: true,
          children:    Vec::new(),
       })?;
       ACTION.set(Some(action));
+      listen_profile();
 
       load_relationships().await;
       Ok(())
@@ -256,7 +309,7 @@ impl Plugin for CancelFriendRequest {
                });
             }
          },
-         Hook::Cancel => {},
+         Hook::Cancel | Hook::ProfileRows | Hook::ProfilePressed => {},
       }
    }
 
@@ -269,6 +322,28 @@ impl Plugin for CancelFriendRequest {
    async fn menu_action(tag: Hook, _child: Option<u32>, target: MenuTarget, id: u64) {
       if tag == Hook::Cancel && matches!(target, MenuTarget::User) {
          cancel(id).await;
+      }
+   }
+
+   fn surface_filter(tag: Hook, _area: String, _kind: String, payload: String) -> Option<String> {
+      (tag == Hook::ProfileRows && payload_user(&payload).is_some_and(is_outgoing))
+         .then(|| OVERFLOW_ROWS.to_owned())
+   }
+
+   async fn surface_event(tag: Hook, _area: String, _kind: String, payload: String) {
+      if tag != Hook::ProfilePressed {
+         return;
+      }
+      let Some(json) = Json::parse(&payload) else {
+         return;
+      };
+      let overflow = json.get("what").and_then(|what| what.text()).as_deref() == Some("overflow");
+      let ours = json.get("id").and_then(|id| id.text()).as_deref() == Some(OVERFLOW_ROW);
+      if overflow
+         && ours
+         && let Some(user) = json.get("user").and_then(|user| user.unsigned())
+      {
+         cancel(user).await;
       }
    }
 }

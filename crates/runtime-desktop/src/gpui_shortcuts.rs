@@ -125,6 +125,31 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
          unsafe { (DROP_EVENT.wait())(event) };
          return (false, true);
       }
+      #[cfg(x86_desktop)]
+      if (1..=32).contains(&len) && !ptr.is_null() {
+         // SAFETY: the key string owns len live bytes until the event is dropped.
+         let key = unsafe { std::slice::from_raw_parts(ptr, len) };
+         // SAFETY: key-down's `Option<String>` key_char, None as a capacity
+         // past `isize::MAX`.
+         let text = unsafe { key_char(event.add(layout.key_char)) };
+         if let Ok(key) = std::str::from_utf8(key) {
+            let key = crate::composer::surface::Key {
+               key,
+               ctrl,
+               shift: shift == 1,
+               alt: alt == 1,
+               meta: extra_modifier,
+               text,
+               repeat: held != 0,
+            };
+            // SAFETY: the dispatcher's live window on GPUI's thread.
+            if unsafe { crate::composer::surface::key_down(window, &key) } {
+               // SAFETY: this call takes ownership of the same input the original would drop.
+               unsafe { (DROP_EVENT.wait())(event) };
+               return (false, true);
+            }
+         }
+      }
       // SAFETY: the dispatcher's live window.
       if enter
          && (bare || (ctrl && alt == 0 && shift == 0 && !extra_modifier))
@@ -160,4 +185,27 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
    }
    // SAFETY: forwards the host's live window, owned event, and app unchanged.
    unsafe { original(window, event, app) }
+}
+
+/// The text of the key-down's `Option<String>` at `field`, borrowed for the
+/// event's life.
+///
+/// # Safety
+///
+/// `field` is the live key-down's key_char.
+#[cfg(x86_desktop)]
+unsafe fn key_char<'a>(field: *const u8) -> Option<&'a str> {
+   // SAFETY: the caller's `Option<String>`, three words.
+   let (cap, ptr, len) = unsafe {
+      (
+         field.cast::<usize>().read_unaligned(),
+         field.add(8).cast::<*const u8>().read_unaligned(),
+         field.add(16).cast::<usize>().read_unaligned(),
+      )
+   };
+   if cap > isize::MAX as usize || ptr.is_null() || len > cap || len > 64 {
+      return None;
+   }
+   // SAFETY: a `String`'s first `len` bytes are initialized.
+   std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) }).ok()
 }

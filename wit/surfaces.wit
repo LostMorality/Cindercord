@@ -1,0 +1,33 @@
+package sunbird:plugin@0.1.0;
+
+/// Host surfaces added in round 2 wave 2: the composer, the profile, the newer context menus,
+/// presence, the plugin store, audio, settings pages and the window backdrop. Each one is an
+/// `area` with named operations and events, and every argument, answer and payload is JSON, so a
+/// new operation or event never changes this interface and plugins built before it keep loading.
+/// The SDK's `Surface` and its per-area name lists type the names and document each JSON shape.
+///
+/// Areas: `composer`, `profile`, `menus`, `backdrop`, `presence`, `plugin-store`, `audio`,
+/// `settings-pages`. `presence` and `plugin-store` need the `hooks` permission, and an `audio`
+/// `play` or `backdrop` `set-wallpaper` from a web address or a file needs `http`. A name this host
+/// doesn't know, or an area or operation this build hasn't hooked, is `not-found-in-this-build`.
+interface surfaces {
+   use ui.{ui-error};
+
+   /// Dropping it stops the events.
+   resource listener;
+
+   /// Runs operation `op` of `area` with `args`, a JSON value (`null` for none), and returns its
+   /// JSON answer. `invalid` for arguments the operation can't use.
+   call: func(area: string, op: string, args: string) -> result<string, ui-error>;
+   /// Sends event `kind` of `area` to `surfaces-handler` with `tag`. `options` is JSON that narrows
+   /// or configures it (`null` for none). Filter events go to `filter`, the rest to `on-event`.
+   listen: func(tag: u32, area: string, kind: string, options: string) -> result<listener, ui-error>;
+}
+
+interface surfaces-handler {
+   /// A filter event: JSON telling the host what to do in place of its default, `none` to keep
+   /// it. Runs on Discord's UI thread within the blocking budget, so it must return at once.
+   filter: func(tag: u32, area: string, kind: string, payload: string) -> option<string>;
+   /// Any other event.
+   on-event: async func(tag: u32, area: string, kind: string, payload: string);
+}

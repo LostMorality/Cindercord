@@ -8,7 +8,8 @@
 //   discord-write  RestAPI writes, MessageActions, and send hooks or commands that answer late
 //                  (the shim sends their message itself through the API)
 //   messages       send hooks, commands (their replies use messages.addLocal)
-//   http           any fetch() to a third-party host
+//   http           any fetch() to a third-party host, and @api/AudioPlayer, whose sounds may
+//                  come from links or files
 // The same scan says whether the plugin should start off (PORT-PLAN 2.6): anything that sends,
 // rewrites what you send, writes to the API or talks to another service waits for the user.
 // What the scan can't see (extra notifications, say) is in DEFAULT_POLICY, by plugin name.
@@ -215,6 +216,7 @@ const DISCORD_UTILS = /^@utils\/discord$/;
 const BADGES = /^@api\/Badges$/;
 const MESSAGE_UPDATER = /^@api\/MessageUpdater$/;
 const USER_SETTINGS = /^@api\/UserSettings$/;
+const AUDIO_PLAYER = /^@api\/AudioPlayer$/;
 const COMMANDS = /^@api\/Commands$/;
 const MESSAGE_EVENTS = /^@api\/MessageEvents$/;
 
@@ -332,6 +334,8 @@ export function scanPermissions(g: Graph): PermissionScan {
     }
     if (/addInterceptor\s*\(/.test(src)) need("gateway", `${where} intercepts gateway events`);
 
+    // The host's player reads links and files only for plugins with `http`.
+    if (importedNames(src, AUDIO_PLAYER).size) need("http", `${where} plays sounds from links or files`);
     if (/(^|[^\w$.])fetch\s*\(/.test(src)) {
       need("http", `${where} calls fetch()`);
       startOff(`${where} talks to a web service`);

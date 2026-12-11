@@ -32,6 +32,7 @@ export const EXACT = {
   "@api/Badges": "badges.ts",
   "@api/MessageUpdater": "discordUtils.ts",
   "@api/UserSettings": "userSettings.ts",
+  "@api/AudioPlayer": "audio.ts",
   "@utils/discord": "discordUtils.ts",
   "@utils/modal": "components.ts",
   "@components/Button": "components.ts",

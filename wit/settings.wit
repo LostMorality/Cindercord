@@ -56,6 +56,10 @@ interface settings {
    /// Calling it again replaces the page.
    define: func(specs: list<spec>);
    get: func(key: string) -> value;
+   /// Saves `value` for this plugin's setting `key`, as if picked on its page, and redraws the
+   /// page. False when no setting has that key or the value doesn't fit its kind (a select takes
+   /// one of its option values). `on-change` does not fire for it.
+   set: func(key: string, value: value) -> bool;
 }
 
 interface settings-handler {
