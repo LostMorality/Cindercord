@@ -1461,12 +1461,16 @@ float4 ps_main(Pixel pixel) : SV_Target {
    }
 
    const GWL_EXSTYLE: i32 = -20;
-   /// How much of GPUI's renderer is searched for its window handle.
-   const RENDERER_SCAN: usize = 0x400;
+   /// How much of GPUI's renderer is searched for its window handle. Each
+   /// window has its own renderer, and the handle doesn't sit at the same
+   /// offset in each: the in-game overlay's is past 0x1000.
+   const RENDERER_SCAN: usize = 0x2000;
    /// Failed searches before giving up and painting every window.
    const MAX_WINDOW_SEARCHES: u32 = 64;
-   /// One past the renderer offset of its window handle, 0 until found.
-   static HWND_AT: AtomicUsize = AtomicUsize::new(0);
+   /// Renderers whose window was found, kept to this many.
+   const KNOWN_RENDERERS: usize = 16;
+   /// Each renderer found, with the offset of the handle that decides it.
+   static RENDERER_WINDOWS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
    static WINDOW_SEARCHES: AtomicU32 = AtomicU32::new(0);
    static SKIP_LOGGED: AtomicBool = AtomicBool::new(false);
 
@@ -1505,40 +1509,70 @@ float4 ps_main(Pixel pixel) : SV_Target {
       })
    }
 
-   /// The window GPUI's `renderer` draws into: its `hwnd` field, found once
-   /// by searching the renderer for a handle to one of this process's GPUI
-   /// windows.
+   /// Whether GPUI window `hwnd` is one the wallpaper goes under.
+   fn themed_window(hwnd: usize) -> bool {
+      // SAFETY: a Win32 query on a window of this process.
+      let ex = unsafe { GetWindowLongPtrW(hwnd.cast_signed(), GWL_EXSTYLE) } as u32;
+      crate::backdrop::themes_window(ex)
+   }
+
+   /// The window GPUI's `renderer` draws into, found by searching the
+   /// renderer for handles to this process's GPUI windows. A renderer also
+   /// holds handles of other windows, such as the main one in the overlay's,
+   /// so one the theme leaves alone wins over the first one found.
    fn window_of(renderer: usize) -> Option<usize> {
-      let at = HWND_AT.load(Ordering::Acquire);
-      if at != 0 {
-         return field(renderer, at - 1).filter(|&hwnd| our_window(hwnd));
+      let known = RENDERER_WINDOWS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .iter()
+         .find(|&&(seen, _)| seen == renderer)
+         .map(|&(_, offset)| offset);
+      if let Some(hwnd) = known
+         .and_then(|offset| field(renderer, offset))
+         .filter(|&hwnd| gpui_window(hwnd))
+      {
+         return Some(hwnd);
       }
-      if WINDOW_SEARCHES.fetch_add(1, Ordering::Relaxed) >= MAX_WINDOW_SEARCHES {
+      if WINDOW_SEARCHES.load(Ordering::Relaxed) >= MAX_WINDOW_SEARCHES {
          return None;
       }
       let mut len = RENDERER_SCAN;
       while len >= 0x40 && !readable(renderer, len) {
          len /= 2;
       }
-      let found = (0..len.max(0x40))
+      let windows: Vec<(usize, usize)> = (0..len.max(0x40))
          .step_by(8)
-         .find(|&offset| field(renderer, offset).is_some_and(gpui_window));
-      match found {
-         Some(offset) => {
-            HWND_AT.store(offset + 1, Ordering::Release);
-            log::info!("backdrop: the renderer keeps its window at +{offset:#x}");
+         .filter_map(|offset| {
             field(renderer, offset)
-         },
-         None => {
-            if WINDOW_SEARCHES.load(Ordering::Relaxed) == MAX_WINDOW_SEARCHES {
-               log::warn!(
-                  "backdrop: no window handle in Discord's renderer; the wallpaper may \
-                   also land on the in-game overlay"
-               );
-            }
-            None
-         },
+               .filter(|&hwnd| gpui_window(hwnd))
+               .map(|hwnd| (offset, hwnd))
+         })
+         .collect();
+      let Some(&(offset, hwnd)) = windows
+         .iter()
+         .find(|&&(_, hwnd)| !themed_window(hwnd))
+         .or_else(|| windows.first())
+      else {
+         if WINDOW_SEARCHES.fetch_add(1, Ordering::Relaxed) + 1 == MAX_WINDOW_SEARCHES {
+            log::warn!(
+               "backdrop: no window handle in Discord's renderer; the wallpaper may also land on \
+                the in-game overlay"
+            );
+         }
+         return None;
+      };
+      {
+         let mut known = RENDERER_WINDOWS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+         known.retain(|&(seen, _)| seen != renderer);
+         if known.len() >= KNOWN_RENDERERS {
+            known.remove(0);
+         }
+         known.push((renderer, offset));
       }
+      log::info!("backdrop: renderer {renderer:#x} keeps its window at +{offset:#x}");
+      Some(hwnd)
    }
 
    /// Whether the window the running draw targets should get the wallpaper:
@@ -1548,11 +1582,9 @@ float4 ps_main(Pixel pixel) : SV_Target {
       let Some(hwnd) = crate::gpui_theme::drawing_renderer().and_then(window_of) else {
          return true;
       };
-      // SAFETY: a Win32 query on a window of this process.
-      let ex = unsafe { GetWindowLongPtrW(hwnd.cast_signed(), GWL_EXSTYLE) } as u32;
-      let themed = crate::backdrop::themes_window(ex);
+      let themed = themed_window(hwnd);
       if !themed && !SKIP_LOGGED.swap(true, Ordering::Relaxed) {
-         log::info!("backdrop: leaving overlay window {hwnd:#x} (ex style {ex:#x}) unpainted");
+         log::info!("backdrop: leaving overlay window {hwnd:#x} unpainted");
       }
       themed
    }
