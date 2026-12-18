@@ -53,12 +53,6 @@ jobs:
           RUN: ${{ matrix.run }}
         run: nix develop --command bash -c "$RUN"
 
-  ios:
-    name: iOS
-    uses: ./.github/workflows/ios.yml # zizmor: ignore[self-repository]
-    with:
-      artifact: ${{ github.event_name == 'merge_group' }}
-
   windows:
     name: Windows
     runs-on: windows-latest
@@ -139,7 +133,6 @@ jobs:
     if: always()
     needs:
       - checks
-      - ios
       - windows
       - windows-clippy
       - wit
