@@ -104,6 +104,8 @@ pub struct Entry {
    pub reason:      Option<String>,
    /// The plugin it installs as, like `eq-clearURLs`.
    pub plugin:      String,
+   /// A plugin Equicord always runs, so it is never switched on by the user.
+   pub required:    bool,
    /// Lowercase name, description, tags, search terms and authors.
    hay:             String,
 }
@@ -264,6 +266,7 @@ struct RawEntry {
    tags:         Vec<String>,
    search_terms: Vec<String>,
    target:       Option<String>,
+   required:     bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -298,6 +301,7 @@ pub struct RawPlugin {
    tags:         Vec<String>,
    search_terms: Vec<String>,
    target:       Option<String>,
+   required:     bool,
 }
 
 impl RawPlugin {
@@ -323,6 +327,7 @@ impl RawPlugin {
          tags: short(raw.tags),
          search_terms: short(raw.search_terms),
          target: raw.target.filter(|target| !target.is_empty()),
+         required: raw.required,
       })
    }
 }
@@ -510,6 +515,7 @@ pub fn merge_report(mut plugins: Vec<RawPlugin>, compat: &Compat) -> (Vec<Entry>
             status,
             reason,
             plugin: name,
+            required: plugin.required,
             hay,
          })
       })
