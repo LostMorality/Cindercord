@@ -26,6 +26,7 @@ pub use imp::{
 
 /// A finished frame read back from the window, for the debug server.
 #[cfg(not(all(windows, x86_desktop)))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Grab {
    pub width:  u32,
    pub height: u32,
@@ -34,12 +35,14 @@ pub struct Grab {
 
 /// Reads the window's next finished frame.
 #[cfg(not(all(windows, x86_desktop)))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn grab(_timeout: std::time::Duration) -> Result<Grab, String> {
    Err("frame grabs are only hooked on Windows".to_owned())
 }
 
 /// Hooks the clears renderer `renderer`'s own context calls.
 #[cfg(not(all(windows, x86_desktop)))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const fn adopt(_renderer: usize) {}
 
 /// Whether a hooked clear ran in renderer draw `serial` on this thread.
