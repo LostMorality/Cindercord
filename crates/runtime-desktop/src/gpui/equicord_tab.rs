@@ -7,10 +7,12 @@ use std::{
       HashMap,
       HashSet,
    },
+   fmt::Write as _,
    sync::{
       LazyLock,
       Mutex,
       MutexGuard,
+      OnceLock,
       PoisonError,
       atomic::{
          AtomicBool,
@@ -179,6 +181,121 @@ fn installed_build(plugins: &[PluginInfo], name: &str) -> Option<PluginInfo> {
       .iter()
       .find(|plugin| plugin.name == name && equicord::installed(&plugin.header).is_some())
       .cloned()
+}
+
+/// Whether a "bring over" run is going.
+static BRINGING: AtomicBool = AtomicBool::new(false);
+
+/// The names of the plugins switched on in the Equicord, Vencord, Equibop
+/// and Vesktop settings on this PC, read once a run.
+fn used_elsewhere() -> &'static HashSet<String> {
+   static USED: OnceLock<HashSet<String>> = OnceLock::new();
+   USED.get_or_init(|| {
+      phoenix_themes::equicord::client_dirs()
+         .iter()
+         .flat_map(|root| phoenix_themes::equicord::enabled_plugins(root))
+         .collect()
+   })
+}
+
+/// The entries the user runs in an Electron mod that build here and are not
+/// installed: none Equicord always runs, none known not to work, none whose
+/// name another plugin already has.
+fn to_bring_over(entries: &[Entry], plugins: &[PluginInfo]) -> Vec<Entry> {
+   pick_used(entries, plugins, used_elsewhere())
+}
+
+/// [`to_bring_over`] for the plugin names in `used`.
+fn pick_used(entries: &[Entry], plugins: &[PluginInfo], used: &HashSet<String>) -> Vec<Entry> {
+   entries
+      .iter()
+      .filter(|entry| {
+         !entry.required
+            && matches!(entry.status, Status::Full | Status::Partial)
+            && used.contains(&entry.name)
+            && !plugins
+               .iter()
+               .any(|info| info.name == entry.plugin || list::is_twin(&info.name, &entry.plugin))
+      })
+      .cloned()
+      .collect()
+}
+
+/// The "Add my plugins" press: installs every plugin [`to_bring_over`]
+/// finds, one after another. One that asks for rights waits for its Allow
+/// press on its card.
+pub(super) fn press_bring_over() {
+   if let Some(refusal) = uistate::refusal(Change::Install, activity()) {
+      state().banner.say(refusal.to_owned(), Tone::Info, None);
+      return;
+   }
+   let todo = to_bring_over(&equicord::view().entries, &phoenix_runtime::plugins());
+   if todo.is_empty() || BRINGING.swap(true, Ordering::AcqRel) {
+      return;
+   }
+   state().confirm.disarm();
+   std::thread::spawn(move || {
+      let total = todo.len();
+      let (mut added, mut asks, mut failed) = (0, Vec::new(), Vec::new());
+      for (at, entry) in todo.iter().enumerate() {
+         {
+            let mut state = state();
+            state.banner.start(&entry.plugin, &entry.name, false);
+            let line = format!(
+               "Adding your plugins: {} of {total}, {}...",
+               at + 1,
+               entry.name
+            );
+            state.banner.say(line, Tone::Info, None);
+         }
+         crate::modal::force_redraw();
+         match equicord::install(entry, false, &[]) {
+            Ok(Done::Asks { rights, .. }) => {
+               state().asked.insert(entry.plugin.clone(), rights);
+               asks.push(entry.name.clone());
+            },
+            Ok(_) => added += 1,
+            Err(failure) => {
+               if failure.about_plugin() {
+                  state().failed.insert(entry.plugin.clone(), failure.code);
+               }
+               failed.push(entry.name.clone());
+            },
+         }
+      }
+      let mut line = match added {
+         1 => "Added 1 of your plugins.".to_owned(),
+         n => format!("Added {n} of your plugins."),
+      };
+      if !asks.is_empty() {
+         let _ = write!(
+            line,
+            " {} need your OK: press Allow on their cards.",
+            asks.join(", ")
+         );
+      }
+      if !failed.is_empty() {
+         let _ = write!(line, " Couldn't build {}.", failed.join(", "));
+      }
+      let tone = if failed.is_empty() {
+         Tone::Good
+      } else {
+         Tone::Bad
+      };
+      phoenix_ui_desktop::toast(&line);
+      state().banner.finish(line, tone, None);
+      BRINGING.store(false, Ordering::Release);
+      crate::modal::force_redraw();
+   });
+}
+
+/// The bring-over button's label, at most 21 characters.
+fn bring_label(count: usize) -> String {
+   match count {
+      1 => "Add my 1 plugin".to_owned(),
+      2..=999 => format!("Add my {count} plugins"),
+      _ => "Add my plugins".to_owned(),
+   }
 }
 
 /// Install, update or "Try anyway" on `plugin`'s card.
@@ -422,9 +539,38 @@ pub(super) fn render(
          .map(|building| (building.plugin.clone(), building.update))
    };
 
-   let refresh_label = if view.loading { "Loading..." } else { "Refresh" };
+   let refresh_label = if view.loading {
+      "Loading..."
+   } else {
+      "Refresh"
+   };
+   let bring = if view.loading {
+      0
+   } else {
+      to_bring_over(&view.entries, plugins).len()
+   };
+   let mut actions = b.h_row(6.0, false);
+   if BRINGING.load(Ordering::Acquire) {
+      actions = b.push_button(
+         actions,
+         "sunbird-equicord-bring",
+         "Adding plugins...",
+         BtnVariant::Primary,
+         BtnSize::Small,
+         Action::EquicordBusy,
+      );
+   } else if bring > 0 {
+      actions = b.push_button(
+         actions,
+         "sunbird-equicord-bring",
+         &bring_label(bring),
+         BtnVariant::Primary,
+         BtnSize::Small,
+         Action::EquicordBringOver,
+      );
+   }
    let actions = b.push_button(
-      b.h_row(6.0, false),
+      actions,
       "sunbird-equicord-refresh",
       refresh_label,
       BtnVariant::Secondary,
@@ -453,6 +599,13 @@ pub(super) fn render(
       about.push_str(if view.loading { " · loading..." } else { " · offline copy" });
    }
    about.push_str(". Built on your PC when you install them.");
+   if bring > 0 {
+      let _ = write!(
+         about,
+         " {bring} you use in Equicord or Vencord {} added yet.",
+         if bring == 1 { "isn't" } else { "aren't" }
+      );
+   }
    if let Some(line) = b.text_line(&about, muted, 13.0) {
       root = b.push_div(root, line);
    }
@@ -663,6 +816,46 @@ mod tests {
          assert!(label.chars().count() <= 21);
       }
       assert!(list::building_label(true).chars().count() <= 21);
+      for count in [1, 9, 999, 1000] {
+         assert!(
+            bring_label(count).chars().count() <= 21,
+            "{}",
+            bring_label(count)
+         );
+      }
+      assert!("Adding plugins...".chars().count() <= 21);
+   }
+
+   #[test]
+   fn brings_over_only_what_builds() {
+      let entries = equicord::view().entries;
+      let pick = |status: Status| {
+         entries
+            .iter()
+            .find(|entry| entry.status == status && !entry.required)
+            .expect("an entry with that status")
+            .name
+            .clone()
+      };
+      let required = entries
+         .iter()
+         .find(|entry| entry.required)
+         .map(|entry| entry.name.clone());
+      let full = pick(Status::Full);
+      let used: HashSet<String> = [
+         full.clone(),
+         pick(Status::Unavailable),
+         "NotAPlugin".to_owned(),
+      ]
+      .into_iter()
+      .chain(required)
+      .collect();
+      let picked: Vec<String> = pick_used(&entries, &[], &used)
+         .into_iter()
+         .map(|entry| entry.name)
+         .collect();
+      assert_eq!(picked, [full]);
+      assert!(pick_used(&entries, &[], &HashSet::new()).is_empty());
    }
 
    #[test]

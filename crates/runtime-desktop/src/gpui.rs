@@ -622,6 +622,8 @@ enum Action {
    EquicordFilter(equicord_tab::Filter),
    EquicordFilterMenu,
    EquicordRefresh,
+   /// Installs the plugins switched on in the Electron mods on this PC.
+   EquicordBringOver,
    /// Install, update or "Try anyway" on an Equicord card, by plugin name.
    EquicordInstall(String),
    EquicordRemove(String),
@@ -841,6 +843,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::EquicordFilter(filter) => equicord_tab::set_filter(filter),
          Action::EquicordFilterMenu => equicord_tab::toggle_filter_menu(),
          Action::EquicordRefresh => equicord_tab::press_refresh(),
+         Action::EquicordBringOver => equicord_tab::press_bring_over(),
          Action::EquicordInstall(plugin) => equicord_tab::press_install(&plugin),
          Action::EquicordRemove(plugin) => equicord_tab::press_remove(&plugin),
          Action::EditPluginCode(name) => {
