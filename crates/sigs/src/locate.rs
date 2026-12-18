@@ -263,6 +263,7 @@ impl CodePatch {
    /// [`Self::at`] for a patch that changes several bytes a thread must see
    /// all at once, so they have to share an aligned 8-byte word, which
    /// `write_code` swaps whole.
+   #[cfg_attr(not(desktop_locators), allow(dead_code))]
    pub(crate) fn whole(ix: &Index<'_>, site: usize, patched: &[u8]) -> Found<Self> {
       let last = site + patched.len().saturating_sub(1);
       if site / 8 != last / 8 {
