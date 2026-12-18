@@ -406,16 +406,25 @@ mod windows {
       format: Option<String>,
    }
 
-   #[derive(Deserialize, Default)]
-   #[serde(deny_unknown_fields)]
-   struct NoArgs {}
-
    fn parse<'a, T: Deserialize<'a> + Default>(op: &str, args: &'a str) -> Result<T, SurfaceError> {
       let trimmed = args.trim();
       if trimmed.is_empty() || trimmed == "null" {
          return Ok(T::default());
       }
       serde_json::from_str(trimmed).map_err(|err| invalid(op, err))
+   }
+
+   fn no_args(op: &str, args: &str) -> Result<(), SurfaceError> {
+      let trimmed = args.trim();
+      if trimmed.is_empty() || trimmed == "null" {
+         return Ok(());
+      }
+      match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(trimmed) {
+         Ok(fields) => fields.keys().next().map_or(Ok(()), |key| {
+            Err(invalid(op, format!("unknown field `{key}`, expected no arguments")))
+         }),
+         Err(err) => Err(invalid(op, err)),
+      }
    }
 
    fn parse_required<'a, T: Deserialize<'a>>(op: &str, args: &'a str) -> Result<T, SurfaceError> {
@@ -776,7 +785,7 @@ mod windows {
    }
 
    fn devices(args: &str) -> Result<String, SurfaceError> {
-      let NoArgs {} = parse("devices", args)?;
+      no_args("devices", args)?;
       let devices = on_com_thread(engine::devices).map_err(|err| failed("devices", err))?;
       Ok(serde_json::Value::Array(
          devices
@@ -1107,7 +1116,7 @@ mod windows {
          "seek" => seek(plugin, args),
          "status" => status(plugin, args),
          "sounds" => {
-            let NoArgs {} = parse("sounds", args)?;
+            no_args("sounds", args)?;
             if SOUNDS.get().is_none() {
                return Err(unhooked(Surface::Audio, "sounds"));
             }
