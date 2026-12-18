@@ -1,0 +1,111 @@
+/**
+ * @name ClearVision V7
+ * @author ClearVision Team
+ * @version 7.0.1
+ * @description Highly customizable theme for BetterDiscord and Vencord, ported to Cindercord's native theme engine.
+ * @source https://github.com/ClearVision/ClearVision-v7
+ * @website https://clearvision.github.io
+ * @param main color #2780e6 Main color
+ * @param hover color #1e63b3 Hover color
+ * @param wallpaper select url(https://clearvision.github.io/images/sapphire.jpg)|url(https://clearvision.github.io/images/amber.jpg)|url(https://clearvision.github.io/images/amethyst.jpg)|url(https://clearvision.github.io/images/emerald.jpg)|url(https://clearvision.github.io/images/ruby.jpg)|url(https://clearvision.github.io/images/winter.jpg)|none Background image
+ * @param shading number 0.4 0..1 Background shading
+ */
+
+/*
+ * Credits: ClearVision V7 by the ClearVision Team,
+ * https://github.com/ClearVision/ClearVision-v7, licensed under the
+ * Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+ * This file carries the settings blocks of its ClearVision-v7.theme.css,
+ * with the accent colors, background image and dark shading turned into
+ * theme settings. Changes from the original: the import lines and the
+ * user popout/modal image settings are dropped (the native client has no
+ * web CSS to apply them to), and the header gains setting tags.
+ *
+ * The desktop app paints the background image behind its surfaces, with
+ * the shading laid over it. Until the picture has loaded, or while a plugin
+ * holds surfaces solid, the shading is laid solid over Discord's own
+ * background instead.
+ */
+
+/* SETTINGS */
+:root {
+  /* ACCENT COLORS */
+  --main-color: var(--param-main);
+  --hover-color: var(--param-hover);
+  --success-color: #43b581;
+  --danger-color: #982929;
+  /* STATUS COLORS */
+  --online-color: #43b581;
+  --idle-color: #faa61a;
+  --dnd-color: #982929;
+  --streaming-color: #593695;
+  --offline-color: #808080;
+  /* APP BACKGROUND */
+  --background-shading-percent: 100%;
+  --background-image: var(--param-wallpaper);
+  --background-position: center;
+  --background-size: cover;
+  --background-attachment: fixed;
+  --background-filter: saturate(calc(var(--saturation-factor, 1) * 1));
+  /* HOME ICON */
+  --home-icon: url(https://clearvision.github.io/icons/discord.svg);
+  --home-size: cover;
+  /* FONTS */
+  --main-font: "gg sans", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --code-font: Consolas, "gg mono", "Liberation Mono", Menlo, Courier, monospace;
+  /* CHANNEL COLORS */
+  --channel-normal: var(--interactive-text-default);
+  --channel-muted: var(--interactive-muted);
+  --channel-hover: var(--interactive-text-hover);
+  --channel-selected: var(--interactive-text-active);
+  --channel-selected-bg: var(--main-color);
+  --channel-unread: var(--main-color);
+  --channel-unread-hover: var(--hover-color);
+  /* ACCESSIBILITY */
+  --focus-color: var(--main-color);
+}
+
+/* THEME SPECIFIC SHADING */
+/* LIGHT THEME */
+:is(.theme-light, .theme-dark .theme-light) {
+  --background-shading: rgba(252, 252, 252, 0.3);
+  --card-shading: rgba(252, 252, 252, 0.3);
+  --popout-shading: rgba(252, 252, 252, 0.7);
+  --modal-shading: rgba(252, 252, 252, 0.5);
+  --input-shading: rgba(0, 0, 0, 0.3);
+  --normal-text: #36363c;
+  --muted-text: #75757e;
+}
+
+/* ASH THEME */
+:is(.theme-dark, .theme-light .theme-dark) {
+  --background-shading: rgba(0, 0, 0, var(--param-shading));
+  --card-shading: rgba(0, 0, 0, 0.2);
+  --popout-shading: rgba(0, 0, 0, 0.6);
+  --modal-shading: rgba(0, 0, 0, 0.4);
+  --input-shading: rgba(255, 255, 255, 0.05);
+  --normal-text: #d8d8db;
+  --muted-text: #aeaeb4;
+}
+
+/* DARK THEME */
+:is(.theme-darker, .theme-light .theme-darker) {
+  --background-shading: rgba(0, 0, 0, 0.6);
+  --card-shading: rgba(0, 0, 0, 0.3);
+  --popout-shading: rgba(0, 0, 0, 0.7);
+  --modal-shading: rgba(0, 0, 0, 0.5);
+  --input-shading: rgba(255, 255, 255, 0.05);
+  --normal-text: #fbfbfb;
+  --muted-text: #94949c;
+}
+
+/* ONYX THEME */
+:is(.theme-midnight, .theme-light .theme-midnight) {
+  --background-shading: rgba(0, 0, 0, 0.8);
+  --card-shading: rgba(0, 0, 0, 0.4);
+  --popout-shading: rgba(0, 0, 0, 0.8);
+  --modal-shading: rgba(0, 0, 0, 0.6);
+  --input-shading: rgba(255, 255, 255, 0.05);
+  --normal-text: #dcdcde;
+  --muted-text: #86868e;
+}

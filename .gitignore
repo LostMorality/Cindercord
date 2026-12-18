@@ -107,6 +107,8 @@
 !web/external.json
 !web/tools/
 !web/tools/*.ts
+!web/themes/
+!web/themes/*.theme.css
 !web/plugins/
 !web/plugins/frida-*.js
 !web/plugins/frida-gadget-*.so.gz
