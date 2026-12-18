@@ -246,7 +246,7 @@ fn hook(image: &'static Image<'static>, bar: &HoverBar, poster: &PosterStar) {
 }
 
 /// Locates Mana's `Clickable` for [`with_tooltip`]; later calls are no-ops.
-pub(crate) fn install_tooltips(ix: &crate::located::LazyIndex<'_>) {
+pub fn install_tooltips(ix: &crate::located::LazyIndex<'_>) {
    if CLICKABLE.get().is_some() {
       return;
    }
@@ -480,13 +480,13 @@ fn icon_button(button: &Button, slot: u64) -> Option<RawDiv> {
 }
 
 /// Whether [`with_tooltip`] can wrap anything.
-pub(crate) fn has_tooltips() -> bool {
+pub fn has_tooltips() -> bool {
    CLICKABLE.get().is_some()
 }
 
 /// `cell` inside a Mana `Clickable` showing `tooltip` above it, or `None`
 /// when no `Clickable` was located.
-pub(crate) fn with_tooltip(cell: RawDiv, id: &str, tooltip: &str) -> Option<RawAnyElement> {
+pub fn with_tooltip(cell: RawDiv, id: &str, tooltip: &str) -> Option<RawAnyElement> {
    CLICKABLE.get().map(|found| tooltipped(cell, id, tooltip, found))
 }
 

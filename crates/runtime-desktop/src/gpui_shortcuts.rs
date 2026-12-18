@@ -247,7 +247,7 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
 ///
 /// # Safety
 ///
-/// `field` is the live key-down's key_char.
+/// `field` is the live key-down's `key_char`.
 #[cfg(x86_desktop)]
 unsafe fn key_char<'a>(field: *const u8) -> Option<&'a str> {
    // SAFETY: the caller's `Option<String>`, three words.

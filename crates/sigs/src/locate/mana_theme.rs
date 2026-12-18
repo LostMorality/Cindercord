@@ -1130,9 +1130,7 @@ fn damage_tag(code: &[u8]) -> Option<u32> {
    code
       .windows(7)
       .filter(|w| w[0] == 0xF6 && w[1] & 0xF8 == 0x80 && w[1] != 0x84 && w[6] == 0x01)
-      .filter_map(|w| u32::try_from(i32::from_le_bytes(w[2..6].try_into().ok()?)).ok())
-      .filter(|&disp| (0x10..0x10000).contains(&disp))
-      .last()
+      .filter_map(|w| u32::try_from(i32::from_le_bytes(w[2..6].try_into().ok()?)).ok()).rfind(|&disp| (0x10..0x10000).contains(&disp))
 }
 
 /// Whether `draw` or one of its direct callees scales quad indices by

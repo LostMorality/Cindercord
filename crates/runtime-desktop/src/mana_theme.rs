@@ -892,7 +892,7 @@ pub fn set_quick_css(css: &str) -> Result<(), String> {
 }
 
 /// Turns quick CSS on or off, keeping the text, as Equicord's "Enable
-/// QuickCSS" does.
+/// `QuickCSS`" does.
 pub fn set_quick_css_on(on: bool) -> Result<(), String> {
    edit_quick_css(|cfg| cfg.quick_css_off = !on)
 }
@@ -1292,14 +1292,13 @@ pub fn floor_color() -> Option<[f32; 4]> {
    {
       return None;
    }
-   if STATE.lock().unwrap_or_else(PoisonError::into_inner).active_spec.is_none() {
-      return None;
-   }
+   STATE.lock().unwrap_or_else(PoisonError::into_inner).active_spec.as_ref()?;
    Some(color_to_hsla(read_token(LOWEST_BACKGROUND)?, Some(1.0)))
 }
 
 /// The fill of a profile card or modal, opaque, from the live tokens with
 /// or without a theme.
+#[must_use]
 pub fn card_fill() -> Option<[f32; 4]> {
    Some(color_to_hsla(read_token(LOWEST_BACKGROUND)?, Some(1.0)))
 }
@@ -1310,9 +1309,7 @@ pub fn card_fill() -> Option<[f32; 4]> {
 /// hides what is under it. Unlike [`floor_color`] this does not wait for a
 /// backdrop to draw: the chat under the card is what shows through.
 pub fn card_floor_color() -> Option<[f32; 4]> {
-   if STATE.lock().unwrap_or_else(PoisonError::into_inner).active_spec.is_none() {
-      return None;
-   }
+   STATE.lock().unwrap_or_else(PoisonError::into_inner).active_spec.as_ref()?;
    Some(color_to_hsla(read_token(LOWEST_BACKGROUND)?, Some(1.0)))
 }
 
@@ -1995,12 +1992,11 @@ fn build_active_colors(
    // Under a picture, menus and popouts lie on the app rather than on the
    // picture as in the original, so they are laid over its average colour.
    let popouts;
-   if painted && !flatten_all {
-      if let Some([r, g, b]) = crate::backdrop::tint() {
+   if painted && !flatten_all
+      && let Some([r, g, b]) = crate::backdrop::tint() {
          popouts = resolved.opaque_popouts(Color::rgb(r, g, b));
          resolved = &popouts;
       }
-   }
    let mut hits = 0usize;
    for (name, color) in &resolved.tokens {
       if let Some(ptr) = lookup_token_mut(hooks.get_mut, &mut table, name) {

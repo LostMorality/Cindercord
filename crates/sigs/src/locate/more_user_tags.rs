@@ -135,7 +135,7 @@ fn app_tag(ix: &Index<'_>, site: usize, key: usize) -> Option<AppTag> {
 }
 
 /// Whether `step` is a 7-byte `lea reg, [rip + disp32]` of `target`.
-fn is_lea_of(step: &Step, target: usize) -> bool {
+const fn is_lea_of(step: &Step, target: usize) -> bool {
    step.len == 7
       && matches!(step.native, Native::X86(iced_x86::Mnemonic::Lea))
       && matches!(step.op, Op::Addr { target: at, .. } if at == target)

@@ -219,7 +219,7 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
 }
 
 /// Stops what [`listened`] started.
-pub fn unlistened(_listener: &SurfaceListener) {}
+pub const fn unlistened(_listener: &SurfaceListener) {}
 
 /// Tells the listeners what changed since the last round: call it whenever
 /// the plugin list or a switch may have changed. Cheap when nothing listens.

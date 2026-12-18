@@ -612,7 +612,7 @@ fn is_paste(key: &Key<'_>) -> bool {
 /// Runs the paste filter on the clipboard's text: `Some(true)` when a
 /// listener replaced or cancelled the paste, `None` to let Discord paste.
 #[cfg(x86_desktop)]
-pub(crate) fn paste(channel: u64) -> Option<bool> {
+pub fn paste(channel: u64) -> Option<bool> {
    let text = clipboard::text()?;
    let payload = json!({ "channel": channel.to_string(), "text": text }).to_string();
    let answer: Value = serde_json::from_str(&surfaces::filter(AREA, "paste", &payload)?).ok()?;

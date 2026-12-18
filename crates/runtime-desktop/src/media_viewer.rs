@@ -1,5 +1,5 @@
 //! Opening pictures and videos for plugins (wasm `ui.open-media`, JS
-//! `phoenix.ui.openMediaViewer`), and the magnifier plugins like ImageZoom
+//! `phoenix.ui.openMediaViewer`), and the magnifier plugins like `ImageZoom`
 //! set on Discord's viewer (`ui.set-media-lens`, `phoenix.ui.setMediaLens`).
 //!
 //! Discord's own viewer can't take an arbitrary list: the desktop crate turns
@@ -97,7 +97,7 @@ fn title(kind: MediaKind, index: usize, count: usize) -> String {
 }
 
 /// The index `step` away from `index` in a list of `count`, wrapping round.
-fn stepped(index: usize, count: usize, step: isize) -> usize {
+const fn stepped(index: usize, count: usize, step: isize) -> usize {
    if count == 0 {
       return 0;
    }
@@ -105,7 +105,7 @@ fn stepped(index: usize, count: usize, step: isize) -> usize {
    (index as isize + step).rem_euclid(count) as usize
 }
 
-fn text(key: u32, text: String, style: TextStyle) -> PageNode {
+const fn text(key: u32, text: String, style: TextStyle) -> PageNode {
    PageNode {
       key,
       kind: PageKind::Text {
@@ -285,12 +285,12 @@ pub fn open(items: &[MediaItem], index: usize) -> Result<(), UiRefusal> {
 
 /// Puts a lens on Discord's viewer as `id`. That viewer has no render hook,
 /// so there is nothing to draw it on.
-pub fn lens_added(_id: u64, _lens: MediaLens) -> Result<(), UiRefusal> {
+pub const fn lens_added(_id: u64, _lens: MediaLens) -> Result<(), UiRefusal> {
    Err(UiRefusal::NotFoundInThisBuild)
 }
 
 /// Drops lens `id`. None is ever held, see [`lens_added`].
-pub fn lens_removed(_id: u64) {}
+pub const fn lens_removed(_id: u64) {}
 
 #[cfg(test)]
 mod tests {

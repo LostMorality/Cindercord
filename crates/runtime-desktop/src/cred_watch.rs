@@ -178,7 +178,7 @@ mod imp {
          return;
       };
       let path = home.join(LOG_FILE);
-      let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_secs()).unwrap_or(0);
+      let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
       let fresh = std::fs::metadata(&path).is_ok_and(|meta| meta.len() > MAX_LOG);
       let file = OpenOptions::new().create(true).append(!fresh).write(true).truncate(fresh).open(&path);
       if let Ok(mut file) = file {

@@ -213,7 +213,7 @@ struct Additions {
 }
 
 impl Additions {
-   fn is_empty(&self) -> bool {
+   const fn is_empty(&self) -> bool {
       self.rows.is_empty() && self.buttons.is_empty() && self.pills.is_empty() && self.actions.is_empty()
    }
 
@@ -284,7 +284,7 @@ enum Card {
 }
 
 impl Card {
-   fn from_variant(variant: u8) -> Self {
+   const fn from_variant(variant: u8) -> Self {
       match variant {
          0 => Self::Popout,
          1 => Self::Modal,

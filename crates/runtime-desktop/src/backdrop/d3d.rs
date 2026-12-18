@@ -385,7 +385,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
    unsafe impl Send for Com {}
 
    impl Com {
-      fn new(ptr: Ptr) -> Option<Self> {
+      const fn new(ptr: Ptr) -> Option<Self> {
          if ptr.is_null() { None } else { Some(Self(ptr)) }
       }
 
@@ -734,7 +734,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
       // SAFETY: unmaps what was mapped above.
       unsafe { com!(context, UNMAP, (Ptr, u32), staging.get(), 0) };
       if swap {
-         for pixel in bgra.chunks_exact_mut(4) {
+         for pixel in bgra.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
          }
       }
@@ -934,7 +934,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
       const COMMIT: u32 = 0x1000;
       const READABLE: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
       const GUARD: u32 = 0x100;
-      if !(0x10000..0x7fff_ffff_0000).contains(&addr) || addr % 8 != 0 {
+      if !(0x10000..0x7fff_ffff_0000).contains(&addr) || !addr.is_multiple_of(8) {
          return false;
       }
       // SAFETY: zeroed is a valid `Basic`, filled in by VirtualQuery.
@@ -1187,7 +1187,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
                &raw const level,
                1,
                SDK_VERSION,
-               &IID_DEVICE as *const Guid,
+               std::ptr::from_ref::<Guid>(&IID_DEVICE),
                null_mut(),
                &raw mut out,
             );
@@ -1700,7 +1700,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
          let sampler = gpu.sampler.get();
          com!(c, PS_SET_SAMPLERS, (u32, u32, *const Ptr), 0, 1, &raw const sampler);
          for rect in rects {
-            com!(c, RS_SET_SCISSOR_RECTS, (u32, *const Rect), 1, rect as *const Rect);
+            com!(c, RS_SET_SCISSOR_RECTS, (u32, *const Rect), 1, std::ptr::from_ref::<Rect>(rect));
             com!(c, DRAW, (u32, u32), 3, 0);
          }
          // Our state keeps no hold on Discord's window target.

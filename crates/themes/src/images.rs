@@ -102,7 +102,7 @@ pub enum ThemeImage {
 /// Decoded images by the key their `sunbird-data:` URL names.
 pub type ImageTable = BTreeMap<String, Arc<DataImage>>;
 
-fn hex_value(b: u8) -> Option<u8> {
+const fn hex_value(b: u8) -> Option<u8> {
    match b {
       b'0'..=b'9' => Some(b - b'0'),
       b'a'..=b'f' => Some(b - b'a' + 10),
@@ -276,7 +276,7 @@ fn svg_length(value: &str) -> Option<f32> {
 }
 
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn round_px(v: f32) -> u32 {
+const fn round_px(v: f32) -> u32 {
    v.round().clamp(1.0, 65_535.0) as u32
 }
 

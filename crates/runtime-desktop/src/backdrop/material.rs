@@ -1,6 +1,6 @@
 //! Window materials: Windows 11's Mica and acrylic system backdrops behind
 //! Discord's windows, set with `DWMWA_SYSTEMBACKDROP_TYPE`. GPUI clears its
-//! DirectComposition swap chain to transparent, so the material shows wherever
+//! `DirectComposition` swap chain to transparent, so the material shows wherever
 //! the theme's surfaces are translucent.
 
 use std::sync::{

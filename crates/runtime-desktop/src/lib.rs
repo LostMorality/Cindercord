@@ -1290,7 +1290,7 @@ impl Platform for Desktop {
          channel_id: Option<String>,
       }
 
-      let Some(files) = phoenix_runtime::state().map(|state| state.files_dir()) else {
+      let Some(files) = phoenix_runtime::state().map(phoenix_runtime::State::files_dir) else {
          return Here::default();
       };
       let Ok(database) = store::database(&files) else {
@@ -2011,7 +2011,7 @@ fn grab_png(holes: bool) -> remote::Reply {
       Err(err) => return remote::err("503 Service Unavailable", &err),
    };
    let mut rgba = Vec::with_capacity(grab.bgra.len());
-   for pixel in grab.bgra.chunks_exact(4) {
+   for pixel in grab.bgra.as_chunks::<4>().0 {
       let [b, g, r, a] = [pixel[0], pixel[1], pixel[2], pixel[3]];
       if holes && a < SEE_THROUGH {
          rgba.extend_from_slice(&[255, 0, 255, 255]);

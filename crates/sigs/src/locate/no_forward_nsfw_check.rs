@@ -20,7 +20,7 @@
 //! `edx` is the reason and `eax` the answer the refusal returns. The helper
 //! is called from the checker alone. Windows 2.0.100825 keeps one checker
 //! with both refusals; the age-restricted check after them stays, as in
-//! Equicord's BetterForwards.
+//! Equicord's `BetterForwards`.
 
 use std::collections::{
    HashSet,

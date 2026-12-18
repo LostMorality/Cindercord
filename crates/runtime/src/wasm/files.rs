@@ -1,5 +1,5 @@
 //! `files`, saving into the user's Downloads folder, and `apps`, opening the
-//! app links Equicord's OpenInApp makes.
+//! app links Equicord's `OpenInApp` makes.
 
 use std::{
    fs::OpenOptions,
@@ -258,7 +258,7 @@ fn path_only(rest: &str) -> bool {
       })
 }
 
-/// A Steam page on the hosts OpenInApp hands Steam.
+/// A Steam page on the hosts `OpenInApp` hands Steam.
 fn steam_page(rest: &str) -> bool {
    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
    matches!(

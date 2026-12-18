@@ -253,7 +253,7 @@ fn publish(draft: Draft) {
    super::surface::changed(payload);
 }
 
-fn app_of(cx: usize) -> *mut u8 {
+const fn app_of(cx: usize) -> *mut u8 {
    // SAFETY: GPUI's `Context` opens with its `&mut App`.
    unsafe { ptr::with_exposed_provenance::<*mut u8>(cx).read() }
 }

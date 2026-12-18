@@ -1822,13 +1822,13 @@ pub fn unload_hover_buttons(registry: &Desktop<'_>, plugin: &str) {
 
 fn hover_button<'js>(ctx: &Ctx<'js>, id: u64) -> Option<DesktopHoverButton<'js>> {
    let registry = ctx.userdata::<Desktop<'js>>()?;
-   let found = registry
+   
+   registry
       .hover_buttons
       .borrow()
       .iter()
       .find(|button| button.id == id)
-      .cloned();
-   found
+      .cloned()
 }
 
 /// Whether JS hover bar button `id` shows on message `message_id` in

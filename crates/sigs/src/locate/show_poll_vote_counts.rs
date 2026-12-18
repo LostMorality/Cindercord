@@ -1,6 +1,6 @@
 //! The sites the `show-poll-vote-counts` tweak patches. Polls show their
 //! vote counts and bars before you vote and keep voting open, as Equicord's
-//! BetterPollDetails sets `canShowVoteCounts` and drops the "Show results"
+//! `BetterPollDetails` sets `canShowVoteCounts` and drops the "Show results"
 //! button.
 //!
 //! A poll's views work out their flags from one packing function, called
@@ -168,7 +168,7 @@ fn results_switch(test: &[u8], one: &[u8], cmove: &[u8]) -> Option<(u8, usize)> 
 }
 
 /// `mov r32, ecx; not r8` on the same register: the offset of the `mov`'s
-/// ModRM byte in it.
+/// `ModRM` byte in it.
 fn votable_source(mov: &[u8], not: &[u8]) -> Option<usize> {
    let (prefix, rest) = rex(mov);
    let [0x89, modrm] = *rest else {
@@ -206,7 +206,7 @@ fn button_mask(and: &[u8], movzx: &[u8], shl: &[u8]) -> Option<usize> {
 }
 
 /// An instruction's REX prefix, `0` when it has none, and the rest.
-fn rex(bytes: &[u8]) -> (u8, &[u8]) {
+const fn rex(bytes: &[u8]) -> (u8, &[u8]) {
    match bytes {
       [rex @ 0x40..=0x4F, rest @ ..] => (*rex, rest),
       _ => (0, bytes),

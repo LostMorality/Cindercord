@@ -1,4 +1,4 @@
-//! The settings view's open animation and delay, which BetterSettings removes
+//! The settings view's open animation and delay, which `BetterSettings` removes
 //! with its `disableFade` setting, for the `no-settings-animation` tweak.
 //!
 //! The settings layer host loads `settings-layer` and

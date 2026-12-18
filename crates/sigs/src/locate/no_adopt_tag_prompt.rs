@@ -123,7 +123,7 @@ fn guard(ix: &Index<'_>, steps: &[Step], site: usize) -> Found<CodePatch> {
 }
 
 /// Whether `op` is `cmp qword [slot], -1`, the empty tag slot's test.
-fn is_none_test(op: &Op) -> bool {
+const fn is_none_test(op: &Op) -> bool {
    matches!(*op, Op::CmpMem { size: 8, value, .. } if value == u64::MAX)
 }
 

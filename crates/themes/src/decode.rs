@@ -229,7 +229,7 @@ pub fn downscale(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
          let mut sum = [0u64; 4];
          for y in y0..y1 {
             let row = &src[(y * sw + x0) * 4..(y * sw + x1) * 4];
-            for px in row.chunks_exact(4) {
+            for px in row.as_chunks::<4>().0 {
                let a = u64::from(px[3]);
                sum[0] += u64::from(px[0]) * a;
                sum[1] += u64::from(px[1]) * a;
@@ -256,13 +256,13 @@ fn to_rgba(samples: Vec<u8>, channels: usize) -> Vec<u8> {
       4 => samples,
       3 => {
          samples
-            .chunks_exact(3)
+            .as_chunks::<3>().0.iter()
             .flat_map(|px| [px[0], px[1], px[2], 255])
             .collect()
       },
       2 => {
          samples
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .flat_map(|px| [px[0], px[0], px[0], px[1]])
             .collect()
       },
@@ -495,18 +495,18 @@ pub fn adjust(rgba: &mut [u8], brightness: f32, saturate: f32) {
    let s = saturate;
    // The filter-effects `saturate` matrix, rows for R, G and B.
    let m = [
-      [0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s],
-      [0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s],
-      [0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s],
+      [0.787f32.mul_add(s, 0.213), 0.715f32.mul_add(-s, 0.715), 0.072f32.mul_add(-s, 0.072)],
+      [0.213f32.mul_add(-s, 0.213), 0.285f32.mul_add(s, 0.715), 0.072f32.mul_add(-s, 0.072)],
+      [0.213f32.mul_add(-s, 0.213), 0.715f32.mul_add(-s, 0.715), 0.928f32.mul_add(s, 0.072)],
    ];
-   for px in rgba.chunks_exact_mut(4) {
+   for px in rgba.as_chunks_mut::<4>().0 {
       let c = [
          f32::from(px[0]) * brightness,
          f32::from(px[1]) * brightness,
          f32::from(px[2]) * brightness,
       ];
       for (out, row) in px.iter_mut().zip(m) {
-         let v = row[0] * c[0] + row[1] * c[1] + row[2] * c[2];
+         let v = f32::mul_add(row[2], c[2], f32::mul_add(row[1], c[1], row[0] * c[0]));
          *out = v.round().clamp(0.0, 255.0) as u8;
       }
    }
@@ -516,13 +516,13 @@ pub fn adjust(rgba: &mut [u8], brightness: f32, saturate: f32) {
 fn boxes(sigma: f32) -> [usize; 3] {
    let ideal = (12.0 * sigma * sigma / 3.0 + 1.0).sqrt();
    let mut lower = ideal.floor() as usize;
-   if lower % 2 == 0 {
+   if lower.is_multiple_of(2) {
       lower = lower.saturating_sub(1);
    }
    let lower = lower.max(1);
    let upper = lower + 2;
    let lf = lower as f32;
-   let m = ((12.0 * sigma * sigma - 3.0 * lf * lf - 12.0 * lf - 9.0) / (-4.0 * lf - 4.0)).round();
+   let m = ((12.0f32.mul_add(-lf, (3.0 * lf).mul_add(-lf, 12.0 * sigma * sigma)) - 9.0) / (-4.0f32).mul_add(lf, -4.0)).round();
    let m = m.clamp(0.0, 3.0) as usize;
    std::array::from_fn(|i| if i < m { lower } else { upper })
 }
@@ -567,7 +567,7 @@ pub fn blur(rgba: &mut [u8], width: u32, height: u32, sigma: f32) {
    }
    let (w, h) = (width as usize, height as usize);
    let mut a: Vec<u32> = rgba
-      .chunks_exact(4)
+      .as_chunks::<4>().0.iter()
       .flat_map(|px| {
          let alpha = u32::from(px[3]);
          [
@@ -591,7 +591,7 @@ pub fn blur(rgba: &mut [u8], width: u32, height: u32, sigma: f32) {
       std::mem::swap(&mut t, &mut u);
    }
    let a = transpose(&t, h, w);
-   for (px, v) in rgba.chunks_exact_mut(4).zip(a.chunks_exact(4)) {
+   for (px, v) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(a.chunks_exact(4)) {
       let alpha = v[3].min(255);
       px[3] = alpha as u8;
       for c in 0..3 {
@@ -616,7 +616,7 @@ pub fn apply_filter(picture: &mut Picture, filter: WallpaperFilter, blur_px: f32
 
 /// Straight `RGBA` to premultiplied, in place, for a GPU's "over" blend.
 pub fn premultiply(rgba: &mut [u8]) {
-   for px in rgba.chunks_exact_mut(4) {
+   for px in rgba.as_chunks_mut::<4>().0 {
       let alpha = u32::from(px[3]);
       if alpha == 255 {
          continue;
@@ -771,14 +771,14 @@ mod tests {
    fn blur_spreads_and_keeps_flat_areas() {
       let (w, h) = (9u32, 9u32);
       let mut flat = vec![77u8; (w * h * 4) as usize];
-      for px in flat.chunks_exact_mut(4) {
+      for px in flat.as_chunks_mut::<4>().0 {
          px[3] = 255;
       }
       let before = flat.clone();
       blur(&mut flat, w, h, 2.0);
       assert_eq!(flat, before);
       let mut dot = vec![0u8; (w * h * 4) as usize];
-      for px in dot.chunks_exact_mut(4) {
+      for px in dot.as_chunks_mut::<4>().0 {
          px[3] = 255;
       }
       let center = ((4 * w + 4) * 4) as usize;

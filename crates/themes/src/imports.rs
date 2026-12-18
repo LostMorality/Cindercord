@@ -29,7 +29,7 @@ pub const MAX_IMPORT_BYTES: usize = 4 << 20;
 /// The most stylesheets one theme may pull in, nested ones included.
 pub const MAX_IMPORTS: usize = 32;
 /// A cached copy older than this is fetched again when the caller refreshes.
-pub const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+pub const STALE_AFTER: Duration = Duration::from_hours(24);
 
 /// One `@import` statement: where it sits in the sheet and what it names.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,7 +70,7 @@ fn skip_trivia(bytes: &[u8], mut i: usize) -> usize {
 
 /// The end (exclusive, after `;`) of the statement starting at `i`, honoring
 /// quotes and parentheses so a Google Fonts URL's `;` does not end it.
-fn statement_end(bytes: &[u8], mut i: usize) -> usize {
+const fn statement_end(bytes: &[u8], mut i: usize) -> usize {
    let mut quote = None;
    let mut paren = 0usize;
    while i < bytes.len() {
@@ -287,18 +287,15 @@ pub fn fetch_imports(
                fs::read_to_string(&path).ok()
             },
             Ok(bytes) => {
-               match String::from_utf8(bytes) {
-                  Ok(text) => {
-                     match write_atomic(&path, text.as_bytes()) {
-                        Ok(()) => report.fetched.push(url.clone()),
-                        Err(err) => report.failed.push((url.clone(), err.to_string())),
-                     }
-                     Some(text)
-                  },
-                  Err(_) => {
-                     report.failed.push((url.clone(), "not UTF-8 text".to_owned()));
-                     fs::read_to_string(&path).ok()
-                  },
+               if let Ok(text) = String::from_utf8(bytes) {
+                  match write_atomic(&path, text.as_bytes()) {
+                     Ok(()) => report.fetched.push(url.clone()),
+                     Err(err) => report.failed.push((url.clone(), err.to_string())),
+                  }
+                  Some(text)
+               } else {
+                  report.failed.push((url.clone(), "not UTF-8 text".to_owned()));
+                  fs::read_to_string(&path).ok()
                }
             },
             Err(err) => {

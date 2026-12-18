@@ -245,7 +245,7 @@ struct Expr<'a> {
 }
 
 impl Expr<'_> {
-   fn skip_ws(&mut self) {
+   const fn skip_ws(&mut self) {
       while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
          self.i += 1;
       }
@@ -816,7 +816,7 @@ mod tests {
       assert_eq!(mention.with_alpha(255), c("hsl(351deg, 74%, 73%)"));
       assert_eq!(mention.a, 26);
       let half = c("color-mix(in oklab, white 50%, black)");
-      assert!((half.r as i32 - 99).abs() <= 2, "{half:?}");
+      assert!((i32::from(half.r) - 99).abs() <= 2, "{half:?}");
       assert_eq!(c("color-mix(in srgb, red 30%, blue 30%)").a, 153);
    }
 }

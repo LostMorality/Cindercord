@@ -51,7 +51,7 @@ struct Import {
    default:  Option<bool>,
 }
 
-/// An EquiTweaks switch the port has, under the same name.
+/// An `EquiTweaks` switch the port has, under the same name.
 const fn tweak(key: &'static str) -> Import {
    Import {
       plugin: "equi-tweaks",

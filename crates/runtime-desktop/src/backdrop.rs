@@ -36,7 +36,7 @@ use phoenix_themes::Wallpaper;
 
 use crate::notices;
 
-pub(crate) mod d3d;
+pub mod d3d;
 pub mod material;
 pub mod surface;
 pub mod wallpaper;
@@ -150,7 +150,7 @@ pub fn theme_name() -> Option<String> {
 pub fn draw_ended(serial: u64) {
    wallpaper::draw_ended(d3d::cleared_in(serial));
    if wallpaper::shown().is_some_and(|shown| shown.picture.animated()) {
-      if ANIMATED_DRAWS.fetch_add(1, Ordering::Relaxed) % ANIMATE_EVERY == 0 {
+      if ANIMATED_DRAWS.fetch_add(1, Ordering::Relaxed).is_multiple_of(ANIMATE_EVERY) {
          crate::frames::set_animating_by(crate::frames::Animator::Backdrop, true);
       }
       crate::frames::present_again(true);

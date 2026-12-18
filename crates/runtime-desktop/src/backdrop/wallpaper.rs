@@ -136,7 +136,7 @@ fn average(picture: &Picture, opacity: f32) -> [u8; 3] {
    let step = (pixels / 65_536).max(1);
    let mut sum = [0u64; 3];
    let mut count = 0u64;
-   for px in frame.rgba.chunks_exact(4).step_by(step) {
+   for px in frame.rgba.as_chunks::<4>().0.iter().step_by(step) {
       for (total, &channel) in sum.iter_mut().zip(px) {
          *total += u64::from(channel);
       }

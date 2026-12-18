@@ -263,7 +263,7 @@ static EQUICORD_SYNC: Once = Once::new();
 /// Once per session, copies the themes set up in Equicord (its themes
 /// folder and theme links) into the themes folder and follows its choice
 /// of theme when that changed. Equicord's own files are only read.
-pub(crate) fn sync_on_start() {
+pub fn sync_on_start() {
    EQUICORD_SYNC.call_once(|| {
       std::thread::spawn(|| {
          sync_equicord();
@@ -498,7 +498,7 @@ fn refresh_links() {
             log::warn!(
                "sunbird themes: {url} now saves as {}, kept {file}",
                theme.file
-            )
+            );
          },
          Err(err) => log::warn!("sunbird themes: {url} no longer imports: {err}"),
       }

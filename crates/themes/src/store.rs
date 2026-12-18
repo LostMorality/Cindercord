@@ -28,7 +28,7 @@ pub struct ThemeConfig {
    pub active:    Option<String>,
    #[serde(default, skip_serializing_if = "String::is_empty")]
    pub quick_css: String,
-   /// Quick CSS kept but not applied, as Equicord's "Enable QuickCSS" off.
+   /// Quick CSS kept but not applied, as Equicord's "Enable `QuickCSS`" off.
    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
    pub quick_css_off: bool,
    /// What was picked for each theme's `@param`s, by file. A theme keeps

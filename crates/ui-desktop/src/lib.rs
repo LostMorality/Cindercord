@@ -425,7 +425,7 @@ pub fn open_url(url: &str) -> Result<(), Error> {
    Os::open(url)
 }
 
-/// Whether `url` is a link Equicord's OpenInApp hands an app: Spotify, a Steam
+/// Whether `url` is a link Equicord's `OpenInApp` hands an app: Spotify, a Steam
 /// store or community page, the Epic store, Tidal, Apple Music, VRCX or a
 /// Telegram name. The runtime's `apps.open-app-url` checks the same list.
 #[must_use]

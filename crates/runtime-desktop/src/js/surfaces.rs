@@ -213,13 +213,13 @@ pub fn unload(registry: &Desktop<'_>, plugin: &str) {
 
 fn handler<'js>(ctx: &Ctx<'js>, id: u64) -> Option<DesktopSurface<'js>> {
    let registry = ctx.userdata::<Desktop<'js>>()?;
-   let found = registry
+   
+   registry
       .surfaces
       .borrow()
       .iter()
       .find(|entry| entry.spec.id == id)
-      .cloned();
-   found
+      .cloned()
 }
 
 /// Runs handler `id` on JSON `payload`, its answer as JSON when it gave one.

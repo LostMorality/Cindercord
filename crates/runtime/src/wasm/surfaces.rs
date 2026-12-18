@@ -180,6 +180,7 @@ fn registered(id: u64) -> Option<(std::sync::Arc<Session>, u32, String, String)>
 /// What the plugin behind listener `id` answers to a filter event. `None`
 /// keeps the host's default, also when the plugin is busy, gone or answers
 /// something that is not JSON.
+#[must_use]
 pub fn filter(id: u64, payload: &str) -> Option<String> {
    let (session, tag, area, kind) = registered(id)?;
    let payload = payload.to_owned();

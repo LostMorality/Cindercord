@@ -693,7 +693,7 @@ mod tests {
       assert_eq!(report.mode, ActivationMode::Dark);
 
       let again = sync(&root, &themes, &fetch).unwrap();
-      assert!(again.copied.is_empty());
+      assert_eq!(again.copied, [] as [std::string::String; 0]);
       assert_eq!(again.activation, Activation::Keep);
 
       equicord_fixture(&root, "");

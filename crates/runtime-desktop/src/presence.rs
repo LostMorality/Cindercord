@@ -22,4 +22,4 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
 }
 
 /// Stops what [`listened`] started.
-pub fn unlistened(_listener: &SurfaceListener) {}
+pub const fn unlistened(_listener: &SurfaceListener) {}

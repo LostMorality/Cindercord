@@ -63,9 +63,9 @@ mod general;
 pub mod hosted;
 mod markup;
 mod page;
-pub(crate) mod plugin_page;
+pub mod plugin_page;
 mod plugins;
-pub(crate) mod themes;
+pub mod themes;
 
 pub use equicord_tab::turn_off_failed as turn_off_failed_equicord;
 
