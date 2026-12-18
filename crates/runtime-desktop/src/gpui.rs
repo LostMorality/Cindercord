@@ -1575,16 +1575,25 @@ impl Builder {
    }
 
    /// An 18px icon drawn from `svg`, or `fallback` as text when icons cannot
-   /// be drawn, running `action` when pressed.
-   fn icon_button(&self, svg: &str, fallback: &str, action: Action) -> Option<RawDiv> {
-      self.icon_button_tinted(svg, fallback, action, self.theme.muted)
+   /// be drawn, running `action` when pressed. `label` names it: Discord's
+   /// tooltip shows it and screen readers and UI Automation read it. `id` is
+   /// unique on the page.
+   fn icon_button(
+      &self,
+      svg: &str,
+      fallback: &str,
+      label: (&str, &str),
+      action: Action,
+   ) -> Option<RawDiv> {
+      self.icon_button_tinted(svg, fallback, label, action, self.theme.muted)
    }
 
-   /// [`Self::icon_button`] drawn in `color`.
+   /// [`Self::icon_button`] drawn in `color`. `label` is `(id, name)`.
    fn icon_button_tinted(
       &self,
       svg: &str,
       fallback: &str,
+      (id, label): (&str, &str),
       action: Action,
       color: [f32; 4],
    ) -> Option<RawDiv> {
@@ -1599,7 +1608,13 @@ impl Builder {
       } else {
          button = self.push_div(button, self.text_line(fallback, color, 16.0)?);
       }
-      Some(self.clickable(button, action))
+      let button = self.clickable(button, action);
+      if !crate::hover_bar::has_tooltips() {
+         return Some(button);
+      }
+      let mut named = crate::hover_bar::with_tooltip(button, id, label)?;
+      let mut holder = self.raw_div();
+      self.push_any(&mut holder, &mut named).then_some(holder)
    }
 
    fn text_line(&self, text: &str, color_hsla: [f32; 4], font_px: f32) -> Option<RawDiv> {

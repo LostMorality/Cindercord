@@ -1267,16 +1267,19 @@ fn footer(b: &Builder, theme: &ThemeFile, pinned: bool) -> RawDiv {
    } else {
       b.theme.muted
    };
+   let pin_label = if pinned { "Unpin" } else { "Pin" };
    let icons = [
       b.icon_button_tinted(
          PIN_SVG,
-         if pinned { "Unpin" } else { "Pin" },
+         pin_label,
+         (&format!("theme-pin-{}", theme.file), pin_label),
          Action::PinTheme(theme.file.clone()),
          pin_color,
       ),
       b.icon_button(
          FOLDER_SVG,
          "Folder",
+         (&format!("theme-folder-{}", theme.file), "Show in folder"),
          Action::RevealTheme(theme.file.clone()),
       ),
       theme
@@ -1285,6 +1288,7 @@ fn footer(b: &Builder, theme: &ThemeFile, pinned: bool) -> RawDiv {
             b.icon_button(
                GEAR_SVG,
                "\u{2699}",
+               (&format!("theme-settings-{}", theme.file), "Theme settings"),
                Action::ThemeSettings(theme.file.clone()),
             )
          })

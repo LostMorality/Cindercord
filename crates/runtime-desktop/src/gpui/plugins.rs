@@ -163,12 +163,17 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
    let text = card_text(b, &plugin.name, &desc, badge);
 
    let mut controls = b.h_row(8.0, false);
-   let (svg, fallback) = if plugin.settings.is_empty() {
-      (INFO_SVG, "i")
+   let (svg, fallback, label) = if plugin.settings.is_empty() {
+      (INFO_SVG, "i", "Plugin info")
    } else {
-      (GEAR_SVG, "\u{2699}")
+      (GEAR_SVG, "\u{2699}", "Plugin settings")
    };
-   if let Some(icon) = b.icon_button(svg, fallback, Action::OpenPlugin(plugin.name.clone())) {
+   if let Some(icon) = b.icon_button(
+      svg,
+      fallback,
+      (&format!("plugin-icon-{}", plugin.name), label),
+      Action::OpenPlugin(plugin.name.clone()),
+   ) {
       controls = b.push_div(controls, icon);
    }
    // A plugin this platform cannot run has nothing to switch.

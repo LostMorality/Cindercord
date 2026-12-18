@@ -598,12 +598,17 @@ fn card(
                Action::EquicordRemove(entry.plugin.clone()),
             );
          }
-         let (svg, fallback) = if info.settings.is_empty() {
-            (INFO_SVG, "i")
+         let (svg, fallback, label) = if info.settings.is_empty() {
+            (INFO_SVG, "i", "Plugin info")
          } else {
-            (GEAR_SVG, "\u{2699}")
+            (GEAR_SVG, "\u{2699}", "Plugin settings")
          };
-         if let Some(icon) = b.icon_button(svg, fallback, Action::OpenPlugin(info.name.clone())) {
+         if let Some(icon) = b.icon_button(
+            svg,
+            fallback,
+            (&format!("equicord-plugin-icon-{}", info.name), label),
+            Action::OpenPlugin(info.name.clone()),
+         ) {
             controls = b.push_div(controls, icon);
          }
          if info.state.supported() {
