@@ -2023,6 +2023,18 @@ pub fn unset_refinement() -> Option<&'static [u8]> {
       .as_deref()
 }
 
+/// Native hover styles are only hooked on x86-64.
+#[cfg(not(x86_desktop))]
+pub const fn supports_hover_style() -> bool {
+   false
+}
+
+/// Sets no hover style off x86-64.
+#[cfg(not(x86_desktop))]
+pub fn hover_style(_div: &mut RawDiv, _id: &str, _f: impl FnOnce(&Style)) -> bool {
+   false
+}
+
 /// Whether [`hover_style`] can style a fresh `Div`.
 #[cfg(x86_desktop)]
 pub fn supports_hover_style() -> bool {
@@ -2361,6 +2373,12 @@ pub fn alloc_rc_box<T>(capture: Box<T>) -> Option<*mut RcInner> {
 /// `Discord.exe`'s own heap so Discord's `Rc::drop` frees it cleanly.
 pub fn alloc_rc_u64(value: u64) -> Option<*mut RcInner> {
    SYMBOLS.get().map(|sym| rc_u64(sym, value))
+}
+
+/// Discord's allocator is only located on x86-64.
+#[cfg(not(x86_desktop))]
+pub const fn alloc_box_usize(_value: usize) -> Option<*mut usize> {
+   None
 }
 
 /// Boxes `value` on Discord's own heap, for a `Box<usize>` Discord frees.
