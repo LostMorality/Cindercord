@@ -549,8 +549,7 @@ fn rows_of(listener: &SurfaceListener, target: &'static str, opened: &Opened) ->
       return answers()
          .map
          .get(&key)
-         .map(|(rows, _)| rows.clone())
-         .unwrap_or_default();
+         .map_or_default(|(rows, _)| rows.clone());
    };
    let rows = answer.as_deref().and_then(parse_rows).unwrap_or_default();
    answers().insert(epoch, key, rows.clone(), now);
