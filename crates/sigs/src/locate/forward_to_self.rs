@@ -44,6 +44,12 @@ const NO_TAG: u8 = 2;
 /// `ops/quick_switcher.rs`, depending on how it holds its state, and each
 /// has its own copy of the filter, so both are patched. Other pickers run
 /// their own copies with the same filter, which the render doesn't reach.
+///
+/// From 2.0.101321 on Windows the render calls only one of the searches
+/// directly, and reaches the other through a page selector's trait object.
+/// Its filter is then the one copy, among every search's, with the same
+/// instructions as the reached copy's apart from the branch targets: the
+/// same capture offset, row stride and id offset.
 pub fn forward_to_self(ix: &Index<'_>) -> Found<[CodePatch; 2]> {
    match ix.isa {
       Isa::X86_64 { .. } => {},
@@ -58,34 +64,26 @@ pub fn forward_to_self(ix: &Index<'_>) -> Found<[CodePatch; 2]> {
    if pickers.is_empty() {
       return Err("no forward picker render".into());
    }
-   let mut scanned = Vec::new();
-   for search in ix
-      .source(SEARCH)
-      .iter()
-      .filter(|search| reached_from(ix, search.start, &pickers))
-   {
-      for closure in search.calls() {
-         let Some(closure) = ix.function(closure) else {
-            continue;
-         };
-         scanned.extend(closure.calls());
+   let searches = ix.source(SEARCH);
+   let reached = filters(
+      ix,
+      searches
+         .iter()
+         .filter(|search| reached_from(ix, search.start, &pickers))
+         .map(|search| search.start),
+   );
+   let mut sites = reached.iter().map(|filter| filter.site).collect::<Vec<_>>();
+   if let [only] = &reached[..] {
+      let twins = filters(ix, searches.iter().map(|search| search.start))
+         .into_iter()
+         .filter(|filter| filter.site != only.site && filter.shape == only.shape)
+         .map(|filter| filter.site)
+         .collect::<Vec<_>>();
+      if let [twin] = twins[..] {
+         sites.push(twin);
+         sites.sort_unstable();
       }
    }
-   scanned.sort_unstable();
-   scanned.dedup();
-   let mut sites = Vec::new();
-   for start in scanned {
-      let Some(func) = ix.function(start) else {
-         continue;
-      };
-      if func.start != start {
-         continue;
-      }
-      let steps = func.steps();
-      sites.extend((1..steps.len()).filter_map(|at| current_tag_test(ix, &steps, at)));
-   }
-   sites.sort_unstable();
-   sites.dedup();
    match sites[..] {
       [first, second] => {
          Ok([
@@ -102,6 +100,46 @@ pub fn forward_to_self(ix: &Index<'_>) -> Found<[CodePatch; 2]> {
    }
 }
 
+/// A filter's tag test: the immediate byte patched, and the instruction
+/// bytes from the capture load to the id compare, less the branches.
+#[derive(Clone, PartialEq, Eq)]
+struct Filter {
+   site: usize,
+   shape: Vec<u8>,
+}
+
+/// The filters in the callees of the closures `searches` call, by site.
+fn filters(ix: &Index<'_>, searches: impl Iterator<Item = usize>) -> Vec<Filter> {
+   let mut scanned = Vec::new();
+   for search in searches {
+      let Some(search) = ix.function(search) else {
+         continue;
+      };
+      for closure in search.calls() {
+         let Some(closure) = ix.function(closure) else {
+            continue;
+         };
+         scanned.extend(closure.calls());
+      }
+   }
+   scanned.sort_unstable();
+   scanned.dedup();
+   let mut found = Vec::new();
+   for start in scanned {
+      let Some(func) = ix.function(start) else {
+         continue;
+      };
+      if func.start != start {
+         continue;
+      }
+      let steps = func.steps();
+      found.extend((1..steps.len()).filter_map(|at| current_tag_test(ix, &steps, at)));
+   }
+   found.sort_unstable_by_key(|filter| filter.site);
+   found.dedup_by_key(|filter| filter.site);
+   found
+}
+
 /// Whether one of `pickers` calls `start` through at most [`UP`] callers.
 fn reached_from(ix: &Index<'_>, start: usize, pickers: &[usize]) -> bool {
    let mut level = ix.funcs([start]);
@@ -114,10 +152,10 @@ fn reached_from(ix: &Index<'_>, start: usize, pickers: &[usize]) -> bool {
    false
 }
 
-/// The immediate byte of the tag test at `steps[at]`, when it reads
-/// `[reg]` just after loading `reg` and is followed by a branch and a
-/// `cmp r64, [reg + 8]` and its branch.
-fn current_tag_test(ix: &Index<'_>, steps: &[Step], at: usize) -> Option<usize> {
+/// The tag test at `steps[at]`, when it reads `[reg]` just after loading
+/// `reg` and is followed by a branch and a `cmp r64, [reg + 8]` and its
+/// branch.
+fn current_tag_test(ix: &Index<'_>, steps: &[Step], at: usize) -> Option<Filter> {
    let Op::CmpMem {
       base,
       offset: 0,
@@ -134,22 +172,27 @@ fn current_tag_test(ix: &Index<'_>, steps: &[Step], at: usize) -> Option<usize> 
    {
       return None;
    }
-   let compares = (at + 2..steps.len().min(at + 2 + NEAR)).any(|near| {
+   let id = (at + 2..steps.len().min(at + 2 + NEAR)).find(|&near| {
       cmp_id(ix, &steps[near], base)
          && matches!(steps.get(near + 1).map(|step| step.op), Some(Op::Branch(_)))
-   });
-   if !compares {
-      return None;
-   }
+   })?;
    let step = &steps[at];
    let len = usize::from(step.len);
    // `83 /7 ib` with no displacement, the immediate last.
-   match ix.image.read(step.at, len)? {
+   let site = match ix.image.read(step.at, len)? {
       [.., 0x83, modrm, 0x01] if modrm & 0xF8 == 0x38 && modrm & 7 == base & 7 => {
-         Some(step.at + len - 1)
+         step.at + len - 1
       },
-      _ => None,
+      _ => return None,
+   };
+   let mut shape = Vec::new();
+   for step in steps[at - 1..=id]
+      .iter()
+      .filter(|step| !matches!(step.op, Op::Branch(_)))
+   {
+      shape.extend_from_slice(ix.image.read(step.at, usize::from(step.len))?);
    }
+   Some(Filter { site, shape })
 }
 
 /// Whether `step` is `cmp r64, [base + 8]`.
