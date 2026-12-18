@@ -200,10 +200,136 @@ pub fn read_settings(equicord: &Path) -> Result<EquicordThemes, String> {
    })
 }
 
+/// The data folders of the Vencord-family mods and apps on this PC.
+///
+/// Equicord comes first, then Vencord (one folder each, shared by Discord,
+/// PTB, Canary and Development), then Equibop and Vesktop. Only folders with
+/// a settings file count.
+#[must_use]
+pub fn client_dirs() -> Vec<PathBuf> {
+   let Some(base) = equicord_dir().and_then(|dir| dir.parent().map(Path::to_path_buf)) else {
+      return Vec::new();
+   };
+   ["Equicord", "Vencord", "equibop", "vesktop"]
+      .into_iter()
+      .map(|name| base.join(name))
+      .filter(|dir| dir.join("settings").join("settings.json").is_file())
+      .collect()
+}
+
+/// The themes folder of `BetterDiscord`, if it has one.
+#[must_use]
+pub fn betterdiscord_themes() -> Option<PathBuf> {
+   let dir = equicord_dir()?
+      .parent()?
+      .join("BetterDiscord")
+      .join("themes");
+   dir.is_dir().then_some(dir)
+}
+
+/// The Quick CSS a client at `root` keeps, and whether it is switched on,
+/// unless it is empty or too large.
+#[must_use]
+pub fn quick_css(root: &Path) -> Option<(String, bool)> {
+   let path = root.join("settings").join("quickCss.css");
+   if fs::metadata(&path).ok()?.len() > MAX_THEME_BYTES as u64 {
+      return None;
+   }
+   let css = fs::read_to_string(path)
+      .ok()
+      .filter(|css| !css.trim().is_empty())?;
+   let on = fs::read_to_string(root.join("settings").join("settings.json"))
+      .ok()
+      .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+      .and_then(|settings| {
+         settings
+            .get("useQuickCss")
+            .and_then(serde_json::Value::as_bool)
+      })
+      .unwrap_or(true);
+   Some((css, on))
+}
+
+/// The names of the plugins switched on in the settings of the client at
+/// `root`.
+#[must_use]
+pub fn enabled_plugins(root: &Path) -> Vec<String> {
+   let Some(settings) = fs::read_to_string(root.join("settings").join("settings.json"))
+      .ok()
+      .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+   else {
+      return Vec::new();
+   };
+   let mut out: Vec<String> = settings
+      .get("plugins")
+      .and_then(serde_json::Value::as_object)
+      .into_iter()
+      .flatten()
+      .filter(|(_, plugin)| {
+         plugin.get("enabled").and_then(serde_json::Value::as_bool) == Some(true)
+      })
+      .map(|(name, _)| name.clone())
+      .collect();
+   out.sort();
+   out
+}
+
+/// The name a client's data folder from [`client_dirs`] is shown as.
+#[must_use]
+pub fn client_name(root: &Path) -> &'static str {
+   match root.file_name().and_then(|name| name.to_str()) {
+      Some(name) if name.eq_ignore_ascii_case("vencord") => "Vencord",
+      Some(name) if name.eq_ignore_ascii_case("equibop") => "Equibop",
+      Some(name) if name.eq_ignore_ascii_case("vesktop") => "Vesktop",
+      _ => "Equicord",
+   }
+}
+
+/// Copies the theme files in `folder` into `themes_dir` like [`sync`] does.
+///
+/// It follows no choice of theme: it is for the clients after the first and
+/// `BetterDiscord`. Names in `taken` are skipped and the names seen are added
+/// to it, so a theme two clients share is copied once.
+pub fn copy_themes(
+   folder: &Path,
+   themes_dir: &Path,
+   taken: &mut BTreeSet<String>,
+) -> Result<SyncReport, String> {
+   fs::create_dir_all(themes_dir).map_err(|err| format!("creating the themes folder: {err}"))?;
+   let mut state = load_state(themes_dir);
+   let mut report = SyncReport::default();
+   for name in themes_in(folder) {
+      if !taken.insert(name.clone()) {
+         continue;
+      }
+      let path = folder.join(&name);
+      match fs::read(&path) {
+         Ok(bytes) if bytes.len() > MAX_THEME_BYTES => {
+            report
+               .skipped
+               .push((name, format!("larger than {MAX_THEME_BYTES} bytes")));
+         },
+         Ok(bytes) if std::str::from_utf8(&bytes).is_ok() => {
+            mirror(themes_dir, &name, &bytes, &mut state, &mut report);
+         },
+         Ok(_) => report.skipped.push((name, "not UTF-8 text".to_owned())),
+         Err(err) => report.skipped.push((name, err.to_string())),
+      }
+   }
+   if !report.copied.is_empty() {
+      save_state(themes_dir, &state)?;
+   }
+   Ok(report)
+}
+
 /// The theme files in Equicord's `themes` folder, by name.
 #[must_use]
 pub fn local_themes(equicord: &Path) -> Vec<String> {
-   let mut out: Vec<String> = fs::read_dir(equicord.join("themes"))
+   themes_in(&equicord.join("themes"))
+}
+
+fn themes_in(folder: &Path) -> Vec<String> {
+   let mut out: Vec<String> = fs::read_dir(folder)
       .into_iter()
       .flatten()
       .flatten()
@@ -452,10 +578,78 @@ mod tests {
       dir
    }
 
+   #[test]
+   fn reads_other_clients() {
+      let root = scratch("clients");
+      let themes = root.join("sunbird-themes");
+      equicord_fixture(&root.join("vencord"), "[]");
+      fs::write(
+         root.join("vencord").join("settings").join("quickCss.css"),
+         ".a{color:red}",
+      )
+      .unwrap();
+      fs::write(
+         root.join("vencord").join("settings").join("settings.json"),
+         r#"{"useQuickCss": false, "plugins": {"NoTrack": {"enabled": true}, "Off": {"enabled": false}, "ClearURLs": {"enabled": true}}}"#,
+      )
+      .unwrap();
+      assert_eq!(
+         quick_css(&root.join("vencord")),
+         Some((".a{color:red}".to_owned(), false))
+      );
+      assert_eq!(enabled_plugins(&root.join("vencord")), [
+         "ClearURLs",
+         "NoTrack"
+      ]);
+      assert_eq!(quick_css(&root.join("missing")), None);
+
+      let mut taken = BTreeSet::new();
+      let report = copy_themes(&root.join("vencord").join("themes"), &themes, &mut taken).unwrap();
+      assert_eq!(report.copied, ["Named.theme.css", "Plain.css"]);
+      assert_eq!(report.activation, Activation::Keep);
+      // A copied theme follows the client's newer file; one the user made is
+      // kept.
+      fs::write(themes.join("Plain.css"), "mine").unwrap();
+      fs::write(root.join("vencord").join("themes").join("Plain.css"), "new").unwrap();
+      let again = copy_themes(
+         &root.join("vencord").join("themes"),
+         &themes,
+         &mut BTreeSet::new(),
+      )
+      .unwrap();
+      assert!(again.copied.contains(&"Plain.css".to_owned()));
+      fs::write(themes.join("Own.css"), "mine").unwrap();
+      fs::write(
+         root.join("vencord").join("themes").join("Own.css"),
+         "theirs",
+      )
+      .unwrap();
+      let clash = copy_themes(
+         &root.join("vencord").join("themes"),
+         &themes,
+         &mut BTreeSet::new(),
+      )
+      .unwrap();
+      assert_eq!(fs::read_to_string(themes.join("Own.css")).unwrap(), "mine");
+      assert_eq!(clash.skipped.len(), 1);
+      // A name an earlier client claimed is left alone.
+      let skipped = copy_themes(&root.join("vencord").join("themes"), &themes, &mut taken).unwrap();
+      assert_eq!(
+         skipped.copied.len() + skipped.unchanged + skipped.skipped.len(),
+         1
+      );
+      assert_eq!(client_name(&root.join("vesktop")), "Vesktop");
+      fs::remove_dir_all(&root).unwrap();
+   }
+
    fn equicord_fixture(root: &Path, enabled: &str) {
       fs::create_dir_all(root.join("themes")).unwrap();
       fs::create_dir_all(root.join("settings")).unwrap();
-      fs::write(root.join("themes").join("Plain.css"), ":root{--bg-primary:#101010}").unwrap();
+      fs::write(
+         root.join("themes").join("Plain.css"),
+         ":root{--bg-primary:#101010}",
+      )
+      .unwrap();
       fs::write(
          root.join("themes").join("Named.theme.css"),
          "@import url(https://x.example/main.css);\n:root{--accent:#ff0000}",
