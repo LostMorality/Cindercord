@@ -5,6 +5,7 @@
 // lists), listeners are kept but never fire, elements are inert objects that remember what is
 // set on them. Handed to every module as parameters by locals.ts, never put on globalThis.
 
+import { Player } from "./audio";
 import { pendingReply } from "./state";
 
 type Listener = (...a: unknown[]) => void;
@@ -282,10 +283,15 @@ class DocumentStub extends NodeStub {
   activeElement: ElementStub | null = null;
   fonts = { ready: Promise.resolve(), add() {}, delete() {}, check: () => true, load: () => Promise.resolve([]) };
   createElement(tag: string) {
-    return new ElementStub(tag);
+    return String(tag).toLowerCase() === "audio" ? new Audio() : new ElementStub(tag);
   }
   createElementNS(_ns: string, tag: string) {
     return new ElementStub(tag);
+  }
+  // Key presses in the chat box reach document keydown/keyup listeners (KeyboardSounds).
+  override addEventListener(type: string, fn: Listener) {
+    super.addEventListener(type, fn);
+    if (type === "keydown" || type === "keyup") bridgeKeys(this);
   }
   createTextNode(text: string) {
     const n = new NodeStub();
@@ -327,6 +333,58 @@ class DocumentStub extends NodeStub {
 }
 
 export const document = new DocumentStub();
+
+// Discord's key names to a browser's KeyboardEvent.code.
+const KEY_CODES: Record<string, string> = {
+  backspace: "Backspace", enter: "Enter", tab: "Tab", space: "Space", escape: "Escape",
+  delete: "Delete", insert: "Insert", home: "Home", end: "End", pageup: "PageUp", pagedown: "PageDown",
+  up: "ArrowUp", down: "ArrowDown", left: "ArrowLeft", right: "ArrowRight", capslock: "CapsLock",
+  "-": "Minus", "=": "Equal", "[": "BracketLeft", "]": "BracketRight", "\\": "Backslash",
+  ";": "Semicolon", "'": "Quote", ",": "Comma", ".": "Period", "/": "Slash", "`": "Backquote",
+};
+const KEY_NAMES: Record<string, string> = {
+  backspace: "Backspace", enter: "Enter", tab: "Tab", space: " ", escape: "Escape", delete: "Delete",
+  insert: "Insert", home: "Home", end: "End", pageup: "PageUp", pagedown: "PageDown", up: "ArrowUp",
+  down: "ArrowDown", left: "ArrowLeft", right: "ArrowRight", capslock: "CapsLock",
+};
+
+function keyCode(name: string): string {
+  if (/^[a-z]$/.test(name)) return `Key${name.toUpperCase()}`;
+  if (/^[0-9]$/.test(name)) return `Digit${name}`;
+  if (/^f([1-9]|1[0-9]|2[0-4])$/.test(name)) return name.toUpperCase();
+  return KEY_CODES[name] ?? name;
+}
+
+let keysBridged = false;
+function bridgeKeys(target: EventTargetStub) {
+  if (keysBridged || !phoenix.surfaces) return;
+  keysBridged = true;
+  type ComposerKey = { key: string; ctrl: boolean; shift: boolean; alt: boolean; meta: boolean; text?: string | null; repeat: boolean };
+  try {
+    phoenix.surfaces.on("composer", "key", (p: ComposerKey) => {
+      // A held key repeats keydown in a browser, but listeners that track held keys ignore those.
+      if (!p || typeof p.key !== "string" || p.repeat) return undefined;
+      const name = p.key.toLowerCase();
+      const key = p.text && [...p.text].length === 1 ? p.text : KEY_NAMES[name] ?? (p.shift ? p.key.toUpperCase() : p.key);
+      for (const type of ["keydown", "keyup"]) {
+        const event = new KeyboardEvent(type);
+        event.key = key;
+        event.code = keyCode(name);
+        event.shiftKey = !!p.shift;
+        event.ctrlKey = !!p.ctrl;
+        event.altKey = !!p.alt;
+        event.metaKey = !!p.meta;
+        event.target = target;
+        event.currentTarget = target;
+        target.dispatchEvent(event);
+      }
+      return undefined;
+    });
+  } catch (e) {
+    keysBridged = false;
+    phoenix.log.warn("[dom] chat box keys are unavailable:", e instanceof Error ? e.message : String(e));
+  }
+}
 
 class ObserverStub {
   constructor(_cb?: unknown) {}
@@ -399,15 +457,248 @@ export class Image extends ElementStub {
     return Promise.reject(new Error("images cannot be decoded on Phoenix"));
   }
 }
+type MediaHandler = ((event: Event) => void) | null;
+const MEDIA_EVENTS = [
+  "loadstart", "loadedmetadata", "loadeddata", "canplay", "canplaythrough", "play", "playing",
+  "pause", "ended", "error", "volumechange", "ratechange", "seeking", "seeked", "emptied",
+] as const;
+
+// An audio element on the host's player (audio.ts). Properties read like a browser's: volume
+// 0..1, currentTime and duration in seconds, play() returns a promise. Events fire on the next
+// tick through both addEventListener and the on<event> properties. There is no timeupdate
+// stream: read currentTime when it is needed.
 export class Audio extends ElementStub {
-  volume = 1;
-  currentTime = 0;
-  duration = 0;
-  paused = true;
-  loop = false;
+  declare src: string;
+  declare volume: number;
+  declare muted: boolean;
+  declare loop: boolean;
+  declare playbackRate: number;
+  declare currentTime: number;
+  declare readonly duration: number;
+  declare readonly paused: boolean;
+  declare readonly ended: boolean;
+  autoplay = false;
+  preload = "auto";
+  crossOrigin: string | null = null;
+  defaultPlaybackRate = 1;
+  readyState = 0;
+  networkState = 0;
+  error: { code: number; message: string } | null = null;
+  private player: Player | null = null;
+  private url = "";
+  private level = 1;
+  private silent = false;
+  private looping = false;
+  private rate = 1;
+  private startAt = 0;
+  private lastPosition = 0;
+  private lastDuration = Number.NaN;
+  private isPaused = true;
+  private isEnded = false;
+  private failure: Error | null = null;
+
   constructor(src?: string) {
     super("audio");
-    if (src) this.src = String(src);
+    for (const kind of MEDIA_EVENTS) (this as unknown as Record<string, MediaHandler>)[`on${kind}`] = null;
+    const self = this;
+    Object.defineProperties(this, {
+      src: {
+        get: () => self.url,
+        set: (value: unknown) => self.setSource(value == null ? "" : String(value)),
+        enumerable: true,
+        configurable: true,
+      },
+      volume: {
+        get: () => self.level,
+        set: (value: unknown) => {
+          const v = Number(value);
+          if (!Number.isFinite(v) || v < 0 || v > 1) throw new RangeError("volume must be between 0 and 1");
+          if (v === self.level) return;
+          self.level = v;
+          if (self.player) self.player.volume = v * 100;
+          self.fire("volumechange");
+        },
+        enumerable: true,
+        configurable: true,
+      },
+      muted: {
+        get: () => self.silent,
+        set: (value: unknown) => {
+          const on = !!value;
+          if (on === self.silent) return;
+          self.silent = on;
+          if (self.player) on ? self.player.mute() : self.player.unmute();
+          self.fire("volumechange");
+        },
+        enumerable: true,
+        configurable: true,
+      },
+      loop: {
+        get: () => self.looping,
+        set: (value: unknown) => {
+          self.looping = !!value;
+          self.player?.setLoop(self.looping);
+        },
+        enumerable: true,
+        configurable: true,
+      },
+      playbackRate: {
+        get: () => self.rate,
+        set: (value: unknown) => {
+          const v = Number(value);
+          if (!Number.isFinite(v) || v <= 0 || v === self.rate) return;
+          self.rate = v;
+          if (self.player) self.player.speed = v;
+          self.fire("ratechange");
+        },
+        enumerable: true,
+        configurable: true,
+      },
+      currentTime: {
+        get: () => self.position(),
+        set: (value: unknown) => {
+          const t = Math.max(0, Number(value) || 0);
+          self.fire("seeking");
+          self.isEnded = false;
+          self.lastPosition = t;
+          if (self.player) self.player.seek(t);
+          else self.startAt = t;
+          self.fire("seeked");
+        },
+        enumerable: true,
+        configurable: true,
+      },
+      duration: { get: () => self.length(), enumerable: true, configurable: true },
+      paused: { get: () => self.isPaused, enumerable: true, configurable: true },
+      ended: { get: () => self.isEnded, enumerable: true, configurable: true },
+    });
+    if (src != null && src !== "") this.setSource(String(src));
+  }
+
+  private fire(type: string) {
+    Promise.resolve().then(() => {
+      const event = new Event(type);
+      event.target = this;
+      event.currentTarget = this;
+      const handler = (this as unknown as Record<string, MediaHandler>)[`on${type}`];
+      if (typeof handler === "function") {
+        try {
+          handler.call(this, event);
+        } catch { /* a handler's own problem */ }
+      }
+      this.dispatchEvent(event);
+    });
+  }
+
+  private setSource(url: string) {
+    this.release();
+    this.url = url;
+    this.startAt = 0;
+    this.lastPosition = 0;
+    this.lastDuration = Number.NaN;
+    this.isEnded = false;
+    this.failure = null;
+    this.error = null;
+    this.isPaused = true;
+    this.readyState = 0;
+    if (!url) {
+      this.fire("emptied");
+      return;
+    }
+    this.announceLoaded();
+    if (this.autoplay) void this.play().catch(() => {});
+  }
+
+  private announceLoaded() {
+    this.readyState = 4;
+    this.networkState = 1;
+    for (const kind of ["loadstart", "loadedmetadata", "loadeddata", "canplay", "canplaythrough"]) this.fire(kind);
+  }
+
+  private ensurePlayer(): Player {
+    if (this.player) return this.player;
+    const player = new Player(this.url, {
+      volume: this.level * 100,
+      speed: this.rate,
+      onEnded: () => {
+        if (this.player !== player) return;
+        this.lastPosition = this.length() || this.lastPosition;
+        this.isPaused = true;
+        this.isEnded = true;
+        this.fire("pause");
+        this.fire("ended");
+      },
+      onError: (e) => {
+        if (this.player !== player) return;
+        this.failure = e;
+        this.error = { code: 4, message: e.message };
+        this.isPaused = true;
+        this.fire("error");
+      },
+    });
+    if (this.silent) player.mute();
+    player.setLoop(this.looping);
+    if (this.startAt > 0) player.seek(this.startAt);
+    this.startAt = 0;
+    this.player = player;
+    return player;
+  }
+
+  private release() {
+    const player = this.player;
+    this.player = null;
+    player?.stop();
+  }
+
+  private position(): number {
+    const s = this.player?.status();
+    if (s) this.lastPosition = s.position_ms / 1000;
+    return this.player ? this.lastPosition : this.startAt || this.lastPosition;
+  }
+
+  private length(): number {
+    const s = this.player?.status();
+    if (s && s.duration_ms != null) this.lastDuration = s.duration_ms / 1000;
+    return this.lastDuration;
+  }
+
+  play(): Promise<void> {
+    if (!this.url) return Promise.reject(new Error("NotSupportedError: the element has no source"));
+    const player = this.ensurePlayer();
+    if (this.isEnded) {
+      this.isEnded = false;
+      player.seek(0);
+    }
+    this.failure = null;
+    player.play();
+    if (this.failure) return Promise.reject(this.failure);
+    if (this.isPaused) {
+      this.isPaused = false;
+      this.fire("play");
+    }
+    this.fire("playing");
+    return Promise.resolve();
+  }
+
+  pause() {
+    if (this.isPaused) return;
+    this.position();
+    this.player?.pause();
+    this.isPaused = true;
+    this.fire("pause");
+  }
+
+  load() {
+    const url = this.url;
+    this.setSource(url);
+  }
+
+  fastSeek(time: number) {
+    this.currentTime = time;
+  }
+
+  canPlayType(type: string) {
+    return /^audio\/(mpeg|mp3|ogg|wav|x-wav|webm|aac|mp4|flac)/i.test(String(type)) ? "maybe" : "";
   }
 }
 export const HTMLElement = ElementStub;
@@ -419,7 +710,8 @@ export const HTMLInputElement = ElementStub;
 export const HTMLTextAreaElement = ElementStub;
 export const HTMLImageElement = ElementStub;
 export const HTMLCanvasElement = ElementStub;
-export const HTMLAudioElement = ElementStub;
+export const HTMLAudioElement = Audio;
+export const HTMLMediaElement = Audio;
 export const HTMLVideoElement = ElementStub;
 export const SVGElement = ElementStub;
 export const DOMParser = class {

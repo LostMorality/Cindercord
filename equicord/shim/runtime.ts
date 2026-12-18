@@ -16,6 +16,7 @@ import {
   addMessageAccessory,
   addMessageDecoration,
   addMessagePopoverButton,
+  addProfileSection,
   addUserAreaButton,
   removeAllUi,
   setUiOwner,
@@ -282,7 +283,11 @@ function wireUi(def: PluginDef) {
       });
     }
   }
-  if (def.renderNicknameIcon || def.renderProfileCollection || def.renderProfileSection || def.audioProcessor || def.chatBarButtonWrapper) {
+  const section = def.renderProfileSection as { render?: unknown; priority?: number } | undefined;
+  if (section && typeof section.render === "function") {
+    step("profile section", () => addProfileSection(name, bound(section.render) as never, section.priority ?? 0));
+  }
+  if (def.renderNicknameIcon || def.renderProfileCollection || def.audioProcessor || def.chatBarButtonWrapper) {
     phoenix.log.warn(`[${name}] some of this plugin's UI has no Phoenix equivalent and is left out`);
   }
 }

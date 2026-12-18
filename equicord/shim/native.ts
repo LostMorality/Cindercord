@@ -24,7 +24,7 @@ export function makeVencordNative(stub: () => Ns): Ns {
   const nativeView = new Proxy(nativeNs, {
     get: (t, key) => (key in t ? t[key] : typeof key === "symbol" || key === "then" ? undefined : (stub().native as Ns)?.[key]),
   });
-  const own: Ns = { pluginHelpers: {}, native: nativeView };
+  const own: Ns = { pluginHelpers: {}, native: nativeView, themes: makeThemes(), quickCss: makeQuickCss() };
   return new Proxy(own, {
     get(t, key) {
       if (key in t) return t[key];
@@ -33,4 +33,73 @@ export function makeVencordNative(stub: () => Ns): Ns {
     },
     has: (t, key) => key in t || (typeof key === "string" && NAMESPACES.includes(key)),
   });
+}
+
+function hostThemes(): PhoenixThemes | null {
+  const themes = (phoenix as { themes?: PhoenixThemes }).themes;
+  return themes && typeof themes.list === "function" ? themes : null;
+}
+
+type PhoenixThemes = NonNullable<typeof phoenix.themes>;
+
+function warnOnce(seen: Set<string>, what: string) {
+  if (seen.has(what)) return;
+  seen.add(what);
+  phoenix.log.warn(`[native] ${what}`);
+}
+
+// VencordNative.themes: the installed themes as Equicord's theme headers. Uploading and deleting
+// are web-only in Equicord too; here they happen in Cindercord's Themes page.
+function makeThemes(): Ns {
+  const seen = new Set<string>();
+  return {
+    getThemesList: async () => {
+      const themes = hostThemes();
+      if (!themes) return [];
+      return themes.list().map((t) => ({
+        fileName: t.id,
+        name: t.name || t.id.replace(/\.theme\.css$|\.css$/i, ""),
+        author: t.authors.join(", ") || "Unknown Author",
+        description: t.description ?? "A Discord Theme.",
+      }));
+    },
+    getThemeData: async (_fileName: string): Promise<string | undefined> => {
+      warnOnce(seen, "theme files are read by Cindercord itself, so their text is not available to plugins");
+      return undefined;
+    },
+    getSystemValues: async () => ({}),
+    openFolder: async () => {
+      const themes = hostThemes();
+      if (!themes) throw new Error("themes need a newer Cindercord");
+      themes.openThemesDir();
+    },
+    uploadTheme: async () => {
+      throw new Error("uploadTheme is WEB only");
+    },
+    deleteTheme: async () => {
+      throw new Error("deleteTheme is WEB only");
+    },
+  };
+}
+
+// VencordNative.quickCss: reads Cindercord's Quick CSS. It is edited in Cindercord's Themes page,
+// so the editor calls open the themes folder and set() is refused with a clear message.
+function makeQuickCss(): Ns {
+  const seen = new Set<string>();
+  const openFolder = async () => {
+    const themes = hostThemes();
+    if (!themes) throw new Error("Quick CSS needs a newer Cindercord");
+    themes.openThemesDir();
+  };
+  return {
+    get: async () => hostThemes()?.quickCss() ?? "",
+    set: async (_css: string) => {
+      throw new Error("Quick CSS is edited in Cindercord's settings, under Themes");
+    },
+    addChangeListener: (_cb: (css: string) => void) => warnOnce(seen, "Quick CSS changes are not reported to plugins"),
+    addThemeChangeListener: (_cb: () => void) => warnOnce(seen, "theme changes are not reported to plugins"),
+    openFile: openFolder,
+    openEditor: openFolder,
+    getEditorTheme: () => "vs-dark",
+  };
 }

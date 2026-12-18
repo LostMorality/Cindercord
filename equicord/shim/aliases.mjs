@@ -25,6 +25,7 @@ export const EXACT = {
   "@api/MemberListDecorators": "ui.ts",
   "@api/HeaderBar": "ui.ts",
   "@api/UserArea": "ui.ts",
+  "@api/ProfileSections": "ui.ts",
   "@api/ServerList": "ui.ts",
   "@api/Notifications": "notify.ts",
   "@api/Notices": "notify.ts",

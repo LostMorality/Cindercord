@@ -57,7 +57,7 @@ export interface AudioPlayerInterface {
   delete(): void;
 }
 
-interface Status {
+export interface Status {
   position_ms: number;
   duration_ms: number | null;
   paused: boolean;
@@ -144,7 +144,7 @@ function filePath(url: string): string {
   return /^\/[A-Za-z]:/.test(path) ? path.slice(1) : path;
 }
 
-class Player implements AudioPlayerInterface {
+export class Player implements AudioPlayerInterface {
   private original: PreprocessAudioData;
   private current: PreprocessAudioData;
   private id: number | null = null;
@@ -220,7 +220,8 @@ class Player implements AudioPlayerInterface {
     }
   }
 
-  private status(): Status | null {
+  /** Where the current sound is, or null when nothing is playing. */
+  status(): Status | null {
     if (this.id === null) return null;
     try {
       return audioCall("status", { id: this.id }) as Status;
@@ -237,22 +238,23 @@ class Player implements AudioPlayerInterface {
   get speed() { return this.current.speed; }
   set speed(value: number) { this.original.speed = clamp(value, 0.0625, 16); this.process(); }
 
-  get duration() {
+  get duration(): Promise<number> | null {
     const s = this.status();
     return s?.duration_ms != null ? Promise.resolve(s.duration_ms / 1000) : null;
   }
-  get time() {
+  get time(): Promise<number> | null {
     const s = this.status();
     return s ? Promise.resolve(s.position_ms / 1000) : null;
   }
-  set time(value: number) { this.seek(value); }
-  get paused() {
+  // Equicord types these as the getter's promise; a plain value is what callers assign.
+  set time(value: number | Promise<number> | null) { if (typeof value === "number") this.seek(value); }
+  get paused(): Promise<boolean> | null {
     const s = this.status();
     return s ? Promise.resolve(s.paused || s.ended) : null;
   }
-  set paused(value: boolean) { value ? this.pause() : this.play(); }
-  get muted() { return this.id === null ? null : Promise.resolve(this.isMuted); }
-  set muted(value: boolean) { value ? this.mute() : this.unmute(); }
+  set paused(value: boolean | Promise<boolean> | null) { if (typeof value === "boolean") value ? this.pause() : this.play(); }
+  get muted(): Promise<boolean> | null { return this.id === null ? null : Promise.resolve(this.isMuted); }
+  set muted(value: boolean | Promise<boolean> | null) { if (typeof value === "boolean") value ? this.mute() : this.unmute(); }
 
   load() { /* the host loads when it plays */ }
 
@@ -362,6 +364,9 @@ class Player implements AudioPlayerInterface {
       this.pendingSeekMs = ms;
     }
   }
+
+  /** Turns looping on or off without starting playback, like an element's `loop`. */
+  setLoop(on: boolean) { this.looping = on; this.apply(); }
 
   mute() { this.isMuted = true; this.apply(); }
   unmute() { this.isMuted = false; this.apply(); }

@@ -3,7 +3,8 @@
 //   sendMessage           -> MessageActions.sendMessage (Discord's REST API, options mapped)
 //   copyWithToast         -> phoenix.ui.copy + toast
 //   insertTextIntoChatInputBox -> copy + toast (Phoenix can't type into the message box)
-//   openImageModal / openPrivateChannel / openUserProfile / openInviteModal -> phoenix.ui.openUrl
+//   openImageModal / openMediaModal -> phoenix.ui.openMediaViewer, phoenix.ui.openUrl when it is missing
+//   openPrivateChannel / openUserProfile / openInviteModal -> phoenix.ui.openUrl
 //   updateMessage         -> phoenix.messages.updateLocal (what this device shows), then the
 //                            message's accessories are drawn again
 
@@ -80,9 +81,17 @@ export async function openInviteModal(code: string) {
   return openUrl(`https://discord.gg/${encodeURIComponent(String(code))}`);
 }
 
+// Types the text at the cursor in the message box. Without a message box open (or on an older
+// Phoenix) it goes to the clipboard with a note to paste it.
 export function insertTextIntoChatInputBox(text: string) {
+  const value = String(text);
   try {
-    phoenix.ui.copy(String(text));
+    if (!phoenix.surfaces) throw new Error("no surfaces");
+    phoenix.surfaces.call("composer", "insert", { text: value });
+    return;
+  } catch { /* no message box to type into */ }
+  try {
+    phoenix.ui.copy(value);
     phoenix.ui.toast("Copied. Paste it into the message box.");
   } catch (e) {
     phoenix.log.warn("[discord] could not copy:", String(e));
@@ -111,11 +120,47 @@ export function sendMessage(channelId: string, data: Raw, waitForChannelReady = 
   return MessageActions.sendMessage(channelId, messageData as { content: string }, waitForChannelReady, options);
 }
 
-export function openImageModal(item: { url?: string; original?: string }) {
-  const url = item?.original ?? item?.url;
-  if (typeof url === "string") openUrl(url);
+interface MediaItem {
+  url?: string;
+  original?: string;
+  type?: string;
+  width?: number;
+  height?: number;
 }
-export const openMediaModal = (opts: { items?: Array<{ url?: string; original?: string }> }) => openImageModal(opts?.items?.[0] ?? {});
+
+function viewerItem(item: MediaItem): Phoenix.MediaViewerItem | null {
+  const url = typeof item?.url === "string" && item.url ? item.url : item?.original;
+  if (typeof url !== "string" || !url) return null;
+  const out: Phoenix.MediaViewerItem = { url, kind: /^(VIDEO|CLIP)$/i.test(String(item.type ?? "")) ? "video" : "image" };
+  if (typeof item.width === "number" && item.width > 0) out.width = item.width;
+  if (typeof item.height === "number" && item.height > 0) out.height = item.height;
+  return out;
+}
+
+// Discord's media viewer when the host has it, else the browser on the picked item.
+export function openMediaModal(opts: { items?: MediaItem[]; startingIndex?: number }) {
+  const items = Array.isArray(opts?.items) ? opts.items : [];
+  const wanted = Math.trunc(Number(opts?.startingIndex) || 0);
+  const index = Math.min(Math.max(wanted, 0), Math.max(items.length - 1, 0));
+  const viewable = items.map(viewerItem);
+  const shown = viewable.filter((item): item is Phoenix.MediaViewerItem => item !== null);
+  const open = (phoenix.ui as { openMediaViewer?: Phoenix.Ui["openMediaViewer"] }).openMediaViewer;
+  if (typeof open === "function" && shown.length) {
+    const at = viewable.slice(0, index).filter((item) => item !== null).length;
+    try {
+      if (open({ items: shown, index: Math.min(at, shown.length - 1) })) return;
+    } catch (e) {
+      phoenix.log.warn("[discord] media viewer failed:", String(e));
+    }
+  }
+  const item = items[index];
+  const url = item?.original ?? item?.url;
+  if (typeof url === "string" && url) openUrl(url);
+}
+
+export function openImageModal(item: MediaItem, props?: { startingIndex?: number }) {
+  openMediaModal({ ...(props ?? {}), items: [{ type: "IMAGE", ...(item ?? {}) }] });
+}
 
 export async function fetchUserProfile(id: string, options?: Raw, _cache = true) {
   const r = await restRequest("get", { url: `/users/${id}/profile`, query: { with_mutual_guilds: false, with_mutual_friends_count: false, ...(options ?? {}) } });

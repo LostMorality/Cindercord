@@ -508,6 +508,56 @@ export function removeMemberListDecorator(id: string) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Profile sections (Equicord's ProfileSectionsAPI) -> phoenix.ui.addProfileSection
+
+const profileSections = new Map<string, () => void>();
+
+export function addProfileSection(id: string, render: (props: { userId: string; isSideBar: boolean }) => unknown, priority = 0) {
+  removeProfileSection(id);
+  const add = phoenix.ui.addProfileSection;
+  if (typeof add !== "function") {
+    warnOnce("profile sections need a newer Phoenix");
+    return;
+  }
+  let remover: Phoenix.Remover | undefined;
+  const hosts = new Hosts((userId) => remover?.update?.(userId));
+  remover = add({
+    // The plugin draws its own heading inside the section; the title only names it in Phoenix.
+    title: id || "Plugin",
+    priority,
+    render({ userId }) {
+      if (!userId) return null;
+      const props = { userId, isSideBar: false };
+      const host = hosts.get(userId);
+      try {
+        const tree = host.render(() => resolve(host.component(`prof:${id}`, () => render(props)), host, `prof:${id}`));
+        return toRendered(tree, { icons: true }) as Phoenix.Rendered;
+      } catch (e) {
+        warnOnce(`${id}: a profile section failed`, e);
+        return null;
+      }
+    },
+  });
+  const r = remover;
+  profileSections.set(
+    id,
+    keep(() => {
+      hosts.dispose();
+      r();
+    }),
+  );
+}
+
+export function removeProfileSection(id: string) {
+  profileSections.get(id)?.();
+  profileSections.delete(id);
+}
+
+export function renderProfileSections(_props: { userId: string; isSideBar: boolean }) {
+  return null;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Header bar and user area buttons
 
 export const HeaderBarButton = marker("HeaderBarButton");
