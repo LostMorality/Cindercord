@@ -499,6 +499,7 @@ pub fn draw_ended(cleared: bool) {
 
 /// Shows `picture` as is (already premultiplied), for tests of the painter.
 #[cfg(test)]
+#[cfg_attr(not(windows), allow(dead_code))]
 #[expect(
    clippy::significant_drop_tightening,
    reason = "as in load_and_show, the picture is set under the state lock so a newer generation can't be overwritten"
