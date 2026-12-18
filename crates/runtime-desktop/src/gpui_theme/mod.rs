@@ -63,6 +63,10 @@ pub struct ThemeFile {
    pub author:      Option<String>,
    /// Whether it gives settings with `@param` tags.
    pub settings:    bool,
+   /// Its `@website` tag.
+   pub website:     Option<String>,
+   /// Its `@invite` tag.
+   pub invite:      Option<String>,
 }
 
 /// `*.theme.css` and `*.theme.json` files in `dir`, named by their metadata.
@@ -77,6 +81,8 @@ pub fn list(dir: &Path) -> Vec<ThemeFile> {
             description: entry.meta.description,
             author:      entry.meta.author,
             settings:    !entry.meta.params.is_empty(),
+            website:     entry.meta.website,
+            invite:      entry.meta.invite,
          }
       })
       .collect()

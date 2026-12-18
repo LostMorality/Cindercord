@@ -864,6 +864,35 @@ fn here_guild(database: &Path, channel: u64) -> Option<u64> {
    guild
 }
 
+/// Opens Cindercord's settings on the tab named in `body` (its id or title;
+/// empty opens the first tab), for the debug shell's `POST /ui/settings`.
+fn open_settings_tab(body: &[u8]) -> remote::Reply {
+   let tab = String::from_utf8_lossy(body).trim().to_owned();
+   let tab = if tab.is_empty() {
+      "plugins"
+   } else {
+      tab.as_str()
+   };
+   match settings_pages::open_tab(tab) {
+      Ok(()) => {
+         crate::modal::force_redraw();
+         remote::ok_json(&Done::Started)
+      },
+      Err(SurfaceError::Invalid) => {
+         remote::err(
+            "400 Bad Request",
+            "unknown tab; try themes, plugins, catalog, equicord, general, updater",
+         )
+      },
+      Err(_) => {
+         remote::err(
+            "503 Service Unavailable",
+            "the settings window can't open in this build",
+         )
+      },
+   }
+}
+
 impl Platform for Desktop {
    fn send(&self, request: &Request) -> Result<Response, FetchError> {
       fetch::send(request)
@@ -1663,6 +1692,7 @@ impl Platform for Desktop {
             phoenix_ui_desktop::open_devtools();
             Some(remote::ok_json(&Done::Started))
          },
+         ("POST", "/ui/settings") => Some(open_settings_tab(&request.body)),
          ("POST", "/ui/choose") => Some(dialog(&request.body, false)),
          ("POST", "/ui/sheet") => Some(dialog(&request.body, true)),
          ("GET", "/health") => {
@@ -1761,16 +1791,17 @@ impl Platform for Desktop {
 
    fn routes(&self) -> &'static str {
       if cfg!(all(target_os = "macos", debug_assertions)) {
-         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
-          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css, GET \
-          /ui/screen, POST /ui/input"
+         ", GET /ui, POST /ui/devtools, POST /ui/settings, POST /ui/{choose,sheet}, GET /health, \
+          POST /commands, GET /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST \
+          /themes/quick-css, GET /ui/screen, POST /ui/input"
       } else if cfg!(windows) {
-         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
-          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css, GET \
-          /ui/screen[?holes=1], GET /ui/holes"
+         ", GET /ui, POST /ui/devtools, POST /ui/settings, POST /ui/{choose,sheet}, GET /health, \
+          POST /commands, GET /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST \
+          /themes/quick-css, GET /ui/screen[?holes=1], GET /ui/holes"
       } else {
-         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
-          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css"
+         ", GET /ui, POST /ui/devtools, POST /ui/settings, POST /ui/{choose,sheet}, GET /health, \
+          POST /commands, GET /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST \
+          /themes/quick-css"
       }
    }
 

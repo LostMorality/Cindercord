@@ -75,7 +75,10 @@ pub(super) fn render(
          let search = crate::modal::search_field(app, window);
          equicord_tab::render(b, column, all, search)
       },
-      Tab::Themes => themes::render_tab(b, column),
+      Tab::Themes => {
+         let search = crate::modal::search_field_for(app, window, "Search for a theme...");
+         themes::render_tab(b, column, ui, search)
+      },
       Tab::General => general::render_tab(b, column),
       Tab::Updater => b.push_div(column, general::updater_card(b)),
    };
@@ -235,6 +238,7 @@ pub(super) fn toolbar(
    let id = match dropdown.toggle {
       Action::ToggleCatalogFilterMenu => "sunbird-catalog-filter",
       Action::EquicordFilterMenu => "sunbird-equicord-filter",
+      Action::ToggleThemeFilterMenu => "sunbird-theme-filter",
       _ => "sunbird-plugin-filter",
    };
    if b.sym.div_push_any.is_some()

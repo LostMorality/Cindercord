@@ -473,11 +473,57 @@ enum PluginFilter {
    Disabled,
 }
 
+/// Which themes the Themes tab lists, as Equicord's filter offers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThemeFilter {
+   All,
+   Online,
+   Local,
+   Enabled,
+   Disabled,
+}
+
+impl ThemeFilter {
+   const ALL: [Self; 5] = [
+      Self::All,
+      Self::Online,
+      Self::Local,
+      Self::Enabled,
+      Self::Disabled,
+   ];
+
+   const fn label(self) -> &'static str {
+      match self {
+         Self::All => "Show All",
+         Self::Online => "Online Themes",
+         Self::Local => "Local Themes",
+         Self::Enabled => "Enabled",
+         Self::Disabled => "Disabled",
+      }
+   }
+
+   const fn keeps(self, online: bool, enabled: bool) -> bool {
+      match self {
+         Self::All => true,
+         Self::Online => online,
+         Self::Local => !online,
+         Self::Enabled => enabled,
+         Self::Disabled => !enabled,
+      }
+   }
+}
+
 #[derive(Clone)]
+#[expect(
+   clippy::struct_excessive_bools,
+   reason = "each bool is one independent dropdown's open state"
+)]
 struct UiState {
    tab:                 Tab,
    filter:              PluginFilter,
    filter_open:         bool,
+   theme_filter:        ThemeFilter,
+   theme_filter_open:   bool,
    catalog_filter:      Option<CatalogGroup>,
    catalog_filter_open: bool,
    #[cfg(any(windows, target_os = "linux"))]
@@ -496,11 +542,13 @@ enum CatalogGroup {
 impl Default for UiState {
    fn default() -> Self {
       Self {
-         tab:                 Tab::General,
-         filter:              PluginFilter::All,
-         filter_open:         false,
-         catalog_filter:      None,
-         catalog_filter_open: false,
+         tab:                                                     Tab::General,
+         filter:                                                  PluginFilter::All,
+         filter_open:                                             false,
+         theme_filter:                                            ThemeFilter::All,
+         theme_filter_open:                                       false,
+         catalog_filter:                                          None,
+         catalog_filter_open:                                     false,
          #[cfg(any(windows, target_os = "linux"))]
          manifest_open:       false,
       }
@@ -562,6 +610,14 @@ enum Action {
    /// Opens a theme's `@param` settings.
    ThemeSettings(String),
    OpenThemesFolder,
+   SetThemeFilter(ThemeFilter),
+   ToggleThemeFilterMenu,
+   /// Pins a theme to the top of the list, or unpins it.
+   PinTheme(String),
+   /// Shows a theme's file in the file manager.
+   RevealTheme(String),
+   /// Opens a theme's website or Discord invite in the browser.
+   OpenThemeLink(String),
    OpenPluginsFolder,
    EquicordFilter(equicord_tab::Filter),
    EquicordFilterMenu,
@@ -732,6 +788,15 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.filter_open = !ui.filter_open;
          },
+         Action::SetThemeFilter(filter) => {
+            let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            ui.theme_filter = filter;
+            ui.theme_filter_open = false;
+         },
+         Action::ToggleThemeFilterMenu => {
+            let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            ui.theme_filter_open = !ui.theme_filter_open;
+         },
          Action::SetCatalogFilter(group) => {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.catalog_filter = group;
@@ -816,6 +881,9 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::DeleteTheme(file) => themes::delete(file),
          Action::ThemeSettings(file) => themes::open_settings(file),
          Action::OpenThemesFolder => themes::open_folder(),
+         Action::PinTheme(file) => themes::toggle_pin(file),
+         Action::RevealTheme(file) => themes::reveal(file),
+         Action::OpenThemeLink(url) => themes::open_link(&url),
          Action::OpenPluginsFolder => plugins::open_folder(),
          Action::InstallCatalog(name) => {
             std::thread::spawn(move || announce_install(&name, update::install_listed(&name)));
@@ -1509,7 +1577,17 @@ impl Builder {
    /// An 18px icon drawn from `svg`, or `fallback` as text when icons cannot
    /// be drawn, running `action` when pressed.
    fn icon_button(&self, svg: &str, fallback: &str, action: Action) -> Option<RawDiv> {
-      let color = self.theme.muted;
+      self.icon_button_tinted(svg, fallback, action, self.theme.muted)
+   }
+
+   /// [`Self::icon_button`] drawn in `color`.
+   fn icon_button_tinted(
+      &self,
+      svg: &str,
+      fallback: &str,
+      action: Action,
+      color: [f32; 4],
+   ) -> Option<RawDiv> {
       let mut button = chain(self.sym.div_flex, self.raw_div());
       self.style_div(&mut button, |s| {
          s.lengths(&s.at.padding, gpui_px(4.0));

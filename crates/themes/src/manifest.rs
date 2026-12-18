@@ -80,6 +80,8 @@ impl From<ThemeManifest> for ThemeSpec {
             author:      manifest.author,
             version:     manifest.version,
             source:      manifest.source,
+            website:     None,
+            invite:      None,
             mode:        manifest.mode,
             params:      checked,
          },

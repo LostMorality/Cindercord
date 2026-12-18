@@ -216,6 +216,17 @@ pub fn local_themes(equicord: &Path) -> Vec<String> {
    out
 }
 
+/// The themes folder's files that came from Equicord's theme links, each with
+/// its link.
+#[must_use]
+pub fn linked_files(themes_dir: &Path) -> BTreeMap<String, String> {
+   load_state(themes_dir)
+      .links
+      .into_iter()
+      .map(|(link, file)| (file, link))
+      .collect()
+}
+
 fn load_state(themes_dir: &Path) -> SyncState {
    fs::read_to_string(themes_dir.join(STATE_FILE))
       .ok()

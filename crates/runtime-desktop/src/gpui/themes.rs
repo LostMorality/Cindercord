@@ -3,10 +3,16 @@
 //! `themes.json` keeps one, so turning one on turns the others off. A theme
 //! with `@param` tags gets a gear, whose dialog saves what is picked in
 //! `themes.json`.
+//!
+//! Like Equicord's tab it counts the themes, searches and filters them, lists
+//! pinned ones first and links each theme's website and Discord server.
+//! Themes from a link (an Equicord theme link or "+ URL") are online themes,
+//! fetched again on each start.
 
 use std::{
    collections::BTreeMap,
    io::Read as _,
+   path::Path,
    sync::{
       Arc,
       Mutex,
@@ -57,6 +63,10 @@ use phoenix_themes::{
    imports,
    read_contained_theme,
 };
+use serde::{
+   Deserialize,
+   Serialize,
+};
 use serde_json::Value;
 
 use super::{
@@ -65,6 +75,9 @@ use super::{
    BtnVariant,
    Builder,
    RawDiv,
+   ThemeFilter,
+   UiState,
+   matches_query,
    plugins::{
       GEAR_SVG,
       card_text,
@@ -169,6 +182,14 @@ pub(super) fn delete(file: String) {
       };
       let deleted = import::delete(&looks::themes_dir(), &file);
       drop(opening);
+      if deleted.is_ok()
+         && let Err(err) = update_store(|store| {
+            store.pinned.retain(|pinned| *pinned != file);
+            store.links.remove(&file);
+         })
+      {
+         log::warn!("sunbird themes: forgetting {file}'s pin and link: {err}");
+      }
       if forgot.is_err() {
          save_soon();
       }
@@ -186,6 +207,11 @@ pub(super) fn delete(file: String) {
 
 /// Checks `bytes` imported as `name` and saves them into the themes folder.
 fn save(name: &str, bytes: &[u8]) -> Result<String, String> {
+   save_file(name, bytes).map(|(_, done)| done)
+}
+
+/// [`save`], also giving the file the theme was saved as.
+fn save_file(name: &str, bytes: &[u8]) -> Result<(String, String), String> {
    let theme = import::prepare(name, bytes).map_err(|err| format!("Not imported: {err}"))?;
    let dir = looks::themes_dir();
    let replaced = import::save(&dir, &theme).map_err(|err| err.to_string())?;
@@ -195,10 +221,11 @@ fn save(name: &str, bytes: &[u8]) -> Result<String, String> {
       |_| imports::FetchReport::default(),
       |text| imports::fetch_imports(text, base, &dir.join(imports::CACHE_DIR), true, &fetch_bytes),
    );
-   Ok(match fetched.failed.len() {
+   let done = match fetched.failed.len() {
       0 => format!("{verb} {}", theme.file),
       n => format!("{verb} {}, but {n} of its @imports didn't download", theme.file),
-   })
+   };
+   Ok((theme.file, done))
 }
 
 /// Fetches the theme files `file` pulls in with `@import` that aren't cached
@@ -238,7 +265,10 @@ static EQUICORD_SYNC: Once = Once::new();
 /// of theme when that changed. Equicord's own files are only read.
 pub(crate) fn sync_on_start() {
    EQUICORD_SYNC.call_once(|| {
-      std::thread::spawn(sync_equicord);
+      std::thread::spawn(|| {
+         sync_equicord();
+         refresh_links();
+      });
    });
 }
 
@@ -320,7 +350,196 @@ pub(super) fn import_url() {
 
 fn download(url: &str) -> Result<String, String> {
    let body = fetch_bytes(url).map_err(|err| format!("Downloading the theme: {err}"))?;
-   save(url, &body)
+   let (file, done) = save_file(url, &body)?;
+   let url = url.to_owned();
+   update_store(|store| {
+      store.links.insert(file, url);
+   })
+   .map(|()| done.clone())
+   .or_else(|err| Ok(format!("{done}, but it won't update itself: {err}")))
+}
+
+/// Cindercord's own notes beside the themes, in [`STORE_FILE`].
+#[derive(Default, Serialize, Deserialize)]
+struct Store {
+   /// Pinned themes, first pinned first.
+   #[serde(default)]
+   pinned: Vec<String>,
+   /// The link each theme added with "+ URL" came from, by file.
+   #[serde(default)]
+   links:  BTreeMap<String, String>,
+}
+
+/// Kept in the themes folder; Equicord's own files are never written.
+const STORE_FILE: &str = ".cindercord-themes.json";
+
+/// Held while the store is read and written back.
+static STORE: Mutex<()> = Mutex::new(());
+
+fn load_store(dir: &Path) -> Store {
+   std::fs::read_to_string(dir.join(STORE_FILE))
+      .ok()
+      .and_then(|text| serde_json::from_str(&text).ok())
+      .unwrap_or_default()
+}
+
+/// Changes the store with `edit` and writes it back whole.
+fn update_store(edit: impl FnOnce(&mut Store)) -> Result<(), String> {
+   let _turn = STORE.lock().unwrap_or_else(PoisonError::into_inner);
+   let dir = looks::themes_dir();
+   let mut store = load_store(&dir);
+   edit(&mut store);
+   let text = serde_json::to_string_pretty(&store).map_err(|err| err.to_string())?;
+   std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+   let tmp = dir.join(format!("{STORE_FILE}.{}.tmp", std::process::id()));
+   std::fs::write(&tmp, text)
+      .and_then(|()| std::fs::rename(&tmp, dir.join(STORE_FILE)))
+      .map_err(|err| {
+         let _ = std::fs::remove_file(&tmp);
+         format!("saving {STORE_FILE}: {err}")
+      })
+}
+
+/// Fetches each "+ URL" theme again and saves it when it changed. A theme
+/// that can't be fetched keeps its last copy.
+fn refresh_links() {
+   let dir = looks::themes_dir();
+   let links = load_store(&dir).links;
+   let mut updated = Vec::new();
+   for (file, url) in links {
+      let path = dir.join(&file);
+      if !path.is_file() {
+         continue;
+      }
+      let bytes = match fetch_bytes(&url) {
+         Ok(bytes) => bytes,
+         Err(err) => {
+            log::info!("sunbird themes: updating {file} from {url}: {err}");
+            continue;
+         },
+      };
+      if std::fs::read(&path).is_ok_and(|old| old == bytes) {
+         continue;
+      }
+      match import::prepare(&file, &bytes) {
+         Ok(theme) if theme.file == file => {
+            match import::save(&dir, &theme) {
+               Ok(_) => {
+                  if let Ok(text) = std::str::from_utf8(&bytes) {
+                     imports::fetch_imports(
+                        text,
+                        Some(&url),
+                        &dir.join(imports::CACHE_DIR),
+                        true,
+                        &fetch_bytes,
+                     );
+                  }
+                  updated.push(file);
+               },
+               Err(err) => log::warn!("sunbird themes: updating {file}: {err}"),
+            }
+         },
+         Ok(theme) => {
+            log::warn!(
+               "sunbird themes: {url} now saves as {}, kept {file}",
+               theme.file
+            )
+         },
+         Err(err) => log::warn!("sunbird themes: {url} no longer imports: {err}"),
+      }
+   }
+   if updated.is_empty() {
+      return;
+   }
+   if looks::active_file().is_some_and(|active| updated.contains(&active))
+      && let Err(err) = mana_theme::reload_active()
+   {
+      log::warn!("sunbird themes: showing the updated theme: {err}");
+   }
+   report(Ok(match updated.as_slice() {
+      [one] => format!("Updated {one} from its link"),
+      many => format!("Updated {} online themes", many.len()),
+   }));
+}
+
+/// Pins `file` to the top of the list, or unpins it.
+pub(super) fn toggle_pin(file: String) {
+   std::thread::spawn(move || {
+      let result = update_store(|store| {
+         if let Some(at) = store.pinned.iter().position(|pinned| *pinned == file) {
+            store.pinned.remove(at);
+         } else {
+            store.pinned.push(file);
+         }
+      });
+      match result {
+         Ok(()) => crate::settings::refresh(),
+         Err(err) => report(Err(err)),
+      }
+   });
+}
+
+/// Shows `file` selected in the file manager, or its folder where the file
+/// manager can't select one.
+pub(super) fn reveal(file: String) {
+   let dir = looks::themes_dir();
+   std::thread::spawn(move || {
+      let path = dir.join(&file);
+      if !path.is_file() {
+         gpui_theme::open_dir(&dir);
+         return;
+      }
+      #[cfg(windows)]
+      {
+         use std::os::windows::process::CommandExt as _;
+         let _ = std::process::Command::new("explorer")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .status();
+      }
+      #[cfg(target_os = "macos")]
+      {
+         let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(&path)
+            .status();
+      }
+      #[cfg(not(any(windows, target_os = "macos")))]
+      gpui_theme::open_dir(&dir);
+   });
+}
+
+/// Opens a theme's website or invite link in the browser.
+pub(super) fn open_link(url: &str) {
+   if let Err(err) = phoenix_ui_desktop::open_url(url) {
+      log::warn!("sunbird themes: open {url}: {err}");
+   }
+}
+
+/// An `@website` worth a button: a web link.
+fn website_link(website: &str) -> Option<String> {
+   let website = website.trim();
+   (website.starts_with("https://") || website.starts_with("http://")).then(|| website.to_owned())
+}
+
+/// The link an `@invite` tag opens: invite links as they are, and a bare code
+/// as a discord.gg link.
+fn invite_link(invite: &str) -> Option<String> {
+   let invite = invite.trim();
+   for prefix in [
+      "https://discord.gg/",
+      "https://discord.com/invite/",
+      "https://discordapp.com/invite/",
+   ] {
+      if invite.starts_with(prefix) && invite.len() > prefix.len() {
+         return Some(invite.to_owned());
+      }
+   }
+   let code = invite
+      .strip_prefix("discord.gg/")
+      .unwrap_or(invite)
+      .trim_matches('/');
+   (!code.is_empty() && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+      .then(|| format!("https://discord.gg/{code}"))
 }
 
 pub(super) fn open_folder() {
@@ -808,39 +1027,108 @@ const fn node(key: u32, kind: PageKind) -> PageNode {
    }
 }
 
-/// The import buttons and the last action's result, then a card per theme.
-pub(super) fn render_tab(b: &Builder, root: RawDiv) -> RawDiv {
-   sync_on_start();
-   let supported = mana_theme::is_supported();
-   let root = b.push_div(root, toolbar(b, supported));
-   let active = looks::active_file();
-   let cards = gpui_theme::list(&looks::themes_dir())
+/// One theme as the tab lists it.
+struct Listed {
+   theme:   ThemeFile,
+   online:  bool,
+   enabled: bool,
+   pinned:  Option<usize>,
+}
+
+/// The themes with what the tab shows of each, pinned ones first in the
+/// order they were pinned, then by name.
+fn listed(dir: &Path, active: Option<&str>) -> Vec<Listed> {
+   let store = load_store(dir);
+   let equicord_links = equicord::linked_files(dir);
+   let mut themes: Vec<Listed> = gpui_theme::list(dir)
       .into_iter()
-      .map(|theme| card(b, theme, active.as_deref(), supported))
+      .map(|theme| {
+         Listed {
+            online: store.links.contains_key(&theme.file)
+               || equicord_links.contains_key(&theme.file),
+            enabled: active == Some(theme.file.as_str()),
+            pinned: store.pinned.iter().position(|pinned| *pinned == theme.file),
+            theme,
+         }
+      })
       .collect();
-   b.push_div(
-      root,
-      grid(
-         b,
-         "Themes",
-         cards,
-         "Import a .theme.css file or link, or put one in the themes folder.",
-      ),
+   themes.sort_by(|a, b| {
+      match (a.pinned, b.pinned) {
+         (Some(a), Some(b)) => a.cmp(&b),
+         (Some(_), None) => std::cmp::Ordering::Less,
+         (None, Some(_)) => std::cmp::Ordering::Greater,
+         (None, None) => std::cmp::Ordering::Equal,
+      }
+   });
+   themes
+}
+
+/// "8 themes installed (5 local, 3 online) · 1 enabled", as Equicord words it.
+fn counts(themes: &[Listed]) -> String {
+   let online = themes.iter().filter(|listed| listed.online).count();
+   let enabled = themes.iter().filter(|listed| listed.enabled).count();
+   format!(
+      "{} theme{} installed ({} local, {online} online) · {enabled} enabled",
+      themes.len(),
+      if themes.len() == 1 { "" } else { "s" },
+      themes.len() - online,
    )
 }
 
-/// What the switches do, the import and folder buttons, and the last
-/// action's result.
-fn toolbar(b: &Builder, supported: bool) -> RawDiv {
-   let mut bar = b.card(10.0, 12.0, 10.0, 0.22);
-   let mut row = b.h_row(10.0, true);
-   if let Some(about) = b.text_line(
-      "One theme shows at a time. Turning it off brings back Discord's colors.",
-      b.theme.muted,
-      13.0,
-   ) {
-      row = b.push_div(row, about);
+/// What the switches do and the last action's result, the count, the search
+/// box with the filter and the import buttons, then a card per theme.
+pub(super) fn render_tab(
+   b: &Builder,
+   root: RawDiv,
+   ui: &UiState,
+   search: Option<crate::modal::PageField>,
+) -> RawDiv {
+   sync_on_start();
+   let supported = mana_theme::is_supported();
+   let mut root = b.push_div(root, notices(b, supported));
+   let active = looks::active_file();
+   let themes = listed(&looks::themes_dir(), active.as_deref());
+   if let Some(line) = b.text_line(&counts(&themes), b.theme.muted, 13.0) {
+      root = b.push_div(root, line);
    }
+   let dropdown = super::page::Dropdown {
+      label:   ui.theme_filter.label(),
+      open:    ui.theme_filter_open,
+      toggle:  Action::ToggleThemeFilterMenu,
+      options: ThemeFilter::ALL
+         .into_iter()
+         .map(|filter| {
+            (
+               filter.label(),
+               filter == ui.theme_filter,
+               Action::SetThemeFilter(filter),
+            )
+         })
+         .collect(),
+   };
+   let (root, query) = super::page::toolbar(b, root, search, &dropdown, import_buttons(b));
+   let empty = if themes.is_empty() {
+      "Import a .theme.css file or link, or put one in the themes folder."
+   } else {
+      "No themes match your search or filter."
+   };
+   let cards = themes
+      .into_iter()
+      .filter(|listed| {
+         ui.theme_filter.keeps(listed.online, listed.enabled)
+            && matches_query(
+               &listed.theme.name,
+               listed.theme.description.as_deref(),
+               &query,
+            )
+      })
+      .map(|listed| card(b, listed, supported))
+      .collect();
+   b.push_div(root, grid(b, "Themes", cards, empty))
+}
+
+/// The import and folder buttons beside the filter.
+fn import_buttons(b: &Builder) -> RawDiv {
    let mut actions = b.h_row(6.0, false);
    for (id, label, variant, action) in [
       (
@@ -864,9 +1152,20 @@ fn toolbar(b: &Builder, supported: bool) -> RawDiv {
    ] {
       actions = b.push_button(actions, id, label, variant, BtnSize::Small, action);
    }
-   row = b.push_div(row, actions);
-   bar = b.push_div(bar, row);
+   actions
+}
 
+/// What the switches do and the last action's result.
+fn notices(b: &Builder, supported: bool) -> RawDiv {
+   let mut bar = b.card(10.0, 12.0, 10.0, 0.22);
+   if let Some(about) = b.text_line(
+      "One theme shows at a time. Turning it off brings back Discord's colors. Online themes \
+       update from their link on each start.",
+      b.theme.muted,
+      13.0,
+   ) {
+      bar = b.push_div(bar, about);
+   }
    let notice = NOTICE
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -891,40 +1190,60 @@ fn toolbar(b: &Builder, supported: bool) -> RawDiv {
    bar
 }
 
-/// A theme's name, description, author and file, with its delete button and
-/// switch.
-fn card(b: &Builder, theme: ThemeFile, active: Option<&str>, supported: bool) -> RawDiv {
-   let mut desc = theme.description.unwrap_or_default();
+/// A pushpin, for pinning a theme to the top.
+const PIN_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
+                       d=\"M15.5 2.5 L21.5 8.5 L19.6 9.4 L15.4 13.6 L15.9 18.4 L14.1 20.2 L10 \
+                       16.1 L4.4 21.7 L2.3 21.7 L2.3 19.6 L7.9 14 L3.8 9.9 L5.6 8.1 L10.4 8.6 \
+                       L14.6 4.4Z\"/></svg>";
+
+/// A folder, for showing a theme's file.
+const FOLDER_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
+                          d=\"M2 5.5 C2 4.7 2.7 4 3.5 4 H9 L11 6.5 H20.5 C21.3 6.5 22 7.2 22 8 \
+                          V18.5 C22 19.3 21.3 20 20.5 20 H3.5 C2.7 20 2 19.3 2 18.5Z\"/></svg>";
+
+/// A theme's name, description, author, file and kind, its website and
+/// server links, and its pin, folder, gear, delete button and switch.
+fn card(b: &Builder, listed: Listed, supported: bool) -> RawDiv {
+   let Listed {
+      theme,
+      online,
+      enabled,
+      pinned,
+   } = listed;
+   let mut desc = theme.description.clone().unwrap_or_default();
    for part in theme
       .author
+      .as_ref()
       .map(|author| format!("by {author}"))
       .into_iter()
-      .chain([theme.file.clone()])
+      .chain([
+         theme.file.clone(),
+         (if online { "online" } else { "local" }).to_owned(),
+      ])
    {
       if !desc.is_empty() {
          desc.push_str(" · ");
       }
       desc.push_str(&part);
    }
-   let text = card_text(b, &theme.name, &desc, None);
-   let mut controls = b.h_row(8.0, false);
-   if theme.settings
-      && let Some(gear) = b.icon_button(
-         GEAR_SVG,
-         "\u{2699}",
-         Action::ThemeSettings(theme.file.clone()),
-      )
-   {
-      controls = b.push_div(controls, gear);
+   let mut text = card_text(b, &theme.name, &desc, None);
+   text = b.push_div(text, footer(b, &theme, pinned.is_some()));
+   let links = links(&theme);
+   if !links.is_empty() {
+      let mut row = b.h_row(6.0, false);
+      for (id, label, url) in links {
+         row = b.push_button(
+            row,
+            &format!("sunbird-theme-{id}-{}", theme.file),
+            label,
+            BtnVariant::Secondary,
+            BtnSize::Small,
+            Action::OpenThemeLink(url),
+         );
+      }
+      text = b.push_div(text, row);
    }
-   controls = b.push_button(
-      controls,
-      &format!("sunbird-theme-delete-{}", theme.file),
-      "Delete",
-      BtnVariant::Critical,
-      BtnSize::Small,
-      Action::DeleteTheme(theme.file.clone()),
-   );
+   let mut controls = b.h_row(8.0, false);
    if supported {
       controls = b.push_div(
          controls,
@@ -932,7 +1251,7 @@ fn card(b: &Builder, theme: ThemeFile, active: Option<&str>, supported: bool) ->
             &format!("sunbird-theme-{}", theme.file),
             "",
             None,
-            active == Some(theme.file.as_str()),
+            enabled,
             Action::ToggleTheme(theme.file),
          ),
       );
@@ -940,15 +1259,105 @@ fn card(b: &Builder, theme: ThemeFile, active: Option<&str>, supported: bool) ->
    frame(b, text, controls)
 }
 
+/// The row under a theme's text: pin, folder and gear icons and Delete.
+fn footer(b: &Builder, theme: &ThemeFile, pinned: bool) -> RawDiv {
+   let mut row = b.h_row(6.0, false);
+   let pin_color = if pinned {
+      b.theme.accent
+   } else {
+      b.theme.muted
+   };
+   let icons = [
+      b.icon_button_tinted(
+         PIN_SVG,
+         if pinned { "Unpin" } else { "Pin" },
+         Action::PinTheme(theme.file.clone()),
+         pin_color,
+      ),
+      b.icon_button(
+         FOLDER_SVG,
+         "Folder",
+         Action::RevealTheme(theme.file.clone()),
+      ),
+      theme
+         .settings
+         .then(|| {
+            b.icon_button(
+               GEAR_SVG,
+               "\u{2699}",
+               Action::ThemeSettings(theme.file.clone()),
+            )
+         })
+         .flatten(),
+   ];
+   for icon in icons.into_iter().flatten() {
+      row = b.push_div(row, icon);
+   }
+   row = b.push_button(
+      row,
+      &format!("sunbird-theme-delete-{}", theme.file),
+      "Delete",
+      BtnVariant::Critical,
+      BtnSize::Small,
+      Action::DeleteTheme(theme.file.clone()),
+   );
+   row
+}
+
+/// The Website and Discord Server links a theme names.
+fn links(theme: &ThemeFile) -> Vec<(&'static str, &'static str, String)> {
+   [
+      (
+         "website",
+         "Website",
+         theme.website.as_deref().and_then(website_link),
+      ),
+      (
+         "invite",
+         "Discord Server",
+         theme.invite.as_deref().and_then(invite_link),
+      ),
+   ]
+   .into_iter()
+   .filter_map(|(id, label, url)| url.map(|url| (id, label, url)))
+   .collect()
+}
+
 #[cfg(test)]
 mod tests {
    use super::{
       decimals,
+      invite_link,
       slider_fits,
       snap,
+      website_link,
       written,
       written_decimals,
    };
+
+   #[test]
+   fn links_open_only_web_and_invite_urls() {
+      assert_eq!(
+         invite_link("abc-12").as_deref(),
+         Some("https://discord.gg/abc-12")
+      );
+      assert_eq!(
+         invite_link("discord.gg/xyz").as_deref(),
+         Some("https://discord.gg/xyz")
+      );
+      assert_eq!(
+         invite_link("https://discord.com/invite/q1").as_deref(),
+         Some("https://discord.com/invite/q1")
+      );
+      assert_eq!(invite_link("javascript:alert(1)"), None);
+      assert_eq!(invite_link("https://evil.example/x"), None);
+      assert_eq!(invite_link(""), None);
+      assert_eq!(
+         website_link(" https://a.example ").as_deref(),
+         Some("https://a.example")
+      );
+      assert_eq!(website_link("file:///c:/x"), None);
+   }
 
    #[test]
    fn fields_write_huge_and_tiny_numbers_short() {

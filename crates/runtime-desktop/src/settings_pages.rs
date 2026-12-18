@@ -194,6 +194,12 @@ fn remove_page(plugin: &str, id: &str) {
    }
 }
 
+/// Opens Cindercord's settings on its tab `tab` (id or title), for the
+/// debug shell's `POST /ui/settings`.
+pub fn open_tab(tab: &str) -> Result<(), SurfaceError> {
+   open("", None, Some(tab))
+}
+
 /// Opens Cindercord's settings, on its tab `tab` when given, or sends
 /// `page-opened` for the plugin's page `page`.
 fn open(plugin: &str, page: Option<&str>, tab: Option<&str>) -> Result<(), SurfaceError> {

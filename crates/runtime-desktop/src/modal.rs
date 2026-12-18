@@ -1248,6 +1248,15 @@ pub struct PageField {
 /// The Cindercord page's search box, which keeps its text while the page is
 /// closed.
 pub fn search_field(app: *mut c_void, window: *mut c_void) -> Option<PageField> {
+   search_field_for(app, window, "Search for a plugin...")
+}
+
+/// [`search_field`] showing `placeholder` while empty.
+pub fn search_field_for(
+   app: *mut c_void,
+   window: *mut c_void,
+   placeholder: &'static str,
+) -> Option<PageField> {
    const PLACEHOLDER: &str = "Search for a plugin...";
    let tf = FIELD_SYM.get()?;
    // SAFETY: called from the settings section's render on the GPUI main
@@ -1257,7 +1266,7 @@ pub fn search_field(app: *mut c_void, window: *mut c_void) -> Option<PageField> 
    // renders.
    let text = unsafe { read_field_text(app, &ent) }.unwrap_or_default();
    // SAFETY: `ent` is the live search field's entity.
-   let element = unsafe { field_element(tf, ent, None, PLACEHOLDER) };
+   let element = unsafe { field_element(tf, ent, None, placeholder) };
    Some(PageField { element, text })
 }
 

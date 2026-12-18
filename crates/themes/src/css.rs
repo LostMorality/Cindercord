@@ -38,6 +38,12 @@ pub struct ThemeMeta {
    pub version:     Option<String>,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub source:      Option<String>,
+   /// Its `@website` tag.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub website:     Option<String>,
+   /// Its `@invite` tag: a Discord invite code or link.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub invite:      Option<String>,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub mode:        Option<ThemeMode>,
    /// The settings its `@param` tags give.
@@ -274,7 +280,8 @@ fn classify_selector(selector_list: &str) -> Option<Scope> {
    classify_list(selector_list, 0)
 }
 /// Strips `/* ... */` comments while reading `@name`, `@description`,
-/// `@author`, `@version`, `@source`, `@mode` and `@param` tags.
+/// `@author`, `@version`, `@source`, `@website`, `@invite`, `@mode` and
+/// `@param` tags.
 fn strip_comments_and_meta(css: &str) -> (String, ThemeMeta) {
    let mut clean = String::with_capacity(css.len());
    let mut meta = ThemeMeta::default();
@@ -304,9 +311,16 @@ fn strip_comments_and_meta(css: &str) -> (String, ThemeMeta) {
             },
             "author" if meta.author.is_none() => meta.author = Some(value.to_owned()),
             "version" if meta.version.is_none() => meta.version = Some(value.to_owned()),
-            "source" | "website" if meta.source.is_none() => {
-               meta.source = Some(value.to_owned());
+            "website" => {
+               if meta.website.is_none() {
+                  meta.website = Some(value.to_owned());
+               }
+               if meta.source.is_none() {
+                  meta.source = Some(value.to_owned());
+               }
             },
+            "source" if meta.source.is_none() => meta.source = Some(value.to_owned()),
+            "invite" if meta.invite.is_none() => meta.invite = Some(value.to_owned()),
             "mode" if meta.mode.is_none() => {
                meta.mode = match value.to_ascii_lowercase().as_str() {
                   "dark" => Some(ThemeMode::Dark),
@@ -896,6 +910,19 @@ fn split_top_level_comma(s: &str) -> (&str, Option<&str>) {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn reads_website_and_invite_tags() {
+      let meta = parse_meta(
+         "/**\n * @name Mica\n * @website https://example.com/mica\n * @invite abc123\n */",
+      );
+      assert_eq!(meta.website.as_deref(), Some("https://example.com/mica"));
+      assert_eq!(meta.source.as_deref(), Some("https://example.com/mica"));
+      assert_eq!(meta.invite.as_deref(), Some("abc123"));
+      let meta = parse_meta("/* @source https://git.example/s\n @website https://w.example */");
+      assert_eq!(meta.source.as_deref(), Some("https://git.example/s"));
+      assert_eq!(meta.website.as_deref(), Some("https://w.example"));
+   }
 
    #[test]
    fn is_blocks_split_on_top_level_commas() {
