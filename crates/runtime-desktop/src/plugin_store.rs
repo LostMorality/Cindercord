@@ -1365,7 +1365,7 @@ fn whats_new() -> Value {
    json!({
       "version": phoenix_runtime::update::VERSION,
       "loader": found.as_ref().and_then(|update| update.loader.clone()),
-      "plugins": found.map(|update| update.plugins).unwrap_or_default(),
+      "plugins": found.map_or_default(|update| update.plugins),
       "busy": phoenix_runtime::update::busy(),
       "status": phoenix_runtime::update::status(),
       "failure": phoenix_runtime::update::last_failure(),
