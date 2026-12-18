@@ -25,12 +25,14 @@ pub fn draw_hooked() -> bool {
 /// The serial of the outermost renderer draw this thread is running, `None`
 /// outside one, inside a nested one, or where the draw isn't hooked.
 #[must_use]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn renderer_draw() -> Option<u64> {
    radius::renderer_draw()
 }
 
 /// The renderer of the outermost draw this thread is running.
 #[must_use]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn drawing_renderer() -> Option<usize> {
    radius::drawing_renderer()
 }
