@@ -465,6 +465,10 @@ fn alpha_of(arg: Option<&str>, env: &[(&str, f32)], default: f32) -> Option<f32>
 }
 
 thread_local! {
+   #[allow(
+      clippy::missing_const_for_thread_local,
+      reason = "fires on Android only, where the initializer is already const"
+   )]
    static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
