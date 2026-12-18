@@ -56,6 +56,22 @@ pub fn pending_button(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
 }
 
 /// What `sigscan` prints for this locator.
+///
+/// The patches, or that none are needed while the button is still the
+/// relationship menu trigger, which passes the same as an unsupported target.
+/// Only a changed button misses.
 pub fn probe(ix: &Index<'_>) -> Found<String> {
-   pending_button(ix).map(|patches| format!("{patches:x?}"))
+   match pending_button(ix) {
+      Ok(patches) => Ok(format!("{patches:x?}")),
+      Err(why) => {
+         relationship_trigger(ix)
+            .map(|trigger| {
+               format!(
+                  "not needed on this build: {trigger:#x} is the relationship menu trigger, and \
+                   the user menu cancels the request"
+               )
+            })
+            .map_err(|_| why)
+      },
+   }
 }
