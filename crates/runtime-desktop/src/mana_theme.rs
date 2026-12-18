@@ -1593,8 +1593,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
       state
          .active_spec
          .as_ref()
-         .map(|spec| spec.for_mode(base_mode).fonts.clone())
-         .unwrap_or_default()
+         .map_or_default(|spec| spec.for_mode(base_mode).fonts.clone())
    };
    crate::gpui_font::set_theme_lists(&fonts.main, &fonts.code);
    let built = {
