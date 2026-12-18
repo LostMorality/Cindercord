@@ -286,8 +286,7 @@ fn copy_other_clients(clients: &[std::path::PathBuf]) -> usize {
    // A theme the first client has too is left to its sync.
    let mut taken: std::collections::BTreeSet<String> = clients
       .first()
-      .map(|root| equicord::local_themes(root))
-      .unwrap_or_default()
+      .map_or_default(|root| equicord::local_themes(root))
       .into_iter()
       .collect();
    let mut copied = 0;
