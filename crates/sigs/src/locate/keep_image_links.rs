@@ -7,9 +7,11 @@
 //! there is exactly one embed, its type is `"image"` or `"gifv"`, the embed
 //! helper calls it inline, and the parsed text is a single link node. The
 //! builder then stores `None` for the content and skips the markdown render.
-//! Its one call site branches on the result, `test al, al; je render`, and the
-//! patch makes that branch unconditional so the text always renders, the
-//! same as the web plugin replacing the type and inline checks with `false`.
+//! The patch makes the test's embed count compare jump to its `return false`
+//! whatever the count, the same as the web plugin replacing the type and
+//! inline checks with `false`. From 2.0.101321 three builders call the test
+//! (the content builder's two copies and the message snapshot's), so the
+//! test is patched rather than any one caller's branch on its result.
 
 use iced_x86::{
    Decoder,
@@ -26,7 +28,6 @@ use crate::{
       Func,
       Index,
       Isa,
-      Native,
       Op,
       Step,
    },
@@ -36,9 +37,6 @@ use crate::{
 /// `"gifv"` and `"imag"` read as little-endian words, the type tests' operands.
 const GIFV: u64 = 0x7666_6967;
 const IMAG: u64 = 0x6761_6D69;
-
-/// The most steps between the call and the branch on its result.
-const NEAR: usize = 4;
 
 /// The test that hides a lone image link's text.
 ///
@@ -82,61 +80,83 @@ pub fn hide_test<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    ix.func(crate::one("lone image link test", &starts)?)
 }
 
-/// The patch that makes the content builder render the text whatever the
-/// test answers: its `je` past the hiding store becomes `jmp`.
+/// The patch that makes the lone image link test answer `false`: the `jne`
+/// after its `cmp count, 1` becomes `jmp`, to the `xor eax, eax` that
+/// returns `false`.
 pub fn keep_links(ix: &Index<'_>) -> Found<CodePatch> {
    let test = hide_test(ix)?;
-   let site = crate::one(
-      &format!("call to the lone image link test {test:?}"),
-      &ix.call_sites(test.start),
-   )?;
-   let caller = ix
-      .function(site)
-      .ok_or_else(|| format!("{site:#x} is in no function"))?;
-   let steps = caller.steps();
+   let count = ix.isa.arg(3).ok_or("no fourth argument register")?;
+   let steps = test.steps();
    let at = steps
       .iter()
-      .position(|step| step.at == site)
-      .ok_or_else(|| format!("no step at the call {site:#x}"))?;
-   let after = &steps[at + 1..(at + 1 + NEAR).min(steps.len())];
-   let tested = after
-      .iter()
-      .position(|step| tests_al(ix, step))
-      .ok_or_else(|| format!("the result of {site:#x} is not tested"))?;
-   let branch = after[tested + 1..]
-      .iter()
-      .find(|step| matches!(step.op, Op::Branch(_)))
-      .ok_or_else(|| format!("the result of {site:#x} is not branched on"))?;
+      .position(|step| {
+         step.op
+            == Op::Cmp {
+               reg:   count,
+               value: 1,
+            }
+      })
+      .ok_or_else(|| format!("{test:?} does not compare its embed count with 1"))?;
+   let branch = steps
+      .get(at + 1)
+      .filter(|step| matches!(step.op, Op::Branch(_)))
+      .ok_or_else(|| format!("{test:?} does not branch on its embed count"))?;
    let insn = decode(ix, branch).ok_or_else(|| format!("{:#x} is unmapped", branch.at))?;
-   // `je` skips the hiding store when the test fails. A short one becomes
-   // `jmp rel8`; a near `0F 84 rel32` becomes `nop; jmp rel32`, whose
-   // displacement still ends where the `je`'s did.
+   let Op::Branch(target) = branch.op else {
+      unreachable!("filtered to a branch");
+   };
+   // The count test fails into `xor eax, eax`, the `false` return.
+   if !returns_false(ix, test.start, target) {
+      return Err(format!(
+         "the embed count branch at {:#x} does not return false",
+         branch.at
+      ));
+   }
+   // `jne` takes the `false` return when the count is not 1. A short one
+   // becomes `jmp rel8`; a near `0F 85 rel32` becomes `nop; jmp rel32`,
+   // whose displacement still ends where the `jne`'s did.
    let patched: &[u8] = match (insn.mnemonic(), branch.len) {
-      (Mnemonic::Je, 2) => &[0xEB],
+      (Mnemonic::Jne, 2) => &[0xEB],
       // Both bytes in one aligned word, so a thread runs the old or the new
       // jump whole.
-      (Mnemonic::Je, 6) if branch.at % 8 != 7 => &[0x90, 0xE9],
-      (Mnemonic::Je, 6) => {
-         return Err(format!(
-            "the lone image link branch at {:#x} straddles a word",
-            branch.at
-         ));
-      },
+      (Mnemonic::Jne, 6) => &[0x90, 0xE9],
       (mnemonic, len) => {
          return Err(format!(
-            "the lone image link branch at {:#x} is a {len}-byte {mnemonic:?}",
+            "the embed count branch at {:#x} is a {len}-byte {mnemonic:?}",
             branch.at
          ));
       },
    };
-   CodePatch::at(ix, branch.at, patched)
+   CodePatch::whole(ix, branch.at, patched)
 }
 
-/// Whether `step` is `test al, al`, a bool result's test.
-fn tests_al(ix: &Index<'_>, step: &Step) -> bool {
-   matches!(step.native, Native::X86(Mnemonic::Test))
-      && decode(ix, step).is_some_and(|insn| {
-         insn.op0_register() == Register::AL && insn.op1_register() == Register::AL
+/// Whether the code at `target`, inside the function at `start`, is
+/// `xor eax, eax` and the function's epilogue up to its `ret`.
+fn returns_false(ix: &Index<'_>, start: usize, target: usize) -> bool {
+   let Some(func) = ix.function(start) else {
+      return false;
+   };
+   let steps = func.steps();
+   let Some(at) = steps.iter().position(|step| step.at == target) else {
+      return false;
+   };
+   let zeroes = decode(ix, &steps[at]).is_some_and(|insn| {
+      insn.mnemonic() == Mnemonic::Xor
+         && insn.op0_register() == Register::EAX
+         && insn.op1_register() == Register::EAX
+   });
+   let Some(ret) = steps[at + 1..]
+      .iter()
+      .position(|step| matches!(step.op, Op::Ret))
+   else {
+      return false;
+   };
+   zeroes
+      && steps[at + 1..at + 1 + ret].iter().all(|step| {
+         decode(ix, step).is_some_and(|insn| {
+            matches!(insn.mnemonic(), Mnemonic::Add | Mnemonic::Pop)
+               && !matches!(insn.op0_register(), Register::EAX | Register::RAX)
+         })
       })
 }
 
