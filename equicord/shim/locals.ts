@@ -1028,7 +1028,7 @@ export const {
   window, document, navigator, location, localStorage, sessionStorage, atob, btoa, MutationObserver, ResizeObserver,
   IntersectionObserver, Image, Audio, Event, CustomEvent, KeyboardEvent, MouseEvent, HTMLElement, Element, Node,
   EventTarget, DOMParser, getComputedStyle, matchMedia, requestAnimationFrame, cancelAnimationFrame,
-  requestIdleCallback, cancelIdleCallback,
+  requestIdleCallback, cancelIdleCallback, WebSocket, HTMLAudioElement, HTMLMediaElement,
 } = dom;
 
 export const locals = {
@@ -1076,6 +1076,9 @@ export const locals = {
   cancelAnimationFrame: dom.cancelAnimationFrame,
   requestIdleCallback: dom.requestIdleCallback,
   cancelIdleCallback: dom.cancelIdleCallback,
+  WebSocket: dom.WebSocket,
+  HTMLAudioElement: dom.HTMLAudioElement,
+  HTMLMediaElement: dom.HTMLMediaElement,
 };
 
 // Parameter names the built plugin's modules receive these under, in order.

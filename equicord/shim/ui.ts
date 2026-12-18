@@ -514,30 +514,52 @@ const profileSections = new Map<string, () => void>();
 
 export function addProfileSection(id: string, render: (props: { userId: string; isSideBar: boolean }) => unknown, priority = 0) {
   removeProfileSection(id);
-  const add = phoenix.ui.addProfileSection;
-  if (typeof add !== "function") {
+  const mobile = phoenix.platform === "android" || phoenix.platform === "ios";
+  // Desktop Phoenix draws no profile sections; its profile tabs open from a message's menu as a
+  // page about the author, so the section's text goes there.
+  const addTab = phoenix.ui.addProfileTab;
+  const addSection = phoenix.ui.addProfileSection;
+  if (mobile ? typeof addSection !== "function" : typeof addTab !== "function") {
     warnOnce("profile sections need a newer Phoenix");
     return;
   }
   let remover: Phoenix.Remover | undefined;
   const hosts = new Hosts((userId) => remover?.update?.(userId));
-  remover = add({
-    // The plugin draws its own heading inside the section; the title only names it in Phoenix.
-    title: id || "Plugin",
-    priority,
-    render({ userId }) {
-      if (!userId) return null;
-      const props = { userId, isSideBar: false };
-      const host = hosts.get(userId);
-      try {
-        const tree = host.render(() => resolve(host.component(`prof:${id}`, () => render(props)), host, `prof:${id}`));
-        return toRendered(tree, { icons: true }) as Phoenix.Rendered;
-      } catch (e) {
-        warnOnce(`${id}: a profile section failed`, e);
-        return null;
-      }
-    },
-  });
+  const draw = (userId: string) => {
+    const host = hosts.get(userId);
+    return host.render(() => resolve(host.component(`prof:${id}`, () => render({ userId, isSideBar: false })), host, `prof:${id}`));
+  };
+  const title = shortLabel(id.replace(/([a-z])([A-Z])/g, "$1 $2"), "Plugin");
+  if (mobile) {
+    remover = addSection!({
+      title,
+      priority,
+      render({ userId }) {
+        if (!userId) return null;
+        try {
+          return toRendered(draw(userId), { icons: true }) as Phoenix.Rendered;
+        } catch (e) {
+          warnOnce(`${id}: a profile section failed`, e);
+          return null;
+        }
+      },
+    });
+  } else {
+    remover = addTab!({
+      title,
+      priority,
+      render({ userId }) {
+        if (!userId) return [];
+        try {
+          const text = toText(draw(userId)).trim();
+          return [{ type: "text", text: text || "Nothing to show for this user yet." }];
+        } catch (e) {
+          warnOnce(`${id}: a profile section failed`, e);
+          return [{ type: "text", text: "This section could not be drawn." }];
+        }
+      },
+    });
+  }
   const r = remover;
   profileSections.set(
     id,

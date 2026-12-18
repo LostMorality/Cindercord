@@ -476,7 +476,7 @@ function guildOf(id: string): Record<string, unknown> & { id: string } {
 const group = (...items: El[]) => createElement(Menu.MenuGroup, null, ...items) as El;
 
 /** Discord's menu on a person, as far as plugins look into it. */
-function userMenuBaseline(userId: string): Children {
+function userMenuBaseline(userId: string, inDm: boolean): Children {
   return [
     group(
       baseItem("user-profile", "Profile"),
@@ -484,7 +484,8 @@ function userMenuBaseline(userId: string): Children {
       baseItem("message-user", "Message"),
       baseItem("call", "Call"),
       baseItem("note", "Add Note"),
-      baseItem("close-dm", "Close DM"),
+      // Only on a DM, where the menu's channel is that DM.
+      ...(inDm ? [baseItem("close-dm", "Close DM")] : []),
     ),
     group(baseItem("invite-to-server", "Invite to Server"), baseItem("remove-friend", "Remove Friend"), baseItem("block", "Block")),
     group(baseItem("roles", "Roles")),
@@ -544,7 +545,7 @@ function targetMenu(target: Target, navIds: Set<string>): TargetMenu {
         const channel = dmId ? channelOf(dmId) : state.selectedChannelId ? channelOf(state.selectedChannelId, guildId) : undefined;
         return { ...common(navId), user, guildId, channel, channelId: channel?.id, userId: id };
       },
-      baseline: (_navId, id) => userMenuBaseline(id),
+      baseline: (_navId, id) => userMenuBaseline(id, !SelectedGuildStore.getGuildId() && !!ChannelStore.getDMFromUserId(id)),
       sample: () => SAMPLE_USER,
     };
   }

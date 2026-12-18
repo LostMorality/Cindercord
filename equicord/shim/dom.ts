@@ -10,27 +10,38 @@ import { pendingReply } from "./state";
 
 type Listener = (...a: unknown[]) => void;
 
+type ListenerOptions = boolean | { once?: boolean; signal?: { aborted?: boolean; addEventListener?: (type: string, fn: () => void) => void } };
+
 class EventTargetStub {
   private listeners = new Map<string, Set<Listener>>();
-  addEventListener(type: string, fn: Listener) {
+  private once = new WeakSet<Listener>();
+  addEventListener(type: string, fn: Listener, options?: ListenerOptions) {
     if (typeof fn !== "function") return;
+    const opts = typeof options === "object" && options ? options : {};
+    if (opts.signal?.aborted) return;
     let set = this.listeners.get(type);
     if (!set) this.listeners.set(type, (set = new Set()));
     set.add(fn);
+    if (opts.once) this.once.add(fn);
+    opts.signal?.addEventListener?.("abort", () => this.removeEventListener(type, fn));
   }
-  removeEventListener(type: string, fn: Listener) {
+  removeEventListener(type: string, fn: Listener, _options?: ListenerOptions) {
     this.listeners.get(type)?.delete(fn);
   }
-  dispatchEvent(event: { type?: string }) {
+  dispatchEvent(event: { type?: string; defaultPrevented?: boolean }) {
     const set = event && typeof event.type === "string" ? this.listeners.get(event.type) : undefined;
     if (set) {
       for (const fn of [...set]) {
+        if (this.once.has(fn)) {
+          this.once.delete(fn);
+          set.delete(fn);
+        }
         try {
-          fn(event);
+          fn.call(this, event);
         } catch { /* a listener's own problem */ }
       }
     }
-    return true;
+    return !event?.defaultPrevented;
   }
 }
 
@@ -289,9 +300,9 @@ class DocumentStub extends NodeStub {
     return new ElementStub(tag);
   }
   // Key presses in the chat box reach document keydown/keyup listeners (KeyboardSounds).
-  override addEventListener(type: string, fn: Listener) {
-    super.addEventListener(type, fn);
-    if (type === "keydown" || type === "keyup") bridgeKeys(this);
+  override addEventListener(type: string, fn: Listener, options?: ListenerOptions) {
+    super.addEventListener(type, fn, options);
+    if (type === "keydown" || type === "keyup") bridgeKeys();
   }
   createTextNode(text: string) {
     const n = new NodeStub();
@@ -356,7 +367,9 @@ function keyCode(name: string): string {
 }
 
 let keysBridged = false;
-function bridgeKeys(target: EventTargetStub) {
+// Keys go to document, then bubble to window, as in a browser.
+const keyTargets: EventTargetStub[] = [];
+function bridgeKeys() {
   if (keysBridged || !phoenix.surfaces) return;
   keysBridged = true;
   type ComposerKey = { key: string; ctrl: boolean; shift: boolean; alt: boolean; meta: boolean; text?: string | null; repeat: boolean };
@@ -366,19 +379,28 @@ function bridgeKeys(target: EventTargetStub) {
       if (!p || typeof p.key !== "string" || p.repeat) return undefined;
       const name = p.key.toLowerCase();
       const key = p.text && [...p.text].length === 1 ? p.text : KEY_NAMES[name] ?? (p.shift ? p.key.toUpperCase() : p.key);
+      // A keydown listener that calls preventDefault() keeps the key from the chat box, as in a
+      // browser.
+      let consumed = false;
       for (const type of ["keydown", "keyup"]) {
         const event = new KeyboardEvent(type);
+        event.cancelable = true;
+        event.bubbles = true;
         event.key = key;
         event.code = keyCode(name);
         event.shiftKey = !!p.shift;
         event.ctrlKey = !!p.ctrl;
         event.altKey = !!p.alt;
         event.metaKey = !!p.meta;
-        event.target = target;
-        event.currentTarget = target;
-        target.dispatchEvent(event);
+        event.target = document;
+        for (const target of keyTargets) {
+          if (event.cancelBubble) break;
+          event.currentTarget = target;
+          target.dispatchEvent(event);
+        }
+        if (type === "keydown" && event.defaultPrevented) consumed = true;
       }
-      return undefined;
+      return consumed ? { handled: true } : undefined;
     });
   } catch (e) {
     keysBridged = false;
@@ -414,8 +436,13 @@ export class Event {
   preventDefault() {
     this.defaultPrevented = true;
   }
-  stopPropagation() {}
-  stopImmediatePropagation() {}
+  cancelBubble = false;
+  stopPropagation() {
+    this.cancelBubble = true;
+  }
+  stopImmediatePropagation() {
+    this.cancelBubble = true;
+  }
 }
 export class CustomEvent extends Event {
   detail: unknown;
@@ -712,6 +739,62 @@ export const HTMLImageElement = ElementStub;
 export const HTMLCanvasElement = ElementStub;
 export const HTMLAudioElement = Audio;
 export const HTMLMediaElement = Audio;
+
+// Phoenix has no socket API for plugins. A socket here never connects: it reports an error and a
+// close right after it is made, which is what a plugin sees when the app it talks to (a local
+// overlay, a music player) is not running, so it falls back the same way.
+let socketWarned = false;
+export class WebSocket extends EventTargetStub {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSING = 2;
+  static readonly CLOSED = 3;
+  readonly CONNECTING = 0;
+  readonly OPEN = 1;
+  readonly CLOSING = 2;
+  readonly CLOSED = 3;
+  readonly url: string;
+  readonly protocol = "";
+  readonly extensions = "";
+  readyState = 0;
+  bufferedAmount = 0;
+  binaryType = "blob";
+  onopen: Listener | null = null;
+  onmessage: Listener | null = null;
+  onerror: Listener | null = null;
+  onclose: Listener | null = null;
+  constructor(url: string | { toString(): string }, _protocols?: string | string[]) {
+    super();
+    this.url = String(url);
+    if (!socketWarned) {
+      socketWarned = true;
+      phoenix.log.warn("[dom] WebSocket is not available to plugins; connections always fail:", this.url);
+    }
+    void Promise.resolve().then(() => this.fail());
+  }
+  private fail() {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    this.emit(new Event("error"));
+    const close = Object.assign(new Event("close"), { code: 1006, reason: "", wasClean: false });
+    this.emit(close);
+  }
+  private emit(event: Event) {
+    const handler = (this as unknown as Record<string, unknown>)[`on${event.type}`];
+    if (typeof handler === "function") {
+      try {
+        handler.call(this, event);
+      } catch { /* a listener's own problem */ }
+    }
+    this.dispatchEvent(event);
+  }
+  send(_data: unknown) {
+    if (this.readyState === 0) throw new Error("InvalidStateError: the socket is still connecting");
+  }
+  close(_code?: number, _reason?: string) {
+    this.fail();
+  }
+}
 export const HTMLVideoElement = ElementStub;
 export const SVGElement = ElementStub;
 export const DOMParser = class {
@@ -848,7 +931,13 @@ export function matchMedia(query: string) {
   };
 }
 
-const windowOwn = new EventTargetStub() as EventTargetStub & Record<string, unknown>;
+const windowOwn = new (class extends EventTargetStub {
+  override addEventListener(type: string, fn: Listener, options?: ListenerOptions) {
+    super.addEventListener(type, fn, options);
+    if (type === "keydown" || type === "keyup") bridgeKeys();
+  }
+})() as EventTargetStub & Record<string, unknown>;
+keyTargets.push(document, windowOwn);
 Object.assign(windowOwn, {
   document,
   location,

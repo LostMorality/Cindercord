@@ -312,7 +312,7 @@ fn the_dry_run_window_hides_the_real_fetch() {
    })
    .expect("the build runs");
    assert_eq!(answer["ok"], true, "{answer}");
-   let asked = asked.lock().unwrap_or_else(PoisonError::into_inner);
+   let asked = asked.lock().unwrap_or_else(PoisonError::into_inner).clone();
    assert!(!asked.iter().any(|url| url.contains("/leak/")), "{asked:?}");
 }
 
@@ -679,7 +679,7 @@ export default definePlugin({
 /// without an embed and on one with it.
 const PICKER_RUN: &str = r#"(source) => {
    const noop = () => {};
-   const out = { sheets: [], copied: [], rows: [] };
+   const out = { sheets: [], inserted: [], copied: [], rows: [] };
    const actions = [];
    const picks = [(labels) => 6, (labels) => labels.indexOf("Insert")];
    const ui = {
@@ -693,8 +693,16 @@ const PICKER_RUN: &str = r#"(source) => {
       choose: async () => -1,
       addMessageAction: (o) => { actions.push(o); return noop; },
    };
+   const surfaces = {
+      call: (area, op, args) => {
+         if (area === "composer" && op === "insert") out.inserted.push(args.text);
+         return null;
+      },
+      on: () => noop,
+   };
    const fallback = (target) => new Proxy(target, { get: (t, k) => (k in t ? t[k] : () => noop) });
    const phoenix = fallback({
+      surfaces,
       platform: "windows",
       log: { info: noop, warn: noop, error: noop, debug: noop },
       storage: { get: () => undefined, set: noop, delete: noop, keys: () => [] },
@@ -772,11 +780,11 @@ fn a_modal_picker_and_menu_rows_work_like_discord() {
    assert!(options[..9].iter().all(|o| !o.as_str().unwrap_or("<").contains('<')), "{report}");
    assert!(options.iter().all(|o| o.as_str().is_some_and(|o| o.chars().count() <= 21)), "{report}");
    // Picking a format shows the sheet again; Insert then puts that format in.
-   assert_eq!(report["copied"][0], "<t:1796507772:D>", "{report}");
+   assert_eq!(report["inserted"][0], "<t:1796507772:D>", "{report}");
    // The embed converter hands back the embed; the row the sample did not
    // show is reachable once the message has the embed.
-   assert_eq!(report["copied"][1], "https://e.x/", "{report}");
-   assert_eq!(report["copied"][2], "removed", "{report}");
+   assert_eq!(report["inserted"][1], "https://e.x/", "{report}");
+   assert_eq!(report["inserted"][2], "removed", "{report}");
    let rows = report["rows"].as_array().expect("rows");
    assert!(rows.iter().any(|r| r["label"] == "Show Embed" && r["embeds"] == 0 && r["shown"] == true), "{report}");
    assert!(rows.iter().any(|r| r["label"] == "Show Embed" && r["embeds"] == 1 && r["shown"] == false), "{report}");
@@ -804,7 +812,7 @@ export default definePlugin({
 /// asked for its message rows and for its link rows on the second of two links.
 const LINK_RUN: &str = r#"(source) => {
    const noop = () => {};
-   const out = { copied: [], actions: [], rows: null };
+   const out = { inserted: [], copied: [], actions: [], rows: null };
    const actions = [];
    const listeners = {};
    const ui = {
@@ -814,7 +822,10 @@ const LINK_RUN: &str = r#"(source) => {
       addMessageAction: (o) => { actions.push(o); return noop; },
    };
    const surfaces = {
-      call: () => null,
+      call: (area, op, args) => {
+         if (area === "composer" && op === "insert") out.inserted.push(args.text);
+         return null;
+      },
       on: (area, kind, handler, options) => {
          if (area !== "menus") throw new Error(`${area} ${kind}: not-found-in-this-build`);
          listeners[`${kind}:${options?.target}`] = handler;
@@ -891,7 +902,7 @@ fn a_link_row_acts_on_the_link_right_clicked() {
    let actions = report["actions"].as_array().expect("actions");
    assert!(actions.iter().all(|a| a["shown"] == false), "{report}");
    assert_eq!(report["rows"][0]["label"], "Show Embed", "{report}");
-   assert_eq!(report["copied"][0], "https://b.x/", "{report}");
+   assert_eq!(report["inserted"][0], "https://b.x/", "{report}");
 }
 
 const FIXTURE_LABELS: &str = r#"import { ChatBarButton } from "@api/ChatButtons";
@@ -1113,6 +1124,10 @@ fn file_list(root: &Path) -> Vec<String> {
             continue;
          };
          let rel = rel.to_string_lossy().replace('\\', "/");
+         #[expect(
+            clippy::case_sensitive_file_extension_comparisons,
+            reason = "repository paths are matched with their exact case, like the other filters here"
+         )]
          let wanted = (rel.starts_with("src/")
             && [".ts", ".tsx", ".js", ".jsx", ".json", ".css", ".scss", ".txt", ".html"]
                .iter()
@@ -1158,10 +1173,10 @@ fn bulk_build() {
       .lines()
       .filter(|line| !line.trim().is_empty())
       .map(|line| serde_json::from_str::<Job>(line).expect("a job line"))
-      .collect::<Vec<_>>();
+      .collect::<std::collections::VecDeque<_>>();
    fs::create_dir_all(&out).expect("EQ_OUT is made");
    let files = Arc::new(file_list(&root));
-   let queue = Arc::new(Mutex::new(jobs.into_iter().collect::<std::collections::VecDeque<_>>()));
+   let queue = Arc::new(Mutex::new(jobs));
    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
    let workers = (0..threads)
       .map(|_| {
@@ -1625,8 +1640,7 @@ fn bulk_load() {
    // phoenix.fail from an async start, and the shim's 1.5 s install watch.
    std::thread::sleep(Duration::from_millis(1500));
    let fire = |name: &str, payload: &str| -> serde_json::Value {
-      let engine = crate::engine().expect("engine");
-      let text = engine.with(|ctx| {
+      let text = crate::engine().expect("engine").with(|ctx| {
          let stand_in = ctx.globals().get::<_, Object<'_>>("__eqcheck")?;
          stand_in.get::<_, Function<'_>>("fire")?.call::<_, String>((name, payload))
       });

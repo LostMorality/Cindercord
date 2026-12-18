@@ -706,8 +706,13 @@ export const PermissionStore = Object.assign(new FluxStore(), {
     return perm === PermissionsBits.VIEW_CHANNEL || perm === PermissionsBits.READ_MESSAGE_HISTORY;
   },
   canBasicChannel: () => false,
-  getChannelPermissions: () => undefined,
-  getGuildPermissions: () => undefined,
+  // Discord returns a bit field here, and plugins mask it (perms & PermissionsBits.X), so this
+  // stays a bigint that agrees with can().
+  getChannelPermissions: (channel: unknown) => {
+    const id = channel && typeof channel === "object" ? (channel as { id?: string }).id : undefined;
+    return id && channels.has(id) ? PermissionsBits.VIEW_CHANNEL | PermissionsBits.READ_MESSAGE_HISTORY : 0n;
+  },
+  getGuildPermissions: (_guild?: unknown) => 0n,
 });
 
 // Presences: others from PRESENCE_UPDATE and joined guilds, yours from SESSIONS_REPLACE.
