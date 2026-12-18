@@ -6,6 +6,24 @@ Built on Sunbird (github.com/sunbird-tools/sunbird) and Equicord (github.com/Equ
 
 The Android version (translator and plugins for Discord Phoenix on phones) is in [mobile/](mobile/).
 
+## Install (Windows)
+
+1. Download `Cindercord-windows-x86_64.exe` from the [latest release](https://github.com/LostMorality/Cindercord/releases/latest). On an ARM PC (Snapdragon), take `Cindercord-windows-aarch64.exe`.
+2. Double-click it. The file isn't signed, so Windows may show "Windows protected your PC": press **More info**, then **Run anyway**.
+3. If Discord Phoenix isn't on your PC yet, Cindercord offers to download it for you. Then Discord opens with Cindercord loaded.
+
+From then on, start Discord with the **Cindercord** shortcut. It updates itself.
+
+### Coming from Equicord or Vencord?
+
+You don't have to set anything up again. Cindercord reads what you already have (it only reads, it never changes your old setup):
+
+- **Themes**: every time it starts, it copies the themes from Equicord, Vencord, Equibop, Vesktop and BetterDiscord, and turns on the theme you use in Equicord.
+- **Quick CSS**: copied once from Equicord (or the first of the others that has one), if you have none in Cindercord yet.
+- **Plugins**: open **Settings > Equicord**. If plugins you use in Equicord or Vencord can run here, an **Add my plugins** button installs them all at once.
+
+This works the same whether you used Discord, Discord PTB or Discord Canary, since they all keep Equicord's settings in the same place.
+
 It ships as two files:
 
 - `Cindercord.exe`, the launcher. It installs itself to `%LOCALAPPDATA%\Cindercord\`, keeps itself and the DLL up to date, and starts Discord Phoenix with Cindercord loaded.
