@@ -114,6 +114,7 @@ impl Request {
 }
 
 /// A decoded picture ready to paint.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Shown {
    pub generation: u64,
    /// Premultiplied `RGBA8` frames.
@@ -162,6 +163,7 @@ fn average(picture: &Picture, opacity: f32) -> [u8; 3] {
 impl Shown {
    /// The frame showing now.
    #[must_use]
+   #[cfg_attr(not(windows), allow(dead_code))]
    pub fn frame_now(&self) -> usize {
       let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
       self.picture.frame_at(elapsed)
@@ -451,6 +453,7 @@ fn blur_in_picture(css_px: f32, size: WallpaperSize, picture: &Picture) -> f32 {
 }
 
 /// The painter drew generation `generation` under the surfaces.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn painted(generation: u64) {
    MISSED.store(0, Ordering::Relaxed);
    if PAINTED.swap(generation, Ordering::AcqRel) != generation {
