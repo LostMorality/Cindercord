@@ -11,6 +11,7 @@ crc32fast           = { workspace = true }
 misstep             = { workspace = true }
 serde               = { workspace = true }
 serde_json          = { workspace = true }
+sha2                = { default-features = false, version = "0.11" }
 tar                 = { default-features = false, version = "0.4" }
 
 [lints]

@@ -5,6 +5,7 @@
 
 #[cfg(feature = "sqlite")] use std::time::Duration;
 use std::{
+   env,
    fs,
    path::{
       Path,
@@ -19,6 +20,7 @@ use std::{
 #[cfg(feature = "sqlite")]
 use rusqlite::{
    Connection,
+   config::DbConfig,
    OpenFlags,
    params_from_iter,
    types::ValueRef,
@@ -111,11 +113,15 @@ pub enum StoreError {
 /// The cache of the account Phoenix shows.
 ///
 /// Desktop keeps every signed-in account syncing, so the newest write can be
-/// any of them: it names the one in front in `device_prefs.json`. Otherwise,
-/// the account written to last.
+/// any of them: [`front_account`] names the one in front. Otherwise, the
+/// account written to last.
 pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
+   cache_of(files, front_account(files).as_deref())
+}
+
+fn cache_of(files: &Path, front: Option<&str>) -> Result<PathBuf, StoreError> {
    let dir = files.join("store");
-   if let Some(path) = main_account(files)
+   if let Some(path) = front
       .map(|id| dir.join(id).join("cache.sqlite"))
       .filter(|path| path.is_file())
    {
@@ -132,20 +138,84 @@ pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
       .ok_or(StoreError::Missing { dir })
 }
 
-/// Desktop's `desktop.main_account`, the account switched to last.
+/// The account Desktop runs.
+///
+/// `desktop.main_account` follows the switcher, while 2.0.101321 on Windows
+/// leaves `session.json` naming the account it started with. It counts only
+/// while a client of that account runs ([`crate::Platform::runs_account`]),
+/// since Desktop also leaves it naming an account it no longer runs, such as
+/// one whose token is gone. Otherwise `session.json`'s user, which Desktop on
+/// Windows moves into `%APPDATA%\DiscordPhoenix` and keeps in the data root
+/// on a run that can't, so the newer copy wins.
 #[must_use]
-pub fn main_account(files: &Path) -> Option<String> {
+pub fn front_account(files: &Path) -> Option<String> {
+   let explicit = env::var_os("LIBDISCORD_ROAMING_DIR")
+      .filter(|dir| !dir.is_empty())
+      .map(PathBuf::from);
+   // Discord's own Stable, PTB and Canary installs share the default roaming
+   // folder, so its prefs count only for the install it belongs to.
+   let own = explicit.is_some()
+      || env::var_os("LOCALAPPDATA")
+         .filter(|dir| !dir.is_empty())
+         .is_some_and(|dir| files == PathBuf::from(dir).join("DiscordPhoenix"));
+   let roaming = explicit.or_else(|| {
+      cfg!(windows)
+         .then(|| env::var_os("APPDATA"))
+         .flatten()
+         .filter(|dir| !dir.is_empty())
+         .map(|dir| PathBuf::from(dir).join("DiscordPhoenix"))
+   });
+   front_in(files, roaming.as_deref(), own, |user| {
+      crate::platform().is_some_and(|platform| platform.runs_account(user))
+   })
+}
+
+/// [`front_account`] from `files` and `roaming`, whose prefs count when `own`.
+fn front_in(
+   files: &Path,
+   roaming: Option<&Path>,
+   own: bool,
+   runs: impl Fn(u64) -> bool,
+) -> Option<String> {
+   #[derive(serde::Deserialize)]
+   struct Session {
+      user_id: String,
+   }
+
    #[derive(serde::Deserialize)]
    struct Prefs {
       #[serde(rename = "desktop.main_account")]
       main_account: Option<String>,
    }
-   let prefs: Prefs =
-      serde_json::from_slice(&fs::read(files.join("device_prefs.json")).ok()?).ok()?;
+
    // An id, never a path.
-   prefs
-      .main_account
-      .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+   let id = |id: &String| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit());
+   let session = [Some(files), roaming]
+      .into_iter()
+      .flatten()
+      .filter_map(|dir| {
+         let path = dir.join("session.json");
+         let written = fs::metadata(&path).ok()?.modified().ok()?;
+         let session = serde_json::from_slice::<Session>(&fs::read(&path).ok()?).ok()?;
+         Some((written, session.user_id))
+      })
+      .max()
+      .map(|(_, user)| user)
+      .filter(id);
+   let prefs = [Some(files), roaming.filter(|_| own)];
+   let main = ["roaming_prefs.json", "device_prefs.json"]
+      .into_iter()
+      .flat_map(|name| prefs.into_iter().flatten().map(move |dir| dir.join(name)))
+      .find_map(|path| {
+         serde_json::from_slice::<Prefs>(&fs::read(path).ok()?)
+            .ok()?
+            .main_account
+            .filter(id)
+      });
+   let switched = main
+      .clone()
+      .filter(|user| user.parse::<u64>().is_ok_and(&runs));
+   switched.or(session).or(main)
 }
 
 /// The JSON in row `key` of Phoenix's `meta` table, like `me` or `selected`.
@@ -243,9 +313,10 @@ pub fn query(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreE
 /// On Linux and iOS, file locks belong to the process, so this second SQLite
 /// inside Phoenix's process would take Phoenix's WAL locks as free, reset the
 /// shared `-shm` index Phoenix has mapped (a `SIGBUS` in Phoenix's database
-/// thread on Linux), and drop Phoenix's locks on close. `immutable` takes no
-/// locks and never opens the WAL or `-shm`, at the cost of not seeing writes
-/// Phoenix has not checkpointed yet.
+/// thread on Linux), and drop Phoenix's locks on close. The `unix-none` VFS
+/// takes no locks, and in exclusive mode SQLite indexes the WAL in its own
+/// memory and never opens `-shm`. `immutable` would skip the WAL too, which
+/// holds every table of a new account until Phoenix's first checkpoint.
 #[cfg(feature = "sqlite")]
 fn open(database: &Path) -> rusqlite::Result<Connection> {
    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -257,10 +328,14 @@ fn open(database: &Path) -> rusqlite::Result<Connection> {
       .replace('%', "%25")
       .replace('?', "%3f")
       .replace('#', "%23");
-   Connection::open_with_flags(
-      format!("file:{path}?immutable=1"),
+   let conn = Connection::open_with_flags(
+      format!("file:{path}?vfs=unix-none"),
       flags | OpenFlags::SQLITE_OPEN_URI,
-   )
+   )?;
+
+   conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+   conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))?;
+   Ok(conn)
 }
 
 /// [`query`] over a bundled SQLite, for platforms that have no SQLite of their
@@ -313,7 +388,7 @@ mod tests {
    use super::*;
 
    #[test]
-   fn database_prefers_the_main_account() {
+   fn database_prefers_the_account_in_front() {
       let files = std::env::temp_dir().join(format!("phoenix-store-{}", std::process::id()));
       let _ = fs::remove_dir_all(&files);
       let cache = |id: &str, age: u64| {
@@ -325,22 +400,42 @@ mod tests {
             .unwrap();
          dir.join("cache.sqlite")
       };
+      // Only `files`, so a real Discord's roaming folder never counts.
+      let database = |runs: &dyn Fn(u64) -> bool| {
+         cache_of(&files, front_in(&files, None, false, runs).as_deref()).unwrap()
+      };
+      let nothing_runs = |_| false;
       let front = cache("1", 60);
       let newest = cache("2", 0);
-      assert_eq!(database(&files).unwrap(), newest);
-      let prefs = |main: &str| {
+      let switched = cache("3", 120);
+      assert_eq!(database(&nothing_runs), newest);
+      let prefs = |name: &str, main: &str| {
          fs::write(
-            files.join("device_prefs.json"),
+            files.join(name),
             format!(r#"{{"desktop.main_account":"{main}","other":1}}"#),
          )
          .unwrap();
       };
-      prefs("1");
-      assert_eq!(database(&files).unwrap(), front);
-      for unusable in ["3", "../2", ""] {
-         prefs(unusable);
-         assert_eq!(database(&files).unwrap(), newest);
+      prefs("device_prefs.json", "1");
+      assert_eq!(database(&nothing_runs), front);
+      for unusable in ["4", "../2", ""] {
+         prefs("device_prefs.json", unusable);
+         assert_eq!(database(&nothing_runs), newest);
       }
+      prefs("device_prefs.json", "3");
+      fs::write(
+         files.join("session.json"),
+         r#"{"user_id":"1","server_time_ms":1}"#,
+      )
+      .unwrap();
+      assert_eq!(database(&nothing_runs), front);
+      // The switcher moves `desktop.main_account` and leaves `session.json`.
+      assert_eq!(database(&|user| user == 3), switched);
+      prefs("roaming_prefs.json", "../3");
+      assert_eq!(database(&|user| user == 3), switched);
+      prefs("roaming_prefs.json", "2");
+      assert_eq!(database(&|user| user == 3), front);
+      assert_eq!(database(&|user| user == 2), newest);
       fs::remove_dir_all(&files).unwrap();
    }
 }

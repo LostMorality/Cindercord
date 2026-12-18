@@ -84,7 +84,12 @@ impl Place {
       match self {
          Self::Members => {
             #[cfg(any(x86_desktop, target_os = "macos"))]
-            redraw::invalidate_or_fallback(&[Target::Members, Target::Dms]);
+            if redraw::has_target(Target::Members) {
+               redraw::invalidate_or_fallback(&[Target::Members, Target::Dms, Target::Profiles]);
+            } else {
+               let _ = redraw::invalidate(&[Target::Dms, Target::Profiles]);
+               crate::accessories::invalidate_discord_windows();
+            }
             #[cfg(not(any(x86_desktop, target_os = "macos")))]
             crate::accessories::invalidate_discord_windows();
          },
@@ -243,7 +248,8 @@ impl Decorations {
             .name(name.to_owned())
             .spawn(move || {
                while let Ok(id) = rx.recv() {
-                  let mut any_drawn = false;
+                  const FLUSH_EVERY: usize = 16;
+                  let mut drawn_since_flush = 0usize;
                   for uid in batch(id, &rx) {
                      if !self.active() {
                         break;
@@ -284,9 +290,15 @@ impl Decorations {
                         map.replace_at(uid, revision, CacheEntry::Ready(items))
                            .is_some()
                      });
-                     any_drawn |= published && drawn;
+                     if published && drawn {
+                        drawn_since_flush += 1;
+                        if drawn_since_flush >= FLUSH_EVERY {
+                           drawn_since_flush = 0;
+                           self.place.redraw();
+                        }
+                     }
                   }
-                  if any_drawn {
+                  if drawn_since_flush > 0 {
                      self.place.redraw();
                   }
                }
@@ -317,12 +329,49 @@ impl Decorations {
       if !queue {
          return None;
       }
-      let Some(mut items) = render_now(&self.slow, |engine| {
-         crate::js::ui::render_decorations(engine, self.place, user_id)
-      }) else {
-         let _ = self.ensure_worker().send(user_id);
-         return None;
+      let mut items = if self.active.load(Ordering::Relaxed) > 0 {
+         let Some(items) = render_now(&self.slow, |engine| {
+            crate::js::ui::render_decorations(engine, self.place, user_id)
+         }) else {
+            let _ = self.ensure_worker().send(user_id);
+            return None;
+         };
+         items
+      } else {
+         Vec::new()
       };
+      if self.wasm_active() && !self.slow.load(Ordering::Relaxed) {
+         let started = std::time::Instant::now();
+         let mut wasm_items = Vec::new();
+         let mut complete = true;
+         for &(decoration, side) in self.place.wasm() {
+            let Some(rendered) = phoenix_runtime::wasm_try_decorate(decoration, user_id) else {
+               complete = false;
+               break;
+            };
+            wasm_items.extend(
+               rendered
+                  .into_iter()
+                  .map(|entry| RenderedAccessory::from_wasm(&entry, side)),
+            );
+         }
+         if started.elapsed() > crate::accessories::INLINE_BUDGET
+            && !self.slow.swap(true, Ordering::Relaxed)
+         {
+            log::warn!(
+               "desktop decorations: inline wasm render took {:?}, moving to worker",
+               started.elapsed()
+            );
+         }
+         if complete {
+            items.extend(wasm_items);
+            items.sort_by_key(|a| a.priority);
+            if let Ok(mut map) = self.cache.write() {
+               map.insert(user_id, CacheEntry::Ready(items.clone()));
+            }
+            return (!items.is_empty()).then_some(items);
+         }
+      }
       items.sort_by_key(|a| a.priority);
       self.store_js(user_id, items.clone());
       (!items.is_empty()).then_some(items)
@@ -480,7 +529,7 @@ extern "C" fn capture_member(slot: usize, regs: &member_hook::Regs) {
 
 /// The callee of the call at `site`, before it is hooked: `call rel32`, or
 /// through a pointer slot in ELF builds.
-fn callee_at(image: &Image<'_>, site: usize) -> Option<usize> {
+pub fn callee_at(image: &Image<'_>, site: usize) -> Option<usize> {
    let code = image.read(site, 6).or_else(|| image.read(site, 5))?;
    phoenix_hook::x86::call_target(image, code, site).map(|(_, callee)| callee)
 }
@@ -568,7 +617,7 @@ unsafe extern "C" fn dm_child_detour(
 }
 
 /// The box member rows built from nodes give each icon, in px, as the DM row's
-/// GPUI pieces do. The header's old 24 px box drew a full-height glyph 18 px tall
+/// GPUI pieces do. A 24 px box drew a full-height glyph 18 px tall
 /// next to a 12 px name on 100825; this one draws it level with the name and
 /// Discord's own badges.
 const ICON_SIZE: f32 = gpui::icon_px(gpui::NAME_PIECE_PX);
@@ -834,7 +883,7 @@ unsafe extern "C" fn name_child_detour(
 
 /// Appends what the member decorations drew for `user_id` to `row`, `lead`
 /// pixels after the name.
-fn decorate(row: *mut c_void, user_id: u64, lead: f32) {
+pub fn decorate(row: *mut c_void, user_id: u64, lead: f32) {
    if user_id < MIN_SNOWFLAKE {
       return;
    }

@@ -7,6 +7,7 @@ version.workspace = true
 
 [dependencies]
 flub            = { workspace = true }
+libc            = { workspace = true }
 misstep         = { workspace = true }
 phoenix-hook    = { workspace = true }
 phoenix-runtime = { features = [ "sqlite" ], workspace = true }
@@ -17,10 +18,7 @@ base64          = { workspace = true }
 serde           = { workspace = true }
 serde_ignored   = { workspace = true }
 serde_json      = { workspace = true }
-syn             = { features = [ "full" ], workspace = true }
-
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+sha1_smol       = { workspace = true }
 
 # Run with `cargo test -p plugin-harness --test plugins`, since it needs built plugins and a Discord
 # build's events.

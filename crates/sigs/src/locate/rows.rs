@@ -44,6 +44,9 @@ const DM_STATUS: &[u8] = b"dm-status";
 const NAME_STYLE: u64 = 19;
 /// How many steps before a call its arguments are set.
 const NEAR: usize = 12;
+/// How far from formatting `member-{}-{}` a row loads the id, which 101557
+/// hashes into the element id first.
+const ID_REACH: usize = 32;
 const CALL_REACH: usize = 40;
 const CHILD_REACH: usize = 400;
 const ENV_REACH: isize = 0x80;
@@ -182,22 +185,24 @@ fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
       .flat_map(|row| handed_id(ix, row, anchors, &starts, first))
       .collect::<Vec<_>>();
    builders.sort_unstable();
-   let counts = builders
+   let mut counts = builders
       .chunk_by(|a, b| a == b)
       .map(|run| (run.len(), run[0]))
       .collect::<Vec<_>>();
+   // A style setter on 2.0.101321's Linux build takes the same slot in as many
+   // rows, and is called from many other places too, as 101557's element id
+   // hashing is.
+   let only_rows = |&(rows, builder): &(usize, usize)| {
+      ix.func(builder).is_ok_and(|func| func.flat_call_sites().len() == rows)
+   };
+   if counts.iter().any(only_rows) {
+      counts.retain(only_rows);
+   }
    let most = counts.iter().map(|&(rows, _)| rows).max().unwrap_or(0);
-   let mut leaders = counts
+   let leaders = counts
       .into_iter()
       .filter(|&(rows, _)| rows == most && rows >= 2)
       .collect::<Vec<_>>();
-   // A style setter on 2.0.101321's Linux build takes the same slot in as many
-   // rows, and is called from many other places too.
-   if leaders.len() > 1 {
-      leaders.retain(|&(rows, builder)| {
-         ix.func(builder).is_ok_and(|func| func.flat_call_sites().len() == rows)
-      });
-   }
    let &[(_, builder)] = &leaders[..] else {
       return Err(format!(
          "member name builder matched {} times",
@@ -267,13 +272,14 @@ fn handed_id(
       })
       .map(|(at, _)| at)
       .collect::<Vec<_>>();
-   let formats = |at: usize| {
+   let within = |at: usize, reach: usize| {
       uses
          .iter()
-         .any(|&used| at + NEAR >= used && at <= used + NEAR)
+         .any(|&used| at + reach >= used && at <= used + reach)
    };
+   let formats = |at: usize| within(at, NEAR);
    let ids = (0..code.steps.len())
-      .filter(|&at| formats(at))
+      .filter(|&at| within(at, ID_REACH))
       .filter_map(|at| {
          let (_, base, offset) = load(&code.steps[at])?;
          code.stack(at, base, offset)
@@ -1173,7 +1179,7 @@ pub(crate) fn same_code(ix: &Index<'_>, first: usize, second: usize) -> bool {
       && body(first).is_some_and(|steps| Some(steps) == body(second))
 }
 
-fn decode(ix: &Index<'_>, step: &Step) -> Option<Instruction> {
+pub(crate) fn decode(ix: &Index<'_>, step: &Step) -> Option<Instruction> {
    let code = ix.image.read(step.at, usize::from(step.len))?;
    let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
    (!insn.is_invalid()).then_some(insn)
@@ -1189,7 +1195,7 @@ pub(crate) fn hookable(ix: &Index<'_>, step: &Step) -> bool {
 }
 
 /// The register x86 frame slots are addressed from, `rbp` on Win64.
-const fn x86_frame(win64: bool) -> (Reg, Frame) {
+pub(crate) const fn x86_frame(win64: bool) -> (Reg, Frame) {
    if win64 {
       (5, Frame::Reg(Register::RBP))
    } else {
@@ -1197,14 +1203,14 @@ const fn x86_frame(win64: bool) -> (Reg, Frame) {
    }
 }
 
-const fn loaded(step: &Step) -> Option<usize> {
+pub(crate) const fn loaded(step: &Step) -> Option<usize> {
    match step.op {
       Op::Addr { target, .. } | Op::Global { target, .. } => Some(target),
       _ => None,
    }
 }
 
-const fn callee(step: &Step) -> Option<usize> {
+pub(crate) const fn callee(step: &Step) -> Option<usize> {
    match step.op {
       Op::Call(target) => Some(target),
       _ => None,

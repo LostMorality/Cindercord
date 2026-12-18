@@ -1,5 +1,10 @@
 //! `phoenix.settings`, the settings a plugin defines and what the user chose.
 
+use std::sync::atomic::{
+   AtomicBool,
+   Ordering,
+};
+
 use rquickjs::{
    CatchResultExt,
    Ctx,
@@ -27,7 +32,9 @@ impl<'js> IntoJs<'js> for Control {
    fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
       match self {
          Self::Switch(on) => on.into_js(ctx),
-         Self::Text(text) | Self::Secret(text) => text.into_js(ctx),
+         Self::Text(text) | Self::Secret(text) | Self::Shortcut { keys: text, .. } => {
+            text.into_js(ctx)
+         },
          Self::Select { chosen, .. } => chosen.into_js(ctx),
          Self::Multi { chosen, .. } => chosen.into_js(ctx),
          Self::Number(number) => number.into_js(ctx),
@@ -206,6 +213,16 @@ pub fn settings_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Ob
          define(&ctx, &name, &schema)
       })?,
    )?;
+   let name = plugin.to_owned();
+   settings.set(
+      "requestRestart",
+      Function::new(ctx.clone(), move || crate::request_restart(&name))?,
+   )?;
+   let name = plugin.to_owned();
+   settings.set(
+      "cancelRestart",
+      Function::new(ctx.clone(), move || crate::cancel_restart(&name))?,
+   )?;
    Ok(settings)
 }
 
@@ -229,7 +246,7 @@ fn redact_secrets(registry: &Registry<'_>) {
          })
       })
       .collect::<Vec<String>>();
-   crate::console::redact(secrets);
+   crate::console::redact(crate::console::Owner::Js, secrets);
 }
 
 /// The kind of setting `key` that `spec` describes.
@@ -315,6 +332,9 @@ fn choices(spec: &Object<'_>) -> rquickjs::Result<Vec<Choice>> {
       .collect()
 }
 
+/// Whether a save of the chosen values is waiting for the engine.
+static SAVE_QUEUED: AtomicBool = AtomicBool::new(false);
+
 /// A plugin assigning setting `key` itself, as Equicord's `settings.store.key = value` does, or
 /// as when what it applied differs from what the user tapped. It saves and redraws the setting
 /// without running `onChange`. `undefined` or `null` puts the default back; a value the setting
@@ -397,12 +417,28 @@ fn choose<'js>(ctx: &Ctx<'js>, plugin: &str, key: &str, value: &Value<'js>) -> r
    }
    redact_secrets(&registry);
    // Saving takes the engine, which this call holds until the plugin returns.
-   std::thread::spawn(|| {
-      if let Some(engine) = crate::engine() {
-         engine.save_choices();
+   // One save at a time: it writes whatever is chosen when it gets the engine,
+   // so assignments made before then ride along.
+   if SAVE_QUEUED.swap(true, Ordering::AcqRel) {
+      return Ok(());
+   }
+   let spawned = std::thread::Builder::new().spawn(|| {
+      match crate::engine() {
+         Some(engine) => {
+            SAVE_QUEUED.store(false, Ordering::Release);
+            engine.save_choices();
+         },
+         None => SAVE_QUEUED.store(false, Ordering::Release),
       }
       crate::refresh_settings();
    });
+   if let Err(err) = spawned {
+      SAVE_QUEUED.store(false, Ordering::Release);
+      return Err(Exception::throw_internal(
+         ctx,
+         &format!("saving setting {key}: {err}"),
+      ));
+   }
    Ok(())
 }
 
@@ -469,4 +505,49 @@ fn define<'js>(
       redact_secrets(&registry);
    }
    Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn switch_assignment_is_typed_and_scoped_to_the_plugin() {
+      let engine = Engine::new(&phoenix_sigs::registry::GatewayRegistry::default())
+         .expect("engine initializes");
+      engine.with(|ctx| {
+         let verify = ctx
+            .eval::<Function<'_>, _>(
+               r#"(settings, other) => {
+                  "use strict";
+                  let changes = 0;
+                  const spec = {type: "switch", title: "Enabled", onChange() { changes++ }};
+                  const mode = {
+                     type: "select", title: "Mode", options: [{value: "a"}, {value: "b"}],
+                     onChange() { changes++ }
+                  };
+                  const values = settings.define({enabled: spec, mode});
+                  const otherValues = other.define({enabled: spec});
+                  if (values.enabled !== false) throw new Error("expected the default");
+                  values.enabled = true;
+                  if (values.enabled !== true || otherValues.enabled !== false || changes !== 0)
+                     throw new Error("assignment must update only this setting");
+                  values.mode = "b";
+                  values.mode = "missing";
+                  if (values.mode !== "b" || changes !== 0)
+                     throw new Error("an option the select lacks must be ignored");
+                  if (settings.define({enabled: spec}).enabled !== true)
+                     throw new Error("the saved choice must survive redefinition");
+               }"#,
+            )
+            .unwrap();
+         verify
+            .call::<_, ()>((
+               settings_object(&ctx, "switch-fixture").unwrap(),
+               settings_object(&ctx, "other-fixture").unwrap(),
+            ))
+            .catch(&ctx)
+            .unwrap();
+      });
+   }
 }

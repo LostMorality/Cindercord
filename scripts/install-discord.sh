@@ -501,7 +501,14 @@ $1"
 
    field() { sed -n "s/.*\"$1\": *\"\{0,1\}\([^\", }]*\).*/\1/p"; }
    # Only Discord's own package host, so a bad manifest can't point anywhere else.
-   allowed() { case $1 in https://*.dl2.discordapp.net/distro/phoenix/*) ;; *) return 1 ;; esac; }
+   # The host is split off first, since a pattern's `*` also matches `?` or `#`.
+   allowed() {
+      case $1 in https://*) ;; *) return 1 ;; esac
+      allowed_host=${1#https://}
+      allowed_host=${allowed_host%%/*}
+      case $allowed_host in *[!A-Za-z0-9.-]* | '') return 1 ;; *.dl2.discordapp.net) ;; *) return 1 ;; esac
+      case ${1#https://"$allowed_host"} in /distro/phoenix/*) ;; *) return 1 ;; esac
+   }
 
    # Lines of `label|version|url|sha256|size`, the recommended build first.
    list=$(mktemp)
@@ -555,6 +562,15 @@ $1"
       # list when the pin couldn't be fetched.
       [ -n "$pinned" ] || { echo "Couldn't fetch the build Sunbird supports from $builds" >&2; exit 1; }
       version=$(sed -n '1p' "$list" | cut -d'|' -f2)
+      # Like the launchers, never downgrade a build picked from the menu.
+      if [ -n "$installed" ] && awk -v a="$installed" -v b="$version" 'BEGIN {
+         n = split(a, x, "."); m = split(b, y, ".")
+         for (i = 1; i <= n || i <= m; i++) if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 > y[i] + 0)
+         exit 1
+      }'; then
+         echo "Discord $installed is newer than $version, the build Sunbird supports, so it stays."
+         exit 0
+      fi
       if [ "$version" = "$installed" ]; then
          echo "Discord $installed is up to date."
          # An earlier update may have replaced the app under a new name

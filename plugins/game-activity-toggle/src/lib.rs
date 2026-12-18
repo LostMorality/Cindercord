@@ -1,5 +1,5 @@
 use std::cell::{
-   Cell,
+   Cell as Flag,
    RefCell,
 };
 
@@ -9,8 +9,8 @@ use sunbird::plugin::{
    discord_write::{
       Write,
       WriteMethod,
-      command,
       send,
+      set_game_activity,
    },
    gateway::{
       Filter,
@@ -18,11 +18,18 @@ use sunbird::plugin::{
       Subscription,
       subscribe,
    },
-   host::current_user,
+   host::{
+      current_user,
+      sleep,
+   },
    json::Value,
    log::{
       Level,
       write,
+   },
+   stores::{
+      Cell,
+      sql,
    },
    types::{
       Icon,
@@ -46,6 +53,8 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    Event,
    Slot,
+   USER_SETTINGS,
+   UserSettings,
 };
 
 // Vencord's gameActivityToggle icon.
@@ -57,6 +66,10 @@ const SLASH: &str = "M22.7 2.7a1 1 0 0 0-1.4-1.4l-20 20a1 1 0 1 0 1.4 1.4Z";
 const GAP: &str = "M23.27 4.73 19.27 .73 -.27 20.27 3.73 24.27Z";
 const OLD_SLASH: &str = "M23 2.27 21.73 1 1 21.73 2.27 23 23 2.27Z";
 const OLD_GAP: &str = "M23.27 4.54 19.46.73 .73 19.46 4.54 23.27 23.27 4.54Z";
+/// Discord writes its cache every 2.5 s or so (3.8 s at the 90th
+/// percentile), so a read sooner than this after a setting change can still
+/// hold the old value.
+const CACHE_LAG_MS: u32 = 5000;
 /// Discord's gateway event for a change to the account's connections.
 const CONNECTIONS_UPDATE: &str = "USER_CONNECTIONS_UPDATE";
 
@@ -100,10 +113,15 @@ struct State {
 }
 
 thread_local! {
-   /// None until Discord's value is read, and while a write is in flight.
-   static SHOWN: Cell<Option<bool>> = const { Cell::new(None) };
-   /// Bumped by each write, so a read that started before one is dropped.
-   static WRITES: Cell<u32> = const { Cell::new(0) };
+   /// Whether others see what the account plays, as last read or written.
+   static SHOWN: Flag<bool> = const { Flag::new(true) };
+   /// True while a setting change is in flight.
+   static IN_FLIGHT: Flag<bool> = const { Flag::new(false) };
+   /// Monotonic counter bumped on each write, paired with `SETTLING` so
+   /// `refresh` ignores stale cache reads until Discord flushes its cache
+   /// without blocking an immediate second press.
+   static WRITE_SEQ: Flag<u32> = const { Flag::new(0) };
+   static SETTLING: Flag<bool> = const { Flag::new(false) };
    static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
@@ -142,34 +160,38 @@ fn button(shown: bool) -> Component {
 }
 
 fn redraw() {
-   let Some(shown) = SHOWN.get() else {
+   draw(SHOWN.get());
+}
+
+/// Redraws from the copy of the setting in Discord's cache.
+async fn refresh() {
+   if IN_FLIGHT.get() || SETTLING.get() {
+      return;
+   }
+   let Ok(rows) = sql(USER_SETTINGS.to_owned(), Vec::new()).await else {
       return;
    };
+   let Some(Cell::Blob(proto)) = rows.rows.first().and_then(|row| row.first()) else {
+      return;
+   };
+   // A press may have written while the cache was read.
+   if IN_FLIGHT.get() || SETTLING.get() {
+      return;
+   }
+   draw(
+      UserSettings::new(proto)
+         .shows_current_game()
+         .unwrap_or(true),
+   );
+}
+
+fn draw(shown: bool) {
+   SHOWN.set(shown);
    STATE.with_borrow(|state| {
       if let Some((node, _)) = &state.button {
          let _ = node.update(&button(shown));
       }
    });
-}
-
-/// Redraws from Discord's own copy of the setting.
-async fn refresh() {
-   let writes = WRITES.get();
-   let Ok(settings) = command("get_settings".to_owned(), "{}".to_owned()).await else {
-      return;
-   };
-   // Commands run off-thread and can finish out of order.
-   if WRITES.get() != writes {
-      return;
-   }
-   let Some(shown) = Value::parse(&settings)
-      .and_then(|settings| settings.get("show_current_game"))
-      .and_then(|shown| shown.boolean())
-   else {
-      return;
-   };
-   SHOWN.set(Some(shown));
-   redraw();
 }
 
 /// Rereads the account's Spotify connections that are still linked.
@@ -290,9 +312,11 @@ struct GameActivityToggle;
    settings: Options,
    grants: [discord_write, gateway],
    description: "Adds a button next to the mic and deafen button to toggle game activity. Right click yourself to toggle Spotify activity (Desktop)",
-   version: "1.1.0",
+   version: "1.2.0",
    author: "yeongaori",
    platform: "desktop",
+   // The first loader with the set-game-activity WIT function.
+   min_sunbird: "2026.12.14.1516",
    tags: Hook,
 )]
 impl Plugin for GameActivityToggle {
@@ -366,21 +390,34 @@ impl Plugin for GameActivityToggle {
    }
 
    async fn ui_event(_tag: Hook, event: ui_handler::Event, _place: Place) {
-      if !matches!(event, ui_handler::Event::Press) {
+      if !matches!(event, ui_handler::Event::Press) || IN_FLIGHT.replace(true) {
          return;
       }
-      // Unknown until the first read, and taken until this write is reread.
-      let Some(shown) = SHOWN.take() else {
-         return;
-      };
-      WRITES.set(WRITES.get().wrapping_add(1));
-      let args = format!(r#"{{"key":"status.show_current_game","value":{}}}"#, !shown);
-      match command("set_setting".to_owned(), args).await {
-         Ok(_) => refresh().await,
-         Err(err) => {
-            SHOWN.set(Some(shown));
-            toast(&format!("Could not change game activity ({err})"));
+      let prev = SHOWN.get();
+      let show = !prev;
+      draw(show);
+      let written = match set_game_activity(show).await {
+         Ok(()) => {
+            let seq = WRITE_SEQ.get().wrapping_add(1);
+            WRITE_SEQ.set(seq);
+            SETTLING.set(true);
+            Some(seq)
          },
+         Err(err) => {
+            draw(prev);
+            toast(&format!("Could not change game activity ({err})"));
+            None
+         },
+      };
+      IN_FLIGHT.set(false);
+      if let Some(seq) = written {
+         sleep(CACHE_LAG_MS).await;
+         if WRITE_SEQ.get() == seq {
+            SETTLING.set(false);
+            refresh().await;
+         }
+      } else if !SETTLING.get() {
+         refresh().await;
       }
    }
 

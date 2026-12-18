@@ -18,6 +18,7 @@ use crate::{
       parse_css,
       resolve_all_vars,
    },
+   elements::Elements,
    images::{
       self,
       DATA_SCHEME,
@@ -54,6 +55,9 @@ pub struct ThemeSpec {
    pub images:       ImageTable,
    /// Its `@font-face` rules.
    pub font_faces:   Vec<FontFace>,
+   /// Its stylesheet, empty for a manifest, then each merged onto it, which
+   /// its element rules are read from.
+   pub source:       Vec<String>,
 }
 
 /// Fully resolved token table and controls for a concrete [`ThemeMode`].
@@ -307,18 +311,25 @@ impl ThemeSpec {
    pub fn parse_css(css: &str) -> Self {
       let (css, images) = images::extract(css);
       let parsed = parse_css(&css);
-      let radius_scale = extract_radius_scale(&parsed.root);
       Self {
-         meta: parsed.meta,
-         root: parsed.root,
-         dark: parsed.dark,
-         light: parsed.light,
-         radius_scale,
-         has_shader: crate::css::has_background_shader(&css),
-         picked: Picked::new(),
+         radius_scale: extract_radius_scale(&parsed.root),
+         meta:         parsed.meta,
+         root:         parsed.root,
+         dark:         parsed.dark,
+         light:        parsed.light,
+         has_shader:   crate::css::has_background_shader(&css),
+         picked:       Picked::new(),
          images,
-         font_faces: parsed.font_faces,
+         font_faces:   parsed.font_faces,
+         source:       vec![css],
       }
+   }
+
+   /// Its element rules, the rules for Discord's elements that tokens cannot
+   /// say, read from each of its stylesheets in turn as one sheet.
+   #[must_use]
+   pub fn elements(&self) -> Elements {
+      Elements::parse(&self.source, self)
    }
 
    /// This theme with `picked` for its `@param`s.
@@ -328,15 +339,16 @@ impl ThemeSpec {
       self
    }
 
-   /// Whether its colors read a `@param`, so they change with what is
-   /// picked for it.
+   /// Whether its colors or element rules read a `@param`, so they change
+   /// with what is picked for it.
    #[must_use]
    pub fn reads_params(&self) -> bool {
       !self.meta.params.is_empty()
-         && [&self.root, &self.dark, &self.light]
-            .into_iter()
-            .flat_map(BTreeMap::values)
-            .any(|value| value.contains("--param-"))
+         && (self.source.iter().any(|css| css.contains("--param-"))
+            || [&self.root, &self.dark, &self.light]
+               .into_iter()
+               .flat_map(BTreeMap::values)
+               .any(|value| value.contains("--param-")))
    }
 
    /// Parses a `.theme.json` manifest.
@@ -404,6 +416,7 @@ impl ThemeSpec {
             .map(|(k, v)| (k.clone(), Arc::clone(v))),
       );
       out.font_faces.extend(overlay.font_faces.iter().cloned());
+      out.source.extend(overlay.source.iter().cloned());
       out
    }
 
@@ -412,17 +425,7 @@ impl ThemeSpec {
    #[must_use]
    pub fn resolve(&self, base_mode: ThemeMode) -> ResolvedPalette {
       let mode = self.meta.mode.unwrap_or(base_mode);
-      let mut raw = self.root.clone();
-      let scoped = match mode {
-         ThemeMode::Dark => &self.dark,
-         ThemeMode::Light => &self.light,
-      };
-      raw.extend(scoped.iter().map(|(k, v)| (k.clone(), v.clone())));
-      for param in &self.meta.params {
-         raw.insert(param.var(), param.css(&self.picked));
-      }
-
-      let resolved_vars = resolve_all_vars(&raw);
+      let resolved_vars = resolve_all_vars(&self.vars(mode));
       let radius_scale = extract_radius_scale(&resolved_vars).or(self.radius_scale);
       let tokens = build_token_map(&resolved_vars, mode);
       let fonts = parse_fonts(&resolved_vars);
@@ -437,10 +440,27 @@ impl ThemeSpec {
       }
    }
 
+   /// Its variables in `mode`, `:root`'s, that mode's and its `@param`s', as
+   /// written.
+   pub(crate) fn vars(&self, mode: ThemeMode) -> BTreeMap<String, String> {
+      let mut raw = self.root.clone();
+      let scoped = match mode {
+         ThemeMode::Dark => &self.dark,
+         ThemeMode::Light => &self.light,
+      };
+      raw.extend(scoped.iter().map(|(k, v)| (k.clone(), v.clone())));
+      for param in &self.meta.params {
+         raw.insert(param.var(), param.css(&self.picked));
+      }
+      raw
+   }
+
    /// Whether this theme produces any active override in dark or light mode.
    #[must_use]
    pub fn is_active(&self) -> bool {
-      self.resolve(ThemeMode::Dark).is_active() || self.resolve(ThemeMode::Light).is_active()
+      self.resolve(ThemeMode::Dark).is_active()
+         || self.resolve(ThemeMode::Light).is_active()
+         || !self.elements().is_empty()
    }
 }
 

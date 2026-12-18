@@ -95,6 +95,7 @@ world plugin {
    export settings-handler;
    export ui-handler;
    export menu-handler;
+   export click-handler;
    export commands-handler;
    export arguments-handler;
    export suggestions-handler;
@@ -106,7 +107,9 @@ world plugin {
    export discord-write-handler;
    export messages-handler;
    export gif-handler;
+   export voice-join-handler;
    export account-handler;
    export gateway-send-handler;
    export surfaces-handler;
+   export dm-list-handler;
 }

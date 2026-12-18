@@ -56,8 +56,6 @@ pub enum Error {
    },
    #[error("{path}: {message}")]
    StandIn { path: PathBuf, message: String },
-   #[error("{0}")]
-   Calls(String),
    #[error("the runtime did not start: {0}")]
    Start(String),
    #[error("the plugin was still running after {SETTLE:?}")]
@@ -72,8 +70,6 @@ pub struct Paths {
    /// success word out of their code.
    pub stand_in: PathBuf,
    /// What `sigscan <binary> events` printed for the Discord build to play.
-   /// A `.commands` file beside it, what `sigscan <binary> commands` printed,
-   /// limits the libdiscord commands that build answers.
    pub events:   PathBuf,
    /// The folder of built `<name>.wasm` plugins.
    pub plugins:  PathBuf,
@@ -151,11 +147,7 @@ impl Session {
       fs::create_dir_all(&store).map_err(made)?;
       fs::write(store.join("cache.sqlite"), []).map_err(made)?;
 
-      RECORDER.run_as(host).map_err(Error::Calls)?;
-      let commands = paths.events.with_extension("commands");
-      if commands.is_file() {
-         RECORDER.pin_commands(&String::from_utf8_lossy(&read(&commands)?));
-      }
+      RECORDER.run_as(host);
 
       let start = |err: phoenix_runtime::Error| Error::Start(err.to_string());
       let image = phoenix_runtime::target().map_err(start)?;
@@ -242,6 +234,77 @@ impl Drop for Session {
    }
 }
 
+/// Loads the library at `path` for good.
+#[cfg(unix)]
+fn library(path: &Path) -> Result<*mut c_void, String> {
+   let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+      .map_err(|err| err.to_string())?;
+   // SAFETY: `name` is NUL-terminated, and the library stays loaded.
+   let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+   if handle.is_null() {
+      // SAFETY: dlerror returns a NUL-terminated message after a failed dlopen.
+      let message = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy();
+      return Err(message.into_owned());
+   }
+   Ok(handle)
+}
+
+/// Loads the library at `path` for good.
+#[cfg(windows)]
+fn library(path: &Path) -> Result<*mut c_void, String> {
+   use std::os::windows::ffi::OsStrExt;
+
+   #[link(name = "kernel32")]
+   unsafe extern "system" {
+      fn LoadLibraryW(name: *const u16) -> *mut c_void;
+   }
+
+   const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+   const UNC: [u16; 4] = [b'U' as u16, b'N' as u16, b'C' as u16, b'\\' as u16];
+
+   let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+   let trimmed = match wide.strip_prefix(&VERBATIM) {
+      Some(rest) if !rest.starts_with(&UNC) => rest,
+      _ => &wide,
+   };
+   let mut name = Vec::with_capacity(trimmed.len() + 1);
+   name.extend_from_slice(trimmed);
+   name.push(0);
+   // SAFETY: `name` is NUL-terminated UTF-16, and the library stays loaded.
+   let handle = unsafe { LoadLibraryW(name.as_ptr()) };
+   if handle.is_null() {
+      return Err(std::io::Error::last_os_error().to_string());
+   }
+   Ok(handle)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn library(_path: &Path) -> Result<*mut c_void, String> {
+   Err("the stand-in does not load on this system".to_owned())
+}
+
+#[cfg(unix)]
+fn exported(library: *mut c_void, name: &CStr) -> *mut c_void {
+   // SAFETY: `library` is a loaded library and `name` is NUL-terminated.
+   unsafe { libc::dlsym(library, name.as_ptr()) }
+}
+
+#[cfg(windows)]
+fn exported(library: *mut c_void, name: &CStr) -> *mut c_void {
+   #[link(name = "kernel32")]
+   unsafe extern "system" {
+      fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+   }
+
+   // SAFETY: `library` is a loaded library and `name` is NUL-terminated.
+   unsafe { GetProcAddress(library, name.as_ptr().cast()) }
+}
+
+#[cfg(not(any(unix, windows)))]
+const fn exported(_library: *mut c_void, _name: &CStr) -> *mut c_void {
+   std::ptr::null_mut()
+}
+
 /// Loads the stand-in with one registry record per line of `names`.
 fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, Taken, GatewayRegistry), Error> {
    let failed = |message: String| {
@@ -253,10 +316,11 @@ fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, Taken, GatewayRegis
    let path = stand_in
       .canonicalize()
       .map_err(|err| failed(err.to_string()))?;
-   let library = Library::open(&path).map_err(failed)?;
+   let handle = library(&path).map_err(failed)?;
    let symbol = |name: &CStr| {
-      library
-         .symbol(name)
+      let symbol = exported(handle, name);
+      (!symbol.is_null())
+         .then_some(symbol)
          .ok_or_else(|| failed(format!("no {}", name.to_string_lossy())))
    };
    // SAFETY: the stand-in exports these symbols with these signatures.
@@ -286,63 +350,4 @@ fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, Taken, GatewayRegis
       })
       .collect();
    Ok((receive, taken, GatewayRegistry::from_entries(entries)))
-}
-
-/// A shared library that stays loaded for the rest of the process.
-struct Library(*mut c_void);
-
-#[cfg(unix)]
-impl Library {
-   fn open(path: &Path) -> Result<Self, String> {
-      let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|err| err.to_string())?;
-      // SAFETY: `name` is a NUL-terminated path, and the library is never
-      // unloaded.
-      let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
-      if handle.is_null() {
-         // SAFETY: dlerror returns a NUL-terminated message after a failed
-         // dlopen.
-         let message = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy();
-         return Err(message.into_owned());
-      }
-      Ok(Self(handle))
-   }
-
-   fn symbol(&self, name: &CStr) -> Option<*mut c_void> {
-      // SAFETY: `self.0` is a loaded library and `name` is NUL-terminated.
-      let symbol = unsafe { libc::dlsym(self.0, name.as_ptr()) };
-      (!symbol.is_null()).then_some(symbol)
-   }
-}
-
-#[cfg(windows)]
-impl Library {
-   fn open(path: &Path) -> Result<Self, String> {
-      use std::os::windows::ffi::OsStrExt as _;
-
-      #[link(name = "kernel32")]
-      unsafe extern "system" {
-         fn LoadLibraryW(name: *const u16) -> *mut c_void;
-      }
-
-      // canonicalize gives a `\\?\` path, which LoadLibraryW accepts.
-      let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-      // SAFETY: `name` is a NUL-terminated wide path, and the library is never
-      // unloaded.
-      let handle = unsafe { LoadLibraryW(name.as_ptr()) };
-      if handle.is_null() {
-         return Err(std::io::Error::last_os_error().to_string());
-      }
-      Ok(Self(handle))
-   }
-
-   fn symbol(&self, name: &CStr) -> Option<*mut c_void> {
-      #[link(name = "kernel32")]
-      unsafe extern "system" {
-         fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
-      }
-
-      // SAFETY: `self.0` is a loaded module and `name` is NUL-terminated.
-      let symbol = unsafe { GetProcAddress(self.0, name.as_ptr().cast()) };
-      (!symbol.is_null()).then_some(symbol)
-   }
 }

@@ -93,6 +93,7 @@ impl From<ThemeManifest> for ThemeSpec {
          picked:       params::Picked::new(),
          images:       crate::images::ImageTable::new(),
          font_faces:   Vec::new(),
+         source:       vec![String::new()],
       }
    }
 }

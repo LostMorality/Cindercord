@@ -58,6 +58,7 @@ pub struct Button {
    pub label: String,
    /// An SVG path drawn in place of the label.
    pub icon:  Option<&'static str>,
+   pub ghost: bool,
 }
 
 /// `fn(out, &Rail, index, u32, bool, window, cx) -> out`, with one more
@@ -153,6 +154,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    } {
       let _ = ORIGINAL.set(original);
       log::info!("server list: hooked the entries @ {entries:#x}");
+      crate::folder_column::install(image, ix);
+      crate::folder_toggle::install(ix);
+      crate::server_icon::install(ix);
    }
 }
 
@@ -184,6 +188,12 @@ pub fn remove(ids: &[u64]) {
       REMEASURE.store(true, Ordering::Release);
       invalidate();
    }
+}
+
+/// Has the list measure every entry again at its next render, and redraws.
+pub fn remeasure() {
+   REMEASURE.store(true, Ordering::Release);
+   invalidate();
 }
 
 pub fn invalidate() {
@@ -222,8 +232,38 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut 
          }
       }
    }
+   let _ = panic::catch_unwind(AssertUnwindSafe(|| crate::folder_toggle::apply(rail, cx)));
+   // SAFETY: the render hands its live `Context<Rail>` on the UI thread.
+   unsafe { crate::server_icon::capture(cx) };
    // SAFETY: the trampoline runs the original with Phoenix's arguments.
-   unsafe { (heights.render)(out, rail, window, cx) }
+   let out = unsafe { (heights.render)(out, rail, window, cx) };
+   if crate::folder_column::ready() {
+      let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+         crate::folder_column::wrap(out, rail, window, cx, |slot, index| {
+            draw(slot, rail, index, window, cx)
+         });
+      }));
+   }
+   out
+}
+
+/// Draws entry `index` into `slot` as the list does, with the render's own
+/// window and `cx`.
+fn draw(
+   slot: *mut RawAnyElement,
+   rail: *mut u8,
+   index: usize,
+   window: *mut c_void,
+   cx: *mut c_void,
+) -> bool {
+   let Some(original) = ORIGINAL.get() else {
+      return false;
+   };
+   // SAFETY: the list calls the drawer with its `Rail`, the window, `cx` and
+   // zero for the three small arguments between, as here inside the list's
+   // render.
+   let returned = unsafe { original(slot, rail, index, 0, 0, 0, window as usize, cx as usize) };
+   !returned.is_null()
 }
 
 extern "C" fn item(
@@ -239,10 +279,19 @@ extern "C" fn item(
    // The jump is written just before `ORIGINAL` is set, all before Discord
    // runs.
    let original = *ORIGINAL.wait();
+   let hidden = panic::catch_unwind(|| crate::folder_column::hide(rail, index))
+      .ok()
+      .flatten();
    // SAFETY: the trampoline runs the original with Phoenix's arguments.
    let returned = unsafe { original(out, rail, index, a3, a4, a5, a6, a7) };
+   drop(hidden);
    if index == HOME && !returned.is_null() {
-      let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(returned)));
+      let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+         if crate::folder_toggle::wants_home() {
+            crate::folder_toggle::listen_home(returned);
+         }
+         decorate(returned);
+      }));
    }
    returned
 }
@@ -275,10 +324,11 @@ fn decorate(sret: *mut RawAnyElement) {
    }
    drop(buttons);
    write_any(column, sret);
+   crate::health::slot_drawn(phoenix_runtime::MountSlot::ServerList);
 }
 
 /// A button as wide as a server's icon, its label small and centered on the
-/// surface the server list's own controls use.
+/// surface the server list's own controls use, or on none for a ghost.
 fn pill(button: &Button) -> Option<RawDiv> {
    let palette = sunbird_palette();
    let mut pill = h_row(0.0, false)?;
@@ -289,14 +339,27 @@ fn pill(button: &Button) -> Option<RawDiv> {
       s.set(s.at.justify_content, JUSTIFY_CENTER);
       s.set(s.at.align_items, ALIGN_CENTER);
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
-      s.solid_background(color_to_hsla(palette.bg_surface, None));
+      if button.ghost {
+         // On the pill, since a color of the label's own would hide the hover's.
+         s.hsla(s.at.text_color, color_to_hsla(palette.text_muted, None));
+      } else {
+         s.solid_background(color_to_hsla(palette.bg_surface, None));
+      }
    });
+   #[cfg(x86_desktop)]
+   if button.ghost {
+      gpui::hover_style(&mut pill, &format!("sunbird-server-list-ghost-{}", button.id), |s| {
+         s.hsla(s.at.text_color, color_to_hsla(palette.text, None));
+      });
+   }
    #[cfg(all(windows, x86_desktop))]
-   gpui::hover_background(
-      &mut pill,
-      &format!("sunbird-server-list-button-{}", button.id),
-      color_to_hsla(palette.bg_surface.mix(palette.text, 0.10), None),
-   );
+   if !button.ghost {
+      gpui::hover_background(
+         &mut pill,
+         &format!("sunbird-server-list-button-{}", button.id),
+         color_to_hsla(palette.bg_surface.mix(palette.text, 0.10), None),
+      );
+   }
    let icon = button
       .icon
       .and_then(|path| gpui::svg_any(path, gpui_px(ICON_PX), color_to_hsla(palette.text_muted, None)));
@@ -312,7 +375,9 @@ fn pill(button: &Button) -> Option<RawDiv> {
    style_div(&mut label, |s| {
       s.length(s.at.font_size, gpui_px(FONT_PX));
       s.length(s.at.line_height, gpui_px(FONT_PX + 3.0));
-      s.hsla(s.at.text_color, color_to_hsla(palette.text_muted, None));
+      if !button.ghost {
+         s.hsla(s.at.text_color, color_to_hsla(palette.text_muted, None));
+      }
       if let Some(field) = s.at.font_weight {
          // `Some(FontWeight(weight))`, laid out as `Some(f32)`.
          s.float(field, SEMIBOLD);

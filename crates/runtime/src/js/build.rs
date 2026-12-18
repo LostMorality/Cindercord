@@ -294,18 +294,19 @@ fn run(
    })?;
 
    let drain = || -> Result<(), BuildError> {
-      loop {
-         match runtime.execute_pending_job() {
-            Ok(true) => {},
-            Ok(false) => return Ok(()),
-            Err(err) => {
-               if let Some(stopped) = clock.error() {
-                  return Err(stopped);
-               }
-               log::warn!("[equicord] a build job threw: {err}");
-            },
+      context.with(|ctx| {
+         loop {
+            match ctx.drain_jobs() {
+               Ok(()) => return Ok(()),
+               Err(err) => {
+                  if let Some(stopped) = clock.error() {
+                     return Err(stopped);
+                  }
+                  log::warn!("[equicord] a build job threw: {}", thrown(&ctx, &err));
+               },
+            }
          }
-      }
+      })
    };
    let deliver = |id: u64, result: Result<(i32, String), String>| -> Result<(), BuildError> {
       clock.begin_step();
@@ -385,6 +386,15 @@ pub fn platform_fetcher() -> Fetcher {
       let text = String::from_utf8(response.body).map_err(|_| format!("{url}: not UTF-8 text"))?;
       Ok((response.status, text))
    })
+}
+
+
+/// What a failed promise job threw, as text.
+pub(super) fn thrown(ctx: &rquickjs::Ctx<'_>, err: &rquickjs::JobError) -> String {
+   err.into_value(ctx)
+      .ok()
+      .and_then(|value| value.get::<rquickjs::convert::Coerced<String>>().ok())
+      .map_or_else(|| err.to_string(), |text| text.0)
 }
 
 #[cfg(test)]

@@ -72,6 +72,7 @@ use phoenix_runtime::{
    Control,
    PluginInfo,
    PluginState,
+   ShortcutSpec,
    Surface,
    SurfaceCall,
    SurfaceError,
@@ -494,6 +495,7 @@ fn chosen_of(control: &Control) -> Option<Chosen> {
       Control::Select { chosen, .. } => Some(Chosen::Text(chosen.clone())),
       Control::Multi { chosen, .. } => Some(Chosen::List(chosen.clone())),
       Control::Number(number) => Some(Chosen::Number(*number)),
+      Control::Shortcut { keys, .. } => Some(Chosen::Text(keys.clone())),
       Control::Button | Control::Notice { .. } => None,
    }
 }
@@ -532,6 +534,9 @@ fn coerce(control: &Control, value: &Value) -> Option<Chosen> {
             .collect::<Vec<_>>();
          (ordered.len() == picked.iter().collect::<BTreeSet<_>>().len())
             .then_some(Chosen::List(ordered))
+      },
+      Control::Shortcut { .. } => {
+         ShortcutSpec::parse(value.as_str()?).map(|keys| Chosen::Text(keys.label()))
       },
       Control::Button | Control::Notice { .. } => None,
    }

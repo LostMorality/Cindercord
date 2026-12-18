@@ -54,6 +54,7 @@ use phoenix_sigs::locate::{
    clickable,
    favorite_media::{
       POSTER_ELEMENT_CAP,
+      PosterComponent,
       PosterStar,
    },
    hover_bar::HoverBar,
@@ -115,6 +116,9 @@ type ComponentFn = unsafe extern "C" fn(
    *const RcFnVtbl,
    usize,
 ) -> *mut u8;
+type StringFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
+type IdComponentFn =
+   unsafe extern "C" fn(*mut u8, *const u8, *mut gpui::RcInner, *const RcFnVtbl, usize) -> *mut u8;
 type PushFn = unsafe extern "C" fn(usize, *mut u8) -> usize;
 
 /// What the render's detour calls, from the locators.
@@ -122,7 +126,7 @@ struct Hooked {
    render:     RenderFn,
    message_id: usize,
    node_new:   NodeFn,
-   component:  ComponentFn,
+   component:  PosterComponent,
    push:       PushFn,
 }
 
@@ -230,7 +234,7 @@ fn hook(image: &'static Image<'static>, bar: &HoverBar, poster: &PosterStar) {
          render,
          message_id: bar.message_id,
          node_new: std::mem::transmute::<usize, NodeFn>(poster.node_new),
-         component: std::mem::transmute::<usize, ComponentFn>(poster.component),
+         component: poster.component,
          push: std::mem::transmute::<usize, PushFn>(poster.push),
       }
    };
@@ -384,14 +388,51 @@ unsafe fn decorate(mut bar: usize, message: u64, hooked: &Hooked) -> usize {
       // within `element`, into the bar.
       bar = unsafe {
          let fallback = (hooked.node_new)();
-         (hooked.component)(
-            element.as_mut_ptr(),
-            key.as_ptr(),
-            key.len(),
-            rc,
-            &raw const COMPONENT_VTBL,
-            fallback,
-         );
+         match hooked.component {
+            PosterComponent::Str(component) => {
+               std::mem::transmute::<usize, ComponentFn>(component)(
+                  element.as_mut_ptr(),
+                  key.as_ptr(),
+                  key.len(),
+                  rc,
+                  &raw const COMPONENT_VTBL,
+                  fallback,
+               );
+            },
+            PosterComponent::Fallback { component, tag, .. } => {
+               let Some(boxed_node) = gpui::alloc_box_usize(fallback) else {
+                  continue;
+               };
+               let mut boxed = gpui::Scratch::<POSTER_ELEMENT_CAP>::zeroed();
+               boxed
+                  .as_mut_ptr()
+                  .cast::<[u64; 2]>()
+                  .write_unaligned([tag, boxed_node as u64]);
+               std::mem::transmute::<usize, ComponentFn>(component)(
+                  element.as_mut_ptr(),
+                  key.as_ptr(),
+                  key.len(),
+                  rc,
+                  &raw const COMPONENT_VTBL,
+                  boxed.as_mut_ptr() as usize,
+               );
+            },
+            PosterComponent::Id { key: make_id, component } => {
+               let mut id = gpui::Scratch::<64>::zeroed();
+               std::mem::transmute::<usize, StringFn>(make_id)(
+                  id.as_mut_ptr(),
+                  key.as_ptr(),
+                  key.len(),
+               );
+               std::mem::transmute::<usize, IdComponentFn>(component)(
+                  element.as_mut_ptr(),
+                  id.as_ptr(),
+                  rc,
+                  &raw const COMPONENT_VTBL,
+                  fallback,
+               );
+            },
+         }
          (hooked.push)(bar, element.as_mut_ptr())
       };
    }

@@ -1572,6 +1572,7 @@ unsafe extern "C" fn press_callback(
                      title: None,
                      text:  lines.join("\n"),
                   }],
+                  frames: Vec::new(),
                });
             });
          },

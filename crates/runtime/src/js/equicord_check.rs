@@ -118,13 +118,10 @@ fn run_build(
       };
       start().catch(&ctx).map_err(|err| format!("builder: {err}"))
    })?;
-   loop {
-      match runtime.execute_pending_job() {
-         Ok(true) => {},
-         Ok(false) => break,
-         Err(err) => return Err(format!("a build job threw: {err}")),
-      }
-   }
+   context.with(|ctx| {
+      ctx.drain_jobs()
+         .map_err(|err| format!("a build job threw: {}", super::build::thrown(&ctx, &err)))
+   })?;
    if started.elapsed() > limit {
       return Err(format!("ran longer than {} s", limit.as_secs()));
    }
@@ -390,7 +387,7 @@ fn an_async_send_listener_holds_the_request_and_keeps_its_body() {
             .expect("the plugin starts");
          rquickjs::Persistent::save(&ctx, report)
       });
-      while runtime.execute_pending_job().unwrap_or(false) {}
+      context.with(|ctx| while ctx.drain_jobs().is_err() {});
       context.with(|ctx| {
          report
             .restore(&ctx)
@@ -516,7 +513,7 @@ fn two_bundles_holding_one_send_keep_its_reply_and_attachment() {
             .expect("the plugins start");
          rquickjs::Persistent::save(&ctx, report)
       });
-      while runtime.execute_pending_job().unwrap_or(false) {}
+      context.with(|ctx| while ctx.drain_jobs().is_err() {});
       context.with(|ctx| {
          report
             .restore(&ctx)
@@ -614,7 +611,7 @@ fn a_command_typed_in_a_reply_sends_its_answer_as_that_reply() {
             .expect("the plugin starts");
          rquickjs::Persistent::save(&ctx, report)
       });
-      while runtime.execute_pending_job().unwrap_or(false) {}
+      context.with(|ctx| while ctx.drain_jobs().is_err() {});
       context.with(|ctx| {
          report
             .restore(&ctx)
@@ -758,7 +755,7 @@ fn a_modal_picker_and_menu_rows_work_like_discord() {
             .expect("the plugin starts");
          rquickjs::Persistent::save(&ctx, report)
       });
-      while runtime.execute_pending_job().unwrap_or(false) {}
+      context.with(|ctx| while ctx.drain_jobs().is_err() {});
       context.with(|ctx| {
          report
             .restore(&ctx)
@@ -886,7 +883,7 @@ fn a_link_row_acts_on_the_link_right_clicked() {
             .expect("the plugin starts");
          rquickjs::Persistent::save(&ctx, report)
       });
-      while runtime.execute_pending_job().unwrap_or(false) {}
+      context.with(|ctx| while ctx.drain_jobs().is_err() {});
       context.with(|ctx| {
          report
             .restore(&ctx)

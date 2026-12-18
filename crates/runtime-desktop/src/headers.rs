@@ -62,21 +62,24 @@ type PushTextFn = unsafe extern "C" fn(*mut c_void, *const SmolStr) -> *mut c_vo
 type TypographyFn = unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void;
 /// `scale(px) -> px`.
 type ScaleFn = unsafe extern "C" fn(f32) -> f32;
+/// `skip_second() -> bool` of an inlined scale.
+type SkipFn = unsafe extern "C" fn() -> bool;
+/// `read(setting) -> f32` of an inlined scale.
+type ReadFn = unsafe extern "C" fn(*const c_void) -> f32;
 /// `line_height(node, px) -> node`.
 type LineHeightFn = unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void;
 
 /// Room for the leaf, which is 0x38 bytes on builds so far; a larger one turns
 /// the feature off.
 const LEAF_WORDS: usize = 32;
-/// The box each header icon gets, in px: the name's line height
-/// ([`header::NameStyle::height`]), so the box is the text line itself. A
-/// taller box made the row taller than the name, which the row then centred
-/// at a fractional offset (1.5 device px at 150%); GPUI snaps icons and glyphs
-/// to device pixels apart, so icons bobbed a pixel against the name as the
-/// row's fraction changed. Plugins place the shape inside it with their SVG's
-/// viewBox. Discord scales node SVG sizes by its zoom itself (the icon
-/// measured 1.5 times as large at 150%), so this stays in px where GPUI rows
-/// use rems.
+/// The box each header icon gets, in px, where the name's line height
+/// ([`header::NameStyle::height`]) is unknown. Icons get the line height
+/// itself: a taller box made the row taller than the name, which the row then
+/// centred at a fractional offset (1.5 device px at 150%), and since GPUI
+/// snaps icons and glyphs to device pixels apart, icons bobbed a pixel against
+/// the name. Plugins place the shape inside it with their SVG's viewBox.
+/// Discord scales node SVG sizes by its zoom itself (the icon measured 1.5
+/// times as large at 150%), so this stays in px where GPUI rows use rems.
 const ICON_SIZE: f32 = 22.0;
 /// One detour per header builder.
 const SITES: usize = header::MAX_HEADER_BUILDERS;
@@ -109,9 +112,50 @@ struct TextFns {
 struct NameStyle {
    typography:  TypographyFn,
    style:       u32,
-   scale:       ScaleFn,
+   scale:       Scale,
    line_height: LineHeightFn,
    height:      f32,
+}
+
+/// [`header::Scale`] with its functions typed.
+enum Scale {
+   Call(ScaleFn),
+   Inline {
+      skip_second: SkipFn,
+      read:        ReadFn,
+      first:       usize,
+      second:      usize,
+   },
+}
+
+impl Scale {
+   /// `px` at Discord's zoom, as the name's own line height gets it.
+   ///
+   /// # Safety
+   ///
+   /// The functions and settings are the ones the locator found on this
+   /// build, called where Discord's render code calls them.
+   unsafe fn apply(&self, px: f32) -> f32 {
+      // SAFETY: forwarded from the caller.
+      unsafe {
+         match *self {
+            Self::Call(scale) => scale(px),
+            Self::Inline {
+               skip_second,
+               read,
+               first,
+               second,
+            } => {
+               let scaled = px * read(first as *const c_void);
+               if skip_second() {
+                  scaled
+               } else {
+                  scaled * read(second as *const c_void)
+               }
+            },
+         }
+      }
+   }
 }
 
 /// The `SmolStr` Discord keeps node text in, built so it owns nothing: up to
@@ -358,7 +402,8 @@ fn text_fns(ix: &crate::located::LazyIndex<'_>) -> Option<TextFns> {
    let style = None::<header::NameStyle>;
    // SAFETY: decoded from Discord's own calls with these signatures: nothing;
    // a handle and a packed color; a handle and the text's address; a handle
-   // and a style index; a float; a handle and a float.
+   // and a style index; a float, or nothing and a setting's address; a handle
+   // and a float.
    unsafe {
       Some(TextFns {
          new:   std::mem::transmute::<usize, NodeNewFn>(text.new),
@@ -368,7 +413,24 @@ fn text_fns(ix: &crate::located::LazyIndex<'_>) -> Option<TextFns> {
             NameStyle {
                typography:  std::mem::transmute::<usize, TypographyFn>(style.typography),
                style:       style.style,
-               scale:       std::mem::transmute::<usize, ScaleFn>(style.scale),
+               scale:       match style.scale {
+                  header::Scale::Call(scale) => {
+                     Scale::Call(std::mem::transmute::<usize, ScaleFn>(scale))
+                  },
+                  header::Scale::Inline {
+                     skip_second,
+                     read,
+                     first,
+                     second,
+                  } => {
+                     Scale::Inline {
+                        skip_second: std::mem::transmute::<usize, SkipFn>(skip_second),
+                        read: std::mem::transmute::<usize, ReadFn>(read),
+                        first,
+                        second,
+                     }
+                  },
+               },
                line_height: std::mem::transmute::<usize, LineHeightFn>(style.line_height),
                height:      style.height,
             }
@@ -581,7 +643,7 @@ fn append_text(
       {
          piece = (name.typography)(piece, name.style);
          if !piece.is_null() {
-            piece = (name.line_height)(piece, (name.scale)(name.height));
+            piece = (name.line_height)(piece, name.scale.apply(name.height));
          }
       }
       if !piece.is_null()
@@ -619,13 +681,23 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
    let Ok(drawn) = std::panic::catch_unwind(|| drawn(symbols, SITE, frame)) else {
       return node;
    };
-   let icon_size = symbols
-      .nodes
+   append_drawn(
+      &symbols.nodes,
+      node,
+      drawn,
+      header_icon_size(&symbols.nodes),
+      true,
+   )
+}
+
+/// The box header icons get: the name's line height, or [`ICON_SIZE`] where
+/// that is unknown.
+fn header_icon_size(nodes: &Nodes) -> f32 {
+   nodes
       .text
       .as_ref()
       .and_then(|fns| fns.style.as_ref())
-      .map_or(ICON_SIZE, |style| style.height);
-   append_drawn(&symbols.nodes, node, drawn, icon_size, true)
+      .map_or(ICON_SIZE, |style| style.height)
 }
 
 /// Appends `drawn` to `node` as the member list's name builder hook does, its
@@ -645,9 +717,10 @@ pub fn append_to_node(
 /// Appends the decorations' icons to `node` in `icon_size` px boxes, or their
 /// text where they drew none, and returns the node's handle. With
 /// `pad_icons`, icons also get a space after them, before text or whatever
-/// follows: the header's name carries the gap before the next thing in the
-/// row (the guild tag), so icons placed after the name would otherwise touch
-/// it. Member rows space their children themselves.
+/// follows, and the last item does too: the header's name carries the gap
+/// before the next thing in the row (the guild or APP tag), so what is placed
+/// after the name would otherwise touch it. Member rows space their children
+/// themselves.
 fn append_drawn(
    nodes: &Nodes,
    mut node: *mut c_void,
@@ -661,6 +734,11 @@ fn append_drawn(
    let mut after_icons = false;
    let mut first = true;
    for item in drawn {
+      // A tint-only decoration draws nothing here, so it must not change the
+      // spacing around the items that do.
+      if item.icons.is_empty() && item.text.is_empty() {
+         continue;
+      }
       if let Some(fns) = &nodes.text
          && (first || after_text)
          && (!item.icons.is_empty() || item.text.is_empty())
@@ -704,7 +782,7 @@ fn append_drawn(
       }
    }
    if pad_icons
-      && after_icons
+      && (after_icons || after_text)
       && let Some(fns) = &nodes.text
    {
       node = append_text(node, nodes.child_node, fns, " ", None);
@@ -729,7 +807,6 @@ pub mod arm64 {
 
    use super::{
       ChildNodeFn,
-      ICON_SIZE,
       LEAF_WORDS,
       Nodes,
       PushSvgFn,
@@ -739,6 +816,8 @@ pub mod arm64 {
       active,
       append_drawn,
       append_icons,
+      append_text,
+      header_icon_size,
       icons_for_message,
       name_tint,
    };
@@ -781,6 +860,13 @@ pub mod arm64 {
    }
 
    static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
+   static CHILD_NODE_ADDR: std::sync::atomic::AtomicUsize =
+      std::sync::atomic::AtomicUsize::new(0);
+
+   /// The `child_node` function this module hooked, or `0` if not installed.
+   pub fn child_node_addr() -> usize {
+      CHILD_NODE_ADDR.load(std::sync::atomic::Ordering::Acquire)
+   }
 
    std::thread_local! {
       static LAST_NAME_NODE: Cell<usize> = const { Cell::new(0) };
@@ -863,6 +949,7 @@ pub mod arm64 {
          }
       };
       let _ = SYMBOLS.set(symbols);
+      CHILD_NODE_ADDR.store(header.child_node, std::sync::atomic::Ordering::Release);
       log::info!(
          "desktop headers: hooked name @ {:#x} and child_node @ {:#x}",
          name_producer,
@@ -938,6 +1025,7 @@ pub mod arm64 {
       let Some(symbols) = SYMBOLS.get() else {
          return node;
       };
+      let node = crate::composer::buttons::arm64_before_child_node(node, child);
       // SAFETY: forwards `child_node`'s own arguments.
       let node = unsafe { (symbols.nodes.child_node)(node, child) };
       let last = LAST_NAME_NODE.get();
@@ -952,14 +1040,23 @@ pub mod arm64 {
       let Ok(icons) = std::panic::catch_unwind(|| icons_for_message(message_id)) else {
          return node;
       };
-      append_icons(
+      let drew = !icons.is_empty();
+      let node = append_icons(
          node,
          symbols.nodes.svg_new,
          symbols.nodes.push_svg,
          symbols.nodes.svg_color,
-         ICON_SIZE,
+         header_icon_size(&symbols.nodes),
          icons,
-      )
+      );
+      // The same space after the icons as `name_detour` leaves before the
+      // guild tag.
+      match &symbols.nodes.text {
+         Some(fns) if drew && !node.is_null() => {
+            append_text(node, symbols.nodes.child_node, fns, " ", None)
+         },
+         _ => node,
+      }
    }
 }
 

@@ -64,6 +64,7 @@ use crate::{
       RcFnVtbl,
       Scratch,
       SharedString,
+      VecPusher,
    },
 };
 
@@ -91,7 +92,8 @@ type BuildMenuFn = unsafe extern "C" fn(
 /// The menu builders that take one id: `fn(sret, id, ..) -> Vec<MenuItem>`'s
 /// own conversion. Eight arguments covers every one of them (the person menu
 /// reads seven), and a detour that forwards fewer than its target reads hands
-/// Discord stack garbage.
+/// Discord stack garbage. On arm64 the sret thunks forward `x0` to `x6`, and
+/// the person menu reads `x0` to `x5` on 100825.
 type BuildTargetFn = unsafe extern "C" fn(
    sret: *mut c_void,
    id: u64,
@@ -117,7 +119,6 @@ type MenuRowsFn = unsafe extern "C" fn(
 
 /// [`ItemMenu`]'s string type, `smol_str`'s 24 bytes.
 type Text = [u64; 3];
-type ItemPushFn = unsafe extern "C" fn(*mut RawMenuVec, *mut RawMenuItem);
 type ItemNewFn =
    unsafe extern "C" fn(*mut RawMenuItem, *const u8, usize, *const Text) -> *mut RawMenuItem;
 type TextFn = unsafe extern "C" fn(*mut Text, *const u8, usize) -> *mut Text;
@@ -138,7 +139,6 @@ type WithIdFn =
    unsafe extern "C" fn(*mut RawMenuItem, *mut RawMenuItem, *const u8, usize) -> *mut RawMenuItem;
 type WithIconFn = unsafe extern "C" fn(*mut RawMenuItem, *mut RawMenuItem, u16) -> *mut RawMenuItem;
 type WithColorFn = unsafe extern "C" fn(*mut RawMenuItem, *mut RawMenuItem, u8) -> *mut RawMenuItem;
-type VecPushFn = unsafe extern "C" fn(*mut RawMenuVec, *mut RawMenuItem);
 
 struct MenuSymbols {
    /// x86's [`BuildMenuFn`]; arm64 keeps its own in `arm64::ORIG`.
@@ -152,7 +152,7 @@ struct MenuSymbols {
    /// `None` on a build where it does not decode, where danger items keep the
    /// default color.
    with_color:        Option<WithColorFn>,
-   vec_push:          VecPushFn,
+   vec_push:          VecPusher,
    /// `MenuItem::Separator`'s tag, `None` when arm64's push doesn't decode.
    separator_tag:     Option<u64>,
    layout:            MenuLayout,
@@ -170,16 +170,13 @@ static MENU_SYMS: OnceLock<MenuSymbols> = OnceLock::new();
 
 /// Each detour's own original, stored right after the hook that made it: a
 /// detour without one has nowhere to send the call.
-static ROWS_ORIG: [OnceLock<MenuRowsFn>; 3] =
-   [OnceLock::new(), OnceLock::new(), OnceLock::new()];
-static TARGET_ORIG: [OnceLock<BuildTargetFn>; 3] =
-   [OnceLock::new(), OnceLock::new(), OnceLock::new()];
-static TARGET_ROWS_SLOT: [OnceLock<usize>; 3] =
-   [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+static ROWS_ORIG: [OnceLock<MenuRowsFn>; 4] = [const { OnceLock::new() }; 4];
+static TARGET_ORIG: [OnceLock<BuildTargetFn>; 4] = [const { OnceLock::new() }; 4];
+static TARGET_ROWS_SLOT: [OnceLock<usize>; 4] = [const { OnceLock::new() }; 4];
 /// Which argument after the return slot each builder takes its id in.
-static TARGET_ID_ARG: [OnceLock<usize>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+static TARGET_ID_ARG: [OnceLock<usize>; 4] = [const { OnceLock::new() }; 4];
 /// The item type each rows step walks, when it isn't the message menu's.
-static ROWS_ITEMS: [OnceLock<ItemMenu>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+static ROWS_ITEMS: [OnceLock<ItemMenu>; 4] = [const { OnceLock::new() }; 4];
 static SELECT_ORIG: OnceLock<(ItemSelectFn, u64)> = OnceLock::new();
 /// The id prefix of the rows [`append_item_rows`] adds, short enough that
 /// `smol_str` keeps the whole id inline.
@@ -206,7 +203,7 @@ pub fn supports(target: MenuTarget) -> bool {
    match target {
       MenuTarget::Message => MENU_SYMS.get().is_some(),
       MenuTarget::User => TARGET_ORIG[0].get().is_some(),
-      MenuTarget::Channel => TARGET_ORIG[1].get().is_some(),
+      MenuTarget::Channel => TARGET_ORIG[1].get().is_some() || TARGET_ORIG[3].get().is_some(),
       MenuTarget::Guild => TARGET_ORIG[2].get().is_some(),
    }
 }
@@ -745,7 +742,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          with_color:        menu
             .with_color
             .map(|func| std::mem::transmute::<usize, WithColorFn>(func)),
-         vec_push:          std::mem::transmute::<usize, VecPushFn>(menu.vec_push),
+         vec_push:          VecPusher::new(menu.vec_push),
          separator_tag:     Some(layout::MENU_ITEM_SEPARATOR_TAG),
          layout:            menu.layout,
          id_offset:         None,
@@ -1145,6 +1142,7 @@ fn target_opened(kind: usize, id: u64, options: u64) -> crate::menus::Opened {
 
 /// Hooks the menus on a person, a channel and a server, which need the
 /// message menu's item constructors, so this runs after them.
+#[expect(clippy::too_many_lines, reason = "one pass over every target menu and its hooks")]
 fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let menus = match crate::located::TARGET_MENUS.get(ix) {
       Ok(menus) => menus,
@@ -1163,6 +1161,7 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       ("person", &menus.user),
       ("channel", &menus.channel),
       ("server", &menus.guild),
+      ("group dm", &menus.group_dm),
    ]
    .map(|(what, menu)| {
       menu
@@ -1182,6 +1181,7 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       rows_detour::<0> as *const () as usize,
       rows_detour::<1> as *const () as usize,
       rows_detour::<2> as *const () as usize,
+      rows_detour::<3> as *const () as usize,
    ];
    let mut hooked_rows = Vec::with_capacity(unique.len());
    let items_of = |step: usize| {
@@ -1193,15 +1193,19 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
    };
    for (slot, &step) in unique.iter().enumerate() {
       if let Some(items) = items_of(step) {
+         let (Ok(new), Ok(text)) = (crate::sret_wrap(items.new), crate::sret_wrap(items.text))
+         else {
+            continue;
+         };
          if !hook_select(image, &items) {
             continue;
          }
-         let _ = ROWS_ITEMS[slot].set(items);
+         let _ = ROWS_ITEMS[slot].set(ItemMenu { new, text, ..items });
       }
       // SAFETY: runs from `prepare` before Discord threads execute; the detour
       // matches the step's sret ABI and forwards every argument.
       if let Some(rows) = unsafe {
-         crate::hook::<MenuRowsFn>(
+         crate::hook_sret::<MenuRowsFn>(
             image,
             step,
             row_detours[slot],
@@ -1216,6 +1220,7 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       target_detour::<0> as *const () as usize,
       target_detour::<1> as *const () as usize,
       target_detour::<2> as *const () as usize,
+      target_detour::<3> as *const () as usize,
    ];
    for (kind_idx, menu) in menus.into_iter().enumerate() {
       let Some((what, menu)) = menu else {
@@ -1228,7 +1233,7 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       // first argument after the return slot, which `menu::target_menus`
       // checked, and the detour forwards all eight.
       if let Some(build_fn) = unsafe {
-         crate::hook::<BuildTargetFn>(
+         crate::hook_sret::<BuildTargetFn>(
             image,
             menu.build,
             builder_detours[kind_idx],
@@ -1266,7 +1271,7 @@ fn hook_select(image: &Image<'static>, items: &ItemMenu) -> bool {
    // SAFETY: runs from `prepare` before Discord threads execute; the detour
    // forwards every argument the handler reads.
    let Some(select) = (unsafe {
-      crate::hook::<ItemSelectFn>(
+      crate::hook_sret::<ItemSelectFn>(
          image,
          items.select,
          select_detour as *const () as usize,
@@ -1299,7 +1304,7 @@ unsafe extern "C" fn target_detour<const KIND: usize>(
    };
    let target = match KIND {
       0 => Target::User(id),
-      1 => Target::Channel(id),
+      1 | 3 => Target::Channel(id),
       _ => Target::Guild(id),
    };
    let opened = crate::menus::wanted()
@@ -1494,6 +1499,37 @@ fn shown(action: u64, target: Target, ask: impl FnOnce() -> Option<bool>) -> boo
    answer
 }
 
+/// Whether `action`, a row or a submenu row, shows on `target`'s menu.
+fn is_action_visible(action: &ActionMeta, target: Target) -> bool {
+   if !action.has_visible {
+      return true;
+   }
+   let kind = target.kind();
+   match (action.owner, target) {
+      (Owner::Wasm { action: id, .. }, Target::Message { id: message, channel }) => {
+         shown(action.id, target, || {
+            phoenix_runtime::wasm_action_asked(id, &message_json(message, channel))
+         })
+      },
+      (Owner::Wasm { action: id, .. }, _) => {
+         shown(action.id, target, || {
+            phoenix_runtime::wasm_menu_asked(id, kind, target.id())
+         })
+      },
+      (Owner::Tab(_), _) => true,
+      (Owner::Js, Target::Message { id, channel }) => shown(action.id, target, || {
+         phoenix_runtime::try_engine().map(|engine| {
+            crate::js::ui::check_action_visible(&engine, action.id, id, channel)
+         })
+      }),
+      (Owner::Js, _) => shown(action.id, target, || {
+         phoenix_runtime::try_engine().map(|engine| {
+            crate::js::ui::check_menu_visible(&engine, action.id, kind, target.id())
+         })
+      }),
+   }
+}
+
 /// The actions registered for `target`'s menu, and the top-level ones it
 /// shows.
 fn menu_actions(target: Target) -> (Vec<ActionMeta>, Vec<ActionMeta>) {
@@ -1515,34 +1551,7 @@ fn menu_actions(target: Target) -> (Vec<ActionMeta>, Vec<ActionMeta>) {
    let visible = actions
       .iter()
       .filter(|action| action.parent.is_none())
-      .filter(|action| {
-         if !action.has_visible {
-            return true;
-         }
-         match (action.owner, target) {
-            (Owner::Wasm { action: id, .. }, Target::Message { id: message, channel }) => {
-               shown(action.id, target, || {
-                  phoenix_runtime::wasm_action_asked(id, &message_json(message, channel))
-               })
-            },
-            (Owner::Wasm { action: id, .. }, _) => {
-               shown(action.id, target, || {
-                  phoenix_runtime::wasm_menu_asked(id, kind, target.id())
-               })
-            },
-            (Owner::Tab(_), _) => true,
-            (Owner::Js, Target::Message { id, channel }) => shown(action.id, target, || {
-               phoenix_runtime::try_engine().map(|engine| {
-                  crate::js::ui::check_action_visible(&engine, action.id, id, channel)
-               })
-            }),
-            (Owner::Js, _) => shown(action.id, target, || {
-               phoenix_runtime::try_engine().map(|engine| {
-                  crate::js::ui::check_menu_visible(&engine, action.id, kind, target.id())
-               })
-            }),
-         }
-      })
+      .filter(|action| is_action_visible(action, target))
       .cloned()
       .collect();
    (actions, visible)
@@ -1561,7 +1570,7 @@ fn append_plugin_actions(syms: &MenuSymbols, vec: *mut RawMenuVec, target: Targe
       let mut sep = RawMenuItem::zeroed();
       sep.put(0, tag);
       // SAFETY: `vec_push` copies one `MenuItem`, which fits `sep`.
-      unsafe { (syms.vec_push)(vec, &raw mut sep) };
+      unsafe { syms.vec_push.push(vec.cast(), sep.as_mut_ptr()) };
    }
 
    for action in &visible {
@@ -1572,25 +1581,25 @@ fn append_plugin_actions(syms: &MenuSymbols, vec: *mut RawMenuVec, target: Targe
       if children.peek().is_none() {
          if let Some(mut item) = action_item(syms, action, target) {
             // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
-            unsafe { (syms.vec_push)(vec, &raw mut item) };
+            unsafe { syms.vec_push.push(vec.cast(), item.as_mut_ptr()) };
          }
       } else if let Some(mut item) = syms
          .submenu
          .and_then(|submenu| submenu_item(syms, &submenu, action, target))
       {
          // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
-         unsafe { (syms.vec_push)(vec, &raw mut item) };
+         unsafe { syms.vec_push.push(vec.cast(), item.as_mut_ptr()) };
       } else {
          // Without one of Discord's submenus to copy, the children go flat.
          let mut inline: Vec<ActionMeta> = children.cloned().collect();
-         relabel(&mut inline, PendingSubmenu {
+         submenu_rows(&mut inline, PendingSubmenu {
             parent: action.id,
             target,
          });
          for child in &inline {
             if let Some(mut item) = action_item(syms, child, target) {
                // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
-               unsafe { (syms.vec_push)(vec, &raw mut item) };
+               unsafe { syms.vec_push.push(vec.cast(), item.as_mut_ptr()) };
             }
          }
       }
@@ -1605,7 +1614,7 @@ fn append_item_rows(layout: &ItemMenu, vec: *mut RawMenuVec, target: Target) {
    // SAFETY: `sigs` found each as the function of this shape.
    let (push, new, text) = unsafe {
       (
-         std::mem::transmute::<usize, ItemPushFn>(layout.push),
+         VecPusher::new(layout.push),
          std::mem::transmute::<usize, ItemNewFn>(layout.new),
          std::mem::transmute::<usize, TextFn>(layout.text),
       )
@@ -1620,7 +1629,7 @@ fn append_item_rows(layout: &ItemMenu, vec: *mut RawMenuVec, target: Target) {
       if children.is_empty() {
          rows.push(action.clone());
       } else {
-         relabel(&mut children, PendingSubmenu {
+         submenu_rows(&mut children, PendingSubmenu {
             parent: action.id,
             target,
          });
@@ -1642,7 +1651,7 @@ fn append_item_rows(layout: &ItemMenu, vec: *mut RawMenuVec, target: Target) {
       unsafe {
          text(&raw mut label, action.label.as_ptr(), action.label.len());
          new(&raw mut item, id.as_ptr(), id.len(), &raw const label);
-         push(vec, &raw mut item);
+         push.push(vec.cast(), item.as_mut_ptr());
       }
    }
 }
@@ -1823,7 +1832,7 @@ fn append_surface_rows(syms: &MenuSymbols, vec: *mut RawMenuVec, opened: &crate:
       let mut sep = RawMenuItem::zeroed();
       sep.put(0, tag);
       // SAFETY: `vec_push` copies one `MenuItem`, which fits `sep`.
-      unsafe { (syms.vec_push)(vec, &raw mut sep) };
+      unsafe { syms.vec_push.push(vec.cast(), sep.as_mut_ptr()) };
    }
    for row in &appended {
       push_surface_row(syms, vec, row);
@@ -1858,14 +1867,14 @@ fn push_surface_row(syms: &MenuSymbols, vec: *mut RawMenuVec, row: &crate::menus
          };
          if let Some(mut item) = token_item(syms, &flat) {
             // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
-            unsafe { (syms.vec_push)(vec, &raw mut item) };
+            unsafe { syms.vec_push.push(vec.cast(), item.as_mut_ptr()) };
          }
       }
       None
    };
    if let Some(mut item) = item {
       // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
-      unsafe { (syms.vec_push)(vec, &raw mut item) };
+      unsafe { syms.vec_push.push(vec.cast(), item.as_mut_ptr()) };
    }
 }
 
@@ -2086,7 +2095,7 @@ unsafe extern "C" fn build_surface_submenu(
          if let Some(mut item) = token_item(syms, &row) {
             // SAFETY: `out` is the empty `Vec<MenuItem>` written above, grown
             // by Discord's own push.
-            unsafe { (syms.vec_push)(out, &raw mut item) };
+            unsafe { syms.vec_push.push(out.cast(), item.as_mut_ptr()) };
          }
       }
    });
@@ -2155,6 +2164,13 @@ fn submenu_item(
 /// of the thing the menu is on.
 static LABELS: LazyLock<Mutex<MenuCache<Vec<ChoiceSpec>>>> =
    LazyLock::new(|| Mutex::new(MenuCache::new()));
+
+/// A submenu's rows as they show: relabeled, then without those whose
+/// `visible` says no, so a relabel answer still lines up with every row.
+fn submenu_rows(children: &mut Vec<ActionMeta>, pending: PendingSubmenu) {
+   relabel(children, pending);
+   children.retain(|child| is_action_visible(child, pending.target));
+}
 
 /// Gives `children` the labels the plugin would write for the thing this menu
 /// is on, so a row can read "Unfavorite" rather than "Favorite".
@@ -2266,12 +2282,12 @@ unsafe extern "C" fn build_submenu(out: *mut RawMenuVec, data: *const u64) -> *m
                .collect()
          },
       );
-      relabel(&mut children, pending);
+      submenu_rows(&mut children, pending);
       for child in &children {
          if let Some(mut item) = action_item(syms, child, pending.target) {
             // SAFETY: `out` is the empty `Vec<MenuItem>` written above, grown
             // by Discord's own push.
-            unsafe { (syms.vec_push)(out, &raw mut item) };
+            unsafe { syms.vec_push.push(out.cast(), item.as_mut_ptr()) };
          }
       }
    });
@@ -2305,6 +2321,7 @@ mod arm64 {
       MenuSymbols,
       RawMenuVec,
       Target,
+      VecPusher,
       active,
       append_plugin_actions,
    };
@@ -2378,7 +2395,7 @@ mod arm64 {
                .with_color
                .and_then(sret_caller)
                .map(|func| std::mem::transmute::<usize, super::WithColorFn>(func)),
-            vec_push:          std::mem::transmute::<usize, super::VecPushFn>(menu.vec_push),
+            vec_push:          VecPusher::new(menu.vec_push),
             separator_tag:     menu.separator_tag,
             layout:            menu.layout,
             id_offset:         None,
@@ -2389,6 +2406,7 @@ mod arm64 {
       let _ = MENU_SYMS.set(syms);
       let _ = IDS.set((menu.message_id_offset, menu.channel_id_offset, menu.message));
       log::info!("desktop context menu: hooked MessageContextMenu {menu:x?}");
+      super::install_target_menus(image, ix);
    }
 
    unsafe extern "C" fn detour(

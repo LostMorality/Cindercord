@@ -125,6 +125,8 @@ const fn text(key: u32, text: String, style: TextStyle) -> PageNode {
 fn button(label: &str, primary: bool, on_press: impl Fn() + Send + Sync + 'static) -> ModalButton {
    ModalButton {
       label: label.to_owned(),
+      icon: None,
+      size: None,
       danger: false,
       primary,
       on_press: Arc::new(on_press),
@@ -250,6 +252,7 @@ fn spec(page: u64, tree: u64, items: &[MediaItem], index: usize) -> PageModalSpe
          },
          ModalSection::Footer(footer),
       ],
+      frames:   Vec::new(),
    }
 }
 

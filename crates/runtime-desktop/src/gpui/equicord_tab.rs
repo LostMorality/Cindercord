@@ -714,13 +714,14 @@ fn push_build_icons(b: &Builder, mut controls: RawDiv, info: &PluginInfo, switch
    } else {
       (GEAR_SVG, "\u{2699}", "Plugin settings")
    };
-   if let Some(icon) = b.icon_button(
+   if let Some(mut icon) = b.icon_button(
+      &format!("equicord-plugin-icon-{}", info.name),
       svg,
       fallback,
-      (&format!("equicord-plugin-icon-{}", info.name), label),
+      label,
       Action::OpenPlugin(info.name.clone()),
    ) {
-      controls = b.push_div(controls, icon);
+      b.push_any(&mut controls, &mut icon);
    }
    if info.state.supported() {
       controls = b.push_div(
