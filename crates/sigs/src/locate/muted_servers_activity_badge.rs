@@ -10,7 +10,9 @@
 //! to the same normalizer.
 //!
 //! The selector opens with the guild's mute test, the one both server menus
-//! (the loaders of `UNMUTE_SERVER`) call too:
+//! (the loaders of `UNMUTE_SERVER`) call too. From 2.0.101321 one menu calls
+//! it through a helper of its own, which reads the mute's end time after it,
+//! so a menu's calls count with those of the helpers only it calls:
 //!
 //! ```text
 //! call  is_guild_muted(settings, guild)
@@ -150,8 +152,9 @@ fn normalizers(ix: &Index<'_>) -> Found<HashSet<usize>> {
    Ok(found)
 }
 
-/// The functions at least [`MENUS`] of the [`UNMUTE`] loaders call, among
-/// them the guild mute test.
+/// The functions at least [`MENUS`] of the [`UNMUTE`] loaders call, directly
+/// or through a helper no other function calls, among them the guild mute
+/// test.
 fn mute_tests(ix: &Index<'_>) -> Found<HashSet<usize>> {
    let mut menus = ix
       .literal(UNMUTE)
@@ -169,7 +172,17 @@ fn mute_tests(ix: &Index<'_>) -> Found<HashSet<usize>> {
    }
    let mut counts = HashMap::<usize, usize>::new();
    for menu in menus {
-      let mut callees = ix.func(menu)?.calls();
+      let direct = ix.func(menu)?.calls();
+      let mut callees = direct.clone();
+      for &helper in &direct {
+         let only_menu = ix.function(helper).is_some_and(|func| func.start == helper)
+            && ix.call_sites(helper).iter().all(|&site| {
+               ix.function(site).is_some_and(|caller| caller.start == menu)
+            });
+         if only_menu && let Ok(helper) = ix.func(helper) {
+            callees.extend(helper.calls());
+         }
+      }
       callees.sort_unstable();
       callees.dedup();
       for callee in callees {
