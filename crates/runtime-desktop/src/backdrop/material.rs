@@ -76,6 +76,7 @@ pub fn active() -> bool {
 /// Whether this Windows has system backdrop materials (Windows 11 22H2,
 /// build 22621, or later).
 #[must_use]
+#[cfg_attr(not(windows), expect(clippy::missing_const_for_fn, reason = "Windows asks the system for backdrop support"))]
 pub fn supported() -> bool {
    imp::supported()
 }
