@@ -351,8 +351,9 @@ pub fn stream_codecs(video: &str, fallback: &str, audio: &str, force: bool) -> S
 }
 
 names! {
-   /// Wave 2 host surface areas for `surfaces::call` and `surfaces::listen` (grant
-   /// `surfaces`). Arguments, answers and payloads are JSON; `presence` and `plugin-store`
+   /// Host surface areas for `surfaces::call` and `surfaces::listen`.
+   ///
+   /// Grant `surfaces`. Arguments, answers and payloads are JSON; `presence` and `plugin-store`
    /// also need the `hooks` permission. An area or operation a host has not hooked answers
    /// `not-found-in-this-build`.
    Surface {
