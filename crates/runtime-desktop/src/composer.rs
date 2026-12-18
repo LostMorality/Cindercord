@@ -23,6 +23,17 @@ use phoenix_sigs::locate::{
 pub mod input;
 #[cfg(x86_desktop)]
 pub mod draft;
+/// The draft hooks are x86-64 only; elsewhere nothing is refocused.
+#[cfg(not(x86_desktop))]
+pub mod draft {
+   /// Refocuses nothing off x86-64.
+   ///
+   /// # Safety
+   /// Always safe; kept `unsafe` to match the x86-64 signature.
+   pub const unsafe fn refocus(_window: *const std::ffi::c_void, _channel: u64) -> bool {
+      false
+   }
+}
 pub mod popup;
 pub mod surface;
 
