@@ -60,6 +60,7 @@
 !crates/themes/tests/
 !crates/themes/tests/*.rs
 !crates/themes/tests/fixtures/
+!crates/themes/tests/fixtures/*.css
 !crates/themes/tests/fixtures/mobile/
 !crates/themes/tests/fixtures/mobile/*
 !crates/ui-mobile/src/props.in
@@ -106,6 +107,8 @@
 !plugins/*/src/**/*.png
 !plugins/*/src/**/*.rs
 !plugins/*/src/**/*.ts
+!plugins/*/src/**/*.txt
+!plugins/*/LICENSE*
 !plugins/tsconfig.json
 
 !scripts/
