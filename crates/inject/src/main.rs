@@ -34,6 +34,7 @@
 #[cfg(windows)] mod http;
 #[cfg(any(windows, test))] mod loaders;
 #[cfg(windows)] mod manifest;
+#[cfg(windows)] mod setup;
 #[cfg(windows)] mod shortcuts;
 #[cfg(any(windows, test))] mod version_info;
 
@@ -72,6 +73,11 @@ mod windows {
       },
       process::Command,
       ptr,
+      sync::atomic::{
+         AtomicBool,
+         AtomicU64,
+         Ordering,
+      },
       thread,
       time::Duration,
    };
@@ -199,6 +205,7 @@ mod windows {
    #[link(name = "user32")]
    unsafe extern "system" {
       fn MessageBoxW(window: Handle, text: *const u16, caption: *const u16, kind: u32) -> i32;
+      fn SendMessageW(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
    }
 
    /// Where `latest.json` and the release assets are, side by side.
@@ -903,6 +910,9 @@ mod windows {
       {
          no_runtime = true;
       }
+      if !get_phoenix(&local, &home, &app)? {
+         return Ok(());
+      }
       let exe = phoenix_exe(&app)?;
       let explicit = args.next_if(|arg| is_dll(arg));
       while args
@@ -996,6 +1006,258 @@ mod windows {
          "Discord Phoenix is not installed in {}. Install it first, then open Cindercord again.",
          app.display()
       );
+   }
+
+   /// On a PC without Discord Phoenix, offers to download the build the
+   /// release pins and installs it in `app`, the official installer's folder.
+   /// False when the user says no or cancels.
+   fn get_phoenix(local: &Path, home: &Path, app: &Path) -> misstep::Result<bool> {
+      if *app != default_app(local)
+         || crate::discord::phoenix(app).is_some()
+         || crate::discord::client(app).is_some()
+      {
+         return Ok(true);
+      }
+      let site = site()?;
+      let pins = crate::http::text(&format!("{site}/discord.json"), Duration::from_secs(20))
+         .context(
+            "Cindercord couldn't check which Discord to download. Check your internet connection, \
+             then open Cindercord again.",
+         )?
+         .context("Cindercord has no release yet, so it can't download Discord Phoenix.")?;
+      let distro = crate::setup::pinned(&pins, PLATFORM, &site)
+         .context("Cindercord's release lists no Discord Phoenix it can download.")?;
+      if !ask(&format!(
+         "Cindercord runs on Discord Phoenix, Discord's new desktop app, and it isn't on this PC \
+          yet.\n\nDownload it from Discord now? It's about {} MB. Your normal Discord app stays \
+          as it is.",
+         distro.size.div_ceil(1 << 20)
+      )) {
+         return Ok(false);
+      }
+      let fetched = with_progress(
+         "Getting Discord Phoenix ready",
+         &|step: &dyn Fn(crate::setup::Step) -> misstep::Result<()>| {
+            crate::setup::fetch(&distro, home, step).map(|_| ())
+         },
+      );
+      match fetched {
+         Progress::Done(result) => {
+            result.context(
+               "Cindercord couldn't download Discord Phoenix. Check your internet connection, \
+                then open Cindercord again.",
+            )?;
+         },
+         Progress::Canceled => return Ok(false),
+      }
+      crate::discord::apply(home, app)
+         .context("Cindercord downloaded Discord Phoenix but couldn't install it.")?;
+      Ok(true)
+   }
+
+   /// How a [`with_progress`] job ended.
+   enum Progress {
+      Done(misstep::Result<()>),
+      Canceled,
+   }
+
+   /// A job that reports its steps, run by [`with_progress`].
+   type ProgressJob<'a> =
+      dyn Fn(&dyn Fn(crate::setup::Step) -> misstep::Result<()>) -> misstep::Result<()> + Sync + 'a;
+
+   /// What the progress dialog shows, shared with the job's thread.
+   struct ProgressState {
+      done:     AtomicU64,
+      total:    AtomicU64,
+      /// 0 downloading, 1 checking, 2 unpacking.
+      phase:    AtomicU64,
+      /// The phase the bar was last set up for.
+      shown:    AtomicU64,
+      finished: AtomicBool,
+      cancel:   AtomicBool,
+   }
+
+   const TDN_TIMER: u32 = 4;
+   const TDN_BUTTON_CLICKED: u32 = 2;
+   const TDM_CLICK_BUTTON: u32 = 0x466;
+   const TDM_SET_PROGRESS_BAR_POS: u32 = 0x46A;
+   const TDM_SET_PROGRESS_BAR_MARQUEE: u32 = 0x46B;
+   const TDM_SET_MARQUEE_PROGRESS_BAR: u32 = 0x467;
+   const TDM_UPDATE_ELEMENT_TEXT: u32 = 0x472;
+   const ID_CANCEL: usize = 2;
+
+   /// Feeds the progress dialog from its [`ProgressState`] and turns Cancel
+   /// into a request the job sees at its next step.
+   unsafe extern "system" fn on_event(
+      window: Handle,
+      message: u32,
+      _: usize,
+      _: isize,
+      data: isize,
+   ) -> i32 {
+      // SAFETY: `data` is the `ProgressState` that outlives the dialog.
+      let state = unsafe { &*(data as *const ProgressState) };
+      match message {
+         TDN_BUTTON_CLICKED if !state.finished.load(Ordering::Acquire) => {
+            // Keeps the dialog until the job has stopped and cleaned up.
+            state.cancel.store(true, Ordering::Release);
+            let text = wide("Canceling...");
+            // SAFETY: a live dialog and a NUL-terminated string.
+            unsafe { SendMessageW(window, TDM_UPDATE_ELEMENT_TEXT, 0, text.as_ptr() as isize) };
+            1
+         },
+         TDN_TIMER => {
+            if state.finished.load(Ordering::Acquire) {
+               // SAFETY: a live dialog.
+               unsafe { SendMessageW(window, TDM_CLICK_BUTTON, ID_CANCEL, 0) };
+               return 0;
+            }
+            if state.cancel.load(Ordering::Acquire) {
+               return 0;
+            }
+            let (done, total) = (
+               state.done.load(Ordering::Relaxed),
+               state.total.load(Ordering::Relaxed).max(1),
+            );
+            let mb = |bytes: u64| bytes.div_ceil(1 << 20);
+            let (text, percent) = match state.phase.load(Ordering::Relaxed) {
+               0 => {
+                  (
+                     format!("Downloading: {} of {} MB", mb(done), mb(total)),
+                     Some(usize::try_from(done.min(total) * 100 / total).unwrap_or(100)),
+                  )
+               },
+               1 => ("Checking the download...".to_owned(), None),
+               _ => ("Unpacking...".to_owned(), None),
+            };
+            let text = wide(text);
+            // SAFETY: a live dialog and a NUL-terminated string.
+            unsafe {
+               SendMessageW(window, TDM_UPDATE_ELEMENT_TEXT, 0, text.as_ptr() as isize);
+               let phase = state.phase.load(Ordering::Relaxed);
+               if state.shown.swap(phase, Ordering::Relaxed) != phase {
+                  // The bar sweeps while checking and unpacking, which have no
+                  // byte counts.
+                  SendMessageW(
+                     window,
+                     TDM_SET_MARQUEE_PROGRESS_BAR,
+                     usize::from(percent.is_none()),
+                     0,
+                  );
+                  SendMessageW(
+                     window,
+                     TDM_SET_PROGRESS_BAR_MARQUEE,
+                     usize::from(percent.is_none()),
+                     30,
+                  );
+               }
+               if let Some(percent) = percent {
+                  SendMessageW(window, TDM_SET_PROGRESS_BAR_POS, percent, 0);
+               }
+            }
+            0
+         },
+         _ => 0,
+      }
+   }
+
+   /// Runs `job` on its own thread behind a task dialog with a progress bar
+   /// and Cancel, or without a dialog where Windows has none.
+   fn with_progress(instruction: &str, job: &ProgressJob<'_>) -> Progress {
+      use crate::setup::Step;
+      type Show = unsafe extern "system" fn(*const TaskConfig, *mut i32, *mut i32, *mut i32) -> i32;
+
+      let state = ProgressState {
+         done:     AtomicU64::new(0),
+         total:    AtomicU64::new(0),
+         phase:    AtomicU64::new(0),
+         shown:    AtomicU64::new(u64::MAX),
+         finished: AtomicBool::new(false),
+         cancel:   AtomicBool::new(false),
+      };
+      let step = |step: Step| {
+         if state.cancel.load(Ordering::Acquire) {
+            misstep::bail!("canceled");
+         }
+         match step {
+            Step::Downloading { done, total } => {
+               state.done.store(done, Ordering::Relaxed);
+               state.total.store(total, Ordering::Relaxed);
+               state.phase.store(0, Ordering::Relaxed);
+            },
+            Step::Checking => state.phase.store(1, Ordering::Relaxed),
+            Step::Unpacking => state.phase.store(2, Ordering::Relaxed),
+         }
+         Ok(())
+      };
+      let result = thread::scope(|scope| {
+         let worker = scope.spawn(|| {
+            let result = job(&step);
+            state.finished.store(true, Ordering::Release);
+            result
+         });
+         // SAFETY: a NUL-terminated name.
+         let comctl = unsafe { LoadLibraryW(wide("comctl32.dll").as_ptr()) };
+         let show = if comctl.is_null() {
+            ptr::null_mut()
+         } else {
+            // SAFETY: a loaded module and a NUL-terminated name.
+            unsafe { GetProcAddress(comctl, c"TaskDialogIndirect".as_ptr().cast()) }
+         };
+         if !show.is_null() {
+            // SAFETY: `TaskDialogIndirect`'s signature in `commctrl.h`.
+            let show: Show = unsafe { std::mem::transmute(show) };
+            let title = wide(PRODUCT);
+            let instruction = wide(instruction);
+            let content = wide("Starting...");
+            let config = TaskConfig {
+               size:              size_of::<TaskConfig>().try_into().unwrap_or(u32::MAX),
+               parent:            ptr::null_mut(),
+               instance:          ptr::null_mut(),
+               // `TDF_ALLOW_DIALOG_CANCELLATION | TDF_SHOW_PROGRESS_BAR |
+               // TDF_CALLBACK_TIMER`.
+               flags:             0x8 | 0x200 | 0x800,
+               // `TDCBF_CANCEL_BUTTON`.
+               common_buttons:    0x8,
+               title:             title.as_ptr(),
+               icon:              ptr::null(),
+               instruction:       instruction.as_ptr(),
+               content:           content.as_ptr(),
+               button_count:      0,
+               buttons:           ptr::null(),
+               default_button:    0,
+               radio_count:       0,
+               radios:            ptr::null(),
+               default_radio:     0,
+               verification:      ptr::null(),
+               expanded:          ptr::null(),
+               expanded_control:  ptr::null(),
+               collapsed_control: ptr::null(),
+               footer_icon:       ptr::null(),
+               footer:            ptr::null(),
+               callback:          on_event as *const c_void,
+               callback_data:     (&raw const state) as isize,
+               width:             0,
+            };
+            // SAFETY: the config's strings and `state` outlive the call.
+            unsafe {
+               show(
+                  &raw const config,
+                  ptr::null_mut(),
+                  ptr::null_mut(),
+                  ptr::null_mut(),
+               )
+            };
+         }
+         worker
+            .join()
+            .unwrap_or_else(|_| Err(misstep::report!("the download stopped unexpectedly")))
+      });
+      if state.cancel.load(Ordering::Acquire) {
+         Progress::Canceled
+      } else {
+         Progress::Done(result)
+      }
    }
 
    fn set_restart_env(launcher: &Path, explicit_dll: Option<&Path>, no_runtime: bool) {
@@ -1567,23 +1829,19 @@ mod windows {
 
       #[test]
       fn keeps_data_beside_the_discord_it_runs_in() {
-         use std::path::Path;
-         if std::env::var_os("PHOENIX_HOME").is_some() {
-            return;
-         }
-         let local = Path::new(r"C:\Users\a\AppData\Local");
+         let local = std::env::temp_dir().join(format!("cc-conf-{}", std::process::id()));
+         let channel = local.join("DiscordPTB");
+         std::fs::create_dir_all(channel.join("phoenix-2.0.101304")).unwrap();
+         std::fs::write(channel.join("Update.exe"), b"").unwrap();
          assert_eq!(
-            super::data_home(local, &local.join(r"DiscordPTB\phoenix-2.0.101304")),
-            local.join(r"DiscordPTB\phoenix\cindercord"),
+            super::conf_path(&local, &channel.join("phoenix-2.0.101304")),
+            channel.join(r"phoenix\cindercord\launcher.conf"),
          );
          assert_eq!(
-            super::data_home(local, &local.join(r"Discord\Phoenix-2.0.1")),
-            local.join(r"Discord\phoenix\cindercord"),
+            super::conf_path(&local, &local.join(r"DiscordPhoenix\app")),
+            local.join(r"DiscordPhoenix\cindercord\launcher.conf"),
          );
-         assert_eq!(
-            super::data_home(local, &local.join(r"DiscordPhoenix\app")),
-            local.join(r"DiscordPhoenix\cindercord"),
-         );
+         std::fs::remove_dir_all(&local).unwrap();
       }
 
       #[test]

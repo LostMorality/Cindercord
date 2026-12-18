@@ -413,9 +413,25 @@ pub fn text(url: &str, limit: Duration) -> misstep::Result<Option<String>> {
 
 /// Writes `url`'s body to `dest`, within `limit`.
 pub fn download(url: &str, dest: &Path, limit: Duration) -> misstep::Result<()> {
+   download_large(url, dest, limit, DOWNLOAD_LIMIT, |_| Ok(()))
+}
+
+/// Writes up to `cap` bytes of `url`'s body to `dest`, within `limit`,
+/// telling `progress` the bytes written so far; an error from it stops the
+/// download.
+pub fn download_large(
+   url: &str,
+   dest: &Path,
+   limit: Duration,
+   cap: usize,
+   mut progress: impl FnMut(u64) -> misstep::Result<()>,
+) -> misstep::Result<()> {
    let mut file = BufWriter::new(File::create(dest).context("creating the download")?);
-   if get(url, limit, DOWNLOAD_LIMIT, |chunk| {
-      Ok(file.write_all(chunk).context("writing the download")?)
+   let mut written = 0u64;
+   if get(url, limit, cap, |chunk| {
+      file.write_all(chunk).context("writing the download")?;
+      written += chunk.len() as u64;
+      progress(written)
    })? == Found::No
    {
       misstep::bail!("{url}: HTTP 404, the release has no such file");
