@@ -90,7 +90,7 @@ fn branch_target(ix: &Index<'_>, site: usize) -> Option<usize> {
       [0x0F, 0x80..=0x8F, a, b, c, d] => {
          (site + 6).checked_add_signed(i32::from_le_bytes([*a, *b, *c, *d]) as isize)
       },
-      [0x70..=0x7F | 0xEB, rel, ..] => (site + 2).checked_add_signed(*rel as i8 as isize),
+      [0x70..=0x7F | 0xEB, rel, ..] => (site + 2).checked_add_signed(isize::from(rel.cast_signed())),
       _ => None,
    }
 }

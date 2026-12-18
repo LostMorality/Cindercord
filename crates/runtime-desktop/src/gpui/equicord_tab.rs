@@ -298,6 +298,19 @@ fn bring_label(count: usize) -> String {
    }
 }
 
+/// The status line for a finished install that asked for nothing.
+fn done_line(done: Done) -> String {
+   match done {
+      Done::Installed { name, on: true } => format!("Installed {name}. It's on."),
+      Done::Installed { name, on: false } => {
+         format!("Installed {name}. It starts off: turn it on with its switch.")
+      },
+      Done::Updated { name, .. } => format!("Updated {name}."),
+      Done::UpToDate(name) => format!("{name} is up to date."),
+      Done::Asks { .. } => unreachable!("handled above"),
+   }
+}
+
 /// Install, update or "Try anyway" on `plugin`'s card.
 pub(super) fn press_install(plugin: &str) {
    let view = equicord::view();
@@ -369,15 +382,7 @@ pub(super) fn press_install(plugin: &str) {
             after.failed.remove(&entry.plugin);
             after.old_copy.remove(&entry.plugin);
             drop(after);
-            let line = match done {
-               Done::Installed { name, on: true } => format!("Installed {name}. It's on."),
-               Done::Installed { name, on: false } => {
-                  format!("Installed {name}. It starts off: turn it on with its switch.")
-               },
-               Done::Updated { name, .. } => format!("Updated {name}."),
-               Done::UpToDate(name) => format!("{name} is up to date."),
-               Done::Asks { .. } => unreachable!("handled above"),
-            };
+            let line = done_line(done);
             phoenix_ui_desktop::toast(&line);
             (line, Tone::Good)
          },
@@ -496,6 +501,88 @@ pub fn turn_off_failed() {
    );
 }
 
+/// The Refresh button, with the "add my plugins" one before it while
+/// there are plugins to bring over.
+fn action_row(b: &Builder, loading: bool, bring: usize) -> RawDiv {
+   let refresh_label = if loading {
+      "Loading..."
+   } else {
+      "Refresh"
+   };
+   let mut actions = b.h_row(6.0, false);
+   if BRINGING.load(Ordering::Acquire) {
+      actions = b.push_button(
+         actions,
+         "sunbird-equicord-bring",
+         "Adding plugins...",
+         BtnVariant::Primary,
+         BtnSize::Small,
+         Action::EquicordBusy,
+      );
+   } else if bring > 0 {
+      actions = b.push_button(
+         actions,
+         "sunbird-equicord-bring",
+         &bring_label(bring),
+         BtnVariant::Primary,
+         BtnSize::Small,
+         Action::EquicordBringOver,
+      );
+   }
+   b.push_button(
+      actions,
+      "sunbird-equicord-refresh",
+      refresh_label,
+      BtnVariant::Secondary,
+      BtnSize::Small,
+      Action::EquicordRefresh,
+   )
+}
+
+/// The plugin count and source line, then the last status message.
+fn push_about(
+   b: &Builder,
+   mut root: RawDiv,
+   view: &equicord::View,
+   bring: usize,
+   status: Option<(String, Tone)>,
+) -> RawDiv {
+   let pal = crate::mana_theme::sunbird_palette();
+   let muted = crate::mana_theme::color_to_hsla(pal.text_muted, None);
+   let mut about = format!("{} Equicord plugins", view.entries.len());
+   if let Some(tag) = &view.tag {
+      about.push_str(" · release ");
+      about.push_str(tag);
+   }
+   if view.origin == equicord::Origin::Offline {
+      about.push_str(if view.loading { " · loading..." } else { " · offline copy" });
+   }
+   about.push_str(". Built on your PC when you install them.");
+   if bring > 0 {
+      let _ = write!(
+         about,
+         " {bring} you use in Equicord or Vencord {} added yet.",
+         if bring == 1 { "isn't" } else { "aren't" }
+      );
+   }
+   if let Some(line) = b.text_line(&about, muted, 13.0) {
+      root = b.push_div(root, line);
+   }
+   if let Some((line, tone)) = status {
+      let color = match tone {
+         Tone::Info => pal.text,
+         Tone::Good => pal.positive,
+         Tone::Bad => pal.danger,
+      };
+      let color = crate::mana_theme::color_to_hsla(color, None);
+      match b.text_line(&line, color, 14.0) {
+         Some(line) => root = b.push_div(root, line),
+         None => root = b.push_div(root, b.text_block("Equicord", &line)),
+      }
+   }
+   root
+}
+
 /// The filters and status line, then the plugins as cards.
 pub(super) fn render(
    b: &Builder,
@@ -539,44 +626,12 @@ pub(super) fn render(
          .map(|building| (building.plugin.clone(), building.update))
    };
 
-   let refresh_label = if view.loading {
-      "Loading..."
-   } else {
-      "Refresh"
-   };
    let bring = if view.loading {
       0
    } else {
       to_bring_over(&view.entries, plugins).len()
    };
-   let mut actions = b.h_row(6.0, false);
-   if BRINGING.load(Ordering::Acquire) {
-      actions = b.push_button(
-         actions,
-         "sunbird-equicord-bring",
-         "Adding plugins...",
-         BtnVariant::Primary,
-         BtnSize::Small,
-         Action::EquicordBusy,
-      );
-   } else if bring > 0 {
-      actions = b.push_button(
-         actions,
-         "sunbird-equicord-bring",
-         &bring_label(bring),
-         BtnVariant::Primary,
-         BtnSize::Small,
-         Action::EquicordBringOver,
-      );
-   }
-   let actions = b.push_button(
-      actions,
-      "sunbird-equicord-refresh",
-      refresh_label,
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::EquicordRefresh,
-   );
+   let actions = action_row(b, view.loading, bring);
    let dropdown = Dropdown {
       label:   filter.label(),
       open:    filter_open,
@@ -590,37 +645,7 @@ pub(super) fn render(
 
    let pal = crate::mana_theme::sunbird_palette();
    let muted = crate::mana_theme::color_to_hsla(pal.text_muted, None);
-   let mut about = format!("{} Equicord plugins", view.entries.len());
-   if let Some(tag) = &view.tag {
-      about.push_str(" · release ");
-      about.push_str(tag);
-   }
-   if view.origin == equicord::Origin::Offline {
-      about.push_str(if view.loading { " · loading..." } else { " · offline copy" });
-   }
-   about.push_str(". Built on your PC when you install them.");
-   if bring > 0 {
-      let _ = write!(
-         about,
-         " {bring} you use in Equicord or Vencord {} added yet.",
-         if bring == 1 { "isn't" } else { "aren't" }
-      );
-   }
-   if let Some(line) = b.text_line(&about, muted, 13.0) {
-      root = b.push_div(root, line);
-   }
-   if let Some((line, tone)) = status {
-      let color = match tone {
-         Tone::Info => pal.text,
-         Tone::Good => pal.positive,
-         Tone::Bad => pal.danger,
-      };
-      let color = crate::mana_theme::color_to_hsla(color, None);
-      match b.text_line(&line, color, 14.0) {
-         Some(line) => root = b.push_div(root, line),
-         None => root = b.push_div(root, b.text_block("Equicord", &line)),
-      }
-   }
+   root = push_about(b, root, &view, bring, status);
 
    let builds = plugins
       .iter()
@@ -663,6 +688,11 @@ pub(super) fn render(
       cards,
       "No Equicord plugins match the current filters.",
    );
+   push_more(b, root, total, muted)
+}
+
+/// A note under the grid when more than [`MAX_CARDS`] plugins match.
+fn push_more(b: &Builder, root: RawDiv, total: usize, muted: [f32; 4]) -> RawDiv {
    if total <= MAX_CARDS {
       return root;
    }
@@ -674,6 +704,37 @@ pub(super) fn render(
       Some(line) => b.push_div(root, line),
       None => root,
    }
+}
+
+/// An installed build's settings (or info) icon, and its on/off switch
+/// when the plugin can run here.
+fn push_build_icons(b: &Builder, mut controls: RawDiv, info: &PluginInfo, switch_id: &str) -> RawDiv {
+   let (svg, fallback, label) = if info.settings.is_empty() {
+      (INFO_SVG, "i", "Plugin info")
+   } else {
+      (GEAR_SVG, "\u{2699}", "Plugin settings")
+   };
+   if let Some(icon) = b.icon_button(
+      svg,
+      fallback,
+      (&format!("equicord-plugin-icon-{}", info.name), label),
+      Action::OpenPlugin(info.name.clone()),
+   ) {
+      controls = b.push_div(controls, icon);
+   }
+   if info.state.supported() {
+      controls = b.push_div(
+         controls,
+         b.switch_row(
+            switch_id,
+            "",
+            None,
+            info.state.is_on(),
+            Action::EquicordToggle(info.name.clone()),
+         ),
+      );
+   }
+   controls
 }
 
 /// An entry's card: badge, then its buttons, or for an installed build its
@@ -751,31 +812,7 @@ fn card(
                Action::EquicordRemove(entry.plugin.clone()),
             );
          }
-         let (svg, fallback, label) = if info.settings.is_empty() {
-            (INFO_SVG, "i", "Plugin info")
-         } else {
-            (GEAR_SVG, "\u{2699}", "Plugin settings")
-         };
-         if let Some(icon) = b.icon_button(
-            svg,
-            fallback,
-            (&format!("equicord-plugin-icon-{}", info.name), label),
-            Action::OpenPlugin(info.name.clone()),
-         ) {
-            controls = b.push_div(controls, icon);
-         }
-         if info.state.supported() {
-            controls = b.push_div(
-               controls,
-               b.switch_row(
-                  &id("switch"),
-                  "",
-                  None,
-                  info.state.is_on(),
-                  Action::EquicordToggle(info.name.clone()),
-               ),
-            );
-         }
+         controls = push_build_icons(b, controls, info, &id("switch"));
       },
       None if this_building.is_none() && entry.status.installable() => {
          let tested = entry.status.tested();
@@ -855,7 +892,7 @@ mod tests {
          .map(|entry| entry.name)
          .collect();
       assert_eq!(picked, [full]);
-      assert!(pick_used(&entries, &[], &HashSet::new()).is_empty());
+      assert_eq!(pick_used(&entries, &[], &HashSet::new()), [] as [Entry; 0]);
    }
 
    #[test]

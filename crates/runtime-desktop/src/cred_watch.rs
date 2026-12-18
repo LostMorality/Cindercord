@@ -154,7 +154,7 @@ mod imp {
    fn callers() -> String {
       let mut frames = [null_mut::<c_void>(); FRAMES];
       // SAFETY: the buffer holds FRAMES entries.
-      let count = unsafe { RtlCaptureStackBackTrace(2, FRAMES as u32, frames.as_mut_ptr(), null_mut()) };
+      let count = unsafe { RtlCaptureStackBackTrace(2, u32::try_from(FRAMES).unwrap_or(u32::MAX), frames.as_mut_ptr(), null_mut()) };
       frames[..usize::from(count)].iter().map(|&frame| place(frame)).collect::<Vec<_>>().join(" < ")
    }
 

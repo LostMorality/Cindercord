@@ -54,6 +54,7 @@ const REACH: usize = 8;
 const REFUSALS: usize = 2;
 
 /// The patches that let a forward through whatever the source's NSFW flag:
+///
 /// each refusal's `jne` becomes `jo`. `cmp cl, 1` on a bool and `test cl, cl`
 /// both leave the overflow flag clear, so the branch is never taken. A near
 /// `jne` (`0F 85`) becomes `0F 80`, a short one (`75`) `70`, one byte each.

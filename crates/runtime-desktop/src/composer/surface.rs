@@ -61,6 +61,11 @@ const MAX_TEXT: usize = 64 * 1024;
 const MAX_HOLDS: usize = 32;
 
 /// A key as the key-down dispatch saw it.
+#[expect(
+   clippy::struct_excessive_bools,
+   clippy::struct_field_names,
+   reason = "mirrors the DOM KeyboardEvent: its `key` and one flag per modifier"
+)]
 pub struct Key<'a> {
    pub key:    &'a str,
    pub ctrl:   bool,
@@ -74,6 +79,7 @@ pub struct Key<'a> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "one flag per modifier key, as in a key event")]
 struct Hold {
    plugin: String,
    id:     String,
@@ -210,53 +216,61 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       },
       "set-strip" => {
          let channel = drawn()?;
-         let chips = match args.get("chips") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(chips)) if chips.len() <= popup::MAX_CHIPS => {
-               chips
-                  .iter()
-                  .map(|chip| {
-                     let text = chip
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .filter(|text| !text.is_empty() && text.len() <= MAX_TEXT)
-                        .ok_or(SurfaceError::Invalid)?;
-                     let kind = ChipKind::parse(chip.get("kind").and_then(Value::as_str))
-                        .ok_or(SurfaceError::Invalid)?;
-                     let hint = match chip.get("hint") {
-                        None | Some(Value::Null) => None,
-                        Some(Value::String(hint)) if hint.len() <= 32 => Some(hint.clone()),
-                        Some(_) => return Err(SurfaceError::Invalid),
-                     };
-                     Ok(Chip {
-                        text: text.to_owned(),
-                        kind,
-                        hint,
-                     })
-                  })
-                  .collect::<Result<Vec<_>, _>>()?
-            },
-            Some(_) => return Err(SurfaceError::Invalid),
-         };
+         let chips = parse_chips(args.get("chips"))?;
          popup::set_strip(call.plugin, channel, chips);
          Ok("null".to_owned())
       },
-      "set-hold-shortcut" => {
-         let id = match args.get("id") {
-            Some(Value::String(id)) => id.clone(),
-            Some(Value::Number(id)) => id.to_string(),
-            _ => return Err(SurfaceError::Invalid),
-         };
-         let keys = match args.get("keys") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(keys)) => Some(parse_keys(keys).ok_or(SurfaceError::Invalid)?),
-            Some(_) => return Err(SurfaceError::Invalid),
-         };
-         set_hold(call.plugin, &id, keys)?;
-         Ok("null".to_owned())
-      },
+      "set-hold-shortcut" => hold_shortcut(call.plugin, &args),
       op => Err(unhooked(AREA, op)),
    }
+}
+
+/// The `chips` argument of `set-strip`.
+fn parse_chips(value: Option<&Value>) -> Result<Vec<Chip>, SurfaceError> {
+   match value {
+      None | Some(Value::Null) => Ok(Vec::new()),
+      Some(Value::Array(chips)) if chips.len() <= popup::MAX_CHIPS => {
+         chips
+            .iter()
+            .map(|chip| {
+               let text = chip
+                  .get("text")
+                  .and_then(Value::as_str)
+                  .filter(|text| !text.is_empty() && text.len() <= MAX_TEXT)
+                  .ok_or(SurfaceError::Invalid)?;
+               let kind = ChipKind::parse(chip.get("kind").and_then(Value::as_str))
+                  .ok_or(SurfaceError::Invalid)?;
+               let hint = match chip.get("hint") {
+                  None | Some(Value::Null) => None,
+                  Some(Value::String(hint)) if hint.len() <= 32 => Some(hint.clone()),
+                  Some(_) => return Err(SurfaceError::Invalid),
+               };
+               Ok(Chip {
+                  text: text.to_owned(),
+                  kind,
+                  hint,
+               })
+            })
+            .collect()
+      },
+      Some(_) => Err(SurfaceError::Invalid),
+   }
+}
+
+/// `set-hold-shortcut` for `plugin`.
+fn hold_shortcut(plugin: &str, args: &Value) -> Result<String, SurfaceError> {
+   let id = match args.get("id") {
+      Some(Value::String(id)) => id.clone(),
+      Some(Value::Number(id)) => id.to_string(),
+      _ => return Err(SurfaceError::Invalid),
+   };
+   let keys = match args.get("keys") {
+      None | Some(Value::Null) => None,
+      Some(Value::String(keys)) => Some(parse_keys(keys).ok_or(SurfaceError::Invalid)?),
+      Some(_) => return Err(SurfaceError::Invalid),
+   };
+   set_hold(plugin, &id, keys)?;
+   Ok("null".to_owned())
 }
 
 /// Starts `listener`'s events, refusing kinds this build does not hook.
@@ -511,10 +525,11 @@ fn set_hold(plugin: &str, id: &str, keys: Option<Hold>) -> Result<(), SurfaceErr
       if holds.iter().filter(|hold| hold.plugin == plugin).count() >= MAX_HOLDS {
          return Err(SurfaceError::Failed);
       }
-      hold.plugin = plugin.to_owned();
-      hold.id = id.to_owned();
+      plugin.clone_into(&mut hold.plugin);
+      id.clone_into(&mut hold.id);
       holds.push(hold);
    }
+   drop(holds);
    Ok(())
 }
 
@@ -768,7 +783,7 @@ mod tests {
       set_hold("a", "x", None).unwrap();
       assert_eq!(holds_of(&key).len(), 1);
       set_hold("b", "x", None).unwrap();
-      assert!(holds_of(&key).is_empty());
+      assert_eq!(holds_of(&key), [] as [Hold; 0]);
    }
 
    #[test]

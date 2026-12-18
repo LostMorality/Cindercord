@@ -103,6 +103,7 @@ impl Request {
       })
    }
 
+   #[expect(clippy::float_cmp, reason = "exact change detection: any different position is a new wallpaper")]
    fn same(&self, other: &Self) -> bool {
       self.source.same(&other.source)
          && self.filter == other.filter
@@ -146,7 +147,16 @@ fn average(picture: &Picture, opacity: f32) -> [u8; 3] {
       return [0; 3];
    }
    let opacity = opacity.clamp(0.0, 1.0);
-   sum.map(|total| ((total / count) as f32 * opacity).round().clamp(0.0, 255.0) as u8)
+   sum.map(|total| {
+      let mean = f32::from(u8::try_from(total / count).unwrap_or(u8::MAX));
+      #[expect(
+         clippy::cast_possible_truncation,
+         clippy::cast_sign_loss,
+         reason = "clamped to 0..=255 just before"
+      )]
+      let byte = (mean * opacity).round().clamp(0.0, 255.0) as u8;
+      byte
+   })
 }
 
 impl Shown {
@@ -257,6 +267,7 @@ pub fn themed(wallpaper: Option<&Wallpaper>) {
    }
    state.theme = request;
    want(&mut state);
+   drop(state);
 }
 
 /// Whether plugin `name` is on.
@@ -276,6 +287,7 @@ fn clear_plugin_of(plugin: &str) {
       state.plugin = None;
       want(&mut state);
    }
+   drop(state);
 }
 
 /// `plugin` shows `request` instead of the theme's picture.
@@ -283,6 +295,7 @@ pub fn set_plugin(plugin: &str, request: Request) {
    let mut state = state();
    state.plugin = Some((plugin.to_owned(), request));
    want(&mut state);
+   drop(state);
 }
 
 /// Drops a plugin's picture, back to the theme's.
@@ -422,8 +435,11 @@ fn blur_in_picture(css_px: f32, size: WallpaperSize, picture: &Picture) -> f32 {
       return 0.0;
    }
    let (screen_w, screen_h, scale) = super::screen();
-   let (w, h) = (picture.width as f32, picture.height as f32);
-   let (sx, sy) = (screen_w as f32 / w, screen_h as f32 / h);
+   #[expect(clippy::cast_precision_loss, reason = "picture and screen sides are far below 2^24, exact in f32")]
+   let (sx, sy) = {
+      let (w, h) = (picture.width as f32, picture.height as f32);
+      (screen_w as f32 / w, screen_h as f32 / h)
+   };
    let fill = match size {
       WallpaperSize::Cover => sx.max(sy),
       WallpaperSize::Contain => sx.min(sy),
@@ -480,6 +496,10 @@ pub fn draw_ended(cleared: bool) {
 
 /// Shows `picture` as is (already premultiplied), for tests of the painter.
 #[cfg(test)]
+#[expect(
+   clippy::significant_drop_tightening,
+   reason = "as in load_and_show, the picture is set under the state lock so a newer generation can't be overwritten"
+)]
 pub fn show_for_test(picture: Picture, size: WallpaperSize, position: [f32; 2], opacity: f32) -> u64 {
    let mut state = state();
    state.generation += 1;
@@ -544,7 +564,7 @@ mod tests {
       // covers twice as many of its own pixels.
       let big = picture(sw * 2, sh * 2);
       let blur = blur_in_picture(10.0, WallpaperSize::Cover, &big);
-      assert!((blur - 20.0 * scale).abs() < 0.01, "{blur}");
+      assert!(20.0f32.mul_add(-scale, blur).abs() < 0.01, "{blur}");
       assert!(blur_in_picture(0.0, WallpaperSize::Cover, &big).abs() < f32::EPSILON);
    }
 }

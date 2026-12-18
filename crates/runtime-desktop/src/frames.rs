@@ -150,6 +150,10 @@ mod imp {
 
    /// Keeps frames running while any owner wants them. Answers whether frames
    /// can run (always true when turning off).
+   #[expect(
+      clippy::significant_drop_tightening,
+      reason = "the lock also orders the ANIMATING flip, damage sync and pump start against a concurrent call"
+   )]
    pub fn set_animating_by(owner: super::Animator, on: bool) -> bool {
       let mut owners = ANIMATORS.lock().unwrap_or_else(PoisonError::into_inner);
       if !on {

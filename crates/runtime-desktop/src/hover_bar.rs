@@ -645,6 +645,7 @@ fn answered(press: Press, shown: bool) {
       answer.shown = Some(shown);
       answer.at = Instant::now();
       answer.asking = false;
+      drop(answers);
       changed
    };
    if changed {
@@ -659,6 +660,7 @@ fn forget_answers(button: u64) {
       .retain(|&(id, _), _| id != button);
 }
 
+#[derive(Clone, Copy)]
 enum Job {
    Ask(Press),
    Press(Press),

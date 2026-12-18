@@ -196,8 +196,11 @@ pub fn downloads() -> Option<PathBuf> {
    let result =
       unsafe { SHGetKnownFolderPath(&raw const DOWNLOADS, 0, ptr::null_mut(), &raw mut path) };
    let found = (result >= 0 && !path.is_null()).then(|| {
+      let mut len = 0;
       // SAFETY: on success `path` is a NUL-terminated UTF-16 string.
-      let len = (0..).take_while(|&at| unsafe { *path.add(at) } != 0).count();
+      while unsafe { *path.add(len) } != 0 {
+         len += 1;
+      }
       // SAFETY: the `len` units before the NUL are initialized.
       let units = unsafe { std::slice::from_raw_parts(path, len) };
       PathBuf::from(OsString::from_wide(units))
@@ -239,8 +242,11 @@ pub fn downloads() -> Option<PathBuf> {
    Some(named.unwrap_or_else(|| home.join("Downloads")))
 }
 
+/// A link start and the test for what follows it.
+type AppLink = (&'static str, fn(&str) -> bool);
+
 /// The link starts the apps take, each with what may follow it.
-const APP_LINKS: [(&str, fn(&str) -> bool); 7] = [
+const APP_LINKS: [AppLink; 7] = [
    ("spotify:", path_only),
    ("steam://openurl/https://", steam_page),
    ("com.epicgames.launcher://store/", path_only),
@@ -309,7 +315,7 @@ mod tests {
       let long = format!("{}.png", "x".repeat(400));
       let cut = sanitize(&long);
       assert_eq!(cut.chars().count(), MAX_NAME);
-      assert!(cut.ends_with(".png"));
+      assert!(std::path::Path::new(&cut).extension().is_some_and(|ext| ext == "png"));
    }
 
    #[test]

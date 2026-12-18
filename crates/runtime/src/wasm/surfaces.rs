@@ -1,5 +1,7 @@
 //! `surfaces`: the wave 2 host areas (composer, profile, menus, backdrop,
-//! presence, plugin store, audio, settings pages). Calls and listeners pass
+//! presence, plugin store, audio, settings pages).
+//!
+//! Calls and listeners pass
 //! straight to the platform with their JSON; events come back through
 //! [`filter`] (blocking) and [`event`] (queued) to the plugin's
 //! `surfaces-handler`.

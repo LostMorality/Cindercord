@@ -36,8 +36,10 @@ pub fn default_hang_status(ix: &Index<'_>) -> Found<Option<Vec<CodePatch>>> {
 
 /// What `sigscan` prints for this locator.
 pub fn probe(ix: &Index<'_>) -> Found<String> {
-   default_hang_status(ix).map(|patches| match patches {
-      Some(patches) => format!("{patches:x?}"),
-      None => "none: this build sets no automatic hang status".to_owned(),
+   default_hang_status(ix).map(|patches| {
+      patches.map_or_else(
+         || "none: this build sets no automatic hang status".to_owned(),
+         |patches| format!("{patches:x?}"),
+      )
    })
 }

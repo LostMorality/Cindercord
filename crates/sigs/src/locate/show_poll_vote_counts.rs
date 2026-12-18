@@ -1,4 +1,6 @@
-//! The sites the `show-poll-vote-counts` tweak patches. Polls show their
+//! The sites the `show-poll-vote-counts` tweak patches.
+//!
+//! Polls show their
 //! vote counts and bars before you vote and keep voting open, as Equicord's
 //! `BetterPollDetails` sets `canShowVoteCounts` and drops the "Show results"
 //! button.

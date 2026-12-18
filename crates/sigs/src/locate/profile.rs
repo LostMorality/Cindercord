@@ -64,7 +64,9 @@ pub fn probe(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-/// The profile's render, the one small caller of the one function loading
+/// The profile's render.
+///
+/// The one small caller of the one function loading
 /// `QUICK_DM`, and the user id field, the one field of `self` the body hands
 /// a lookup right after its builder, which the builder also passes on.
 pub fn profile(ix: &Index<'_>) -> Found<Profile> {
@@ -539,7 +541,7 @@ pub fn banner(ix: &Index<'_>) -> Found<ProfileBanner> {
       entry.1 |= modal;
    }
    let mut ranked = uses.into_iter().collect::<Vec<_>>();
-   ranked.sort_unstable_by(|a, b| b.1.0.cmp(&a.1.0));
+   ranked.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.1.0));
    let (variant, (count, modal)) = *ranked
       .first()
       .ok_or_else(|| format!("{:#x} tests no byte of self", body.start))?;

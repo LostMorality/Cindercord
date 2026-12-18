@@ -1024,6 +1024,10 @@ unsafe fn message_opened(input: *const u8, message_id: u64, channel_id: u64) -> 
       };
       let mut link = None;
       if word(extras.link) != u64::MAX {
+         #[expect(
+            clippy::cast_possible_truncation,
+            reason = "pointer-sized fields of this 64-bit process"
+         )]
          let ptr = ptr::with_exposed_provenance::<u8>(word(extras.link + 8) as usize);
          let len = usize::try_from(word(extras.link + 0x10)).unwrap_or(usize::MAX);
          // SAFETY: a set link is a `&str` at these fields.
@@ -1038,6 +1042,7 @@ unsafe fn message_opened(input: *const u8, message_id: u64, channel_id: u64) -> 
       }
       // The attachment the menu is on: an upload, or the picture of an embed.
       // Discord's "Copy Media Link" prefers its URL over the link's.
+      #[expect(clippy::cast_possible_truncation, reason = "pointer-sized fields of this 64-bit process")]
       let attachment = ptr::with_exposed_provenance::<u8>(word(extras.attachment) as usize);
       let attachment_url = (!attachment.is_null())
          .then(|| {
@@ -1094,6 +1099,7 @@ fn target_opened(kind: usize, id: u64, options: u64) -> crate::menus::Opened {
       0 => {
          targets.push("user");
          context.insert("user_id".to_owned(), id.to_string().into());
+         #[expect(clippy::cast_possible_truncation, reason = "pointer-sized fields of this 64-bit process")]
          let options = ptr::with_exposed_provenance::<u8>(options as usize);
          if let Some(at) = USER_LOCATION.get()
             && !options.is_null()

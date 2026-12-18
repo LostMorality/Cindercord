@@ -427,7 +427,9 @@ pub fn open_url(url: &str) -> Result<(), Error> {
 
 /// Whether `url` is a link Equicord's `OpenInApp` hands an app: Spotify, a Steam
 /// store or community page, the Epic store, Tidal, Apple Music, VRCX or a
-/// Telegram name. The runtime's `apps.open-app-url` checks the same list.
+/// Telegram name.
+///
+/// The runtime's `apps.open-app-url` checks the same list.
 #[must_use]
 pub fn app_link(url: &str) -> bool {
    fn path_only(rest: &str) -> bool {
@@ -444,7 +446,9 @@ pub fn app_link(url: &str) -> bool {
          "steamcommunity.com" | "store.steampowered.com" | "help.steampowered.com"
       ) && path_only(rest)
    }
-   const LINKS: [(&str, fn(&str) -> bool); 7] = [
+   /// A link prefix and the test for what follows it.
+   type Link = (&'static str, fn(&str) -> bool);
+   const LINKS: [Link; 7] = [
       ("spotify:", path_only),
       ("steam://openurl/https://", steam_page),
       ("com.epicgames.launcher://store/", path_only),

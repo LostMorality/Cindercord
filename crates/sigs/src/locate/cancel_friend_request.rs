@@ -19,7 +19,9 @@ use crate::{
 };
 
 /// Where the profile's relationship button is built, when it is still the
-/// menu trigger described above: the one function in `nav/profile/actions.rs`
+/// menu trigger described above:
+///
+/// the one function in `nav/profile/actions.rs`
 /// that loads `FRIENDS_REQUEST_STATUS_OUTGOING` and `prof-rel-trigger`. The
 /// runtime reads this as "nothing to patch by design" rather than a miss.
 pub fn relationship_trigger(ix: &Index<'_>) -> Found<usize> {
@@ -40,7 +42,9 @@ pub fn relationship_trigger(ix: &Index<'_>) -> Found<usize> {
 }
 
 /// Never any patches: the outgoing request button is checked to still be the
-/// relationship menu trigger described above, and an error says so. A build
+/// relationship menu trigger described above, and an error says so.
+///
+/// A build
 /// that changes the shape answers that the trigger was not found, so a
 /// patch can be looked for again.
 pub fn pending_button(ix: &Index<'_>) -> Found<Vec<CodePatch>> {

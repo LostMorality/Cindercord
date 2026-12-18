@@ -83,6 +83,7 @@ fn from_linear(c: f32) -> f32 {
 }
 
 /// Linear sRGB to Oklab.
+#[expect(clippy::many_single_char_names, reason = "the colour-space formula's own component names")]
 fn lin_to_oklab([r, g, b]: [f32; 3]) -> [f32; 3] {
    let l = 0.051_457_565f32.mul_add(b, 0.412_221_47f32.mul_add(r, 0.536_332_55 * g));
    let m = 0.107_406_58f32.mul_add(b, 0.211_903_5f32.mul_add(r, 0.680_699_5 * g));
@@ -122,6 +123,7 @@ fn oklab_to_rgb(lab: [f32; 3], a: f32) -> Rgbf {
    }
 }
 
+#[expect(clippy::many_single_char_names, reason = "the colour-space formula's own component names")]
 fn lab_to_lch([l, a, b]: [f32; 3]) -> [f32; 3] {
    let c = a.hypot(b);
    let h = b.atan2(a).to_degrees().rem_euclid(360.0);
@@ -139,14 +141,14 @@ fn rgb_to_hsl(c: Rgbf) -> [f32; 3] {
    [h * 360.0, s * 100.0, l * 100.0]
 }
 
-fn hsl_to_rgb([h, s, l]: [f32; 3], a: f32) -> Option<Rgbf> {
+fn hsl_to_rgb([h, s, l]: [f32; 3], a: f32) -> Rgbf {
    let color = Color::from_hsla(Hsla {
       h: (h / 360.0).rem_euclid(1.0),
       s: clamp01(s / 100.0),
       l: clamp01(l / 100.0),
       a: clamp01(a),
    });
-   Some(Rgbf::from_color(color))
+   Rgbf::from_color(color)
 }
 
 /// `[h deg, w 0..100, b 0..100]`.
@@ -157,28 +159,28 @@ fn rgb_to_hwb(c: Rgbf) -> [f32; 3] {
    [h, white * 100.0, black * 100.0]
 }
 
-fn hwb_to_rgb([h, w, b]: [f32; 3], a: f32) -> Option<Rgbf> {
+fn hwb_to_rgb([h, w, b]: [f32; 3], a: f32) -> Rgbf {
    let (mut w, mut b) = (clamp01(w / 100.0), clamp01(b / 100.0));
    if w + b >= 1.0 {
       let gray = w / (w + b);
-      return Some(Rgbf {
+      return Rgbf {
          r: gray,
          g: gray,
          b: gray,
          a,
-      });
+      };
    }
-   let pure = hsl_to_rgb([h, 100.0, 50.0], 1.0)?;
+   let pure = hsl_to_rgb([h, 100.0, 50.0], 1.0);
    let scale = 1.0 - w - b;
    w = w.max(0.0);
    b = b.max(0.0);
    let _ = b;
-   Some(Rgbf {
+   Rgbf {
       r: pure.r.mul_add(scale, w),
       g: pure.g.mul_add(scale, w),
       b: pure.b.mul_add(scale, w),
       a,
-   })
+   }
 }
 
 /// Splits `s` on top-level whitespace and commas; a top-level `/` becomes
@@ -510,7 +512,7 @@ fn parse_hsl(inner: &str) -> Option<Color> {
    let s = eval(ch.chans[1], &env)?.v;
    let l = eval(ch.chans[2], &env)?.v;
    let a = alpha_of(ch.alpha, &env, ch.origin.map_or(1.0, |c| c.a))?;
-   hsl_to_rgb([hue, s, l], a)?.to_color()
+   hsl_to_rgb([hue, s, l], a).to_color()
 }
 
 fn parse_hwb(inner: &str) -> Option<Color> {
@@ -523,7 +525,7 @@ fn parse_hwb(inner: &str) -> Option<Color> {
    let w = eval(ch.chans[1], &env)?.v;
    let b = eval(ch.chans[2], &env)?.v;
    let a = alpha_of(ch.alpha, &env, ch.origin.map_or(1.0, |c| c.a))?;
-   hwb_to_rgb([hue, w, b], a)?.to_color()
+   hwb_to_rgb([hue, w, b], a).to_color()
 }
 
 fn parse_oklab(inner: &str, polar: bool) -> Option<Color> {
@@ -595,28 +597,28 @@ impl Space {
       }
    }
 
-   fn from(self, v: [f32; 3], a: f32) -> Option<Rgbf> {
+   fn from(self, v: [f32; 3], a: f32) -> Rgbf {
       match self {
          Self::Srgb => {
-            Some(Rgbf {
+            Rgbf {
                r: v[0],
                g: v[1],
                b: v[2],
                a,
-            })
+            }
          },
          Self::SrgbLinear => {
-            Some(Rgbf {
+            Rgbf {
                r: from_linear(v[0]),
                g: from_linear(v[1]),
                b: from_linear(v[2]),
                a,
-            })
+            }
          },
          Self::Hsl => hsl_to_rgb(v, a),
          Self::Hwb => hwb_to_rgb(v, a),
-         Self::Oklab => Some(oklab_to_rgb(v, a)),
-         Self::Oklch => Some(oklab_to_rgb(lch_to_lab(v), a)),
+         Self::Oklab => oklab_to_rgb(v, a),
+         Self::Oklch => oklab_to_rgb(lch_to_lab(v), a),
       }
    }
 
@@ -754,7 +756,7 @@ fn parse_color_mix(inner: &str) -> Option<Color> {
          va[i].mul_add(w1, vb[i] * w2)
       };
    }
-   space.from(out, alpha * alpha_mult)?.to_color()
+   space.from(out, alpha * alpha_mult).to_color()
 }
 
 /// Parses a lowercase colour function this module knows, `None` when `lower`

@@ -40,7 +40,9 @@ const NAME_BYTES: usize = 48;
 const TEST_AL: [u8; 2] = [0x84, 0xC0];
 
 /// The one patch that keeps the workspace where it would land: the caller's
-/// `je skip` after the gate becomes an unconditional jump. A short `je`
+/// `je skip` after the gate becomes an unconditional jump.
+///
+/// A short `je`
 /// (`74`) becomes `jmp short` (`EB`), a near one (`0F 84 rel32`) `nop; jmp
 /// rel32` (`90 E9`), which ends where the `je` did, so its displacement
 /// stays.

@@ -154,7 +154,7 @@ pub fn bot_tags(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
    for tag in &tags {
       let disp_at = tag.fallback_site + 3;
       let end = tag.fallback_site + 7;
-      let disp = i32::try_from(bot as i64 - end as i64).map_err(|_| {
+      let disp = i32::try_from(bot.cast_signed() - end.cast_signed()).map_err(|_| {
          format!(
             "BOT at {bot:#x} is out of reach of {:#x}",
             tag.fallback_site

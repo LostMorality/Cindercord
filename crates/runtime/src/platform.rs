@@ -908,6 +908,7 @@ pub struct MediaItem {
 
 /// How the media viewer's magnifier behaves while a plugin holds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[expect(clippy::struct_excessive_bools, reason = "independent user settings, as the plugin API passes them")]
 pub struct MediaLens {
    /// At least 1.
    pub zoom:              f32,

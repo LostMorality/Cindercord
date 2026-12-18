@@ -254,6 +254,11 @@ mod imp {
       };
       let n = usize::try_from(n).unwrap_or_default();
       // SAFETY: a Win32 query on a handle EnumWindows passed.
+      #[expect(
+         clippy::cast_possible_truncation,
+         clippy::cast_sign_loss,
+         reason = "the extended style is a DWORD stored in a LONG_PTR; its low 32 bits are the value"
+      )]
       let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
       // Discord's in-game overlay stays clear over the game.
       if pid == walk.pid

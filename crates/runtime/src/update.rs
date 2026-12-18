@@ -1769,7 +1769,7 @@ mod tests {
    fn site_changelog_is_optional() {
       let bare =
          Site::parse(br#"{"loader": "1", "plugins": {}, "sha256": {}, "size": {}}"#).unwrap();
-      assert!(bare.changelog.is_empty());
+      assert_eq!(bare.changelog, [] as [ChangelogSection; 0]);
       let listed = Site::parse(
          br#"{"loader": "1", "plugins": {}, "sha256": {}, "size": {}, "changelog": [{"title": "New plugins", "items": ["A: does a"]}, {"title": "Fixes"}]}"#,
       )
@@ -1826,7 +1826,7 @@ mod tests {
       assert!(listed.verify("a.js", b"plugin bodY").is_err());
       assert!(listed.verify("a.js", b"plugin body!").is_err());
       assert!(listed.verify("b.js", file).is_err());
-      let mut no_size = listed.clone();
+      let mut no_size = listed;
       no_size.size.clear();
       assert!(no_size.verify("a.js", file).is_err());
    }

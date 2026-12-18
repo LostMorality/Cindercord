@@ -602,10 +602,7 @@ fn parse_refresh(args: &str) -> Result<Option<u64>, SurfaceError> {
       return Ok(None);
    }
    let args = serde_json::from_str::<RefreshArgs>(trimmed).map_err(|_| SurfaceError::Invalid)?;
-   match args.user {
-      None => Ok(None),
-      Some(user) => user.id().map(Some).ok_or(SurfaceError::Invalid),
-   }
+   args.user.map_or(Ok(None), |user| user.id().map(Some).ok_or(SurfaceError::Invalid))
 }
 
 #[derive(Deserialize)]
@@ -773,12 +770,10 @@ fn answers(kind: &str, payload: &str) -> Vec<String> {
       .collect()
 }
 
-/// Asks every plugin what it adds to `user`'s profile. Blocks on them.
-fn gather(user: u64) -> Additions {
-   let payload = payload(user);
-   let mut additions = Additions::default();
-
-   let icons = answers(NICKNAME_ICONS, &payload)
+/// The rows of plain information plugins add to `user`'s profile: nickname
+/// icons, sections and wasm decorations.
+fn info_rows(additions: &mut Additions, user: u64, payload: &str) {
+   let icons = answers(NICKNAME_ICONS, payload)
       .iter()
       .filter_map(|answer| parse_list::<NicknameIcon>(answer))
       .flatten()
@@ -789,7 +784,7 @@ fn gather(user: u64) -> Additions {
       additions.rows.push(icons);
    }
 
-   for section in answers(SECTIONS, &payload)
+   for section in answers(SECTIONS, payload)
       .iter()
       .filter_map(|answer| parse_list::<Section>(answer))
       .flatten()
@@ -812,6 +807,14 @@ fn gather(user: u64) -> Additions {
                .collect()
          }),
    );
+}
+
+/// Asks every plugin what it adds to `user`'s profile. Blocks on them.
+fn gather(user: u64) -> Additions {
+   let payload = payload(user);
+   let mut additions = Additions::default();
+
+   info_rows(&mut additions, user, &payload);
 
    // The signed-in user's own card is also the account popout's, which lays
    // `ProfileView` out in a box the row cannot be anchored in: it spilled
@@ -1054,6 +1057,7 @@ fn card_of(args: [*mut c_void; 3]) -> Card {
 
 /// The banner builder, then the shown user's pills for this card pushed
 /// into the banner's `Div`, in its top corners.
+#[expect(clippy::many_single_char_names, reason = "the builder's register arguments, passed on untouched")]
 unsafe extern "C" fn banner(
    out: *mut u8,
    a: *mut u8,
@@ -1266,10 +1270,10 @@ fn panel(user: u64, additions: &Additions) -> Option<gpui::RawDiv> {
          s.solid_background(fill);
       }
    });
-   let mut filled = false;
-   if let Some(rows) = gpui::rows_stack(&additions.rows, 6.0, FONT_PX, Some(FONT_WEIGHT)) {
+   let rows = gpui::rows_stack(&additions.rows, 6.0, FONT_PX, Some(FONT_WEIGHT));
+   let mut filled = rows.is_some();
+   if let Some(rows) = rows {
       panel = gpui::push_div(panel, rows);
-      filled = true;
    }
    if let Some(row) = buttons_row(user, &additions.buttons) {
       panel = gpui::push_div(panel, row);

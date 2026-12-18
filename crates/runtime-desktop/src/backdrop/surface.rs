@@ -112,6 +112,7 @@ fn request(args: &Value) -> Result<Request, SurfaceError> {
       .filter(|source| !source.is_empty())
       .ok_or(SurfaceError::Invalid)?;
    let source = parse_source(source)?;
+   #[expect(clippy::cast_possible_truncation, reason = "range-checked against small bounds first, so the f32 is the same number")]
    let number = |name: &str, min: f64, max: f64, default: f64| -> Result<f32, SurfaceError> {
       match args.get(name) {
          None | Some(Value::Null) => Ok(default as f32),
@@ -127,22 +128,22 @@ fn request(args: &Value) -> Result<Request, SurfaceError> {
    let opacity = number("opacity", 0.0, 1.0, 1.0)?;
    let blur = number("blur", 0.0, MAX_BLUR, 0.0)?;
    let size = match args.get("size").and_then(Value::as_str) {
-      None => WallpaperSize::Cover,
-      Some("cover") => WallpaperSize::Cover,
+      None | Some("cover") => WallpaperSize::Cover,
       Some("contain") => WallpaperSize::Contain,
       Some(_) => return Err(SurfaceError::Invalid),
    };
    let position = match args.get("position") {
       None | Some(Value::Null) => [0.5, 0.5],
       Some(Value::Array(axes)) if axes.len() == 2 => {
-         let axis = |value: &Value| {
+         #[expect(clippy::cast_possible_truncation, reason = "range-checked to 0..=1 first")]
+         let unit = |value: &Value| {
             value
                .as_f64()
                .filter(|value| (0.0..=1.0).contains(value))
                .map(|value| value as f32)
                .ok_or(SurfaceError::Invalid)
          };
-         [axis(&axes[0])?, axis(&axes[1])?]
+         [unit(&axes[0])?, unit(&axes[1])?]
       },
       Some(_) => return Err(SurfaceError::Invalid),
    };

@@ -398,7 +398,7 @@ pub fn decode_data_uri(after_scheme: &str) -> Option<DataImage> {
 /// by a merged quick-css) shares one key.
 fn key_of(image: &DataImage) -> String {
    let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
-   for &b in image.mime.as_bytes().iter().chain([0u8].iter()).chain(&image.bytes) {
+   for &b in image.mime.as_bytes().iter().chain(std::iter::once(&0u8)).chain(&image.bytes) {
       hash ^= u64::from(b);
       hash = hash.wrapping_mul(0x0100_0000_01B3);
    }

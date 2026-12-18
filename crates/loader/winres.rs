@@ -134,6 +134,39 @@ fn res(resources: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
    res
 }
 
+/// The COFF `(machine, RVA relocation type)` for Rust target arch `arch`.
+fn coff_machine(arch: &str) -> (u16, u16) {
+   match arch {
+      "x86_64" => (0x8664, 3),
+      "aarch64" => (0xAA64, 2),
+      "x86" => (0x014C, 7),
+      other => panic!("no COFF machine for {other}"),
+   }
+}
+
+/// Each type with how many resources it holds, in order.
+fn resource_types(resources: &[(u16, u16, Vec<u8>)]) -> Vec<(u16, usize)> {
+   let mut types: Vec<(u16, usize)> = Vec::new();
+   for (kind, _, _) in resources {
+      match types.last_mut() {
+         Some((last, count)) if last == kind => *count += 1,
+         _ => types.push((*kind, 1)),
+      }
+   }
+   types
+}
+
+/// A resource directory header for `entries` id entries.
+fn directory_header(section: &mut Vec<u8>, entries: usize) {
+   section.extend([0u8; 12]);
+   section.extend(0u16.to_le_bytes());
+   section.extend(
+      u16::try_from(entries)
+         .expect("a few resources")
+         .to_le_bytes(),
+   );
+}
+
 /// A COFF object with one `.rsrc` section holding `resources`, each with
 /// language en-US, as `windres -O coff` writes it. `resources` are sorted by
 /// type, then ID.
@@ -147,21 +180,8 @@ fn coff(arch: &str, resources: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
    // `IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ`.
    const CHARACTERISTICS: u32 = 0x4000_0040;
    const STATIC: u8 = 3;
-   let (machine, rva_relocation): (u16, u16) = match arch {
-      "x86_64" => (0x8664, 3),
-      "aarch64" => (0xAA64, 2),
-      "x86" => (0x014C, 7),
-      other => panic!("no COFF machine for {other}"),
-   };
-
-   // Each type with how many resources it holds, in order.
-   let mut types: Vec<(u16, usize)> = Vec::new();
-   for (kind, _, _) in resources {
-      match types.last_mut() {
-         Some((last, count)) if last == kind => *count += 1,
-         _ => types.push((*kind, 1)),
-      }
-   }
+   let (machine, rva_relocation) = coff_machine(arch);
+   let types = resource_types(resources);
    let count = resources.len();
    let directory = |entries: usize| DIRECTORY + entries * ENTRY;
    // The type directory, then a name directory per type, then a language
@@ -175,23 +195,15 @@ fn coff(arch: &str, resources: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
    let entries_at = languages_at + count * directory(1);
    let mut data_at = entries_at + count * DATA_ENTRY;
    let mut section = Vec::new();
-   let header = |section: &mut Vec<u8>, entries: usize| {
-      section.extend([0u8; 12]);
-      section.extend(0u16.to_le_bytes());
-      section.extend(
-         u16::try_from(entries)
-            .expect("a few resources")
-            .to_le_bytes(),
-      );
-   };
+   let header = directory_header;
    let u32_at = |at: usize| u32::try_from(at).expect("a resource section under 4 GiB");
 
    header(&mut section, types.len());
-   let mut name_at = names_at;
+   let mut next_names = names_at;
    for &(kind, entries) in &types {
       section.extend(u32::from(kind).to_le_bytes());
-      section.extend((u32_at(name_at) | SUBDIRECTORY).to_le_bytes());
-      name_at += directory(entries);
+      section.extend((u32_at(next_names) | SUBDIRECTORY).to_le_bytes());
+      next_names += directory(entries);
    }
    let mut index = 0;
    for &(_, entries) in &types {

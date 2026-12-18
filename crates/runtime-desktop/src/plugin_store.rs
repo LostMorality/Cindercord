@@ -157,7 +157,7 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       "get-settings" => get_settings(&caller, &args),
       "set-settings" => set_settings(&caller, &args),
       "set-enabled" => set_enabled(&caller, &args),
-      "presets" => presets(),
+      "presets" => Ok(presets()),
       "save-preset" => save_preset(&caller, &args),
       "apply-preset" => apply_preset(&caller, &args),
       "plan-preset" => plan_preset(&caller, &args),
@@ -377,15 +377,14 @@ fn remember_js(js: &[PluginInfo]) {
 
 /// Every plugin, for `caller`: a JS caller gets the JS plugins as last seen.
 fn installed(caller: &Caller) -> Result<Vec<PluginInfo>, SurfaceError> {
-   let engine = if caller.wasm {
+   let plugins = if caller.wasm {
       engine_within(LOCK_WAIT)
    } else {
       phoenix_runtime::try_engine()
-   };
-   let js = match engine {
-      Some(engine) => {
-         let js = engine.plugins();
-         drop(engine);
+   }
+   .map(|engine| engine.plugins());
+   let js = match plugins {
+      Some(js) => {
          remember_js(&js);
          js
       },
@@ -767,11 +766,11 @@ fn preset_json(preset: &Preset) -> Value {
    })
 }
 
-fn presets() -> Result<Value, SurfaceError> {
+fn presets() -> Value {
    let _files = lock(&FILES);
-   Ok(Value::Array(
+   Value::Array(
       load_presets().iter().map(preset_json).collect(),
-   ))
+   )
 }
 
 /// The plugins on now and their settings, as preset `name`.
@@ -1011,7 +1010,7 @@ fn delete_preset(args: &Value) -> Result<Value, SurfaceError> {
 
 /// The backup `export-settings` writes: every plugin's switch and settings,
 /// the theme that is on, and the presets.
-fn backup(plugins: &[PluginInfo], theme: Option<String>, presets: &[Preset]) -> Value {
+fn backup(plugins: &[PluginInfo], theme: Option<&str>, presets: &[Preset]) -> Value {
    let entries = plugins
       .iter()
       .map(|plugin| {
@@ -1039,7 +1038,7 @@ fn export_settings(caller: &Caller) -> Result<Value, SurfaceError> {
       let _files = lock(&FILES);
       load_presets()
    };
-   let backup = backup(&plugins, crate::looks::active_file(), &presets);
+   let backup = backup(&plugins, crate::looks::active_file().as_deref(), &presets);
    let text = serde_json::to_string_pretty(&backup).map_err(|_| SurfaceError::Failed)?;
    Ok(json!({ "json": text }))
 }
@@ -1050,6 +1049,7 @@ struct Restore {
    /// Per plugin as the backup names it: its switch, if given, and settings.
    plugins: Vec<(String, Option<bool>, Map<String, Value>)>,
    /// `Some(None)` turns the theme off.
+   #[expect(clippy::option_option, reason = "None keeps the theme, Some(None) turns it off")]
    theme:   Option<Option<String>>,
    presets: Vec<Preset>,
 }
@@ -1666,12 +1666,7 @@ mod tests {
       assert_eq!(preset.plugins, vec!["a".to_owned()]);
       assert_eq!(preset.settings["a"]["x"], Chosen::Number(2.0));
       assert!(!preset.settings.contains_key("b"));
-      assert!(
-         plan(&preset, &plugins, "").to_json()["turn_on"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-      );
+      assert_eq!(plan(&preset, &plugins, "").to_json()["turn_on"], serde_json::json!([]));
    }
 
    #[test]
@@ -1723,7 +1718,7 @@ mod tests {
          plugins: vec!["a".to_owned()],
          ..Preset::default()
       }];
-      let text = backup(&plugins, Some("dark.theme.css".to_owned()), &presets).to_string();
+      let text = backup(&plugins, Some("dark.theme.css"), &presets).to_string();
       let restore = read_backup(&text).unwrap();
       assert_eq!(restore.plugins.len(), 1);
       assert_eq!(restore.plugins[0].0, "a");

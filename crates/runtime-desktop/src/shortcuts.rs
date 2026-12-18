@@ -146,7 +146,7 @@ fn worker() -> &'static mpsc::Sender<Shortcut> {
                   phoenix_runtime::wasm_button_pressed(id);
                }
                if !ids.is_empty() {
-                  watch_release(shortcut);
+                  watch_release(&shortcut);
                }
             }
          });
@@ -161,19 +161,19 @@ static WATCHED: Mutex<Vec<Shortcut>> = Mutex::new(Vec::new());
 /// a modifier it requires is let go, where the OS can tell. One watcher runs
 /// per shortcut, polling the key state off Discord's threads, and gives up
 /// after [`LONGEST`] so a key the OS never reports released cannot keep it.
-fn watch_release(shortcut: Shortcut) {
+fn watch_release(shortcut: &Shortcut) {
    use crate::os::{
       DesktopOs,
       Os,
    };
    const POLL: std::time::Duration = std::time::Duration::from_millis(40);
    const LONGEST: std::time::Duration = std::time::Duration::from_secs(600);
-   if Os::shortcut_held(&shortcut).is_none() {
+   if Os::shortcut_held(shortcut).is_none() {
       return;
    }
    {
       let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
-      if watched.contains(&shortcut) {
+      if watched.contains(shortcut) {
          return;
       }
       watched.push(shortcut.clone());
@@ -205,7 +205,7 @@ fn watch_release(shortcut: Shortcut) {
       WATCHED
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
-         .retain(|held| held != &shortcut);
+         .retain(|held| held != shortcut);
    }
 }
 

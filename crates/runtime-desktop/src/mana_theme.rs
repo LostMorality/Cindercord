@@ -1284,7 +1284,9 @@ pub fn read_token(name: &str) -> Option<Color> {
 
 /// An opaque fill for a layer that covers the whole app, as Settings does,
 /// while the theme's surfaces are see-through for something drawn under
-/// them: there the app under the layer would show through its panels, where
+/// them:
+///
+/// there the app under the layer would show through its panels, where
 /// the original hides the app behind it. `None` while surfaces are solid.
 pub fn floor_color() -> Option<[f32; 4]> {
    if SOLID_SURFACES.load(Ordering::Acquire)
@@ -1303,7 +1305,9 @@ pub fn card_fill() -> Option<[f32; 4]> {
    Some(color_to_hsla(read_token(LOWEST_BACKGROUND)?, Some(1.0)))
 }
 
-/// An opaque fill under a modal card while a theme is showing. A theme's
+/// An opaque fill under a modal card while a theme is showing.
+///
+/// A theme's
 /// modal surface can be see-through for its backdrop, and a card over the
 /// chat would then show the chat through its text, where the original card
 /// hides what is under it. Unlike [`floor_color`] this does not wait for a

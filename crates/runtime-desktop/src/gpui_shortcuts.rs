@@ -106,6 +106,31 @@ pub fn press_after_input(key: &'static [u8; 1]) {
    AFTER.store(ptr::from_ref(key).cast_mut(), Ordering::Relaxed);
 }
 
+/// Offers a key-down to the plugin shortcuts. True when one took the key,
+/// so Discord must not see it.
+///
+/// # Safety
+/// `ptr`, when not null, points at `len` live bytes.
+unsafe fn take_shortcut(ptr: *const u8, len: usize, mods: Modifiers, extra_modifier: bool, held: bool) -> bool {
+   if (mods.ctrl || mods.alt) && !extra_modifier && !alt_gr()
+      && (1..=32).contains(&len) && !ptr.is_null()
+   {
+      // SAFETY: the caller's `len` live bytes.
+      let key = unsafe { std::slice::from_raw_parts(ptr, len) };
+      std::str::from_utf8(key).is_ok_and(|key| shortcuts::take(key, mods, held))
+   } else if !mods.ctrl && !mods.alt && !extra_modifier && (1..=32).contains(&len) && !ptr.is_null() {
+      // Shortcuts without Ctrl or Alt only watch, so the key goes on to Discord.
+      // SAFETY: the caller's `len` live bytes.
+      let key = unsafe { std::slice::from_raw_parts(ptr, len) };
+      if let Ok(key) = std::str::from_utf8(key) {
+         let _ = shortcuts::take(key, mods, held);
+      }
+      false
+   } else {
+      false
+   }
+}
+
 unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool, bool) {
    let original = *ORIGINAL.wait();
    let layout = KEY_DOWN.wait();
@@ -190,33 +215,16 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
          // SAFETY: forwards the host's live window, owned event, and app.
          return unsafe { original(window, event, app) };
       }
-      if (ctrl || alt == 1) && !extra_modifier && !alt_gr()
-         && (1..=32).contains(&len) && !ptr.is_null()
-      {
-         // SAFETY: the key string owns len live bytes until the event is dropped.
-         let key = unsafe { std::slice::from_raw_parts(ptr, len) };
-         if std::str::from_utf8(key).is_ok_and(|key| {
-            shortcuts::take(key, Modifiers {
-               ctrl,
-               shift: shift == 1,
-               alt: alt == 1,
-            }, held != 0)
-         }) {
-            // SAFETY: this call takes ownership of the same input the original would drop.
-            unsafe { (DROP_EVENT.wait())(event) };
-            return (false, true);
-         }
-      } else if !ctrl && alt == 0 && !extra_modifier && (1..=32).contains(&len) && !ptr.is_null() {
-         // Shortcuts without Ctrl or Alt only watch, so the key goes on to Discord.
-         // SAFETY: the key string owns len live bytes until the event is dropped.
-         let key = unsafe { std::slice::from_raw_parts(ptr, len) };
-         if let Ok(key) = std::str::from_utf8(key) {
-            let _ = shortcuts::take(key, Modifiers {
-               ctrl: false,
-               shift: shift == 1,
-               alt: false,
-            }, held != 0);
-         }
+      let mods = Modifiers {
+         ctrl,
+         shift: shift == 1,
+         alt: alt == 1,
+      };
+      // SAFETY: the key string owns len live bytes until the event is dropped.
+      if unsafe { take_shortcut(ptr, len, mods, extra_modifier, held != 0) } {
+         // SAFETY: this call takes ownership of the same input the original would drop.
+         unsafe { (DROP_EVENT.wait())(event) };
+         return (false, true);
       }
    }
    // A key-down's paste already went through the composer's own filter.

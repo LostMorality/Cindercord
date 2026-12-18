@@ -58,6 +58,7 @@ pub struct InstalledTheme {
    pub meta: ThemeMeta,
 }
 
+#[expect(clippy::case_sensitive_file_extension_comparisons, reason = "`lower` is already lowercased")]
 fn strip_theme_ext(file: &str) -> Option<&str> {
    let lower = file.to_ascii_lowercase();
    if lower.ends_with(".theme.css") {

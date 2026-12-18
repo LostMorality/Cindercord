@@ -47,6 +47,7 @@ const SHADER_PLUGIN: &str = "shader-background";
 /// Why no shader draws, each shown once a run.
 static SHOWN: Mutex<BTreeSet<Reason>> = Mutex::new(BTreeSet::new());
 /// The name of the theme showing, once one was seen: `Some(None)` for none.
+#[expect(clippy::option_option, reason = "outer None is \"no theme seen yet\", inner None is \"no theme\"")]
 static THEME: Mutex<Option<Option<String>>> = Mutex::new(None);
 /// Renderer draws since the frame pump was last asked to keep running for an
 /// animated wallpaper.
@@ -197,6 +198,7 @@ fn screen() -> (u32, u32, f32) {
    // SAFETY: plain queries without arguments to check.
    let (w, h, dpi) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1), GetDpiForSystem()) };
    let side = |value: i32, fallback: u32| u32::try_from(value).ok().filter(|v| *v > 0).unwrap_or(fallback);
+   #[expect(clippy::cast_precision_loss, reason = "a DPI is a few hundred, exact in f32")]
    let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
    (side(w, 1920), side(h, 1080), scale)
 }

@@ -79,6 +79,11 @@ fn fit(size: Option<(u32, u32)>, max_width: u32, max_height: u32) -> (u32, u32) 
       f64::from(max_height) / f64::from(height),
    );
    // Both products are at most the box's sides, so the casts can't overflow.
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_sign_loss,
+      reason = "positive and at most the box's sides"
+   )]
    let scaled = |len: u32| ((f64::from(len) * scale).round() as u32).max(1);
    (scaled(width).min(max_width), scaled(height).min(max_height))
 }
@@ -101,8 +106,8 @@ const fn stepped(index: usize, count: usize, step: isize) -> usize {
    if count == 0 {
       return 0;
    }
-   let count = count as isize;
-   (index as isize + step).rem_euclid(count) as usize
+   let count = count.cast_signed();
+   (index.cast_signed() + step).rem_euclid(count) as usize
 }
 
 const fn text(key: u32, text: String, style: TextStyle) -> PageNode {
@@ -168,7 +173,9 @@ fn step(page: u64, step: isize) {
          return;
       };
       shown.index = stepped(shown.index, shown.items.len(), step);
-      spec(shown.page, shown.tree, &shown.items, shown.index)
+      let built = spec(shown.page, shown.tree, &shown.items, shown.index);
+      drop(guard);
+      built
    };
    if !crate::modal::replace_page(page, spec) {
       forget(page);

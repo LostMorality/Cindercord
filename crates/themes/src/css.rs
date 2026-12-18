@@ -554,7 +554,7 @@ fn parse_font_face(body: &str) -> Option<FontFace> {
    for_each_declaration(body, |name, value| {
       match name.to_ascii_lowercase().as_str() {
          "font-family" => {
-            face.family = value.trim().trim_matches(['"', '\'']).trim().to_owned();
+            value.trim().trim_matches(['"', '\'']).trim().clone_into(&mut face.family);
          },
          "src" => {
             let mut rest = value;
@@ -583,6 +583,67 @@ fn parse_font_face(body: &str) -> Option<FontFace> {
    ok.then_some(face)
 }
 
+/// From `pos`, where the next selector starts and the `{` that ends it (or
+/// the end of `bytes`).
+const fn selector_span(bytes: &[u8], mut pos: usize) -> (usize, usize) {
+   let mut sel_start = pos;
+   let mut paren = 0usize;
+   let mut quote: Option<u8> = None;
+   while pos < bytes.len() {
+      let b = bytes[pos];
+      if let Some(q) = quote {
+         if b == b'\\' && pos + 1 < bytes.len() {
+            pos += 2;
+            continue;
+         }
+         if b == q {
+            quote = None;
+         }
+      } else {
+         match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            // Skip top-level semicolon-terminated statements (`@import`,
+            // `@charset`, etc.) so they never swallow the next selector.
+            b';' if paren == 0 => sel_start = pos + 1,
+            b'{' => break,
+            _ => {},
+         }
+      }
+      pos += 1;
+   }
+   (sel_start, pos)
+}
+
+/// From `pos`, just inside a block's `{`, the position after its `}` (or the
+/// end of `bytes`) and how many braces are still open there.
+const fn block_close(bytes: &[u8], mut pos: usize) -> (usize, usize) {
+   let mut quote: Option<u8> = None;
+   let mut brace_depth = 1usize;
+   while pos < bytes.len() && brace_depth > 0 {
+      let b = bytes[pos];
+      if let Some(q) = quote {
+         if b == b'\\' && pos + 1 < bytes.len() {
+            pos += 2;
+            continue;
+         }
+         if b == q {
+            quote = None;
+         }
+      } else {
+         match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth -= 1,
+            _ => {},
+         }
+      }
+      pos += 1;
+   }
+   (pos, brace_depth)
+}
+
 fn parse_blocks(
    clean: &str,
    depth: usize,
@@ -597,61 +658,16 @@ fn parse_blocks(
    let mut pos = 0;
    let mut found_block = false;
    while pos < bytes.len() {
-      let mut sel_start = pos;
-      let mut paren = 0usize;
-      let mut quote: Option<u8> = None;
-      while pos < bytes.len() {
-         let b = bytes[pos];
-         if let Some(q) = quote {
-            if b == b'\\' && pos + 1 < bytes.len() {
-               pos += 2;
-               continue;
-            }
-            if b == q {
-               quote = None;
-            }
-         } else {
-            match b {
-               b'"' | b'\'' => quote = Some(b),
-               b'(' => paren += 1,
-               b')' => paren = paren.saturating_sub(1),
-               // Skip top-level semicolon-terminated statements (`@import`,
-               // `@charset`, etc.) so they never swallow the next selector.
-               b';' if paren == 0 => sel_start = pos + 1,
-               b'{' => break,
-               _ => {},
-            }
-         }
-         pos += 1;
-      }
+      let sel_start;
+      (sel_start, pos) = selector_span(bytes, pos);
       if pos >= bytes.len() {
          break;
       }
       let selector = clean[sel_start..pos].trim();
       let body_start = pos + 1;
       pos += 1;
-      let mut brace_depth = 1usize;
-      quote = None;
-      while pos < bytes.len() && brace_depth > 0 {
-         let b = bytes[pos];
-         if let Some(q) = quote {
-            if b == b'\\' && pos + 1 < bytes.len() {
-               pos += 2;
-               continue;
-            }
-            if b == q {
-               quote = None;
-            }
-         } else {
-            match b {
-               b'"' | b'\'' => quote = Some(b),
-               b'{' => brace_depth += 1,
-               b'}' => brace_depth -= 1,
-               _ => {},
-            }
-         }
-         pos += 1;
-      }
+      let brace_depth;
+      (pos, brace_depth) = block_close(bytes, pos);
       let body_end = if brace_depth == 0 { pos - 1 } else { pos };
       let body = &clean[body_start..body_end];
       found_block = true;

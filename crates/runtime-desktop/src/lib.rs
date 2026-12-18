@@ -850,7 +850,9 @@ fn remove_build_expiry(image: &Image<'static>, ix: &crate::located::LazyIndex<'_
 /// the channel may not be cached yet.
 fn here_guild(database: &Path, channel: u64) -> Option<u64> {
    const RETRY: Duration = Duration::from_secs(3);
-   static LAST: Mutex<Option<(PathBuf, u64, Option<u64>, std::time::Instant)>> = Mutex::new(None);
+   /// The database, channel, its guild and when it was looked up.
+   type Looked = (PathBuf, u64, Option<u64>, std::time::Instant);
+   static LAST: Mutex<Option<Looked>> = Mutex::new(None);
    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
    if let Some((path, known, guild, at)) = last.as_ref()
       && *known == channel
@@ -862,6 +864,59 @@ fn here_guild(database: &Path, channel: u64) -> Option<u64> {
    let guild = phoenix_runtime::markup::channel_guild(database, channel);
    *last = Some((database.to_path_buf(), channel, guild, std::time::Instant::now()));
    guild
+}
+
+/// `POST /themes/reload`: reads the active theme again.
+fn reload_theme() -> remote::Reply {
+   #[derive(serde::Serialize)]
+   struct ReloadReply {
+      reloaded: bool,
+      active:   bool,
+   }
+   if mana_theme::is_supported() {
+      match mana_theme::reload_active() {
+         Ok(reloaded) => {
+            remote::ok_json(&ReloadReply {
+               reloaded: reloaded.is_some(),
+               active:   reloaded.unwrap_or(false),
+            })
+         },
+         Err(err) => remote::err("400 Bad Request", &err),
+      }
+   } else {
+      remote::err(
+         "503 Service Unavailable",
+         "themes are not supported on this build",
+      )
+   }
+}
+
+/// `POST /themes/quick-css`: saves the quick CSS in `body`.
+fn save_quick_css(body: &[u8]) -> remote::Reply {
+   #[derive(serde::Deserialize)]
+   struct QuickCssBody {
+      css: String,
+   }
+   #[derive(serde::Serialize)]
+   struct QuickCssSaved {
+      saved: bool,
+   }
+   if !mana_theme::is_supported() {
+      return remote::err(
+         "503 Service Unavailable",
+         "themes are not supported on this build",
+      );
+   }
+   let Ok(parsed) = serde_json::from_slice::<QuickCssBody>(body) else {
+      return remote::err(
+         "400 Bad Request",
+         "expected JSON body {\"css\": \"...\"}",
+      );
+   };
+   match mana_theme::set_quick_css(&parsed.css) {
+      Ok(()) => remote::ok_json(&QuickCssSaved { saved: true }),
+      Err(err) => remote::err("409 Conflict", &err),
+   }
 }
 
 /// Opens Cindercord's settings on the tab named in `body` (its id or title;
@@ -1188,7 +1243,6 @@ impl Platform for Desktop {
             Hold::QuickReactions(count)
          },
          Tweak::SoundVolume(percent) if percent <= 100 => Hold::SoundVolume(percent),
-         Tweak::QuickReactions(_) | Tweak::SoundVolume(_) => return Err(UiRefusal::Failed),
          Tweak::NoHaptics
          | Tweak::WheelLineHeight
          | Tweak::NativeTitlebar
@@ -1245,7 +1299,9 @@ impl Platform for Desktop {
          Tweak::MenuQuickReactions(count) if (1..=menu_quick_reactions::MOST).contains(&count) => {
             Hold::Patch(Patch::MenuQuickReactions(count))
          },
-         Tweak::MenuQuickReactions(_) => return Err(UiRefusal::Failed),
+         Tweak::QuickReactions(_) | Tweak::SoundVolume(_) | Tweak::MenuQuickReactions(_) => {
+            return Err(UiRefusal::Failed);
+         },
       };
       holds::take(plugin, hold)
          .map(Holding::Tweak)
@@ -1716,29 +1772,7 @@ impl Platform for Desktop {
             });
             Some(remote::ok_json(&mana_theme::debug_tokens(names.as_deref())))
          },
-         ("POST", "/themes/reload") => {
-            #[derive(serde::Serialize)]
-            struct ReloadReply {
-               reloaded: bool,
-               active:   bool,
-            }
-            if mana_theme::is_supported() {
-               match mana_theme::reload_active() {
-                  Ok(reloaded) => {
-                     Some(remote::ok_json(&ReloadReply {
-                        reloaded: reloaded.is_some(),
-                        active:   reloaded.unwrap_or(false),
-                     }))
-                  },
-                  Err(err) => Some(remote::err("400 Bad Request", &err)),
-               }
-            } else {
-               Some(remote::err(
-                  "503 Service Unavailable",
-                  "themes are not supported on this build",
-               ))
-            }
-         },
+         ("POST", "/themes/reload") => Some(reload_theme()),
          ("GET", "/themes/quick-css") => {
             #[derive(serde::Serialize)]
             struct QuickCssReply {
@@ -1748,32 +1782,7 @@ impl Platform for Desktop {
                quick_css: mana_theme::quick_css(),
             }))
          },
-         ("POST", "/themes/quick-css") => {
-            #[derive(serde::Deserialize)]
-            struct QuickCssBody {
-               css: String,
-            }
-            #[derive(serde::Serialize)]
-            struct QuickCssSaved {
-               saved: bool,
-            }
-            if !mana_theme::is_supported() {
-               return Some(remote::err(
-                  "503 Service Unavailable",
-                  "themes are not supported on this build",
-               ));
-            }
-            let Ok(parsed) = serde_json::from_slice::<QuickCssBody>(&request.body) else {
-               return Some(remote::err(
-                  "400 Bad Request",
-                  "expected JSON body {\"css\": \"...\"}",
-               ));
-            };
-            match mana_theme::set_quick_css(&parsed.css) {
-               Ok(()) => Some(remote::ok_json(&QuickCssSaved { saved: true })),
-               Err(err) => Some(remote::err("409 Conflict", &err)),
-            }
-         },
+         ("POST", "/themes/quick-css") => Some(save_quick_css(&request.body)),
          #[cfg(windows)]
          ("GET", "/ui/screen") => {
             let holes = remote::query_param(&request.query, "holes").is_some_and(|v| v == "1");
@@ -2113,7 +2122,7 @@ fn grab_holes() -> remote::Reply {
          pixels,
       });
    }
-   regions.sort_by(|a, b| b.pixels.cmp(&a.pixels));
+   regions.sort_by_key(|region| std::cmp::Reverse(region.pixels));
    regions.truncate(64);
    remote::ok_json(&Holes {
       width: grab.width,

@@ -1,4 +1,6 @@
-//! The user panel's server tag coachmark, the popover that offers a tag a
+//! The user panel's server tag coachmark.
+//!
+//! The popover that offers a tag a
 //! server just made available ("You can now wear a tag from ..") or changed
 //! ("{guild} has updated its Server Tag"), which the `no-adopt-tag-prompt`
 //! tweak turns off.

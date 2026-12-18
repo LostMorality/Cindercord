@@ -1,4 +1,6 @@
-//! `@import` follow: a theme's imported stylesheets (`ClearVision`'s
+//! `@import` follow.
+//!
+//! A theme's imported stylesheets (`ClearVision`'s
 //! `main.css`, system24's `midnight.css`, Google Fonts) fetched once over
 //! `https` into a cache folder beside the themes, then inlined where each
 //! `@import` stood whenever the theme is read, without touching the network.
@@ -190,16 +192,16 @@ pub fn find_imports(css: &str, base: Option<&str>) -> Vec<ImportRule> {
             span: (i, end),
             url,
          });
-      } else if !rule
+      } else if !(rule
          .get(..8)
          .is_some_and(|at| at.eq_ignore_ascii_case("@charset"))
-         && !rule
+         || rule
             .get(..10)
             .is_some_and(|at| at.eq_ignore_ascii_case("@namespace"))
-         && !(rule
+         || (rule
             .get(..6)
             .is_some_and(|at| at.eq_ignore_ascii_case("@layer"))
-            && rule.ends_with(';'))
+            && rule.ends_with(';')))
       {
          break;
       }
@@ -305,11 +307,11 @@ pub fn fetch_imports(
          }
       };
       if let Some(text) = text {
-         let nested: Vec<_> = find_imports(&text, Some(&url))
+         let nested = find_imports(&text, Some(&url))
             .into_iter()
             .filter_map(|rule| rule.url)
-            .collect();
-         queue.extend(nested.into_iter().rev().map(|next| (next, depth + 1)));
+            .rev();
+         queue.extend(nested.map(|next| (next, depth + 1)));
       }
    }
    report

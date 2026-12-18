@@ -1847,7 +1847,7 @@ pub fn hover_button_visible(engine: &Engine, id: u64, message_id: u64, channel_i
       match should_show.call::<_, Value<'_>>((arg,)).catch(&ctx) {
          Ok(shown) => shown
             .as_bool()
-            .unwrap_or(!shown.is_null() && !shown.is_undefined()),
+            .unwrap_or_else(|| !shown.is_null() && !shown.is_undefined()),
          Err(err) => {
             log::error!("[{}] addHoverBarButton shouldShow: {err}", button.plugin);
             false
@@ -1934,9 +1934,11 @@ fn set_media_lens<'js>(
       zoom_speed:        options.get::<_, Option<f32>>("zoomSpeed")?.unwrap_or(0.5),
       save_zoom:         options.get::<_, Option<bool>>("saveZoom")?.unwrap_or(true),
    };
-   if !(lens.zoom.is_finite() && lens.zoom >= 1.0)
-      || !(lens.zoom_speed.is_finite() && lens.zoom_speed >= 0.0)
-      || lens.size == 0
+   if !(lens.zoom.is_finite()
+      && lens.zoom >= 1.0
+      && lens.zoom_speed.is_finite()
+      && lens.zoom_speed >= 0.0
+      && lens.size != 0)
    {
       return noop_handle(ctx);
    }
@@ -2793,7 +2795,7 @@ pub fn desktop_patch_api<'js>(
                &ctx,
                &name,
                text,
-               channel_id.0.flatten(),
+               channel_id.0.flatten().as_deref(),
                after_own.0.unwrap_or(false),
                in_request.0.unwrap_or(false),
             )

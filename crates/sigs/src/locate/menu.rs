@@ -1376,7 +1376,9 @@ pub fn icon_names(image: &Image<'_>) -> Found<Vec<String>> {
 }
 
 /// Where `MessageContextMenu`'s input says what inside the message the menu
-/// opened on: a link, a piece of media, an attachment. Discord builds the
+/// opened on: a link, a piece of media, an attachment.
+///
+/// Discord builds the
 /// image and link rows ("Copy Image", "Copy Link") from these in the same
 /// builder as the message rows, so the image and link menus are the message
 /// menu with one of them set.
@@ -1419,7 +1421,9 @@ fn first_stack_arg(ix: &Index<'_>) -> usize {
 }
 
 /// [`MessageExtras`] in the message menu builder `build`, from the `Option`
-/// tests it runs on its input: the link's against `u64::MAX` right before it
+/// tests it runs on its input:
+///
+/// the link's against `u64::MAX` right before it
 /// reads the link's kind byte, the media's against `u64::MAX - 1`, and the
 /// attachment pointer handed with the link to the callee that turns either
 /// into the URL "Copy Link" copies.

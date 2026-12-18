@@ -46,7 +46,7 @@ static CURRENT: Mutex<Option<Draft>> = Mutex::new(None);
 
 #[derive(Clone, Copy)]
 struct Pane {
-   pane:    usize,
+   addr:    usize,
    channel: u64,
    focus:   u64,
 }
@@ -197,7 +197,7 @@ unsafe extern "C" fn changed(pane: usize, cx: usize) {
          .unwrap_or_else(PoisonError::into_inner)
          .iter()
          .rev()
-         .find(|known| known.pane == pane)
+         .find(|known| known.addr == pane)
          .map(|known| known.channel)
       else {
          return;
@@ -225,12 +225,12 @@ pub(super) unsafe fn drawn(pane: usize, channel: u64, cx: usize) {
    let focus = unsafe { focus_of(pane, app) };
    {
       let mut panes = PANES.lock().unwrap_or_else(PoisonError::into_inner);
-      panes.retain(|known| known.pane != pane && known.channel != channel);
+      panes.retain(|known| known.addr != pane && known.channel != channel);
       if panes.len() >= KEPT {
          panes.remove(0);
       }
       panes.push(Pane {
-         pane,
+         addr: pane,
          channel,
          focus,
       });

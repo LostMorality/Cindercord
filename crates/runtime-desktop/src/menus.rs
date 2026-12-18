@@ -164,6 +164,7 @@ struct Press {
 
 /// Which hooks this build installed, set by [`crate::context_menu`].
 #[derive(Clone, Copy, Debug, Default)]
+#[expect(clippy::struct_excessive_bools, reason = "one flag per independently installed hook")]
 pub struct Hooked {
    pub message:       bool,
    /// The message input's link and media fields.
@@ -464,6 +465,7 @@ fn pressed_payload(press: &Press) -> String {
 /// What `listener` answers to `payload`, `None` when it keeps the default or
 /// could not be asked. The JS engine is only tried, never waited on, as the
 /// menu builds on Discord's UI thread.
+#[expect(clippy::option_option, reason = "outer None: the JS engine was busy; inner None: the listener kept the default")]
 fn ask(listener: &SurfaceListener, payload: &str) -> Option<Option<String>> {
    match listener.owner {
       SurfaceOwner::Wasm => Some(phoenix_runtime::wasm_surface_filter(listener.id, payload)),
@@ -632,7 +634,9 @@ const TYPE_FRESH: Duration = Duration::from_secs(300);
 /// frame queries it once. `None` when the store does not have it.
 #[must_use]
 pub fn channel_type(id: u64) -> Option<u16> {
-   static TYPES: LazyLock<Mutex<HashMap<u64, (Option<u16>, Instant)>>> =
+   /// A channel's type and when it was looked up.
+   type Looked = (Option<u16>, Instant);
+   static TYPES: LazyLock<Mutex<HashMap<u64, Looked>>> =
       LazyLock::new(|| Mutex::new(HashMap::new()));
    let now = Instant::now();
    if let Some(&(kind, at)) = TYPES

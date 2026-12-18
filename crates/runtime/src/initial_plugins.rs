@@ -115,7 +115,9 @@ pub fn prepare(home: &Path, selected: Vec<String>, legacy: Vec<Plugin>) -> Resul
 }
 
 /// Catalog plugins a desktop install starts with, the ports of the Equicord
-/// plugins a desktop user expects out of the box. Each is offered once:
+/// plugins a desktop user expects out of the box.
+///
+/// Each is offered once:
 /// uninstalling one marks it complete, so it never comes back on its own.
 pub const DESKTOP_DEFAULTS: &[&str] = &[
    "call-timer",

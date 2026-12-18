@@ -160,10 +160,9 @@ pub const LIST_LOADING: &str = "The list is still loading. Wait a moment.";
 #[must_use]
 pub const fn refusal(change: Change, activity: Activity) -> Option<&'static str> {
    match change {
-      Change::Refresh if activity.installing => Some(BUSY_LIST),
+      Change::Refresh | Change::Remove if activity.installing => Some(BUSY_LIST),
       Change::Install if activity.installing => Some(BUSY_INSTALL),
       Change::Install if activity.list_loading => Some(LIST_LOADING),
-      Change::Remove if activity.installing => Some(BUSY_LIST),
       _ => None,
    }
 }

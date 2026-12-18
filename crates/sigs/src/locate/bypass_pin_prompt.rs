@@ -36,7 +36,9 @@ const COPY_HEAD: usize = 96;
 /// pin toggle the copies call.
 const TOGGLE_CALLERS: usize = 6;
 
-/// The patch that pins and unpins without asking: the `je confirm` after
+/// The patch that pins and unpins without asking:
+///
+/// the `je confirm` after
 /// `test r, r` on the act-now argument becomes `jo`, which `test` leaves never
 /// taken, so the shared function always takes the direct path. A short `je`
 /// (`74`) becomes `jo` (`70`), a near one (`0F 84`) `0F 80`, one byte.

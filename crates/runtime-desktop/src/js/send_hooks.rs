@@ -59,7 +59,7 @@ pub fn run_send_hooks<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
    text: String,
-   channel_id: Option<String>,
+   channel_id: Option<&str>,
    after_own: bool,
    in_request: bool,
 ) -> rquickjs::Result<Value<'js>> {
@@ -85,7 +85,7 @@ pub fn run_send_hooks<'js>(
    } else {
       0
    };
-   let argument = send_context(ctx, channel_id.as_deref().unwrap_or_default())?;
+   let argument = send_context(ctx, channel_id.unwrap_or_default())?;
    if channel_id.is_none() {
       argument.set("channelId", Value::new_null(ctx.clone()))?;
    }
@@ -113,10 +113,10 @@ pub fn run_send_hooks<'js>(
          Err(err) => log::error!("[{owner}] onSend: {err}"),
       }
    }
-   match vetted(value, channel_id.as_deref(), phoenix_runtime::wasm_on_send) {
-      Some(value) => rquickjs::String::from_str(ctx.clone(), &value).map(rquickjs::String::into_value),
-      None => Ok(Value::new_bool(ctx.clone(), false)),
-   }
+   vetted(value, channel_id, phoenix_runtime::wasm_on_send).map_or_else(
+      || Ok(Value::new_bool(ctx.clone(), false)),
+      |value| rquickjs::String::from_str(ctx.clone(), &value).map(rquickjs::String::into_value),
+   )
 }
 
 /// `text` after the wasm send hooks `wasm`, as every send from the message box

@@ -166,8 +166,8 @@ unsafe extern "system" fn on_settled(_: isize, _: u32, id: usize, _: u32) {
 unsafe fn sync(hwnd: isize) {
    let mut name = [0u16; 32];
    // SAFETY: the buffer and its length match.
-   let len = unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32) };
-   if len <= 0 || String::from_utf16_lossy(&name[..len as usize]) != CLASS {
+   let len = unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), i32::try_from(name.len()).unwrap_or(i32::MAX)) };
+   if len <= 0 || String::from_utf16_lossy(&name[..usize::try_from(len).unwrap_or_default()]) != CLASS {
       return;
    }
    // SAFETY: hwnd is a live window; the rect is a valid out pointer.

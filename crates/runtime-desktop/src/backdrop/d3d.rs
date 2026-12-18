@@ -433,7 +433,9 @@ float4 ps_main(Pixel pixel) : SV_Target {
 
    static INSTALLED: OnceLock<Result<(), String>> = OnceLock::new();
    static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
-   static BYTECODE: OnceLock<Result<(Vec<u8>, Vec<u8>), String>> = OnceLock::new();
+   /// Compiled `(vertex, pixel)` shader bytecode.
+   type Shaders = (Vec<u8>, Vec<u8>);
+   static BYTECODE: OnceLock<Result<Shaders, String>> = OnceLock::new();
 
    thread_local! {
       /// The renderer draw this thread last painted after a clear in.
@@ -460,9 +462,10 @@ float4 ps_main(Pixel pixel) : SV_Target {
    /// stored in its own slot.
    macro_rules! detours {
       ($($rtv:ident, $view:ident, $index:literal;)*) => {
-         const NO_ENTRY: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-         static RTV_ORIGINALS: [AtomicPtr<c_void>; MAX_VARIANTS] = [NO_ENTRY; MAX_VARIANTS];
-         static VIEW_ORIGINALS: [AtomicPtr<c_void>; MAX_VARIANTS] = [NO_ENTRY; MAX_VARIANTS];
+         static RTV_ORIGINALS: [AtomicPtr<c_void>; MAX_VARIANTS] =
+            [const { AtomicPtr::new(null_mut()) }; MAX_VARIANTS];
+         static VIEW_ORIGINALS: [AtomicPtr<c_void>; MAX_VARIANTS] =
+            [const { AtomicPtr::new(null_mut()) }; MAX_VARIANTS];
          $(
             unsafe extern "system" fn $rtv(context: Ptr, rtv: Ptr, color: *const [f32; 4]) {
                // SAFETY: sunhook stores the original's entry before the jump.
@@ -596,11 +599,9 @@ float4 ps_main(Pixel pixel) : SV_Target {
       GRAB_WANTED.store(true, Ordering::Release);
       loop {
          Os::request_frames();
-         let slot = GRABBED.lock().unwrap_or_else(PoisonError::into_inner);
          let now = std::time::Instant::now();
          if now >= deadline {
             GRAB_WANTED.store(false, Ordering::Release);
-            drop(slot);
             return GRABBED
                .lock()
                .unwrap_or_else(PoisonError::into_inner)
@@ -608,8 +609,11 @@ float4 ps_main(Pixel pixel) : SV_Target {
                .unwrap_or_else(|| Err("the window drew no frame in time".to_owned()));
          }
          let wait = (deadline - now).min(std::time::Duration::from_millis(100));
-         let (mut slot, _) =
-            GRAB_READY.wait_timeout(slot, wait).unwrap_or_else(PoisonError::into_inner);
+         let mut slot = GRABBED.lock().unwrap_or_else(PoisonError::into_inner);
+         if let Some(done) = slot.take() {
+            return done;
+         }
+         (slot, _) = GRAB_READY.wait_timeout(slot, wait).unwrap_or_else(PoisonError::into_inner);
          if let Some(done) = slot.take() {
             return done;
          }
@@ -812,6 +816,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
          if !queries.contains(&query) {
             queries.push(query);
          }
+         drop(queries);
          // SAFETY: both are live contexts with the full method tables.
          unsafe {
             Some((
@@ -908,10 +913,12 @@ float4 ps_main(Pixel pixel) : SV_Target {
       let view_detours = VIEW_DETOURS.map(|detour| detour as *const () as usize);
       let mut hooked = HOOKED.lock().unwrap_or_else(PoisonError::into_inner);
       let (rtv_hooked, view_hooked) = &mut *hooked;
-      (
+      let counts = (
          hook_all(rtvs, rtv_hooked, &rtv_detours, &RTV_ORIGINALS, "ClearRenderTargetView"),
          hook_all(views, view_hooked, &view_detours, &VIEW_ORIGINALS, "ClearView"),
-      )
+      );
+      drop(hooked);
+      counts
    }
 
    /// Whether `len` bytes at `addr` are committed, readable memory.
@@ -1086,7 +1093,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
    }
 
    /// Compiles the shader pair with the system's `d3dcompiler_47.dll`.
-   fn compile() -> Result<(Vec<u8>, Vec<u8>), String> {
+   fn compile() -> Result<Shaders, String> {
       let compile = export("d3dcompiler_47.dll", c"D3DCompile")?;
       // SAFETY: D3DCompile has this documented signature.
       let compile = unsafe { std::mem::transmute::<*mut c_void, Compile>(compile) };
@@ -1137,7 +1144,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
       generation: u64,
       frame:      usize,
       srgb:       bool,
-      texture:    Com,
+      image:      Com,
       srv:        Com,
    }
 
@@ -1159,6 +1166,82 @@ float4 ps_main(Pixel pixel) : SV_Target {
       match Com::new(out) {
          Some(com) if hr >= 0 => Ok(com),
          _ => Err(format!("Direct3D didn't create the wallpaper's {what} ({hr:#x})")),
+      }
+   }
+
+   /// The sampler, blend and rasterizer states the wallpaper draws with.
+   ///
+   /// # Safety
+   /// `d` must be a live `ID3D11Device`.
+   unsafe fn fixed_states(d: Ptr) -> Result<(Com, Com, Com), String> {
+      // SAFETY: ID3D11Device methods on the caller's live device, with
+      // descriptions and out pointers that live for each call.
+      unsafe {
+         let sampler_desc = SamplerDesc {
+            filter:     FILTER_LINEAR,
+            address:    [ADDRESS_CLAMP; 3],
+            lod_bias:   0.0,
+            anisotropy: 1,
+            comparison: COMPARISON_NEVER,
+            border:     [0.0; 4],
+            min_lod:    0.0,
+            max_lod:    f32::MAX,
+         };
+         let mut out = null_mut();
+         let hr = com!(
+            d,
+            CREATE_SAMPLER_STATE,
+            (*const SamplerDesc, *mut Ptr) -> i32,
+            &raw const sampler_desc,
+            &raw mut out,
+         );
+         let sampler = created(hr, out, "sampler")?;
+         let target = TargetBlend {
+            enable:     1,
+            src:        BLEND_ONE,
+            dest:       BLEND_INV_SRC_ALPHA,
+            op:         BLEND_OP_ADD,
+            src_alpha:  BLEND_ONE,
+            dest_alpha: BLEND_INV_SRC_ALPHA,
+            op_alpha:   BLEND_OP_ADD,
+            write_mask: 0xf,
+         };
+         let blend_desc = BlendDesc {
+            alpha_to_coverage: 0,
+            independent:       0,
+            targets:           [target; 8],
+         };
+         let mut out = null_mut();
+         let hr = com!(
+            d,
+            CREATE_BLEND_STATE,
+            (*const BlendDesc, *mut Ptr) -> i32,
+            &raw const blend_desc,
+            &raw mut out,
+         );
+         let blend = created(hr, out, "blend state")?;
+         let raster_desc = RasterizerDesc {
+            fill:              FILL_SOLID,
+            cull:              CULL_NONE,
+            front_ccw:         0,
+            depth_bias:        0,
+            depth_bias_clamp:  0.0,
+            slope_bias:        0.0,
+            depth_clip:        1,
+            scissor:           1,
+            multisample:       0,
+            antialiased_lines: 0,
+         };
+         let mut out = null_mut();
+         let hr = com!(
+            d,
+            CREATE_RASTERIZER_STATE,
+            (*const RasterizerDesc, *mut Ptr) -> i32,
+            &raw const raster_desc,
+            &raw mut out,
+         );
+         let raster = created(hr, out, "rasterizer state")?;
+         Ok((sampler, blend, raster))
       }
    }
 
@@ -1214,70 +1297,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
                &raw mut out,
             );
             let ps = created(hr, out, "pixel shader")?;
-            let sampler_desc = SamplerDesc {
-               filter:     FILTER_LINEAR,
-               address:    [ADDRESS_CLAMP; 3],
-               lod_bias:   0.0,
-               anisotropy: 1,
-               comparison: COMPARISON_NEVER,
-               border:     [0.0; 4],
-               min_lod:    0.0,
-               max_lod:    f32::MAX,
-            };
-            let mut out = null_mut();
-            let hr = com!(
-               d,
-               CREATE_SAMPLER_STATE,
-               (*const SamplerDesc, *mut Ptr) -> i32,
-               &raw const sampler_desc,
-               &raw mut out,
-            );
-            let sampler = created(hr, out, "sampler")?;
-            let target = TargetBlend {
-               enable:     1,
-               src:        BLEND_ONE,
-               dest:       BLEND_INV_SRC_ALPHA,
-               op:         BLEND_OP_ADD,
-               src_alpha:  BLEND_ONE,
-               dest_alpha: BLEND_INV_SRC_ALPHA,
-               op_alpha:   BLEND_OP_ADD,
-               write_mask: 0xf,
-            };
-            let blend_desc = BlendDesc {
-               alpha_to_coverage: 0,
-               independent:       0,
-               targets:           [target; 8],
-            };
-            let mut out = null_mut();
-            let hr = com!(
-               d,
-               CREATE_BLEND_STATE,
-               (*const BlendDesc, *mut Ptr) -> i32,
-               &raw const blend_desc,
-               &raw mut out,
-            );
-            let blend = created(hr, out, "blend state")?;
-            let raster_desc = RasterizerDesc {
-               fill:              FILL_SOLID,
-               cull:              CULL_NONE,
-               front_ccw:         0,
-               depth_bias:        0,
-               depth_bias_clamp:  0.0,
-               slope_bias:        0.0,
-               depth_clip:        1,
-               scissor:           1,
-               multisample:       0,
-               antialiased_lines: 0,
-            };
-            let mut out = null_mut();
-            let hr = com!(
-               d,
-               CREATE_RASTERIZER_STATE,
-               (*const RasterizerDesc, *mut Ptr) -> i32,
-               &raw const raster_desc,
-               &raw mut out,
-            );
-            let raster = created(hr, out, "rasterizer state")?;
+            let (sampler, blend, raster) = fixed_states(d)?;
             let buffer_desc = BufferDesc {
                byte_width:   u32::try_from(size_of::<Constants>()).unwrap_or(32),
                usage:        0,
@@ -1375,7 +1395,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
                   generation: shown.generation,
                   frame,
                   srgb,
-                  texture,
+                  image: texture,
                   srv,
                });
             }
@@ -1389,7 +1409,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
                   context,
                   UPDATE_SUBRESOURCE,
                   (Ptr, u32, *const c_void, *const c_void, u32, u32),
-                  texture.texture.get(),
+                  texture.image.get(),
                   0,
                   null(),
                   rgba.as_ptr().cast(),
@@ -1512,6 +1532,11 @@ float4 ps_main(Pixel pixel) : SV_Target {
    /// Whether GPUI window `hwnd` is one the wallpaper goes under.
    fn themed_window(hwnd: usize) -> bool {
       // SAFETY: a Win32 query on a window of this process.
+      #[expect(
+         clippy::cast_possible_truncation,
+         clippy::cast_sign_loss,
+         reason = "the extended style is a DWORD stored in a LONG_PTR; its low 32 bits are the value"
+      )]
       let ex = unsafe { GetWindowLongPtrW(hwnd.cast_signed(), GWL_EXSTYLE) } as u32;
       crate::backdrop::themes_window(ex)
    }
@@ -1611,21 +1636,23 @@ float4 ps_main(Pixel pixel) : SV_Target {
       // SAFETY: ID3D11Texture2D::GetDesc into a description of its layout.
       unsafe { com!(texture.get(), TEXTURE2D_GET_DESC, (*mut Texture2dDesc), &raw mut desc) };
       let srgb = SRGB_FORMATS.contains(&view.format);
-      let mut gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
-      if gpu
+      let mut gpu_slot = GPU.lock().unwrap_or_else(PoisonError::into_inner);
+      if gpu_slot
          .as_ref()
          .is_none_or(|gpu| gpu.device.get() != device.get())
       {
-         *gpu = None;
-         *gpu = Some(Gpu::new(device)?);
+         *gpu_slot = None;
+         *gpu_slot = Some(Gpu::new(device)?);
       }
-      let gpu = gpu.as_mut().ok_or("no Direct3D resources")?;
+      let gpu = gpu_slot.as_mut().ok_or("no Direct3D resources")?;
       let context1 = std::mem::ManuallyDrop::new(Com(context))
          .query(&IID_CONTEXT1)
          .ok_or("Discord's Direct3D context has no Direct3D 11.1 interface")?;
       let c = context1.get();
       let srv = gpu.texture(c, shown, srgb)?;
+      #[expect(clippy::cast_precision_loss, reason = "texture sides are at most 16384, exact in f32")]
       let (width, height) = (desc.width as f32, desc.height as f32);
+      #[expect(clippy::cast_precision_loss, reason = "picture sides are at most 4096, exact in f32")]
       let constants = Constants {
          map:  placement(
             (width, height),
@@ -1650,6 +1677,21 @@ float4 ps_main(Pixel pixel) : SV_Target {
          min_depth: 0.0,
          max_depth: 1.0,
       };
+      draw(c, gpu, rtv.get(), srv, constants, &viewport, rects);
+      drop(gpu_slot);
+      Ok(())
+   }
+
+   /// Draws `srv` into `target` over `rects` with `gpu`'s own context state.
+   fn draw(
+      c: Ptr,
+      gpu: &mut Gpu,
+      target: Ptr,
+      srv: Ptr,
+      constants: Constants,
+      viewport: &Viewport,
+      rects: &[Rect],
+   ) {
       let mut previous = null_mut();
       // SAFETY: ID3D11DeviceContext(1) methods on the immediate context, on
       // the thread drawing with it, in a context state of our own that is
@@ -1677,9 +1719,8 @@ float4 ps_main(Pixel pixel) : SV_Target {
             );
             gpu.constant = Some(constants);
          }
-         let target = rtv.get();
          com!(c, OM_SET_RENDER_TARGETS, (u32, *const Ptr, Ptr), 1, &raw const target, null_mut());
-         com!(c, RS_SET_VIEWPORTS, (u32, *const Viewport), 1, &raw const viewport);
+         com!(c, RS_SET_VIEWPORTS, (u32, *const Viewport), 1, std::ptr::from_ref::<Viewport>(viewport));
          com!(c, RS_SET_STATE, (Ptr), gpu.raster.get());
          let factor = [0.0f32; 4];
          com!(
@@ -1708,7 +1749,6 @@ float4 ps_main(Pixel pixel) : SV_Target {
          com!(c, SWAP_DEVICE_CONTEXT_STATE, (Ptr, *mut Ptr), previous, null_mut());
       }
       drop(Com::new(previous));
-      Ok(())
    }
 
    #[cfg(test)]

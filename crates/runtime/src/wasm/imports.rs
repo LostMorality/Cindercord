@@ -2856,8 +2856,9 @@ pub(crate) fn place_here() -> Place {
 pub fn mounted_by(id: u64) -> Option<(String, u32)> {
    let mounts = lock(&MOUNTS);
    let mount = mounts.get(&id)?;
-   let session = mount.session.upgrade()?;
-   Some((session.shared.name.clone(), mount.tag))
+   let (session, tag) = (mount.session.upgrade(), mount.tag);
+   drop(mounts);
+   Some((session?.shared.name.clone(), tag))
 }
 
 /// Sends a press to the plugin that mounted the button with platform id `id`.
@@ -2866,7 +2867,9 @@ pub fn pressed(id: u64) {
 }
 
 /// Sends a press to the plugin that mounted the button with platform id `id`,
-/// drawn in `channel`'s chat bar. The press's place is that channel, not the
+/// drawn in `channel`'s chat bar.
+///
+/// The press's place is that channel, not the
 /// one the client last selected, which can lag behind or name another window.
 pub fn pressed_in(id: u64, channel: Option<u64>) {
    let Some(channel) = channel else {

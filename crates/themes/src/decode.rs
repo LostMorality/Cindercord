@@ -1,4 +1,6 @@
-//! Wallpaper pictures decoded to pixels: `PNG`, `JPEG`, `GIF`, `WebP` and
+//! Wallpaper pictures decoded to pixels.
+//!
+//! Formats: `PNG`, `JPEG`, `GIF`, `WebP` and
 //! `SVG` (animated `GIF` and `WebP` keep every frame with its delay; an `SVG`
 //! is drawn once, without its text or embedded pictures), scaled down to
 //! what a window backdrop needs, then put through the theme's
@@ -175,9 +177,15 @@ fn decode_svg(bytes: &[u8]) -> Result<Picture, DecodeError> {
    if !(declared_w.is_finite() && declared_h.is_finite()) || declared_w <= 0.0 || declared_h <= 0.0 {
       return Err(DecodeError::Empty);
    }
+   #[expect(clippy::cast_precision_loss, reason = "SVG_SIDE is 2560, exact in f32")]
    let scale = SVG_SIDE as f32 / declared_w.max(declared_h);
-   let side = |declared: f32| ((declared * scale).round() as u32).clamp(1, SVG_SIDE);
-   let (width, height) = (side(declared_w), side(declared_h));
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_sign_loss,
+      reason = "declared * scale is positive and at most SVG_SIDE"
+   )]
+   let side_px = |declared: f32| ((declared * scale).round() as u32).clamp(1, SVG_SIDE);
+   let (width, height) = (side_px(declared_w), side_px(declared_h));
    let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or(DecodeError::Empty)?;
    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
    let rgba = pixmap
@@ -207,6 +215,11 @@ pub fn fit(width: u32, height: u32, max: u32) -> (u32, u32) {
       return (width, height);
    }
    let scale = f64::from(max) / f64::from(longest);
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_sign_loss,
+      reason = "side * scale is positive and at most max"
+   )]
    let scaled = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
    (scaled(width), scaled(height))
 }
@@ -239,12 +252,12 @@ pub fn downscale(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
          }
          let count = ((y1 - y0) * (x1 - x0)) as u64;
          let at = (oy * dw + ox) * 4;
-         if sum[3] > 0 {
-            for c in 0..3 {
-               out[at + c] = ((sum[c] + sum[3] / 2) / sum[3]) as u8;
+         for c in 0..3 {
+            if let Some(mean) = (sum[c] + sum[3] / 2).checked_div(sum[3]) {
+               out[at + c] = u8::try_from(mean).unwrap_or(u8::MAX);
             }
          }
-         out[at + 3] = ((sum[3] + count / 2) / count) as u8;
+         out[at + 3] = u8::try_from((sum[3] + count / 2) / count).unwrap_or(u8::MAX);
       }
    }
    out
@@ -270,13 +283,13 @@ fn to_rgba(samples: Vec<u8>, channels: usize) -> Vec<u8> {
    }
 }
 
-fn still(width: u32, height: u32, rgba: Vec<u8>) -> Picture {
+fn still(width: u32, height: u32, rgba: &[u8]) -> Picture {
    let (dw, dh) = fit(width, height, MAX_SIDE);
    Picture {
       width:  dw,
       height: dh,
       frames: vec![Frame {
-         rgba:     downscale(&rgba, width, height, dw, dh),
+         rgba:     downscale(rgba, width, height, dw, dh),
          delay_ms: 0,
       }],
    }
@@ -296,7 +309,7 @@ fn decode_png(bytes: &[u8]) -> Result<Picture, DecodeError> {
       png::ColorType::Grayscale => 1,
       png::ColorType::Indexed => return Err(corrupt("palette left unexpanded")),
    };
-   Ok(still(info.width, info.height, to_rgba(buf, channels)))
+   Ok(still(info.width, info.height, &to_rgba(buf, channels)))
 }
 
 fn decode_jpeg(bytes: &[u8]) -> Result<Picture, DecodeError> {
@@ -318,7 +331,7 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Picture, DecodeError> {
    if pixels.len() != width as usize * height as usize * channels {
       return Err(corrupt("short pixel data"));
    }
-   Ok(still(width, height, to_rgba(pixels, channels)))
+   Ok(still(width, height, &to_rgba(pixels, channels)))
 }
 
 /// Gathers animation frames under the size and memory budget.
@@ -327,7 +340,7 @@ struct Frames {
    height: u32,
    out_w:  u32,
    out_h:  u32,
-   frames: Vec<Frame>,
+   done:   Vec<Frame>,
    bytes:  usize,
 }
 
@@ -347,7 +360,7 @@ impl Frames {
          height,
          out_w,
          out_h,
-         frames: Vec::new(),
+         done: Vec::new(),
          bytes: 0,
       }
    }
@@ -355,13 +368,13 @@ impl Frames {
    /// Adds a full-canvas frame, false once the budget is spent.
    fn push(&mut self, canvas: &[u8], delay_ms: u32) -> bool {
       let size = self.out_w as usize * self.out_h as usize * 4;
-      if self.frames.len() >= MAX_FRAMES
-         || (!self.frames.is_empty() && self.bytes + size > MAX_ANIMATION_BYTES)
+      if self.done.len() >= MAX_FRAMES
+         || (!self.done.is_empty() && self.bytes + size > MAX_ANIMATION_BYTES)
       {
          return false;
       }
       self.bytes += size;
-      self.frames.push(Frame {
+      self.done.push(Frame {
          rgba: downscale(canvas, self.width, self.height, self.out_w, self.out_h),
          delay_ms,
       });
@@ -369,16 +382,16 @@ impl Frames {
    }
 
    fn finish(mut self) -> Result<Picture, DecodeError> {
-      if self.frames.is_empty() {
+      if self.done.is_empty() {
          return Err(DecodeError::Empty);
       }
-      if self.frames.len() == 1 {
-         self.frames[0].delay_ms = 0;
+      if self.done.len() == 1 {
+         self.done[0].delay_ms = 0;
       }
       Ok(Picture {
          width:  self.out_w,
          height: self.out_h,
-         frames: self.frames,
+         frames: self.done,
       })
    }
 }
@@ -410,7 +423,7 @@ fn decode_gif(bytes: &[u8]) -> Result<Picture, DecodeError> {
          Ok(Some(frame)) => frame,
          Ok(None) => break,
          // A truncated tail keeps the frames before it, as browsers do.
-         Err(_) if !frames.frames.is_empty() => break,
+         Err(_) if !frames.done.is_empty() => break,
          Err(err) => return Err(corrupt(err)),
       };
       let saved = (frame.dispose == gif::DisposalMethod::Previous).then(|| canvas.clone());
@@ -467,7 +480,7 @@ fn decode_webp(bytes: &[u8]) -> Result<Picture, DecodeError> {
    let mut buf = vec![0u8; size];
    if !decoder.is_animated() {
       decoder.read_image(&mut buf).map_err(corrupt)?;
-      return Ok(still(width, height, to_rgba(buf, channels)));
+      return Ok(still(width, height, &to_rgba(buf, channels)));
    }
    let mut frames = Frames::new(width, height, true);
    loop {
@@ -479,7 +492,7 @@ fn decode_webp(bytes: &[u8]) -> Result<Picture, DecodeError> {
             }
          },
          Err(image_webp::DecodingError::NoMoreFrames) => break,
-         Err(_) if !frames.frames.is_empty() => break,
+         Err(_) if !frames.done.is_empty() => break,
          Err(err) => return Err(corrupt(err)),
       }
    }
@@ -507,12 +520,24 @@ pub fn adjust(rgba: &mut [u8], brightness: f32, saturate: f32) {
       ];
       for (out, row) in px.iter_mut().zip(m) {
          let v = f32::mul_add(row[2], c[2], f32::mul_add(row[1], c[1], row[0] * c[0]));
-         *out = v.round().clamp(0.0, 255.0) as u8;
+         #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to 0..=255 just before"
+         )]
+         let byte = v.round().clamp(0.0, 255.0) as u8;
+         *out = byte;
       }
    }
 }
 
 /// Box widths whose three passes approximate a Gaussian of `sigma`.
+#[expect(
+   clippy::cast_possible_truncation,
+   clippy::cast_sign_loss,
+   clippy::cast_precision_loss,
+   reason = "small positive box sizes: ideal >= 1, lower is a few pixels, m is clamped to 0..=3"
+)]
 fn boxes(sigma: f32) -> [usize; 3] {
    let ideal = (12.0 * sigma * sigma / 3.0 + 1.0).sqrt();
    let mut lower = ideal.floor() as usize;
@@ -530,17 +555,17 @@ fn boxes(sigma: f32) -> [usize; 3] {
 /// One horizontal box pass of `radius` over premultiplied `RGBA` held as
 /// `u32` channels, edges clamped.
 fn box_rows(src: &[u32], dst: &mut [u32], w: usize, h: usize, radius: usize) {
-   let span = (2 * radius + 1) as u32;
+   let span = u32::try_from(2 * radius + 1).unwrap_or(u32::MAX);
    for y in 0..h {
       let row = &src[y * w * 4..(y + 1) * w * 4];
       let out = &mut dst[y * w * 4..(y + 1) * w * 4];
-      let at = |x: isize, c: usize| row[(x.clamp(0, w as isize - 1) as usize) * 4 + c];
+      let at = |x: isize, c: usize| row[x.clamp(0, w.cast_signed() - 1).cast_unsigned() * 4 + c];
       for c in 0..4 {
-         let mut sum: u32 = (-(radius as isize)..=radius as isize).map(|x| at(x, c)).sum();
+         let mut sum: u32 = (-radius.cast_signed()..=radius.cast_signed()).map(|x| at(x, c)).sum();
          for x in 0..w {
             out[x * 4 + c] = (sum + span / 2) / span;
-            let add = x as isize + radius as isize + 1;
-            let sub = x as isize - radius as isize;
+            let add = x.cast_signed() + radius.cast_signed() + 1;
+            let sub = x.cast_signed() - radius.cast_signed();
             sum = sum + at(add, c) - at(sub, c);
          }
       }
@@ -566,7 +591,7 @@ pub fn blur(rgba: &mut [u8], width: u32, height: u32, sigma: f32) {
       return;
    }
    let (w, h) = (width as usize, height as usize);
-   let mut a: Vec<u32> = rgba
+   let mut cur: Vec<u32> = rgba
       .as_chunks::<4>().0.iter()
       .flat_map(|px| {
          let alpha = u32::from(px[3]);
@@ -578,28 +603,26 @@ pub fn blur(rgba: &mut [u8], width: u32, height: u32, sigma: f32) {
          ]
       })
       .collect();
-   let mut b = vec![0u32; a.len()];
+   let mut tmp = vec![0u32; cur.len()];
    let radii = boxes(sigma).map(|size| (size - 1) / 2);
    for radius in radii {
-      box_rows(&a, &mut b, w, h, radius);
-      std::mem::swap(&mut a, &mut b);
+      box_rows(&cur, &mut tmp, w, h, radius);
+      std::mem::swap(&mut cur, &mut tmp);
    }
-   let mut t = transpose(&a, w, h);
-   let mut u = vec![0u32; t.len()];
+   let mut cols = transpose(&cur, w, h);
+   let mut cols_tmp = vec![0u32; cols.len()];
    for radius in radii {
-      box_rows(&t, &mut u, h, w, radius);
-      std::mem::swap(&mut t, &mut u);
+      box_rows(&cols, &mut cols_tmp, h, w, radius);
+      std::mem::swap(&mut cols, &mut cols_tmp);
    }
-   let a = transpose(&t, h, w);
-   for (px, v) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(a.chunks_exact(4)) {
+   let blurred = transpose(&cols, h, w);
+   for (px, v) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(blurred.as_chunks::<4>().0) {
       let alpha = v[3].min(255);
-      px[3] = alpha as u8;
+      px[3] = u8::try_from(alpha).unwrap_or(u8::MAX);
       for c in 0..3 {
-         px[c] = if alpha == 0 {
-            0
-         } else {
-            (v[c] * 255 / alpha).min(255) as u8
-         };
+         px[c] = (v[c] * 255)
+            .checked_div(alpha)
+            .map_or(0, |straight| u8::try_from(straight).unwrap_or(u8::MAX));
       }
    }
 }
@@ -622,7 +645,7 @@ pub fn premultiply(rgba: &mut [u8]) {
          continue;
       }
       for c in &mut px[..3] {
-         *c = ((u32::from(*c) * alpha + 127) / 255) as u8;
+         *c = u8::try_from((u32::from(*c) * alpha + 127) / 255).unwrap_or(u8::MAX);
       }
    }
 }

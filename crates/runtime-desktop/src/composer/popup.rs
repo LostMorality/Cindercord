@@ -334,12 +334,14 @@ fn click(index: usize) {
 
 /// A press on strip chip `index`, with the right button or not.
 fn chip_click(index: usize, right: bool) {
-   let picked = {
-      let strip = STRIP.lock().unwrap_or_else(PoisonError::into_inner);
-      let Some(strip) = strip.as_ref().filter(|strip| index < strip.chips.len()) else {
-         return;
-      };
-      (strip.plugin.clone(), strip.chips[index].text.clone())
+   let picked = STRIP
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()
+      .filter(|strip| index < strip.chips.len())
+      .map(|strip| (strip.plugin.clone(), strip.chips[index].text.clone()));
+   let Some(picked) = picked else {
+      return;
    };
    super::surface::chip_pressed(&picked.0, index, &picked.1, right);
 }
@@ -671,19 +673,19 @@ unsafe fn row_press(
 mod tests {
    use super::*;
 
-   fn open() -> Option<Popup> {
-      Some(Popup {
+   fn open() -> Popup {
+      Popup {
          plugin:   "autocorrect".to_owned(),
          channel:  7,
          title:    None,
          items:    vec!["the".to_owned(), "then".to_owned(), "they".to_owned()],
          selected: 0,
-      })
+      }
    }
 
    #[test]
    fn arrows_wrap_and_tab_picks() {
-      let mut slot = open();
+      let mut slot = Some(open());
       assert_eq!(step(&mut slot, 8, "down"), Nav::Pass, "another channel");
       assert_eq!(step(&mut slot, 7, "up"), Nav::Moved);
       assert_eq!(slot.as_ref().unwrap().selected, 2);
@@ -699,7 +701,7 @@ mod tests {
 
    #[test]
    fn escape_dismisses() {
-      let mut slot = open();
+      let mut slot = Some(open());
       assert_eq!(step(&mut slot, 7, "escape"), Nav::Dismissed("autocorrect".to_owned()));
       assert!(slot.is_none());
       assert_eq!(step(&mut slot, 7, "enter"), Nav::Pass);

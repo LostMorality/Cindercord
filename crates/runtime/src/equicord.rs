@@ -389,9 +389,15 @@ fn load_list(force: bool) -> (Vec<Entry>, Origin) {
    (entries, Origin::Offline)
 }
 
+/// Reads the newest release tag out of a listing answer.
+type NewestTag = fn(&[u8]) -> Option<String>;
+
+/// Reads the file list out of a listing answer.
+type FileList = fn(&[u8]) -> Result<String, ListingError>;
+
 /// The newest dated release, remembered in `release.txt`.
 fn fetch_tag() -> Option<String> {
-   let sources: [(&str, fn(&[u8]) -> Option<String>); 2] =
+   let sources: [(&str, NewestTag); 2] =
       [(DATA_API, list::newest_tag), (GITHUB_TAGS, list::newest_tag_ref)];
    let tag = sources.into_iter().find_map(|(url, newest)| {
       match get_limited(url, MAX_VERSIONS) {
@@ -439,7 +445,7 @@ fn files_for(tag: &str) -> Result<String, &'static str> {
    {
       return Ok(text);
    }
-   let sources: [(String, fn(&[u8]) -> Result<String, ListingError>); 2] = [
+   let sources: [(String, FileList); 2] = [
       (format!("{DATA_API}@{tag}?structure=flat"), list::file_list),
       (format!("{GITHUB_TREE}{tag}?recursive=1"), list::tree_list),
    ];
@@ -558,6 +564,7 @@ fn take_held(plugin: &str, tag: &str) -> Option<BuildResult> {
       return None;
    }
    let held = slot.take()?;
+   drop(slot);
    (held.1 == tag).then_some(held.2)
 }
 
@@ -682,6 +689,37 @@ fn code_of(code: &str) -> &'static str {
    }
 }
 
+/// Whether release listing `files` holds `entry`'s file or folder.
+fn in_release(entry: &Entry, files: &str) -> bool {
+   let folder = format!("{}/", entry.file_path);
+   files
+      .lines()
+      .any(|path| path == entry.file_path || path.starts_with(&folder))
+}
+
+/// What a plugin keeps from before a build replaces it.
+fn saved_state(plugin: &str) -> Saved {
+   Saved {
+      storage: storage_snapshot(plugin),
+      choices: crate::engine().and_then(|engine| engine.choices_of(plugin)),
+      on:      crate::plugins()
+         .iter()
+         .find(|installed| installed.name == plugin)
+         .is_some_and(|installed| installed.state.requested()),
+   }
+}
+
+/// The error code for a build that threw on start, by what it replaced.
+const fn start_failure(updated: bool, replaced: bool) -> &'static str {
+   if updated {
+      "start-failed-update"
+   } else if replaced {
+      "start-failed-replaced"
+   } else {
+      "start-failed"
+   }
+}
+
 fn build_and_save(entry: &Entry, replace: bool, approved: &[Permission]) -> Result<Done, &'static str> {
    if !entry.status.installable() {
       return Err("unavailable");
@@ -694,11 +732,7 @@ fn build_and_save(entry: &Entry, replace: bool, approved: &[Permission]) -> Resu
    }
    let tag = current_tag().ok_or("network")?;
    let files = files_for(&tag)?;
-   let folder = format!("{}/", entry.file_path);
-   if !files
-      .lines()
-      .any(|path| path == entry.file_path || path.starts_with(&folder))
-   {
+   if !in_release(entry, &files) {
       return Err("not-in-release");
    }
 
@@ -754,14 +788,7 @@ fn build_and_save(entry: &Entry, replace: bool, approved: &[Permission]) -> Resu
       return Ok(Done::Asks { name, rights });
    }
 
-   let saved = Saved {
-      storage: storage_snapshot(&entry.plugin),
-      choices: crate::engine().and_then(|engine| engine.choices_of(&entry.plugin)),
-      on:      crate::plugins()
-         .iter()
-         .find(|plugin| plugin.name == entry.plugin)
-         .is_some_and(|plugin| plugin.state.requested()),
-   };
+   let saved = saved_state(&entry.plugin);
    // A fresh build that starts off (it sends, writes or reaches the web)
    // stays off until the user turns it on, also over a plugin of the same
    // name that was not an Equicord build.
@@ -772,13 +799,7 @@ fn build_and_save(entry: &Entry, replace: bool, approved: &[Permission]) -> Resu
          if restore_saved(&entry.plugin, previous.is_some(), saved) {
             return Err("old-failed");
          }
-         return Err(if before.is_some() {
-            "start-failed-update"
-         } else if previous.is_some() {
-            "start-failed-replaced"
-         } else {
-            "start-failed"
-         });
+         return Err(start_failure(before.is_some(), previous.is_some()));
       },
       Err(err @ Error::PluginNotSaved { .. }) => {
          log::error!("[equicord] saving {}: {err}", entry.plugin);
@@ -1127,7 +1148,9 @@ pub enum TurnOnError {
 }
 
 /// Stops every Equicord build whose start failed in this run, so none is
-/// left half running. Its switch stays on and is not saved: a start that
+/// left half running.
+///
+/// Its switch stays on and is not saved: a start that
 /// failed only because of startup timing gets another try next launch.
 /// Returns each one's shown name and error.
 #[must_use]

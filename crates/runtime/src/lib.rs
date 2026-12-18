@@ -812,7 +812,9 @@ pub fn next_surface_id() -> u64 {
 }
 
 /// What the wasm plugin behind surface listener `listener` answers to a
-/// filter event with JSON `payload`: JSON to use in place of the default, or
+/// filter event with JSON `payload`:
+///
+/// JSON to use in place of the default, or
 /// `None` to keep it (also when the plugin could not be asked). Blocks.
 #[must_use]
 pub fn wasm_surface_filter(listener: u64, payload: &str) -> Option<String> {
@@ -1069,7 +1071,9 @@ fn save_wasm_locked(name: &str, bytes: Vec<u8>) -> Result<(), Error> {
 }
 
 /// Loads `source` as the plugin's code, bundled or not, and writes it to
-/// `home/plugins/<name>.js` once it started. Code that throws while starting
+/// `home/plugins/<name>.js` once it started.
+///
+/// Code that throws while starting
 /// is not saved, and the version that ran before runs on. A plugin new to
 /// this install starts as its `@enabled` header says.
 pub fn save_source(name: &str, source: String) -> Result<(), Error> {
@@ -1079,7 +1083,9 @@ pub fn save_source(name: &str, source: String) -> Result<(), Error> {
 }
 
 /// [`save_source`] for a plugin new to this install that starts off unless
-/// `enable_new` is set; an installed plugin keeps its switch unless `fresh`
+/// `enable_new` is set;
+///
+/// an installed plugin keeps its switch unless `fresh`
 /// (the code takes another plugin's place), when it is set the same way.
 pub fn save_source_as(name: &str, source: String, enable_new: bool, fresh: bool) -> Result<(), Error> {
    let _guard = initial_plugins::file_lock();

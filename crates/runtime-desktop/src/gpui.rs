@@ -2803,6 +2803,9 @@ pub fn take_animation_drawn() -> bool {
 /// member name's row right after the name, `lead` pixels (at 100% zoom) after
 /// the child before them.
 pub fn append_pieces(div: *mut c_void, pieces: &[Piece], lead: f32) -> bool {
+   const OVERFLOW_HIDDEN: u8 = 2;
+   /// How much faster than the name the pieces give way in a narrow row.
+   const YIELD: f32 = 1000.0;
    let Some(sym) = SYMBOLS.get() else {
       return false;
    };
@@ -2813,9 +2816,6 @@ pub fn append_pieces(div: *mut c_void, pieces: &[Piece], lead: f32) -> bool {
       return false;
    }
    let b = Builder::new(sym);
-   const OVERFLOW_HIDDEN: u8 = 2;
-   /// How much faster than the name the pieces give way in a narrow row.
-   const YIELD: f32 = 1000.0;
    let mut pieces_row = inline_row(&b, pieces, NAME_PIECE_PX);
    // The pieces keep their own width: squeezed, a tag with a space (VC MOD)
    // would wrap onto a second line and grow out of the row.
@@ -3177,7 +3177,7 @@ mod tests {
          plugin_crcs: [("example".to_owned(), 42)].into(),
          wasm:        BTreeSet::new(),
          origins:     BTreeMap::new(),
-         digests:     Default::default(),
+         digests:     phoenix_runtime::update::Digests::default(),
       };
       let mut installed = crate::InstalledUpdate {
          version: "1".to_owned(),

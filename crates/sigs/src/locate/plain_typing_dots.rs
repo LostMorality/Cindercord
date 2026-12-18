@@ -1,4 +1,6 @@
-//! The chat typing bar's custom typing style, Discord's own Nitro "Custom
+//! The chat typing bar's custom typing style.
+//!
+//! Discord's own Nitro "Custom
 //! Typing Indicator" (three emoji, an animation, a word), which the
 //! `plain-typing-dots` tweak turns off so everyone shows the plain dots, as
 //! Equicord's `OfficialCustomTypingIndicator` does with Show Others off.
