@@ -481,7 +481,9 @@ pub fn raw_plugin_name(plugin: &RawPlugin) -> String {
 }
 
 /// Joins the list with the status table, drops hidden entries and repeats,
-/// and sorts by name ignoring case. Also returns the `filePath`s of entries
+/// and sorts by name ignoring case.
+///
+/// Also returns the `filePath`s of entries
 /// dropped because their plugin name (ignoring case) was taken. Entries are
 /// taken in `filePath` order, so which one wins a clash does not depend on
 /// the list's order.
@@ -573,7 +575,9 @@ pub fn is_temp(name: &str) -> bool {
 }
 
 /// The entry an installed build named `plugin`, on no entry any more, was
-/// most likely made from after Equicord renamed its folder: the entry whose
+/// most likely made from after Equicord renamed its folder:
+///
+/// the entry whose
 /// plugin name is the same but for case, `-` and `_`, else the one with the
 /// build's `@name` (`shown`). `None` while an entry has its exact name.
 #[must_use]
@@ -716,7 +720,8 @@ pub fn file_list(body: &[u8]) -> Result<String, ListingError> {
    )
 }
 
-/// [`file_list`] from GitHub's recursive tree answer
+/// [`file_list`] from GitHub's recursive tree answer.
+///
 /// (`{"tree": [{"path": "...", "type": "blob"}], "truncated": false}`), the
 /// fallback when jsDelivr's listing API does not answer. A truncated tree is
 /// refused: it would leave files out.
@@ -1177,14 +1182,14 @@ mod tests {
    fn the_embedded_table_loads_with_every_plugin() {
       let compat = Compat::parse(COMPAT);
       assert_eq!(compat.len(), 400);
-      assert!(compat.commit.as_deref().is_some_and(|commit| commit.starts_with("d4c6a3b")));
+      assert!(compat.commit.as_deref().is_some_and(|commit| commit.starts_with("5e7e680")));
       let entries = entries();
       assert_eq!(entries.len(), 400, "nothing hidden or doubled");
       let count = |status| entries.iter().filter(|entry| entry.status == status).count();
       assert_eq!(count(Status::Full), 4);
-      assert_eq!(count(Status::Partial), 24);
+      assert_eq!(count(Status::Partial), 31);
       assert_eq!(count(Status::Untested), 0);
-      assert_eq!(count(Status::Unavailable), 372);
+      assert_eq!(count(Status::Unavailable), 365);
    }
 
    #[test]
@@ -1242,6 +1247,7 @@ mod tests {
       let api = entries.iter().find(|entry| entry.name == "MessagePopoverAPI").expect("listed");
       assert_eq!(api.status, Status::Unavailable);
       assert!(!api.status.installable());
+      assert!(api.reason.as_deref().is_some_and(|reason| reason.starts_with("Built into Cindercord")));
       // A card says what the plugin does as well as what it lacks.
       let partial = entries
          .iter()

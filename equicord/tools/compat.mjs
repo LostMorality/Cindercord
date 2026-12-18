@@ -13,10 +13,16 @@
 // names that plugin. Rows named "own:..." are not Equicord plugins and are left out. --check
 // fails when the committed files differ from what would be written.
 //
-// Two adjustments over the table's tier:
+// Adjustments over the table's tier:
 // - An _api plugin is only the patches behind an API; every plugin that uses the API gets it
-//   from the bundled shim, so installing one alone does nothing. All of them read like the
-//   Equicord _api rows: nothing to install (unless the row says it can't work at all).
+//   from the bundled shim. When the shim serves its import (API_IMPORTS, checked against
+//   shim/aliases.mjs) the card says it is built in, plus the row's "shown" text when that names
+//   what is lost. It stays unavailable either way: there is nothing to install. An _api row the shim doesn't serve reads like the Equicord _api
+//   rows: nothing to install (unless the row says it can't work at all).
+// - A row whose "shown" text is "Built into Cindercord: turn on <plugin> in Plugins." duplicates
+//   a bundled native plugin (plugins/<plugin> must exist). It stays unavailable, so its card
+//   names the plugin to turn on instead of offering an Equicord build that can't run here. Text
+//   after that sentence says what the native leaves out, and makes the row partial.
 // - A B row whose notes list nothing lost beyond starting off (the default-on policy) and not yet
 //   tried live is full: starting off is not a missing feature.
 
@@ -25,8 +31,11 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { EXACT } from "../shim/aliases.mjs";
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ASSETS = resolve(HERE, "..", "..", "crates", "runtime", "assets", "equicord");
+const NATIVE_PLUGINS = resolve(HERE, "..", "..", "plugins");
 const MAX_REASON = 200;
 
 function args() {
@@ -118,11 +127,49 @@ function notNeeded(works, missing) {
 
 const PART_OF_EQUICORD = "Part of Equicord itself, which other plugins lean on. Nothing to install here.";
 const isApiPlugin = (dir) => /(^|\/)_api\//.test(dir);
+
+// The import each _api plugin stands behind: the shim serves the API when aliases.mjs maps it.
+const API_IMPORTS = {
+  AudioPlayerAPI: "@api/AudioPlayer",
+  BadgeAPI: "@api/Badges",
+  ChatInputButtonAPI: "@api/ChatButtons",
+  CommandsAPI: "@api/Commands",
+  ContextMenuAPI: "@api/ContextMenu",
+  DynamicImageModalAPI: "@utils/discord",
+  HeaderBarAPI: "@api/HeaderBar",
+  MemberListDecoratorsAPI: "@api/MemberListDecorators",
+  MessageAccessoriesAPI: "@api/MessageAccessories",
+  MessageDecorationsAPI: "@api/MessageDecorations",
+  MessageEventsAPI: "@api/MessageEvents",
+  MessagePopoverAPI: "@api/MessagePopover",
+  MessageUpdaterAPI: "@api/MessageUpdater",
+  NicknameIconsAPI: "@api/NicknameIcons",
+  NoticesAPI: "@api/Notices",
+  ProfileSectionsAPI: "@api/ProfileSections",
+  ServerListAPI: "@api/ServerList",
+  UserAreaAPI: "@api/UserArea",
+  UserSettingsAPI: "@api/UserSettings",
+};
+const API_BUILT_IN = "Built into Cindercord. Plugins that need it get it automatically.";
+const servedApi = (name, dir) => isApiPlugin(dir) && Object.hasOwn(EXACT, API_IMPORTS[name] ?? "");
+
+// "Built into Cindercord: turn on <plugin> in Plugins." plus what the native leaves out, if anything.
+const BUILT_IN = /^Built into Cindercord: turn on ([a-z0-9]+(?:-[a-z0-9]+)*) in Plugins\.(?:\s+(\S.*))?$/;
+function builtInOf(row) {
+  const m = BUILT_IN.exec(row.shown);
+  if (!m) {
+    if (/^Built into Cindercord:/.test(row.shown)) throw new Error(`${row.name}: built-in text must read "Built into Cindercord: turn on <plugin> in Plugins."`);
+    return null;
+  }
+  if (!existsSync(join(NATIVE_PLUGINS, m[1], "Cargo.toml"))) throw new Error(`${row.name}: no bundled plugin ${m[1]}`);
+  return { plugin: m[1], partial: !!m[2] };
+}
 const UNTRIED = /\s*Phase 2 shim is in; it builds and loads in the headless check but has not been tried in the live client\.\s*/g;
 const OFF_BY_DEFAULT = /\s*Off by default because [^.]*\.\s*/g;
 const nothingLost = (missing) => !missing.replace(UNTRIED, " ").replace(OFF_BY_DEFAULT, " ").trim();
 
 function tierOf(dir, row) {
+  if (servedApi(row.name, dir) && row.tier !== "E") return row.shown ? "B" : "A";
   if (isApiPlugin(dir) && row.tier !== "E") return "X";
   if (row.tier === "B" && !row.shown && nothingLost(row.missing)) return "A";
   return row.tier;
@@ -247,12 +294,24 @@ function main() {
       missing.push(item.name);
       continue;
     }
-    const tier = tierOf(item.dir, row);
-    const status = STATUS[tier];
-    if (!status) throw new Error(`${item.name}: unknown tier ${row.tier}`);
     checkShown(row);
-    const shown = tier === row.tier ? row.shown : "";
-    plugins.push({ dir: item.dir, name: item.name, status, tier, reason: reasonOf(tier, row.works, row.missing, shown, item.dir) });
+    const builtIn = builtInOf(row);
+    const tier = tierOf(item.dir, row);
+    if (!STATUS[tier]) throw new Error(`${item.name}: unknown tier ${row.tier}`);
+    let status = STATUS[tier];
+    let reason;
+    if (servedApi(item.name, item.dir) && row.tier !== "E") {
+      // Nothing to install: Equicord keeps its API plugins on, so offering them would make "Add
+      // my plugins" bring over builds that do nothing. The tier still records how well it works.
+      status = "unavailable";
+      reason = row.shown || API_BUILT_IN;
+    } else if (builtIn) {
+      status = builtIn.partial ? "partial" : "unavailable";
+      reason = row.shown;
+    } else {
+      reason = reasonOf(tier, row.works, row.missing, tier === row.tier ? row.shown : "", item.dir);
+    }
+    plugins.push({ dir: item.dir, name: item.name, status, tier, reason });
     const meta = metaOf(opts.src, item.dir, devs);
     const entry = {
       name: item.name,
