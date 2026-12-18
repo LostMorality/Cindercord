@@ -272,9 +272,63 @@ pub(crate) fn sync_on_start() {
    });
 }
 
+/// Copies the themes of the other Vencord-family clients and `BetterDiscord`,
+/// and once, the first client's Quick CSS when Sunbird has none. Returns how
+/// many themes it copied.
+fn copy_other_clients(clients: &[std::path::PathBuf]) -> usize {
+   let dir = looks::themes_dir();
+   let folders = clients
+      .iter()
+      .skip(1)
+      .map(|root| root.join("themes"))
+      .chain(equicord::betterdiscord_themes());
+   // A theme the first client has too is left to its sync.
+   let mut taken: std::collections::BTreeSet<String> = clients
+      .first()
+      .map(|root| equicord::local_themes(root))
+      .unwrap_or_default()
+      .into_iter()
+      .collect();
+   let mut copied = 0;
+   for folder in folders {
+      match equicord::copy_themes(&folder, &dir, &mut taken) {
+         Ok(report) => {
+            copied += report.copied.len();
+            for (what, why) in &report.skipped {
+               log::info!("sunbird themes: {} skipped {what}: {why}", folder.display());
+            }
+         },
+         Err(err) => log::warn!("sunbird themes: {}: {err}", folder.display()),
+      }
+   }
+   let marker = dir.join(".quick-css-imported");
+   if !marker.exists()
+      && crate::mana_theme::quick_css().trim().is_empty()
+      && let Some((css, on)) = clients.iter().find_map(|root| equicord::quick_css(root))
+   {
+      match crate::mana_theme::set_quick_css(&css)
+         .and_then(|()| crate::mana_theme::set_quick_css_on(on))
+      {
+         Ok(()) => {
+            let _ = std::fs::write(&marker, b"");
+            report(Ok("Brought your Quick CSS over".to_owned()));
+         },
+         Err(err) => log::warn!("sunbird themes: Quick CSS import: {err}"),
+      }
+   }
+   copied
+}
+
 fn sync_equicord() {
-   let Some(root) = equicord::equicord_dir().filter(|dir| dir.join("settings").join("settings.json").is_file())
-   else {
+   let clients = equicord::client_dirs();
+   let others = copy_other_clients(&clients);
+   if others > 0 {
+      report(Ok(format!(
+         "Copied {others} {} from your other Discord mods",
+         if others == 1 { "theme" } else { "themes" }
+      )));
+   }
+   let Some(root) = clients.first().cloned() else {
       return;
    };
    let synced = match equicord::sync(&root, &looks::themes_dir(), &fetch_bytes) {
@@ -304,10 +358,11 @@ fn sync_equicord() {
    if synced.copied.is_empty() && applied.is_none() {
       return;
    }
+   let from = equicord::client_name(&root);
    let copied = match synced.copied.len() {
-      0 => "Equicord themes up to date".to_owned(),
-      1 => format!("Copied {} from Equicord", synced.copied[0]),
-      n => format!("Copied {n} themes from Equicord"),
+      0 => format!("{from} themes up to date"),
+      1 => format!("Copied {} from {from}", synced.copied[0]),
+      n => format!("Copied {n} themes from {from}"),
    };
    report(match applied {
       None => Ok(copied),
