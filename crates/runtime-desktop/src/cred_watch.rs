@@ -4,6 +4,7 @@
 //! written, never the stored secret.
 
 #[cfg(not(windows))]
+#[cfg_attr(not(windows), expect(clippy::missing_const_for_fn, reason = "Windows watches the credential files"))]
 pub fn install(_home: &std::path::Path) {}
 
 #[cfg(windows)]
