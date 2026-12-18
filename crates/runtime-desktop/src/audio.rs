@@ -29,6 +29,7 @@
 
 #[cfg(windows)] mod com;
 #[cfg(windows)] mod engine;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod ogg;
 
 use std::sync::OnceLock;
@@ -78,6 +79,7 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
 }
 
 /// Runs `call`, answering JSON.
+#[cfg_attr(not(windows), expect(clippy::missing_const_for_fn, reason = "Windows runs the call on the audio engine"))]
 pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
    #[cfg(windows)]
    {
@@ -107,6 +109,7 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
 pub const fn unlistened(_listener: &SurfaceListener) {}
 
 /// `plugin` as a file name part.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn file_safe(plugin: &str) -> String {
    let safe: String = plugin
       .chars()
@@ -127,6 +130,7 @@ fn file_safe(plugin: &str) -> String {
 }
 
 /// The MIME type and bytes of a base64 `data:` URL.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn data_url(url: &str) -> Option<(String, Vec<u8>)> {
    let (head, payload) = url.strip_prefix("data:")?.split_once(',')?;
    let mime = head.strip_suffix(";base64")?;
@@ -136,6 +140,7 @@ fn data_url(url: &str) -> Option<(String, Vec<u8>)> {
 }
 
 /// Standard or URL-safe base64, padded or not, ignoring whitespace.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn base64(text: &str) -> Option<Vec<u8>> {
    let mut out = Vec::with_capacity(text.len() / 4 * 3);
    let mut bits = 0u32;
@@ -169,6 +174,7 @@ fn base64(text: &str) -> Option<Vec<u8>> {
 }
 
 /// A sound name as plugins pass it: `message1` for `sounds/message1.mp3`.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn short_name(name: &str) -> &str {
    let name = name.strip_prefix("sounds/").unwrap_or(name);
    name.strip_suffix(".mp3").unwrap_or(name)
