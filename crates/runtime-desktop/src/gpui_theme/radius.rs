@@ -33,12 +33,14 @@ thread_local! {
 
 /// The renderer (GPUI's per-window `DirectXRenderer`) of the outermost draw
 /// this thread is running, `None` outside one.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn drawing_renderer() -> Option<usize> {
    Some(RENDERER.get()).filter(|&renderer| renderer != 0 && DEPTH.get() >= 1)
 }
 
 /// The serial of the outermost renderer draw this thread is running, `None`
 /// outside one or inside a nested one.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn renderer_draw() -> Option<u64> {
    (DEPTH.get() == 1).then(|| SERIAL.get())
 }
@@ -52,6 +54,7 @@ static FULL_DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 
 /// Makes the next renderer draws clear and repaint the whole window rather
 /// than only the damaged rect.
+#[cfg_attr(not(windows), expect(clippy::missing_const_for_fn, reason = "Windows marks the next draws for a full repaint"))]
 pub fn damage_all() {
    #[cfg(windows)]
    FULL_DRAWS.store(3, std::sync::atomic::Ordering::Release);
