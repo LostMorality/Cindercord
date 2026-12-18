@@ -2177,7 +2177,7 @@ mod tests {
       let targets = super::target_menus(&ix, menu.layout.size).unwrap();
       let location = super::user_location(&ix, targets.user.unwrap().build).unwrap();
       println!("user location {location:x?}");
-      assert!(extras.link != extras.media);
+      assert_ne!(extras.link, extras.media);
       assert_eq!(location.arg, 4);
    }
 }
