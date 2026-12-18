@@ -138,8 +138,17 @@ jobs:
           }
           ./scripts/make-latest.ps1 -Assets assets -Version $version
           Get-Content assets/latest.json
-      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
-        with:
-          files: assets/*
-          fail_on_unmatched_files: true
-          make_latest: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          files=(assets/*)
+          if [ ${#files[@]} -eq 0 ]; then echo "::error::no release assets"; exit 1; fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+            gh release edit "$TAG" --latest
+          else
+            gh release create "$TAG" "${files[@]}" --title "$TAG" --generate-notes --latest
+          fi
