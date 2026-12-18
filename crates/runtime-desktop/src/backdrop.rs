@@ -57,12 +57,16 @@ static ANIMATED_DRAWS: AtomicU32 = AtomicU32::new(0);
 const ANIMATE_EVERY: u32 = 120;
 
 /// `WS_EX_TOPMOST`.
+#[cfg_attr(not(windows), allow(dead_code))]
 const EX_TOPMOST: u32 = 0x8;
 /// `WS_EX_TRANSPARENT`: clicks pass through.
+#[cfg_attr(not(windows), allow(dead_code))]
 const EX_TRANSPARENT: u32 = 0x20;
 /// `WS_EX_TOOLWINDOW`.
+#[cfg_attr(not(windows), allow(dead_code))]
 const EX_TOOLWINDOW: u32 = 0x80;
 /// `WS_EX_NOACTIVATE`.
+#[cfg_attr(not(windows), allow(dead_code))]
 const EX_NOACTIVATE: u32 = 0x0800_0000;
 
 /// Whether a GPUI window with extended style `ex_style` gets the theme's
@@ -72,6 +76,7 @@ const EX_NOACTIVATE: u32 = 0x0800_0000;
 /// would put an opaque wallpaper block over the game. The main window and
 /// popouts are ordinary activatable windows.
 #[must_use]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const fn themes_window(ex_style: u32) -> bool {
    let overlay_tool = EX_TOOLWINDOW | EX_TOPMOST;
    ex_style & (EX_TRANSPARENT | EX_NOACTIVATE) == 0 && ex_style & overlay_tool != overlay_tool
@@ -102,6 +107,7 @@ pub fn tint() -> Option<[u8; 3]> {
 
 /// Whether the renderer must clear every damaged rect, even ones an opaque
 /// quad covers, because the picture is painted after that clear.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn wants_clear() -> bool {
    wallpaper::shown().is_some()
 }
