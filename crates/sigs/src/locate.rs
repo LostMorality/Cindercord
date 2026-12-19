@@ -191,6 +191,8 @@ pub mod no_default_hang_status;
 #[cfg(desktop_locators)]
 pub mod muted_servers_activity_badge;
 #[cfg(desktop_locators)]
+pub mod show_all_badges;
+#[cfg(desktop_locators)]
 pub mod no_modal_animation;
 #[cfg(desktop_locators)]
 pub mod no_adopt_tag_prompt;
@@ -2573,6 +2575,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "muted server badge",
       families: DESKTOP,
       run:      muted_servers_activity_badge::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "badge cap",
+      families: DESKTOP,
+      run:      show_all_badges::probe,
    },
    #[cfg(desktop_locators)]
    Locator {
