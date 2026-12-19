@@ -239,9 +239,17 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut 
    let out = unsafe { (heights.render)(out, rail, window, cx) };
    if crate::folder_column::ready() {
       let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-         crate::folder_column::wrap(out, rail, window, cx, |slot, index| {
-            draw(slot, rail, index, window, cx)
-         });
+         // The row stands in for the list, so it gets the buttons too.
+         let entry = |slot, index, state: crate::rail_row::State| {
+            let [count, marked, media] = state.arguments();
+            let (window, cx) = (window as usize, cx as usize);
+            !item(slot, rail, index, count, marked, media, window, cx).is_null()
+         };
+         if !crate::rail_row::wrap(out, rail, window, entry) {
+            crate::folder_column::wrap(out, rail, window, cx, |slot, index| {
+               draw(slot, rail, index, window, cx)
+            });
+         }
       }));
    }
    out
@@ -279,6 +287,9 @@ extern "C" fn item(
    // The jump is written just before `ORIGINAL` is set, all before Discord
    // runs.
    let original = *ORIGINAL.wait();
+   if !crate::rail_row::drawing() {
+      let _ = panic::catch_unwind(|| crate::rail_row::saw(index, a3, a4, a5, a6));
+   }
    let hidden = panic::catch_unwind(|| crate::folder_column::hide(rail, index))
       .ok()
       .flatten();
@@ -296,18 +307,21 @@ extern "C" fn item(
    returned
 }
 
-/// Puts Home's element, which `sret` holds, in a column above the buttons.
+/// Puts Home's element, which `sret` holds, in a column above the buttons, or
+/// before them in the server row.
 fn decorate(sret: *mut RawAnyElement) {
    let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
    if buttons.is_empty() {
       return;
    }
-   let Some(mut column) = v_stack(GAP_PX) else {
+   let row = crate::rail_row::drawing();
+   let stack = if row { h_row(GAP_PX, false) } else { v_stack(GAP_PX) };
+   let Some(mut column) = stack else {
       return;
    };
    style_div(&mut column, |s| {
       s.set(s.at.align_items, ALIGN_CENTER);
-      s.length(s.at.padding[2], gpui_px(GAP_PX));
+      s.length(s.at.padding[if row { 1 } else { 2 }], gpui_px(GAP_PX));
    });
    // SAFETY: moves Home's element out of `sret`, which gets it back or the
    // column holding it.

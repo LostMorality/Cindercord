@@ -67,6 +67,8 @@ pub enum Hold {
    StreamQuality,
    CollapsedChannels,
    FolderColumn,
+   /// The server list across the top of the window.
+   HorizontalServers,
    ExpandRoles,
    StayAfterForward,
    OpenUnloadedUsers,
@@ -122,6 +124,7 @@ impl Hold {
          Self::StreamQuality => "stream quality",
          Self::CollapsedChannels => "channel sidebar",
          Self::FolderColumn => "server folder column",
+         Self::HorizontalServers => "horizontal server list",
          Self::ExpandRoles => "profile roles",
          Self::StayAfterForward => "forwarding",
          Self::OpenUnloadedUsers => "user links",
@@ -193,6 +196,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
    let taken = match hold {
       Hold::CollapsedChannels => sidebar::collapse(true),
       Hold::FolderColumn => crate::folder_column::ready(),
+      Hold::HorizontalServers => crate::rail_row::ready(),
       Hold::ExpandRoles => roles::acquire(),
       Hold::StayAfterForward => forward::acquire(),
       Hold::OpenUnloadedUsers => user_link::acquire(),
@@ -323,6 +327,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::SortedFriendRequests
          | Hold::FriendRequestDates
          | Hold::FolderColumn
+         | Hold::HorizontalServers
          | Hold::NoMessageFade
          | Hold::NativeTitlebar
          | Hold::CtrlEnterSend
@@ -372,6 +377,7 @@ fn apply(held: &[Held]) {
    }));
    avatar_viewer::unlock(held.iter().any(|entry| entry.hold == Hold::AvatarViewer));
    crate::folder_column::enable(held.iter().any(|entry| entry.hold == Hold::FolderColumn));
+   crate::rail_row::enable(held.iter().any(|entry| entry.hold == Hold::HorizontalServers));
    #[cfg(x86_desktop)]
    crate::favorite_media::enable(held.iter().any(|entry| entry.hold == Hold::FavoriteMedia));
    #[cfg(x86_desktop)]

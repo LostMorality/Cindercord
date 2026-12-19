@@ -153,6 +153,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    }
    hook_transition(image, ix);
    hook_area(image, ix);
+   crate::views::know(image);
    match crate::located::PUBLISHED_COLUMN.get(ix) {
       Ok(column) => SPANS.store(hook_column(image, &column), Ordering::Release),
       Err(err) => {
@@ -172,7 +173,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 fn hook_boxes(image: &Image<'static>, found: phoenix_sigs::locate::channel::RailBoxes) -> bool {
    // SAFETY: runs from `prepare` before Discord's threads; each detour takes
    // the box function's four arguments and calls it through `BOXED`.
-   let rail = unsafe { image.hook_call(found.rail, &[], box_call as *const () as usize) };
+   let rail = unsafe { image.hook_call(found.rail, &[], rail_box_call as *const () as usize) };
    let boxed = match rail {
       Ok(boxed) => boxed,
       Err(err) => {
@@ -184,7 +185,9 @@ fn hook_boxes(image: &Image<'static>, found: phoenix_sigs::locate::channel::Rail
    // signature.
    let _ = BOXED.set(unsafe { std::mem::transmute::<usize, BoxFn>(boxed) });
    // SAFETY: as above, for the panel's call to the same function.
-   if let Err(err) = unsafe { image.hook_call(found.panel, &[], box_call as *const () as usize) } {
+   if let Err(err) =
+      unsafe { image.hook_call(found.panel, &[], panel_box_call as *const () as usize) }
+   {
       log::warn!("folder column: panel box call @ {:#x}: {err}", found.panel);
    }
    true
@@ -261,6 +264,17 @@ unsafe extern "C" fn area(
    progress: *const f32,
 ) -> *mut u8 {
    let original = *AREA.wait();
+   if crate::rail_row::drawing() {
+      // SAFETY: forwards the call's own arguments, the area at rest, then
+      // turns the `Div` it returned.
+      return unsafe {
+         let returned = original(out, div, 0, height, progress);
+         if !returned.is_null() {
+            crate::rail_row::turn_area(returned);
+         }
+         returned
+      };
+   }
    let (sliding, progress) = area_progress(sliding, progress);
    // SAFETY: forwards the call's own arguments, or a live `0.0` the wrapper
    // only reads.
@@ -290,7 +304,7 @@ unsafe extern "C" fn transition(
    let original = *TRANSITION.wait();
    // SAFETY: forwards the call's own arguments.
    let returned = unsafe { original(out, id, open, cx, window, config) };
-   if HELD.load(Ordering::Acquire) && !returned.is_null() {
+   if (HELD.load(Ordering::Acquire) || crate::rail_row::active()) && !returned.is_null() {
       // `open` is a `bool` in the low byte, the rest of its register stale.
       let open = (open & 0xFF) != 0;
       let at = if open { 1.0_f32 } else { 0.0 };
@@ -376,6 +390,32 @@ pub fn shown() -> bool {
    SHOWN.load(Ordering::Acquire) != 0
 }
 
+/// Whether the list's rows get the published column back less
+/// [`crate::sidebar::published_extra`].
+pub fn corrects() -> bool {
+   SPANS.load(Ordering::Acquire)
+}
+
+/// Whether the column takes the open folders: a plugin holds the tweak, and
+/// the rail is no row, which shows their servers itself.
+fn held() -> bool {
+   HELD.load(Ordering::Acquire) && !crate::rail_row::active()
+}
+
+/// How many entries `rail` has, inside its render.
+pub fn count(rail: *mut u8) -> Option<usize> {
+   // SAFETY: the render hands its live `Rail`.
+   unsafe { vec_of(rail, FOLDERS.get()?.entries) }.map(|(_, count)| count)
+}
+
+/// Whether entry `index` of `rail` is an open folder, inside its render.
+pub fn is_open(rail: *mut u8, index: usize) -> bool {
+   FOLDERS.get().is_some_and(|folders| {
+      // SAFETY: the render hands its live `Rail`, read within its bounds.
+      unsafe { open_tile(rail, folders, index) }.is_some()
+   })
+}
+
 /// Turns the column on or off as the holds say.
 pub fn enable(on: bool) {
    if HELD.swap(on, Ordering::AcqRel) != on {
@@ -405,7 +445,7 @@ impl Drop for Hidden {
 /// Hides entry `index`'s servers from the rail's drawer when it is an open
 /// folder and the tweak is held.
 pub fn hide(rail: *mut u8, index: usize) -> Option<Hidden> {
-   if !HELD.load(Ordering::Acquire) || IN_COLUMN.get() || rail.is_null() {
+   if !held() || IN_COLUMN.get() || rail.is_null() {
       return None;
    }
    let folders = FOLDERS.get()?;
@@ -516,7 +556,7 @@ pub fn wrap(
    cx: *mut c_void,
    draw: impl Fn(*mut RawAnyElement, usize) -> bool,
 ) {
-   let open = if HELD.load(Ordering::Acquire) && !out.is_null() && !rail.is_null() {
+   let open = if held() && !out.is_null() && !rail.is_null() {
       open_entries(rail)
    } else {
       Vec::new()
@@ -660,14 +700,35 @@ fn widen(style: *mut u8) {
    }
 }
 
-/// Hooked on the rail's and the panel's calls to the box function.
+/// Hooked on the rail's call to the box function.
 #[cfg(not(arm64_desktop))]
-unsafe extern "C" fn box_call(
+unsafe extern "C" fn rail_box_call(
    out: *mut u8,
    view: *const u8,
    style: *mut u8,
    cached: usize,
 ) -> *mut u8 {
+   crate::rail_row::place(style);
+   // SAFETY: forwards the call's own arguments.
+   unsafe { box_call(out, view, style, cached) }
+}
+
+/// Hooked on the panel's call to the box function.
+#[cfg(not(arm64_desktop))]
+unsafe extern "C" fn panel_box_call(
+   out: *mut u8,
+   view: *const u8,
+   style: *mut u8,
+   cached: usize,
+) -> *mut u8 {
+   crate::rail_row::place_panel(style);
+   // SAFETY: forwards the call's own arguments.
+   unsafe { box_call(out, view, style, cached) }
+}
+
+/// Boxes `view`, widened by the column.
+#[cfg(not(arm64_desktop))]
+unsafe fn box_call(out: *mut u8, view: *const u8, style: *mut u8, cached: usize) -> *mut u8 {
    let boxed = *BOXED.wait();
    widen(style);
    // SAFETY: forwards the call's own arguments.
@@ -683,7 +744,11 @@ unsafe extern "C" fn box_detour(
    ret: usize,
 ) -> *mut u8 {
    let boxed = *BOXED.wait();
-   if ret == RAIL_RETURN.load(Ordering::Acquire) || ret == PANEL_RETURN.load(Ordering::Acquire) {
+   if ret == RAIL_RETURN.load(Ordering::Acquire) {
+      crate::rail_row::place(style);
+      widen(style);
+   } else if ret == PANEL_RETURN.load(Ordering::Acquire) {
+      crate::rail_row::place_panel(style);
       widen(style);
    }
    // SAFETY: forwards the call's own arguments.

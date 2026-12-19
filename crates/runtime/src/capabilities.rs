@@ -93,6 +93,7 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::CtrlEnterSend
          | Tweak::GifPaste
          | Tweak::FolderColumn
+         | Tweak::HorizontalServers
          | Tweak::PlainFolderIcons
          | Tweak::Folders(_)
          | Tweak::SolidSurfaces

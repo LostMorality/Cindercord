@@ -126,6 +126,14 @@ struct Options {
       tweak = AccountStandingButton
    )]
    account_standing_button:      bool,
+   #[setting(
+      key = "horizontalServers",
+      title = "Horizontal servers",
+      description = "Puts the server list across the top",
+      default = false,
+      tweak = HorizontalServers
+   )]
+   horizontal_servers:           bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]

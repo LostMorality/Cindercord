@@ -90,6 +90,8 @@ thread_local! {
    static REM: Cell<f32> = const { Cell::new(16.0) };
 }
 
+/// The ID of the workspace's body, under its title bar.
+const BODY: &[u8] = b"app-body";
 /// `Option<ElementId>`'s `None`.
 const NO_ID: u8 = 0xFF;
 
@@ -290,7 +292,8 @@ unsafe fn enter(call: &Call) -> Leave {
    let mut leave = Leave::default();
    let inspecting = inspecting();
    let styling = sheet(lays_out).is_some();
-   if adding() || !(inspecting || styling) {
+   let top = super::top();
+   if adding() || !(inspecting || styling || top > 0.0) {
       return leave;
    }
    let [window, _, env, ..] = call.x;
@@ -302,11 +305,49 @@ unsafe fn enter(call: &Call) -> Leave {
       // SAFETY: as above.
       unsafe { lay_out(&mut leave, window, div) };
    }
+   if top > 0.0 {
+      // SAFETY: as above, after the rules wrote it.
+      unsafe { pad_body(window, div, top) };
+   }
    if lit && let Some(found) = FOUND.get() {
       // SAFETY: the live `Div` being laid out, after the rules wrote it.
       unsafe { paint_over(found, div) };
    }
    leave
+}
+
+/// Adds `top` pixels to the top padding of the `Div` when it is the
+/// workspace's body.
+///
+/// # Safety
+/// `window` is the live window laying out `div`, which is null or live.
+unsafe fn pad_body(window: usize, div: *mut u8, top: f32) {
+   let Some(found) = FOUND.get().filter(|_| !div.is_null()) else {
+      return;
+   };
+   // SAFETY: the caller's live `Div`.
+   if !unsafe { has_id(found, div) } {
+      return;
+   }
+   // SAFETY: the caller's live window, whose ID stack ends in the `Div`'s.
+   let Some(stack) = (unsafe { found.stack(window) }) else {
+      return;
+   };
+   if stack.len().checked_sub(1).and_then(|last| stack.name(last)) != Some(BODY) {
+      return;
+   }
+   // SAFETY: the caller's live `Div`.
+   let Some(base) = (unsafe { Boxed::of(div, found) }) else {
+      return;
+   };
+   let field = base.style.at.padding[0];
+   // Pixels a theme put there stay, below the room made here.
+   let own = base
+      .style
+      .read::<[u32; 2]>(field)
+      .filter(|[tag, _]| *tag == 0)
+      .map_or(0.0, |[_, px]| f32::from_bits(px));
+   base.style.length(field, gpui::gpui_px(own.max(0.0) + top));
 }
 
 /// Gives the `Div` a frame and writes its rules, as [`enter`] says.
@@ -351,6 +392,18 @@ unsafe fn lay_out(leave: &mut Leave, window: usize, div: *mut u8) {
    }
 }
 
+/// Whether the `Div` at `div` has an ID.
+///
+/// # Safety
+/// `div` is a live `Div`.
+unsafe fn has_id(found: &Found, div: *mut u8) -> bool {
+   // SAFETY: as `style` reads them, from the caller's `Div`.
+   unsafe {
+      let interactivity = div.add(found.gpui.div.interactivity).cast::<*mut u8>().read_unaligned();
+      !interactivity.is_null() && *interactivity.add(found.layout.element_id) != NO_ID
+   }
+}
+
 /// Counts the ID path of `div`, if it has an ID, for the debug shell, and
 /// whether it is the path painted over.
 ///
@@ -363,12 +416,8 @@ unsafe fn inspect(window: usize, div: *mut u8) -> bool {
    if div.is_null() {
       return false;
    }
-   // SAFETY: as `style` reads them, from the `Div` being laid out.
-   let has_id = unsafe {
-      let interactivity = div.add(found.gpui.div.interactivity).cast::<*mut u8>().read_unaligned();
-      !interactivity.is_null() && *interactivity.add(found.layout.element_id) != NO_ID
-   };
-   if !has_id {
+   // SAFETY: the caller's live `Div`.
+   if !unsafe { has_id(found, div) } {
       return false;
    }
    // SAFETY: the caller's live window, whose ID stack ends in the `Div`'s.
@@ -410,14 +459,7 @@ const PAINT_OVER: [Prop; 6] = {
 /// `div` is the live `Div` being laid out.
 unsafe fn paint_over(found: &Found, div: *mut u8) {
    // SAFETY: as `style` reads it, the base style box of the `Div`.
-   let boxed = unsafe {
-      let interactivity = div.add(found.gpui.div.interactivity).cast::<*mut u8>().read_unaligned();
-      if interactivity.is_null() {
-         return;
-      }
-      Boxed::open(interactivity.add(found.styles.style).cast::<*mut u8>().read_unaligned(), found)
-   };
-   if let Some(boxed) = boxed {
+   if let Some(boxed) = unsafe { Boxed::of(div, found) } {
       write(&boxed.style, boxed.under, PAINT_OVER.iter());
    }
 }
@@ -625,6 +667,22 @@ impl Boxed {
    unsafe fn open(ptr: *mut u8, found: &Found) -> Option<Self> {
       // SAFETY: a heap block of a refinement's size, as far as can be told.
       is_style_box(ptr, found).then(|| Self::new(unsafe { Style::at(ptr, &found.gpui.style) }))
+   }
+
+   /// The base style of the `Div` at `div`.
+   ///
+   /// # Safety
+   /// `div` is a live `Div`.
+   unsafe fn of(div: *mut u8, found: &Found) -> Option<Self> {
+      // SAFETY: the caller's `Div`, its decoded slots.
+      unsafe {
+         let interactivity =
+            div.add(found.gpui.div.interactivity).cast::<*mut u8>().read_unaligned();
+         if interactivity.is_null() {
+            return None;
+         }
+         Self::open(interactivity.add(found.styles.style).cast::<*mut u8>().read_unaligned(), found)
+      }
    }
 
    fn new(style: Style) -> Self {

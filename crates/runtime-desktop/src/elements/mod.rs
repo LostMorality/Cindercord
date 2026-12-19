@@ -110,6 +110,7 @@ use std::{
       atomic::{
          AtomicBool,
          AtomicPtr,
+         AtomicU32,
          Ordering,
       },
    },
@@ -199,6 +200,13 @@ static LIT: Mutex<Option<Vec<String>>> = Mutex::new(None);
 static LIGHTING: AtomicBool = AtomicBool::new(false);
 /// A highlight changed since the last flush, which then redraws.
 static LIT_CHANGED: AtomicBool = AtomicBool::new(false);
+/// Whether the workspace's body makes room on top, which needs the layout
+/// hook.
+static PADDING: AtomicBool = AtomicBool::new(false);
+/// Whether that hook is in.
+static PADS: AtomicBool = AtomicBool::new(false);
+/// The room in pixels, as `f32` bits.
+static TOP: AtomicU32 = AtomicU32::new(0);
 static PUBLISHED: Mutex<Published> = Mutex::new(Published {
    read:     None,
    elements: None,
@@ -286,7 +294,7 @@ pub fn recorded() -> Recorded {
       .collect::<Vec<_>>();
    elements.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.path.cmp(&b.path)));
    Recorded {
-      supported: FOUND.get().is_some() && OFF.lock().unwrap_or_else(PoisonError::into_inner).is_none(),
+      supported: supported(),
       recording: RECORDING.load(Ordering::Acquire),
       lit: LIT.lock().unwrap_or_else(PoisonError::into_inner).clone(),
       elements,
@@ -298,6 +306,38 @@ pub fn recorded() -> Recorded {
 fn inspecting() -> bool {
    (RECORDING.load(Ordering::Acquire) || LIGHTING.load(Ordering::Acquire))
       && OFF.lock().unwrap_or_else(PoisonError::into_inner).is_none()
+}
+
+/// Whether this build's containers can be hooked.
+pub fn supported() -> bool {
+   FOUND.get().is_some() && OFF.lock().unwrap_or_else(PoisonError::into_inner).is_none()
+}
+
+/// Has the layout hook go in at the next flush, for [`set_top`], or come out.
+pub fn pad_top(on: bool) {
+   PADDING.store(on, Ordering::Release);
+   crate::mana_theme::request_apply();
+}
+
+/// Whether [`set_top`] takes effect.
+pub fn pads_top() -> bool {
+   PADS.load(Ordering::Acquire)
+}
+
+/// Leaves `px` pixels free at the top of the workspace's body, under the title
+/// bar, from its next layout on.
+pub fn set_top(px: f32) {
+   TOP.store(px.to_bits(), Ordering::Release);
+}
+
+/// The pixels [`set_top`] leaves free.
+fn top() -> f32 {
+   f32::from_bits(TOP.load(Ordering::Acquire))
+}
+
+/// Whether the body's padding wants the layout hook.
+fn padding() -> bool {
+   PADDING.load(Ordering::Acquire) && supported()
 }
 
 /// Counts one layout of a container at `path`, its own ID last, while
@@ -383,7 +423,7 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
    let ending = |target| sheet.is_some_and(|sheet| sheet.index.any_ending_in(target));
    let [glyph, picture, svg, quad] = &paint::HOOKS;
    [
-      (&layout::DIV, sheet.is_some_and(lays_out) || inspecting()),
+      (&layout::DIV, sheet.is_some_and(lays_out) || inspecting() || padding()),
       // The request also reads the rem size, which painted `px` follow.
       (&layout::NODE, ending(Target::Node) || sheet.is_some_and(paints_px)),
       (&layout::SVG, ending(Target::Svg)),
@@ -416,6 +456,7 @@ fn sync(sheet: Option<&Sheet>) {
          Err(err) => log::warn!("element rules: {} did not come out: {err}", hook.what),
       }
    }
+   PADS.store(padding(), Ordering::Release);
    if !changed.is_empty() {
       log::info!("element rules: hooks {}", changed.join(", "));
    }
@@ -440,6 +481,7 @@ fn off(why: String) {
    log::warn!("element rules: off for this run: {why}");
    *off = Some(why);
    drop(off);
+   PADS.store(false, Ordering::Release);
    let _ = IN_EFFECT.try_with(RefCell::take);
    crate::mana_theme::request_apply();
 }
@@ -567,6 +609,8 @@ struct Flushed {
    generation: u64,
    /// Whether the hooks went in for the debug shell.
    recording:  bool,
+   /// Whether they went in for the body's padding.
+   padding:    bool,
 }
 
 impl Flushed {
@@ -602,9 +646,11 @@ impl Flushed {
          _ => false,
       };
       let recording = inspecting();
-      let lit = LIT_CHANGED.swap(false, Ordering::AcqRel);
+      let padding = padding();
+      let padded = std::mem::replace(&mut self.padding, padding) != padding;
+      let lit = LIT_CHANGED.swap(false, Ordering::AcqRel) || padded;
       if same {
-         if recording != self.recording {
+         if recording != self.recording || padded {
             self.recording = recording;
             sync(sheet(|_| true).as_deref().map(Deref::deref));
          }
