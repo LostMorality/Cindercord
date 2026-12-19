@@ -171,6 +171,7 @@ mod no_quests_on_startup;
 mod normalize_message_links;
 mod plain_typing_dots;
 mod remove_activity_section;
+mod remove_channel_suggestions;
 mod show_poll_vote_counts;
 mod skip_blocked_profile_prompt;
 mod spotify_premium;
@@ -1444,6 +1445,7 @@ impl Platform for Desktop {
          Tweak::NoQuestsOnStartup => Hold::Patch(Patch::NoQuestsOnStartup),
          Tweak::PlainTypingDots => Hold::Patch(Patch::PlainTypingDots),
          Tweak::RemoveActivitySection => Hold::Patch(Patch::RemoveActivitySection),
+         Tweak::RemoveChannelSuggestions => Hold::Patch(Patch::RemoveChannelSuggestions),
          Tweak::NoSettingsAnimation => Hold::Patch(Patch::NoSettingsAnimation),
          Tweak::ShowAllBadges => Hold::Patch(Patch::ShowAllBadges),
          // Not located in any build yet: answered without a patch module.
@@ -1451,7 +1453,6 @@ impl Platform for Desktop {
          | Tweak::HideSimplifiedPermissions
          | Tweak::NoMirroredCamera
          | Tweak::HideMutedVoiceIndicator
-         | Tweak::RemoveChannelSuggestions
          | Tweak::RestoreFileDownloadButton
          | Tweak::ForceRoleIcon
          | Tweak::AccountStandingButton
