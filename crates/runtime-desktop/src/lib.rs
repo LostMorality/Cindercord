@@ -163,6 +163,8 @@ mod cancel_friend_request;
 mod menu_quick_reactions;
 mod more_user_tags;
 mod muted_servers_activity_badge;
+mod hide_muted_voice_indicator;
+mod force_role_icon;
 mod show_all_badges;
 mod no_adopt_tag_prompt;
 mod no_default_hang_status;
@@ -1460,12 +1462,12 @@ impl Platform for Desktop {
          Tweak::RemoveChannelSuggestions => Hold::Patch(Patch::RemoveChannelSuggestions),
          Tweak::NoSettingsAnimation => Hold::Patch(Patch::NoSettingsAnimation),
          Tweak::ShowAllBadges => Hold::Patch(Patch::ShowAllBadges),
+         Tweak::HideMutedVoiceIndicator => Hold::Patch(Patch::HideMutedVoiceIndicator),
+         Tweak::ForceRoleIcon => Hold::Patch(Patch::ForceRoleIcon),
          Tweak::HideSimplifiedPermissions => Hold::HiddenSimplePermissions,
          // Not located in any build yet: answered without a patch module.
          Tweak::FixCodeblockGap
-         | Tweak::HideMutedVoiceIndicator
          | Tweak::RestoreFileDownloadButton
-         | Tweak::ForceRoleIcon
          | Tweak::SortFriendRequests
          | Tweak::FriendRequestDates => {
             return Err(UiRefusal::NotFoundInThisBuild);
