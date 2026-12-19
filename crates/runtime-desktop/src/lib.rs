@@ -160,6 +160,7 @@ mod cancel_friend_request;
 mod menu_quick_reactions;
 mod more_user_tags;
 mod muted_servers_activity_badge;
+mod show_all_badges;
 mod no_adopt_tag_prompt;
 mod no_default_hang_status;
 mod no_forward_nsfw_check;
@@ -1440,13 +1441,13 @@ impl Platform for Desktop {
          Tweak::NoQuestsOnStartup => Hold::Patch(Patch::NoQuestsOnStartup),
          Tweak::PlainTypingDots => Hold::Patch(Patch::PlainTypingDots),
          Tweak::NoSettingsAnimation => Hold::Patch(Patch::NoSettingsAnimation),
+         Tweak::ShowAllBadges => Hold::Patch(Patch::ShowAllBadges),
          // Not located in any build yet: answered without a patch module.
          Tweak::FixCodeblockGap
          | Tweak::HideSimplifiedPermissions
          | Tweak::NoMaskedUrlPaste
          | Tweak::NoMirroredCamera
          | Tweak::RemoveActivitySection
-         | Tweak::ShowAllBadges
          | Tweak::HideMutedVoiceIndicator
          | Tweak::RemoveChannelSuggestions
          | Tweak::RestoreFileDownloadButton
