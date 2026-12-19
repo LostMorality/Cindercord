@@ -1417,8 +1417,12 @@ impl Platform for Desktop {
          Tweak::StreamCodecs(options) => return phoenix_runtime::codecs::take(options),
          Tweak::SoundVolume(percent) => Hold::SoundVolume(percent),
          // The native client has no masked-paste switch to patch; the no-masked-url-paste plugin
-         // swaps the pasted text through the composer `paste` filter instead.
-         Tweak::NoHaptics | Tweak::NoMaskedUrlPaste => return Err(UiRefusal::NotOnThisPlatform),
+         // swaps the pasted text through the composer `paste` filter instead. The member row's
+         // crown waits on a props flag whose writer is not located; the force-owner-crown plugin
+         // draws its own member-list crown from gateway guild data when refused.
+         Tweak::NoHaptics | Tweak::NoMaskedUrlPaste | Tweak::ForceOwnerCrown => {
+            return Err(UiRefusal::NotOnThisPlatform);
+         },
          Tweak::NoF1 => Hold::NoF1,
          Tweak::SolidSurfaces => Hold::SolidSurfaces,
          Tweak::NoOnboardingDelay => Hold::NoOnboardingDelay,
@@ -1459,7 +1463,6 @@ impl Platform for Desktop {
          | Tweak::RestoreFileDownloadButton
          | Tweak::ForceRoleIcon
          | Tweak::AccountStandingButton
-         | Tweak::ForceOwnerCrown
          | Tweak::SortFriendRequests
          | Tweak::FriendRequestDates => {
             return Err(UiRefusal::NotFoundInThisBuild);
