@@ -66,6 +66,7 @@ members  = [
   "greet-sticker-picker-plus",
   "hide-client-badges",
   "hide-composer-buttons",
+  "hide-media",
   "horizontal-server-list",
   "i-love-spam",
   "ignore-calls",

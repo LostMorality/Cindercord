@@ -260,10 +260,10 @@ fn outcome(session: &Session) -> misstep::Result<Result<&'static str, String>> {
          .filter_map(|line| line.split(' ').next().map(str::to_owned))
          .collect::<Vec<String>>()
    };
-   // A start's async calls finish in any order, so only which calls it made
-   // must match.
-   let mut first = calls();
-   first.sort_unstable();
+   // A start's async calls finish in any order, and a request it skips while
+   // one is in flight may run twice when that one finished first, so only
+   // which calls it made must match.
+   let first = calls().into_iter().collect::<std::collections::BTreeSet<_>>();
 
    session.turn(false)?;
    let kept = session.kept();
@@ -276,8 +276,10 @@ fn outcome(session: &Session) -> misstep::Result<Result<&'static str, String>> {
    if let PluginState::Failed(message) = session.state()? {
       return Ok(Err(format!("turned on again: {message}")));
    }
-   let mut again = calls().split_off(stopped);
-   again.sort_unstable();
+   let again = calls()
+      .split_off(stopped)
+      .into_iter()
+      .collect::<std::collections::BTreeSet<_>>();
    if again != first {
       return Ok(Err(format!(
          "turned on again, it called {again:?} where its first start called {first:?}"
