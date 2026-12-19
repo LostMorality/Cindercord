@@ -5,6 +5,7 @@
 #![cfg(any(windows, target_os = "macos", target_os = "linux"))]
 
 mod accessories;
+mod account_standing;
 mod alt_krisp;
 mod avatar_viewer;
 mod backdrop;
@@ -1424,6 +1425,7 @@ impl Platform for Desktop {
          Tweak::FloorRelativeTime => Hold::FloorRelativeTime,
          Tweak::ForwardToSelf => Hold::ForwardToSelf,
          Tweak::AltKrisp => Hold::AltKrisp,
+         Tweak::AccountStandingButton => Hold::AccountStanding,
          Tweak::GifSearchTenor => Hold::GifSearchLabel(gif_search_label::Label::Tenor),
          Tweak::GifSearchGiphy => Hold::GifSearchLabel(gif_search_label::Label::Giphy),
          Tweak::BypassPinPrompt => Hold::Patch(Patch::BypassPinPrompt),
@@ -1454,7 +1456,6 @@ impl Platform for Desktop {
          | Tweak::RemoveChannelSuggestions
          | Tweak::RestoreFileDownloadButton
          | Tweak::ForceRoleIcon
-         | Tweak::AccountStandingButton
          | Tweak::ForceOwnerCrown
          | Tweak::SortFriendRequests
          | Tweak::FriendRequestDates => {
