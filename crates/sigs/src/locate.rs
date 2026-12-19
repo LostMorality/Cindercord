@@ -177,6 +177,8 @@ pub mod advanced_permissions;
 #[cfg(desktop_locators)]
 pub mod hide_simplified_permissions;
 #[cfg(desktop_locators)]
+pub mod friend_requests;
+#[cfg(desktop_locators)]
 pub mod no_permission_lockout;
 #[cfg(desktop_locators)]
 pub mod no_onboarding_requirements;
@@ -2637,6 +2639,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "member list activity section",
       families: DESKTOP,
       run:      remove_activity_section::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "friends page rows",
+      families: DESKTOP,
+      run:      friend_requests::probe,
    },
    #[cfg(desktop_locators)]
    Locator {
