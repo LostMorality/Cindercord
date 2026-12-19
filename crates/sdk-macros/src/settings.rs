@@ -315,10 +315,10 @@ pub fn derive_settings(input: &DeriveInput) -> syn::Result<TokenStream> {
    let page = fields
       .iter()
       .any(|(field, setting)| setting.extended(&field.ty));
-   let define = if page {
-      quote!(define_page)
+   let (define, record) = if page {
+      (quote!(define_page), quote!(Field))
    } else {
-      quote!(define)
+      (quote!(define), quote!(Spec))
    };
    for (field, setting) in fields {
       let name = field
@@ -332,11 +332,17 @@ pub fn derive_settings(input: &DeriveInput) -> syn::Result<TokenStream> {
       keys.push(quote!(#key => Ok(Self::#variant)));
       variants.push(variant);
    }
+   let count = specs.len();
    Ok(quote! {
       impl #ty {
+         /// The fixed settings, for pages that also have rows built at runtime.
+         fn specs() -> [#settings::#record; #count] {
+            [#(#specs),*]
+         }
+
          /// Puts the settings page up, replacing any earlier one.
          fn define() {
-            #settings::#define(&[#(#specs),*]);
+            #settings::#define(&Self::specs());
          }
 
          /// Every setting as saved, or its default.

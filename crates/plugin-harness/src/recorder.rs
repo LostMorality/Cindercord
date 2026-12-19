@@ -131,6 +131,8 @@ struct State {
    picks:    VecDeque<u32>,
    /// Mounted buttons by slot, as last drawn.
    buttons:  Vec<(MountSlot, ButtonSpec, u64)>,
+   /// Mounted pictures by handle, server folder and URL.
+   icons:    Vec<(u64, u64, String)>,
    /// The keys the user holds down.
    held:     HeldKeys,
    discord:  Discord,
@@ -262,6 +264,7 @@ impl Recorder {
             page:     None,
             picks:    VecDeque::new(),
             buttons:  Vec::new(),
+            icons:    Vec::new(),
             held:     HeldKeys::default(),
             discord:  Discord::default(),
          }
@@ -367,6 +370,17 @@ impl Recorder {
 
    pub fn tweaks(&self) -> Vec<Tweak> {
       self.with(|state| state.tweaks.iter().map(|(_, tweak)| *tweak).collect())
+   }
+
+   pub fn folder_icon(&self, folder: u64) -> Option<String> {
+      self.with(|state| {
+         state
+            .icons
+            .iter()
+            .rev()
+            .find(|(_, id, _)| *id == folder)
+            .map(|(_, _, url)| url.clone())
+      })
    }
 
    pub fn hidden(&self) -> Vec<String> {
@@ -682,6 +696,7 @@ impl Platform for Recorder {
    fn unmount(&self, id: u64) {
       record(format!("unmount {id:?}"));
       self.free(&format!("button {id}"));
+      self.with(|state| state.icons.retain(|(held, ..)| *held != id));
    }
 
    fn remove_shortcut(&self, id: u64) {
@@ -820,7 +835,9 @@ impl Platform for Recorder {
       self.asked(
          format!("set_folder_icon {id:?} {folder:?} {url:?}"),
          Host::desktop_ui,
-      )
+      )?;
+      self.with(|state| state.icons.push((id, folder, url.to_owned())));
+      Ok(())
    }
 
    fn add_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), UiRefusal> {

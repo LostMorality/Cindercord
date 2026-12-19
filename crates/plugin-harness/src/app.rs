@@ -1653,6 +1653,17 @@ impl App {
       Setting { app: self, key }
    }
 
+   /// Replaces the server folders in the account's cached settings.
+   pub fn folders(&self, ids: &[u64]) {
+      RECORDER.discord(|discord| ids.clone_into(&mut discord.folders));
+   }
+
+   /// The picture the plugin has mounted on a server folder.
+   #[must_use]
+   pub fn folder_icon(&self, folder: u64) -> Option<String> {
+      RECORDER.folder_icon(folder)
+   }
+
    /// Stars a GIF, so it is one of the account's favorites.
    pub fn favorite_gif(&self, url: &str) {
       RECORDER.discord(|discord| discord.favorite(url));

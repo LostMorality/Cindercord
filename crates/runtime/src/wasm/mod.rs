@@ -1090,6 +1090,7 @@ impl Host {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .filter(|_| path.extension().is_some_and(|ext| ext == "wasm"))
+            .filter(|name| !crate::js::RETIRED.iter().any(|(old, _)| old == name))
             .map(str::to_owned)
          else {
             continue;

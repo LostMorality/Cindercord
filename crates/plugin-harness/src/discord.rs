@@ -115,6 +115,9 @@ pub struct Discord {
    last_said: u64,
    /// The users the account blocks.
    blocked:   Vec<u64>,
+
+   /// Server folders in the account's settings, in sidebar order.
+   pub folders: Vec<u64>,
 }
 
 struct Said {
@@ -561,6 +564,23 @@ impl Discord {
             &cache::Relationship {
                id:   friend.to_string(),
                kind: 1,
+            },
+         )?);
+      }
+      if !self.folders.is_empty() {
+         #[derive(Serialize)]
+         struct Folder {
+            id: u64,
+         }
+         #[derive(Serialize)]
+         struct Settings {
+            guild_folders: Vec<Folder>,
+         }
+         rows.push(Row::new(
+            Table::Settings,
+            "settings.v2".to_owned(),
+            &Settings {
+               guild_folders: self.folders.iter().map(|&id| Folder { id }).collect(),
             },
          )?);
       }
