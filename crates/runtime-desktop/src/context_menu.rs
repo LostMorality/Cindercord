@@ -27,6 +27,7 @@ use std::{
       PoisonError,
       RwLock,
       atomic::{
+         AtomicBool,
          AtomicU64,
          AtomicUsize,
          Ordering,
@@ -178,7 +179,7 @@ static TARGET_ID_ARG: [OnceLock<usize>; 4] = [const { OnceLock::new() }; 4];
 /// The item type each rows step walks, when it isn't the message menu's.
 static ROWS_ITEMS: [OnceLock<ItemMenu>; 4] = [const { OnceLock::new() }; 4];
 static SELECT_ORIG: OnceLock<(ItemSelectFn, u64)> = OnceLock::new();
-/// The id prefix of the rows [`append_item_rows`] adds, short enough that
+/// The id prefix of the rows [`push_item`] adds, short enough that
 /// `smol_str` keeps the whole id inline.
 const ITEM_ID: &str = "sb-";
 
@@ -841,7 +842,7 @@ unsafe extern "C" fn search_menu_detour(
    // SAFETY: forwards all arguments verbatim to the original menu builder.
    let out = unsafe { orig(sret, message, a2, a3, s0, s1, s2, s3) };
    if let (Some(opened), Some(syms)) = (&opened, MENU_SYMS.get())
-      && !sret.is_null()
+      && holds_menu(sret, syms.layout.size)
    {
       let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
          append_surface_rows(syms, sret, opened);
@@ -957,7 +958,7 @@ unsafe extern "C" fn build_context_menu_detour(
       return out;
    }
 
-   if message_id == 0 || sret.is_null() {
+   if message_id == 0 || !holds_menu(sret, syms.layout.size) {
       return out;
    }
 
@@ -1343,17 +1344,25 @@ unsafe extern "C" fn rows_detour<const SLOT: usize>(
       let opened = OPENED.take();
       {
          let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // The two item types differ in size, so a menu only ever gets rows
+            // of its own.
             if let Some(layout) = ROWS_ITEMS[SLOT].get() {
+               if !holds_menu(items, layout.size) {
+                  return;
+               }
                append_item_rows(layout, items, target);
+               if let Some(opened) = &opened {
+                  append_surface_item_rows(layout, items, opened);
+               }
             } else if let Some(menu) = MENU_SYMS.get()
-               && active(target.kind()) > 0
+               && holds_menu(items, menu.layout.size)
             {
-               append_plugin_actions(menu, items, target);
-            }
-            if let Some(menu) = MENU_SYMS.get()
-               && let Some(opened) = &opened
-            {
-               append_surface_rows(menu, items, opened);
+               if active(target.kind()) > 0 {
+                  append_plugin_actions(menu, items, target);
+               }
+               if let Some(opened) = &opened {
+                  append_surface_rows(menu, items, opened);
+               }
             }
          }));
       }
@@ -1606,19 +1615,25 @@ fn append_plugin_actions(syms: &MenuSymbols, vec: *mut RawMenuVec, target: Targe
    }
 }
 
+/// Whether `vec` reads as a live menu of `size`-byte items. A menu that does
+/// not is left as Discord built it.
+fn holds_menu(vec: *const RawMenuVec, size: usize) -> bool {
+   // SAFETY: the hooks hand the live `Vec` a builder just filled.
+   let holds = !vec.is_null() && unsafe { gpui::holds_items(vec.cast(), size) };
+   if !holds {
+      static WARNED: AtomicBool = AtomicBool::new(false);
+      if !WARNED.swap(true, Ordering::Relaxed) {
+         log::warn!("desktop context menu: a menu reads as no list of items, no plugin rows in it");
+      }
+   }
+   holds
+}
+
 /// Appends `target`'s plugin rows as [`ItemMenu`] items. Their ids carry a
 /// click token, which [`select_detour`] turns into the row's handler. These
 /// items have no submenus to copy, so children go flat.
 fn append_item_rows(layout: &ItemMenu, vec: *mut RawMenuVec, target: Target) {
    let (actions, visible) = menu_actions(target);
-   // SAFETY: `sigs` found each as the function of this shape.
-   let (push, new, text) = unsafe {
-      (
-         VecPusher::new(layout.push),
-         std::mem::transmute::<usize, ItemNewFn>(layout.new),
-         std::mem::transmute::<usize, TextFn>(layout.text),
-      )
-   };
    let mut rows = Vec::new();
    for action in &visible {
       let mut children = actions
@@ -1641,22 +1656,87 @@ fn append_item_rows(layout: &ItemMenu, vec: *mut RawMenuVec, target: Target) {
          action: action.id,
          target,
       });
-      let id = format!("{ITEM_ID}{token}");
-      let mut label: Text = [0; 3];
-      let mut item = RawMenuItem::zeroed();
-      // SAFETY: `text` fills the 24-byte `label` from the string; `new` builds
-      // a `layout.size`-byte item in `item`, which `SCRATCH_CAP` fits, taking
-      // the label; `push` moves the item into the live `Vec` the rows step was
-      // handed.
-      unsafe {
-         text(&raw mut label, action.label.as_ptr(), action.label.len());
-         new(&raw mut item, id.as_ptr(), id.len(), &raw const label);
-         push.push(vec.cast(), item.as_mut_ptr());
+      push_item(layout, vec, token, &action.label);
+   }
+}
+
+/// Pushes one [`ItemMenu`] row whose click carries `token`, returning where
+/// the item keeps its inline id.
+fn push_item(layout: &ItemMenu, vec: *mut RawMenuVec, token: u64, label: &str) -> Option<usize> {
+   // SAFETY: `sigs` found each as the function of this shape.
+   let (push, new, text) = unsafe {
+      (
+         VecPusher::new(layout.push),
+         std::mem::transmute::<usize, ItemNewFn>(layout.new),
+         std::mem::transmute::<usize, TextFn>(layout.text),
+      )
+   };
+   let id = format!("{ITEM_ID}{token}");
+   let mut built: Text = [0; 3];
+   let mut item = RawMenuItem::zeroed();
+   // SAFETY: `text` fills the 24-byte `built` from the string; `new` builds a
+   // `layout.size`-byte item in `item`, which `SCRATCH_CAP` fits, taking the
+   // label; `push` moves the item into the live `Vec` the rows step was
+   // handed, leaving its bytes in `item` to look at.
+   unsafe {
+      text(&raw mut built, label.as_ptr(), label.len());
+      new(&raw mut item, id.as_ptr(), id.len(), &raw const built);
+      let bytes = std::slice::from_raw_parts(item.as_mut_ptr().cast_const(), layout.size);
+      let id_at = inline_id_at(bytes, &id);
+      push.push(vec.cast(), item.as_mut_ptr());
+      id_at
+   }
+}
+
+/// Where `item` keeps `id` inline, its length byte first.
+fn inline_id_at(item: &[u8], id: &str) -> Option<usize> {
+   let len = u8::try_from(id.len()).ok()?;
+   item
+      .windows(id.len() + 1)
+      .position(|at| at[0] == len && &at[1..] == id.as_bytes())
+}
+
+/// Appends the rows `menus` listeners add to a menu of [`ItemMenu`] items. A
+/// row naming one of Discord's own rows in `after` goes right below it when
+/// the menu has it; children go flat, as in [`append_item_rows`].
+fn append_surface_item_rows(
+   layout: &ItemMenu,
+   vec: *mut RawMenuVec,
+   opened: &crate::menus::Opened,
+) {
+   // Rows already placed after each native row, so the next one goes below
+   // them.
+   let mut below = HashMap::<String, usize>::new();
+   for row in crate::menus::rows(opened) {
+      // SAFETY: `vec` is the live `Vec` the rows step was handed.
+      let before = unsafe { (*vec).len };
+      let id_at = if row.children.is_empty() {
+         push_item(layout, vec, row.token, &row.label)
+      } else {
+         row.children.iter().fold(None, |_, child| {
+            push_item(layout, vec, child.token, &child.label)
+         })
+      };
+      let Some(after) = row.after else {
+         continue;
+      };
+      // SAFETY: as above; the pushes only appended.
+      let pushed = unsafe { (*vec).len }.saturating_sub(before);
+      if pushed > 0
+         && let Some(id_at) = id_at
+         && let Some(at) = item_index(vec, layout.size, id_at, &after)
+         && at < before
+      {
+         let taken = below.entry(after).or_default();
+         // SAFETY: as above, and the target is within the items that were
+         // there before the pushes.
+         unsafe { move_tail(vec, layout.size, (at + 1 + *taken).min(before), pushed) };
+         *taken += pushed;
       }
    }
 }
 
-/// Answers a row [`append_item_rows`] added with its own click handler, and
+/// Answers a row [`push_item`] added with its own click handler, and
 /// every other row with Discord's.
 unsafe extern "C" fn select_detour(
    out: *mut [usize; 3],
@@ -1672,8 +1752,7 @@ unsafe extern "C" fn select_detour(
       return out;
    };
    // SAFETY: `id` points to the row's 24-byte id, whose first byte is its
-   // length when `smol_str` keeps it inline, as every id `append_item_rows`
-   // makes is.
+   // length when `smol_str` keeps it inline, as every id `push_item` makes is.
    let token = unsafe {
       let len = usize::from(*id);
       (len < size_of::<Text>())
@@ -1682,12 +1761,13 @@ unsafe extern "C" fn select_detour(
          .and_then(|id| id.strip_prefix(ITEM_ID))
          .and_then(|token| token.parse::<u64>().ok())
    };
-   let ours = token.filter(|token| {
-      CLICKS
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .map
-         .contains_key(token)
+   let ours = token.filter(|&token| {
+      crate::menus::holds(token)
+         || CLICKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map
+            .contains_key(&token)
    });
    if let Some(token) = ours
       && let Some(rc) = gpui::alloc_rc_u64(token)
@@ -1780,7 +1860,7 @@ fn append_surface_rows(syms: &MenuSymbols, vec: *mut RawMenuVec, opened: &crate:
    let (placed, appended): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| {
       row.after
          .as_deref()
-         .is_some_and(|id| item_index(syms, vec, id).is_some())
+         .is_some_and(|id| native_index(syms, vec, id).is_some())
    });
    // Rows already placed after each native row, so the next one goes below
    // them.
@@ -1789,7 +1869,7 @@ fn append_surface_rows(syms: &MenuSymbols, vec: *mut RawMenuVec, opened: &crate:
       let Some(after) = row.after.as_deref() else {
          continue;
       };
-      let Some(at) = item_index(syms, vec, after) else {
+      let Some(at) = native_index(syms, vec, after) else {
          continue;
       };
       let taken = below.entry(after.to_owned()).or_default();
@@ -1801,7 +1881,7 @@ fn append_surface_rows(syms: &MenuSymbols, vec: *mut RawMenuVec, opened: &crate:
       if pushed > 0 {
          // SAFETY: as above, and `at + 1 + taken` is within the items that were
          // there before the push.
-         unsafe { move_tail(syms, vec, (at + 1 + *taken).min(before), pushed) };
+         unsafe { move_tail(vec, syms.layout.size, (at + 1 + *taken).min(before), pushed) };
          *taken += pushed;
       }
    }
@@ -1878,16 +1958,20 @@ fn push_surface_row(syms: &MenuSymbols, vec: *mut RawMenuVec, row: &crate::menus
    }
 }
 
-/// The index of the item Discord gave id `id` in the menu `vec`, read from
-/// the inline id [`inline_id_offset`] found.
-fn item_index(syms: &MenuSymbols, vec: *const RawMenuVec, id: &str) -> Option<usize> {
-   let id_at = syms.id_offset?;
+/// [`item_index`] in a menu of `MenuItem`s, whose inline id
+/// [`inline_id_offset`] found.
+fn native_index(syms: &MenuSymbols, vec: *const RawMenuVec, id: &str) -> Option<usize> {
+   item_index(vec, syms.layout.size, syms.id_offset?, id)
+}
+
+/// The index of the item Discord gave id `id` in the menu `vec`, whose items
+/// are `size` bytes and keep a short id inline at `id_at`.
+fn item_index(vec: *const RawMenuVec, size: usize, id_at: usize, id: &str) -> Option<usize> {
    let len = u8::try_from(id.len()).ok()?;
-   let size = syms.layout.size;
    if vec.is_null() || id_at + 1 + id.len() > size {
       return None;
    }
-   // SAFETY: `vec` is a live `Vec<MenuItem>`, items `size` bytes apart.
+   // SAFETY: `vec` is a live `Vec` of items `size` bytes apart.
    let items = unsafe {
       let held = &*vec;
       if held.ptr.is_null() || held.len == 0 {
@@ -1906,9 +1990,8 @@ fn item_index(syms: &MenuSymbols, vec: *const RawMenuVec, id: &str) -> Option<us
 ///
 /// # Safety
 ///
-/// `vec` is a live `Vec<MenuItem>` of items `syms.layout.size` bytes apart.
-unsafe fn move_tail(syms: &MenuSymbols, vec: *mut RawMenuVec, to: usize, count: usize) {
-   let size = syms.layout.size;
+/// `vec` is a live `Vec` of items `size` bytes apart.
+unsafe fn move_tail(vec: *mut RawMenuVec, size: usize, to: usize, count: usize) {
    // SAFETY: the caller's guarantee.
    let held = unsafe { &mut *vec };
    if held.ptr.is_null() || count == 0 || to + count > held.len {
@@ -2481,7 +2564,7 @@ mod arm64 {
 /// Finds where `with_id` stores a short id by giving one to a blank action
 /// item. The id moves with the item's variant.
 fn inline_id_offset(syms: &MenuSymbols) -> Option<usize> {
-   const PROBE: &[u8] = b"zq";
+   const PROBE: &str = "zq";
    let mut blank = RawMenuItem::zeroed();
    blank.put(0, syms.layout.action_tag);
    let mut named = RawMenuItem::zeroed();
@@ -2490,9 +2573,7 @@ fn inline_id_offset(syms: &MenuSymbols) -> Option<usize> {
    unsafe { (syms.with_id)(&raw mut named, &raw mut blank, PROBE.as_ptr(), PROBE.len()) };
    // SAFETY: `named` is `SCRATCH_CAP` bytes, which `layout.size` fits.
    let bytes = unsafe { std::slice::from_raw_parts(named.as_mut_ptr(), syms.layout.size) };
-   bytes
-      .windows(PROBE.len() + 1)
-      .position(|window| window[0] as usize == PROBE.len() && &window[1..] == PROBE)
+   inline_id_at(bytes, PROBE)
 }
 
 /// Runs the click handler of the item with id `id` in the menu `vec`, with
@@ -2508,7 +2589,7 @@ fn press_item(
    type CallFn = unsafe extern "C" fn(*const u8, *const u8, *mut c_void, *mut c_void);
 
    let at = &syms.layout;
-   let Some(index) = item_index(syms, vec, id) else {
+   let Some(index) = native_index(syms, vec, id) else {
       log::warn!("double click: the menu has no {id:?}");
       return false;
    };
@@ -2570,5 +2651,42 @@ mod tests {
       assert_eq!(table.order.len(), 11);
       assert!(table.map.get(&child) == Some(&row(1)));
       assert_eq!(table.insert(row(1)), child);
+   }
+   #[test]
+   fn item_ids_stay_inline() {
+      // `smol_str` keeps 23 bytes inline, and `menus` tokens are the longest.
+      for token in [1, 1 << 60, (1_u64 << 61) - 1] {
+         assert!(format!("{ITEM_ID}{token}").len() < size_of::<Text>());
+      }
+   }
+
+   #[test]
+   fn rows_move_below_the_row_they_name() {
+      const SIZE: usize = 1160;
+      const ID_AT: usize = 0x40;
+      let ids = ["privacy", "mute", "leave", "sb-1", "sb-2"];
+      let mut items = vec![0u8; SIZE * ids.len()];
+      for (item, id) in items.as_chunks_mut::<SIZE>().0.iter_mut().zip(ids) {
+         item[ID_AT] = u8::try_from(id.len()).unwrap();
+         item[ID_AT + 1..=ID_AT + id.len()].copy_from_slice(id.as_bytes());
+         assert_eq!(inline_id_at(item, id), Some(ID_AT));
+      }
+      let mut vec = RawMenuVec {
+         cap: ids.len(),
+         ptr: items.as_mut_ptr().cast(),
+         len: ids.len(),
+      };
+      let index = |vec: &RawMenuVec, id| item_index(ptr::from_ref(vec), SIZE, ID_AT, id);
+      assert_eq!(index(&vec, "mute"), Some(1));
+      assert_eq!(index(&vec, "mut"), None);
+      // SAFETY: `vec` holds `ids.len()` items of `SIZE` bytes.
+      unsafe { move_tail(&raw mut vec, SIZE, 1, 2) };
+      let order = ["privacy", "sb-1", "sb-2", "mute", "leave"];
+      for (at, id) in order.into_iter().enumerate() {
+         assert_eq!(index(&vec, id), Some(at));
+      }
+      // SAFETY: as above; a move past the end changes nothing.
+      unsafe { move_tail(&raw mut vec, SIZE, 4, 2) };
+      assert_eq!(index(&vec, "leave"), Some(4));
    }
 }

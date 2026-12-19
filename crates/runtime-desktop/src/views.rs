@@ -382,7 +382,7 @@ fn allocation(vtable: usize) -> Option<usize> {
    let inside = SEGMENTS
       .get()?
       .iter()
-      .any(|&(from, to)| from <= vtable && vtable + 24 <= to);
+      .any(|&(from, to)| from <= vtable && vtable.checked_add(24).is_some_and(|end| end <= to));
    if !inside || !vtable.is_multiple_of(8) {
       return None;
    }
@@ -428,7 +428,11 @@ pub unsafe fn marked_div(element: &RawAnyElement, interactivity: usize) -> Optio
             return None;
          }
          let held = allocation(word(data, slot * 8 + 16))?;
-         div(word(data, slot * 8 + 8), held)
+         let inner = word(data, slot * 8 + 8);
+         // The arena hands out aligned memory, past the page no one maps.
+         (inner >= 0x1_0000 && inner.is_multiple_of(8))
+            .then(|| div(inner, held))
+            .flatten()
       })
    })
 }

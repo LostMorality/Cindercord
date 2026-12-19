@@ -384,6 +384,12 @@ pub fn ready() -> bool {
    FOLDERS.get().is_some() && BOXED.get().is_some() && crate::server_list::ready()
 }
 
+/// Whether open folders' server areas are seen while drawn, which the row
+/// needs to turn them.
+pub fn sees_areas() -> bool {
+   AREA.get().is_some()
+}
+
 /// Whether the last render drew the column, which the sidebar's published
 /// width then covers.
 pub fn shown() -> bool {
@@ -465,21 +471,24 @@ pub fn hide(rail: *mut u8, index: usize) -> Option<Hidden> {
    }
 }
 
-/// The `Vec` at `base + field`, its pointer and count, when the pointer is set
-/// and the count plausible.
+/// The `Vec` whose pointer is at `base + field`, as that pointer and the
+/// count, when the pointer is set and the count plausible.
 ///
 /// # Safety
 ///
-/// `base` is live and holds a `Vec` at `field`.
+/// `base` is live and holds a `[cap, ptr, len]` `Vec` with its pointer at
+/// `field`.
 pub unsafe fn vec_of(base: *const u8, field: isize) -> Option<(*const u8, usize)> {
    // SAFETY: as the caller promises.
-   let (ptr, len) = unsafe {
+   let (cap, ptr, len) = unsafe {
       (
+         base.offset(field - 8).cast::<usize>().read_unaligned(),
          base.offset(field).cast::<*const u8>().read_unaligned(),
          base.offset(field + 8).cast::<usize>().read_unaligned(),
       )
    };
-   (!ptr.is_null() && len <= MOST).then_some((ptr, len))
+   (!ptr.is_null() && ptr.addr().is_multiple_of(8) && len <= cap && len <= MOST)
+      .then_some((ptr, len))
 }
 
 /// Whether `tile` is a folder's, not a lone server's or no tile.

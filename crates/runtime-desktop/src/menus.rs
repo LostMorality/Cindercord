@@ -556,6 +556,16 @@ fn rows_of(listener: &SurfaceListener, target: &'static str, opened: &Opened) ->
    rows
 }
 
+/// Whether `token` still stands for a press.
+pub fn holds(token: u64) -> bool {
+   token >= TOKEN_BASE
+      && PRESSES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .map
+         .contains_key(&token)
+}
+
 /// Sends the press behind `token` to its plugin's `pressed` listeners on its
 /// target. `false` when `token` is not one of this module's.
 pub fn press(token: u64) -> bool {

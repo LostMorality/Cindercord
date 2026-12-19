@@ -317,11 +317,22 @@ pub unsafe fn push_listener(
 pub fn holds_listeners(vec: *const u8) -> bool {
    // SAFETY: `vec` points into the live `Interactivity` the caller read it
    // from, at a `[cap, ptr, len]` the locator found there.
+   unsafe { holds_items(vec, 2 * size_of::<usize>()) }
+}
+
+/// Whether `vec` reads as a `Vec` of `size`-byte items, as
+/// [`holds_listeners`] says for its boxes.
+///
+/// # Safety
+///
+/// `vec` points at three readable words.
+pub unsafe fn holds_items(vec: *const u8, size: usize) -> bool {
+   // SAFETY: the caller's.
    let held = unsafe { vec.cast::<crate::discord::RawVec>().read_unaligned() };
    held.len <= held.cap
       && held
          .cap
-         .checked_mul(2 * size_of::<usize>())
+         .checked_mul(size)
          .is_some_and(|bytes| isize::try_from(bytes).is_ok())
       && !held.ptr.is_null()
       && held.ptr.addr().is_multiple_of(align_of::<usize>())

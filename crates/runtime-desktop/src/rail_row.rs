@@ -125,6 +125,8 @@ thread_local! {
 /// Whether the row can be drawn on this build.
 pub fn ready() -> bool {
    folder_column::ready()
+      && folder_column::sees_areas()
+      && crate::modal::supports_div_id()
       && folder_column::corrects()
       && crate::sidebar::ready()
       && elements::supported()
@@ -259,8 +261,16 @@ pub fn wrap(
    window: *mut c_void,
    draw: impl Fn(*mut RawAnyElement, usize, State) -> bool,
 ) -> bool {
+   if out.is_null() || rail.is_null() {
+      return false;
+   }
+   if !active() {
+      // SAFETY: the render's finished `Div`.
+      unsafe { let_go(out, &draw) };
+      return false;
+   }
    let height = f32::from_bits(PLACED.load(Ordering::Acquire));
-   if height <= 0.0 || out.is_null() || rail.is_null() {
+   if height <= 0.0 {
       return false;
    }
    WINDOW.set(window.expose_provenance());
@@ -297,8 +307,8 @@ fn build(
       s.lengths(&s.at.size, W_FULL);
       s.set(s.at.align_items, ALIGN_CENTER);
    });
-   // Without the id, which needs the native modal's symbols, the servers past
-   // the window's edge are out of reach.
+   // Without the id the servers past the window's edge are out of reach, so
+   // `ready` asks for what it needs.
    if crate::modal::set_div_id(&mut row, "sunbird-server-row") {
       // The wheel scrolls a box that only scrolls sideways along it.
       style_div(&mut row, |s| s.set(s.at.overflow_x, OVERFLOW_SCROLL));
@@ -380,6 +390,34 @@ fn empty_spent(draw: &impl Fn(*mut RawAnyElement, usize, State) -> bool) -> Opti
    Some(bin)
 }
 
+/// Gives the references kept for the row back once it is off, through a box in
+/// the rail's own `Div` at `out` that shows nothing.
+///
+/// # Safety
+///
+/// `out` holds the render's finished `Div`.
+unsafe fn let_go(out: *mut u8, draw: &impl Fn(*mut RawAnyElement, usize, State) -> bool) {
+   let states = STATES.take();
+   SPENT.with_borrow_mut(|spent| {
+      spent.extend(states.into_iter().filter(|state| state.media != 0));
+   });
+   let Some(size) = gpui::layout()
+      .map(|at| at.div.size)
+      .filter(|&size| size <= size_of::<RawDiv>())
+   else {
+      return;
+   };
+   if let Some(bin) = empty_spent(draw) {
+      let mut rail = RawDiv::zeroed();
+      // SAFETY: the caller's `Div` of `size` bytes, moved out and back.
+      unsafe {
+         std::ptr::copy_nonoverlapping(out, rail.as_mut_ptr(), size);
+         let rail = push_div(rail, bin);
+         std::ptr::copy_nonoverlapping(rail.as_ptr(), out, size);
+      }
+   }
+}
+
 /// Lays an open folder's tile and servers out beside each other. The drawer
 /// stacks the tile and the server area in a column as wide as a tile, inside
 /// the entry's box, and the servers in a column of their own in the area.
@@ -451,12 +489,17 @@ unsafe fn flip(div: *mut u8) {
 ///
 /// `div` is a live `Div` no one else touches during the call.
 unsafe fn restyle(div: *mut u8, change: impl FnOnce(&Style)) {
-   // SAFETY: the caller's `Div`, whose bytes stay where they are; only its
-   // boxed style changes.
-   unsafe {
-      let mut held = div.cast::<RawDiv>().read_unaligned();
-      style_div(&mut held, change);
-   }
+   let Some(size) = gpui::layout()
+      .map(|at| at.div.size)
+      .filter(|&size| size <= size_of::<RawDiv>())
+   else {
+      return;
+   };
+   let mut held = RawDiv::zeroed();
+   // SAFETY: the caller's `Div` of `size` bytes, which stay where they are;
+   // only its boxed style changes.
+   unsafe { std::ptr::copy_nonoverlapping(div, held.as_mut_ptr(), size) };
+   style_div(&mut held, change);
 }
 
 #[test]
