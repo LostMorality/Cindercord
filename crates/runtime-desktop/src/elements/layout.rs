@@ -292,8 +292,9 @@ unsafe fn enter(call: &Call) -> Leave {
    let mut leave = Leave::default();
    let inspecting = inspecting();
    let styling = sheet(lays_out).is_some();
-   let top = super::top();
-   if adding() || !(inspecting || styling || top > 0.0) {
+   let room = super::room();
+   let making_room = room.iter().any(|&px| px > 0.0);
+   if adding() || !(inspecting || styling || making_room) {
       return leave;
    }
    let [window, _, env, ..] = call.x;
@@ -305,9 +306,9 @@ unsafe fn enter(call: &Call) -> Leave {
       // SAFETY: as above.
       unsafe { lay_out(&mut leave, window, div) };
    }
-   if top > 0.0 {
+   if making_room {
       // SAFETY: as above, after the rules wrote it.
-      unsafe { pad_body(window, div, top) };
+      unsafe { pad_body(window, div, room) };
    }
    if lit && let Some(found) = FOUND.get() {
       // SAFETY: the live `Div` being laid out, after the rules wrote it.
@@ -316,12 +317,12 @@ unsafe fn enter(call: &Call) -> Leave {
    leave
 }
 
-/// Adds `top` pixels to the top padding of the `Div` when it is the
-/// workspace's body.
+/// Adds `room`'s pixels to the top and bottom padding of the `Div` when it is
+/// the workspace's body.
 ///
 /// # Safety
 /// `window` is the live window laying out `div`, which is null or live.
-unsafe fn pad_body(window: usize, div: *mut u8, top: f32) {
+unsafe fn pad_body(window: usize, div: *mut u8, room: [f32; 2]) {
    let Some(found) = FOUND.get().filter(|_| !div.is_null()) else {
       return;
    };
@@ -340,14 +341,19 @@ unsafe fn pad_body(window: usize, div: *mut u8, top: f32) {
    let Some(base) = (unsafe { Boxed::of(div, found) }) else {
       return;
    };
-   let field = base.style.at.padding[0];
-   // Pixels a theme put there stay, below the room made here.
-   let own = base
-      .style
-      .read::<[u32; 2]>(field)
-      .filter(|[tag, _]| *tag == 0)
-      .map_or(0.0, |[_, px]| f32::from_bits(px));
-   base.style.length(field, gpui::gpui_px(own.max(0.0) + top));
+   let padding = base.style.at.padding;
+   for (field, px) in [padding[0], padding[2]].into_iter().zip(room) {
+      if px <= 0.0 {
+         continue;
+      }
+      // Pixels a theme put there stay, inside the room made here.
+      let own = base
+         .style
+         .read::<[u32; 2]>(field)
+         .filter(|[tag, _]| *tag == 0)
+         .map_or(0.0, |[_, px]| f32::from_bits(px));
+      base.style.length(field, gpui::gpui_px(own.max(0.0) + px));
+   }
 }
 
 /// Gives the `Div` a frame and writes its rules, as [`enter`] says.

@@ -1410,7 +1410,7 @@ impl Platform for Desktop {
          Tweak::FavoriteMedia => Hold::FavoriteMedia,
          Tweak::CollapseChannels => Hold::CollapsedChannels,
          Tweak::FolderColumn => Hold::FolderColumn,
-         Tweak::HorizontalServers => Hold::HorizontalServers,
+         Tweak::HorizontalServers(look) => Hold::HorizontalServers(look),
          Tweak::ExpandProfileRoles => Hold::ExpandRoles,
          Tweak::StayAfterForward => Hold::StayAfterForward,
          Tweak::OpenUnloadedUsers => Hold::OpenUnloadedUsers,

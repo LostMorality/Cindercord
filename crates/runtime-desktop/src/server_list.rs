@@ -315,13 +315,17 @@ fn decorate(sret: *mut RawAnyElement) {
       return;
    }
    let row = crate::rail_row::drawing();
-   let stack = if row { h_row(GAP_PX, false) } else { v_stack(GAP_PX) };
+   let stack = if row { h_row(0.0, false) } else { v_stack(GAP_PX) };
    let Some(mut column) = stack else {
       return;
    };
    style_div(&mut column, |s| {
       s.set(s.at.align_items, ALIGN_CENTER);
-      s.length(s.at.padding[if row { 1 } else { 2 }], gpui_px(GAP_PX));
+      if row {
+         crate::rail_row::beside_home(s);
+      } else {
+         s.length(s.at.padding[2], gpui_px(GAP_PX));
+      }
    });
    // SAFETY: moves Home's element out of `sret`, which gets it back or the
    // column holding it.
@@ -331,8 +335,13 @@ fn decorate(sret: *mut RawAnyElement) {
       unsafe { ptr::write(sret, home) };
       return;
    }
+   let mut first = true;
    for button in buttons.iter() {
-      if let Some(pill) = pill(button) {
+      if let Some(mut pill) = pill(button) {
+         if row && first {
+            style_div(&mut pill, crate::rail_row::next_to_home);
+         }
+         first = false;
          column = push_div(column, pill);
       }
    }

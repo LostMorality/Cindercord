@@ -126,14 +126,6 @@ struct Options {
       tweak = AccountStandingButton
    )]
    account_standing_button:      bool,
-   #[setting(
-      key = "horizontalServers",
-      title = "Horizontal servers",
-      description = "Puts the server list across the top",
-      default = false,
-      tweak = HorizontalServers
-   )]
-   horizontal_servers:           bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
@@ -188,7 +180,7 @@ struct EquiTweaks;
    settings: Options,
    grants: [discord_write, messages],
    description: "A collection of small tweaks and fixes for Discord (Desktop)",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cindercord",
    tags: Hook,
 )]

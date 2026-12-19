@@ -205,8 +205,8 @@ static LIT_CHANGED: AtomicBool = AtomicBool::new(false);
 static PADDING: AtomicBool = AtomicBool::new(false);
 /// Whether that hook is in.
 static PADS: AtomicBool = AtomicBool::new(false);
-/// The room in pixels, as `f32` bits.
-static TOP: AtomicU32 = AtomicU32::new(0);
+/// The room on top and at the bottom in pixels, as `f32` bits.
+static ROOM: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 static PUBLISHED: Mutex<Published> = Mutex::new(Published {
    read:     None,
    elements: None,
@@ -313,26 +313,30 @@ pub fn supported() -> bool {
    FOUND.get().is_some() && OFF.lock().unwrap_or_else(PoisonError::into_inner).is_none()
 }
 
-/// Has the layout hook go in at the next flush, for [`set_top`], or come out.
-pub fn pad_top(on: bool) {
+/// Has the layout hook go in at the next flush, for [`set_room`], or come out.
+pub fn pad_body(on: bool) {
    PADDING.store(on, Ordering::Release);
    crate::mana_theme::request_apply();
 }
 
-/// Whether [`set_top`] takes effect.
-pub fn pads_top() -> bool {
+/// Whether [`set_room`] takes effect.
+pub fn pads_body() -> bool {
    PADS.load(Ordering::Acquire)
 }
 
-/// Leaves `px` pixels free at the top of the workspace's body, under the title
-/// bar, from its next layout on.
-pub fn set_top(px: f32) {
-   TOP.store(px.to_bits(), Ordering::Release);
+/// Leaves `room` pixels free at the top of the workspace's body, under the
+/// title bar, and at its bottom, from its next layout on.
+pub fn set_room(room: [f32; 2]) {
+   for (kept, px) in ROOM.iter().zip(room) {
+      kept.store(px.to_bits(), Ordering::Release);
+   }
 }
 
-/// The pixels [`set_top`] leaves free.
-fn top() -> f32 {
-   f32::from_bits(TOP.load(Ordering::Acquire))
+/// The pixels [`set_room`] leaves free.
+fn room() -> [f32; 2] {
+   ROOM
+      .each_ref()
+      .map(|px| f32::from_bits(px.load(Ordering::Acquire)))
 }
 
 /// Whether the body's padding wants the layout hook.
@@ -396,6 +400,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    });
    match found {
       Ok(found) => {
+         if found.paints.clips.is_none() {
+            log::warn!("server row: no window content masks, its markers stay upright");
+         }
          let _ = FOUND.set(found);
       },
       Err(err) => off(err),
@@ -430,7 +437,8 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
       (glyph, ending(Target::Text)),
       (picture, ending(Target::Image)),
       (svg, ending(Target::Icon)),
-      (quad, ending(Target::Box)),
+      // The server row turns its markers there.
+      (quad, ending(Target::Box) || padding()),
    ]
 }
 

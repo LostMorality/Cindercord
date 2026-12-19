@@ -141,6 +141,8 @@ pub use platform::{
    Platform,
    ProgressSpec,
    Rendered,
+   RowAlign,
+   RowLook,
    SelectEntry,
    ShortcutSpec,
    SliderMark,
