@@ -1410,7 +1410,9 @@ impl Platform for Desktop {
          Tweak::QuickReactions(count) => Hold::QuickReactions(count),
          Tweak::StreamCodecs(options) => return phoenix_runtime::codecs::take(options),
          Tweak::SoundVolume(percent) => Hold::SoundVolume(percent),
-         Tweak::NoHaptics => return Err(UiRefusal::NotOnThisPlatform),
+         // The native client has no masked-paste switch to patch; the no-masked-url-paste plugin
+         // swaps the pasted text through the composer `paste` filter instead.
+         Tweak::NoHaptics | Tweak::NoMaskedUrlPaste => return Err(UiRefusal::NotOnThisPlatform),
          Tweak::NoF1 => Hold::NoF1,
          Tweak::SolidSurfaces => Hold::SolidSurfaces,
          Tweak::NoOnboardingDelay => Hold::NoOnboardingDelay,
@@ -1443,7 +1445,6 @@ impl Platform for Desktop {
          // Not located in any build yet: answered without a patch module.
          Tweak::FixCodeblockGap
          | Tweak::HideSimplifiedPermissions
-         | Tweak::NoMaskedUrlPaste
          | Tweak::NoMirroredCamera
          | Tweak::RemoveActivitySection
          | Tweak::ShowAllBadges
