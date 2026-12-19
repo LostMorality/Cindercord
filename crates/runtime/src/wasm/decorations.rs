@@ -217,8 +217,17 @@ pub fn render(decoration: Decoration, id: u64) -> Vec<Rendered> {
 /// plugin store is currently busy so the caller can fall back to a worker.
 #[must_use]
 pub fn try_render(decoration: Decoration, id: u64) -> Option<Vec<Rendered>> {
+   render_all(decoration, id, false).ok()
+}
+
+/// Like [`render`], or [`Busy`] when a decorator's plugin stayed busy.
+pub fn render_or_busy(decoration: Decoration, id: u64) -> Result<Vec<Rendered>, Busy> {
+   render_all(decoration, id, true)
+}
+
+fn render_all(decoration: Decoration, id: u64, wait: bool) -> Result<Vec<Rendered>, Busy> {
    if !active(decoration) {
-      return Some(Vec::new());
+      return Ok(Vec::new());
    }
    let decorators = lock(&REGISTRATIONS)
       .iter()
@@ -227,12 +236,12 @@ pub fn try_render(decoration: Decoration, id: u64) -> Option<Vec<Rendered>> {
       .collect::<Vec<_>>();
    let mut drawn = Vec::new();
    for decorator in decorators {
-      if let Some(rendered) = render_one_with(decorator, id, false).ok()? {
+      if let Some(rendered) = render_one_with(decorator, id, wait)? {
          drawn.push(rendered);
       }
    }
    drawn.sort_by_key(|rendered| rendered.priority);
-   Some(drawn)
+   Ok(drawn)
 }
 
 /// What `decorator` draws for `id`, or [`Busy`] when another step held its

@@ -10,7 +10,9 @@ use std::{
    ffi::c_void,
    sync::{
       LazyLock,
+      Mutex,
       OnceLock,
+      PoisonError,
       RwLock,
       atomic::{
          AtomicBool,
@@ -56,12 +58,83 @@ use crate::{
 /// `Div::child` by value, as the name row adds the name: `(sret, div, &name)`.
 type NameChildFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
 
-#[derive(PartialEq, Eq)]
+/// Decorators share one entry per user, so one of them asking for a redraw
+/// must not blank what the others drew: until the new items are in, the row
+/// keeps the ones it showed.
+#[derive(Debug, PartialEq, Eq)]
 enum CacheEntry {
-   Pending,
-   /// What JS plugins drew, shown while the worker asks wasm decorators.
-   Partial(Vec<RenderedAccessory>),
+   /// Outdated. The next draw asks again.
+   Stale(Vec<RenderedAccessory>),
+   /// With the worker. Holds what the row showed before.
+   Pending(Vec<RenderedAccessory>),
+   /// What JS plugins drew, waiting for the worker to ask wasm decorators.
+   Partial {
+      js:    Vec<RenderedAccessory>,
+      shown: Vec<RenderedAccessory>,
+   },
    Ready(Vec<RenderedAccessory>),
+}
+
+impl CacheEntry {
+   fn shown(&self) -> &[RenderedAccessory] {
+      match self {
+         Self::Stale(items) | Self::Pending(items) | Self::Ready(items) => items,
+         Self::Partial { shown, .. } => shown,
+      }
+   }
+
+   fn into_shown(self) -> Vec<RenderedAccessory> {
+      match self {
+         Self::Stale(items) | Self::Pending(items) | Self::Ready(items) => items,
+         Self::Partial { shown, .. } => shown,
+      }
+   }
+
+   /// Marks the entry outdated, keeping what it shows.
+   fn expire(&mut self) {
+      let old = std::mem::replace(self, Self::Stale(Vec::new()));
+      *self = Self::Stale(old.into_shown());
+   }
+
+   /// The entry for new JS items `js` over `old`, with wasm decorators still
+   /// to ask when `wasm_after`.
+   fn with_js(js: Vec<RenderedAccessory>, old: Option<&Self>, wasm_after: bool) -> Self {
+      if !wasm_after {
+         return Self::Ready(js);
+      }
+      let shown = match old.map(Self::shown) {
+         Some(shown) if !shown.is_empty() => shown.to_vec(),
+         _ => js.clone(),
+      };
+      Self::Partial { js, shown }
+   }
+}
+
+/// Settles the entry of `id` the worker started from at `revision` with the
+/// wasm `items` it drew, or leaves it for the next draw to ask again when a
+/// plugin stayed busy (`None`). Tells whether what the row shows changed.
+fn settle(
+   map: &mut BoundedCache<CacheEntry>,
+   id: u64,
+   revision: u64,
+   items: Option<Vec<RenderedAccessory>>,
+) -> bool {
+   let Some(entry) = map.get(id) else {
+      return false;
+   };
+   let settled = match (entry, items) {
+      (entry, None) => CacheEntry::Stale(entry.shown().to_vec()),
+      (entry, Some(items)) => {
+         let mut items = match entry {
+            CacheEntry::Partial { js, .. } => js.iter().cloned().chain(items).collect(),
+            _ => items,
+         };
+         items.sort_by_key(|item| item.priority);
+         CacheEntry::Ready(items)
+      },
+   };
+   let old = map.replace_at(id, revision, settled);
+   old.is_some_and(|old| map.get(id).is_some_and(|new| old.shown() != new.shown()))
 }
 
 const MAX_CACHE_ENTRIES: usize = 8192;
@@ -142,6 +215,8 @@ pub struct Decorations {
    worker: OnceLock<mpsc::Sender<u64>>,
    /// Whether renders took too long to run inline.
    slow:   AtomicBool,
+   /// The server open when every item was last asked for again.
+   guild:  Mutex<Option<String>>,
 }
 
 pub static MEMBERS: Decorations = Decorations::new(Place::Members);
@@ -156,6 +231,7 @@ impl Decorations {
          cache: LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES))),
          worker: OnceLock::new(),
          slow: AtomicBool::new(false),
+         guild: Mutex::new(None),
       }
    }
 
@@ -171,16 +247,23 @@ impl Decorations {
          .any(|&(decoration, _)| phoenix_runtime::wasm_decorates(decoration))
    }
 
-   /// Forgets what was drawn for `id`, or for every item, so wasm decorators
-   /// are asked again.
+   /// Asks decorators again for `id`, or for every item. Rows keep what they
+   /// show until the answer is in, unless another server was opened: what was
+   /// drawn for someone in the last one may not hold there.
    pub fn redecorate(&'static self, id: Option<u64>) {
       if self.active() {
          self.ensure_worker();
       }
+      let moved = id.is_none() && self.moved();
       if let Ok(mut map) = self.cache.write() {
          match id {
-            Some(id) => map.remove(id),
-            None => map.clear(),
+            Some(id) => {
+               if let Some(shown) = map.get(id).map(|entry| entry.shown().to_vec()) {
+                  map.insert(id, CacheEntry::Stale(shown));
+               }
+            },
+            None if moved => map.clear(),
+            None => map.update_all(CacheEntry::expire),
          }
       }
       self.place.redraw();
@@ -190,6 +273,15 @@ impl Decorations {
          // what it drew before on every row that didn't change itself.
          crate::accessories::invalidate_discord_windows();
       }
+   }
+
+   /// Whether another server is open than at the last call.
+   fn moved(&self) -> bool {
+      let guild = phoenix_runtime::platform().and_then(|platform| platform.here().guild);
+      let mut last = self.guild.lock().unwrap_or_else(PoisonError::into_inner);
+      let moved = *last != guild;
+      *last = guild;
+      moved
    }
 
    pub fn set_active_count(&'static self, count: usize) {
@@ -215,18 +307,15 @@ impl Decorations {
    }
 
    /// Caches what JS plugins drew for `user_id`, as `Partial` for the worker
-   /// to add wasm decorations to while any are active. Tells whether the
-   /// entry changed.
+   /// to add wasm decorations to while any are active. Tells whether what the
+   /// row shows changed.
    fn store_js(&'static self, user_id: u64, mut items: Vec<RenderedAccessory>) -> bool {
       items.sort_by_key(|a| a.priority);
       let wasm_after = self.wasm_active();
-      let entry = if wasm_after {
-         CacheEntry::Partial(items)
-      } else {
-         CacheEntry::Ready(items)
-      };
       let changed = self.cache.write().is_ok_and(|mut map| {
-         let same = map.get(user_id) == Some(&entry);
+         let old = map.get(user_id);
+         let entry = CacheEntry::with_js(items, old, wasm_after);
+         let same = old.is_some_and(|old| old.shown() == entry.shown());
          map.insert(user_id, entry);
          !same
       });
@@ -256,9 +345,9 @@ impl Decorations {
                      }
                      let Some((revision, partial)) = self.cache.read().ok().and_then(|map| {
                         let partial = match map.get(uid)? {
-                           CacheEntry::Pending => false,
-                           CacheEntry::Partial(_) => true,
-                           CacheEntry::Ready(_) => return None,
+                           CacheEntry::Pending(_) => false,
+                           CacheEntry::Partial { .. } => true,
+                           CacheEntry::Stale(_) | CacheEntry::Ready(_) => return None,
                         };
                         Some((map.revision(uid)?, partial))
                      }) else {
@@ -271,26 +360,25 @@ impl Decorations {
                            crate::js::ui::render_decorations(&engine, self.place, uid)
                         })
                      };
+                     let mut busy = false;
                      for &(decoration, side) in self.place.wasm() {
+                        let Ok(drawn) = phoenix_runtime::wasm_decorate_or_busy(decoration, uid)
+                        else {
+                           busy = true;
+                           break;
+                        };
                         items.extend(
-                           phoenix_runtime::wasm_decorate(decoration, uid)
-                              .into_iter()
-                              .map(|rendered| RenderedAccessory::from_wasm(&rendered, side)),
+                           drawn
+                              .iter()
+                              .map(|rendered| RenderedAccessory::from_wasm(rendered, side)),
                         );
                      }
-                     let drawn = !items.is_empty();
-                     let published = self.cache.write().is_ok_and(|mut map| {
-                        let mut items = match map.get(uid) {
-                           Some(CacheEntry::Partial(js)) => {
-                              js.iter().cloned().chain(items).collect()
-                           },
-                           _ => items,
-                        };
-                        items.sort_by_key(|a| a.priority);
-                        map.replace_at(uid, revision, CacheEntry::Ready(items))
-                           .is_some()
-                     });
-                     if published && drawn {
+                     let items = (!busy).then_some(items);
+                     let changed = self
+                        .cache
+                        .write()
+                        .is_ok_and(|mut map| settle(&mut map, uid, revision, items));
+                     if changed {
                         drawn_since_flush += 1;
                         if drawn_since_flush >= FLUSH_EVERY {
                            drawn_since_flush = 0;
@@ -309,32 +397,36 @@ impl Decorations {
 
    /// What the decorations drew for `user_id`, queueing them when unknown.
    pub fn lookup(&'static self, user_id: u64) -> Option<Vec<RenderedAccessory>> {
-      if let Ok(map) = self.cache.read()
-         && let Some(entry) = map.get(user_id)
+      let some = |items: Vec<RenderedAccessory>| (!items.is_empty()).then_some(items);
+      let cached = || some(self.cache.read().ok()?.get(user_id)?.shown().to_vec());
+      let settled = |entry: Option<&CacheEntry>| {
+         entry.is_some_and(|entry| !matches!(entry, CacheEntry::Stale(_)))
+      };
+      if self
+         .cache
+         .read()
+         .is_ok_and(|map| settled(map.get(user_id)))
       {
-         return match entry {
-            CacheEntry::Ready(items) | CacheEntry::Partial(items) if !items.is_empty() => {
-               Some(items.clone())
-            },
-            _ => None,
-         };
+         return cached();
       }
       let queue = self.cache.write().is_ok_and(|mut map| {
-         if map.contains_key(user_id) {
+         let entry = map.get(user_id);
+         if settled(entry) {
             return false;
          }
-         map.insert(user_id, CacheEntry::Pending);
+         let shown = entry.map_or_else(Vec::new, |entry| entry.shown().to_vec());
+         map.insert(user_id, CacheEntry::Pending(shown));
          true
       });
       if !queue {
-         return None;
+         return cached();
       }
       let mut items = if self.active.load(Ordering::Relaxed) > 0 {
          let Some(items) = render_now(&self.slow, |engine| {
             crate::js::ui::render_decorations(engine, self.place, user_id)
          }) else {
             let _ = self.ensure_worker().send(user_id);
-            return None;
+            return cached();
          };
          items
       } else {
@@ -369,12 +461,11 @@ impl Decorations {
             if let Ok(mut map) = self.cache.write() {
                map.insert(user_id, CacheEntry::Ready(items.clone()));
             }
-            return (!items.is_empty()).then_some(items);
+            return some(items);
          }
       }
-      items.sort_by_key(|a| a.priority);
-      self.store_js(user_id, items.clone());
-      (!items.is_empty()).then_some(items)
+      self.store_js(user_id, items);
+      cached()
    }
 }
 
@@ -1248,5 +1339,85 @@ mod arm64 {
          decorate(row, user_id, DM_LEAD);
       }
       row
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn item(text: &str, priority: i32) -> RenderedAccessory {
+      RenderedAccessory {
+         text: text.to_owned(),
+         priority,
+         ..RenderedAccessory::default()
+      }
+   }
+
+   fn cache(entry: CacheEntry) -> (BoundedCache<CacheEntry>, u64) {
+      let mut map = BoundedCache::new(4);
+      map.insert(1, entry);
+      let revision = map.revision(1).unwrap();
+      (map, revision)
+   }
+
+   #[test]
+   fn expiring_keeps_what_a_row_shows() {
+      let owner = vec![item("OWNER", 0)];
+      for mut entry in [
+         CacheEntry::Ready(owner.clone()),
+         CacheEntry::Pending(owner.clone()),
+         CacheEntry::Partial {
+            js:    Vec::new(),
+            shown: owner.clone(),
+         },
+      ] {
+         entry.expire();
+         assert_eq!(entry, CacheEntry::Stale(owner.clone()));
+      }
+   }
+
+   #[test]
+   fn js_results_wait_for_wasm_behind_what_shows() {
+      let js = vec![item("js", 1)];
+      let old = CacheEntry::Ready(vec![item("OWNER", 0), item("js", 1)]);
+      let entry = CacheEntry::with_js(js.clone(), Some(&old), true);
+      assert_eq!(entry.shown(), old.shown());
+      assert_eq!(CacheEntry::with_js(js.clone(), None, true).shown(), js);
+      assert_eq!(CacheEntry::with_js(js.clone(), Some(&old), false), CacheEntry::Ready(js));
+   }
+
+   #[test]
+   fn settling_tells_only_visible_changes() {
+      let owner = vec![item("OWNER", 0)];
+      let (mut map, revision) = cache(CacheEntry::Pending(owner.clone()));
+      assert!(!settle(&mut map, 1, revision, Some(owner.clone())));
+      let (mut map, revision) = cache(CacheEntry::Pending(owner));
+      assert!(settle(&mut map, 1, revision, Some(Vec::new())));
+      assert_eq!(map.get(1), Some(&CacheEntry::Ready(Vec::new())));
+   }
+
+   #[test]
+   fn settling_joins_js_items_by_priority() {
+      let (mut map, revision) = cache(CacheEntry::Partial {
+         js:    vec![item("js", 1)],
+         shown: Vec::new(),
+      });
+      assert!(settle(&mut map, 1, revision, Some(vec![item("OWNER", 0)])));
+      assert_eq!(
+         map.get(1),
+         Some(&CacheEntry::Ready(vec![item("OWNER", 0), item("js", 1)]))
+      );
+   }
+
+   #[test]
+   fn busy_or_outdated_renders_keep_the_row() {
+      let owner = vec![item("OWNER", 0)];
+      let (mut map, revision) = cache(CacheEntry::Pending(owner.clone()));
+      assert!(!settle(&mut map, 1, revision, None));
+      assert_eq!(map.get(1), Some(&CacheEntry::Stale(owner.clone())));
+      map.insert(1, CacheEntry::Pending(owner.clone()));
+      assert!(!settle(&mut map, 1, revision, Some(Vec::new())));
+      assert_eq!(map.get(1), Some(&CacheEntry::Pending(owner)));
    }
 }

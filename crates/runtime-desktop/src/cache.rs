@@ -72,6 +72,15 @@ impl<V> BoundedCache<V> {
       }
    }
 
+   /// Changes every entry in place, each as a new revision.
+   pub fn update_all(&mut self, mut change: impl FnMut(&mut V)) {
+      for (revision, value) in self.entries.values_mut() {
+         self.next = self.next.wrapping_add(1);
+         *revision = self.next;
+         change(value);
+      }
+   }
+
    pub fn clear(&mut self) {
       self.entries.clear();
       self.order.clear();
@@ -110,6 +119,19 @@ mod tests {
       cache.insert(6, 6);
       assert_eq!(cache.get(2), None);
       assert_eq!(cache.order.len(), 3);
+   }
+
+   #[test]
+   fn updating_all_keeps_entries_and_drops_revisions() {
+      let mut cache = BoundedCache::new(3);
+      cache.insert(1, 10);
+      cache.insert(2, 20);
+      let first = cache.revision(1).unwrap();
+      cache.update_all(|value| *value += 1);
+      assert_eq!(cache.get(1), Some(&11));
+      assert_eq!(cache.get(2), Some(&21));
+      assert_eq!(cache.replace_at(1, first, 99), None);
+      assert_ne!(cache.revision(1), cache.revision(2));
    }
 
    #[test]

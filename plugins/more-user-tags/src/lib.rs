@@ -204,6 +204,9 @@ struct State {
    /// Users whose channel was scanned for webhook messages, per `(channel,
    /// user)`.
    scanned:  HashSet<(u64, u64)>,
+   /// The tag last picked per `(guild, user, in chat)`, shown while what it
+   /// depends on is read again, so it doesn't blink.
+   picked:   HashMap<(u64, u64, bool), Option<usize>>,
    pending:  Vec<(Spot, u64)>,
    queued:   HashSet<(Spot, u64)>,
    place:    Option<Spot>,
@@ -478,19 +481,12 @@ fn render_for(user: u64, in_chat: bool) -> Option<Rendered> {
       return None;
    }
    let place = here();
-   place.guild?;
+   let guild = place.guild?;
    let options = options();
-   match pick(place, user, in_chat, &options) {
+   let index = match pick(place, user, in_chat, &options) {
       Lookup::Known(index) => {
-         let setting = &options.tags[index?];
-         Some(Rendered {
-            pieces: vec![Piece {
-               text:  setting.text.to_uppercase(),
-               color: Some(TAG_COLOR),
-               icons: Vec::new(),
-            }],
-            tint:   None,
-         })
+         STATE.with_borrow_mut(|state| state.picked.insert((guild, user, in_chat), index));
+         index
       },
       Lookup::Missing => {
          let queued = STATE.with_borrow_mut(|state| {
@@ -503,9 +499,18 @@ fn render_for(user: u64, in_chat: bool) -> Option<Rendered> {
          if queued {
             defer(Hook::Load.into(), user);
          }
-         None
+         STATE.with_borrow(|state| state.picked.get(&(guild, user, in_chat)).copied().flatten())
       },
-   }
+   };
+   let setting = &options.tags[index?];
+   Some(Rendered {
+      pieces: vec![Piece {
+         text:  setting.text.to_uppercase(),
+         color: Some(TAG_COLOR),
+         icons: Vec::new(),
+      }],
+      tint:   None,
+   })
 }
 
 fn text_cell(cell: Option<&Cell>) -> Option<String> {

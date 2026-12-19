@@ -694,8 +694,7 @@ fn add_decoration<'js>(
             let items = evaluate_decorations_in_ctx(&ctx, place, uid);
             decorations.set_rendered(uid, items);
          } else {
-            decorations.clear_cache();
-            place.redraw();
+            decorations.redecorate(None);
          }
       })?,
    )?;

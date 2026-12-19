@@ -750,6 +750,12 @@ pub fn wasm_decorate(decoration: Decoration, id: u64) -> Vec<Rendered> {
    wasm::decorations::render(decoration, id)
 }
 
+/// Like [`wasm_decorate`], or [`Busy`] when a plugin stayed busy, so what it
+/// drew before can stay up.
+pub fn wasm_decorate_or_busy(decoration: Decoration, id: u64) -> Result<Vec<Rendered>, Busy> {
+   wasm::decorations::render_or_busy(decoration, id)
+}
+
 /// Non-blocking variant of [`wasm_decorate`] for UI-thread fast paths:
 /// returns `None` when any active plugin store lock is currently held.
 #[must_use]
