@@ -60,6 +60,10 @@ pub enum Hold {
    FavoriteMedia,
    /// The simplified card on a channel's permission page, hidden.
    HiddenSimplePermissions,
+   /// Pending friend requests sorted newest first.
+   SortedFriendRequests,
+   /// Pending friend requests dated.
+   FriendRequestDates,
    StreamQuality,
    CollapsedChannels,
    FolderColumn,
@@ -111,6 +115,8 @@ impl Hold {
          Self::AvatarViewer => "avatar viewer",
          Self::FavoriteMedia => "favorite media",
          Self::HiddenSimplePermissions => "simplified permissions card",
+         Self::SortedFriendRequests => "friend request order",
+         Self::FriendRequestDates => "friend request dates",
          Self::StreamQuality => "stream quality",
          Self::CollapsedChannels => "channel sidebar",
          Self::FolderColumn => "server folder column",
@@ -223,6 +229,12 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::HiddenSimplePermissions => crate::simplified_permissions::ready(),
       #[cfg(not(x86_desktop))]
       Hold::HiddenSimplePermissions => false,
+      #[cfg(x86_desktop)]
+      Hold::SortedFriendRequests => crate::friend_requests::sort_ready(),
+      #[cfg(x86_desktop)]
+      Hold::FriendRequestDates => crate::friend_requests::dates_ready(),
+      #[cfg(not(x86_desktop))]
+      Hold::SortedFriendRequests | Hold::FriendRequestDates => false,
       Hold::StreamQuality => stream::ready(),
       Hold::SuperReactions => super_reactions::ready(),
       Hold::HiddenCalls => call_buttons::ready(),
@@ -304,6 +316,8 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          Hold::AvatarViewer
          | Hold::FavoriteMedia
          | Hold::HiddenSimplePermissions
+         | Hold::SortedFriendRequests
+         | Hold::FriendRequestDates
          | Hold::FolderColumn
          | Hold::NoMessageFade
          | Hold::NativeTitlebar
@@ -358,6 +372,14 @@ fn apply(held: &[Held]) {
    #[cfg(x86_desktop)]
    crate::simplified_permissions::enable(
       held.iter().any(|entry| entry.hold == Hold::HiddenSimplePermissions),
+   );
+   #[cfg(x86_desktop)]
+   crate::friend_requests::enable_sort(
+      held.iter().any(|entry| entry.hold == Hold::SortedFriendRequests),
+   );
+   #[cfg(x86_desktop)]
+   crate::friend_requests::enable_dates(
+      held.iter().any(|entry| entry.hold == Hold::FriendRequestDates),
    );
    #[cfg(target_os = "linux")]
    crate::titlebar::enable(held.iter().any(|entry| entry.hold == Hold::NativeTitlebar));
