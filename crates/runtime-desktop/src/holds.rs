@@ -186,12 +186,16 @@ pub fn missing(owner: &str) -> Vec<&'static str> {
       .filter_map(|(known, what)| (known == owner).then_some(*what))
       .collect();
    let held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-   missing.extend(
-      held
-         .iter()
-         .filter(|entry| entry.owner == owner && entry.hold.lost())
-         .map(|entry| entry.hold.what()),
-   );
+   let lost = held
+      .iter()
+      .filter(|entry| entry.owner == owner && entry.hold.lost());
+   for what in lost.map(|entry| entry.hold.what()) {
+      // A retake that failed noted the same feature already.
+      if !missing.contains(&what) {
+         missing.push(what);
+      }
+   }
+   drop(held);
    missing
 }
 
