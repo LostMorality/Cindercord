@@ -9,6 +9,8 @@ use crate::{
    advanced_permissions,
    bypass_pin_prompt,
    cancel_friend_request,
+   force_role_icon,
+   hide_muted_voice_indicator,
    menu_quick_reactions,
    more_user_tags,
    muted_servers_activity_badge,
@@ -55,6 +57,8 @@ pub enum Patch {
    RemoveChannelSuggestions,
    NoSettingsAnimation,
    ShowAllBadges,
+   HideMutedVoiceIndicator,
+   ForceRoleIcon,
    /// The count shown.
    MenuQuickReactions(u8),
 }
@@ -85,6 +89,8 @@ impl Patch {
          Self::RemoveChannelSuggestions => "channel list suggested section",
          Self::NoSettingsAnimation => "settings animation",
          Self::ShowAllBadges => "badge cap",
+         Self::HideMutedVoiceIndicator => "muted voice indicator",
+         Self::ForceRoleIcon => "compact role icon",
          Self::MenuQuickReactions(_) => "menu quick reactions",
       }
    }
@@ -114,6 +120,8 @@ impl Patch {
          Self::RemoveChannelSuggestions => remove_channel_suggestions::acquire(),
          Self::NoSettingsAnimation => settings_pages::acquire(),
          Self::ShowAllBadges => show_all_badges::acquire(),
+         Self::HideMutedVoiceIndicator => hide_muted_voice_indicator::acquire(),
+         Self::ForceRoleIcon => force_role_icon::acquire(),
          Self::MenuQuickReactions(count) => menu_quick_reactions::acquire(count),
       }
    }
@@ -143,6 +151,8 @@ impl Patch {
          Self::RemoveChannelSuggestions => remove_channel_suggestions::release(),
          Self::NoSettingsAnimation => settings_pages::release(),
          Self::ShowAllBadges => show_all_badges::release(),
+         Self::HideMutedVoiceIndicator => hide_muted_voice_indicator::release(),
+         Self::ForceRoleIcon => force_role_icon::release(),
          Self::MenuQuickReactions(count) => menu_quick_reactions::release(count),
       }
    }
@@ -173,4 +183,6 @@ pub fn install(ix: &LazyIndex<'_>) {
    feature("menu_quick_reactions", || menu_quick_reactions::install(ix));
    feature("settings_pages", || settings_pages::install(ix));
    feature("show_all_badges", || show_all_badges::install(ix));
+   feature("hide_muted_voice_indicator", || hide_muted_voice_indicator::install(ix));
+   feature("force_role_icon", || force_role_icon::install(ix));
 }

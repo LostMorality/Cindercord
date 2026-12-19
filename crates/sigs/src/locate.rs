@@ -195,6 +195,10 @@ pub mod no_default_hang_status;
 #[cfg(desktop_locators)]
 pub mod muted_servers_activity_badge;
 #[cfg(desktop_locators)]
+pub mod hide_muted_voice_indicator;
+#[cfg(desktop_locators)]
+pub mod force_role_icon;
+#[cfg(desktop_locators)]
 pub mod show_all_badges;
 #[cfg(desktop_locators)]
 pub mod no_mirrored_camera;
@@ -2603,6 +2607,18 @@ pub const LOCATORS: &[Locator] = &[
       name:     "muted server badge",
       families: DESKTOP,
       run:      muted_servers_activity_badge::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "muted voice indicator",
+      families: DESKTOP,
+      run:      hide_muted_voice_indicator::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "compact role icon",
+      families: DESKTOP,
+      run:      force_role_icon::probe,
    },
    #[cfg(desktop_locators)]
    Locator {
