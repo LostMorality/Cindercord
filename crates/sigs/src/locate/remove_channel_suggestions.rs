@@ -93,13 +93,21 @@ pub fn suggested_flag(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
       .map(|(at, _)| at)
       .collect::<Vec<usize>>();
    let [first, last] = calls[..] else {
-      return Err(format!("{} calls to {section:?} decode in {builder:?}", calls.len()));
+      return Err(format!(
+         "{} calls to {section:?} decode in {builder:?}",
+         calls.len()
+      ));
    };
    let flag = steps[first.saturating_sub(TO_CALL)..first]
       .iter()
       .filter_map(|step| decode(ix, step))
       .find_map(set_one)
-      .ok_or_else(|| format!("no `mov reg8, 1` before the section call at {:#x}", steps[first].at))?;
+      .ok_or_else(|| {
+         format!(
+            "no `mov reg8, 1` before the section call at {:#x}",
+            steps[first].at
+         )
+      })?;
    let tested = steps[last.saturating_sub(TEST_TO_CALL)..last]
       .iter()
       .filter_map(|step| decode(ix, step))
@@ -120,7 +128,10 @@ pub fn suggested_flag(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
       .map(|(at, _)| at)
       .collect::<Vec<usize>>();
    let [sete] = flag_sets[..] else {
-      return Err(format!("{} `sete {flag:?}` in {builder:?}, expected one", flag_sets.len()));
+      return Err(format!(
+         "{} `sete {flag:?}` in {builder:?}, expected one",
+         flag_sets.len()
+      ));
    };
    let compares_indices = sete
       .checked_sub(1)
