@@ -24,9 +24,15 @@ use phoenix_runtime::{
 };
 use phoenix_sigs::locate::autocomplete::Autocomplete;
 
-use crate::discord::{
-   HostAllocFn,
-   HostDeallocFn,
+use crate::{
+   discord::{
+      HostAllocFn,
+      HostDeallocFn,
+   },
+   os::{
+      DesktopOs,
+      Os,
+   },
 };
 
 /// Some arguments are narrow integers with unspecified high bits. Forward their
@@ -221,7 +227,8 @@ unsafe fn append(found: &Autocomplete, state: *mut u8) {
    if unsafe { state.cast::<u32>().read_unaligned() } == found.none {
       return;
    }
-   // SAFETY: the returned state is open and the locator bounds its trigger field.
+   // SAFETY: the returned state is open and the locator bounds its trigger
+   // field.
    if unsafe { state.add(found.trigger).cast::<u32>().read_unaligned() } != u32::from(':') {
       return;
    }
@@ -251,7 +258,8 @@ unsafe fn reorder(found: &Autocomplete, state: *mut u8) {
    if unsafe { state.cast::<u32>().read_unaligned() } == found.none {
       return;
    }
-   // SAFETY: the returned state is open and the locator bounds its trigger field.
+   // SAFETY: the returned state is open and the locator bounds its trigger
+   // field.
    let trigger = unsafe { state.add(found.trigger).cast::<u32>().read_unaligned() };
    let Some(trigger) = char::from_u32(trigger) else {
       return;
@@ -265,10 +273,16 @@ unsafe fn reorder(found: &Autocomplete, state: *mut u8) {
       return;
    }
    let size = found.item_size;
-   let labels: Vec<String> = (0..raw.len)
-      // SAFETY: every item below `len` is initialized; its label a `String`.
-      .map(|index| unsafe { text_at(raw.ptr.add(index * size + found.label)) }.unwrap_or_default())
-      .collect();
+   // Only mention items keep a `String` label there; command and other items
+   // hold unrelated words, so any label that doesn't read as text leaves the
+   // order alone.
+   let Some(labels) = (0..raw.len)
+      // SAFETY: every item below `len` is initialized and `item_size` long.
+      .map(|index| unsafe { text_at(raw.ptr.add(index * size + found.label)) })
+      .collect::<Option<Vec<String>>>()
+   else {
+      return;
+   };
    let Some(order) = crate::composer::surface::autocomplete_order(trigger, &query, &labels) else {
       return;
    };
@@ -281,25 +295,39 @@ unsafe fn reorder(found: &Autocomplete, state: *mut u8) {
    unsafe {
       std::ptr::copy_nonoverlapping(raw.ptr, copy.as_mut_ptr(), copy.len());
       for (at, &from) in order.iter().enumerate() {
-         std::ptr::copy_nonoverlapping(copy.as_ptr().add(from * size), raw.ptr.add(at * size), size);
+         std::ptr::copy_nonoverlapping(
+            copy.as_ptr().add(from * size),
+            raw.ptr.add(at * size),
+            size,
+         );
       }
    }
 }
 
-/// The text of the `String` at `field`, when it reads as one.
+/// The text of the `String` at `field`, when it reads as one. The bytes are
+/// copied with a checked read, so three words that only look like a `String`
+/// give `None` instead of a fault.
 ///
 /// # Safety
 ///
-/// `field` is a live `String`.
+/// `field` points at three readable words.
 unsafe fn text_at(field: *const u8) -> Option<String> {
-   // SAFETY: the caller's `String`, three words.
+   // SAFETY: the caller's three words.
    let raw = unsafe { read_raw(field) };
-   if raw.ptr.is_null() || raw.len > raw.cap || raw.len > MAX_QUERY * 64 {
+   if raw.len > raw.cap || raw.len > MAX_QUERY * 64 || isize::try_from(raw.cap).is_err() {
       return None;
    }
-   // SAFETY: a `String`'s first `len` bytes are initialized and live with it.
-   let bytes = unsafe { std::slice::from_raw_parts(raw.ptr, raw.len) };
-   std::str::from_utf8(bytes).ok().map(str::to_owned)
+   if raw.len == 0 {
+      return Some(String::new());
+   }
+   if raw.ptr.is_null() {
+      return None;
+   }
+   let bytes = Os::read_memory(raw.ptr.addr(), raw.len)?;
+   if bytes.len() != raw.len {
+      return None;
+   }
+   String::from_utf8(bytes).ok()
 }
 
 /// The lowercased text after `:`, when there is any.
@@ -309,14 +337,12 @@ unsafe fn text_at(field: *const u8) -> Option<String> {
 /// `field` is a live `String`.
 unsafe fn query_at(field: *const u8) -> Option<String> {
    // SAFETY: the caller's `String`, three words.
-   let raw = unsafe { read_raw(field) };
-   if raw.ptr.is_null() || raw.len > raw.cap || raw.len > MAX_QUERY {
+   if unsafe { read_raw(field) }.len > MAX_QUERY {
       return None;
    }
-   // SAFETY: a `String`'s first `len` bytes are initialized and live with it.
-   let bytes = unsafe { std::slice::from_raw_parts(raw.ptr, raw.len) };
-   let text = std::str::from_utf8(bytes).ok()?;
-   let text = text.strip_prefix(':').unwrap_or(text);
+   // SAFETY: as above.
+   let text = unsafe { text_at(field) }?;
+   let text = text.strip_prefix(':').unwrap_or(&text);
    (!text.is_empty()).then(|| text.to_lowercase())
 }
 
@@ -364,8 +390,8 @@ unsafe fn push(
    let data = if cap >= total {
       data
    } else {
-      // SAFETY: the original allocation and its initialized prefix belong to this
-      // Vec.
+      // SAFETY: the original allocation and its initialized prefix belong to
+      // this Vec.
       let Some(grown) = (unsafe { grow(data, cap, len, total, size, alloc, dealloc) }) else {
          return;
       };
