@@ -15,6 +15,7 @@ use crate::{
    no_adopt_tag_prompt,
    no_default_hang_status,
    no_forward_nsfw_check,
+   no_mirrored_camera,
    no_modal_animation,
    no_onboarding_requirements,
    no_permission_lockout,
@@ -45,6 +46,7 @@ pub enum Patch {
    MoreUserTags,
    NoDefaultHangStatus,
    MutedServersActivityBadge,
+   NoMirroredCamera,
    NoModalAnimation,
    NoAdoptTagPrompt,
    NoQuestsOnStartup,
@@ -74,6 +76,7 @@ impl Patch {
          Self::MoreUserTags => "user tags",
          Self::NoDefaultHangStatus => "default hang status",
          Self::MutedServersActivityBadge => "muted server badge",
+         Self::NoMirroredCamera => "camera preview mirror",
          Self::NoModalAnimation => "modal animation",
          Self::NoAdoptTagPrompt => "adopt tag prompt",
          Self::NoQuestsOnStartup => "quests on startup",
@@ -102,6 +105,7 @@ impl Patch {
          Self::MoreUserTags => more_user_tags::acquire(),
          Self::NoDefaultHangStatus => no_default_hang_status::acquire(),
          Self::MutedServersActivityBadge => muted_servers_activity_badge::acquire(),
+         Self::NoMirroredCamera => no_mirrored_camera::acquire(),
          Self::NoModalAnimation => no_modal_animation::acquire(),
          Self::NoAdoptTagPrompt => no_adopt_tag_prompt::acquire(),
          Self::NoQuestsOnStartup => no_quests_on_startup::acquire(),
@@ -130,6 +134,7 @@ impl Patch {
          Self::MoreUserTags => more_user_tags::release(),
          Self::NoDefaultHangStatus => no_default_hang_status::release(),
          Self::MutedServersActivityBadge => muted_servers_activity_badge::release(),
+         Self::NoMirroredCamera => no_mirrored_camera::release(),
          Self::NoModalAnimation => no_modal_animation::release(),
          Self::NoAdoptTagPrompt => no_adopt_tag_prompt::release(),
          Self::NoQuestsOnStartup => no_quests_on_startup::release(),
@@ -158,6 +163,7 @@ pub fn install(ix: &LazyIndex<'_>) {
    feature("more_user_tags", || more_user_tags::install(ix));
    feature("no_default_hang_status", || no_default_hang_status::install(ix));
    feature("muted_servers_activity_badge", || muted_servers_activity_badge::install(ix));
+   feature("no_mirrored_camera", || no_mirrored_camera::install(ix));
    feature("no_modal_animation", || no_modal_animation::install(ix));
    feature("no_adopt_tag_prompt", || no_adopt_tag_prompt::install(ix));
    feature("no_quests_on_startup", || no_quests_on_startup::install(ix));
