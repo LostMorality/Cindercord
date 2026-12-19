@@ -93,6 +93,8 @@ pub enum Hold {
    ForwardToSelf,
    AltKrisp,
    AccountStanding,
+   /// The hover bar's Download button on messages with files.
+   FileDownload,
    GifSearchLabel(Label),
    /// A round 2 tweak, see [`crate::tweak_patches`].
    Patch(Patch),
@@ -145,6 +147,7 @@ impl Hold {
          Self::FloorRelativeTime => "relative times",
          Self::ForwardToSelf => "forward picker",
          Self::AccountStanding => "account standing button",
+         Self::FileDownload => "file download button",
          Self::AltKrisp => "Krisp switch",
          Self::GifSearchLabel(_) => "GIF search line",
          Self::Patch(patch) => patch.what(),
@@ -247,6 +250,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::ForwardToSelf => forward_to_self::acquire(),
       Hold::AltKrisp => alt_krisp::ready(),
       Hold::AccountStanding => crate::account_standing::ready(),
+      Hold::FileDownload => crate::file_download::ready(),
       Hold::GifSearchLabel(_) => gif_search_label::ready(),
       Hold::Patch(patch) => patch.acquire(),
       Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 | Hold::SolidSurfaces => true,
@@ -334,6 +338,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::SolidSurfaces
          | Hold::AltKrisp
          | Hold::AccountStanding
+         | Hold::FileDownload
          | Hold::GifSearchLabel(_)
          | Hold::SoundVolume(_)
          | Hold::HiddenCount(_)
@@ -405,6 +410,7 @@ fn apply(held: &[Held]) {
    phoenix_ui_desktop::take_f1(held.iter().any(|entry| entry.hold == Hold::NoF1));
    alt_krisp::enable(held.iter().any(|entry| entry.hold == Hold::AltKrisp));
    crate::account_standing::enable(held.iter().any(|entry| entry.hold == Hold::AccountStanding));
+   crate::file_download::enable(held.iter().any(|entry| entry.hold == Hold::FileDownload));
    // The newest hold wins, like the quick reaction count.
    gif_search_label::set(held.iter().rev().find_map(|entry| {
       if let Hold::GifSearchLabel(label) = entry.hold { Some(label) } else { None }

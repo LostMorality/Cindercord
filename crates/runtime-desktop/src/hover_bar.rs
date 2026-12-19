@@ -85,6 +85,8 @@ use crate::{
 pub enum Owner {
    Wasm,
    Js,
+   /// One of the runtime's own tweaks.
+   Native,
 }
 
 /// A button the bar draws.
@@ -762,6 +764,7 @@ fn run(job: Job) {
       Job::Ask(press) => {
          let (json, channel) = message_of(press.message);
          let shown = match press.owner {
+            Owner::Native => Some(crate::file_download::shows(&json)),
             Owner::Wasm => phoenix_runtime::wasm_action_asked(press.button, &json),
             Owner::Js => {
                phoenix_runtime::engine().map(|engine| {
@@ -774,6 +777,7 @@ fn run(job: Job) {
       Job::Press(press) => {
          let (json, channel) = message_of(press.message);
          match press.owner {
+            Owner::Native => crate::file_download::pressed(&json),
             Owner::Wasm => phoenix_runtime::wasm_action_press(press.button, None, &json),
             Owner::Js => {
                if let Some(engine) = phoenix_runtime::engine() {

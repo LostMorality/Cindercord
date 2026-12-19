@@ -6,6 +6,7 @@
 
 mod accessories;
 mod account_standing;
+mod file_download;
 mod alt_krisp;
 mod avatar_viewer;
 mod backdrop;
@@ -1473,10 +1474,7 @@ impl Platform for Desktop {
          Tweak::HideSimplifiedPermissions => Hold::HiddenSimplePermissions,
          Tweak::SortFriendRequests => Hold::SortedFriendRequests,
          Tweak::FriendRequestDates => Hold::FriendRequestDates,
-         // Not located in any build yet: answered without a patch module.
-         Tweak::RestoreFileDownloadButton => {
-            return Err(UiRefusal::NotFoundInThisBuild);
-         },
+         Tweak::RestoreFileDownloadButton => Hold::FileDownload,
          Tweak::MenuQuickReactions(count) if (1..=menu_quick_reactions::MOST).contains(&count) => {
             Hold::Patch(Patch::MenuQuickReactions(count))
          },
