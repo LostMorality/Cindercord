@@ -1293,6 +1293,49 @@ pub fn check_and_notify() {
    }
 }
 
+/// The loader [`check_and_apply`] last installed, so later checks only point
+/// at the restart instead of installing it again.
+static AUTO_LOADER: Mutex<Option<String>> = Mutex::new(None);
+
+/// [`check_and_notify`] for installs that update themselves.
+///
+/// Plugin updates install and hot-reload without asking (new permissions
+/// still ask), and a new loader is installed once and waits for a restart.
+pub fn check_and_apply() {
+   let Ok(Some(update)) = query_logged() else {
+      return;
+   };
+   let restored = restore_permissions(&update);
+   if !restored.is_empty() {
+      log::info!("restored permissions of {restored:?}");
+      forget_updated(&restored);
+      if let Some(platform) = crate::platform() {
+         platform.notify(Notice::PluginsUpdated(&restored));
+      }
+   }
+   let Some(update) = found() else { return };
+   if busy() {
+      return;
+   }
+   match &update.loader {
+      None => apply(),
+      Some(version) => {
+         let mut last = AUTO_LOADER.lock().unwrap_or_else(PoisonError::into_inner);
+         if last.as_deref() == Some(version.as_str()) {
+            return;
+         }
+         let in_app = loader_updates().in_app();
+         *last = Some(version.clone());
+         drop(last);
+         if in_app {
+            apply();
+         } else {
+            announce(&update);
+         }
+      },
+   }
+}
+
 /// Checks the site on demand for a user click, updating status and showing a
 /// toast on completion.
 pub fn check_now() {
