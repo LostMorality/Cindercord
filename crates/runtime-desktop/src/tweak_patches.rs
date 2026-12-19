@@ -23,6 +23,7 @@ use crate::{
    plain_typing_dots,
    show_poll_vote_counts,
    settings_pages,
+   show_all_badges,
    skip_blocked_profile_prompt,
    spotify_premium,
 };
@@ -47,6 +48,7 @@ pub enum Patch {
    NoQuestsOnStartup,
    PlainTypingDots,
    NoSettingsAnimation,
+   ShowAllBadges,
    /// The count shown.
    MenuQuickReactions(u8),
 }
@@ -73,6 +75,7 @@ impl Patch {
          Self::NoQuestsOnStartup => "quests on startup",
          Self::PlainTypingDots => "typing styles",
          Self::NoSettingsAnimation => "settings animation",
+         Self::ShowAllBadges => "badge cap",
          Self::MenuQuickReactions(_) => "menu quick reactions",
       }
    }
@@ -98,6 +101,7 @@ impl Patch {
          Self::NoQuestsOnStartup => no_quests_on_startup::acquire(),
          Self::PlainTypingDots => plain_typing_dots::acquire(),
          Self::NoSettingsAnimation => settings_pages::acquire(),
+         Self::ShowAllBadges => show_all_badges::acquire(),
          Self::MenuQuickReactions(count) => menu_quick_reactions::acquire(count),
       }
    }
@@ -123,6 +127,7 @@ impl Patch {
          Self::NoQuestsOnStartup => no_quests_on_startup::release(),
          Self::PlainTypingDots => plain_typing_dots::release(),
          Self::NoSettingsAnimation => settings_pages::release(),
+         Self::ShowAllBadges => show_all_badges::release(),
          Self::MenuQuickReactions(count) => menu_quick_reactions::release(count),
       }
    }
@@ -149,4 +154,5 @@ pub fn install(ix: &LazyIndex<'_>) {
    feature("plain_typing_dots", || plain_typing_dots::install(ix));
    feature("menu_quick_reactions", || menu_quick_reactions::install(ix));
    feature("settings_pages", || settings_pages::install(ix));
+   feature("show_all_badges", || show_all_badges::install(ix));
 }
