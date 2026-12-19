@@ -193,6 +193,8 @@ pub mod muted_servers_activity_badge;
 #[cfg(desktop_locators)]
 pub mod show_all_badges;
 #[cfg(desktop_locators)]
+pub mod no_mirrored_camera;
+#[cfg(desktop_locators)]
 pub mod no_modal_animation;
 #[cfg(desktop_locators)]
 pub mod no_adopt_tag_prompt;
@@ -2621,6 +2623,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "channel list suggested section",
       families: DESKTOP,
       run:      remove_channel_suggestions::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "camera preview mirror",
+      families: DESKTOP,
+      run:      no_mirrored_camera::probe,
    },
    #[cfg(desktop_locators)]
    Locator {
