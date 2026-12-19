@@ -1155,6 +1155,12 @@ fn decorate(
       return;
    };
    SHOWN.store(user, Ordering::Release);
+   // An element's first word is a pointer, so 0 is no element.
+   // SAFETY: the original filled what `out` points to.
+   let mut drawn = unsafe { out.cast::<usize>().read_unaligned() } != 0;
+   if drawn && card == Card::Popout {
+      floor_card(out);
+   }
    if !active() {
       return;
    }
@@ -1162,9 +1168,6 @@ fn decorate(
    let Some(additions) = lookup(user) else {
       return;
    };
-   // An element's first word is a pointer, so 0 is no element.
-   // SAFETY: the original filled what `out` points to.
-   let mut drawn = unsafe { out.cast::<usize>().read_unaligned() } != 0;
    if !full_profile(args)
       && let Some(panel) = panel(user, &additions)
    {
@@ -1250,6 +1253,36 @@ fn wrap_with_panel(out: *mut RawAnyElement, drawn: bool, mut panel: gpui::RawDiv
    true
 }
 
+/// Puts an opaque floor under the popout card `out` holds while a theme shows.
+///
+/// A theme's card surface can be see-through, and the popout floats over the
+/// chat, so the chat showed through the card's text. The floor has the card's
+/// size and rounder corners than it, so it stays inside the card's own.
+fn floor_card(out: *mut RawAnyElement) {
+   const DISPLAY_FLEX: u8 = 1;
+   const FLOOR_RADIUS: f32 = 12.0;
+   let Some(floor) = crate::mana_theme::card_floor_color() else {
+      return;
+   };
+   let Some(mut backed) = gpui::raw_div() else {
+      return;
+   };
+   gpui::style_div(&mut backed, |s| {
+      s.set(s.at.display, DISPLAY_FLEX);
+      s.solid_background(floor);
+      s.lengths(&s.at.corner_radii, gpui::gpui_px(FLOOR_RADIUS));
+   });
+   // SAFETY: takes the rendered element out of `out`; it or the floor holding
+   // it goes back before returning.
+   let mut orig = unsafe { std::ptr::read(out) };
+   if gpui::push_any(&mut backed, &mut orig) {
+      gpui::write_any(backed, out);
+   } else {
+      // SAFETY: puts the element back where it was taken from.
+      unsafe { std::ptr::write(out, orig) };
+   }
+}
+
 /// Gap between the profile card and the plugins' panel under it.
 const PANEL_GAP: f32 = 8.0;
 /// Space inside the panel around what it holds.
@@ -1260,15 +1293,15 @@ const PANEL_RADIUS: f32 = 8.0;
 ///
 /// The popout only paints its card's own box, so what is stacked under the
 /// card would otherwise sit bare over whatever is behind the popout, looking
-/// like it is outside it. The panel gets the card's own fill, and being as
-/// wide as the card, its buttons wrap at the card's edge instead of running
-/// past it.
+/// like it is outside it. The panel gets the card's own fill. Its own width is
+/// 0 and its least width is the whole stack's, so it never widens the stack
+/// past the card and its buttons wrap at the card's edge.
 fn panel(user: u64, additions: &Additions) -> Option<gpui::RawDiv> {
    let mut panel = gpui::v_stack(8.0)?;
    gpui::style_div(&mut panel, |s| {
       s.lengths(&s.at.padding, gpui::gpui_px(PANEL_PAD));
-      s.length(s.at.size[0], gpui::W_FULL);
-      s.length(s.at.min_size[0], gpui::gpui_px(0.0));
+      s.length(s.at.size[0], gpui::gpui_px(0.0));
+      s.length(s.at.min_size[0], gpui::W_FULL);
       s.lengths(&s.at.corner_radii, gpui::gpui_px(PANEL_RADIUS));
       if let Some(fill) = crate::mana_theme::card_fill() {
          s.solid_background(fill);
