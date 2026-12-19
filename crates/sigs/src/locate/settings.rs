@@ -1109,6 +1109,85 @@ pub fn settings_page_changed(ix: &Index<'_>, page_offset: usize) -> Found<usize>
    one("settings page-changed handler", &found)
 }
 
+/// The Account Standing page's English title, which [`settings_page_named`]
+/// finds its page by.
+pub const ACCOUNT_STANDING: &[u8] = b"Account Standing";
+
+/// The settings page whose title's English text is `english`, read off the
+/// page-name function's switch on the page byte.
+///
+/// x86-64 opens it with `lea table; movsxd [table + page * 4]; add table;
+/// jmp`, and each page's case opens by loading its English default for the
+/// translate, `{text, len, 1, 0}`. The page is the one table entry, among the
+/// leading entries that all land in the function, that jumps to the case
+/// loading exactly `english`.
+pub fn settings_page_named(ix: &Index<'_>, english: &[u8]) -> Found<u8> {
+   const HEAD: usize = 8;
+   const STORE_REACH: usize = 4;
+   const MOST_PAGES: usize = 64;
+
+   if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+      return Err("the page switch is decoded on x86-64 only".to_owned());
+   }
+   let name = ix.func(settings_label(ix)?.func)?;
+   let head = name.head(HEAD);
+   let table = head
+      .windows(2)
+      .find_map(|pair| match (pair[0].op, pair[1].op) {
+         (Op::Addr { reg, target }, Op::LoadIndexed { base, scale: 4, size: 4, .. })
+            if base == reg =>
+         {
+            Some(target)
+         },
+         _ => None,
+      })
+      .ok_or("the page-name function opens with no jump table")?;
+   let len = u64::try_from(english.len()).map_err(|err| err.to_string())?;
+   let steps = name.steps();
+   let cases = steps
+      .iter()
+      .enumerate()
+      .filter(|&(at, step)| {
+         let Op::Addr { target, .. } = step.op else {
+            return false;
+         };
+         ix.image.read(target, english.len()) == Some(english)
+            && steps[at + 1..steps.len().min(at + 1 + STORE_REACH)]
+               .iter()
+               .any(|step| {
+                  matches!(step.op, Op::Store { value: Value::Imm(stored), offset: 8, size: 8, .. }
+                     if stored == len)
+               })
+      })
+      .map(|(_, step)| step.at)
+      .collect::<Vec<_>>();
+   let case = only(cases, "settings page title case")?;
+   let mut pages = Vec::new();
+   for page in 0..MOST_PAGES {
+      let Some(entry) = ix
+         .image
+         .read(table + page * 4, 4)
+         .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+         .map(i32::from_le_bytes)
+      else {
+         break;
+      };
+      let Some(target) = isize::try_from(entry)
+         .ok()
+         .and_then(|entry| table.checked_add_signed(entry))
+      else {
+         break;
+      };
+      if !(name.start..name.end).contains(&target) {
+         break;
+      }
+      if target == case {
+         pages.push(page);
+      }
+   }
+   u8::try_from(only(pages, "settings page by title")?).map_err(|err| err.to_string())
+}
+
 /// Discord's page setter and the select a sidebar row runs before it.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PageSelect {
@@ -1675,4 +1754,32 @@ pub fn settings_layer(ix: &Index<'_>) -> Found<usize> {
       both
    };
    render.one("settings layer render").map(|func| func.start)
+}
+
+#[cfg(all(test, feature = "file"))]
+mod tests {
+   use crate::{
+      file::BinaryFile,
+      index::{
+         Index,
+         Isa,
+      },
+   };
+
+   /// Finds Account Standing on the build `SUNBIRD_DISCORD_EXE` names, page 6
+   /// on 2.0.101321, and no page for a title no page has.
+   #[test]
+   #[ignore = "needs SUNBIRD_DISCORD_EXE"]
+   fn names_the_account_standing_page_on_the_build() {
+      let Ok(path) = std::env::var("SUNBIRD_DISCORD_EXE") else {
+         return;
+      };
+      let data = std::fs::read(&path).unwrap();
+      let parsed = BinaryFile::parse(&path, &data).unwrap();
+      let ix = Index::new(parsed.image(), Isa::X86_64 { win64: true });
+      let page = super::settings_page_named(&ix, super::ACCOUNT_STANDING).unwrap();
+      println!("account standing page {page}");
+      assert!(page < 64);
+      assert!(super::settings_page_named(&ix, b"No Such Settings Page").is_err());
+   }
 }

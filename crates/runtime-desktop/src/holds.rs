@@ -88,6 +88,7 @@ pub enum Hold {
    FloorRelativeTime,
    ForwardToSelf,
    AltKrisp,
+   AccountStanding,
    GifSearchLabel(Label),
    /// A round 2 tweak, see [`crate::tweak_patches`].
    Patch(Patch),
@@ -137,6 +138,7 @@ impl Hold {
          Self::KeepImageLinks => "image link text",
          Self::FloorRelativeTime => "relative times",
          Self::ForwardToSelf => "forward picker",
+         Self::AccountStanding => "account standing button",
          Self::AltKrisp => "Krisp switch",
          Self::GifSearchLabel(_) => "GIF search line",
          Self::Patch(patch) => patch.what(),
@@ -232,6 +234,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::FloorRelativeTime => floor_relative_time::acquire(),
       Hold::ForwardToSelf => forward_to_self::acquire(),
       Hold::AltKrisp => alt_krisp::ready(),
+      Hold::AccountStanding => crate::account_standing::ready(),
       Hold::GifSearchLabel(_) => gif_search_label::ready(),
       Hold::Patch(patch) => patch.acquire(),
       Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 | Hold::SolidSurfaces => true,
@@ -316,6 +319,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::NoF1
          | Hold::SolidSurfaces
          | Hold::AltKrisp
+         | Hold::AccountStanding
          | Hold::GifSearchLabel(_)
          | Hold::SoundVolume(_)
          | Hold::HiddenCount(_)
@@ -378,6 +382,7 @@ fn apply(held: &[Held]) {
    }));
    phoenix_ui_desktop::take_f1(held.iter().any(|entry| entry.hold == Hold::NoF1));
    alt_krisp::enable(held.iter().any(|entry| entry.hold == Hold::AltKrisp));
+   crate::account_standing::enable(held.iter().any(|entry| entry.hold == Hold::AccountStanding));
    // The newest hold wins, like the quick reaction count.
    gif_search_label::set(held.iter().rev().find_map(|entry| {
       if let Hold::GifSearchLabel(label) = entry.hold { Some(label) } else { None }

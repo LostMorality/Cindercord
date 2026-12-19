@@ -37,7 +37,9 @@ use std::{
    },
    ptr,
    sync::{
+      Mutex,
       OnceLock,
+      PoisonError,
       atomic::{
          AtomicBool,
          AtomicU8,
@@ -45,6 +47,10 @@ use std::{
          AtomicUsize,
          Ordering,
       },
+   },
+   time::{
+      Duration,
+      Instant,
    },
 };
 
@@ -307,6 +313,17 @@ static ROWS: OnceLock<Rows> = OnceLock::new();
 static ORIG_PAGE_CHANGED: OnceLock<PageChangedFn> = OnceLock::new();
 static SETTER: OnceLock<SetterFn> = OnceLock::new();
 static ORIG_SELECT: OnceLock<SelectFn> = OnceLock::new();
+/// A page [`open_page`] asked for and when, for the sidebar's next render.
+static PENDING_PAGE: Mutex<Option<(u8, Instant)>> = Mutex::new(None);
+/// How long a page [`open_page`] asked for waits on settings to draw. Past it
+/// the ask is dropped, so settings opened later by hand keep their own page.
+const PAGE_WAIT: Duration = Duration::from_secs(5);
+/// The Account Standing page, see [`locate::settings_page_named`].
+static ACCOUNT_STANDING: OnceLock<u8> = OnceLock::new();
+/// The unit action Discord opens User Settings with.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+const OPEN_USER_SETTINGS: &str = "nav::UserSettings";
+
 /// A Cindercord row was clicked and page 24 is still to be selected.
 static PENDING: AtomicBool = AtomicBool::new(false);
 static PAGE_OFFSET: AtomicUsize = AtomicUsize::new(0);
@@ -336,6 +353,14 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    };
    if install_entry(image, ix, page_offset) {
       let _ = MODE.set(Mode::Entry);
+      match crate::located::get("locate::settings_page_named::account_standing", || {
+         locate::settings_page_named(ix, locate::ACCOUNT_STANDING)
+      }) {
+         Ok(page) => {
+            let _ = ACCOUNT_STANDING.set(page);
+         },
+         Err(err) => log::warn!("desktop settings: no Account Standing page: {err}"),
+      }
       phoenix_runtime::wasm::plugins::set_settings_opener(open_for_plugin);
       log::info!(
          "desktop settings: Cindercord has its own entry, page {} stays Phoenix",
@@ -1010,6 +1035,8 @@ unsafe extern "C" fn sidebar_detour(
    NEXT_CATEGORY.set(ptr::null_mut());
    if PENDING.swap(false, Ordering::AcqRel) {
       select_phoenix(host_state, cx);
+   } else if let Some(page) = take_pending_page() {
+      select_page(host_state, page, cx);
    }
    let open = OPEN.load(Ordering::Acquire);
    if let Some(call) = SELECTED_CALL.get() {
@@ -1057,6 +1084,74 @@ fn select_phoenix(state: *mut c_void, cx: *mut c_void) {
    // the render reads the page only after this returns.
    unsafe { setter(state, phoenix_page(), cx) };
    SELECTING.set(false);
+}
+
+/// The page [`open_page`] asked for, unless it waited past [`PAGE_WAIT`].
+fn take_pending_page() -> Option<u8> {
+   let (page, asked) = PENDING_PAGE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .take()?;
+   (asked.elapsed() <= PAGE_WAIT).then_some(page)
+}
+
+/// Selects Discord's own `page` with the `HostState` and `Context` Discord
+/// renders the sidebar with, unless it is selected already. The page change
+/// closes Cindercord through [`page_changed_detour`].
+fn select_page(state: *mut c_void, page: u8, cx: *mut c_void) {
+   let Some(setter) = SETTER.get().copied() else {
+      return;
+   };
+   if state.is_null() || cx.is_null() {
+      return;
+   }
+   // SAFETY: `state` is the live `HostState` the sidebar renders, holding the
+   // page byte at the offset `host::section` reads.
+   let shown = unsafe { *state.cast::<u8>().add(PAGE_OFFSET.load(Ordering::Acquire)) };
+   if shown == page {
+      return;
+   }
+   // SAFETY: as in `select_phoenix`, the sidebar render runs inside
+   // `HostState`'s update with `&mut HostState` and its `Context`, what the
+   // setter takes, and `page` is one the page-name switch names.
+   unsafe { setter(state, page, cx) };
+}
+
+/// The Account Standing page on this build, if its locator found it.
+pub fn account_standing_page() -> Option<u8> {
+   if !matches!(MODE.get(), Some(Mode::Entry)) || SETTER.get().is_none() {
+      return None;
+   }
+   ACCOUNT_STANDING.get().copied()
+}
+
+/// Opens User Settings on Discord's own `page`: Discord's open action, then
+/// the page setter in the sidebar's next render. Blocks until the main window
+/// has the action, so it runs off the UI thread.
+pub fn open_page(page: u8) -> bool {
+   if !matches!(MODE.get(), Some(Mode::Entry)) || SETTER.get().is_none() {
+      return false;
+   }
+   *PENDING_PAGE.lock().unwrap_or_else(PoisonError::into_inner) = Some((page, Instant::now()));
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   let opened = match crate::gpui_actions::dispatch(OPEN_USER_SETTINGS) {
+      Ok(()) => true,
+      Err(err) => {
+         log::warn!("desktop settings: {OPEN_USER_SETTINGS}: {err}");
+         false
+      },
+   };
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+   let opened = false;
+   if !opened {
+      PENDING_PAGE
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .take();
+      return false;
+   }
+   refresh();
+   true
 }
 
 /// Every sidebar row's select: closes Cindercord, then selects as Discord would.

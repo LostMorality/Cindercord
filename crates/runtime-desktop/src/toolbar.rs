@@ -292,7 +292,9 @@ fn worker() -> &'static mpsc::Sender<u64> {
          .name("sunbird-header".to_owned())
          .spawn(move || {
             while let Ok(id) = rx.recv() {
-               if id & phoenix_runtime::wasm::OWNED != 0 {
+               if id == crate::account_standing::BUTTON {
+                  crate::account_standing::pressed();
+               } else if id & phoenix_runtime::wasm::OWNED != 0 {
                   phoenix_runtime::wasm_button_pressed(id);
                } else if let Some(engine) = phoenix_runtime::engine() {
                   crate::js::ui::press_header_button(&engine, id);
