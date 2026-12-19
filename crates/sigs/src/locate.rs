@@ -1597,6 +1597,18 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "account standing page",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+            return Ok("x86-64 only".to_owned());
+         }
+         settings::settings_page_named(ix, settings::ACCOUNT_STANDING)
+            .map(|page| format!("page {page}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "settings layer",
       families: DESKTOP,
       run:      |ix| settings::settings_layer(ix).map(|func| format!("{func:#x}")),
