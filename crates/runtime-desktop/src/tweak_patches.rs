@@ -9,6 +9,7 @@ use crate::{
    advanced_permissions,
    bypass_pin_prompt,
    cancel_friend_request,
+   fix_codeblock_gap,
    menu_quick_reactions,
    more_user_tags,
    muted_servers_activity_badge,
@@ -55,6 +56,7 @@ pub enum Patch {
    RemoveChannelSuggestions,
    NoSettingsAnimation,
    ShowAllBadges,
+   FixCodeblockGap,
    /// The count shown.
    MenuQuickReactions(u8),
 }
@@ -85,6 +87,7 @@ impl Patch {
          Self::RemoveChannelSuggestions => "channel list suggested section",
          Self::NoSettingsAnimation => "settings animation",
          Self::ShowAllBadges => "badge cap",
+         Self::FixCodeblockGap => "code block gap",
          Self::MenuQuickReactions(_) => "menu quick reactions",
       }
    }
@@ -114,6 +117,7 @@ impl Patch {
          Self::RemoveChannelSuggestions => remove_channel_suggestions::acquire(),
          Self::NoSettingsAnimation => settings_pages::acquire(),
          Self::ShowAllBadges => show_all_badges::acquire(),
+         Self::FixCodeblockGap => fix_codeblock_gap::acquire(),
          Self::MenuQuickReactions(count) => menu_quick_reactions::acquire(count),
       }
    }
@@ -143,6 +147,7 @@ impl Patch {
          Self::RemoveChannelSuggestions => remove_channel_suggestions::release(),
          Self::NoSettingsAnimation => settings_pages::release(),
          Self::ShowAllBadges => show_all_badges::release(),
+         Self::FixCodeblockGap => fix_codeblock_gap::release(),
          Self::MenuQuickReactions(count) => menu_quick_reactions::release(count),
       }
    }
@@ -173,4 +178,5 @@ pub fn install(ix: &LazyIndex<'_>) {
    feature("menu_quick_reactions", || menu_quick_reactions::install(ix));
    feature("settings_pages", || settings_pages::install(ix));
    feature("show_all_badges", || show_all_badges::install(ix));
+   feature("fix_codeblock_gap", || fix_codeblock_gap::install(ix));
 }
