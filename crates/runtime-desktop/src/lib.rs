@@ -87,6 +87,8 @@ mod members;
 mod message;
 #[cfg(x86_desktop)]
 mod message_fade;
+#[cfg(x86_desktop)]
+mod simplified_permissions;
 mod modal;
 mod no_onboarding_delay;
 mod no_push_to_talk;
@@ -686,6 +688,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("wheel", || wheel::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("message_fade", || message_fade::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("simplified_permissions", || simplified_permissions::install(&image, &ix));
    feature("call_buttons", || call_buttons::install(&image, &ix));
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
@@ -1415,8 +1419,12 @@ impl Platform for Desktop {
          Tweak::StreamCodecs(options) => return phoenix_runtime::codecs::take(options),
          Tweak::SoundVolume(percent) => Hold::SoundVolume(percent),
          // The native client has no masked-paste switch to patch; the no-masked-url-paste plugin
-         // swaps the pasted text through the composer `paste` filter instead.
-         Tweak::NoHaptics | Tweak::NoMaskedUrlPaste => return Err(UiRefusal::NotOnThisPlatform),
+         // swaps the pasted text through the composer `paste` filter instead. The member row's
+         // crown waits on a props flag whose writer is not located; the force-owner-crown plugin
+         // draws its own member-list crown from gateway guild data when refused.
+         Tweak::NoHaptics | Tweak::NoMaskedUrlPaste | Tweak::ForceOwnerCrown => {
+            return Err(UiRefusal::NotOnThisPlatform);
+         },
          Tweak::NoF1 => Hold::NoF1,
          Tweak::SolidSurfaces => Hold::SolidSurfaces,
          Tweak::NoOnboardingDelay => Hold::NoOnboardingDelay,
@@ -1450,14 +1458,13 @@ impl Platform for Desktop {
          Tweak::RemoveChannelSuggestions => Hold::Patch(Patch::RemoveChannelSuggestions),
          Tweak::NoSettingsAnimation => Hold::Patch(Patch::NoSettingsAnimation),
          Tweak::ShowAllBadges => Hold::Patch(Patch::ShowAllBadges),
+         Tweak::HideSimplifiedPermissions => Hold::HiddenSimplePermissions,
          // Not located in any build yet: answered without a patch module.
          Tweak::FixCodeblockGap
-         | Tweak::HideSimplifiedPermissions
          | Tweak::HideMutedVoiceIndicator
          | Tweak::RestoreFileDownloadButton
          | Tweak::ForceRoleIcon
          | Tweak::AccountStandingButton
-         | Tweak::ForceOwnerCrown
          | Tweak::SortFriendRequests
          | Tweak::FriendRequestDates => {
             return Err(UiRefusal::NotFoundInThisBuild);
