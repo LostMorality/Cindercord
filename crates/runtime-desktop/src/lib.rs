@@ -87,6 +87,8 @@ mod members;
 mod message;
 #[cfg(x86_desktop)]
 mod message_fade;
+#[cfg(x86_desktop)]
+mod simplified_permissions;
 mod modal;
 mod no_onboarding_delay;
 mod no_push_to_talk;
@@ -684,6 +686,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("wheel", || wheel::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("message_fade", || message_fade::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("simplified_permissions", || simplified_permissions::install(&image, &ix));
    feature("call_buttons", || call_buttons::install(&image, &ix));
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
@@ -1446,9 +1450,9 @@ impl Platform for Desktop {
          Tweak::RemoveActivitySection => Hold::Patch(Patch::RemoveActivitySection),
          Tweak::NoSettingsAnimation => Hold::Patch(Patch::NoSettingsAnimation),
          Tweak::ShowAllBadges => Hold::Patch(Patch::ShowAllBadges),
+         Tweak::HideSimplifiedPermissions => Hold::HiddenSimplePermissions,
          // Not located in any build yet: answered without a patch module.
          Tweak::FixCodeblockGap
-         | Tweak::HideSimplifiedPermissions
          | Tweak::NoMirroredCamera
          | Tweak::HideMutedVoiceIndicator
          | Tweak::RemoveChannelSuggestions
