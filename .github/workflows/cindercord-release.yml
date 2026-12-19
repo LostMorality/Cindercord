@@ -1,16 +1,23 @@
 name: Cindercord release
 # Builds the Windows launcher and runtime DLL for x64 and arm64, bundles the
 # plugins, writes latest.json (scripts/make-latest.ps1) and uploads it all to
-# the GitHub release of the pushed v* tag. The launcher and the in-app updater
-# read everything from releases/latest/download/. Unsigned.
+# a GitHub release. A pushed v* tag releases under that tag; every push to
+# main releases on its own as the next v<crate version>-cc.<n>, so installs
+# never wait on a hand-made tag. The launcher and the in-app updater (which
+# checks every 30 minutes) read everything from releases/latest/download/.
+# Unsigned.
 # No Actions cache on purpose: shipped binaries are built from a clean state so
 # a poisoned cache entry can never end up in a release.
 on:
   push:
     tags: ['v*']
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**', '.github/ISSUE_TEMPLATE/**']
+  workflow_dispatch:
 permissions: {}
+# One release at a time, so two pushes never pick the same cc.<n>.
 concurrency:
-  group: cindercord-release-${{ github.ref }}
+  group: cindercord-release
   cancel-in-progress: false
 jobs:
   # Nothing is published unless the full CI and the update-path tests pass,
@@ -106,6 +113,8 @@ jobs:
           if-no-files-found: error
   release:
     needs: [ci, tests, windows, plugins]
+    # A manual run from another branch builds and tests but publishes nothing.
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -131,16 +140,30 @@ jobs:
       - shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $version = $env:GITHUB_REF_NAME -replace '^v', ''
           $crate = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
-          if ($crate -and -not $version.StartsWith($crate)) {
-             Write-Host "::warning::tag $env:GITHUB_REF_NAME does not match the workspace version $crate"
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+             $tag = $env:GITHUB_REF_NAME
+          } else {
+             # The next free cc.<n> for this crate version.
+             $prefix = "v$crate-cc."
+             $taken = @(gh api "repos/$env:GH_REPO/git/matching-refs/tags/$prefix" --jq '.[].ref' |
+                ForEach-Object { ($_ -replace '^refs/tags/', '').Substring($prefix.Length) } |
+                Where-Object { $_ -match '^[0-9]+$' } | ForEach-Object { [int]$_ })
+             $next = if ($taken.Count) { ($taken | Measure-Object -Maximum).Maximum + 1 } else { 1 }
+             $tag = "$prefix$next"
           }
+          $version = $tag -replace '^v', ''
+          if ($crate -and -not $version.StartsWith($crate)) {
+             Write-Host "::warning::tag $tag does not match the workspace version $crate"
+          }
+          "TAG=$tag" >> $env:GITHUB_ENV
           ./scripts/make-latest.ps1 -Assets assets -Version $version
           Get-Content assets/latest.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
       - env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
           GH_REPO: ${{ github.repository }}
         run: |
           shopt -s nullglob
@@ -150,5 +173,5 @@ jobs:
             gh release upload "$TAG" "${files[@]}" --clobber
             gh release edit "$TAG" --latest
           else
-            gh release create "$TAG" "${files[@]}" --title "$TAG" --generate-notes --latest
+            gh release create "$TAG" "${files[@]}" --title "$TAG" --target "$GITHUB_SHA" --generate-notes --latest
           fi
