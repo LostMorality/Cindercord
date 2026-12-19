@@ -392,8 +392,34 @@ async fn cached(ids: &[u64]) -> Vec<String> {
    }
 }
 
-/// One profile at a time, since Discord rate limits them hard. `/users/{id}`
-/// answers user accounts with 403, and the profile works for them.
+/// Asks Discord for `path`, waiting out a rate limit. `None` when the
+/// request did not reach Discord.
+async fn ask(path: String) -> Option<(u16, Option<Value>)> {
+   loop {
+      let (status, body) = match get(path.clone()).await {
+         Ok(response) => (response.status, Value::parse(&response.body)),
+         Err(_) => return None,
+      };
+      if status != 429 {
+         return Some((status, body));
+      }
+      let after = body
+         .and_then(|body| body.get("retry_after"))
+         .and_then(|after| after.number())
+         .unwrap_or(1.0);
+      #[expect(
+         clippy::cast_possible_truncation,
+         clippy::cast_sign_loss,
+         reason = "clamped to Discord's retry window"
+      )]
+      sleep((after.clamp(0.5, 60.0) * 1000.0) as u32).await;
+   }
+}
+
+/// One person at a time, since Discord rate limits these hard. Phoenix gets
+/// the profile far more often than `/users/{id}`, which it is mostly refused
+/// (403), so the profile goes first and `/users/{id}`, what the original asks,
+/// is the fallback for people the profile does not find.
 async fn fetch() {
    loop {
       let Some(id) = STATE.with_borrow_mut(|state| {
@@ -403,28 +429,17 @@ async fn fetch() {
       }) else {
          return;
       };
-      let path = format!("/users/{id}/profile?with_mutual_guilds=false&with_mutual_friends=false");
-      let (status, body) = match get(path).await {
-         Ok(response) => (response.status, Value::parse(&response.body)),
-         Err(_) => (0, None),
+      let profile = format!("/users/{id}/profile?with_mutual_guilds=false&with_mutual_friends=false");
+      let mut user = match ask(profile).await {
+         Some((200, body)) => body.and_then(|body| body.get("user")),
+         _ => None,
       };
-      if status == 429 {
-         let after = body
-            .and_then(|body| body.get("retry_after"))
-            .and_then(|after| after.number())
-            .unwrap_or(1.0);
-         STATE.with_borrow_mut(|state| state.fetch.push_front(id));
-         #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "clamped to Discord's retry window"
-         )]
-         sleep((after.clamp(0.5, 60.0) * 1000.0) as u32).await;
-         continue;
+      if user.is_none() {
+         user = match ask(format!("/users/{id}")).await {
+            Some((200, body)) => body,
+            _ => None,
+         };
       }
-      let user = body
-         .filter(|_| status == 200)
-         .and_then(|body| body.get("user"));
       STATE.with_borrow_mut(|state| {
          let account = Account::default();
          if state.learn(user, &account).is_none() {
@@ -439,7 +454,7 @@ struct ValidUser;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Fixes mentions of people Phoenix hasn't loaded showing up as @unknown-user",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "yuax",
    tags: Hook,
 )]

@@ -569,9 +569,12 @@ impl Plugin for ViewIcons {
             if let Err(err) = profile(id, guild).await {
                write(Level::Debug, &format!("profile {id}: {err}"));
                // Remember the miss so the menu does not ask again every frame.
+               // A 404 is a deleted account: it stays missing, so it is never
+               // asked for again this run.
+               let at = if err == "HTTP 404" { u64::MAX } else { now() };
                STATE.with_borrow_mut(|state| {
                   state.profiles.insert((id, guild), Profile {
-                     at: now(),
+                     at,
                      failed: true,
                      ..Profile::default()
                   });

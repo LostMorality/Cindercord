@@ -507,6 +507,8 @@ async fn probe(user: u64) {
          pictures.iter().any(|picture| picture.wide),
          color.and_then(|hex| u32::from_str_radix(hex.trim_start_matches('#'), 16).ok()),
       ),
+      // A deleted account has no banner, and asking again only gets the same 404.
+      Err(err) if err == "HTTP 404" => (false, None),
       Err(_) => {
          STATE.with_borrow_mut(|state| state.probes.remove(&user));
          return;
@@ -635,7 +637,8 @@ async fn menu(pictures: Vec<Picture>, color: Option<String>) {
          toast("Copied the link");
       },
       Some(2) => {
-         if open_url(&picture.original).is_err() {
+         let opened = open_url(&picture.original);
+         if opened.is_err() {
             toast("Couldn't open the browser");
          }
       },
