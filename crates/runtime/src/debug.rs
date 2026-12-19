@@ -134,9 +134,16 @@ pub fn is_builtin(name: &str) -> bool {
       .any(|builtin| builtin.eq_ignore_ascii_case(name))
 }
 
-/// The short summary `/debug-public` and `/debug-private` show.
+/// The short summary `/debug-public` and `/debug-private` show. Waits on
+/// the JS engine, so code running on it uses [`summary_of`].
 #[must_use]
 pub fn summary() -> String {
+   summary_of(&crate::plugins())
+}
+
+/// The summary for `plugins`, all of them, as [`crate::plugins`] lists them.
+#[must_use]
+pub fn summary_of(plugins: &[crate::PluginInfo]) -> String {
    let about = crate::platform().map_or_default(crate::Platform::about);
    let detail = |key: &str| {
       about
@@ -144,8 +151,11 @@ pub fn summary() -> String {
          .find(|(name, _)| *name == key)
          .map(|(_, value)| value.as_str())
    };
-   let plugins = crate::plugins();
    let on = plugins.iter().filter(|plugin| plugin.state.is_on()).count();
+   let own = plugins
+      .iter()
+      .filter(|plugin| plugin.installed && plugin.state.is_on())
+      .count();
    let failed = plugins
       .iter()
       .filter_map(|plugin| plugin.state.error().map(|_| plugin.name.as_str()))
@@ -178,11 +188,18 @@ pub fn summary() -> String {
       let _ = write!(text, "\n**Platform:** {system}");
    }
    let _ = write!(text, "\n**Plugins:** {on} on of {}", plugins.len());
+   if own > 0 {
+      let _ = write!(text, ", {own} added by you");
+   }
    if let Some(patches) = detail("Patches") {
       let _ = write!(text, "\n**Patches:** {patches}");
    }
    if !failed.is_empty() {
-      let _ = write!(text, "\n\u{26a0}\u{fe0f} **Failed to load:** {}", failed.join(", "));
+      let _ = write!(
+         text,
+         "\n\u{26a0}\u{fe0f} **Failed to load:** {}",
+         failed.join(", ")
+      );
    }
    if !notable.is_empty() {
       let _ = write!(

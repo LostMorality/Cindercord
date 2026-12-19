@@ -519,57 +519,61 @@ impl Engine {
 
    #[must_use]
    pub fn plugins(&self) -> Vec<PluginInfo> {
-      self.with(|ctx| {
-         let registry = ctx.userdata::<Registry<'_>>();
-         let defined = registry.as_ref().map(|registry| registry.defined.borrow());
-         let chosen = registry.as_ref().map(|registry| registry.chosen.borrow());
-         let failures = registry.as_ref().map(|registry| registry.failures.borrow());
-         self
-            .plugins
-            .iter()
-            .map(|(name, loaded)| {
-               let settings = defined
-                  .as_ref()
-                  .and_then(|defined| defined.get(name))
-                  .into_iter()
-                  .flatten()
-                  .filter(|definition| !definition.hidden)
-                  .map(|definition| {
-                     let picked = chosen
-                        .as_ref()
-                        .and_then(|chosen| chosen.get(name)?.get(&definition.key));
-                     Setting {
-                        key:         definition.key.clone(),
-                        title:       definition.title.clone(),
-                        description: definition.description.clone(),
-                        control:     definition.kind.current(picked),
-                        multiline:   definition.multiline,
-                     }
-                  })
-                  .collect();
-               // A start that failed after the load (an async one that
-               // rejected) reports through phoenix.fail.
-               let reported = failures
-                  .as_ref()
-                  .and_then(|failures| failures.reported(name))
-                  .filter(|_| matches!(loaded.state, PluginState::On));
-               PluginInfo {
-                  name: name.clone(),
-                  state: reported.map_or_else(
-                     || loaded.state.clone(),
-                     |message| PluginState::Failed(message.to_owned()),
-                  ),
-                  installed: !matches!(loaded.origin, Origin::Bundled),
-                  header: loaded.header.clone(),
-                  settings,
-                  permissions: loaded
-                     .source
-                     .parse::<Permissions>()
-                     .map_or_else(|_| Vec::new(), |permissions| permissions.declared()),
-               }
-            })
-            .collect()
-      })
+      self.with(|ctx| self.plugins_in(&ctx))
+   }
+
+   /// [`Self::plugins`] from inside [`Self::with`], which doesn't nest.
+   #[must_use]
+   pub fn plugins_in(&self, ctx: &Ctx<'_>) -> Vec<PluginInfo> {
+      let registry = ctx.userdata::<Registry<'_>>();
+      let defined = registry.as_ref().map(|registry| registry.defined.borrow());
+      let chosen = registry.as_ref().map(|registry| registry.chosen.borrow());
+      let failures = registry.as_ref().map(|registry| registry.failures.borrow());
+      self
+         .plugins
+         .iter()
+         .map(|(name, loaded)| {
+            let settings = defined
+               .as_ref()
+               .and_then(|defined| defined.get(name))
+               .into_iter()
+               .flatten()
+               .filter(|definition| !definition.hidden)
+               .map(|definition| {
+                  let picked = chosen
+                     .as_ref()
+                     .and_then(|chosen| chosen.get(name)?.get(&definition.key));
+                  Setting {
+                     key:         definition.key.clone(),
+                     title:       definition.title.clone(),
+                     description: definition.description.clone(),
+                     control:     definition.kind.current(picked),
+                     multiline:   definition.multiline,
+                  }
+               })
+               .collect();
+            // A start that failed after the load (an async one that
+            // rejected) reports through phoenix.fail.
+            let reported = failures
+               .as_ref()
+               .and_then(|failures| failures.reported(name))
+               .filter(|_| matches!(loaded.state, PluginState::On));
+            PluginInfo {
+               name: name.clone(),
+               state: reported.map_or_else(
+                  || loaded.state.clone(),
+                  |message| PluginState::Failed(message.to_owned()),
+               ),
+               installed: !matches!(loaded.origin, Origin::Bundled),
+               header: loaded.header.clone(),
+               settings,
+               permissions: loaded
+                  .source
+                  .parse::<Permissions>()
+                  .map_or_else(|_| Vec::new(), |permissions| permissions.declared()),
+            }
+         })
+         .collect()
    }
 
    /// Evaluates `name` with a fresh `phoenix` object, recording any error,

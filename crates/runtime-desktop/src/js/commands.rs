@@ -200,7 +200,8 @@ pub fn run(
          return Outcome::Nothing;
       }
       if name.eq_ignore_ascii_case(phoenix_runtime::debug::PUBLIC) {
-         return Outcome::Send(phoenix_runtime::debug::summary());
+         let plugins = phoenix_runtime::plugins_in(ctx);
+         return Outcome::Send(phoenix_runtime::debug::summary_of(&plugins));
       }
       if name.eq_ignore_ascii_case(phoenix_runtime::debug::PRIVATE) {
          let channel = channel.to_owned();
