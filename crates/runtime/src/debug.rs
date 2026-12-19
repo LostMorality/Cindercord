@@ -135,15 +135,15 @@ pub fn is_builtin(name: &str) -> bool {
 }
 
 /// The short summary `/debug-public` and `/debug-private` show. Waits on
-/// the JS engine, so code running on it uses [`summary_of`].
+/// the JS engine and on wasm plugins, which can wait on Discord's threads, so
+/// call it from a thread of its own.
 #[must_use]
 pub fn summary() -> String {
    summary_of(&crate::plugins())
 }
 
 /// The summary for `plugins`, all of them, as [`crate::plugins`] lists them.
-#[must_use]
-pub fn summary_of(plugins: &[crate::PluginInfo]) -> String {
+fn summary_of(plugins: &[crate::PluginInfo]) -> String {
    let about = crate::platform().map_or_default(crate::Platform::about);
    let detail = |key: &str| {
       about

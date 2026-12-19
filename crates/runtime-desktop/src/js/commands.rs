@@ -200,8 +200,17 @@ pub fn run(
          return Outcome::Nothing;
       }
       if name.eq_ignore_ascii_case(phoenix_runtime::debug::PUBLIC) {
-         let plugins = phoenix_runtime::plugins_in(ctx);
-         return Outcome::Send(phoenix_runtime::debug::summary_of(&plugins));
+         // Wasm plugins may wait on Discord's thread while it waits on this
+         // engine, so the summary is built once the engine is free.
+         let channel = channel.to_owned();
+         std::thread::spawn(move || {
+            send_late(
+               phoenix_runtime::debug::PUBLIC,
+               phoenix_runtime::debug::summary(),
+               &channel,
+            );
+         });
+         return Outcome::Nothing;
       }
       if name.eq_ignore_ascii_case(phoenix_runtime::debug::PRIVATE) {
          let channel = channel.to_owned();

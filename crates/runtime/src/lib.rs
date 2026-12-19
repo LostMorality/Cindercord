@@ -917,17 +917,7 @@ pub fn toast(message: &str) {
 /// Every plugin found at start, enabled or not.
 #[must_use]
 pub fn plugins() -> Vec<PluginInfo> {
-   with_wasm_plugins(engine().map_or_default(|engine| engine.plugins()))
-}
-
-/// [`plugins`] for code already running on the JS engine as `ctx`, where
-/// asking the engine again would wait on itself.
-#[must_use]
-pub fn plugins_in(ctx: &rquickjs::Ctx<'_>) -> Vec<PluginInfo> {
-   with_wasm_plugins(engine().map_or_default(|engine| engine.plugins_in(ctx)))
-}
-
-fn with_wasm_plugins(mut plugins: Vec<PluginInfo>) -> Vec<PluginInfo> {
+   let mut plugins = engine().map_or_default(|engine| engine.plugins());
    if let Some(host) = wasm::host() {
       plugins.extend(host.plugins());
       plugins.sort_by(|left, right| left.name.cmp(&right.name));
