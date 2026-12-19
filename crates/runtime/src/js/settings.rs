@@ -32,12 +32,13 @@ impl<'js> IntoJs<'js> for Control {
    fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
       match self {
          Self::Switch(on) => on.into_js(ctx),
-         Self::Text(text) | Self::Secret(text) | Self::Shortcut { keys: text, .. } => {
-            text.into_js(ctx)
-         },
+         Self::Text(text)
+         | Self::Color(text)
+         | Self::Secret(text)
+         | Self::Shortcut { keys: text, .. } => text.into_js(ctx),
          Self::Select { chosen, .. } => chosen.into_js(ctx),
          Self::Multi { chosen, .. } => chosen.into_js(ctx),
-         Self::Number(number) => number.into_js(ctx),
+         Self::Number(number) | Self::Slider { value: number, .. } => number.into_js(ctx),
          Self::Button | Self::Notice { .. } => Ok(Value::new_undefined(ctx.clone())),
       }
    }
@@ -46,39 +47,33 @@ impl<'js> IntoJs<'js> for Control {
 impl Engine {
    pub fn set_setting(&self, plugin: &str, key: &str, value: Chosen) {
       let saved = self.with(|ctx| {
-         let notice = ctx.userdata::<Registry<'_>>().is_some_and(|registry| {
-            registry
-               .defined
-               .borrow()
-               .get(plugin)
-               .and_then(|list| list.iter().find(|definition| definition.key == key))
-               .is_some_and(|definition| matches!(definition.kind, Kind::Notice { .. }))
-         });
-         // A notice carries no value, so a generic setter must not persist one
-         // or run its callback.
-         if notice {
+         let Some(registry) = ctx.userdata::<Registry<'_>>() else {
             return false;
-         }
-         let change = ctx.userdata::<Registry<'_>>().and_then(|registry| {
-            // onChange sees the value as the setting's getter reads it, so a
-            // stale or reordered pick reaches the plugin the same way.
-            let change = registry
-               .defined
-               .borrow()
+         };
+         let change = {
+            let defined = registry.defined.borrow();
+            let Some(definition) = defined
                .get(plugin)
-               .and_then(|list| list.iter().find(|definition| definition.key == key))
-               .and_then(|definition| {
-                  Some((definition.on_change.clone()?, definition.kind.current(Some(&value))))
-               });
+               .and_then(|list| list.iter().find(|d| d.key == key))
+            else {
+               return false;
+            };
+            let Some(value) = definition.kind.accept(value) else {
+               return false;
+            };
+            let change = definition
+               .on_change
+               .clone()
+               .map(|callback| (callback, definition.kind.current(Some(&value))));
             registry
                .chosen
                .borrow_mut()
                .entry(plugin.to_owned())
                .or_default()
                .insert(key.to_owned(), value);
-            redact_secrets(&registry);
             change
-         });
+         };
+         redact_secrets(&registry);
          if let Some((callback, control)) = change
             && let Err(err) = callback.call::<_, Value<'_>>((control,)).catch(&ctx)
          {
@@ -100,12 +95,7 @@ impl Engine {
                .get(plugin)?
                .iter()
                .find(|definition| definition.key == key)
-               .and_then(|definition| {
-                  match &definition.kind {
-                     Kind::Button(handler) => Some(handler.clone()),
-                     _ => None,
-                  }
-               })
+               .and_then(|definition| definition.on_press.clone())
          });
          if let Some(handler) = handler
             && let Err(err) = handler.call::<_, ()>(()).catch(&ctx)
@@ -121,87 +111,13 @@ pub struct Definition<'js> {
    pub key:         String,
    pub title:       String,
    pub description: Option<String>,
-   pub kind:        Kind<'js>,
+   pub kind:        Control,
+   on_press:        Option<Function<'js>>,
    /// A text setting edited over several lines.
    pub multiline:   bool,
    /// Kept and readable, but not drawn on the plugin's page.
    pub hidden:      bool,
    on_change:       Option<Function<'js>>,
-}
-
-/// A setting's type with its default, or a button's handler.
-pub enum Kind<'js> {
-   Switch(bool),
-   Text(String),
-   Secret(String),
-   Select {
-      options: Vec<Choice>,
-      default: String,
-   },
-   Multi {
-      options: Vec<Choice>,
-      default: Vec<String>,
-   },
-   Number(f64),
-   Button(Function<'js>),
-   Notice {
-      danger: bool,
-   },
-}
-
-impl Kind<'_> {
-   /// The user's choice when it has this kind's type, else the default.
-   pub fn current(&self, chosen: Option<&Chosen>) -> Control {
-      match (self, chosen) {
-         (Self::Switch(_), Some(Chosen::Switch(on))) => Control::Switch(*on),
-         (Self::Switch(default), _) => Control::Switch(*default),
-         (Self::Text(_), Some(Chosen::Text(text))) => Control::Text(text.clone()),
-         (Self::Text(default), _) => Control::Text(default.clone()),
-         (Self::Secret(_), Some(Chosen::Text(text))) => Control::Secret(text.clone()),
-         (Self::Secret(default), _) => Control::Secret(default.clone()),
-         (Self::Select { options, default }, chosen) => {
-            let chosen = match chosen {
-               Some(Chosen::Text(value)) if options.iter().any(|choice| choice.value == *value) => {
-                  value.clone()
-               },
-               // Equicord keeps a select's number or boolean option as it is,
-               // and an imported choice arrives that way; the shim's options
-               // are their `String(value)`.
-               Some(Chosen::Number(number))
-                  if options.iter().any(|choice| choice.value == number.to_string()) =>
-               {
-                  number.to_string()
-               },
-               Some(Chosen::Switch(on)) if options.iter().any(|choice| choice.value == on.to_string()) => {
-                  on.to_string()
-               },
-               _ => default.clone(),
-            };
-            Control::Select {
-               options: options.clone(),
-               chosen,
-            }
-         },
-         (Self::Multi { options, default }, chosen) => {
-            let picked = match chosen {
-               Some(Chosen::List(values)) => values.as_slice(),
-               _ => default.as_slice(),
-            };
-            Control::Multi {
-               chosen:  options
-                  .iter()
-                  .filter(|choice| picked.contains(&choice.value))
-                  .map(|choice| choice.value.clone())
-                  .collect(),
-               options: options.clone(),
-            }
-         },
-         (Self::Number(_), Some(Chosen::Number(number))) => Control::Number(*number),
-         (Self::Number(default), _) => Control::Number(*default),
-         (Self::Button(_), _) => Control::Button,
-         (Self::Notice { danger }, _) => Control::Notice { danger: *danger },
-      }
-   }
 }
 
 pub fn settings_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
@@ -250,18 +166,25 @@ fn redact_secrets(registry: &Registry<'_>) {
 }
 
 /// The kind of setting `key` that `spec` describes.
-fn setting_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs::Result<Kind<'js>> {
-   Ok(match spec.get::<_, String>("type")?.as_str() {
-      "switch" => Kind::Switch(spec.get::<_, Option<bool>>("default")?.unwrap_or_default()),
+fn setting_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs::Result<Control> {
+   let kind = spec.get::<_, String>("type")?;
+   let invalid = || {
+      Exception::throw_type(
+         ctx,
+         &format!("setting {key}: invalid {kind} default or range"),
+      )
+   };
+   Ok(match kind.as_str() {
+      "switch" => Control::Switch(spec.get::<_, Option<bool>>("default")?.unwrap_or_default()),
       "text" => {
-         Kind::Text(
+         Control::Text(
             spec
                .get::<_, Option<String>>("default")?
                .unwrap_or_default(),
          )
       },
       "secret" => {
-         Kind::Secret(
+         Control::Secret(
             spec
                .get::<_, Option<String>>("default")?
                .unwrap_or_default(),
@@ -278,20 +201,41 @@ fn setting_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs:
          let default = spec
             .get::<_, Option<String>>("default")?
             .unwrap_or_else(|| first.value.clone());
-         Kind::Select { options, default }
-      },
-      "multiselect" => {
-         Kind::Multi {
-            options: choices(spec)?,
-            default: spec
-               .get::<_, Option<Vec<String>>>("default")?
-               .unwrap_or_default(),
+         Control::Select {
+            options,
+            chosen: default,
          }
       },
-      "number" => Kind::Number(spec.get::<_, Option<f64>>("default")?.unwrap_or_default()),
-      "button" => Kind::Button(spec.get("onPress")?),
+      "multiselect" => {
+         let options = choices(spec)?;
+         let default = spec
+            .get::<_, Option<Vec<String>>>("default")?
+            .unwrap_or_default();
+         Control::multiselect(options, &default)
+      },
+      "number" | "slider" => {
+         let default = spec.get::<_, Option<f64>>("default")?.unwrap_or_default();
+         let min = spec.get::<_, Option<f64>>("min")?;
+         let max = spec.get::<_, Option<f64>>("max")?;
+         let step = spec.get::<_, Option<f64>>("step")?;
+         match (min, max, step) {
+            (None, None, None) if kind == "number" && default.is_finite() => {
+               Control::Number(default)
+            },
+            (Some(min), Some(max), step) => {
+               Control::slider(default, min, max, step.unwrap_or((max - min) / 100.0))
+                  .ok_or_else(invalid)?
+            },
+            _ => return Err(invalid()),
+         }
+      },
+      "color" => {
+         let text = spec.get::<_, String>("default")?;
+         Control::Color(crate::settings::color(&text).ok_or_else(invalid)?)
+      },
+      "button" => Control::Button,
       "notice" => {
-         Kind::Notice {
+         Control::Notice {
             danger: match spec.get::<_, Option<String>>("variant")?.as_deref() {
                None => false,
                Some("danger") => true,
@@ -309,7 +253,7 @@ fn setting_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs:
             ctx,
             &format!(
                "setting {key}: unknown type {other:?}, expected switch, text, secret, select, \
-                multiselect, number, button or notice"
+                multiselect, number, slider, color, button or notice"
             ),
          ));
       },
@@ -337,9 +281,8 @@ static SAVE_QUEUED: AtomicBool = AtomicBool::new(false);
 
 /// A plugin assigning setting `key` itself, as Equicord's `settings.store.key = value` does, or
 /// as when what it applied differs from what the user tapped. It saves and redraws the setting
-/// without running `onChange`. `undefined` or `null` puts the default back; a value the setting
-/// cannot hold (an option a select lacks, a number that is not finite) is logged and ignored, as
-/// the page would refuse it.
+/// without running `onChange`. `undefined` or `null` puts the default back. A slider or colour
+/// throws on a value it cannot hold; any other setting logs and ignores one.
 fn choose<'js>(ctx: &Ctx<'js>, plugin: &str, key: &str, value: &Value<'js>) -> rquickjs::Result<()> {
    let registry = ctx
       .userdata::<Registry<'js>>()
@@ -355,43 +298,48 @@ fn choose<'js>(ctx: &Ctx<'js>, plugin: &str, key: &str, value: &Value<'js>) -> r
       if value.is_undefined() || value.is_null() {
          None
       } else {
-         let text = || Coerced::<String>::from_js(ctx, value.clone()).map(|text| text.0);
-         let picked = match &definition.kind {
-            Kind::Switch(_) => Some(Chosen::Switch(Coerced::<bool>::from_js(ctx, value.clone())?.0)),
-            Kind::Number(_) => {
-               Some(Coerced::<f64>::from_js(ctx, value.clone())?.0)
-                  .filter(|number| number.is_finite())
-                  .map(Chosen::Number)
+         let text =
+            |value: Value<'js>| Coerced::<String>::from_js(ctx, value).map(|text| text.0);
+         let asked = match &definition.kind {
+            Control::Switch(_) => {
+               Some(Chosen::Switch(
+                  Coerced::<bool>::from_js(ctx, value.clone())?.0,
+               ))
             },
-            Kind::Text(_) | Kind::Secret(_) => Some(Chosen::Text(text()?)),
-            Kind::Select { options, .. } => {
-               let text = text()?;
-               options
-                  .iter()
-                  .any(|choice| choice.value == text)
-                  .then_some(Chosen::Text(text))
+            Control::Number(_) | Control::Slider { .. } => {
+               Some(Chosen::Number(
+                  Coerced::<f64>::from_js(ctx, value.clone())?.0,
+               ))
             },
-            Kind::Multi { options, .. } => {
+            Control::Text(_)
+            | Control::Secret(_)
+            | Control::Color(_)
+            | Control::Select { .. }
+            | Control::Shortcut { .. } => Some(Chosen::Text(text(value.clone())?)),
+            Control::Multi { .. } => {
                value.as_array().map(|array| {
-                  let wanted = array
-                     .iter::<Value<'js>>()
-                     .filter_map(|item| {
-                        item.ok()
-                           .and_then(|item| Coerced::<String>::from_js(ctx, item).ok())
-                           .map(|text| text.0)
-                     })
-                     .collect::<Vec<_>>();
                   Chosen::List(
-                     options
-                        .iter()
-                        .filter(|choice| wanted.contains(&choice.value))
-                        .map(|choice| choice.value.clone())
+                     array
+                        .iter::<Value<'js>>()
+                        .filter_map(|item| text(item.ok()?).ok())
                         .collect(),
                   )
                })
             },
-            Kind::Button(_) | Kind::Notice { .. } => return Ok(()),
+            Control::Button | Control::Notice { .. } => return Ok(()),
          };
+         let picked = asked.and_then(|asked| definition.kind.accept(asked));
+         if picked.is_none()
+            && matches!(
+               definition.kind,
+               Control::Slider { .. } | Control::Color(_)
+            )
+         {
+            return Err(Exception::throw_type(
+               ctx,
+               &format!("setting {key}: invalid assignment"),
+            ));
+         }
          if picked.is_none() {
             log::warn!("[{plugin}] settings.{key}: that value doesn't fit this setting; ignored");
             return Ok(());
@@ -416,6 +364,11 @@ fn choose<'js>(ctx: &Ctx<'js>, plugin: &str, key: &str, value: &Value<'js>) -> r
       return Ok(());
    }
    redact_secrets(&registry);
+   save_soon(ctx, key)
+}
+
+/// Saves the chosen values and redraws the settings from another thread.
+fn save_soon(ctx: &Ctx<'_>, key: &str) -> rquickjs::Result<()> {
    // Saving takes the engine, which this call holds until the plugin returns.
    // One save at a time: it writes whatever is chosen when it gets the engine,
    // so assignments made before then ride along.
@@ -462,6 +415,11 @@ fn define<'js>(
             .unwrap_or_default(),
          hidden: spec.get::<_, Option<bool>>("hidden")?.unwrap_or_default(),
          on_change: spec.get("onChange")?,
+         on_press: if matches!(kind, Control::Button) {
+            Some(spec.get("onPress")?)
+         } else {
+            None
+         },
          kind,
          key,
       });
@@ -469,7 +427,7 @@ fn define<'js>(
 
    let values = Object::new(ctx.clone())?;
    for definition in &definitions {
-      if matches!(definition.kind, Kind::Button(_) | Kind::Notice { .. }) {
+      if matches!(definition.kind, Control::Button | Control::Notice { .. }) {
          continue;
       }
       let (owner, key) = (plugin.to_owned(), definition.key.clone());
@@ -496,20 +454,50 @@ fn define<'js>(
          Accessor::new(read, write).enumerable(),
       )?;
    }
-   ctx.userdata::<Registry<'js>>()
-      .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?
+   let registry = ctx
+      .userdata::<Registry<'js>>()
+      .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
+   registry
       .defined
       .borrow_mut()
       .insert(plugin.to_owned(), definitions);
-   if let Some(registry) = ctx.userdata::<Registry<'js>>() {
-      redact_secrets(&registry);
-   }
+   redact_secrets(&registry);
    Ok(values)
 }
 
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn validates_settings_before_changing_the_page_or_saving() {
+      let engine = Engine::new(&phoenix_sigs::registry::GatewayRegistry::default()).unwrap();
+      engine.with(|ctx| {
+         let verify = ctx.eval::<Function<'_>, _>(r##"settings => {
+            function rejects(f) {
+               try { f() } catch (error) { if (error instanceof TypeError) return; throw error }
+               throw Error("expected TypeError")
+            }
+            const values = settings.define({
+               zoom: {type: "slider", title: "Zoom", min: 1, max: 50, step: .5},
+               tint: {type: "color", title: "Tint", default: "#FFab01"}
+            });
+            if (values.zoom !== 1 || values.tint !== "#ffab01") throw Error("bad defaults");
+            for (const spec of [{type: "unknown"}, {type: "slider", min: 1}, {type: "number", default: NaN},
+                  {type: "number", min: 1, max: 1}, {type: "color", default: "#fake00"}])
+               rejects(() => settings.define({x: {...spec, title: "Invalid"}}));
+            values.zoom = 100;
+            values.tint = "#aBc987";
+            rejects(() => values.zoom = NaN);
+            rejects(() => values.zoom = Infinity);
+            rejects(() => values.tint = "#abc");
+            if (values.zoom !== 50 || values.tint !== "#abc987") throw Error("bad write");
+            const smaller = settings.define({zoom: {type: "number", title: "Zoom", min: 1, max: 3}});
+            if (smaller.zoom !== 3) throw Error("bad restore");
+         }"##).unwrap();
+         verify.call::<_, ()>((settings_object(&ctx, "controls").unwrap(),)).catch(&ctx).unwrap();
+      });
+   }
 
    #[test]
    fn switch_assignment_is_typed_and_scoped_to_the_plugin() {

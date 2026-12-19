@@ -260,7 +260,10 @@ fn outcome(session: &Session) -> misstep::Result<Result<&'static str, String>> {
          .filter_map(|line| line.split(' ').next().map(str::to_owned))
          .collect::<Vec<String>>()
    };
-   let first = calls();
+   // A start's async calls finish in any order, so only which calls it made
+   // must match.
+   let mut first = calls();
+   first.sort_unstable();
 
    session.turn(false)?;
    let kept = session.kept();
@@ -273,7 +276,8 @@ fn outcome(session: &Session) -> misstep::Result<Result<&'static str, String>> {
    if let PluginState::Failed(message) = session.state()? {
       return Ok(Err(format!("turned on again: {message}")));
    }
-   let again = calls().split_off(stopped);
+   let mut again = calls().split_off(stopped);
+   again.sort_unstable();
    if again != first {
       return Ok(Err(format!(
          "turned on again, it called {again:?} where its first start called {first:?}"

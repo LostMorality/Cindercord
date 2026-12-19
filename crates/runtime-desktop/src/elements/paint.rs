@@ -51,9 +51,9 @@ use crate::{
 
 /// The four hooks, in the order of `Paints::subject`.
 const GLYPH: usize = 0;
-const IMAGE: usize = 1;
+pub const IMAGE: usize = 1;
 const SVG: usize = 2;
-const QUAD: usize = 3;
+pub const QUAD: usize = 3;
 const ENDINGS: [Target; 4] = [Target::Text, Target::Image, Target::Icon, Target::Box];
 
 pub static HOOKS: [Hook; 4] = [
@@ -88,6 +88,17 @@ struct Memo {
 /// # Safety
 /// `call` is Discord's, of the paint function `KIND`.
 unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   {
+      let mut done = false;
+      // SAFETY: the caller's call, of `KIND`.
+      guard("painting a lens", || {
+         done = unsafe { super::lens::paint(KIND, &call) }
+      });
+      if done {
+         return 0;
+      }
+   }
    let mut clip = None;
    guard("painting", || {
       if KIND == QUAD {

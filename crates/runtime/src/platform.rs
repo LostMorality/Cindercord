@@ -1244,21 +1244,6 @@ pub struct MediaItem {
    pub height: Option<u32>,
 }
 
-/// How the media viewer's magnifier behaves while a plugin holds it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[expect(clippy::struct_excessive_bools, reason = "independent user settings, as the plugin API passes them")]
-pub struct MediaLens {
-   /// At least 1.
-   pub zoom:              f32,
-   /// Width and height in pixels.
-   pub size:              u32,
-   pub square:            bool,
-   pub nearest_neighbour: bool,
-   pub invert_scroll:     bool,
-   pub zoom_speed:        f32,
-   pub save_zoom:         bool,
-}
-
 /// The GIF a picker menu row was pressed on.
 #[derive(Clone, Debug)]
 pub struct PickedGif {
@@ -1330,6 +1315,23 @@ pub enum Gesture {
 pub struct TapModifiers {
    pub ctrl:  bool,
    pub shift: bool,
+}
+
+/// The lens over the media viewer's picture while it is pressed, as each
+/// press starts it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageLens {
+   /// How many times as large the lens shows the picture, from 1 to 50.
+   pub zoom:     f64,
+   /// The lens across, in pixels, from 50 to 1000.
+   pub size:     f64,
+   /// Zoom per wheel notch (0.1 to 5). Shift changes the size by 100 times this value.
+   pub speed:    f64,
+   /// Turning the wheel up adds.
+   pub inverted: bool,
+   pub square:   bool,
+   /// Shows the picture's pixels unsmoothed.
+   pub nearest:  bool,
 }
 
 /// Keys held down in Discord's window, as a click on a message saw them.
@@ -1470,6 +1472,12 @@ pub trait Platform: Sync {
    /// platform can't tell.
    fn runs_account(&self, _user: u64) -> bool {
       false
+   }
+
+   /// Whether all gateway and history traffic belongs to this one user.
+   /// A platform serving multiple accounts must verify that it has just one.
+   fn only_account(&self, _user: u64) -> bool {
+      cfg!(any(target_os = "android", target_os = "ios"))
    }
 
    /// The OS and CPU plugins are matched against, as `std::env::consts`
@@ -1716,6 +1724,13 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Magnifies the media viewer's picture under the pointer while it is
+   /// pressed, or stops. The zoom and size a press ends with reach
+   /// [`crate::wasm_lens_changed`] with the id that came with its lens.
+   fn image_lens(&self, _lens: Option<(u64, ImageLens)>) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Turns single clicks on messages on or off. On, each reaches
    /// [`crate::wasm_message_click`].
    fn message_clicks(&self, _on: bool) -> Result<(), UiRefusal> {
@@ -1856,13 +1871,6 @@ pub trait Platform: Sync {
    fn open_media(&self, _items: &[MediaItem], _index: usize) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
-
-   /// Puts `lens` on the media viewer as `id`. The newest lens wins.
-   fn media_lens_added(&self, _id: u64, _lens: MediaLens) -> Result<(), UiRefusal> {
-      Err(UiRefusal::NotOnThisPlatform)
-   }
-
-   fn media_lens_removed(&self, _id: u64) {}
 
    /// Adds `completions` to the message box's `:` autocomplete.
    fn completions_added(&self, _completions: WasmCompletions) -> Result<(), UiRefusal> {

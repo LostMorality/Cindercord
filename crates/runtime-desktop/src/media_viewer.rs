@@ -1,6 +1,5 @@
 //! Opening pictures and videos for plugins (wasm `ui.open-media`, JS
-//! `phoenix.ui.openMediaViewer`), and the magnifier plugins like `ImageZoom`
-//! set on Discord's viewer (`ui.set-media-lens`, `phoenix.ui.setMediaLens`).
+//! `phoenix.ui.openMediaViewer`).
 //!
 //! Discord's own viewer can't take an arbitrary list: the desktop crate turns
 //! a six-variant request (attachment, avatar, galleries of embeds and the
@@ -11,8 +10,7 @@
 //! items open in a native page modal instead: the current picture fitted to
 //! the page, Previous and Next to step through the list, and Copy Link and
 //! Open in Browser. GPUI's `img` draws pictures but not video, so a video
-//! shows a line pointing at the browser. The lens needs a render hook in
-//! Discord's `Viewer` and still answers `not-found-in-this-build`.
+//! shows a line pointing at the browser.
 
 use std::sync::{
    Arc,
@@ -28,7 +26,6 @@ use phoenix_runtime::{
    Align,
    MediaItem,
    MediaKind,
-   MediaLens,
    PageKind,
    PageNode,
    Space,
@@ -292,15 +289,6 @@ pub fn open(items: &[MediaItem], index: usize) -> Result<(), UiRefusal> {
    }
    Ok(())
 }
-
-/// Puts a lens on Discord's viewer as `id`. That viewer has no render hook,
-/// so there is nothing to draw it on.
-pub const fn lens_added(_id: u64, _lens: MediaLens) -> Result<(), UiRefusal> {
-   Err(UiRefusal::NotFoundInThisBuild)
-}
-
-/// Drops lens `id`. None is ever held, see [`lens_added`].
-pub const fn lens_removed(_id: u64) {}
 
 #[cfg(test)]
 mod tests {

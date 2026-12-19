@@ -282,7 +282,7 @@ pub fn ready() -> bool {
    READY.load(Ordering::Acquire)
 }
 
-/// An id for a JS button or media lens, apart from wasm ones, which have the
+/// An id for a JS button, apart from wasm ones, which have the
 /// top bit set.
 pub fn next_js_id() -> u64 {
    static NEXT: AtomicU64 = AtomicU64::new(1);

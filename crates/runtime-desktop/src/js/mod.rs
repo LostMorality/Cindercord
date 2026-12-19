@@ -142,8 +142,6 @@ pub struct Desktop<'js> {
    pub header_buttons:   RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addHoverBarButton` buttons.
    pub hover_buttons:    RefCell<Vec<DesktopHoverButton<'js>>>,
-   /// `phoenix.ui.setMediaLens` lenses by id and plugin.
-   pub media_lenses:     RefCell<Vec<(u64, String)>>,
    /// `phoenix.ui.addComposerButton` presses by id and plugin.
    pub composer_buttons: RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addServerListButton` presses by id and plugin.
@@ -193,7 +191,6 @@ fn unload_server_tooltips(registry: &Desktop<'_>, name: &str) {
 /// counts, call idle holds, avatar viewer unlocks, sidebar collapses, forward
 /// stays, header, composer and server list buttons and shortcuts `name`
 /// registered and redraws Discord without them.
-#[expect(clippy::too_many_lines, reason = "one release per kind of registration")]
 pub fn unload(ctx: &Ctx<'_>, name: &str) {
    let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
       return;
@@ -291,7 +288,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    ui::unload_rail_buttons(&registry, name);
    ui::unload_hover_buttons(&registry, name);
    surfaces::unload(&registry, name);
-   ui::unload_media_lenses(&registry, name);
+
 
    registry
       .shortcuts

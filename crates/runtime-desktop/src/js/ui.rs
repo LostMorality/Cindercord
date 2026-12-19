@@ -31,7 +31,6 @@ use phoenix_runtime::{
    IconSpec,
    MediaItem,
    MediaKind,
-   MediaLens,
    MenuTarget,
    PageEvent,
    PageKind,
@@ -2845,74 +2844,6 @@ fn open_media_viewer(ctx: &Ctx<'_>, plugin: &str, options: &Object<'_>) -> rquic
    Ok(media_viewer::open(&items, index).is_ok())
 }
 
-/// `phoenix.ui.setMediaLens({ zoom, size, square, nearestNeighbour,
-/// invertScroll, zoomSpeed, saveZoom })`: the media viewer's magnifier while
-/// the plugin holds it. Defaults: zoom 2, size 100, zoomSpeed 0.5,
-/// invertScroll and saveZoom true. Returns a remove function, one that does
-/// nothing where the viewer isn't hooked.
-fn set_media_lens<'js>(
-   ctx: &Ctx<'js>,
-   plugin: &str,
-   options: &Object<'js>,
-) -> rquickjs::Result<Function<'js>> {
-   let lens = MediaLens {
-      zoom:              options.get::<_, Option<f32>>("zoom")?.unwrap_or(2.0),
-      size:              options.get::<_, Option<u32>>("size")?.unwrap_or(100),
-      square:            options.get::<_, Option<bool>>("square")?.unwrap_or(false),
-      nearest_neighbour: options
-         .get::<_, Option<bool>>("nearestNeighbour")?
-         .unwrap_or(false),
-      invert_scroll:     options
-         .get::<_, Option<bool>>("invertScroll")?
-         .unwrap_or(true),
-      zoom_speed:        options.get::<_, Option<f32>>("zoomSpeed")?.unwrap_or(0.5),
-      save_zoom:         options.get::<_, Option<bool>>("saveZoom")?.unwrap_or(true),
-   };
-   if !(lens.zoom.is_finite()
-      && lens.zoom >= 1.0
-      && lens.zoom_speed.is_finite()
-      && lens.zoom_speed >= 0.0
-      && lens.size != 0)
-   {
-      return noop_handle(ctx);
-   }
-   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-      return noop_handle(ctx);
-   };
-   let id = hover_bar::next_js_id();
-   if media_viewer::lens_added(id, lens).is_err() {
-      return noop_handle(ctx);
-   }
-   registry
-      .media_lenses
-      .borrow_mut()
-      .push((id, plugin.to_owned()));
-   drop(registry);
-   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
-         registry
-            .media_lenses
-            .borrow_mut()
-            .retain(|(held, _)| *held != id);
-      }
-      media_viewer::lens_removed(id);
-   })?;
-   remove.set("update", Function::new(ctx.clone(), || {})?)?;
-   remove.set("close", Function::new(ctx.clone(), || {})?)?;
-   Ok(remove)
-}
-
-/// Drops the media lenses `plugin` set.
-pub fn unload_media_lenses(registry: &Desktop<'_>, plugin: &str) {
-   registry.media_lenses.borrow_mut().retain(|(id, owner)| {
-      let held = owner == plugin;
-      if held {
-         media_viewer::lens_removed(*id);
-      }
-      !held
-   });
-}
-
 /// Runs the `onPress` of header button `id`.
 pub fn press_header_button(engine: &Engine, id: u64) {
    engine.with(|ctx| {
@@ -4078,13 +4009,6 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       "openMediaViewer",
       Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
          open_media_viewer(&ctx, &media_owner, &options)
-      })?,
-   )?;
-   let lens_owner = plugin.to_owned();
-   ui.set(
-      "setMediaLens",
-      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
-         set_media_lens(&ctx, &lens_owner, &options)
       })?,
    )?;
    let composer_owner = plugin.to_owned();

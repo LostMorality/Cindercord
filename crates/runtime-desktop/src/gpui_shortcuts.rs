@@ -133,6 +133,16 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
    let original = *ORIGINAL.wait();
    let layout = KEY_DOWN.wait();
    let mut copy = false;
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   // SAFETY: the event this call owns.
+   let lens = unsafe { crate::elements::lens::input(event) };
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   if matches!(lens, crate::elements::lens::Input::Drop) {
+      // SAFETY: this call takes ownership of the same input the original would
+      // drop.
+      unsafe { (DROP_EVENT.wait())(event) };
+      return (false, true);
+   }
    // SAFETY: the locator validated the live PlatformInput tag and key-down fields.
    let key_down = !event.is_null() && unsafe { event.cast::<u32>().read_unaligned() } == layout.tag;
    if key_down {
@@ -156,15 +166,14 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
       } else {
          (control == 1, platform != 0)
       };
-      let bare = !ctrl && alt == 0 && shift == 0 && !extra_modifier;
+      let no_others = alt == 0 && shift == 0 && !extra_modifier;
+      let bare = !ctrl && no_others;
       // SAFETY: the key string owns len live bytes until the event is dropped.
       let enter =
          len == 5 && !ptr.is_null() && unsafe { std::slice::from_raw_parts(ptr, len) } == b"enter";
       // SAFETY: as above.
       copy = ctrl
-         && alt == 0
-         && shift == 0
-         && !extra_modifier
+         && no_others
          && len == 1
          && !ptr.is_null()
          && unsafe { ptr.read() } == b'c';
@@ -200,7 +209,7 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
       }
       // SAFETY: the dispatcher's live window.
       if enter
-         && (bare || (ctrl && alt == 0 && shift == 0 && !extra_modifier))
+         && no_others
          && unsafe { crate::ctrl_enter::swaps(window) }
       {
          let (at, value) = match (bare, cfg!(target_os = "macos")) {
@@ -233,16 +242,31 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
    let mut result = unsafe { original(window, event, app) };
    #[cfg(all(x86_desktop, windows))]
    drop(pointer);
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   if let crate::elements::lens::Input::PutBack(at) = lens {
+      // SAFETY: the dispatcher's window stays live until it returns.
+      unsafe { crate::elements::lens::put_back(window, at) };
+   }
    // SAFETY: this dispatcher's app stays live until it returns.
    if copy && !result.1 && unsafe { crate::selectable::copy(app) } {
       result.1 = true;
    }
+   // SAFETY: this dispatcher's window and app stay live until it returns.
+   unsafe { press_after(window, app) };
+   result
+}
+
+/// Presses the keys queued for when the dispatcher is done.
+///
+/// # Safety
+///
+/// `window` and `app` must be the running dispatcher's.
+unsafe fn press_after(window: *mut c_void, app: *mut c_void) {
    let after = mem::take(&mut *AFTER.lock().unwrap_or_else(PoisonError::into_inner));
    for key in after {
-      // SAFETY: this dispatcher's window and app stay live until it returns.
+      // SAFETY: the caller's contract.
       unsafe { press(window, app, key) };
    }
-   result
 }
 
 /// The text of the key-down's `Option<String>` at `field`, borrowed for the

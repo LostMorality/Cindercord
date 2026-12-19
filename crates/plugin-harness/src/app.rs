@@ -21,6 +21,7 @@ use phoenix_runtime::{
    DmSectionEvent,
    Gesture,
    HeldKeys,
+   ImageLens,
    Look,
    MenuTarget,
    MountSlot,
@@ -372,6 +373,13 @@ pub enum Change {
    Joined { server: u64, ago: Duration },
    /// Channel `channel` appears, marked age-restricted.
    AgeRestricted { channel: u64 },
+   /// The flags of `message` in `channel` change, told as an update with nothing
+   /// else in it.
+   Flagged {
+      message: u64,
+      channel: u64,
+      flags:   u64,
+   },
    /// `user` starts typing in `channel`.
    Typing { user: u64, channel: u64 },
    /// The account blocks `user`.
@@ -480,6 +488,13 @@ fn dm_channel_json(channel: u64, recipient: u64) -> serde_json::Result<String> {
 }
 
 #[derive(Serialize)]
+struct FlagsUpdate {
+   id:         String,
+   channel_id: String,
+   flags:      u64,
+}
+
+#[derive(Serialize)]
 struct TypingStart {
    #[serde(rename = "user_id")]
    user:    String,
@@ -582,6 +597,18 @@ impl Change {
                id: channel.to_string(),
             }),
          ),
+         Self::Flagged {
+            message,
+            channel,
+            flags,
+         } => {
+            let update = FlagsUpdate {
+               id:         message.to_string(),
+               channel_id: channel.to_string(),
+               flags,
+            };
+            ("MESSAGE_UPDATE", serde_json::to_string(&update))
+         },
          Self::Typing { user, channel } => {
             let typing = TypingStart {
                user:    user.to_string(),
@@ -696,6 +723,8 @@ pub enum Read {
    Profile { user: u64 },
    /// The badges `user` has and could earn.
    Badges { user: u64 },
+   /// The newest messages of `channel`.
+   Messages { channel: u64 },
 }
 
 /// A banner a plugin showed.
@@ -782,7 +811,24 @@ struct Mentioned {
 
 #[derive(Deserialize)]
 struct ReceivedEmbed {
-   title: Option<String>,
+   title:     Option<String>,
+   url:       Option<String>,
+   video:     Option<ReceivedMedia>,
+   image:     Option<ReceivedMedia>,
+   thumbnail: Option<ReceivedMedia>,
+}
+
+/// A preview in a message.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Preview {
+   pub link:  String,
+   pub video: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReceivedMedia {
+   url:       String,
+   proxy_url: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -817,6 +863,39 @@ impl Received {
          .embeds
          .iter()
          .map(|embed| embed.title.as_deref().unwrap_or_default())
+         .collect()
+   }
+
+   /// The pictures in its previews.
+   #[must_use]
+   pub fn pictures(&self) -> Vec<&str> {
+      self
+         .embeds
+         .iter()
+         .flat_map(|embed| [&embed.image, &embed.thumbnail])
+         .flatten()
+         .map(|picture| picture.url.as_str())
+         .collect()
+   }
+
+   /// Where the client loads the first preview's picture.
+   #[must_use]
+   pub fn picture_proxy(&self) -> Option<&str> {
+      self.embeds.first()?.image.as_ref()?.proxy_url.as_deref()
+   }
+
+   /// What each of its previews leads to and plays.
+   #[must_use]
+   pub fn previews(&self) -> Vec<Preview> {
+      self
+         .embeds
+         .iter()
+         .map(|embed| {
+            Preview {
+               link:  embed.url.clone().unwrap_or_default(),
+               video: embed.video.as_ref().map(|video| video.url.clone()),
+            }
+         })
          .collect()
    }
 
@@ -923,6 +1002,8 @@ pub struct Message {
    channel_id: String,
    author:     Author,
    timestamp:  &'static str,
+   #[serde(rename = "edited_timestamp", skip_serializing_if = "Option::is_none")]
+   edited:     Option<&'static str>,
    content:    String,
    #[serde(skip_serializing_if = "Option::is_none")]
    guild_id:   Option<String>,
@@ -948,6 +1029,7 @@ impl Message {
             frame:    None,
          },
          timestamp:  "2026-01-01T00:00:00.000000+00:00",
+         edited:     None,
          content:    String::new(),
          guild_id:   None,
          nonce:      None,
@@ -972,6 +1054,13 @@ impl Message {
    #[must_use]
    pub fn in_channel(mut self, channel: u64) -> Self {
       self.channel_id = channel.to_string();
+      self
+   }
+
+   /// Last edited at `time`, as Discord writes one.
+   #[must_use]
+   pub const fn edited(mut self, time: &'static str) -> Self {
+      self.edited = Some(time);
       self
    }
 
@@ -1308,6 +1397,9 @@ impl App {
          Read::Quests => "https://discord.com/api/v9/quests/@me".to_owned(),
          Read::Profile { user } => format!("https://discord.com/api/v9/users/{user}/profile"),
          Read::Badges { user } => format!("https://discord.com/api/v9/users/{user}/badges"),
+         Read::Messages { channel } => {
+            format!("https://discord.com/api/v9/channels/{channel}/messages?limit=50")
+         },
       };
       let sent = serde_json::to_vec(answer).expect("the answer is JSON");
       let got = match discord::watch_response("GET", &url) {
@@ -1399,7 +1491,35 @@ impl App {
    /// When `body` is not JSON.
    pub fn web(&self, url: &str, status: u16, body: &impl Serialize) {
       let body = serde_json::to_vec(body).expect("the answer is JSON");
-      RECORDER.web(url, status, body);
+      RECORDER.web(url, status, body, None);
+   }
+
+   /// The URLs the plugin asked of sites other than Discord, oldest first.
+   #[must_use]
+   pub fn fetched(&self) -> Vec<String> {
+      RECORDER.fetched()
+   }
+
+   /// Switch accounts during the next web request, before its answer reaches
+   /// the plugin.
+   pub fn switch_on_fetch(&self, user: u64) {
+      RECORDER.switch_on_fetch(user);
+   }
+
+   /// The front user and whether another client is signed in at the same time.
+   pub fn accounts(&self, front: u64, parallel: bool) {
+      RECORDER.accounts(front, parallel);
+   }
+
+   /// Has the web page at `url` answer with `html` from here on.
+   pub fn page_at(&self, url: &str, html: &str) {
+      RECORDER.web(url, 200, html.as_bytes().to_vec(), None);
+   }
+
+   /// Answers a web request with a redirect, leaving its next hop to the
+   /// runtime.
+   pub fn redirect(&self, url: &str, location: &str) {
+      RECORDER.web(url, 302, Vec::new(), Some(location));
    }
 
    /// Runs the plugin's slash command `name` with `typed` after it, and
@@ -1486,6 +1606,21 @@ impl App {
       RECORDER.hold(HeldKeys::default());
       self.session.wait().expect("the plugin settles");
       taken
+   }
+
+   /// The lens plugins put over the media viewer's picture, as the next press
+   /// starts it.
+   #[must_use]
+   pub fn lens(&self) -> Option<ImageLens> {
+      RECORDER.lens().map(|(_, lens)| lens)
+   }
+
+   /// Ends a press on the media viewer's picture whose wheel left the lens at
+   /// `zoom` and `size`, once what the plugin started from it has settled.
+   pub fn lens_used(&self, zoom: f64, size: f64) {
+      let (id, _) = RECORDER.lens().expect("a lens is over the picture");
+      phoenix_runtime::wasm_lens_changed(id, zoom, size);
+      self.session.wait().expect("the plugin settles");
    }
 
    /// Has the user take option `option` of the next picker the plugin

@@ -491,10 +491,14 @@ fn parse_args(args: &str) -> Result<Value, SurfaceError> {
 fn chosen_of(control: &Control) -> Option<Chosen> {
    match control {
       Control::Switch(on) => Some(Chosen::Switch(*on)),
-      Control::Text(text) | Control::Secret(text) => Some(Chosen::Text(text.clone())),
+      Control::Text(text) | Control::Secret(text) | Control::Color(text) => {
+         Some(Chosen::Text(text.clone()))
+      },
       Control::Select { chosen, .. } => Some(Chosen::Text(chosen.clone())),
       Control::Multi { chosen, .. } => Some(Chosen::List(chosen.clone())),
-      Control::Number(number) => Some(Chosen::Number(*number)),
+      Control::Number(number) | Control::Slider { value: number, .. } => {
+         Some(Chosen::Number(*number))
+      },
       Control::Shortcut { keys, .. } => Some(Chosen::Text(keys.clone())),
       Control::Button | Control::Notice { .. } => None,
    }
@@ -510,6 +514,8 @@ fn coerce(control: &Control, value: &Value) -> Option<Chosen> {
    match control {
       Control::Switch(_) => value.as_bool().map(Chosen::Switch),
       Control::Number(_) => value.as_f64().filter(|n| n.is_finite()).map(Chosen::Number),
+      Control::Slider { .. } => control.accept(Chosen::Number(value.as_f64()?)),
+      Control::Color(_) => control.accept(Chosen::Text(value.as_str()?.to_owned())),
       Control::Text(_) | Control::Secret(_) => {
          value.as_str().map(|text| Chosen::Text(text.to_owned()))
       },

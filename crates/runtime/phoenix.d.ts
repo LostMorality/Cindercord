@@ -1003,7 +1003,26 @@ declare namespace Phoenix {
         default?: readonly string[];
         onChange?(value: string[]): void;
       })
-    | (SpecBase & { type: "number"; default?: number; onChange?(value: number): void })
+    | (SpecBase & {
+        type: "number";
+        min?: never;
+        max?: never;
+        step?: never;
+        default?: number;
+        onChange?(value: number): void;
+      })
+    /// Clamped to min..max. Only the slider snaps to step (default 1/100 of the range).
+    /// Assigning a value from the plugin skips onChange.
+    | (SpecBase & {
+        type: "slider" | "number";
+        min: number;
+        max: number;
+        step?: number;
+        default?: number;
+        onChange?(value: number): void;
+      })
+    /// Six hex digits with a leading #. Assignments skip onChange.
+    | (SpecBase & { type: "color"; default: string; onChange?(value: string): void })
     | (SpecBase & { type: "button"; onPress(): void })
     /// Read-only text in the plugin's settings. A danger notice is visually emphasized on desktop
     /// and mobile.
@@ -1016,15 +1035,15 @@ declare namespace Phoenix {
       ? V
       : S extends { type: "multiselect"; options: readonly { value: infer V }[] }
       ? V[]
-      : S extends { type: "text" | "secret" }
+      : S extends { type: "text" | "secret" | "color" }
       ? string
-      : S extends { type: "number" }
+      : S extends { type: "number" | "slider" }
         ? number
         : never;
 
   /// Every value can be assigned too: the plugin's own choice is saved and redrawn like the
-  /// user's, without running `onChange`. `undefined` or `null` puts the default back; a value the
-  /// setting cannot hold (an option a select lacks, a number that is not finite) is ignored.
+  /// user's, without running `onChange`. `undefined` or `null` puts the default back. A slider or
+  /// color throws on a value it cannot hold; any other setting ignores one.
   type SettingValues<S> = {
     -readonly [K in keyof S as S[K] extends { type: "button" | "notice" } ? never : K]: SettingValue<S[K]>;
   };
@@ -1082,7 +1101,9 @@ declare namespace Phoenix {
     /// `READY` marks it. By then `phoenix.discord` requests go out as the new account. Desktop only.
     onAccountSwitch(handler: (userId: string) => void): void;
     /// Reaches any host with `http`, and throws without it.
-    fetch(url: string, init?: FetchInit): Promise<FetchResponse>;
+    /// redirectHosts limits redirects to these exact HTTPS hosts on port 443. [] refuses all.
+    /// Supplying this option on iOS rejects the request before sending.
+    fetch(url: string, init?: FetchInit & { redirectHosts?: string[] }): Promise<FetchResponse>;
     /// Resolves after `ms` milliseconds, at most an hour. QuickJS has no `setTimeout`.
     sleep(ms: number): Promise<void>;
     /// Discord's API through the app's own HTTP client, with the app's session headers. Paths are
@@ -1894,21 +1915,6 @@ declare namespace Phoenix {
     height?: number;
   }
 
-  interface MediaLensOptions {
-    /// 2 by default, at least 1.
-    zoom?: number;
-    /// The lens's width and height in pixels, 100 by default.
-    size?: number;
-    square?: boolean;
-    nearestNeighbour?: boolean;
-    /// Scrolling down zooms in. True by default.
-    invertScroll?: boolean;
-    /// 0.5 by default.
-    zoomSpeed?: number;
-    /// Keeps a scrolled zoom for the next picture. True by default.
-    saveZoom?: boolean;
-  }
-
   /// Plugin UI next to Phoenix's own. Plugin callbacks run off the UI threads, so drawn results
   /// land a moment after the screen they belong to. Everything goes away when the plugin is
   /// turned off.
@@ -1923,8 +1929,6 @@ declare namespace Phoenix {
     /// Opens Discord's media viewer on `items` at `index` (0 by default). Every url must be an
     /// image the plugin may load. False when it did not open. Desktop Phoenix only.
     openMediaViewer(options: { items: MediaViewerItem[]; index?: number }): boolean;
-    /// The media viewer's magnifier while held; the newest wins. Desktop Phoenix only.
-    setMediaLens(options: MediaLensOptions): ButtonRemover;
     /// In the message box, left of the emoji button. On Desktop Phoenix too when `icon` is SVG
     /// source, drawn in the bar's icon color, or in `tint` while it is set; a `res://` icon shows
     /// `label` instead.

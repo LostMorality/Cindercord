@@ -32,6 +32,7 @@ use phoenix_runtime::{
    HeldKeys,
    Here,
    Holding,
+   ImageLens,
    Look,
    LookError,
    MenuTarget,
@@ -113,11 +114,17 @@ struct State {
    /// The parts of Discord the plugins keep hidden, by the host's id.
    hidden:   Vec<(u64, String)>,
    /// What sites other than Discord answer, by the start of the URL.
-   web:      Vec<(String, u16, Vec<u8>)>,
+   web:      Vec<(String, Response)>,
+   front:    u64,
+   switch:   Option<u64>,
+   parallel: bool,
+   /// The URLs the plugins asked of them, oldest first.
+   fetched:  Vec<String>,
    /// The panel drawn above the account's own, when one is.
    panel:    Option<PanelSpec>,
    /// The custom Home DM list layout when a plugin holds it.
    dm_list:  Option<(u64, DmListLayoutSpec)>,
+   lens:     Option<(u64, ImageLens)>,
    /// The page the plugins last opened, as last drawn.
    page:     Option<(u64, PageSpec)>,
    /// The options the user takes in the pickers still to come.
@@ -245,8 +252,13 @@ impl Recorder {
             tweaks:   Vec::new(),
             hidden:   Vec::new(),
             web:      Vec::new(),
+            front:    ACCOUNT,
+            switch:   None,
+            parallel: false,
+            fetched:  Vec::new(),
             panel:    None,
             dm_list:  None,
+            lens:     None,
             page:     None,
             picks:    VecDeque::new(),
             buttons:  Vec::new(),
@@ -318,12 +330,39 @@ impl Recorder {
       self.with(|state| state.panel.clone())
    }
 
+   pub fn lens(&self) -> Option<(u64, ImageLens)> {
+      self.with(|state| state.lens)
+   }
+
    pub fn dm_list(&self) -> Option<DmListLayoutSpec> {
       self.with(|state| state.dm_list.as_ref().map(|(_, layout)| layout.clone()))
    }
 
-   pub fn web(&self, url: &str, status: u16, body: Vec<u8>) {
-      self.with(|state| state.web.push((url.to_owned(), status, body)));
+   pub fn web(&self, url: &str, status: u16, body: Vec<u8>, location: Option<&str>) {
+      let reply = Response {
+         status: i32::from(status),
+         headers: location
+            .into_iter()
+            .map(|next| ("Location".to_owned(), next.to_owned()))
+            .collect(),
+         body,
+      };
+      self.with(|state| state.web.push((url.to_owned(), reply)));
+   }
+
+   pub fn switch_on_fetch(&self, user: u64) {
+      self.with(|state| state.switch = Some(user));
+   }
+
+   pub fn accounts(&self, front: u64, parallel: bool) {
+      self.with(|state| {
+         state.front = front;
+         state.parallel = parallel;
+      });
+   }
+
+   pub fn fetched(&self) -> Vec<String> {
+      self.with(|state| state.fetched.clone())
    }
 
    pub fn tweaks(&self) -> Vec<Tweak> {
@@ -416,24 +455,29 @@ impl Recorder {
 impl Platform for Recorder {
    fn send(&self, request: &Request) -> Result<Response, FetchError> {
       record(format!("http {} {}", request.method, request.url));
-      let answer = self.with(|state| {
+      self.with(|state| {
+         state.fetched.push(request.url.clone());
+         if let Some(user) = state.switch.take() {
+            state.front = user;
+         }
          state
             .web
             .iter()
             .rev()
             .find(|(url, ..)| request.url.starts_with(url))
-            .map(|(_, status, body)| (*status, body.clone()))
-      });
-      let (status, body) = answer.ok_or_else(|| {
-         FetchError::Platform {
-            url:     request.url.clone(),
-            message: "the scenario has no answer".to_owned(),
-         }
-      })?;
-      Ok(Response {
-         status: i32::from(status),
-         headers: Vec::new(),
-         body,
+            .map(|(_, reply)| {
+               Response {
+                  status:  reply.status,
+                  headers: reply.headers.clone(),
+                  body:    reply.body.clone(),
+               }
+            })
+            .ok_or_else(|| {
+               FetchError::Platform {
+                  url:     request.url.clone(),
+                  message: "the scenario has no answer".to_owned(),
+               }
+            })
       })
    }
 
@@ -525,7 +569,11 @@ impl Platform for Recorder {
    }
 
    fn front_account(&self) -> FrontAccount {
-      FrontAccount::User(ACCOUNT)
+      self.with(|state| FrontAccount::User(state.front))
+   }
+
+   fn only_account(&self, user: u64) -> bool {
+      self.with(|state| !state.parallel && state.front == user)
    }
 
    fn init(&self, _ctx: &Ctx<'_>) -> rquickjs::Result<()> {
@@ -823,6 +871,21 @@ impl Platform for Recorder {
    fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
       record(format!("double_taps {on:?}"));
       self.set("double taps".to_owned(), on);
+      Ok(())
+   }
+
+   fn image_lens(&self, lens: Option<(u64, ImageLens)>) -> Result<(), UiRefusal> {
+      if let Some((_, lens)) = lens {
+         self.asked(format!("image_lens {lens:?}"), |host| {
+            match host {
+               Host::Windows => Ok(()),
+               Host::Linux if !lens.nearest => Ok(()),
+               _ => Err(UiRefusal::NotOnThisPlatform),
+            }
+         })?;
+      }
+      self.set("image lens".to_owned(), lens.is_some());
+      self.with(|state| state.lens = lens);
       Ok(())
    }
 

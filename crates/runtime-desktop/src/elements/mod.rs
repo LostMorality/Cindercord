@@ -83,8 +83,12 @@ macro_rules! hook {
 }
 
 mod layout;
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+pub mod lens;
 mod paint;
 mod path;
+#[cfg(all(windows, x86_desktop))]
+pub mod sharp;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod win64;
 
@@ -301,6 +305,16 @@ pub fn recorded() -> Recorded {
    }
 }
 
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+fn lensing() -> bool {
+   lens::wanted() && supported()
+}
+
+#[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
+const fn lensing() -> bool {
+   false
+}
+
 /// Whether the debug shell records or paints containers, which needs the
 /// layout hook.
 fn inspecting() -> bool {
@@ -407,6 +421,12 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          if found.paints.clips.is_none() {
             log::warn!("server row: no window content masks, its markers stay upright");
          }
+         #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+         {
+            lens::install(image, ix);
+            #[cfg(windows)]
+            sharp::install(image, ix);
+         }
          let _ = FOUND.set(found);
       },
       Err(err) => off(err),
@@ -433,8 +453,12 @@ impl Found {
 fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
    let ending = |target| sheet.is_some_and(|sheet| sheet.index.any_ending_in(target));
    let [glyph, picture, svg, quad] = &paint::HOOKS;
+   let lens = lensing();
    [
-      (&layout::DIV, sheet.is_some_and(lays_out) || inspecting() || padding()),
+      (
+         &layout::DIV,
+         sheet.is_some_and(lays_out) || inspecting() || lens || padding(),
+      ),
       // The request also reads the rem size, which painted `px` follow.
       (
          &layout::NODE,
@@ -443,10 +467,10 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
       ),
       (&layout::SVG, ending(Target::Svg)),
       (glyph, ending(Target::Text)),
-      (picture, ending(Target::Image)),
+      (picture, ending(Target::Image) || lens),
       (svg, ending(Target::Icon)),
       // The server row turns its markers there.
-      (quad, ending(Target::Box) || padding()),
+      (quad, ending(Target::Box) || lens || padding()),
    ]
 }
 
@@ -637,6 +661,7 @@ struct Flushed {
    generation: u64,
    /// Whether the hooks went in for the debug shell.
    recording:  bool,
+   lensing:    bool,
    /// Whether they went in for the body's padding.
    padding:    bool,
 }
@@ -679,15 +704,17 @@ impl Flushed {
          _ => false,
       };
       let recording = inspecting();
+      let lensing = lensing();
+      let lens_changed = std::mem::replace(&mut self.lensing, lensing) != lensing;
       let padding = padding();
       let padded = std::mem::replace(&mut self.padding, padding) != padding;
       let lit = LIT_CHANGED.swap(false, Ordering::AcqRel) || padded;
       if same {
-         if recording != self.recording || padded {
+         if recording != self.recording || lens_changed || padded {
             self.recording = recording;
             sync(sheet(|_| true).as_deref().map(Deref::deref));
          }
-         return fonts || lit;
+         return fonts || lit || lens_changed;
       }
       self.recording = recording;
       self.generation += 1;
