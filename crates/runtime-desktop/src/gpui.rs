@@ -33,6 +33,7 @@ use phoenix_runtime::{
       self,
       LICENSES,
    },
+   plugin_list::matches_query,
    update::{
       self,
       Listed,
@@ -3410,19 +3411,6 @@ impl CatalogGroup {
    }
 }
 
-/// Whether every word of `query` is in `name` or `description`, ignoring case
-/// and the dashes in plugin names, so "message logger" and "messagelogger"
-/// both find `message-logger`.
-fn matches_query(name: &str, description: Option<&str>, query: &str) -> bool {
-   let fold = |text: &str| text.to_lowercase().replace(['-', '_'], " ");
-   let name = fold(name);
-   let compact = name.replace(' ', "");
-   let text = format!("{name} {}", description.map_or_else(String::new, fold));
-   fold(query)
-      .split_whitespace()
-      .all(|word| text.contains(word) || compact.contains(word))
-}
-
 // The Equicord tab draws with the same toolbar, grid and card frame as the
 // Plugins tab, under the names it was written against.
 
@@ -3520,8 +3508,6 @@ fn repo_row(b: &Builder) -> RawDiv {
 mod tests {
    use std::collections::{BTreeMap, BTreeSet};
 
-   use super::matches_query;
-
    #[test]
    fn staged_update_covers_only_the_same_release_and_plugin_contents() {
       let mut update = phoenix_runtime::update::Update {
@@ -3550,21 +3536,5 @@ mod tests {
       assert!(installed.ready_for(&update));
       update.loader = Some("2".to_owned());
       assert!(!installed.ready_for(&update));
-   }
-
-   #[test]
-   fn search_ignores_dashes_and_word_order() {
-      let desc = Some("Keeps deleted messages and edit history");
-      for query in [
-         "message logger",
-         "messagelogger",
-         "Message-Logger",
-         "logger",
-         "edit deleted",
-         "messagelogger history",
-      ] {
-         assert!(matches_query("message-logger", desc, query), "{query}");
-      }
-      assert!(!matches_query("message-logger", desc, "typing"));
    }
 }
