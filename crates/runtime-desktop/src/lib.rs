@@ -170,6 +170,7 @@ mod no_permission_lockout;
 mod no_quests_on_startup;
 mod normalize_message_links;
 mod plain_typing_dots;
+mod remove_activity_section;
 mod show_poll_vote_counts;
 mod skip_blocked_profile_prompt;
 mod spotify_premium;
@@ -1442,13 +1443,13 @@ impl Platform for Desktop {
          Tweak::NoAdoptTagPrompt => Hold::Patch(Patch::NoAdoptTagPrompt),
          Tweak::NoQuestsOnStartup => Hold::Patch(Patch::NoQuestsOnStartup),
          Tweak::PlainTypingDots => Hold::Patch(Patch::PlainTypingDots),
+         Tweak::RemoveActivitySection => Hold::Patch(Patch::RemoveActivitySection),
          Tweak::NoSettingsAnimation => Hold::Patch(Patch::NoSettingsAnimation),
          Tweak::ShowAllBadges => Hold::Patch(Patch::ShowAllBadges),
          // Not located in any build yet: answered without a patch module.
          Tweak::FixCodeblockGap
          | Tweak::HideSimplifiedPermissions
          | Tweak::NoMirroredCamera
-         | Tweak::RemoveActivitySection
          | Tweak::HideMutedVoiceIndicator
          | Tweak::RemoveChannelSuggestions
          | Tweak::RestoreFileDownloadButton

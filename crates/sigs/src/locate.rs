@@ -201,6 +201,8 @@ pub mod no_quests_on_startup;
 #[cfg(desktop_locators)]
 pub mod plain_typing_dots;
 #[cfg(desktop_locators)]
+pub mod remove_activity_section;
+#[cfg(desktop_locators)]
 pub mod menu_quick_reactions;
 #[cfg(desktop_locators)]
 pub mod profile;
@@ -2605,6 +2607,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "typing styles",
       families: DESKTOP,
       run:      plain_typing_dots::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "member list activity section",
+      families: DESKTOP,
+      run:      remove_activity_section::probe,
    },
    #[cfg(desktop_locators)]
    Locator {
