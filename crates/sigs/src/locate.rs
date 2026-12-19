@@ -175,6 +175,8 @@ pub mod show_poll_vote_counts;
 #[cfg(desktop_locators)]
 pub mod advanced_permissions;
 #[cfg(desktop_locators)]
+pub mod hide_simplified_permissions;
+#[cfg(desktop_locators)]
 pub mod no_permission_lockout;
 #[cfg(desktop_locators)]
 pub mod no_onboarding_requirements;
@@ -2529,6 +2531,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "advanced permissions",
       families: DESKTOP,
       run:      advanced_permissions::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "simplified permissions card",
+      families: DESKTOP,
+      run:      hide_simplified_permissions::probe,
    },
    #[cfg(desktop_locators)]
    Locator {
