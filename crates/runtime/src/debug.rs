@@ -142,7 +142,8 @@ pub fn summary() -> String {
    summary_of(&crate::plugins())
 }
 
-/// The summary for `plugins`, all of them, as [`crate::plugins`] lists them.
+/// The summary for `plugins`, all of them, as [`crate::plugins`] lists them,
+/// laid out as Equicord's `/equicord-debug` lays out its own.
 fn summary_of(plugins: &[crate::PluginInfo]) -> String {
    let about = crate::platform().map_or_default(crate::Platform::about);
    let detail = |key: &str| {
@@ -151,69 +152,175 @@ fn summary_of(plugins: &[crate::PluginInfo]) -> String {
          .find(|(name, _)| *name == key)
          .map(|(_, value)| value.as_str())
    };
-   let on = plugins.iter().filter(|plugin| plugin.state.is_on()).count();
-   let own = plugins
-      .iter()
-      .filter(|plugin| plugin.installed && plugin.state.is_on())
-      .count();
+   let stamp = crate::update::STAMP;
+   let built = built_on(stamp);
+
+   let mut version = format!("v{}", env!("CARGO_PKG_VERSION"));
+   if let Some(hash) = commit(stamp) {
+      let _ = write!(
+         version,
+         " \u{2022} [{hash}](<{}/commit/{hash}>)",
+         crate::update::SITE
+      );
+   }
+   if let Some(day) = built {
+      let _ = write!(version, " - {}", day.label());
+   }
+   let mut info = vec![
+      ("Cindercord", version),
+      (
+         "Client",
+         format!(
+            "Discord Phoenix v{}",
+            detail("Discord").unwrap_or("unknown")
+         ),
+      ),
+   ];
+   if let Some(system) = detail("System") {
+      info.push(("Platform", platform_name(system)));
+   }
+
    let failed = plugins
       .iter()
       .filter_map(|plugin| plugin.state.error().map(|_| plugin.name.as_str()))
       .collect::<Vec<_>>();
-   let notable = plugins
+   let mut notable = NOTABLE
       .iter()
-      .filter(|plugin| plugin.state.is_on())
-      .filter(|plugin| {
-         NOTABLE
+      .filter(|name| {
+         plugins
             .iter()
-            .any(|name| name.eq_ignore_ascii_case(&plugin.name))
+            .any(|plugin| plugin.state.is_on() && same_plugin(&plugin.name, name))
       })
-      .map(|plugin| plugin.name.as_str())
+      .copied()
       .collect::<Vec<_>>();
+   notable.sort_unstable();
+   let patches = detail("Patches").filter(|patches| !patches.starts_with("all "));
+   let outdated = built.is_some_and(|day| today().is_some_and(|today| today > day.number + 14));
 
-   let mut text = format!("**Cindercord** {}", crate::update::STAMP);
-   if let Some(hash) = commit(crate::update::STAMP) {
-      let _ = write!(
-         text,
-         " ([`{hash}`](<{}/commit/{hash}>))",
-         crate::update::SITE
-      );
+   let mut warnings = Vec::new();
+   if commit(stamp).is_none() {
+      warnings.push("Cindercord DevBuild".to_owned());
    }
-   let _ = write!(
-      text,
-      "\n**Client:** Discord Phoenix {}",
-      detail("Discord").unwrap_or("unknown")
-   );
-   if let Some(system) = detail("System") {
-      let _ = write!(text, "\n**Platform:** {system}");
+   if crate::safe_mode() {
+      warnings.push("Safe Mode (plugins are off this start)".to_owned());
    }
-   let _ = write!(text, "\n**Plugins:** {on} on of {}", plugins.len());
-   if own > 0 {
-      let _ = write!(text, ", {own} added by you");
-   }
-   if let Some(patches) = detail("Patches") {
-      let _ = write!(text, "\n**Patches:** {patches}");
+   if let Some(patches) = patches {
+      warnings.push(format!("Patches: {patches}"));
    }
    if !failed.is_empty() {
-      let _ = write!(
-         text,
-         "\n\u{26a0}\u{fe0f} **Failed to load:** {}",
-         failed.join(", ")
-      );
+      warnings.push(format!("Failed Plugins: {}", failed.join(", ")));
+   }
+   if outdated {
+      warnings.push(">2 Weeks Outdated".to_owned());
    }
    if !notable.is_empty() {
-      let _ = write!(
-         text,
-         "\n\u{26a0}\u{fe0f} **Plugins worth mentioning:** {}",
+      warnings.push(format!(
+         "Potentially Problematic Plugins: {}\n-# Note: These plugins might not be the cause of \
+          your problem. They are simply plugins that cause common issues.",
          notable.join(", ")
-      );
+      ));
    }
-   let problems = crate::console::problems();
-   if problems > 0 {
-      let _ = write!(text, "\n**Errors logged:** {problems}");
+
+   let mut text = format!(
+      ">>> {}",
+      info
+         .iter()
+         .map(|(key, value)| format!("**{key}**: {value}"))
+         .collect::<Vec<_>>()
+         .join("\n")
+   );
+   for warning in warnings {
+      let _ = write!(text, "\n\u{26a0}\u{fe0f} {warning}");
    }
-   text.push_str("\n-# Cindercord runs on Discord Phoenix. Use /debug to send the full log.");
    text
+}
+
+/// Whether plugin `name` is `wanted`, an Equicord plugin name, as either
+/// Equicord's port (`eq-NoRPC`) or a Cindercord plugin (`no-rpc`).
+fn same_plugin(name: &str, wanted: &str) -> bool {
+   let name = name.strip_prefix("eq-").unwrap_or(name);
+   name
+      .chars()
+      .filter(|&c| c != '-')
+      .map(|c| c.to_ascii_lowercase())
+      .eq(wanted.chars().map(|c| c.to_ascii_lowercase()))
+}
+
+/// `Windows 10.0.26300 (x86_64)` as Equicord names it, `Windows 11`; any
+/// other system as it is.
+fn platform_name(system: &str) -> String {
+   let build = system
+      .strip_prefix("Windows ")
+      .and_then(|rest| rest.split([' ', '.']).nth(2))
+      .and_then(|build| build.parse::<u32>().ok());
+   match build {
+      Some(22000..) => "Windows 11".to_owned(),
+      Some(10240..) => "Windows 10".to_owned(),
+      Some(9200..) => "Windows 8.1".to_owned(),
+      Some(7600..) => "Windows 7".to_owned(),
+      _ => system.to_owned(),
+   }
+}
+
+/// The day a stamp like `20261122-146126e` was built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Built {
+   year:   i64,
+   month:  u32,
+   day:    u32,
+   /// Days since 1970-01-01.
+   number: i64,
+}
+
+impl Built {
+   /// `Nov 22, 2026`, as Equicord's medium US date.
+   fn label(self) -> String {
+      const MONTHS: [&str; 12] = [
+         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+      ];
+      let month = MONTHS[usize::try_from(self.month - 1).unwrap_or_default()];
+      format!("{month} {}, {}", self.day, self.year)
+   }
+}
+
+fn built_on(stamp: &str) -> Option<Built> {
+   let date = stamp
+      .get(..8)
+      .filter(|date| date.bytes().all(|byte| byte.is_ascii_digit()))?;
+   let year = date[..4].parse::<i64>().ok()?;
+   let month = date[4..6]
+      .parse::<u32>()
+      .ok()
+      .filter(|month| (1..=12).contains(month))?;
+   let day = date[6..]
+      .parse::<u32>()
+      .ok()
+      .filter(|day| (1..=31).contains(day))?;
+   Some(Built {
+      year,
+      month,
+      day,
+      number: days_from_civil(year, month, day),
+   })
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+   let year = if month <= 2 { year - 1 } else { year };
+   let era = year.div_euclid(400);
+   let year_of_era = year - era * 400;
+   let month = i64::from(month);
+   let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+   let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+   era * 146_097 + day_of_era - 719_468
+}
+
+/// Days since 1970-01-01, UTC, now.
+fn today() -> Option<i64> {
+   let since = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .ok()?;
+   i64::try_from(since.as_secs() / 86_400).ok()
 }
 
 /// The commit hash in a stamp like `20261122-146126e`, none for a build whose
@@ -284,6 +391,25 @@ mod tests {
       assert_eq!(commit("20261122-146126e"), Some("146126e"));
       assert_eq!(commit("20261122-146126e-dirty"), None);
       assert_eq!(commit("unknown"), None);
+   }
+
+   #[test]
+   fn reads_build_days() {
+      let day = built_on("20261219-066a886").unwrap();
+      assert_eq!(day.label(), "Dec 19, 2026");
+      assert_eq!(days_from_civil(1970, 1, 1), 0);
+      assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+      assert_eq!(built_on("unknown"), None);
+   }
+
+   #[test]
+   fn names_like_equicord() {
+      assert_eq!(platform_name("Windows 10.0.26300 (x86_64)"), "Windows 11");
+      assert_eq!(platform_name("Windows 10.0.19045 (x86_64)"), "Windows 10");
+      assert_eq!(platform_name("macOS 15.1"), "macOS 15.1");
+      assert!(same_plugin("eq-NoRPC", "NoRPC"));
+      assert!(same_plugin("no-rpc", "NoRPC"));
+      assert!(!same_plugin("custom-rpc", "NoRPC"));
    }
 
    #[test]
