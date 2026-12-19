@@ -209,6 +209,8 @@ pub mod remove_activity_section;
 #[cfg(desktop_locators)]
 pub mod remove_channel_suggestions;
 #[cfg(desktop_locators)]
+pub mod fix_codeblock_gap;
+#[cfg(desktop_locators)]
 pub mod menu_quick_reactions;
 #[cfg(desktop_locators)]
 pub mod profile;
@@ -2643,6 +2645,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "channel list suggested section",
       families: DESKTOP,
       run:      remove_channel_suggestions::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "code block gap",
+      families: DESKTOP,
+      run:      fix_codeblock_gap::probe,
    },
    #[cfg(desktop_locators)]
    Locator {
