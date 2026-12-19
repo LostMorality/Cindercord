@@ -86,6 +86,23 @@ pub fn probe(ix: &Index<'_>) -> Found<String> {
 
 /// The patch that keeps a muted server's media state.
 pub fn muted_media_state(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
+   let guarded = guarded_selector(ix)?;
+   Ok(vec![CodePatch::at(ix, guarded.guard, &[CMP_RM8])?])
+}
+
+/// The media state selector with the guild mute test it opens with.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Guarded {
+   /// The selector's start.
+   pub selector:  usize,
+   /// The guild mute test, `fn(settings, guild) -> bool`.
+   pub mute_test: usize,
+   /// The `test al, al` after the mute test's call.
+   pub guard:     usize,
+}
+
+/// The one media state selector whose guild mute test guards its tail.
+pub(crate) fn guarded_selector(ix: &Index<'_>) -> Found<Guarded> {
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return Err("muted server badge has an x86-64 locator only".to_owned());
    }
@@ -106,16 +123,24 @@ pub fn muted_media_state(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
    let mut guards = Vec::new();
    for start in selectors {
       let func = ix.func(start)?;
-      guards.extend(guards_in(ix, &func.steps(), &normalizers, &mute_tests));
+      guards.extend(
+         guards_in(ix, &func.steps(), &normalizers, &mute_tests)
+            .into_iter()
+            .map(|(guard, mute_test)| Guarded {
+               selector: start,
+               mute_test,
+               guard,
+            }),
+      );
    }
    match guards.as_slice() {
-      [site] => Ok(vec![CodePatch::at(ix, *site, &[CMP_RM8])?]),
+      [guarded] => Ok(*guarded),
       [] => Err("no guild mute test guards the media state selector".to_owned()),
       many => {
          Err(format!(
             "{} guild mute tests guard a media state selector: {:x?}",
             many.len(),
-            many
+            many.iter().map(|guarded| guarded.guard).collect::<Vec<usize>>()
          ))
       },
    }
@@ -197,13 +222,14 @@ fn mute_tests(ix: &Index<'_>) -> Found<HashSet<usize>> {
 }
 
 /// The `test al, al` sites in `steps` that follow a call to a mute test and
-/// feed a `jne` into the tail ending in a normalizer call.
+/// feed a `jne` into the tail ending in a normalizer call, each with the mute
+/// test.
 fn guards_in(
    ix: &Index<'_>,
    steps: &[Step],
    normalizers: &HashSet<usize>,
    mute_tests: &HashSet<usize>,
-) -> Vec<usize> {
+) -> Vec<(usize, usize)> {
    let packs = steps
       .iter()
       .filter_map(|step| {
@@ -215,7 +241,10 @@ fn guards_in(
       .collect::<Vec<usize>>();
    let mut found = Vec::new();
    for (at, step) in steps.iter().enumerate() {
-      if !matches!(step.op, Op::Call(target) if mute_tests.contains(&target)) {
+      let Op::Call(mute_test) = step.op else {
+         continue;
+      };
+      if !mute_tests.contains(&mute_test) {
          continue;
       }
       let window = &steps[at + 1..steps.len().min(at + 1 + NEAR)];
@@ -241,7 +270,7 @@ fn guards_in(
          .iter()
          .any(|&pack| target > branch.at && target < pack && pack - target <= TAIL)
       {
-         found.push(check.at);
+         found.push((check.at, mute_test));
       }
    }
    found
