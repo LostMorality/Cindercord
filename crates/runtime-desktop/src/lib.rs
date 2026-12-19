@@ -164,6 +164,7 @@ mod show_all_badges;
 mod no_adopt_tag_prompt;
 mod no_default_hang_status;
 mod no_forward_nsfw_check;
+mod no_mirrored_camera;
 mod no_modal_animation;
 mod no_onboarding_requirements;
 mod no_permission_lockout;
@@ -1441,6 +1442,7 @@ impl Platform for Desktop {
          Tweak::NoDefaultHangStatus => Hold::Patch(Patch::NoDefaultHangStatus),
          Tweak::MutedServersActivityBadge => Hold::Patch(Patch::MutedServersActivityBadge),
          Tweak::NoModalAnimation => Hold::Patch(Patch::NoModalAnimation),
+         Tweak::NoMirroredCamera => Hold::Patch(Patch::NoMirroredCamera),
          Tweak::NoAdoptTagPrompt => Hold::Patch(Patch::NoAdoptTagPrompt),
          Tweak::NoQuestsOnStartup => Hold::Patch(Patch::NoQuestsOnStartup),
          Tweak::PlainTypingDots => Hold::Patch(Patch::PlainTypingDots),
@@ -1451,7 +1453,6 @@ impl Platform for Desktop {
          // Not located in any build yet: answered without a patch module.
          Tweak::FixCodeblockGap
          | Tweak::HideSimplifiedPermissions
-         | Tweak::NoMirroredCamera
          | Tweak::HideMutedVoiceIndicator
          | Tweak::RestoreFileDownloadButton
          | Tweak::ForceRoleIcon
