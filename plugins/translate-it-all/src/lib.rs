@@ -429,6 +429,10 @@ const PUNCTUATION: [(char, &str); 12] = [
 const GOOGLE_MAX_ENCODED: usize = 6000;
 const MAX_ENTRIES: usize = 200;
 const FAILED: &str = "Translation failed due to an error.";
+const GOOGLE_FAILED: &str =
+   "Google Translate failed. Try again later or turn on Yandex in the plugin settings.";
+const GOOGLE_BUSY: &str = "Google Translate is limiting your connection. Try again later or turn \
+                           on Yandex in the plugin settings.";
 
 #[derive(Clone)]
 struct Translation {
@@ -893,6 +897,19 @@ fn split_for_google(text: &str) -> Vec<String> {
    parts
 }
 
+/// Yandex is only worth suggesting when it is off and has the language.
+fn google_error(err: &str, target: &str) -> &'static str {
+   let limited = err.ends_with(" answered 429");
+   if switch("yandex", false) || !yandex_supports(target) {
+      return if limited {
+         "Google Translate is limiting your connection. Try again later."
+      } else {
+         "Google Translate failed. Try again later."
+      };
+   }
+   if limited { GOOGLE_BUSY } else { GOOGLE_FAILED }
+}
+
 async fn google(target: &str, text: &str) -> Translation {
    if text.is_empty() {
       return Translation {
@@ -932,11 +949,15 @@ async fn google(target: &str, text: &str) -> Translation {
                Level::Warn,
                &format!("Google Translate request failed: {err}"),
             );
-            return Translation::failed(FAILED);
+            return Translation::failed(google_error(&err, target));
          },
       };
       let Some(reply) = reply else {
-         return Translation::failed(FAILED);
+         write(
+            Level::Warn,
+            "Google Translate answered JSON in an unknown shape",
+         );
+         return Translation::failed(google_error("", target));
       };
       if src.is_empty() {
          src = reply.src.unwrap_or_default();
@@ -1351,7 +1372,7 @@ struct TranslateItAll;
 #[sunbird_sdk::plugin(
    grants: [gateway, http, surfaces],
    description: "Translate messages with Google or Yandex Translate, plus Toki Pona, Sitelen Pona and Shavian",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "Cindercord",
    tags: Hook,
 )]
