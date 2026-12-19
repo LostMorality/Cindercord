@@ -1438,6 +1438,16 @@ pub fn card_floor_color() -> Option<[f32; 4]> {
    Some(color_to_hsla(read_token(LOWEST_BACKGROUND)?, Some(1.0)))
 }
 
+/// The fill of a popout card's own surface while a theme shows, opaque.
+///
+/// The popout paints its card a step above the lowest background, so a panel
+/// under it in the lowest background reads as a hole in the card.
+#[must_use]
+pub fn popout_surface_color() -> Option<[f32; 4]> {
+   STATE.lock().unwrap_or_else(PoisonError::into_inner).active_spec.as_ref()?;
+   Some(color_to_hsla(read_token("background-surface-highest")?, Some(1.0)))
+}
+
 /// Snapshot of live theme status and key resolved tokens for `/themes/tokens`.
 #[must_use]
 pub fn debug_tokens(requested: Option<&[String]>) -> DebugTokens {
