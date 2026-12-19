@@ -157,7 +157,7 @@ impl Tweak {
          Self::CtrlEnterSend if arch != "x86_64" && os != "macos" => {
             Err(UiRefusal::NotOnThisPlatform)
          },
-         Self::NoHaptics => Err(UiRefusal::NotOnThisPlatform),
+         Self::NoHaptics | Self::NoMaskedUrlPaste => Err(UiRefusal::NotOnThisPlatform),
          Self::QuickReactions(count) if !(1..=Self::MAX_QUICK_REACTIONS).contains(&count) => {
             Err(UiRefusal::Failed)
          },
