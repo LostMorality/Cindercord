@@ -43,6 +43,7 @@ mod emoji;
 mod equicord_import;
 #[cfg(x86_desktop)]
 mod favorite_media;
+mod fix_codeblock_gap;
 mod fetch;
 mod floating_panels;
 mod floor_relative_time;
@@ -1460,10 +1461,10 @@ impl Platform for Desktop {
          Tweak::RemoveChannelSuggestions => Hold::Patch(Patch::RemoveChannelSuggestions),
          Tweak::NoSettingsAnimation => Hold::Patch(Patch::NoSettingsAnimation),
          Tweak::ShowAllBadges => Hold::Patch(Patch::ShowAllBadges),
+         Tweak::FixCodeblockGap => Hold::Patch(Patch::FixCodeblockGap),
          Tweak::HideSimplifiedPermissions => Hold::HiddenSimplePermissions,
          // Not located in any build yet: answered without a patch module.
-         Tweak::FixCodeblockGap
-         | Tweak::HideMutedVoiceIndicator
+         Tweak::HideMutedVoiceIndicator
          | Tweak::RestoreFileDownloadButton
          | Tweak::ForceRoleIcon
          | Tweak::SortFriendRequests
