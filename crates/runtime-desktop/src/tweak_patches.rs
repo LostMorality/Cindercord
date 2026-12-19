@@ -22,6 +22,7 @@ use crate::{
    normalize_message_links,
    plain_typing_dots,
    remove_activity_section,
+   remove_channel_suggestions,
    show_poll_vote_counts,
    settings_pages,
    show_all_badges,
@@ -49,6 +50,7 @@ pub enum Patch {
    NoQuestsOnStartup,
    PlainTypingDots,
    RemoveActivitySection,
+   RemoveChannelSuggestions,
    NoSettingsAnimation,
    ShowAllBadges,
    /// The count shown.
@@ -77,6 +79,7 @@ impl Patch {
          Self::NoQuestsOnStartup => "quests on startup",
          Self::PlainTypingDots => "typing styles",
          Self::RemoveActivitySection => "member list activity section",
+         Self::RemoveChannelSuggestions => "channel list suggested section",
          Self::NoSettingsAnimation => "settings animation",
          Self::ShowAllBadges => "badge cap",
          Self::MenuQuickReactions(_) => "menu quick reactions",
@@ -104,6 +107,7 @@ impl Patch {
          Self::NoQuestsOnStartup => no_quests_on_startup::acquire(),
          Self::PlainTypingDots => plain_typing_dots::acquire(),
          Self::RemoveActivitySection => remove_activity_section::acquire(),
+         Self::RemoveChannelSuggestions => remove_channel_suggestions::acquire(),
          Self::NoSettingsAnimation => settings_pages::acquire(),
          Self::ShowAllBadges => show_all_badges::acquire(),
          Self::MenuQuickReactions(count) => menu_quick_reactions::acquire(count),
@@ -131,6 +135,7 @@ impl Patch {
          Self::NoQuestsOnStartup => no_quests_on_startup::release(),
          Self::PlainTypingDots => plain_typing_dots::release(),
          Self::RemoveActivitySection => remove_activity_section::release(),
+         Self::RemoveChannelSuggestions => remove_channel_suggestions::release(),
          Self::NoSettingsAnimation => settings_pages::release(),
          Self::ShowAllBadges => show_all_badges::release(),
          Self::MenuQuickReactions(count) => menu_quick_reactions::release(count),
@@ -158,6 +163,7 @@ pub fn install(ix: &LazyIndex<'_>) {
    feature("no_quests_on_startup", || no_quests_on_startup::install(ix));
    feature("plain_typing_dots", || plain_typing_dots::install(ix));
    feature("remove_activity_section", || remove_activity_section::install(ix));
+   feature("remove_channel_suggestions", || remove_channel_suggestions::install(ix));
    feature("menu_quick_reactions", || menu_quick_reactions::install(ix));
    feature("settings_pages", || settings_pages::install(ix));
    feature("show_all_badges", || show_all_badges::install(ix));
