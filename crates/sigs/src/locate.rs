@@ -203,6 +203,8 @@ pub mod plain_typing_dots;
 #[cfg(desktop_locators)]
 pub mod remove_activity_section;
 #[cfg(desktop_locators)]
+pub mod remove_channel_suggestions;
+#[cfg(desktop_locators)]
 pub mod menu_quick_reactions;
 #[cfg(desktop_locators)]
 pub mod profile;
@@ -2613,6 +2615,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "member list activity section",
       families: DESKTOP,
       run:      remove_activity_section::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "channel list suggested section",
+      families: DESKTOP,
+      run:      remove_channel_suggestions::probe,
    },
    #[cfg(desktop_locators)]
    Locator {
