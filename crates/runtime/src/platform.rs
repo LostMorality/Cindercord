@@ -278,7 +278,8 @@ pub enum Tweak {
    AccountStandingButton,
    /// No gap between a code block and the text under it.
    FixCodeblockGap,
-   /// Pasting a link over selected text pastes the link, not a masked link.
+   /// Pasting a link over selected text pastes the link, not a masked link. Desktop has no native
+   /// switch for it: the no-masked-url-paste plugin does it through the composer `paste` filter.
    NoMaskedUrlPaste,
    /// Discord no longer opens Quests when it starts.
    NoQuestsOnStartup,
