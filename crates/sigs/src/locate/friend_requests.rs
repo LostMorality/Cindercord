@@ -179,8 +179,7 @@ fn check_renderer(ix: &Index<'_>) -> Found<()> {
       Ok(())
    } else {
       Err(format!(
-         "{renderer:?} does not branch on a relationship type at {:#x}",
-         RELATIONSHIP
+         "{renderer:?} does not branch on a relationship type at {RELATIONSHIP:#x}"
       ))
    }
 }
@@ -322,7 +321,7 @@ fn row_stores(ix: &Index<'_>, func: &Func<'_>, rows: u64) -> Vec<(usize, u64)> {
             && store.memory_base() == Register::RCX
             && store.memory_displacement64() == 0
             && store.op1_register() == load.op0_register();
-         ok.then(|| (call.ip() as usize, fresh))
+         ok.then(|| usize::try_from(call.ip()).ok().map(|ip| (ip, fresh))).flatten()
       })
       .collect()
 }
