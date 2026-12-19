@@ -346,13 +346,21 @@ unsafe fn pad_body(window: usize, div: *mut u8, room: [f32; 2]) {
       if px <= 0.0 {
          continue;
       }
-      // Pixels a theme put there stay, inside the room made here.
-      let own = base
-         .style
-         .read::<[u32; 2]>(field)
-         .filter(|[tag, _]| *tag == 0)
-         .map_or(0.0, |[_, px]| f32::from_bits(px));
+      // What a theme put there stays, inside the room made here.
+      let own = base.style.read::<[u32; 2]>(field).map_or(0.0, body_pixels);
       base.style.length(field, gpui::gpui_px(own.max(0.0) + px));
+   }
+}
+
+/// A padding of the workspace's body in pixels, since GPUI holds no sum of
+/// units. The body spans the window, whose width its fractions are of.
+fn body_pixels([unit, value]: [u32; 2]) -> f32 {
+   let value = f32::from_bits(value);
+   match unit {
+      0 => value,
+      1 => at_zoom(value * 16.0),
+      2 => crate::floating_panels::window_size().map_or(0.0, |(width, _)| value * width),
+      _ => 0.0,
    }
 }
 

@@ -245,7 +245,9 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut 
             let (window, cx) = (window as usize, cx as usize);
             !item(slot, rail, index, count, marked, media, window, cx).is_null()
          };
-         if !crate::rail_row::wrap(out, rail, window, entry) {
+         if crate::rail_row::wrap(out, rail, window, entry) {
+            crate::folder_column::give_way();
+         } else {
             crate::folder_column::wrap(out, rail, window, cx, |slot, index| {
                draw(slot, rail, index, window, cx)
             });

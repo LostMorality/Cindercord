@@ -332,8 +332,12 @@ pub fn set_room(room: [f32; 2]) {
    }
 }
 
-/// The pixels [`set_room`] leaves free.
+/// The pixels [`set_room`] leaves free, none once [`pad_body`] is off, since a
+/// theme can keep the layout hook in.
 fn room() -> [f32; 2] {
+   if !PADDING.load(Ordering::Acquire) {
+      return [0.0; 2];
+   }
    ROOM
       .each_ref()
       .map(|px| f32::from_bits(px.load(Ordering::Acquire)))
@@ -432,7 +436,11 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
    [
       (&layout::DIV, sheet.is_some_and(lays_out) || inspecting() || padding()),
       // The request also reads the rem size, which painted `px` follow.
-      (&layout::NODE, ending(Target::Node) || sheet.is_some_and(paints_px)),
+      (
+         &layout::NODE,
+         ending(Target::Node)
+            || sheet.is_some_and(|sheet| paints_px(sheet) || (padding() && lays_out(sheet))),
+      ),
       (&layout::SVG, ending(Target::Svg)),
       (glyph, ending(Target::Text)),
       (picture, ending(Target::Image)),
@@ -501,6 +509,18 @@ fn tell(why: &str) {
       let body = format!("{why}. The theme's colors still apply.");
       let _ = std::thread::Builder::new().spawn(move || {
          let notice = notices::Notice::plain("Cindercord", "Element rules are off", Some(&body));
+         notices::show_when_ready(notice, Duration::from_secs(30));
+      });
+   });
+}
+
+/// Tells the user once that the server row a plugin holds is not drawn.
+fn tell_row(why: &str) {
+   static TOLD: Once = Once::new();
+   TOLD.call_once(|| {
+      let body = format!("{why}. The servers stay at the side.");
+      let _ = std::thread::Builder::new().spawn(move || {
+         let notice = notices::Notice::plain("Sunbird", "Server row is off", Some(&body));
          notices::show_when_ready(notice, Duration::from_secs(30));
       });
    });
@@ -646,6 +666,11 @@ impl Flushed {
          && !(elements.dark.rules.is_empty() && elements.light.rules.is_empty())
       {
          tell(why);
+      }
+      if let Some(why) = &why
+         && PADDING.load(Ordering::Acquire)
+      {
+         tell_row(why);
       }
       let showing = self.elements.clone().filter(|_| why.is_none());
       let same = match (&self.showing, &showing) {

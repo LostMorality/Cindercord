@@ -140,6 +140,8 @@ thread_local! {
    static AREA: Cell<usize> = const { Cell::new(0) };
    /// What the list last handed its drawer for each entry.
    static STATES: RefCell<Vec<State>> = const { RefCell::new(Vec::new()) };
+   /// What the entries were at the last render, which `STATES` goes by.
+   static KINDS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
    /// States the list moved on from. The next render has the drawer take their
    /// references.
    static SPENT: RefCell<Vec<State>> = const { RefCell::new(Vec::new()) };
@@ -151,6 +153,8 @@ thread_local! {
 pub fn ready() -> bool {
    folder_column::ready()
       && folder_column::sees_areas()
+      && folder_column::boxes_panel()
+      && crate::mana_theme::is_supported()
       && crate::modal::supports_div_id()
       && folder_column::corrects()
       && crate::sidebar::ready()
@@ -382,7 +386,8 @@ fn build(
    height: f32,
    draw: &impl Fn(*mut RawAnyElement, usize, State) -> bool,
 ) -> Option<()> {
-   let count = folder_column::count(rail)?;
+   let kinds = folder_column::kinds(rail)?;
+   let count = kinds.len();
    let size = gpui::layout()?.div.size;
    if size > size_of::<RawDiv>() {
       return None;
@@ -412,8 +417,9 @@ fn build(
       // The wheel scrolls a box that only scrolls sideways along it.
       style_div(&mut row, |s| s.set(s.at.overflow_x, OVERFLOW_SCROLL));
    }
+   let old = KINDS.replace(kinds.clone());
    let states = STATES.with_borrow_mut(|states| {
-      let gone = states.drain(count.min(states.len())..);
+      let gone = follow(states, &old, &kinds);
       SPENT.with_borrow_mut(|spent| spent.extend(gone.filter(|state| state.media != 0)));
       states.clone()
    });
@@ -477,6 +483,43 @@ fn build(
    // rail's place in the render's return slot.
    unsafe { std::ptr::copy_nonoverlapping(frame.as_ptr(), out, size) };
    Some(())
+}
+
+/// Moves `states` along with their entries when the list goes from the kinds
+/// `old` to `new`, and returns the ones that are left over. The list draws
+/// after the row, so a new message's entry would otherwise give every server
+/// its neighbor's icon for a frame. Entries keep their order within a kind. A
+/// kind that gained or lost some starts over.
+fn follow(states: &mut Vec<State>, old: &[u32], new: &[u32]) -> std::vec::IntoIter<State> {
+   let mut left = std::mem::take(states);
+   left.resize(left.len().max(old.len()), State::default());
+   if old == new {
+      let gone = left.split_off(new.len());
+      *states = left;
+      return gone.into_iter();
+   }
+   let places = |kinds: &[u32], kind| {
+      kinds
+         .iter()
+         .enumerate()
+         .filter_map(|(index, &at)| (at == kind).then_some(index))
+         .collect::<Vec<_>>()
+   };
+   states.resize(new.len(), State::default());
+   let mut done = Vec::new();
+   for &kind in new {
+      if done.contains(&kind) {
+         continue;
+      }
+      done.push(kind);
+      let (from, to) = (places(old, kind), places(new, kind));
+      if from.len() == to.len() {
+         for (from, to) in from.into_iter().zip(to) {
+            states[to] = std::mem::take(&mut left[from]);
+         }
+      }
+   }
+   left.into_iter()
 }
 
 /// A box that takes the room the entries leave. Centering them by style would
@@ -690,6 +733,40 @@ fn the_row_is_as_tall_as_a_pixel_wide_rail_is_wide() {
    assert_eq!(row_height(gpui_px(0.0)), None);
    assert_eq!(row_height(gpui_px(f32::NAN)), None);
    assert_eq!(row_height(W_FULL), None);
+}
+
+#[test]
+fn icons_follow_their_servers() {
+   let seen = |media| {
+      State {
+         media,
+         ..State::default()
+      }
+   };
+   let media = |states: &[State]| states.iter().map(|state| state.media).collect::<Vec<_>>();
+   let gone = |gone: std::vec::IntoIter<State>| {
+      gone
+         .map(|state| state.media)
+         .filter(|&media| media != 0)
+         .collect::<Vec<_>>()
+   };
+   // Home, a line, then servers. A message's entry comes in after Home.
+   let mut states = [0, 0, 8, 16].map(seen).to_vec();
+   let left = follow(&mut states, &[0, 1, 2, 2], &[0, 3, 1, 2, 2]);
+   assert_eq!(media(&states), [0, 0, 0, 8, 16]);
+   assert_eq!(gone(left), [0; 0]);
+   // And goes again.
+   let left = follow(&mut states, &[0, 3, 1, 2, 2], &[0, 1, 2, 2]);
+   assert_eq!(media(&states), [0, 0, 8, 16]);
+   assert_eq!(gone(left), [0; 0]);
+   // A server left, which might be any of them.
+   let left = follow(&mut states, &[0, 1, 2, 2], &[0, 1, 2]);
+   assert_eq!(media(&states), [0, 0, 0]);
+   assert_eq!(gone(left), [8, 16]);
+   // Nothing was drawn yet.
+   let mut states = Vec::new();
+   let _ = follow(&mut states, &[0, 1], &[0, 1]);
+   assert_eq!(media(&states), [0, 0]);
 }
 
 #[test]

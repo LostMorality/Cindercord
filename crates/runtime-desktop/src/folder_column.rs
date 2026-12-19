@@ -114,6 +114,8 @@ static EDGE_RETURNS: OnceLock<Vec<usize>> = OnceLock::new();
 static RAIL_RETURN: AtomicUsize = AtomicUsize::new(0);
 #[cfg(arm64_desktop)]
 static PANEL_RETURN: AtomicUsize = AtomicUsize::new(0);
+/// Whether the user panel's box is hooked too.
+static PANEL_BOXED: AtomicBool = AtomicBool::new(false);
 /// Whether a plugin holds the tweak.
 static HELD: AtomicBool = AtomicBool::new(false);
 /// The column's width in pixels as `f32` bits, 0 while no column is drawn.
@@ -185,10 +187,9 @@ fn hook_boxes(image: &Image<'static>, found: phoenix_sigs::locate::channel::Rail
    // signature.
    let _ = BOXED.set(unsafe { std::mem::transmute::<usize, BoxFn>(boxed) });
    // SAFETY: as above, for the panel's call to the same function.
-   if let Err(err) =
-      unsafe { image.hook_call(found.panel, &[], panel_box_call as *const () as usize) }
-   {
-      log::warn!("folder column: panel box call @ {:#x}: {err}", found.panel);
+   match unsafe { image.hook_call(found.panel, &[], panel_box_call as *const () as usize) } {
+      Ok(_) => PANEL_BOXED.store(true, Ordering::Release),
+      Err(err) => log::warn!("folder column: panel box call @ {:#x}: {err}", found.panel),
    }
    true
 }
@@ -209,6 +210,7 @@ fn hook_boxes(image: &Image<'static>, found: phoenix_sigs::locate::channel::Rail
    };
    RAIL_RETURN.store(found.rail + 4, Ordering::Release);
    PANEL_RETURN.store(found.panel + 4, Ordering::Release);
+   PANEL_BOXED.store(true, Ordering::Release);
    // SAFETY: the hook returned the box function's original entry behind an
    // sret caller, of `BoxFn`'s signature.
    let _ = BOXED.set(unsafe { std::mem::transmute::<usize, BoxFn>(boxed) });
@@ -390,6 +392,11 @@ pub fn sees_areas() -> bool {
    AREA.get().is_some()
 }
 
+/// Whether the user panel's box is hooked, which the row needs to move it.
+pub fn boxes_panel() -> bool {
+   PANEL_BOXED.load(Ordering::Acquire)
+}
+
 /// Whether the last render drew the column, which the sidebar's published
 /// width then covers.
 pub fn shown() -> bool {
@@ -408,10 +415,23 @@ fn held() -> bool {
    HELD.load(Ordering::Acquire) && !crate::rail_row::active()
 }
 
-/// How many entries `rail` has, inside its render.
-pub fn count(rail: *mut u8) -> Option<usize> {
+/// What each entry of `rail` is, inside its render.
+pub fn kinds(rail: *mut u8) -> Option<Vec<u32>> {
+   let folders = FOLDERS.get()?;
    // SAFETY: the render hands its live `Rail`.
-   unsafe { vec_of(rail, FOLDERS.get()?.entries) }.map(|(_, count)| count)
+   let (entries, count) = unsafe { vec_of(rail, folders.entries) }?;
+   // SAFETY: as above, with `index` under the entries' count. Each opens with
+   // its kind.
+   Some(
+      (0..count)
+         .map(|index| unsafe {
+            entries
+               .add(index * folders.entry_size)
+               .cast::<u32>()
+               .read_unaligned()
+         })
+         .collect(),
+   )
 }
 
 /// Whether entry `index` of `rail` is an open folder, inside its render.
@@ -570,13 +590,23 @@ pub fn wrap(
    } else {
       Vec::new()
    };
-   let width = build(out, rail, &open, &draw).unwrap_or(0.0);
+   show(build(out, rail, &open, &draw).unwrap_or(0.0));
+   settle(&open, window, cx);
+}
+
+/// Takes the column's width back when the row stands in for the rail.
+pub fn give_way() {
+   show(0.0);
+}
+
+/// Has the boxes widened by the `width` pixels the column was drawn at, 0
+/// for none.
+fn show(width: f32) {
    let bits = if width > 0.0 { width.to_bits() } else { 0 };
    if SHOWN.swap(bits, Ordering::AcqRel) != bits {
       // The workspace boxed the rail for the last frame's column.
       crate::accessories::invalidate_discord_windows();
    }
-   settle(&open, window, cx);
 }
 
 /// Keeps frames coming for [`SETTLE_MS`] after the column's folders change.
