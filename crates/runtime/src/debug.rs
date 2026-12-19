@@ -1,4 +1,6 @@
 //! `/debug`: posts this install's details and recent log where it runs.
+//! `/debug-public` posts a short summary of the install as a message, and
+//! `/debug-private` shows the same summary only on this device.
 //!
 //! The log is the console's, which already scrubbed secret settings, and
 //! session headers never reach it.
@@ -9,6 +11,26 @@ use serde::Serialize;
 
 pub const COMMAND: &str = "debug";
 pub const DESCRIPTION: &str = "Send Cindercord's recent log and this device's details here";
+
+pub const PUBLIC: &str = "debug-public";
+pub const PUBLIC_DESCRIPTION: &str = "Post Cindercord's version and setup in this chat";
+pub const PRIVATE: &str = "debug-private";
+pub const PRIVATE_DESCRIPTION: &str = "Show Cindercord's version and setup, only to you";
+
+/// Plugins that change what other people's profiles, roles or activity look
+/// like, or keep Discord from idling, so a bug report should mention them.
+const NOTABLE: &[&str] = &[
+   "AlwaysAnimate",
+   "ClientTheme",
+   "IdleAutoRestart",
+   "Ingtoninator",
+   "NeverPausePreviews",
+   "NoMosaic",
+   "NoProfileThemes",
+   "NoRoleHeaders",
+   "NoRPC",
+   "NoSystemBadge",
+];
 
 const FILE: &str = "cindercord-debug.txt";
 const BOUNDARY: &str = "cindercord-debug-report-boundary";
@@ -104,6 +126,107 @@ fn post(channel: &str) -> Result<(), String> {
    }
 }
 
+/// Every name the debug commands answer to.
+#[must_use]
+pub fn is_builtin(name: &str) -> bool {
+   [COMMAND, PUBLIC, PRIVATE]
+      .iter()
+      .any(|builtin| builtin.eq_ignore_ascii_case(name))
+}
+
+/// The short summary `/debug-public` and `/debug-private` show.
+#[must_use]
+pub fn summary() -> String {
+   let about = crate::platform().map_or_default(crate::Platform::about);
+   let detail = |key: &str| {
+      about
+         .iter()
+         .find(|(name, _)| *name == key)
+         .map(|(_, value)| value.as_str())
+   };
+   let plugins = crate::plugins();
+   let on = plugins.iter().filter(|plugin| plugin.state.is_on()).count();
+   let failed = plugins
+      .iter()
+      .filter_map(|plugin| plugin.state.error().map(|_| plugin.name.as_str()))
+      .collect::<Vec<_>>();
+   let notable = plugins
+      .iter()
+      .filter(|plugin| plugin.state.is_on())
+      .filter(|plugin| {
+         NOTABLE
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&plugin.name))
+      })
+      .map(|plugin| plugin.name.as_str())
+      .collect::<Vec<_>>();
+
+   let mut text = format!("**Cindercord** {}", crate::update::STAMP);
+   if let Some(hash) = commit(crate::update::STAMP) {
+      let _ = write!(
+         text,
+         " ([`{hash}`](<{}/commit/{hash}>))",
+         crate::update::SITE
+      );
+   }
+   let _ = write!(
+      text,
+      "\n**Client:** Discord Phoenix {}",
+      detail("Discord").unwrap_or("unknown")
+   );
+   if let Some(system) = detail("System") {
+      let _ = write!(text, "\n**Platform:** {system}");
+   }
+   let _ = write!(text, "\n**Plugins:** {on} on of {}", plugins.len());
+   if let Some(patches) = detail("Patches") {
+      let _ = write!(text, "\n**Patches:** {patches}");
+   }
+   if !failed.is_empty() {
+      let _ = write!(text, "\n\u{26a0}\u{fe0f} **Failed to load:** {}", failed.join(", "));
+   }
+   if !notable.is_empty() {
+      let _ = write!(
+         text,
+         "\n\u{26a0}\u{fe0f} **Plugins worth mentioning:** {}",
+         notable.join(", ")
+      );
+   }
+   let problems = crate::console::problems();
+   if problems > 0 {
+      let _ = write!(text, "\n**Errors logged:** {problems}");
+   }
+   text.push_str("\n-# Cindercord runs on Discord Phoenix. Use /debug to send the full log.");
+   text
+}
+
+/// The commit hash in a stamp like `20261122-146126e`, none for a build whose
+/// source differs from its commit or that has no commit.
+fn commit(stamp: &str) -> Option<&str> {
+   let (_, hash) = stamp.split_once('-')?;
+   (hash.len() >= 7 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(hash)
+}
+
+/// Shows the summary in `channel` as a message only this device sees, as
+/// Discord's own commands answer. False when Phoenix took no message.
+#[must_use]
+pub fn show_private(channel: &str) -> bool {
+   let guild = channel
+      .parse::<u64>()
+      .ok()
+      .zip(crate::state())
+      .and_then(|(channel, state)| crate::store::channel_guild(&state.files_dir(), channel))
+      .map(|guild| guild.to_string());
+   let Ok(embeds) = serde_json::value::RawValue::from_string("[]".to_owned()) else {
+      return false;
+   };
+   let options = crate::local::Options {
+      author:   "Cindercord",
+      guild_id: guild.as_deref(),
+      embeds:   &embeds,
+   };
+   crate::local::add(channel, &summary(), &options).is_some()
+}
+
 #[derive(Serialize)]
 struct Payload<'a> {
    content:     &'a str,
@@ -133,4 +256,23 @@ fn multipart(summary: &str, file: &str) -> Result<Vec<u8>, String> {
        text/plain\r\n\r\n{file}\r\n--{BOUNDARY}--\r\n"
    )
    .into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn commit_reads_clean_stamps_only() {
+      assert_eq!(commit("20261122-146126e"), Some("146126e"));
+      assert_eq!(commit("20261122-146126e-dirty"), None);
+      assert_eq!(commit("unknown"), None);
+   }
+
+   #[test]
+   fn builtins_ignore_case() {
+      assert!(is_builtin("Debug-Private"));
+      assert!(is_builtin("debug"));
+      assert!(!is_builtin("debugger"));
+   }
 }

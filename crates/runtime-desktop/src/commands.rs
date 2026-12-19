@@ -77,7 +77,8 @@ pub fn remove_wasm(id: u64) {
    GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
-/// The plugins' commands, and `/debug` unless a plugin took its name.
+/// The plugins' commands, and each `/debug` command whose name no plugin
+/// took.
 pub fn entries() -> Vec<Entry> {
    let mut entries = ENTRIES
       .lock()
@@ -93,17 +94,20 @@ pub fn entries() -> Vec<Entry> {
       }
    }
    entries.sort_by(|left, right| left.name.cmp(&right.name));
-   if !entries
-      .iter()
-      .any(|entry| entry.name == phoenix_runtime::debug::COMMAND)
-   {
-      entries.push(Entry {
-         name:        phoenix_runtime::debug::COMMAND.to_owned(),
-         description: phoenix_runtime::debug::DESCRIPTION.to_owned(),
-         plugin:      "Cindercord".to_owned(),
-         parameters:  Vec::new(),
-         subcommands: Vec::new(),
-      });
+   for (name, description) in [
+      (phoenix_runtime::debug::COMMAND, phoenix_runtime::debug::DESCRIPTION),
+      (phoenix_runtime::debug::PUBLIC, phoenix_runtime::debug::PUBLIC_DESCRIPTION),
+      (phoenix_runtime::debug::PRIVATE, phoenix_runtime::debug::PRIVATE_DESCRIPTION),
+   ] {
+      if !entries.iter().any(|entry| entry.name == name) {
+         entries.push(Entry {
+            name:        name.to_owned(),
+            description: description.to_owned(),
+            plugin:      "Cindercord".to_owned(),
+            parameters:  Vec::new(),
+            subcommands: Vec::new(),
+         });
+      }
    }
    entries
 }

@@ -382,7 +382,7 @@ impl Guest {
    ) -> Result<Resource<Command>, commands::DeclareError> {
       let platform = crate::platform().ok_or(commands::DeclareError::NotOnThisPlatform)?;
       let name = normalize_name(name)
-         .filter(|name| name != crate::debug::COMMAND)
+         .filter(|name| !crate::debug::is_builtin(name))
          .ok_or(commands::DeclareError::Taken)?;
       let icon = icon
          .filter(|icon| icon_uri(icon).is_none_or(|uri| self.plugin.permissions.image(uri)))

@@ -199,6 +199,18 @@ pub fn run(
          std::thread::spawn(move || phoenix_runtime::debug::send(&channel));
          return Outcome::Nothing;
       }
+      if name.eq_ignore_ascii_case(phoenix_runtime::debug::PUBLIC) {
+         return Outcome::Send(phoenix_runtime::debug::summary());
+      }
+      if name.eq_ignore_ascii_case(phoenix_runtime::debug::PRIVATE) {
+         let channel = channel.to_owned();
+         std::thread::spawn(move || {
+            if !phoenix_runtime::debug::show_private(&channel) {
+               phoenix_runtime::toast("Could not show the debug summary");
+            }
+         });
+         return Outcome::Nothing;
+      }
       return Outcome::Unknown;
    };
    drop(registry);
