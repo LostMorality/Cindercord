@@ -225,12 +225,14 @@ impl Platform for Mobile {
       phoenix_runtime::initial_plugins::start_downloads();
       settings::start();
       patches::start();
-      patches::commands::add_command(patches::commands::Command {
-         name:        phoenix_runtime::debug::COMMAND.to_owned(),
-         description: phoenix_runtime::debug::DESCRIPTION.to_owned(),
-         icon:        None,
-         plugin:      "Sunbird".to_owned(),
-      });
+      for (_, name, description) in phoenix_runtime::debug::BUILTINS {
+         patches::commands::add_command(patches::commands::Command {
+            name:        name.to_owned(),
+            description: description.to_owned(),
+            icon:        None,
+            plugin:      "Cindercord".to_owned(),
+         });
+      }
       bridge::install(Box::new(socket::Socket));
    }
 

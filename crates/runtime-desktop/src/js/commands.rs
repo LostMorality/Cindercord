@@ -194,30 +194,14 @@ pub fn run(
          ),
       )
    }) else {
-      if name.eq_ignore_ascii_case(phoenix_runtime::debug::COMMAND) {
-         let channel = channel.to_owned();
-         std::thread::spawn(move || phoenix_runtime::debug::send(&channel));
-         return Outcome::Nothing;
-      }
-      if name.eq_ignore_ascii_case(phoenix_runtime::debug::PUBLIC) {
+      if let Some(builtin) = phoenix_runtime::debug::builtin(name) {
          // Wasm plugins may wait on Discord's thread while it waits on this
-         // engine, so the summary is built once the engine is free.
+         // engine, so built-ins run once the engine is free.
          let channel = channel.to_owned();
          std::thread::spawn(move || {
-            send_late(
-               phoenix_runtime::debug::PUBLIC,
-               phoenix_runtime::debug::summary(),
-               &channel,
-            );
-         });
-         return Outcome::Nothing;
-      }
-      if name.eq_ignore_ascii_case(phoenix_runtime::debug::PRIVATE) {
-         let channel = channel.to_owned();
-         std::thread::spawn(move || {
-            if !phoenix_runtime::debug::show_private(&channel) {
-               phoenix_runtime::toast("Could not show the debug summary");
-            }
+            phoenix_runtime::debug::run(builtin, &channel, |name, text| {
+               send_late(name, text, &channel);
+            });
          });
          return Outcome::Nothing;
       }

@@ -1,6 +1,10 @@
-//! `/debug`: posts this install's details and recent log where it runs.
+//! Cindercord's built-in commands.
+//!
+//! `/debug` posts this install's details and recent log where it runs.
 //! `/debug-public` posts a short summary of the install as a message, and
 //! `/debug-private` shows the same summary only on this device.
+//! `/plugins-public` and `/plugins-private` do the same with the list of
+//! plugins that are on, as Equicord's `/equicord-plugins` lists its own.
 //!
 //! The log is the console's, which already scrubbed secret settings, and
 //! session headers never reach it.
@@ -16,6 +20,113 @@ pub const PUBLIC: &str = "debug-public";
 pub const PUBLIC_DESCRIPTION: &str = "Post Cindercord's version and setup in this chat";
 pub const PRIVATE: &str = "debug-private";
 pub const PRIVATE_DESCRIPTION: &str = "Show Cindercord's version and setup, only to you";
+pub const PLUGINS_PUBLIC: &str = "plugins-public";
+pub const PLUGINS_PUBLIC_DESCRIPTION: &str = "Post the plugins you have on in this chat";
+pub const PLUGINS_PRIVATE: &str = "plugins-private";
+pub const PLUGINS_PRIVATE_DESCRIPTION: &str = "Show the plugins you have on, only to you";
+
+/// One of the commands Cindercord answers itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Builtin {
+   Report,
+   DebugPublic,
+   DebugPrivate,
+   PluginsPublic,
+   PluginsPrivate,
+}
+
+/// Every built-in command with its name and description, in the order the
+/// command list shows them.
+pub const BUILTINS: [(Builtin, &str, &str); 5] = [
+   (Builtin::Report, COMMAND, DESCRIPTION),
+   (Builtin::DebugPublic, PUBLIC, PUBLIC_DESCRIPTION),
+   (Builtin::DebugPrivate, PRIVATE, PRIVATE_DESCRIPTION),
+   (
+      Builtin::PluginsPublic,
+      PLUGINS_PUBLIC,
+      PLUGINS_PUBLIC_DESCRIPTION,
+   ),
+   (
+      Builtin::PluginsPrivate,
+      PLUGINS_PRIVATE,
+      PLUGINS_PRIVATE_DESCRIPTION,
+   ),
+];
+
+/// The built-in command called `name`, in any case.
+#[must_use]
+pub fn builtin(name: &str) -> Option<Builtin> {
+   BUILTINS
+      .iter()
+      .find(|(_, builtin, _)| builtin.eq_ignore_ascii_case(name))
+      .map(|&(builtin, ..)| builtin)
+}
+
+impl Builtin {
+   #[must_use]
+   pub fn name(self) -> &'static str {
+      BUILTINS
+         .iter()
+         .find(|(builtin, ..)| *builtin == self)
+         .map_or(COMMAND, |&(_, name, _)| name)
+   }
+}
+
+/// Runs `builtin` in `channel`.
+///
+/// `post` sends a public text message, through the platform's own send path
+/// where it has one. Waits on the JS engine, wasm
+/// plugins and the network, so call it from a thread of its own.
+pub fn run(builtin: Builtin, channel: &str, post: impl FnOnce(&str, String)) {
+   match builtin {
+      Builtin::Report => send(channel),
+      Builtin::DebugPublic => post(PUBLIC, summary()),
+      Builtin::DebugPrivate => {
+         if !show_local(channel, &summary()) {
+            crate::toast("Could not show the debug summary");
+         }
+      },
+      Builtin::PluginsPublic => {
+         match plugin_list(&listed(&crate::plugins())) {
+            PluginList::Text(text) => post(PLUGINS_PUBLIC, text),
+            PluginList::File(file) => {
+               if let Err(err) = upload(channel, "", &file, PLUGINS_FILE) {
+                  log::error!("/{PLUGINS_PUBLIC}: {err}");
+                  crate::toast("Could not send the plugin list");
+               }
+            },
+         }
+      },
+      Builtin::PluginsPrivate => {
+         let text = plugin_text(&listed(&crate::plugins()));
+         if !show_local(channel, &text) {
+            crate::toast("Could not show the plugin list");
+         }
+      },
+   }
+}
+
+/// Posts `text` to `channel` as a plain message, for platforms without a send
+/// path of their own.
+pub fn post_plain(name: &str, text: &str, channel: &str) {
+   let Some(platform) = crate::platform() else {
+      return;
+   };
+   let Ok(body) = serde_json::to_vec(&serde_json::json!({ "content": text })) else {
+      return;
+   };
+   let result = platform.discord(
+      "POST",
+      &format!("/channels/{channel}/messages"),
+      vec![("Content-Type".to_owned(), "application/json".to_owned())],
+      body,
+   );
+   match result {
+      Ok(response) if (200..300).contains(&response.status) => {},
+      Ok(response) => log::error!("/{name}: Discord answered {}", response.status),
+      Err(err) => log::error!("/{name}: {err}"),
+   }
+}
 
 /// Plugins that change what other people's profiles, roles or activity look
 /// like, or keep Discord from idling, so a bug report should mention them.
@@ -33,6 +144,11 @@ const NOTABLE: &[&str] = &[
 ];
 
 const FILE: &str = "cindercord-debug.txt";
+const PLUGINS_FILE: &str = "cindercord-plugins.txt";
+/// Past this many plugins the list goes out as a file, as Equicord's does.
+const MOST_LISTED: usize = 100;
+/// The longest message Discord takes.
+const MOST_CHARS: usize = 2000;
 const BOUNDARY: &str = "cindercord-debug-report-boundary";
 
 /// Posts the report to `channel` and toasts how it went. Blocks on the
@@ -108,6 +224,12 @@ fn post(channel: &str) -> Result<(), String> {
       let _ = writeln!(file, "{} {:<5} {}", line.time, line.level, line.text);
    }
 
+   upload(channel, &summary, &file, FILE)
+}
+
+/// Posts `content` with `file` attached as `filename`.
+fn upload(channel: &str, content: &str, file: &str, filename: &str) -> Result<(), String> {
+   let platform = crate::platform().ok_or("no platform")?;
    let response = platform
       .discord(
          "POST",
@@ -116,7 +238,7 @@ fn post(channel: &str) -> Result<(), String> {
             "Content-Type".to_owned(),
             format!("multipart/form-data; boundary={BOUNDARY}"),
          )],
-         multipart(&summary, &file)?,
+         multipart(content, file, filename)?,
       )
       .map_err(|err| err.to_string())?;
    if (200..300).contains(&response.status) {
@@ -126,12 +248,109 @@ fn post(channel: &str) -> Result<(), String> {
    }
 }
 
+/// A plugin that is on, by the name Equicord would give it.
+struct Listed {
+   name:  String,
+   /// Ships with Cindercord, rather than added by the user.
+   stock: bool,
+}
+
+/// The plugins that are on, without the API plugins Equicord leaves out.
+fn listed(plugins: &[crate::PluginInfo]) -> Vec<Listed> {
+   let sources = crate::repos::sources();
+   plugins
+      .iter()
+      .filter(|plugin| plugin.state.is_on())
+      .map(|plugin| {
+         let name = plugin.header.name.clone().unwrap_or_else(|| {
+            plugin
+               .name
+               .strip_prefix("eq-")
+               .unwrap_or(&plugin.name)
+               .to_owned()
+         });
+         // Cindercord ships its plugins as files, so its own are told from
+         // the user's by where they came from, as Equicord's userplugins are.
+         let stock = !sources.contains_key(&plugin.name);
+         Listed { name, stock }
+      })
+      .filter(|plugin| !plugin.name.ends_with("API"))
+      .collect()
+}
+
+/// What `/plugins-public` sends.
+#[derive(Debug, PartialEq, Eq)]
+enum PluginList {
+   Text(String),
+   File(String),
+}
+
+/// The stock and user plugin names, each sorted.
+fn split(listed: &[Listed]) -> (Vec<&str>, Vec<&str>) {
+   let sorted = |stock: bool| {
+      let mut names = listed
+         .iter()
+         .filter(|plugin| plugin.stock == stock)
+         .map(|plugin| plugin.name.as_str())
+         .collect::<Vec<_>>();
+      names.sort_unstable_by_key(|name| name.to_lowercase());
+      names
+   };
+   (sorted(true), sorted(false))
+}
+
+/// The list as Equicord's message: a code block of names per kind.
+fn plugin_text(listed: &[Listed]) -> String {
+   let (stock, user) = split(listed);
+   let block =
+      |names: &[&str]| format!("```\n{}\n```", names.join(", ").replace("```", "\\`\\`\\`"));
+   // An empty code block breaks Discord's markdown, so a kind with no
+   // plugins only gets its heading.
+   let section = |title: &str, names: &[&str]| {
+      if names.is_empty() {
+         format!("**{title} (0)**")
+      } else {
+         format!("**{title} ({}):**\n{}", names.len(), block(names))
+      }
+   };
+   let mut text = section("Enabled Plugins", &stock);
+   if !user.is_empty() {
+      let _ = write!(text, "\n{}", section("Enabled UserPlugins", &user));
+   }
+   text
+}
+
+/// The message, or a text file when the list is too long for one, as
+/// Equicord sends past a hundred plugins.
+fn plugin_list(listed: &[Listed]) -> PluginList {
+   let text = plugin_text(listed);
+   if listed.len() <= MOST_LISTED && text.chars().count() <= MOST_CHARS {
+      return PluginList::Text(text);
+   }
+   let (stock, user) = split(listed);
+   let mut file = format!("Enabled Stock Plugins ({}):\n", stock.len());
+   for name in &stock {
+      let _ = writeln!(file, "  - {name}");
+   }
+   if !user.is_empty() {
+      let _ = write!(file, "\nEnabled User Plugins ({}):\n", user.len());
+      for name in &user {
+         let _ = writeln!(file, "  - {name}");
+      }
+   }
+   let _ = write!(
+      file,
+      "\n---\nTotal Enabled Plugins: {}\nWarning: Due to the high number of enabled plugins, \
+       support may be limited.",
+      listed.len()
+   );
+   PluginList::File(file)
+}
+
 /// Every name the debug commands answer to.
 #[must_use]
 pub fn is_builtin(name: &str) -> bool {
-   [COMMAND, PUBLIC, PRIVATE]
-      .iter()
-      .any(|builtin| builtin.eq_ignore_ascii_case(name))
+   builtin(name).is_some()
 }
 
 /// The short summary `/debug-public` and `/debug-private` show. Waits on
@@ -330,10 +549,10 @@ fn commit(stamp: &str) -> Option<&str> {
    (hash.len() >= 7 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(hash)
 }
 
-/// Shows the summary in `channel` as a message only this device sees, as
-/// Discord's own commands answer. False when Phoenix took no message.
+/// Shows `text` in `channel` as a message from Cindercord only this device
+/// sees, as Discord's own commands answer. False when Phoenix took no message.
 #[must_use]
-pub fn show_private(channel: &str) -> bool {
+pub fn show_local(channel: &str, text: &str) -> bool {
    let guild = channel
       .parse::<u64>()
       .ok()
@@ -348,35 +567,32 @@ pub fn show_private(channel: &str) -> bool {
       guild_id: guild.as_deref(),
       embeds:   &embeds,
    };
-   crate::local::add(channel, &summary(), &options).is_some()
+   crate::local::add(channel, text, &options).is_some()
 }
 
 #[derive(Serialize)]
 struct Payload<'a> {
    content:     &'a str,
-   attachments: [Attachment; 1],
+   attachments: [Attachment<'a>; 1],
 }
 
 #[derive(Serialize)]
-struct Attachment {
+struct Attachment<'a> {
    id:       u8,
-   filename: &'static str,
+   filename: &'a str,
 }
 
-/// The message as `payload_json` and the log as `files[0]`.
-fn multipart(summary: &str, file: &str) -> Result<Vec<u8>, String> {
+/// The message as `payload_json` and `file` as `files[0]`, named `filename`.
+fn multipart(content: &str, file: &str, filename: &str) -> Result<Vec<u8>, String> {
    let payload = serde_json::to_string(&Payload {
-      content:     summary,
-      attachments: [Attachment {
-         id:       0,
-         filename: FILE,
-      }],
+      content,
+      attachments: [Attachment { id: 0, filename }],
    })
    .map_err(|err| err.to_string())?;
    Ok(format!(
       "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: \
        application/json\r\n\r\n{payload}\r\n--{BOUNDARY}\r\nContent-Disposition: form-data; \
-       name=\"files[0]\"; filename=\"{FILE}\"\r\nContent-Type: \
+       name=\"files[0]\"; filename=\"{filename}\"\r\nContent-Type: \
        text/plain\r\n\r\n{file}\r\n--{BOUNDARY}--\r\n"
    )
    .into_bytes())
@@ -412,10 +628,49 @@ mod tests {
       assert!(!same_plugin("custom-rpc", "NoRPC"));
    }
 
+   fn plugin(name: &str, stock: bool) -> Listed {
+      Listed {
+         name: name.to_owned(),
+         stock,
+      }
+   }
+
+   #[test]
+   fn lists_plugins_like_equicord() {
+      let text = plugin_text(&[
+         plugin("ViewIcons", true),
+         plugin("autocorrect", true),
+         plugin("MyThing", false),
+      ]);
+      assert_eq!(
+         text,
+         "**Enabled Plugins (2):**\n```\nautocorrect, ViewIcons\n```\n**Enabled UserPlugins \
+          (1):**\n```\nMyThing\n```"
+      );
+      assert_eq!(
+         plugin_list(&[plugin("A", true)]),
+         PluginList::Text("**Enabled Plugins (1):**\n```\nA\n```".to_owned())
+      );
+      assert_eq!(
+         plugin_text(&[plugin("Mine", false)]),
+         "**Enabled Plugins (0)**\n**Enabled UserPlugins (1):**\n```\nMine\n```"
+      );
+      let many = (0..=MOST_LISTED)
+         .map(|index| plugin(&format!("P{index}"), true))
+         .collect::<Vec<_>>();
+      let PluginList::File(file) = plugin_list(&many) else {
+         panic!("a long list goes out as a file");
+      };
+      assert!(file.starts_with("Enabled Stock Plugins (101):\n  - P0\n"));
+      assert!(file.contains("Total Enabled Plugins: 101"));
+   }
+
    #[test]
    fn builtins_ignore_case() {
       assert!(is_builtin("Debug-Private"));
       assert!(is_builtin("debug"));
       assert!(!is_builtin("debugger"));
+      assert_eq!(builtin("Plugins-Private"), Some(Builtin::PluginsPrivate));
+      assert_eq!(Builtin::PluginsPublic.name(), PLUGINS_PUBLIC);
    }
 }

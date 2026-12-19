@@ -94,20 +94,7 @@ pub fn entries() -> Vec<Entry> {
       }
    }
    entries.sort_by(|left, right| left.name.cmp(&right.name));
-   for (name, description) in [
-      (
-         phoenix_runtime::debug::COMMAND,
-         phoenix_runtime::debug::DESCRIPTION,
-      ),
-      (
-         phoenix_runtime::debug::PUBLIC,
-         phoenix_runtime::debug::PUBLIC_DESCRIPTION,
-      ),
-      (
-         phoenix_runtime::debug::PRIVATE,
-         phoenix_runtime::debug::PRIVATE_DESCRIPTION,
-      ),
-   ] {
+   for (_, name, description) in phoenix_runtime::debug::BUILTINS {
       if !entries.iter().any(|entry| entry.name == name) {
          entries.push(Entry {
             name:        name.to_owned(),

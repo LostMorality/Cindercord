@@ -89,13 +89,19 @@ pub fn submit(engine: &Engine, text: &str, context: &UiContext) -> Sent {
       let builtin = text
          .strip_prefix('/')
          .and_then(|rest| rest.split_whitespace().next())
-         .is_some_and(|name| name.eq_ignore_ascii_case(phoenix_runtime::debug::COMMAND));
-      if invoked.is_none() && builtin {
+         .and_then(phoenix_runtime::debug::builtin);
+      if invoked.is_none()
+         && let Some(builtin) = builtin
+      {
          match context.channel_id.clone() {
             Some(channel) => {
-               std::thread::spawn(move || phoenix_runtime::debug::send(&channel));
+               std::thread::spawn(move || {
+                  phoenix_runtime::debug::run(builtin, &channel, |name, text| {
+                     phoenix_runtime::debug::post_plain(name, &text, &channel);
+                  });
+               });
             },
-            None => phoenix_runtime::toast("Open a channel to send the debug report to"),
+            None => phoenix_runtime::toast("Open a channel first"),
          }
          return Sent::Cancel;
       }
