@@ -1168,7 +1168,7 @@ fn decorate(
    if !full_profile(args)
       && let Some(panel) = panel(user, &additions)
    {
-      drawn |= wrap_with_panel(out, drawn, panel);
+      drawn |= wrap_with_panel(out, drawn, panel, card);
    }
    // Without an action row to hold them, action squares float as pills.
    let mut pills = if in_banner {
@@ -1208,20 +1208,24 @@ fn full_profile(args: [*mut c_void; 3]) -> bool {
 /// Puts `panel` under the element `out` holds, or alone without `drawn`.
 /// Whether `out` holds an element after.
 ///
-/// The full profile's card sits in a modal of fixed height, so a panel only
-/// stacked under it runs out of the modal's bottom over the chat. The stack is
-/// held to its parent's height instead (no limit where the parent grows with
-/// it, as in the popout and the DM sidebar), the panel keeps its height, and
-/// the profile gives up what's left over, cut off at its own bottom.
-fn wrap_with_panel(out: *mut RawAnyElement, drawn: bool, mut panel: gpui::RawDiv) -> bool {
+/// A card in a box of fixed height (the sidebar) would run a panel only
+/// stacked under it out of the box's bottom, so there the stack is held to its
+/// parent's height, the panel keeps its height, and the profile gives up
+/// what's left over, cut off at its own bottom. The popout is not held: it is
+/// placed by its whole size, and holding it to the room left under the
+/// clicked name cut the card off and hung the panel over the chat box.
+fn wrap_with_panel(out: *mut RawAnyElement, drawn: bool, mut panel: gpui::RawDiv, card: Card) -> bool {
    const OVERFLOW_HIDDEN: u8 = 2;
    let Some(mut outer) = gpui::v_stack(PANEL_GAP) else {
       return drawn;
    };
-   gpui::style_div(&mut outer, |s| {
-      s.length(s.at.max_size[1], gpui::W_FULL);
-      s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
-   });
+   let held_to_parent = card != Card::Popout;
+   if held_to_parent {
+      gpui::style_div(&mut outer, |s| {
+         s.length(s.at.max_size[1], gpui::W_FULL);
+         s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
+      });
+   }
    gpui::style_div(&mut panel, |s| s.float(s.at.flex_shrink, 0.0));
    if drawn {
       let Some(mut held) = gpui::v_stack(0.0) else {
