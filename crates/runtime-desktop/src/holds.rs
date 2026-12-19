@@ -58,6 +58,8 @@ pub enum Hold {
    CallIdleOff(Timer),
    AvatarViewer,
    FavoriteMedia,
+   /// The simplified card on a channel's permission page, hidden.
+   HiddenSimplePermissions,
    StreamQuality,
    CollapsedChannels,
    FolderColumn,
@@ -107,6 +109,7 @@ impl Hold {
          Self::CallIdleOff(_) => "call idle timers",
          Self::AvatarViewer => "avatar viewer",
          Self::FavoriteMedia => "favorite media",
+         Self::HiddenSimplePermissions => "simplified permissions card",
          Self::StreamQuality => "stream quality",
          Self::CollapsedChannels => "channel sidebar",
          Self::FolderColumn => "server folder column",
@@ -214,6 +217,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::FavoriteMedia => crate::favorite_media::ready(),
       #[cfg(not(x86_desktop))]
       Hold::FavoriteMedia => false,
+      #[cfg(x86_desktop)]
+      Hold::HiddenSimplePermissions => crate::simplified_permissions::ready(),
+      #[cfg(not(x86_desktop))]
+      Hold::HiddenSimplePermissions => false,
       Hold::StreamQuality => stream::ready(),
       Hold::SuperReactions => super_reactions::ready(),
       Hold::HiddenCalls => call_buttons::ready(),
@@ -293,6 +300,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          Hold::QuickReactions(_) => reactions_gone = true,
          Hold::AvatarViewer
          | Hold::FavoriteMedia
+         | Hold::HiddenSimplePermissions
          | Hold::FolderColumn
          | Hold::NoMessageFade
          | Hold::NativeTitlebar
@@ -343,6 +351,10 @@ fn apply(held: &[Held]) {
    crate::folder_column::enable(held.iter().any(|entry| entry.hold == Hold::FolderColumn));
    #[cfg(x86_desktop)]
    crate::favorite_media::enable(held.iter().any(|entry| entry.hold == Hold::FavoriteMedia));
+   #[cfg(x86_desktop)]
+   crate::simplified_permissions::enable(
+      held.iter().any(|entry| entry.hold == Hold::HiddenSimplePermissions),
+   );
    #[cfg(target_os = "linux")]
    crate::titlebar::enable(held.iter().any(|entry| entry.hold == Hold::NativeTitlebar));
    #[cfg(x86_desktop)]
