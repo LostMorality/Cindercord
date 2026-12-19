@@ -290,7 +290,7 @@ fn wrap(entry: usize, out: *mut RawAnyElement) {
 
 /// `pieces` as a row element, none for no pieces, `None` when a row cannot be
 /// built.
-fn row(pieces: &[Piece]) -> Option<Vec<RawAnyElement>> {
+pub fn row(pieces: &[Piece]) -> Option<Vec<RawAnyElement>> {
    if pieces.is_empty() {
       return Some(Vec::new());
    }
@@ -354,7 +354,7 @@ const fn words(element: &RawAnyElement) -> [usize; 4] {
 /// # Safety
 ///
 /// `out` holds a live `AnyElement`.
-unsafe fn root_div(out: *const RawAnyElement) -> Option<*mut u8> {
+pub unsafe fn root_div(out: *const RawAnyElement) -> Option<*mut u8> {
    let (vtable, offset) = div_shape()?;
    // SAFETY: the caller's guarantee.
    let [_, data, held, _] = words(unsafe { &*out });
