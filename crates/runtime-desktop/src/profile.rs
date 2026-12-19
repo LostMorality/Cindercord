@@ -1169,7 +1169,7 @@ fn decorate(
       return;
    };
    if !full_profile(args)
-      && let Some(panel) = panel(user, &additions)
+      && let Some(panel) = panel(user, &additions, card)
    {
       drawn |= wrap_with_panel(out, drawn, panel, card);
    }
@@ -1216,19 +1216,30 @@ fn full_profile(args: [*mut c_void; 3]) -> bool {
 /// parent's height, the panel keeps its height, and the profile gives up
 /// what's left over, cut off at its own bottom. The popout is not held: it is
 /// placed by its whole size, and holding it to the room left under the
-/// clicked name cut the card off and hung the panel over the chat box.
-fn wrap_with_panel(out: *mut RawAnyElement, drawn: bool, mut panel: gpui::RawDiv, card: Card) -> bool {
+/// clicked name cut the card off and hung the panel over the chat box. It is
+/// held to the window's height instead, so in a short window the card gives
+/// up its bottom and the panel stays on screen.
+fn wrap_with_panel(out: *mut RawAnyElement, drawn: bool, panel: gpui::RawDiv, card: Card) -> bool {
    const OVERFLOW_HIDDEN: u8 = 2;
+   const POPOUT_MARGINS: f32 = 32.0;
    let Some(mut outer) = gpui::v_stack(PANEL_GAP) else {
       return drawn;
    };
-   let held_to_parent = card != Card::Popout;
-   if held_to_parent {
+   if card == Card::Popout {
+      if let Some((_, height)) = phoenix_ui_desktop::window_size() {
+         let room = (height - POPOUT_MARGINS).max(0.0);
+         gpui::style_div(&mut outer, |s| {
+            s.length(s.at.max_size[1], gpui::gpui_px(room));
+            s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
+         });
+      }
+   } else {
       gpui::style_div(&mut outer, |s| {
          s.length(s.at.max_size[1], gpui::W_FULL);
          s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
       });
    }
+   let mut panel = floor_panel(panel);
    gpui::style_div(&mut panel, |s| s.float(s.at.flex_shrink, 0.0));
    if drawn {
       let Some(mut held) = gpui::v_stack(0.0) else {
@@ -1283,6 +1294,26 @@ fn floor_card(out: *mut RawAnyElement) {
    }
 }
 
+/// Puts the opaque card floor under `panel` while a theme shows, as the card
+/// above it has, so the chat never shows through the panel either.
+fn floor_panel(panel: gpui::RawDiv) -> gpui::RawDiv {
+   const DISPLAY_FLEX: u8 = 1;
+   let Some(floor) = crate::mana_theme::card_floor_color() else {
+      return panel;
+   };
+   let Some(mut backed) = gpui::raw_div() else {
+      return panel;
+   };
+   gpui::style_div(&mut backed, |s| {
+      s.set(s.at.display, DISPLAY_FLEX);
+      s.length(s.at.size[0], gpui::gpui_px(0.0));
+      s.length(s.at.min_size[0], gpui::W_FULL);
+      s.solid_background(floor);
+      s.lengths(&s.at.corner_radii, gpui::gpui_px(PANEL_RADIUS));
+   });
+   gpui::push_div(backed, panel)
+}
+
 /// Gap between the profile card and the plugins' panel under it.
 const PANEL_GAP: f32 = 8.0;
 /// Space inside the panel around what it holds.
@@ -1293,17 +1324,23 @@ const PANEL_RADIUS: f32 = 8.0;
 ///
 /// The popout only paints its card's own box, so what is stacked under the
 /// card would otherwise sit bare over whatever is behind the popout, looking
-/// like it is outside it. The panel gets the card's own fill. Its own width is
+/// like it is outside it. The panel gets the card's own fill, in a popout its
+/// surface's. Its own width is
 /// 0 and its least width is the whole stack's, so it never widens the stack
 /// past the card and its buttons wrap at the card's edge.
-fn panel(user: u64, additions: &Additions) -> Option<gpui::RawDiv> {
+fn panel(user: u64, additions: &Additions, card: Card) -> Option<gpui::RawDiv> {
+   let popout_fill = if card == Card::Popout {
+      crate::mana_theme::popout_surface_color()
+   } else {
+      None
+   };
    let mut panel = gpui::v_stack(8.0)?;
    gpui::style_div(&mut panel, |s| {
       s.lengths(&s.at.padding, gpui::gpui_px(PANEL_PAD));
       s.length(s.at.size[0], gpui::gpui_px(0.0));
       s.length(s.at.min_size[0], gpui::W_FULL);
       s.lengths(&s.at.corner_radii, gpui::gpui_px(PANEL_RADIUS));
-      if let Some(fill) = crate::mana_theme::card_fill() {
+      if let Some(fill) = popout_fill.or_else(crate::mana_theme::card_fill) {
          s.solid_background(fill);
       }
    });
