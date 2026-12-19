@@ -2,9 +2,9 @@
 //! for the `remove-activity-section` tweak
 //! ([`phoenix_sigs::locate::remove_activity_section`]).
 //!
-//! Patches the member list's "show activity cards" check to always take the
-//! hidden branch, the same branch the client's own "Hide Activity Cards"
-//! menu option takes.
+//! Patches the member list's read of the friends crate's activity renderer to
+//! always take the client's own "no renderer" fallback, so both member lists
+//! get an empty element in place of the "Activity" header and its cards.
 
 use phoenix_sigs::locate::remove_activity_section;
 
