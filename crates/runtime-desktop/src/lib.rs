@@ -1801,8 +1801,16 @@ impl Platform for Desktop {
       let config = config::load();
       if config.auto_update {
          std::thread::spawn(|| {
-            phoenix_runtime::update::check_and_notify();
+            /// How often a running Cindercord looks for a new release.
+            const EVERY: Duration = Duration::from_mins(30);
+            phoenix_runtime::update::check_and_apply();
             recovery::refresh_launcher();
+            loop {
+               std::thread::sleep(EVERY);
+               if config::load().auto_update {
+                  phoenix_runtime::update::check_and_apply();
+               }
+            }
          });
       }
       if !health::snapshot().critical_failures().is_empty() {
