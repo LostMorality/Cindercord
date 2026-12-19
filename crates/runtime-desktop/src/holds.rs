@@ -114,13 +114,6 @@ struct Held {
 }
 
 impl Hold {
-   /// Whether a hold once taken no longer does anything: the row's layout hook
-   /// goes in at the flush after [`take`], and element rules go off for the
-   /// run when it does not.
-   fn lost(self) -> bool {
-      matches!(self, Self::HorizontalServers(_)) && !crate::rail_row::ready()
-   }
-
    /// What the hold patches, for a plugin whose hold this build lacks.
    const fn what(self) -> &'static str {
       match self {
@@ -179,16 +172,20 @@ static MISSING: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
 /// What plugin `owner` tried to hold on this Discord build and could not, or
 /// holds and lost since.
 pub fn missing(owner: &str) -> Vec<&'static str> {
-   let mut missing: Vec<_> = MISSING
+   let mut missing = MISSING
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .iter()
       .filter_map(|(known, what)| (known == owner).then_some(*what))
-      .collect();
+      .collect::<Vec<_>>();
    let held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-   let lost = held
-      .iter()
-      .filter(|entry| entry.owner == owner && entry.hold.lost());
+   // The row's layout hook goes in at the flush after `take`, so it can still
+   // fail once the hold is taken.
+   let lost = held.iter().filter(|entry| {
+      entry.owner == owner
+         && matches!(entry.hold, Hold::HorizontalServers(_))
+         && !crate::rail_row::ready()
+   });
    for what in lost.map(|entry| entry.hold.what()) {
       // A retake that failed noted the same feature already.
       if !missing.contains(&what) {

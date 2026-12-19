@@ -350,32 +350,22 @@ unsafe fn pad_body(window: usize, div: *mut u8, room: [f32; 2]) {
    let Some(base) = (unsafe { Boxed::of(div, found) }) else {
       return;
    };
-   let (padding, margin) = (base.style.at.padding, base.style.at.margin);
+   let padding = base.style.at.padding;
    for (edge, px) in [0, 2].into_iter().zip(room) {
       if px <= 0.0 {
          continue;
       }
-      // What a theme put there stays, inside the room made here. GPUI holds no
-      // sum of units, and a fraction is of a width not known yet, so the room
-      // goes outside of one.
-      let field = if base.style.read::<[u32; 2]>(padding[edge]).is_some_and(|[unit, _]| unit == 2) {
-         margin[edge]
-      } else {
-         padding[edge]
-      };
-      let own = base.style.read::<[u32; 2]>(field).map_or(0.0, body_pixels);
-      base.style.length(field, gpui::gpui_px(own.max(0.0) + px));
-   }
-}
-
-/// A padding or margin of the workspace's body in pixels, none for what only
-/// its layout can tell.
-fn body_pixels([unit, value]: [u32; 2]) -> f32 {
-   let value = f32::from_bits(value);
-   match unit {
-      0 => value,
-      1 => at_zoom(value * 16.0),
-      _ => 0.0,
+      let own = base.style.read::<[u32; 2]>(padding[edge]).map_or(0.0, |[unit, value]| {
+         let value = f32::from_bits(value);
+         match unit {
+            0 => value,
+            1 => at_zoom(value * 16.0),
+            // A fraction is of the body's width, the window's.
+            2 => crate::floating_panels::window_size().map_or(0.0, |(width, _)| value * width),
+            _ => 0.0,
+         }
+      });
+      base.style.length(padding[edge], gpui::gpui_px(own.max(0.0) + px));
    }
 }
 

@@ -40,6 +40,9 @@ type RailFn = unsafe extern "C" fn() -> f32;
 /// the detour passes along.
 type CoveredFn = unsafe extern "C" fn(*const c_void, *const c_void) -> bool;
 
+/// Where the render puts the resize handle, from the sidebar's width.
+type HandleFn = unsafe extern "C" fn(f32) -> f32;
+
 /// The server rail's right border, which the column's width leaves out.
 const RAIL_BORDER: f32 = 1.0;
 
@@ -51,6 +54,7 @@ static WIDTH: OnceLock<WidthFn> = OnceLock::new();
 static COLUMN: OnceLock<WidthFn> = OnceLock::new();
 static PUBLISH: OnceLock<PublishFn> = OnceLock::new();
 static RAIL: OnceLock<RailFn> = OnceLock::new();
+static HANDLE: OnceLock<HandleFn> = OnceLock::new();
 static COVERED: OnceLock<CoveredFn> = OnceLock::new();
 /// The flag load to rewrite on builds that inline the gate into the render.
 static FLAG: OnceLock<CodePatch> = OnceLock::new();
@@ -114,6 +118,17 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          HandleGate::Field(patch) => FLAG.set(patch).is_ok(),
       };
    READY.store(hooked, Ordering::Release);
+   match found.handle {
+      Some(handle) => {
+         hook(
+            image,
+            &HANDLE,
+            handle,
+            handle_detour as *const () as usize,
+         );
+      },
+      None => log::warn!("channel sidebar: the handle's place is inlined, a row leaves it there"),
+   }
 }
 
 /// Hooks the gate's call in `Workspace::render`, since build 2383 also calls
@@ -278,6 +293,19 @@ unsafe extern "C" fn column_detour(root: *const c_void, cx: *const c_void) -> f3
    SIZING.set(sizing);
    LAYOUT.set(outer);
    width
+}
+
+/// The render takes the rail off the handle's place, which counts from where
+/// the column starts. Under a row that is the sidebar's left edge.
+unsafe extern "C" fn handle_detour(width: f32) -> f32 {
+   let handle = *HANDLE.wait();
+   // SAFETY: forwards the function's own argument.
+   let left = unsafe { handle(width) };
+   match RAIL.get() {
+      // SAFETY: the rail width reads only Discord's density setting.
+      Some(rail) if crate::rail_row::active() => left + unsafe { rail() },
+      _ => left,
+   }
 }
 
 unsafe extern "C" fn column_width_detour(root: *const c_void, cx: *const c_void) -> f32 {
