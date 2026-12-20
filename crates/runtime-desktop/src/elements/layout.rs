@@ -360,16 +360,20 @@ unsafe fn pad_body(window: usize, div: *mut u8, room: [f32; 2]) {
       if px <= 0.0 {
          continue;
       }
-      let own = base.style.read::<[u32; 2]>(padding[edge]).map_or(0.0, |[unit, value]| {
+      let own = base.style.read::<[u32; 2]>(padding[edge]).map_or(Some(0.0), |[unit, value]| {
          let value = f32::from_bits(value);
          match unit {
-            0 => value,
-            1 => at_zoom(value * 16.0),
+            0 => Some(value),
+            1 => Some(at_zoom(value * 16.0)),
             // A fraction is of the body's width, the window's.
-            2 => crate::floating_panels::window_size().map_or(0.0, |(width, _)| value * width),
-            _ => 0.0,
+            2 => crate::floating_panels::window_size().map(|(width, _)| value * width),
+            _ => Some(0.0),
          }
       });
+      // Until the window's width is known, a fraction stays as the theme has it.
+      let Some(own) = own else {
+         continue;
+      };
       base.style.length(padding[edge], gpui::gpui_px(own.max(0.0) + px));
    }
 }
