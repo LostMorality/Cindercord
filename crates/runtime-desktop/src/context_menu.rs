@@ -2431,7 +2431,7 @@ impl MenuRows<'_> {
       }
    }
 
-   fn separator(self) -> Option<u64> {
+   const fn separator(self) -> Option<u64> {
       match self {
          Self::Native(syms) => syms.separator_tag,
          Self::Items(rows) => rows.menu.style.separator,
@@ -2776,6 +2776,7 @@ fn token_meta(row: &TokenRow<'_>) -> ActionMeta {
       has_visible: false,
       // Only read by `finish_item` to tell submenu rows apart.
       parent: row.child.then_some(row.token),
+      place: None,
       owner: Owner::Js,
       kind: MenuTarget::Message,
    }

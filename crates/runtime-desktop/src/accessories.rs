@@ -100,6 +100,7 @@ type RenderRowFn = unsafe extern "C" fn(
 
 /// One rendered plugin message accessory line for Desktop GPUI.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "independent facts about one accessory")]
 pub struct RenderedAccessory {
    pub priority:   i32,
    pub text:       String,
