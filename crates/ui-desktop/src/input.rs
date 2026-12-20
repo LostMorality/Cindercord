@@ -8,6 +8,7 @@
 use std::{
    cell::Cell,
    ffi::c_void,
+   ptr,
    sync::{
       Mutex,
       MutexGuard,
@@ -35,6 +36,8 @@ pub mod modifier {
    pub const SHIFT: u8 = 1;
    pub const CONTROL: u8 = 2;
    pub const ALT: u8 = 4;
+   /// Right Alt, which a layout holds with Ctrl for some characters.
+   pub const ALT_GR: u8 = 8;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,8 +73,10 @@ unsafe extern "system" {
    fn RegisterWindowMessageW(name: *const u16) -> u32;
    fn GetKeyboardState(state: *mut u8) -> i32;
    fn SetKeyboardState(state: *const u8) -> i32;
-   fn MapVirtualKeyW(code: u32, kind: u32) -> u32;
-   fn VkKeyScanW(unit: u16) -> i16;
+   fn GetKeyboardLayout(thread: u32) -> *mut c_void;
+   fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
+   fn MapVirtualKeyExW(code: u32, kind: u32, layout: *mut c_void) -> u32;
+   fn VkKeyScanExW(unit: u16, layout: *mut c_void) -> i16;
 }
 
 thread_local! {
@@ -125,19 +130,20 @@ pub(crate) fn take_held(message: u32, wparam: usize) -> bool {
    if OWN_STATE.get().is_none() {
       OWN_STATE.set(Some(state));
    }
-   for (bit, keys) in [
-      (modifier::SHIFT, [0x10, 0xA0]),
-      (modifier::CONTROL, [0x11, 0xA2]),
-      (modifier::ALT, [0x12, 0xA4]),
+   for (key, bits) in [
+      (0x10, modifier::SHIFT),
+      (0xA0, modifier::SHIFT),
+      (0x11, modifier::CONTROL),
+      (0xA2, modifier::CONTROL),
+      (0x12, modifier::ALT | modifier::ALT_GR),
+      (0xA4, modifier::ALT),
+      (0xA5, modifier::ALT_GR),
    ] {
-      let down = if wparam & usize::from(bit) == 0 {
+      state[key] = if wparam & usize::from(bits) == 0 {
          0
       } else {
          0x80
       };
-      for key in keys {
-         state[key] = down;
-      }
    }
    // SAFETY: `state` is the 256 bytes this call reads.
    unsafe { SetKeyboardState(state.as_ptr()) };
@@ -313,6 +319,26 @@ pub fn type_text(text: &str) -> Result<(), String> {
    Ok(())
 }
 
+/// The keyboard layout Discord types with, which can differ from this thread's.
+fn layout() -> *mut c_void {
+   // SAFETY: plain lookups; a window that is gone answers thread 0, which
+   // stands for this thread.
+   unsafe { GetKeyboardLayout(GetWindowThreadProcessId(window(), ptr::null_mut())) }
+}
+
+/// The modifiers a layout asks for, with `AltGr` for its Ctrl+Alt, which would
+/// run a shortcut instead of typing the character.
+const fn typed_with(mods: u8) -> u8 {
+   const CONTROL_ALT: u8 = modifier::CONTROL | modifier::ALT;
+
+   let mods = mods & (modifier::SHIFT | CONTROL_ALT);
+   if mods & CONTROL_ALT == CONTROL_ALT {
+      mods & !modifier::ALT | modifier::ALT_GR
+   } else {
+      mods
+   }
+}
+
 /// The virtual key `name` stands for, with the modifiers its character takes.
 #[must_use]
 pub fn key(name: &str) -> Option<(u8, u8)> {
@@ -347,19 +373,19 @@ pub fn key(name: &str) -> Option<(u8, u8)> {
    let (Some(unit), None) = (units.next(), units.next()) else {
       return None;
    };
-   // SAFETY: looks one character up in the current layout.
-   let found = unsafe { VkKeyScanW(unit) };
+   // SAFETY: looks one character up in a layout.
+   let found = unsafe { VkKeyScanExW(unit, layout()) };
    let [code, mods] = found.to_le_bytes();
    // The layout's own order of shift, control and alt is this module's too.
-   (found != -1).then_some((code, mods & 7))
+   (found != -1).then_some((code, typed_with(mods)))
 }
 
 /// Presses and lets go of the virtual key `code` with `mods` held.
 pub fn press(code: u8, mods: u8) -> Result<(), String> {
    let _turn = turn();
    let target = Target::find()?;
-   // SAFETY: a lookup in the current layout.
-   let scan = unsafe { MapVirtualKeyW(u32::from(code), 0) } & 0xFF;
+   // SAFETY: a lookup in a layout.
+   let scan = unsafe { MapVirtualKeyExW(u32::from(code), 0, layout()) } & 0xFF;
    // Arrows and the block above them are extended keys, or they read as the
    // number pad's.
    let extended = if matches!(code, 0x21..=0x28 | 0x2D | 0x2E) {
@@ -407,6 +433,17 @@ mod tests {
       assert_eq!(key("f25"), None);
       assert_eq!(key("nothing"), None);
       assert_eq!(key(""), None);
+   }
+
+   #[test]
+   fn a_characters_control_alt_is_alt_gr() {
+      use modifier::{
+         ALT_GR,
+         CONTROL,
+         SHIFT,
+      };
+      assert_eq!(typed_with(7), CONTROL | ALT_GR | SHIFT);
+      assert_eq!(typed_with(CONTROL | SHIFT), CONTROL | SHIFT);
    }
 
    #[test]
