@@ -734,6 +734,17 @@ mod tests {
    }
 
    #[test]
+   fn rows_name_their_group() {
+      let rows = parse_rows(
+         r#"[{"id":"a","label":"A","group":["roles","mute"],"alone":true},{"id":"b","label":"B"}]"#,
+      )
+      .unwrap();
+      assert_eq!(rows[0].group, ["roles", "mute"]);
+      assert!(rows[0].alone);
+      assert!(rows[1].group.is_empty() && !rows[1].alone);
+   }
+
+   #[test]
    fn rows_stop_at_the_budget() {
       let many: Vec<String> = (0..ROWS_MAX + 8)
          .map(|n| format!(r#"{{"id":"{n}","label":"{n}"}}"#))

@@ -499,6 +499,53 @@ unsafe fn free_string(raw: Raw, dealloc: HostDeallocFn) {
    }
 }
 
+/// Pushes `{kind, text}` onto the `Vec` of kinds and labels at `vec`.
+///
+/// # Safety
+///
+/// `vec` is a live `Vec` Discord allocated, of 0x20-byte items with a byte
+/// first and a `SharedString` at 8, which nothing else touches.
+#[cfg(all(windows, x86_desktop))]
+pub unsafe fn push_labelled(vec: *mut u8, kind: u8, text: &str) -> bool {
+   const SIZE: usize = 0x20;
+   const LABEL: usize = 8;
+   let (Some(alloc), Some(dealloc)) = crate::discord::host_allocator() else {
+      return false;
+   };
+   // SAFETY: the caller's `Vec`, three words.
+   let Raw { cap, ptr, len } = unsafe { read_raw(vec) };
+   if len > cap || cap > MAX_ITEMS || (cap > 0 && ptr.is_null()) {
+      return false;
+   }
+   let total = len + 1;
+   let data = if cap >= total {
+      ptr
+   } else {
+      // SAFETY: the allocation and its items are this `Vec`'s.
+      let Some(grown) = (unsafe { grow(ptr, cap, len, total, SIZE, alloc, dealloc) }) else {
+         return false;
+      };
+      grown
+   };
+   let label = crate::gpui::SharedString::from_str(text);
+   // SAFETY: `data` has room for `total` items, and the header is ours alone.
+   unsafe {
+      let item = data.add(len * SIZE);
+      item.write_bytes(0, SIZE);
+      item.write(kind);
+      item
+         .add(LABEL)
+         .cast::<crate::gpui::SharedString>()
+         .write_unaligned(label);
+      vec.cast::<Raw>().write_unaligned(Raw {
+         cap: cap.max(total),
+         ptr: data,
+         len: total,
+      });
+   }
+   true
+}
+
 /// # Safety
 ///
 /// `field` points at three readable words.

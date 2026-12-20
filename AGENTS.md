@@ -25,7 +25,7 @@ Read this file before changing code. Every fact here cost someone hours to learn
 | `crates/runtime/src/gateway.rs` | Gateway event hooks by swapping handler pointers in Phoenix's event registry. |
 | `crates/runtime/src/discord.rs` | `phoenix.discord`, Discord's API with Phoenix's own session (platforms carry the requests). |
 | `crates/runtime/src/update.rs` | Update checks against the site and one-tap plugin updates. |
-| `crates/runtime/src/remote.rs` | Debug shell on `127.0.0.1:4242` (off by default on Android, toggled in Settings -> Phoenix Unlocker -> Debug; on desktop starts when DevTools first opens or at launch with `SUNBIRD_DEVTOOLS` set, which `dev.ps1 -Desktop` does). Platforms add their own endpoints. |
+| `crates/runtime/src/remote.rs` | Debug shell on `127.0.0.1:4242` (off by default on Android, toggled in Settings -> Phoenix Unlocker -> Debug; on desktop starts when DevTools first opens or at launch with `SUNBIRD_DEVTOOLS` set, which `dev.ps1 -Desktop` does). Platforms add their own endpoints; Windows drives the whole window through `/ui/*` (`crates/runtime-desktop/src/bridge.rs`, see [The Windows bridge](#the-windows-bridge)). |
 | `crates/runtime-mobile` | Mobile runtime for Android and iOS. iOS has no installer or native staff hook (`socket.rs` sets the flag in READY), and uses Foundation HTTP plus a bundled SQLite. |
 | `crates/runtime-mobile/src/bridge/` | Sinks every guest/host frame passes, returning `Action::{Pass, Drop, Replace}`. `jni.rs` patches the JNI table on `GuestHost.invoke`/`applyOps` and rebinds `nativeDispatch`; `ios.rs` swaps the dispatch slot in the guest's vtable and the call slot in the host callbacks' vtable. |
 | `crates/runtime-mobile/src/settings/` | Mobile Phoenix Unlock settings pages built from UI ops. |
@@ -86,6 +86,22 @@ Read this file before changing code. Every fact here cost someone hours to learn
 7. Keep agent and subagent turns fast: iterate with `dev-fast` (`.\scripts\dev.ps1 -Desktop`, no `-Release`) and save `-Release` for final verification; batch reads, edits, and shell steps (`test && build && launch` in one command); use compiled `sigscan` or `phoenix.native` instead of scanning the 515 MB `Discord.exe` `.text` section with Python loops or regexes; reserve high-effort subagents for hard reverse-engineering and pass exact file paths and build env in the brief.
 
 The debug shell answers anyone on loopback and `/eval` runs JS with the Discord session. Leave it off outside development.
+
+### The Windows bridge
+
+On Windows the debug shell reads and drives Discord's window without a pointer, a focus change or a raised window, so a test runs behind whatever is in front. Positions are client pixels everywhere. An element query is any of `match` (part of the name, in any case), `name`, `role`, `id` (exact), `at` (`x,y` inside it) and `nth`.
+
+- `GET /ui/state`: title, size, DPI, window state, open channel and server, processor time, memory and handles.
+- `GET /ui/tree?<query>&limit=&text=1`: the accessibility tree with each element's role, name, ID and place.
+- `GET /ui/screen?<query>|clip=x,y,w,h&scale=&holes=1`: the window, an element or a rectangle as a PNG.
+- `POST /ui/click`: `{"on":{<query>},"x","y","button","count","mods","hover"}`, the middle of an element or a place in it.
+- `POST /ui/press`: `{"on":{<query>},"how":"invoke|focus|toggle|expand|collapse|select|scroll|value","value"}`, as a screen reader would, for elements that are scrolled away too.
+- `POST /ui/input`: `click`, `move`, `drag` (`from`, `to`, `ms`), `scroll`, `text` and `key` by position.
+- `POST /ui/wait`: `{"on":{<query>},"gone","ms"}`, until an element shows up or leaves.
+- `POST /ui/window`: `{"show":"maximize|minimize|restore","size":[w,h],"back":true}`.
+- `POST /open` takes a `discord://-/` link as its body and opens it in the running window. `GET /logs?match=&level=&limit=` filters the console.
+
+Launch with `CINDERCORD_QUIET` set to keep Discord from coming to the front at all: its own calls to raise the window do nothing and Windows may not activate it unless the mouse clicks it.
 
 ## Code style
 

@@ -3,8 +3,13 @@ use std::{
    collections::HashMap,
 };
 
-use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
+   gateway::{
+      Filter,
+      Payload,
+      Subscription,
+      subscribe,
+   },
    host::{
       current_user,
       defer,
@@ -19,47 +24,41 @@ use sunbird::plugin::{
       Rows,
       sql,
    },
-   types::Place,
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    ui::{
-      Action,
-      Align,
-      Button,
-      ButtonStyle,
-      Choice,
-      Component,
-      Image,
-      MenuAction,
-      MenuTarget,
-      Mounted,
-      Node,
-      ProfileTab,
-      Space,
-      Stack,
-      Text,
-      TextStyle,
-      add_menu_action,
-      add_profile_tab,
-      open_page,
       open_url,
       toast,
    },
 };
+use sunbird_sdk::{
+   ProfileKind,
+   ProfileOp,
+   Surface,
+};
 
-const TAB: u32 = 1;
-const PAGE: u32 = 2;
-const MENU: u32 = 3;
-const COUNT: u32 = 5;
-const COUNTS_KEPT: usize = 256;
-/// Each group's Open button is tagged this plus its index in the list shown.
-const OPEN_BASE: u32 = 1000;
+const PROFILE: u32 = 1;
+const CHANNELS: u32 = 2;
+const COUNT: u32 = 3;
+const KEPT: usize = 256;
 const GROUP_DM: u64 = 3;
-const ICON_PX: u32 = 40;
+const TAB_ID: &str = "mutual-groups";
+/// What can change which groups two people share.
+const CHANNEL_EVENTS: [&str; 5] = [
+   "CHANNEL_CREATE",
+   "CHANNEL_UPDATE",
+   "CHANNEL_DELETE",
+   "CHANNEL_RECIPIENT_ADD",
+   "CHANNEL_RECIPIENT_REMOVE",
+];
 
 /// What a profile shows: bots get nothing, like the original.
-#[derive(Clone, Copy)]
-enum Count {
+enum Known {
    Bot,
-   Groups(usize),
+   Groups(Vec<Group>),
 }
 
 struct Group {
@@ -70,19 +69,11 @@ struct Group {
    last_message: u64,
 }
 
-/// The list on screen: its nodes, kept alive while it shows, and the group ids by row.
-struct Shown {
-   _root:    Node,
-   _mounted: Mounted,
-   groups:   Vec<u64>,
-}
-
 thread_local! {
-   static TAB_HANDLE: RefCell<Option<ProfileTab>> = const { RefCell::new(None) };
-   static MENU_ROW: RefCell<Option<Action>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   /// Mutual group counts by user, `None` while one is being counted.
-   static COUNTS: RefCell<HashMap<u64, Option<Count>>> = RefCell::new(HashMap::new());
+   /// Mutual groups by user, `None` while they are being read.
+   static KNOWN: RefCell<HashMap<u64, Option<Known>>> = RefCell::new(HashMap::new());
+   static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+   static SUBSCRIPTIONS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
 }
 
 fn text_cell(rows: &Rows, row: usize, column: usize) -> Option<String> {
@@ -230,184 +221,92 @@ async fn mutual_groups(user: u64) -> Result<Vec<Group>, String> {
    Ok(groups)
 }
 
-fn node(component: &Component) -> Result<Node, String> {
-   Node::create(0, component).map_err(|err| err.name().to_owned())
-}
-
-fn stack(gap: Space, align: Align) -> Stack {
-   Stack {
-      gap,
-      align,
-      wrap: false,
-   }
-}
-
-fn text(value: String, style: TextStyle) -> Result<Node, String> {
-   node(&Component::Text(Text {
-      value,
-      style,
-      color: None,
-   }))
-}
-
 fn count_text(count: usize) -> String {
    let lead = if count == 0 { "No".to_owned() } else { count.to_string() };
    format!("{lead} Mutual Group{}", if count == 1 { "" } else { "s" })
 }
 
-fn group_row(index: usize, group: &Group) -> Result<Node, String> {
-   let row = node(&Component::Row(stack(Space::Md, Align::Center)))?;
-   if let Some(url) = &group.icon {
-      let image = node(&Component::Image(Image {
-         url:    url.clone(),
-         width:  ICON_PX,
-         height: ICON_PX,
-      }))?;
-      row.insert(&image, None);
-   }
-   let details = node(&Component::Column(stack(Space::Xs, Align::Start)))?;
-   details.insert(&text(group.name.clone(), TextStyle::Label)?, None);
-   details.insert(&text(format!("{} Members", group.members), TextStyle::Muted)?, None);
-   row.insert(&details, None);
-   let tag = OPEN_BASE + u32::try_from(index).map_err(|_| "too many groups".to_owned())?;
-   let open = Node::create(
-      tag,
-      &Component::Button(Button {
-         label:    "Open".to_owned(),
-         icon:     None,
-         style:    ButtonStyle::Secondary,
-         active:   false,
-         disabled: false,
-      }),
-   )
-   .map_err(|err| err.name().to_owned())?;
-   row.insert(&open, None);
-   Ok(row)
-}
-
-/// Fills `root` with the list and returns the ids of the groups it lists, in order.
-fn fill(root: &Node, user: u64, groups: Result<Vec<Group>, String>) -> Result<Vec<u64>, String> {
-   let groups = match groups {
-      Ok(groups) => groups,
-      Err(err) => {
-         write(Level::Warn, &format!("group DMs for {user}: {err}"));
-         root.insert(&text("Couldn't read your group chats".to_owned(), TextStyle::Muted)?, None);
-         return Ok(Vec::new());
-      },
-   };
-   root.insert(&text(count_text(groups.len()), TextStyle::Heading)?, None);
-   if groups.is_empty() {
-      root.insert(
-         &text("You don't have any group chats in common".to_owned(), TextStyle::Muted)?,
-         None,
-      );
-      return Ok(Vec::new());
-   }
-   let list = node(&Component::Scroll(sunbird::plugin::ui::Scroll {
-      max_height: None,
-      columns:    1,
-   }))?;
-   let column = node(&Component::Column(stack(Space::Sm, Align::Stretch)))?;
-   for (index, group) in groups.iter().enumerate() {
-      column.insert(&group_row(index, group)?, None);
-   }
-   list.insert(&column, None);
-   root.insert(&list, None);
-   Ok(groups.iter().map(|group| group.id).collect())
-}
-
-/// Builds the list for `user`, with its count as the title the original gives its tab.
-async fn build(user: u64) -> Result<(Node, String, Vec<u64>), String> {
-   let root = Node::create(PAGE, &Component::Column(stack(Space::Md, Align::Stretch)))
-      .map_err(|err| err.name().to_owned())?;
-   if current_user() == Some(user) {
-      root.insert(&text("This is you".to_owned(), TextStyle::Muted)?, None);
-      return Ok((root, "Mutual Groups".to_owned(), Vec::new()));
-   }
-   if is_bot(user).await.unwrap_or(false) {
-      root.insert(&text("Bots aren't in group chats".to_owned(), TextStyle::Muted)?, None);
-      return Ok((root, "Mutual Groups".to_owned(), Vec::new()));
-   }
-   let groups = fill(&root, user, mutual_groups(user).await)?;
-   Ok((root, count_text(groups.len()), groups))
-}
-
-/// The list as the profile tab's page.
-async fn open_tab(user: u64) -> Result<(), String> {
-   let (root, _, groups) = build(user).await?;
-   let mounted = TAB_HANDLE
-      .with_borrow(|tab| tab.as_ref().map(|tab| tab.show(user, &root)))
-      .ok_or("no profile tab")?
-      .map_err(|err| err.name().to_owned())?;
-   SHOWN.set(Some(Shown {
-      _root: root,
-      _mounted: mounted,
-      groups,
-   }));
-   Ok(())
-}
-
-/// The list as a page of its own, from the row on people's context menu.
-async fn open_from_menu(user: u64) -> Result<(), String> {
-   let (root, title, groups) = build(user).await?;
-   let mounted = open_page(&title, &root).map_err(|err| err.name().to_owned())?;
-   SHOWN.set(Some(Shown {
-      _root: root,
-      _mounted: mounted,
-      groups,
-   }));
-   Ok(())
-}
-
-/// Opens group `index` of the list on screen and closes the list, as the original's rows do.
-fn open_group(index: usize) {
-   let Some(channel) = SHOWN.with_borrow(|shown| shown.as_ref()?.groups.get(index).copied()) else {
-      return;
-   };
-   match open_url(&format!("discord://-/channels/@me/{channel}")) {
-      Ok(()) => {
-         SHOWN.take();
-      },
-      Err(err) => {
-         write(Level::Warn, &format!("opening group {channel}: {}", err.name()));
-         toast("Couldn't open the group chat");
-      },
-   }
-}
-
-/// `user`'s count, `None` while unknown, which asks for it.
-fn known(user: u64) -> Option<Count> {
-   let count = COUNTS.with_borrow_mut(|counts| {
-      match counts.get(&user) {
-         Some(count) => Some(*count),
-         None => {
-            if counts.len() >= COUNTS_KEPT {
-               counts.clear();
-            }
-            counts.insert(user, None);
-            None
-         },
+/// `text` as a JSON string.
+fn quote(text: &str) -> String {
+   let mut out = String::with_capacity(text.len() + 2);
+   out.push('"');
+   for c in text.chars() {
+      match c {
+         '"' => out.push_str("\\\""),
+         '\\' => out.push_str("\\\\"),
+         c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+         c => out.push(c),
       }
-   });
-   if count.is_none() {
-      defer(COUNT, user);
    }
-   count.flatten()
+   out.push('"');
+   out
 }
 
-/// Counts `user`'s mutual groups, or notes that they are a bot.
-async fn count(user: u64) {
-   let counted = match is_bot(user).await {
-      Ok(true) => Ok(Count::Bot),
-      Ok(false) => mutual_groups(user).await.map(|groups| Count::Groups(groups.len())),
+/// The tab as `profile`'s `tabs` filter takes it.
+fn tab(groups: &[Group]) -> String {
+   let items = groups
+      .iter()
+      .map(|group| {
+         let icon = group
+            .icon
+            .as_ref()
+            .map(|url| format!(",\"icon\":{}", quote(url)))
+            .unwrap_or_default();
+         format!(
+            "{{\"id\":\"{}\",\"title\":{},\"subtitle\":\"{} Members\"{icon}}}",
+            group.id,
+            quote(&group.name),
+            group.members
+         )
+      })
+      .collect::<Vec<_>>()
+      .join(",");
+   format!(
+      "[{{\"id\":\"{TAB_ID}\",\"title\":{},\"empty\":\"You don't have any group chats in \
+       common\",\"items\":[{items}]}}]",
+      quote(&count_text(groups.len()))
+   )
+}
+
+/// `user`'s tab, `None` for a bot and while the groups are being read.
+fn answer(user: u64) -> Option<String> {
+   KNOWN.with_borrow_mut(|known| {
+      if let Some(entry) = known.get(&user) {
+         return match entry {
+            Some(Known::Groups(groups)) => Some(tab(groups)),
+            Some(Known::Bot) | None => None,
+         };
+      }
+      if known.len() >= KEPT {
+         known.clear();
+      }
+      known.insert(user, None);
+      defer(COUNT, user);
+      None
+   })
+}
+
+fn refresh(args: &str) {
+   let _ = call(Surface::Profile.name(), ProfileOp::Refresh.name(), args);
+}
+
+/// Reads `user`'s mutual groups, or notes that they are a bot.
+async fn read(user: u64) {
+   let found = match is_bot(user).await {
+      Ok(true) => Ok(Known::Bot),
+      Ok(false) => mutual_groups(user).await.map(Known::Groups),
       Err(err) => Err(err),
    };
-   match counted {
-      Ok(count) => {
-         COUNTS.with_borrow_mut(|counts| counts.insert(user, Some(count)));
+   match found {
+      Ok(found) => {
+         let shows = matches!(found, Known::Groups(_));
+         KNOWN.with_borrow_mut(|known| known.insert(user, Some(found)));
+         if shows {
+            refresh(&format!("{{\"user\":\"{user}\"}}"));
+         }
       },
       Err(err) => {
-         COUNTS.with_borrow_mut(|counts| counts.remove(&user));
+         KNOWN.with_borrow_mut(|known| known.remove(&user));
          write(Level::Warn, &format!("group DMs for {user}: {err}"));
       },
    }
@@ -416,68 +315,91 @@ async fn count(user: u64) {
 struct MutualGroupDms;
 
 #[sunbird_sdk::plugin(
-   grants: [gateway],
-   description: "Shows the group chats you share with someone in a Mutual Groups tab on their profile and in their right-click menu",
-   version: "1.3.0",
+   grants: [gateway, surfaces],
+   description: "Shows the group chats you share with someone in a Mutual Groups tab on their full profile",
+   version: "2.0.0",
    author: "Cindercord",
 )]
 impl Plugin for MutualGroupDms {
    async fn init() -> Result<(), String> {
-      let tab = add_profile_tab(TAB, "Mutual Groups", 0)
-         .map_err(|err| write(Level::Info, &format!("no profile tab: {}", err.name())))
-         .ok();
-      TAB_HANDLE.set(tab);
-      let menu = add_menu_action(MENU, MenuTarget::User, &MenuAction {
-         row:         Choice {
-            label:  "Mutual Groups".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
-      })
-      .map_err(|err| write(Level::Info, &format!("no menu row on people: {}", err.name())))
-      .ok();
-      MENU_ROW.set(menu);
+      let on = |kind: ProfileKind| {
+         listen(PROFILE, Surface::Profile.name(), kind.name(), "null")
+            .map_err(|err| format!("no tab on profiles: {}", err.name()))
+      };
+      LISTENERS.set(vec![on(ProfileKind::Tabs)?, on(ProfileKind::Pressed)?]);
+      let all = Filter {
+         channel: None,
+         guild:   None,
+         author:  None,
+      };
+      SUBSCRIPTIONS.set(
+         CHANNEL_EVENTS
+            .iter()
+            .filter_map(|event| subscribe(CHANNELS, event, all).ok())
+            .collect(),
+      );
       Ok(())
    }
 
-   fn menu_action_visible(tag: u32, target: MenuTarget, id: u64) -> bool {
-      tag == MENU
-         && matches!(target, MenuTarget::User)
-         && current_user() != Some(id)
-         && !matches!(known(id), Some(Count::Bot))
+   async fn account_switched(_user: u64) {
+      KNOWN.with_borrow_mut(HashMap::clear);
+      refresh("null");
    }
 
-   async fn menu_action(tag: u32, _child: Option<u32>, target: MenuTarget, id: u64) {
-      if tag != MENU || !matches!(target, MenuTarget::User) {
+   async fn gateway_event(_tag: u32, payload: &Payload) {
+      let json = payload.json();
+      if json.get("guild_id").is_some_and(|id| id.text().is_some()) {
          return;
       }
-      if let Err(err) = open_from_menu(id).await {
-         write(Level::Warn, &format!("mutual groups page: {err}"));
-         toast("Couldn't show mutual groups");
+      if KNOWN.with_borrow_mut(|known| !std::mem::take(known).is_empty()) {
+         refresh("null");
       }
    }
 
    async fn deferred(tag: u32, id: u64) {
       if tag == COUNT {
-         count(id).await;
+         read(id).await;
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
-      match (tag, event) {
-         (TAB, Event::Opened(user)) => {
-            if let Err(err) = open_tab(user).await {
-               write(Level::Warn, &format!("mutual groups tab: {err}"));
-            }
-         },
-         (PAGE, Event::Dismissed) => {
-            SHOWN.take();
-         },
-         (tag, Event::Press) if tag >= OPEN_BASE => open_group((tag - OPEN_BASE) as usize),
-         _ => {},
+   fn surface_filter(_tag: u32, _area: String, kind: String, payload: String) -> Option<String> {
+      if kind != ProfileKind::Tabs.name() {
+         return None;
+      }
+      let user = Value::parse(&payload)?.get("user")?.unsigned()?;
+      (current_user() != Some(user))
+         .then(|| answer(user))
+         .flatten()
+   }
+
+   async fn surface_event(_tag: u32, _area: String, kind: String, payload: String) {
+      if kind != ProfileKind::Pressed.name() {
+         return;
+      }
+      let Some(json) = Value::parse(&payload) else {
+         return;
+      };
+      if text_of(&json, "what").as_deref() != Some("tab-item") {
+         return;
+      }
+      let channel = json.get("id").and_then(|id| id.unsigned());
+      let user = json.get("user").and_then(|user| user.unsigned());
+      let (Some(channel), Some(user)) = (channel, user) else {
+         return;
+      };
+      let ours = KNOWN.with_borrow(|known| {
+         matches!(known.get(&user), Some(Some(Known::Groups(groups)))
+            if groups.iter().any(|group| group.id == channel))
+      });
+      if !ours {
+         return;
+      }
+      if let Err(err) = open_url(&format!("discord://-/channels/@me/{channel}")) {
+         write(
+            Level::Warn,
+            &format!("opening group {channel}: {}", err.name()),
+         );
+         toast("Couldn't open the group chat");
       }
    }
 }

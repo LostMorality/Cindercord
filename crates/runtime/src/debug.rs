@@ -128,6 +128,9 @@ pub fn post_plain(name: &str, text: &str, channel: &str) {
    }
 }
 
+/// The newest log lines that go in the file.
+const LOG_LINES: usize = 200;
+
 /// Plugins that change what other people's profiles, roles or activity look
 /// like, or keep Discord from idling, so a bug report should mention them.
 const NOTABLE: &[&str] = &[
@@ -220,7 +223,7 @@ fn post(channel: &str) -> Result<(), String> {
       let _ = writeln!(file, "{} {version} ({state})", plugin.name);
    }
    file.push_str("\nLog, oldest first\n");
-   for line in crate::console::lines().iter().rev() {
+   for line in crate::console::lines().iter().take(LOG_LINES).rev() {
       let _ = writeln!(file, "{} {:<5} {}", line.time, line.level, line.text);
    }
 

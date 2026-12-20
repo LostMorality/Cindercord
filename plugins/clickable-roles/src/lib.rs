@@ -1,6 +1,7 @@
-//! Clickable roles: pressing a role in a profile opens a popout beside it with
-//! the role's name, how many have it and the first 20 of them, "and N more"
-//! under those, as the original's does. Member lists are kept for a minute.
+//! Clickable roles: pressing a role in a profile, or its heading in the member
+//! list, opens a popout beside it with the role's name, how many have it and
+//! the first 20 of them, "and N more" under those, as the original's does.
+//! Member lists are kept for a minute.
 
 use std::{
    cell::RefCell,
@@ -296,8 +297,8 @@ struct ClickableRoles;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [discord_read, gateway, surfaces],
-   description: "Click on roles in user profiles to see which members have them",
-   version: "0.3.0",
+   description: "Click on roles in user profiles and the member list to see which members have them",
+   version: "0.4.0",
    author: "Cindercord",
 )]
 impl Plugin for ClickableRoles {

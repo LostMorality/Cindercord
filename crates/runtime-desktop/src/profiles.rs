@@ -190,5 +190,5 @@ unsafe extern "C" fn profile_detour(
    }
    // Not under `catch_unwind`: the append consumes the handle as it goes, so
    // after a panic no handle would be safe to return.
-   crate::headers::append_to_node(node, drawn, PROFILE_ICON_SIZE)
+   crate::headers::append_to_name(node, drawn, PROFILE_ICON_SIZE)
 }

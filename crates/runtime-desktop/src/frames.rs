@@ -12,6 +12,8 @@ pub use imp::{
    set_animating_by,
    set_whole_frames,
 };
+#[cfg(all(windows, x86_desktop))]
+pub use imp::set_grab_frames;
 
 /// Who wants frames kept running. Frames stop only once no one does, so one
 /// owner turning animation off can't stall another's.
@@ -160,7 +162,7 @@ mod imp {
          *owners &= !owner.bit();
          if *owners == 0 && ANIMATING.load(Ordering::Acquire) {
             ANIMATING.store(false, Ordering::Release);
-            sync_damage_tracking(WHOLE.load(Ordering::Acquire));
+            sync_damage_tracking(whole());
          }
          return true;
       }
@@ -184,12 +186,31 @@ mod imp {
    /// frame's pixels wherever the clear before them is skipped, which
    /// darkens and tears the picture in patches.
    pub fn set_whole_frames(on: bool) {
+      set_whole(&WHOLE, on);
+   }
+
+   /// Whether a frame grab waits for whole frames, set by
+   /// [`set_grab_frames`].
+   static GRABBING: AtomicBool = AtomicBool::new(false);
+
+   /// As [`set_whole_frames`], for the moment a frame grab takes: a frame
+   /// that redraws only what changed holds nothing else to read back.
+   #[cfg(windows)]
+   pub fn set_grab_frames(on: bool) {
+      set_whole(&GRABBING, on);
+   }
+
+   fn whole() -> bool {
+      WHOLE.load(Ordering::Acquire) || GRABBING.load(Ordering::Acquire)
+   }
+
+   fn set_whole(flag: &AtomicBool, on: bool) {
       if FOUND.get().is_none() {
          return;
       }
       let _owners = ANIMATORS.lock().unwrap_or_else(PoisonError::into_inner);
-      WHOLE.store(on, Ordering::Release);
-      sync_damage_tracking(on || ANIMATING.load(Ordering::Acquire));
+      flag.store(on, Ordering::Release);
+      sync_damage_tracking(whole() || ANIMATING.load(Ordering::Acquire));
    }
 
    pub fn present_again(pace_with_display: bool) {

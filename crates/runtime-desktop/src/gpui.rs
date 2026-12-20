@@ -2141,6 +2141,41 @@ pub fn push_div(parent: RawDiv, child: RawDiv) -> RawDiv {
    Builder::new(sym).push_div(parent, child)
 }
 
+/// `Div::child` as Discord calls it: moves `child` and the `Div` at `parent`
+/// into `out`.
+///
+/// # Safety
+/// `parent` holds an initialised `Div` nothing uses again, and `out` fits one.
+#[cfg(all(windows, x86_desktop))]
+pub unsafe fn child_div(out: *mut u8, parent: *mut RawDiv, mut child: RawDiv) {
+   let Some(sym) = SYMBOLS.get() else {
+      return;
+   };
+   // SAFETY: per this function's contract.
+   unsafe { (sym.div_child_div)(out.cast(), parent, &raw mut child) };
+}
+
+/// Pushes `child` into the `Div` at `out`, as a builder of Discord's left it.
+///
+/// # Safety
+/// `out` holds an initialised `Div` which nothing else touches.
+#[cfg(all(windows, x86_desktop))]
+pub unsafe fn push_into(out: *mut u8, child: RawDiv) {
+   let Some(size) = layout().map(|layout| layout.div.size) else {
+      return;
+   };
+   if out.is_null() || size > size_of::<RawDiv>() {
+      return;
+   }
+   let mut div = RawDiv::zeroed();
+   // SAFETY: the `Div` moves out here and back, with the child in it.
+   unsafe {
+      ptr::copy_nonoverlapping(out, div.as_mut_ptr().cast::<u8>(), size);
+      let mut div = push_div(div, child);
+      ptr::copy_nonoverlapping(div.as_mut_ptr().cast::<u8>(), out, size);
+   }
+}
+
 pub fn push_any(parent: &mut RawDiv, child: &mut RawAnyElement) -> bool {
    let Some(sym) = SYMBOLS.get() else {
       return false;
@@ -2811,6 +2846,18 @@ thread_local! {
    static APP: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
 }
 
+/// The `App` last seen. The process has one, which never moves.
+#[cfg(all(windows, x86_desktop))]
+static KNOWN_APP: std::sync::atomic::AtomicPtr<c_void> =
+   std::sync::atomic::AtomicPtr::new(ptr::null_mut());
+
+/// The process's `App`, null before anything drew with it. Only for a detour
+/// on the render thread which is not handed one.
+#[cfg(all(windows, x86_desktop))]
+pub fn known_app() -> *mut c_void {
+   KNOWN_APP.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Keeps `app` on this thread while `build` runs, restoring any outer render's
 /// `App` on return or unwind, so [`image_any`] passes a live `&mut App` to
 /// `img` on builds that take one.
@@ -2820,6 +2867,10 @@ pub fn with_app<T>(app: *mut c_void, build: impl FnOnce() -> T) -> T {
       fn drop(&mut self) {
          APP.set(self.0);
       }
+   }
+   #[cfg(all(windows, x86_desktop))]
+   if !app.is_null() {
+      KNOWN_APP.store(app, std::sync::atomic::Ordering::Release);
    }
    let _guard = Guard(if app.is_null() {
       APP.get()
@@ -3091,6 +3142,28 @@ pub unsafe fn style_tag(style: *mut u8, fill: Option<u32>, lead: f32) -> bool {
    }
    s.length(s.at.margin[3], gpui_px(lead));
    true
+}
+
+/// Whether the node whose `StyleRefinement` is at `style` spaces its children.
+/// True where that can't be read.
+///
+/// # Safety
+/// As for [`style_tag`].
+#[cfg(x86_desktop)]
+pub unsafe fn keeps_gap(style: *mut u8) -> bool {
+   // `Some` of a pixel, rem or fraction length.
+   const LAST_LENGTH: u32 = 2;
+   let Some(sym) = SYMBOLS.get().filter(|_| !style.is_null()) else {
+      return true;
+   };
+   // SAFETY: forwarded from the caller.
+   let s = unsafe { Style::at(style, &sym.layout.style) };
+   s.at.gap.iter().any(|&field| {
+      let (Some(kind), Some(size)) = (s.read::<u32>(field), s.read::<f32>(field + 4)) else {
+         return true;
+      };
+      kind <= LAST_LENGTH && size > 0.0
+   })
 }
 
 /// The box of [`filled_tag`].

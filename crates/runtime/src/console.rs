@@ -23,7 +23,7 @@ use log::{
 
 const REDACTED: &str = "[redacted]";
 
-const CAPACITY: usize = 200;
+const CAPACITY: usize = 4000;
 
 static LINES: Mutex<VecDeque<Line>> = Mutex::new(VecDeque::new());
 

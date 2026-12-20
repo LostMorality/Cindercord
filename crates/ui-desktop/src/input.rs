@@ -1,0 +1,363 @@
+//! Mouse and keyboard input for the debug shell on Windows.
+//!
+//! Everything goes to Discord's window as posted messages, so the window
+//! stays where it is, behind whatever is in front, and the user's own
+//! pointer and focus are never touched. Positions are client pixels, the
+//! pixels `GET /ui/screen` answers with.
+
+use std::{
+   cell::Cell,
+   ffi::c_void,
+   sync::OnceLock,
+   thread,
+   time::Duration,
+};
+
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
+const WM_CHAR: u32 = 0x0102;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSKEYUP: u32 = 0x0105;
+
+/// A key that is held during an input, as bits.
+pub mod modifier {
+   pub const SHIFT: u8 = 1;
+   pub const CONTROL: u8 = 2;
+   pub const ALT: u8 = 4;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Button {
+   Left,
+   Right,
+   Middle,
+}
+
+impl Button {
+   /// Its button-down message, its button-up message and its `MK_` bit.
+   const fn messages(self) -> (u32, u32, usize) {
+      match self {
+         Self::Left => (0x0201, 0x0202, 0x0001),
+         Self::Right => (0x0204, 0x0205, 0x0002),
+         Self::Middle => (0x0207, 0x0208, 0x0010),
+      }
+   }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Point {
+   x: i32,
+   y: i32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+   fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+   fn ClientToScreen(hwnd: *mut c_void, point: *mut Point) -> i32;
+   fn ScreenToClient(hwnd: *mut c_void, point: *mut Point) -> i32;
+   fn RegisterWindowMessageW(name: *const u16) -> u32;
+   fn GetKeyboardState(state: *mut u8) -> i32;
+   fn SetKeyboardState(state: *const u8) -> i32;
+   fn MapVirtualKeyW(code: u32, kind: u32) -> u32;
+   fn VkKeyScanW(unit: u16) -> i16;
+}
+
+thread_local! {
+   /// The window thread's own keyboard state, while an input holds keys.
+   static OWN_STATE: Cell<Option<[u8; 256]>> = const { Cell::new(None) };
+}
+
+/// The message that sets which modifiers the window's thread sees as held.
+/// It is posted around an input, so it takes effect in order with it.
+fn held_message() -> u32 {
+   static ID: OnceLock<u32> = OnceLock::new();
+   *ID.get_or_init(|| {
+      let name: Vec<u16> = "Cindercord.HeldKeys\0".encode_utf16().collect();
+      // SAFETY: `name` is NUL-terminated.
+      unsafe { RegisterWindowMessageW(name.as_ptr()) }
+   })
+}
+
+/// Takes the held-keys message on the window's thread, from its message hook.
+/// The state set is that thread's alone: no other program sees a key down.
+pub(crate) fn take_held(message: u32, wparam: usize) -> bool {
+   if message == 0 || message != held_message() {
+      return false;
+   }
+   if wparam == 0 {
+      if let Some(state) = OWN_STATE.take() {
+         // SAFETY: `state` is the 256 bytes this call reads.
+         unsafe { SetKeyboardState(state.as_ptr()) };
+      }
+      return true;
+   }
+   let mut state = [0u8; 256];
+   // SAFETY: `state` is the 256 bytes this call fills.
+   unsafe { GetKeyboardState(state.as_mut_ptr()) };
+   if OWN_STATE.get().is_none() {
+      OWN_STATE.set(Some(state));
+   }
+   for (bit, keys) in [
+      (modifier::SHIFT, [0x10, 0xA0]),
+      (modifier::CONTROL, [0x11, 0xA2]),
+      (modifier::ALT, [0x12, 0xA4]),
+   ] {
+      let down = if wparam & usize::from(bit) == 0 {
+         0
+      } else {
+         0x80
+      };
+      for key in keys {
+         state[key] = down;
+      }
+   }
+   // SAFETY: `state` is the 256 bytes this call reads.
+   unsafe { SetKeyboardState(state.as_ptr()) };
+   true
+}
+
+/// Discord's window, with input held to a window this process owns.
+struct Target(*mut c_void);
+
+impl Target {
+   fn find() -> Result<Self, String> {
+      let hwnd = crate::webview::discord_hwnd();
+      if hwnd.is_null() {
+         Err("Discord has no window yet".to_owned())
+      } else {
+         Ok(Self(hwnd))
+      }
+   }
+
+   fn post(&self, message: u32, wparam: usize, lparam: isize) -> Result<(), String> {
+      // SAFETY: posts plain values to a window of this process; a window gone
+      // since answers 0.
+      if unsafe { PostMessageW(self.0, message, wparam, lparam) } == 0 {
+         Err("the window took no message".to_owned())
+      } else {
+         Ok(())
+      }
+   }
+
+   /// Runs `input` with `mods` held for the window's thread.
+   fn holding(&self, mods: u8, input: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+      if mods == 0 {
+         return input();
+      }
+      if !crate::webview::hooked() {
+         return Err("held keys need the window's message hook, which is not on yet".to_owned());
+      }
+      self.post(held_message(), usize::from(mods), 0)?;
+      let done = input();
+      self.post(held_message(), 0, 0)?;
+      done
+   }
+
+   fn mouse(&self, message: u32, keys: usize, x: i32, y: i32) -> Result<(), String> {
+      self.post(message, keys, packed(x, y))
+   }
+}
+
+/// Two 16-bit halves in one message parameter.
+const fn packed(low: i32, high: i32) -> isize {
+   ((high & 0xFFFF) << 16 | (low & 0xFFFF)) as isize
+}
+
+/// The `MK_` bits for the held keys a mouse message reports itself.
+const fn mouse_keys(mods: u8) -> usize {
+   let shift = if mods & modifier::SHIFT == 0 {
+      0
+   } else {
+      0x0004
+   };
+   let control = if mods & modifier::CONTROL == 0 {
+      0
+   } else {
+      0x0008
+   };
+   shift | control
+}
+
+/// Long enough for the window to take the last message before the next.
+fn settle() {
+   thread::sleep(Duration::from_millis(20));
+}
+
+/// Moves the pointer Discord sees, which is how something is hovered.
+pub fn hover(x: i32, y: i32) -> Result<(), String> {
+   Target::find()?.mouse(WM_MOUSEMOVE, 0, x, y)
+}
+
+/// Clicks `count` times at a position, with `mods` held.
+pub fn click(x: i32, y: i32, button: Button, count: u8, mods: u8) -> Result<(), String> {
+   let target = Target::find()?;
+   let (down, up, bit) = button.messages();
+   let keys = mouse_keys(mods);
+   target.mouse(WM_MOUSEMOVE, 0, x, y)?;
+   settle();
+   target.holding(mods, || {
+      for _ in 0..count.clamp(1, 3) {
+         target.mouse(down, keys | bit, x, y)?;
+         target.mouse(up, keys, x, y)?;
+      }
+      Ok(())
+   })
+}
+
+/// Presses at `from`, moves to `to` over `took` and lets go there.
+pub fn drag(from: (i32, i32), to: (i32, i32), took: Duration) -> Result<(), String> {
+   const STEPS: i32 = 20;
+   let target = Target::find()?;
+   let (down, up, bit) = Button::Left.messages();
+   target.mouse(WM_MOUSEMOVE, 0, from.0, from.1)?;
+   settle();
+   target.mouse(down, bit, from.0, from.1)?;
+   for step in 1..=STEPS {
+      thread::sleep(took / 20);
+      let at = |from: i32, to: i32| from + (to - from) * step / STEPS;
+      target.mouse(WM_MOUSEMOVE, bit, at(from.0, to.0), at(from.1, to.1))?;
+   }
+   settle();
+   target.mouse(up, 0, to.0, to.1)
+}
+
+/// Turns the wheel over a position. `dy` above zero scrolls toward what is
+/// above, and 120 is one notch.
+pub fn scroll(x: i32, y: i32, dx: i32, dy: i32) -> Result<(), String> {
+   let target = Target::find()?;
+   target.mouse(WM_MOUSEMOVE, 0, x, y)?;
+   settle();
+   let mut point = Point { x, y };
+   // SAFETY: converts `point` in place for a window of this process.
+   unsafe { ClientToScreen(target.0, &raw mut point) };
+   for (message, mut left) in [(WM_MOUSEWHEEL, dy), (WM_MOUSEHWHEEL, dx)] {
+      // One message holds 16 bits of travel.
+      while left != 0 {
+         let part = left.clamp(-1200, 1200);
+         #[expect(
+            clippy::cast_sign_loss,
+            reason = "the bits are kept, as the message has them"
+         )]
+         let wparam = packed(0, part) as usize & 0xFFFF_0000;
+         target.mouse(message, wparam, point.x, point.y)?;
+         left -= part;
+      }
+   }
+   Ok(())
+}
+
+/// Types text into whatever has Discord's focus.
+pub fn type_text(text: &str) -> Result<(), String> {
+   let target = Target::find()?;
+   for unit in text.encode_utf16() {
+      target.post(WM_CHAR, usize::from(unit), 1)?;
+      thread::sleep(Duration::from_millis(2));
+   }
+   Ok(())
+}
+
+/// The virtual key `name` stands for, with the modifiers its character takes.
+#[must_use]
+pub fn key(name: &str) -> Option<(u8, u8)> {
+   let lower = name.to_ascii_lowercase();
+   let named = match lower.as_str() {
+      "enter" | "return" => 0x0D,
+      "tab" => 0x09,
+      "escape" | "esc" => 0x1B,
+      "backspace" => 0x08,
+      "space" => 0x20,
+      "pageup" => 0x21,
+      "pagedown" => 0x22,
+      "end" => 0x23,
+      "home" => 0x24,
+      "left" => 0x25,
+      "up" => 0x26,
+      "right" => 0x27,
+      "down" => 0x28,
+      "insert" => 0x2D,
+      "delete" => 0x2E,
+      _ => 0,
+   };
+   if named != 0 {
+      return Some((named, 0));
+   }
+   if let Some(number) = lower.strip_prefix('f').and_then(|n| n.parse::<u8>().ok())
+      && (1..=24).contains(&number)
+   {
+      return Some((0x6F + number, 0));
+   }
+   let mut units = name.encode_utf16();
+   let (Some(unit), None) = (units.next(), units.next()) else {
+      return None;
+   };
+   // SAFETY: looks one character up in the current layout.
+   let found = unsafe { VkKeyScanW(unit) };
+   let [code, mods] = found.to_le_bytes();
+   // The layout's own order of shift, control and alt is this module's too.
+   (found != -1).then_some((code, mods & 7))
+}
+
+/// Presses and lets go of the virtual key `code` with `mods` held.
+pub fn press(code: u8, mods: u8) -> Result<(), String> {
+   let target = Target::find()?;
+   // SAFETY: a lookup in the current layout.
+   let scan = unsafe { MapVirtualKeyW(u32::from(code), 0) } & 0xFF;
+   // Arrows and the block above them are extended keys, or they read as the
+   // number pad's.
+   let extended = if matches!(code, 0x21..=0x28 | 0x2D | 0x2E) {
+      1 << 24
+   } else {
+      0
+   };
+   let alt = mods & modifier::ALT != 0 && mods & modifier::CONTROL == 0;
+   let (down, up, context) = if alt {
+      (WM_SYSKEYDOWN, WM_SYSKEYUP, 1 << 29)
+   } else {
+      (WM_KEYDOWN, WM_KEYUP, 0)
+   };
+   let bits = 1 | isize::try_from(scan).unwrap_or(0) << 16 | extended | context;
+   target.holding(mods, || {
+      target.post(down, usize::from(code), bits)?;
+      target.post(up, usize::from(code), bits | 0xC000_0000)
+   })
+}
+
+/// A screen position in the window's client pixels.
+#[must_use]
+pub fn to_client(x: i32, y: i32) -> Option<(i32, i32)> {
+   let target = Target::find().ok()?;
+   let mut point = Point { x, y };
+   // SAFETY: converts `point` in place for a window of this process.
+   (unsafe { ScreenToClient(target.0, &raw mut point) } != 0).then_some((point.x, point.y))
+}
+
+/// Discord's window handle, or null before it opens.
+#[must_use]
+pub fn window() -> *mut c_void {
+   crate::webview::discord_hwnd()
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn names_keys() {
+      assert_eq!(key("Escape"), Some((0x1B, 0)));
+      assert_eq!(key("f1"), Some((0x70, 0)));
+      assert_eq!(key("F24"), Some((0x87, 0)));
+      assert_eq!(key("f25"), None);
+      assert_eq!(key("nothing"), None);
+      assert_eq!(key(""), None);
+   }
+
+   #[test]
+   fn packs_negative_positions() {
+      assert_eq!(packed(-1, 2), 0x0002_FFFF);
+      assert_eq!(packed(3, 4), 0x0004_0003);
+   }
+}

@@ -117,6 +117,9 @@ mod recovery;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod redraw;
 #[cfg(windows)]
+mod bridge;
+#[cfg(windows)]
+mod quiet;
 mod restart;
 mod role_details;
 mod role_rows;
@@ -165,6 +168,10 @@ mod menus;
 mod plugin_store;
 mod presence;
 mod profile;
+#[cfg(all(windows, x86_desktop))]
+mod profile_tabs;
+#[cfg(all(windows, x86_desktop))]
+mod mutual_rows;
 mod settings_pages;
 mod surfaces;
 mod bypass_pin_prompt;
@@ -591,6 +598,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
          "launcher.conf exists but cannot be read, leaving build expiry as shipped"
       ),
    }
+   #[cfg(windows)]
+   quiet::install(&image);
    settings::install(&image, &ix);
    critical(
       "gpui",
@@ -2073,16 +2082,14 @@ impl Platform for Desktop {
          (m, p) if p.starts_with("/themes/elements") => elements_route(m, p, &request.body),
          (method @ ("GET" | "POST"), "/gpui/actions") => Some(gpui_actions(method, &request.body)),
          #[cfg(windows)]
-         ("GET", "/ui/screen") => {
-            let holes = remote::query_param(&request.query, "holes").is_some_and(|v| v == "1");
-            Some(grab_png(holes))
-         },
-         #[cfg(windows)]
          ("GET", "/ui/holes") => Some(grab_holes()),
          #[cfg(all(target_os = "macos", debug_assertions))]
          ("GET", "/ui/screen") => Some(screen()),
          #[cfg(all(target_os = "macos", debug_assertions))]
          ("POST", "/ui/input") => Some(input(&request.body)),
+         #[cfg(windows)]
+         (method, path) => bridge::route(method, path, &request.query, &request.body),
+         #[cfg(not(windows))]
          _ => None,
       }
    }
@@ -2098,8 +2105,10 @@ impl Platform for Desktop {
          ", GET /ui, POST /ui/devtools, POST /ui/settings, POST /ui/{choose,sheet}, GET /health, \
           GET /themes/tokens, GET /themes/elements, POST /themes/elements, \
           POST /themes/elements/light, POST /themes/reload, GET /themes/quick-css, \
-          POST /themes/quick-css, GET /gpui/actions, POST /gpui/actions, \
-          GET /ui/screen[?holes=1], GET /ui/holes"
+          POST /themes/quick-css, GET /gpui/actions, POST /gpui/actions, GET /ui/state, \
+          GET /ui/tree[?match=&name=&role=&id=&at=x,y&limit=&text=1], \
+          POST /ui/{click,input,press,wait,window}, \
+          GET /ui/screen[?holes=1&clip=x,y,w,h&match=&scale=], GET /ui/holes"
       } else {
          ", GET /ui, POST /ui/devtools, POST /ui/settings, POST /ui/{choose,sheet}, GET /health, \
           GET /themes/tokens, GET /themes/elements, POST /themes/elements, \
@@ -2309,11 +2318,8 @@ const SEE_THROUGH: u8 = 250;
 /// included, so it works while the window is covered. With `holes`, every
 /// see-through pixel is painted magenta.
 #[cfg(windows)]
-fn grab_png(holes: bool) -> remote::Reply {
-   let grab = match backdrop::d3d::grab(std::time::Duration::from_secs(3)) {
-      Ok(grab) => grab,
-      Err(err) => return remote::err("503 Service Unavailable", &err),
-   };
+fn grab_rgba(holes: bool) -> Result<(u32, u32, Vec<u8>), String> {
+   let grab = backdrop::d3d::grab(std::time::Duration::from_secs(3))?;
    let mut rgba = Vec::with_capacity(grab.bgra.len());
    for pixel in grab.bgra.as_chunks::<4>().0 {
       let [b, g, r, a] = [pixel[0], pixel[1], pixel[2], pixel[3]];
@@ -2330,10 +2336,7 @@ fn grab_png(holes: bool) -> remote::Reply {
       };
       rgba.extend_from_slice(&[straight(r), straight(g), straight(b), a]);
    }
-   match phoenix_themes::decode::encode_png(grab.width, grab.height, &rgba) {
-      Ok(png) => ("200 OK", "image/png", png),
-      Err(err) => remote::err("500 Internal Server Error", &err),
-   }
+   Ok((grab.width, grab.height, rgba))
 }
 
 /// `GET /ui/holes`: where the window's last frame lets the desktop through,
@@ -2857,7 +2860,7 @@ fn open_url(url: &str) -> Result<(), UiRefusal> {
    // Windows may route discord:// to another client. Phoenix forwards a link
    // passed on its command line to the running window.
    #[cfg(windows)]
-   if url.strip_prefix("discord://-/users/").is_some_and(|id| id.parse::<u64>().is_ok()) {
+   if phoenix_runtime::remote::in_app(url) {
       return std::env::current_exe()
          .and_then(|exe| std::process::Command::new(exe).arg(url).spawn())
          .map(drop)

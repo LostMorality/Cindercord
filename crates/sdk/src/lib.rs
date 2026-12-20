@@ -478,8 +478,15 @@ names! {
    ProfileKind {
       /// Filter: payload `{user, guild?}`, answer `[{title, lines: [markup]}]`.
       Sections = "sections",
-      /// Filter: payload `{user, guild?}`, answer `[{id, title, lines: [markup]}]`.
+      /// Filter: payload `{user, guild?}`, answer
+      /// `[{id, title, lines: [markup]}]`, or `[{id, title, items: [{id, title, subtitle?, icon?}],
+      /// empty?}]` for a tab of rows in the full profile's own tab bar, after Discord's. `icon` is
+      /// an image URL, and `empty` shows when there are no items.
       Tabs = "tabs",
+      /// Filter: payload `{user, guild}`, answer
+      /// `[{text?, roles?: [{name, color?}], more?: {text, tooltip?}}]`, a line under that server
+      /// in the profile's mutual servers.
+      ServerRows = "server-rows",
       /// Filter: payload `{user, guild?}`, answer
       /// `[{id, label, icon?, place?, swatch?, corner?, tooltip?, surfaces?}]`.
       /// `place` is `"row"` (default, a button under the card), `"banner"` (a
@@ -497,7 +504,7 @@ names! {
       NicknameIcons = "nickname-icons",
       /// Filter: payload `{user, badge, tooltip}`, answer `{tooltip}`.
       BadgeTooltip = "badge-tooltip",
-      /// Event: payload `{what: "button"|"overflow"|"badge"|"role"|"avatar"|"banner"|"popout", id, user, guild?, mouse?}`,
+      /// Event: payload `{what: "button"|"tab-item"|"overflow"|"badge"|"role"|"avatar"|"banner"|"popout", id, user, guild?, mouse?}`,
       /// `mouse` `"left"` or `"right"` for buttons.
       Pressed = "pressed",
    }

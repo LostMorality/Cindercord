@@ -1,191 +1,78 @@
 use std::{
    cell::RefCell,
-   collections::HashMap,
-};
-
-use exports::sunbird::plugin::ui_handler::Event;
-use sunbird::plugin::{
-   discord::get,
-   json::Value,
-   types::Place,
-   ui::{
-      Action,
-      Align,
-      Button,
-      ButtonStyle,
-      Choice,
-      Component,
-      Dialog,
-      DialogSize,
-      MenuAction,
-      MenuTarget,
-      Mounted,
-      Node,
-      Scroll,
-      Space,
-      Stack,
-      Text,
-      TextStyle,
-      UiError,
-      add_menu_action,
-      open_dialog,
-      toast,
+   collections::{
+      HashMap,
+      VecDeque,
    },
 };
 
-const TAG_MENU: u32 = 0;
+use sunbird::plugin::{
+   host::{
+      defer,
+      now,
+   },
+   json::Value,
+   log::{
+      Level,
+      write,
+   },
+   stores::{
+      Cell,
+      sql,
+   },
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
+};
+use sunbird_sdk::{
+   ProfileKind,
+   ProfileOp,
+   Surface,
+};
+
+const PROFILE: u32 = 1;
+const LOAD: u32 = 2;
 const MONTHS: [&str; 12] = [
    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 /// Role names shown before the rest fold into "+N", as the original does.
 const ROLES_SHOWN: usize = 2;
-const TAG_DIALOG: u32 = 1;
-const TAG_INERT: u32 = 2;
-const TAG_DETAILS: u32 = 1000;
-/// The most servers `/users/@me/guilds` returns at once.
-const PAGE: usize = 200;
+const KEPT: usize = 1024;
+/// How long a line is answered before the member is read again.
+const FRESH_MS: u64 = 20_000;
 
-/// One mutual server on the open dialog.
-struct Row {
-   guild:   String,
-   details: Node,
-   button:  Node,
-   loaded:  bool,
-}
+/// A user and a server.
+type Key = (u64, u64);
 
 #[derive(Default)]
 struct State {
-   menu:   Option<Action>,
-   names:  HashMap<String, String>,
-   user:   u64,
-   dialog: Option<(Mounted, Node)>,
-   rows:   Vec<Row>,
+   /// Each line, empty for someone Discord has no member for, and when it was
+   /// read.
+   lines: HashMap<Key, (String, u64)>,
+   queue: VecDeque<Key>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
+   static LISTENER: RefCell<Option<Listener>> = const { RefCell::new(None) };
 }
 
-fn stack(gap: Space, align: Align) -> Stack {
-   Stack { gap, align, wrap: false }
-}
-
-fn text(value: String, style: TextStyle) -> Component {
-   Component::Text(Text { value, style, color: None })
-}
-
-fn button(label: &str, disabled: bool) -> Component {
-   Component::Button(Button {
-      label: label.to_owned(),
-      icon: None,
-      style: ButtonStyle::Secondary,
-      active: false,
-      disabled,
-   })
-}
-
-fn field(value: &Value, key: &str) -> Option<String> {
-   value.get(key)?.text().filter(|text| !text.is_empty())
-}
-
-async fn body(path: String) -> Result<Value, String> {
-   let response = get(path).await.map_err(|err| err.name().to_owned())?;
-   if response.status != 200 {
-      return Err(format!("HTTP {}", response.status));
-   }
-   Value::parse(&response.body).ok_or_else(|| "bad reply".to_owned())
-}
-
-/// Every server the user is in, by id, read once per session.
-async fn server_names() -> Result<HashMap<String, String>, String> {
-   let cached = STATE.with_borrow(|state| state.names.clone());
-   if !cached.is_empty() {
-      return Ok(cached);
-   }
-   let mut names = HashMap::new();
-   let mut after: Option<String> = None;
-   loop {
-      let path = match &after {
-         Some(id) => format!("/users/@me/guilds?limit={PAGE}&after={id}"),
-         None => format!("/users/@me/guilds?limit={PAGE}"),
-      };
-      let page = body(path).await?.items();
-      let count = page.len();
-      for guild in &page {
-         if let (Some(id), Some(name)) = (field(guild, "id"), field(guild, "name")) {
-            after = Some(id.clone());
-            names.insert(id, name);
-         }
-      }
-      if count < PAGE {
-         break;
+/// `text` as a JSON string.
+fn quote(text: &str) -> String {
+   let mut out = String::with_capacity(text.len() + 2);
+   out.push('"');
+   for c in text.chars() {
+      match c {
+         '"' => out.push_str("\\\""),
+         '\\' => out.push_str("\\\\"),
+         c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+         c => out.push(c),
       }
    }
-   STATE.with_borrow_mut(|state| state.names.clone_from(&names));
-   Ok(names)
-}
-
-/// The mutual servers' ids and the user's nickname in each.
-async fn mutual(user: u64) -> Result<Vec<(String, Option<String>)>, String> {
-   let profile = body(format!("/users/{user}/profile?with_mutual_guilds=true")).await?;
-   let list = profile.get("mutual_guilds").map(|list| list.items()).unwrap_or_default();
-   Ok(list
-      .iter()
-      .filter_map(|guild| Some((field(guild, "id")?, field(guild, "nick"))))
-      .collect())
-}
-
-fn show(user: u64, servers: Vec<(String, Option<String>)>, names: &HashMap<String, String>) -> Result<(), UiError> {
-   let root = Node::create(TAG_DIALOG, &Component::Scroll(Scroll {
-      max_height: Some(560),
-      columns:    1,
-   }))?;
-   let column = Node::create(TAG_INERT, &Component::Column(stack(Space::Md, Align::Stretch)))?;
-   root.insert(&column, None);
-   let mut sorted = servers
-      .into_iter()
-      .map(|(id, nick)| {
-         let name = names.get(&id).cloned().unwrap_or_else(|| format!("Server {id}"));
-         (name, id, nick)
-      })
-      .collect::<Vec<_>>();
-   sorted.sort_by_key(|(name, ..)| name.to_lowercase());
-   let mut rows = Vec::with_capacity(sorted.len());
-   for (index, (name, id, nick)) in sorted.into_iter().enumerate() {
-      let tag = TAG_DETAILS + u32::try_from(index).unwrap_or(u32::MAX - TAG_DETAILS);
-      let row = Node::create(TAG_INERT, &Component::Row(stack(Space::Md, Align::Center)))?;
-      let about = Node::create(TAG_INERT, &Component::Column(stack(Space::Xs, Align::Start)))?;
-      about.insert(&Node::create(TAG_INERT, &text(name, TextStyle::Label))?, None);
-      let line = nick.map_or_else(String::new, |nick| format!("Nickname: {nick}"));
-      let details = Node::create(TAG_INERT, &text(line, TextStyle::Muted))?;
-      about.insert(&details, None);
-      let more = Node::create(tag, &button("Roles and join date", false))?;
-      row.insert(&about, None);
-      row.insert(&more, None);
-      column.insert(&row, None);
-      rows.push(Row {
-         guild: id,
-         details,
-         button: more,
-         loaded: false,
-      });
-   }
-   let count = rows.len();
-   let mounted = open_dialog(
-      &Dialog {
-         title:    "Mutual Servers".to_owned(),
-         subtitle: Some(format!("{count} in common")),
-         size:     DialogSize::Medium,
-      },
-      &root,
-      None,
-   )?;
-   STATE.with_borrow_mut(|state| {
-      state.user = user;
-      state.dialog = Some((mounted, root));
-      state.rows = rows;
-   });
-   Ok(())
+   out.push('"');
+   out
 }
 
 /// `2023-04-01T…` as "Apr 1, 2023".
@@ -193,161 +80,223 @@ fn joined_date(iso: &str) -> Option<String> {
    let year = iso.get(..4)?;
    let month = iso.get(5..7)?.parse::<usize>().ok()?;
    let day = iso.get(8..10)?.parse::<u32>().ok()?;
-   Some(format!("{} {day}, {year}", MONTHS.get(month.checked_sub(1)?)?))
+   Some(format!(
+      "{} {day}, {year}",
+      MONTHS.get(month.checked_sub(1)?)?
+   ))
 }
 
-/// The member's role names, highest first, the first two named and the rest
-/// as "+N"; `None` without roles or when the server's roles can't be read.
-async fn role_line(guild: &str, ids: &[String]) -> Option<String> {
-   if ids.is_empty() {
-      return None;
+/// `names` as English lists them: "a", "a and b", "a, b, and c".
+fn joined(names: &[&str]) -> String {
+   match names {
+      [] => String::new(),
+      [one] => (*one).to_owned(),
+      [one, two] => format!("{one} and {two}"),
+      [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
    }
-   let roles = body(format!("/guilds/{guild}/roles")).await.ok()?;
-   let mut named = roles
-      .items()
-      .into_iter()
-      .filter_map(|role| {
-         let id = field(&role, "id")?;
-         ids.contains(&id).then(|| {
-            let position = role.get("position").and_then(|position| position.unsigned()).unwrap_or(0);
-            (position, field(&role, "name").unwrap_or_default())
-         })
+}
+
+/// The first row's JSON document.
+async fn document(query: &str, key: String) -> Result<Option<Value>, String> {
+   let rows = sql(query.to_owned(), vec![key]).await?;
+   let text = match rows.rows.first().and_then(|row| row.first()) {
+      Some(Cell::Text(text)) => text.clone(),
+      Some(Cell::Blob(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
+      _ => return Ok(None),
+   };
+   Ok(Value::parse(&text))
+}
+
+struct Role {
+   name:     String,
+   color:    u64,
+   position: i64,
+}
+
+/// The server's roles that `held` names, highest first.
+fn roles(guild: &Value, held: &[u64]) -> Vec<Role> {
+   let mut found = guild
+      .get("roles")
+      .map(|roles| roles.items())
+      .unwrap_or_default()
+      .iter()
+      .filter(|role| {
+         role
+            .get("id")
+            .and_then(|id| id.unsigned())
+            .is_some_and(|id| held.contains(&id))
+      })
+      .map(|role| {
+         Role {
+            name:     role
+               .get("name")
+               .and_then(|name| name.text())
+               .unwrap_or_default(),
+            color:    role
+               .get("color")
+               .and_then(|color| color.unsigned())
+               .unwrap_or(0),
+            position: role
+               .get("position")
+               .and_then(|at| at.integer())
+               .unwrap_or(0),
+         }
       })
       .collect::<Vec<_>>();
-   named.sort_by(|a, b| b.0.cmp(&a.0));
-   let mut parts = named
+   found.sort_by_key(|role| std::cmp::Reverse(role.position));
+   found
+}
+
+/// The line's JSON, as the `server-rows` filter takes it.
+fn line(date: Option<String>, roles: &[Role]) -> String {
+   let mut fields = Vec::new();
+   if let Some(date) = date {
+      fields.push(format!("\"text\":{}", quote(&format!("Joined {date}"))));
+   }
+   let shown = roles
       .iter()
       .take(ROLES_SHOWN)
-      .map(|(_, name)| name.clone())
+      .map(|role| {
+         let color = if role.color == 0 {
+            String::new()
+         } else {
+            format!(",\"color\":{}", role.color)
+         };
+         format!("{{\"name\":{}{color}}}", quote(&role.name))
+      })
       .collect::<Vec<_>>();
-   if ids.len() > ROLES_SHOWN {
-      parts.push(format!("+{}", ids.len() - ROLES_SHOWN));
+   fields.push(format!("\"roles\":[{}]", shown.join(",")));
+   if let Some(hidden) = roles.get(ROLES_SHOWN..).filter(|hidden| !hidden.is_empty()) {
+      let names = hidden
+         .iter()
+         .map(|role| role.name.as_str())
+         .collect::<Vec<_>>();
+      fields.push(format!(
+         "\"more\":{{\"text\":\"+{}\",\"tooltip\":{}}}",
+         hidden.len(),
+         quote(&joined(&names))
+      ));
    }
-   Some(parts.join(", "))
+   format!("[{{{}}}]", fields.join(","))
 }
 
-/// "Joined <date>", the first two roles and "+N", and the nickname, from the
-/// profile in one server.
-async fn member_line(user: u64, guild: &str) -> Result<String, String> {
-   let profile = body(format!("/users/{user}/profile?guild_id={guild}")).await?;
-   let member = profile.get("guild_member").ok_or("not a member")?;
-   let mut parts = Vec::new();
-   if let Some(nick) = field(&member, "nick") {
-      parts.push(format!("Nickname: {nick}"));
-   }
-   if let Some(joined) = field(&member, "joined_at") {
-      let date = joined_date(&joined).unwrap_or_else(|| joined.get(..10).unwrap_or(&joined).to_owned());
-      parts.push(format!("Joined {date}"));
-   }
-   let ids = member
+/// The line for `user` in `guild`, empty when Discord has no member here for
+/// them.
+async fn member_line((user, guild): Key) -> Result<String, String> {
+   let member = document(
+      "SELECT CAST(v AS TEXT) FROM members WHERE k = ? LIMIT 1",
+      format!("{guild:020}:{user:020}"),
+   )
+   .await?;
+   let Some(member) = member else {
+      return Ok(String::new());
+   };
+   let held = member
       .get("roles")
-      .map(|roles| roles.items().into_iter().filter_map(|role| role.text()).collect::<Vec<_>>())
+      .map(|roles| roles.items())
+      .unwrap_or_default()
+      .iter()
+      .filter_map(Value::unsigned)
+      .collect::<Vec<_>>();
+   let server = document(
+      "SELECT CAST(v AS TEXT) FROM guilds WHERE k = ? LIMIT 1",
+      format!("{guild:020}"),
+   )
+   .await?;
+   let date = member
+      .get("joined_at")
+      .and_then(|at| at.text())
+      .and_then(|at| joined_date(&at));
+   let roles = server
+      .map(|server| roles(&server, &held))
       .unwrap_or_default();
-   parts.push(match role_line(guild, &ids).await {
-      Some(line) => line,
-      None if ids.is_empty() => "No roles".to_owned(),
-      None if ids.len() == 1 => "1 role".to_owned(),
-      None => format!("{} roles", ids.len()),
-   });
-   Ok(parts.join(" · "))
+   if date.is_none() && roles.is_empty() {
+      return Ok(String::new());
+   }
+   Ok(line(date, &roles))
 }
 
-/// Lists the servers you share with `user` in the dialog.
-async fn open_list(user: u64) {
-   let servers = match mutual(user).await {
-      Ok(servers) => servers,
-      Err(err) => {
-         toast(&format!("Couldn't load mutual servers: {err}"));
-         return;
-      },
-   };
-   if servers.is_empty() {
-      toast("No servers in common");
-      return;
-   }
-   let names = server_names().await.unwrap_or_default();
-   if let Err(err) = show(user, servers, &names) {
-      toast(&format!("Couldn't open the list: {}", err.name()));
-   }
+/// What is known for `key`, reading the member when that is old.
+fn answer(key: Key) -> Option<String> {
+   STATE.with_borrow_mut(|state| {
+      let known = state.lines.get(&key);
+      let fresh = known.is_some_and(|(_, at)| now().saturating_sub(*at) < FRESH_MS);
+      let line = known
+         .map(|(line, _)| line.clone())
+         .filter(|line| !line.is_empty());
+      if !fresh && !state.queue.contains(&key) {
+         state.queue.push_back(key);
+         defer(LOAD, key.0);
+      }
+      line
+   })
 }
 
-async fn load_row(index: usize) {
-   let Some((user, guild)) = STATE.with_borrow(|state| {
-      let row = state.rows.get(index).filter(|row| !row.loaded)?;
-      Some((state.user, row.guild.clone()))
-   }) else {
-      return;
-   };
-   STATE.with_borrow_mut(|state| {
-      if let Some(row) = state.rows.get_mut(index) {
-         row.loaded = true;
-         let _ = row.button.update(&button("Loading", true));
-      }
-   });
-   let result = member_line(user, &guild).await;
-   STATE.with_borrow_mut(|state| {
-      if state.user != user {
-         return;
-      }
-      let Some(row) = state.rows.get_mut(index).filter(|row| row.guild == guild) else {
-         return;
-      };
-      match result {
-         Ok(line) => {
-            let _ = row.details.update(&text(line, TextStyle::Muted));
-            row.button.update(&button("Loaded", true)).ok();
-         },
+/// Reads the queued lines, then has the profile ask again if any changed.
+async fn load() {
+   while let Some(key) = STATE.with_borrow_mut(|state| state.queue.pop_front()) {
+      let line = match member_line(key).await {
+         Ok(line) => line,
          Err(err) => {
-            row.loaded = false;
-            let _ = row.button.update(&button("Retry", false));
-            toast(&format!("Couldn't load that server: {err}"));
+            write(
+               Level::Warn,
+               &format!("member {} in {}: {err}", key.0, key.1),
+            );
+            String::new()
          },
+      };
+      let changed = STATE.with_borrow_mut(|state| {
+         if state.lines.len() >= KEPT {
+            state.lines.clear();
+         }
+         let changed = state
+            .lines
+            .get(&key)
+            .map_or(!line.is_empty(), |(before, _)| *before != line);
+         state.lines.insert(key, (line, now()));
+         changed
+      });
+      if changed {
+         let _ = call(
+            Surface::Profile.name(),
+            ProfileOp::Refresh.name(),
+            &format!("{{\"user\":\"{}\"}}", key.0),
+         );
       }
-   });
+   }
 }
 
 struct BetterMutualServers;
 
 #[sunbird_sdk::plugin(
-   grants: [discord_read],
+   grants: [gateway, surfaces],
    platform: "desktop",
-   description: "Adds a Mutual servers row to the menu on people, listing the servers you share with your nickname, roles and join date in each",
-   version: "0.3.0",
+   description: "Shows when someone joined and their top roles under each server in a profile's mutual servers",
+   version: "1.0.0",
    author: "Cindercord",
 )]
 impl Plugin for BetterMutualServers {
    async fn init() -> Result<(), String> {
-      let action = add_menu_action(TAG_MENU, MenuTarget::User, &MenuAction {
-         row:         Choice {
-            label:  "Mutual servers".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-         priority:    0,
-         conditional: false,
-         children:    Vec::new(),
-      })
-      .map_err(|err| format!("no row in the menu on people: {}", err.name()))?;
-      STATE.with_borrow_mut(|state| state.menu = Some(action));
+      let listener = listen(
+         PROFILE,
+         Surface::Profile.name(),
+         ProfileKind::ServerRows.name(),
+         "null",
+      )
+      .map_err(|err| format!("no line under mutual servers here: {}", err.name()))?;
+      LISTENER.set(Some(listener));
       Ok(())
    }
 
-   async fn menu_action(tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
-      if tag == TAG_MENU {
-         open_list(id).await;
-      }
+   fn surface_filter(_tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
+      let payload = Value::parse(&payload)?;
+      let id = |key| payload.get(key)?.unsigned();
+      answer((id("user")?, id("guild")?))
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
-      match (tag, event) {
-         (TAG_DIALOG, Event::Dismissed) => {
-            STATE.with_borrow_mut(|state| {
-               state.dialog = None;
-               state.rows.clear();
-            });
-         },
-         (tag, Event::Press) if tag >= TAG_DETAILS => load_row((tag - TAG_DETAILS) as usize).await,
-         _ => {},
+   async fn deferred(tag: u32, _id: u64) {
+      if tag == LOAD {
+         load().await;
       }
    }
 }

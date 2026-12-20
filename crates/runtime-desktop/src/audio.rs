@@ -27,7 +27,7 @@
 //! Every event leaves from one emitter thread, never from inside [`call`] or
 //! [`listened`], whose JS callers hold the engine.
 
-#[cfg(windows)] mod com;
+#[cfg(windows)] pub mod com;
 #[cfg(windows)] mod engine;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod ogg;

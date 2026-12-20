@@ -296,6 +296,10 @@ pub(super) const RETIRED: [(&str, &str); 2] = [
    (PLAIN_ICONS, "better-folders"),
 ];
 
+/// Plugins gone without a successor. Discord shows since when two are friends
+/// itself.
+pub(super) const GONE: [&str; 1] = ["friends-since"];
+
 /// Which plugins the user turned off or on against their default and how
 /// they set each plugin's settings, kept in `home/plugins.json`.
 #[derive(serde::Serialize, serde::Deserialize)]

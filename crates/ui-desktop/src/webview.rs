@@ -39,6 +39,12 @@ const VK_RMENU: i32 = 0xA5;
 const VK_F1: usize = 0x70;
 
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+static HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the window's thread has the message hook.
+pub fn hooked() -> bool {
+   HOOKED.load(Ordering::Acquire)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -85,7 +91,9 @@ unsafe extern "system" fn key_hook(code: i32, wparam: usize, lparam: isize) -> i
       // SAFETY: for `WH_GETMESSAGE`, `lparam` is the `MSG` being retrieved,
       // which the hook may rewrite before the thread dispatches it.
       let msg = unsafe { &mut *(lparam as *mut Msg) };
-      if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) && take_key(msg.wparam, msg.lparam) {
+      if crate::input::take_held(msg.message, msg.wparam)
+         || matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) && take_key(msg.wparam, msg.lparam)
+      {
          // Taken: Discord gets nothing to dispatch.
          msg.message = WM_NULL;
       }
@@ -189,7 +197,7 @@ fn find_discord_hwnd() -> *mut c_void {
 /// Discord's main window, kept once found: a drag reads the pointer every
 /// frame, and walking every top-level window of the desktop each time would
 /// be the whole cost of it.
-fn discord_hwnd() -> *mut c_void {
+pub fn discord_hwnd() -> *mut c_void {
    static FOUND: AtomicIsize = AtomicIsize::new(0);
    let cached = FOUND.load(Ordering::Relaxed) as *mut c_void;
    // SAFETY: a liveness query on a handle this process found itself, which
@@ -250,6 +258,7 @@ fn hook_window_thread() -> bool {
       thread != 0 && !SetWindowsHookExW(WH_GETMESSAGE, key_hook, ptr::null_mut(), thread).is_null()
    };
    if hooked {
+      HOOKED.store(true, Ordering::Release);
       log::info!("devtools: Ctrl+Shift+X and plugin shortcuts hooked on Discord's window thread");
    }
    hooked

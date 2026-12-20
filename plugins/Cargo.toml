@@ -54,7 +54,6 @@ members  = [
   "fix-file-extensions",
   "font-changer",
   "force-owner-crown",
-  "friends-since",
   "full-search-context",
   "game-activity-toggle",
   "game-idler",

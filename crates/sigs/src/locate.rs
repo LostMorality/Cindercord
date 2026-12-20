@@ -90,6 +90,8 @@ pub mod pending;
 pub mod picture_draw;
 #[cfg(desktop_locators)]
 pub mod profile_roles;
+#[cfg(x86_desktop)]
+pub mod profile_tabs;
 #[cfg(desktop_locators)]
 pub mod profiles;
 #[cfg(desktop_locators)]
@@ -1277,6 +1279,50 @@ pub const LOCATORS: &[Locator] = &[
       name:     "profile role list",
       families: DESKTOP,
       run:      |ix| profile_roles::role_list(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(x86_desktop)]
+   Locator {
+      name:     "member group heading",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+            return Ok("pressed on Windows x86-64 only".to_owned());
+         }
+         profile_roles::group_header(ix).map(|found| format!("{found:#x}"))
+      },
+   },
+   #[cfg(x86_desktop)]
+   Locator {
+      name:     "profile tabs",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+            return Ok("drawn on Windows x86-64 only".to_owned());
+         }
+         profile_tabs::tabs(ix).map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(x86_desktop)]
+   Locator {
+      name:     "profile tab bar",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+            return Ok("drawn on Windows x86-64 only".to_owned());
+         }
+         profile_tabs::bar(ix).map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(x86_desktop)]
+   Locator {
+      name:     "mutual server row",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+            return Ok("drawn on Windows x86-64 only".to_owned());
+         }
+         profile_tabs::server_row(ix).map(|found| format!("{found:x?}"))
+      },
    },
    #[cfg(desktop_locators)]
    Locator {

@@ -806,6 +806,32 @@ pub fn append_to_node(
    })
 }
 
+/// As [`append_to_node`], for a name's row in a profile: the full profile's
+/// keeps no gap between its children, so the tags bring their own there.
+#[cfg(x86_desktop)]
+pub fn append_to_name(
+   mut node: *mut c_void,
+   drawn: Vec<RenderedAccessory>,
+   icon_size: f32,
+) -> *mut c_void {
+   let Some(symbols) = SYMBOLS.get() else {
+      return node;
+   };
+   let refine = symbols
+      .nodes
+      .text
+      .as_ref()
+      .and_then(|fns| fns.style.as_ref())
+      .and_then(|style| style.refine);
+   // SAFETY: `refine` takes the live handle's address, which it may swap for a
+   // fresh clone, and returns the node's own style.
+   let spaced = refine
+      .filter(|_| !node.is_null())
+      .is_none_or(|refine| unsafe { crate::gpui::keeps_gap(refine(&raw mut node)) });
+   let lead = if spaced { 0.0 } else { TAG_LEAD };
+   append_spaced(&symbols.nodes, node, drawn, icon_size, false, lead)
+}
+
 /// Appends the decorations' icons to `node` in `icon_size` px boxes, or their
 /// text where they drew none, and returns the node's handle. With
 /// `pad_icons`, icons also get a space after them, before text or whatever
@@ -815,10 +841,23 @@ pub fn append_to_node(
 /// doubles the gap, as the margin Electron's icons add to their row's does.
 fn append_drawn(
    nodes: &Nodes,
+   node: *mut c_void,
+   drawn: Vec<RenderedAccessory>,
+   icon_size: f32,
+   pad_icons: bool,
+) -> *mut c_void {
+   let lead = if pad_icons { TAG_LEAD } else { 0.0 };
+   append_spaced(nodes, node, drawn, icon_size, pad_icons, lead)
+}
+
+/// [`append_drawn`] with `lead` px before each tag.
+fn append_spaced(
+   nodes: &Nodes,
    mut node: *mut c_void,
    drawn: Vec<RenderedAccessory>,
    icon_size: f32,
    pad_icons: bool,
+   lead: f32,
 ) -> *mut c_void {
    // The name keeps its own gap, so only text right after other text needs one.
    // SVG leaves keep none, so header icons right after any text get a space
@@ -827,7 +866,6 @@ fn append_drawn(
    let mut after_icons = false;
    let mut after_tag = false;
    let mut first = true;
-   let lead = if pad_icons { TAG_LEAD } else { 0.0 };
    for item in drawn {
       // A tint-only decoration draws nothing here, so it must not change the
       // spacing around the items that do.

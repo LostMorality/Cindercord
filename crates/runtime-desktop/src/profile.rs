@@ -15,9 +15,10 @@
 //! [`crate::role_rows`], and the `popout` operation opens
 //! [`crate::popout`] beside it or beside the role last pressed.
 //! A button press fires `pressed` with `what: "button"` and `mouse: "left"` or
-//! `"right"`; a tab's button opens the tab's lines in a page. Plugins answer on
-//! a worker thread and what they return is kept per user, so the profile never
-//! waits on them.
+//! `"right"`; a tab's button opens the tab's lines in a page. A tab with
+//! `items` is one of the full profile's own instead, see `profile_tabs`, and
+//! `server-rows` is `mutual_rows`'. Plugins answer on a worker thread and what
+//! they return is kept per user, so the profile never waits on them.
 //!
 //! Not hooked on this build, so refused as unhooked: the `open` operation,
 //! `overflow-rows`, `badge-tooltip`, and the profile's own avatar, banner,
@@ -29,6 +30,7 @@ use std::{
    ffi::c_void,
    panic::AssertUnwindSafe,
    sync::{
+      Arc,
       LazyLock,
       Mutex,
       OnceLock,
@@ -111,6 +113,8 @@ const MAX_CACHE_ENTRIES: usize = 1024;
 /// Most of one kind a plugin adds to one profile, so one plugin cannot fill
 /// the card.
 const MAX_ITEMS: usize = 16;
+/// The most rows in a plugin's own tab.
+const MAX_TAB_ITEMS: usize = 100;
 const MAX_LINES: usize = 32;
 const MAX_TEXT: usize = 2000;
 /// Presses kept for buttons on screen, the oldest overwritten first.
@@ -125,6 +129,9 @@ const PILL_SIDE: f32 = 10.0;
 /// Clears Discord's own buttons in the banner's top right corner (More and
 /// the close or edit button), which sit within 50 px of the edge.
 const PILL_RIGHT: f32 = 60.0;
+/// The same beside two of them, the friend button and More, which the popout
+/// and the sidebar show for everyone but the user.
+const PILL_RIGHT_PAIR: f32 = 86.0;
 /// Tooltips are wider than labels but still one line.
 const MAX_TOOLTIP: usize = 120;
 const PILL_HEIGHT: f32 = 22.0;
@@ -149,6 +156,8 @@ const BUTTONS: &str = "buttons";
 const NICKNAME_ICONS: &str = "nickname-icons";
 const PRESSED: &str = "pressed";
 /// Kinds of the contract this build has not hooked.
+/// A line under each mutual server, see `mutual_rows`.
+pub const SERVER_ROWS: &str = "server-rows";
 const UNHOOKED_KINDS: [&str; 2] = ["overflow-rows", "badge-tooltip"];
 
 static ORIGINAL: OnceLock<RenderFn> = OnceLock::new();
@@ -219,11 +228,22 @@ struct Additions {
    actions: Vec<Chip>,
    /// Small squares after the role pills.
    roles:   Vec<Chip>,
+   /// The full profile's own tab, see `profile_tabs`.
+   tab:     Option<Arc<ListTab>>,
+}
+
+/// A tab of rows in the full profile.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ListTab {
+   pub title: String,
+   /// Shown without any items.
+   pub empty: String,
+   pub items: Vec<TabItem>,
 }
 
 impl Additions {
    /// Whether nothing goes on the card itself. The icons beside the name are
-   /// drawn apart from it, by [`name_icons`].
+   /// drawn apart from it, by [`name_icons`], and so is the full profile's tab.
    const fn is_empty(&self) -> bool {
       self.rows.is_empty() && self.buttons.is_empty() && self.pills.is_empty() && self.actions.is_empty()
          && self.roles.is_empty()
@@ -250,6 +270,7 @@ impl Additions {
          && Chip::same_list(&self.pills, &other.pills)
          && Chip::same_list(&self.actions, &other.actions)
          && Chip::same_list(&self.roles, &other.roles)
+         && self.tab == other.tab
    }
 }
 
@@ -401,6 +422,11 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    crate::hover_bar::install_tooltips(ix);
    crate::popout::install(ix);
    crate::role_rows::install(image, ix);
+   #[cfg(all(windows, x86_desktop))]
+   {
+      crate::profile_tabs::install(image, ix);
+      crate::mutual_rows::install(image, ix);
+   }
 }
 
 /// Hooks the body's banner build, so pills sit on the banner itself in
@@ -499,6 +525,15 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
    if UNHOOKED_KINDS.contains(&kind) {
       return Err(unhooked(Surface::Profile, kind));
    }
+   if kind == SERVER_ROWS {
+      #[cfg(all(windows, x86_desktop))]
+      if crate::mutual_rows::hooked() {
+         crate::mutual_rows::stale(None);
+         invalidate();
+         return Ok(());
+      }
+      return Err(unhooked(Surface::Profile, kind));
+   }
    if ![SECTIONS, TABS, BUTTONS, NICKNAME_ICONS, PRESSED].contains(&kind) {
       return Err(SurfaceError::Invalid);
    }
@@ -513,6 +548,12 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
 }
 
 pub fn unlistened(listener: &SurfaceListener) {
+   #[cfg(all(windows, x86_desktop))]
+   if listener.kind == SERVER_ROWS {
+      crate::mutual_rows::stale(None);
+      invalidate();
+      return;
+   }
    if listener.kind != PRESSED && HOOKED.load(Ordering::Acquire) {
       clear_cache();
    }
@@ -522,6 +563,11 @@ pub fn unlistened(listener: &SurfaceListener) {
 pub fn redecorate(user: Option<u64>) {
    if !HOOKED.load(Ordering::Acquire) {
       return;
+   }
+   #[cfg(all(windows, x86_desktop))]
+   if crate::surfaces::any(Surface::Profile, SERVER_ROWS) {
+      crate::mutual_rows::stale(user);
+      invalidate();
    }
    if active() {
       let _ = worker();
@@ -576,7 +622,7 @@ pub fn shown() -> Option<u64> {
    (user != 0).then_some(user)
 }
 
-fn invalidate() {
+pub fn invalidate() {
    crate::accessories::invalidate_discord_windows();
 }
 
@@ -638,6 +684,24 @@ struct Tab {
    title: String,
    #[serde(default)]
    lines: Vec<String>,
+   /// Rows, which make it one of the full profile's own tabs.
+   #[serde(default)]
+   items: Option<Vec<TabItem>>,
+   /// Shown when `items` is empty.
+   #[serde(default)]
+   empty: String,
+}
+
+/// A row of a plugin's own tab.
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+pub struct TabItem {
+   pub id:       String,
+   pub title:    String,
+   #[serde(default)]
+   pub subtitle: String,
+   /// An image's URL, drawn round.
+   #[serde(default)]
+   pub icon:     Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -791,7 +855,7 @@ fn payload(user: u64) -> String {
 }
 
 /// Every listener's answer to `kind` for `payload`, oldest listener first.
-fn answers(kind: &str, payload: &str) -> Vec<String> {
+pub fn answers(kind: &str, payload: &str) -> Vec<String> {
    surfaces::of(Surface::Profile, kind)
       .iter()
       .filter_map(|listener| surfaces::fire_filter(listener, payload))
@@ -867,6 +931,12 @@ fn info_rows(additions: &mut Additions, user: u64, payload: &str) {
    );
 }
 
+/// `tip` as a chip shows it, when it says anything.
+fn tooltip_text(tip: &str) -> Option<String> {
+   let tip = tip.trim();
+   (!tip.is_empty()).then(|| tip.chars().take(MAX_TOOLTIP).collect())
+}
+
 /// Asks every plugin what it adds to `user`'s profile. Blocks on them.
 fn gather(user: u64) -> Additions {
    let payload = payload(user);
@@ -907,12 +977,7 @@ fn gather(user: u64) -> Additions {
                swatch: button.swatch.map(|rgb| rgb & 0x00FF_FFFF),
                left: button.corner.as_deref() == Some("left"),
                action,
-               tooltip: button
-                  .tooltip
-                  .as_deref()
-                  .map(str::trim)
-                  .filter(|tip| !tip.is_empty())
-                  .map(|tip| tip.chars().take(MAX_TOOLTIP).collect()),
+               tooltip: button.tooltip.as_deref().and_then(tooltip_text),
                cards: button
                   .surfaces
                   .as_ref()
@@ -946,6 +1011,17 @@ fn gather(user: u64) -> Additions {
       .take(MAX_ITEMS)
    {
       let label = plain(&tab.title);
+      if let Some(mut items) = tab.items {
+         items.truncate(MAX_TAB_ITEMS);
+         additions.tab.get_or_insert_with(|| {
+            Arc::new(ListTab {
+               title: label,
+               empty: plain(&tab.empty),
+               items,
+            })
+         });
+         continue;
+      }
       let action = presses.add(Press::Tab {
          title: if label.is_empty() {
             tab.id
@@ -1189,13 +1265,31 @@ unsafe extern "C" fn banner(
       // SAFETY: `out` holds the banner's `Div`, `size` bytes, which moves out
       // here and back, with the pills pushed, below.
       unsafe { std::ptr::copy_nonoverlapping(out, div.as_mut_ptr(), size) };
-      for corner in corners(user, &pills) {
+      for corner in corners(user, &pills, card) {
          div = gpui::push_div(div, corner);
       }
       // SAFETY: as above.
       unsafe { std::ptr::copy_nonoverlapping(div.as_mut_ptr(), out, size) };
    });
    returned
+}
+
+/// The user whose profile is rendering, or the one on screen, 0 for none.
+#[cfg(all(windows, x86_desktop))]
+pub fn on_screen() -> u64 {
+   match RENDERING.with(Cell::get) {
+      0 => SHOWN.load(Ordering::Acquire),
+      user => user,
+   }
+}
+
+/// The plugins' own tab for `user`, when already known.
+#[cfg(all(windows, x86_desktop))]
+pub fn list_tab(user: u64) -> Option<Arc<ListTab>> {
+   match CACHE.read().ok()?.get(user)? {
+      Entry::Ready(additions) => additions.tab.clone(),
+      Entry::Pending => None,
+   }
 }
 
 /// What the plugins added for `user`, when already known, without asking.
@@ -1274,7 +1368,7 @@ fn decorate(
       pills.extend(additions.actions.into_iter().filter(|chip| chip.shows_on(card)));
    }
    if !pills.is_empty() && drawn {
-      wrap_with_pills(out, user, &pills);
+      wrap_with_pills(out, user, &pills, card);
    }
 }
 
@@ -1448,7 +1542,7 @@ fn panel(user: u64, additions: &Additions, card: Card) -> Option<gpui::RawDiv> {
 }
 
 /// Floats `pills` over the top corners of the element `out` holds.
-fn wrap_with_pills(out: *mut RawAnyElement, user: u64, pills: &[Chip]) {
+fn wrap_with_pills(out: *mut RawAnyElement, user: u64, pills: &[Chip], card: Card) {
    let Some(mut outer) = gpui::v_stack(0.0) else {
       return;
    };
@@ -1460,7 +1554,7 @@ fn wrap_with_pills(out: *mut RawAnyElement, user: u64, pills: &[Chip]) {
       unsafe { std::ptr::write(out, orig) };
       return;
    }
-   for corner in corners(user, pills) {
+   for corner in corners(user, pills, card) {
       outer = gpui::push_div(outer, corner);
    }
    gpui::write_any(outer, out);
@@ -1468,11 +1562,14 @@ fn wrap_with_pills(out: *mut RawAnyElement, user: u64, pills: &[Chip]) {
 
 /// `pills` in absolutely placed rows for the top left and right corners of
 /// the element they are pushed into.
-fn corners(user: u64, pills: &[Chip]) -> Vec<gpui::RawDiv> {
+fn corners(user: u64, pills: &[Chip], card: Card) -> Vec<gpui::RawDiv> {
    let (Some(mut left), Some(mut right)) = (gpui::h_row(PILL_GAP, false), gpui::h_row(PILL_GAP, false))
    else {
       return Vec::new();
    };
+   let pair = matches!(card, Card::Popout | Card::Sidebar)
+      && phoenix_runtime::account::current_user() != Some(user);
+   let clear = if pair { PILL_RIGHT_PAIR } else { PILL_RIGHT };
    let (mut lefts, mut rights) = (0, 0);
    for (index, chip) in pills.iter().enumerate() {
       let id = format!("sunbird-pill-{user}-{index}");
@@ -1499,7 +1596,7 @@ fn corners(user: u64, pills: &[Chip]) -> Vec<gpui::RawDiv> {
          if on_left {
             s.length(s.at.inset[3], gpui::zoomed(PILL_SIDE));
          } else {
-            s.length(s.at.inset[1], gpui::zoomed(PILL_RIGHT));
+            s.length(s.at.inset[1], gpui::zoomed(clear));
          }
       });
       placed.push(corner);
@@ -1963,13 +2060,35 @@ mod tests {
       let buttons = parse_list::<ButtonAnswer>(
          r##"[{"id":"a","label":"AVATAR","place":"banner","corner":"left"},
              {"id":"b","label":"#0f0f0e","place":"actions","swatch":986894},
-             {"id":"c","label":"Wave"}]"##,
+             {"id":"c","label":"Wave"},
+             {"id":"d","label":"Permissions","place":"roles","tooltip":"See them"}]"##,
       )
       .unwrap();
+      assert_eq!(buttons[3].place.as_deref(), Some("roles"));
+      assert_eq!(buttons[3].tooltip.as_deref(), Some("See them"));
       assert_eq!(buttons[0].place.as_deref(), Some("banner"));
       assert_eq!(buttons[0].corner.as_deref(), Some("left"));
       assert_eq!(buttons[1].swatch, Some(0x0F_0F0E));
       assert!(buttons[2].place.is_none() && buttons[2].swatch.is_none());
+   }
+
+   #[test]
+   fn tabs_with_items_are_the_profiles_own() {
+      let tabs = parse_list::<Tab>(
+         r#"[{"id":"g","title":"1 Mutual Group","empty":"None",
+              "items":[{"id":"1","title":"Friends","subtitle":"3 Members","icon":"https://a/b.png"},
+                       {"id":"2","title":"Others"}]},
+             {"id":"e","title":"No Mutual Groups","items":[]},
+             {"id":"n","title":"Notes","lines":["a"]}]"#,
+      )
+      .unwrap();
+      let items = tabs[0].items.as_ref().unwrap();
+      assert_eq!(tabs[0].empty, "None");
+      assert_eq!(items[0].subtitle, "3 Members");
+      assert_eq!(items[0].icon.as_deref(), Some("https://a/b.png"));
+      assert!(items[1].subtitle.is_empty() && items[1].icon.is_none());
+      assert!(tabs[1].items.as_ref().is_some_and(Vec::is_empty));
+      assert!(tabs[2].items.is_none());
    }
 
    #[test]

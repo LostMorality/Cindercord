@@ -106,10 +106,11 @@ pub fn tint() -> Option<[u8; 3]> {
 }
 
 /// Whether the renderer must clear every damaged rect, even ones an opaque
-/// quad covers, because the picture is painted after that clear.
+/// quad covers, because the picture is painted after that clear and a frame
+/// grab reads the buffer before it.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn wants_clear() -> bool {
-   wallpaper::shown().is_some()
+   wallpaper::shown().is_some() || d3d::grab_waiting()
 }
 
 /// Whether a plugin asked for a window material.

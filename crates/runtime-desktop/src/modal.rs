@@ -6379,6 +6379,14 @@ pub fn scrollable(mut div: RawDiv, id: &str, max_px: f32) -> RawDiv {
    }
 }
 
+/// Lets `div` scroll sideways, or `None` when nothing could keep its position.
+#[cfg(all(windows, x86_desktop))]
+pub fn scroll_sideways(mut div: RawDiv, id: &str) -> Option<RawDiv> {
+   let symbols = MODAL_SYM.get()?;
+   gpui::style_div(&mut div, |s| s.set(s.at.overflow_x, OVERFLOW_SCROLL));
+   Some(div_with_id(symbols, div, id))
+}
+
 /// A column `gap` apart headed by `label` and a muted `description`, the
 /// description only when not empty.
 fn titled_block(gap: f32, label: Option<&str>, description: Option<&str>) -> Option<RawDiv> {

@@ -1,5 +1,6 @@
 //! A profile's row of role pills: a press on a pill fires `pressed` with
-//! `what: "role"`, and the plugins' `buttons` with `place: "roles"` draw as
+//! `what: "role"`, as one on a role's heading in the member list does on
+//! Windows x86-64, and the plugins' `buttons` with `place: "roles"` draw as
 //! small squares right after the last pill.
 //!
 //! [`phoenix_sigs::locate::profile_roles::role_list`] finds both builders.
@@ -26,13 +27,36 @@ type PillFn = unsafe extern "C" fn(usize, usize, *const u64, usize, usize, usize
 /// `(node, iter) -> node`, every pill added to the row.
 type PillsFn = unsafe extern "C" fn(usize, usize) -> usize;
 
+/// `(group ptr, group len, name, count, ..) -> node`, a member list heading.
+#[cfg(all(windows, target_arch = "x86_64"))]
+type HeadingFn = unsafe extern "C" fn(
+   *const u8,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+) -> usize;
+
 static PILL: OnceLock<PillFn> = OnceLock::new();
 static PILLS: OnceLock<PillsFn> = OnceLock::new();
+#[cfg(all(windows, target_arch = "x86_64"))]
+static HEADING: OnceLock<HeadingFn> = OnceLock::new();
 static COMPONENTS: OnceLock<Components> = OnceLock::new();
 
 static COVER_VTBL: RcFnVtbl = crate::component::vtable(draw_cover);
+#[cfg(all(windows, target_arch = "x86_64"))]
+static HEADING_VTBL: RcFnVtbl = crate::component::vtable(draw_heading_cover);
 static BUTTONS_VTBL: RcFnVtbl = crate::component::vtable(draw_buttons);
 static ROLE_VTBL: RcFnVtbl = RcFnVtbl::zst(role_press as *const c_void);
+#[cfg(all(windows, target_arch = "x86_64"))]
+static HEADING_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(heading_press as *const c_void);
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let found = crate::located::get("profile_roles::role_list", || {
@@ -65,6 +89,76 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       ) {
          let _ = PILLS.set(original);
       }
+   }
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   install_heading(image, ix);
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn install_heading(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let found = crate::located::get("profile_roles::group_header", || {
+      phoenix_sigs::locate::profile_roles::group_header(ix)
+   });
+   match found {
+      // SAFETY: before Discord's threads, and the detour passes on every
+      // argument its three callers give it.
+      Ok(target) => unsafe {
+         if let Some(original) = crate::hook::<HeadingFn>(
+            image,
+            target,
+            heading as *const () as usize,
+            "member group heading",
+         ) {
+            let _ = HEADING.set(original);
+         }
+      },
+      Err(err) => log::warn!("member group heading: {err}"),
+   }
+}
+
+/// A role's heading with the press cover. The groups of people without a
+/// hoisted role, `online` and `offline`, are no role's.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[expect(
+   clippy::many_single_char_names,
+   reason = "the builder's arguments, passed on untouched"
+)]
+unsafe extern "C" fn heading(
+   group: *const u8,
+   len: usize,
+   name: usize,
+   count: usize,
+   a: usize,
+   b: usize,
+   c: usize,
+   d: usize,
+   e: usize,
+   f: usize,
+   g: usize,
+   h: usize,
+) -> usize {
+   let role = if group.is_null() || !(17..=20).contains(&len) {
+      None
+   } else {
+      // SAFETY: the group's id, a live `&str`.
+      let id = unsafe { std::slice::from_raw_parts(group, len) };
+      std::str::from_utf8(id)
+         .ok()
+         .and_then(|id| id.parse::<u64>().ok())
+   };
+   let original = *HEADING.wait();
+   // SAFETY: the original with Discord's own arguments.
+   let node = unsafe { original(group, len, name, count, a, b, c, d, e, f, g, h) };
+   match role {
+      Some(role) if crate::profile::takes_presses() && crate::modal::can_listen() => {
+         push(
+            node,
+            &format!("sunbird-role-heading-{role}"),
+            role,
+            &HEADING_VTBL,
+         )
+      },
+      _ => node,
    }
 }
 
@@ -148,7 +242,18 @@ unsafe extern "C" fn draw_cover(
    app: usize,
 ) -> *mut RawAnyElement {
    // SAFETY: GPUI calls the closure with its slot and a return slot.
-   unsafe { draw(out, slot, app, cover) }
+   unsafe { draw(out, slot, app, |role| cover(role, &ROLE_VTBL)) }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "C" fn draw_heading_cover(
+   out: *mut RawAnyElement,
+   slot: *const u64,
+   _window: usize,
+   app: usize,
+) -> *mut RawAnyElement {
+   // SAFETY: as above.
+   unsafe { draw(out, slot, app, |role| cover(role, &HEADING_PRESS_VTBL)) }
 }
 
 unsafe extern "C" fn draw_buttons(
@@ -161,8 +266,9 @@ unsafe extern "C" fn draw_buttons(
    unsafe { draw(out, slot, app, crate::profile::role_buttons) }
 }
 
-/// An unseen sheet over the whole pill which takes the press.
-fn cover(role: u64) -> Option<RawDiv> {
+/// An unseen sheet over the whole pill or heading which gives `press` the
+/// press.
+fn cover(role: u64, press: &'static RcFnVtbl) -> Option<RawDiv> {
    let mut sheet = gpui::raw_div()?;
    gpui::style_div(&mut sheet, |s| {
       s.set(s.at.position, gpui::POSITION_ABSOLUTE);
@@ -170,7 +276,7 @@ fn cover(role: u64) -> Option<RawDiv> {
    });
    gpui::pointing(&mut sheet);
    let role = std::ptr::without_provenance_mut::<u8>(usize::try_from(role).ok()?);
-   crate::modal::listen_mouse_down(&mut sheet, role, &ROLE_VTBL);
+   crate::modal::listen_mouse_down(&mut sheet, role, press);
    Some(sheet)
 }
 
@@ -187,6 +293,46 @@ unsafe fn role_press(
    window: *const c_void,
    _app: *mut u8,
 ) {
+   // SAFETY: the caller's contract.
+   unsafe {
+      press(
+         data,
+         event,
+         phase,
+         hitbox,
+         window,
+         crate::profile::shown().unwrap_or(0),
+      );
+   }
+}
+
+/// [`role_press`] on a member list heading, which is on nobody's profile.
+///
+/// # Safety
+/// As [`role_press`].
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn heading_press(
+   data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   // SAFETY: the caller's contract.
+   unsafe { press(data, event, phase, hitbox, window, 0) }
+}
+
+/// # Safety
+/// As [`role_press`], on `user`'s profile or the member list when 0.
+unsafe fn press(
+   data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   user: u64,
+) {
    let _ = std::panic::catch_unwind(|| {
       if phase != crate::modal::PHASE_BUBBLE
          || !crate::modal::hovered(hitbox, window)
@@ -194,7 +340,6 @@ unsafe fn role_press(
       {
          return;
       }
-      let user = crate::profile::shown().unwrap_or(0);
       // SAFETY: GPUI's live hitbox.
       if unsafe { crate::popout::pressed_at(hitbox, user) } {
          crate::profile::emit_pressed("role", &data.addr().to_string(), user);

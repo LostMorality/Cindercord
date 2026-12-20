@@ -1091,6 +1091,7 @@ impl Host {
             .and_then(|stem| stem.to_str())
             .filter(|_| path.extension().is_some_and(|ext| ext == "wasm"))
             .filter(|name| !crate::js::RETIRED.iter().any(|(old, _)| old == name))
+            .filter(|name| !crate::js::GONE.contains(name))
             .map(str::to_owned)
          else {
             continue;

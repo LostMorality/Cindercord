@@ -21,6 +21,7 @@ pub use imp::{
    adopt,
    cleared_in,
    grab,
+   grab_waiting,
    install,
 };
 
@@ -38,6 +39,12 @@ pub struct Grab {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn grab(_timeout: std::time::Duration) -> Result<Grab, String> {
    Err("frame grabs are only hooked on Windows".to_owned())
+}
+
+/// Whether a frame grab still waits for the window's next clear.
+#[cfg(not(all(windows, x86_desktop)))]
+pub const fn grab_waiting() -> bool {
+   false
 }
 
 /// Hooks the clears renderer `renderer`'s own context calls.
@@ -443,6 +450,8 @@ float4 ps_main(Pixel pixel) : SV_Target {
    thread_local! {
       /// The renderer draw this thread last painted after a clear in.
       static CLEARED: Cell<u64> = const { Cell::new(0) };
+      /// The last draw whose first clear a waiting grab looked at.
+      static WARMED: Cell<u64> = const { Cell::new(0) };
       /// A renderer draw serial for tests, which run no renderer.
       #[cfg(test)]
       static TEST_DRAW: Cell<Option<u64>> = const { Cell::new(None) };
@@ -579,6 +588,10 @@ float4 ps_main(Pixel pixel) : SV_Target {
    }
 
    static GRAB_WANTED: AtomicBool = AtomicBool::new(false);
+   /// Whole-window draws still to run before a grab reads the buffer.
+   static GRAB_WARMING: AtomicU32 = AtomicU32::new(0);
+   /// Buffers the window's draws take turns in.
+   const BUFFERS: u32 = 3;
    static GRABBED: Mutex<Option<Result<Grab, String>>> = Mutex::new(None);
    static GRAB_READY: Condvar = Condvar::new();
 
@@ -593,15 +606,24 @@ float4 ps_main(Pixel pixel) : SV_Target {
    /// holds a whole earlier frame, asking for frames until one comes or
    /// `timeout` passes.
    pub fn grab(timeout: std::time::Duration) -> Result<Grab, String> {
-      use crate::os::{
-         DesktopOs,
-         Os,
-      };
+      // Without a wallpaper nothing has hooked the clears yet.
+      install()?;
+      crate::frames::set_grab_frames(true);
+      let grabbed = next_frame(timeout);
+      crate::frames::set_grab_frames(false);
+      grabbed
+   }
+
+   fn next_frame(timeout: std::time::Duration) -> Result<Grab, String> {
       let deadline = std::time::Instant::now() + timeout;
       GRABBED.lock().unwrap_or_else(PoisonError::into_inner).take();
+      // The buffer read is an earlier frame's, and without a wallpaper draws
+      // only cover what changed, so each gets one whole new frame first.
+      GRAB_WARMING.store(BUFFERS, Ordering::Release);
       GRAB_WANTED.store(true, Ordering::Release);
       loop {
-         Os::request_frames();
+         // A plain request waits for the next input while nothing moves.
+         crate::modal::force_redraw();
          let now = std::time::Instant::now();
          if now >= deadline {
             GRAB_WANTED.store(false, Ordering::Release);
@@ -623,6 +645,11 @@ float4 ps_main(Pixel pixel) : SV_Target {
       }
    }
 
+   /// Whether a frame grab still waits for the window's next clear.
+   pub fn grab_waiting() -> bool {
+      GRAB_WANTED.load(Ordering::Acquire)
+   }
+
    /// Copies the window's buffer out before the first clear of a draw, when
    /// a grab is waiting.
    fn before_clear(context: Ptr, rtv: Ptr) {
@@ -633,6 +660,13 @@ float4 ps_main(Pixel pixel) : SV_Target {
          return;
       };
       if CLEARED.get() == serial || !is_back_buffer(rtv) || !themed_target() {
+         return;
+      }
+      if WARMED.replace(serial) == serial {
+         return;
+      }
+      if GRAB_WARMING.load(Ordering::Acquire) > 0 {
+         GRAB_WARMING.fetch_sub(1, Ordering::AcqRel);
          return;
       }
       if !GRAB_WANTED.swap(false, Ordering::AcqRel) {

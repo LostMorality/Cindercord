@@ -744,13 +744,7 @@ fn dispatch(req: &Request) -> Reply {
       },
       ("POST", "/catalog/install") => catalog_install(body),
       ("GET", "/logs") => {
-         let mut lines = crate::console::lines();
-         lines.reverse();
-         let text = lines
-            .into_iter()
-            .map(|line| format!("{} [{}] {}", line.time, line.level, line.text))
-            .collect::<Vec<_>>()
-            .join("\n");
+         let text = logs(query, crate::console::lines());
          ("200 OK", "text/plain; charset=utf-8", text.into_bytes())
       },
       ("POST", "/eval") => {
@@ -763,6 +757,19 @@ fn dispatch(req: &Request) -> Reply {
          }
       },
       ("POST", "/complete") => complete(body),
+      ("POST", "/open") => {
+         let url = String::from_utf8_lossy(body);
+         if !in_app(url.trim()) {
+            return err(
+               "400 Bad Request",
+               "open takes a discord://-/ user or channel link",
+            );
+         }
+         match crate::platform().map(|platform| platform.open_url(url.trim())) {
+            Some(Ok(())) => ok_json(&Done::Started),
+            _ => err("500 Internal Server Error", "the link did not open"),
+         }
+      },
       ("GET", "/events") => EVENTS.recent(query, 50),
       ("GET", "/http") => crate::traffic::list(),
       _ if method == "GET" && path.starts_with("/http/") => {
@@ -796,12 +803,34 @@ fn dispatch(req: &Request) -> Reply {
             "endpoints: GET /status, GET /plugins, POST /plugins/reload-all, GET|PUT|DELETE \
              /plugins/<name>, POST /plugins/<name>/{{reload,enable,disable,setting,press}}, GET \
              /catalog, POST /catalog/{{refresh,install}}, GET /update, POST \
-             /update/{{check,apply}}, POST /eval, POST /complete, GET /logs, GET /events[?match=&limit=], GET \
-             /http[/<id>], POST /clear{routes}"
+             /update/{{check,apply}}, POST /eval, POST /open, POST /complete, GET \
+             /logs[?match=&level=&limit=], GET /events[?match=&limit=], GET /http[/<id>], POST \
+             /clear{routes}"
          );
          err("404 Not Found", &help)
       },
    }
+}
+
+/// The newest log lines, oldest first: `limit` of them (200 unless asked),
+/// only those holding `match` in any case and at `level` when given.
+fn logs(query: &str, newest_first: Vec<crate::console::Line>) -> String {
+   let limit = query_param(query, "limit")
+      .and_then(|raw| raw.parse().ok())
+      .unwrap_or(200);
+   let wanted = query_param(query, "match")
+      .unwrap_or_default()
+      .to_lowercase();
+   let level = query_param(query, "level").unwrap_or_default();
+   let mut lines: Vec<String> = newest_first
+      .into_iter()
+      .filter(|line| level.is_empty() || line.level.to_string().eq_ignore_ascii_case(&level))
+      .filter(|line| wanted.is_empty() || line.text.to_lowercase().contains(&wanted))
+      .take(limit)
+      .map(|line| format!("{} [{}] {}", line.time, line.level, line.text))
+      .collect();
+   lines.reverse();
+   lines.join("\n")
 }
 
 /// The property names of `body`, a dotted path like `phoenix.discord` (the
@@ -1006,6 +1035,25 @@ impl<'a> From<&'a PluginInfo> for PluginJson<'a> {
             })
             .collect(),
       }
+   }
+}
+
+/// Whether `url` is a link Discord opens inside its own window: a user, or a
+/// channel with an optional message.
+#[must_use]
+pub fn in_app(url: &str) -> bool {
+   let id =
+      |part: &str| part.bytes().all(|byte| byte.is_ascii_digit()) && part.parse::<u64>().is_ok();
+   let Some(path) = url.strip_prefix("discord://-/") else {
+      return false;
+   };
+   match path.split('/').collect::<Vec<_>>()[..] {
+      ["users", user] => id(user),
+      ["channels", guild, channel] => (guild == "@me" || id(guild)) && id(channel),
+      ["channels", guild, channel, message] => {
+         (guild == "@me" || id(guild)) && id(channel) && id(message)
+      },
+      _ => false,
    }
 }
 
@@ -1297,6 +1345,30 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn opens_only_links_inside_discord() {
+      for url in [
+         "users/1",
+         "channels/@me/2",
+         "channels/3/4",
+         "channels/3/4/5",
+      ] {
+         assert!(in_app(&format!("discord://-/{url}")), "{url}");
+      }
+      for url in [
+         "users/",
+         "users/+1",
+         "users/1/2",
+         "channels/3",
+         "channels/a/4",
+         "invite/x",
+         "channels/3/4 --x",
+      ] {
+         assert!(!in_app(&format!("discord://-/{url}")), "{url}");
+      }
+      assert!(!in_app("https://discord.com/channels/3/4"));
+   }
 
    #[test]
    fn records_only_while_listening() {
