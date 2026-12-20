@@ -40,6 +40,10 @@ use crate::{
       redraw,
    },
    cache::BoundedCache,
+   gpui::{
+      NodeStyleFn,
+      Style,
+   },
    members::{
       HEADERS,
       MIN_SNOWFLAKE,
@@ -112,6 +116,8 @@ struct TextFns {
    push:  PushTextFn,
    /// Absent where [`header::name_style`] missed, so text keeps GPUI's font.
    style: Option<NameStyle>,
+   /// Absent where [`header::node_style`] missed, so long text keeps its width.
+   node:  Option<NodeStyleFn>,
 }
 
 /// The name's typography, set on text so it lines up with the name.
@@ -418,6 +424,13 @@ fn text_fns(ix: &crate::located::LazyIndex<'_>) -> Option<TextFns> {
       .ok();
    #[cfg(not(x86_desktop))]
    let style = None::<header::NameStyle>;
+   #[cfg(x86_desktop)]
+   let node = crate::located::NODE_STYLE
+      .get(ix)
+      .inspect_err(|err| log::warn!("desktop headers: {err}, long text keeps its width"))
+      .ok();
+   #[cfg(not(x86_desktop))]
+   let node = None::<usize>;
    // SAFETY: decoded from Discord's own calls with these signatures: nothing;
    // a handle and a packed color; a handle and the text's address; a handle
    // and a style index; a float, or nothing and a setting's address; a handle
@@ -461,6 +474,7 @@ fn text_fns(ix: &crate::located::LazyIndex<'_>) -> Option<TextFns> {
                   .map(|(refine, _)| std::mem::transmute::<usize, RefineFn>(refine)),
             }
          }),
+         node:  node.map(|node| std::mem::transmute::<usize, NodeStyleFn>(node)),
       })
    }
 }
@@ -650,13 +664,15 @@ fn append_icons(
 }
 
 /// Adds `text` to `node` as a node of its own, in the name's typography and
-/// `color` or the header's.
+/// `color` or the header's. With `clip`, it is cut where the row runs out
+/// of space before the name gets any shorter.
 fn append_text(
    node: *mut c_void,
    child_node: ChildNodeFn,
    fns: &TextFns,
    text: &str,
    color: Option<u32>,
+   clip: bool,
 ) -> *mut c_void {
    let text = SmolStr::new(text);
    // SAFETY: runs on the render thread inside the header builder, where
@@ -676,6 +692,12 @@ fn append_text(
          && let Some(argb) = color
       {
          piece = (fns.color)(piece, accessories::argb_to_rgba(argb));
+      }
+      if clip
+         && !piece.is_null()
+         && let Some(style) = fns.node.and_then(|node| Style::of_node(node, piece))
+      {
+         style.clip_name_suffix();
       }
       if !piece.is_null() {
          piece = (fns.push)(piece, &raw const text);
@@ -887,7 +909,7 @@ fn append_spaced(
          && (first || after_text)
          && (!item.icons.is_empty() || item.text.is_empty())
       {
-         node = append_text(node, nodes.child_node, fns, " ", None);
+         node = append_text(node, nodes.child_node, fns, " ", None, false);
          if node.is_null() {
             return node;
          }
@@ -935,7 +957,7 @@ fn append_spaced(
             };
             after_text = true;
             after_icons = false;
-            append_text(node, nodes.child_node, fns, &text, item.color)
+            append_text(node, nodes.child_node, fns, &text, item.color, !pad_icons)
          },
          _ => {
             after_text = false;
@@ -962,7 +984,7 @@ fn append_spaced(
       && (after_icons || after_text || after_tag)
       && let Some(fns) = &nodes.text
    {
-      node = append_text(node, nodes.child_node, fns, " ", None);
+      node = append_text(node, nodes.child_node, fns, " ", None, false);
    }
    node
 }
@@ -1230,7 +1252,7 @@ pub mod arm64 {
       // guild tag.
       match &symbols.nodes.text {
          Some(fns) if drew && !node.is_null() => {
-            append_text(node, symbols.nodes.child_node, fns, " ", None)
+            append_text(node, symbols.nodes.child_node, fns, " ", None, false)
          },
          _ => node,
       }

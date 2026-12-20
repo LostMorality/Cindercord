@@ -521,7 +521,7 @@ pub static NODE_STYLE: Locator<usize> = Locator::new("header::node_style", |ix| 
    locate::header::node_style(
       ix,
       &HEADER_TEXT.get(ix)?,
-      GPUI_LAYOUTS.get(ix)?.style.display,
+      GPUI_LAYOUTS.get(ix)?.style.text_color,
    )
 });
 pub static HEADER_TEXT: Locator<locate::header::NodeText> =

@@ -1428,6 +1428,16 @@ impl Style {
       (!ptr.is_null()).then(|| unsafe { Self::at(ptr, &layout.style) })
    }
 
+   /// A name loses a pixel as soon as it shrinks at all. Give its suffix
+   /// almost all the negative space, leaving the name and icons intact.
+   pub fn clip_name_suffix(&self) {
+      const NOWRAP: u8 = 1;
+      self.length(self.at.min_size[0], gpui_px(0.0));
+      self.float(self.at.flex_shrink, 1e9);
+      self.set(self.at.white_space, NOWRAP);
+      self.set(self.at.overflow_x, OVERFLOW_HIDDEN);
+   }
+
    fn put<T>(&self, field: usize, value: T) {
       if field + size_of::<T>() <= self.at.bytes {
          // SAFETY: `ptr` is the live `StyleRefinement` of `at.bytes` bytes that
@@ -3343,10 +3353,10 @@ pub fn take_animation_drawn() -> bool {
    DREW_ANIMATED.replace(false)
 }
 
-/// Adds `pieces` as one more child of a `Div` Discord built by value, like the
-/// member name's row right after the name, `lead` pixels (at 100% zoom) after
-/// the child before them.
-pub fn append_pieces(div: *mut c_void, pieces: &[Piece], lead: f32) -> bool {
+/// A plugin view stays one row. After a name, keep runs of icons at full
+/// width and clip the text between them. Without SVG support icons render
+/// their fallback text, just as in `inline_row_weighted`.
+pub fn append_pieces(div: *mut c_void, pieces: &[Piece], name_gap: Option<f32>) -> bool {
    let Some(sym) = SYMBOLS.get() else {
       return false;
    };
@@ -3357,25 +3367,30 @@ pub fn append_pieces(div: *mut c_void, pieces: &[Piece], lead: f32) -> bool {
       return false;
    }
    let b = Builder::new(sym);
-   let mut row = inline_row(&b, pieces, NAME_PIECE_PX);
-   // The pieces stay whole, as Electron's do: in a narrow row the name is cut
-   // short instead.
-   b.style_div(&mut row, |s| {
-      s.float(s.at.flex_shrink, 0.0);
-      if lead > 0.0 {
-         s.length(s.at.padding[3], zoomed(lead));
+   let icons = |piece: &Piece| name_gap.is_some() && SVG.get().is_some() && !piece.icons.is_empty();
+   for (i, run) in pieces.chunk_by(|a, b| icons(a) == icons(b)).enumerate() {
+      let mut row = inline_row(&b, run, NAME_PIECE_PX);
+      if let Some(lead) = name_gap {
+         b.style_div(&mut row, |style| {
+            let gap = if i == 0 { lead } else { 4.0 };
+            if gap > 0.0 {
+               style.length(style.at.padding[3], zoomed(gap));
+            }
+            if icons(&run[0]) {
+               style.float(style.at.flex_shrink, 0.0);
+            } else {
+               style.clip_name_suffix();
+            }
+         });
       }
-   });
-   let mut any = MaybeUninit::<RawAnyElement>::uninit();
-   b.write_any(row, any.as_mut_ptr());
-   // SAFETY: `div` is a live `Div` that `Div::child` just returned, whose
-   // children sit at the decoded offset; `push` moves the element into them.
-   unsafe {
-      let children = div
-         .cast::<u8>()
-         .add(sym.layout.div.children)
-         .cast::<c_void>();
-      push(children, any.as_mut_ptr());
+      let mut any = MaybeUninit::<RawAnyElement>::uninit();
+      b.write_any(row, any.as_mut_ptr());
+      // SAFETY: the caller lends the live Div. Its children live at the
+      // decoded offset and push moves each element into them.
+      unsafe {
+         let children = div.cast::<u8>().add(sym.layout.div.children).cast::<c_void>();
+         push(children, any.as_mut_ptr());
+      }
    }
    true
 }
