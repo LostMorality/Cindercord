@@ -82,8 +82,8 @@ struct Options {
    #[setting(
       key = "profileBadges",
       title = "Profile badges",
-      description = "Next to the name as profile badges; off shows them under the card",
-      default = true
+      description = "Show them as profile badges instead of next to the name",
+      default = false
    )]
    profile_badges:  bool,
    #[setting(key = "ignoreBots", title = "Ignore bots", default = true)]
@@ -326,8 +326,7 @@ fn nickname_icons(payload: &str) -> Option<String> {
       state.profiled.insert(user);
    });
    let options = Options::load();
-   // The badges stand next to the name; the row under the card only stands in
-   // for them while they are off.
+   // The badges show them already.
    if !options.profiles || options.profile_badges {
       return None;
    }

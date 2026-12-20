@@ -39,7 +39,7 @@ pub enum Target {
    Messages,
    Members,
    Dms,
-   /// Profile popouts and the friends widget, which draw member decorations.
+   /// Profiles, which draw nickname icons beside the name.
    Profiles,
    Channels,
    ServerRail,

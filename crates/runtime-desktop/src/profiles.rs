@@ -1,8 +1,8 @@
-//! Member name decorations (`Decoration::MemberName`) beside the display name
-//! in profiles (mini-profile popouts, the DM side profile, the full profile
-//! modal) and in the friends widget (`overlay-friends-widget`, not the
-//! Friends page, which renders its rows elsewhere). Both views register as
-//! [`Target::Profiles`], which [`crate::members::Place::redraw`] repaints.
+//! Nickname icons (the `profile` surface's `nickname-icons`) beside the display
+//! name in profiles: mini-profile popouts, the DM side profile and the full
+//! profile modal. Member name decorations belong to the member and DM lists, as
+//! in Equicord, and draw nothing here. The views register as
+//! [`Target::Profiles`].
 
 use std::{
    ffi::c_void,
@@ -13,7 +13,6 @@ use phoenix_hook::image::Image;
 use phoenix_sigs::locate::{
    Frame,
    profiles::{
-      FriendRow,
       ProfileAt,
       ProfileName,
    },
@@ -21,10 +20,8 @@ use phoenix_sigs::locate::{
 
 use crate::{
    members::{
-      MEMBERS,
       MIN_SNOWFLAKE,
       callee_at,
-      decorate,
    },
    redraw::{
       self,
@@ -33,16 +30,18 @@ use crate::{
 };
 
 const PROFILE_ICON_SIZE: f32 = 18.0;
-const FRIEND_LEAD: f32 = 0.0;
 
 type NodeAddFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
 type ItemsCenterFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
-type DivChildFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
 
 static PROFILE: OnceLock<(ProfileName, NodeAddFn)> = OnceLock::new();
-static FRIEND: OnceLock<(FriendRow, DivChildFn)> = OnceLock::new();
 
-/// Hooks the profile name and the friend row name.
+/// Whether nickname icons can draw beside the display name.
+pub fn name_hooked() -> bool {
+   PROFILE.get().is_some()
+}
+
+/// Hooks the profile name.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    match crate::located::PROFILE_NAME.get(ix) {
       Ok(found) => {
@@ -69,26 +68,6 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          }
       },
       Err(err) => log::warn!("desktop profiles: profile name unavailable: {err}"),
-   }
-   match crate::located::FRIEND_ROW.get(ix) {
-      Ok(found) => {
-         let island = island(image, 3, found.frame, None);
-         let detour = friend_detour as *const () as usize;
-         // SAFETY: as above, for `Div::child`'s `(out, div, child) -> out` and
-         // the frame in the fourth argument.
-         let hooked = unsafe {
-            hook(image, found.site, &island, detour, |orig| {
-               let _ = FRIEND.set((found, std::mem::transmute::<usize, DivChildFn>(orig)));
-            })
-         };
-         if hooked {
-            log::info!(
-               "desktop profiles: hooked the friend name @ {:#x}",
-               found.site
-            );
-         }
-      },
-      Err(err) => log::warn!("desktop profiles: friend row unavailable: {err}"),
    }
 }
 
@@ -183,9 +162,6 @@ unsafe extern "C" fn profile_detour(
    // SAFETY: the island hands the render's frame, which holds its Window at
    // the decoded slot, on the UI thread.
    unsafe { capture(frame, found.window) };
-   if !MEMBERS.active() {
-      return node;
-   }
    let (base, slot) = match found.profile {
       ProfileAt::Slot(slot) => (frame, Some(slot)),
       ProfileAt::Kept(_) => (kept, None),
@@ -195,7 +171,7 @@ unsafe extern "C" fn profile_detour(
    let Some(user_id) = (unsafe { user_at(base, slot, found.user_offset) }) else {
       return node;
    };
-   let Ok(Some(drawn)) = std::panic::catch_unwind(|| MEMBERS.lookup(user_id)) else {
+   let Ok(drawn) = std::panic::catch_unwind(|| crate::profile::name_icons(user_id)) else {
       return node;
    };
    if drawn
@@ -215,32 +191,4 @@ unsafe extern "C" fn profile_detour(
    // Not under `catch_unwind`: the append consumes the handle as it goes, so
    // after a panic no handle would be safe to return.
    crate::headers::append_to_node(node, drawn, PROFILE_ICON_SIZE)
-}
-
-unsafe extern "C" fn friend_detour(
-   out: *mut c_void,
-   div: *mut c_void,
-   child: *mut c_void,
-   frame: *const u8,
-) -> *mut c_void {
-   let Some((found, orig)) = FRIEND.get() else {
-      return out;
-   };
-   // SAFETY: forwards `Div::child`'s own arguments.
-   let row = unsafe { orig(out, div, child) };
-   if row.is_null() || frame.is_null() {
-      return row;
-   }
-   // SAFETY: the island hands the row render's frame, which holds its Window
-   // at the decoded slot, on the UI thread.
-   unsafe { capture(frame, found.window) };
-   if !MEMBERS.active() {
-      return row;
-   }
-   // SAFETY: the row keeps its props at `props_slot`, and they keep the
-   // friend's id at `user_offset`.
-   if let Some(user_id) = unsafe { user_at(frame, Some(found.props_slot), found.user_offset) } {
-      let _ = std::panic::catch_unwind(|| decorate(row, user_id, FRIEND_LEAD));
-   }
-   row
 }

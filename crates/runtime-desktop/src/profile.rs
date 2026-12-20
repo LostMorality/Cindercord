@@ -203,6 +203,8 @@ enum Entry {
 /// What every plugin adds to one user's profile.
 #[derive(Clone, Default)]
 struct Additions {
+   /// Beside the display name, where that can be hooked.
+   icons:   Vec<RenderedAccessory>,
    /// Rows of pieces: each section's heading, then its lines.
    rows:    Vec<Vec<Piece>>,
    buttons: Vec<Button>,
@@ -213,6 +215,8 @@ struct Additions {
 }
 
 impl Additions {
+   /// Whether nothing goes on the card itself. The icons beside the name are
+   /// drawn apart from it, by [`name_icons`].
    const fn is_empty(&self) -> bool {
       self.rows.is_empty() && self.buttons.is_empty() && self.pills.is_empty() && self.actions.is_empty()
    }
@@ -220,7 +224,8 @@ impl Additions {
    /// Whether both draw the same. Buttons compare by label alone, since each
    /// gathering gives them new press ids.
    fn same(&self, other: &Self) -> bool {
-      self.rows.len() == other.rows.len()
+      self.icons == other.icons
+         && self.rows.len() == other.rows.len()
          && self.rows.iter().zip(&other.rows).all(|(a, b)| {
             a.len() == b.len()
                && a
@@ -509,11 +514,13 @@ pub fn redecorate(user: Option<u64>) {
       let _ = worker();
    }
    match user {
+      // The old answer stays up until the new one is in, so nothing blinks.
       Some(user) => {
-         if let Ok(mut cache) = CACHE.write() {
-            cache.remove(user);
-         }
-         if shown() == Some(user) {
+         let known = CACHE.read().is_ok_and(|cache| cache.contains_key(user));
+         if known && worker().is_none_or(|tx| tx.send(user).is_err()) {
+            if let Ok(mut cache) = CACHE.write() {
+               cache.remove(user);
+            }
             invalidate();
          }
       },
@@ -724,7 +731,10 @@ fn icon_spec(icon: &str) -> IconSpec {
 /// A nickname icon as a piece: the icon where the build draws it, else its
 /// tooltip.
 fn icon_piece(icon: &NicknameIcon) -> Option<Piece> {
-   let drawn = crate::icons::path(&icon_spec(&icon.icon)).map(|path| {
+   // Without a name, Discord's icons would give the puzzle piece.
+   let named = !icon.icon.trim().is_empty();
+   let path = named.then(|| crate::icons::path(&icon_spec(&icon.icon)));
+   let drawn = path.flatten().map(|path| {
       Icon {
          frames:   std::sync::Arc::from([path]),
          frame_ms: 1000,
@@ -775,8 +785,18 @@ fn answers(kind: &str, payload: &str) -> Vec<String> {
       .collect()
 }
 
-/// The rows of plain information plugins add to `user`'s profile: nickname
-/// icons, sections and wasm decorations.
+/// Whether nickname icons draw beside the display name, as Equicord's do, or
+/// in a row under the card.
+fn beside_name() -> bool {
+   #[cfg(x86_desktop)]
+   let hooked = crate::profiles::name_hooked();
+   #[cfg(not(x86_desktop))]
+   let hooked = false;
+   hooked
+}
+
+/// The plain information plugins add to `user`'s profile: nickname icons,
+/// sections and wasm decorations.
 fn info_rows(additions: &mut Additions, user: u64, payload: &str) {
    let icons = answers(NICKNAME_ICONS, payload)
       .iter()
@@ -786,7 +806,27 @@ fn info_rows(additions: &mut Additions, user: u64, payload: &str) {
       .take(MAX_ITEMS)
       .collect::<Vec<_>>();
    if !icons.is_empty() {
-      additions.rows.push(icons);
+      if beside_name() {
+         // The name's line gives its icons no colour of their own.
+         let muted = crate::mana_theme::sunbird_palette().text_muted.to_argb_u32();
+         additions.icons = icons
+            .into_iter()
+            .map(|mut piece| {
+               for icon in &mut piece.icons {
+                  icon.color = icon.color.or(Some(muted));
+               }
+               RenderedAccessory {
+                  text: piece.text,
+                  color: piece.color,
+                  icons: piece.icons,
+                  tag: piece.tag,
+                  ..RenderedAccessory::default()
+               }
+            })
+            .collect();
+      } else {
+         additions.rows.push(icons);
+      }
    }
 
    for section in answers(SECTIONS, payload)
@@ -964,15 +1004,40 @@ fn store(user: u64, additions: Additions, generation: u64, seen: u64) {
          return false;
       }
       let same = matches!(cache.get(user), Some(Entry::Ready(old)) if old.same(&additions));
+      // The new answer's buttons carry new press ids, so they always redraw.
+      let buttons = !additions.is_empty();
       cache.insert(user, Entry::Ready(additions));
-      !same
+      !same || buttons
    });
-   if changed && shown() == Some(user) {
-      invalidate();
+   if changed {
+      let _ = crate::redraw::invalidate(&[crate::redraw::Target::Profiles]);
+      if shown() == Some(user) {
+         invalidate();
+      }
    }
 }
 
-/// What the plugins added for `user`, asking them when unknown.
+/// The nickname icons to draw beside `user`'s display name, asking the plugins
+/// when unknown. On GPUI's UI thread.
+#[cfg(x86_desktop)]
+pub fn name_icons(user: u64) -> Vec<RenderedAccessory> {
+   if !active() {
+      return Vec::new();
+   }
+   follow_place();
+   if let Ok(cache) = CACHE.read()
+      && let Some(entry) = cache.get(user)
+   {
+      return match entry {
+         Entry::Ready(additions) => additions.icons.clone(),
+         Entry::Pending => Vec::new(),
+      };
+   }
+   ask(user);
+   Vec::new()
+}
+
+/// What the plugins added to `user`'s card, asking them when unknown.
 fn lookup(user: u64) -> Option<Additions> {
    if let Ok(cache) = CACHE.read()
       && let Some(entry) = cache.get(user)
@@ -982,6 +1047,12 @@ fn lookup(user: u64) -> Option<Additions> {
          _ => None,
       };
    }
+   ask(user);
+   None
+}
+
+/// Has the plugins asked what they add for `user`, unless they already are.
+fn ask(user: u64) {
    let ask = CACHE.write().is_ok_and(|mut cache| {
       if cache.contains_key(user) {
          return false;
@@ -996,7 +1067,6 @@ fn lookup(user: u64) -> Option<Additions> {
    {
       cache.remove(user);
    }
-   None
 }
 
 extern "C" fn render(

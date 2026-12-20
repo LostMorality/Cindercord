@@ -36,7 +36,6 @@ use phoenix_runtime::located::{
 #[cfg(x86_desktop)]
 use phoenix_sigs::locate::profiles::{
    self,
-   FriendRow,
    ProfileName,
 };
 use phoenix_sigs::{
@@ -324,10 +323,6 @@ pub static DM_ROW: Locator<DmRow> = Locator::new("rows::dm_row", |ix| rows::dm_r
 pub static PROFILE_NAME: Locator<ProfileName> = Locator::new("profiles::profile_name", |ix| {
    profiles::profile_name(ix, &GPUI_LAYOUTS.get(ix)?, &HEADER_TEXT.get(ix)?)
 });
-#[cfg(x86_desktop)]
-pub static FRIEND_ROW: Locator<FriendRow> = Locator::new("profiles::friend_row", |ix| {
-   profiles::friend_row(ix, &DM_ROW.get(ix)?, &GPUI_LAYOUTS.get(ix)?)
-});
 #[cfg(target_os = "linux")]
 pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
    Locator::new("locate::linux_primary_display", |ix| {
@@ -579,7 +574,6 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       #[cfg(x86_desktop)]
       &PROFILE_NAME,
       #[cfg(x86_desktop)]
-      &FRIEND_ROW,
       &MODAL,
       #[cfg(target_os = "linux")]
       &PRIMARY_DISPLAY,
