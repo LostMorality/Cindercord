@@ -775,17 +775,38 @@ fn widen(style: *mut u8) {
    if px <= 0.0 || style.is_null() {
       return;
    }
-   let Some(field) = gpui::layout().map(|layout| layout.style.size[0]) else {
+   if let Some(layout) = gpui::layout() {
+      // SAFETY: the workspace hands the box its live `StyleRefinement`.
+      unsafe { grow(style, layout.style.size[0], px) };
+   }
+}
+
+/// Widens the user panel's box and moves it back by the column, which pushed
+/// it along with the channel list it is laid out from.
+fn widen_panel(style: *mut u8) {
+   widen(style);
+   let px = f32::from_bits(SHOWN.load(Ordering::Acquire));
+   if px <= 0.0 || style.is_null() {
       return;
-   };
-   // SAFETY: the workspace hands the box its live `StyleRefinement`, which
-   // the width field lies in.
+   }
+   if let Some(layout) = gpui::layout() {
+      // SAFETY: the workspace hands the box its live `StyleRefinement`.
+      unsafe { grow(style, layout.style.inset[3], -px) };
+   }
+}
+
+/// Adds `px` to the length at `field`, unless it is of another kind.
+///
+/// # Safety
+/// `style` is a live `StyleRefinement`, which the length lies in.
+unsafe fn grow(style: *mut u8, field: usize, px: f32) {
+   // SAFETY: guaranteed by the caller.
    unsafe {
-      let width = style.add(field).cast::<[u8; 8]>();
-      let value = u64::from_ne_bytes(width.read());
+      let length = style.add(field).cast::<[u8; 8]>();
+      let value = u64::from_ne_bytes(length.read());
       if value & 0xFFFF_FFFF == PIXELS {
-         let wide = f32::from_bits((value >> 32) as u32) + px;
-         width.write(gpui_px(wide).to_ne_bytes());
+         let grown = f32::from_bits((value >> 32) as u32) + px;
+         length.write(gpui_px(grown).to_ne_bytes());
       }
    }
 }
@@ -799,8 +820,9 @@ unsafe extern "C" fn rail_box_call(
    cached: usize,
 ) -> *mut u8 {
    crate::rail_row::place(style);
+   widen(style);
    // SAFETY: forwards the call's own arguments.
-   unsafe { box_call(out, view, style, cached) }
+   unsafe { BOXED.wait()(out, view, style, cached) }
 }
 
 /// Hooked on the panel's call to the box function.
@@ -812,17 +834,9 @@ unsafe extern "C" fn panel_box_call(
    cached: usize,
 ) -> *mut u8 {
    crate::rail_row::place_panel(style);
+   widen_panel(style);
    // SAFETY: forwards the call's own arguments.
-   unsafe { box_call(out, view, style, cached) }
-}
-
-/// Boxes `view`, widened by the column.
-#[cfg(not(arm64_desktop))]
-unsafe fn box_call(out: *mut u8, view: *const u8, style: *mut u8, cached: usize) -> *mut u8 {
-   let boxed = *BOXED.wait();
-   widen(style);
-   // SAFETY: forwards the call's own arguments.
-   unsafe { boxed(out, view, style, cached) }
+   unsafe { BOXED.wait()(out, view, style, cached) }
 }
 
 #[cfg(arm64_desktop)]
@@ -839,7 +853,7 @@ unsafe extern "C" fn box_detour(
       widen(style);
    } else if ret == PANEL_RETURN.load(Ordering::Acquire) {
       crate::rail_row::place_panel(style);
-      widen(style);
+      widen_panel(style);
    }
    // SAFETY: forwards the call's own arguments.
    unsafe { boxed(out, view, style, cached) }
