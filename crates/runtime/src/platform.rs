@@ -78,7 +78,7 @@ pub enum MountSlot {
    GifPicker,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IconSpec {
    /// A Mana icon by its name in the running build.
    Mana(String),
@@ -95,6 +95,8 @@ pub struct ButtonSpec {
    pub style:    ButtonStyle,
    /// Drawn in the accent tint, like a toggle that is on.
    pub active:   bool,
+   /// Its icon's 0xAARRGGBB while `active`, in place of the accent tint.
+   pub color:    Option<u32>,
    pub disabled: bool,
    /// Rows the button opens as a dropdown instead of sending `press`, from the node's `toggle`
    /// children. Only the GIF picker draws them.
@@ -483,6 +485,17 @@ pub enum Decoration {
    /// Under a message's content like [`Self::MessageContent`], its text
    /// taken as Discord markup in the message's server and channel.
    MessageContentMarkup,
+   /// Above a message's content, by message id: each piece's text an earlier
+   /// version, drawn dimmed in the body's type with Discord's "(edited)".
+   MessageEdits,
+   /// A message's row, which a decorator's tint washes, its alpha the share,
+   /// by message id.
+   MessageRow,
+   /// The toolbar over a message, whose own buttons a drawing hides, by
+   /// message id.
+   MessageToolbar,
+   /// A message's pictures, which a drawing turns gray, by message id.
+   MessageMedia,
 }
 
 /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show
@@ -962,6 +975,20 @@ pub enum PageKind {
    Markup(String),
    /// The first child with its siblings floating over it on hover.
    HoverRow,
+   /// The first child in a column `width` wide with the others beside it, each
+   /// side at most `height` tall and scrolling on its own.
+   Panes {
+      width:  u32,
+      height: u32,
+   },
+   /// The first child, whose right click menu lists the others.
+   ContextMenu,
+   /// Text tabs, the picked one underlined. Picks report [`PageEvent::Typed`]
+   /// like a select.
+   Tabs {
+      entries:  Vec<SelectEntry>,
+      selected: Option<String>,
+   },
    /// Discord's icon for server `guild`, `size` points or the next smaller
    /// size Discord has.
    ServerIcon {
@@ -990,7 +1017,10 @@ pub enum PageControl {
    Badge,
    Markup,
    HoverRow,
+   Panes,
+   ContextMenu,
    ServerIcon,
+   Tabs,
 }
 
 /// What the user did on a wasm plugin's page.
@@ -1042,6 +1072,17 @@ pub enum MenuTarget {
    Channel,
    /// A server in the server list.
    Guild,
+   /// The toolbar over a hovered message, where a row is a button.
+   MessageToolbar,
+}
+
+/// Which side of one of Discord's own menu rows a plugin's row goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuSide {
+   Before,
+   After,
+   /// At the end of the group the row is in.
+   With,
 }
 
 /// A wasm plugin's row in a context menu.
@@ -1274,6 +1315,15 @@ pub struct WasmCompletions {
    pub id:     u64,
    pub plugin: String,
    pub rows:   Vec<Completion>,
+}
+
+/// Messages a wasm plugin folds into one row for each run of them, by the
+/// texts that row has for one message and for more, `{count}` in them.
+#[derive(Clone, Debug)]
+pub struct MessageFold {
+   pub id:    u64,
+   pub one:   String,
+   pub other: String,
 }
 
 /// Why a theme or font change did not happen.
@@ -1705,6 +1755,17 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Opens the picture at `url` in the client's media viewer.
+   fn open_image(&self, _url: &str) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// The client's own text for each intl key of `asked` in the language it
+   /// shows, or the English beside it.
+   fn discord_texts(&self, asked: &[(String, String)]) -> Vec<String> {
+      asked.iter().map(|(_, english)| english.clone()).collect()
+   }
+
    /// Holds `tweak` for plugin `plugin`.
    fn take(&self, _plugin: &str, _tweak: Tweak) -> Result<Holding, UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
@@ -1740,6 +1801,13 @@ pub trait Platform: Sync {
    fn message_clicks(&self, _on: bool) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
+
+   /// Turns clicks on the "(edited)" mark of messages on or off. On, it
+   /// points, and each click reaches [`crate::wasm_edited_click`].
+   fn edited_clicks(&self, _on: bool) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
 
    /// The keys held down in Discord's window right now, `None` where the OS
    /// can't tell.
@@ -1842,6 +1910,12 @@ pub trait Platform: Sync {
 
    fn action_removed(&self, _action: &WasmAction) {}
 
+   /// Moves action `id`'s row next to Discord's own row named `row`, like
+   /// `mark-read`, in the menus that have it.
+   fn place_action(&self, _id: u64, _side: MenuSide, _row: &str) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Adds `action` to the GIF picker's menu. Pressing it reaches
    /// [`crate::wasm_gif_press`].
    fn gif_action_added(&self, _action: &WasmGifAction) -> Result<(), UiRefusal> {
@@ -1882,6 +1956,20 @@ pub trait Platform: Sync {
    }
 
    fn completions_removed(&self, _id: u64) {}
+
+   /// Takes `fold`, with no messages in it until [`Self::fold_updated`].
+   fn fold_added(&self, _fold: MessageFold) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn fold_updated(&self, _id: u64, _messages: Vec<u64>) {}
+
+   fn fold_removed(&self, _id: u64) {}
+
+   /// Whether this client has a place to draw `decoration`.
+   fn supports_decoration(&self, _decoration: Decoration) -> Result<(), UiRefusal> {
+      Ok(())
+   }
 
    fn decorator_added(&self, _decorator: &WasmDecorator) {}
 

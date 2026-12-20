@@ -26,6 +26,7 @@ use crate::{
          exports::sunbird::plugin::ui_handler::Event as UiEvent,
          sunbird::plugin::ui,
       },
+      imports::refusal,
       lock,
       session::{
          Busy,
@@ -49,7 +50,7 @@ struct Registration {
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 /// Registrations per [`Decoration`], read on Discord's render paths without
 /// the lock.
-static COUNTS: [AtomicUsize; 10] = [const { AtomicUsize::new(0) }; 10];
+static COUNTS: [AtomicUsize; 14] = [const { AtomicUsize::new(0) }; 14];
 
 const fn slot(decoration: Decoration) -> usize {
    match decoration {
@@ -63,6 +64,10 @@ const fn slot(decoration: Decoration) -> usize {
       Decoration::ProfileSection => 7,
       Decoration::MessageContentMarkup => 8,
       Decoration::MessageText => 9,
+      Decoration::MessageEdits => 10,
+      Decoration::MessageRow => 11,
+      Decoration::MessageToolbar => 12,
+      Decoration::MessageMedia => 13,
    }
 }
 
@@ -80,6 +85,10 @@ pub fn named(name: &str) -> Option<Decoration> {
       "channel-start" => Decoration::ChannelStart,
       "channel-end" => Decoration::ChannelEnd,
       "server-tooltip" => Decoration::ServerTooltip,
+      "message-edits" => Decoration::MessageEdits,
+      "message-row" => Decoration::MessageRow,
+      "message-toolbar" => Decoration::MessageToolbar,
+      "message-media" => Decoration::MessageMedia,
       _ => return None,
    })
 }
@@ -106,6 +115,9 @@ impl Guest {
       title: String,
    ) -> Result<Resource<Decorator>, ui::UiError> {
       static NEXT: AtomicU64 = AtomicU64::new(1);
+      if let Some(platform) = crate::platform() {
+         platform.supports_decoration(decoration).map_err(refusal)?;
+      }
       let id = NEXT.fetch_add(1, Ordering::Relaxed);
       let decorator = WasmDecorator {
          id,
@@ -308,7 +320,7 @@ pub fn render_one(decorator: u64, id: u64) -> Result<Option<Rendered>, Busy> {
 }
 
 fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendered>, Busy> {
-   let Some((session, tag, priority, pressable, filled, crown)) = lock(&REGISTRATIONS)
+   let Some((session, tag, priority, decoration, pressable, filled, crown)) = lock(&REGISTRATIONS)
       .iter()
       .find(|registration| registration.decorator.id == decorator)
       .map(|registration| {
@@ -316,6 +328,7 @@ fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendere
             registration.session.clone(),
             registration.tag,
             registration.decorator.priority,
+            registration.decorator.decoration,
             registration.pressable,
             registration.filled,
             registration.crown,
@@ -347,7 +360,14 @@ fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendere
       })
       .filter(|piece| !piece.text.is_empty() || !piece.icons.is_empty())
       .collect::<Vec<_>>();
-   Ok((!pieces.is_empty() || rendered.tint.is_some()).then_some(Rendered {
+   // Answering at all is what hides a toolbar's buttons and grays pictures.
+   let draws = !pieces.is_empty()
+      || rendered.tint.is_some()
+      || matches!(
+         decoration,
+         Decoration::MessageToolbar | Decoration::MessageMedia
+      );
+   Ok(draws.then_some(Rendered {
       priority,
       pieces,
       tint: rendered.tint,

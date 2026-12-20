@@ -343,7 +343,7 @@ unsafe fn item_press(
       if crate::double_click::primary_press(event.cast()) {
          SELECTED.store(index, Ordering::Release);
          crate::modal::refresh_overlays();
-      } else if crate::double_click::secondary_press(event.cast()) {
+      } else if crate::double_click::right_press(event.cast()) {
          let shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner).clone();
          let item = shown.as_ref().and_then(|shown| shown.items.get(index));
          let label = match item.map(|item| item.kind) {

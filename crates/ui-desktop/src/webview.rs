@@ -49,6 +49,12 @@ pub fn hooked() -> bool {
 }
 
 #[repr(C)]
+struct Point {
+   x: i32,
+   y: i32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct Rect {
    left:   i32,
@@ -76,6 +82,8 @@ unsafe extern "system" {
    fn GetWindowLongW(hwnd: *mut c_void, index: i32) -> i32;
    fn GetClassNameW(hwnd: *mut c_void, buf: *mut u16, max: i32) -> i32;
    fn GetClientRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+   fn GetCursorPos(pt: *mut Point) -> i32;
+   fn ScreenToClient(hwnd: *mut c_void, pt: *mut Point) -> i32;
    fn IsWindow(hwnd: *mut c_void) -> i32;
    fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
    fn GetKeyState(vk: i32) -> i16;
@@ -251,6 +259,21 @@ pub fn window_metrics() -> Option<((f32, f32), f32)> {
       (rect.bottom - rect.top) as f32 / scale,
    );
    (size.0 > 0.0 && size.1 > 0.0).then_some((size, scale))
+}
+
+/// The pointer from the top left corner of Discord's main window, in points.
+#[expect(
+   clippy::cast_precision_loss,
+   reason = "screen pixels stay far inside what f32 counts exactly"
+)]
+pub fn pointer() -> Option<(f32, f32)> {
+   let (_, scale) = window_metrics()?;
+   let mut at = Point { x: 0, y: 0 };
+   // SAFETY: Win32 queries writing only into `at`, on a window handle
+   // `window_metrics` just read.
+   let read =
+      unsafe { GetCursorPos(&raw mut at) != 0 && ScreenToClient(discord_hwnd(), &raw mut at) != 0 };
+   read.then_some((at.x as f32 / scale, at.y as f32 / scale))
 }
 
 /// Hooks the thread that owns Discord's main window, once it exists.

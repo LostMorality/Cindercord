@@ -31,6 +31,7 @@ use phoenix_runtime::{
    IconSpec,
    MediaItem,
    MediaKind,
+   MenuSide,
    MenuTarget,
    PageEvent,
    PageKind,
@@ -84,6 +85,7 @@ use crate::{
    context_menu::{
       self,
       ActionMeta,
+      RowPlace,
    },
    counts::Count,
    double_click,
@@ -182,6 +184,7 @@ pub struct DesktopAction<'js> {
    pub parent:   Option<u64>,
    /// Which context menu the row is in.
    pub kind:     MenuTarget,
+   pub place:    Option<RowPlace>,
 }
 
 impl DesktopAction<'_> {
@@ -194,6 +197,7 @@ impl DesktopAction<'_> {
          priority:    self.priority,
          has_visible: self.visible.is_some(),
          parent:      self.parent,
+         place:       self.place,
          owner:       context_menu::Owner::Js,
          kind:        self.kind,
       }
@@ -253,6 +257,10 @@ fn parse_rendered(
          press: None,
          tag: false,
          crown: false,
+         edits: Vec::new(),
+         row: None,
+         bare: false,
+         gray: false,
       });
    }
    if let Some(obj) = value.as_object() {
@@ -296,6 +304,10 @@ fn parse_rendered(
          press: None,
          tag: false,
          crown: false,
+         edits: Vec::new(),
+         row: None,
+         bare: false,
+         gray: false,
       });
    }
    None
@@ -937,7 +949,7 @@ fn build_menu_context<'js>(
       MenuTarget::Channel => ("channel", "channelId"),
       MenuTarget::Guild => ("guild", "guildId"),
       // Message rows are called with `build_message_context` instead.
-      MenuTarget::Message => ("message", "messageId"),
+      MenuTarget::Message | MenuTarget::MessageToolbar => ("message", "messageId"),
    };
    arg.set("target", kind)?;
    arg.set("id", id.to_string())?;
@@ -1057,6 +1069,10 @@ fn add_action<'js>(
    } else {
       options.get::<_, Option<Function<'js>>>("relabel")?
    };
+   let place = options
+      .get::<_, Option<Object<'js>>>("place")?
+      .map(|place| menu_place(ctx, &place))
+      .transpose()?;
    let children = options.get::<_, Option<Vec<Object<'js>>>>("children")?;
    let on_press = match (
       options.get::<_, Option<Function<'js>>>("onPress")?,
@@ -1090,6 +1106,7 @@ fn add_action<'js>(
             relabel: None,
             on_press: child.get("onPress")?,
             parent: Some(id),
+            place: None,
             kind,
          })
       })
@@ -1107,6 +1124,7 @@ fn add_action<'js>(
          relabel,
          on_press,
          parent: None,
+         place,
          kind,
       },
       children,
@@ -1125,6 +1143,18 @@ fn add_message_action<'js>(
 }
 
 /// Which menu a row asked for, as `target` names it.
+fn menu_place(ctx: &Ctx<'_>, place: &Object<'_>) -> rquickjs::Result<RowPlace> {
+   let side = match place.get::<_, String>("side")?.as_str() {
+      "before" => MenuSide::Before,
+      "after" => MenuSide::After,
+      "with" => MenuSide::With,
+      _ => return Err(Exception::throw_type(ctx, "place.side must be before, after or with")),
+   };
+   let row = place.get::<_, String>("row")?;
+   RowPlace::new(side, &row)
+      .ok_or_else(|| Exception::throw_type(ctx, &format!("no menu has a row named {row:?}")))
+}
+
 fn menu_target(ctx: &Ctx<'_>, name: &str) -> rquickjs::Result<MenuTarget> {
    match name {
       "user" => Ok(MenuTarget::User),
@@ -2252,6 +2282,7 @@ fn add_profile_tab<'js>(
          relabel: None,
          on_press,
          parent: None,
+         place: None,
          kind: MenuTarget::Message,
       },
       Vec::new(),
@@ -3813,6 +3844,12 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          Function::new(ctx.clone(), || phoenix_ui_desktop::focused().unwrap_or(true))?,
       )?;
    }
+   ui.set(
+      "discordText",
+      Function::new(ctx.clone(), |key: String, english: String| {
+         crate::discord_text::texts(&[(key, english)]).pop()
+      })?,
+   )?;
    let notify_owner = plugin.to_owned();
    ui.set(
       "notify",

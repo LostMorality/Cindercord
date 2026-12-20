@@ -32,6 +32,7 @@ mod ctrl_enter;
 mod discord;
 mod discord_pins;
 #[cfg(any(windows, target_os = "linux"))] mod discord_prompt;
+mod discord_text;
 #[cfg(any(windows, target_os = "linux"))] mod discord_update;
 mod discord_version;
 mod dm_list;
@@ -41,6 +42,7 @@ mod distro;
 mod edge_scroll;
 mod elements;
 mod double_click;
+mod edits;
 mod emoji;
 mod equicord_import;
 #[cfg(x86_desktop)]
@@ -52,6 +54,7 @@ mod floor_relative_time;
 mod folder_column;
 mod folder_icons;
 mod folder_toggle;
+#[cfg(x86_desktop)] mod folds;
 mod forward;
 mod forward_to_self;
 mod frames;
@@ -95,6 +98,8 @@ mod message_fade;
 mod simplified_permissions;
 #[cfg(x86_desktop)]
 mod friend_requests;
+#[cfg(x86_desktop)]
+mod message_toolbar;
 mod modal;
 mod no_onboarding_delay;
 mod no_push_to_talk;
@@ -127,6 +132,7 @@ mod role_rows;
 mod roles;
 mod rows;
 mod safe_mode;
+mod scrolling;
 mod selectable;
 mod server_icon;
 mod server_list;
@@ -241,6 +247,8 @@ use phoenix_runtime::{
    Look,
    LookError,
    MediaItem,
+   MenuTarget,
+   MenuSide,
    MountSlot,
    Notice,
    PageEvent,
@@ -628,6 +636,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("modal_dismiss", || modal::install_dismiss(&ix));
    if X86_CODE {
       selectable::install(&ix);
+      scrolling::install(&ix);
       edge_scroll::install(&ix);
    }
    #[cfg(all(target_os = "linux", x86_desktop))]
@@ -650,6 +659,11 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("builtin_commands", || builtins::install(&image, &ix));
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
    feature("accessories", || accessories::install(&image, &ix));
+   feature("message_edits", || edits::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("message_toolbar", || message_toolbar::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("message_folds", || folds::install(&image, &ix));
    feature("profile_roles", || roles::install(&ix));
    feature("members", || members::install(&image, &ix));
    #[cfg(x86_desktop)]
@@ -1183,7 +1197,7 @@ impl Platform for Desktop {
                .unwrap_or_else(|| mana_theme::sunbird_palette().danger),
          ))
       } else {
-         button.active.then_some(ACCENT)
+         button.active.then(|| button.color.unwrap_or(ACCENT))
       };
       let background = danger.then_some(DIMMED);
       match slot {
@@ -1627,6 +1641,11 @@ impl Platform for Desktop {
    }
 
    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   fn edited_clicks(&self, on: bool) -> Result<(), UiRefusal> {
+      edits::set_clicks(on)
+   }
+
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
    fn image_lens(&self, lens: Option<(u64, phoenix_runtime::ImageLens)>) -> Result<(), UiRefusal> {
       elements::lens::set(lens)
    }
@@ -1737,6 +1756,14 @@ impl Platform for Desktop {
 
    fn open_url(&self, url: &str) -> Result<(), UiRefusal> {
       open_url(url)
+   }
+
+   fn discord_texts(&self, asked: &[(String, String)]) -> Vec<String> {
+      discord_text::texts(asked)
+   }
+
+   fn open_image(&self, url: &str) -> Result<(), UiRefusal> {
+      avatar_viewer::open(url)
    }
 
    fn init(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
@@ -2187,7 +2214,9 @@ impl Platform for Desktop {
          PageControl::Radio => gpui::hosted::has_radio(),
          PageControl::Checkbox => gpui::hosted::has_checkbox(),
          PageControl::Badge => gpui::hosted::has_badge(),
-         PageControl::Markup => true,
+         PageControl::Markup | PageControl::Panes => true,
+         PageControl::Tabs => modal::listens(),
+         PageControl::ContextMenu => modal::listens() && phoenix_ui_desktop::has_pointer(),
          #[cfg(x86_desktop)]
          PageControl::HoverRow => gpui::supports_hover_style(),
          #[cfg(not(x86_desktop))]
@@ -2211,6 +2240,29 @@ impl Platform for Desktop {
 
    fn action_removed(&self, action: &WasmAction) {
       context_menu::wasm_removed(action.id);
+   }
+
+   fn supports_decoration(&self, decoration: Decoration) -> Result<(), UiRefusal> {
+      if decoration == Decoration::MessageEdits
+            && !(edits::installed() && accessories::tints_body())
+         || decoration == Decoration::MessageToolbar
+            && !context_menu::supports(MenuTarget::MessageToolbar)
+         || decoration == Decoration::MessageMedia && !elements::grays()
+      {
+         // All of these are for x86-64 Windows and Linux alone.
+         return Err(if cfg!(x86_desktop) {
+            UiRefusal::NotFoundInThisBuild
+         } else {
+            UiRefusal::NotOnThisPlatform
+         });
+      }
+      Ok(())
+   }
+
+   fn place_action(&self, id: u64, side: MenuSide, row: &str) -> Result<(), UiRefusal> {
+      let place = context_menu::RowPlace::new(side, row).ok_or(UiRefusal::NotFoundInThisBuild)?;
+      context_menu::wasm_placed(id, place);
+      Ok(())
    }
 
    fn gif_action_added(&self, action: &WasmGifAction) -> Result<(), UiRefusal> {
@@ -2253,12 +2305,30 @@ impl Platform for Desktop {
       completions::removed(id);
    }
 
+   #[cfg(x86_desktop)]
+   fn fold_added(&self, fold: phoenix_runtime::MessageFold) -> Result<(), UiRefusal> {
+      folds::added(fold)
+   }
+
+   #[cfg(x86_desktop)]
+   fn fold_updated(&self, id: u64, messages: Vec<u64>) {
+      folds::updated(id, messages);
+   }
+
+   #[cfg(x86_desktop)]
+   fn fold_removed(&self, id: u64) {
+      folds::removed(id);
+   }
+
    fn decorator_added(&self, decorator: &WasmDecorator) {
       redecorate(decorator.decoration, None);
+      // The hook that grays pictures goes in and out at a flush.
+      mana_theme::request_apply();
    }
 
    fn decorator_removed(&self, decorator: &WasmDecorator) {
       redecorate(decorator.decoration, None);
+      mana_theme::request_apply();
    }
 
    fn pressable_decorations(&self, decoration: Decoration) -> bool {
@@ -2297,7 +2367,11 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       Decoration::MessageContent
       | Decoration::MessageHeader
       | Decoration::MessageContentMarkup
-      | Decoration::MessageText => accessories::redecorate(id),
+      | Decoration::MessageText
+      | Decoration::MessageEdits
+      | Decoration::MessageRow
+      | Decoration::MessageToolbar
+      | Decoration::MessageMedia => accessories::redecorate(id),
       Decoration::ServerTooltip => server_tooltip::redecorate(id),
       Decoration::ProfileSection => profile::redecorate(id),
       Decoration::MemberName

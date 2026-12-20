@@ -41,6 +41,7 @@ pub mod serde_layout;
 pub mod debug_layout;
 #[cfg(desktop_locators)]
 pub mod floor_relative_time;
+pub mod folds;
 #[cfg(desktop_locators)]
 pub mod folder_icon;
 #[cfg(desktop_locators)]
@@ -81,6 +82,8 @@ pub mod media_viewer;
 pub mod message;
 #[cfg(desktop_locators)]
 pub mod message_fade;
+#[cfg(desktop_locators)]
+pub mod message_toolbar;
 #[cfg(desktop_locators)]
 pub mod modal;
 pub mod menu;
@@ -1084,6 +1087,20 @@ pub const LOCATORS: &[Locator] = &[
          }
       },
    },
+   #[cfg(x86_desktop)]
+   Locator {
+      name:     "server dropdown",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || {
+            let item = menu::message_context_menu(ix)?.layout.size;
+            let Some(items) = menu::target_menus(ix, item)?.guild?.items else {
+               return Ok("legacy server menu has no separate dropdown items".to_owned());
+            };
+            menu::server_dropdown(ix, items.new).map(|found| format!("{found:x?}"))
+         })
+      },
+   },
    #[cfg(desktop_locators)]
    Locator {
       name:     "target context menus",
@@ -1103,12 +1120,6 @@ pub const LOCATORS: &[Locator] = &[
             ("server", &menus.guild),
          ] {
             menu.as_ref().map_err(|err| format!("{what} menu: {err}"))?;
-         }
-         if let Ok(guild) = &menus.guild
-            && let Some(items) = &guild.items
-         {
-            menu::item_separator(ix, guild.build, items)?;
-            menu::server_header(ix, items)?;
          }
          Ok(format!("{menus:x?}"))
       },
@@ -2248,6 +2259,36 @@ pub const LOCATORS: &[Locator] = &[
          on_profiles_target(ix, || media_viewer::hidden_cursor(ix).map(|tag| tag.to_string()))
       },
    },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "message folds",
+      families: DESKTOP,
+      run:      |ix| on_profiles_target(ix, || folds::folds(ix).map(|found| format!("{found:x?}"))),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "message toolbar",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || {
+            let header = header::message_header(ix)?;
+            message_toolbar::message_toolbar(ix, header.child_node)
+               .map(|found| format!("{found:x?}"))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "media viewer opener",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || {
+            let found = media_viewer::opener(ix, &media_viewer::avatar_viewer(ix)?)?;
+            Ok(format!("{found:x?}"))
+         })
+      },
+   },
+
    #[cfg(desktop_locators)]
    Locator {
       name:     "media viewer zoom",

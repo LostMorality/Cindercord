@@ -62,7 +62,10 @@ pub(crate) enum Made {
    Badge(ui::Badge),
    Markup(String),
    HoverRow,
+   Panes { width: u32, height: u32 },
+   ContextMenu,
    ServerIcon(u64, u32),
+   Tabs(ui::Select),
 }
 
 impl Made {
@@ -71,7 +74,7 @@ impl Made {
    const fn picks(&self) -> bool {
       matches!(
          self,
-         Self::Select(_) | Self::Segmented(_) | Self::Radio(_) | Self::Range(_)
+         Self::Select(_) | Self::Segmented(_) | Self::Radio(_) | Self::Range(_) | Self::Tabs(_)
       )
    }
 }
@@ -96,6 +99,8 @@ pub struct NodeData {
    /// How many times the plugin set the node's text or pick.
    pub(crate) set:       u32,
    pub(crate) highlight: bool,
+   /// From `set-active-color`, as 0xAARRGGBB.
+   pub(crate) color:     Option<u32>,
 }
 
 impl NodeData {
@@ -113,6 +118,7 @@ impl NodeData {
          typed: None,
          set: 0,
          highlight: false,
+         color: None,
       }))
    }
 
@@ -135,6 +141,8 @@ struct Page {
    header:  Option<Arc<Mutex<NodeData>>>,
    /// The node behind each key of the last drawing.
    keys:    BTreeMap<u32, Weak<Mutex<NodeData>>>,
+   /// Whether it changed since that drawing.
+   stale:   bool,
 }
 
 pub(crate) struct Dialog {
@@ -197,6 +205,12 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
             selected: data.typed.clone().or_else(|| select.selected.clone()),
          }
       },
+      Made::Tabs(select) => {
+         PageKind::Tabs {
+            entries:  entries(select),
+            selected: data.typed.clone().or_else(|| select.selected.clone()),
+         }
+      },
       Made::Radio(select) => {
          PageKind::Radio {
             entries:  entries(select),
@@ -217,6 +231,8 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
       },
       Made::Markup(text) => PageKind::Markup(text.clone()),
       Made::HoverRow => PageKind::HoverRow,
+      &Made::Panes { width, height } => PageKind::Panes { width, height },
+      Made::ContextMenu => PageKind::ContextMenu,
       &Made::ServerIcon(guild, size) => PageKind::ServerIcon { guild, size },
       Made::Slider(slider) => {
          // The platform keeps the user's drag, so the value is the
@@ -226,16 +242,7 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
             max:   slider.max,
             step:  slider.step,
             value: slider.value.clamp(slider.min, slider.max),
-            marks: slider
-               .marks
-               .iter()
-               .map(|mark| {
-                  SliderMark {
-                     value: mark.value,
-                     label: mark.label.clone(),
-                  }
-               })
-               .collect(),
+            marks: marks(slider),
          }
       },
       Made::Range(range) => {
@@ -277,6 +284,19 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
       kind,
       children: children.iter().map(|child| draw(child, keys)).collect(),
    }
+}
+
+fn marks(slider: &ui::Slider) -> Vec<SliderMark> {
+   slider
+      .marks
+      .iter()
+      .map(|mark| {
+         SliderMark {
+            value: mark.value,
+            label: mark.label.clone(),
+         }
+      })
+      .collect()
 }
 
 fn entries(select: &ui::Select) -> Vec<SelectEntry> {
@@ -421,21 +441,36 @@ fn root_of(node: &Arc<Mutex<NodeData>>) -> Arc<Mutex<NodeData>> {
    }
 }
 
-/// Redraws the page `node` is on, if it is on one.
+/// Has the page `node` is on, if it is on one, drawn again by [`flush`].
 pub(crate) fn redraw(node: &Arc<Mutex<NodeData>>) {
    let root = root_of(node);
    let Some(id) = lock(&root).page else {
       return;
    };
-   let mut pages = lock(&PAGES);
-   let Some(page) = pages.get_mut(&id) else {
+   if let Some(page) = lock(&PAGES).get_mut(&id) {
+      page.stale = true;
+   }
+}
+
+/// Draws `session`'s pages that changed since its store was last let go, once
+/// each however many changes a guest call made. Called while the store is
+/// still held, so an older drawing can't land after a newer one.
+pub(crate) fn flush(session: &Arc<Session>) {
+   let Some(platform) = crate::platform() else {
       return;
    };
-   let mut keys = BTreeMap::new();
-   let spec = page.spec(&mut keys);
-   page.keys = keys;
-   drop(pages);
-   if let Some(platform) = crate::platform() {
+   let changed = lock(&PAGES)
+      .iter_mut()
+      .filter(|(_, page)| page.stale && std::ptr::eq(page.session.as_ptr(), Arc::as_ptr(session)))
+      .map(|(id, page)| {
+         page.stale = false;
+         let mut keys = BTreeMap::new();
+         let spec = page.spec(&mut keys);
+         page.keys = keys;
+         (*id, spec)
+      })
+      .collect::<Vec<_>>();
+   for (id, spec) in changed {
       platform.update_page(id, &spec);
    }
 }
@@ -528,6 +563,7 @@ impl Guest {
          dialog,
          header,
          keys: BTreeMap::new(),
+         stale: false,
       };
       let mut keys = BTreeMap::new();
       let spec = page.spec(&mut keys);
