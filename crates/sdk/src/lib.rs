@@ -246,6 +246,9 @@ names! {
       /// Each pending friend request shows the date it arrived. Desktop; not found in this build
       /// until its patch lands.
       FriendRequestDates = "friend-request-dates",
+      /// Settings' blocked accounts have a search box, and each blocked or ignored account a
+      /// button showing its profile. Desktop; not found in this build until its patch lands.
+      BlockedUserTools = "blocked-user-tools",
       /// The client takes the linked Spotify account as Premium, so Listen Along works on a free
       /// one. Desktop; not found in this build until its patch lands.
       SpotifyPremium = "spotify-premium",

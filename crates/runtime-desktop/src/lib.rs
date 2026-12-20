@@ -97,6 +97,10 @@ mod message_fade;
 #[cfg(x86_desktop)]
 mod simplified_permissions;
 #[cfg(x86_desktop)]
+mod blocked_users;
+#[cfg(x86_desktop)]
+mod hidden_runs;
+#[cfg(x86_desktop)]
 mod friend_requests;
 #[cfg(x86_desktop)]
 mod message_toolbar;
@@ -731,6 +735,10 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("simplified_permissions", || simplified_permissions::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("friend_requests", || friend_requests::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("blocked_users", || blocked_users::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("hidden_runs", || hidden_runs::install(&image, &ix));
    feature("call_buttons", || call_buttons::install(&image, &ix));
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
@@ -1512,6 +1520,7 @@ impl Platform for Desktop {
          Tweak::HideSimplifiedPermissions => Hold::HiddenSimplePermissions,
          Tweak::SortFriendRequests => Hold::SortedFriendRequests,
          Tweak::FriendRequestDates => Hold::FriendRequestDates,
+         Tweak::BlockedUserTools => Hold::BlockedUserTools,
          Tweak::RestoreFileDownloadButton => Hold::FileDownload,
          Tweak::MenuQuickReactions(count) if (1..=menu_quick_reactions::MOST).contains(&count) => {
             Hold::Patch(Patch::MenuQuickReactions(count))

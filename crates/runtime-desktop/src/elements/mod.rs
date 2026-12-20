@@ -365,6 +365,17 @@ pub fn pads_body() -> bool {
    PADS.load(Ordering::Acquire)
 }
 
+/// Whether the blocked users' search box wants the quad hook.
+#[cfg(x86_desktop)]
+fn squares() -> bool {
+   crate::blocked_users::held() && supported()
+}
+
+#[cfg(not(x86_desktop))]
+const fn squares() -> bool {
+   false
+}
+
 /// Whether the body's padding wants the layout hook.
 fn padding() -> bool {
    crate::rail_row::held() && supported()
@@ -484,8 +495,9 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
       (glyph, ending(Target::Text)),
       (picture, ending(Target::Image) || graying() || lens),
       (svg, ending(Target::Icon)),
-      // The server row turns its markers there.
-      (quad, ending(Target::Box) || lens || row),
+      // The server row turns its markers there, and the blocked users' search
+      // box loses its corners.
+      (quad, ending(Target::Box) || lens || row || squares()),
    ]
 }
 

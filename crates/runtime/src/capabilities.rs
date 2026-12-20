@@ -131,6 +131,7 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::NoOnboardingRequirements
          | Tweak::SortFriendRequests
          | Tweak::FriendRequestDates
+         | Tweak::BlockedUserTools
          | Tweak::SpotifyPremium
          | Tweak::NormalizeMessageLinks
          | Tweak::MoreUserTags

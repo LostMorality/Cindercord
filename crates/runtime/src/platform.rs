@@ -249,6 +249,9 @@ pub enum Tweak {
    SortFriendRequests,
    /// Each pending friend request shows the date it arrived.
    FriendRequestDates,
+   /// Settings' blocked accounts have a search box, and each blocked or ignored account a button
+   /// showing its profile.
+   BlockedUserTools,
    /// The client takes the linked Spotify account as Premium, so Listen Along works on a free one.
    SpotifyPremium,
    /// Copy Message Link copies a discord.com link whichever build (PTB, Canary) runs.
@@ -413,6 +416,7 @@ impl FromStr for Tweak {
          "no-onboarding-requirements" => Self::NoOnboardingRequirements,
          "sort-friend-requests" => Self::SortFriendRequests,
          "friend-request-dates" => Self::FriendRequestDates,
+         "blocked-user-tools" => Self::BlockedUserTools,
          "spotify-premium" => Self::SpotifyPremium,
          "normalize-message-links" => Self::NormalizeMessageLinks,
          "more-user-tags" => Self::MoreUserTags,

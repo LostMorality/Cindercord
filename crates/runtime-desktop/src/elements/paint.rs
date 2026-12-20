@@ -104,6 +104,11 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
       if KIND == QUAD {
          // SAFETY: `paint_quad`'s own arguments, decoded by `paints`.
          clip = unsafe { turn_marker(&mut call.x) };
+         #[cfg(x86_desktop)]
+         // SAFETY: as above.
+         unsafe {
+            square(&mut call.x);
+         }
       }
       // SAFETY: `Window`'s paint function's own arguments, decoded by `paints`.
       unsafe { repaint(KIND, &mut call.x) };
@@ -231,6 +236,38 @@ unsafe fn turn_marker(x: &mut [usize; 8]) -> Option<(*mut Floats, Floats)> {
    // SAFETY: the stack's last entry, as above.
    unsafe { at.write_unaligned(outer) };
    Some((at, clip))
+}
+
+/// Points the call's quad at a copy with square corners when it is part of the
+/// blocked users' search box.
+///
+/// # Safety
+/// `x` are the arguments of `paint_quad`.
+#[cfg(x86_desktop)]
+unsafe fn square(x: &mut [usize; 8]) {
+   let Some(found) = FOUND.get().filter(|_| crate::blocked_users::held()) else {
+      return;
+   };
+   let subject = found.paints.subject[QUAD];
+   if x[0] == 0 || x[subject] == 0 {
+      return;
+   }
+   // SAFETY: the window being painted.
+   let inside = unsafe { found.stack(x[0]) }.is_some_and(|stack| {
+      stack
+         .names(0)
+         .any(|name| name == crate::blocked_users::FIELD.as_bytes())
+   });
+   if !inside {
+      return;
+   }
+   // SAFETY: `paint_quad`'s `&PaintQuad`, of the shape `paints` read.
+   let mut quad = unsafe { Quad::read(x[subject] as *const u8, &found.paints.shape) };
+   quad.set(quad.shape.corner_radii, [0.0; 4]);
+   x[subject] = QUAD_COPY.with(|cell| {
+      cell.set(quad.bytes);
+      cell.as_ptr() as usize
+   });
 }
 
 /// Brings `memo` up to date with the rules of `sheet`, of `generation`,
