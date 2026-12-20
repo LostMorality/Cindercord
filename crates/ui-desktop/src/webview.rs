@@ -43,11 +43,18 @@ const GWL_EXSTYLE: i32 = -20;
 const WS_EX_TOOLWINDOW: i32 = 0x80;
 
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
-static HOOKED: AtomicBool = AtomicBool::new(false);
+/// The thread `key_hook` was installed on, 0 before the hook.
+static HOOKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Whether the window's thread has the message hook.
+/// Whether the thread that owns Discord's current main window has the
+/// message hook. A window recreated on another thread has none.
 pub fn hooked() -> bool {
-   HOOKED.load(Ordering::Acquire)
+   let hooked = HOOKED.load(Ordering::Acquire);
+   let hwnd = discord_hwnd();
+   // SAFETY: a thread query on a window handle `discord_hwnd` just checked.
+   hooked != 0
+      && !hwnd.is_null()
+      && unsafe { GetWindowThreadProcessId(hwnd, ptr::null_mut()) } == hooked
 }
 
 #[repr(C)]
@@ -293,12 +300,12 @@ fn hook_window_thread() -> bool {
    }
    // SAFETY: `found` is a live window of this process, and a null module is
    // what a thread hook in this process's own code takes.
-   let hooked = unsafe {
-      let thread = GetWindowThreadProcessId(found, ptr::null_mut());
-      thread != 0 && !SetWindowsHookExW(WH_GETMESSAGE, key_hook, ptr::null_mut(), thread).is_null()
-   };
+   let thread = unsafe { GetWindowThreadProcessId(found, ptr::null_mut()) };
+   // SAFETY: as above, on the thread that owns `found`.
+   let hooked = thread != 0
+      && !unsafe { SetWindowsHookExW(WH_GETMESSAGE, key_hook, ptr::null_mut(), thread) }.is_null();
    if hooked {
-      HOOKED.store(true, Ordering::Release);
+      HOOKED.store(thread, Ordering::Release);
       log::info!("devtools: Ctrl+Shift+X and plugin shortcuts hooked on Discord's window thread");
    }
    hooked
