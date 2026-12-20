@@ -6519,6 +6519,36 @@ unsafe fn page_field(
    Some(unsafe { field_element(tf, entity, multiline.then_some(SETTING_ROWS), placeholder) })
 }
 
+/// A one-line text box of the runtime's own with its current text, kept under
+/// `id` for as long as Discord runs. `on_change` hears each new text.
+///
+/// # Safety
+///
+/// `window` and `app` are the live ones of the render this is called in.
+#[cfg(x86_desktop)]
+pub unsafe fn own_field(
+   window: *mut c_void,
+   app: *mut c_void,
+   id: &str,
+   placeholder: &'static str,
+   on_change: &Arc<dyn Fn(String) + Send + Sync>,
+) -> Option<(RawAnyElement, String)> {
+   let spec = PageFieldSpec {
+      id,
+      initial: "",
+      placeholder,
+      multiline: false,
+      set: 0,
+      on_change,
+   };
+   // SAFETY: the caller's live `window` and `app`.
+   let element = unsafe { page_field(window, app, &spec) }?;
+   let entity = ensure_page_field(app, window, id, false, placeholder)?;
+   // SAFETY: the field's own entity, which nothing leases during a render.
+   let text = unsafe { read_field_text(app, &entity) }.unwrap_or_default();
+   Some((element, text))
+}
+
 /// A hosted `TextArea` `rows` lines tall, or a `TextInput` without `rows`,
 /// for `entity`. Builds from 2383 keep `placeholder` in the element rather
 /// than the field.

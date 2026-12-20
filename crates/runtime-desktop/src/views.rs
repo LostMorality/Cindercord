@@ -424,6 +424,56 @@ pub fn holding(children: &[RawAnyElement], div: *const u8) -> Option<usize> {
       .position(|child| words(child)[1].wrapping_add(offset) == div.addr())
 }
 
+/// Puts `element` at `at` among `root`'s children, or last when it has fewer.
+///
+/// # Safety
+///
+/// `root` is a live `Div` no one else touches during the call.
+#[cfg(x86_desktop)]
+pub unsafe fn insert(root: *mut u8, at: usize, mut element: RawAnyElement) {
+   let Some(layout) = gpui::layout() else {
+      return;
+   };
+   // SAFETY: the caller's guarantee, at the decoded children offset.
+   let children = unsafe { root.add(layout.div.children) };
+   if !gpui::push_child(children.cast(), &mut element) {
+      return;
+   }
+   // SAFETY: `children` is the `SmallVec` of the caller's `Div`.
+   let items = unsafe { items(children) };
+   let at = at.min(items.len() - 1);
+   items[at..].rotate_right(1);
+}
+
+/// Swaps `root`'s last child for what `with` makes of it. `with` gives the
+/// child back in its error when it did not take it, or `None` when it is
+/// gone, which leaves an empty `Div`.
+///
+/// # Safety
+///
+/// `root` is a live `Div` no one else touches during the call.
+#[cfg(x86_desktop)]
+pub unsafe fn replace_last(
+   root: *mut u8,
+   with: impl FnOnce(RawAnyElement) -> Result<RawAnyElement, Option<RawAnyElement>>,
+) {
+   let (Some(layout), Some(spare)) = (gpui::layout(), gpui::raw_div().and_then(gpui::div_any))
+   else {
+      return;
+   };
+   // SAFETY: the caller's guarantee, at the decoded children offset.
+   let items = unsafe { items(root.add(layout.div.children)) };
+   let Some(last) = items.last_mut() else {
+      return;
+   };
+   // SAFETY: the child is moved out and its place written again before
+   // anyone reads it.
+   unsafe {
+      let made = with(ptr::read(last)).unwrap_or_else(|kept| kept.unwrap_or(spare));
+      ptr::write(last, made);
+   }
+}
+
 /// Puts `before` first and `after` last among `root`'s children, the rest
 /// hidden when `hidden`.
 ///

@@ -8,6 +8,8 @@ pub mod autocomplete;
 #[cfg(desktop_locators)]
 pub mod badge;
 #[cfg(desktop_locators)]
+pub mod blocked_users;
+#[cfg(desktop_locators)]
 pub mod call_idle;
 #[cfg(desktop_locators)]
 pub mod build_expiry;
@@ -67,6 +69,8 @@ pub mod gif_picker;
 pub mod guild_icon;
 #[cfg(desktop_locators)]
 pub mod header;
+#[cfg(desktop_locators)]
+pub mod hidden_runs;
 #[cfg(desktop_locators)]
 pub mod hosted;
 #[cfg(desktop_locators)]
@@ -2823,6 +2827,18 @@ pub const LOCATORS: &[Locator] = &[
       name:     "member list activity section",
       families: DESKTOP,
       run:      remove_activity_section::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "blocked accounts rows",
+      families: DESKTOP,
+      run:      blocked_users::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "hidden message runs",
+      families: DESKTOP,
+      run:      hidden_runs::probe,
    },
    #[cfg(desktop_locators)]
    Locator {

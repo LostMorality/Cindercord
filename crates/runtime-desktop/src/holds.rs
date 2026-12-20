@@ -67,6 +67,8 @@ pub enum Hold {
    SortedFriendRequests,
    /// Pending friend requests dated.
    FriendRequestDates,
+   /// Settings' blocked accounts have a search box and profile buttons.
+   BlockedUserTools,
    StreamQuality,
    CollapsedChannels,
    FolderColumn,
@@ -124,6 +126,7 @@ impl Hold {
          Self::HiddenSimplePermissions => "simplified permissions card",
          Self::SortedFriendRequests => "friend request order",
          Self::FriendRequestDates => "friend request dates",
+         Self::BlockedUserTools => "blocked user tools",
          Self::StreamQuality => "stream quality",
          Self::CollapsedChannels => "channel sidebar",
          Self::FolderColumn => "server folder column",
@@ -260,8 +263,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::SortedFriendRequests => crate::friend_requests::sort_ready(),
       #[cfg(x86_desktop)]
       Hold::FriendRequestDates => crate::friend_requests::dates_ready(),
+      #[cfg(x86_desktop)]
+      Hold::BlockedUserTools => crate::blocked_users::ready(),
       #[cfg(not(x86_desktop))]
-      Hold::SortedFriendRequests | Hold::FriendRequestDates => false,
+      Hold::SortedFriendRequests | Hold::FriendRequestDates | Hold::BlockedUserTools => false,
       Hold::StreamQuality => stream::ready(),
       Hold::SuperReactions => super_reactions::ready(),
       Hold::HiddenCalls => call_buttons::ready(),
@@ -346,6 +351,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::HiddenSimplePermissions
          | Hold::SortedFriendRequests
          | Hold::FriendRequestDates
+         | Hold::BlockedUserTools
          | Hold::FolderColumn
          | Hold::HorizontalServers(_)
          | Hold::NoMessageFade
@@ -418,6 +424,8 @@ fn apply(held: &[Held]) {
    crate::friend_requests::enable_dates(
       held.iter().any(|entry| entry.hold == Hold::FriendRequestDates),
    );
+   #[cfg(x86_desktop)]
+   crate::blocked_users::enable(held.iter().any(|entry| entry.hold == Hold::BlockedUserTools));
    #[cfg(target_os = "linux")]
    crate::titlebar::enable(held.iter().any(|entry| entry.hold == Hold::NativeTitlebar));
    #[cfg(x86_desktop)]
