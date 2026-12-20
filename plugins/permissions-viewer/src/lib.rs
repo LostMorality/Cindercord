@@ -20,6 +20,7 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   settings,
    stores::{
       Cell,
       Rows,
