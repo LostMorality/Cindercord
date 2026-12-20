@@ -443,6 +443,8 @@ pub const W_FULL: u64 = 0x3F80_0000_0000_0002;
 
 /// Encodes `Some(Length::Auto)`.
 pub const LENGTH_AUTO: u64 = 0xFFFF_FFFF;
+/// The tag [`LENGTH_AUTO`] is written with.
+pub const LENGTH_AUTO_TAG: u32 = 0xFFFF_FFFF;
 
 /// `Option<Display>`'s `None` variant of taffy's `Display { Block, Flex, Grid,
 /// None }`.

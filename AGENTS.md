@@ -99,6 +99,10 @@ On Windows the debug shell reads and drives Discord's window without a pointer, 
 - `POST /ui/input`: `click`, `move`, `drag` (`from`, `to`, `ms`), `scroll`, `text` and `key` by position.
 - `POST /ui/wait`: `{"on":{<query>},"gone","ms"}`, until an element shows up or leaves.
 - `POST /ui/window`: `{"show":"maximize|minimize|restore","size":[w,h],"back":true}`.
+- `POST /themes/elements`: `{"record":bool,"reset":bool}` records the containers Discord lays out while it is on, and `GET` lists them: ID path, count and the `style` each was last laid out with, theme rules included, in the units theme rules take. `POST /themes/elements/light` with `{"path":[..]}` paints one red, `{}` stops.
+- `GET|POST /themes/quick-css` with `{"css"}` reads or replaces the live CSS, `POST /themes/reload` reads the themes again, and `GET /themes/tokens` lists the color tokens.
+- `GET|POST /gpui/actions`: lists Discord's own actions, or runs one by `{"name"}` as its keystroke would.
+- `POST /eval` runs an expression with `phoenix` in scope, `GET /http[/<id>]` lists requests and `GET /events?match=&limit=` gateway events.
 - `POST /open` takes a `discord://-/` link as its body and opens it in the running window. `GET /logs?match=&level=&limit=` filters the console.
 
 Launch with `CINDERCORD_QUIET` set to keep Discord from coming to the front at all: its own calls to raise the window do nothing and Windows may not activate it unless the mouse clicks it.

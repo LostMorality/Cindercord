@@ -85,6 +85,7 @@ macro_rules! hook {
 mod layout;
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub mod lens;
+mod look;
 mod paint;
 mod path;
 #[cfg(all(windows, x86_desktop))]
@@ -158,6 +159,7 @@ use phoenix_themes::{
 
 pub use layout::at_zoom;
 
+use self::look::Look;
 use crate::{
    gpui_font::Handed,
    mana_theme::color_to_hsla,
@@ -195,8 +197,8 @@ static OFF: Mutex<Option<String>> = Mutex::new(None);
 /// Whether the debug shell is recording the IDs of the containers Discord
 /// lays out.
 static RECORDING: AtomicBool = AtomicBool::new(false);
-/// The ID paths recorded, root first, with how many times each was laid out.
-static SEEN: Mutex<BTreeMap<Vec<String>, u64>> = Mutex::new(BTreeMap::new());
+/// The ID paths recorded, root first.
+static SEEN: Mutex<BTreeMap<Vec<String>, Laid>> = Mutex::new(BTreeMap::new());
 /// How many paths a recording keeps: some IDs carry a number, such as a
 /// message's.
 const MOST_SEEN: usize = 4096;
@@ -219,6 +221,14 @@ static PUBLISHED: Mutex<Published> = Mutex::new(Published {
    fonts:    Vec::new(),
    new:      false,
 });
+
+/// What a recording keeps of one ID path.
+struct Laid {
+   /// How many times it was laid out.
+   count: u64,
+   /// How it looked the last time.
+   look:  Look,
+}
 
 /// The newest rules `apply` was given, and the font files they bring.
 struct Published {
@@ -259,6 +269,8 @@ pub struct SeenId {
    pub path:  Vec<String>,
    /// How many times it was laid out while recording.
    pub count: u64,
+   /// The CSS it was last laid out with, the theme's rules included.
+   pub style: Look,
 }
 
 /// Starts or stops recording the IDs of the containers Discord lays out,
@@ -290,11 +302,12 @@ pub fn recorded() -> Recorded {
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .iter()
-      .map(|(path, &count)| {
+      .map(|(path, laid)| {
          SeenId {
             id: path.last().cloned().unwrap_or_default(),
             path: path.clone(),
-            count,
+            count: laid.count,
+            style: laid.look.clone(),
          }
       })
       .collect::<Vec<_>>();
@@ -364,9 +377,9 @@ fn padding() -> bool {
    PADDING.load(Ordering::Acquire) && supported()
 }
 
-/// Counts one layout of a container at `path`, its own ID last, while
-/// recording. Whether `path` is the one painted over.
-fn seen(path: &[&[u8]]) -> bool {
+/// Counts one layout of a container at `path`, its own ID last, and keeps its
+/// `look`, while recording. Whether `path` is the one painted over.
+fn seen(path: &[&[u8]], look: impl FnOnce() -> Look) -> bool {
    let lit = LIGHTING.load(Ordering::Acquire)
       && LIT
          .lock()
@@ -385,10 +398,11 @@ fn seen(path: &[&[u8]]) -> bool {
          .map(|name| String::from_utf8_lossy(name).into_owned())
          .collect::<Vec<_>>();
       let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-      if let Some(count) = seen.get_mut(&path) {
-         *count += 1;
+      if let Some(laid) = seen.get_mut(&path) {
+         laid.count += 1;
+         laid.look = look();
       } else if seen.len() < MOST_SEEN {
-         seen.insert(path, 1);
+         seen.insert(path, Laid { count: 1, look: look() });
       }
    }
    lit
@@ -1018,21 +1032,25 @@ mod tests {
       clear();
       super::RECORDING.store(true, std::sync::atomic::Ordering::Release);
       let [chat, rail]: [&[&[u8]]; 2] = [&[b"app", b"chat"], &[b"app", b"rail"]];
+      let look = || super::Look::from([("opacity", "0.5".to_owned())]);
       for path in [chat, rail, chat] {
-         assert!(!super::seen(path));
+         assert!(!super::seen(path, look));
       }
       let seen = super::recorded().elements;
       let ids = seen
          .iter()
          .map(|seen| (seen.id.as_str(), seen.path.join(" "), seen.count))
          .collect::<Vec<_>>();
+      assert!(seen.iter().all(|seen| seen.style == look()));
       assert_eq!(ids, [("chat", "app chat".to_owned(), 2), ("rail", "app rail".to_owned(), 1)]);
       super::light(Some(vec!["app".to_owned(), "rail".to_owned()]));
-      assert!(super::seen(rail) && !super::seen(chat) && !super::seen(&[b"rail"]));
+      assert!(
+         super::seen(rail, look) && !super::seen(chat, look) && !super::seen(&[b"rail"], look)
+      );
       super::light(None);
-      assert!(!super::seen(rail));
+      assert!(!super::seen(rail, look));
       for at in 0..super::MOST_SEEN {
-         super::seen(&[format!("message-{at}").as_bytes()]);
+         super::seen(&[format!("message-{at}").as_bytes()], look);
       }
       assert_eq!(super::recorded().elements.len(), super::MOST_SEEN);
       super::RECORDING.store(false, std::sync::atomic::Ordering::Release);

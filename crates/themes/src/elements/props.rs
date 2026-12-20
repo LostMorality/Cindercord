@@ -86,16 +86,16 @@ pub enum Flex {
 }
 
 impl Flex {
-   const ALIGN: &[&str] = &["start", "end", "flex-start", "flex-end", "center", "baseline", "stretch"];
+   const ALIGN: &'static [&'static str] = &["start", "end", "flex-start", "flex-end", "center", "baseline", "stretch"];
 
-   /// `name` with the one keyword of `parts`, if it is a flexbox property.
-   fn read(name: &str, parts: &[&str]) -> Option<Result<Prop, String>> {
-      let (flex, keywords): (_, &[&str]) = match name {
-         "flex-direction" => (Self::Direction, &["row", "column", "row-reverse", "column-reverse"]),
-         "align-items" => (Self::AlignItems, Self::ALIGN),
-         "align-self" => (Self::AlignSelf, Self::ALIGN),
-         "justify-content" => {
-            (Self::JustifyContent, &[
+   /// The keywords it takes, each at the number GPUI has for it.
+   #[must_use]
+   pub const fn keywords(self) -> &'static [&'static str] {
+      match self {
+         Self::Direction => &["row", "column", "row-reverse", "column-reverse"],
+         Self::AlignItems | Self::AlignSelf => Self::ALIGN,
+         Self::JustifyContent => {
+            &[
                "start",
                "end",
                "flex-start",
@@ -105,11 +105,23 @@ impl Flex {
                "space-between",
                "space-evenly",
                "space-around",
-            ])
+            ]
          },
-         "flex-wrap" => (Self::Wrap, &["nowrap", "wrap", "wrap-reverse"]),
+         Self::Wrap => &["nowrap", "wrap", "wrap-reverse"],
+      }
+   }
+
+   /// `name` with the one keyword of `parts`, if it is a flexbox property.
+   fn read(name: &str, parts: &[&str]) -> Option<Result<Prop, String>> {
+      let flex = match name {
+         "flex-direction" => Self::Direction,
+         "align-items" => Self::AlignItems,
+         "align-self" => Self::AlignSelf,
+         "justify-content" => Self::JustifyContent,
+         "flex-wrap" => Self::Wrap,
          _ => return None,
       };
+      let keywords = flex.keywords();
       let at = match parts {
          [word] => keywords.iter().position(|keyword| keyword == word),
          _ => None,

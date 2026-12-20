@@ -55,6 +55,10 @@ use crate::{
       guard,
       inspecting,
       lays_out,
+      look::{
+         self,
+         Look,
+      },
       path::{
          self,
          DEEPEST,
@@ -309,8 +313,6 @@ unsafe fn enter(call: &Call) -> Leave {
       // SAFETY: as above, with what the `Div` boxes.
       unsafe { super::lens::lay_out(window, div, interactivity, name) };
    }
-   // SAFETY: Discord's live window and the `Div` it is laying out.
-   let lit = inspecting && unsafe { inspect(window, div) };
    if styling {
       // SAFETY: as above.
       unsafe { lay_out(&mut leave, window, div) };
@@ -319,6 +321,9 @@ unsafe fn enter(call: &Call) -> Leave {
       // SAFETY: as above, after the rules wrote it.
       unsafe { pad_body(window, div, room) };
    }
+   // SAFETY: Discord's live window and the `Div` it is laying out, after the
+   // rules wrote it.
+   let lit = inspecting && unsafe { inspect(window, div) };
    if lit && let Some(found) = FOUND.get() {
       // SAFETY: the live `Div` being laid out, after the rules wrote it.
       unsafe { paint_over(found, div) };
@@ -462,8 +467,8 @@ unsafe fn has_id(found: &Found, div: *mut u8) -> bool {
    }
 }
 
-/// Counts the ID path of `div`, if it has an ID, for the debug shell, and
-/// whether it is the path painted over.
+/// Counts the ID path of `div`, if it has an ID, and reads its style for the
+/// debug shell. Whether it is the path painted over.
 ///
 /// # Safety
 /// `window` is the live window laying out `div`, which is null or live.
@@ -494,7 +499,11 @@ unsafe fn inspect(window: usize, div: *mut u8) -> bool {
       *slot = name;
       len += 1;
    }
-   seen(&path[..len])
+   seen(&path[..len], || {
+      // SAFETY: the caller's live `Div`.
+      let boxed = unsafe { Boxed::of(div, found) };
+      boxed.map_or_else(Look::new, |boxed| look::read(&boxed.style))
+   })
 }
 
 /// What the debug shell paints over a container it shows.
@@ -1215,6 +1224,53 @@ mod tests {
          min_size:        [ELSEWHERE; 2],
          max_size:        [ELSEWHERE; 2],
       }))
+   }
+
+   /// A recording reads back what rules wrote, in the words of the rules, and
+   /// leaves out what nobody set.
+   #[test]
+   fn a_look_reads_back_what_rules_write() {
+      let at = Box::leak(Box::new(StyleOffsets {
+         opacity: 0xA0,
+         padding: [0xA8, 0xB0, 0xB8, 0xC0],
+         margin: [0xC8, 0xD0, 0xD8, 0xE0],
+         corner_radii: [0xE8; 4],
+         ..*offsets()
+      }));
+      let mut bytes = [0xFE_u8; 0x100];
+      // SAFETY: a buffer of `at.bytes` bytes.
+      let style = unsafe { Style::at(bytes.as_mut_ptr(), at) };
+      assert!(look::read(&style).is_empty(), "unset stays out");
+      let mut props = vec![
+         Prop::Background(Color::rgba(255, 0, 0, 128)),
+         Prop::Opacity(0.5),
+         Prop::FontSize(Len::Px(14.0)),
+         Prop::LineHeight(Len::Fraction(1.5)),
+         Prop::Flex(Flex::AlignItems, 4),
+         Prop::Size(Sizes::Size, Axis::Width, Len::Fraction(0.5)),
+         Prop::Size(Sizes::Size, Axis::Height, Len::Auto),
+      ];
+      for side in 0..4 {
+         let wide = Len::Px(if side % 2 == 0 { 4.0 } else { 8.0 });
+         props.push(Prop::Edge(Edges::Padding, side, wide));
+         props.push(Prop::Edge(Edges::Radius, side, Len::Dpx(6.0)));
+      }
+      props.push(Prop::Edge(Edges::Margin, 0, Len::Px(2.0)));
+      write(&style, None, &props);
+      let look = look::read(&style);
+      let look = look.iter().map(|(&name, value)| (name, value.as_str())).collect::<Vec<_>>();
+      assert_eq!(look, [
+         ("align-items", "center"),
+         ("background", "#ff000080"),
+         ("border-radius", "6dpx"),
+         ("font-size", "14px"),
+         ("height", "auto"),
+         ("line-height", "150%"),
+         ("margin", "2px - - -"),
+         ("opacity", "0.5"),
+         ("padding", "4px 8px"),
+         ("width", "50%"),
+      ]);
    }
 
    /// A tint recolors only a solid background Discord set, its alpha times

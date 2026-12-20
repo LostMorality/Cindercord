@@ -1295,6 +1295,7 @@ function elementTree() {
       node.total += seen.count;
     });
     node.count += seen.count;
+    node.style = seen.style;
   }
   return root;
 }
@@ -1320,7 +1321,7 @@ function renderElements() {
       row.className = 'node' + (key === lit ? ' lit' : '');
       row.setAttribute('role', 'treeitem');
       row.style.paddingLeft = depth * 18 + 'px';
-      row.title = selector(child.path);
+      row.title = [selector(child.path), ...Object.entries(child.style || {}).map(([name, value]) => name + ': ' + value)].join('\n');
       const caret = document.createElement('button');
       caret.className = 'caret';
       if (child.children.size) {
