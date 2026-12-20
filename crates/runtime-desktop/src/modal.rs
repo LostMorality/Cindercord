@@ -1079,6 +1079,14 @@ impl Drop for ActiveGuard {
    /// `MODAL_OPEN` changes only under this lock, so a close racing an open
    /// cannot leave a held or closing modal undrawn.
    fn drop(&mut self) {
+      #[cfg(windows)]
+      VISIBLE_PAGE.store(
+         match self.0.active.as_ref() {
+            Some(ActiveModal::Page { id, .. }) if self.0.is_visible() => *id,
+            _ => 0,
+         },
+         Ordering::Release,
+      );
       MODAL_OPEN.store(self.0.is_visible(), Ordering::Release);
    }
 }
@@ -2900,6 +2908,14 @@ pub fn replace_page(id: u64, mut spec: PageModalSpec) -> bool {
    drop(guard);
    refresh_overlays();
    true
+}
+
+#[cfg(windows)]
+static VISIBLE_PAGE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+pub fn page_open(id: u64) -> bool {
+   VISIBLE_PAGE.load(Ordering::Acquire) == id
 }
 
 /// Closes page `id`, on screen or under a dialog, and says whether it was

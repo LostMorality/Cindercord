@@ -57,6 +57,7 @@ enum Grant {
    Plugins,
    GatewaySend,
    Surfaces,
+   GlobalShortcuts,
 }
 
 impl Grant {
@@ -74,11 +75,13 @@ impl Grant {
          "plugins" => Ok(Self::Plugins),
          "gateway_send" => Ok(Self::GatewaySend),
          "surfaces" => Ok(Self::Surfaces),
+         "global_shortcuts" => Ok(Self::GlobalShortcuts),
          _ => {
             Err(syn::Error::new(
                ident.span(),
                "not a grant: gateway, rewrite, discord_read, discord_write, http, messages, \
-                native, files, apps, plugins, gateway_send, surfaces",
+                native, files, apps, plugins, gateway_send, surfaces, \
+                 global_shortcuts",
             ))
          },
       }
@@ -98,6 +101,7 @@ impl Grant {
          Self::Plugins => "with-plugins",
          Self::GatewaySend => "with-gateway-send",
          Self::Surfaces => "with-surfaces",
+         Self::GlobalShortcuts => "with-global-shortcuts",
       }
    }
 }

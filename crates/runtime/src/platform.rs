@@ -11,7 +11,10 @@ use std::{
    },
    str::FromStr,
    sync::Arc,
-   time::Instant,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -57,6 +60,30 @@ use crate::{
 pub struct DiscordBuild {
    pub build:  String,
    pub distro: &'static str,
+}
+
+/// What a Go Live share captures and whether it shares sound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Share {
+   /// A `screen-handle:`, `window:` or `camera:` id.
+   pub source: String,
+   pub sound:  bool,
+}
+
+/// A source Go Live can share, by the id Discord shares it under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShareSource {
+   pub id:   String,
+   pub name: String,
+}
+
+/// What Go Live can share: the displays and cameras in Discord's order, and
+/// the window in front unless it is Discord's.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShareSources {
+   pub screens:      Vec<ShareSource>,
+   pub cameras:      Vec<ShareSource>,
+   pub front_window: Option<ShareSource>,
 }
 
 /// What `phoenix.discord.voice` does.
@@ -142,6 +169,9 @@ pub struct PanelSpec {
    pub progress: Option<ProgressSpec>,
    pub buttons:  Vec<PanelButtonSpec>,
 }
+
+/// The wait for the shortcut [`Platform::record_shortcut`] started recording.
+pub type ShortcutWait = Box<dyn FnOnce() -> Option<ShortcutSpec> + Send>;
 
 /// Why the platform could not do what a wasm plugin asked.
 #[derive(Clone, Copy, Debug)]
@@ -300,6 +330,8 @@ pub enum Tweak {
    /// The message context menu quick reaction row shows this many reactions, 1 to 42.
    MenuQuickReactions(u8),
    StreamCodecs(crate::codecs::Preferences),
+   /// Away this many minutes without input, Discord goes idle; 0 never.
+   IdleTimeout(u16),
 }
 
 /// What a [`Tweak::Folders`] does to server folders.
@@ -367,6 +399,7 @@ const QUICK_REACTIONS: &str = "quick-reactions-";
 const SOUND_VOLUME: &str = "sound-volume-";
 /// The name of [`Tweak::MenuQuickReactions`] before its count.
 const MENU_QUICK_REACTIONS: &str = "menu-quick-reactions-";
+const IDLE_TIMEOUT: &str = "idle-timeout-";
 
 /// The names wasm plugins take tweaks by, in `tweaks.take`.
 impl FromStr for Tweak {
@@ -459,11 +492,22 @@ impl FromStr for Tweak {
             if let Some(count) = name.strip_prefix(MENU_QUICK_REACTIONS) {
                return count.parse().map(Self::MenuQuickReactions).map_err(drop);
             }
+            if let Some(minutes) = name.strip_prefix(IDLE_TIMEOUT) {
+               return minutes.parse().map(Self::IdleTimeout).map_err(drop);
+            }
             let count = name.strip_prefix(QUICK_REACTIONS).ok_or(())?;
             return count.parse().map(Self::QuickReactions).map_err(drop);
          },
       })
    }
+}
+
+/// What plays in place of one of Discord's bundled sounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundSource {
+   Silence,
+   /// The file imported for the sound.
+   Imported,
 }
 
 /// Where a wasm plugin's decorator draws, and what an item's id names.
@@ -629,8 +673,9 @@ pub enum DmSectionEvent {
    MoveChannel(DmChannelMove),
 }
 
-/// A GPUI key name, with its modifiers. Without Ctrl or Alt it only watches:
-/// the key still reaches Discord.
+/// A GPUI key name, with its modifiers, or for a global shortcut a key name from
+/// the platform's global key hook. Without Ctrl or Alt one only watches: the key
+/// still reaches Discord.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortcutSpec {
    pub key:   Arc<str>,
@@ -1592,6 +1637,29 @@ pub trait Platform: Sync {
       Err(DiscordError::NotOnThisPlatform)
    }
 
+   /// Starts Go Live on `source`, or switches the running stream to it, the
+   /// way the Go Live window's source tiles do. `sound` overrides Discord's
+   /// saved Go Live sound for this start.
+   fn share_screen(&self, _source: &str, _sound: Option<bool>) -> Result<(), DiscordError> {
+      Err(DiscordError::NotOnThisPlatform)
+   }
+
+   /// Stops stream `key` the way its tile's stop does.
+   fn stop_stream(&self, _key: &str) -> Result<(), DiscordError> {
+      Err(DiscordError::NotOnThisPlatform)
+   }
+
+   /// What the account's last Go Live start shared, from any path, which is
+   /// the running stream's while one runs.
+   fn last_share(&self) -> Option<Share> {
+      None
+   }
+
+   /// The sources Go Live can share.
+   fn share_sources(&self) -> Result<ShareSources, DiscordError> {
+      Err(DiscordError::NotOnThisPlatform)
+   }
+
    /// The account in front, on a platform that keeps several signed in at
    /// once. Plugin hooks ask from Discord's own threads, so it reads only
    /// what the platform already holds and never calls into Discord.
@@ -1761,6 +1829,26 @@ pub trait Platform: Sync {
 
    fn remove_shortcut(&self, _id: u64) {}
 
+   /// Like [`Self::add_shortcut`] for wasm shortcut `id`, but in any app and
+   /// also without Ctrl or Alt, and the focused app still gets the key.
+   fn add_global_shortcut(&self, _id: u64, _shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn remove_global_shortcut(&self, _id: u64) {}
+
+   /// Starts taking the next key pressed with its modifiers in any app, which
+   /// no app sees, as a shortcut for plugin `owner` to hold, for `timeout`.
+   /// Returns the wait for it, which may run on another thread: `None` for
+   /// Escape, the time running out, or [`Self::cancel_shortcut_recording`].
+   /// Dropping the wait unrun ends the recording.
+   fn record_shortcut(&self, _owner: &str, _timeout: Duration) -> Result<ShortcutWait, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Ends the recording plugin `owner` started, which then takes no key.
+   fn cancel_shortcut_recording(&self, _owner: &str) {}
+
    /// Whether this platform can draw wasm user panels now.
    fn user_panels(&self) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
@@ -1866,6 +1954,28 @@ pub trait Platform: Sync {
    }
 
    fn let_go(&self, _holding: Holding) {}
+
+   /// Discord's bundled sounds, like `message1`.
+   fn sounds(&self) -> Result<Vec<String>, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Plays `source` in place of sound `name` for plugin `plugin`, until
+   /// [`Self::let_go`].
+   fn replace_sound(
+      &self,
+      _plugin: &str,
+      _name: &str,
+      _source: SoundSource,
+   ) -> Result<Holding, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Asks plugin `plugin`'s user for a sound file and keeps it for sound
+   /// `name`. Blocks.
+   fn import_sound(&self, _plugin: &str, _name: &str) -> Result<bool, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
 
    /// Turns double taps on messages on or off. On, each reaches [`crate::wasm_double_tap`].
    fn double_taps(&self, _on: bool) -> Result<(), UiRefusal> {

@@ -167,7 +167,7 @@ impl Manifest {
 }
 
 /// One interface a plugin may import, and the grant that allows it.
-const GRANTED: [(&str, Option<Permission>); 27] = [
+const GRANTED: [(&str, Option<Permission>); 29] = [
    ("types", None),
    ("entities", None),
    ("host", None),
@@ -177,6 +177,7 @@ const GRANTED: [(&str, Option<Permission>); 27] = [
    ("ui", None),
    ("tweaks", None),
    ("appearance", None),
+   ("sounds", None),
    ("commands", None),
    ("regex", None),
    ("json", None),
@@ -194,6 +195,7 @@ const GRANTED: [(&str, Option<Permission>); 27] = [
    ("gateway-send", Some(Permission::GatewaySend)),
    // Areas that need a permission check it per call (`surfaces::Host::call`).
    ("surfaces", None),
+   ("global-shortcuts", Some(Permission::GlobalShortcuts)),
    ("lifecycle", None),
    ("settings-handler", None),
 ];

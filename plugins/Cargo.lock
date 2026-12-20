@@ -244,6 +244,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "custom-idle"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "custom-rpc"
 version = "0.1.0"
 dependencies = [
@@ -252,6 +259,13 @@ dependencies = [
 
 [[package]]
 name = "custom-rpc-share"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "custom-sounds"
 version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
@@ -343,6 +357,13 @@ dependencies = [
 [[package]]
 name = "fake-deafen"
 version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "fake-profile-themes"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -1103,6 +1124,13 @@ dependencies = [
 
 [[package]]
 name = "session-notifier"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "shortcut-screenshare"
 version = "1.0.0"
 dependencies = [
  "sunbird-sdk",

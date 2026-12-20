@@ -17,6 +17,7 @@ world base {
    import ui;
    import tweaks;
    import appearance;
+   import sounds;
    import commands;
    import regex;
    import json;
@@ -78,6 +79,10 @@ world with-surfaces {
    import surfaces;
 }
 
+world with-global-shortcuts {
+   import global-shortcuts;
+}
+
 /// Everything a plugin can import or export. A plugin's own world exports only the handlers it
 /// implements; the host takes each one but `lifecycle` as optional.
 world plugin {
@@ -92,6 +97,7 @@ world plugin {
    include with-plugins;
    include with-gateway-send;
    include with-surfaces;
+   include with-global-shortcuts;
    export settings-handler;
    export ui-handler;
    export menu-handler;
