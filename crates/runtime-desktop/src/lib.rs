@@ -1453,6 +1453,10 @@ impl Platform for Desktop {
       if !modal::hooked() {
          return Err(UiRefusal::NotFoundInThisBuild);
       }
+      // A settings row's page opens in the settings pane, as Equicord's do.
+      if crate::settings_pages::claim(id, || page_modal(id, page, false)) {
+         return Ok(());
+      }
       let dismissed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
          PAGES
             .lock()
@@ -1472,7 +1476,11 @@ impl Platform for Desktop {
    }
 
    fn update_page(&self, id: u64, page: &PageSpec) {
-      if floating_panels::holds(id) && floating_panels::update(id, page_modal(id, page, false)) {
+      if crate::settings_pages::update(id, || page_modal(id, page, false)) {
+         // The settings pane draws the new page on its next frame.
+      } else if floating_panels::holds(id)
+         && floating_panels::update(id, page_modal(id, page, false))
+      {
          // A panel's header is its own tree, replaced beside the body.
          floating_panels::set_header(id, page_header(id, page));
       } else {
@@ -1492,7 +1500,7 @@ impl Platform for Desktop {
    }
 
    fn close_page(&self, id: u64) {
-      if floating_panels::close(id) {
+      if crate::settings_pages::close(id) || floating_panels::close(id) {
          return;
       }
       let shown = PAGES

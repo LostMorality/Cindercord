@@ -303,6 +303,11 @@ pub fn close(id: u64) -> bool {
 /// modal as, its body by the wasm page's own id or, for a JS panel, by the
 /// sections the plugin numbered. Only the spaces it drew in are named, since
 /// the counters overlap and a stray key would free another page's boxes.
+/// Frees what a wasm page drawn outside a modal holds, as a closed panel's.
+pub fn recycle_wasm(id: u64) {
+   recycle(id, true);
+}
+
 fn recycle(id: u64, wasm: bool) {
    let header = crate::modal::page_outside_modal(id);
    let nodes: &[u64] = if wasm { &[id, header] } else { &[header] };
@@ -566,12 +571,23 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    // A close that lands between this snapshot and the draw below leaves a
    // table the draw registers into again, so each frame drops the tables of
    // panels the list no longer holds.
-   crate::modal::retain_panel_actions(&drawn.iter().map(|panel| panel.id).collect::<Vec<u64>>());
+   // The plugin page in the settings pane registers its actions as a panel
+   // does, from the settings section's render.
+   let open: Vec<u64> = drawn
+      .iter()
+      .map(|panel| panel.id)
+      .chain(crate::settings_pages::inside_id())
+      .collect();
+   crate::modal::retain_panel_actions(&open);
    // Where only this stack can measure the window, the room beside the app
    // needs it even with no panel in it.
    let measures = cfg!(all(target_os = "linux", x86_desktop)) && crate::elements::pads_body();
+   // Settings draws the menu of a page it shows inside itself.
+   let takes_menu = !crate::modal::settings_holds_menu();
    if drawn.is_empty() && !measures {
-      crate::modal::take_panel_menu(window, app);
+      if takes_menu {
+         crate::modal::take_panel_menu(window, app);
+      }
       return None;
    }
    // The container spans the window but carries no background and takes no
@@ -597,7 +613,7 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          stack = gpui::push_div(stack, frame);
       }
    }
-   if let Some(menu) = crate::modal::take_panel_menu(window, app) {
+   if takes_menu && let Some(menu) = crate::modal::take_panel_menu(window, app) {
       stack = gpui::push_div(stack, menu);
    }
    if dragging {

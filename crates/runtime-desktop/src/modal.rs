@@ -2079,6 +2079,16 @@ pub fn register_dismiss(name: &'static str, window: *mut c_void, app: *mut c_voi
    unsafe { (stack.register)(config.as_mut_ptr(), window, app) };
 }
 
+/// Settles the menu the page inside Settings drew, see [`panes::settle_menu_of`].
+pub fn settle_settings_menu(page: u64) {
+   panes::settle_menu_of(page);
+}
+
+/// Closes the menu of the page leaving Settings.
+pub fn drop_settings_menu() {
+   panes::close_menu();
+}
+
 /// The menu open over a page outside the modal, which Escape closes, once the
 /// pages were drawn. Runs only from a view's render.
 pub fn take_panel_menu(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
@@ -2183,6 +2193,14 @@ unsafe fn card_press(
    });
 }
 
+/// Whether a modal, a floating panel or a page inside Settings is drawn,
+/// the only places page actions can be pressed.
+fn pages_live() -> bool {
+   active_modal().active.is_some()
+      || crate::floating_panels::any()
+      || crate::settings_pages::inside_id().is_some()
+}
+
 /// Set once the missing listener for selects has been logged, since pages
 /// are built every frame.
 static SELECT_UNPRESSABLE: AtomicBool = AtomicBool::new(false);
@@ -2201,7 +2219,7 @@ unsafe fn modal_press(
       if phase != PHASE_BUBBLE
          || !crate::double_click::primary_press(event)
          || !hovered(hitbox, window)
-         || (active_modal().active.is_none() && !crate::floating_panels::any())
+         || !pages_live()
       {
          return;
       }
@@ -2474,9 +2492,9 @@ unsafe extern "C" fn modal_button_callback(
       return;
    }
    let _ = std::panic::catch_unwind(|| {
-      // A floating panel draws the same buttons with no modal open, so its
-      // presses would be dropped by a modal-only guard.
-      if active_modal().active.is_none() && !crate::floating_panels::any() {
+      // A floating panel or a page inside Settings draws the same buttons
+      // with no modal open, so a modal-only guard would drop their presses.
+      if !pages_live() {
          return;
       }
       // SAFETY: `self_ptr` points to `RcInner.action_id`.
@@ -3971,6 +3989,12 @@ fn settings_drawn_recently() -> bool {
    drawn_recently(&SETTINGS_AT)
 }
 
+/// Whether a plugin page drawn inside Settings owns the open page menu, so
+/// Settings draws it over itself and the workspace overlay leaves it alone.
+pub fn settings_holds_menu() -> bool {
+   crate::settings_pages::inside_id().is_some_and(panes::menu_belongs_to)
+}
+
 /// Whether the layer that stamps `at` drew within [`SETTINGS_RECENT_MS`].
 /// Redraws once that passes, in case it closed.
 fn drawn_recently(at: &AtomicU64) -> bool {
@@ -4211,7 +4235,7 @@ unsafe extern "C" fn settings_layer_detour(
       IN_SETTINGS.store(true, Ordering::Release);
    }
    let _ = std::panic::catch_unwind(|| {
-      let (scrim, notices) = gpui::with_app(app, || {
+      let (scrim, notices, menu) = gpui::with_app(app, || {
          start_frame();
          let scrim = if modal {
             build_overlay(window, app)
@@ -4224,7 +4248,21 @@ unsafe extern "C" fn settings_layer_detour(
          // Settings draws over the workspace's overlays, so banners go on it too.
          // SAFETY: Discord's live window and app during the Settings render.
          let notices = unsafe { crate::notices::build(window, app) };
-         (scrim, notices)
+         // A menu opened on a plugin page Settings shows inside itself.
+         let menu = scrim
+            .is_none()
+            .then(|| {
+               crate::settings_pages::read_spec(|id, spec| {
+                  // SAFETY: Discord's live window and app during the Settings render.
+                  unsafe { panes::inside_menu(id, spec, window, app) }
+               })
+            })
+            .flatten()
+            .flatten();
+         if menu.is_some() {
+            register_dismiss("sunbird-panel-menu", window, app);
+         }
+         (scrim, notices, menu)
       });
       let floor = crate::mana_theme::floor_color().and_then(|color| {
          let mut floor = gpui::raw_div()?;
@@ -4236,7 +4274,7 @@ unsafe extern "C" fn settings_layer_detour(
          });
          Some(floor)
       });
-      if scrim.is_none() && notices.is_none() && floor.is_none() {
+      if scrim.is_none() && notices.is_none() && menu.is_none() && floor.is_none() {
          return;
       }
       if scrim.is_some() {
@@ -4261,7 +4299,7 @@ unsafe extern "C" fn settings_layer_detour(
          unsafe { ptr::write(sret, settings) };
          return;
       }
-      for layer in [scrim, notices].into_iter().flatten() {
+      for layer in [scrim, menu, notices].into_iter().flatten() {
          over = gpui::push_div(over, layer);
       }
       gpui::write_any(over, sret);

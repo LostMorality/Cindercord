@@ -11,12 +11,20 @@
 //! in this build, so their operations and events answer
 //! `not-found-in-this-build`.
 
-use std::sync::{
-   Mutex,
-   PoisonError,
+use std::{
+   ffi::c_void,
+   sync::{
+      Mutex,
+      PoisonError,
+   },
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_runtime::{
+   PageEvent,
    Surface,
    SurfaceCall,
    SurfaceError,
@@ -24,9 +32,13 @@ use phoenix_runtime::{
 };
 use serde::Deserialize;
 
-use crate::surfaces::{
-   self,
-   unhooked,
+use crate::{
+   gpui::RawAnyElement,
+   modal::PageModalSpec,
+   surfaces::{
+      self,
+      unhooked,
+   },
 };
 
 /// The most plugin pages the sidebar shows, one click callback each.
@@ -56,6 +68,29 @@ impl Page {
 static PAGES: Mutex<Vec<Page>> = Mutex::new(Vec::new());
 /// The pages the sidebar last pushed, by click slot.
 static SHOWN: Mutex<Vec<Page>> = Mutex::new(Vec::new());
+
+/// How long after a row's click the plugin's `ui.open-page` still lands in
+/// the settings pane: the event runs on the plugin's own worker, so nothing
+/// ties the page it opens to the click but the time.
+const CLAIM_WINDOW: Duration = Duration::from_secs(5);
+
+/// As wide as Cindercord's own pages grow.
+const INSIDE_WIDTH: f32 = 920.0;
+
+const ALIGN_CENTER: u8 = 4;
+
+/// The row whose click asked for a page, and when.
+static WANTED: Mutex<Option<(Page, Instant)>> = Mutex::new(None);
+
+/// The plugin page drawn in the settings pane where Cindercord's own pages
+/// go, as Equicord draws a plugin's settings tab, rather than in a modal.
+static INSIDE: Mutex<Option<Inside>> = Mutex::new(None);
+
+struct Inside {
+   page: Page,
+   id:   u64,
+   spec: PageModalSpec,
+}
 
 #[derive(Deserialize)]
 struct AddPage {
@@ -247,10 +282,162 @@ pub fn clicked(slot: usize) {
       .unwrap_or_else(PoisonError::into_inner)
       .get(slot)
       .cloned();
-   if let Some(page) = page {
-      // The click runs on Discord's UI thread, which a JS listener may wait on.
-      std::thread::spawn(move || opened(&page));
+   let Some(page) = page else {
+      return;
+   };
+   if inside_row().as_deref() == Some(page.row_id().as_str()) {
+      return;
    }
+   *WANTED.lock().unwrap_or_else(PoisonError::into_inner) = Some((page.clone(), Instant::now()));
+   // The click runs on Discord's UI thread, which a JS listener may wait on.
+   std::thread::spawn(move || opened(&page));
+}
+
+/// Takes the page `id` into the settings pane when a row's click asked for
+/// it, `false` to leave it to a modal.
+pub fn claim(id: u64, spec: impl FnOnce() -> PageModalSpec) -> bool {
+   let wanted = WANTED.lock().unwrap_or_else(PoisonError::into_inner).take();
+   let Some((page, _)) = wanted.filter(|(_, at)| at.elapsed() <= CLAIM_WINDOW) else {
+      return false;
+   };
+   let still_listed = PAGES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .contains(&page);
+   if !still_listed || !crate::settings::open_inside() {
+      return false;
+   }
+   let old = INSIDE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .replace(Inside {
+         page,
+         id,
+         spec: spec(),
+      });
+   // The plugin opened this page in place of the old one, so the old one
+   // goes without a `Dismissed` the plugin would take for the new one's.
+   if let Some(old) = old.filter(|old| old.id != id) {
+      crate::floating_panels::recycle_wasm(old.id);
+   }
+   crate::settings::refresh();
+   true
+}
+
+pub fn holds(id: u64) -> bool {
+   INSIDE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()
+      .is_some_and(|inside| inside.id == id)
+}
+
+/// Replaces what page `id` draws, `false` when the pane does not hold it.
+pub fn update(id: u64, spec: impl FnOnce() -> PageModalSpec) -> bool {
+   if !holds(id) {
+      return false;
+   }
+   // Built outside the lock, which the settings render takes every frame.
+   let spec = spec();
+   if let Some(inside) = INSIDE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_mut()
+      .filter(|inside| inside.id == id)
+   {
+      inside.spec = spec;
+   }
+   crate::settings::refresh();
+   true
+}
+
+/// The plugin's own close of page `id`, `false` when the pane does not hold
+/// it.
+pub fn close(id: u64) -> bool {
+   let taken = INSIDE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .take_if(|inside| inside.id == id)
+      .is_some();
+   if taken {
+      crate::floating_panels::recycle_wasm(id);
+      crate::settings::refresh();
+   }
+   taken
+}
+
+/// The settings pane moved on to another page: the plugin page in it closes
+/// as its modal would.
+pub fn leave() {
+   let taken = INSIDE.lock().unwrap_or_else(PoisonError::into_inner).take();
+   if let Some(inside) = taken {
+      crate::modal::drop_settings_menu();
+      crate::floating_panels::recycle_wasm(inside.id);
+      phoenix_runtime::wasm_page_event(inside.id, PageEvent::Dismissed);
+   }
+}
+
+fn read_inside<T>(f: impl FnOnce(&Inside) -> T) -> Option<T> {
+   INSIDE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()
+      .map(f)
+}
+
+/// The row of the page the pane holds, which the sidebar marks selected.
+pub fn inside_row() -> Option<String> {
+   read_inside(|inside| inside.page.row_id())
+}
+
+/// The sidebar title of the page the pane holds, which the header shows.
+pub fn inside_title() -> Option<String> {
+   read_inside(|inside| inside.page.title.clone())
+}
+
+pub fn inside_id() -> Option<u64> {
+   read_inside(|inside| inside.id)
+}
+
+/// Runs `f` on the id and spec of the page the pane holds.
+pub fn read_spec<R>(f: impl FnOnce(u64, &PageModalSpec) -> R) -> Option<R> {
+   read_inside(|inside| f(inside.id, &inside.spec))
+}
+
+/// Draws the page the pane holds into `sret`, `false` when it holds none or
+/// the page could not be drawn.
+///
+/// # Safety
+///
+/// Called during the settings section's render with its live `window` and
+/// `app` pointers.
+pub unsafe fn draw(sret: *mut RawAnyElement, window: *mut c_void, app: *mut c_void) -> bool {
+   let Some((id, spec)) = read_inside(|inside| (inside.id, inside.spec.clone())) else {
+      return false;
+   };
+   crate::modal::begin_panel_actions(id);
+   let page = crate::modal::page_outside_modal(id);
+   let width = crate::modal::BodyWidth::Fitted(INSIDE_WIDTH);
+   // SAFETY: the render's live window and app, as the caller gives them.
+   let body = unsafe { crate::modal::draw_page_body(&spec, page, width, window, app) };
+   crate::modal::settle_settings_menu(page);
+   let (Some(body), Some(mut outer), Some(mut column)) =
+      (body, crate::gpui::v_stack(0.0), crate::gpui::v_stack(0.0))
+   else {
+      return false;
+   };
+   crate::gpui::style_div(&mut outer, |s| {
+      s.length(s.at.size[0], crate::gpui::W_FULL);
+      s.set(s.at.align_items, ALIGN_CENTER);
+   });
+   crate::gpui::style_div(&mut column, |s| {
+      s.length(s.at.size[0], crate::gpui::W_FULL);
+      s.length(s.at.max_size[0], crate::gpui::gpui_px(INSIDE_WIDTH));
+   });
+   column = crate::gpui::push_div(column, body);
+   outer = crate::gpui::push_div(outer, column);
+   crate::gpui::write_any(outer, sret);
+   true
 }
 
 /// Sends `page-opened` to the listeners of the plugin owning `page`.

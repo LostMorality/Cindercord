@@ -846,6 +846,18 @@ fn sunbird_title(sret: *mut c_void, title: &Title) -> *mut c_void {
    unsafe { translate(title, sret, tab.id(), HASH + tab as u64, tab.title()) }
 }
 
+/// A plugin page's sidebar title, which no translation has either.
+fn plugin_page_title(sret: *mut c_void, title: &Title, page: &str) -> *mut c_void {
+   const HASH: u64 = 0x5355_4E42_5047_0000;
+   let text = gpui::intern_str(page);
+   let hash = text
+      .bytes()
+      .fold(HASH, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3));
+   // SAFETY: `sret` is the caller's slot for a page's name, which translate
+   // fills with the same type.
+   unsafe { translate(title, sret, text, hash, text) }
+}
+
 /// Fills `sret` with the text of `key`, or `english` when the language
 /// Discord shows has none.
 ///
@@ -891,6 +903,9 @@ unsafe extern "C" fn title_call_detour(sret: *mut c_void, page: u8) -> *mut c_vo
       return sret;
    };
    if OPEN.load(Ordering::Acquire) {
+      if let Some(page) = crate::settings_pages::inside_title() {
+         return plugin_page_title(sret, title, &page);
+      }
       return sunbird_title(sret, title);
    }
    // SAFETY: forwards the arguments to the page-name function.
@@ -1185,6 +1200,7 @@ unsafe extern "C" fn select_detour(
 ) -> usize {
    PENDING.store(false, Ordering::Release);
    if OPEN.swap(false, Ordering::AcqRel) {
+      crate::settings_pages::leave();
       refresh();
       phoenix_runtime::offer_pending_restart();
    }
@@ -1197,6 +1213,7 @@ unsafe extern "C" fn select_detour(
 
 unsafe extern "C" fn page_changed_detour(state: *mut c_void, cx: *mut c_void) -> usize {
    if !SELECTING.get() && OPEN.swap(false, Ordering::AcqRel) {
+      crate::settings_pages::leave();
       phoenix_runtime::offer_pending_restart();
    }
    let Some(orig) = ORIG_PAGE_CHANGED.get().copied() else {
@@ -1287,10 +1304,13 @@ fn push_sunbird(push: VecPusher, list: *mut c_void, rows: &Rows) {
          }
       }
       let puzzle = group.icons[Tab::ALL.iter().position(|&tab| tab == Tab::Plugins).unwrap_or(0)];
+      let inside = crate::settings_pages::inside_row().filter(|_| OPEN.load(Ordering::Acquire));
       for (page, click) in crate::settings_pages::shown().iter().zip(&group.pages) {
-         let id = gpui::intern_str(&page.row_id());
+         let row = page.row_id();
+         let open = inside.as_deref() == Some(row.as_str());
+         let id = gpui::intern_str(&row);
          let title = gpui::intern_str(&page.title);
-         push_row(push, list, rows, id, title, puzzle, false, click);
+         push_row(push, list, rows, id, title, puzzle, open, click);
       }
       // The decoded separator variant has only its tag.
       let mut separator = Scratch::<MAX_ENTRY>::zeroed();
@@ -1303,7 +1323,9 @@ fn push_sunbird(push: VecPusher, list: *mut c_void, rows: &Rows) {
 }
 
 fn push_page(push: VecPusher, list: *mut c_void, rows: &Rows, tab: Tab, icon: u16, click: &RcFnVtbl) {
-   let open = OPEN.load(Ordering::Acquire) && (rows.group.is_none() || gpui::selected_tab() == tab);
+   let open = OPEN.load(Ordering::Acquire)
+      && (rows.group.is_none()
+         || (gpui::selected_tab() == tab && crate::settings_pages::inside_row().is_none()));
    push_row(push, list, rows, tab.id(), tab.title(), icon, open, click);
 }
 
@@ -1365,6 +1387,7 @@ unsafe extern "C" fn page_clicked<const PAGE: usize>(
    _window: *mut c_void,
    _app: *mut c_void,
 ) {
+   crate::settings_pages::leave();
    gpui::select_tab(Tab::ALL[PAGE]);
    open();
    // The Settings redraw target is the page body's view, and the header
@@ -1408,6 +1431,12 @@ fn open_for_plugin() -> bool {
    }
    open();
    true
+}
+
+/// Shows the settings pane's plugin page, `false` where Cindercord has no
+/// sidebar rows of its own to show it under.
+pub fn open_inside() -> bool {
+   open_for_plugin()
 }
 
 /// Opens Cindercord's settings for the `settings-pages` surface's `open`.
@@ -1505,6 +1534,16 @@ unsafe fn render_section(
          None => false,
       };
       if show {
+         let entry = matches!(MODE.get(), Some(Mode::Entry));
+         // SAFETY: the section's live window and app during this render.
+         let drawn = entry
+            && std::panic::catch_unwind(|| unsafe {
+               crate::settings_pages::draw(sret, window, app)
+            })
+            .unwrap_or(false);
+         if drawn {
+            return true;
+         }
          return std::panic::catch_unwind(|| gpui::render_sunbird_page(sret, window, app))
             .unwrap_or(false);
       }

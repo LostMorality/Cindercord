@@ -95,6 +95,11 @@ struct OpenMenu {
 
 static OPEN: Mutex<Option<OpenMenu>> = Mutex::new(None);
 
+/// Whether the open menu belongs to `page`, with or without the outside bit.
+pub(super) fn menu_belongs_to(page: u64) -> bool {
+   open_menu().is_some_and(|menu| menu.page & !super::OUTSIDE_MODAL == page & !super::OUTSIDE_MODAL)
+}
+
 fn open_menu() -> Option<OpenMenu> {
    *OPEN.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -106,6 +111,10 @@ fn set_menu(menu: Option<OpenMenu>) -> bool {
    );
    if had.is_some() || menu.is_some() {
       refresh_overlays();
+      // A page inside Settings draws its menu from the Settings render.
+      if crate::settings_pages::inside_id().is_some() {
+         crate::settings::refresh();
+      }
    }
    had.is_some()
 }
@@ -138,6 +147,71 @@ pub(super) fn take_menu(outside: bool) -> Option<RawDiv> {
          .take_if(|menu| menu.outside == outside);
    }
    drawn
+}
+
+/// Drops the menu the page inside Settings drew, which the layer over
+/// Settings builds itself, and closes it when the page drew without its node.
+pub(super) fn settle_menu_of(page: u64) {
+   if DRAWN.take().is_none() {
+      let _ = OPEN
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .take_if(|menu| menu.page & !super::OUTSIDE_MODAL == page & !super::OUTSIDE_MODAL);
+   }
+}
+
+/// The node keyed `key` in `node`'s tree.
+fn find_node(node: &PageNode, key: u32) -> Option<&PageNode> {
+   if node.key == key {
+      return Some(node);
+   }
+   node.children.iter().find_map(|child| find_node(child, key))
+}
+
+/// The open menu of the page `id` that Settings draws inside itself, built in
+/// the frame that shows it: Settings draws that page only after the layer
+/// that goes over it, and what a frame built is gone by the next.
+///
+/// # Safety
+///
+/// Called during the Settings render with its live `window` and `app`.
+pub(super) unsafe fn inside_menu(
+   id: u64,
+   spec: &super::PageModalSpec,
+   window: *mut c_void,
+   app: *mut c_void,
+) -> Option<RawDiv> {
+   let open = open_menu().filter(|menu| {
+      menu.outside && menu.page & !super::OUTSIDE_MODAL == id & !super::OUTSIDE_MODAL
+   })?;
+   let msym = super::MODAL_SYM.get()?;
+   let _scope = super::scope_actions(super::page_outside_modal(id));
+   spec.sections.iter().enumerate().find_map(|(section, part)| {
+      let super::ModalSection::Tree {
+         page,
+         root,
+         on_event,
+      } = part
+      else {
+         return None;
+      };
+      if *page != open.page {
+         return None;
+      }
+      let (_, rows) = find_node(root, open.node)?.children.split_first()?;
+      let tree = Tree {
+         msym,
+         page: *page,
+         section,
+         on_event,
+         width: super::BodyWidth::Fitted(0.0),
+         window,
+         app,
+         compact: false,
+         listing: super::Listing::Off,
+      };
+      tree.menu(rows, open.at)
+   })
 }
 
 thread_local! {
