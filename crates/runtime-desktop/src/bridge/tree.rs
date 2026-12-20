@@ -141,7 +141,10 @@ impl Node {
    }
 
    pub const fn covers(&self, x: i32, y: i32) -> bool {
-      self.is_seen() && x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+      self.is_seen() && x >= self.x
+         && x < self.x.saturating_add(self.w)
+         && y >= self.y
+         && y < self.y.saturating_add(self.h)
    }
 
    /// The element on one line, indented by its depth.
@@ -310,11 +313,11 @@ impl Tree {
          elements: Vec::new(),
          _com:     com,
       };
-      tree.add(root, 0);
+      tree.add(root, 0)?;
       Ok(tree)
    }
 
-   fn add(&mut self, element: Object, depth: usize) {
+   fn add(&mut self, element: Object, depth: usize) -> Result<(), String> {
       type Bounds = unsafe extern "system" fn(Com, *mut Rect) -> HResult;
       type GetAt = unsafe extern "system" fn(Com, i32, *mut Com) -> HResult;
       let mut rect = Rect::default();
@@ -323,10 +326,13 @@ impl Tree {
       // children, or null for none.
       unsafe {
          method::<Bounds>(element.raw(), 75)(element.raw(), &raw mut rect);
-         method::<GetObject>(element.raw(), 19)(element.raw(), &raw mut children);
+         check(
+            method::<GetObject>(element.raw(), 19)(element.raw(), &raw mut children),
+            "GetCachedChildren",
+         )?;
       }
       let (x, y) = phoenix_ui_desktop::input::to_client(rect.left, rect.top).unwrap_or_default();
-      let role = usize::try_from(int(&element, 53) - 50000)
+      let role = usize::try_from(int(&element, 53).saturating_sub(50000))
          .ok()
          .and_then(|role| ROLES.get(role))
          .copied()
@@ -341,31 +347,33 @@ impl Tree {
          value: property(&element, VALUE).1,
          x,
          y,
-         w: rect.right - rect.left,
-         h: rect.bottom - rect.top,
+         w: rect.right.saturating_sub(rect.left),
+         h: rect.bottom.saturating_sub(rect.top),
          states: states(&element, role, offscreen),
          offscreen,
       });
       self.elements.push(element);
       if children.is_null() {
-         return;
+         return Ok(());
       }
-      let Ok(children) = out_object("children", |out| {
+      let children = out_object("children", |out| {
          // SAFETY: `out` is the local this call passes.
          unsafe { *out = children };
          0
-      }) else {
-         return;
-      };
-      for index in 0..int(&children, 3) {
+      })?;
+      let mut length = 0;
+      // SAFETY: slot 3 of an element array stores its length.
+      let counted =
+         unsafe { method::<GetInt>(children.raw(), 3)(children.raw(), &raw mut length) };
+      check(counted, "counting the children")?;
+      for index in 0..length {
          let child = out_object("GetElement", |out| {
             // SAFETY: `index` is inside the array's length.
             unsafe { method::<GetAt>(children.raw(), 4)(children.raw(), index, out) }
-         });
-         if let Ok(child) = child {
-            self.add(child, depth + 1);
-         }
+         })?;
+         self.add(child, depth + 1)?;
       }
+      Ok(())
    }
 
    /// Does `action` to the element behind node `index`.

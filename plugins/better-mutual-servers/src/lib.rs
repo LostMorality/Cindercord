@@ -242,7 +242,8 @@ async fn load() {
                Level::Warn,
                &format!("member {} in {}: {err}", key.0, key.1),
             );
-            String::new()
+            // What was known stays, and is read again when next asked for.
+            continue;
          },
       };
       let changed = STATE.with_borrow_mut(|state| {

@@ -1,5 +1,8 @@
 use std::{
-   cell::RefCell,
+   cell::{
+      Cell as Counter,
+      RefCell,
+   },
    collections::HashMap,
 };
 
@@ -72,6 +75,8 @@ struct Group {
 thread_local! {
    /// Mutual groups by user, `None` while they are being read.
    static KNOWN: RefCell<HashMap<u64, Option<Known>>> = RefCell::new(HashMap::new());
+   /// Goes up when what is known is dropped, so a read begun before is too.
+   static GENERATION: Counter<u64> = const { Counter::new(0) };
    static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    static SUBSCRIPTIONS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
 }
@@ -290,13 +295,24 @@ fn refresh(args: &str) {
    let _ = call(Surface::Profile.name(), ProfileOp::Refresh.name(), args);
 }
 
-/// Reads `user`'s mutual groups, or notes that they are a bot.
+/// Drops what is known. Answers whether there was anything.
+fn forget() -> bool {
+   GENERATION.set(GENERATION.get().wrapping_add(1));
+   KNOWN.with_borrow_mut(|known| !std::mem::take(known).is_empty())
+}
+
+/// Reads `user`'s mutual groups, or notes that they are a bot. A change while
+/// reading drops the answer; the profile has asked again by then.
 async fn read(user: u64) {
+   let generation = GENERATION.get();
    let found = match is_bot(user).await {
       Ok(true) => Ok(Known::Bot),
       Ok(false) => mutual_groups(user).await.map(Known::Groups),
       Err(err) => Err(err),
    };
+   if GENERATION.get() != generation {
+      return;
+   }
    match found {
       Ok(found) => {
          let shows = matches!(found, Known::Groups(_));
@@ -335,14 +351,17 @@ impl Plugin for MutualGroupDms {
       SUBSCRIPTIONS.set(
          CHANNEL_EVENTS
             .iter()
-            .filter_map(|event| subscribe(CHANNELS, event, all).ok())
-            .collect(),
+            .map(|event| {
+               subscribe(CHANNELS, event, all)
+                  .map_err(|err| format!("no {event} events here: {}", err.name()))
+            })
+            .collect::<Result<_, _>>()?,
       );
       Ok(())
    }
 
    async fn account_switched(_user: u64) {
-      KNOWN.with_borrow_mut(HashMap::clear);
+      forget();
       refresh("null");
    }
 
@@ -351,7 +370,7 @@ impl Plugin for MutualGroupDms {
       if json.get("guild_id").is_some_and(|id| id.text().is_some()) {
          return;
       }
-      if KNOWN.with_borrow_mut(|known| !std::mem::take(known).is_empty()) {
+      if forget() {
          refresh("null");
       }
    }

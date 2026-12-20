@@ -514,7 +514,10 @@ pub unsafe fn push_labelled(vec: *mut u8, kind: u8, text: &str) -> bool {
    };
    // SAFETY: the caller's `Vec`, three words.
    let Raw { cap, ptr, len } = unsafe { read_raw(vec) };
-   if len > cap || cap > MAX_ITEMS || (cap > 0 && ptr.is_null()) {
+   if len > cap
+      || cap > MAX_ITEMS
+      || (cap > 0 && (ptr.is_null() || !ptr.addr().is_multiple_of(ITEM_ALIGN)))
+   {
       return false;
    }
    let total = len + 1;

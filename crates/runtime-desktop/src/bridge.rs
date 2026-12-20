@@ -64,7 +64,7 @@ impl Query {
          role: get("role"),
          id: get("id"),
          at,
-         nth: get("nth").and_then(|raw| raw.parse().ok()).unwrap_or(0),
+         nth: count(query, "nth")?.unwrap_or(0),
       })
    }
 
@@ -113,6 +113,17 @@ impl Query {
    }
 }
 
+/// The whole number `key` is in a query, if it is there.
+fn count(query: &str, key: &str) -> Result<Option<usize>, String> {
+   remote::query_param(query, key)
+      .filter(|raw| !raw.is_empty())
+      .map(|raw| {
+         raw.parse()
+            .map_err(|_| format!("{key} takes a whole number, not {raw:?}"))
+      })
+      .transpose()
+}
+
 /// `N` comma-separated whole numbers.
 fn numbers<const N: usize>(raw: &str) -> Option<[i32; N]> {
    raw.split(',')
@@ -151,7 +162,7 @@ fn show(query: &str) -> Result<Reply, String> {
       nodes:   Vec<&'tree Node>,
    }
    let wanted = Query::parse(query)?;
-   let limit = remote::query_param(query, "limit").and_then(|raw| raw.parse().ok());
+   let limit = count(query, "limit")?;
    let tree = Tree::read()?;
    let mut nodes: Vec<_> = tree
       .nodes
@@ -223,10 +234,11 @@ fn click(click: &Click) -> Result<Reply, String> {
       .transpose()?;
    let (x, y) = match (picked, click.x, click.y) {
       (Some((_, node, _)), x, y) => {
-         (
-            node.x + x.unwrap_or(node.w / 2),
-            node.y + y.unwrap_or(node.h / 2),
-         )
+         node
+            .x
+            .checked_add(x.unwrap_or(node.w / 2))
+            .zip(node.y.checked_add(y.unwrap_or(node.h / 2)))
+            .ok_or("x and y are too far from the element")?
       },
       (None, Some(x), Some(y)) => (x, y),
       _ => return Err("click takes on, or x and y".to_owned()),
@@ -448,7 +460,7 @@ fn screen(query: &str) -> Result<Reply, String> {
          picture::cut(&picture, clip).ok_or_else(|| "the clip is outside the window".to_owned())?;
    }
    if scale < 1.0 {
-      picture = picture::shrink(&picture, scale);
+      picture = picture::shrink(&picture, scale).ok_or("the window has no pixels")?;
    }
    let (width, height, rgba) = picture;
    let png = phoenix_themes::decode::encode_png(width, height, &rgba)?;
@@ -478,6 +490,10 @@ mod tests {
       assert!(!query.takes(&node("Cancel", 0)));
       assert!(Query::parse("at=5").is_err());
       assert!(Query::parse("limit=3").unwrap().is_empty());
+      assert_eq!(Query::parse("nth=2").unwrap().nth, 2);
+      assert!(Query::parse("nth=two").is_err());
+      assert!(count("limit=-1", "limit").is_err());
+      assert_eq!(count("limit=", "limit"), Ok(None));
    }
 
    #[test]

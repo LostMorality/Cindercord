@@ -8,7 +8,15 @@
 use std::{
    cell::Cell,
    ffi::c_void,
-   sync::OnceLock,
+   sync::{
+      Mutex,
+      MutexGuard,
+      PoisonError,
+      atomic::{
+         AtomicU32,
+         Ordering,
+      },
+   },
    thread,
    time::Duration,
 };
@@ -71,21 +79,37 @@ thread_local! {
    static OWN_STATE: Cell<Option<[u8; 256]>> = const { Cell::new(None) };
 }
 
+/// The held-keys message, or 0 until an input has registered it.
+static HELD: AtomicU32 = AtomicU32::new(0);
+
 /// The message that sets which modifiers the window's thread sees as held.
 /// It is posted around an input, so it takes effect in order with it.
-fn held_message() -> u32 {
-   static ID: OnceLock<u32> = OnceLock::new();
-   *ID.get_or_init(|| {
-      let name: Vec<u16> = "Cindercord.HeldKeys\0".encode_utf16().collect();
-      // SAFETY: `name` is NUL-terminated.
-      unsafe { RegisterWindowMessageW(name.as_ptr()) }
-   })
+fn held_message() -> Result<u32, String> {
+   let known = HELD.load(Ordering::Acquire);
+   if known != 0 {
+      return Ok(known);
+   }
+   let name: Vec<u16> = "Cindercord.HeldKeys\0".encode_utf16().collect();
+   // SAFETY: `name` is NUL-terminated.
+   let id = unsafe { RegisterWindowMessageW(name.as_ptr()) };
+   if id == 0 {
+      return Err("Windows gave no message for held keys".to_owned());
+   }
+   // The same name always has the same id, so racing callers agree.
+   HELD.store(id, Ordering::Release);
+   Ok(id)
+}
+
+/// Held for one whole input, so two at once never mix their messages.
+fn turn() -> MutexGuard<'static, ()> {
+   static TURN: Mutex<()> = Mutex::new(());
+   TURN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Takes the held-keys message on the window's thread, from its message hook.
 /// The state set is that thread's alone: no other program sees a key down.
 pub(crate) fn take_held(message: u32, wparam: usize) -> bool {
-   if message == 0 || message != held_message() {
+   if message == 0 || message != HELD.load(Ordering::Acquire) {
       return false;
    }
    if wparam == 0 {
@@ -151,10 +175,23 @@ impl Target {
       if !crate::webview::hooked() {
          return Err("held keys need the window's message hook, which is not on yet".to_owned());
       }
-      self.post(held_message(), usize::from(mods), 0)?;
+      let held = held_message()?;
+      self.post(held, usize::from(mods), 0)?;
       let done = input();
-      self.post(held_message(), 0, 0)?;
-      done
+      let let_go = self.release(held, 0, 0);
+      done.and(let_go)
+   }
+
+   /// Posts a message that lets something go. A full queue refuses messages,
+   /// and a button or key left down outlives the input, so it tries again.
+   fn release(&self, message: u32, wparam: usize, lparam: isize) -> Result<(), String> {
+      for _ in 0..4 {
+         if self.post(message, wparam, lparam).is_ok() {
+            return Ok(());
+         }
+         settle();
+      }
+      self.post(message, wparam, lparam)
    }
 
    fn mouse(&self, message: u32, keys: usize, x: i32, y: i32) -> Result<(), String> {
@@ -189,11 +226,13 @@ fn settle() {
 
 /// Moves the pointer Discord sees, which is how something is hovered.
 pub fn hover(x: i32, y: i32) -> Result<(), String> {
+   let _turn = turn();
    Target::find()?.mouse(WM_MOUSEMOVE, 0, x, y)
 }
 
 /// Clicks `count` times at a position, with `mods` held.
 pub fn click(x: i32, y: i32, button: Button, count: u8, mods: u8) -> Result<(), String> {
+   let _turn = turn();
    let target = Target::find()?;
    let (down, up, bit) = button.messages();
    let keys = mouse_keys(mods);
@@ -202,7 +241,7 @@ pub fn click(x: i32, y: i32, button: Button, count: u8, mods: u8) -> Result<(), 
    target.holding(mods, || {
       for _ in 0..count.clamp(1, 3) {
          target.mouse(down, keys | bit, x, y)?;
-         target.mouse(up, keys, x, y)?;
+         target.release(up, keys, packed(x, y))?;
       }
       Ok(())
    })
@@ -211,23 +250,36 @@ pub fn click(x: i32, y: i32, button: Button, count: u8, mods: u8) -> Result<(), 
 /// Presses at `from`, moves to `to` over `took` and lets go there.
 pub fn drag(from: (i32, i32), to: (i32, i32), took: Duration) -> Result<(), String> {
    const STEPS: i32 = 20;
+   let _turn = turn();
    let target = Target::find()?;
    let (down, up, bit) = Button::Left.messages();
    target.mouse(WM_MOUSEMOVE, 0, from.0, from.1)?;
    settle();
    target.mouse(down, bit, from.0, from.1)?;
-   for step in 1..=STEPS {
+   let moved = (1..=STEPS).try_for_each(|step| {
       thread::sleep(took / 20);
-      let at = |from: i32, to: i32| from + (to - from) * step / STEPS;
-      target.mouse(WM_MOUSEMOVE, bit, at(from.0, to.0), at(from.1, to.1))?;
-   }
+      target.mouse(
+         WM_MOUSEMOVE,
+         bit,
+         between(from.0, to.0, step, STEPS),
+         between(from.1, to.1, step, STEPS),
+      )
+   });
    settle();
-   target.mouse(up, 0, to.0, to.1)
+   let let_go = target.release(up, 0, packed(to.0, to.1));
+   moved.and(let_go)
+}
+
+/// Where step `step` of `steps` from `from` to `to` is.
+fn between(from: i32, to: i32, step: i32, steps: i32) -> i32 {
+   let way = (i64::from(to) - i64::from(from)) * i64::from(step) / i64::from(steps);
+   i32::try_from(i64::from(from) + way).unwrap_or(to)
 }
 
 /// Turns the wheel over a position. `dy` above zero scrolls toward what is
 /// above, and 120 is one notch.
 pub fn scroll(x: i32, y: i32, dx: i32, dy: i32) -> Result<(), String> {
+   let _turn = turn();
    let target = Target::find()?;
    target.mouse(WM_MOUSEMOVE, 0, x, y)?;
    settle();
@@ -252,6 +304,7 @@ pub fn scroll(x: i32, y: i32, dx: i32, dy: i32) -> Result<(), String> {
 
 /// Types text into whatever has Discord's focus.
 pub fn type_text(text: &str) -> Result<(), String> {
+   let _turn = turn();
    let target = Target::find()?;
    for unit in text.encode_utf16() {
       target.post(WM_CHAR, usize::from(unit), 1)?;
@@ -303,6 +356,7 @@ pub fn key(name: &str) -> Option<(u8, u8)> {
 
 /// Presses and lets go of the virtual key `code` with `mods` held.
 pub fn press(code: u8, mods: u8) -> Result<(), String> {
+   let _turn = turn();
    let target = Target::find()?;
    // SAFETY: a lookup in the current layout.
    let scan = unsafe { MapVirtualKeyW(u32::from(code), 0) } & 0xFF;
@@ -322,7 +376,7 @@ pub fn press(code: u8, mods: u8) -> Result<(), String> {
    let bits = 1 | isize::try_from(scan).unwrap_or(0) << 16 | extended | context;
    target.holding(mods, || {
       target.post(down, usize::from(code), bits)?;
-      target.post(up, usize::from(code), bits | 0xC000_0000)
+      target.release(up, usize::from(code), bits | 0xC000_0000)
    })
 }
 
@@ -353,6 +407,13 @@ mod tests {
       assert_eq!(key("f25"), None);
       assert_eq!(key("nothing"), None);
       assert_eq!(key(""), None);
+   }
+
+   #[test]
+   fn drags_between_far_positions() {
+      assert_eq!(between(10, 30, 1, 20), 11);
+      assert_eq!(between(30, 10, 20, 20), 10);
+      assert_eq!(between(i32::MIN, i32::MAX, 20, 20), i32::MAX);
    }
 
    #[test]

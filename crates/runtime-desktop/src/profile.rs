@@ -1004,37 +1004,28 @@ fn gather(user: u64) -> Additions {
       drop(presses);
       return additions;
    }
-   for tab in answers(TABS, &payload)
+   for mut tab in answers(TABS, &payload)
       .iter()
       .filter_map(|answer| parse_list::<Tab>(answer))
       .flatten()
       .take(MAX_ITEMS)
    {
       let label = plain(&tab.title);
-      if let Some(mut items) = tab.items {
+      if let Some(mut items) = tab.items.take() {
          items.truncate(MAX_TAB_ITEMS);
-         additions.tab.get_or_insert_with(|| {
-            Arc::new(ListTab {
-               title: label,
-               empty: plain(&tab.empty),
-               items,
-            })
-         });
-         continue;
+         if tabs_hooked() {
+            additions.tab.get_or_insert_with(|| {
+               Arc::new(ListTab {
+                  title: label,
+                  empty: plain(&tab.empty),
+                  items,
+               })
+            });
+            continue;
+         }
+         tab.lines = item_lines(&items, &tab.empty);
       }
-      let action = presses.add(Press::Tab {
-         title: if label.is_empty() {
-            tab.id
-         } else {
-            label.clone()
-         },
-         lines: tab
-            .lines
-            .iter()
-            .take(MAX_LINES)
-            .map(|text| clip(text).to_owned())
-            .collect(),
-      });
+      let action = presses.add(line_tab(tab, &label));
       additions.buttons.push(Button {
          label,
          action,
@@ -1043,6 +1034,42 @@ fn gather(user: u64) -> Additions {
    }
    drop(presses);
    additions
+}
+
+/// The press that opens `tab`'s lines in a window titled `label`.
+fn line_tab(tab: Tab, label: &str) -> Press {
+   Press::Tab {
+      title: if label.is_empty() {
+         tab.id
+      } else {
+         label.to_owned()
+      },
+      lines: tab
+         .lines
+         .iter()
+         .take(MAX_LINES)
+         .map(|text| clip(text).to_owned())
+         .collect(),
+   }
+}
+
+/// Whether Discord's own tab bar takes a plugin's tab of rows.
+#[cfg(all(windows, x86_desktop))]
+fn tabs_hooked() -> bool {
+   crate::profile_tabs::hooked()
+}
+
+#[cfg(not(all(windows, x86_desktop)))]
+const fn tabs_hooked() -> bool {
+   false
+}
+
+/// A tab's rows as lines of text, for a window of their own.
+fn item_lines(items: &[TabItem], empty: &str) -> Vec<String> {
+   if items.is_empty() {
+      return vec![plain(empty)];
+   }
+   items.iter().map(|item| plain(&item.title)).collect()
 }
 
 /// The thread plugins answer on, started the first time it is needed.

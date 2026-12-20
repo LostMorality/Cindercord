@@ -21,14 +21,19 @@ pub fn cut((width, height, rgba): &Picture, [x, y, w, h]: [i32; 4]) -> Option<Pi
    Some((right - left, bottom - top, out))
 }
 
-/// A picture at `scale`, each pixel the mean of those it covers.
+/// A picture at `scale`, each pixel the mean of those it covers. `None` for
+/// one without all its pixels.
 #[expect(
    clippy::cast_possible_truncation,
    clippy::cast_sign_loss,
    clippy::cast_precision_loss,
    reason = "a window's sides stay far inside what f32 counts exactly"
 )]
-pub fn shrink((width, height, rgba): &Picture, scale: f32) -> Picture {
+pub fn shrink((width, height, rgba): &Picture, scale: f32) -> Option<Picture> {
+   let pixels = *width as usize * *height as usize;
+   if pixels == 0 || rgba.len() / 4 < pixels {
+      return None;
+   }
    let sized = |side: u32| ((side as f32 * scale).round() as u32).max(1);
    let (w, h) = (sized(*width), sized(*height));
    let span = |at: u32, to: u32, from: u32| {
@@ -53,7 +58,7 @@ pub fn shrink((width, height, rgba): &Picture, scale: f32) -> Picture {
          out.extend(sum.map(|total| (total / count) as u8));
       }
    }
-   (w, h, out)
+   Some((w, h, out))
 }
 
 #[cfg(test)]
@@ -73,6 +78,11 @@ mod tests {
          100, 50, 10, 255,
       ]];
       let picture = (2, 2, pixels.as_flattened().to_vec());
-      assert_eq!(shrink(&picture, 0.5), (1, 1, vec![50, 25, 5, 255]));
+      assert_eq!(
+         shrink(&picture, 0.5),
+         Some((1, 1, vec![50, 25, 5, 255]))
+      );
+      assert_eq!(shrink(&(0, 0, Vec::new()), 0.5), None);
+      assert_eq!(shrink(&(2, 2, vec![0; 15]), 0.5), None);
    }
 }

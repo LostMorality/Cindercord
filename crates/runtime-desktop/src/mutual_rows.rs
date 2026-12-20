@@ -15,6 +15,7 @@ use std::{
       OnceLock,
       PoisonError,
       atomic::{
+         AtomicBool,
          AtomicIsize,
          Ordering,
       },
@@ -63,7 +64,11 @@ static CURSOR: AtomicIsize = AtomicIsize::new(0);
 static GUILD: AtomicIsize = AtomicIsize::new(0);
 /// Each user and server's line.
 static LINES: LazyLock<Mutex<HashMap<(u64, u64), Entry>>> = LazyLock::new(Mutex::default);
-static WORKER: LazyLock<Option<mpsc::Sender<(u64, u64)>>> = LazyLock::new(worker);
+static WORKER: OnceLock<mpsc::Sender<(u64, u64)>> = OnceLock::new();
+/// Held while the worker starts, so only one does.
+static STARTING: Mutex<()> = Mutex::new(());
+/// Whether a worker that would not start was logged.
+static WARNED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
    /// The server whose row is being built on this thread, 0 outside one.
@@ -104,6 +109,7 @@ struct More {
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    if gpui::layout().is_none() {
+      log::warn!("mutual server rows: this build's element layout is not known");
       return;
    }
    let found = match crate::located::get("profile_tabs::server_row", || {
@@ -226,9 +232,7 @@ fn known(user: u64, guild: u64) -> Option<Arc<Line>> {
    }
    let entry = lines.entry((user, guild)).or_default();
    if entry.asked.is_none_or(|at| at.elapsed() > KEPT)
-      && WORKER
-         .as_ref()
-         .is_some_and(|tx| tx.send((user, guild)).is_ok())
+      && worker().is_some_and(|tx| tx.send((user, guild)).is_ok())
    {
       entry.asked = Some(Instant::now());
    }
@@ -237,51 +241,89 @@ fn known(user: u64, guild: u64) -> Option<Arc<Line>> {
    line
 }
 
-fn worker() -> Option<mpsc::Sender<(u64, u64)>> {
-   let (tx, rx) = mpsc::channel::<(u64, u64)>();
-   std::thread::Builder::new()
+/// The thread plugins answer on, started the first time it is needed.
+fn worker() -> Option<&'static mpsc::Sender<(u64, u64)>> {
+   if let Some(tx) = WORKER.get() {
+      return Some(tx);
+   }
+   let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(tx) = WORKER.get() {
+      return Some(tx);
+   }
+   let (tx, rx) = mpsc::channel();
+   match std::thread::Builder::new()
       .name("sunbird-mutual-servers".to_owned())
-      .spawn(move || {
-         while let Ok((user, guild)) = rx.recv() {
-            let line = std::panic::catch_unwind(|| ask(user, guild))
-               .ok()
-               .flatten()
-               .map(Arc::new);
-            let changed = LINES
-               .lock()
-               .unwrap_or_else(PoisonError::into_inner)
-               .get_mut(&(user, guild))
-               .is_some_and(|entry| {
-                  let changed = entry.line != line;
-                  entry.line = line;
-                  changed
-               });
-            if changed {
-               crate::profile::invalidate();
-            }
+      .spawn(move || answer_requests(&rx))
+   {
+      Ok(_) => Some(WORKER.get_or_init(|| tx)),
+      Err(err) => {
+         if !WARNED.swap(true, Ordering::Relaxed) {
+            log::warn!("mutual server rows: no thread to ask plugins on: {err}");
          }
-      })
-      .map_err(|err| log::warn!("mutual server rows: {err}"))
-      .ok()?;
-   Some(tx)
+         None
+      },
+   }
+}
+
+/// Keeps what the plugins say. A line stays up when they answer nothing that
+/// can be read.
+fn answer_requests(rx: &mpsc::Receiver<(u64, u64)>) {
+   while let Ok((user, guild)) = rx.recv() {
+      let line = match std::panic::catch_unwind(|| ask(user, guild)) {
+         Ok(Ok(line)) => line.map(Arc::new),
+         Ok(Err(err)) => {
+            log::warn!("mutual server rows: a plugin's answer does not fit: {err}");
+            continue;
+         },
+         Err(_) => {
+            log::warn!("mutual server rows: asking the plugins panicked");
+            continue;
+         },
+      };
+      let changed = LINES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .get_mut(&(user, guild))
+         .is_some_and(|entry| {
+            let changed = entry.line != line;
+            entry.line = line;
+            changed
+         });
+      if changed {
+         crate::profile::invalidate();
+      }
+   }
 }
 
 /// The first plugin's line for `user` in `guild`. Blocks on the plugins.
-fn ask(user: u64, guild: u64) -> Option<Line> {
+fn ask(user: u64, guild: u64) -> serde_json::Result<Option<Line>> {
    let payload =
       serde_json::json!({ "user": user.to_string(), "guild": guild.to_string() }).to_string();
-   crate::profile::answers(KIND, &payload)
-      .iter()
-      .find_map(|answer| parse(answer))
+   first(&crate::profile::answers(KIND, &payload))
 }
 
-fn parse(answer: &str) -> Option<Line> {
-   let mut line = serde_json::from_str::<Vec<Line>>(answer)
-      .ok()?
-      .into_iter()
-      .next()?;
-   line.roles.truncate(MAX_ROLES);
-   Some(line)
+/// The first line in `answers`, or why the last could not be read when none
+/// could.
+fn first(answers: &[String]) -> serde_json::Result<Option<Line>> {
+   let (mut read, mut unread) = (false, None);
+   for answer in answers {
+      match parse(answer) {
+         Ok(Some(line)) => return Ok(Some(line)),
+         Ok(None) => read = true,
+         Err(err) => unread = Some(err),
+      }
+   }
+   unread.filter(|_| !read).map_or(Ok(None), Err)
+}
+
+fn parse(answer: &str) -> serde_json::Result<Option<Line>> {
+   let lines = serde_json::from_str::<Option<Vec<Line>>>(answer)?;
+   Ok(lines
+      .and_then(|lines| lines.into_iter().next())
+      .map(|mut line| {
+         line.roles.truncate(MAX_ROLES);
+         line
+      }))
 }
 
 fn draw(user: u64, guild: u64, line: &Line) -> Option<RawDiv> {
@@ -324,6 +366,7 @@ mod tests {
          r#"[{"text":"Joined Apr 1, 2023","roles":[{"name":"Mod","color":255},{"name":"x"}],
             "more":{"text":"+3","tooltip":"a, b, and c"}}]"#,
       )
+      .unwrap()
       .unwrap();
       assert_eq!(line.text, "Joined Apr 1, 2023");
       assert_eq!(
@@ -331,6 +374,21 @@ mod tests {
          (Some(255), None)
       );
       assert_eq!(line.more.unwrap().tooltip.as_deref(), Some("a, b, and c"));
-      assert!(parse("[]").is_none() && parse("null").is_none());
+   }
+
+   #[test]
+   fn only_a_readable_answer_clears_a_line() {
+      let first = |answers: &[&str]| {
+         let answers: Vec<_> = answers.iter().map(ToString::to_string).collect();
+         super::first(&answers).map(|line| line.map(|line| line.text))
+      };
+      assert!(first(&[]).unwrap().is_none());
+      assert!(first(&["[]", "null"]).unwrap().is_none());
+      assert!(first(&["[]", "{"]).unwrap().is_none());
+      assert!(first(&["{"]).is_err());
+      assert_eq!(
+         first(&["{", r#"[{"text":"a"}]"#]).unwrap().as_deref(),
+         Some("a")
+      );
    }
 }

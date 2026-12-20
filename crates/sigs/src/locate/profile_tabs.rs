@@ -109,11 +109,12 @@ pub fn bar(ix: &Index<'_>) -> Found<TabBar> {
       .map(|func| func.start)
       .collect::<Vec<_>>();
    let calls = render.calls_at();
-   let listed = calls
-      .iter()
-      .find(|&&(_, callee)| callee == collect)
-      .ok_or("the profile lists no tabs")?
-      .0;
+   let listed = one(
+      "profile tab listing",
+      calls
+         .iter()
+         .filter_map(|&(site, callee)| (callee == collect).then_some(site)),
+   )?;
    let push = one(
       "profile tab bar push",
       calls

@@ -9,9 +9,12 @@
 
 use std::{
    cell::Cell,
+   collections::VecDeque,
    ffi::c_void,
    sync::{
+      Mutex,
       OnceLock,
+      PoisonError,
       atomic::{
          AtomicIsize,
          Ordering,
@@ -77,10 +80,51 @@ thread_local! {
    static ADDED: Cell<bool> = const { Cell::new(false) };
 }
 
+/// The users and item ids listeners name by their place plus one, so a press
+/// is always on the row that was shown. Rows draw every frame, and a pair
+/// already here keeps its place. Places are never given out twice, so a
+/// listener from before the oldest were dropped finds nothing.
+static ITEMS: Mutex<Items> = Mutex::new(Items {
+   first: 0,
+   pairs: VecDeque::new(),
+});
+
+struct Items {
+   /// The place of the first pair.
+   first: usize,
+   pairs: VecDeque<(u64, String)>,
+}
+
+impl Items {
+   /// The most kept, several full tabs.
+   const MOST: usize = 512;
+
+   fn place(&mut self, user: u64, id: &str) -> usize {
+      if let Some(at) = self
+         .pairs
+         .iter()
+         .position(|pair| pair.0 == user && pair.1 == id)
+      {
+         return self.first + at;
+      }
+      if self.pairs.len() >= Self::MOST {
+         self.pairs.pop_front();
+         self.first += 1;
+      }
+      self.pairs.push_back((user, id.to_owned()));
+      self.first + self.pairs.len() - 1
+   }
+
+   fn at(&self, place: usize) -> Option<&(u64, String)> {
+      self.pairs.get(place.checked_sub(self.first)?)
+   }
+}
+
 static ITEM_VTBL: RcFnVtbl = RcFnVtbl::zst(item_press as *const c_void);
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    if !crate::modal::can_listen() || gpui::layout().is_none() {
+      log::warn!("profile tabs: this build's element layout or mouse listeners are not known");
       return;
    }
    let found = match crate::located::get("profile_tabs::tabs", || {
@@ -143,6 +187,11 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       Err(err) => log::warn!("profile tab bar: {err}"),
    }
    log::info!("profile tabs: hooked {found:x?}");
+}
+
+/// Whether Discord's bar takes the plugin's tab.
+pub fn hooked() -> bool {
+   COLLECT.get().is_some()
 }
 
 /// Without these the plugin's tab still opens, but may end up past the
@@ -329,6 +378,10 @@ fn row(user: u64, index: usize, item: &TabItem, colors: &Colors) -> Option<RawDi
       }
       s.float(s.at.flex_shrink, 0.0);
    });
+   let place = ITEMS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .place(user, &item.id);
    gpui::pointing(&mut line);
    gpui::hover_background(
       &mut line,
@@ -337,7 +390,7 @@ fn row(user: u64, index: usize, item: &TabItem, colors: &Colors) -> Option<RawDi
    );
    crate::modal::listen_mouse_down(
       &mut line,
-      std::ptr::without_provenance_mut::<u8>(index + 1),
+      std::ptr::without_provenance_mut::<u8>(place + 1),
       &ITEM_VTBL,
    );
    if let Some(mut icon) = icon(item) {
@@ -367,7 +420,8 @@ fn icon(item: &TabItem) -> Option<RawAnyElement> {
    )
 }
 
-/// Tells the plugins an item was pressed. `data` is its place plus one.
+/// Tells the plugins an item was pressed. `data` is its place in [`ITEMS`]
+/// plus one.
 ///
 /// # Safety
 /// Called by GPUI with the Rust ABI of a mouse-down listener.
@@ -388,14 +442,15 @@ unsafe fn item_press(
       }
       // SAFETY: GPUI hands mouse listeners the live `&mut App`.
       unsafe { crate::modal::stop_propagation(app) };
-      let user = crate::profile::on_screen();
-      if let Some(tab) = crate::profile::list_tab(user)
-         && let Some(item) = data
-            .addr()
-            .checked_sub(1)
-            .and_then(|index| tab.items.get(index))
-      {
-         crate::profile::emit_pressed("tab-item", &item.id, user);
+      let pressed = data.addr().checked_sub(1).and_then(|place| {
+         ITEMS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .at(place)
+            .cloned()
+      });
+      if let Some((user, id)) = pressed {
+         crate::profile::emit_pressed("tab-item", &id, user);
       }
    });
 }
@@ -403,6 +458,24 @@ unsafe fn item_press(
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn a_place_stays_with_its_item() {
+      let mut items = Items {
+         first: 0,
+         pairs: VecDeque::new(),
+      };
+      let first = items.place(1, "a");
+      let second = items.place(2, "a");
+      assert_ne!(first, second);
+      assert_eq!(items.place(1, "a"), first);
+      assert_eq!(items.at(second), Some(&(2, "a".to_owned())));
+      for id in 0..Items::MOST {
+         items.place(3, &id.to_string());
+      }
+      assert_eq!(items.at(first), None);
+      assert_ne!(items.place(1, "a"), first);
+   }
 
    #[test]
    fn a_new_profile_opens_discords_first_tab() {

@@ -181,7 +181,8 @@ pub fn change(change: Change) -> Result<Reply, String> {
    let _behind = crate::quiet::Behind::window(phoenix_ui_desktop::input::window());
    // SAFETY: changes to this process's own window, and the front window's
    // handle is only handed back.
-   unsafe {
+   let placed = unsafe {
+      let mut placed = true;
       let front = GetForegroundWindow();
       if let Some(show) = change.show {
          ShowWindow(hwnd, match show {
@@ -195,14 +196,20 @@ pub fn change(change: Change) -> Result<Reply, String> {
             ShowWindow(hwnd, SHOW_BEHIND);
          }
          let flags = NO_MOVE | NO_ORDER | NO_ACTIVATE;
-         SetWindowPos(hwnd, 0, 0, 0, width, height, flags);
+         placed = SetWindowPos(hwnd, 0, 0, 0, width, height, flags) != 0;
       }
       if front != 0 && front != hwnd && GetForegroundWindow() == hwnd {
          SetForegroundWindow(front);
       }
       if change.back {
-         SetWindowPos(hwnd, BOTTOM, 0, 0, 0, 0, NO_SIZE | NO_MOVE | NO_ACTIVATE);
+         let flags = NO_SIZE | NO_MOVE | NO_ACTIVATE;
+         placed &= SetWindowPos(hwnd, BOTTOM, 0, 0, 0, 0, flags) != 0;
       }
+      placed
+   };
+   if placed {
+      Ok(state())
+   } else {
+      Err("Windows would not place the window like that".to_owned())
    }
-   Ok(state())
 }

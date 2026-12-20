@@ -441,7 +441,8 @@ float4 ps_main(Pixel pixel) : SV_Target {
       Ok(found)
    }
 
-   static INSTALLED: OnceLock<Result<(), String>> = OnceLock::new();
+   /// Set once the clears are hooked; a failure is tried again.
+   static INSTALLED: OnceLock<()> = OnceLock::new();
    static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
    /// Compiled `(vertex, pixel)` shader bytecode.
    type Shaders = (Vec<u8>, Vec<u8>);
@@ -606,6 +607,9 @@ float4 ps_main(Pixel pixel) : SV_Target {
    /// holds a whole earlier frame, asking for frames until one comes or
    /// `timeout` passes.
    pub fn grab(timeout: std::time::Duration) -> Result<Grab, String> {
+      // One frame is handed over at a time.
+      static TURN: Mutex<()> = Mutex::new(());
+      let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
       // Without a wallpaper nothing has hooked the clears yet.
       install()?;
       crate::frames::set_grab_frames(true);
@@ -1052,7 +1056,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
    /// this runs as each outermost renderer draw starts and ends, on the
    /// drawing thread, and hooks every new entry it sees.
    pub fn adopt(renderer: usize) {
-      if !matches!(INSTALLED.get(), Some(Ok(()))) || renderer == 0 {
+      if INSTALLED.get().is_none() || renderer == 0 {
          return;
       }
       let mut at = CONTEXT_AT.load(Ordering::Relaxed);
@@ -1126,7 +1130,13 @@ float4 ps_main(Pixel pixel) : SV_Target {
 
    /// Hooks the clears the wallpaper is painted after, once.
    pub fn install() -> Result<(), String> {
-      INSTALLED.get_or_init(install_once).clone()
+      static INSTALLING: Mutex<()> = Mutex::new(());
+      let _installing = INSTALLING.lock().unwrap_or_else(PoisonError::into_inner);
+      if INSTALLED.get().is_none() {
+         install_once()?;
+         let _ = INSTALLED.set(());
+      }
+      Ok(())
    }
 
    /// Compiles the shader pair with the system's `d3dcompiler_47.dll`.
