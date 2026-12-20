@@ -555,7 +555,7 @@ impl Discord {
                Table::GuildSettings,
                cache::key(*id),
                &cache::GuildSettings {
-                  guild_id:          id.to_string(),
+                  guild_id:          Some(id.to_string()),
                   muted:             server.muted,
                   mute_config:       None,
                   channel_overrides: overrides,

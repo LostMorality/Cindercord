@@ -39,7 +39,10 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::{
    channel::PublishedColumn,
-   rail::Folders,
+   rail::{
+      FolderArea,
+      Folders,
+   },
 };
 
 use crate::gpui::{
@@ -75,6 +78,16 @@ type TransitionFn = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, us
 /// sizes an open folder's server area.
 type AreaFn = unsafe extern "C" fn(*mut u8, usize, usize, *const f32, *const f32) -> *mut u8;
 
+/// The same operation with all three parameters borrowed in a closure.
+#[repr(C)]
+struct Captures {
+   sliding:  *const u8,
+   height:   *const f32,
+   progress: *const f32,
+}
+
+type ClosureFn = unsafe extern "C" fn(*mut u8, usize, *const Captures) -> *mut u8;
+
 /// A tile's servers' capacity for a lone server, and for no tile at all.
 const LONE: u64 = u64::MAX;
 const NO_TILE: u64 = u64::MAX - 1;
@@ -101,6 +114,7 @@ static BOXED: OnceLock<BoxFn> = OnceLock::new();
 static COLUMN: OnceLock<ColumnFn> = OnceLock::new();
 static TRANSITION: OnceLock<TransitionFn> = OnceLock::new();
 static AREA: OnceLock<AreaFn> = OnceLock::new();
+static CLOSURE: OnceLock<ClosureFn> = OnceLock::new();
 /// Whether the published column and every call adding the rail back to it are
 /// hooked, so the sidebar may publish its width past the column.
 static SPANS: AtomicBool = AtomicBool::new(false);
@@ -247,13 +261,60 @@ fn hook_area(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
-   // SAFETY: runs from `prepare` before Discord's threads; the detour takes
-   // the wrapper's five arguments and calls it through `AREA`.
-   if let Some(original) =
-      unsafe { hook_drawer::<AreaFn>(image, site, area as *const () as usize, "folder area") }
-   {
-      let _ = AREA.set(original);
+   match site {
+      FolderArea::Wrapper(site) => {
+         // SAFETY: during startup, the wrapper receives the five arguments of `area`.
+         if let Some(original) =
+            unsafe { hook_drawer::<AreaFn>(image, site, area as *const () as usize, "folder area") }
+         {
+            let _ = AREA.set(original);
+         }
+      },
+      FolderArea::Closure(site) => {
+         // SAFETY: during startup, the closure takes a Div and the three references
+         // the locator checked. The hook handles the return slot on both ISAs.
+         if let Some(original) = unsafe {
+            hook_drawer::<ClosureFn>(image, site, closure as *const () as usize, "folder area")
+         } {
+            let _ = CLOSURE.set(original);
+         }
+      },
    }
+}
+
+unsafe extern "C" fn closure(out: *mut u8, div: usize, args: *const Captures) -> *mut u8 {
+   if crate::rail_row::drawing() {
+      // SAFETY: the original reads its three live references during this call,
+      // and the `Div` it returned is turned before anyone else has it.
+      return unsafe {
+         let at_rest = Captures {
+            sliding: &0,
+            ..args.read()
+         };
+         let returned = CLOSURE.wait()(out, div, &raw const at_rest);
+         if !returned.is_null() {
+            crate::rail_row::turn_area(returned);
+         }
+         returned
+      };
+   }
+   let collapsed = Captures {
+      sliding:  &1,
+      height:   &0.0,
+      progress: &0.0,
+   };
+   let args = if collapse_area() {
+      &raw const collapsed
+   } else {
+      args
+   };
+   // SAFETY: forwards the original arguments or three live references read during
+   // this call.
+   unsafe { CLOSURE.wait()(out, div, args) }
+}
+
+fn collapse_area() -> bool {
+   HIDING.get() && !IN_COLUMN.get()
 }
 
 /// Sizes the server area of a rail folder whose servers are hidden as a
@@ -285,7 +346,7 @@ unsafe extern "C" fn area(
 
 fn area_progress(sliding: usize, progress: *const f32) -> (usize, *const f32) {
    static NONE: f32 = 0.0;
-   if HIDING.get() && !IN_COLUMN.get() {
+   if collapse_area() {
       (1, &raw const NONE)
    } else {
       (sliding, progress)

@@ -526,7 +526,7 @@ type ActionRowFn = unsafe extern "C" fn(
    *mut RawButton,
 ) -> *mut RawDiv;
 /// Discord's `alloc_or_oom(align: usize, size: usize) -> *mut u8`.
-type AllocOrOomFn = unsafe extern "C" fn(usize, usize) -> *mut u8;
+pub type AllocOrOomFn = unsafe extern "C" fn(usize, usize) -> *mut u8;
 #[cfg(x86_desktop)]
 type StyleDefaultFn = unsafe extern "C" fn(*mut u8) -> *mut u8;
 
@@ -1379,7 +1379,7 @@ fn chain(f: DivMutFn, mut div: RawDiv) -> RawDiv {
 /// are located.
 pub fn host_alloc(size: usize, align: usize) -> Option<*mut u8> {
    // SAFETY: Discord's own `alloc_or_oom`, which aborts rather than return null.
-   SYMBOLS.get().map(|sym| unsafe { (sym.alloc_or_oom)(align, size) })
+   allocator().map(|alloc| unsafe { alloc(align, size) })
 }
 
 /// The `GpuiLayout` decoded from this `Discord.exe`.
@@ -1388,8 +1388,12 @@ pub fn layout() -> Option<&'static GpuiLayout> {
 }
 
 /// Discord's `alloc_or_oom`, once the builders are located.
+pub fn allocator() -> Option<AllocOrOomFn> {
+   SYMBOLS.get().map(|sym| sym.alloc_or_oom)
+}
+
 pub fn alloc_or_oom_addr() -> Option<usize> {
-   SYMBOLS.get().map(|sym| sym.alloc_or_oom as usize)
+   allocator().map(|alloc| alloc as usize)
 }
 
 /// A `Div`'s `StyleRefinement`, written through the decoded field offsets.

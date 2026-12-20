@@ -78,6 +78,8 @@ struct Patch {
 #[derive(Deserialize)]
 struct Health {
    patches:     Vec<Patch>,
+   /// The workspace overlay hook actually ran, as reported by desktop loaders.
+   window_seen: Option<bool>,
    /// Slots where Discord actually rendered a plugin button (absent on older
    /// loaders and mobile clients).
    #[serde(default)]
@@ -104,13 +106,14 @@ pub const CHANNEL_SLOTS: [(MountSlot, &str); 2] = [
 ///
 /// When `/health` cannot be read or parsed.
 pub fn drawn_slots(shell: &str, token: &str) -> Result<Option<Vec<MountSlot>>, Error> {
-   let health = ask(shell, token, "GET", "/health", &[])?;
-   let health = serde_json::from_str::<Health>(&health).map_err(|_| {
-      Error::Shape {
-         path: "/health".to_owned(),
-      }
-   })?;
-   Ok(health.drawn_slots)
+   Ok(health(shell, token)?.drawn_slots)
+}
+
+fn health(shell: &str, token: &str) -> Result<Health, Error> {
+   let reply = ask(shell, token, "GET", "/health", &[])?;
+   serde_json::from_str(&reply).map_err(|_| Error::Shape {
+      path: "/health".to_owned(),
+   })
 }
 
 #[derive(Deserialize)]
@@ -174,8 +177,7 @@ pub fn probe(shell: &str, token: &str) -> Result<Report, Error> {
       }
    };
 
-   let health = ask(shell, token, "GET", "/health", &[])?;
-   let health = serde_json::from_str::<Health>(&health).map_err(|_| shape("/health"))?;
+   let health = health(shell, token)?;
    report
       .notes
       .push(format!("{} hooks recorded", health.patches.len()));
@@ -349,11 +351,11 @@ pub fn check_canary(
    ask(shell, token, "PUT", "/plugins/canary", wasm)?;
 
    let result = ask(shell, token, "POST", "/plugins/canary/enable", &[]).and_then(|_| read());
-   let drawn = drawn_slots(shell, token);
+   let frame = health(shell, token);
 
    ask(shell, token, "DELETE", "/plugins/canary", &[])?;
    let log = result?;
-   let drawn = drawn?;
+   let frame = frame?;
    let mut report = Report::default();
 
    let Some((start, run)) = log
@@ -405,7 +407,14 @@ pub fn check_canary(
       ));
    }
 
-   if let Some(drawn) = drawn {
+   // A hook on the call popout alone also reports a successful install.
+   // Check after the canary has given the workspace time to render.
+   if frame.window_seen == Some(false) {
+      report
+         .failures
+         .push("the workspace overlay hook never ran".to_owned());
+   }
+   if let Some(drawn) = frame.drawn_slots {
       let in_channel = said.iter().any(|line| line.starts_with("drew message-"));
       for (slot, name) in ALWAYS_SLOTS.into_iter().chain(CHANNEL_SLOTS) {
          if drawn.contains(&slot) {

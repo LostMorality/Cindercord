@@ -427,7 +427,9 @@ mod windows {
    /// renaming it, so a folder that can't be marked restored is never copied
    /// and a plugin removed later can't come back from it.
    pub fn restore_set_aside(home: &Path) {
-      let Some(data) = home.parent() else { return };
+      let (Some(data), Some(folder)) = (home.parent(), home.file_name()) else {
+         return;
+      };
       let (Some(parent), Some(name)) = (data.parent(), data.file_name()) else {
          return;
       };
@@ -445,13 +447,15 @@ mod windows {
                .strip_prefix(prefix)?
                .parse()
                .ok()?;
-            Some((n, entry.path().join("sunbird")))
+            Some((n, entry.path().join(folder)))
          })
          .filter(|(_, old)| old.is_dir())
          .collect();
       set_aside.sort_unstable_by_key(|(n, _)| Reverse(*n));
+      let mut restored = folder.to_os_string();
+      restored.push(".restored");
       for (_, old) in set_aside {
-         let marked = old.with_file_name("sunbird.restored");
+         let marked = old.with_file_name(&restored);
          if let Err(err) = fs::rename(&old, &marked) {
             log::warn!("couldn't mark {} restored: {err}", old.display());
             continue;

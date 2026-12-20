@@ -1193,6 +1193,24 @@ declare namespace Phoenix {
     active: boolean;
   }
 
+  /// One `@param` setting of a theme file, as its gear in the Themes tab shows it.
+  interface ThemeParam {
+    name: string;
+    /// The name again when the tag gives none.
+    label: string;
+    kind: "number" | "color" | "switch" | "select";
+    /// A number, a color as `#rrggbb` or a switch as a boolean. A select has none: its first
+    /// option is the default.
+    default?: number | string | boolean;
+    /// A number's range, when its tag gives one.
+    min?: number;
+    max?: number;
+    /// A select's options.
+    options?: string[];
+    /// What is picked, or the default.
+    value: number | string | boolean;
+  }
+
   /// A theme sets `--bg-primary`, `--bg-secondary`, `--bg-tertiary`, `--bg-elevated`,
   /// `--accent-color`, `--text-normal`, `--text-muted`, `--ui-border-color`, and `--radius-scale`
   /// in a `.theme.css` or `.theme.json` file. Phones also take Vendetta and Bunny themes and
@@ -1215,6 +1233,15 @@ declare namespace Phoenix {
     clear(): void;
     /// Opens the themes folder in the file manager. Throws on phones, which have none.
     openThemesDir(): void;
+    /// The `@param` settings of a theme from `list()`, read from its file now. Throws when the
+    /// file can't be read. Desktop only.
+    params?(id: string): ThemeParam[];
+    /// Picks `value` for the `@param` `name` of a theme from `list()`, as its gear in the Themes
+    /// tab does: `themes.json` keeps it, and it shows at once when that theme is the saved one
+    /// showing. A number is kept in its range. Throws when the theme has no such `@param` or it
+    /// doesn't take `value`. Every call writes `themes.json`, so pace a dragged slider. Desktop
+    /// only.
+    setParam?(id: string, name: string, value: number | string | boolean): void;
   }
 
   /// What `plugins/<name>/manifest.ts` exports as default. `web/tools/bundle-plugins.ts` writes it

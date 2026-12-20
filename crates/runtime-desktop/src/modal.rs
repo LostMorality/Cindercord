@@ -82,6 +82,7 @@ use phoenix_sigs::{
          Dismiss,
          ListenerPush,
          ModalLayout,
+         OverlayHook,
       },
       scale_fade::ScaleFadeLayout,
       settings,
@@ -3320,23 +3321,22 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
       return;
    }
    OVERLAY_ARGS.store(args, Ordering::Release);
-   if let Some(scope) = found.overlay_scope {
+   if let OverlayHook::Scoped(scope) = found.overlay_hook {
       let _ = OVERLAY_SCOPE.set(scope);
    }
-   // SAFETY: runs from `prepare` before Discord threads execute;
-   // `overlay_render_detour` forwards every argument of
-   // `Workspace::render_overlays`'s sret ABI returning `Vec<AnyElement>` (via
-   // `sret_callee`/`sret_caller` on arm64).
-   let Some(orig) = (unsafe {
-      crate::hook_sret::<OverlayRenderFn>(
-         image,
-         found.overlay_render,
-         overlay_render_detour as *const () as usize,
-         "desktop modal: overlay render hook failed",
-      )
-   }) else {
-      return;
+   let detour = overlay_render_detour as *const () as usize;
+   let what = "desktop modal: overlay render hook failed";
+   // SAFETY: before Discord starts, the detour forwards the located render's
+   // arguments including its return slot. Only x86 redirects a single call.
+   let original: Option<OverlayRenderFn> = unsafe {
+      match found.overlay_hook {
+         OverlayHook::Call(site) => crate::hook_call(image, site, detour, what),
+         OverlayHook::Entry | OverlayHook::Scoped(_) => {
+            crate::hook_sret(image, found.overlay_render, detour, what)
+         },
+      }
    };
+   let Some(orig) = original else { return };
    let _ = ORIG_OVERLAY_RENDER.set(orig);
    install_settings_layer(image, ix);
    install_profile_layer(image, ix);

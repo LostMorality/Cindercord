@@ -2384,7 +2384,7 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| {
          let transition = rail::folder_transition(ix)?;
          let area = rail::folder_area(ix)?;
-         Ok(format!("transition {transition:#x}, area {area:#x}"))
+         Ok(format!("transition {transition:#x}, area {area:x?}"))
       },
    },
    #[cfg(desktop_locators)]
@@ -3303,7 +3303,9 @@ fn flag_branch(ix: &Index<'_>, steps: &[Step]) -> Option<(isize, Step, bool)> {
    };
    test(steps).or_else(|| {
       match steps {
-         [first, later @ ..] if first.writes & (1 << ret) == 0 => test(later),
+         // A nullable lookup can also test a byte, but only after branching on
+         // the returned pointer. Skip only a register assignment, never that test.
+         [first, later @ ..] if first.writes != 0 && first.writes & (1 << ret) == 0 => test(later),
          _ => None,
       }
    })
@@ -4217,8 +4219,19 @@ pub fn entry_moved(image: &Image<'_>, func: usize) -> Found<usize> {
 /// Detours forward this many, as builds add arguments silently.
 #[must_use]
 pub fn stack_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+   stack_arity_where(ix, func, |_| true)
+}
+
+fn stack_arity_where(
+   ix: &Index<'_>,
+   func: &Func<'_>,
+   mut include: impl FnMut(&crate::index::Step) -> bool,
+) -> Option<usize> {
    let mut highest = None::<usize>;
    crate::index::flow::walk(ix.isa, &framed_steps(func), |_, step, vals| {
+      if !include(step) {
+         return;
+      }
       let (base, first, last) = match step.op {
          Op::Load { base, offset, .. } | Op::VecLoad { base, offset, .. } => (base, offset, offset),
          Op::LoadPair { base, offset, size, .. } | Op::VecLoadPair { base, offset, size, .. } => {
@@ -4424,6 +4437,7 @@ mod tests {
    use super::{
       Frame,
       build_date,
+      flag_branch,
       passes_on,
    };
    use crate::index::test_image::{
@@ -4450,6 +4464,19 @@ mod tests {
       );
       assert!(date("0.1.0.2498").is_err());
       assert!(date("2.0.101321-20261209").is_err());
+   }
+
+   #[test]
+   fn a_nullable_lookup_is_not_a_direct_flag_read() {
+      // cbz x0, end / ldrb w8, [x0] / tbnz w8, #0, end / end: ret
+      arm64(
+         &[0xB400_0060, 0x3940_0008, 0x3700_0028, 0xD65F_03C0],
+         |ix| {
+            let steps = ix.func(BASE).unwrap().steps();
+            assert!(flag_branch(ix, &steps).is_none());
+            assert!(flag_branch(ix, &steps[1..]).is_some());
+         },
+      );
    }
 
    #[test]
