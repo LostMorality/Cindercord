@@ -63,16 +63,24 @@ static READY: AtomicBool = AtomicBool::new(false);
 /// Plugins holding the sidebar collapsed.
 static HOLDERS: Mutex<usize> = Mutex::new(0);
 
+#[derive(Clone, Copy)]
+enum Layout {
+   Column,
+   Publish,
+}
+
 thread_local! {
-   /// Inside `column` or `publish`, whose width reads answer the rail while
-   /// collapsed. The settings save reads the width outside them.
-   static LAYOUT: Cell<bool> = const { Cell::new(false) };
-   /// Inside `publish`, whose width also covers the folder column, so the
-   /// views placed past the sidebar (the user panel, the chat, the inbox and
-   /// quest popouts) start past the column.
-   static PUBLISHING: Cell<bool> = const { Cell::new(false) };
-   /// Inside `column`, which takes the rail's width while that is a row.
-   static SIZING: Cell<bool> = const { Cell::new(false) };
+   // Settings reads must always see the saved width.
+   static LAYOUT: Cell<Option<Layout>> = const { Cell::new(None) };
+}
+
+impl Layout {
+   fn during<R>(self, work: impl FnOnce() -> R) -> R {
+      let outer = LAYOUT.replace(Some(self));
+      let result = work();
+      LAYOUT.set(outer);
+      result
+   }
 }
 
 /// Hooks the width getter, its two layout callers and the handle's gate from
@@ -127,7 +135,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
             handle_detour as *const () as usize,
          );
       },
-      None => log::warn!("channel sidebar: the handle's place is inlined, a row leaves it there"),
+      None => log::warn!("channel sidebar: inlined resize handle, server row unavailable"),
    }
 }
 
@@ -233,43 +241,38 @@ pub fn ready() -> bool {
    READY.load(Ordering::Acquire)
 }
 
+/// The horizontal row also moves the resize handle.
+pub fn ready_for_row() -> bool {
+   ready() && HANDLE.get().is_some()
+}
+
 unsafe extern "C" fn width_detour(root: *const c_void, cx: *const c_void) -> f32 {
-   let rail = RAIL.get().map(|rail| {
-      // SAFETY: the rail width reads only Discord's density setting.
-      move || unsafe { rail() }
-   });
-   let row = crate::rail_row::active();
-   let width = match rail {
-      // A rail across the top leaves nothing at the side.
-      Some(_) if row && COLLAPSED.load(Ordering::Acquire) && PUBLISHING.get() => 0.0,
-      Some(rail) if COLLAPSED.load(Ordering::Acquire) && LAYOUT.get() => rail() + RAIL_BORDER,
-      _ => {
-         let width = *WIDTH.wait();
-         // SAFETY: forwards the getter's own arguments.
-         let width = unsafe { width(root, cx) };
-         match rail {
-            // `column` takes the rail back off.
-            Some(rail) if row && SIZING.get() => width + rail() + RAIL_BORDER,
-            _ => width,
-         }
-      },
+   // SAFETY: the getter receives the original arguments.
+   let saved = || unsafe { WIDTH.wait()(root, cx) };
+   let Some(layout) = LAYOUT.get() else {
+      return saved();
    };
-   if !PUBLISHING.get() {
-      return width;
-   }
-   let extra = match rail {
-      // The channel list takes the rail off the published width again, so
-      // only its rows get that back.
-      Some(rail) if row => {
-         PUBLISHED_EXTRA.store((-rail() - RAIL_BORDER).to_bits(), Ordering::Release);
-         return width;
-      },
-      // The folder column is as wide as the rail.
-      Some(rail) if crate::folder_column::spans() => rail(),
-      _ => 0.0,
+   let row = crate::rail_row::active();
+   let collapsed = collapsed();
+   let width = match layout {
+      // Discord subtracts the rail from the column even under a row.
+      Layout::Column if collapsed => return rail_width().unwrap_or_else(saved),
+      Layout::Column if row => return saved() + rail_width().unwrap_or_default(),
+      Layout::Column => return saved(),
+      Layout::Publish if collapsed && row => 0.0,
+      Layout::Publish if collapsed => rail_width().unwrap_or_else(saved),
+      Layout::Publish => saved(),
+   };
+   // The channel list subtracts this adjustment from its own rows.
+   let extra = if row {
+      -rail_width().unwrap_or_default()
+   } else if crate::folder_column::spans() {
+      rail_width().map_or(0.0, |width| width - RAIL_BORDER)
+   } else {
+      0.0
    };
    PUBLISHED_EXTRA.store(extra.to_bits(), Ordering::Release);
-   width + extra
+   if row { width } else { width + extra }
 }
 
 /// What the published width covers past the sidebar's own, which the channel
@@ -286,13 +289,8 @@ pub fn rail_width() -> Option<f32> {
 
 unsafe extern "C" fn column_detour(root: *const c_void, cx: *const c_void) -> f32 {
    let column = *COLUMN.wait();
-   let outer = LAYOUT.replace(true);
-   let sizing = SIZING.replace(true);
    // SAFETY: forwards the column width's own arguments.
-   let width = unsafe { column(root, cx) };
-   SIZING.set(sizing);
-   LAYOUT.set(outer);
-   width
+   Layout::Column.during(|| unsafe { column(root, cx) })
 }
 
 /// The render takes the rail off the handle's place, which counts from where
@@ -309,35 +307,21 @@ unsafe extern "C" fn handle_detour(width: f32) -> f32 {
 }
 
 unsafe extern "C" fn column_width_detour(root: *const c_void, cx: *const c_void) -> f32 {
-   let outer = LAYOUT.replace(true);
-   let sizing = SIZING.replace(true);
    // SAFETY: forwards the getter's own arguments.
-   let width = unsafe { width_detour(root, cx) };
-   SIZING.set(sizing);
-   LAYOUT.set(outer);
-   width
+   Layout::Column.during(|| unsafe { width_detour(root, cx) })
 }
 
 /// The render's inlined `publish` reading the width, which publishes as the
 /// function does.
 unsafe extern "C" fn publish_width_detour(root: *const c_void, cx: *const c_void) -> f32 {
-   let outer = LAYOUT.replace(true);
-   let publishing = PUBLISHING.replace(true);
    // SAFETY: forwards the getter's own arguments.
-   let width = unsafe { width_detour(root, cx) };
-   PUBLISHING.set(publishing);
-   LAYOUT.set(outer);
-   width
+   Layout::Publish.during(|| unsafe { width_detour(root, cx) })
 }
 
 unsafe extern "C" fn publish_detour(root: *const c_void, target: *const c_void, cx: *const c_void) {
    let publish = *PUBLISH.wait();
-   let outer = LAYOUT.replace(true);
-   let publishing = PUBLISHING.replace(true);
    // SAFETY: forwards the publish's own arguments.
-   unsafe { publish(root, target, cx) };
-   PUBLISHING.set(publishing);
-   LAYOUT.set(outer);
+   Layout::Publish.during(|| unsafe { publish(root, target, cx) });
 }
 
 unsafe extern "C" fn covered_detour(root: *const c_void, extra: *const c_void) -> bool {

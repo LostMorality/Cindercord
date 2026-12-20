@@ -2389,6 +2389,19 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "server list tooltips",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = rail::tooltips(ix)?;
+         Ok(found
+            .iter()
+            .map(|found| format!("{:#x} placed by {}", found.entry, found.placement))
+            .collect::<Vec<_>>()
+            .join(", "))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "folder toggle",
       families: DESKTOP,
       run:      |ix| {

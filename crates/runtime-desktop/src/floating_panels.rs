@@ -540,7 +540,7 @@ fn toggle_minimized(panel: u64) {
 }
 
 /// Every panel, stacked over the window in one absolutely positioned
-/// container, or `None` when there are none.
+/// container, or `None` when there are none and nothing is to be measured.
 ///
 /// # Safety
 ///
@@ -567,7 +567,10 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    // table the draw registers into again, so each frame drops the tables of
    // panels the list no longer holds.
    crate::modal::retain_panel_actions(&drawn.iter().map(|panel| panel.id).collect::<Vec<u64>>());
-   if drawn.is_empty() {
+   // Where only this stack can measure the window, the room beside the app
+   // needs it even with no panel in it.
+   let measures = cfg!(all(target_os = "linux", x86_desktop)) && crate::elements::pads_body();
+   if drawn.is_empty() && !measures {
       return None;
    }
    // The container spans the window but carries no background and takes no

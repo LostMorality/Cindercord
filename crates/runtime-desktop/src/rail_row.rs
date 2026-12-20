@@ -1,23 +1,15 @@
-//! The server list as a row across the window, for the `horizontal-servers`
-//! tweak. It looks like the rail turned a quarter to the left, as the
-//! Horizontal Server List theme has it on Discord's other clients: as tall as
-//! the rail is wide, its entries as far apart, the marker of the selected
-//! server along the bottom edge.
-//!
-//! The workspace lays the rail's view out in a box at the left of its body.
-//! While the tweak is held, the call boxing it places that box over the body's
-//! top or bottom edge instead, as wide as the body, and the body's layout gets
-//! that much padding there ([`crate::elements::set_room`]), which moves
-//! everything else out of its way. The
-//! rail's render then shows a row that scrolls sideways in place of its list,
-//! which only runs downwards. The row draws every entry through the list's own
-//! drawer, so clicks, drags and menus there are the rail's own.
+//! The horizontal server list. The rail box overlaps the workspace's top or
+//! bottom edge, and the body reserves its height. The row uses Discord's own
+//! entry drawer for buttons, menus, and open folders.
 //!
 //! The drawer takes some of an entry's badges as arguments, the one for voice,
 //! video and events among them. They come from a small view the list keeps per
 //! server, which follows the server's state by itself. So the list stays laid
 //! out, all of it below the row's clipped edge, [`saw`] keeps what its views
 //! hand the drawer, and the rail renders again when that changes.
+//!
+//! An entry's tooltip opens to its right, where the row has the next entry. The
+//! hooks on what gives it one open it away from the row's edge ([`install`]).
 //!
 //! An entry paints its marker itself, at the left of a box as wide as the
 //! rail. The hook on GPUI's `paint_quad` moves it ([`turned`]).
@@ -36,6 +28,7 @@ use std::{
    mem::MaybeUninit,
    sync::{
       Mutex,
+      OnceLock,
       PoisonError,
       atomic::{
          AtomicBool,
@@ -46,6 +39,7 @@ use std::{
    },
 };
 
+use phoenix_hook::image::Image;
 use phoenix_runtime::{
    RowAlign,
    RowLook,
@@ -66,6 +60,7 @@ use crate::{
       gpui_px,
       push_any,
       push_div,
+      restyle,
       style_div,
    },
    views,
@@ -129,15 +124,16 @@ static LOOK: Mutex<RowLook> = Mutex::new(RowLook {
    align:   RowAlign::Start,
    reverse: false,
 });
-/// The row's height in pixels as `f32` bits, 0 while the rail keeps its box.
+/// Signed height in pixels. Negative means bottom, zero means the ordinary
+/// rail.
 static PLACED: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
    /// Inside the drawer's call for an entry of the row.
    static DRAWING: Cell<bool> = const { Cell::new(false) };
-   /// The `Interactivity` of the last server area turned, which tells its
-   /// `Div` among the folder's children.
-   static AREA: Cell<usize> = const { Cell::new(0) };
+   /// Open folders' server areas, keyed by the boxed Interactivity that
+   /// survives the move into a stateful element.
+   static AREAS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
    /// What the list last handed its drawer for each entry.
    static STATES: RefCell<Vec<State>> = const { RefCell::new(Vec::new()) };
    /// What the entries were at the last render, which `STATES` goes by.
@@ -149,15 +145,80 @@ thread_local! {
    static WINDOW: Cell<usize> = const { Cell::new(0) };
 }
 
+/// What gives an entry the tooltip with its name ([`rail::Tooltip`]). The
+/// last arguments are past those some of them take.
+///
+/// [`rail::Tooltip`]: phoenix_sigs::locate::rail::Tooltip
+type TooltipFn =
+   unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, usize, usize, usize, usize) -> *mut u8;
+
+/// The hooked functions and which argument their placement is.
+static TOOLTIPS: [OnceLock<(TooltipFn, usize)>; 4] = [const { OnceLock::new() }; 4];
+/// GPUI's `Placement::Top`.
+const ABOVE: usize = 0;
+/// GPUI's `Placement::Bottom`.
+const BELOW: usize = 1;
+
+/// Hooks what gives the entries their tooltips. Without it they open to the
+/// right of an entry, over the next ones.
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   const WHAT: &str = "server row tooltips";
+   let found = match crate::located::RAIL_TOOLTIPS.get(ix) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("server row: {err}, its tooltips cover the next servers");
+         return;
+      },
+   };
+   let detours: [TooltipFn; 4] = [tooltip::<0>, tooltip::<1>, tooltip::<2>, tooltip::<3>];
+   for ((found, detour), hooked) in found.iter().zip(detours).zip(&TOOLTIPS) {
+      let detour = detour as usize;
+      // SAFETY: installed before Discord runs. The full thunk passes x7
+      // after the return slot and the first seven arguments.
+      #[cfg(arm64_desktop)]
+      let original = unsafe { crate::typed(image.hook_sret_entry_full(found.entry, detour), WHAT) };
+      // SAFETY: the detour takes the original return slot and arguments.
+      #[cfg(not(arm64_desktop))]
+      let original = unsafe { crate::hook::<TooltipFn>(image, found.entry, detour, WHAT) };
+      if let Some(original) = original {
+         let _ = hooked.set((original, found.placement));
+      }
+   }
+}
+
+unsafe extern "C" fn tooltip<const N: usize>(
+   out: *mut u8,
+   a0: usize,
+   a1: usize,
+   a2: usize,
+   a3: usize,
+   a4: usize,
+   a5: usize,
+   a6: usize,
+   a7: usize,
+) -> *mut u8 {
+   let Some(&(original, placement)) = TOOLTIPS[N].get() else {
+      return out;
+   };
+   let mut args = [a0, a1, a2, a3, a4, a5, a6, a7];
+   // Only the server list calls these, and it draws the servers in an open
+   // folder after the row itself.
+   if active()
+      && let Some(edge) = args.get_mut(placement)
+   {
+      *edge = if look().bottom { ABOVE } else { BELOW };
+   }
+   let [a0, a1, a2, a3, a4, a5, a6, a7] = args;
+   // SAFETY: the caller's own arguments, and a placement GPUI knows.
+   unsafe { original(out, a0, a1, a2, a3, a4, a5, a6, a7) }
+}
+
 /// Whether the row can be drawn on this build.
 pub fn ready() -> bool {
-   folder_column::ready()
-      && folder_column::sees_areas()
-      && folder_column::boxes_panel()
+   folder_column::ready_for_row()
       && crate::mana_theme::is_supported()
       && crate::modal::supports_div_id()
-      && folder_column::corrects()
-      && crate::sidebar::ready()
+      && crate::sidebar::ready_for_row()
       && elements::supported()
 }
 
@@ -171,12 +232,11 @@ pub fn enable(look: Option<RowLook>) {
    );
    let turned = HELD.swap(on, Ordering::AcqRel) != on;
    if turned {
-      elements::pad_body(on);
+      crate::mana_theme::request_apply();
       // The list measured each open folder with or without its servers.
       crate::server_list::remeasure();
    }
    if turned || old != wanted {
-      crate::mana_theme::repaint_all();
       crate::accessories::invalidate_discord_windows();
    }
 }
@@ -196,7 +256,7 @@ fn direction() -> u8 {
 
 /// The row's height in pixels, the rail's width, or 0 while there is none.
 fn height() -> f32 {
-   f32::from_bits(PLACED.load(Ordering::Acquire))
+   f32::from_bits(PLACED.load(Ordering::Acquire)).abs()
 }
 
 /// The sides a row begins and ends at, as `padding` and `margin` count them.
@@ -247,7 +307,17 @@ fn turned_in(
 /// Whether the tweak is held and the body can make room for the row. The hook
 /// that does goes in at the next flush, and comes out for good if it fails.
 pub fn active() -> bool {
-   HELD.load(Ordering::Acquire) && elements::pads_body()
+   held() && elements::pads_body()
+}
+
+pub fn held() -> bool {
+   HELD.load(Ordering::Acquire)
+}
+
+/// The padding edge and pixels of the box placed this frame.
+pub fn placement() -> Option<(usize, f32)> {
+   let px = f32::from_bits(PLACED.load(Ordering::Acquire));
+   (px != 0.0 && active()).then_some((if px < 0.0 { 2 } else { 0 }, px.abs()))
 }
 
 /// Whether an entry of the row is being drawn.
@@ -272,13 +342,13 @@ pub fn saw(index: usize, count: usize, marked: usize, media: usize, window: usiz
       media,
    };
    let changed = STATES.with_borrow_mut(|states| {
-      if states.len() <= index {
-         states.resize(index + 1, State::default());
-      }
-      if states[index] == state {
+      let Some(slot) = states.get_mut(index) else {
+         return false;
+      };
+      if *slot == state {
          return false;
       }
-      let old = std::mem::replace(&mut states[index], state.share());
+      let old = std::mem::replace(slot, state.share());
       if old.media != 0 {
          SPENT.with_borrow_mut(|spent| spent.push(old));
       }
@@ -292,16 +362,17 @@ pub fn saw(index: usize, count: usize, marked: usize, media: usize, window: usiz
 /// Places the rail's box, laid out by `style`, over the body's top or bottom
 /// edge, or leaves it where it is.
 pub fn place(style: *mut u8) {
+   if !active() || style.is_null() {
+      PLACED.store(0, Ordering::Release);
+      return;
+   }
    let bottom = look().bottom;
    let height = placed_height(style, bottom).unwrap_or(0.0);
-   elements::set_room(if bottom { [0.0, height] } else { [height, 0.0] });
-   PLACED.store(height.to_bits(), Ordering::Release);
+   let signed = if bottom { -height } else { height };
+   PLACED.store(signed.to_bits(), Ordering::Release);
 }
 
 fn placed_height(style: *mut u8, bottom: bool) -> Option<f32> {
-   if !active() || style.is_null() {
-      return None;
-   }
    let at = &gpui::layout()?.style;
    // SAFETY: the workspace hands the box its live `StyleRefinement`.
    let style = unsafe { Style::at(style, at) };
@@ -345,7 +416,7 @@ pub fn place_panel(style: *mut u8) {
 
 /// The row's height for a rail `width` wide, in whole pixels.
 fn row_height(width: u64) -> Option<f32> {
-   pixels(width).filter(|&px| px > 0.0).map(f32::round)
+   pixels(width).map(f32::round).filter(|&px| px > 0.0)
 }
 
 /// The pixels `length` is, unless it is of another kind.
@@ -367,6 +438,7 @@ pub fn wrap(
    if out.is_null() || rail.is_null() {
       return false;
    }
+   AREAS.with_borrow_mut(Vec::clear);
    if !active() {
       // SAFETY: the render's finished `Div`.
       unsafe { let_go(out, &draw) };
@@ -392,7 +464,7 @@ fn build(
    if size > size_of::<RawDiv>() {
       return None;
    }
-   let mut row = gpui::flex(gpui::raw_div()?)?;
+   let mut row = gpui::h_row(0.0, false)?;
    let mut frame = gpui::raw_div()?;
    let mut list = RawDiv::zeroed();
    // SAFETY: `out` holds the render's finished `Div`, `size` bytes.
@@ -407,21 +479,21 @@ fn build(
       s.length(s.at.size[0], gpui_px(height));
       s.length(s.at.size[1], gpui_px(LIST_PX));
    });
+   if !crate::modal::set_div_id(&mut row, ID) {
+      return None;
+   }
    style_div(&mut row, |s| {
       s.lengths(&s.at.size, W_FULL);
-      s.set(s.at.align_items, ALIGN_CENTER);
+      s.set(s.at.overflow_x, OVERFLOW_SCROLL);
+      // The row starts one entry left of the window to keep markers visible.
+      s.length(s.at.padding[3], gpui_px(height));
    });
-   // Without the id the servers past the window's edge are out of reach, so
-   // `ready` asks for what it needs.
-   if crate::modal::set_div_id(&mut row, ID) {
-      // The wheel scrolls a box that only scrolls sideways along it.
-      style_div(&mut row, |s| s.set(s.at.overflow_x, OVERFLOW_SCROLL));
-   }
-   let old = KINDS.replace(kinds.clone());
-   let states = STATES.with_borrow_mut(|states| {
-      let gone = follow(states, &old, &kinds);
-      SPENT.with_borrow_mut(|spent| spent.extend(gone.filter(|state| state.media != 0)));
-      states.clone()
+   KINDS.with_borrow_mut(|old| {
+      if *old != kinds {
+         let gone = STATES.with_borrow_mut(|states| follow(states, old, &kinds));
+         SPENT.with_borrow_mut(|spent| spent.extend(gone.filter(|state| state.media != 0)));
+         *old = kinds;
+      }
    });
    let look = look();
    let (before, after) = match (look.align, look.reverse) {
@@ -434,7 +506,9 @@ fn build(
    }
    for nth in 0..count {
       let index = if look.reverse { count - 1 - nth } else { nth };
-      let state = states.get(index).copied().unwrap_or_default().share();
+      let state = STATES
+         .with_borrow(|states| states.get(index).copied().unwrap_or_default())
+         .share();
       let Some(mut element) = entry(draw, index, state) else {
          continue;
       };
@@ -465,8 +539,6 @@ fn build(
    if after {
       row = push_div(row, spring()?);
    }
-   // The row begins an entry left of the window, see `placed_height`.
-   style_div(&mut row, |s| s.length(s.at.padding[3], gpui_px(height)));
    style_div(&mut frame, |s| {
       s.lengths(&s.at.size, W_FULL);
       s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
@@ -492,12 +564,6 @@ fn build(
 /// kind that gained or lost some starts over.
 fn follow(states: &mut Vec<State>, old: &[u32], new: &[u32]) -> std::vec::IntoIter<State> {
    let mut left = std::mem::take(states);
-   left.resize(left.len().max(old.len()), State::default());
-   if old == new {
-      let gone = left.split_off(new.len());
-      *states = left;
-      return gone.into_iter();
-   }
    let places = |kinds: &[u32], kind| {
       kinds
          .iter()
@@ -555,12 +621,12 @@ unsafe fn tighten(element: &RawAnyElement, height: f32) {
          let [Some(length), Some(thick)] = s.at.size.map(|at| s.read::<u64>(at)) else {
             return;
          };
-         if !pixels(thick).is_some_and(|px| px > 0.0 && px <= 2.0) {
+         let Some(px) = pixels(thick).filter(|&px| px > 0.0 && px <= 2.0) else {
             return;
-         }
+         };
          s.length(s.at.size[0], thick);
          s.length(s.at.size[1], length);
-         let width = height.mul_add(2.0_f32.mul_add(SIDE, GAP), pixels(thick).unwrap_or(0.0));
+         let width = height.mul_add(2.0_f32.mul_add(SIDE, GAP), px);
          restyle(entry, |s| s.length(s.at.size[0], gpui_px(width)));
       });
    }
@@ -574,7 +640,7 @@ fn entry(
    state: State,
 ) -> Option<RawAnyElement> {
    let mut element = MaybeUninit::<RawAnyElement>::uninit();
-   AREA.set(0);
+
    let outer = DRAWING.replace(true);
    let drawn = draw(element.as_mut_ptr(), index, state);
    DRAWING.set(outer);
@@ -605,7 +671,11 @@ fn empty_spent(draw: &impl Fn(*mut RawAnyElement, usize, State) -> bool) -> Opti
 ///
 /// `out` holds the render's finished `Div`.
 unsafe fn let_go(out: *mut u8, draw: &impl Fn(*mut RawAnyElement, usize, State) -> bool) {
+   KINDS.with_borrow_mut(Vec::clear);
    let states = STATES.take();
+   if states.is_empty() && SPENT.with_borrow(Vec::is_empty) {
+      return;
+   }
    SPENT.with_borrow_mut(|spent| {
       spent.extend(states.into_iter().filter(|state| state.media != 0));
    });
@@ -661,16 +731,6 @@ unsafe fn sideways(element: &RawAnyElement) {
             }
          });
       }
-      let servers = views::children(column)
-         .into_iter()
-         .flatten()
-         .find_map(|child| views::marked_div(child, AREA.get()))
-         .and_then(|area| views::children(area));
-      for list in servers.into_iter().flatten() {
-         if let Some(list) = views::root_div(list) {
-            flip(list);
-         }
-      }
    }
 }
 
@@ -684,7 +744,32 @@ pub unsafe fn turn_area(div: *mut u8) {
    // SAFETY: the caller's `Div`.
    unsafe {
       flip(div);
-      AREA.set(views::interactivity(div).unwrap_or(0));
+      if let Some(id) = views::interactivity(div) {
+         AREAS.with_borrow_mut(|areas| areas.push(id));
+      }
+   }
+}
+
+/// The drawer adds the list after constructing the area. Wait for layout,
+/// when GPUI hands us the live Div without having to look through its wrapper.
+///
+/// # Safety
+/// `div` is the live Div whose children GPUI is about to lay out.
+pub unsafe fn lay_out_area(div: *mut u8, interactivity: usize) {
+   let matched = AREAS.with_borrow_mut(|areas| {
+      let index = areas.iter().position(|&id| id == interactivity)?;
+      Some(areas.swap_remove(index))
+   });
+   if matched.is_none() {
+      return;
+   }
+   // SAFETY: layout hasn't visited the children of the caller's Div yet.
+   unsafe {
+      for child in views::children(div).into_iter().flatten() {
+         if let Some(list) = views::root_div(child) {
+            flip(list);
+         }
+      }
    }
 }
 
@@ -708,29 +793,10 @@ unsafe fn flip(div: *mut u8) {
    }
 }
 
-/// Runs `change` on the style of the `Div` at `div`.
-///
-/// # Safety
-///
-/// `div` is a live `Div` no one else touches during the call.
-unsafe fn restyle(div: *mut u8, change: impl FnOnce(&Style)) {
-   let Some(size) = gpui::layout()
-      .map(|at| at.div.size)
-      .filter(|&size| size <= size_of::<RawDiv>())
-   else {
-      return;
-   };
-   let mut held = RawDiv::zeroed();
-   // SAFETY: the caller's `Div` of `size` bytes, which stay where they are;
-   // only its boxed style changes.
-   unsafe { std::ptr::copy_nonoverlapping(div, held.as_mut_ptr(), size) };
-   style_div(&mut held, change);
-}
-
 #[test]
 fn the_row_is_as_tall_as_a_pixel_wide_rail_is_wide() {
    assert_eq!(row_height(gpui_px(72.0)), Some(72.0));
-   assert_eq!(row_height(gpui_px(0.0)), None);
+   assert_eq!(row_height(gpui_px(0.4)), None);
    assert_eq!(row_height(gpui_px(f32::NAN)), None);
    assert_eq!(row_height(W_FULL), None);
 }
@@ -763,10 +829,6 @@ fn icons_follow_their_servers() {
    let left = follow(&mut states, &[0, 1, 2, 2], &[0, 1, 2]);
    assert_eq!(media(&states), [0, 0, 0]);
    assert_eq!(gone(left), [8, 16]);
-   // Nothing was drawn yet.
-   let mut states = Vec::new();
-   let _ = follow(&mut states, &[0, 1], &[0, 1]);
-   assert_eq!(media(&states), [0, 0]);
 }
 
 #[test]

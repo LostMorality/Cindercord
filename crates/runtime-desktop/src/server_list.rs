@@ -155,6 +155,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       let _ = ORIGINAL.set(original);
       log::info!("server list: hooked the entries @ {entries:#x}");
       crate::folder_column::install(image, ix);
+      crate::rail_row::install(image, ix);
       crate::folder_toggle::install(ix);
       crate::server_icon::install(ix);
    }

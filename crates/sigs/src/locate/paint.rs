@@ -248,55 +248,87 @@ pub fn picture(ix: &Index<'_>, image: usize) -> Found<Picture> {
    })
 }
 
-/// Where `quad`, `paint_quad`, reads the last bounds of a `Vec` of the
-/// window's: it loads the pointer and the length beside it, then reaches back
-/// for the bounds' size, 8 bytes. The opacities it reads the same way are 4
-/// each.
+/// The window's content masks. Check that the neighboring length and pointer
+/// actually address the last 16-byte bounds before trusting this stack.
 fn clips(ix: &Index<'_>, quad: &Func<'_>) -> Vec<usize> {
-   const NEAR: usize = 10;
-   let steps = quad.steps();
-   let mut words = Vec::<(usize, bool)>::new();
    let Some(window) = ix.isa.arg(0) else {
       return Vec::new();
    };
+   let steps = quad.steps();
+   let mut loads = HashMap::new();
+   let mut found = Vec::new();
    let mut next = 0;
    flow::follow(ix.isa, &steps, window, |step, holds| {
       next += 1;
-      let (base, offset, more) = match step.op {
-         Op::Load {
-            base,
-            offset,
-            size: 8,
-            ..
-         } => (base, offset, 0),
-         Op::LoadPair {
-            base,
-            offset,
-            size: 8,
-            ..
-         } => (base, offset, 8),
-         _ => return,
-      };
-      let Some(at) = usize::try_from(offset).ok().filter(|_| holds(base)) else {
+      let Op::Load {
+         base,
+         reg,
+         offset,
+         size: 8,
+      } = step.op
+      else {
          return;
       };
-      let sized = steps[next..]
-         .iter()
-         .take(NEAR)
-         .any(|step| matches!(step.op, Op::Offset { offset: -8, .. }));
-      words.push((at, sized));
-      if more != 0 {
-         words.push((at + more, sized));
+      let Ok(at) = usize::try_from(offset) else {
+         return;
+      };
+      if !holds(base) {
+         return;
+      }
+      loads.insert(at, (next, reg));
+      if let Some(&(start, len)) = loads.get(&(at + 8))
+         && steps[start..next]
+            .iter()
+            .all(|s| s.writes & (1 << len) == 0 && !matches!(s.op, Op::Call(_)))
+         && reads_last_mask(ix, &steps[next..], reg, len)
+      {
+         found.push(at);
       }
    });
-   let mut found = words
-      .iter()
-      .filter(|&&(at, sized)| sized && words.iter().any(|&(len, _)| len == at + 8))
-      .map(|&(at, _)| at)
-      .collect::<Vec<_>>();
    found.sort_unstable();
    found.dedup();
    found
+}
+
+fn reads_last_mask(ix: &Index<'_>, tail: &[Step], ptr: Reg, len: Reg) -> bool {
+   use iced_x86::{
+      Decoder,
+      DecoderOptions,
+      Mnemonic,
+   };
+   let [scale, read, ..] = tail else {
+      return false;
+   };
+   match scale.native {
+      Native::X86(Mnemonic::Shl) => {
+         let decode = |step: &Step| {
+            let bytes = ix.image.read(step.at, usize::from(step.len))?;
+            Some(Decoder::new(64, bytes, DecoderOptions::NONE).decode())
+         };
+         let (Some(shift), Some(load)) = (decode(scale), decode(read)) else {
+            return false;
+         };
+         shift.op0_register().number() == usize::from(len)
+            && shift.try_immediate(1).ok() == Some(4)
+            && load.mnemonic() == Mnemonic::Movsd
+            && load.memory_base().number() == usize::from(ptr)
+            && load.memory_index().number() == usize::from(len)
+            && load.memory_index_scale() == 1
+            && load.memory_displacement64().cast_signed() == -16
+      },
+      Native::Arm64(_) => {
+         // add end, ptr, len, lsl #4; ldur dN, [end, #-16]
+         let Some(add) = ix.image.read_u32(scale.at) else {
+            return false;
+         };
+         add & !31 == 0x8B00_1000 | (u32::from(len) << 16) | (u32::from(ptr) << 5)
+            && ix
+               .image
+               .read_u32(read.at)
+               .is_some_and(|load| load & !31 == 0xFC5F_0000 | ((add & 31) << 5))
+      },
+      _ => false,
+   }
 }
 
 /// The pointer a rule changes in a paint function: the one argument through

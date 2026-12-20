@@ -176,6 +176,10 @@ unsafe fn repaint(kind: usize, x: &mut [usize; 8]) {
 ///
 /// # Safety
 /// `x` are the arguments of `paint_quad`.
+#[expect(
+   clippy::cast_ptr_alignment,
+   reason = "vec_of requires eight-byte alignment"
+)]
 unsafe fn turn_marker(x: &mut [usize; 8]) -> Option<(*mut Floats, Floats)> {
    let found = FOUND.get().filter(|_| crate::rail_row::active())?;
    let subject = found.paints.subject[QUAD];
@@ -183,17 +187,13 @@ unsafe fn turn_marker(x: &mut [usize; 8]) -> Option<(*mut Floats, Floats)> {
    if x[0] == 0 || x[subject] == 0 {
       return None;
    }
-   // SAFETY: the window being painted, whose stack of clips `paints` read.
-   let (clips, len) = unsafe {
-      let stack = (x[0] as *const u8).add(stack);
-      (
-         stack.cast::<*mut Floats>().read_unaligned(),
-         stack.add(8).cast::<usize>().read_unaligned(),
-      )
-   };
-   if clips.is_null() || !(2..=DEEPEST).contains(&len) {
+   // SAFETY: the decoded field is the pointer in the live window's clip Vec.
+   let (clips, len) =
+      unsafe { crate::folder_column::vec_of(x[0] as *const u8, isize::try_from(stack).ok()?) }?;
+   if !(2..=DEEPEST).contains(&len) {
       return None;
    }
+   let clips = clips.cast_mut().cast::<Floats>();
    // SAFETY: the last two of the stack's entries, of 16 bytes each.
    let (at, clip, outer) = unsafe {
       let at = clips.add(len - 1);

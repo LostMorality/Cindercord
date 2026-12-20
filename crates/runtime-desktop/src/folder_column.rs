@@ -169,7 +169,6 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    }
    hook_transition(image, ix);
    hook_area(image, ix);
-   crate::views::know(image);
    match crate::located::PUBLISHED_COLUMN.get(ix) {
       Ok(column) => SPANS.store(hook_column(image, &column), Ordering::Release),
       Err(err) => {
@@ -447,27 +446,18 @@ pub fn ready() -> bool {
    FOLDERS.get().is_some() && BOXED.get().is_some() && crate::server_list::ready()
 }
 
-/// Whether open folders' server areas are seen while drawn, which the row
-/// needs to turn them.
-pub fn sees_areas() -> bool {
-   AREA.get().is_some()
-}
-
-/// Whether the user panel's box is hooked, which the row needs to move it.
-pub fn boxes_panel() -> bool {
-   PANEL_BOXED.load(Ordering::Acquire)
+/// The row also turns open folders and moves the panel and channel list.
+pub fn ready_for_row() -> bool {
+   ready()
+      && AREA.get().is_some()
+      && PANEL_BOXED.load(Ordering::Acquire)
+      && SPANS.load(Ordering::Acquire)
 }
 
 /// Whether the last render drew the column, which the sidebar's published
 /// width then covers.
 pub fn shown() -> bool {
    SHOWN.load(Ordering::Acquire) != 0
-}
-
-/// Whether the list's rows get the published column back less
-/// [`crate::sidebar::published_extra`].
-pub fn corrects() -> bool {
-   SPANS.load(Ordering::Acquire)
 }
 
 /// Whether the column takes the open folders: a plugin holds the tweak, and
