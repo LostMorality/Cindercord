@@ -5,7 +5,10 @@
 
 use std::{
    ffi::c_void,
-   path::Path,
+   path::{
+      Path,
+      PathBuf,
+   },
    str::FromStr,
    sync::Arc,
    time::Instant,
@@ -814,6 +817,63 @@ impl Space {
    }
 }
 
+/// What a [`BoxStyle`] changes to under the pointer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoxHover {
+   pub background: Option<String>,
+   pub border:     Option<String>,
+   pub opacity:    f32,
+}
+
+/// How a [`PageKind::Box`] is drawn: lengths in points, colors by the name
+/// of Discord's theme variable.
+#[derive(Clone, Debug, PartialEq)]
+#[expect(clippy::struct_excessive_bools, reason = "each is its own CSS property")]
+pub struct BoxStyle {
+   pub row:          bool,
+   pub gap:          u32,
+   pub align:        Align,
+   pub justify:      Justify,
+   pub wrap:         bool,
+   /// As wide as the parent, before `width`.
+   pub fill:         bool,
+   pub width:        Option<u32>,
+   pub min_width:    Option<u32>,
+   pub max_width:    Option<u32>,
+   pub height:       Option<u32>,
+   /// Left and right, then above and below.
+   pub padding:      (u32, u32),
+   /// Above, then below.
+   pub margin:       (u32, u32),
+   pub background:   Option<String>,
+   pub border:       Option<String>,
+   pub border_width: u32,
+   pub radius:       u32,
+   pub opacity:      f32,
+   pub hover:        Option<BoxHover>,
+   pub pressable:    bool,
+}
+
+/// The text of a [`PageKind::Label`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct LabelStyle {
+   pub text:    String,
+   pub size:    u32,
+   pub weight:  u32,
+   pub color:   Option<String>,
+   pub opacity: f32,
+   /// One line, cut off where it doesn't fit.
+   pub clip:    bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Justify {
+   Start,
+   Center,
+   End,
+   Between,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Align {
    Start,
@@ -987,6 +1047,16 @@ pub enum PageKind {
    },
    /// The first child, whose right click menu lists the others.
    ContextMenu,
+   /// The first child, whose left click menu lists the others.
+   ClickMenu,
+   /// The picture at `url`, round and `size` points wide.
+   Avatar {
+      url:  String,
+      size: u32,
+   },
+   /// A styled container around the children.
+   Box(Box<BoxStyle>),
+   Label(LabelStyle),
    /// Text tabs, the picked one underlined. Picks report [`PageEvent::Typed`]
    /// like a select.
    Tabs {
@@ -1023,6 +1093,10 @@ pub enum PageControl {
    HoverRow,
    Panes,
    ContextMenu,
+   ClickMenu,
+   Avatar,
+   Box,
+   Label,
    ServerIcon,
    Tabs,
 }
@@ -1756,6 +1830,17 @@ pub trait Platform: Sync {
    }
 
    fn open_url(&self, _url: &str) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Asks the user for one file ending in one of `extensions`, or any when
+   /// empty, and waits for the answer. `None` when they picked nothing.
+   fn pick_file(&self, _title: &str, _extensions: &[String]) -> Result<Option<PathBuf>, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Keeps an encoded picture in memory and returns the URL it draws from.
+   fn show_picture(&self, _bytes: Vec<u8>) -> Result<String, UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
 

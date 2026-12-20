@@ -416,7 +416,7 @@ impl DesktopHost for Host {
       spawn_reaped(Command::new("xdg-open").arg(target))
    }
 
-   fn pick_path(pick: &Pick) -> Option<PathBuf> {
+   fn pick_path(pick: &Pick<'_>) -> Option<PathBuf> {
       let patterns = pick.patterns().join(" ");
       let mut zenity = Command::new("zenity");
       zenity.args([

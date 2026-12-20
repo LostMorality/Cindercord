@@ -133,6 +133,60 @@ interface ui {
       color: option<rgb>,
    }
 
+   /// How a box spreads its children along its direction.
+   enum justify { start, center, end, between }
+
+   /// What a box changes to while the pointer is over it.
+   record box-hover {
+      background: option<string>,
+      border: option<string>,
+      opacity: f32,
+   }
+
+   /// A container drawn the way CSS would draw one. Lengths are in pixels. Colors are names of
+   /// Discord's theme variables without the dashes, like `background-secondary`, and follow the
+   /// user's theme; one Discord doesn't have draws nothing.
+   record box-style {
+      /// A row instead of a column.
+      row: bool,
+      gap: u32,
+      align: align,
+      justify: justify,
+      wrap: bool,
+      /// As wide as its parent. Otherwise `width`, or as wide as its children.
+      fill: bool,
+      width: option<u32>,
+      min-width: option<u32>,
+      max-width: option<u32>,
+      height: option<u32>,
+      /// Left and right, then above and below.
+      padding: tuple<u32, u32>,
+      /// Above, then below.
+      margin: tuple<u32, u32>,
+      background: option<string>,
+      border: option<string>,
+      border-width: u32,
+      radius: u32,
+      /// From 0 to 1.
+      opacity: f32,
+      /// Desktop builds that can't style a hover leave it out.
+      hover: option<box-hover>,
+      /// Sends `press` on a click anywhere in it that a control inside doesn't take.
+      pressable: bool,
+   }
+
+   /// Text with its size in pixels and weight, 400 being regular and 700 bold.
+   record label {
+      text: string,
+      size: u32,
+      weight: u32,
+      /// A theme variable as in `box-style`, or the text's own color.
+      color: option<string>,
+      opacity: f32,
+      /// Keeps to one line and cuts off what doesn't fit.
+      clip: bool,
+   }
+
    enum dialog-size { small, medium, large }
 
    record dialog {
@@ -280,6 +334,20 @@ interface ui {
       /// a button holds shows in a card beside the menu while the pointer is over it. Phones
       /// refuse with `not-on-this-platform`.
       create-context-menu: static func(tag: u32) -> result<node, ui-error>;
+      /// Like `create-context-menu`, but a left click opens the menu and goes no further, so it can
+      /// sit in a row that is itself a button. A divider among the buttons draws a separator.
+      create-click-menu: static func(tag: u32) -> result<node, ui-error>;
+      /// The picture at `url`, round and `size` pixels wide. Phones refuse with
+      /// `not-on-this-platform`.
+      create-avatar: static func(tag: u32, url: string, size: u32) -> result<node, ui-error>;
+      /// `invalid` for an opacity that isn't a number. Phones refuse with `not-on-this-platform`.
+      create-box: static func(tag: u32, style: box-style) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-box`.
+      update-box: func(style: box-style) -> result<_, ui-error>;
+      /// Refused like `create-box`.
+      create-label: static func(tag: u32, label: label) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-label`.
+      update-label: func(label: label) -> result<_, ui-error>;
       /// A desktop row. Insert its content first, then the controls to reveal at the upper
       /// right while the pointer is over the row. Phones refuse with `not-on-this-platform`.
       create-hover-row: static func(tag: u32) -> result<node, ui-error>;

@@ -1771,6 +1771,19 @@ impl Platform for Desktop {
       discord_text::texts(asked)
    }
 
+   fn pick_file(&self, title: &str, extensions: &[String]) -> Result<Option<PathBuf>, UiRefusal> {
+      let extensions = extensions.iter().map(String::as_str).collect::<Vec<_>>();
+      Ok(phoenix_ui_desktop::pick_path(&phoenix_ui_desktop::Pick {
+         title,
+         label: if extensions.is_empty() { "All Files" } else { "Files" },
+         extensions: &extensions,
+      }))
+   }
+
+   fn show_picture(&self, bytes: Vec<u8>) -> Result<String, UiRefusal> {
+      icons::show_picture(bytes).ok_or(UiRefusal::NotFoundInThisBuild)
+   }
+
    fn open_image(&self, url: &str) -> Result<(), UiRefusal> {
       avatar_viewer::open(url)
    }
@@ -2225,7 +2238,11 @@ impl Platform for Desktop {
          PageControl::Badge => gpui::hosted::has_badge(),
          PageControl::Markup | PageControl::Panes => true,
          PageControl::Tabs => modal::listens(),
-         PageControl::ContextMenu => modal::listens() && phoenix_ui_desktop::has_pointer(),
+         PageControl::ContextMenu | PageControl::ClickMenu => {
+            modal::listens() && phoenix_ui_desktop::has_pointer()
+         },
+         PageControl::Avatar | PageControl::Label => true,
+         PageControl::Box => modal::listens(),
          #[cfg(x86_desktop)]
          PageControl::HoverRow => gpui::supports_hover_style(),
          #[cfg(not(x86_desktop))]

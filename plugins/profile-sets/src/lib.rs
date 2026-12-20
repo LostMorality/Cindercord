@@ -1,539 +1,818 @@
+//! Saves the profile as presets and loads them back, for the main profile and
+//! for servers. A port of Equicord's ProfileSets, which keeps its presets in
+//! the same form, so its exported files work here and the other way round.
+
+mod encoding;
+mod preset;
+mod profile;
+mod view;
+
 use std::cell::RefCell;
 
 use exports::sunbird::plugin::ui_handler::Event;
+use preset::{
+   Parts,
+   Preset,
+   Section,
+};
 use sunbird::plugin::{
    discord::get,
-   discord_write::{
-      Write,
-      WriteMethod,
-      send,
-   },
+   files,
    host::{
       current_user,
       now,
    },
-   http::{
-      Method as HttpMethod,
-      Request as HttpRequest,
-      fetch,
-   },
-   json::Value,
+   json::Value as Json,
    log::{
       Level,
       write,
    },
    settings::{
+      self,
+      Field,
+      FieldKind,
       Kind,
-      Spec,
-      define,
+      Slider,
+      Value,
+      define_page,
    },
-   storage,
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    types::Place,
    ui::{
-      Align,
-      Button,
-      ButtonStyle,
-      Component,
-      Image,
-      Input,
-      InputStyle,
-      Mounted,
-      Node,
-      Space,
-      Stack,
-      Text,
-      TextStyle,
-      open_page,
+      Choice,
+      UiError,
+      choose,
+      current_place,
       toast,
    },
 };
+use sunbird_sdk::{
+   SettingsPagesKind,
+   SettingsPagesOp,
+   Surface,
+};
+use view::{
+   Pictures,
+   View,
+};
 
 const OPEN_KEY: &str = "open";
-const TAG_PAGE: u32 = 0;
-const TAG_NAME: u32 = 1;
-const TAG_SAVE: u32 = 2;
-const TAG_LOAD: u32 = 1000;
-const TAG_UPDATE: u32 = 2000;
-const TAG_DELETE: u32 = 3000;
-const MAX_PRESETS: usize = 999;
-const MAX_NAME: usize = 64;
+const SIZE_KEY: &str = "avatarSize";
+const DEFAULT_SIZE: f64 = 56.0;
+const PAGE_ID: &str = "profile-sets";
+const PART_FAILED: &str = "Part of this preset could not be applied.";
+const IMPORT_FAILED: &str = "Failed to import presets. The file might be invalid.";
 
-/// One saved profile. Images keep their hash, so loading a preset whose picture is
-/// already the current one sends no upload.
-#[derive(Clone, Default, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
-struct Preset {
-   name:         String,
-   timestamp:    u64,
-   global_name:  Option<String>,
-   avatar_hash:  Option<String>,
-   avatar_data:  Option<String>,
-   banner_hash:  Option<String>,
-   banner_data:  Option<String>,
-   bio:          Option<String>,
-   pronouns:     Option<String>,
-   accent_color: Option<u64>,
-   theme_colors: Option<Vec<u64>>,
+/// What the page is waiting on. Only one of these runs at a time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Busy {
+   #[default]
+   Idle,
+   Saving,
+   Loading,
+   Applying,
 }
 
-#[derive(sunbird_sdk::ToJson)]
-struct UserPatch {
-   global_name: Option<String>,
-   #[json(skip_if_none)]
-   avatar:      Option<Option<String>>,
-   #[json(skip_if_none)]
-   banner:      Option<Option<String>>,
-}
-
-#[derive(sunbird_sdk::ToJson)]
-struct ProfilePatch {
-   bio:          String,
-   pronouns:     String,
-   accent_color: Option<u64>,
-   theme_colors: Option<Vec<u64>>,
-}
-
-struct Page {
-   _mounted: Mounted,
-   _root:    Node,
-   name:     Node,
-   status:   Node,
-   list:     Node,
-   rows:     Vec<Node>,
+/// A loaded preset's changes, waiting to be saved.
+#[derive(Clone)]
+struct Pending {
+   guild: Option<u64>,
+   parts: Parts,
 }
 
 #[derive(Default)]
-struct State {
-   page:    Option<Page>,
-   name:    String,
-   busy:    bool,
-   presets: Vec<Preset>,
+pub struct State {
+   me:          u64,
+   section:     Section,
+   guild:       Option<u64>,
+   guilds:      Vec<(u64, String)>,
+   presets:     Vec<Preset>,
+   selected:    Option<usize>,
+   page:        usize,
+   searching:   bool,
+   name:        String,
+   renaming:    Option<(usize, String)>,
+   last_random: Option<usize>,
+   pending:     Option<Pending>,
+   busy:        Busy,
+   avatar_size: u32,
+   pictures:    Pictures,
+}
+
+impl State {
+   /// The indexes of the presets the list shows, over all its pages.
+   fn found(&self) -> Vec<usize> {
+      self
+         .presets
+         .iter()
+         .enumerate()
+         .filter(|(_, preset)| !self.searching || view::matches(preset, &self.name))
+         .map(|(index, _)| index)
+         .collect()
+   }
+
+   fn pages(&self) -> usize {
+      self.found().len().div_ceil(view::PER_PAGE).max(1)
+   }
+
+   fn usable(&self) -> bool {
+      self.section == Section::Main || self.guild.is_some()
+   }
+
+   /// The server whose profile this is about, or `None` for the main one.
+   fn target(&self) -> Option<u64> {
+      self.guild.filter(|_| self.section == Section::Server)
+   }
+
+   fn store(&self) {
+      if !preset::store(self.section, self.me, &self.presets) {
+         toast("Could not save your profile presets.");
+      }
+   }
+
+   /// Starts over with the presets of the section shown.
+   fn reload(&mut self) {
+      self.presets = preset::load(self.section, self.me);
+      self.selected = None;
+      self.page = 0;
+      self.searching = false;
+      self.name.clear();
+      self.renaming = None;
+      self.pending = None;
+   }
+
+   fn swap(&mut self, from: usize, to: usize) {
+      if from >= self.presets.len() || to >= self.presets.len() {
+         return;
+      }
+      let preset = self.presets.remove(from);
+      self.presets.insert(to, preset);
+      self.selected = self.selected.map(|at| {
+         if at == from {
+            to
+         } else if from < at && at <= to {
+            at - 1
+         } else if to <= at && at < from {
+            at + 1
+         } else {
+            at
+         }
+      });
+      self.store();
+   }
+
+   fn delete(&mut self, index: usize) {
+      if index >= self.presets.len() {
+         return;
+      }
+      self.presets.remove(index);
+      self.selected = match self.selected {
+         Some(at) if at == index => None,
+         Some(at) if at > index => Some(at - 1),
+         at => at,
+      };
+      self.store();
+   }
+
+   fn commit_rename(&mut self) -> bool {
+      let Some((index, name)) = self.renaming.take() else {
+         return false;
+      };
+      let name = name.trim();
+      if let Some(preset) = self.presets.get_mut(index)
+         && !name.is_empty()
+         && preset.name != name
+      {
+         name.clone_into(&mut preset.name);
+         self.store();
+      }
+      true
+   }
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::default();
-}
-
-fn key(me: u64) -> String {
-   format!("presets:{me}")
-}
-
-fn load(me: u64) -> Vec<Preset> {
-   storage::get(&key(me))
-      .and_then(|json| Vec::<Preset>::parse(&json))
-      .unwrap_or_default()
-}
-
-fn save(me: u64, presets: &[Preset]) -> bool {
-   match storage::set(&key(me), &presets.to_vec().to_json()) {
-      Ok(()) => true,
-      Err(err) => {
-         write(Level::Error, &format!("saving presets: {err:?}"));
-         false
-      },
-   }
-}
-
-fn base64(bytes: &[u8]) -> String {
-   const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-   let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-   for chunk in bytes.chunks(3) {
-      let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-      let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-      for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
-         if i <= chunk.len() {
-            out.push(char::from(TABLE[((n >> shift) & 63) as usize]));
-         } else {
-            out.push('=');
-         }
-      }
-   }
-   out
-}
-
-/// The picture behind `hash` as a data URL, which is what Discord takes to set one.
-async fn image(kind: &str, me: u64, hash: &str, size: u32) -> Result<String, String> {
-   let animated = hash.starts_with("a_");
-   let ext = if animated { "gif" } else { "png" };
-   let response = fetch(HttpRequest {
-      method:  HttpMethod::Get,
-      url:     format!("https://cdn.discordapp.com/{kind}/{me}/{hash}.{ext}?size={size}"),
-      headers: vec![],
-      body:    None,
-   })
-   .await
-   .map_err(|err| format!("{err:?}"))?;
-   if response.status != 200 || response.body.is_empty() {
-      return Err(format!("HTTP {}", response.status));
-   }
-   Ok(format!("data:image/{ext};base64,{}", base64(&response.body)))
-}
-
-async fn json(path: String) -> Result<Value, String> {
-   let response = get(path).await.map_err(|err| err.name().to_owned())?;
-   if response.status != 200 {
-      return Err(format!("HTTP {}", response.status));
-   }
-   Value::parse(&response.body).ok_or_else(|| "bad reply".to_owned())
-}
-
-fn text_of(value: &Value, key: &str) -> Option<String> {
-   value.get(key)?.text()
-}
-
-async fn snapshot(me: u64, name: String) -> Result<Preset, String> {
-   let user = json("/users/@me".to_owned()).await?;
-   let profile = json(format!("/users/{me}/profile?with_mutual_guilds=false"))
-      .await?
-      .get("user_profile")
-      .ok_or("no profile")?;
-   let avatar_hash = text_of(&user, "avatar");
-   let banner_hash = text_of(&user, "banner").or_else(|| text_of(&profile, "banner"));
-   let avatar_data = match &avatar_hash {
-      Some(hash) => Some(image("avatars", me, hash, 512).await.map_err(|err| format!("avatar: {err}"))?),
-      None => None,
-   };
-   let banner_data = match &banner_hash {
-      Some(hash) => Some(image("banners", me, hash, 1024).await.map_err(|err| format!("banner: {err}"))?),
-      None => None,
-   };
-   let theme_colors = profile
-      .get("theme_colors")
-      .map(|colors| colors.items().iter().filter_map(Value::unsigned).collect::<Vec<_>>())
-      .filter(|colors| !colors.is_empty());
-   Ok(Preset {
-      name,
-      timestamp: now(),
-      global_name: text_of(&user, "global_name"),
-      avatar_hash,
-      avatar_data,
-      banner_hash,
-      banner_data,
-      bio: text_of(&profile, "bio"),
-      pronouns: text_of(&profile, "pronouns"),
-      accent_color: profile
-         .get("accent_color")
-         .and_then(|color| color.unsigned())
-         .or_else(|| user.get("accent_color").and_then(|color| color.unsigned())),
-      theme_colors,
-   })
-}
-
-async fn patch(path: &str, body: String) -> Result<(), String> {
-   let response = send(Write {
-      method: WriteMethod::Patch,
-      path:   path.to_owned(),
-      body:   Some(body),
-   })
-   .await
-   .map_err(|err| err.name().to_owned())?;
-   match response.status {
-      200..=299 => Ok(()),
-      429 => Err("Discord is rate limiting profile changes, try again later".to_owned()),
-      status => {
-         let reason = Value::parse(&response.body).and_then(|body| text_of(&body, "message"));
-         Err(reason.map_or_else(|| format!("HTTP {status}"), |reason| format!("{reason} ({status})")))
-      },
-   }
-}
-
-async fn apply(preset: &Preset) -> Result<(), String> {
-   let user = json("/users/@me".to_owned()).await?;
-   let current_avatar = text_of(&user, "avatar");
-   let current_banner = text_of(&user, "banner");
-   let avatar = (current_avatar != preset.avatar_hash).then(|| preset.avatar_data.clone());
-   let banner = (current_banner != preset.banner_hash).then(|| preset.banner_data.clone());
-   patch("/users/@me", UserPatch {
-      global_name: preset.global_name.clone(),
-      avatar,
-      banner,
-   }
-   .to_json())
-   .await?;
-   patch("/users/@me/profile", ProfilePatch {
-      bio:          preset.bio.clone().unwrap_or_default(),
-      pronouns:     preset.pronouns.clone().unwrap_or_default(),
-      accent_color: preset.accent_color,
-      theme_colors: preset.theme_colors.clone(),
-   }
-   .to_json())
-   .await
-}
-
-fn stack(gap: Space, align: Align) -> Stack {
-   Stack { gap, align, wrap: false }
-}
-
-fn label(value: String, style: TextStyle) -> Component {
-   Component::Text(Text { value, style, color: None })
-}
-
-fn button(tag: u32, label: &str, style: ButtonStyle) -> Result<Node, String> {
-   Node::create(tag, &Component::Button(Button {
-      label: label.to_owned(),
-      icon: None,
-      style,
-      active: false,
-      disabled: false,
-   }))
-   .map_err(|err| err.name().to_owned())
-}
-
-fn row(index: u32, preset: &Preset, me: u64) -> Result<Node, String> {
-   let ui = |err: sunbird::plugin::ui::UiError| err.name().to_owned();
-   let row = Node::create(TAG_PAGE, &Component::Row(stack(Space::Md, Align::Center))).map_err(ui)?;
-   if let Some(hash) = &preset.avatar_hash {
-      let picture = Node::create(TAG_PAGE, &Component::Image(Image {
-         url:    format!("https://cdn.discordapp.com/avatars/{me}/{hash}.png?size=64"),
-         width:  40,
-         height: 40,
-      }))
-      .map_err(ui)?;
-      row.insert(&picture, None);
-   }
-   let info = Node::create(TAG_PAGE, &Component::Column(stack(Space::Xs, Align::Start))).map_err(ui)?;
-   info.insert(&Node::create(TAG_PAGE, &label(preset.name.clone(), TextStyle::Label)).map_err(ui)?, None);
-   let detail = [preset.global_name.clone(), preset.pronouns.clone()]
-      .into_iter()
-      .flatten()
-      .filter(|part| !part.is_empty())
-      .collect::<Vec<_>>()
-      .join(" · ");
-   if !detail.is_empty() {
-      info.insert(&Node::create(TAG_PAGE, &label(detail, TextStyle::Muted)).map_err(ui)?, None);
-   }
-   row.insert(&info, None);
-   row.insert(&button(TAG_LOAD + index, "Load", ButtonStyle::Primary)?, None);
-   row.insert(&button(TAG_UPDATE + index, "Update", ButtonStyle::Secondary)?, None);
-   row.insert(&button(TAG_DELETE + index, "Delete", ButtonStyle::Danger)?, None);
-   Ok(row)
-}
-
-fn redraw() {
-   let Some(me) = current_user() else { return };
-   STATE.with_borrow_mut(|state| {
-      let presets = state.presets.clone();
-      let Some(page) = state.page.as_mut() else { return };
-      for old in page.rows.drain(..) {
-         page.list.remove(&old);
-      }
-      if presets.is_empty() {
-         if let Ok(empty) = Node::create(TAG_PAGE, &label("No presets yet.".to_owned(), TextStyle::Muted)) {
-            page.list.insert(&empty, None);
-            page.rows.push(empty);
-         }
-         return;
-      }
-      for (index, preset) in presets.iter().enumerate() {
-         let Ok(index) = u32::try_from(index) else { break };
-         match row(index, preset, me) {
-            Ok(node) => {
-               page.list.insert(&node, None);
-               page.rows.push(node);
-            },
-            Err(err) => write(Level::Warn, &format!("preset row: {err}")),
-         }
-      }
-   });
-}
-
-fn status(text: &str) {
-   STATE.with_borrow(|state| {
-      if let Some(page) = &state.page {
-         let _ = page.status.update(&label(text.to_owned(), TextStyle::Muted));
-      }
-   });
-}
-
-fn open() -> Result<(), String> {
-   let me = current_user().ok_or("not signed in yet")?;
-   let ui = |err: sunbird::plugin::ui::UiError| err.name().to_owned();
-   let root = Node::create(TAG_PAGE, &Component::Column(stack(Space::Md, Align::Stretch))).map_err(ui)?;
-   let top = Node::create(TAG_PAGE, &Component::Row(stack(Space::Sm, Align::Center))).map_err(ui)?;
-   let name = Node::create(TAG_NAME, &Component::Input(Input {
-      initial:     String::new(),
-      placeholder: "Preset name".to_owned(),
-      style:       InputStyle::Plain,
-      multiline:   false,
-   }))
-   .map_err(ui)?;
-   top.insert(&name, None);
-   top.insert(&button(TAG_SAVE, "Save current", ButtonStyle::Primary)?, None);
-   root.insert(&top, None);
-   let status = Node::create(TAG_PAGE, &label(
-      "Saves your avatar, banner, display name, bio, pronouns and colors.".to_owned(),
-      TextStyle::Muted,
-   ))
-   .map_err(ui)?;
-   root.insert(&status, None);
-   root.insert(&Node::create(TAG_PAGE, &Component::Divider).map_err(ui)?, None);
-   let list = Node::create(TAG_PAGE, &Component::Column(stack(Space::Sm, Align::Stretch))).map_err(ui)?;
-   root.insert(&list, None);
-   let mounted = open_page("Profile Sets", &root).map_err(ui)?;
-   STATE.with_borrow_mut(|state| {
-      state.presets = load(me);
-      state.name.clear();
-      state.page = Some(Page {
-         _mounted: mounted,
-         _root: root,
-         name,
-         status,
-         list,
-         rows: Vec::new(),
-      });
-   });
-   redraw();
-   Ok(())
-}
-
-/// False while another save or load is still going.
-fn claim() -> bool {
-   STATE.with_borrow_mut(|state| !std::mem::replace(&mut state.busy, true))
-}
-
-fn release() {
-   STATE.with_borrow_mut(|state| state.busy = false);
-}
-
-async fn save_current(index: Option<usize>) {
-   let Some(me) = current_user() else { return };
-   let name = match index {
-      Some(index) => STATE.with_borrow(|state| state.presets.get(index).map(|preset| preset.name.clone())),
-      None => {
-         let typed = STATE.with_borrow(|state| state.name.trim().to_owned());
-         let typed: String = typed.chars().take(MAX_NAME).collect();
-         if typed.is_empty() {
-            status("Type a name for the preset first.");
-            return;
-         }
-         Some(typed)
-      },
-   };
-   let Some(name) = name else { return };
-   if index.is_none() && STATE.with_borrow(|state| state.presets.len()) >= MAX_PRESETS {
-      status("Too many presets. Delete one first.");
-      return;
-   }
-   if !claim() {
-      return;
-   }
-   status("Saving your current profile...");
-   let result = snapshot(me, name.clone()).await;
-   release();
-   let preset = match result {
-      Ok(preset) => preset,
-      Err(err) => {
-         status(&format!("Couldn't save: {err}"));
-         return;
-      },
-   };
-   let (saved, updated) = STATE.with_borrow_mut(|state| {
-      state.presets = load(me);
-      let updated = match index.filter(|&index| index < state.presets.len()) {
-         Some(index) => {
-            state.presets[index] = preset;
-            true
-         },
-         None => {
-            state.presets.push(preset);
-            false
-         },
-      };
-      (save(me, &state.presets), updated)
-   });
-   if saved {
-      let done = if updated { "Updated" } else { "Saved" };
-      status(&format!("{done} \"{name}\"."));
-      STATE.with_borrow(|state| {
-         if let Some(page) = &state.page
-            && index.is_none()
-         {
-            page.name.set_input("");
-         }
-      });
-   } else {
-      status("Couldn't write the preset to storage.");
-   }
-   redraw();
-}
-
-async fn load_preset(index: usize) {
-   let Some(preset) = STATE.with_borrow(|state| state.presets.get(index).cloned()) else { return };
-   if !claim() {
-      return;
-   }
-   status(&format!("Loading \"{}\"...", preset.name));
-   let result = apply(&preset).await;
-   release();
-   match result {
-      Ok(()) => {
-         status(&format!("Loaded \"{}\".", preset.name));
-         toast(&format!("Profile set to {}", preset.name));
-      },
-      Err(err) => status(&format!("Couldn't load \"{}\": {err}", preset.name)),
-   }
-}
-
-fn delete(index: usize) {
-   let Some(me) = current_user() else { return };
-   let removed = STATE.with_borrow_mut(|state| {
-      if index >= state.presets.len() {
-         return None;
-      }
-      let preset = state.presets.remove(index);
-      save(me, &state.presets).then_some(preset.name)
-   });
-   if let Some(name) = removed {
-      status(&format!("Deleted \"{name}\"."));
-   }
-   redraw();
+   static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
+   /// Hears the sidebar page being opened for as long as it is kept.
+   static OPENED: RefCell<Option<Listener>> = const { RefCell::new(None) };
 }
 
 struct ProfileSets;
 
+/// Draws with the page, if it is open.
+fn draw(how: impl FnOnce(&mut View, &mut State) -> Result<(), UiError>) {
+   let drawn = VIEW.with_borrow_mut(|view| {
+      view
+         .as_mut()
+         .map_or(Ok(()), |view| STATE.with_borrow_mut(|state| how(view, state)))
+   });
+   if let Err(err) = drawn {
+      write(Level::Error, &format!("could not draw the page: {}", err.name()));
+   }
+}
+
+/// Draws the whole page, on a page of the list that still exists.
+fn draw_all() {
+   STATE.with_borrow_mut(|state| state.page = state.page.min(state.pages() - 1));
+   draw(View::draw);
+}
+
+fn avatar_size() -> u32 {
+   let size = match settings::get(SIZE_KEY) {
+      Value::Number(size) => size,
+      _ => DEFAULT_SIZE,
+   };
+   size.clamp(56.0, 96.0) as u32
+}
+
+/// Adds the page to the sidebar of Discord's settings, where the original has it.
+fn add_page() -> Result<Listener, String> {
+   let args = format!("{{\"id\":\"{PAGE_ID}\",\"title\":\"Profile Sets\"}}");
+   let listener = listen(
+      view::OPENED,
+      Surface::SettingsPages.name(),
+      SettingsPagesKind::PageOpened.name(),
+      "null",
+   )
+   .map_err(|err| err.name().to_string())?;
+   call(
+      Surface::SettingsPages.name(),
+      SettingsPagesOp::AddPage.name(),
+      &args,
+   )
+   .map_err(|err| err.name().to_string())?;
+   Ok(listener)
+}
+
+/// Opens the settings at the page, or only the page where they can't take it.
+async fn open() {
+   if OPENED.with_borrow(Option::is_some) {
+      let args = format!("{{\"page\":\"{PAGE_ID}\"}}");
+      match call(
+         Surface::SettingsPages.name(),
+         SettingsPagesOp::Open.name(),
+         &args,
+      ) {
+         Ok(_) => return,
+         Err(err) => write(Level::Info, &format!("settings not opened: {}", err.name())),
+      }
+   }
+   show().await;
+}
+
+async fn show() {
+   let Some(me) = current_user() else {
+      toast("Profile Sets: not signed in");
+      return;
+   };
+   VIEW.with_borrow_mut(|view| *view = None);
+   let opened = STATE.with_borrow_mut(|state| {
+      if state.me != me {
+         *state = State {
+            me,
+            ..State::default()
+         };
+      }
+      if state.busy == Busy::Idle {
+         state.reload();
+      }
+      state.avatar_size = avatar_size();
+      View::open(state)
+   });
+   match opened {
+      Ok(view) => VIEW.with_borrow_mut(|slot| *slot = Some(view)),
+      Err(err) => {
+         toast(&format!("Profile Sets: {}", err.name()));
+         return;
+      },
+   }
+   if STATE.with_borrow(|state| state.section == Section::Server) {
+      read_guilds().await;
+   }
+}
+
+/// Lists the servers and picks the one being looked at.
+async fn read_guilds() {
+   let me = STATE.with_borrow(|state| state.me);
+   let mut guilds: Vec<(u64, String)> = Vec::new();
+   let mut after = String::new();
+   loop {
+      let Ok(response) = get(format!("/users/@me/guilds?limit=200{after}")).await else {
+         break;
+      };
+      let Some(page) = Json::parse(&response.body)
+         .filter(|_| response.status == 200)
+         .map(|page| page.items())
+      else {
+         break;
+      };
+      let count = page.len();
+      guilds.extend(page.into_iter().filter_map(|guild| {
+         let id = guild.get("id")?.text()?.parse().ok()?;
+         Some((id, guild.get("name")?.text()?))
+      }));
+      if count < 200 {
+         break;
+      }
+      let Some((last, _)) = guilds.last() else {
+         break;
+      };
+      after = format!("&after={last}");
+   }
+   guilds.sort_by_key(|(_, name)| name.to_lowercase());
+   let here = current_place().guild;
+   STATE.with_borrow_mut(|state| {
+      if state.me != me {
+         return;
+      }
+      let has = |id: &u64| guilds.iter().any(|(guild, _)| guild == id);
+      state.guild = state
+         .guild
+         .filter(has)
+         .or_else(|| here.filter(has))
+         .or_else(|| guilds.first().map(|(id, _)| *id));
+      state.guilds = guilds;
+   });
+   draw_all();
+}
+
+async fn switch(section: Section) {
+   let changed = STATE.with_borrow_mut(|state| {
+      let changed = state.section != section && state.busy == Busy::Idle;
+      if changed {
+         state.section = section;
+         state.reload();
+      }
+      changed
+   });
+   if !changed {
+      return;
+   }
+   clear_name();
+   draw_all();
+   if section == Section::Server {
+      read_guilds().await;
+   }
+}
+
+fn pick_server(guild: Option<u64>) {
+   let changed = STATE.with_borrow_mut(|state| {
+      let changed = guild.is_some() && state.guild != guild && state.busy == Busy::Idle;
+      if changed {
+         state.guild = guild;
+         state.reload();
+      }
+      changed
+   });
+   if changed {
+      clear_name();
+   }
+   draw_all();
+}
+
+fn clear_name() {
+   VIEW.with_borrow(|view| {
+      if let Some(view) = view {
+         view.set_name("");
+      }
+   });
+}
+
+/// Takes the page for `busy`, with the account, section and server it is for.
+fn begin(busy: Busy) -> Option<(u64, Section, Option<u64>)> {
+   STATE.with_borrow_mut(|state| {
+      if state.busy != Busy::Idle || !state.usable() {
+         return None;
+      }
+      state.busy = busy;
+      Some((state.me, state.section, state.target()))
+   })
+}
+
+/// Ends what `begin` started. `true` while the page is still about `me`, whose
+/// presets a switch of accounts would otherwise write over.
+fn finish(me: u64) -> bool {
+   STATE.with_borrow_mut(|state| {
+      let same = state.me == me;
+      if same {
+         state.busy = Busy::Idle;
+      }
+      same
+   })
+}
+
+/// Saves the profile as a new preset, or over the one at `index`.
+async fn save(index: Option<usize>) {
+   let name = STATE.with_borrow(|state| state.name.trim().to_owned());
+   if index.is_none() && name.is_empty() {
+      return;
+   }
+   let Some((me, _, guild)) = begin(Busy::Saving) else {
+      return;
+   };
+   draw(|view, state| view.draw_actions(state));
+   let current = profile::current(me, guild).await;
+   if !finish(me) {
+      return;
+   }
+   match current {
+      Ok(parts) => {
+         STATE.with_borrow_mut(|state| {
+            if let Some(index) = index {
+               if let Some(preset) = state.presets.get_mut(index) {
+                  preset.parts.merge(parts);
+                  preset.timestamp = now();
+               }
+            } else {
+               state.presets.push(Preset {
+                  name,
+                  timestamp: now(),
+                  parts,
+               });
+               state.name.clear();
+               state.page = state.pages() - 1;
+            }
+            state.store();
+         });
+         if index.is_none() {
+            clear_name();
+         }
+      },
+      Err(why) => {
+         write(Level::Error, &format!("could not read the profile: {why}"));
+         toast("Could not read your profile. Nothing was saved.");
+      },
+   }
+   draw_all();
+}
+
+/// Loads a preset's differences to be saved, and sets its custom status.
+async fn load(index: usize) {
+   let preset = STATE.with_borrow(|state| state.presets.get(index).cloned());
+   let Some(preset) = preset else {
+      return;
+   };
+   let Some((me, _, guild)) = begin(Busy::Loading) else {
+      return;
+   };
+   STATE.with_borrow_mut(|state| {
+      state.selected = Some(index);
+      state.pending = None;
+   });
+   draw_all();
+   let mut failed = None;
+   let mut status_set = false;
+   let changes = match profile::current(me, guild).await {
+      Ok(current) => {
+         // Another account's status must not get this preset's.
+         if guild.is_none() && current_user() == Some(me) {
+            match profile::set_status(&preset, &current).await {
+               Ok(set) => status_set = set,
+               Err(why) => failed = Some(why),
+            }
+         }
+         profile::changes(&preset, &current, guild.is_some())
+      },
+      Err(why) => {
+         failed = Some(why);
+         Parts::default()
+      },
+   };
+   if !finish(me) {
+      return;
+   }
+   if let Some(why) = failed {
+      write(Level::Error, &format!("could not apply the preset: {why}"));
+      toast(PART_FAILED);
+   } else if changes.is_empty() && !status_set {
+      toast("Your profile already matches this preset.");
+   }
+   STATE.with_borrow_mut(|state| {
+      state.pending = (!changes.is_empty()).then_some(Pending {
+         guild,
+         parts: changes,
+      });
+   });
+   draw_all();
+}
+
+async fn apply() {
+   let Some(mut pending) = STATE.with_borrow(|state| state.pending.clone()) else {
+      return;
+   };
+   let Some((me, ..)) = begin(Busy::Applying) else {
+      return;
+   };
+   draw(|view, state| view.draw_changes(state));
+   let saved = profile::save(&mut pending.parts, pending.guild).await;
+   if !finish(me) {
+      return;
+   }
+   if let Err(why) = saved {
+      write(Level::Error, &format!("could not save the profile: {why}"));
+      toast(&format!("{PART_FAILED} {why}"));
+   }
+   STATE.with_borrow_mut(|state| {
+      state.pending = (!pending.parts.is_empty()).then_some(pending);
+   });
+   draw_all();
+}
+
+async fn random() {
+   let index = STATE.with_borrow_mut(|state| {
+      let count = state.presets.len() as u64;
+      if count == 0 {
+         return None;
+      }
+      // Any of the others, which the original gets by drawing again.
+      let drawn = now();
+      let index = match state.last_random {
+         Some(last) if count > 1 && (last as u64) < count => {
+            (last as u64 + 1 + drawn % (count - 1)) % count
+         },
+         _ => drawn % count,
+      } as usize;
+      state.last_random = Some(index);
+      Some(index)
+   });
+   if let Some(index) = index {
+      load(index).await;
+   }
+}
+
+async fn import() {
+   let (me, section) = STATE.with_borrow(|state| (state.me, state.section));
+   let file = match files::open("Import Profiles".to_owned(), vec!["json".to_owned()]).await {
+      Ok(Some(file)) => file,
+      Ok(None) => return,
+      Err(why) => {
+         write(Level::Error, &format!("could not open the file: {why}"));
+         toast(IMPORT_FAILED);
+         return;
+      },
+   };
+   let Some(imported) = preset::import(file.bytes) else {
+      toast(IMPORT_FAILED);
+      return;
+   };
+   let existing = STATE.with_borrow(|state| state.presets.len());
+   let mut replace = false;
+   if existing > 0 {
+      let choice = |label: &str, danger| {
+         Choice {
+            label: label.to_owned(),
+            icon: None,
+            danger,
+         }
+      };
+      let picked = choose(
+         Some("Import Profiles".to_owned()),
+         Some(format!(
+            "You have {existing} existing profiles in this section. Do you want to override them \
+             or merge with imported profiles?"
+         )),
+         vec![
+            choice("Merge", false),
+            choice("Override", true),
+            choice("Cancel", false),
+         ],
+      )
+      .await;
+      match picked {
+         Some(0) => {},
+         Some(1) => replace = true,
+         _ => return,
+      }
+   }
+   let same = STATE.with_borrow_mut(|state| {
+      let same = state.me == me && state.section == section && state.busy == Busy::Idle;
+      if same {
+         if replace {
+            state.presets.clear();
+            state.selected = None;
+         }
+         state.presets.extend(imported);
+         state.store();
+      }
+      same
+   });
+   if same {
+      draw_all();
+   }
+}
+
+async fn export() {
+   let (section, json) =
+      STATE.with_borrow(|state| (state.section, preset::list_json(&state.presets)));
+   let text = Json::parse(&json).map_or(json, |json| json.to_pretty_text());
+   let name = format!("profile-presets-{}-{}.json", section.name(), now());
+   match files::save(name, text.into_bytes()).await {
+      Ok(path) => toast(&format!("Saved to {path}")),
+      Err(why) => {
+         write(Level::Error, &format!("could not export the presets: {why}"));
+         toast("Failed to export presets.");
+      },
+   }
+}
+
+fn toggle_search() {
+   STATE.with_borrow_mut(|state| {
+      state.searching = !state.searching;
+      state.page = 0;
+   });
+   draw_all();
+}
+
+fn type_name(text: String) {
+   let (blank, searching) = STATE.with_borrow_mut(|state| {
+      let was = state.name.trim().is_empty();
+      state.name = text;
+      state.page = state.page.min(state.pages() - 1);
+      (was != state.name.trim().is_empty(), state.searching)
+   });
+   if blank && !searching {
+      draw(|view, state| view.draw_actions(state));
+   }
+   if searching {
+      draw(|view, state| {
+         view.draw_rows(state)?;
+         view.draw_pager(state)
+      });
+   }
+}
+
+fn type_page(text: &str) {
+   let moved = STATE.with_borrow_mut(|state| {
+      let page = text.trim().parse::<usize>().ok();
+      let page = page.filter(|page| (1..=state.pages()).contains(page));
+      page.is_some_and(|page| {
+         state.page = page - 1;
+         true
+      })
+   });
+   if moved {
+      draw(|view, state| {
+         view.draw_rows(state)?;
+         view.draw_arrows(state)
+      });
+   }
+}
+
+fn turn_page(forward: bool) {
+   STATE.with_borrow_mut(|state| {
+      state.page = if forward {
+         (state.page + 1).min(state.pages() - 1)
+      } else {
+         state.page.saturating_sub(1)
+      };
+   });
+   draw(|view, state| {
+      view.draw_rows(state)?;
+      view.draw_arrows(state)?;
+      view.set_page_number(state.page + 1);
+      Ok(())
+   });
+}
+
+async fn row_event(what: u32, index: usize, event: Event) {
+   match (what, event) {
+      (view::RENAME_TEXT, Event::Input(text)) => {
+         STATE.with_borrow_mut(|state| {
+            if let Some((at, name)) = &mut state.renaming
+               && *at == index
+            {
+               *name = text;
+            }
+         });
+      },
+      (view::LOAD, Event::Press) => load(index).await,
+      (view::UPDATE, Event::Press) => save(Some(index)).await,
+      (_, Event::Press) => {
+         STATE.with_borrow_mut(|state| {
+            if state.busy != Busy::Idle {
+               return;
+            }
+            match what {
+               view::RENAME => {
+                  state.renaming = state
+                     .presets
+                     .get(index)
+                     .map(|preset| (index, preset.name.clone()));
+               },
+               view::MOVE_UP => state.swap(index, index.saturating_sub(1)),
+               view::MOVE_DOWN => state.swap(index, index + 1),
+               view::MOVE_FIRST => {
+                  state.swap(index, 0);
+                  state.page = 0;
+               },
+               view::DELETE => state.delete(index),
+               _ => {},
+            }
+         });
+         draw_all();
+      },
+      _ => {},
+   }
+}
+
 #[sunbird_sdk::plugin(
-   grants: [discord_write, http],
-   description: "Save your profile as presets and switch between them",
-   version: "1.0.1",
+   grants: [discord_write, http, surfaces, files],
+   description: "Allows you to save and load different profile presets",
+   version: "2.0.0",
    author: "Cindercord",
+   min_sunbird: "2026.12.19.2012",
    warning: "Loading a preset changes your profile; Nitro-only parts fail without Nitro",
 )]
 impl Plugin for ProfileSets {
    async fn init() -> Result<(), String> {
-      define(&[Spec {
-         key:         OPEN_KEY.to_owned(),
-         title:       "Open Profile Sets".to_owned(),
-         description: Some("Save, load and delete profile presets".to_owned()),
-         kind:        Kind::Button(None),
-      }]);
+      define_page(&[
+         Field {
+            key:         OPEN_KEY.to_owned(),
+            title:       "Open Profile Sets".to_owned(),
+            description: Some("Save, load and manage your profile presets.".to_owned()),
+            kind:        FieldKind::Basic(Kind::Button(None)),
+         },
+         Field {
+            key:         SIZE_KEY.to_owned(),
+            title:       "Avatar size".to_owned(),
+            description: Some("Avatar size in preset list.".to_owned()),
+            kind:        FieldKind::Slider(Slider {
+               default: DEFAULT_SIZE,
+               min:     56.0,
+               max:     96.0,
+               step:    8.0,
+            }),
+         },
+      ]);
+      match add_page() {
+         Ok(listener) => OPENED.with_borrow_mut(|slot| *slot = Some(listener)),
+         Err(why) => write(Level::Info, &format!("no settings page ({why})")),
+      }
       Ok(())
    }
 
    async fn setting_pressed(key: String) {
-      if key == OPEN_KEY
-         && let Err(err) = open()
-      {
-         toast(&format!("Profile Sets: {err}"));
+      if key == OPEN_KEY {
+         open().await;
       }
    }
 
+   async fn setting_changed(key: String, _value: Value) {
+      if key == SIZE_KEY {
+         STATE.with_borrow_mut(|state| state.avatar_size = avatar_size());
+         draw(View::draw_rows);
+      }
+   }
+
+   async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
+      let page = Json::parse(&payload)
+         .and_then(|json| json.get("id"))
+         .and_then(|id| id.text());
+      if tag == view::OPENED && page.as_deref() == Some(PAGE_ID) {
+         show().await;
+      }
+   }
+
+   async fn account_switched(_user: u64) {
+      VIEW.with_borrow_mut(|view| *view = None);
+      STATE.with_borrow_mut(|state| *state = State::default());
+   }
+
    async fn ui_event(tag: u32, event: Event, _place: Place) {
+      let (what, index) = (tag / view::ROW, (tag % view::ROW) as usize);
+      // Phoenix has no event for a field losing focus, so whatever comes next
+      // ends a rename, as leaving the field does in the original.
+      let typing = what == view::RENAME_TEXT && matches!(event, Event::Input(_));
+      if !typing && STATE.with_borrow_mut(State::commit_rename) {
+         draw(View::draw_rows);
+      }
+      if what > 0 {
+         row_event(what, index, event).await;
+         return;
+      }
       match (tag, event) {
-         (TAG_NAME, Event::Input(text)) => STATE.with_borrow_mut(|state| state.name = text),
-         (TAG_NAME, Event::Submit(text)) => {
-            STATE.with_borrow_mut(|state| state.name = text);
-            save_current(None).await;
+         (view::PAGE, Event::Dismissed) => VIEW.with_borrow_mut(|view| *view = None),
+         (view::MAIN, Event::Press) => switch(Section::Main).await,
+         (view::SERVER, Event::Press) => switch(Section::Server).await,
+         (view::PICK_SERVER, Event::Input(id)) => pick_server(id.parse().ok()),
+         (view::NAME, Event::Input(text)) => type_name(text),
+         (view::SAVE, Event::Press) => save(None).await,
+         (view::SEARCH, Event::Press) => toggle_search(),
+         (view::RANDOM, Event::Press) => random().await,
+         (view::IMPORT, Event::Press) => import().await,
+         (view::EXPORT, Event::Press) => export().await,
+         (view::PREVIOUS, Event::Press) => turn_page(false),
+         (view::NEXT, Event::Press) => turn_page(true),
+         (view::PAGE_NUMBER, Event::Input(text)) => type_page(&text),
+         (view::RESET, Event::Press) => {
+            STATE.with_borrow_mut(|state| state.pending = None);
+            draw(|view, state| view.draw_changes(state));
          },
-         (TAG_SAVE, Event::Press) => save_current(None).await,
-         (TAG_PAGE, Event::Dismissed) => STATE.with_borrow_mut(|state| state.page = None),
-         (tag, Event::Press) if (TAG_LOAD..TAG_UPDATE).contains(&tag) => {
-            load_preset((tag - TAG_LOAD) as usize).await;
-         },
-         (tag, Event::Press) if (TAG_UPDATE..TAG_DELETE).contains(&tag) => {
-            save_current(Some((tag - TAG_UPDATE) as usize)).await;
-         },
-         (tag, Event::Press) if (TAG_DELETE..TAG_DELETE + 1000).contains(&tag) => {
-            delete((tag - TAG_DELETE) as usize);
-         },
+         (view::APPLY, Event::Press) => apply().await,
          _ => {},
       }
    }

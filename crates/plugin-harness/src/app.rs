@@ -2275,6 +2275,7 @@ impl Page<'_> {
          .filter_map(|node| {
             match &node.kind {
                PageKind::Text { text, .. } => Some(text.as_str()),
+               PageKind::Label(label) => Some(label.text.as_str()),
                _ => None,
             }
          })
@@ -2289,7 +2290,7 @@ impl Page<'_> {
          .into_iter()
          .filter_map(|node| {
             match &node.kind {
-               PageKind::Image { url, .. } => Some(url.as_str()),
+               PageKind::Image { url, .. } | PageKind::Avatar { url, .. } => Some(url.as_str()),
                _ => None,
             }
          })
@@ -2372,6 +2373,23 @@ impl Page<'_> {
    pub fn press(&self, button: usize) {
       let (key, _) = self.buttons_with_keys()[button];
       phoenix_runtime::wasm_page_event(self.id, PageEvent::Pressed(key));
+      self.app.settle();
+   }
+
+   /// Presses its pressable box `index`, counted from 0 from the top.
+   ///
+   /// # Panics
+   ///
+   /// When it has no such box, or the plugin is still running ten seconds
+   /// later.
+   pub fn press_box(&self, index: usize) {
+      let keys = self
+         .nodes()
+         .into_iter()
+         .filter(|node| matches!(&node.kind, PageKind::Box(style) if style.pressable))
+         .map(|node| node.key)
+         .collect::<Vec<u32>>();
+      phoenix_runtime::wasm_page_event(self.id, PageEvent::Pressed(keys[index]));
       self.app.settle();
    }
 }

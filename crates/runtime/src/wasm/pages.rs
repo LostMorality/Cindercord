@@ -18,10 +18,14 @@ use wasmtime::component::Resource;
 
 use crate::{
    Align,
+   BoxHover,
+   BoxStyle,
    ButtonStyle,
    DialogSize,
    DialogSpec,
    IconSpec,
+   Justify,
+   LabelStyle,
    PageEvent,
    PageKind,
    PageNode,
@@ -64,6 +68,10 @@ pub(crate) enum Made {
    HoverRow,
    Panes { width: u32, height: u32 },
    ContextMenu,
+   ClickMenu,
+   Avatar { url: String, size: u32 },
+   Box(Box<ui::BoxStyle>),
+   Label(ui::Label),
    ServerIcon(u64, u32),
    Tabs(ui::Select),
 }
@@ -233,6 +241,15 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
       Made::HoverRow => PageKind::HoverRow,
       &Made::Panes { width, height } => PageKind::Panes { width, height },
       Made::ContextMenu => PageKind::ContextMenu,
+      Made::ClickMenu => PageKind::ClickMenu,
+      Made::Avatar { url, size } => {
+         PageKind::Avatar {
+            url:  url.clone(),
+            size: *size,
+         }
+      },
+      Made::Box(style) => PageKind::Box(Box::new(box_style(style))),
+      Made::Label(label) => PageKind::Label(label_style(label)),
       &Made::ServerIcon(guild, size) => PageKind::ServerIcon { guild, size },
       Made::Slider(slider) => {
          // The platform keeps the user's drag, so the value is the
@@ -283,6 +300,52 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
       key,
       kind,
       children: children.iter().map(|child| draw(child, keys)).collect(),
+   }
+}
+
+fn box_style(style: &ui::BoxStyle) -> BoxStyle {
+   BoxStyle {
+      row:          style.row,
+      gap:          style.gap,
+      align:        style.align.into(),
+      justify:      match style.justify {
+         ui::Justify::Start => Justify::Start,
+         ui::Justify::Center => Justify::Center,
+         ui::Justify::End => Justify::End,
+         ui::Justify::Between => Justify::Between,
+      },
+      wrap:         style.wrap,
+      fill:         style.fill,
+      width:        style.width,
+      min_width:    style.min_width,
+      max_width:    style.max_width,
+      height:       style.height,
+      padding:      style.padding,
+      margin:       style.margin,
+      background:   style.background.clone(),
+      border:       style.border.clone(),
+      border_width: style.border_width,
+      radius:       style.radius,
+      opacity:      style.opacity.clamp(0.0, 1.0),
+      hover:        style.hover.as_ref().map(|hover| {
+         BoxHover {
+            background: hover.background.clone(),
+            border:     hover.border.clone(),
+            opacity:    hover.opacity.clamp(0.0, 1.0),
+         }
+      }),
+      pressable:    style.pressable,
+   }
+}
+
+fn label_style(label: &ui::Label) -> LabelStyle {
+   LabelStyle {
+      text:    label.text.clone(),
+      size:    label.size,
+      weight:  label.weight,
+      color:   label.color.clone(),
+      opacity: label.opacity.clamp(0.0, 1.0),
+      clip:    label.clip,
    }
 }
 

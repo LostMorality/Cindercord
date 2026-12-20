@@ -808,7 +808,7 @@ fn shell_execute(target: &str) -> Result<(), Error> {
 }
 
 /// Opens the native Windows file picker filtered to `pick`'s extensions.
-fn pick_path(pick: &Pick) -> Option<PathBuf> {
+fn pick_path(pick: &Pick<'_>) -> Option<PathBuf> {
    let mut file_buf = vec![0u16; 32_768];
    let patterns = pick.patterns();
    let filter: Vec<u16> = format!(
@@ -1341,7 +1341,7 @@ impl DesktopHost for Host {
       open(target)
    }
 
-   fn pick_path(pick: &Pick) -> Option<PathBuf> {
+   fn pick_path(pick: &Pick<'_>) -> Option<PathBuf> {
       pick_path(pick)
    }
 

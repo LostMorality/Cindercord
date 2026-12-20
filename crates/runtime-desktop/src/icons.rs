@@ -9,6 +9,7 @@
 use std::{
    collections::HashMap,
    sync::{
+      Arc,
       LazyLock,
       OnceLock,
       PoisonError,
@@ -34,6 +35,9 @@ struct Loaded {
 type AssetLoadFn = unsafe extern "C" fn(*mut Loaded, *const u8, usize) -> *mut Loaded;
 
 const PREFIX: &str = "sunbird/icons/";
+const PICTURES: &str = "sunbird/pictures/";
+/// Bytes of plugins' pictures held at once.
+const MAX_PICTURES: usize = 128 * 1024 * 1024;
 /// Plenty for an icon; anything larger is not drawn.
 const MAX_SVG: usize = 64 * 1024;
 const MAX_ICONS: usize = 1024;
@@ -41,6 +45,9 @@ const MAX_ICONS: usize = 1024;
 static ORIG_LOAD: OnceLock<AssetLoadFn> = OnceLock::new();
 /// SVG source by asset path.
 type Icons = HashMap<&'static str, Box<[u8]>>;
+
+/// Pictures by asset path, the newest last.
+static HELD: RwLock<Vec<(String, Arc<[u8]>)>> = RwLock::new(Vec::new());
 
 static ICONS: LazyLock<RwLock<Icons>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 
@@ -66,6 +73,26 @@ pub fn register(svg: &str) -> Option<&'static str> {
    let path = gpui::intern_str(&path);
    icons.insert(path, svg.as_bytes().into());
    drop(icons);
+   Some(path)
+}
+
+/// Keeps `bytes`, an encoded picture, and returns the path GPUI's `img()`
+/// draws it from, or nothing when Discord's loader is not hooked.
+pub fn show_picture(bytes: Vec<u8>) -> Option<String> {
+   ORIG_LOAD.get()?;
+   let path = format!("{PICTURES}{:016x}-{:x}", fnv1a(&bytes), bytes.len());
+   let mut held = HELD.write().unwrap_or_else(PoisonError::into_inner);
+   held.retain(|(known, _)| *known != path);
+   let mut total = bytes.len();
+   held.push((path.clone(), bytes.into()));
+   // Newest last: keeps the newest ones that fit.
+   let mut keep = held.len() - 1;
+   while keep > 0 && total + held[keep - 1].1.len() <= MAX_PICTURES {
+      keep -= 1;
+      total += held[keep].1.len();
+   }
+   held.drain(..keep);
+   drop(held);
    Some(path)
 }
 
@@ -193,9 +220,16 @@ unsafe extern "C" fn load_detour(sret: *mut Loaded, path: *const u8, len: usize)
    if !path.is_null() && len > PREFIX.len() && len < 128 && !sret.is_null() {
       // SAFETY: the loader's path, `len` bytes of UTF-8.
       let bytes = unsafe { std::slice::from_raw_parts(path, len) };
-      if bytes.starts_with(PREFIX.as_bytes())
+      let copy = if bytes.starts_with(PREFIX.as_bytes()) {
+         Some(copy_icon as fn(&str) -> Option<Loaded>)
+      } else if bytes.starts_with(PICTURES.as_bytes()) {
+         Some(copy_picture as fn(&str) -> Option<Loaded>)
+      } else {
+         None
+      };
+      if let Some(copy) = copy
          && let Ok(path) = std::str::from_utf8(bytes)
-         && let Some(owned) = copy_icon(path)
+         && let Some(owned) = copy(path)
       {
          // SAFETY: `sret` is the loader's result slot.
          unsafe { sret.write(owned) };
@@ -216,13 +250,28 @@ fn copy_icon(path: &str) -> Option<Loaded> {
       .unwrap_or_else(PoisonError::into_inner)
       .get(path)?
       .clone();
-   let ptr = gpui::host_alloc(svg.len().max(1), 1)?;
-   // SAFETY: `ptr` holds `svg.len()` fresh bytes.
-   unsafe { std::ptr::copy_nonoverlapping(svg.as_ptr(), ptr, svg.len()) };
+   to_host(&svg)
+}
+
+/// The picture at `path` in a fresh `Vec` from Discord's allocator.
+fn copy_picture(path: &str) -> Option<Loaded> {
+   let picture = HELD
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .find(|(known, _)| known == path)
+      .map(|(_, bytes)| Arc::clone(bytes))?;
+   to_host(&picture)
+}
+
+fn to_host(bytes: &[u8]) -> Option<Loaded> {
+   let ptr = gpui::host_alloc(bytes.len().max(1), 1)?;
+   // SAFETY: `ptr` holds `bytes.len()` fresh bytes.
+   unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
    Some(Loaded {
-      cap: svg.len(),
+      cap: bytes.len(),
       ptr,
-      len: svg.len(),
+      len: bytes.len(),
    })
 }
 

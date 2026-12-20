@@ -199,7 +199,7 @@ impl DesktopHost for Host {
       spawn_reaped(Command::new("/usr/bin/open").arg("--").arg(target))
    }
 
-   fn pick_path(pick: &Pick) -> Option<PathBuf> {
+   fn pick_path(pick: &Pick<'_>) -> Option<PathBuf> {
       let (title, extensions) = (pick.title, pick.extensions);
       // SAFETY: only reads the calling thread's identity.
       if unsafe { pthread_main_np() } != 0 {
@@ -207,9 +207,15 @@ impl DesktopHost for Host {
          return unsafe { open_panel(title, extensions) };
       }
       let (tx, rx) = mpsc::channel();
+      let title = title.to_owned();
+      let extensions = extensions
+         .iter()
+         .map(|&ext| ext.to_owned())
+         .collect::<Vec<_>>();
       on_main(move || {
+         let extensions = extensions.iter().map(String::as_str).collect::<Vec<_>>();
          // SAFETY: on the main thread inside its autorelease pool.
-         let picked = unsafe { open_panel(title, extensions) };
+         let picked = unsafe { open_panel(&title, &extensions) };
          let _ = tx.send(picked);
       });
       rx.recv().ok().flatten()

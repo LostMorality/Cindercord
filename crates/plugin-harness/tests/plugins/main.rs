@@ -54,6 +54,7 @@ mod no_reply_mention;
 mod no_telemetry;
 mod notification_volume;
 mod pin_dms;
+mod profile_sets;
 mod questify;
 mod quick_delete;
 mod quick_mention;

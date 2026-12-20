@@ -62,6 +62,10 @@ impl PageControl {
          | Self::HoverRow
          | Self::Panes
          | Self::ContextMenu
+         | Self::ClickMenu
+         | Self::Avatar
+         | Self::Box
+         | Self::Label
          | Self::ServerIcon
          | Self::Tabs => Err(UiRefusal::NotOnThisPlatform),
       }

@@ -93,6 +93,8 @@ pub const WARRANTY: &str = "Cindercord comes with ABSOLUTELY NO WARRANTY, to the
 pub use platform::{
    Align,
    BannerPicture,
+   BoxHover,
+   BoxStyle,
    ButtonSpec,
    ButtonStyle,
    ChoiceSpec,
@@ -119,6 +121,8 @@ pub use platform::{
    Holding,
    IconSpec,
    ImageLens,
+   Justify,
+   LabelStyle,
    Look,
    LookError,
    MediaItem,

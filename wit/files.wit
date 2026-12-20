@@ -7,6 +7,21 @@ interface files {
    /// never overwrites: a taken name gets ` (1)`, ` (2)` and so on before its extension. At most
    /// 100 MiB.
    save: async func(name: string, bytes: list<u8>) -> result<string, string>;
+
+   record picked-file {
+      name: string,
+      bytes: list<u8>,
+   }
+
+   /// Asks the user for one file with the system's file picker, titled `title`, and reads it. Only
+   /// files ending in one of `extensions`, given without the dot, are offered, or any file when the
+   /// list is empty. `none` when the user picks nothing. At most 100 MiB. Desktop only.
+   open: async func(title: string, extensions: list<string>) -> result<option<picked-file>, string>;
+
+   /// Keeps the PNG, JPEG, GIF or WebP `bytes` in memory and returns a URL that `image` components
+   /// and `create-avatar` draw them from. The oldest pictures are let go once 128 MiB are held. At
+   /// most 16 MiB. Desktop only.
+   show-picture: func(bytes: list<u8>) -> result<string, string>;
 }
 
 /// Needs the `http` grant.

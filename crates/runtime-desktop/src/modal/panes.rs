@@ -75,6 +75,8 @@ const FADE: f32 = 40.0;
 const MENU_WIDTH: f32 = 188.0;
 const MENU_ROW: f32 = 32.0;
 const MENU_PAD: f32 = 8.0;
+/// A separator's line and the space around it.
+const MENU_RULE: f32 = 9.0;
 
 const TOP: usize = 0;
 const RIGHT: usize = 1;
@@ -144,6 +146,7 @@ thread_local! {
 }
 
 static MENU_OPEN_VTBL: RcFnVtbl = RcFnVtbl::zst(menu_open as *const c_void);
+static MENU_CLICK_VTBL: RcFnVtbl = RcFnVtbl::zst(menu_click as *const c_void);
 static MENU_PICK_VTBL: RcFnVtbl = RcFnVtbl::zst(menu_pick as *const c_void);
 static MENU_AWAY_VTBL: RcFnVtbl = RcFnVtbl::zst(menu_away as *const c_void);
 
@@ -167,6 +170,31 @@ unsafe fn menu_open(
          // Not handed to a worker: the menu opens where this press was.
          PRESS.set(crate::double_click::press_position(event));
          open();
+      }
+   });
+}
+
+/// A left press on a node whose menu a click opens, which nothing around it
+/// hears.
+unsafe fn menu_click(
+   data: *const u8,
+   event: *const c_void,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase == PHASE_BUBBLE
+         && crate::double_click::primary_press(event)
+         && hovered(hitbox, window)
+         && let Some(ModalAction::PageButton(open)) =
+            lookup_modal_action((data as u64).wrapping_sub(1))
+      {
+         PRESS.set(crate::double_click::press_position(event));
+         open();
+         // SAFETY: GPUI passes the live `&mut App`.
+         unsafe { stop_propagation(app) };
       }
    });
 }
@@ -351,12 +379,18 @@ impl Tree<'_> {
       Some(gpui::push_div(outer, bar))
    }
 
-   /// The first child with a right-click menu listing the others, drawn aside
-   /// for [`take_menu`] while it is open.
-   pub(super) fn with_menu(&self, node: &PageNode) -> Option<RawDiv> {
+   /// The first child with a menu listing the others, opened by a right click
+   /// or, when `click`, a left one, and drawn aside for [`take_menu`] while it
+   /// is open.
+   pub(super) fn with_menu(&self, node: &PageNode, click: bool) -> Option<RawDiv> {
       let (content, rows) = node.children.split_first()?;
       let mut wrap = gpui::raw_div()?;
-      gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
+      if click {
+         gpui::style_div(&mut wrap, |s| s.float(s.at.flex_shrink, 0.0));
+         gpui::pointing(&mut wrap);
+      } else {
+         gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
+      }
       let mut wrap = gpui::push_div(wrap, self.build(content)?);
       if rows.is_empty() {
          return Some(wrap);
@@ -373,7 +407,8 @@ impl Tree<'_> {
             }));
          }
       })));
-      listen_mouse_down(&mut wrap, (action + 1) as *mut u8, &MENU_OPEN_VTBL);
+      let vtbl = if click { &MENU_CLICK_VTBL } else { &MENU_OPEN_VTBL };
+      listen_mouse_down(&mut wrap, (action + 1) as *mut u8, vtbl);
       if let Some(menu) = open_menu().filter(|menu| (menu.page, menu.node) == (page, key)) {
          DRAWN.set(self.menu(rows, menu.at));
       }
@@ -381,8 +416,13 @@ impl Tree<'_> {
    }
 
    fn menu(&self, rows: &[PageNode], at: (f32, f32)) -> Option<RawDiv> {
-      #[expect(clippy::cast_precision_loss, reason = "a menu's few rows")]
-      let height = 2.0f32.mul_add(MENU_PAD, rows.len() as f32 * MENU_ROW);
+      let height = rows.iter().fold(2.0 * MENU_PAD, |height, row| {
+         height
+            + match row.kind {
+               PageKind::Divider => MENU_RULE,
+               _ => MENU_ROW,
+            }
+      });
       let (right, bottom) = crate::floating_panels::window_size().unwrap_or((f32::MAX, f32::MAX));
       let mut layer = gpui::raw_div()?;
       gpui::style_div(&mut layer, |s| {
@@ -412,6 +452,9 @@ impl Tree<'_> {
    }
 
    fn menu_row(&self, node: &PageNode) -> Option<RawDiv> {
+      if matches!(node.kind, PageKind::Divider) {
+         return menu_rule();
+      }
       let PageKind::Button {
          label,
          icon,
@@ -486,6 +529,22 @@ impl Tree<'_> {
       });
       Some(gpui::push_div(layer, self.children(card, node)))
    }
+}
+
+/// The separator between a menu's groups.
+fn menu_rule() -> Option<RawDiv> {
+   let mut line = gpui::raw_div()?;
+   gpui::style_div(&mut line, |s| {
+      s.length(s.at.size[0], W_FULL);
+      s.length(s.at.size[1], gpui_px(1.0));
+      s.solid_background(over_dialog(0.12));
+   });
+   let mut wrap = gpui::raw_div()?;
+   gpui::style_div(&mut wrap, |s| {
+      s.length(s.at.size[1], gpui_px(MENU_RULE));
+      s.pad_xy(0.0, (MENU_RULE - 1.0) / 2.0);
+   });
+   Some(gpui::push_div(wrap, line))
 }
 
 /// A menu's surface, as wide as a menu.

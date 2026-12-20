@@ -2,9 +2,13 @@
 //! app links Equicord's `OpenInApp` makes.
 
 use std::{
-   fs::OpenOptions,
+   fs::{
+      File,
+      OpenOptions,
+   },
    io::{
       self,
+      Read as _,
       Write as _,
    },
    path::{
@@ -39,7 +43,71 @@ const MAX_NAME: usize = 180;
 /// The highest ` (n)` tried before giving up on a name.
 const MAX_COPIES: u32 = 9999;
 
-impl files::Host for Guest {}
+/// The most `files.show-picture` takes at once.
+const MAX_PICTURE: usize = 16 * 1024 * 1024;
+/// Characters of a picker's title and of each extension it is given.
+const MAX_TITLE: usize = 64;
+
+impl files::Host for Guest {
+   fn show_picture(&mut self, bytes: Vec<u8>) -> Result<String, String> {
+      if bytes.len() > MAX_PICTURE {
+         return Err(format!("{} bytes is over the {MAX_PICTURE} byte limit", bytes.len()));
+      }
+      if !is_picture(&bytes) {
+         return Err("not a PNG, JPEG, GIF or WebP picture".to_owned());
+      }
+      crate::platform()
+         .ok_or_else(|| "no client yet".to_owned())?
+         .show_picture(bytes)
+         .map_err(|err| refusal(err).to_string())
+   }
+}
+
+fn is_picture(bytes: &[u8]) -> bool {
+   bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+      || bytes.starts_with(b"\xff\xd8\xff")
+      || bytes.starts_with(b"GIF8")
+      || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
+}
+
+/// The file the user picks, or `None` when they picked nothing.
+fn pick(title: &str, extensions: &[String]) -> Result<Option<files::PickedFile>, String> {
+   let safe = |ext: &String| {
+      !ext.is_empty() && ext.len() <= MAX_TITLE && ext.chars().all(|ch| ch.is_ascii_alphanumeric())
+   };
+   if !extensions.iter().all(safe) {
+      return Err("an extension is letters and digits without the dot".to_owned());
+   }
+   let title = title
+      .chars()
+      .filter(|ch| !ch.is_control())
+      .take(MAX_TITLE)
+      .collect::<String>();
+   let picked = crate::platform()
+      .ok_or_else(|| "no client yet".to_owned())?
+      .pick_file(&title, extensions)
+      .map_err(|err| refusal(err).to_string())?;
+   let Some(path) = picked else {
+      return Ok(None);
+   };
+   let bytes = read_capped(&path).map_err(|err| err.to_string())?;
+   let name = path
+      .file_name()
+      .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+   Ok(Some(files::PickedFile { name, bytes }))
+}
+
+fn read_capped(path: &Path) -> io::Result<Vec<u8>> {
+   let mut bytes = Vec::new();
+   // One byte past the limit tells a file at it from one over it.
+   File::open(path)?
+      .take(MAX_SAVE as u64 + 1)
+      .read_to_end(&mut bytes)?;
+   if bytes.len() > MAX_SAVE {
+      return Err(io::Error::other(format!("the file is over the {MAX_SAVE} byte limit")));
+   }
+   Ok(bytes)
+}
 
 impl<T: Send> files::HostWithStore<T> for HasSelf<Guest> {
    async fn save(
@@ -59,6 +127,17 @@ impl<T: Send> files::HostWithStore<T> for HasSelf<Guest> {
       .ok_or_else(|| "no thread".to_owned())??;
       log::info!("[{}] saved {}", plugin.name, saved.display());
       Ok(saved.to_string_lossy().into_owned())
+   }
+
+   async fn open(
+      accessor: &Accessor<T, Self>,
+      title: String,
+      extensions: Vec<String>,
+   ) -> Result<Option<files::PickedFile>, String> {
+      let plugin = owner(accessor);
+      off_thread(&plugin, move || pick(&title, &extensions))
+         .await
+         .ok_or_else(|| "no thread".to_owned())?
    }
 }
 

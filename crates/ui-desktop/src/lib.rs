@@ -237,7 +237,7 @@ trait DesktopHost {
    }
 
    /// Asks for one file matching `pick` with the native picker.
-   fn pick_path(_pick: &Pick) -> Option<PathBuf> {
+   fn pick_path(_pick: &Pick<'_>) -> Option<PathBuf> {
       None
    }
 
@@ -382,15 +382,15 @@ pub fn copy(text: &str) -> Result<(), Error> {
 }
 
 /// What a native file picker asks for.
-pub struct Pick {
-   pub title:      &'static str,
+pub struct Pick<'a> {
+   pub title:      &'a str,
    /// The filter's name, shown beside its patterns.
-   pub label:      &'static str,
+   pub label:      &'a str,
    /// Extensions without their dot, the first being the default.
-   pub extensions: &'static [&'static str],
+   pub extensions: &'a [&'a str],
 }
 
-impl Pick {
+impl Pick<'_> {
    pub const PLUGIN: Self = Self {
       title:      "Install Cindercord Plugin (.js, .wasm)",
       label:      "Cindercord Plugins",
@@ -431,7 +431,7 @@ impl Pick {
 
 /// Opens the native OS file picker for one file matching `pick`.
 #[must_use]
-pub fn pick_path(pick: &Pick) -> Option<PathBuf> {
+pub fn pick_path(pick: &Pick<'_>) -> Option<PathBuf> {
    Os::pick_path(pick)
 }
 

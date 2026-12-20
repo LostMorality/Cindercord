@@ -2688,6 +2688,19 @@ impl Guest {
    }
 }
 
+const fn check_opacity(opacity: f32) -> Result<(), ui::UiError> {
+   if opacity.is_finite() {
+      Ok(())
+   } else {
+      Err(ui::UiError::Invalid)
+   }
+}
+
+fn check_box(style: &ui::BoxStyle) -> Result<(), ui::UiError> {
+   check_opacity(style.opacity)?;
+   style.hover.as_ref().map_or(Ok(()), |hover| check_opacity(hover.opacity))
+}
+
 /// Refuses a slider Discord's `SliderState::new` would panic on (a range
 /// running backwards) or that could never move.
 fn check_slider(slider: &ui::Slider) -> Result<(), ui::UiError> {
@@ -2984,6 +2997,47 @@ impl ui::HostNode for Guest {
 
    fn create_context_menu(&mut self, tag: u32) -> Result<Resource<Node>, ui::UiError> {
       self.create_control(tag, PageControl::ContextMenu, Made::ContextMenu)
+   }
+
+   fn create_click_menu(&mut self, tag: u32) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::ClickMenu, Made::ClickMenu)
+   }
+
+   fn create_avatar(
+      &mut self,
+      tag: u32,
+      url: String,
+      size: u32,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Avatar, Made::Avatar { url, size })
+   }
+
+   fn create_box(
+      &mut self,
+      tag: u32,
+      style: ui::BoxStyle,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      check_box(&style)?;
+      self.create_control(tag, PageControl::Box, Made::Box(Box::new(style)))
+   }
+
+   fn update_box(
+      &mut self,
+      node: Resource<Node>,
+      style: ui::BoxStyle,
+   ) -> Result<(), ui::UiError> {
+      check_box(&style)?;
+      self.update_made(&node, Made::Box(Box::new(style)))
+   }
+
+   fn create_label(&mut self, tag: u32, label: ui::Label) -> Result<Resource<Node>, ui::UiError> {
+      check_opacity(label.opacity)?;
+      self.create_control(tag, PageControl::Label, Made::Label(label))
+   }
+
+   fn update_label(&mut self, node: Resource<Node>, label: ui::Label) -> Result<(), ui::UiError> {
+      check_opacity(label.opacity)?;
+      self.update_made(&node, Made::Label(label))
    }
 
    fn create_server_icon(

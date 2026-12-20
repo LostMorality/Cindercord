@@ -7,6 +7,7 @@
 //! top of the active window — no Win32 popup windows and no `WebView2`
 //! overlays.
 
+mod boxes;
 mod panes;
 
 use std::{
@@ -4382,6 +4383,14 @@ fn image_div(url: &str, width: u32, height: u32) -> Option<RawDiv> {
    gpui::push_any(&mut wrap, &mut image).then_some(wrap)
 }
 
+/// The picture at `url`, round and `size` pixels wide.
+fn avatar_div(url: &str, size: u32) -> Option<RawDiv> {
+   let px = f32::from(u16::try_from(size).unwrap_or(u16::MAX));
+   let mut image = gpui::image_any(url, px, px, px / 2.0)?;
+   let mut wrap = gpui::raw_div()?;
+   gpui::push_any(&mut wrap, &mut image).then_some(wrap)
+}
+
 /// `text` in `argb`, or without a color of its own when `None`, which takes
 /// the modal's, light or dark with Discord's theme.
 fn plain_text_div(text: &str, argb: Option<u32>, font_px: f32) -> Option<RawDiv> {
@@ -5720,7 +5729,11 @@ impl Tree<'_> {
          PageKind::Select { entries, selected } => self.select(node, entries, selected.as_deref()),
          PageKind::Tabs { entries, selected } => self.tabs(node, entries, selected.as_deref()),
          PageKind::Panes { width, height } => self.panes(node, *width, *height),
-         PageKind::ContextMenu => self.with_menu(node),
+         PageKind::ContextMenu => self.with_menu(node, false),
+         PageKind::ClickMenu => self.with_menu(node, true),
+         PageKind::Avatar { url, size } => avatar_div(url, *size),
+         PageKind::Box(style) => self.styled_box(node, style),
+         PageKind::Label(label) => boxes::label_div(label),
          // Segmented controls, progress bars, radios, checkboxes and badges.
          _ => self.discords(node),
       }
