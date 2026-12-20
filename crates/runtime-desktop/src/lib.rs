@@ -202,6 +202,10 @@ use std::{
       LazyLock,
       Mutex,
       PoisonError,
+      atomic::{
+         AtomicU64,
+         Ordering,
+      },
    },
    time::{
       Duration,
@@ -1896,6 +1900,12 @@ impl Platform for Desktop {
 
    fn notify(&self, notice: Notice<'_>) {
       match notice {
+         // Self-updating installs take plugin updates without asking, whoever ran the check.
+         Notice::UpdateAvailable(update)
+            if update.loader.is_none() && !update.plugins.is_empty() && config::load().auto_update =>
+         {
+            phoenix_runtime::update::apply();
+         },
          Notice::UpdateAvailable(update) => {
             // The newest update notice, waiting for banners to draw.
             static PENDING: Mutex<Option<(notices::Notice, String)>> = Mutex::new(None);
@@ -1960,15 +1970,23 @@ impl Platform for Desktop {
                std::thread::spawn(|| {
                   notices::wait_ready(channel_gate::BANNER_WAIT);
                   let pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner).take();
-                  if let Some((notice, body)) = pending
-                     && notices::show(notice).is_none()
-                  {
-                     phoenix_ui_desktop::notify("Cindercord update available", Some(&body));
+                  if let Some((notice, body)) = pending {
+                     dismiss_update_notice();
+                     match notices::show(notice) {
+                        Some(id) => UPDATE_NOTICE.store(id, Ordering::Release),
+                        None => {
+                           phoenix_ui_desktop::notify("Cindercord update available", Some(&body));
+                        },
+                     }
                   }
                });
             }
          },
          Notice::PluginsUpdated(names) if !names.is_empty() => {
+            // What it offers is in unless something else is still pending.
+            if phoenix_runtime::update::found().is_none() {
+               dismiss_update_notice();
+            }
             let body = format!("Reloaded: {}", names.join(", "));
             phoenix_ui_desktop::notify("Plugins updated", Some(&body));
          },
@@ -2730,6 +2748,17 @@ impl InstalledUpdate {
                   && staged.wasm.contains(name) == update.wasm.contains(name)
             })
       })
+   }
+}
+
+/// The update banner on screen, 0 for none yet.
+static UPDATE_NOTICE: AtomicU64 = AtomicU64::new(0);
+
+/// Takes the update banner down, for a newer one or once what it offers is in.
+fn dismiss_update_notice() {
+   let id = UPDATE_NOTICE.swap(0, Ordering::AcqRel);
+   if id != 0 {
+      notices::dismiss(id);
    }
 }
 
