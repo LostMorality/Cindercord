@@ -1433,9 +1433,8 @@ impl Platform for Desktop {
          Tweak::StreamCodecs(options) => return phoenix_runtime::codecs::take(options),
          Tweak::SoundVolume(percent) => Hold::SoundVolume(percent),
          // The native client has no masked-paste switch to patch; the no-masked-url-paste plugin
-         // swaps the pasted text through the composer `paste` filter instead. The member row's
-         // crown waits on a props flag whose writer is not located; the force-owner-crown plugin
-         // draws its own member-list crown from gateway guild data when refused.
+         // swaps the pasted text through the composer `paste` filter instead. The owner's crown
+         // is set per member through `decorator.set-owner-crown`, not for a whole server.
          Tweak::NoHaptics | Tweak::NoMaskedUrlPaste | Tweak::ForceOwnerCrown => {
             return Err(UiRefusal::NotOnThisPlatform);
          },

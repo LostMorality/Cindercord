@@ -85,6 +85,10 @@ pub struct HeaderSite {
    /// The message id sits at this offset from the frame at the call: `rbp` on
    /// Win64, the stack pointer elsewhere.
    pub slot:     usize,
+   /// The offset from the same frame of the address of the optional children
+   /// the row gets after the name, the server tag first, where a helper adds
+   /// them from a list.
+   pub trailing: Option<usize>,
 }
 
 /// Discord's node SVG leaf, drawn from an asset path.
@@ -230,8 +234,8 @@ fn frame_at(isa: Isa, regs: &Regs) -> Option<isize> {
 }
 
 /// A name call `name_site` collects: `(call, producer, callers, frame)`, the
-/// frame from the builder's entry.
-type NameCall = (Step, Option<usize>, usize, Option<isize>);
+/// frame from the builder's entry, then [`HeaderSite::trailing`].
+type NameCall = (Step, Option<usize>, usize, Option<isize>, Option<usize>);
 
 /// How many builders call `producer`, when only builders do.
 fn only_builders(ix: &Index<'_>, builders: &[usize], producer: usize) -> Option<usize> {
@@ -285,7 +289,13 @@ fn name_site(
          continue;
       }
       if let Some((producer, callers)) = name_source(ix, steps, builders, at, child) {
-         names.push((*step, Some(producer), callers, frame_at(isa, &regs[at])));
+         names.push((
+            *step,
+            Some(producer),
+            callers,
+            frame_at(isa, &regs[at]),
+            None,
+         ));
       }
    }
    // From build 2383 each builder hands the name to a helper only it calls,
@@ -296,11 +306,11 @@ fn name_site(
    // The display modes share the name's producer, Win64's third builder aside.
    let most = names
       .iter()
-      .map(|&(_, _, callers, _)| callers)
+      .map(|&(_, _, callers, ..)| callers)
       .max()
       .unwrap_or(0);
-   names.retain(|&(_, _, callers, _)| callers == most);
-   let (call, producer, _, frame) = one("header name add", &names)?;
+   names.retain(|&(_, _, callers, ..)| callers == most);
+   let (call, producer, _, frame, trailing) = one("header name add", &names)?;
    if matches!(isa, Isa::X86_64 { .. }) && !rows::hookable(ix, &call) {
       return Err(format!(
          "the header name call at {:#x} cannot be hooked",
@@ -315,6 +325,7 @@ fn name_site(
       producer,
       slot: usize::try_from(id - frame)
          .map_err(|_| format!("header message id below the frame ({id:#x})"))?,
+      trailing,
    })
 }
 
@@ -377,15 +388,59 @@ fn helper_names(
             carries(isa, &inner, site, arg, child)
                || fed.is_some_and(|(from, _)| carries(isa, &inner, from, arg, node))
          };
+         let trailing = trailing_list(isa, &inner, &inner_regs, site);
          let frame = sp
             .zip(frame_at(isa, &inner_regs[site]))
             .map(|(sp, at)| sp + at);
          for &(_, producer, users) in handed.iter().filter(|&&(arg, ..)| adds(arg)) {
-            names.push((*call, Some(producer), users, frame));
+            names.push((*call, Some(producer), users, frame, trailing));
          }
       }
    }
    names
+}
+
+/// Where a helper keeps its third argument, from the frame at `steps[site]`,
+/// when that is the list of optional children it adds after the name: it
+/// spills the list's address on entry, and reads it back to copy the list into
+/// an array iterator, whose end is the list's length.
+fn trailing_list(isa: Isa, steps: &[Step], regs: &[Regs], site: usize) -> Option<usize> {
+   /// The lengths a header's list can have.
+   const CHILDREN: std::ops::RangeInclusive<u64> = 2..=8;
+   let list = isa.arg(2)?;
+   let stack = |at: usize, base: Reg, offset: isize| {
+      match regs[at][usize::from(base)] {
+         Val::Stack(sp) => Some(sp + offset),
+         _ => None,
+      }
+   };
+   let spilled = (0..site).find_map(|at| {
+      match steps[at].op {
+         Op::Store {
+            value: Value::Reg(value),
+            base,
+            offset,
+            size: 8,
+         } if carries(isa, steps, at, list, value) => stack(at, base, offset),
+         _ => None,
+      }
+   })?;
+   let after = steps[site + 1..]
+      .iter()
+      .take_while(|step| !flow::calls(step))
+      .collect::<Vec<_>>();
+   let reload = after.iter().position(|step| {
+      matches!(step.op, Op::Load { base, offset, size: 8, .. }
+         if stack(site, base, offset) == Some(spilled))
+   })?;
+   let copied = after[reload + 1..].iter().any(|step| {
+      matches!(step.op, Op::Store { value: Value::Imm(end), size: 8, .. }
+         if CHILDREN.contains(&end))
+   });
+   if !copied {
+      return None;
+   }
+   usize::try_from(spilled - frame_at(isa, &regs[site])?).ok()
 }
 
 /// Where the message id sits from the builder's entry stack pointer: the
@@ -674,6 +729,9 @@ pub struct NameStyle {
    pub line_height: usize,
    /// The name's line height before `scale`, in px.
    pub height:      f32,
+   /// `style_mut(&mut node) -> &mut StyleRefinement`, which `line_height`
+   /// writes through, and the field it writes.
+   pub refine:      Option<(usize, usize)>,
 }
 
 /// The header name producers whose fourth argument is the name's color, an
@@ -1160,8 +1218,34 @@ fn styles_name(ix: &Index<'_>, func: usize) -> Option<NameStyle> {
          scale,
          line_height,
          height,
+         refine: node_refinement(ix, line_height),
       })
    })
+}
+
+/// The call `line_height` makes for the node's `StyleRefinement`, and the
+/// field of it the height is stored to.
+fn node_refinement(ix: &Index<'_>, line_height: usize) -> Option<(usize, usize)> {
+   let steps = ix.func(line_height).ok()?.steps();
+   let call = steps.iter().position(flow::calls)?;
+   let Op::Call(style_mut) = steps[call].op else {
+      return None;
+   };
+   let field = steps[call + 1..]
+      .iter()
+      .take_while(|step| !flow::calls(step))
+      .find_map(|step| {
+         match step.op {
+            Op::Store {
+               base,
+               offset,
+               size: 8,
+               ..
+            } if base == ix.isa.ret() => usize::try_from(offset).ok(),
+            _ => None,
+         }
+      })?;
+   Some((style_mut, field))
 }
 
 /// `reg += style; arg1 = reg; call typography` at `at`: the style and the

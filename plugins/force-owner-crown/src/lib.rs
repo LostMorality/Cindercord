@@ -49,14 +49,15 @@ const CROWN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 2
 /// How often the open server is checked, since the host sends no event when it
 /// changes.
 const PLACE_POLL_MS: u32 = 400;
+/// After platform icons and tags, where Discord draws its own.
+const CROWN_PRIORITY: i32 = 20;
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
    #[setting(
       key = "memberList",
       title = "Member list",
-      description = "Draw the crown next to the owner in the member list where Discord's own \
-                     crown can't be forced in this build",
+      description = "Show the crown next to the owner in the member list",
       default = true
    )]
    member_list:     bool,
@@ -122,8 +123,13 @@ impl State {
       if !enabled {
          *slot = None;
       } else if slot.is_none() {
-         match decorate(place.into(), decoration.name(), 0) {
-            Ok(decorator) => *slot = Some(decorator),
+         match decorate(place.into(), decoration.name(), CROWN_PRIORITY) {
+            Ok(decorator) => {
+               if place == Hook::MemberList {
+                  let _ = decorator.set_owner_crown(true);
+               }
+               *slot = Some(decorator);
+            },
             Err(err) => {
                write(
                   Level::Warn,

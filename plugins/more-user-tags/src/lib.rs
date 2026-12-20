@@ -69,9 +69,11 @@ const MOVE_MEMBERS: u64 = 1 << 24;
 const MANAGE_ROLES: u64 = 1 << 28;
 const MODERATE_MEMBERS: u64 = 1 << 40;
 
-const TAG_COLOR: u32 = 0xFF5865F2;
 const MIN_SNOWFLAKE: u64 = 1 << 22;
 const WATCH_MS: u32 = 700;
+/// After the platform icons and before the owner's crown, as Discord orders
+/// them.
+const TAG_PRIORITY: i32 = 10;
 const WEBHOOK_SCAN: u32 = 25;
 
 /// What makes a tag apply.
@@ -344,11 +346,12 @@ fn invalidate(user: Option<u64>) {
 struct NicknameIcon {
    icon:    String,
    tooltip: String,
+   tag:     bool,
 }
 
 /// The `nickname-icons` answer for the profile in `payload`: the user's tag
 /// in the open server, as the lists show it. The icon is left empty, so the
-/// host draws the tooltip, the tag's text, in its place.
+/// host draws the tooltip, the tag's text, as a tag in its place.
 fn nickname_icons(payload: &str) -> Option<String> {
    let user = Value::parse(payload)?.get("user")?.text()?.parse::<u64>().ok()?;
    HELD.with_borrow_mut(|held| {
@@ -369,6 +372,7 @@ fn nickname_icons(payload: &str) -> Option<String> {
       vec![NicknameIcon {
          icon:    String::new(),
          tooltip: text,
+         tag:     true,
       }]
       .to_json()
    })
@@ -506,7 +510,7 @@ fn render_for(user: u64, in_chat: bool) -> Option<Rendered> {
    Some(Rendered {
       pieces: vec![Piece {
          text:  setting.text.to_uppercase(),
-         color: Some(TAG_COLOR),
+         color: None,
          icons: Vec::new(),
       }],
       tint:   None,
@@ -849,10 +853,13 @@ impl Plugin for MoreUserTags {
    async fn init() -> Result<(), String> {
       define_settings(&specs());
       OPTIONS.set(Some(load_options()));
-      let author = decorate(Hook::Author.into(), Decoration::AuthorName.name(), 0);
-      let members = decorate(Hook::Members.into(), Decoration::MemberName.name(), 0);
+      let author = decorate(Hook::Author.into(), Decoration::AuthorName.name(), TAG_PRIORITY);
+      let members = decorate(Hook::Members.into(), Decoration::MemberName.name(), TAG_PRIORITY);
       if author.is_err() && members.is_err() {
          return Err("no name decorations in this build".to_owned());
+      }
+      for decorator in [&author, &members].into_iter().flatten() {
+         let _ = decorator.set_tag(true);
       }
       let all = Filter {
          channel: None,

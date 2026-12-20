@@ -2563,6 +2563,9 @@ pub struct Piece {
    pub icons: Vec<Icon>,
    /// The pressable wasm decorator that drew it and the item it drew on.
    pub press: Option<(u64, u64)>,
+   /// Draws `text` as Discord's filled tag, in `color` or the theme's brand
+   /// color.
+   pub tag:   bool,
 }
 
 /// An icon a plugin rendered: asset paths from [`crate::icons::register`], one
@@ -3033,6 +3036,10 @@ fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Opti
             b.push_any(&mut icons, &mut element);
          }
          row = b.push_div(row, icons);
+      } else if piece.tag {
+         if let Some(tag) = filled_tag(b, piece) {
+            row = b.push_div(row, tag);
+         }
       } else if !piece.text.is_empty()
          && let Some(line) = b.text_line_sized(
             &piece.text,
@@ -3046,6 +3053,56 @@ fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Opti
       }
    }
    row
+}
+
+/// How tall Discord draws the tag after a bot's name, in px. Only its text
+/// follows the zoom.
+const TAG_HEIGHT: f32 = 16.0;
+
+/// `piece`'s text as Discord's tag after a bot's name: white on the brand
+/// color.
+fn filled_tag(b: &Builder, piece: &Piece) -> Option<RawDiv> {
+   const WHITE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+   if piece.text.is_empty() {
+      return None;
+   }
+   let mut tag = b.text_line_sized(&piece.text, WHITE, zoomed(12.0), gpui_px(TAG_HEIGHT), Some(600.0))?;
+   b.style_div(&mut tag, |s| dress_tag(s, piece.color));
+   Some(tag)
+}
+
+/// Dresses the node whose `StyleRefinement` is at `style` as [`filled_tag`],
+/// with `lead` px before it. Tells whether it did.
+///
+/// # Safety
+/// `style` is null or a live node's `StyleRefinement`, unshared.
+pub unsafe fn style_tag(style: *mut u8, fill: Option<u32>, lead: f32) -> bool {
+   let Some(sym) = SYMBOLS.get().filter(|_| !style.is_null()) else {
+      return false;
+   };
+   // SAFETY: forwarded from the caller; nodes keep the refinement GPUI's
+   // elements do, checked against its line height when it was located.
+   let s = unsafe { Style::at(style, &sym.layout.style) };
+   dress_tag(&s, fill);
+   s.length(s.at.font_size, zoomed(12.0));
+   s.length(s.at.line_height, gpui_px(TAG_HEIGHT));
+   if let Some(field) = s.at.font_weight {
+      s.float(field, 600.0);
+   }
+   s.length(s.at.margin[3], gpui_px(lead));
+   true
+}
+
+/// The box of [`filled_tag`].
+fn dress_tag(s: &Style, fill: Option<u32>) {
+   s.solid_background(fill.map_or_else(
+      || crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().accent, None),
+      argb_to_hsla,
+   ));
+   s.lengths(&s.at.corner_radii, gpui_px(4.0));
+   s.length(s.at.size[1], gpui_px(TAG_HEIGHT));
+   s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(4.0));
+   s.float(s.at.flex_shrink, 0.0);
 }
 
 /// The pressable pieces' `(decorator, item)` by the index their listeners
@@ -3158,9 +3215,6 @@ pub fn take_animation_drawn() -> bool {
 /// member name's row right after the name, `lead` pixels (at 100% zoom) after
 /// the child before them.
 pub fn append_pieces(div: *mut c_void, pieces: &[Piece], lead: f32) -> bool {
-   const OVERFLOW_HIDDEN: u8 = 2;
-   /// How much faster than the name the pieces give way in a narrow row.
-   const YIELD: f32 = 1000.0;
    let Some(sym) = SYMBOLS.get() else {
       return false;
    };
@@ -3171,18 +3225,11 @@ pub fn append_pieces(div: *mut c_void, pieces: &[Piece], lead: f32) -> bool {
       return false;
    }
    let b = Builder::new(sym);
-   let mut pieces_row = inline_row(&b, pieces, NAME_PIECE_PX);
-   // The pieces keep their own width: squeezed, a tag with a space (VC MOD)
-   // would wrap onto a second line and grow out of the row.
-   b.style_div(&mut pieces_row, |s| s.float(s.at.flex_shrink, 0.0));
-   // The name and Discord's own icons after it, the owner's crown among them,
-   // keep their room: in a narrow row the box around the pieces gives way
-   // first and clips them instead of squeezing the name away.
-   let mut row = b.push_div(b.h_row_gap(gpui_px(0.0), false), pieces_row);
+   let mut row = inline_row(&b, pieces, NAME_PIECE_PX);
+   // The pieces stay whole, as Electron's do: in a narrow row the name is cut
+   // short instead.
    b.style_div(&mut row, |s| {
-      s.length(s.at.min_size[0], gpui_px(0.0));
-      s.float(s.at.flex_shrink, YIELD);
-      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+      s.float(s.at.flex_shrink, 0.0);
       if lead > 0.0 {
          s.length(s.at.padding[3], zoomed(lead));
       }

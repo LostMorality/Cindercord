@@ -328,6 +328,14 @@ interface ui {
       /// there and does not open the channel. Other places and platforms refuse it with
       /// `not-on-this-platform`.
       set-pressable: func(on: bool) -> result<_, ui-error>;
+      /// Draws its text as Discord's filled tag, like the APP tag after a bot's name, in the
+      /// theme's brand color, or in the color a piece has. Desktop draws it at `member-name` and
+      /// `author-name`. Other places and platforms refuse it with `not-on-this-platform`.
+      set-tag: func(on: bool) -> result<_, ui-error>;
+      /// Marks its `member-name` pieces as the server owner's crown. Where the host can, the row
+      /// then shows Discord's own crown in their place, and never both. Elsewhere the pieces
+      /// draw as they are. Other places refuse it with `not-on-this-platform`.
+      set-owner-crown: func(on: bool) -> result<_, ui-error>;
    }
 
    /// A row in a menu or a picker.

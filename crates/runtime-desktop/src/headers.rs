@@ -60,6 +60,8 @@ type TextColorFn = unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void;
 type PushTextFn = unsafe extern "C" fn(*mut c_void, *const SmolStr) -> *mut c_void;
 /// `typography(node, style) -> node`.
 type TypographyFn = unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void;
+/// `style_mut(&mut node) -> &mut StyleRefinement`.
+type RefineFn = unsafe extern "C" fn(*mut *mut c_void) -> *mut u8;
 /// `scale(px) -> px`.
 type ScaleFn = unsafe extern "C" fn(f32) -> f32;
 /// `skip_second() -> bool` of an inlined scale.
@@ -81,13 +83,17 @@ const LEAF_WORDS: usize = 32;
 /// Discord scales node SVG sizes by its zoom itself (the icon measured 1.5
 /// times as large at 150%), so this stays in px where GPUI rows use rems.
 const ICON_SIZE: f32 = 22.0;
+/// The gap before a tag, in px.
+const TAG_LEAD: f32 = 4.0;
 /// One detour per header builder.
 const SITES: usize = header::MAX_HEADER_BUILDERS;
 
 pub struct Symbols {
-   nodes: Nodes,
+   nodes:    Nodes,
    /// `[frame+slot]` holds the message id at each site.
-   slots: Vec<usize>,
+   slots:    Vec<usize>,
+   /// [`header::HeaderSite::trailing`] at each site.
+   trailing: Vec<Option<usize>>,
 }
 
 /// Discord's node builders that decorations are drawn with.
@@ -115,6 +121,9 @@ struct NameStyle {
    scale:       Scale,
    line_height: LineHeightFn,
    height:      f32,
+   /// Absent where the style is not laid out as a GPUI element's is, so tags
+   /// are drawn as plain text.
+   refine:      Option<RefineFn>,
 }
 
 /// [`header::Scale`] with its functions typed.
@@ -362,14 +371,15 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
    // address.
    let symbols = unsafe {
       Symbols {
-         nodes: Nodes {
+         nodes:    Nodes {
             child_node: std::mem::transmute::<usize, ChildNodeFn>(found.child_node),
             svg_new:    std::mem::transmute::<usize, SvgNewFn>(svg.new),
             push_svg:   std::mem::transmute::<usize, PushSvgFn>(svg.push),
             svg_color:  svg.color,
             text:       text_fns(ix),
          },
-         slots: found.sites.iter().map(|site| site.slot).collect(),
+         slots:    found.sites.iter().map(|site| site.slot).collect(),
+         trailing: found.sites.iter().map(|site| site.trailing).collect(),
       }
    };
    let sites = found.sites.iter().map(|site| site.site).collect();
@@ -403,7 +413,7 @@ fn text_fns(ix: &crate::located::LazyIndex<'_>) -> Option<TextFns> {
    // SAFETY: decoded from Discord's own calls with these signatures: nothing;
    // a handle and a packed color; a handle and the text's address; a handle
    // and a style index; a float, or nothing and a setting's address; a handle
-   // and a float.
+   // and a float; a handle's address.
    unsafe {
       Some(TextFns {
          new:   std::mem::transmute::<usize, NodeNewFn>(text.new),
@@ -433,6 +443,14 @@ fn text_fns(ix: &crate::located::LazyIndex<'_>) -> Option<TextFns> {
                },
                line_height: std::mem::transmute::<usize, LineHeightFn>(style.line_height),
                height:      style.height,
+               refine:      style
+                  .refine
+                  .filter(|&(_, field)| {
+                     crate::located::GPUI_LAYOUTS
+                        .get(ix)
+                        .is_ok_and(|layout| layout.style.line_height == field)
+                  })
+                  .map(|(refine, _)| std::mem::transmute::<usize, RefineFn>(refine)),
             }
          }),
       })
@@ -662,8 +680,49 @@ fn append_text(
    }
 }
 
-/// `child_node` adding the name wrapper, then the decorations' icons, or
-/// their text where they drew none. The island hands it what the builder's
+/// Adds `text` to `node` as Discord's tag after a bot's name: white on `fill`,
+/// or on the brand color, `lead` px after what is before it. `None` where
+/// node styles were not found, leaving `node` as it was.
+fn append_tag(
+   node: *mut c_void,
+   child_node: ChildNodeFn,
+   fns: &TextFns,
+   text: &str,
+   fill: Option<u32>,
+   lead: f32,
+) -> Option<*mut c_void> {
+   const WHITE: u32 = 0xFFFF_FFFF;
+   let name = fns.style.as_ref()?;
+   let refine = name.refine?;
+   let text = SmolStr::new(text);
+   // SAFETY: as in `append_text`; `refine` takes the handle's address, which
+   // it may swap for a fresh clone, and returns the node's own style.
+   unsafe {
+      let mut tag = (fns.new)();
+      if tag.is_null() {
+         return None;
+      }
+      tag = (name.typography)(tag, name.style);
+      if tag.is_null() {
+         return None;
+      }
+      tag = (fns.color)(tag, WHITE);
+      if tag.is_null() {
+         return None;
+      }
+      let style = refine(&raw mut tag);
+      if !crate::gpui::style_tag(style, fill, lead) {
+         return None;
+      }
+      tag = (fns.push)(tag, &raw const text);
+      (!tag.is_null()).then(|| child_node(node, tag))
+   }
+}
+
+/// `child_node` with the name, then the server tag where the row adds it from
+/// a list, then the decorations' icons, or their text where they drew none, so
+/// they come before the APP tag and the timestamp as Electron puts them. The
+/// island hands it what the builder's
 /// frame slots are addressed from as `frame`.
 unsafe extern "C" fn name_detour<const SITE: usize>(
    node: *mut c_void,
@@ -681,6 +740,11 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
    let Ok(drawn) = std::panic::catch_unwind(|| drawn(symbols, SITE, frame)) else {
       return node;
    };
+   let node = if drawn.is_empty() {
+      node
+   } else {
+      append_server_tag(symbols, SITE, node, frame)
+   };
    append_drawn(
       &symbols.nodes,
       node,
@@ -688,6 +752,34 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
       header_icon_size(&symbols.nodes),
       true,
    )
+}
+
+/// Adds the server tag to `node` ahead of the rest of the row's trailing list,
+/// taking it out of the list so the row does not add it again.
+fn append_server_tag(
+   symbols: &Symbols,
+   site: usize,
+   node: *mut c_void,
+   frame: *const u8,
+) -> *mut c_void {
+   let Some(&Some(slot)) = symbols.trailing.get(site) else {
+      return node;
+   };
+   // SAFETY: the helper keeps its list's address at `[frame+slot]` and reads
+   // the list only after this call; it owns the list's optional handles, null
+   // when absent, and `child_node` takes one over just as the row would.
+   unsafe {
+      let list = frame.add(slot).cast::<*mut *mut c_void>().read_unaligned();
+      if list.is_null() {
+         return node;
+      }
+      let tag = list.replace(std::ptr::null_mut());
+      if tag.is_null() {
+         node
+      } else {
+         (symbols.nodes.child_node)(node, tag)
+      }
+   }
 }
 
 /// The box header icons get: the name's line height, or [`ICON_SIZE`] where
@@ -717,10 +809,10 @@ pub fn append_to_node(
 /// Appends the decorations' icons to `node` in `icon_size` px boxes, or their
 /// text where they drew none, and returns the node's handle. With
 /// `pad_icons`, icons also get a space after them, before text or whatever
-/// follows, and the last item does too: the header's name carries the gap
-/// before the next thing in the row (the guild or APP tag), so what is placed
-/// after the name would otherwise touch it. Member rows space their children
-/// themselves.
+/// follows, and the last item does too: what comes next in a header row keeps
+/// no gap of its own, so it would otherwise touch the icons. Member rows space
+/// their children themselves, so there an empty node before a leading icon
+/// doubles the gap, as the margin Electron's icons add to their row's does.
 fn append_drawn(
    nodes: &Nodes,
    mut node: *mut c_void,
@@ -729,10 +821,13 @@ fn append_drawn(
    pad_icons: bool,
 ) -> *mut c_void {
    // The name keeps its own gap, so only text right after other text needs one.
-   // SVG leaves keep none, so icons right after any text get a space first.
+   // SVG leaves keep none, so header icons right after any text get a space
+   // first.
    let mut after_text = false;
    let mut after_icons = false;
+   let mut after_tag = false;
    let mut first = true;
+   let lead = if pad_icons { TAG_LEAD } else { 0.0 };
    for item in drawn {
       // A tint-only decoration draws nothing here, so it must not change the
       // spacing around the items that do.
@@ -740,6 +835,8 @@ fn append_drawn(
          continue;
       }
       if let Some(fns) = &nodes.text
+         && pad_icons
+         && !item.tag
          && (first || after_text)
          && (!item.icons.is_empty() || item.text.is_empty())
       {
@@ -748,7 +845,40 @@ fn append_drawn(
             return node;
          }
       }
+      if let Some(fns) = &nodes.text
+         && !pad_icons
+         && first
+         && !item.icons.is_empty()
+      {
+         // SAFETY: `new` takes nothing; `child_node` takes over the handle.
+         node = unsafe {
+            let gap = (fns.new)();
+            if gap.is_null() {
+               node
+            } else {
+               (nodes.child_node)(node, gap)
+            }
+         };
+         if node.is_null() {
+            return node;
+         }
+      }
       first = false;
+      if item.tag
+         && item.icons.is_empty()
+         && let Some(fns) = &nodes.text
+         && let Some(tagged) = append_tag(node, nodes.child_node, fns, &item.text, item.color, lead)
+      {
+         node = tagged;
+         after_text = false;
+         after_icons = false;
+         after_tag = true;
+         if node.is_null() {
+            return node;
+         }
+         continue;
+      }
+      after_tag = false;
       node = match &nodes.text {
          Some(fns) if item.icons.is_empty() && !item.text.is_empty() => {
             let text = if after_text || (pad_icons && after_icons) {
@@ -782,7 +912,7 @@ fn append_drawn(
       }
    }
    if pad_icons
-      && (after_icons || after_text)
+      && (after_icons || after_text || after_tag)
       && let Some(fns) = &nodes.text
    {
       node = append_text(node, nodes.child_node, fns, " ", None);

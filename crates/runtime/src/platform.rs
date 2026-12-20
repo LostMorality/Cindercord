@@ -513,6 +513,10 @@ pub struct Rendered {
    /// The decorator that drew it, when it asked to be pressable. A press
    /// reaches [`crate::wasm_decoration_pressed`].
    pub press:    Option<u64>,
+   /// Whether its text draws as Discord's filled tag.
+   pub tag:      bool,
+   /// Whether it stands for Discord's own owner crown.
+   pub crown:    bool,
 }
 
 impl Rendered {

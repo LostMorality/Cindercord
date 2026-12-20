@@ -1,5 +1,10 @@
 //! Targeted invalidation of desktop GPUI entities.
 
+#[cfg(x86_desktop)]
+use std::sync::atomic::{
+   AtomicBool,
+   Ordering,
+};
 use std::{
    collections::HashSet,
    ffi::c_void,
@@ -308,6 +313,80 @@ pub unsafe fn capture(target: Target, window: *mut c_void) {
    // SAFETY: the caller supplies the active Window on its UI thread.
    if let Some(entity) = unsafe { read_current_view(window) } {
       register(target, entity);
+   }
+}
+
+/// The `dyn Any` vtable of the store the member list is drawn from, once
+/// located.
+#[cfg(x86_desktop)]
+static MEMBER_STORE: OnceLock<usize> = OnceLock::new();
+
+#[cfg(x86_desktop)]
+pub fn set_member_store(vtable: usize) {
+   let _ = MEMBER_STORE.set(vtable);
+}
+
+/// Rebuilds the member list's rows by notifying the stores they are drawn
+/// from, one per server. The rows observe those, so redrawing their view or
+/// its window reuses the old ones. False when that can't be done.
+#[cfg(x86_desktop)]
+pub fn rebuild_members() -> bool {
+   static QUEUED: AtomicBool = AtomicBool::new(false);
+   let (Some(layout), Some(&vtable)) = (LAYOUT.get(), MEMBER_STORE.get()) else {
+      return false;
+   };
+   if QUEUED.swap(true, Ordering::Relaxed) {
+      return true;
+   }
+   let queued = with_app(Box::new(move |app| {
+      QUEUED.store(false, Ordering::Relaxed);
+      // SAFETY: tasks run on the UI thread with App exclusively borrowed and
+      // inside an update, with the slot layout verified in GPUI.
+      unsafe {
+         for id in entities_of(app, &layout.app.entities, vtable) {
+            (layout.notify)(app, id.generation, id.idx);
+         }
+      }
+   }));
+   if !queued {
+      QUEUED.store(false, Ordering::Relaxed);
+   }
+   queued
+}
+
+/// The live entities boxed with `vtable`.
+///
+/// # Safety
+///
+/// `app` is the live App on the UI thread, with a located slot layout.
+#[cfg(x86_desktop)]
+unsafe fn entities_of(app: *mut c_void, slots: &EntitySlots, vtable: usize) -> Vec<EntityId> {
+   // A slot is the entity's version, then its box's data and vtable pointers.
+   const WORD: usize = size_of::<usize>();
+   if slots.stride != 3 * WORD || slots.generation >= WORD {
+      return Vec::new();
+   }
+   // SAFETY: only reads slots in the initialized part of this map.
+   unsafe {
+      let map = app.cast::<usize>().byte_add(slots.app_entities);
+      let len = map.byte_add(slots.len).read();
+      let ptr = map.byte_add(slots.ptr).cast::<*const u8>().read();
+      if ptr.is_null() || len > isize::MAX as usize / slots.stride {
+         return Vec::new();
+      }
+      (0..len)
+         .filter_map(|at| {
+            let slot = ptr.add(at * slots.stride);
+            let live = slot.add(slots.vacant).read() & slots.vacant_mask == 0;
+            (live && slot.add(2 * WORD).cast::<usize>().read_unaligned() == vtable).then(|| {
+               EntityId {
+                  generation: slot.add(slots.generation).cast::<u32>().read_unaligned(),
+                  idx:        u32::try_from(at).unwrap_or(u32::MAX),
+               }
+            })
+         })
+         .filter(|&id| is_live(app, slots, id))
+         .collect()
    }
 }
 

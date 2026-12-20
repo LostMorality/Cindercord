@@ -156,6 +156,11 @@ impl Place {
    pub fn redraw(self) {
       match self {
          Self::Members => {
+            #[cfg(x86_desktop)]
+            if redraw::rebuild_members() {
+               let _ = redraw::invalidate(&[Target::Dms, Target::Profiles]);
+               return;
+            }
             #[cfg(any(x86_desktop, target_os = "macos"))]
             if redraw::has_target(Target::Members) {
                redraw::invalidate_or_fallback(&[Target::Members, Target::Dms, Target::Profiles]);
@@ -476,6 +481,18 @@ static CLOSURE_SLOT: AtomicUsize = AtomicUsize::new(ENV_IS_FRAME);
 const ENV_IS_FRAME: usize = usize::MAX;
 static ENV_USER_ID: AtomicUsize = AtomicUsize::new(0);
 
+/// Locates the store node rows are drawn from, so decorations can redraw them.
+#[cfg(x86_desktop)]
+fn install_store(ix: &crate::located::LazyIndex<'_>, row: &MemberRow) {
+   if !matches!(row.name, MemberName::Builder { .. }) {
+      return;
+   }
+   match crate::located::get("rows::roles_store", || rows::roles_store(ix)) {
+      Ok(vtable) => redraw::set_member_store(vtable),
+      Err(err) => log::warn!("desktop members: {err}, the list redraws with its window"),
+   }
+}
+
 /// Locates the member row and hooks the calls adding its name, from
 /// `DllMain`.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -491,6 +508,13 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    }) = &member
    {
       arm64::install_builder(image, *func, *stack_args, adds);
+   }
+   // Before the builder's calls are redirected, since the crown is located by
+   // them.
+   #[cfg(x86_desktop)]
+   if let Ok(row) = &member {
+      install_owner_crown(image, ix, row);
+      install_store(ix, row);
    }
    #[cfg(x86_desktop)]
    if let Ok(MemberRow {
@@ -707,11 +731,10 @@ unsafe extern "C" fn dm_child_detour(
    row
 }
 
-/// The box member rows built from nodes give each icon, in px, as the DM row's
-/// GPUI pieces do. A 24 px box drew a full-height glyph 18 px tall
-/// next to a 12 px name on 100825; this one draws it level with the name and
-/// Discord's own badges.
-const ICON_SIZE: f32 = gpui::icon_px(gpui::NAME_PIECE_PX);
+/// The box member rows built from nodes give each icon, in px: the size
+/// `PlatformIndicators` list icons have in Electron. A 24 px box drew a
+/// full-height glyph 18 px tall next to a 12 px name on 100825.
+const ICON_SIZE: f32 = 17.0;
 
 /// The member row spaces its children 4 px apart and the DM row's name box
 /// does not, so DM decorations add that space themselves.
@@ -831,6 +854,71 @@ fn install_builder(
    }
 }
 
+/// Where a member row's props keep its owner flag and user id, once every row
+/// is observed.
+#[cfg(x86_desktop)]
+static OWNER_CROWN: OnceLock<(usize, usize)> = OnceLock::new();
+
+/// Observes every member row's entry with [`row_entered`], which has Discord
+/// draw its own crown for a member a plugin crowned.
+#[cfg(x86_desktop)]
+fn install_owner_crown(
+   image: &Image<'static>,
+   ix: &crate::located::LazyIndex<'_>,
+   row: &MemberRow,
+) {
+   static HOOKS: Mutex<Vec<phoenix_hook::Observed>> = Mutex::new(Vec::new());
+   if !matches!(row.name, MemberName::Builder { .. }) {
+      return;
+   }
+   let crown = match crate::located::get("rows::owner_crown", || rows::owner_crown(ix, row)) {
+      Ok(crown) => crown,
+      Err(err) => {
+         log::warn!("desktop members: {err}, plugins draw the owner's crown");
+         return;
+      },
+   };
+   let mut hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
+   for &row in &crown.rows {
+      // SAFETY: the locator identified each member row function's entry. The
+      // observer stub preserves the whole native call.
+      match unsafe { member_hook::observe(image, row, row_entered, 0) } {
+         Ok(hook) => hooks.push(hook),
+         Err(err) => {
+            log::warn!("desktop members: member row hook failed: {err}");
+            return;
+         },
+      }
+   }
+   let _ = OWNER_CROWN.set((crown.flag, crown.user));
+}
+
+/// Sets the owner flag in a row's props for a member a plugin crowned.
+#[cfg(x86_desktop)]
+extern "C" fn row_entered(_ctx: usize, regs: &member_hook::Regs) {
+   let args = regs.args();
+   let (Some(&(flag, user)), Ok(props)) = (OWNER_CROWN.get(), usize::try_from(args[1])) else {
+      return;
+   };
+   if props == 0 || !MEMBERS.active() {
+      return;
+   }
+   let props = std::ptr::with_exposed_provenance_mut::<u8>(props);
+   // SAFETY: the locator found every row reading its member's id here in the
+   // props its second argument points at.
+   let user_id = unsafe { props.add(user).cast::<u64>().read_unaligned() };
+   if user_id < MIN_SNOWFLAKE {
+      return;
+   }
+   if let Ok(Some(drawn)) = std::panic::catch_unwind(|| MEMBERS.lookup(user_id))
+      && drawn.iter().any(|item| item.crown)
+   {
+      // SAFETY: as above, for the owner flag. The caller built the props for
+      // this call, and the row reads the flag only after this returns.
+      unsafe { props.add(flag).write(1) };
+   }
+}
+
 /// `(row, name) -> row`, adding a plain member row's name node.
 #[cfg(x86_desktop)]
 static ORIG_NODE_ADD: OnceLock<AddNameFn> = OnceLock::new();
@@ -907,7 +995,12 @@ unsafe extern "C" fn add_name_detour<const SITE: usize>(
       return row;
    }
    match std::panic::catch_unwind(|| MEMBERS.lookup(user_id)) {
-      Ok(Some(drawn)) => crate::headers::append_to_node(row, drawn, ICON_SIZE),
+      Ok(Some(mut drawn)) => {
+         if OWNER_CROWN.get().is_some() {
+            drawn.retain(|item| !item.crown);
+         }
+         crate::headers::append_to_node(row, drawn, ICON_SIZE)
+      },
       _ => row,
    }
 }

@@ -37,6 +37,8 @@ use crate::{
 };
 
 const MEMBER_ID: &[u8] = b"member-{}-{}";
+/// The owner crown's label message.
+const OWNER_LABEL: &[u8] = b"GUILD_OWNER";
 const DM_NAME_BOX: &[u8] = b"dm-name-bounds";
 const DM_STATUS: &[u8] = b"dm-status";
 /// Discord's text style for member and author names, which `header::name_style`
@@ -48,6 +50,12 @@ const NEAR: usize = 12;
 /// hashes into the element id first.
 const ID_REACH: usize = 32;
 const CALL_REACH: usize = 40;
+/// Less than any entity this big a store could be.
+const STORE_SIZE: usize = 0x40;
+/// The type name of the store a server's member list is drawn from.
+const ROLES_STORE: &[u8] = b"libdiscord_state::people::Roles";
+/// How far into a member row it has copied its props.
+const PROPS_REACH: usize = 120;
 const CHILD_REACH: usize = 400;
 const ENV_REACH: isize = 0x80;
 /// The callee-saved registers a System V closure keeps its environment in.
@@ -92,6 +100,18 @@ pub enum MemberName {
       stack_args: usize,
       adds:       Vec<usize>,
    },
+}
+
+/// What the member rows of a [`MemberName::Builder`] build draw the owner's
+/// crown from, in the props each takes as its second argument.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct OwnerCrown {
+   /// The row functions, each checked to be hookable at its entry.
+   pub rows: Vec<usize>,
+   /// The byte telling whether the member owns the server.
+   pub flag: usize,
+   /// The member's user id.
+   pub user: usize,
 }
 
 /// The DM list's row renderer and its call adding the name box. The
@@ -250,6 +270,178 @@ fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
       },
       window: None,
    })
+}
+
+/// Locates [`OwnerCrown`].
+///
+/// Every row labels its crown through one function, right after testing a frame
+/// byte it copied from its props at entry. The id is the prop it copied into
+/// the slot it hands the name builder.
+pub fn owner_crown(ix: &Index<'_>, row: &MemberRow) -> Found<OwnerCrown> {
+   let MemberName::Builder { .. } = row.name else {
+      return Err("rows build no name nodes".to_owned());
+   };
+   let (Some(first), Some(props)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return Err("no argument registers".to_owned());
+   };
+   let starts = |func: &Func<'_>| {
+      let mut starts = func.flat_callers().iter().map(|func| func.start).collect::<Vec<_>>();
+      starts.sort_unstable();
+      starts.dedup();
+      starts
+   };
+   let builder = ix.func(row.func)?;
+   let rows = starts(&builder);
+   let labels = loaders(ix, &ix.text(OWNER_LABEL))
+      .into_iter()
+      .filter(|func| starts(func) == rows)
+      .collect::<Vec<_>>();
+   let [label] = labels[..] else {
+      return Err(format!("owner crown label matched {} times", labels.len()));
+   };
+   let mut found = rows
+      .iter()
+      .map(|&start| {
+         super::entry_hookable(ix, start)?;
+         let code = Code::new(ix, ix.func(start)?.flat_steps());
+         let copied = copied_props(&code, props);
+         let prop = |slot: isize, size: u8| {
+            copied
+               .iter()
+               .find(|&&(at, of, _)| (at, of) == (slot, size))
+               .map(|&(.., offset)| offset)
+         };
+         let call = |target: usize| code.steps.iter().position(|step| callee(step) == Some(target));
+         let crown = call(label.start).ok_or("owner crown label call not found")?;
+         let flag = (crown.saturating_sub(CALL_REACH)..crown)
+            .find_map(|at| match code.steps[at].op {
+               Op::CmpMem {
+                  base,
+                  offset,
+                  size: 1,
+                  value: 0,
+               } => prop(code.stack(at, base, offset)?, 1),
+               _ => None,
+            })
+            .ok_or("owner crown flag not found")?;
+         let built = call(builder.start).ok_or("member name call not found")?;
+         let user = match code.regs[built][usize::from(first)] {
+            Val::Spilled { slot, bias: 0 } => prop(slot, 8),
+            _ => None,
+         }
+         .ok_or("member row user id not found")?;
+         Ok((flag, user))
+      })
+      .collect::<Found<Vec<_>>>()?;
+   found.dedup();
+   let &[(flag, user)] = &found[..] else {
+      return Err(format!("member rows disagree on their props: {found:x?}"));
+   };
+   Ok(OwnerCrown { rows, flag, user })
+}
+
+/// Locates the `dyn Any` vtable of the store a server's member list is drawn
+/// from, which tells its entity apart in GPUI's entity map. Notifying that
+/// entity rebuilds the list's rows.
+///
+/// The store's getter names its type and calls the function creating it, which
+/// calls the one boxing it for the entity map: the one that loads a vtable for
+/// the size it allocates. Nothing else calls either, unlike shared helpers.
+pub fn roles_store(ix: &Index<'_>) -> Found<usize> {
+   let own_callees = |func: &Func<'_>| {
+      func
+         .calls()
+         .into_iter()
+         .filter_map(|target| ix.func(target).ok())
+         .filter(|callee| {
+            callee
+               .flat_callers()
+               .iter()
+               .all(|caller| caller.start == func.start)
+         })
+         .collect::<Vec<_>>()
+   };
+   let mut found = loaders(ix, &ix.text(ROLES_STORE))
+      .iter()
+      .flat_map(&own_callees)
+      .flat_map(|creator| own_callees(&creator))
+      .flat_map(|boxer| {
+         let sizes = boxer
+            .steps()
+            .iter()
+            .filter_map(|step| {
+               match step.op {
+                  Op::Imm { value, .. } => usize::try_from(value).ok(),
+                  _ => None,
+               }
+            })
+            .collect::<Vec<_>>();
+         boxer
+            .loads()
+            .into_iter()
+            .filter(|&vtable| {
+               let word = |at: usize| ix.image.read_usize(vtable + 8 * at);
+               word(1).is_some_and(|size| size >= STORE_SIZE && sizes.contains(&size))
+                  && word(2).is_some_and(|align| align.is_power_of_two() && align <= 16)
+            })
+            .collect::<Vec<_>>()
+      })
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   match found[..] {
+      [vtable] => Ok(vtable),
+      _ => Err(format!("roles store vtable matched {} times: {found:x?}", found.len())),
+   }
+}
+
+/// `(slot, size, offset)` for each prop a function copies from the struct its
+/// `props` argument points at into its frame, before it loses the pointer.
+fn copied_props(code: &Code, props: Reg) -> Vec<(isize, u8, usize)> {
+   let mut held = 1_u32 << props;
+   let mut loaded = [None; 16];
+   let mut copied = Vec::new();
+   for (at, step) in code.steps.iter().enumerate().take(PROPS_REACH) {
+      if let Op::Store {
+         value: Value::Reg(value),
+         base,
+         offset,
+         size,
+      } = step.op
+         && let Some(&Some((of, prop))) = loaded.get(usize::from(value))
+         && of == size
+         && let Some(slot) = code.stack(at, base, offset)
+      {
+         copied.push((slot, size, prop));
+      }
+      let from_props = match step.op {
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size,
+         } if held & 1 << base != 0 => {
+            usize::try_from(offset).ok().map(|offset| (reg, (size, offset)))
+         },
+         _ => None,
+      };
+      let moved = match step.op {
+         Op::Move { dst, src } if held & 1 << src != 0 => 1 << dst,
+         _ => 0,
+      };
+      for (reg, slot) in loaded.iter_mut().enumerate() {
+         if step.writes & 1 << reg != 0 {
+            *slot = None;
+         }
+      }
+      held = held & !step.writes | moved;
+      if let Some((reg, prop)) = from_props
+         && let Some(slot) = loaded.get_mut(usize::from(reg))
+      {
+         *slot = Some(prop);
+      }
+   }
+   copied
 }
 
 /// The functions `row` calls with the id it formats `member-{}-{}` from, by

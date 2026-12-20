@@ -653,6 +653,9 @@ struct NicknameIcon {
    /// 0xRRGGBB, else the icon takes the row's muted colour.
    #[serde(default)]
    color:   Option<u32>,
+   /// Draws the tooltip as Discord's filled tag where there is no icon.
+   #[serde(default)]
+   tag:     bool,
 }
 
 /// A filter answer of `T`s, at most [`MAX_ITEMS`], `None` when it is not
@@ -736,6 +739,7 @@ fn icon_piece(icon: &NicknameIcon) -> Option<Piece> {
       (None, None) => return None,
    };
    Some(Piece {
+      tag: icon.tag && drawn.is_none(),
       text,
       color: None,
       icons: drawn.into_iter().collect(),
@@ -754,6 +758,7 @@ fn line(text: &str) -> Vec<Piece> {
       color: None,
       icons: Vec::new(),
       press: None,
+      tag:   false,
    }]
 }
 

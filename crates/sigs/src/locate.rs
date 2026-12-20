@@ -1295,6 +1295,33 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "member list store",
+      families: DESKTOP,
+      run:      |ix| {
+         let row = rows::member_row(ix)?;
+         if !matches!(row.name, rows::MemberName::Builder { .. }) {
+            return Ok("rows redraw with their view".to_owned());
+         }
+         rows::roles_store(ix).map(|vtable| format!("{vtable:#x}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "member owner crown",
+      families: DESKTOP,
+      run:      |ix| {
+         let row = rows::member_row(ix)?;
+         if !matches!(
+            (&row.name, ix.isa),
+            (rows::MemberName::Builder { .. }, crate::index::Isa::X86_64 { .. })
+         ) {
+            return Ok("drawn by the plugin".to_owned());
+         }
+         rows::owner_crown(ix, &row).map(|crown| format!("{crown:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "member node row",
       families: DESKTOP,
       run:      |ix| {

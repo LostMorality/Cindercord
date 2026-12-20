@@ -40,6 +40,10 @@ struct Registration {
    tag:       u32,
    /// Set through `decorator.set-pressable`.
    pressable: bool,
+   /// Set through `decorator.set-tag`.
+   filled:    bool,
+   /// Set through `decorator.set-owner-crown`.
+   crown:     bool,
 }
 
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
@@ -120,6 +124,8 @@ impl Guest {
          session: self.session.clone(),
          tag,
          pressable: false,
+         filled: false,
+         crown: false,
       });
       if let Some(platform) = crate::platform() {
          platform.decorator_added(&decorator);
@@ -160,6 +166,53 @@ impl ui::HostDecorator for Guest {
          .iter_mut()
          .find(|registration| registration.decorator.id == decorator.id)
          .is_some_and(|registration| std::mem::replace(&mut registration.pressable, on) != on);
+      if changed && let Some(platform) = crate::platform() {
+         platform.redecorate(&decorator, None);
+      }
+      Ok(())
+   }
+
+   fn set_tag(&mut self, decorator: Resource<Decorator>, on: bool) -> Result<(), ui::UiError> {
+      let decorator = self
+         .table
+         .get(&decorator)
+         .map_err(|_| ui::UiError::Failed)?
+         .0
+         .clone();
+      if on
+         && (cfg!(any(target_os = "android", target_os = "ios"))
+            || !matches!(decorator.decoration, Decoration::MemberName | Decoration::AuthorName))
+      {
+         return Err(ui::UiError::NotOnThisPlatform);
+      }
+      let changed = lock(&REGISTRATIONS)
+         .iter_mut()
+         .find(|registration| registration.decorator.id == decorator.id)
+         .is_some_and(|registration| std::mem::replace(&mut registration.filled, on) != on);
+      if changed && let Some(platform) = crate::platform() {
+         platform.redecorate(&decorator, None);
+      }
+      Ok(())
+   }
+
+   fn set_owner_crown(
+      &mut self,
+      decorator: Resource<Decorator>,
+      on: bool,
+   ) -> Result<(), ui::UiError> {
+      let decorator = self
+         .table
+         .get(&decorator)
+         .map_err(|_| ui::UiError::Failed)?
+         .0
+         .clone();
+      if on && decorator.decoration != Decoration::MemberName {
+         return Err(ui::UiError::NotOnThisPlatform);
+      }
+      let changed = lock(&REGISTRATIONS)
+         .iter_mut()
+         .find(|registration| registration.decorator.id == decorator.id)
+         .is_some_and(|registration| std::mem::replace(&mut registration.crown, on) != on);
       if changed && let Some(platform) = crate::platform() {
          platform.redecorate(&decorator, None);
       }
@@ -255,7 +308,7 @@ pub fn render_one(decorator: u64, id: u64) -> Result<Option<Rendered>, Busy> {
 }
 
 fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendered>, Busy> {
-   let Some((session, tag, priority, pressable)) = lock(&REGISTRATIONS)
+   let Some((session, tag, priority, pressable, filled, crown)) = lock(&REGISTRATIONS)
       .iter()
       .find(|registration| registration.decorator.id == decorator)
       .map(|registration| {
@@ -264,6 +317,8 @@ fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendere
             registration.tag,
             registration.decorator.priority,
             registration.pressable,
+            registration.filled,
+            registration.crown,
          )
       })
    else {
@@ -297,6 +352,8 @@ fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendere
       pieces,
       tint: rendered.tint,
       press: pressable.then_some(decorator),
+      tag: filled,
+      crown,
    }))
 }
 

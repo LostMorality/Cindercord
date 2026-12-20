@@ -122,6 +122,11 @@ pub struct RenderedAccessory {
    /// The wasm decorator that drew it, when a press on it reaches that
    /// decorator.
    pub press:      Option<u64>,
+   /// `text` drawn as Discord's filled tag.
+   pub tag:        bool,
+   /// It stands for Discord's own owner crown, drawn in its place where the
+   /// member row can be told to.
+   pub crown:      bool,
 }
 
 /// Where a channel decoration draws in its row.
@@ -151,6 +156,8 @@ impl RenderedAccessory {
          header: false,
          markup: None,
          press: rendered.press,
+         tag: rendered.tag,
+         crown: rendered.crown,
       }
    }
 
@@ -185,6 +192,7 @@ impl RenderedAccessory {
          color: piece.color,
          icons: piece.icons.iter().take(8).filter_map(icon_of).collect(),
          press: None,
+         tag:   false,
       }
    }
 
@@ -194,6 +202,7 @@ impl RenderedAccessory {
          color: self.color,
          icons: self.icons.clone(),
          press: None,
+         tag:   self.tag,
       }
    }
 }

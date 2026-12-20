@@ -251,6 +251,8 @@ fn parse_rendered(
          header: false,
          markup: None,
          press: None,
+         tag: false,
+         crown: false,
       });
    }
    if let Some(obj) = value.as_object() {
@@ -292,6 +294,8 @@ fn parse_rendered(
          header: false,
          markup,
          press: None,
+         tag: false,
+         crown: false,
       });
    }
    None
