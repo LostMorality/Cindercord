@@ -70,12 +70,18 @@ pub fn gif_search_label(ix: &Index<'_>) -> Found<GifSearchLabel> {
          String::from_utf8_lossy(KEY)
       ));
    }
-   let lookup = message.calls()[0];
+   Ok(GifSearchLabel {
+      message: message.start,
+      plain:   plain_tag(ix, message.calls()[0])?,
+   })
+}
+
+/// The tag byte of a plain text `Message`, from the intl lookup at `lookup`.
+pub(super) fn plain_tag(ix: &Index<'_>, lookup: usize) -> Found<u8> {
    let callers = ix.call_sites(lookup).len();
    if callers < MIN_LOOKUPS {
       return Err(format!(
-         "{:#x} calls {lookup:#x}, which has {callers} callers, too few for the intl lookup",
-         message.start
+         "{lookup:#x} has {callers} callers, too few for the intl lookup"
       ));
    }
    let mut tags = ix
@@ -97,9 +103,5 @@ pub fn gif_search_label(ix: &Index<'_>) -> Found<GifSearchLabel> {
       .collect::<Vec<_>>();
    tags.sort_unstable();
    tags.dedup();
-   let plain = crate::one("the intl lookup's plain text tag", &tags)?;
-   Ok(GifSearchLabel {
-      message: message.start,
-      plain,
-   })
+   crate::one("the intl lookup's plain text tag", &tags)
 }

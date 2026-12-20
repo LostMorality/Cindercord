@@ -27,29 +27,14 @@ use sunbird::plugin::{
       Level,
       write,
    },
-   surfaces::{
-      Listener,
-      call,
-      listen,
-   },
    ui::{
-      Action,
-      Choice,
       Decorator,
-      MenuAction,
-      MenuTarget,
       Piece,
       Rendered,
-      add_menu_action,
       add_profile_section,
    },
 };
-use sunbird_sdk::{
-   Event,
-   ProfileKind,
-   ProfileOp,
-   Surface,
-};
+use sunbird_sdk::Event;
 
 /// Discord's relationship type for a friend.
 const FRIEND: i64 = 1;
@@ -61,7 +46,6 @@ const LOAD_RETRY_MS: u32 = 3_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
-   Menu,
    Profile,
    Ready,
    Add,
@@ -75,10 +59,7 @@ struct State {
    /// Each friend's id and when the friendship started, in ms since the Unix epoch.
    since:   HashMap<u64, u64>,
    hooks:   Vec<Subscription>,
-   menu:    Option<Action>,
    profile: Option<Decorator>,
-   /// The `profile` surface's sections hook, where the host draws one.
-   section: Option<Listener>,
 }
 
 impl State {
@@ -125,10 +106,6 @@ impl State {
       if let Some(profile) = &self.profile {
          profile.invalidate(user);
       }
-      if self.section.is_some() {
-         let args = user.map_or_else(|| "null".to_owned(), |user| format!("{{\"user\":\"{user}\"}}"));
-         let _ = call(Surface::Profile.name(), ProfileOp::Refresh.name(), &args);
-      }
    }
 
    fn label(&self, user: u64) -> Option<String> {
@@ -140,28 +117,6 @@ thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
-/// One section of the `profile` surface's `sections` answer.
-#[derive(sunbird_sdk::ToJson)]
-struct Section {
-   title: String,
-   lines: Vec<String>,
-}
-
-/// The `sections` answer for the profile in `payload`, `None` when that
-/// user isn't a friend.
-fn section_json(payload: &str) -> Option<String> {
-   let user = Value::parse(payload)?.get("user")?.text()?.parse::<u64>().ok()?;
-   let date = STATE.with_borrow(|state| state.label(user))?;
-   Some(
-      vec![Section {
-         title: "Friends Since".to_owned(),
-         lines: vec![date],
-      }]
-      .to_json(),
-   )
-}
-
-/// Days since 1970-01-01 for a proleptic Gregorian date.
 const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
    let year = if month <= 2 { year - 1 } else { year };
    let era = year.div_euclid(400);
@@ -253,9 +208,10 @@ async fn load() -> Result<(), String> {
 struct FriendsSince;
 
 #[sunbird_sdk::plugin(
-   grants: [gateway, discord_read, surfaces],
+   grants: [gateway, discord_read],
    description: "Shows the date you became friends with someone",
-   version: "0.1.0",
+   version: "0.2.0",
+   platform: "mobile",
    author: "Cindercord",
    tags: Hook,
 )]
@@ -278,46 +234,12 @@ impl Plugin for FriendsSince {
             Err(err) => write(Level::Warn, &format!("{event} is not tracked: {err:?}")),
          }
       }
-      // A "Friends Since" section on profiles, like the original. Where the
-      // host has no profile surface: a submenu row on people (desktop) or the
-      // older profile section (phones).
-      let section = listen(Hook::Profile.into(), Surface::Profile.name(), ProfileKind::Sections.name(), "null")
-         .map_err(|err| write(Level::Info, &format!("no profile surface: {}", err.name())))
-         .ok();
-      let (menu, profile) = if section.is_some() {
-         (None, None)
-      } else {
-         // Desktop: a submenu row on people, whose one entry is the date.
-         let menu = add_menu_action(Hook::Menu.into(), MenuTarget::User, &MenuAction {
-            row:         Choice {
-               label:  "Friends Since".to_owned(),
-               icon:   None,
-               danger: false,
-            },
-            priority:    0,
-            conditional: true,
-            children:    vec![Choice {
-               label:  "Unknown".to_owned(),
-               icon:   None,
-               danger: false,
-            }],
-         })
-         .map_err(|err| write(Level::Info, &format!("no menu row on people: {}", err.name())))
-         .ok();
-         // Phones: a section on profiles.
-         let profile = add_profile_section(Hook::Profile.into(), "Friends Since", 0)
-            .map_err(|err| write(Level::Info, &format!("no profile section: {}", err.name())))
-            .ok();
-         (menu, profile)
-      };
-      if section.is_none() && menu.is_none() && profile.is_none() {
-         return Err("this client has no place to show the date".to_owned());
-      }
+      // Discord's desktop profiles show this date themselves.
+      let profile = add_profile_section(Hook::Profile.into(), "Friends Since", 0)
+         .map_err(|err| format!("no profile section: {}", err.name()))?;
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
-         state.menu = menu;
-         state.profile = profile;
-         state.section = section;
+         state.profile = Some(profile);
       });
       defer(Hook::Load.into(), 0);
       Ok(())
@@ -350,10 +272,6 @@ impl Plugin for FriendsSince {
       });
    }
 
-   fn surface_filter(tag: Hook, _area: String, kind: String, payload: String) -> Option<String> {
-      (tag == Hook::Profile && kind == ProfileKind::Sections.name()).then(|| section_json(&payload))?
-   }
-
    fn render(tag: Hook, id: u64) -> Option<Rendered> {
       if tag != Hook::Profile {
          return None;
@@ -367,25 +285,5 @@ impl Plugin for FriendsSince {
          }],
          tint:   None,
       })
-   }
-
-   fn menu_action_visible(_tag: Hook, target: MenuTarget, id: u64) -> bool {
-      target == MenuTarget::User && STATE.with_borrow(|state| state.since.contains_key(&id))
-   }
-
-   fn menu_children(_tag: Hook, target: MenuTarget, id: u64) -> Vec<Choice> {
-      if target != MenuTarget::User {
-         return Vec::new();
-      }
-      STATE
-         .with_borrow(|state| state.label(id))
-         .map(|label| {
-            vec![Choice {
-               label,
-               icon: None,
-               danger: false,
-            }]
-         })
-         .unwrap_or_default()
    }
 }

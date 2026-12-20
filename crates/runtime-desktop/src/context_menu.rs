@@ -50,10 +50,15 @@ use phoenix_sigs::{
       ItemMenu,
       MenuLayout,
       MessageExtras,
+      MuteLabels,
+      ServerHeader,
       SubmenuLayout,
       UserLocation,
       icon_names,
+      item_separator,
       message_extras,
+      mute_labels,
+      server_header,
       user_location,
    },
 };
@@ -135,6 +140,18 @@ type ItemSelectFn = unsafe extern "C" fn(
    s3: u64,
 ) -> *mut [usize; 3];
 
+/// `fn(handler, id, ..)`, with room for every argument it reads.
+type HeaderClickFn = unsafe extern "C" fn(
+   handler: *const c_void,
+   id: *const u8,
+   a2: usize,
+   a3: usize,
+   s0: u64,
+   s1: u64,
+   s2: u64,
+   s3: u64,
+);
+
 type PropsNewFn = unsafe extern "C" fn(*mut u8, *const SharedString, u8, u8) -> *mut u8;
 type WithIdFn =
    unsafe extern "C" fn(*mut RawMenuItem, *mut RawMenuItem, *const u8, usize) -> *mut RawMenuItem;
@@ -179,6 +196,13 @@ static TARGET_ID_ARG: [OnceLock<usize>; 4] = [const { OnceLock::new() }; 4];
 /// The item type each rows step walks, when it isn't the message menu's.
 static ROWS_ITEMS: [OnceLock<ItemMenu>; 4] = [const { OnceLock::new() }; 4];
 static SELECT_ORIG: OnceLock<(ItemSelectFn, u64)> = OnceLock::new();
+/// The tag of a separator between [`ItemMenu`] items.
+static ITEM_SEPARATOR: OnceLock<u64> = OnceLock::new();
+/// The menu under a server's name: its builder, its items and where one keeps
+/// its icon.
+static HEADER_MENU: OnceLock<(BuildTargetFn, ItemMenu, usize)> = OnceLock::new();
+static HEADER_CLICK: OnceLock<HeaderClickFn> = OnceLock::new();
+static MUTE_LABELS: OnceLock<MuteLabels> = OnceLock::new();
 /// The id prefix of the rows [`push_item`] adds, short enough that
 /// `smol_str` keeps the whole id inline.
 const ITEM_ID: &str = "sb-";
@@ -770,6 +794,12 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       menu.message_channel_offset,
       menu.layout,
    );
+   match crate::located::get("menu::mute_labels", || mute_labels(ix)) {
+      Ok(labels) => {
+         let _ = MUTE_LABELS.set(labels);
+      },
+      Err(err) => log::warn!("desktop context menu: {err}, no rows beside Mute Channel"),
+   }
    install_target_menus(image, ix);
    install_search_menu(image, ix);
    crate::menus::set_hooked(crate::menus::Hooked {
@@ -779,6 +809,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       user_location: USER_LOCATION.get().is_some(),
       channel:       TARGET_ORIG[1].get().is_some(),
       guild:         TARGET_ORIG[2].get().is_some(),
+      guild_header:  HEADER_MENU.get().is_some(),
       search_result: SEARCH_MENU.get().is_some(),
    });
 }
@@ -845,7 +876,9 @@ unsafe extern "C" fn search_menu_detour(
       && holds_menu(sret, syms.layout.size)
    {
       let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-         append_surface_rows(syms, sret, opened);
+         let menu = MenuRows::Native(syms);
+         let left = surface_rows(menu, sret, Some(opened));
+         append_surface_rows(menu, sret, &left);
       }));
    }
    out
@@ -963,15 +996,14 @@ unsafe extern "C" fn build_context_menu_detour(
    }
 
    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let left = surface_rows(MenuRows::Native(syms), sret, opened.as_ref());
       if active(MenuTarget::Message) > 0 {
          append_plugin_actions(syms, sret, Target::Message {
             id:      message_id,
             channel: channel_id,
          });
       }
-      if let Some(opened) = &opened {
-         append_surface_rows(syms, sret, opened);
-      }
+      append_surface_rows(MenuRows::Native(syms), sret, &left);
    }));
    out
 }
@@ -1158,6 +1190,23 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       Ok(user) => crate::located::get("menu::user_location", || user_location(ix, user.build)),
       Err(err) => Err(err.clone()),
    };
+   // As above: both read the server menu's code.
+   if let Ok(guild) = &menus.guild
+      && let Some(items) = guild.items
+   {
+      match crate::located::get("menu::item_separator", || {
+         item_separator(ix, guild.build, &items)
+      }) {
+         Ok(tag) => {
+            let _ = ITEM_SEPARATOR.set(tag);
+         },
+         Err(err) => log::warn!("desktop context menu: {err}, plugin rows get no separator"),
+      }
+      match crate::located::get("menu::server_header", || server_header(ix, &items)) {
+         Ok(header) => install_header_menu(image, &header, &items),
+         Err(err) => log::warn!("desktop context menu: {err}, no rows under a server's name"),
+      }
+   }
    let menus = [
       ("person", &menus.user),
       ("channel", &menus.channel),
@@ -1264,6 +1313,108 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
    }
 }
 
+/// Hooks the menu under a server's name, whose rows are the server menu's
+/// `items` and whose clicks go through a handler of its own.
+fn install_header_menu(image: &Image<'static>, header: &ServerHeader, items: &ItemMenu) {
+   let (Ok(new), Ok(text)) = (crate::sret_wrap(items.new), crate::sret_wrap(items.text)) else {
+      return;
+   };
+   // SAFETY: runs from `prepare` before Discord threads execute; the detour
+   // forwards every argument the handler reads.
+   let Some(click) = (unsafe {
+      crate::hook::<HeaderClickFn>(
+         image,
+         header.click,
+         header_click_detour as *const () as usize,
+         "desktop context menu: server name menu click hook failed",
+      )
+   }) else {
+      return;
+   };
+   let _ = HEADER_CLICK.set(click);
+   // SAFETY: as above; the builder fills a `Vec` of `items` and takes the
+   // server's id second after the return slot, which `menu::server_header`
+   // checked, and the detour forwards all eight arguments.
+   if let Some(build) = unsafe {
+      crate::hook_sret::<BuildTargetFn>(
+         image,
+         header.build,
+         header_detour as *const () as usize,
+         "desktop context menu: server name menu hook failed",
+      )
+   } {
+      let _ = HEADER_MENU.set((
+         build,
+         ItemMenu {
+            new,
+            text,
+            ..*items
+         },
+         header.icon,
+      ));
+      log::info!(
+         "desktop context menu: hooked the server name menu @ {:#x}",
+         header.build
+      );
+   }
+}
+
+/// Adds the `guild-header` rows to the items Discord just made.
+unsafe extern "C" fn header_detour(
+   sret: *mut c_void,
+   a1: u64,
+   guild: usize,
+   a3: usize,
+   s0: u64,
+   s1: u64,
+   s2: u64,
+   s3: u64,
+) -> *mut c_void {
+   let Some((build, items, icon)) = HEADER_MENU.get() else {
+      return sret;
+   };
+   // SAFETY: forwards all arguments verbatim to the original builder.
+   let out = unsafe { build(sret, a1, guild, a3, s0, s1, s2, s3) };
+   let vec = sret.cast::<RawMenuVec>();
+   if crate::menus::wanted_on("guild-header") && holds_menu(vec, items.size) {
+      let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+         let opened = crate::menus::Opened {
+            targets: vec!["guild-header"],
+            key:     guild as u64,
+            context: serde_json::json!({ "guild_id": guild.to_string() }).to_string(),
+         };
+         let menu = MenuRows::Items(items, Some(*icon));
+         let left = place_surface_rows(menu, vec, crate::menus::rows(&opened));
+         append_surface_rows(menu, vec, &left);
+      }));
+   }
+   out
+}
+
+/// Sends a click on a row [`push_item`] added to its plugin, and every other
+/// to Discord.
+unsafe extern "C" fn header_click_detour(
+   handler: *const c_void,
+   id: *const u8,
+   a2: usize,
+   a3: usize,
+   s0: u64,
+   s1: u64,
+   s2: u64,
+   s3: u64,
+) {
+   // SAFETY: `id` points to the clicked row's id.
+   if let Some(token) = unsafe { item_token(id) }
+      && crate::menus::press(token)
+   {
+      return;
+   }
+   if let Some(&click) = HEADER_CLICK.get() {
+      // SAFETY: forwards all arguments verbatim to Discord's handler.
+      unsafe { click(handler, id, a2, a3, s0, s1, s2, s3) };
+   }
+}
+
 /// Hooks the handler [`ItemMenu`] rows get their clicks from, once.
 fn hook_select(image: &Image<'static>, items: &ItemMenu) -> bool {
    if SELECT_ORIG.get().is_some() {
@@ -1350,19 +1501,18 @@ unsafe extern "C" fn rows_detour<const SLOT: usize>(
                if !holds_menu(items, layout.size) {
                   return;
                }
+               let menu = MenuRows::Items(layout, None);
+               let left = surface_rows(menu, items, opened.as_ref());
                append_item_rows(layout, items, target);
-               if let Some(opened) = &opened {
-                  append_surface_item_rows(layout, items, opened);
-               }
+               append_surface_rows(menu, items, &left);
             } else if let Some(menu) = MENU_SYMS.get()
                && holds_menu(items, menu.layout.size)
             {
+               let left = surface_rows(MenuRows::Native(menu), items, opened.as_ref());
                if active(target.kind()) > 0 {
                   append_plugin_actions(menu, items, target);
                }
-               if let Some(opened) = &opened {
-                  append_surface_rows(menu, items, opened);
-               }
+               append_surface_rows(MenuRows::Native(menu), items, &left);
             }
          }));
       }
@@ -1660,9 +1810,8 @@ fn append_item_rows(layout: &ItemMenu, vec: *mut RawMenuVec, target: Target) {
    }
 }
 
-/// Pushes one [`ItemMenu`] row whose click carries `token`, returning where
-/// the item keeps its inline id.
-fn push_item(layout: &ItemMenu, vec: *mut RawMenuVec, token: u64, label: &str) -> Option<usize> {
+/// Pushes one [`ItemMenu`] row whose click carries `token`.
+fn push_item(layout: &ItemMenu, vec: *mut RawMenuVec, token: u64, label: &str) {
    // SAFETY: `sigs` found each as the function of this shape.
    let (push, new, text) = unsafe {
       (
@@ -1677,14 +1826,11 @@ fn push_item(layout: &ItemMenu, vec: *mut RawMenuVec, token: u64, label: &str) -
    // SAFETY: `text` fills the 24-byte `built` from the string; `new` builds a
    // `layout.size`-byte item in `item`, which `SCRATCH_CAP` fits, taking the
    // label; `push` moves the item into the live `Vec` the rows step was
-   // handed, leaving its bytes in `item` to look at.
+   // handed.
    unsafe {
       text(&raw mut built, label.as_ptr(), label.len());
       new(&raw mut item, id.as_ptr(), id.len(), &raw const built);
-      let bytes = std::slice::from_raw_parts(item.as_mut_ptr().cast_const(), layout.size);
-      let id_at = inline_id_at(bytes, &id);
       push.push(vec.cast(), item.as_mut_ptr());
-      id_at
    }
 }
 
@@ -1696,44 +1842,27 @@ fn inline_id_at(item: &[u8], id: &str) -> Option<usize> {
       .position(|at| at[0] == len && &at[1..] == id.as_bytes())
 }
 
-/// Appends the rows `menus` listeners add to a menu of [`ItemMenu`] items. A
-/// row naming one of Discord's own rows in `after` goes right below it when
-/// the menu has it; children go flat, as in [`append_item_rows`].
-fn append_surface_item_rows(
-   layout: &ItemMenu,
-   vec: *mut RawMenuVec,
-   opened: &crate::menus::Opened,
-) {
-   // Rows already placed after each native row, so the next one goes below
-   // them.
-   let mut below = HashMap::<String, usize>::new();
-   for row in crate::menus::rows(opened) {
-      // SAFETY: `vec` is the live `Vec` the rows step was handed.
-      let before = unsafe { (*vec).len };
-      let id_at = if row.children.is_empty() {
-         push_item(layout, vec, row.token, &row.label)
-      } else {
-         row.children.iter().fold(None, |_, child| {
-            push_item(layout, vec, child.token, &child.label)
-         })
-      };
-      let Some(after) = row.after else {
-         continue;
-      };
-      // SAFETY: as above; the pushes only appended.
-      let pushed = unsafe { (*vec).len }.saturating_sub(before);
-      if pushed > 0
-         && let Some(id_at) = id_at
-         && let Some(at) = item_index(vec, layout.size, id_at, &after)
-         && at < before
-      {
-         let taken = below.entry(after).or_default();
-         // SAFETY: as above, and the target is within the items that were
-         // there before the pushes.
-         unsafe { move_tail(vec, layout.size, (at + 1 + *taken).min(before), pushed) };
-         *taken += pushed;
+/// The token the id of a row [`push_item`] added carries, `None` for
+/// Discord's own.
+///
+/// # Safety
+///
+/// `id` points to a row's 24-byte id.
+unsafe fn item_token(id: *const u8) -> Option<u64> {
+   // SAFETY: the caller's guarantee; the id's first byte is its length when
+   // `smol_str` keeps it inline, as every id `push_item` makes is.
+   let bytes = unsafe {
+      let len = usize::from(*id);
+      if len >= size_of::<Text>() {
+         return None;
       }
-   }
+      std::slice::from_raw_parts(id.add(1), len)
+   };
+   std::str::from_utf8(bytes)
+      .ok()?
+      .strip_prefix(ITEM_ID)?
+      .parse()
+      .ok()
 }
 
 /// Answers a row [`push_item`] added with its own click handler, and
@@ -1751,16 +1880,8 @@ unsafe extern "C" fn select_detour(
    let Some(&(select, tag)) = SELECT_ORIG.get() else {
       return out;
    };
-   // SAFETY: `id` points to the row's 24-byte id, whose first byte is its
-   // length when `smol_str` keeps it inline, as every id `push_item` makes is.
-   let token = unsafe {
-      let len = usize::from(*id);
-      (len < size_of::<Text>())
-         .then(|| std::slice::from_raw_parts(id.add(1), len))
-         .and_then(|bytes| std::str::from_utf8(bytes).ok())
-         .and_then(|id| id.strip_prefix(ITEM_ID))
-         .and_then(|token| token.parse::<u64>().ok())
-   };
+   // SAFETY: `id` points to the row's id.
+   let token = unsafe { item_token(id) };
    let ours = token.filter(|&token| {
       crate::menus::holds(token)
          || CLICKS
@@ -1807,13 +1928,8 @@ fn finish_item(
       (syms.with_id)(&raw mut next, &raw mut item, id_str.as_ptr(), id_str.len());
       let mut item = next;
 
-      // Discord's own submenu rows carry no icon, so a child without one gets
-      // none rather than the puzzle piece top-level rows fall back to.
-      let icon = match (&action.icon, action.parent) {
-         (None, Some(_)) => None,
-         (icon, _) => map_icon(icon.as_deref()),
-      };
-      if let Some(icon_id) = icon {
+      // A row its plugin gave no icon draws none, as Discord's own do.
+      if let Some(icon_id) = action.icon.as_deref().and_then(|icon| map_icon(Some(icon))) {
          let mut next = RawMenuItem::zeroed();
          (syms.with_icon)(&raw mut next, &raw mut item, icon_id);
          item = next;
@@ -1848,75 +1964,267 @@ fn action_item(syms: &MenuSymbols, action: &ActionMeta, target: Target) -> Optio
    Some(finish_item(syms, item, at.props, action))
 }
 
-/// Appends the rows `menus` listeners add to the menu `opened` describes,
-/// after a separator unless the menu ends on one. A row naming one of
-/// Discord's own rows in `after` goes right after that row instead, when the
-/// menu has it.
-fn append_surface_rows(syms: &MenuSymbols, vec: *mut RawMenuVec, opened: &crate::menus::Opened) {
-   let rows = crate::menus::rows(opened);
-   if rows.is_empty() {
-      return;
+/// The kind of items a menu being filled holds, and how to add more.
+#[derive(Clone, Copy)]
+enum MenuRows<'a> {
+   Native(&'a MenuSymbols),
+   /// With where an item keeps its icon, in the menu that draws them.
+   Items(&'a ItemMenu, Option<usize>),
+}
+
+impl MenuRows<'_> {
+   const fn size(self) -> usize {
+      match self {
+         Self::Native(syms) => syms.layout.size,
+         Self::Items(items, _) => items.size,
+      }
    }
-   let (placed, appended): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| {
-      row.after
-         .as_deref()
-         .is_some_and(|id| native_index(syms, vec, id).is_some())
-   });
+
+   fn separator(self) -> Option<u64> {
+      match self {
+         Self::Native(syms) => syms.separator_tag,
+         Self::Items(..) => ITEM_SEPARATOR.get().copied(),
+      }
+   }
+
+   /// The index of the row Discord gave id `id` in `vec`.
+   fn find(self, vec: *const RawMenuVec, id: &str) -> Option<usize> {
+      match self {
+         Self::Native(syms) => {
+            native_index(syms, vec, id).or_else(|| self.unnamed(syms.layout.size, vec, id))
+         },
+         // Read whole, as these items' id has no located offset.
+         Self::Items(items, _) => {
+            menu_items(vec, items.size)?
+               .chunks_exact(items.size)
+               .position(|item| inline_id_at(item, id).is_some())
+         },
+      }
+   }
+
+   /// The index of a row web gives id `id` but the client gives none.
+   fn unnamed(self, size: usize, vec: *const RawMenuVec, id: &str) -> Option<usize> {
+      let items = menu_items(vec, size)?;
+      let tags = item_tags(vec, size)?;
+      let separator = self.separator()?;
+      match id {
+         "mute-channel" => labelled_row(items, size, separator, mute_label(0)?),
+         "unmute-channel" => labelled_row(items, size, separator, mute_label(1)?),
+         "roles" => roles_row(&tags, separator),
+         _ => None,
+      }
+   }
+
+   /// The index of the first separator of `vec` at or after `from`.
+   fn next_separator(self, vec: *const RawMenuVec, from: usize) -> Option<usize> {
+      let tags = item_tags(vec, self.size())?;
+      let separator = self.separator()?;
+      (from..tags.len()).find(|&at| tags[at] == separator)
+   }
+
+   fn last_separator(self, vec: *const RawMenuVec) -> Option<usize> {
+      let separator = self.separator()?;
+      item_tags(vec, self.size())?
+         .iter()
+         .rposition(|tag| *tag == separator)
+   }
+
+   fn push_separator(self, vec: *mut RawMenuVec) {
+      let Some(tag) = self.separator() else {
+         return;
+      };
+      // SAFETY: `sigs` found the menu's own push.
+      let push = match self {
+         Self::Native(syms) => syms.vec_push,
+         Self::Items(items, _) => unsafe { VecPusher::new(items.push) },
+      };
+      let mut separator = RawMenuItem::zeroed();
+      separator.put(0, tag);
+      // SAFETY: `push` copies one item, which fits `separator`; a separator is
+      // only its tag.
+      unsafe { push.push(vec.cast(), separator.as_mut_ptr()) };
+   }
+
+   /// Pushes `row`, returning how many items it took.
+   fn push(self, vec: *mut RawMenuVec, row: &crate::menus::Shown) -> usize {
+      // SAFETY: `vec` is the live `Vec` the builder filled.
+      let before = unsafe { (*vec).len };
+      match self {
+         Self::Native(syms) => push_surface_row(syms, vec, row),
+         // These have no submenus to copy, so children go flat.
+         Self::Items(items, icon) if row.children.is_empty() => {
+            push_item(items, vec, row.token, &row.label);
+            if let Some((at, name)) = icon.zip(row.icon.as_deref())
+               && let Some(id) = map_icon(Some(name))
+            {
+               // SAFETY: the push left the item last in `vec`, and `sigs`
+               // found `at` inside an item, where its two-byte icon is.
+               unsafe {
+                  let held = &*vec;
+                  if held.len > before {
+                     held
+                        .ptr
+                        .cast::<u8>()
+                        .add((held.len - 1) * items.size + at)
+                        .cast::<u16>()
+                        .write_unaligned(id);
+                  }
+               }
+            }
+         },
+         Self::Items(items, _) => {
+            for child in &row.children {
+               push_item(items, vec, child.token, &child.label);
+            }
+         },
+      }
+      // SAFETY: as above; the pushes only appended.
+      unsafe { (*vec).len }.saturating_sub(before)
+   }
+}
+
+/// The channel menu's "Mute Channel" (0) or "Unmute Channel" (1) in the
+/// user's language, by the text's address and length.
+fn mute_label(at: usize) -> Option<(usize, usize)> {
+   /// A `Message`, whose plain text is a `&'static str` after the tag.
+   type Message = [usize; 3];
+   let labels = MUTE_LABELS.get()?;
+   // Longer than the two messages the function writes.
+   let mut out: [Message; 4] = [[0; 3]; 4];
+   // SAFETY: `menu::mute_labels` checked the function, which takes only its
+   // return slot.
+   unsafe {
+      let build = std::mem::transmute::<usize, unsafe extern "C" fn(*mut Message) -> *mut Message>(
+         labels.messages,
+      );
+      build(out.as_mut_ptr());
+   }
+   let [tag, ptr, len] = *out.get(at)?;
+   (tag.to_ne_bytes()[0] == labels.plain && ptr != 0 && len != 0).then_some((ptr, len))
+}
+
+/// The index of the row whose label is the static text at `label`. Separators
+/// are skipped, as what follows their tag is left over from other rows.
+fn labelled_row(
+   items: &[u8],
+   size: usize,
+   separator: u64,
+   (ptr, len): (usize, usize),
+) -> Option<usize> {
+   let label = [ptr.to_ne_bytes(), len.to_ne_bytes()];
+   items.chunks_exact(size).position(|item| {
+      !item.starts_with(&separator.to_ne_bytes())
+         && item.as_chunks().0.windows(2).any(|words| *words == label)
+   })
+}
+
+/// The index of a member's "Role" submenu, the one submenu alone in the group
+/// above the last one.
+fn roles_row(tags: &[u64], separator: u64) -> Option<usize> {
+   const SUBMENU: u64 = 0;
+   let last = tags.iter().rposition(|tag| *tag == separator)?;
+   let row = last.checked_sub(1)?;
+   let first = row.checked_sub(1)?;
+   (tags[row] == SUBMENU && tags[first] == separator).then_some(row)
+}
+
+/// The rows `menus` listeners add to the menu `opened` describes, less the
+/// ones [`place_surface_rows`] put among Discord's.
+fn surface_rows(
+   menu: MenuRows<'_>,
+   vec: *mut RawMenuVec,
+   opened: Option<&crate::menus::Opened>,
+) -> Vec<crate::menus::Shown> {
+   opened.map_or_else(Vec::new, |opened| {
+      place_surface_rows(menu, vec, crate::menus::rows(opened))
+   })
+}
+
+/// Puts each row that names a place among Discord's own rows there: right
+/// after the row in `after`, else last in the group holding one of `group`,
+/// else, for an `alone` row, in a group of its own above the last one.
+/// Returns the rows this menu has no such place for.
+fn place_surface_rows(
+   menu: MenuRows<'_>,
+   vec: *mut RawMenuVec,
+   rows: Vec<crate::menus::Shown>,
+) -> Vec<crate::menus::Shown> {
    // Rows already placed after each native row, so the next one goes below
    // them.
    let mut below = HashMap::<String, usize>::new();
-   for row in &placed {
-      let Some(after) = row.after.as_deref() else {
-         continue;
-      };
-      let Some(at) = native_index(syms, vec, after) else {
-         continue;
-      };
-      let taken = below.entry(after.to_owned()).or_default();
-      // SAFETY: `vec` is the live `Vec<MenuItem>` the builder filled.
+   let mut left = Vec::new();
+   for row in rows {
+      // SAFETY: `vec` is the live `Vec` the builder filled.
       let before = unsafe { (*vec).len };
-      push_surface_row(syms, vec, row);
-      // SAFETY: as above; the push only appended.
-      let pushed = unsafe { (*vec).len }.saturating_sub(before);
-      if pushed > 0 {
-         // SAFETY: as above, and `at + 1 + taken` is within the items that were
-         // there before the push.
-         unsafe { move_tail(vec, syms.layout.size, (at + 1 + *taken).min(before), pushed) };
-         *taken += pushed;
+      let after = row
+         .after
+         .as_deref()
+         .and_then(|id| Some((id, menu.find(vec, id)?)));
+      let group = || row.group.iter().find_map(|id| menu.find(vec, id));
+      let (to, alone) = if let Some((id, at)) = after {
+         (at + 1 + below.get(id).copied().unwrap_or_default(), false)
+      } else if let Some(at) = group() {
+         (menu.next_separator(vec, at).unwrap_or(before), false)
+      } else if row.alone
+         && let Some(at) = menu.last_separator(vec)
+      {
+         (at + 1, true)
+      } else {
+         left.push(row);
+         continue;
+      };
+      let mut pushed = menu.push(vec, &row);
+      if pushed == 0 {
+         continue;
       }
+      if let Some((id, _)) = after {
+         *below.entry(id.to_owned()).or_default() += pushed;
+      }
+      if alone {
+         menu.push_separator(vec);
+         pushed += 1;
+      }
+      // SAFETY: as above, and the target is within the items that were there
+      // before the pushes.
+      unsafe { move_tail(vec, menu.size(), to.min(before), pushed) };
    }
-   if appended.is_empty() {
+   left
+}
+
+/// Appends `rows` at the menu's end, after a separator unless it ends on one.
+fn append_surface_rows(menu: MenuRows<'_>, vec: *mut RawMenuVec, rows: &[crate::menus::Shown]) {
+   if rows.is_empty() {
       return;
    }
-   // SAFETY: `vec` is the live `Vec<MenuItem>` the builder filled; its last
-   // item starts with its variant tag.
-   let ends_on_separator = unsafe {
+   // SAFETY: `vec` is the live `Vec` the builder filled.
+   let held = unsafe { (*vec).len };
+   if held > 0 && menu.last_separator(vec) != Some(held - 1) {
+      menu.push_separator(vec);
+   }
+   for row in rows {
+      menu.push(vec, row);
+   }
+}
+
+/// The bytes of `vec`'s items, `size` apart, `None` when it has none.
+fn menu_items<'a>(vec: *const RawMenuVec, size: usize) -> Option<&'a [u8]> {
+   if vec.is_null() {
+      return None;
+   }
+   // SAFETY: `vec` is a live `Vec` of items `size` bytes apart.
+   unsafe {
       let held = &*vec;
-      held.len > 0
-         && syms.separator_tag.is_some_and(|tag| {
-            held
-               .ptr
-               .cast::<u8>()
-               .add((held.len - 1) * syms.layout.size)
-               .cast::<u64>()
-               .read_unaligned()
-               == tag
-         })
-   };
-   // SAFETY: as above.
-   let has_existing = unsafe { (*vec).len > 0 };
-   if has_existing
-      && !ends_on_separator
-      && let Some(tag) = syms.separator_tag
-   {
-      let mut sep = RawMenuItem::zeroed();
-      sep.put(0, tag);
-      // SAFETY: `vec_push` copies one `MenuItem`, which fits `sep`.
-      unsafe { syms.vec_push.push(vec.cast(), sep.as_mut_ptr()) };
+      (!held.ptr.is_null() && held.len > 0)
+         .then(|| std::slice::from_raw_parts(held.ptr.cast::<u8>(), held.len * size))
    }
-   for row in &appended {
-      push_surface_row(syms, vec, row);
-   }
+}
+
+/// The variant tag each of `vec`'s items starts with.
+fn item_tags(vec: *const RawMenuVec, size: usize) -> Option<Vec<u64>> {
+   menu_items(vec, size)?
+      .chunks_exact(size)
+      .map(|item| Some(u64::from_ne_bytes(*item.first_chunk()?)))
+      .collect()
 }
 
 /// Pushes the native items of one `menus` row onto `vec`.
@@ -1968,18 +2276,10 @@ fn native_index(syms: &MenuSymbols, vec: *const RawMenuVec, id: &str) -> Option<
 /// are `size` bytes and keep a short id inline at `id_at`.
 fn item_index(vec: *const RawMenuVec, size: usize, id_at: usize, id: &str) -> Option<usize> {
    let len = u8::try_from(id.len()).ok()?;
-   if vec.is_null() || id_at + 1 + id.len() > size {
+   if id_at + 1 + id.len() > size {
       return None;
    }
-   // SAFETY: `vec` is a live `Vec` of items `size` bytes apart.
-   let items = unsafe {
-      let held = &*vec;
-      if held.ptr.is_null() || held.len == 0 {
-         return None;
-      }
-      std::slice::from_raw_parts(held.ptr.cast::<u8>(), held.len * size)
-   };
-   items.chunks_exact(size).position(|item| {
+   menu_items(vec, size)?.chunks_exact(size).position(|item| {
       item.get(id_at) == Some(&len) && item.get(id_at + 1..id_at + 1 + id.len()) == Some(id.as_bytes())
    })
 }
@@ -2658,6 +2958,24 @@ mod tests {
       for token in [1, 1 << 60, (1_u64 << 61) - 1] {
          assert!(format!("{ITEM_ID}{token}").len() < size_of::<Text>());
       }
+   }
+
+   #[test]
+   fn the_role_submenu_is_the_one_alone_above_the_last_group() {
+      assert_eq!(roles_row(&[2, 4, 0, 4, 2], 4), Some(2));
+      assert_eq!(roles_row(&[2, 4, 0, 0, 4, 2], 4), None);
+      assert_eq!(roles_row(&[2, 4, 2, 4, 2], 4), None);
+      assert_eq!(roles_row(&[0, 4, 2], 4), None);
+      assert_eq!(roles_row(&[2], 4), None);
+   }
+
+   #[test]
+   fn a_label_is_found_outside_separators() {
+      let row =
+         |tag: usize, ptr: usize, len: usize| [tag, 7, ptr, len].map(usize::to_ne_bytes).concat();
+      let items = [row(4, 0x1000, 12), row(2, 0x1000, 11), row(0, 0x1000, 12)].concat();
+      assert_eq!(labelled_row(&items, 32, 4, (0x1000, 12)), Some(2));
+      assert_eq!(labelled_row(&items, 32, 4, (0x2000, 12)), None);
    }
 
    #[test]

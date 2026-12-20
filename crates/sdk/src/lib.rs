@@ -458,6 +458,18 @@ names! {
       Open = "open",
       /// Args `{user?}`, answers `null`.
       Refresh = "refresh",
+      /// Args `{id, open?, width?, side?, title?: {dot?, text, count?, buttons?: [{id, icon, tooltip?, closes?}]},
+      /// rows?: [{user, image, label}], pills?: [{color?, label, tooltip?}], note?, more?}`,
+      /// answers whether the popout is showing. `open` puts it next to the last
+      /// role or button pressed (`side` `"right"` or `"below"`); without it the
+      /// call only updates the popout of the same `id`. A row opens its user's
+      /// profile; a title button arrives as `pressed` with `what` `"popout"`.
+      Popout = "popout",
+      /// Args `{title, empty, lines: [{label, tip}], items: [{label, kind: "role"|"user"|"owner",
+      /// id?, color?, image?, on?: [line], off?: [line]}]}`, answers `null`. Opens a window with
+      /// the items down the left and the picked one's lines beside them, ticked where `on` names
+      /// their place in `lines` and crossed where `off` does. `empty` shows when there are no items.
+      Details = "details",
    }
 }
 
@@ -473,7 +485,8 @@ names! {
       /// `place` is `"row"` (default, a button under the card), `"banner"` (a
       /// small pill on the banner's `corner`, `"left"` or `"right"`) or
       /// `"actions"` (a square icon button after the full profile's More
-      /// button); `swatch` is a 0xRRGGBB colour dot drawn in place of the
+      /// button) or `"roles"` (an icon button after the last role pill, `icon`
+      /// an SVG document); `swatch` is a 0xRRGGBB colour dot drawn in place of the
       /// icon; `tooltip` shows above a pill or square on hover; `surfaces`
       /// limits a pill or square to the `"popout"`, `"modal"` (full profile)
       /// and/or `"sidebar"` (DM panel) cards, all when absent.
@@ -484,7 +497,7 @@ names! {
       NicknameIcons = "nickname-icons",
       /// Filter: payload `{user, badge, tooltip}`, answer `{tooltip}`.
       BadgeTooltip = "badge-tooltip",
-      /// Event: payload `{what: "button"|"overflow"|"badge"|"role"|"avatar"|"banner", id, user, guild?, mouse?}`,
+      /// Event: payload `{what: "button"|"overflow"|"badge"|"role"|"avatar"|"banner"|"popout", id, user, guild?, mouse?}`,
       /// `mouse` `"left"` or `"right"` for buttons.
       Pressed = "pressed",
    }
@@ -501,7 +514,7 @@ names! {
 names! {
    /// `menus` event kinds for `surfaces::listen`.
    MenusKind {
-      /// Filter: payload `{target, context}  (options: {target})`, answer `[{id, label, danger?, icon?, children?: [{id, label, icon?}]}]`; `icon` is a Mana icon name like `ReactionPlus`, a top-level row without one shows the plugin puzzle piece.
+      /// Filter: payload `{target, context}  (options: {target})`, answer `[{id, label, danger?, icon?, after?, group?, alone?, children?: [{id, label, icon?}]}]`; `icon` is a Mana icon name like `ReactionPlus`; `after` places the row below Discord's row of that id, `group` (ids) last in the group holding one of them, `alone` in a group of its own above the last one when none is there.
       Rows = "rows",
       /// Event: payload `{target, id, child?, context}`.
       Pressed = "pressed",

@@ -105,6 +105,7 @@ mod onboarding;
 mod os;
 mod patch_hold;
 mod pending_delete;
+mod popout;
 #[cfg(x86_desktop)]
 mod profiles;
 mod rail_row;
@@ -117,6 +118,8 @@ mod recovery;
 mod redraw;
 #[cfg(windows)]
 mod restart;
+mod role_details;
+mod role_rows;
 mod roles;
 mod rows;
 mod safe_mode;

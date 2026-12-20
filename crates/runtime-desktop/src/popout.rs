@@ -1,0 +1,1089 @@
+//! A small popout beside what was pressed on a profile, opened by the
+//! `profile` surface's `popout` operation: a role's members next to its pill,
+//! or a member's permissions under the button after the pills.
+//!
+//! It goes where the last press on a profile's role or roles button was, turns
+//! to the other side when it does not fit, and stays inside the window. A
+//! press anywhere else, Escape, or a press on one of its members closes it.
+
+use std::{
+   ffi::c_void,
+   sync::{
+      Mutex,
+      OnceLock,
+      PoisonError,
+   },
+};
+
+use phoenix_runtime::{
+   Surface,
+   SurfaceError,
+};
+use phoenix_sigs::locate::scroll::MouseMove;
+use serde::Deserialize;
+
+use crate::{
+   elements::at_zoom,
+   gpui::{
+      self,
+      RawAnyElement,
+      RawDiv,
+      RcFnVtbl,
+      zoomed,
+   },
+};
+
+const MAX_ROWS: usize = 100;
+const MAX_PILLS: usize = 80;
+const MAX_BUTTONS: usize = 4;
+const MAX_TEXT: usize = 100;
+const MAX_LIST: f32 = 260.0;
+const MAX_HEIGHT: f32 = 350.0;
+const PADDING: f32 = 12.0;
+const HEADER: f32 = 20.0;
+const HEADER_GAP: f32 = 8.0;
+const ROW: f32 = 32.0;
+const PILL: f32 = 24.0;
+const PILL_GAP: f32 = 4.0;
+const BUTTON: f32 = 24.0;
+const MENU_WIDTH: f32 = 188.0;
+const MENU_PADDING: f32 = 8.0;
+const MENU_ROW: f32 = 34.0;
+/// Between the popout and what it opened from, and the window's edge.
+const GAP: f32 = 8.0;
+/// `WhiteSpace::Nowrap` and `Overflow::Hidden`.
+const WHITE_SPACE_NOWRAP: u8 = 1;
+const OVERFLOW_HIDDEN: u8 = 2;
+const MEDIUM: f32 = 500.0;
+const SEMIBOLD: f32 = 600.0;
+
+static OPEN: Mutex<Option<Open>> = Mutex::new(None);
+static ANCHOR: Mutex<Option<Anchor>> = Mutex::new(None);
+/// What the press being handled closed, which keeps a second press on the
+/// same pill from opening it again.
+static CLOSED: Mutex<Option<[f32; 4]>> = Mutex::new(None);
+static MOVES: OnceLock<MouseMove> = OnceLock::new();
+/// The card's bounds as the last mouse move measured them.
+static CARD: Mutex<Option<[f32; 4]>> = Mutex::new(None);
+/// Where the press [`shield_press`] moved was, for [`unshield_press`].
+static MOVED: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+
+static OUTSIDE_VTBL: RcFnVtbl = RcFnVtbl::zst(outside_press as *const c_void);
+static MEMBER_VTBL: RcFnVtbl = RcFnVtbl::zst(member_press as *const c_void);
+static COPY_VTBL: RcFnVtbl = RcFnVtbl::zst(copy_press as *const c_void);
+static BUTTON_VTBL: RcFnVtbl = RcFnVtbl::zst(button_press as *const c_void);
+static SHIELD_VTBL: RcFnVtbl = RcFnVtbl::zst(shield_press as *const c_void);
+static UNSHIELD_VTBL: RcFnVtbl = RcFnVtbl::zst(unshield_press as *const c_void);
+static CARD_MOVE_VTBL: RcFnVtbl = RcFnVtbl::zst(card_move as *const c_void);
+
+/// What was pressed: where it is in the window, as left, top, width and
+/// height, and whose profile it is on.
+#[derive(Clone, Copy)]
+struct Anchor {
+   at:   [f32; 4],
+   user: u64,
+}
+
+struct Open {
+   anchor:       Anchor,
+   spec:         Spec,
+   /// Discord's profile popout draws it over itself, and closes with it.
+   over_profile: bool,
+}
+
+#[derive(Clone, Deserialize)]
+struct Spec {
+   id:    String,
+   /// Opens it at the last press. Without it, only a popout already open under
+   /// `id` changes.
+   #[serde(default)]
+   open:  bool,
+   #[serde(default = "default_width")]
+   width: f32,
+   #[serde(default)]
+   side:  Side,
+   title: Title,
+   #[serde(default)]
+   rows:  Vec<Row>,
+   #[serde(default)]
+   pills: Vec<Pill>,
+   /// A muted line in place of the list, such as "Loading members...".
+   #[serde(default)]
+   note:  Option<String>,
+   /// A muted line under the list, such as "and 12 more".
+   #[serde(default)]
+   more:  Option<String>,
+   /// A right-click menu's only row, in place of everything above.
+   #[serde(skip)]
+   menu:  Option<CopyRow>,
+}
+
+#[derive(Clone)]
+struct CopyRow {
+   label: &'static str,
+   value: String,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Side {
+   #[default]
+   Right,
+   Below,
+}
+
+#[derive(Clone, Deserialize)]
+struct Title {
+   text:    String,
+   /// 0xRRGGBB, a round dot before the text.
+   #[serde(default)]
+   dot:     Option<u32>,
+   #[serde(default)]
+   count:   Option<String>,
+   #[serde(default)]
+   buttons: Vec<HeaderButton>,
+}
+
+#[derive(Clone, Deserialize)]
+struct HeaderButton {
+   id:      String,
+   /// SVG source, a URL or a Mana icon name.
+   icon:    String,
+   #[serde(default)]
+   tooltip: Option<String>,
+   /// Whether a press closes the popout.
+   #[serde(default)]
+   closes:  bool,
+}
+
+#[derive(Clone, Deserialize)]
+struct Row {
+   user:  String,
+   image: String,
+   label: String,
+}
+
+#[derive(Clone, Deserialize)]
+struct Pill {
+   label:   String,
+   #[serde(default)]
+   color:   Option<u32>,
+   #[serde(default)]
+   tooltip: Option<String>,
+}
+
+const fn default_width() -> f32 {
+   250.0
+}
+
+/// Finds where a listener's hitbox keeps its bounds, without which nothing
+/// opens, as there is no telling where the press was.
+pub fn install(ix: &crate::located::LazyIndex<'_>) {
+   match crate::located::get("scroll::mouse_move", || {
+      phoenix_sigs::locate::scroll::mouse_move(ix)
+   }) {
+      Ok(moves) => {
+         let _ = MOVES.set(moves);
+      },
+      Err(err) => log::warn!("profile popouts: {err}"),
+   }
+}
+
+/// Whether a popout can open on this build.
+pub fn ready() -> bool {
+   MOVES.get().is_some() && crate::modal::can_listen()
+}
+
+/// Remembers the press on `hitbox`, on `user`'s profile, as where the next
+/// popout goes. False when this press closed the popout it had opened, so the
+/// press should do nothing more.
+///
+/// # Safety
+/// `hitbox` is the live `&Hitbox` GPUI handed a mouse listener.
+pub unsafe fn pressed_at(hitbox: *const c_void, user: u64) -> bool {
+   // SAFETY: the caller's contract.
+   let Some(at) = (unsafe { bounds(hitbox) }) else {
+      return true;
+   };
+   *ANCHOR.lock().unwrap_or_else(PoisonError::into_inner) = Some(Anchor { at, user });
+   CLOSED.lock().unwrap_or_else(PoisonError::into_inner).take() != Some(at)
+}
+
+/// # Safety
+/// `hitbox` is the live `&Hitbox` GPUI handed a mouse listener.
+unsafe fn bounds(hitbox: *const c_void) -> Option<[f32; 4]> {
+   let moves = MOVES.get()?;
+   // SAFETY: the hitbox's `bounds` is an origin then a size, two `f32` each,
+   // at the offset `sigs` decoded.
+   let bounds = unsafe {
+      hitbox
+         .cast::<u8>()
+         .add(moves.hitbox_bounds)
+         .cast::<[f32; 4]>()
+         .read_unaligned()
+   };
+   bounds.iter().all(|side| side.is_finite()).then_some(bounds)
+}
+
+/// Runs the `popout` operation.
+pub fn call(args: &str) -> Result<String, SurfaceError> {
+   let spec = parse(args)?;
+   if !ready() {
+      return Err(crate::surfaces::unhooked(Surface::Profile, "popout"));
+   }
+   let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(open) = open.as_mut()
+      && open.spec.id == spec.id
+   {
+      open.spec = spec;
+   } else if spec.open {
+      let anchor = *ANCHOR.lock().unwrap_or_else(PoisonError::into_inner);
+      let Some(anchor) = anchor else {
+         return Ok("null".to_owned());
+      };
+      *open = Some(Open {
+         anchor,
+         spec,
+         over_profile: false,
+      });
+   } else {
+      return Ok("null".to_owned());
+   }
+   drop(open);
+   crate::modal::refresh_overlays();
+   Ok("null".to_owned())
+}
+
+fn parse(args: &str) -> Result<Spec, SurfaceError> {
+   let mut spec = serde_json::from_str::<Spec>(args).map_err(|_| SurfaceError::Invalid)?;
+   if spec.id.is_empty() || !spec.width.is_finite() {
+      return Err(SurfaceError::Invalid);
+   }
+   spec.width = spec.width.clamp(120.0, 600.0);
+   spec.rows.truncate(MAX_ROWS);
+   spec.pills.truncate(MAX_PILLS);
+   spec.title.buttons.truncate(MAX_BUTTONS);
+   Ok(spec)
+}
+
+/// Opens a right-click menu at `at` whose row copies `value`.
+pub fn open_menu(at: (f32, f32), label: &'static str, value: &str) {
+   *OPEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(Open {
+      anchor:       Anchor {
+         at:   [at.0, at.1, 0.0, 0.0],
+         user: 0,
+      },
+      spec:         Spec {
+         id:    "menu".to_owned(),
+         open:  true,
+         width: MENU_WIDTH,
+         side:  Side::Right,
+         title: Title {
+            text:    String::new(),
+            dot:     None,
+            count:   None,
+            buttons: Vec::new(),
+         },
+         rows:  Vec::new(),
+         pills: Vec::new(),
+         note:  None,
+         more:  None,
+         menu:  Some(CopyRow {
+            label,
+            value: value.to_owned(),
+         }),
+      },
+      over_profile: false,
+   });
+   crate::modal::refresh_overlays();
+}
+
+/// Closes the popout. False when none was open.
+pub fn close() -> bool {
+   let closed = OPEN.lock().unwrap_or_else(PoisonError::into_inner).take();
+   *CARD.lock().unwrap_or_else(PoisonError::into_inner) = None;
+   if closed.is_some() {
+      crate::modal::refresh_overlays();
+   }
+   closed.is_some()
+}
+
+/// Closes the popout drawn over Discord's profile popout, on Escape. False
+/// when none is.
+pub fn close_over_profile() -> bool {
+   let over = OPEN
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()
+      .is_some_and(|open| open.over_profile);
+   over && close()
+}
+
+/// Closes the popout that was drawn over Discord's profile popout, which is
+/// gone.
+pub fn profile_closed() {
+   let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+   if open.as_ref().is_some_and(|open| open.over_profile) {
+      *open = None;
+   }
+}
+
+/// The open popout, over the window, unless Discord's profile popout draws it.
+///
+/// # Safety
+/// Called during a view's render with its live `window` and `app` pointers.
+pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+   let (anchor, spec) = OPEN
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()
+      .filter(|open| !open.over_profile && open.spec.menu.is_none())
+      .map(|open| (open.anchor, open.spec.clone()))?;
+   // SAFETY: the caller's contract.
+   unsafe { draw(anchor, &spec, window, app) }
+}
+
+/// The open right-click menu, for the modal it was opened in to draw over
+/// itself, wherever that modal is drawn.
+///
+/// # Safety
+/// As [`build`].
+pub unsafe fn build_menu(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+   let (anchor, spec) = OPEN
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()
+      .filter(|open| open.spec.menu.is_some())
+      .map(|open| (open.anchor, open.spec.clone()))?;
+   // SAFETY: the caller's contract.
+   unsafe { draw(anchor, &spec, window, app) }
+}
+
+/// The open popout, for Discord's profile popout to draw over itself: what the
+/// workspace draws is under that.
+///
+/// # Safety
+/// As [`build`].
+pub unsafe fn build_over_profile(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+   let (anchor, spec) = OPEN
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_mut()
+      // The modal a menu was opened in draws it.
+      .filter(|open| open.spec.menu.is_none())
+      .map(|open| {
+         open.over_profile = true;
+         (open.anchor, open.spec.clone())
+      })?;
+   // SAFETY: the caller's contract.
+   unsafe { draw(anchor, &spec, window, app) }
+}
+
+/// # Safety
+/// As [`build`].
+unsafe fn draw(
+   anchor: Anchor,
+   spec: &Spec,
+   window: *mut c_void,
+   app: *mut c_void,
+) -> Option<RawDiv> {
+   crate::modal::register_dismiss("sunbird-popout", window, app);
+   let size = (at_zoom(spec.width), at_zoom(height(spec)));
+   let bounds = crate::floating_panels::window_size();
+   let (left, top) = if spec.menu.is_some() {
+      let [x, y, ..] = anchor.at;
+      bounds.map_or((x, y), |(width, height)| {
+         (
+            x.min(width - size.0 - GAP).max(GAP),
+            y.min(height - size.1 - GAP).max(GAP),
+         )
+      })
+   } else {
+      corner(anchor.at, size, bounds, spec.side)
+   };
+   let mut frame = gpui::raw_div()?;
+   gpui::style_div(&mut frame, |s| {
+      s.set(s.at.position, gpui::POSITION_ABSOLUTE);
+      s.length(s.at.inset[0], gpui::gpui_px(top));
+      s.length(s.at.inset[3], gpui::gpui_px(left));
+   });
+   // It spans the window but has no background and takes no press, so only the
+   // card is in the way of what is under it.
+   let mut stack = gpui::raw_div()?;
+   gpui::style_div(&mut stack, |s| {
+      s.set(s.at.position, gpui::POSITION_ABSOLUTE);
+      s.lengths(&s.at.inset, gpui::gpui_px(0.0));
+   });
+   Some(gpui::push_div(
+      stack,
+      gpui::push_div(frame, card(spec, anchor.user)?),
+   ))
+}
+
+/// Keeps Discord's profile popout open on a press on what `over` draws over
+/// it. The popout closes on any press outside its own bounds, whatever is
+/// there, and `over`'s listeners run before and `after`'s run after.
+pub fn shield(over: &mut RawDiv) -> Option<RawDiv> {
+   let mut after = gpui::raw_div()?;
+   gpui::style_div(&mut after, |s| {
+      s.set(s.at.position, gpui::POSITION_ABSOLUTE);
+      s.lengths(&s.at.size, gpui::gpui_px(0.0));
+   });
+   let data = std::ptr::dangling_mut::<u8>();
+   (crate::modal::listen_mouse_down(&mut after, data, &UNSHIELD_VTBL)
+      && crate::modal::listen_mouse_down(over, data, &SHIELD_VTBL))
+   .then_some(after)
+}
+
+/// The popout's height at 100% zoom, estimated from its lines: where it goes
+/// is decided before GPUI lays it out.
+fn height(spec: &Spec) -> f32 {
+   if spec.menu.is_some() {
+      return 2.0f32.mul_add(MENU_PADDING, MENU_ROW);
+   }
+   let count = |count: usize| f32::from(u16::try_from(count).unwrap_or(u16::MAX));
+   let list = if spec.note.is_some() {
+      ROW
+   } else if spec.rows.is_empty() {
+      // Pills wrap by their own width: 7px a letter, the dot and the padding.
+      let inner = 2.0f32.mul_add(-PADDING, spec.width);
+      let mut lines = 0_u16;
+      let mut used = f32::INFINITY;
+      for pill in &spec.pills {
+         let width = 7.0f32.mul_add(count(pill.label.chars().count()), 34.0);
+         if used + width > inner {
+            lines = lines.saturating_add(1);
+            used = 0.0;
+         }
+         used += width + PILL_GAP;
+      }
+      f32::from(lines) * (PILL + PILL_GAP)
+   } else {
+      (count(spec.rows.len()) * ROW).min(MAX_LIST)
+   };
+   let more = if spec.more.is_some() { 28.0 } else { 0.0 };
+   (2.0f32.mul_add(PADDING, HEADER + HEADER_GAP) + list + more).min(MAX_HEIGHT)
+}
+
+/// Where a popout of `size` beside `anchor` goes: on its side, on the other
+/// when it does not fit there, and always inside the window.
+fn corner(
+   [left, top, width, height]: [f32; 4],
+   size: (f32, f32),
+   window: Option<(f32, f32)>,
+   place: Side,
+) -> (f32, f32) {
+   let middle = |from: f32, span: f32, own: f32| (span - own).mul_add(0.5, from);
+   let Some(window) = window else {
+      return match place {
+         Side::Right => (left + width + GAP, middle(top, height, size.1).max(GAP)),
+         Side::Below => (middle(left, width, size.0).max(GAP), top + height + GAP),
+      };
+   };
+   let turn = |from: f32, span: f32, own: f32, edge: f32| {
+      let after = from + span + GAP;
+      let before = from - GAP - own;
+      if after + own + GAP > edge && before >= GAP {
+         before
+      } else {
+         after
+      }
+   };
+   let (x, y) = match place {
+      Side::Right => {
+         (
+            turn(left, width, size.0, window.0),
+            middle(top, height, size.1),
+         )
+      },
+      Side::Below => {
+         (
+            middle(left, width, size.0),
+            turn(top, height, size.1, window.1),
+         )
+      },
+   };
+   (
+      x.min(window.0 - size.0 - GAP).max(GAP),
+      y.min(window.1 - size.1 - GAP).max(GAP),
+   )
+}
+
+pub fn token(name: &str, fallback: [f32; 4]) -> [f32; 4] {
+   crate::mana_theme::read_token(name).map_or(fallback, |color| {
+      crate::mana_theme::color_to_hsla(color, None)
+   })
+}
+
+pub struct Colors {
+   pub text:   [f32; 4],
+   pub strong: [f32; 4],
+   pub muted:  [f32; 4],
+   pub icon:   [f32; 4],
+   pub border: [f32; 4],
+   pub hover:  [f32; 4],
+   pub subtle: [f32; 4],
+   pub dot:    [f32; 4],
+}
+
+impl Colors {
+   pub fn now() -> Self {
+      let palette = crate::mana_theme::sunbird_palette();
+      let plain = |color| crate::mana_theme::color_to_hsla(color, None);
+      let text = plain(palette.text);
+      let faint = |alpha| [text[0], text[1], text[2], alpha];
+      Self {
+         text,
+         strong: token("interactive-text-default", text),
+         muted: plain(palette.text_muted),
+         icon: token("interactive-icon-default", plain(palette.icon)),
+         border: token("border-subtle", plain(palette.border)),
+         hover: token("interactive-background-hover", faint(0.08)),
+         subtle: token("background-mod-subtle", faint(0.06)),
+         dot: token("background-mod-strong", faint(0.2)),
+      }
+   }
+}
+
+fn card(spec: &Spec, user: u64) -> Option<RawDiv> {
+   let colors = Colors::now();
+   let surface = crate::mana_theme::sunbird_palette().bg_surface;
+   let mut surface = token(
+      "background-surface-highest",
+      crate::mana_theme::color_to_hsla(surface, None),
+   );
+   // Discord's own may be see-through under a theme, over the chat.
+   surface[3] = 1.0;
+   let mut card = gpui::v_stack(0.0)?;
+   gpui::style_div(&mut card, |s| {
+      s.length(s.at.size[0], zoomed(spec.width));
+      s.length(s.at.max_size[1], zoomed(MAX_HEIGHT));
+      let padding = if spec.menu.is_some() {
+         MENU_PADDING
+      } else {
+         PADDING
+      };
+      s.lengths(&s.at.padding, zoomed(padding));
+      s.lengths(&s.at.corner_radii, zoomed(8.0));
+      s.lengths(&s.at.border_widths, gpui::gpui_px(1.0));
+      s.hsla(s.at.border_color, colors.border);
+      s.hsla(s.at.text_color, colors.text);
+      s.solid_background(surface);
+   });
+   crate::modal::swallow_presses(&mut card);
+   crate::modal::listen_mouse_down(&mut card, std::ptr::dangling_mut::<u8>(), &OUTSIDE_VTBL);
+   if let Some(moves) = MOVES.get() {
+      crate::modal::listen_mouse_move(&mut card, moves, &CARD_MOVE_VTBL);
+   }
+   if let Some(row) = &spec.menu {
+      return Some(gpui::push_div(card, menu_row(row, &colors)?));
+   }
+   card = gpui::push_div(card, header(spec, user, &colors)?);
+   if let Some(note) = spec.note.as_deref() {
+      card = gpui::push_div(card, centred(note, 13.0, 8.0, colors.muted)?);
+   } else if !spec.rows.is_empty() {
+      let mut list = gpui::v_stack(0.0)?;
+      for (index, row) in spec.rows.iter().enumerate() {
+         if let Some(line) = member(index, row, &colors) {
+            list = gpui::push_div(list, line);
+         }
+      }
+      let id = format!("sunbird-popout-{}", spec.id);
+      card = gpui::push_div(card, crate::modal::scrollable(list, &id, at_zoom(MAX_LIST)));
+   } else if !spec.pills.is_empty() {
+      let mut list = gpui::h_wrap(PILL_GAP)?;
+      gpui::style_div(&mut list, |s| {
+         s.length(s.at.size[0], gpui::W_FULL);
+         s.length(s.at.min_size[0], gpui::gpui_px(0.0));
+      });
+      for (index, pill) in spec.pills.iter().enumerate() {
+         if let Some(mut pill) = role_pill(index, pill, &colors) {
+            gpui::push_any(&mut list, &mut pill);
+         }
+      }
+      let id = format!("sunbird-popout-{}", spec.id);
+      let inner = 2.0f32.mul_add(-PADDING, MAX_HEIGHT - HEADER - HEADER_GAP);
+      card = gpui::push_div(card, crate::modal::scrollable(list, &id, at_zoom(inner)));
+   }
+   if let Some(more) = spec.more.as_deref() {
+      card = gpui::push_div(card, centred(more, 12.0, 6.0, colors.muted)?);
+   }
+   Some(card)
+}
+
+/// A right-click menu's row, drawn like Discord's own.
+fn menu_row(row: &CopyRow, colors: &Colors) -> Option<RawDiv> {
+   let mut line = gpui::h_row(8.0, false)?;
+   gpui::style_div(&mut line, |s| {
+      s.length(s.at.size[0], gpui::W_FULL);
+      s.length(s.at.size[1], zoomed(MENU_ROW));
+      s.lengths(&[s.at.padding[1], s.at.padding[3]], zoomed(8.0));
+      s.lengths(&s.at.corner_radii, zoomed(4.0));
+   });
+   gpui::pointing(&mut line);
+   #[cfg(all(windows, x86_desktop))]
+   gpui::hover_background(&mut line, "sunbird-popout-menu-row", colors.hover);
+   crate::modal::listen_mouse_down(&mut line, std::ptr::dangling_mut::<u8>(), &COPY_VTBL);
+   line = gpui::push_div(line, text(row.label, 14.0, MEDIUM, colors.strong, true)?);
+   if let Some(mut icon) = crate::icons::path(&crate::profile::icon_spec("Id"))
+      .and_then(|path| gpui::svg_any(path, zoomed(18.0), colors.icon))
+   {
+      gpui::push_any(&mut line, &mut icon);
+   }
+   Some(line)
+}
+
+/// The dot and name with the count at the far end, or the title with its
+/// buttons there.
+fn header(spec: &Spec, user: u64, colors: &Colors) -> Option<RawDiv> {
+   let title = &spec.title;
+   let mut row = gpui::h_row(6.0, false)?;
+   gpui::style_div(&mut row, |s| {
+      s.length(s.at.size[0], gpui::W_FULL);
+      s.length(s.at.margin[2], zoomed(HEADER_GAP));
+      s.float(s.at.flex_shrink, 0.0);
+   });
+   // With buttons it is a heading, not a role's name.
+   if title.buttons.is_empty() {
+      row = gpui::push_div(row, dot(title.dot, 12.0, colors.dot)?);
+   }
+   row = gpui::push_div(row, text(&title.text, 16.0, SEMIBOLD, colors.strong, true)?);
+   if let Some(count) = title.count.as_deref() {
+      row = gpui::push_div(row, text(count, 12.0, MEDIUM, colors.muted, false)?);
+   }
+   if !title.buttons.is_empty() {
+      let mut buttons = gpui::h_row(8.0, false)?;
+      gpui::style_div(&mut buttons, |s| s.float(s.at.flex_shrink, 0.0));
+      for (index, button) in title.buttons.iter().enumerate() {
+         if let Some(mut button) = header_button(index, button, user, colors) {
+            gpui::push_any(&mut buttons, &mut button);
+         }
+      }
+      row = gpui::push_div(row, buttons);
+   }
+   Some(row)
+}
+
+fn header_button(
+   index: usize,
+   button: &HeaderButton,
+   user: u64,
+   colors: &Colors,
+) -> Option<RawAnyElement> {
+   let path = crate::icons::path(&crate::profile::icon_spec(&button.icon))?;
+   let mut cell = gpui::h_row(0.0, false)?;
+   gpui::style_div(&mut cell, |s| {
+      s.lengths(&s.at.size, zoomed(BUTTON));
+      s.float(s.at.flex_shrink, 0.0);
+   });
+   let mut icon = gpui::svg_any(path, zoomed(BUTTON), colors.icon)?;
+   gpui::push_any(&mut cell, &mut icon);
+   gpui::pointing(&mut cell);
+   let slot = std::ptr::without_provenance_mut::<u8>(index + 1);
+   crate::modal::listen_mouse_down(&mut cell, slot, &BUTTON_VTBL);
+   with_tip(
+      cell,
+      &format!("sunbird-popout-button-{user}-{index}"),
+      button.tooltip.as_deref(),
+   )
+}
+
+pub fn with_tip(cell: RawDiv, id: &str, tip: Option<&str>) -> Option<RawAnyElement> {
+   match tip {
+      Some(tip) if crate::hover_bar::has_tooltips() => {
+         crate::hover_bar::with_tooltip(cell, id, tip)
+      },
+      _ => gpui::div_any(cell),
+   }
+}
+
+/// One line of `text`, cut at its box's edge. `grows` takes the room left in
+/// the row.
+pub fn text(content: &str, px: f32, weight: f32, color: [f32; 4], grows: bool) -> Option<RawDiv> {
+   let shown = content
+      .chars()
+      .map(|letter| if letter.is_control() { ' ' } else { letter })
+      .take(MAX_TEXT)
+      .collect::<String>();
+   let mut line = gpui::raw_div()?;
+   gpui::style_div(&mut line, |s| {
+      s.length(s.at.font_size, zoomed(px));
+      s.length(s.at.line_height, zoomed(px + 4.0));
+      s.hsla(s.at.text_color, color);
+      if let Some(field) = s.at.font_weight {
+         s.float(field, weight);
+      }
+      s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
+      if grows {
+         // The rest of the row does not shrink, so this takes what is left.
+         s.length(s.at.size[0], gpui::W_FULL);
+         s.length(s.at.min_size[0], gpui::gpui_px(0.0));
+         s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+      } else {
+         s.float(s.at.flex_shrink, 0.0);
+      }
+   });
+   let mut any = gpui::str_to_any(&shown)?;
+   gpui::push_any(&mut line, &mut any).then_some(line)
+}
+
+pub fn dot(rgb: Option<u32>, px: f32, none: [f32; 4]) -> Option<RawDiv> {
+   let mut dot = gpui::raw_div()?;
+   gpui::style_div(&mut dot, |s| {
+      s.lengths(&s.at.size, zoomed(px));
+      s.lengths(&s.at.corner_radii, zoomed(px / 2.0));
+      s.float(s.at.flex_shrink, 0.0);
+      s.solid_background(rgb.map_or(none, |rgb| {
+         gpui::argb_to_hsla(0xFF00_0000 | (rgb & 0x00FF_FFFF))
+      }));
+   });
+   Some(dot)
+}
+
+pub fn centred(content: &str, px: f32, pad: f32, color: [f32; 4]) -> Option<RawDiv> {
+   const CENTER: u8 = 4;
+   let mut row = gpui::v_stack(0.0)?;
+   gpui::style_div(&mut row, |s| {
+      s.length(s.at.size[0], gpui::W_FULL);
+      s.lengths(&s.at.padding, zoomed(pad));
+      s.set(s.at.align_items, CENTER);
+      s.float(s.at.flex_shrink, 0.0);
+   });
+   Some(gpui::push_div(row, text(content, px, 400.0, color, false)?))
+}
+
+/// A member's avatar and name, which opens their profile.
+fn member(index: usize, row: &Row, colors: &Colors) -> Option<RawDiv> {
+   let user = row.user.parse::<usize>().ok().filter(|user| *user != 0)?;
+   let mut line = gpui::h_row(8.0, false)?;
+   gpui::style_div(&mut line, |s| {
+      s.length(s.at.size[0], gpui::W_FULL);
+      s.lengths(&[s.at.padding[0], s.at.padding[2]], zoomed(4.0));
+      s.lengths(&[s.at.padding[1], s.at.padding[3]], zoomed(6.0));
+      s.lengths(&s.at.corner_radii, zoomed(4.0));
+      s.float(s.at.flex_shrink, 0.0);
+   });
+   gpui::pointing(&mut line);
+   #[cfg(all(windows, x86_desktop))]
+   gpui::hover_background(
+      &mut line,
+      &format!("sunbird-popout-row-{index}"),
+      colors.hover,
+   );
+   #[cfg(not(all(windows, x86_desktop)))]
+   let _ = (index, colors.hover);
+   crate::modal::listen_mouse_down(
+      &mut line,
+      std::ptr::without_provenance_mut::<u8>(user),
+      &MEMBER_VTBL,
+   );
+   if let Some(mut avatar) = gpui::image_sized(&row.image, zoomed(24.0), zoomed(24.0), zoomed(12.0))
+   {
+      gpui::push_any(&mut line, &mut avatar);
+   }
+   Some(gpui::push_div(
+      line,
+      text(&row.label, 14.0, 400.0, colors.text, true)?,
+   ))
+}
+
+/// A pill drawn like a role's on a profile.
+fn role_pill(index: usize, pill: &Pill, colors: &Colors) -> Option<RawAnyElement> {
+   let mut cell = gpui::h_row(4.0, false)?;
+   gpui::style_div(&mut cell, |s| {
+      s.length(s.at.size[1], zoomed(PILL));
+      s.lengths(&[s.at.padding[1], s.at.padding[3]], zoomed(8.0));
+      s.lengths(&s.at.corner_radii, zoomed(8.0));
+      s.lengths(&s.at.border_widths, gpui::gpui_px(1.0));
+      s.hsla(s.at.border_color, colors.border);
+      s.solid_background(colors.subtle);
+      s.float(s.at.flex_shrink, 0.0);
+   });
+   cell = gpui::push_div(cell, dot(pill.color, 12.0, colors.dot)?);
+   cell = gpui::push_div(cell, text(&pill.label, 12.0, MEDIUM, colors.text, false)?);
+   with_tip(
+      cell,
+      &format!("sunbird-popout-pill-{index}"),
+      pill.tooltip.as_deref(),
+   )
+}
+
+/// Closes the popout on a press outside its card. The press still reaches what
+/// it landed on.
+///
+/// # Safety
+/// Called by GPUI with the Rust ABI of a mouse-down listener.
+unsafe fn outside_press(
+   _data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != crate::modal::PHASE_CAPTURE || crate::modal::hovered(hitbox, window) {
+         return;
+      }
+      let closed = OPEN
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .take()
+         .map(|open| open.anchor.at);
+      if closed.is_some() {
+         crate::modal::refresh_overlays();
+      }
+      // Only a press on what opened it is the one that should not reopen it.
+      let closed = closed.filter(|at| {
+         crate::double_click::press_position(event.cast()).is_some_and(|press| inside(*at, press))
+      });
+      *CLOSED.lock().unwrap_or_else(PoisonError::into_inner) = closed;
+   });
+}
+
+/// Remembers where the card is.
+///
+/// # Safety
+/// Called by GPUI with the Rust ABI of a mouse-move listener.
+unsafe fn card_move(
+   _data: *const u8,
+   _event: *const u8,
+   _phase: u8,
+   hitbox: *const c_void,
+   _window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      // SAFETY: this listener's live hitbox.
+      if let Some(at) = unsafe { bounds(hitbox) } {
+         *CARD.lock().unwrap_or_else(PoisonError::into_inner) = Some(at);
+      }
+   });
+}
+
+fn inside([left, top, width, height]: [f32; 4], (x, y): (f32, f32)) -> bool {
+   x >= left && y >= top && x < left + width && y < top + height
+}
+
+/// Tells the profile popout that a press on something drawn over it is on what
+/// opened the card, which is in the profile.
+///
+/// # Safety
+/// Called by GPUI with the Rust ABI of a mouse-down listener.
+unsafe fn shield_press(
+   _data: *const u8,
+   event: *mut c_void,
+   phase: u8,
+   _hitbox: *const c_void,
+   _window: *mut c_void,
+   _app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != crate::modal::PHASE_CAPTURE {
+         return;
+      }
+      let Some(at) = crate::double_click::press_position(event) else {
+         return;
+      };
+      let on_card = OPEN
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .as_ref()
+         .is_some_and(|open| open.over_profile)
+         && CARD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|card| inside(card, at));
+      if !on_card && !crate::modal::over_profile() {
+         return;
+      }
+      let Some(anchor) = *ANCHOR.lock().unwrap_or_else(PoisonError::into_inner) else {
+         return;
+      };
+      let [left, top, width, height] = anchor.at;
+      *MOVED.lock().unwrap_or_else(PoisonError::into_inner) = Some(at);
+      // SAFETY: the live event, not null, whose position comes first.
+      unsafe {
+         event
+            .cast::<[f32; 2]>()
+            .write_unaligned([width.mul_add(0.5, left), height.mul_add(0.5, top)]);
+      }
+   });
+}
+
+/// Puts back the press [`shield_press`] moved.
+///
+/// # Safety
+/// Called by GPUI with the Rust ABI of a mouse-down listener.
+unsafe fn unshield_press(
+   _data: *const u8,
+   event: *mut c_void,
+   _phase: u8,
+   _hitbox: *const c_void,
+   _window: *mut c_void,
+   _app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      let was = MOVED.lock().unwrap_or_else(PoisonError::into_inner).take();
+      if let Some(was) = was
+         && !event.is_null()
+      {
+         // SAFETY: as in `shield_press`.
+         unsafe { event.cast::<[f32; 2]>().write_unaligned(was.into()) };
+      }
+   });
+}
+
+/// Copies what the open menu's row holds.
+///
+/// # Safety
+/// Called by GPUI with the Rust ABI of a mouse-down listener.
+unsafe fn copy_press(
+   _data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != crate::modal::PHASE_BUBBLE
+         || !crate::modal::hovered(hitbox, window)
+         || !crate::double_click::primary_press(event.cast())
+      {
+         return;
+      }
+      // SAFETY: GPUI hands mouse listeners the live `&mut App`.
+      unsafe { crate::modal::stop_propagation(app) };
+      let row = OPEN
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .as_ref()
+         .and_then(|open| open.spec.menu.clone());
+      close();
+      if let Some(row) = row
+         && let Err(err) = phoenix_ui_desktop::copy(&row.value)
+      {
+         log::warn!("popout: copy: {err}");
+      }
+   });
+}
+
+/// Opens the pressed member's profile. `data` is their ID.
+///
+/// # Safety
+/// Called by GPUI with the Rust ABI of a mouse-down listener.
+unsafe fn member_press(
+   data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != crate::modal::PHASE_BUBBLE
+         || !crate::modal::hovered(hitbox, window)
+         || !crate::double_click::primary_press(event.cast())
+      {
+         return;
+      }
+      // SAFETY: GPUI hands mouse listeners the live `&mut App`.
+      unsafe { crate::modal::stop_propagation(app) };
+      close();
+      crate::open_profile(data.addr() as u64);
+   });
+}
+
+/// Tells the plugins a header button was pressed. `data` is its place plus
+/// one.
+///
+/// # Safety
+/// Called by GPUI with the Rust ABI of a mouse-down listener.
+unsafe fn button_press(
+   data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != crate::modal::PHASE_BUBBLE
+         || !crate::modal::hovered(hitbox, window)
+         || !crate::double_click::primary_press(event.cast())
+      {
+         return;
+      }
+      // SAFETY: GPUI hands mouse listeners the live `&mut App`.
+      unsafe { crate::modal::stop_propagation(app) };
+      let pressed = OPEN
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .as_ref()
+         .and_then(|open| {
+            let button = open.spec.title.buttons.get(data.addr().checked_sub(1)?)?;
+            Some((button.id.clone(), open.anchor.user, button.closes))
+         });
+      if let Some((id, user, closes)) = pressed {
+         if closes {
+            close();
+         }
+         crate::profile::emit_pressed("popout", &id, user);
+      }
+   });
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   const WINDOW: Option<(f32, f32)> = Some((1000.0, 800.0));
+
+   #[test]
+   fn goes_beside_the_press_and_turns_at_the_edge() {
+      let size = (250.0, 200.0);
+      let at = |left, top| corner([left, top, 80.0, 24.0], size, WINDOW, Side::Right);
+      assert_eq!(at(100.0, 400.0), (188.0, 312.0));
+      assert_eq!(at(900.0, 400.0), (642.0, 312.0));
+      // Near the top and the bottom it moves back inside.
+      assert_eq!(at(100.0, 10.0).1, GAP);
+      assert_eq!(at(100.0, 780.0).1, 592.0);
+   }
+
+   #[test]
+   fn goes_under_the_press_and_turns_at_the_bottom() {
+      let size = (500.0, 200.0);
+      let at = |left, top| corner([left, top, 24.0, 24.0], size, WINDOW, Side::Below);
+      assert_eq!(at(400.0, 100.0), (162.0, 132.0));
+      assert_eq!(at(900.0, 700.0), (492.0, 492.0));
+   }
+
+   #[test]
+   fn args_need_an_id_and_a_title() {
+      let spec = parse(r#"{"id":"role-1","open":true,"title":{"text":"Mods"}}"#).unwrap();
+      assert!(spec.open && spec.side == Side::Right);
+      assert_eq!(spec.width, 250.0);
+      assert!(parse(r#"{"id":"","title":{"text":"Mods"}}"#).is_err());
+      assert!(parse(r#"{"id":"role-1"}"#).is_err());
+      assert!(parse("null").is_err());
+      let wide = parse(r#"{"id":"a","width":9000,"title":{"text":""}}"#).unwrap();
+      assert_eq!(wide.width, 600.0);
+   }
+
+   #[test]
+   fn height_follows_the_list_to_its_cap() {
+      let with = |rows: usize| {
+         let row = r#"{"user":"1","image":"","label":"x"}"#;
+         let rows = vec![row; rows].join(",");
+         height(
+            &parse(&format!(
+               r#"{{"id":"a","title":{{"text":""}},"rows":[{rows}]}}"#
+            ))
+            .unwrap(),
+         )
+      };
+      assert_eq!(with(2), 116.0);
+      assert_eq!(with(60), 312.0);
+   }
+}

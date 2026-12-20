@@ -2888,7 +2888,7 @@ pub fn image_any(source: &str, width: f32, height: f32, radius: f32) -> Option<R
 }
 
 /// [`image_any`] taking encoded [`gpui_px`] or [`gpui_rems`] lengths.
-fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option<RawAnyElement> {
+pub fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option<RawAnyElement> {
    let sym = SYMBOLS.get()?;
    let img = IMG.get()?;
    let mut built = RawImg::zeroed();

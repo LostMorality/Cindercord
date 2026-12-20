@@ -232,7 +232,11 @@ fn append(menu: &Menu, out: *mut u8, url: &str) {
       // `push` moves the `menu_size` bytes at `out` and the item into `moved`.
       unsafe {
          (menu.item_new)(item.as_mut_ptr(), id.as_ptr(), id.len(), &raw const label);
-         if let Some(icon) = context_menu::map_icon(row.icon.as_deref()) {
+         if let Some(icon) = row
+            .icon
+            .as_deref()
+            .and_then(|icon| context_menu::map_icon(Some(icon)))
+         {
             let mut spec = Scratch::<ICON_CAP>::zeroed();
             spec.put(0, found.icon_tag);
             spec.put(found.icon, icon);

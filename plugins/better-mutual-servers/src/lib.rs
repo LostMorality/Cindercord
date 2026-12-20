@@ -7,10 +7,6 @@ use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
    discord::get,
    json::Value,
-   surfaces::{
-      Listener,
-      listen,
-   },
    types::Place,
    ui::{
       Action,
@@ -37,14 +33,7 @@ use sunbird::plugin::{
    },
 };
 
-use sunbird_sdk::{
-   ProfileKind,
-   Surface,
-};
-
 const TAG_MENU: u32 = 0;
-const TAG_PROFILE: u32 = 3;
-const BUTTON: &str = "mutual-servers";
 const MONTHS: [&str; 12] = [
    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
@@ -66,8 +55,6 @@ struct Row {
 
 #[derive(Default)]
 struct State {
-   /// The `profile` surface's buttons and pressed hooks, where the host has them.
-   hooks:  Vec<Listener>,
    menu:   Option<Action>,
    names:  HashMap<String, String>,
    user:   u64,
@@ -284,17 +271,6 @@ async fn open_list(user: u64) {
    }
 }
 
-/// Listens for the profile's buttons and their presses. Empty where the host
-/// has no profile surface.
-fn listen_profile() -> Vec<Listener> {
-   let buttons = listen(TAG_PROFILE, Surface::Profile.name(), ProfileKind::Buttons.name(), "null");
-   let pressed = listen(TAG_PROFILE, Surface::Profile.name(), ProfileKind::Pressed.name(), "null");
-   match (buttons, pressed) {
-      (Ok(buttons), Ok(pressed)) => vec![buttons, pressed],
-      _ => Vec::new(),
-   }
-}
-
 async fn load_row(index: usize) {
    let Some((user, guild)) = STATE.with_borrow(|state| {
       let row = state.rows.get(index).filter(|row| !row.loaded)?;
@@ -330,31 +306,17 @@ async fn load_row(index: usize) {
    });
 }
 
-/// Whether the profile in a `profile` surface payload is the signed-in
-/// user's own, where this button means nothing.
-fn is_me(payload: &str) -> bool {
-   let user = (|| sunbird::plugin::json::Value::parse(payload)?.get("user")?.text()?.parse::<u64>().ok())();
-   user.is_some_and(|user| sunbird::plugin::host::current_user() == Some(user))
-}
-
 struct BetterMutualServers;
 
 #[sunbird_sdk::plugin(
-   grants: [discord_read, surfaces],
+   grants: [discord_read],
    platform: "desktop",
-   description: "Adds a Mutual Servers button on profiles (or the menu on people), listing the servers you share with your nickname, roles and join date in each",
-   version: "0.2.1",
+   description: "Adds a Mutual servers row to the menu on people, listing the servers you share with your nickname, roles and join date in each",
+   version: "0.3.0",
    author: "Cindercord",
 )]
 impl Plugin for BetterMutualServers {
    async fn init() -> Result<(), String> {
-      // A Mutual Servers button on profiles, next to the profile's own
-      // mutual servers; without the surface, a row in the menu on people.
-      let hooks = listen_profile();
-      if !hooks.is_empty() {
-         STATE.with_borrow_mut(|state| state.hooks = hooks);
-         return Ok(());
-      }
       let action = add_menu_action(TAG_MENU, MenuTarget::User, &MenuAction {
          row:         Choice {
             label:  "Mutual servers".to_owned(),
@@ -373,26 +335,6 @@ impl Plugin for BetterMutualServers {
    async fn menu_action(tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
       if tag == TAG_MENU {
          open_list(id).await;
-      }
-   }
-
-   fn surface_filter(tag: u32, _area: String, kind: String, payload: String) -> Option<String> {
-      (tag == TAG_PROFILE && kind == ProfileKind::Buttons.name() && !is_me(&payload))
-         .then(|| format!("[{{\"id\":\"{BUTTON}\",\"label\":\"Mutual Servers\"}}]"))
-   }
-
-   async fn surface_event(tag: u32, _area: String, kind: String, payload: String) {
-      if tag != TAG_PROFILE || kind != ProfileKind::Pressed.name() {
-         return;
-      }
-      let Some(payload) = Value::parse(&payload) else { return };
-      let what = payload.get("what").and_then(|what| what.text());
-      let id = payload.get("id").and_then(|id| id.text());
-      if what.as_deref() != Some("button") || id.as_deref() != Some(BUTTON) {
-         return;
-      }
-      if let Some(user) = payload.get("user").and_then(|user| user.text()).and_then(|user| user.parse().ok()) {
-         open_list(user).await;
       }
    }
 

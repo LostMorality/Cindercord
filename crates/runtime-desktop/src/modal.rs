@@ -225,6 +225,8 @@ pub enum ModalSection {
       subtitle: Option<String>,
       size:     DialogSize,
    },
+   /// The Role Details window's lists ([`crate::role_details`]).
+   RoleDetails(Arc<crate::role_details::Details>),
    Code {
       title:     Option<String>,
       text:      String,
@@ -2008,14 +2010,19 @@ pub const PHASE_CAPTURE: u8 = 1;
 /// Rust ABI like [`scrim_press`]: `call(self, window, cx)`.
 unsafe fn dismiss_modal(_data: *const u8, _window: *mut c_void, _app: *mut c_void) {
    // A stale entry lives until the next frame, so this may find none open.
-   let _ = std::panic::catch_unwind(close_active);
+   // An open popout is over the modal, so it goes first.
+   let _ = std::panic::catch_unwind(|| {
+      if !crate::popout::close() {
+         close_active();
+      }
+   });
 }
 
 /// Registers the open modal in mana's dismiss stack for this frame, under
 /// `name`, so Escape closes it before what it is drawn over.
 ///
 /// Runs only from a view's render, where `register` finds the view.
-fn register_dismiss(name: &'static str, window: *mut c_void, app: *mut c_void) {
+pub fn register_dismiss(name: &'static str, window: *mut c_void, app: *mut c_void) {
    let Some(stack) = DISMISS_STACK.get() else {
       return;
    };
@@ -2303,6 +2310,54 @@ pub unsafe fn listen_mouse_down_at(
       }
    }
    true
+}
+
+/// Pushes a zero-sized mouse-move listener into `div`, which also gives it a
+/// hitbox. False when its listeners cannot be reached.
+pub fn listen_mouse_move(
+   div: &mut RawDiv,
+   moves: &phoenix_sigs::locate::scroll::MouseMove,
+   vtbl: &'static RcFnVtbl,
+) -> bool {
+   let Some(interactivity) = interactivity(div) else {
+      return false;
+   };
+   // SAFETY: `listeners` is the offset of a `Vec` inside the div's live
+   // `Interactivity` that `sigs` checked against the struct's size.
+   let listeners = unsafe { interactivity.add(moves.listeners) };
+   if !gpui::holds_listeners(listeners) {
+      return false;
+   }
+   // SAFETY: a live `Vec` whose capacity and buffer were just checked; `push`
+   // is Discord's own push for it, and a zero-sized `vtbl` keeps GPUI from
+   // reading or freeing the data.
+   unsafe {
+      gpui::push_listener(
+         moves.push,
+         listeners.cast::<c_void>(),
+         ptr::dangling_mut::<u8>(),
+         ptr::from_ref(vtbl),
+      );
+   }
+   true
+}
+
+/// Whether Discord's profile popout draws the open modal over itself.
+pub fn over_profile() -> bool {
+   MODAL_OPEN.load(Ordering::Acquire) && IN_PROFILE.load(Ordering::Acquire)
+}
+
+/// Closes what is drawn over Discord's profile popout, on Escape: Discord's
+/// own handler would close the profile first. False when nothing is.
+pub fn escape_over_profile() -> bool {
+   if over_profile() {
+      // A menu open in the modal goes first.
+      if !crate::popout::close() {
+         close_active();
+      }
+      return true;
+   }
+   crate::popout::close_over_profile()
 }
 
 /// `Modal::on_close` invokes `Fn::call(&self, window, cx)` — 3 arguments, no
@@ -3807,6 +3862,12 @@ unsafe extern "C" fn overlay_render_detour(
                push_overlay(sret, panels);
             }
          });
+         let _ = std::panic::catch_unwind(|| {
+            // SAFETY: as above.
+            if let Some(popout) = unsafe { crate::popout::build(window, app) } {
+               push_overlay(sret, popout);
+            }
+         });
       }
       // Banners go here even while Settings is open and draws its own copy over
       // itself: this one lies right under it, and is already there the moment
@@ -3944,8 +4005,9 @@ unsafe extern "C" fn profile_layer_detour(
    out
 }
 
-/// Moves the open modal over the profile popout the render left in `sret`,
-/// wrapping both in one full-window layer, like [`settings_layer_detour`].
+/// Moves the open modal, and the small popout opened from the profile, over the
+/// profile popout the render left in `sret`, wrapping them in one full-window
+/// layer, like [`settings_layer_detour`].
 ///
 /// # Safety
 ///
@@ -3964,6 +4026,9 @@ unsafe fn draw_over_profile(sret: *mut RawAnyElement, cx: *mut c_void, captures:
    let shown = !sret.is_null() && unsafe { sret.cast::<usize>().read_unaligned() } != 0;
    if !shown || cx.is_null() || captures.is_null() {
       drop_modal();
+      if !shown {
+         crate::popout::profile_closed();
+      }
       return;
    }
    // SAFETY: the render read both words itself before drawing.
@@ -4002,18 +4067,23 @@ unsafe fn draw_over_profile(sret: *mut RawAnyElement, cx: *mut c_void, captures:
    PROFILE_AT.store(gpui::now_ms().max(1), Ordering::Release);
    if !modal {
       IN_PROFILE.store(false, Ordering::Release);
-      return;
    }
-   let scrim = gpui::with_app(app, || {
-      let scrim = build_overlay(window, app);
+   let (card, scrim) = gpui::with_app(app, || {
+      // SAFETY: as above.
+      let card = unsafe { crate::popout::build_over_profile(window, app) };
+      let scrim = if modal {
+         build_overlay(window, app)
+      } else {
+         None
+      };
       if scrim.is_some() {
          register_dismiss("sunbird-modal-over-profile", window, app);
       }
-      scrim
+      (card, scrim)
    });
-   let Some(scrim) = scrim else {
+   if card.is_none() && scrim.is_none() {
       return;
-   };
+   }
    let Some(mut over) = gpui::raw_div() else {
       return;
    };
@@ -4022,6 +4092,7 @@ unsafe fn draw_over_profile(sret: *mut RawAnyElement, cx: *mut c_void, captures:
       s.lengths(&s.at.inset, gpui_px(0.0));
       s.lengths(&s.at.size, W_FULL);
    });
+   let after = crate::popout::shield(&mut over);
    // SAFETY: takes the popout's `AnyElement` out of `sret`; a replacement is
    // written back below either way.
    let mut popout = unsafe { ptr::read(sret) };
@@ -4030,11 +4101,22 @@ unsafe fn draw_over_profile(sret: *mut RawAnyElement, cx: *mut c_void, captures:
       unsafe { ptr::write(sret, popout) };
       return;
    }
-   over = gpui::push_div(over, scrim);
+   if let Some(card) = card {
+      over = gpui::push_div(over, card);
+   }
+   let drew_modal = scrim.is_some();
+   if let Some(scrim) = scrim {
+      over = gpui::push_div(over, scrim);
+   }
+   if let Some(after) = after {
+      over = gpui::push_div(over, after);
+   }
    gpui::write_any(over, sret);
-   PROFILE_MISSED.store(0, Ordering::Release);
-   IN_PROFILE.store(true, Ordering::Release);
-   MODAL_RENDERED.store(true, Ordering::Release);
+   if drew_modal {
+      PROFILE_MISSED.store(0, Ordering::Release);
+      IN_PROFILE.store(true, Ordering::Release);
+      MODAL_RENDERED.store(true, Ordering::Release);
+   }
 }
 
 unsafe extern "C" fn settings_layer_detour(
@@ -4698,6 +4780,9 @@ fn build_page_body(
             body = push_section(body, block, frame);
          },
          ModalSection::Footer(_) | ModalSection::Dialog { .. } => {},
+         ModalSection::RoleDetails(details) => {
+            body = gpui::push_div(body, crate::role_details::draw(details)?);
+         },
          ModalSection::Track {
             title,
             readout,
@@ -6573,6 +6658,13 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             };
             (subtitle, size)
          });
+         // Extra large, as wide as 1280px, which no plugin's dialog asks for.
+         let lists = |section: &ModalSection| matches!(section, ModalSection::RoleDetails(_));
+         let size = if spec.sections.iter().any(lists) {
+            4
+         } else {
+            size
+         };
          (spec.title, subtitle, size, body, footer)
       },
       Snapshot::Choice(spec) => {
@@ -6873,7 +6965,12 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       on_mouse_down(&mut card, &CARD_PRESS_VTBL);
    }
 
-   Some(gpui::push_div(scrim, card))
+   let mut scrim = gpui::push_div(scrim, card);
+   // SAFETY: this render's live window and app.
+   if let Some(menu) = unsafe { crate::popout::build_menu(window, app) } {
+      scrim = gpui::push_div(scrim, menu);
+   }
+   Some(scrim)
 }
 
 #[cfg(test)]

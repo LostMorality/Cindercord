@@ -1466,6 +1466,186 @@ fn id_arg(ix: &Index<'_>, head: &[Step]) -> Option<usize> {
    None
 }
 
+/// The menu under a server's name at the top of its channel list, built of
+/// the server menu's items.
+#[cfg(desktop_locators)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct ServerHeader {
+   /// `fn(out: &mut Vec<Item>, _, guild_id, ..)`.
+   pub build: usize,
+   /// `fn(handler, id: &Text, ..)`, run when a row is clicked.
+   pub click: usize,
+   /// Where an item keeps its `Option<MenuIcon>`, two bytes.
+   pub icon:  usize,
+}
+
+/// [`ServerHeader`], climbed to from the one step that turns a row into an
+/// item and gives it an icon: everything above it has a single caller, up to
+/// the closure the menu is opened with.
+#[cfg(desktop_locators)]
+pub fn server_header(ix: &Index<'_>, items: &ItemMenu) -> Found<ServerHeader> {
+   const CLIMB: usize = 8;
+   let (convert, icon) = {
+      let found = ix
+         .func(items.new)?
+         .callers()
+         .iter()
+         .filter_map(|func| Some((func.start, item_icon(ix, func, items)?)))
+         .collect::<Vec<_>>();
+      only(found, "the server header menu's row step")?
+   };
+   let mut found = Vec::new();
+   for first in ix.func(convert)?.callers().iter() {
+      let mut chain = vec![first.start];
+      while chain.len() < CLIMB {
+         let callers = ix.func(chain[chain.len() - 1])?.callers();
+         let Ok(caller) = callers.one("a server header menu step") else {
+            break;
+         };
+         chain.push(caller.start);
+      }
+      // The closure's shim, the closure, then the step that fills the list. A
+      // submenu's step looks its rows up itself, the header's is handed them.
+      if let [.., build, _, shim] = chain[..]
+         && ix.func(shim)?.callers().iter().next().is_none()
+         && ix.func(build)?.calls().len() == 1
+      {
+         found.push(build);
+      }
+   }
+   let build = only(found, "the server header menu")?;
+   Abi::sret(&[Ptr, Scalar, Ptr]).check(ix, "server header menu", build)?;
+   let clicks = ix
+      .text(b"server menu row has no workspace")
+      .into_iter()
+      .flat_map(|hit| ix.loads_of(hit..hit + 1))
+      .filter_map(|(site, _)| ix.function(site))
+      .map(|func| func.start)
+      .collect::<std::collections::BTreeSet<_>>();
+   let click = only(
+      clicks.into_iter().collect(),
+      "the server header menu's click handler",
+   )?;
+   Ok(ServerHeader { build, click, icon })
+}
+
+/// Where `func` writes the two-byte icon a call just gave it into an item
+/// [`ItemMenu::new`] made.
+#[cfg(desktop_locators)]
+fn item_icon(ix: &Index<'_>, func: &Func<'_>, items: &ItemMenu) -> Option<usize> {
+   let out = ix.isa.ret();
+   let mut made = false;
+   let mut given = false;
+   for step in func.flat_steps() {
+      match step.op {
+         Op::Call(target) => {
+            given = made;
+            made |= target == items.new;
+         },
+         Op::Store {
+            value: Value::Reg(value),
+            offset,
+            size: 2,
+            ..
+         } if given && value == out => {
+            let at = usize::try_from(offset).ok()?;
+            if (0x100..items.size).contains(&at) {
+               return Some(at);
+            }
+         },
+         _ => {
+            if step.writes & (1 << out) != 0 {
+               given = false;
+            }
+         },
+      }
+   }
+   None
+}
+
+/// The labels of the channel menu's mute row, which has no id to find it by.
+#[cfg(desktop_locators)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct MuteLabels {
+   /// `fn(out: &mut [Message; 2]) -> out`, the "Mute Channel" and "Unmute
+   /// Channel" lines in the user's language.
+   pub messages: usize,
+   /// The tag byte of a `Message` holding a plain `&'static str` at `+8`.
+   pub plain:    u8,
+}
+
+/// Finds [`MuteLabels`] by the two intl keys one small function looks up.
+#[cfg(desktop_locators)]
+pub fn mute_labels(ix: &Index<'_>) -> Found<MuteLabels> {
+   const MUTE: &[u8] = b"MUTE_CHANNEL_GENERIC";
+   const UNMUTE: &[u8] = b"UNMUTE_CHANNEL_GENERIC";
+   /// The function only sets up two lookups and copies their results out.
+   const MAX_MESSAGES: usize = 0x180;
+   if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+      return Err("the mute row's labels have an x86-64 locator only".to_owned());
+   }
+   let loads = |func: &Func<'_>, key: &[u8]| {
+      func.steps().iter().any(|step| {
+         matches!(step.op, Op::Addr { target, .. } if ix.image.read(target, key.len()) == Some(key))
+      })
+   };
+   let mut found = ix
+      .text(UNMUTE)
+      .into_iter()
+      .flat_map(|at| ix.loads_of(at..at + 1))
+      .filter_map(|(site, _)| ix.function(site))
+      .filter(|func| func.size() <= MAX_MESSAGES && loads(func, MUTE))
+      .filter_map(|func| {
+         match func.calls()[..] {
+            [first, second] if first == second => Some((func.start, first)),
+            _ => None,
+         }
+      })
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   let (messages, lookup) = only(found, "the channel menu's mute labels")?;
+   Ok(MuteLabels {
+      messages,
+      plain: super::gif_search_label::plain_tag(ix, lookup)?,
+   })
+}
+
+/// The tag a separator between [`ItemMenu`] items starts with: `build`
+/// pushes items that are only a tag.
+#[cfg(desktop_locators)]
+pub fn item_separator(ix: &Index<'_>, build: usize, items: &ItemMenu) -> Found<u64> {
+   const NEAR: usize = 4;
+   let push = match items.push {
+      VecPush::Function { push, .. } => push,
+      VecPush::Inline { grow, .. } => grow,
+   };
+   let flat = ix.func(build)?.flat_steps();
+   let mut tags = flat
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         let Op::Store {
+            value: Value::Imm(tag),
+            offset: 0,
+            size: 8,
+            ..
+         } = step.op
+         else {
+            return None;
+         };
+         let near = &flat[at + 1..flat.len().min(at + 1 + NEAR)];
+         near
+            .iter()
+            .any(|step| step.op == Op::Call(push))
+            .then_some(tag)
+      })
+      .collect::<Vec<_>>();
+   tags.sort_unstable();
+   tags.dedup();
+   only(tags, "the server menu's separator tag")
+}
+
 /// The click handler the menu asks for each row's action, from the vtables
 /// the builder's caller hands the menu: its `call` clears or tags the first
 /// word of its return slot and stores a vtable two words on.
@@ -2175,6 +2355,11 @@ mod tests {
       let extras = super::message_extras(&ix, menu.build_fn).unwrap();
       println!("message extras {extras:x?}");
       let targets = super::target_menus(&ix, menu.layout.size).unwrap();
+      let guild = targets.guild.unwrap();
+      let items = guild.items.unwrap();
+      let separator = super::item_separator(&ix, guild.build, &items).unwrap();
+      let header = super::server_header(&ix, &items).unwrap();
+      println!("server header {header:x?}, separator {separator}");
       let location = super::user_location(&ix, targets.user.unwrap().build).unwrap();
       println!("user location {location:x?}");
       assert_ne!(extras.link, extras.media);

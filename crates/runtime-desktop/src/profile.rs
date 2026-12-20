@@ -10,14 +10,18 @@
 //! A button with `place: "banner"` draws as a small pill over the banner's
 //! corner instead, and one with `place: "actions"` as a square icon button in
 //! the profile's action row, after Discord's More button. Both also draw on
-//! the signed-in user's own profile, which gets no row of buttons.
+//! the signed-in user's own profile, which gets no row of buttons. One with
+//! `place: "roles"` is a small icon button after the role pills, see
+//! [`crate::role_rows`], and the `popout` operation opens
+//! [`crate::popout`] beside it or beside the role last pressed.
 //! A button press fires `pressed` with `what: "button"` and `mouse: "left"` or
-//! `"right"`; a tab's button opens the tab's lines in a page. Plugins answer on a worker thread and what they
-//! return is kept per user, so the profile never waits on them.
+//! `"right"`; a tab's button opens the tab's lines in a page. Plugins answer on
+//! a worker thread and what they return is kept per user, so the profile never
+//! waits on them.
 //!
 //! Not hooked on this build, so refused as unhooked: the `open` operation,
 //! `overflow-rows`, `badge-tooltip`, and the profile's own avatar, banner,
-//! badge and role presses.
+//! and badge presses.
 
 use std::{
    cell::Cell,
@@ -173,6 +177,7 @@ static PRESSES: LazyLock<Mutex<Presses>> = LazyLock::new(|| Mutex::new(Presses::
 
 static PRESS_VTBL: RcFnVtbl = RcFnVtbl::for_u64(press_callback as *const c_void);
 static CHIP_VTBL: RcFnVtbl = RcFnVtbl::zst(chip_press as *const c_void);
+static ROLE_CHIP_VTBL: RcFnVtbl = RcFnVtbl::zst(role_chip_press as *const c_void);
 /// `parent.child(more)` in the action row, and Discord's push onto that
 /// parent.
 static CHILD: OnceLock<ChildFn> = OnceLock::new();
@@ -212,6 +217,8 @@ struct Additions {
    pills:   Vec<Chip>,
    /// Squares in the action row after Discord's More button.
    actions: Vec<Chip>,
+   /// Small squares after the role pills.
+   roles:   Vec<Chip>,
 }
 
 impl Additions {
@@ -219,6 +226,7 @@ impl Additions {
    /// drawn apart from it, by [`name_icons`].
    const fn is_empty(&self) -> bool {
       self.rows.is_empty() && self.buttons.is_empty() && self.pills.is_empty() && self.actions.is_empty()
+         && self.roles.is_empty()
    }
 
    /// Whether both draw the same. Buttons compare by label alone, since each
@@ -241,6 +249,7 @@ impl Additions {
             .all(|(a, b)| a.label == b.label && a.tab == b.tab)
          && Chip::same_list(&self.pills, &other.pills)
          && Chip::same_list(&self.actions, &other.actions)
+         && Chip::same_list(&self.roles, &other.roles)
    }
 }
 
@@ -390,6 +399,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       install_banner(image, ix);
    }
    crate::hover_bar::install_tooltips(ix);
+   crate::popout::install(ix);
+   crate::role_rows::install(image, ix);
 }
 
 /// Hooks the body's banner build, so pills sit on the banner itself in
@@ -476,6 +487,8 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
          parse_user_args(call.args)?;
          Err(unhooked(Surface::Profile, call.op))
       },
+      "popout" => crate::popout::call(call.args),
+      "details" => crate::role_details::call(call.args),
       _ => Err(SurfaceError::Invalid),
    }
 }
@@ -558,7 +571,7 @@ fn follow_place() {
    }
 }
 
-fn shown() -> Option<u64> {
+pub fn shown() -> Option<u64> {
    let user = SHOWN.load(Ordering::Acquire);
    (user != 0).then_some(user)
 }
@@ -631,7 +644,7 @@ struct Tab {
 struct ButtonAnswer {
    id:     String,
    label:  String,
-   /// `"row"` (the default), `"banner"` or `"actions"`.
+   /// `"row"` (the default), `"banner"`, `"actions"` or `"roles"`.
    #[serde(default)]
    place:  Option<String>,
    /// SVG source, a URL or a Mana icon name, drawn before the label.
@@ -717,7 +730,7 @@ fn plain(markup: &str) -> String {
 }
 
 /// What `icon` names: SVG source, a URL, or a Mana icon.
-fn icon_spec(icon: &str) -> IconSpec {
+pub fn icon_spec(icon: &str) -> IconSpec {
    let icon = icon.trim();
    if icon.starts_with("<svg") || icon.starts_with("<?xml") {
       IconSpec::Svg(icon.to_owned())
@@ -887,7 +900,7 @@ fn gather(user: u64) -> Additions {
          user,
       });
       match place {
-         "banner" | "actions" => {
+         "banner" | "actions" | "roles" => {
             let chip = Chip {
                label: label.chars().take(MAX_LABEL).collect(),
                icon,
@@ -907,6 +920,8 @@ fn gather(user: u64) -> Additions {
             };
             if place == "banner" {
                additions.pills.push(chip);
+            } else if place == "roles" {
+               additions.roles.push(chip);
             } else {
                additions.actions.push(chip);
             }
@@ -1658,6 +1673,107 @@ unsafe fn chip_press(
          std::thread::spawn(move || surfaces::emit(Surface::Profile, PRESSED, &payload));
       }
    });
+}
+
+/// Whether any plugin hears presses on profiles.
+pub fn takes_presses() -> bool {
+   surfaces::any(Surface::Profile, PRESSED)
+}
+
+/// Whether any plugin adds buttons to profiles.
+pub fn has_buttons() -> bool {
+   surfaces::any(Surface::Profile, BUTTONS)
+}
+
+/// The user whose profile is rendering on this thread, 0 outside a render.
+pub fn rendering() -> u64 {
+   RENDERING.with(Cell::get)
+}
+
+/// Tells the plugins `what` named `id` was pressed on `user`'s profile, off
+/// the render thread.
+pub fn emit_pressed(what: &str, id: &str, user: u64) {
+   let payload = pressed_payload(what, id, user);
+   std::thread::spawn(move || surfaces::emit(Surface::Profile, PRESSED, &payload));
+}
+
+/// The plugins' `place: "roles"` buttons for `user`, or for the profile on
+/// screen when 0.
+pub fn role_buttons(user: u64) -> Option<gpui::RawDiv> {
+   let user = if user == 0 { shown()? } else { user };
+   let chips = cached(user)?.roles;
+   if chips.is_empty() {
+      return None;
+   }
+   let mut row = gpui::h_row(4.0, false)?;
+   for (index, chip) in chips.iter().enumerate() {
+      let id = format!("sunbird-role-button-{user}-{index}");
+      if let Some(mut any) = role_button(&id, chip).and_then(|cell| chip_element(cell, &id, chip)) {
+         gpui::push_any(&mut row, &mut any);
+      }
+   }
+   Some(row)
+}
+
+/// A 24px bordered square with the chip's icon, the height of a role pill,
+/// which Discord does not zoom.
+fn role_button(id: &str, chip: &Chip) -> Option<gpui::RawDiv> {
+   const SIZE: f32 = 24.0;
+   const ICON: f32 = 16.0;
+   let palette = crate::mana_theme::sunbird_palette();
+   let color = |name: &str, fallback| {
+      crate::mana_theme::color_to_hsla(
+         crate::mana_theme::read_token(name).unwrap_or(fallback),
+         None,
+      )
+   };
+   let icon_color = color("interactive-icon-default", palette.icon);
+   let [h, s_, l, _] = crate::mana_theme::color_to_hsla(palette.text, None);
+   let mut cell = gpui::h_row(0.0, false)?;
+   gpui::style_div(&mut cell, |s| {
+      s.lengths(&s.at.size, gpui::gpui_px(SIZE));
+      s.lengths(&s.at.padding, gpui::gpui_px(3.0));
+      s.lengths(&s.at.corner_radii, gpui::gpui_px(8.0));
+      s.lengths(&s.at.border_widths, gpui::gpui_px(1.0));
+      s.hsla(s.at.border_color, color("border-subtle", palette.border));
+   });
+   let mut icon = gpui::svg_any(chip.icon?, gpui::gpui_px(ICON), icon_color)?;
+   gpui::push_any(&mut cell, &mut icon);
+   gpui::pointing(&mut cell);
+   #[cfg(all(windows, x86_desktop))]
+   gpui::hover_background(&mut cell, id, [h, s_, l, 0.08]);
+   #[cfg(not(all(windows, x86_desktop)))]
+   let _ = (id, h, s_, l);
+   let action = usize::try_from(chip.action)
+      .ok()
+      .filter(|action| *action != 0)?;
+   crate::modal::listen_mouse_down(
+      &mut cell,
+      std::ptr::without_provenance_mut(action),
+      &ROLE_CHIP_VTBL,
+   );
+   Some(cell)
+}
+
+/// [`chip_press`] for a button after the role pills, which a popout may open
+/// beside.
+unsafe fn role_chip_press(
+   data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   if phase != crate::modal::PHASE_BUBBLE || !crate::modal::hovered(hitbox, window) {
+      return;
+   }
+   // SAFETY: GPUI's live hitbox, and the arguments it called this with.
+   unsafe {
+      if crate::popout::pressed_at(hitbox, shown().unwrap_or(0)) {
+         chip_press(data, event, phase, hitbox, window, app);
+      }
+   }
 }
 
 /// The plugins' `buttons`, wrapping onto more lines at the panel's edge.

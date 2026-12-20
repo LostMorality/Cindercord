@@ -156,6 +156,8 @@ use phoenix_themes::{
    },
 };
 
+pub use layout::at_zoom;
+
 use crate::{
    gpui_font::Handed,
    mana_theme::color_to_hsla,

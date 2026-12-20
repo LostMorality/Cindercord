@@ -44,7 +44,7 @@ use serde::Deserialize;
 use crate::surfaces::unhooked;
 
 /// Every target name a plugin can listen on, hooked in this build or not.
-pub const TARGETS: [&str; 16] = [
+pub const TARGETS: [&str; 17] = [
    "message",
    "image",
    "link",
@@ -60,6 +60,7 @@ pub const TARGETS: [&str; 16] = [
    "gdm",
    "category",
    "guild",
+   "guild-header",
    "search-result",
 ];
 
@@ -85,6 +86,8 @@ const PRESSES_MAX: usize = 512;
 /// The longest native row id [`Row::after`] names; Discord's ids are short
 /// and inline.
 const AFTER_MAX: usize = 32;
+/// Ids [`Row::group`] keeps.
+const GROUP_MAX: usize = 8;
 /// Press tokens start here, past the ones [`crate::context_menu`] hands out.
 const TOKEN_BASE: u64 = 1 << 60;
 
@@ -96,8 +99,7 @@ pub struct Row {
    #[serde(default)]
    pub danger:   bool,
    /// A Mana icon name (`ReactionPlus`) or mobile drawable
-   /// (`ic_mana_reaction_plus`). Without one the row shows the plugin
-   /// puzzle piece, like plugin action rows.
+   /// (`ic_mana_reaction_plus`). Without one the row draws no icon.
    #[serde(default)]
    pub icon:     Option<String>,
    #[serde(default)]
@@ -107,6 +109,14 @@ pub struct Row {
    /// without that row gets it at the end.
    #[serde(default)]
    pub after:    Option<String>,
+   /// Ids Discord gives its own rows, to place this row last in the group
+   /// between separators that holds the first one the menu has. `after` wins.
+   #[serde(default)]
+   pub group:    Vec<String>,
+   /// Without one of `group`, gives the row a group of its own above the
+   /// menu's last one.
+   #[serde(default)]
+   pub alone:    bool,
 }
 
 /// A row in a [`Row`]'s submenu.
@@ -141,6 +151,10 @@ pub struct Shown {
    pub children: Vec<ShownChild>,
    /// [`Row::after`].
    pub after:    Option<String>,
+   /// [`Row::group`].
+   pub group:    Vec<String>,
+   /// [`Row::alone`].
+   pub alone:    bool,
 }
 
 /// A [`Shown`] row's submenu row.
@@ -174,6 +188,8 @@ pub struct Hooked {
    pub user_location: bool,
    pub channel:       bool,
    pub guild:         bool,
+   /// The menu under a server's name.
+   pub guild_header:  bool,
    /// The menu a message search result opens.
    pub search_result: bool,
 }
@@ -202,6 +218,7 @@ pub fn supported(target: &str) -> bool {
       },
       "channel" | "thread" | "dm" | "gdm" | "category" => hooked.channel,
       "guild" => hooked.guild,
+      "guild-header" => hooked.guild_header,
       "search-result" => hooked.search_result,
       _ => false,
    }
@@ -408,6 +425,9 @@ fn parse_rows(json: &str) -> Option<Vec<Row>> {
          .after
          .take()
          .filter(|id| !id.is_empty() && id.len() <= AFTER_MAX);
+      row.group
+         .retain(|id| !id.is_empty() && id.len() <= AFTER_MAX);
+      row.group.truncate(GROUP_MAX);
       budget -= 1;
       let mut child_ids = HashSet::new();
       row.children.retain(|child| {
@@ -524,6 +544,8 @@ pub fn rows(opened: &Opened) -> Vec<Shown> {
                icon: row.icon,
                children,
                after: row.after,
+               group: row.group,
+               alone: row.alone,
             });
          }
       }

@@ -6,6 +6,8 @@ use std::{
    },
 };
 
+mod details;
+
 use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
    entities::Message,
@@ -25,6 +27,7 @@ use sunbird::plugin::{
    },
    surfaces::{
       Listener,
+      call,
       listen,
    },
    types::{
@@ -60,7 +63,9 @@ use sunbird::plugin::{
 };
 
 use sunbird_sdk::{
+   MenusKind,
    ProfileKind,
+   ProfileOp,
    Surface,
 };
 
@@ -73,6 +78,8 @@ enum Hook {
    GuildMenu,
    ChannelMenu,
    UserMenu,
+   /// The menu under a server's name.
+   HeaderMenu,
 }
 
 /// Which roles come first in the lists.
@@ -96,6 +103,32 @@ struct Options {
 }
 
 const BUTTON: &str = "view-permissions";
+const SORT: &str = "permissions-sort";
+const DETAILS: &str = "permissions-details";
+/// The setting under `Options::sort_order`.
+const SORT_KEY: &str = "permissionsSortOrder";
+/// The original's SafetyIcon.
+const SHIELD: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' \
+                      fill='currentColor'><path fill-rule='evenodd' clip-rule='evenodd' d='M4.27 \
+                      5.22A2.66 2.66 0 0 0 3 7.5v2.3c0 5.6 3.3 10.68 8.42 12.95.37.17.79.17 1.16 \
+                      0A14.18 14.18 0 0 0 21 9.78V7.5c0-.93-.48-1.78-1.27-2.27l-6.17-3.76a3 3 0 0 \
+                      0-3.12 0L4.27 5.22ZM6 7.68l6-3.66V12H6.22C6.08 11.28 6 10.54 6 9.78v-2.1Zm6 \
+                      12.01V12h5.78A11.19 11.19 0 0 1 12 19.7Z'/></svg>";
+/// The original's sort arrow, pointing up.
+const ARROW_UP: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 96 960 960' \
+                        fill='currentColor'><path d='M440 896V409L216 633l-56-57 320-320 320 \
+                        320-56 57-224-224v487h-80Z'/></svg>";
+const ARROW_DOWN: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 96 960 960' \
+                          fill='currentColor'><path transform='rotate(180 480 576)' d='M440 \
+                          896V409L216 633l-56-57 320-320 320 320-56 57-224-224v487h-80Z'/></svg>";
+const DOTS: &str =
+   "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='currentColor'><path \
+    fill-rule='evenodd' clip-rule='evenodd' d='M7 12.001C7 10.8964 6.10457 10.001 5 \
+    10.001C3.89543 10.001 3 10.8964 3 12.001C3 13.1055 3.89543 14.001 5 14.001C6.10457 14.001 7 \
+    13.1055 7 12.001ZM14 12.001C14 10.8964 13.1046 10.001 12 10.001C10.8954 10.001 10 10.8964 10 \
+    12.001C10 13.1055 10.8954 14.001 12 14.001C13.1046 14.001 14 13.1055 14 12.001ZM19 \
+    10.001C20.1046 10.001 21 10.8964 21 12.001C21 13.1055 20.1046 14.001 19 14.001C17.8954 14.001 \
+    17 13.1055 17 12.001C17 10.8964 17.8954 10.001 19 10.001Z'/></svg>";
 
 const EVERYONE: &str = "@everyone";
 const ADMINISTRATOR: u32 = 3;
@@ -118,7 +151,7 @@ const GROUPS: [(&str, &[(u32, &str)]); 3] = [
       (0, "Create Invite"),
       (26, "Change Nickname"),
       (27, "Manage Nicknames"),
-      (1, "Kick Members"),
+      (1, "Kick, Approve, and Reject Members"),
       (2, "Ban Members"),
       (40, "Timeout Members"),
       (44, "Create Events"),
@@ -126,8 +159,8 @@ const GROUPS: [(&str, &[(u32, &str)]); 3] = [
       (3, "Administrator"),
    ]),
    ("Text", &[
-      (11, "Send Messages"),
-      (38, "Send Messages in Threads"),
+      (11, "Send Messages and Create Posts"),
+      (38, "Send Messages in Threads and Posts"),
       (35, "Create Public Threads"),
       (36, "Create Private Threads"),
       (14, "Embed Links"),
@@ -139,7 +172,7 @@ const GROUPS: [(&str, &[(u32, &str)]); 3] = [
       (13, "Manage Messages"),
       (51, "Pin Messages"),
       (52, "Bypass Slowmode"),
-      (34, "Manage Threads"),
+      (34, "Manage Threads and Posts"),
       (16, "Read Message History"),
       (12, "Send Text-to-Speech Messages"),
       (46, "Send Voice Messages"),
@@ -178,6 +211,8 @@ struct Role {
    name:        String,
    position:    u32,
    permissions: u64,
+   color:       u32,
+   icon:        Option<String>,
 }
 
 #[derive(Default)]
@@ -345,9 +380,26 @@ fn guild_roles(guild: &Value) -> Vec<Role> {
             name,
             position,
             permissions,
+            color: item
+               .get("color")
+               .and_then(|value| value.unsigned())
+               .unwrap_or(0) as u32,
+            icon: item
+               .get("icon")
+               .and_then(|value| value.text())
+               .filter(|icon| !icon.is_empty()),
          })
       })
       .collect()
+}
+
+/// Who owns the server.
+fn owner_of(guild: &Value) -> Option<u64> {
+   guild
+      .get("properties")
+      .and_then(|properties| properties.get("owner_id"))
+      .or_else(|| guild.get("owner_id"))
+      .map(|owner| big(&owner))
 }
 
 fn compute(
@@ -650,6 +702,8 @@ thread_local! {
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
    static ACTION: RefCell<Option<sunbird::plugin::ui::Action>> = const { RefCell::new(None) };
    static MENUS: RefCell<Vec<sunbird::plugin::ui::Action>> = const { RefCell::new(Vec::new()) };
+   /// The `menus` surface's rows and pressed hooks, where the host has them.
+   static MENU_HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    static SECTION: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    /// The `profile` surface's buttons and pressed hooks, where the host has them.
    static PROFILE_HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
@@ -1023,24 +1077,153 @@ async fn cached_user(id: u64) -> Author {
    }
 }
 
-/// A press on the profile's View Permissions button: the page for that user
-/// in the channel that's open, as the original's popout shows.
+/// One permission someone has, and the role that grants it.
+struct Grant {
+   permission: &'static str,
+   role:       String,
+   color:      u32,
+   position:   u32,
+}
+
+/// Every server permission `user` has with the role that grants it, highest
+/// role first, as the original's popout lists them.
+fn grants(guild_id: u64, user: u64, guild: &Value, member: &Value) -> Vec<Grant> {
+   let held: HashSet<u64> = member
+      .get("roles")
+      .filter(|roles| roles.kind() == sunbird::plugin::json::Kind::Array)
+      .map(|roles| roles.items().iter().map(big).collect())
+      .unwrap_or_default();
+   let mut roles = guild_roles(guild);
+   roles.retain(|role| role.id == guild_id || held.contains(&role.id));
+   roles.sort_by_key(|role| std::cmp::Reverse(role.position));
+   if Options::load().sort_order == SortOrder::Lowest {
+      roles.reverse();
+   }
+   let mut out = Vec::new();
+   if owner_of(guild) == Some(user) {
+      out.push(Grant {
+         permission: "Server Owner",
+         role:       "Owner".to_owned(),
+         color:      0,
+         position:   u32::MAX,
+      });
+   }
+   for (bit, _) in details::ROWS {
+      let Some(permission) = name_of(bit) else {
+         continue;
+      };
+      if let Some(role) = roles.iter().find(|role| role.permissions & (1 << bit) != 0) {
+         out.push(Grant {
+            permission,
+            role: role.name.clone(),
+            color: role.color,
+            position: role.position,
+         });
+      }
+   }
+   out.sort_by_key(|grant| std::cmp::Reverse(grant.position));
+   out
+}
+
+fn quote(text: &str) -> String {
+   let mut out = String::with_capacity(text.len() + 2);
+   out.push('"');
+   for c in text.chars() {
+      match c {
+         '"' => out.push_str("\\\""),
+         '\\' => out.push_str("\\\\"),
+         c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+         c => out.push(c),
+      }
+   }
+   out.push('"');
+   out
+}
+
+/// Shows or updates `user`'s permissions popout under the shield button.
+async fn popout(guild_id: u64, user: u64, open: bool) -> Result<(), String> {
+   let guild = row_value("guilds", &pad(guild_id))
+      .await?
+      .ok_or("This server is not in Phoenix's cache.")?;
+   let member = row_value("members", &format!("{}:{}", pad(guild_id), pad(user)))
+      .await?
+      .ok_or("This member is not in Phoenix's cache yet.")?;
+   let pills = grants(guild_id, user, &guild, &member)
+      .iter()
+      .map(|grant| {
+         let color = match grant.color {
+            0 => "null".to_owned(),
+            color => color.to_string(),
+         };
+         format!(
+            "{{\"label\":{},\"color\":{color},\"tooltip\":{}}}",
+            quote(grant.permission),
+            quote(&format!("Granted By {}", grant.role))
+         )
+      })
+      .collect::<Vec<_>>()
+      .join(",");
+   let (arrow, sorting) = match Options::load().sort_order {
+      SortOrder::Highest => (ARROW_UP, "Sorting by Highest Role"),
+      SortOrder::Lowest => (ARROW_DOWN, "Sorting by Lowest Role"),
+   };
+   let args = format!(
+      "{{\"id\":\"permissions-{user}\",\"open\":{open},\"width\":500,\"side\":\"below\",\"title\":\
+       {{\"text\":\"Permissions\",\"buttons\":[{{\"id\":\"{SORT}\",\"icon\":{},\"tooltip\":\"\
+       {sorting}\"}},{{\"id\":\"{DETAILS}\",\"icon\":{},\"tooltip\":\"Role \
+       Details\",\"closes\":true}}]}},\"pills\":[{pills}]}}",
+      quote(arrow),
+      quote(DOTS)
+   );
+   call(Surface::Profile.name(), ProfileOp::Popout.name(), &args)
+      .map(|_| ())
+      .map_err(|err| err.name().to_owned())
+}
+
+/// Turns the sort order round and redraws the popout with it.
+async fn turn_sort(guild_id: u64, user: u64) {
+   let next = match Options::load().sort_order {
+      SortOrder::Highest => "1",
+      SortOrder::Lowest => "0",
+   };
+   settings::set(SORT_KEY, &settings::Value::Text(next.to_owned()));
+   let _ = popout(guild_id, user, false).await;
+}
+
+/// A press on the profile's shield button or in the popout it opens.
 async fn pressed(payload: &str) {
    let Some(payload) = Value::parse(payload) else { return };
-   let what = payload.get("what").and_then(|what| what.text());
-   let id = payload.get("id").and_then(|id| id.text());
-   if what.as_deref() != Some("button") || id.as_deref() != Some(BUTTON) {
-      return;
-   }
-   let Some(user) = payload.get("user").and_then(|user| user.text()).and_then(|user| user.parse().ok())
-   else {
+   let field = |key: &str| payload.get(key).and_then(|value| value.text());
+   let (Some(what), Some(id)) = (field("what"), field("id")) else {
       return;
    };
-   let Some(channel_id) = current_place().channel else {
+   if !matches!(
+      (what.as_str(), id.as_str()),
+      ("button", BUTTON) | ("popout", SORT | DETAILS)
+   ) {
+      return;
+   }
+   let Some(user) = field("user").and_then(|user| user.parse().ok()) else {
+      return;
+   };
+   let place = current_place();
+   let (Some(guild), Some(channel)) = (place.guild, place.channel) else {
       toast("Open a server channel first");
       return;
    };
-   show_for(channel_id, &cached_user(user).await).await;
+   match id.as_str() {
+      SORT => turn_sort(guild, user).await,
+      DETAILS => {
+         if details::member(guild, user).await.is_err() {
+            show_for(channel, &cached_user(user).await).await;
+         }
+      },
+      _ => {
+         if let Err(reason) = popout(guild, user, true).await {
+            toast(&reason);
+         }
+      },
+   }
 }
 
 /// Listens for the profile's buttons and their presses. Empty where the host
@@ -1055,11 +1238,104 @@ fn listen_profile() -> Vec<Listener> {
    }
 }
 
-/// Whether the profile in a `profile` surface payload is the signed-in
-/// user's own, where this button means nothing.
-fn is_me(payload: &str) -> bool {
-   let user = (|| sunbird::plugin::json::Value::parse(payload)?.get("user")?.text()?.parse::<u64>().ok())();
-   user.is_some_and(|user| sunbird::plugin::host::current_user() == Some(user))
+/// The `menus` target and context id behind a menu's hook.
+const fn menu(tag: Hook) -> Option<(&'static str, &'static str)> {
+   Some(match tag {
+      Hook::GuildMenu => ("guild", "guild_id"),
+      Hook::ChannelMenu => ("channel", "channel_id"),
+      Hook::UserMenu => ("user", "user_id"),
+      Hook::HeaderMenu => ("guild-header", "guild_id"),
+      _ => return None,
+   })
+}
+
+/// The row of a menu, in the group of Discord's rows the original puts it
+/// in. `None` outside a server for people, who have permissions only there.
+fn menu_rows(tag: Hook) -> Option<String> {
+   let place = match tag {
+      Hook::UserMenu => {
+         current_place().guild?;
+         r#""group":["roles"],"alone":true"#
+      },
+      Hook::ChannelMenu => r#""group":["mute-channel","unmute-channel"]"#,
+      Hook::GuildMenu => r#""group":["privacy"]"#,
+      Hook::HeaderMenu => r#""group":["privacy"],"icon":"Shield""#,
+      _ => return None,
+   };
+   Some(format!(
+      r#"[{{"id":"{BUTTON}","label":"View Permissions",{place}}}]"#
+   ))
+}
+
+/// Listens for a menu's rows and presses, `None` where the host has no such
+/// menu.
+fn listen_menu(tag: Hook) -> Option<[Listener; 2]> {
+   let (target, _) = menu(tag)?;
+   let only = format!(r#"{{"target":"{target}"}}"#);
+   let on =
+      |kind: MenusKind| listen(u32::from(tag), Surface::Menus.name(), kind.name(), &only).ok();
+   Some([on(MenusKind::Rows)?, on(MenusKind::Pressed)?])
+}
+
+/// The menu row itself, where the host can't place one.
+fn plain_row(tag: Hook, target: MenuTarget) -> Option<sunbird::plugin::ui::Action> {
+   add_menu_action(u32::from(tag), target, &MenuAction {
+      row:         Choice {
+         label:  "View Permissions".to_owned(),
+         icon:   None,
+         danger: false,
+      },
+      priority:    0,
+      conditional: false,
+      children:    vec![],
+   })
+   .inspect_err(|err| {
+      write(
+         Level::Warn,
+         &format!("permissions-viewer: no menu row: {}", err.name()),
+      );
+   })
+   .ok()
+}
+
+/// Opens the permissions of what the menu `tag` was opened on.
+async fn open_from(tag: Hook, id: u64) {
+   // Hosts without the window get the plain page below.
+   let guild = current_place().guild;
+   let drawn = match (tag, guild) {
+      (Hook::GuildMenu | Hook::HeaderMenu, _) => details::guild(id).await,
+      (Hook::ChannelMenu, _) => details::channel(id).await,
+      (Hook::UserMenu, Some(guild)) => details::member(guild, id).await,
+      _ => Err(String::new()),
+   };
+   if drawn.is_ok() {
+      return;
+   }
+   let shown = match tag {
+      Hook::GuildMenu | Hook::HeaderMenu => guild_page(id).await,
+      Hook::ChannelMenu => channel_page(id).await,
+      Hook::UserMenu => {
+         let Some(channel_id) = current_place().channel else {
+            toast("Open a server channel first");
+            return;
+         };
+         show_for(channel_id, &cached_user(id).await).await;
+         return;
+      },
+      _ => return,
+   };
+   let (title, sections) = shown.unwrap_or_else(|reason| {
+      ("Permissions".to_owned(), vec![Section {
+         title: String::new(),
+         text:  reason,
+      }])
+   });
+   if let Err(err) = open(&title, &sections) {
+      write(
+         Level::Warn,
+         &format!("permissions-viewer: open page failed: {err}"),
+      );
+   }
 }
 
 struct PermissionsViewer;
@@ -1069,11 +1345,33 @@ struct PermissionsViewer;
    tags: Hook,
    settings: Options,
    description: "Shows someone's roles and permissions on a server and in a channel",
-   version: "1.0.3",
+   version: "1.3.0",
    author: "yuax",
 )]
 impl Plugin for PermissionsViewer {
    async fn init() -> Result<(), String> {
+      let mut hooks = Vec::new();
+      let mut plain = Vec::new();
+      for (tag, target) in [
+         (Hook::GuildMenu, Some(MenuTarget::Guild)),
+         (Hook::ChannelMenu, Some(MenuTarget::Channel)),
+         (Hook::UserMenu, Some(MenuTarget::User)),
+         (Hook::HeaderMenu, None),
+      ] {
+         match listen_menu(tag) {
+            Some(menu) => hooks.extend(menu),
+            None => plain.extend(target.and_then(|target| plain_row(tag, target))),
+         }
+      }
+      MENU_HOOKS.set(hooks);
+      MENUS.set(plain);
+      // A shield after the roles on profiles, like the original's; without
+      // the surface, a summary section and a row on messages stand in.
+      let hooks = listen_profile();
+      if !hooks.is_empty() {
+         PROFILE_HOOKS.set(hooks);
+         return Ok(());
+      }
       let action = add_message_action(u32::from(Hook::Page), &MessageAction {
          row:         Choice {
             label:  "View Permissions".to_owned(),
@@ -1086,37 +1384,6 @@ impl Plugin for PermissionsViewer {
       })
       .map_err(|err| err.name())?;
       ACTION.set(Some(action));
-      let menus = [
-         (Hook::GuildMenu, MenuTarget::Guild),
-         (Hook::ChannelMenu, MenuTarget::Channel),
-         (Hook::UserMenu, MenuTarget::User),
-      ]
-      .into_iter()
-      .filter_map(|(tag, target)| {
-         add_menu_action(u32::from(tag), target, &MenuAction {
-            row:         Choice {
-               label:  "View Permissions".to_owned(),
-               icon:   Some(Icon::Mana("PaperLock".to_owned())),
-               danger: false,
-            },
-            priority:    0,
-            conditional: false,
-            children:    vec![],
-         })
-         .inspect_err(|err| {
-            write(Level::Warn, &format!("permissions-viewer: no menu row: {}", err.name()));
-         })
-         .ok()
-      })
-      .collect();
-      MENUS.set(menus);
-      // A View Permissions button on profiles, like the original's; without
-      // the surface, a summary section stands in.
-      let hooks = listen_profile();
-      if !hooks.is_empty() {
-         PROFILE_HOOKS.set(hooks);
-         return Ok(());
-      }
       let section = add_profile_section(u32::from(Hook::Section), "Permissions", 0)
          .map_err(|err| err.name())?;
       SECTION.set(Some(section));
@@ -1181,38 +1448,41 @@ impl Plugin for PermissionsViewer {
    }
 
    async fn menu_action(tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
-      let shown = match tag {
-         Hook::GuildMenu => guild_page(id).await,
-         Hook::ChannelMenu => channel_page(id).await,
-         Hook::UserMenu => {
-            let Some(channel_id) = current_place().channel else {
-               toast("Open a server channel first");
-               return;
-            };
-            show_for(channel_id, &cached_user(id).await).await;
-            return;
-         },
-         _ => return,
-      };
-      let (title, sections) = shown.unwrap_or_else(|reason| {
-         ("Permissions".to_owned(), vec![Section {
-            title: String::new(),
-            text:  reason,
-         }])
-      });
-      if let Err(err) = open(&title, &sections) {
-         write(Level::Warn, &format!("permissions-viewer: open page failed: {err}"));
-      }
+      open_from(tag, id).await;
    }
 
-   fn surface_filter(tag: Hook, _area: String, kind: String, payload: String) -> Option<String> {
-      (tag == Hook::Profile && kind == ProfileKind::Buttons.name() && !is_me(&payload))
-         .then(|| format!("[{{\"id\":\"{BUTTON}\",\"label\":\"View Permissions\"}}]"))
+   fn surface_filter(tag: Hook, _area: String, kind: String, _payload: String) -> Option<String> {
+      if menu(tag).is_some() {
+         return (kind == MenusKind::Rows.name())
+            .then(|| menu_rows(tag))
+            .flatten();
+      }
+      if tag != Hook::Profile || kind != ProfileKind::Buttons.name() {
+         return None;
+      }
+      // Permissions only mean something inside a server.
+      current_place().guild?;
+      Some(format!(
+         "[{{\"id\":\"{BUTTON}\",\"label\":\"View \
+          Permissions\",\"place\":\"roles\",\"icon\":{},\"tooltip\":\"View Permissions\"}}]",
+         quote(SHIELD)
+      ))
    }
 
    async fn surface_event(tag: Hook, _area: String, kind: String, payload: String) {
       if tag == Hook::Profile && kind == ProfileKind::Pressed.name() {
          pressed(&payload).await;
+      }
+      if let Some((_, key)) = menu(tag)
+         && kind == MenusKind::Pressed.name()
+         && let Some(id) = Value::parse(&payload)
+            .as_ref()
+            .and_then(|payload| payload.get("context"))
+            .and_then(|context| context.get(key))
+            .and_then(|id| id.text())
+            .and_then(|id| id.parse().ok())
+      {
+         open_from(tag, id).await;
       }
    }
 

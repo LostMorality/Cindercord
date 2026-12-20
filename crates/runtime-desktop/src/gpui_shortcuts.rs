@@ -129,6 +129,16 @@ unsafe fn take_shortcut(ptr: *const u8, len: usize, mods: Modifiers, extra_modif
    }
 }
 
+/// Whether a key event's key string is `name`.
+///
+/// # Safety
+///
+/// `ptr` is null or points at `len` live bytes.
+unsafe fn is_key(ptr: *const u8, len: usize, name: &[u8]) -> bool {
+   // SAFETY: the caller's guarantee.
+   len == name.len() && !ptr.is_null() && unsafe { std::slice::from_raw_parts(ptr, len) } == name
+}
+
 unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool, bool) {
    let original = *ORIGINAL.wait();
    let layout = KEY_DOWN.wait();
@@ -167,18 +177,15 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
          (control == 1, platform != 0)
       };
       let no_others = alt == 0 && shift == 0 && !extra_modifier;
-      let bare = !ctrl && no_others;
-      // SAFETY: the key string owns len live bytes until the event is dropped.
-      let enter =
-         len == 5 && !ptr.is_null() && unsafe { std::slice::from_raw_parts(ptr, len) } == b"enter";
-      // SAFETY: as above.
-      copy = ctrl
-         && no_others
-         && len == 1
-         && !ptr.is_null()
-         && unsafe { ptr.read() } == b'c';
-      if bare && enter && crate::modal::submit_on_enter(app) {
-         // SAFETY: this call takes ownership of the same input the original would drop.
+      // SAFETY: the key string owns `len` live bytes until the event is dropped.
+      let named = |name: &[u8]| unsafe { is_key(ptr, len, name) };
+      let (bare, enter, escape) = (!ctrl && no_others, named(b"enter"), named(b"escape"));
+      copy = ctrl && no_others && named(b"c");
+      if bare
+         && ((enter && crate::modal::submit_on_enter(app))
+            || (escape && crate::modal::escape_over_profile()))
+      {
+         // SAFETY: this call takes the input the original would drop.
          unsafe { (DROP_EVENT.wait())(event) };
          return (false, true);
       }

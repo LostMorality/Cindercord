@@ -1102,8 +1102,20 @@ pub const LOCATORS: &[Locator] = &[
          ] {
             menu.as_ref().map_err(|err| format!("{what} menu: {err}"))?;
          }
+         if let Ok(guild) = &menus.guild
+            && let Some(items) = &guild.items
+         {
+            menu::item_separator(ix, guild.build, items)?;
+            menu::server_header(ix, items)?;
+         }
          Ok(format!("{menus:x?}"))
       },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "menu mute labels",
+      families: DESKTOP,
+      run:      |ix| menu::mute_labels(ix).map(|found| format!("{found:x?}")),
    },
    #[cfg(desktop_locators)]
    Locator {
