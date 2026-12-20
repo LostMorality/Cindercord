@@ -120,6 +120,7 @@ mod redraw;
 mod bridge;
 #[cfg(windows)]
 mod quiet;
+#[cfg(windows)]
 mod restart;
 mod role_details;
 mod role_rows;
