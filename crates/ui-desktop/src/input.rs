@@ -7,13 +7,16 @@
 
 use std::{
    cell::Cell,
+   collections::VecDeque,
    ffi::c_void,
+   io,
    ptr,
    sync::{
       Mutex,
       MutexGuard,
       PoisonError,
       atomic::{
+         AtomicBool,
          AtomicU32,
          Ordering,
       },
@@ -68,6 +71,7 @@ struct Point {
 #[link(name = "user32")]
 unsafe extern "system" {
    fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+   fn PostThreadMessageW(thread: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
    fn ClientToScreen(hwnd: *mut c_void, point: *mut Point) -> i32;
    fn ScreenToClient(hwnd: *mut c_void, point: *mut Point) -> i32;
    fn RegisterWindowMessageW(name: *const u16) -> u32;
@@ -150,27 +154,134 @@ pub(crate) fn take_held(message: u32, wparam: usize) -> bool {
    true
 }
 
-/// Discord's window, with input held to a window this process owns.
-struct Target(*mut c_void);
+#[derive(Clone, Copy)]
+enum To {
+   Window(isize),
+   Thread(u32),
+}
+
+#[derive(Clone, Copy)]
+struct Message {
+   to:     To,
+   id:     u32,
+   wparam: usize,
+   lparam: isize,
+}
+
+impl Message {
+   fn post(self) -> bool {
+      // SAFETY: posts plain values; a window or thread gone since answers 0.
+      let posted = unsafe {
+         match self.to {
+            To::Window(hwnd) => {
+               PostMessageW(hwnd as *mut c_void, self.id, self.wparam, self.lparam)
+            },
+            To::Thread(thread) => PostThreadMessageW(thread, self.id, self.wparam, self.lparam),
+         }
+      };
+      posted != 0
+   }
+
+   /// Posts it, or finds nothing left that it could reach.
+   fn settle(self) -> bool {
+      const ERROR_INVALID_WINDOW_HANDLE: i32 = 1400;
+      const ERROR_INVALID_THREAD_ID: i32 = 1444;
+
+      self.post()
+         || matches!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(ERROR_INVALID_WINDOW_HANDLE | ERROR_INVALID_THREAD_ID)
+         )
+   }
+}
+
+/// Releases that a full queue refused, oldest first. No input starts until they
+/// are through, or a key or button would stay down.
+static OWED: Mutex<VecDeque<Message>> = Mutex::new(VecDeque::new());
+
+fn owed() -> MutexGuard<'static, VecDeque<Message>> {
+   OWED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Posts what is owed, as far as there is room, and answers whether that was
+/// all of it.
+fn pay(owed: &mut VecDeque<Message>) -> bool {
+   while owed.front().is_some_and(|message| message.settle()) {
+      owed.pop_front();
+   }
+   owed.is_empty()
+}
+
+/// Keeps paying on a thread. If none can start, the next input pays.
+fn pay_later() {
+   static RUNNING: AtomicBool = AtomicBool::new(false);
+
+   if RUNNING.swap(true, Ordering::AcqRel) {
+      return;
+   }
+   let started = thread::Builder::new()
+      .name("cindercord-input".to_owned())
+      .spawn(|| {
+         loop {
+            thread::sleep(Duration::from_millis(50));
+            let mut owed = owed();
+            if pay(&mut owed) {
+               // Before the lock goes, so a release owed next starts a new thread.
+               RUNNING.store(false, Ordering::Release);
+               return;
+            }
+         }
+      });
+   if let Err(error) = started {
+      RUNNING.store(false, Ordering::Release);
+      log::warn!("input: could not start a thread to finish a press: {error}");
+   }
+}
+
+/// Discord's window, as one input found it. All of that input's messages go
+/// there, whatever opens since.
+struct Target {
+   hwnd:   *mut c_void,
+   thread: u32,
+}
 
 impl Target {
    fn find() -> Result<Self, String> {
-      let hwnd = crate::webview::discord_hwnd();
-      if hwnd.is_null() {
-         Err("Discord has no window yet".to_owned())
-      } else {
-         Ok(Self(hwnd))
+      if !pay(&mut owed()) {
+         pay_later();
+         return Err("the window is still busy with the last input".to_owned());
+      }
+      let hwnd = window();
+      // SAFETY: a lookup for a window, which answers 0 without one.
+      let thread = unsafe { GetWindowThreadProcessId(hwnd, ptr::null_mut()) };
+      if hwnd.is_null() || thread == 0 {
+         return Err("Discord has no window yet".to_owned());
+      }
+      Ok(Self { hwnd, thread })
+   }
+
+   fn to_window(&self, id: u32, wparam: usize, lparam: isize) -> Message {
+      Message {
+         to: To::Window(self.hwnd as isize),
+         id,
+         wparam,
+         lparam,
+      }
+   }
+
+   /// The held keys are the thread's, so they go to it and still arrive after
+   /// the window is gone.
+   const fn to_thread(&self, id: u32, wparam: usize) -> Message {
+      Message {
+         to: To::Thread(self.thread),
+         id,
+         wparam,
+         lparam: 0,
       }
    }
 
    fn post(&self, message: u32, wparam: usize, lparam: isize) -> Result<(), String> {
-      // SAFETY: posts plain values to a window of this process; a window gone
-      // since answers 0.
-      if unsafe { PostMessageW(self.0, message, wparam, lparam) } == 0 {
-         Err("the window took no message".to_owned())
-      } else {
-         Ok(())
-      }
+      taken(self.to_window(message, wparam, lparam).post())
    }
 
    /// Runs `input` with `mods` held for the window's thread.
@@ -182,27 +293,38 @@ impl Target {
          return Err("held keys need the window's message hook, which is not on yet".to_owned());
       }
       let held = held_message()?;
-      self.post(held, usize::from(mods), 0)?;
+      taken(self.to_thread(held, usize::from(mods)).post())?;
       let done = input();
-      let let_go = self.release(held, 0, 0);
+      let let_go = finish(self.to_thread(held, 0));
       done.and(let_go)
    }
 
-   /// Posts a message that lets something go. A full queue refuses messages,
-   /// and a button or key left down outlives the input, so it tries again.
+   /// Posts the end of a press that was accepted.
    fn release(&self, message: u32, wparam: usize, lparam: isize) -> Result<(), String> {
-      for _ in 0..4 {
-         if self.post(message, wparam, lparam).is_ok() {
-            return Ok(());
-         }
-         settle();
-      }
-      self.post(message, wparam, lparam)
+      finish(self.to_window(message, wparam, lparam))
    }
 
    fn mouse(&self, message: u32, keys: usize, x: i32, y: i32) -> Result<(), String> {
       self.post(message, keys, packed(x, y))
    }
+}
+
+fn taken(posted: bool) -> Result<(), String> {
+   posted
+      .then_some(())
+      .ok_or_else(|| "the window took no message".to_owned())
+}
+
+/// Posts a message that lets something go, or owes it when the queue is full.
+fn finish(message: Message) -> Result<(), String> {
+   let mut owed = owed();
+   if owed.is_empty() && message.post() {
+      return Ok(());
+   }
+   owed.push_back(message);
+   drop(owed);
+   pay_later();
+   taken(false)
 }
 
 /// Two 16-bit halves in one message parameter.
@@ -291,7 +413,7 @@ pub fn scroll(x: i32, y: i32, dx: i32, dy: i32) -> Result<(), String> {
    settle();
    let mut point = Point { x, y };
    // SAFETY: converts `point` in place for a window of this process.
-   unsafe { ClientToScreen(target.0, &raw mut point) };
+   unsafe { ClientToScreen(target.hwnd, &raw mut point) };
    for (message, mut left) in [(WM_MOUSEWHEEL, dy), (WM_MOUSEHWHEEL, dx)] {
       // One message holds 16 bits of travel.
       while left != 0 {
@@ -409,10 +531,10 @@ pub fn press(code: u8, mods: u8) -> Result<(), String> {
 /// A screen position in the window's client pixels.
 #[must_use]
 pub fn to_client(x: i32, y: i32) -> Option<(i32, i32)> {
-   let target = Target::find().ok()?;
    let mut point = Point { x, y };
-   // SAFETY: converts `point` in place for a window of this process.
-   (unsafe { ScreenToClient(target.0, &raw mut point) } != 0).then_some((point.x, point.y))
+   // SAFETY: converts `point` in place for a window of this process; without
+   // one it answers 0.
+   (unsafe { ScreenToClient(window(), &raw mut point) } != 0).then_some((point.x, point.y))
 }
 
 /// Discord's window handle, or null before it opens.
