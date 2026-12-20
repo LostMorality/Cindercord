@@ -145,7 +145,7 @@ unsafe extern "C" fn field_detour(
    #[cfg(any(x86_desktop, target_os = "macos"))]
    let previous_list = LIST_DRAWN.replace(false);
    // SAFETY: forwards every argument to the render.
-   let out = unsafe { orig(a0, a1, a2, a3, a4) };
+   let mut out = unsafe { orig(a0, a1, a2, a3, a4) };
    IN_FIELD.set(in_field);
    if FIELD_DRAWN.replace(previous_field) {
       // SAFETY: the render has released its child borrows. Its pane,
@@ -154,6 +154,9 @@ unsafe extern "C" fn field_detour(
    }
    #[cfg(any(x86_desktop, target_os = "macos"))]
    LIST_DRAWN.set(previous_list);
+   let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      super::popup::decorate(&raw mut out, a1 as u64);
+   }));
    out
 }
 

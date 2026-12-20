@@ -21,6 +21,7 @@ mod clients;
 mod codecs;
 mod commands;
 mod completions;
+mod component;
 mod composer;
 mod config;
 mod context_menu;

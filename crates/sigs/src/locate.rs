@@ -1262,6 +1262,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "profile role list",
+      families: DESKTOP,
+      run:      |ix| profile_roles::role_list(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "video fallbacks",
       families: DESKTOP,
       // Only Linux builds have the playback allowlist.

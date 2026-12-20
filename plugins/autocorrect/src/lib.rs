@@ -85,6 +85,7 @@ const CAPITALIZE: &str = "capitalizeSentences";
 const TAB_ACCEPTS: &str = "tabAccepts";
 const EDIT_MESSAGES: &str = "editMessages";
 const KEY_HINTS: &str = "keyHints";
+const POSITION: &str = "position";
 const LEARN: &str = "learnFromMessages";
 const DICTIONARY: &str = "dictionary";
 const NEVER_SUGGEST: &str = "neverSuggest";
@@ -122,6 +123,7 @@ struct Options {
    tab_accepts:   bool,
    edit_messages: bool,
    key_hints:     bool,
+   place:         &'static str,
    learn:         bool,
 }
 
@@ -277,6 +279,12 @@ fn read_options() -> Options {
       tab_accepts: switch(TAB_ACCEPTS, false),
       edit_messages: switch(EDIT_MESSAGES, true),
       key_hints: switch(KEY_HINTS, true),
+      place: match text_setting(POSITION).as_str() {
+         "right" => "right",
+         "left" => "left",
+         "center" => "center",
+         _ => "word",
+      },
       learn: switch(LEARN, true),
    }
 }
@@ -375,6 +383,20 @@ fn define_settings(fixed: u64) {
       ),
       switch_spec(TAB_ACCEPTS, "Tab accepts", "Tab takes the highlighted suggestion", false),
       switch_spec(EDIT_MESSAGES, "When editing", "Also works while editing a sent message", true),
+      Spec {
+         key:         POSITION.to_owned(),
+         title:       "Position".to_owned(),
+         description: Some("Where the suggestions sit above the chat box".to_owned()),
+         kind:        Kind::Select(Select {
+            options: vec![
+               choice("word", "Above the word you're typing"),
+               choice("right", "Right"),
+               choice("left", "Left"),
+               choice("center", "Center"),
+            ],
+            default: "word".to_owned(),
+         }),
+      },
       switch_spec(KEY_HINTS, "Show key hints", "Shows which key takes the highlighted suggestion", true),
       switch_spec(
          LEARN,
@@ -552,10 +574,14 @@ fn replace_range(start: usize, end: usize, text: &str) -> bool {
    call(Surface::Composer.name(), ComposerOp::ReplaceRange.name(), &args).is_ok()
 }
 
-/// Shows the chips (`[{text, kind, hint}]` JSON) over the box, or with
-/// `None` hides them.
-fn set_strip(chips: Option<&str>) {
-   let args = format!("{{\"chips\":{}}}", chips.unwrap_or("null"));
+/// Shows the chips (`[{text, kind, hint}]` JSON) over the box at `place`, or
+/// with `None` hides them.
+fn set_strip(chips: Option<&str>, place: &str, anchor: &str) {
+   let args = format!(
+      "{{\"chips\":{},\"place\":\"{place}\",\"anchor\":{}}}",
+      chips.unwrap_or("null"),
+      quote(anchor)
+   );
    let _ = call(Surface::Composer.name(), ComposerOp::SetStrip.name(), &args);
 }
 
@@ -563,6 +589,16 @@ fn set_menu(title: &str, items: &[String]) {
    let items = items.iter().map(|item| quote(item)).collect::<Vec<_>>().join(",");
    let args = format!("{{\"title\":{},\"items\":[{items}]}}", quote(title));
    let _ = call(Surface::Composer.name(), ComposerOp::SetPopup.name(), &args);
+}
+
+/// The caret's line up to the middle of the word in `range` (UTF-16), which
+/// the strip sits over.
+fn anchor(text: &str, range: (usize, usize)) -> Option<String> {
+   let (start, end) = (byte_at(text, range.0)?, byte_at(text, range.1)?);
+   let word = text.get(start..end)?;
+   let line_start = text[..start].rfind('\n').map_or(0, |at| at + 1);
+   let half: String = word.chars().take(word.chars().count().div_ceil(2)).collect();
+   Some(format!("{}{half}", &text[line_start..start]))
 }
 
 /// The word around a collapsed caret, and the text on its line either side.
@@ -881,12 +917,20 @@ impl State {
 
    /// Shows the strip for `draft`, or hides it.
    fn refresh(&mut self, draft: &Draft) {
-      let chips = self.view(draft).map(|view| self.strip(&view));
+      let view = self.view(draft);
+      let chips = view.as_ref().map(|view| self.strip(view));
       if chips.is_none() && !self.strip_on {
          return;
       }
       self.strip_on = chips.is_some();
-      set_strip(chips.as_deref());
+      // Over the word a fix just put in, while it can be undone.
+      let range = match (&self.last_fix, &view) {
+         (Some(fix), _) => (fix.start, fix.start + utf16_len(&fix.fixed)),
+         (None, Some(view)) => (view.start, view.end),
+         (None, None) => (0, 0),
+      };
+      let anchor = anchor(&draft.text, range).unwrap_or_default();
+      set_strip(chips.as_deref(), self.options.place, &anchor);
    }
 
    /// Closes the right-click menu, as the original's closes on any other
@@ -1234,7 +1278,7 @@ struct Autocorrect;
    platform: "desktop",
    grants: [surfaces, messages],
    description: "Fixes typos as you type, suggests words and the next word, and learns how you write (Desktop)",
-   version: "2.0.0",
+   version: "2.1.0",
    author: "Cindercord",
 )]
 impl Plugin for Autocorrect {

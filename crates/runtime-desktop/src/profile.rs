@@ -1010,6 +1010,7 @@ fn store(user: u64, additions: Additions, generation: u64, seen: u64) {
       !same || buttons
    });
    if changed {
+      #[cfg(any(x86_desktop, target_os = "macos"))]
       let _ = crate::redraw::invalidate(&[crate::redraw::Target::Profiles]);
       if shown() == Some(user) {
          invalidate();

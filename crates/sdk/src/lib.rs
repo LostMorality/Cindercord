@@ -418,9 +418,11 @@ names! {
       SetHoldShortcut = "set-hold-shortcut",
       /// Args `{items: [string]|null, selected?, title?}`, answers `null`.
       SetPopup = "set-popup",
-      /// Args `{chips: [{text, kind?: "plain"|"primary"|"fix"|"literal"|"undo", hint?}]|null}`,
-      /// answers `null`. A row of chips over the box that takes no keys;
-      /// presses arrive as `popup` events.
+      /// Args `{chips: [{text, kind?: "plain"|"primary"|"fix"|"literal"|"undo", hint?}]|null,
+      /// place?: "left"|"right"|"center"|"word", anchor?}`, answers `null`. A row of chips
+      /// over the box that takes no keys; presses arrive as `popup` events. With
+      /// `word` the highlighted chip sits over the end of `anchor`, the text of
+      /// the caret's line up to the middle of the word.
       SetStrip = "set-strip",
    }
 }

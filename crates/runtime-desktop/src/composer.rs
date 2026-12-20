@@ -1095,7 +1095,16 @@ pub mod buttons {
       #[cfg(any(x86_desktop, target_os = "macos"))]
       super::input::LIST_DRAWN.set(previous_list);
       let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(&raw mut out)));
-      let _ = panic::catch_unwind(AssertUnwindSafe(|| super::popup::decorate(&raw mut out, a1 as u64)));
+      // Where the message box has its own render, only that one is handed the
+      // channel, and it floats them there.
+      #[cfg(any(x86_desktop, arm64_desktop))]
+      let floats_here = super::input::bar_draws_field();
+      #[cfg(not(any(x86_desktop, arm64_desktop)))]
+      let floats_here = true;
+      if floats_here {
+         let _ =
+            panic::catch_unwind(AssertUnwindSafe(|| super::popup::decorate(&raw mut out, a1 as u64)));
+      }
       out
    }
 

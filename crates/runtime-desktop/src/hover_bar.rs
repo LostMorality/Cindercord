@@ -52,15 +52,14 @@ use phoenix_runtime::{
 };
 use phoenix_sigs::locate::{
    clickable,
-   favorite_media::{
-      POSTER_ELEMENT_CAP,
-      PosterComponent,
-      PosterStar,
-   },
    hover_bar::HoverBar,
 };
 
 use crate::{
+   component::{
+      self,
+      Components,
+   },
    gpui::{
       self,
       RawAnyElement,
@@ -109,27 +108,12 @@ static READY: AtomicBool = AtomicBool::new(false);
 static BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
 
 type RenderFn = unsafe extern "C" fn(*const u8, usize, usize) -> usize;
-type NodeFn = unsafe extern "C" fn() -> usize;
-type ComponentFn = unsafe extern "C" fn(
-   *mut u8,
-   *const u8,
-   usize,
-   *mut gpui::RcInner,
-   *const RcFnVtbl,
-   usize,
-) -> *mut u8;
-type StringFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
-type IdComponentFn =
-   unsafe extern "C" fn(*mut u8, *const u8, *mut gpui::RcInner, *const RcFnVtbl, usize) -> *mut u8;
-type PushFn = unsafe extern "C" fn(usize, *mut u8) -> usize;
 
 /// What the render's detour calls, from the locators.
 struct Hooked {
    render:     RenderFn,
    message_id: usize,
-   node_new:   NodeFn,
-   component:  PosterComponent,
-   push:       PushFn,
+   components: Components,
 }
 
 static HOOKED: OnceLock<Hooked> = OnceLock::new();
@@ -170,33 +154,19 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
-   let poster = match crate::located::FAVORITE_MEDIA
-      .get(ix)
-      .map(|found| found.poster)
-   {
-      Ok(Some(poster)) => poster,
-      Ok(None) => {
-         log::warn!("hover bar: no component node on this build");
-         return;
-      },
+   let components = match Components::locate(ix) {
+      Ok(components) => components,
       Err(err) => {
-         log::warn!("hover bar: component node: {err}");
+         log::warn!("hover bar: {err}");
          return;
       },
    };
-   if poster.element_size == 0 || poster.element_size > POSTER_ELEMENT_CAP {
-      log::warn!(
-         "hover bar: a component is {:#x} bytes, past {POSTER_ELEMENT_CAP:#x}",
-         poster.element_size
-      );
-      return;
-   }
    install_tooltips(ix);
    let Some(image) = image() else {
       log::warn!("hover bar: no image to hook");
       return;
    };
-   hook(image, &bar, &poster);
+   hook(image, &bar, components);
 }
 
 /// The runtime's image, else one read for this module.
@@ -215,7 +185,7 @@ fn image() -> Option<&'static Image<'static>> {
    IMAGE.get()
 }
 
-fn hook(image: &'static Image<'static>, bar: &HoverBar, poster: &PosterStar) {
+fn hook(image: &'static Image<'static>, bar: &HoverBar, components: Components) {
    // SAFETY: runs from `prepare` before Discord's threads draw the bar; the
    // locator found the render as `fn(state, cx, flag) -> node`, which the
    // detour takes and forwards whole.
@@ -229,16 +199,10 @@ fn hook(image: &'static Image<'static>, bar: &HoverBar, poster: &PosterStar) {
    }) else {
       return;
    };
-   // SAFETY: the favorite media locator checked these three against the
-   // video poster's own calls: `() -> node`, the keyed component, and its push.
-   let hooked = unsafe {
-      Hooked {
-         render,
-         message_id: bar.message_id,
-         node_new: std::mem::transmute::<usize, NodeFn>(poster.node_new),
-         component: poster.component,
-         push: std::mem::transmute::<usize, PushFn>(poster.push),
-      }
+   let hooked = Hooked {
+      render,
+      message_id: bar.message_id,
+      components,
    };
    if HOOKED.set(hooked).is_err() {
       return;
@@ -380,70 +344,16 @@ unsafe fn decorate(mut bar: usize, message: u64, hooked: &Hooked) -> usize {
          owner: button.owner,
          message,
       });
-      let Some(rc) = gpui::alloc_rc_u64(slot) else {
-         return bar;
-      };
       let key = format!("sunbird-hover-{}-{message}", button.id);
-      let mut element = gpui::Scratch::<POSTER_ELEMENT_CAP>::zeroed();
-      // SAFETY: the locator checked these; the component takes the Rc and the
-      // fallback node, and the push moves the `element_size`-byte component,
-      // within `element`, into the bar.
-      bar = unsafe {
-         let fallback = (hooked.node_new)();
-         match hooked.component {
-            PosterComponent::Str(component) => {
-               std::mem::transmute::<usize, ComponentFn>(component)(
-                  element.as_mut_ptr(),
-                  key.as_ptr(),
-                  key.len(),
-                  rc,
-                  &raw const COMPONENT_VTBL,
-                  fallback,
-               );
-            },
-            PosterComponent::Fallback { component, tag, .. } => {
-               let Some(boxed_node) = gpui::alloc_box_usize(fallback) else {
-                  continue;
-               };
-               let mut boxed = gpui::Scratch::<POSTER_ELEMENT_CAP>::zeroed();
-               boxed
-                  .as_mut_ptr()
-                  .cast::<[u64; 2]>()
-                  .write_unaligned([tag, boxed_node as u64]);
-               std::mem::transmute::<usize, ComponentFn>(component)(
-                  element.as_mut_ptr(),
-                  key.as_ptr(),
-                  key.len(),
-                  rc,
-                  &raw const COMPONENT_VTBL,
-                  boxed.as_mut_ptr() as usize,
-               );
-            },
-            PosterComponent::Id { key: make_id, component } => {
-               let mut id = gpui::Scratch::<64>::zeroed();
-               std::mem::transmute::<usize, StringFn>(make_id)(
-                  id.as_mut_ptr(),
-                  key.as_ptr(),
-                  key.len(),
-               );
-               std::mem::transmute::<usize, IdComponentFn>(component)(
-                  element.as_mut_ptr(),
-                  id.as_ptr(),
-                  rc,
-                  &raw const COMPONENT_VTBL,
-                  fallback,
-               );
-            },
-         }
-         (hooked.push)(bar, element.as_mut_ptr())
-      };
+      // SAFETY: `bar` is the live node, replaced by what comes back.
+      bar = unsafe { hooked.components.push(bar, &key, slot, &COMPONENT_VTBL) };
    }
    bar
 }
 
 /// `Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>`'s vtable for a button's
 /// component, whose `u64` is its press slot.
-static COMPONENT_VTBL: RcFnVtbl = RcFnVtbl::for_u64(draw as *const c_void);
+static COMPONENT_VTBL: RcFnVtbl = component::vtable(draw);
 
 /// `Fn::call(&self, (&mut Window, &mut App)) -> AnyElement`.
 unsafe extern "C" fn draw(

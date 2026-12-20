@@ -31,6 +31,29 @@ use crate::{
 /// and Linux arm64 moves the offset 4 steps before its read.
 const NEAR: usize = 6;
 
+/// The builders of a profile's role pills.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RoleList {
+   /// `(cx, _, &role, _, flag, u32, ptr) -> node`, one pill, whose role starts
+   /// with its id.
+   pub pill:  usize,
+   /// `(node, iter) -> node`, adding every pill to the list.
+   pub pills: usize,
+}
+
+/// The pill is the one function keying `profile-role-{id}`, and the list's
+/// loop is its one caller.
+pub fn role_list(ix: &Index<'_>) -> Found<RoleList> {
+   let pill = ix
+      .literal(b"\x0dprofile-role-\xc0")
+      .one("profile role pill")?;
+   let pills = pill.callers().one("profile role pills")?;
+   Ok(RoleList {
+      pill:  pill.start,
+      pills: pills.start,
+   })
+}
+
 /// The patches that draw every role and leave out the toggle under them.
 pub fn expand_roles(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
    let func = ix.literal(b"Collapse Roles").one("profile roles")?;

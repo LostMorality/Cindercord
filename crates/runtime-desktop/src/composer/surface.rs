@@ -47,6 +47,7 @@ use super::popup::{
    Chip,
    ChipKind,
    Nav,
+   Place,
    Tone,
 };
 use crate::surfaces::{
@@ -57,6 +58,8 @@ use crate::surfaces::{
 const AREA: Surface = Surface::Composer;
 /// The longest text an edit, popup row or line takes.
 const MAX_TEXT: usize = 64 * 1024;
+/// The most characters of a strip's `anchor` laid out.
+const MAX_ANCHOR: usize = 512;
 /// The most hold shortcuts one plugin sets.
 const MAX_HOLDS: usize = 32;
 
@@ -217,7 +220,7 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       "set-strip" => {
          let channel = drawn()?;
          let chips = parse_chips(args.get("chips"))?;
-         popup::set_strip(call.plugin, channel, chips);
+         popup::set_strip(call.plugin, channel, chips, parse_place(&args)?);
          Ok("null".to_owned())
       },
       "set-hold-shortcut" => hold_shortcut(call.plugin, &args),
@@ -252,6 +255,26 @@ fn parse_chips(value: Option<&Value>) -> Result<Vec<Chip>, SurfaceError> {
                })
             })
             .collect()
+      },
+      Some(_) => Err(SurfaceError::Invalid),
+   }
+}
+
+/// The `place` and `anchor` arguments of `set-strip`.
+fn parse_place(args: &Value) -> Result<Place, SurfaceError> {
+   match args.get("place") {
+      None | Some(Value::Null) => Ok(Place::Left),
+      Some(Value::String(place)) => match place.as_str() {
+         "left" => Ok(Place::Left),
+         "right" => Ok(Place::Right),
+         "center" => Ok(Place::Center),
+         "word" => {
+            let anchor = args.get("anchor").and_then(Value::as_str).unwrap_or_default();
+            // Text wider than any box ends at its right edge all the same.
+            let from = anchor.char_indices().rev().nth(MAX_ANCHOR).map_or(0, |(at, _)| at);
+            Ok(Place::Word(anchor[from..].replace(['\n', '\r'], " ")))
+         },
+         _ => Err(SurfaceError::Invalid),
       },
       Some(_) => Err(SurfaceError::Invalid),
    }

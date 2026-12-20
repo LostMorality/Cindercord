@@ -30,6 +30,7 @@ use crate::{
       style_div,
       v_stack,
       write_any,
+      zoomed,
    },
    mana_theme,
    modal,
@@ -40,7 +41,17 @@ const POSITION_ABSOLUTE: u8 = 1;
 /// Taffy's `AlignItems::FlexStart` and `JustifyContent::Center`, numbered
 /// as `gpui::h_row` sets `Center` 4 and `SpaceBetween` 6.
 const ALIGN_START: u8 = 2;
+const JUSTIFY_END: u8 = 3;
 const JUSTIFY_CENTER: u8 = 4;
+const WHITE_SPACE_NOWRAP: u8 = 1;
+const OVERFLOW_HIDDEN: u8 = 2;
+/// How far the box sits inside the element its render returns.
+const BOX_INSET: f32 = 8.0;
+/// From the box's edge to its text, past the attach button.
+const TEXT_INSET: f32 = 51.2;
+/// The narrowest and widest chip, the original's 4rem and 11rem.
+const CHIP_MIN: f32 = 64.0;
+const CHIP_MAX: f32 = 176.0;
 /// The most rows a popup shows, as Discord's own suggestion list.
 pub const MAX_ROWS: usize = 10;
 /// The longest row or line drawn, in characters.
@@ -148,6 +159,19 @@ struct Strip {
    plugin:  String,
    channel: u64,
    chips:   Vec<Chip>,
+   place:   Place,
+}
+
+/// Where a strip sits along the box.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Place {
+   #[default]
+   Left,
+   Right,
+   Center,
+   /// The highlighted chip centred over the end of this text, the caret's
+   /// line up to the middle of the word being typed.
+   Word(String),
 }
 
 /// The most chips a strip shows.
@@ -203,11 +227,12 @@ pub fn set_popup(plugin: &str, channel: u64, title: Option<&str>, items: &[Strin
 
 /// Sets or, with no chips, clears `plugin`'s strip on `channel`. Another
 /// plugin's strip is replaced.
-pub fn set_strip(plugin: &str, channel: u64, chips: Vec<Chip>) {
+pub fn set_strip(plugin: &str, channel: u64, chips: Vec<Chip>, place: Place) {
    let mut strip = STRIP.lock().unwrap_or_else(PoisonError::into_inner);
    let next = (!chips.is_empty()).then(|| Strip {
       plugin: plugin.to_owned(),
       channel,
+      place,
       chips: chips
          .into_iter()
          .take(MAX_CHIPS)
@@ -425,19 +450,18 @@ fn floating(popup: Option<&Popup>, strip: Option<&Strip>) -> Option<RawDiv> {
       s.set(s.at.position, POSITION_ABSOLUTE);
       // 6px clear of the box, as the original strip.
       s.length(s.at.inset[2], gpui::fraction(1.0));
-      s.length(s.at.padding[2], gpui_px(6.0));
-      // Left-aligned like a keyboard's suggestion bar, clear of the toasts
-      // stacked at the bottom right.
-      s.length(s.at.inset[3], gpui_px(0.0));
+      s.length(s.at.padding[2], zoomed(6.0));
+      s.length(s.at.inset[1], gpui_px(BOX_INSET));
+      s.length(s.at.inset[3], gpui_px(BOX_INSET));
       s.set(s.at.align_items, ALIGN_START);
    });
    if let Some(popup) = popup {
       let mut list = v_stack(0.0)?;
       style_div(&mut list, |s| {
          s.solid_background(floating_background());
-         s.lengths(&s.at.corner_radii, gpui_px(8.0));
-         s.lengths(&s.at.padding, gpui_px(4.0));
-         s.length(s.at.min_size[0], gpui_px(240.0));
+         s.lengths(&s.at.corner_radii, zoomed(8.0));
+         s.lengths(&s.at.padding, zoomed(4.0));
+         s.length(s.at.min_size[0], zoomed(240.0));
       });
       if let Some(title) = &popup.title {
          list = push_div(list, text_div(title, mana_theme::color_to_hsla(palette.text_muted, None), 12.0)?);
@@ -445,8 +469,8 @@ fn floating(popup: Option<&Popup>, strip: Option<&Strip>) -> Option<RawDiv> {
       for (index, item) in popup.items.iter().enumerate() {
          let mut row = text_div(item, mana_theme::color_to_hsla(palette.text, None), 14.0)?;
          style_div(&mut row, |s| {
-            s.pad_xy(8.0, 4.0);
-            s.lengths(&s.at.corner_radii, gpui_px(4.0));
+            pad(s, 8.0, 4.0);
+            s.lengths(&s.at.corner_radii, zoomed(4.0));
             if index == popup.selected {
                s.solid_background(mana_theme::color_to_hsla(palette.accent, Some(0.35)));
             }
@@ -460,9 +484,76 @@ fn floating(popup: Option<&Popup>, strip: Option<&Strip>) -> Option<RawDiv> {
       column = push_div(column, list);
    }
    if let Some(strip) = strip {
-      column = push_div(column, strip_row(strip)?);
+      column = push_div(column, placed(strip)?);
    }
    Some(column)
+}
+
+/// Padding left and right by `x` and above and below by `y`, at Discord's zoom.
+fn pad(s: &gpui::Style, x: f32, y: f32) {
+   for (edge, px) in s.at.padding.iter().zip([y, x, y, x]) {
+      s.length(*edge, zoomed(px));
+   }
+}
+
+/// The strip in a row as wide as the box, at its [`Place`].
+fn placed(strip: &Strip) -> Option<RawDiv> {
+   let mut row = gpui::h_row(0.0, false)?;
+   let (margin, justify) = match &strip.place {
+      Place::Word(_) => (8.0, ALIGN_START),
+      Place::Left => (12.0, ALIGN_START),
+      Place::Right => (12.0, JUSTIFY_END),
+      Place::Center => (12.0, JUSTIFY_CENTER),
+   };
+   style_div(&mut row, |s| {
+      s.length(s.at.size[0], gpui::W_FULL);
+      pad(s, margin, 0.0);
+      s.set(s.at.justify_content, justify);
+   });
+   if let Place::Word(text) = &strip.place {
+      // The text laid out unseen, so the strip starts where it ends less the
+      // highlighted chip's middle. The holder never gets narrower than
+      // nothing and gives way first, which keeps the strip inside the box.
+      let mut ghost = text_div(text, [0.0; 4], 16.0)?;
+      style_div(&mut ghost, |s| {
+         s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
+         s.float(s.at.flex_shrink, 0.0);
+         s.length(s.at.line_height, gpui_px(1.0));
+         s.length(s.at.size[1], gpui_px(1.0));
+         s.length(s.at.margin[3], zoomed(TEXT_INSET - margin));
+         s.length(s.at.margin[1], zoomed(-highlight_middle(&strip.chips)));
+      });
+      let mut holder = gpui::h_row(0.0, false)?;
+      style_div(&mut holder, |s| {
+         s.length(s.at.min_size[0], gpui_px(0.0));
+         s.float(s.at.flex_shrink, 1.0);
+         s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+      });
+      row = push_div(row, push_div(holder, ghost));
+   }
+   let mut pill = strip_row(strip)?;
+   style_div(&mut pill, |s| s.float(s.at.flex_shrink, 0.0));
+   Some(push_div(row, pill))
+}
+
+/// About how far into the strip the middle of its highlighted chip is.
+fn highlight_middle(chips: &[Chip]) -> f32 {
+   /// The average advance of the interface font, in shares of its size.
+   const ADVANCE: f32 = 0.54;
+   let letters =
+      |text: &str| f32::from(u16::try_from(text.chars().count()).unwrap_or(u16::MAX));
+   let width = |chip: &Chip| {
+      let hint = chip
+         .hint
+         .as_ref()
+         .map_or(0.0, |hint| letters(hint).mul_add(10.0 * ADVANCE, 14.0));
+      letters(&chip.text)
+         .mul_add(14.0 * ADVANCE, 24.0 + hint)
+         .clamp(CHIP_MIN, CHIP_MAX)
+   };
+   let at = chips.iter().position(|chip| chip.kind.highlighted()).unwrap_or(0);
+   let before: f32 = chips.iter().take(at).map(|chip| width(chip) + 2.0).sum();
+   4.0 + before + chips.get(at).map_or(0.0, width) / 2.0
 }
 
 /// The plugins' lines, like a character count, over the bar's right end where
@@ -474,14 +565,14 @@ fn line_panel(lines: &[(String, Tone)]) -> Option<RawDiv> {
       s.set(s.at.position, POSITION_ABSOLUTE);
       s.length(s.at.inset[2], gpui::fraction(1.0));
       s.length(s.at.inset[1], gpui_px(0.0));
-      s.length(s.at.padding[2], gpui_px(6.0));
+      s.length(s.at.padding[2], zoomed(6.0));
    });
    // A panel of its own so the lines stay readable over the messages.
    let mut panel = v_stack(2.0)?;
    style_div(&mut panel, |s| {
       s.solid_background(floating_background());
-      s.lengths(&s.at.corner_radii, gpui_px(8.0));
-      s.pad_xy(6.0, 4.0);
+      s.lengths(&s.at.corner_radii, zoomed(8.0));
+      pad(s, 6.0, 4.0);
    });
    for (text, tone) in lines {
       let color = match tone {
@@ -490,7 +581,7 @@ fn line_panel(lines: &[(String, Tone)]) -> Option<RawDiv> {
          Tone::Danger => mana_theme::color_to_hsla(palette.danger, None),
       };
       let mut line = text_div(text, color, 12.0)?;
-      style_div(&mut line, |s| s.pad_xy(4.0, 0.0));
+      style_div(&mut line, |s| pad(s, 4.0, 0.0));
       panel = push_div(panel, line);
    }
    Some(push_div(column, panel))
@@ -505,11 +596,11 @@ fn strip_row(strip: &Strip) -> Option<RawDiv> {
    let hsla = |color, alpha| mana_theme::color_to_hsla(color, alpha);
    let mut row = gpui::h_row(2.0, false)?;
    style_div(&mut row, |s| {
-      s.length(s.at.size[1], gpui_px(32.0));
-      s.lengths(&s.at.padding, gpui_px(3.0));
+      s.length(s.at.size[1], zoomed(32.0));
+      s.lengths(&s.at.padding, zoomed(3.0));
       s.lengths(&s.at.border_widths, gpui_px(1.0));
       s.hsla(s.at.border_color, hsla(palette.border, Some(0.6)));
-      s.lengths(&s.at.corner_radii, gpui_px(8.0));
+      s.lengths(&s.at.corner_radii, zoomed(8.0));
       s.solid_background(floating_background());
    });
    let hover = gpui::supports_hover_style();
@@ -520,7 +611,7 @@ fn strip_row(strip: &Strip) -> Option<RawDiv> {
          let mut rule = raw_div()?;
          style_div(&mut rule, |s| {
             s.length(s.at.size[0], gpui_px(1.0));
-            s.length(s.at.size[1], gpui_px(16.0));
+            s.length(s.at.size[1], zoomed(16.0));
             s.solid_background(hsla(palette.border, None));
          });
          row = push_div(row, rule);
@@ -533,15 +624,15 @@ fn strip_row(strip: &Strip) -> Option<RawDiv> {
       let mut cell = gpui::h_row(6.0, false)?;
       style_div(&mut cell, |s| {
          s.length(s.at.size[1], gpui::fraction(1.0));
-         s.length(s.at.min_size[0], gpui_px(64.0));
-         s.length(s.at.max_size[0], gpui_px(176.0));
-         s.pad_xy(12.0, 0.0);
+         s.length(s.at.min_size[0], zoomed(CHIP_MIN));
+         s.length(s.at.max_size[0], zoomed(CHIP_MAX));
+         pad(s, 12.0, 0.0);
          s.set(s.at.justify_content, JUSTIFY_CENTER);
-         s.lengths(&s.at.corner_radii, gpui_px(5.0));
+         s.lengths(&s.at.corner_radii, zoomed(5.0));
          match chip.kind {
             ChipKind::Fix => {
                s.solid_background(hsla(palette.accent, Some(0.22)));
-               s.length(s.at.border_widths[2], gpui_px(2.0));
+               s.length(s.at.border_widths[2], zoomed(2.0));
                s.hsla(s.at.border_color, hsla(palette.accent, None));
             },
             ChipKind::Primary => s.solid_background(hsla(palette.text, Some(0.08))),
@@ -558,15 +649,15 @@ fn strip_row(strip: &Strip) -> Option<RawDiv> {
          if let Some(field) = s.at.font_weight {
             s.float(field, if chip.kind.highlighted() { 600.0 } else { 500.0 });
          }
-         s.length(s.at.line_height, gpui_px(18.0));
+         s.length(s.at.line_height, zoomed(18.0));
       });
       cell = push_div(cell, label);
       if let Some(hint) = &chip.hint {
          let mut cap = text_div(hint, hsla(palette.text_muted, None), 10.0)?;
          style_div(&mut cap, |s| {
-            s.length(s.at.line_height, gpui_px(14.0));
-            s.pad_xy(4.0, 0.0);
-            s.lengths(&s.at.corner_radii, gpui_px(3.0));
+            s.length(s.at.line_height, zoomed(14.0));
+            pad(s, 4.0, 0.0);
+            s.lengths(&s.at.corner_radii, zoomed(3.0));
             s.solid_background(hsla(palette.text, Some(0.1)));
          });
          cell = push_div(cell, cap);
@@ -583,8 +674,8 @@ fn strip_row(strip: &Strip) -> Option<RawDiv> {
 fn text_div(text: &str, color: [f32; 4], size: f32) -> Option<RawDiv> {
    let mut div = raw_div()?;
    style_div(&mut div, |s| {
-      s.length(s.at.font_size, gpui_px(size));
-      s.length(s.at.line_height, gpui_px(size + 6.0));
+      s.length(s.at.font_size, zoomed(size));
+      s.length(s.at.line_height, zoomed(size + 6.0));
       s.hsla(s.at.text_color, color);
    });
    let mut text = str_to_any(text)?;
