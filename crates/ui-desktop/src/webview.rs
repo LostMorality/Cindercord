@@ -37,6 +37,8 @@ const VK_RCONTROL: i32 = 0xA3;
 const VK_LMENU: i32 = 0xA4;
 const VK_RMENU: i32 = 0xA5;
 const VK_F1: usize = 0x70;
+const GWL_EXSTYLE: i32 = -20;
+const WS_EX_TOOLWINDOW: i32 = 0x80;
 
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 static HOOKED: AtomicBool = AtomicBool::new(false);
@@ -71,6 +73,7 @@ unsafe extern "system" {
    fn EnumWindows(cb: unsafe extern "system" fn(*mut c_void, isize) -> i32, lparam: isize) -> i32;
    fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
    fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+   fn GetWindowLongW(hwnd: *mut c_void, index: i32) -> i32;
    fn GetClassNameW(hwnd: *mut c_void, buf: *mut u16, max: i32) -> i32;
    fn GetClientRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
    fn IsWindow(hwnd: *mut c_void) -> i32;
@@ -156,6 +159,11 @@ unsafe extern "system" fn enum_discord_windows(hwnd: *mut c_void, lparam: isize)
       let mut pid = 0u32;
       GetWindowThreadProcessId(hwnd, &raw mut pid);
       if pid != ctx.pid || IsWindowVisible(hwnd) == 0 {
+         return 1;
+      }
+      // A notification is a tool window above the main one, and can be as
+      // large as the size check below.
+      if GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW != 0 {
          return 1;
       }
       let mut cls = [0u16; 128];
