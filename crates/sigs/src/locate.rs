@@ -43,6 +43,7 @@ pub mod serde_layout;
 pub mod debug_layout;
 #[cfg(desktop_locators)]
 pub mod floor_relative_time;
+#[cfg(desktop_locators)]
 pub mod folds;
 #[cfg(desktop_locators)]
 pub mod folder_icon;
