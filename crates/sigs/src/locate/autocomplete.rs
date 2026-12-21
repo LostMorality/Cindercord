@@ -105,7 +105,7 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
    let func = builder(ix)?;
    let build = func.start;
    let args = crate::locate::stack_arity(ix, &func);
-   if !matches!(args, Some(12 | 13 | 14)) {
+   if !matches!(args, Some(12..=14)) {
       return Err(format!(
          "the autocomplete builder {build:#x} takes {args:?} arguments"
       ));
