@@ -1528,6 +1528,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
    }
 
    const GWL_EXSTYLE: i32 = -20;
+   const GWLP_USERDATA: i32 = -21;
    /// How much of GPUI's renderer is searched for its window handle. Each
    /// window has its own renderer, and the handle doesn't sit at the same
    /// offset in each: the in-game overlay's is past 0x1000.
@@ -1588,10 +1589,27 @@ float4 ps_main(Pixel pixel) : SV_Target {
       crate::backdrop::themes_window(ex)
    }
 
+   /// How far into GPUI's window state its renderer starts at most.
+   const RENDERER_REACH: usize = 0x4000;
+
+   /// How far into `hwnd`'s own window state `renderer` sits, if it does: a
+   /// GPUI window's user data points at the `Rc` whose value the renderer is
+   /// a field of.
+   fn reach(hwnd: usize, renderer: usize) -> Option<usize> {
+      // SAFETY: a Win32 query on a window of this process.
+      let user_data = unsafe { GetWindowLongPtrW(hwnd.cast_signed(), GWLP_USERDATA) };
+      let state = field(user_data.cast_unsigned(), 0)?;
+      renderer
+         .checked_sub(state)
+         .filter(|&reach| state != 0 && reach < RENDERER_REACH)
+   }
+
    /// The window GPUI's `renderer` draws into, found by searching the
    /// renderer for handles to this process's GPUI windows. A renderer also
    /// holds handles of other windows, such as the main one in the overlay's,
-   /// so one the theme leaves alone wins over the first one found.
+   /// and the search runs into whatever lies past it, so the window whose own
+   /// state the renderer is part of wins. Where none is, one the theme leaves
+   /// alone wins over the first one found.
    fn window_of(renderer: usize) -> Option<usize> {
       let known = RENDERER_WINDOWS
          .lock()
@@ -1622,7 +1640,10 @@ float4 ps_main(Pixel pixel) : SV_Target {
          .collect();
       let Some(&(offset, hwnd)) = windows
          .iter()
-         .find(|&&(_, hwnd)| !themed_window(hwnd))
+         .filter_map(|found| Some((reach(found.1, renderer)?, found)))
+         .min_by_key(|&(reach, &(offset, _))| (reach, offset))
+         .map(|(_, found)| found)
+         .or_else(|| windows.iter().find(|&&(_, hwnd)| !themed_window(hwnd)))
          .or_else(|| windows.first())
       else {
          if WINDOW_SEARCHES.fetch_add(1, Ordering::Relaxed) + 1 == MAX_WINDOW_SEARCHES {
