@@ -1212,7 +1212,10 @@ unsafe extern "C" fn select_detour(
 }
 
 unsafe extern "C" fn page_changed_detour(state: *mut c_void, cx: *mut c_void) -> usize {
-   if !SELECTING.get() && OPEN.swap(false, Ordering::AcqRel) {
+   // Opening the settings changes the page before the sidebar first draws, which
+   // is when a Cindercord page asked for beforehand is still to be selected.
+   let pending = PENDING.load(Ordering::Acquire);
+   if !SELECTING.get() && !pending && OPEN.swap(false, Ordering::AcqRel) {
       crate::settings_pages::leave();
       phoenix_runtime::offer_pending_restart();
    }
