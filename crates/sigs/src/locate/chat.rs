@@ -179,7 +179,7 @@ fn command_callback<'ix>(
 /// The closure's vtable, whose `call` slot calls the handler, is loaded a few
 /// small calls below the item's constructor, and the builder names the item
 /// right after constructing it, by a literal or through the actions' id
-/// function:
+/// function, which 101966 hands the action by reference:
 ///
 /// ```text
 /// call item_ctor; ..; lea r8, ["reply"]; mov r9d, 5; call with_id
@@ -276,7 +276,7 @@ fn item_id(ix: &Index<'_>, builder: &Func<'_>, at: usize) -> Option<Vec<u8>> {
    }
    let ctor = path.iter().position(|step| step.at == steps[at].at)?;
    let regs = crate::locate::regs_of(ix, &path);
-   path
+   let named = path
       .iter()
       .enumerate()
       .skip(ctor + 1)
@@ -297,21 +297,54 @@ fn item_id(ix: &Index<'_>, builder: &Func<'_>, at: usize) -> Option<Vec<u8>> {
             Val::Imm(number) => action_id(ix, callee, usize::try_from(number).ok()?),
             _ => None,
          }
+      });
+   named.or_else(|| {
+      let number = switched_action(ix, builder, &steps, at)?;
+      path[ctor + 1..].iter().find_map(|step| {
+         let Op::Call(callee) = step.op else {
+            return None;
+         };
+         action_id(ix, callee, number)
       })
+   })
 }
 
-/// What `func`, an action's id function, returns for action `number`: the
-/// `&'static str` the case its jump table picks returns. x86 tables hold each
-/// case's offset from the table as an `i32`.
-fn action_id(ix: &Index<'_>, func: usize, number: usize) -> Option<Vec<u8>> {
-   const CASES: usize = 256;
-   const LONGEST: u64 = 64;
+/// The action whose case in `builder`'s own jump table runs straight into its
+/// step `at`, unless several do.
+fn switched_action(
+   ix: &Index<'_>,
+   builder: &Func<'_>,
+   steps: &[Step],
+   at: usize,
+) -> Option<usize> {
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return None;
    }
-   let func = ix.function(func)?;
-   let steps = func.steps();
-   let table = steps.iter().enumerate().find_map(|(at, step)| {
+   let table = jump_table(steps)?;
+   let mut reaching = (0..CASES)
+      .map_while(|number| table_case(ix, builder, table, number))
+      .enumerate()
+      .filter(|&(_, case)| {
+         steps[..at]
+            .iter()
+            .rposition(|step| step.at == case)
+            .is_some_and(|start| {
+               !steps[start..at]
+                  .iter()
+                  .any(|step| matches!(step.op, Op::Jump(_) | Op::Ret))
+            })
+      });
+   let (number, _) = reaching.next()?;
+   reaching.next().is_none().then_some(number)
+}
+
+/// The most cases a jump table is read for.
+const CASES: usize = 256;
+
+/// The first jump table `steps` pick from. x86 tables hold each case's offset
+/// from the table as an `i32`.
+fn jump_table(steps: &[Step]) -> Option<usize> {
+   steps.iter().enumerate().find_map(|(at, step)| {
       let Op::Addr { reg, target } = step.op else {
          return None;
       };
@@ -322,18 +355,31 @@ fn action_id(ix: &Index<'_>, func: usize, number: usize) -> Option<Vec<u8>> {
             matches!(step.op, Op::LoadIndexed { base, scale: 4, size: 4, .. } if base == reg)
          })
          .then_some(target)
-   })?;
+   })
+}
+
+/// Where case `number` of `func`'s jump table at `table` starts.
+fn table_case(ix: &Index<'_>, func: &Func<'_>, table: usize, number: usize) -> Option<usize> {
+   let offset = i32::from_le_bytes(ix.image.read(table + 4 * number, 4)?.try_into().ok()?);
+   let target = table.checked_add_signed(isize::try_from(offset).ok()?)?;
+   (func.start..func.end).contains(&target).then_some(target)
+}
+
+/// What `func`, an action's id function, returns for action `number`: the
+/// `&'static str` the case its jump table picks returns.
+fn action_id(ix: &Index<'_>, func: usize, number: usize) -> Option<Vec<u8>> {
+   const LONGEST: u64 = 64;
+   if !matches!(ix.isa, Isa::X86_64 { .. }) {
+      return None;
+   }
+   let func = ix.function(func)?;
+   let table = jump_table(&func.steps())?;
    if number >= CASES {
       return None;
    }
    let mut case = None;
    for index in 0..=number {
-      let offset = i32::from_le_bytes(ix.image.read(table + 4 * index, 4)?.try_into().ok()?);
-      let target = table.checked_add_signed(isize::try_from(offset).ok()?)?;
-      if !(func.start..func.end).contains(&target) {
-         return None;
-      }
-      case = Some(target);
+      case = Some(table_case(ix, &func, table, index)?);
    }
    let mut block = crate::index::op::decode(ix.image, ix.isa, case?, func.end);
    // macOS x86-64 2.0.101557 jumps from each case to a shared `pop rbp; ret`.
