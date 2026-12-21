@@ -15,6 +15,7 @@ use crate::{
       Index,
       Op,
       Reg,
+      Step,
       Value,
       flow,
    },
@@ -26,6 +27,8 @@ const QUICK_DM: &[u8] = b"QUICK_DM_USER";
 const MIN_BUILDER: usize = 0x2000;
 /// The render only forwards its arguments to the body.
 const MAX_RENDER: usize = 0x100;
+/// The render of a profile with a theme of its own swaps the theme around that.
+const MAX_THEMED: usize = 0x400;
 /// Where a win64 call's sixth argument sits on the caller's stack: past the
 /// 32-byte home space and the fifth argument.
 const SIXTH_ARG: isize = 0x28;
@@ -75,7 +78,7 @@ pub fn probe(ix: &Index<'_>) -> Found<String> {
 /// hands a lookup.
 pub fn profile(ix: &Index<'_>) -> Found<Profile> {
    let body = profile_body(ix)?;
-   let wrapper = body.callers().one("the profile body's caller")?;
+   let wrapper = render_of(&body)?;
    if !wrapper.calls().contains(&body.start) {
       return Err(format!(
          "{:#x} reaches the profile body only through a jump",
@@ -99,19 +102,35 @@ pub fn profile(ix: &Index<'_>) -> Found<Profile> {
    })
 }
 
+/// What names the element for `body`: its one caller, or since 101966, where a
+/// themed profile wraps that caller, the one its other callers call as well.
+fn render_of<'a>(body: &Func<'a>) -> Found<Func<'a>> {
+   body.callers().one("the profile body's caller").or_else(|err| {
+      let callers = body.callers();
+      callers
+         .iter()
+         .find(|render| {
+            render.size() <= MAX_RENDER
+               && callers.iter().all(|caller| {
+                  caller.start == render.start
+                     || caller.size() <= MAX_THEMED && caller.calls().contains(&render.start)
+               })
+         })
+         .cloned()
+         .ok_or(err)
+   })
+}
+
 /// The profile's body: the one function loading `QUICK_DM` with one small
 /// caller, the render.
-fn profile_body<'a>(ix: &'a Index<'_>) -> Found<Func<'a>> {
+pub(super) fn profile_body<'a>(ix: &'a Index<'_>) -> Found<Func<'a>> {
    let bodies = ix
       .text(QUICK_DM)
       .into_iter()
       .flat_map(|at| ix.loads_of(at..at + 1))
       .filter_map(|(site, _)| ix.function(site))
       .filter(|body| {
-         body
-            .callers()
-            .one("")
-            .is_ok_and(|render| render.size() <= MAX_RENDER)
+         render_of(body).is_ok_and(|render| render.size() <= MAX_RENDER)
       })
       .map(|body| body.start)
       .collect::<Vec<_>>();
@@ -190,17 +209,34 @@ fn reads_self(ix: &Index<'_>, func: &Func<'_>) -> bool {
    reads
 }
 
-/// The register the body keeps its first argument after `out` in, when that
-/// argument is `self`: the body reads the profile's one-byte fields off it.
+/// The register the body keeps `self` in, when that is its first argument
+/// after `out` or, since 101966, one off its caller's stack: the body reads the
+/// profile's one-byte fields off it.
 fn own_self(ix: &Index<'_>, body: &Func<'_>) -> Option<Reg> {
    let first = ix.isa.slot_arg(0)?;
    let steps = body.flat_steps();
-   let kept = steps.iter().find_map(|step| {
+   let moved = steps.iter().find_map(|step| {
       match step.op {
          Op::Move { dst, src } if src == first => Some(dst),
          _ => None,
       }
-   })?;
+   });
+   moved
+      .filter(|&kept| reads_views(&steps, kept))
+      .or_else(|| {
+         let mut stacked = steps.iter().filter_map(|step| {
+            match step.op {
+               Op::Load { reg, base, size: 8, .. } if ix.isa.is_frame(base) => Some(reg),
+               _ => None,
+            }
+         });
+         stacked.find(|&kept| reads_views(&steps, kept))
+      })
+}
+
+/// Whether `steps` read one-byte fields off `kept` as often as the body reads
+/// the profile's.
+fn reads_views(steps: &[Step], kept: Reg) -> bool {
    let reads = steps
       .iter()
       .filter(|step| {
@@ -211,7 +247,7 @@ fn own_self(ix: &Index<'_>, body: &Func<'_>) -> Option<Reg> {
          )
       })
       .count();
-   (reads >= MIN_VIEW_TESTS).then_some(kept)
+   reads >= MIN_VIEW_TESTS
 }
 
 /// The register the stack pointer lives in.
@@ -294,11 +330,7 @@ fn view_field(body: &Func<'_>, this: u8, user: isize) -> Found<isize> {
             offset,
             size: 1,
          } if base == this => {
-            let full = steps[index + 1..].iter().take(6).any(|next| {
-               matches!(next.op, Op::Cmp { reg: tested, value } if tested == reg
-                  && value == u64::from(FULL_PROFILE))
-            });
-            (offset, full)
+            (offset, picks_full(&steps[index + 1..], reg))
          },
          _ => continue,
       };
@@ -330,6 +362,14 @@ fn view_field(body: &Func<'_>, this: u8, user: isize) -> Found<isize> {
       ));
    }
    Ok(offset)
+}
+
+/// Whether `after` soon compares `reg` with [`FULL_PROFILE`].
+fn picks_full(after: &[Step], reg: Reg) -> bool {
+   after.iter().take(6).any(|next| {
+      matches!(next.op, Op::Cmp { reg: tested, value } if tested == reg
+         && value == u64::from(FULL_PROFILE))
+   })
 }
 
 /// The body's own builder call `(site, builder)` and the register holding
@@ -445,7 +485,32 @@ pub fn actions(ix: &Index<'_>) -> Found<ProfileActions> {
    builders.sort_unstable();
    builders.dedup();
    let more = crate::one("the More button builder", &builders)?;
-   let row = ix.func(more)?.callers().one("the action row")?;
+   // Since 2.0.101966 a second profile, built on Discord's own elements,
+   // draws the same button. Only the GPUI row hands it to a child call.
+   let rows = ix
+      .func(more)?
+      .callers()
+      .iter()
+      .map(|row| action_row(ix, row, more))
+      .collect::<Vec<_>>();
+   let mut refused = Vec::new();
+   let mut found = Vec::new();
+   for row in rows {
+      match row {
+         Ok(row) => found.push(row),
+         Err(reason) => refused.push(reason),
+      }
+   }
+   let count = found.len();
+   match (found.pop(), count) {
+      (Some(row), 1) => Ok(row),
+      (None, _) if !refused.is_empty() => Err(refused.join("; ")),
+      _ => Err(format!("the action row matched {count} times")),
+   }
+}
+
+/// The calls in `row` that take the button `more` builds as a child.
+fn action_row(ix: &Index<'_>, row: &Func<'_>, more: usize) -> Found<ProfileActions> {
    let (out, third) = (
       ix.isa.arg(0).ok_or("no register for the return slot")?,
       ix.isa.arg(2).ok_or("no third argument register")?,
@@ -578,7 +643,8 @@ pub fn probe_banner(ix: &Index<'_>) -> Found<String> {
 
 /// The body's one call of the one function loading `"profile-banner"`, and
 /// the byte of `self` the body tests most, which the full profile's layout
-/// is picked on (`cmp byte [self+variant], 1`).
+/// is picked on (`cmp byte [self+variant], 1`, or a load compared against 1
+/// since 101966).
 pub fn banner(ix: &Index<'_>) -> Found<ProfileBanner> {
    let body = profile_body(ix)?;
    let builders = ix
@@ -608,20 +674,21 @@ pub fn banner(ix: &Index<'_>) -> Found<ProfileBanner> {
       None => builder_self(ix, &body)?.1,
    };
    let mut uses = std::collections::BTreeMap::<isize, (usize, bool)>::new();
-   for step in body.flat_steps() {
+   let steps = body.flat_steps();
+   for (index, step) in steps.iter().enumerate() {
       let (offset, modal) = match step.op {
          Op::CmpMem {
             base,
             offset,
             size: 1,
             value,
-         } if base == this => (offset, value == 1),
+         } if base == this => (offset, value == u64::from(FULL_PROFILE)),
          Op::Load {
+            reg,
             base,
             offset,
             size: 1,
-            ..
-         } if base == this => (offset, false),
+         } if base == this => (offset, picks_full(&steps[index + 1..], reg)),
          _ => continue,
       };
       if offset < MIN_FIELD {

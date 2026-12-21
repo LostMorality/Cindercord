@@ -22,13 +22,19 @@ use crate::{
       Value,
       flow,
    },
-   locate::gpui::gpui,
+   locate::{
+      gpui::gpui,
+      mouse_input,
+      profile::profile_body,
+   },
 };
 
 /// The most steps between a value and its use here.
 const NEAR: usize = 8;
 /// The choice of a tab is a lookup and little else.
 const CHOOSE_MAX: usize = 0x80;
+/// The least code drawing every kind of tab takes.
+const CONTENT_MIN: usize = 0x1000;
 /// The smallest field offset which can be the view's own, far past anything a
 /// small component keeps.
 const FAR_FIELD: isize = 0x1000;
@@ -83,11 +89,25 @@ pub struct ServerRow {
    pub guild:  isize,
 }
 
+/// The full profile's render. Since 101966 the binary has a second profile,
+/// not shown yet, with tabs of its own.
+fn tabs_render<'a>(ix: &'a Index<'_>) -> Found<Func<'a>> {
+   let named = ix.literal(b"UserProfileModalV2Tabs");
+   named.one("profile tabs").or_else(|err| {
+      let calls = profile_body(ix)?.calls();
+      let shown = named.iter().map(|func| func.start);
+      one("profile tabs", shown.filter(|start| calls.contains(start)))
+         .and_then(|start| ix.func(start))
+         .map_err(|other| format!("{err}; {other}"))
+   })
+}
+
 pub fn tabs(ix: &Index<'_>) -> Found<Tabs> {
-   let render = ix.literal(b"UserProfileModalV2Tabs").one("profile tabs")?;
-   let labels = ix
-      .literal(b"BOTS_DATA_ACCESS_TAB")
-      .one("profile tab labels")?;
+   let render = tabs_render(ix)?;
+   let labels = ix.literal(b"BOTS_DATA_ACCESS_TAB");
+   if labels.is_empty() {
+      return Err("no profile tab labels".into());
+   }
    let (press, stored) = press(ix)?;
    let listers = labels.callers();
    let callees = render.calls();
@@ -141,11 +161,41 @@ fn listed(ix: &Index<'_>, render: &Func<'_>, stored: isize) -> Found<usize> {
       }
       let near = &steps[at + 1..steps.len().min(at + 1 + 2 * NEAR)];
       let call = near.iter().position(|step| matches!(step.op, Op::Call(_)))?;
-      let passed = near[..call]
-         .iter()
-         .any(|step| matches!(step.op, Op::Move { dst, src } if dst == first && src == field));
+      let passed = field == first
+         || near[..call]
+            .iter()
+            .any(|step| matches!(step.op, Op::Move { dst, src } if dst == first && src == field));
+      let spilled = near[..call].iter().find_map(|step| {
+         match step.op {
+            Op::Store {
+               value: Value::Reg(value),
+               base,
+               offset,
+               size: 8,
+            } if value == field && ix.isa.is_frame(base) => Some((base, offset)),
+            _ => None,
+         }
+      });
+      let mut kept = field;
       let read = near[call..].iter().any(|step| {
-         matches!(step.op, Op::Load { base, offset: 0, size: 1, .. } if base == field)
+         match step.op {
+            Op::Load {
+               reg,
+               base,
+               offset,
+               size: 8,
+            } if Some((base, offset)) == spilled => {
+               kept = reg;
+               false
+            },
+            Op::Load {
+               base,
+               offset: 0,
+               size: 1,
+               ..
+            } => base == kept,
+            _ => false,
+         }
       });
       (passed && read).then_some(near[call].at)
    });
@@ -159,7 +209,7 @@ fn listed(ix: &Index<'_>, render: &Func<'_>, stored: isize) -> Found<usize> {
 /// is asked for without an argument, or the zoom of the first one read out of
 /// a table there.
 pub fn bar(ix: &Index<'_>) -> Found<TabBar> {
-   let render = ix.literal(b"UserProfileModalV2Tabs").one("profile tabs")?;
+   let render = tabs_render(ix)?;
    let collect = tabs(ix)?.collect;
    let into_any = ix
       .literal(b"leyline::hosted::tabs::TabBar")
@@ -258,7 +308,12 @@ fn takes_nothing(ix: &Index<'_>, func: &Func<'_>) -> bool {
 
 /// The call after the store of the pressed tab's kind, and that field.
 fn press(ix: &Index<'_>) -> Found<(usize, isize)> {
-   let func = ix.literal(b"PRESS_SECTION").one("profile tab press")?;
+   let presses = ix.literal(b"PRESS_SECTION");
+   one("profile tab store", presses.iter().flat_map(stores_kind))
+}
+
+/// Each store of a kind far into the view in `func`, with the call after it.
+fn stores_kind(func: &Func<'_>) -> Vec<(usize, isize)> {
    let steps = func.steps();
    let found = steps.iter().enumerate().filter_map(|(at, step)| {
       let Op::Store {
@@ -276,29 +331,52 @@ fn press(ix: &Index<'_>) -> Found<(usize, isize)> {
          .find(|step| matches!(step.op, Op::Call(_)))?;
       (offset > FAR_FIELD).then_some((call.at, offset))
    });
-   one("profile tab store", found)
+   found.collect()
 }
 
 /// The kinds' jump table starts at the arm right after its jump, which builds
-/// an empty `Div` for the kind with no tab.
+/// an empty `Div` for the kind with no tab. The table is the render's, or since
+/// 101966 that of a function of its own.
 fn content(ix: &Index<'_>, render: &Func<'_>) -> Found<usize> {
    let div_new = gpui(ix)?.div_new;
-   let steps = render.steps();
-   one(
-      "empty profile tab",
-      steps
-         .iter()
-         .enumerate()
-         .filter(|(_, step)| flow::jumps_away(step))
-         .filter_map(|(at, _)| {
-            steps[at + 1..]
-               .iter()
-               .take(2 * NEAR)
-               .find(|step| matches!(step.op, Op::Call(_)))
-               .filter(|step| step.op == Op::Call(div_new))
-               .map(|step| step.at)
-         }),
-   )
+   let mut found = empty_arms(ix, render, div_new);
+   if found.is_empty() {
+      let mut callees = render.calls();
+      callees.sort_unstable();
+      callees.dedup();
+      found = callees
+         .into_iter()
+         .filter_map(|callee| ix.function(callee))
+         .filter(|func| func.size() >= CONTENT_MIN)
+         .flat_map(|func| empty_arms(ix, &func, div_new))
+         .collect();
+   }
+   one("empty profile tab", found.into_iter())
+}
+
+/// Each call of `div_new` that starts the arm a jump table has for its first
+/// value, the arm right after the jump where the table can't be read.
+fn empty_arms(ix: &Index<'_>, func: &Func<'_>, div_new: usize) -> Vec<usize> {
+   let steps = func.steps();
+   steps
+      .iter()
+      .enumerate()
+      .filter(|(_, step)| flow::jumps_away(step))
+      .filter_map(|(at, _)| {
+         let first = mouse_input::tables(&steps[at.saturating_sub(NEAR)..at])
+            .last()
+            .and_then(|table| mouse_input::target(ix, func, table, 0))
+            .and_then(|arm| steps.iter().position(|step| step.at == arm))
+            .unwrap_or(at + 1);
+         steps
+            .get(first..)?
+            .iter()
+            .take(2 * NEAR)
+            .find(|step| matches!(step.op, Op::Call(_)))
+            .filter(|step| step.op == Op::Call(div_new))
+            .map(|step| step.at)
+      })
+      .collect()
 }
 
 pub fn server_row(ix: &Index<'_>) -> Found<ServerRow> {

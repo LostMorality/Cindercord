@@ -134,6 +134,17 @@ impl Isa {
       }
    }
 
+   /// Whether a function may address its stack frame off `reg`: the stack
+   /// pointer, or `rbp` on x86-64.
+   #[must_use]
+   pub const fn is_frame(self, reg: Reg) -> bool {
+      match self {
+         #[cfg(desktop_locators)]
+         Self::X86_64 { .. } => matches!(reg, 4 | 5),
+         _ => reg == self.sp(),
+      }
+   }
+
    /// The registers a call may change, a bit per [`Reg`].
    #[must_use]
    pub const fn caller_saved(self) -> u32 {

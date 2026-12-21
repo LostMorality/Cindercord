@@ -371,8 +371,23 @@ fn always_skip(ix: &Index<'_>, guard: &Step) -> Found<CodePatch> {
 /// the flag at the byte, select every role, and always select 2.
 fn split_toggle(ix: &Index<'_>, label: &Func<'_>) -> Found<Vec<CodePatch>> {
    let list = label.callers().one("profile roles list")?;
-   let section = list.callers().one("profile roles section")?;
+   // Since 2.0.101966 a second profile has its own section over the list.
    let mut found = Vec::new();
+   for section in list.callers().iter() {
+      roles_under(ix, section, &mut found);
+   }
+   let [(shown, toggle)] = found
+      .try_into()
+      .map_err(|found: Vec<_>| format!("{} role count helpers, not 1", found.len()))?;
+   let [flag, every] = shown?;
+   Ok(vec![flag, every, toggle?])
+}
+
+type RolePatches = (Found<[CodePatch; 2]>, Found<CodePatch>);
+
+/// The role count helpers of the functions calling `section`, each with the
+/// toggle's state select.
+fn roles_under(ix: &Index<'_>, section: &Func<'_>, found: &mut Vec<RolePatches>) {
    for caller in section.callers().iter() {
       let steps = caller.flat_steps();
       let mut helper = None;
@@ -389,11 +404,6 @@ fn split_toggle(ix: &Index<'_>, label: &Func<'_>) -> Found<Vec<CodePatch>> {
          }
       }
    }
-   let [(shown, toggle)] = found
-      .try_into()
-      .map_err(|found: Vec<_>| format!("{} role count helpers, not 1", found.len()))?;
-   let [flag, every] = shown?;
-   Ok(vec![flag, every, toggle?])
 }
 
 /// The most bytes the role count helper takes.
