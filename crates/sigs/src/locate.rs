@@ -534,6 +534,8 @@ pub(crate) fn seeded_steps(
          writes: 0,
          indexed_store: None,
          untraced: 0,
+         untraced_load: None,
+         moves_sp: false,
          ..first
       }
    });

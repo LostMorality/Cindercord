@@ -372,6 +372,8 @@ mod tests {
          writes,
          indexed_store: None,
          untraced: 0,
+         untraced_load: None,
+         moves_sp: false,
          native: Native::X86(iced_x86::Mnemonic::Nop),
       }
    }

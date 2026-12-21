@@ -492,7 +492,59 @@ pub struct Step {
    /// from without `op` saying so, a bit per [`Reg`]: a store of one through
    /// an index, a `push`, an `xchg` or an `add` of two registers.
    pub untraced:  u32,
+   /// The memory the instruction copies or derives a value from without `op`
+   /// saying what to: a `push` of a word, a load into a vector register or an
+   /// `add` from memory.
+   pub untraced_load: Option<Read>,
+   /// Whether the stack pointer moves by an amount neither `op` nor
+   /// `writeback` tells.
+   pub moves_sp:  bool,
    pub native:    Native,
+}
+
+/// Memory an instruction reads: `len` bytes at `offset` from `base`, or any at
+/// all through `base` when an index or an unknown length leaves it open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Read {
+   pub base: Reg,
+   pub span: Option<(isize, isize)>,
+}
+
+impl Read {
+   /// Whether it reads any of the eight bytes at `slot` from `base`.
+   #[must_use]
+   pub const fn reaches(self, base: Reg, slot: isize) -> bool {
+      self.base == base
+         && match self.span {
+            Some((offset, len)) => offset < slot + 8 && slot < offset + len,
+            None => true,
+         }
+   }
+
+   /// What `op` reads without a register left holding the whole of a word.
+   const fn of(op: Op) -> Option<Self> {
+      let (base, offset, len) = match op {
+         Op::LoadIndexed { base, .. } => return Some(Self { base, span: None }),
+         Op::Load {
+            base, offset, size, ..
+         } if size != 8 => (base, offset, size as isize),
+         Op::LoadPair {
+            base, offset, size, ..
+         } if size != 8 => (base, offset, 2 * size as isize),
+         Op::VecLoad {
+            base, offset, size, ..
+         } => (base, offset, size as isize),
+         Op::VecLoadPair {
+            base, offset, size, ..
+         } => (base, offset, 2 * size as isize),
+         Op::Atomic { base, offset } => (base, offset, 8),
+         _ => return None,
+      };
+      Some(Self {
+         base,
+         span: Some((offset, len)),
+      })
+   }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -986,6 +1038,68 @@ fn x86_untraced(info: &mut InstructionInfoFactory, instruction: &Instruction, op
       .fold(0, |regs, index| regs | bit(instruction.op_register(index)))
 }
 
+/// [`Step::untraced_load`] and [`Step::moves_sp`] for `instruction`, lowered to
+/// `op` and `writeback`, `depth` bytes above `rbp` where that is the frame.
+#[cfg(desktop_locators)]
+fn x86_untraced_load(
+   info: &mut InstructionInfoFactory,
+   instruction: &Instruction,
+   op: Op,
+   writeback: Option<(Reg, isize)>,
+   depth: Option<isize>,
+) -> (Option<Read>, bool) {
+   const SP: Reg = 4;
+   const RBP: Reg = 5;
+   if instruction.flow_control() != FlowControl::Next {
+      return (None, false);
+   }
+   let used = info.info(instruction);
+   let writes = |access| {
+      matches!(
+         access,
+         OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+      )
+   };
+   let written = |sp: bool| {
+      used
+         .used_registers()
+         .iter()
+         .any(|used| writes(used.access()) && (gpr(used.register()) == Some(SP)) == sp)
+   };
+   let moves_sp = writeback.is_none_or(|(reg, _)| reg != SP)
+      && !matches!(op, Op::Offset { reg: SP, base: SP, .. })
+      && written(true);
+   // A whole word loaded into a register, and a constant pushed and popped
+   // right after, are told.
+   if matches!(op, Op::Load { size: 8, .. } | Op::Imm { .. })
+      || !(written(false) || used.used_memory().iter().any(|used| writes(used.access())))
+   {
+      return (None, moves_sp);
+   }
+   let read = used.used_memory().iter().find_map(|used| {
+      if !matches!(
+         used.access(),
+         OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+      ) {
+         return None;
+      }
+      let len = isize::try_from(used.memory_size().size()).unwrap_or(0);
+      let offset = isize::try_from(used.displacement().cast_signed()).ok();
+      // Rebased as `op` is, too.
+      let (base, moved) = match (gpr(used.base())?, depth) {
+         (RBP, Some(depth)) => (SP, depth),
+         (base, _) => (base, 0),
+      };
+      Some(Read {
+         base,
+         span: offset
+            .filter(|_| used.index() == Register::None && len > 0)
+            .map(|offset| (offset + moved, len)),
+      })
+   });
+   (read, moves_sp)
+}
+
 #[cfg(desktop_locators)]
 fn x86(
    image: &Image<'_>,
@@ -1080,6 +1194,12 @@ fn x86(
          && steps.len() == 1
          && image.read(steps[0].at, 1) == Some(&[0x55][..]);
       let (rebased, next) = x86_frame(&instruction, frame, writeback, op, opens);
+      let (untraced_load, moves_sp) = if registers {
+         let depth = frame.map(|frame| frame.0);
+         x86_untraced_load(&mut info, &instruction, rebased, writeback, depth)
+      } else {
+         (None, false)
+      };
       frame = next;
       let Ok(len) = u8::try_from(instruction.len()) else {
          break;
@@ -1093,6 +1213,8 @@ fn x86(
          writes,
          indexed_store,
          untraced,
+         untraced_load,
+         moves_sp,
          native: Native::X86(instruction.mnemonic()),
       });
    }
@@ -1287,8 +1409,25 @@ fn aarch64(code: &[u8], pc: usize, steps: &mut Vec<Step>) {
          writes,
          indexed_store: None,
          untraced: arm64_untraced(insn),
+         untraced_load: Read::of(op),
+         moves_sp: writeback.is_none_or(|(reg, _)| reg != 31) && arm64_moves_sp(insn, op),
          native: Native::Arm64(insn),
       });
+   }
+}
+
+/// Whether `insn`, lowered to `op`, sets `sp` to more than itself and a
+/// constant: `mov sp, x29`, `sub sp, sp, x8` or `and sp, x9, #-32`.
+const fn arm64_moves_sp(insn: Insn, op: Op) -> bool {
+   match (insn, op) {
+      (_, Op::Move { dst: 31, .. }) => true,
+      (_, Op::Offset { reg: 31, base, .. }) => base != 31,
+      (Insn::Other(word), _) => {
+         word & 0x1F == 31
+            && (word & 0x3FE0_0000 == 0x0B20_0000
+               || matches!(word & 0x7F80_0000, 0x1200_0000 | 0x3200_0000 | 0x5200_0000))
+      },
+      _ => false,
    }
 }
 

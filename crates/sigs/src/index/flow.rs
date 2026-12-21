@@ -228,7 +228,7 @@ pub fn follow(
    entry: Reg,
    mut visit: impl FnMut(&Step, &dyn Fn(Reg) -> bool),
 ) {
-   let _ = follow_from(isa, steps, entry, false, |step, held| {
+   follow_once(isa, steps, &[vec![(entry, 0)]], None, |step, held| {
       visit(step, &|reg| held.iter().any(|held| held.0 == reg));
    });
 }
@@ -251,13 +251,33 @@ pub fn follow_any(
    entry: Reg,
    mut visit: impl FnMut(&Step, &dyn Fn(Reg) -> Vec<isize>),
 ) -> bool {
-   follow_from(isa, steps, entry, true, |step, held| {
+   follow_seeds(isa, steps, &[vec![(entry, 0)]], |step, held| {
       visit(step, &|reg| held.iter().filter(|held| held.0 == reg).map(|held| held.1).collect());
    })
 }
 
-/// A register and an offset from what `entry` held that it may hold.
-type Held = (Reg, isize);
+/// [`follow_any`] of what `seeds` says the registers hold before each step,
+/// none past its end.
+#[cfg(desktop_locators)]
+#[must_use]
+pub fn follow_seeds(
+   isa: Isa,
+   steps: &[Step],
+   seeds: &[Vec<Held>],
+   mut visit: impl FnMut(&Step, &[Held]),
+) -> bool {
+   let mut incoming = Incoming::default();
+   for _ in 0..PASSES {
+      if !follow_once(isa, steps, seeds, Some(&mut incoming), |_, _| ()) {
+         break;
+      }
+   }
+   let learned = follow_once(isa, steps, seeds, Some(&mut incoming), &mut visit);
+   !learned && !incoming.lost
+}
+
+/// A register and an offset from what is followed that it may hold.
+pub type Held = (Reg, isize);
 
 /// A slot at a base register's offset, and the offset from `entry` saved in
 /// it.
@@ -300,48 +320,33 @@ struct Incoming {
 /// offset every time, so this never settles there.
 const PASSES: usize = 16;
 
-fn follow_from(
-   isa: Isa,
-   steps: &[Step],
-   entry: Reg,
-   any: bool,
-   mut visit: impl FnMut(&Step, &[Held]),
-) -> bool {
-   if !any {
-      return !follow_once(isa, steps, entry, None, visit);
-   }
-   let mut incoming = Incoming::default();
-   for _ in 0..PASSES {
-      if !follow_once(isa, steps, entry, Some(&mut incoming), |_, _| ()) {
-         break;
-      }
-   }
-   let learned = follow_once(isa, steps, entry, Some(&mut incoming), &mut visit);
-   !learned && !incoming.lost
-}
-
 /// Goes over `steps` once and tells whether `incoming` learned anything. With
 /// no `incoming`, every step follows from the one laid out before it.
 fn follow_once(
    isa: Isa,
    steps: &[Step],
-   entry: Reg,
+   seeds: &[Vec<Held>],
    mut incoming: Option<&mut Incoming>,
    mut visit: impl FnMut(&Step, &[Held]),
 ) -> bool {
    let any = incoming.is_some();
    let mut learned = false;
-   let mut now = Facts {
-      held:   vec![(entry, 0)],
-      spills: Vec::new(),
-   };
+   let mut now = Facts::default();
    for (index, step) in steps.iter().enumerate() {
       if let Some(facts) = incoming.as_ref().and_then(|incoming| incoming.targets.get(&step.at)) {
          now.merge(facts);
       }
+      if let Some(seeds) = seeds.get(index) {
+         let new = seeds.iter().filter(|held| !now.held.contains(held)).copied().collect::<Vec<_>>();
+         now.held.extend(new);
+      }
       visit(step, &now.held);
       if let Some(incoming) = incoming.as_deref_mut() {
-         incoming.lost |= now.held.iter().any(|&(reg, _)| step.untraced & 1 << reg != 0);
+         incoming.lost |= now.held.iter().any(|&(reg, _)| step.untraced & 1 << reg != 0)
+            || step
+               .untraced_load
+               .is_some_and(|read| now.spills.iter().any(|&(base, slot, _)| read.reaches(base, slot)))
+            || step.moves_sp && now.spills.iter().any(|&(base, ..)| base == isa.sp());
       }
       let (spilled, aliases) = carried(step, &now.held, &now.spills, any);
       // A pair of W registers writes eight bytes total. A spill immediately
@@ -353,6 +358,12 @@ fn follow_once(
          Op::StorePair {
             base, offset, size, ..
          } => Some((base, offset, 2 * isize::from(size))),
+         Op::VecStore {
+            base, offset, size, ..
+         } if any => Some((base, offset, isize::from(size))),
+         Op::VecStorePair {
+            base, offset, size, ..
+         } if any => Some((base, offset, 2 * isize::from(size))),
          _ => None,
       };
       if let Some((base, offset, bytes)) = written {
@@ -369,9 +380,20 @@ fn follow_once(
          now.held
             .retain(|&(reg, _)| isa.caller_saved() & 1 << reg == 0);
       }
-      now.spills
-         .retain(|&(base, ..)| step.writes & 1 << base == 0);
+      let moved = moved_base(step).filter(|_| any);
+      now.spills.retain(|&(base, ..)| {
+         step.writes & 1 << base == 0 || moved.is_some_and(|(reg, _)| reg == base)
+      });
       now.spills.extend(spilled);
+      // The same slots, from where their base is now.
+      if let Some((reg, by)) = moved {
+         for (_, slot, _) in now.spills.iter_mut().filter(|&&mut (base, ..)| base == reg) {
+            *slot = slot.wrapping_sub(by);
+         }
+      }
+      if any && step.moves_sp {
+         now.spills.retain(|&(base, ..)| base != isa.sp());
+      }
       now.held.extend(aliases);
       let Some(incoming) = incoming.as_deref_mut() else {
          continue;
@@ -390,6 +412,15 @@ fn follow_once(
       }
    }
    learned
+}
+
+/// The register `step` moves by a constant, and by how much.
+const fn moved_base(step: &Step) -> Option<(Reg, isize)> {
+   match (step.writeback, step.op) {
+      (Some(moved), _) => Some(moved),
+      (None, Op::Offset { reg, base, offset }) if reg == base => Some((reg, offset)),
+      _ => None,
+   }
 }
 
 /// The slots `step` saves what is `held` in, and the registers it copies or
@@ -631,6 +662,24 @@ fn a_copy_no_op_tells_of_leaves_the_rest_unknown() {
    );
    // push rdi; pop rax
    assert_eq!(held(&[0x57, 0x58]), None);
+   // mov [rsp + 0x20], rdi; push [rsp + 0x20]; pop rax
+   assert_eq!(held(&[0x48, 0x89, 0x7C, 0x24, 0x20, 0xFF, 0x74, 0x24, 0x20, 0x58]), None);
+   // mov [rsp + 0x20], rdi; movups xmm0, [rsp + 0x18]
+   assert_eq!(held(&[0x48, 0x89, 0x7C, 0x24, 0x20, 0x0F, 0x10, 0x44, 0x24, 0x18]), None);
+   // mov [rsp + 0x20], rdi; add rax, [rsp + 0x20]
+   assert_eq!(held(&[0x48, 0x89, 0x7C, 0x24, 0x20, 0x48, 0x03, 0x44, 0x24, 0x20]), None);
+   // mov [rsp], rdi; pop rax
+   assert_eq!(held(&[0x48, 0x89, 0x3C, 0x24, 0x58]), None);
+   // mov [rsp + 0x20], rdi; push [rsp + 0x28]; pop rax reads past it
+   assert_eq!(
+      held(&[0x48, 0x89, 0x7C, 0x24, 0x20, 0xFF, 0x74, 0x24, 0x28, 0x58]),
+      Some(vec![])
+   );
+   // mov [rsp + 0x20], rdi; cmp rax, [rsp + 0x20] copies nothing
+   assert_eq!(
+      held(&[0x48, 0x89, 0x7C, 0x24, 0x20, 0x48, 0x3B, 0x44, 0x24, 0x20]),
+      Some(vec![])
+   );
    // xchg rax, rdi
    assert_eq!(held(&[0x48, 0x97]), None);
    // lea rax, [rdi + rcx]
@@ -644,4 +693,54 @@ fn a_copy_no_op_tells_of_leaves_the_rest_unknown() {
       held(&[0x48, 0x8D, 0x47, 0x08, 0x48, 0x0F, 0x44, 0xC7]),
       Some(vec![0, 8])
    );
+}
+
+#[cfg(desktop_locators)]
+#[test]
+fn a_spill_moves_with_its_base() {
+   use phoenix_hook::image::Format;
+
+   use crate::index::{
+      op,
+      test_image::{
+         BASE,
+         image,
+      },
+   };
+
+   const SYSV: Isa = Isa::X86_64 { win64: false };
+   // mov [rsp + 0x20], rdi; `between`; mov rax, [rsp + `slot`]; ret
+   let held = |between: &[u8], slot: u8| {
+      let code = [
+         &[0x48, 0x89, 0x7C, 0x24, 0x20][..],
+         between,
+         &[0x48, 0x8B, 0x44, 0x24, slot, 0xC3],
+      ]
+      .concat();
+      let end = BASE + code.len();
+      let image = image(Format::Elf, code);
+      let steps = op::decode(&image, SYSV, BASE, end);
+      let mut last = Vec::new();
+      follow_any(SYSV, &steps, 7, |step, holds| {
+         if step.op == Op::Ret {
+            last = holds(0);
+         }
+      })
+      .then_some(last)
+   };
+   // sub rsp, 8
+   assert_eq!(held(&[0x48, 0x83, 0xEC, 0x08], 0x28), Some(vec![0]));
+   assert_eq!(held(&[0x48, 0x83, 0xEC, 0x08], 0x20), Some(vec![]));
+   // push rbx
+   assert_eq!(held(&[0x53], 0x28), Some(vec![0]));
+   // lea rsp, [rsp - 8]
+   assert_eq!(held(&[0x48, 0x8D, 0x64, 0x24, 0xF8], 0x28), Some(vec![0]));
+   // sub rsp, 8; add rsp, 8
+   assert_eq!(
+      held(&[0x48, 0x83, 0xEC, 0x08, 0x48, 0x83, 0xC4, 0x08], 0x20),
+      Some(vec![0])
+   );
+   // and rsp, -32; sub rsp, rcx: nowhere known.
+   assert_eq!(held(&[0x48, 0x83, 0xE4, 0xE0], 0x20), None);
+   assert_eq!(held(&[0x48, 0x29, 0xCC], 0x20), None);
 }

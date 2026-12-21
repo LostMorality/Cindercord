@@ -2631,23 +2631,17 @@ fn returns_pushed_local(
    unspill_slot(ix, &body, &mut all_states);
    // A call or tail jump handed the slot could rewrite it after the copy, on
    // any path: a register two of them merge in may hold it on one only.
-   let Some(holders) = slot_holders(ix, &body) else {
+   let Some(holders) = arg_holders(ix, &body, ix.isa.sret()) else {
       return false;
    };
-   let may_hold = |index: usize, reg: Reg| {
-      holders[index] & 1 << reg != 0
-         || arg_offset(all_states[index][usize::from(reg)]).is_some()
-   };
-   let on_stack = stack_handed(ix, &body, &all_states, may_hold);
-   let hands_slot = body.iter().zip(on_stack).enumerate().any(|(index, (step, on_stack))| {
-      hands_off(&body, step) && (on_stack || call_regs(ix).any(|reg| may_hold(index, reg)))
-   });
-   if hands_slot {
+   if hands_slot(ix, &body, &all_states, &holders) {
       return false;
    }
    let steps = &body[..block.end];
    let states = &all_states[..block.end];
    let mut local = None;
+   // What may hold an address in the local on some path only.
+   let mut may_local = Vec::new();
    // The last push or the return block's start, whichever came later: words
    // count only when loaded at or after it.
    let mut since = 0;
@@ -2668,12 +2662,21 @@ fn returns_pushed_local(
          match (local, ix.isa.arg(0).and_then(frame)) {
             (_, None) => return false,
             (Some(seen), Some(at)) if seen != at => return false,
-            (_, at) => local = at,
+            (None, Some(at)) => {
+               let Some(may) = frame_holders(ix, &body, &all_states, &(at..at + 24)) else {
+                  return false;
+               };
+               may_local = may;
+               local = Some(at);
+            },
+            (Some(_), Some(_)) => {},
          }
          // Only copies made after the last push carry its final words.
          copies.clear();
          since = since.max(index);
-      } else if local.is_some_and(|local| touches_local(ix, steps, step, regs, local)) {
+      } else if local
+         .is_some_and(|local| touches_local(ix, steps, step, regs, &may_local[index], local))
+      {
          // An extend or an inlined push's len step changes the Vec too.
          copies.clear();
          vregs.clear();
@@ -2724,6 +2727,25 @@ fn returns_pushed_local(
    })
 }
 
+/// Whether any of `steps` hands a call or tail jump the return slot, which
+/// `holders` has the registers that may hold.
+#[cfg(desktop_locators)]
+fn hands_slot(
+   ix: &Index<'_>,
+   steps: &[Step],
+   states: &[crate::index::flow::Regs],
+   holders: &[u32],
+) -> bool {
+   let may_hold = |index: usize, reg: Reg| {
+      holders[index] & 1 << reg != 0
+         || arg_offset(states[index][usize::from(reg)]).is_some()
+   };
+   let on_stack = stack_handed(ix, steps, states, may_hold);
+   steps.iter().zip(on_stack).enumerate().any(|(index, (step, on_stack))| {
+      hands_off(steps, step) && (on_stack || call_regs(ix).any(|reg| may_hold(index, reg)))
+   })
+}
+
 /// Whether `callee`, handed a `Vec` in its first argument, only appends
 /// `layout` items to it, as `Vec::extend` does: it hands the `Vec` only to
 /// one [`reserve`](crate::locate::vec_push::reserve), or the generic grow that
@@ -2735,14 +2757,19 @@ fn extends_vec(ix: &Index<'_>, callee: usize, layout: GrowLayout) -> bool {
    };
    let steps = seeded_steps(ix, func.flat_steps(), &[(raw, 0)]);
    let states = regs_of(ix, &steps);
+   // A register two paths merge in may hold the `Vec` on one only.
+   let Some(holders) = arg_holders(ix, &steps, raw) else {
+      return false;
+   };
    let on_stack = stack_handed(ix, &steps, &states, |index, reg| {
-      arg_offset(states[index][usize::from(reg)]).is_some()
+      holders[index] & 1 << reg != 0 || arg_offset(states[index][usize::from(reg)]).is_some()
    });
    let mut reserved = false;
    for (at, ((step, regs), on_stack)) in steps.iter().zip(&states).zip(on_stack).enumerate() {
       let vec = |reg: Reg| arg_offset(regs[usize::from(reg)]);
+      let only_may = |reg: Reg| holders[at] & 1 << reg != 0 && vec(reg).is_none();
       if hands_off_or_leaves(&steps, step) {
-         if on_stack {
+         if on_stack || call_regs(ix).any(only_may) {
             return false;
          }
          let mut handed = call_regs(ix).filter(|&reg| vec(reg).is_some()).peekable();
@@ -2759,46 +2786,46 @@ fn extends_vec(ix: &Index<'_>, callee: usize, layout: GrowLayout) -> bool {
          reserved = true;
          continue;
       }
-      match store_span(ix, step, Some(regs)) {
-         Some(span) => {
-            if vec(span.base).is_some_and(|at| at + span.offset != 16 || span.len != 8) {
-               return false;
+      if let Some(span) = store_span(ix, step, Some(regs)) {
+         if only_may(span.base)
+            || vec(span.base).is_some_and(|at| at + span.offset != 16 || span.len != 8)
+         {
+            return false;
+         }
+         // Only a value that can't be a grown `len` rejects.
+         let wrong = |value: Value| {
+            if constant(ix, regs, value).is_some() {
+               return true;
             }
-            // Only a value that can't be a grown `len` rejects.
-            let wrong = |value: Value| {
-               if constant(ix, regs, value).is_some() {
-                  return true;
-               }
-               let Value::Reg(reg) = value else {
-                  return false;
-               };
-               let len = crate::locate::ARG + 16;
-               match regs[usize::from(reg)] {
-                  Val::Spilled { slot, bias } if slot == len => bias < 0,
-                  Val::Spilled { slot, .. } => {
-                     (crate::locate::ARG..crate::locate::ARG + 24).contains(&slot)
-                  },
-                  Val::Stack(_) | Val::Addr(_) | Val::Returned(_) => true,
-                  Val::Unknown | Val::Imm(_) => false,
-               }
+            let Value::Reg(reg) = value else {
+               return false;
             };
-            // A write to `len` whose value isn't read off it, an atomic
-            // `lock sub` say, can shrink it.
-            let words = stored_words(ix, step);
-            let to_len = |&(base, offset, _): &(Reg, isize, Value)| {
-               vec(base).is_some_and(|at| at + offset == 16)
-            };
-            let unread = vec(span.base).is_some() && !words.iter().any(to_len);
-            let bad = words.iter().any(|word| to_len(word) && wrong(word.2));
-            if unread || bad {
-               return false;
+            let len = crate::locate::ARG + 16;
+            match regs[usize::from(reg)] {
+               Val::Spilled { slot, bias } if slot == len => bias < 0,
+               Val::Spilled { slot, .. } => {
+                  (crate::locate::ARG..crate::locate::ARG + 24).contains(&slot)
+               },
+               Val::Stack(_) | Val::Addr(_) | Val::Returned(_) => true,
+               Val::Unknown | Val::Imm(_) => false,
             }
-         },
-         None => {
-            if step.op == Op::Other && written(ix, step, &vec).is_some() {
-               return false;
-            }
-         },
+         };
+         // A write to `len` whose value isn't read off it, an atomic
+         // `lock sub` say, can shrink it.
+         let words = stored_words(ix, step);
+         let to_len = |&(base, offset, _): &(Reg, isize, Value)| {
+            vec(base).is_some_and(|at| at + offset == 16)
+         };
+         let unread = vec(span.base).is_some() && !words.iter().any(to_len);
+         let bad = words.iter().any(|word| to_len(word) && wrong(word.2));
+         if unread || bad {
+            return false;
+         }
+      } else {
+         let vec = |reg: Reg| vec(reg).or_else(|| only_may(reg).then_some(0));
+         if step.op == Op::Other && written(ix, step, &vec).is_some() {
+            return false;
+         }
       }
    }
    reserved
@@ -2827,6 +2854,11 @@ fn rewrites_local(
    let Some(first) = steps[..end].iter().position(pushes) else {
       return true;
    };
+   let vec = local..local + 24;
+   // A register two paths merge in may hold an address in it on one only.
+   let Some(may) = frame_holders(ix, steps, states, &vec) else {
+      return true;
+   };
    let target = |step: &Step| {
       match step.op {
          Op::Jump(to) | Op::Branch(to) => steps.iter().position(|step| step.at == to),
@@ -2848,7 +2880,7 @@ fn rewrites_local(
                || matches!(steps[before].op, Op::Jump(_) | Op::Branch(_) | Op::Ret)
          })
          .map_or(0, |before| before + 1);
-      (start..at).any(|arm| touches_local(ix, steps, &steps[arm], &states[arm], local))
+      (start..at).any(|arm| touches_local(ix, steps, &steps[arm], &states[arm], &may[arm], local))
    });
    if fills_and_skips {
       return true;
@@ -2869,26 +2901,29 @@ fn rewrites_local(
       matches!(step.op, Op::Call(push) if appends.contains(&push)
          && matches!(VecPush::decode(ix, push), Ok(VecPush::Inline { .. })))
    });
-   let vec = local..local + 24;
    let len = local + 16;
    // An address in it stored before the push can still reach a call after.
    let on_stack = stack_handed(
       ix,
       steps,
       states,
-      |index, reg| matches!(states[index][usize::from(reg)], Val::Stack(at) if vec.contains(&at)),
+      |index, reg| {
+         matches!(states[index][usize::from(reg)], Val::Stack(at) if vec.contains(&at))
+            || may[index].iter().any(|&(held, at)| held == reg && vec.contains(&at))
+      },
    );
    steps
       .iter()
       .zip(states)
+      .zip(&may)
       .zip(on_stack)
       .take(to)
       .skip(from)
-      .any(|((step, regs), on_stack)| {
+      .any(|(((step, regs), may), on_stack)| {
          if on_stack {
             return true;
          }
-         if !touches_local(ix, steps, step, regs, local) {
+         if !touches_local(ix, steps, step, regs, may, local) {
             return false;
          }
          if hands_off(steps, step) {
@@ -2896,7 +2931,10 @@ fn rewrites_local(
             // any path after it.
             let first = ix.isa.arg(0);
             let only_first = call_regs(ix)
-               .filter(|&reg| frame_of(regs, reg).is_some_and(|at| vec.contains(&at)))
+               .filter(|&reg| {
+                  frame_of(regs, reg).is_some_and(|at| vec.contains(&at))
+                     || may.iter().any(|&(held, at)| held == reg && vec.contains(&at))
+               })
                .all(|reg| Some(reg) == first);
             let extends = first.and_then(|reg| frame_of(regs, reg)) == Some(local)
                && only_first
@@ -2928,35 +2966,68 @@ fn frame_of(regs: &crate::index::flow::Regs, reg: Reg) -> Option<isize> {
    }
 }
 
+/// For each of `steps`, the registers that may hold an address in the frame
+/// bytes `range` before it on some path, or one moved on from there, and the
+/// frame offset it is at. `None` when they can't be followed.
+#[cfg(desktop_locators)]
+fn frame_holders(
+   ix: &Index<'_>,
+   steps: &[Step],
+   states: &[crate::index::flow::Regs],
+   range: &std::ops::Range<isize>,
+) -> Option<Vec<Vec<flow::Held>>> {
+   let seeds = states
+      .iter()
+      .map(|regs| {
+         (0..32)
+            .filter(|&reg| reg != ix.isa.sp())
+            .filter_map(|reg| Some((reg, frame_of(regs, reg)?)))
+            .filter(|(_, at)| range.contains(at))
+            .collect()
+      })
+      .collect::<Vec<_>>();
+   let mut holders = Vec::with_capacity(steps.len());
+   flow::follow_seeds(ix.isa, steps, &seeds, |_, held| holders.push(held.to_vec()))
+      .then_some(holders)
+}
+
 /// Whether `step` writes any of the 24 bytes of the `Vec` at frame offset
-/// `local`, or hands a call or tail jump a pointer into them.
+/// `local`, or hands a call or tail jump a pointer into them. `may` is what
+/// [`frame_holders`] has for it.
 #[cfg(desktop_locators)]
 fn touches_local(
    ix: &Index<'_>,
    steps: &[Step],
    step: &Step,
    regs: &crate::index::flow::Regs,
+   may: &[flow::Held],
    local: isize,
 ) -> bool {
-   touches_frame(ix, steps, step, regs, local..local + 24)
+   touches_frame(ix, steps, step, regs, may, &(local..local + 24))
 }
 
 /// Whether `step` writes any of the frame bytes `vec`, or hands a call or
-/// tail jump a pointer into them.
+/// tail jump a pointer into them, on any path. `may` is what
+/// [`frame_holders`] has for it.
 #[cfg(desktop_locators)]
 fn touches_frame(
    ix: &Index<'_>,
    steps: &[Step],
    step: &Step,
    regs: &crate::index::flow::Regs,
-   vec: std::ops::Range<isize>,
+   may: &[flow::Held],
+   vec: &std::ops::Range<isize>,
 ) -> bool {
    let frame = |reg: Reg| frame_of(regs, reg);
+   let any_at = |reg: Reg| {
+      let may = may.iter().filter(move |held| held.0 == reg);
+      frame(reg).into_iter().chain(may.map(|held| held.1))
+   };
+   let inside = |reg: Reg| any_at(reg).any(|at| vec.contains(&at));
    if hands_off(steps, step) {
-      return call_regs(ix).any(|reg| frame(reg).is_some_and(|at| vec.contains(&at)));
+      return call_regs(ix).any(inside);
    }
    // An address in them stored anywhere can reach a call on the stack.
-   let inside = |reg: Reg| frame(reg).is_some_and(|at| vec.contains(&at));
    let escapes = match step.op {
       Op::Store {
          value: Value::Reg(value),
@@ -2968,17 +3039,23 @@ fn touches_frame(
    if escapes {
       return true;
    }
-   let span = match store_span(ix, step, Some(regs)) {
+   let overlaps = |span: std::ops::Range<isize>| span.start < vec.end && vec.start < span.end;
+   match store_span(ix, step, Some(regs)) {
       Some(span) => {
-         frame(span.base).map(|at| {
+         any_at(span.base).any(|at| {
             let start = at + span.offset;
-            start..start.saturating_add(isize::try_from(span.len).unwrap_or(isize::MAX))
+            overlaps(start..start.saturating_add(isize::try_from(span.len).unwrap_or(isize::MAX)))
          })
       },
-      None if step.op == Op::Other => written(ix, step, &frame),
-      None => None,
-   };
-   span.is_some_and(|span| span.start < vec.end && vec.start < span.end)
+      None if step.op == Op::Other => {
+         written(ix, step, &frame).is_some_and(overlaps)
+            || may.iter().any(|&(held, at)| {
+               written(ix, step, &|reg| if reg == held { Some(at) } else { frame(reg) })
+                  .is_some_and(overlaps)
+            })
+      },
+      None => false,
+   }
 }
 
 /// `states` with every word reloaded from a frame slot that holds the return
@@ -3011,8 +3088,11 @@ fn unspill_slot(ix: &Index<'_>, steps: &[Step], states: &mut [crate::index::flow
       .collect::<HashSet<_>>()
       .into_iter()
       .filter(|&at| {
-         steps.iter().zip(&*states).all(|(step, regs)| {
-            save(step, regs) == Some(at) || !touches_frame(ix, steps, step, regs, at..at + 8)
+         let word = at..at + 8;
+         frame_holders(ix, steps, states, &word).is_some_and(|may| {
+            steps.iter().zip(&*states).zip(&may).all(|((step, regs), may)| {
+               save(step, regs) == Some(at) || !touches_frame(ix, steps, step, regs, may, &word)
+            })
          })
       })
       .collect::<HashSet<_>>();
@@ -3028,13 +3108,13 @@ fn unspill_slot(ix: &Index<'_>, steps: &[Step], states: &mut [crate::index::flow
    }
 }
 
-/// For each of `steps`, [`seeded_steps`] with the return slot, a bit for each
-/// register that may hold the slot or an address in it before the step, on any
-/// path. `None` when it can't be followed.
+/// For each of `steps`, [`seeded_steps`] with `arg`, a bit for each register
+/// that may hold what `arg` came with or an address in it before the step, on
+/// any path. `None` when it can't be followed.
 #[cfg(desktop_locators)]
-fn slot_holders(ix: &Index<'_>, steps: &[Step]) -> Option<Vec<u32>> {
+fn arg_holders(ix: &Index<'_>, steps: &[Step], arg: Reg) -> Option<Vec<u32>> {
    let mut holders = Vec::with_capacity(steps.len());
-   flow::follow_any(ix.isa, steps, ix.isa.sret(), |_, held| {
+   flow::follow_any(ix.isa, steps, arg, |_, held| {
       let regs = (0..32).filter(|&reg| !held(reg).is_empty());
       holders.push(regs.fold(0, |regs, reg| regs | 1 << reg));
    })
@@ -3347,7 +3427,7 @@ fn menu_vec_fill(
    // slot or an address in it on the stack.
    let seeded = seeded_steps(ix, steps.to_vec(), &[(sret, 0)]);
    let states = regs_of(ix, &seeded);
-   let holders = slot_holders(ix, &seeded).ok_or_else(lost)?;
+   let holders = arg_holders(ix, &seeded, sret).ok_or_else(lost)?;
    let on_stack = stack_handed(ix, &seeded, &states, |index, reg| {
       holders[index] & 1 << reg != 0 || arg_offset(states[index][usize::from(reg)]).is_some()
    });
@@ -3501,16 +3581,32 @@ fn search_push(ix: &Index<'_>, func: &Func<'_>, chat: &MessageMenu) -> Found<Vec
       .filter(|&(_, count)| count >= 3)
       .filter_map(|(callee, _)| VecPush::decode(ix, callee).ok())
       .filter(|push| push.size() == chat.layout.size)
+      .filter(|&push| matches!(push, VecPush::Inline { .. }) || writes_vec(ix, push.callee()))
       .collect::<Vec<_>>();
    pushes.sort_unstable_by_key(|push| push.callee());
    one("the search result menu's MenuItem push", &pushes)
+}
+
+/// Whether `push` stores to the `Vec` in its first argument. Dropping one
+/// hands its item size to the free the way a push does to a copy, but steps no
+/// `len`.
+#[cfg(desktop_locators)]
+fn writes_vec(ix: &Index<'_>, push: usize) -> bool {
+   let (Some(raw), Ok(func)) = (ix.isa.arg(0), ix.func(push)) else {
+      return false;
+   };
+   let steps = seeded_steps(ix, func.flat_steps(), &[(raw, 0)]);
+   let states = regs_of(ix, &steps);
+   steps.iter().zip(&states).any(|(step, regs)| {
+      store_span(ix, step, Some(regs))
+         .is_some_and(|span| arg_offset(regs[usize::from(span.base)]).is_some())
+   })
 }
 
 /// Checks that `push` appends to a `Vec` laid out `[cap, ptr, len]`, the
 /// order the detour reads it in, and returns its `grow_one`.
 #[cfg(desktop_locators)]
 fn push_layout(ix: &Index<'_>, build: &Func<'_>, push: VecPush) -> Found<usize> {
-   use crate::locate::ARG;
    match push {
       VecPush::Inline { grow, .. } => {
          let grows = build
@@ -3527,82 +3623,102 @@ fn push_layout(ix: &Index<'_>, build: &Func<'_>, push: VecPush) -> Found<usize> 
          }
          Ok(grow)
       },
-      VecPush::Function { push, size } => {
-         let raw = ix.isa.arg(0).ok_or("ISA has no first argument register")?;
-         let steps = seeded_steps(ix, ix.func(push)?.flat_steps(), &[(raw, 0)]);
-         let states = regs_of(ix, &steps);
-         let len = Val::Spilled {
-            slot: ARG + 16,
-            bias: 1,
-         };
-         let on_stack = stack_handed(ix, &steps, &states, |index, reg| {
-            arg_offset(states[index][usize::from(reg)]).is_some()
-         });
-         let (mut stepped, mut handed) = (false, None);
-         for ((step, regs), on_stack) in steps.iter().zip(&states).zip(on_stack) {
-            let vec = |reg: Reg| arg_offset(regs[usize::from(reg)]);
-            if on_stack {
-               return Err(format!(
-                  "push {push:#x} hands its Vec to {:#x} on the stack",
-                  step.at
-               ));
-            }
-            if hands_off_or_leaves(&steps, step) {
-               let grows = matches!(step.op, Op::Call(target)
-                  if VecPush::decode(ix, target).is_ok_and(|grow| grow == VecPush::Inline { grow: target, size }));
-               let taken = call_regs(ix).any(|reg| vec(reg).is_some());
-               if taken && (!grows || vec(raw) != Some(0)) {
-                  return Err(format!(
-                     "push {push:#x} hands its Vec to {:#x}, not to a grow_one",
-                     step.at
-                  ));
-               }
-               // Past the check, a grow that took the Vec took it first.
-               if taken && let Op::Call(target) = step.op {
-                  if handed.is_some_and(|grow| grow != target) {
-                     return Err(format!("push {push:#x} hands its Vec to two grow_ones"));
-                  }
-                  handed = Some(target);
-               }
-               continue;
-            }
-            let steps_len = matches!(step.op, Op::Store {
-               value: Value::Reg(value),
-               size: 8,
-               ..
-            } if regs[usize::from(value)] == len);
-            let writes = match store_span(ix, step, Some(regs)) {
-               Some(span) => vec(span.base).map(|at| (at + span.offset, span.len)),
-               None if step.op == Op::Other && written(ix, step, &vec).is_some() => {
-                  Some((0, usize::MAX))
-               },
-               None => None,
-            };
-            match writes {
-               Some((16, 8)) if steps_len => stepped = true,
-               Some((at, bytes)) => {
-                  return Err(format!(
-                     "push {push:#x} writes {bytes} bytes at {at:+#x} of its Vec at {:#x}, not \
-                      only len at +0x10",
-                     step.at
-                  ));
-               },
-               None => {},
-            }
+      VecPush::Function { push, size } => pushed_layout(ix, push, size),
+   }
+}
+
+/// [`push_layout`] of an outlined `push` of `size`-byte items.
+#[cfg(desktop_locators)]
+fn pushed_layout(ix: &Index<'_>, push: usize, size: usize) -> Found<usize> {
+   use crate::locate::ARG;
+   let raw = ix.isa.arg(0).ok_or("ISA has no first argument register")?;
+   let steps = seeded_steps(ix, ix.func(push)?.flat_steps(), &[(raw, 0)]);
+   let states = regs_of(ix, &steps);
+   let len = Val::Spilled {
+      slot: ARG + 16,
+      bias: 1,
+   };
+   // A register two paths merge in may hold the Vec on one only.
+   let holders = arg_holders(ix, &steps, raw)
+      .ok_or_else(|| format!("push {push:#x} moves its Vec on where it can't be followed"))?;
+   let on_stack = stack_handed(ix, &steps, &states, |index, reg| {
+      holders[index] & 1 << reg != 0
+         || arg_offset(states[index][usize::from(reg)]).is_some()
+   });
+   let (mut stepped, mut handed) = (false, None);
+   for (((step, regs), held), on_stack) in
+      steps.iter().zip(&states).zip(&holders).zip(on_stack)
+   {
+      let vec = |reg: Reg| arg_offset(regs[usize::from(reg)]);
+      let only_may = |reg: Reg| held & 1 << reg != 0 && vec(reg).is_none();
+      if on_stack {
+         return Err(format!(
+            "push {push:#x} hands its Vec to {:#x} on the stack",
+            step.at
+         ));
+      }
+      if hands_off_or_leaves(&steps, step) {
+         let grows = matches!(step.op, Op::Call(target)
+            if VecPush::decode(ix, target).is_ok_and(|grow| grow == VecPush::Inline { grow: target, size }));
+         let maybe = call_regs(ix).any(only_may);
+         let taken = call_regs(ix).any(|reg| vec(reg).is_some());
+         if maybe || taken && (!grows || vec(raw) != Some(0)) {
+            return Err(format!(
+               "push {push:#x} hands its Vec to {:#x}, not to a grow_one",
+               step.at
+            ));
          }
-         // The grow_one reads cap from the first word, which with len at the
-         // third leaves ptr the second.
-         let Some(grow) = handed else {
-            return Err(format!("push {push:#x} hands its Vec to no grow_one"));
-         };
-         if stepped {
-            Ok(grow)
-         } else {
-            Err(format!(
-               "push {push:#x} stores no len + 1 at +0x10 of its Vec"
-            ))
+         // Past the check, a grow that took the Vec took it first.
+         if taken && let Op::Call(target) = step.op {
+            if handed.is_some_and(|grow| grow != target) {
+               return Err(format!("push {push:#x} hands its Vec to two grow_ones"));
+            }
+            handed = Some(target);
          }
-      },
+         continue;
+      }
+      let steps_len = matches!(step.op, Op::Store {
+         value: Value::Reg(value),
+         size: 8,
+         ..
+      } if regs[usize::from(value)] == len);
+      let writes = match store_span(ix, step, Some(regs)) {
+         Some(span) if only_may(span.base) => Some((0, usize::MAX)),
+         Some(span) => vec(span.base).map(|at| (at + span.offset, span.len)),
+         None
+            if step.op == Op::Other
+               && written(ix, step, &|reg| {
+                  vec(reg).or_else(|| only_may(reg).then_some(0))
+               })
+               .is_some() =>
+         {
+            Some((0, usize::MAX))
+         },
+         None => None,
+      };
+      match writes {
+         Some((16, 8)) if steps_len => stepped = true,
+         Some((at, bytes)) => {
+            return Err(format!(
+               "push {push:#x} writes {bytes} bytes at {at:+#x} of its Vec at {:#x}, not \
+                only len at +0x10",
+               step.at
+            ));
+         },
+         None => {},
+      }
+   }
+   // The grow_one reads cap from the first word, which with len at the
+   // third leaves ptr the second.
+   let Some(grow) = handed else {
+      return Err(format!("push {push:#x} hands its Vec to no grow_one"));
+   };
+   if stepped {
+      Ok(grow)
+   } else {
+      Err(format!(
+         "push {push:#x} stores no len + 1 at +0x10 of its Vec"
+      ))
    }
 }
 
@@ -4230,6 +4346,7 @@ mod tests {
       store_span,
       stores_u16_indexed,
       unknown_slot_write,
+      writes_vec,
    };
    use crate::{
       index::{
@@ -4498,6 +4615,88 @@ mod tests {
          panic!("no push after the lea");
       };
       rewrites_local(&ix, &steps, &states, steps.len(), &[push], local, LAYOUT)
+   }
+
+   /// Whether what follows a push of the local at `rsp + 0x20` rewrites it by
+   /// handing a helper `rbx`, `lea rbx, [rsp + taken]` on one path and
+   /// `lea rbx, [rsp + 0x60]` on the other.
+   fn rewrites_by_merged(taken: u8) -> bool {
+      let tail = [
+         // test al, al; jne other; lea rbx, [rsp + taken]; jmp both
+         &[0x84, 0xC0, 0x75, 0x07, 0x48, 0x8D, 0x5C, 0x24, taken, 0xEB, 0x05][..],
+         // other: lea rbx, [rsp + 0x60]; both: mov rdi, rbx; call helper
+         &[0x48, 0x8D, 0x5C, 0x24, 0x60, 0x48, 0x89, 0xDF],
+         &CALL_NEXT,
+      ]
+      .concat();
+      rewrites(&tail)
+   }
+
+   #[test]
+   fn a_register_that_may_hold_the_vec_can_rewrite_it() {
+      assert!(rewrites_by_merged(0x20));
+      assert!(!rewrites_by_merged(0x40));
+      // The same store through rbx: mov qword ptr [rbx + 0x10], 0.
+      let store = |taken: u8| {
+         rewrites(&[
+            0x84, 0xC0, 0x75, 0x07, 0x48, 0x8D, 0x5C, 0x24, taken, 0xEB, 0x05, 0x48, 0x8D, 0x5C,
+            0x24, 0x60, 0x48, 0xC7, 0x43, 0x10, 0, 0, 0, 0,
+         ])
+      };
+      assert!(store(0x20));
+      assert!(!store(0x40));
+   }
+
+   #[test]
+   fn an_extend_hands_no_helper_what_may_be_its_vec() {
+      // push rbx; mov rbx, rdi; mov esi, 1; call reserve; test al, al;
+      // jne both; mov rcx, rbx; both: mov rdi, rcx; call helper; the len step
+      let extends = |moved: [u8; 3]| {
+         let extend = |at: usize| {
+            let head = [0x53, 0x48, 0x89, 0xFB, 0xBE, 1, 0, 0, 0];
+            let merge = [&[0x84, 0xC0, 0x75, 0x03][..], &moved, &[0x48, 0x89, 0xCF]].concat();
+            let helper = at + head.len() + 5 + merge.len();
+            [
+               &head[..],
+               &call(at + head.len(), BASE + STRIDE),
+               &merge,
+               &call(helper, BASE + 3 * STRIDE),
+               &[
+                  0x48, 0x8B, 0x43, 0x10, 0x48, 0x83, 0xC0, 0x01, 0x48, 0x89, 0x43, 0x10, 0x5B,
+                  0xC3,
+               ],
+            ]
+            .concat()
+         };
+         let image = functions(&[&extend, &reserve(BASE + 2 * STRIDE), &grow, &ret]);
+         extends_vec(&Index::new(&image, SYSV), BASE, LAYOUT)
+      };
+      // mov rcx, rbx
+      assert!(!extends([0x48, 0x89, 0xD9]));
+      // mov rcx, rax
+      assert!(extends([0x48, 0x89, 0xC1]));
+   }
+
+   #[test]
+   fn a_drop_of_the_vec_is_no_push() {
+      // mov rax, [rdi + 0x10]; add rax, 1; mov [rdi + 0x10], rax; ret
+      let push = |_: usize| {
+         vec![
+            0x48, 0x8B, 0x47, 0x10, 0x48, 0x83, 0xC0, 0x01, 0x48, 0x89, 0x47, 0x10, 0xC3,
+         ]
+      };
+      // mov esi, 8; mov edx, ITEM; jmp free
+      let drop = |at: usize| {
+         [
+            &[0xBE, 8, 0, 0, 0, 0xBA, 0x10, 0x02, 0, 0][..],
+            &jump(at + 10, BASE + 2 * STRIDE),
+         ]
+         .concat()
+      };
+      let image = functions(&[&push, &drop, &ret]);
+      let ix = Index::new(&image, SYSV);
+      assert!(writes_vec(&ix, BASE));
+      assert!(!writes_vec(&ix, BASE + STRIDE));
    }
 
    #[test]

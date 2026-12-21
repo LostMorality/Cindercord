@@ -220,6 +220,8 @@ mod tests {
          writeback: None,
          writes: 0,
          untraced: 0,
+         untraced_load: None,
+         moves_sp: false,
          indexed_store: None,
          native: Native::Thumb(0),
       }
