@@ -2825,7 +2825,14 @@ mod windows {
          other.kill().unwrap();
          other.wait().unwrap();
          crate::install::replace(&staged, &app, &root.join("old")).unwrap();
-         fs::remove_dir_all(root).unwrap();
+         // Windows can hold an exe for a moment after its process is gone.
+         let removed = (0..50).any(|_| {
+            fs::remove_dir_all(&root).is_ok() || {
+               std::thread::sleep(std::time::Duration::from_millis(100));
+               false
+            }
+         });
+         assert!(removed);
       }
 
       #[test]
