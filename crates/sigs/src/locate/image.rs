@@ -22,6 +22,7 @@ use phoenix_hook::{
 use crate::{
    Found,
    index::{
+      Func,
       Index,
       Isa,
       Native,
@@ -45,6 +46,11 @@ const MIN_PATH_SITES: usize = 8;
 /// Windows and Linux x86-64, 2 on macOS and 1 on Linux arm64, where the rest
 /// return the `Img` itself. `copies_element` checks the size on top.
 const MIN_ANY_SITES: usize = 1;
+
+/// The most bytes an `img(&str)` that copies no `Interactivity` itself runs to
+/// and then the function it calls for one, 0x33 and 0xbc on Windows. Another
+/// builder taking asset paths runs to 0xf2.
+const MOST_PASS_ON: [usize; 2] = [0x80, 0x100];
 
 /// The longest asset path Discord passes.
 const MAX_PATH: usize = 200;
@@ -361,6 +367,27 @@ fn x86_bytes_read_reg(code: &[u8], ip: u64, reg: Reg) -> bool {
       })
 }
 
+/// Whether `func` copies an `Interactivity`, itself or in a function called
+/// after ones no larger than `limits`. Since 102047 `img(&str)` only makes the
+/// `ImageSource` and passes it on.
+fn copies_interactivity(
+   ix: &Index<'_>,
+   func: &Func<'_>,
+   interactivity: usize,
+   limits: &[usize],
+) -> bool {
+   func.steps().iter().any(|step| {
+      matches!(step.op, Op::Imm { reg, value }
+         if Some(reg) == ix.isa.arg(2) && value == interactivity as u64)
+   }) || limits.split_first().is_some_and(|(&most, rest)| {
+      func.size() <= most
+         && func.calls().into_iter().any(|next| {
+            ix.func(next)
+               .is_ok_and(|next| copies_interactivity(ix, &next, interactivity, rest))
+         })
+   })
+}
+
 /// `img(&str)` and the functions passing it an asset path.
 fn img_new(ix: &Index<'_>, interactivity: usize) -> Found<(usize, Vec<usize>)> {
    let isa = ix.isa;
@@ -393,14 +420,6 @@ fn img_new(ix: &Index<'_>, interactivity: usize) -> Found<(usize, Vec<usize>)> {
          });
       }
    }
-   let copies_interactivity = |callee: usize| {
-      ix.func(callee).is_ok_and(|func| {
-         func.steps().iter().any(|step| {
-            matches!(step.op, Op::Imm { reg, value }
-               if Some(reg) == isa.arg(2) && value == interactivity as u64)
-         })
-      })
-   };
    path_sites
       .into_iter()
       .map(|(callee, mut callers)| {
@@ -408,7 +427,12 @@ fn img_new(ix: &Index<'_>, interactivity: usize) -> Found<(usize, Vec<usize>)> {
          callers.dedup();
          (callee, callers)
       })
-      .filter(|(callee, callers)| callers.len() >= MIN_PATH_SITES && copies_interactivity(*callee))
+      .filter(|(callee, callers)| {
+         callers.len() >= MIN_PATH_SITES
+            && ix
+               .func(*callee)
+               .is_ok_and(|func| copies_interactivity(ix, &func, interactivity, &MOST_PASS_ON))
+      })
       .max_by_key(|(_, callers)| callers.len())
       .ok_or_else(|| "no element builder takes asset paths".to_owned())
 }
