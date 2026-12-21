@@ -330,6 +330,20 @@ static TOKEN_FILE: OnceLock<std::path::PathBuf> = OnceLock::new();
 /// The port `dev.ps1` and the token file are for. Another instance that starts
 /// while this one runs binds the next port and hands off to this one.
 const SHELL_PORT: u16 = 4242;
+
+/// [`SHELL_PORT`], or the one `SUNBIRD_DEVTOOLS` names, for a test copy that
+/// runs beside another with a home of its own.
+fn shell_port() -> u16 {
+   static PORT: OnceLock<u16> = OnceLock::new();
+   *PORT.get_or_init(|| {
+      std::env::var("SUNBIRD_DEVTOOLS")
+         .ok()
+         .and_then(|value| value.parse().ok())
+         .filter(|&port| port >= 1024)
+         .unwrap_or(SHELL_PORT)
+   })
+}
+
 const TOKEN_COOKIE: &str = "sunbird_token";
 
 /// Makes every request carry a random per-start token, and writes it to
@@ -354,7 +368,7 @@ fn write_token_file() {
    let (Some(token), Some(token_file)) = (TOKEN.get(), TOKEN_FILE.get()) else {
       return;
    };
-   let owns_port = bound().is_some_and(|addr| addr.port() == SHELL_PORT);
+   let owns_port = bound().is_some_and(|addr| addr.port() == shell_port());
    if !owns_port {
       return;
    }
@@ -438,7 +452,8 @@ fn token_given(req: &Request, token: &str) -> (bool, bool) {
 }
 
 fn bind_localhost() -> std::io::Result<(TcpListener, SocketAddr)> {
-   for port in SHELL_PORT..=SHELL_PORT + 10 {
+   let first = shell_port();
+   for port in first..=first.saturating_add(10) {
       if let Ok(listener) = TcpListener::bind(("127.0.0.1", port))
          && let Ok(addr) = listener.local_addr()
       {
