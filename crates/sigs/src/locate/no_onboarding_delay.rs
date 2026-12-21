@@ -27,7 +27,8 @@ use crate::{
 };
 
 const SUBTITLE: &[u8] = b"ONBOARDING_COVER_WELCOME_SUBTITLE";
-const SOURCE: &str = "nav/member/onboarding.rs";
+/// The page's file, and where 101989 moved it.
+const SOURCES: [&str; 2] = ["nav/member/onboarding.rs", "onboarding-view/src/onboarding_flow.rs"];
 /// The cover's wait in whole seconds.
 const SECONDS: u8 = 3;
 /// The most steps between the seconds argument and the timer call. Windows
@@ -72,9 +73,10 @@ pub fn cover_delay(ix: &Index<'_>) -> Found<CodePatch> {
       .isa
       .slot_arg(2)
       .ok_or("no register for the timer's nanoseconds")?;
-   let sites = ix
-      .source(SOURCE)
+   let sites = SOURCES
       .iter()
+      .flat_map(|source| ix.source(source).iter().map(|func| func.start).collect::<Vec<_>>())
+      .filter_map(|start| ix.func(start).ok())
       .flat_map(|func| {
          let steps = func.steps();
          timer_sites(&steps, secs, nanos)
