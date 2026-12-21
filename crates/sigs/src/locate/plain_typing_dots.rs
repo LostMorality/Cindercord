@@ -15,12 +15,17 @@
 //! `test` clears the carry flag, so turning each `je` into `jae` always takes
 //! the `None` branch. That is one condition byte, `74` to `73` short or
 //! `0F 84` to `0F 83` near, which a thread runs old or new whole.
+//!
+//! 2.0.101966 calls the glyph builder through a wrapper, and also opens a
+//! card about the style when the lone typer has one: `cmp [state + slot], 0;
+//! setne r`. `cmp` with 0 clears the carry flag too, so `setb` answers no.
 
 use iced_x86::{
    Decoder,
    DecoderOptions,
    Instruction,
    Mnemonic,
+   OpKind,
    Register,
 };
 
@@ -49,25 +54,30 @@ const TO_BRANCH: usize = 3;
 /// `jae rel8` and the second byte of `jae rel32`.
 const JAE_SHORT: u8 = 0x73;
 const JAE_NEAR: u8 = 0x83;
+/// The second byte of `setb r8`.
+const SETB: u8 = 0x92;
 
 /// What `sigscan` prints for this locator.
 pub fn probe(ix: &Index<'_>) -> Found<String> {
    style_checks(ix).map(|patches| format!("{patches:x?}"))
 }
 
-/// The patches that make both style checks take their `None` branch.
+/// The patches that make every style check find no style.
 pub fn style_checks(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return Err("the typing bar's style checks are only located on x86-64".into());
    }
-   let glyphs = ix
-      .literal(GLYPH)
-      .iter()
-      .map(|func| func.start)
-      .collect::<Vec<usize>>();
-   if glyphs.is_empty() {
+   let builders = ix.literal(GLYPH);
+   if builders.is_empty() {
       return Err("nothing loads the custom typing glyph id".into());
    }
+   let mut glyphs = builders
+      .iter()
+      .chain(builders.callers().iter())
+      .map(|func| func.start)
+      .collect::<Vec<usize>>();
+   glyphs.sort_unstable();
+   glyphs.dedup();
    let mut renders = Vec::new();
    for func in ix.source(SOURCE) {
       for (site, callee) in func.calls_at() {
@@ -78,44 +88,83 @@ pub fn style_checks(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
    }
    renders.sort_unstable();
    renders.dedup();
-   let [(render, call)] = renders[..] else {
+   let mut guarded = Vec::new();
+   for &(render, call) in &renders {
+      let steps = ix.func(render)?.steps();
+      let at = steps
+         .iter()
+         .position(|step| step.at == call)
+         .ok_or_else(|| format!("{call:#x} is not a step of {render:#x}"))?;
+      let checks = null_checks(ix, &steps);
+      // The typers' list draws every typer's own style, which no state slot
+      // guards.
+      let Some(slot) = checks
+         .iter()
+         .filter(|check| check.branch < at && at - check.branch <= NEAR)
+         .max_by_key(|check| check.branch)
+         .map(|check| check.offset)
+      else {
+         continue;
+      };
+      guarded.push((render, slot, steps, checks));
+   }
+   let [(render, slot, steps, checks)] = &guarded[..] else {
       return Err(format!(
-         "{} typing bar calls to the custom glyph builder",
+         "{} of {} typing bar calls to the custom glyph builder check a style",
+         guarded.len(),
          renders.len()
       ));
    };
-   let steps = ix.func(render)?.steps();
-   let at = steps
-      .iter()
-      .position(|step| step.at == call)
-      .ok_or_else(|| format!("{call:#x} is not a step of {render:#x}"))?;
-   let checks = null_checks(ix, &steps);
-   let glyph_check = checks
-      .iter()
-      .filter(|check| check.branch < at && at - check.branch <= NEAR)
-      .max_by_key(|check| check.branch)
-      .ok_or_else(|| format!("no style check guards the glyph call {call:#x}"))?;
    let same = checks
       .iter()
-      .filter(|check| check.base == glyph_check.base && check.offset == glyph_check.offset)
+      .filter(|check| check.offset == *slot)
       .collect::<Vec<&NullCheck>>();
    if same.len() != CHECKS {
       return Err(format!(
-         "{} style checks on [{:?}+{:#x}] in {render:#x}, expected {CHECKS}",
+         "{} style checks on state slot {slot:#x} in {render:#x}, expected {CHECKS}",
          same.len(),
-         glyph_check.base,
-         glyph_check.offset
       ));
    }
    same
       .iter()
       .map(|check| always_none(ix, &steps[check.branch]))
+      .chain(card_gates(ix, steps, *slot))
       .collect()
 }
 
-/// `mov r, [base + offset]; test r, r; je`, with the `je`'s step index.
+/// The patches answering no to each `cmp [state + slot], 0; setne r`.
+fn card_gates(ix: &Index<'_>, steps: &[Step], slot: u64) -> Vec<Found<CodePatch>> {
+   steps
+      .windows(2)
+      .filter_map(|pair| {
+         let test = decode(ix, &pair[0])?;
+         let set = decode(ix, &pair[1])?;
+         (test.mnemonic() == Mnemonic::Cmp
+            && test.op0_kind() == OpKind::Memory
+            && in_state(&test)
+            && test.memory_displacement64() == slot
+            && test.op1_kind() == OpKind::Immediate8to64
+            && test.immediate8to64() == 0
+            && set.mnemonic() == Mnemonic::Setne
+            && set.op0_kind() == OpKind::Register)
+            .then(|| {
+               let site = pair[1].at + usize::from(pair[1].len) - 2;
+               CodePatch::at(ix, site, &[SETB])
+            })
+      })
+      .collect()
+}
+
+/// Whether `insn` reads a plain field of a structure off the frame.
+fn in_state(insn: &Instruction) -> bool {
+   insn.memory_index() == Register::None
+      && insn.memory_base().is_gpr64()
+      && !matches!(insn.memory_base(), Register::RSP | Register::RBP)
+}
+
+/// `mov r, [base + offset]; test r, r; je`, with the `je`'s step index. The
+/// base's register changes over the render.
 struct NullCheck {
-   base:   Register,
    offset: u64,
    branch: usize,
 }
@@ -132,10 +181,7 @@ fn null_checks(ix: &Index<'_>, steps: &[Step]) -> Vec<NullCheck> {
       let reg = load.op0_register();
       if load.mnemonic() != Mnemonic::Mov
          || !reg.is_gpr64()
-         || load.memory_index() != Register::None
-         || !load.memory_base().is_gpr64()
-         || load.memory_base() == Register::RSP
-         || load.memory_base() == Register::RBP
+         || !in_state(&load)
       {
          continue;
       }
@@ -164,9 +210,15 @@ fn null_checks(ix: &Index<'_>, steps: &[Step]) -> Vec<NullCheck> {
                && matches!(step.op, Op::Branch(target) if target > step.at)
          })
          .map(|(at, ..)| at);
-      if let Some(branch) = branch {
+      // Dropping the old value checks the slot as well, to release it.
+      let drops = |branch: usize| {
+         steps
+            .get(branch + 1)
+            .and_then(|next| decode(ix, next))
+            .is_some_and(|insn| insn.mnemonic() == Mnemonic::Dec)
+      };
+      if let Some(branch) = branch.filter(|&branch| !drops(branch)) {
          found.push(NullCheck {
-            base: load.memory_base(),
             offset: load.memory_displacement64(),
             branch,
          });
