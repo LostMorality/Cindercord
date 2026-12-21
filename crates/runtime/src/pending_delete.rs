@@ -17,10 +17,20 @@ use phoenix_sigs::locate::pending::PendingDelete;
 /// of a 16-byte struct does not on Windows.
 type RecordFn = unsafe extern "Rust" fn(*mut c_void, u64, u64, *mut u64) -> (u64, u64);
 type RemoveFn = unsafe extern "C" fn(*mut c_void, u64, u64);
+/// `(store, scopes, scope_count, channel, message, location) -> removed`.
+type SharedFn = unsafe extern "C" fn(
+   *mut c_void,
+   *const c_void,
+   usize,
+   *const u64,
+   *const u64,
+   *const c_void,
+) -> bool;
 
 static RECORD: OnceLock<RecordFn> = OnceLock::new();
 static REMOVE: OnceLock<RemoveFn> = OnceLock::new();
 static REPLAY_REMOVE: OnceLock<RemoveFn> = OnceLock::new();
+static REPLAY_SHARED: OnceLock<SharedFn> = OnceLock::new();
 
 /// The first word of a delete's action, which an edit fills with its text.
 const DELETE: u64 = u64::MAX;
@@ -52,6 +62,13 @@ pub unsafe fn install(found: PendingDelete, attach: impl Fn(usize, usize) -> Opt
          // SAFETY: as above, for the removal or its copy.
          let _ = original.set(unsafe { std::mem::transmute::<usize, RemoveFn>(remove) });
       }
+   }
+   if let Some(shared) = found
+      .replay_shared
+      .and_then(|target| attach(target, shared_detour as *const () as usize))
+   {
+      // SAFETY: as above, for the function the removal and the replay share.
+      let _ = REPLAY_SHARED.set(unsafe { std::mem::transmute::<usize, SharedFn>(shared) });
    }
    log::info!(
       "pending delete: hooked record @ {:#x} ({}) and removal @ {:#x} ({})",
@@ -93,6 +110,25 @@ unsafe extern "C" fn remove_detour(store: *mut c_void, channel: u64, message: u6
       // SAFETY: forwards the removal's own arguments.
       unsafe { REMOVE.wait()(store, channel, message) }
    }
+}
+
+unsafe extern "C" fn shared_detour(
+   store: *mut c_void,
+   scopes: *const c_void,
+   count: usize,
+   channel: *const u64,
+   message: *const u64,
+   location: *const c_void,
+) -> bool {
+   // SAFETY: both ids are the caller's live locals.
+   if !channel.is_null()
+      && !message.is_null()
+      && unsafe { kept(channel.read_unaligned(), message.read_unaligned()) }
+   {
+      return false;
+   }
+   // SAFETY: forwards the shared function's own arguments.
+   unsafe { REPLAY_SHARED.wait()(store, scopes, count, channel, message, location) }
 }
 
 unsafe extern "C" fn replay_remove_detour(store: *mut c_void, channel: u64, message: u64) {

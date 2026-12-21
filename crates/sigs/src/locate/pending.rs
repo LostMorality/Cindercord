@@ -40,6 +40,10 @@ pub struct PendingDelete {
    /// A copy of `remove` only the startup replay calls (macOS x86-64
    /// 2.0.101557), with `remove`'s signature.
    pub replay_remove: Option<usize>,
+   /// The removal the startup replay calls on desktop from 2.0.101966, which
+   /// inlines `remove`: `fn(store, scopes, scope_count, channel: *const u64,
+   /// message: *const u64, location) -> bool`. `remove` calls it too.
+   pub replay_shared: Option<usize>,
 }
 
 impl fmt::Display for PendingDelete {
@@ -47,7 +51,10 @@ impl fmt::Display for PendingDelete {
       write!(f, "record {:#x}, remove {:#x}", self.record, self.remove)?;
       self
          .replay_remove
-         .map_or(Ok(()), |copy| write!(f, " (replay copy {copy:#x})"))
+         .map_or(Ok(()), |copy| write!(f, " (replay copy {copy:#x})"))?;
+      self
+         .replay_shared
+         .map_or(Ok(()), |shared| write!(f, " (replay shares {shared:#x})"))
    }
 }
 
@@ -147,6 +154,18 @@ pub fn pending_delete(ix: &Index<'_>, family: Family) -> Found<PendingDelete> {
          }
       }
    }
+   if direct.is_empty()
+      && alternate.is_empty()
+      && family == Family::Desktop
+      && let Some((remove, shared)) = inlined(ix, &replay, &replayed, &messages, &steps)?
+   {
+      return Ok(PendingDelete {
+         record: record.start,
+         remove,
+         replay_remove: None,
+         replay_shared: Some(shared),
+      });
+   }
    let mut removes = if direct.is_empty() { alternate } else { direct };
    removes.sort_unstable();
    removes.dedup();
@@ -161,7 +180,47 @@ pub fn pending_delete(ix: &Index<'_>, family: Family) -> Found<PendingDelete> {
       record: record.start,
       remove,
       replay_remove,
+      replay_shared: None,
    })
+}
+
+/// The removal and the function it shares with the replay, on builds whose
+/// replay inlines the removal: the shared one's only other caller is a message
+/// operation a delete's flow calls. `None` when nothing has that shape.
+fn inlined(
+   ix: &Index<'_>,
+   replay: &Func<'_>,
+   replayed: &[usize],
+   messages: &[usize],
+   steps: &[usize],
+) -> Found<Option<(usize, usize)>> {
+   let mut found = Vec::new();
+   for &shared in replayed {
+      let Ok(func) = ix.func(shared) else { continue };
+      let callers = func.callers();
+      let mut others = callers.iter().filter(|caller| caller.start != replay.start);
+      let (Some(remove), None) = (others.next(), others.next()) else {
+         continue;
+      };
+      if callers.len() == 2
+         && messages.contains(&remove.start)
+         && steps.contains(&remove.start)
+      {
+         found.push((remove.start, shared));
+      }
+   }
+   found.sort_unstable();
+   found.dedup();
+   match found[..] {
+      [] => Ok(None),
+      [pair] => Ok(Some(pair)),
+      _ => {
+         Err(format!(
+            "pending delete removal shares {} functions with the replay",
+            found.len()
+         ))
+      },
+   }
 }
 
 /// The replayed `messages.rs` function only the replay calls whose calls are
