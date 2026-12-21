@@ -2835,6 +2835,7 @@ mod windows {
          assert!(started.elapsed() < std::time::Duration::from_secs(1));
          let mut child = std::process::Command::new("cmd")
             .args(["/c", "ping -n 2 127.0.0.1 >nul"])
+            .creation_flags(0x0800_0000)
             .spawn()
             .unwrap();
          super::wait_for_exit(child.id(), std::time::Duration::from_secs(15));

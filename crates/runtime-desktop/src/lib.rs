@@ -1109,7 +1109,7 @@ fn reload_theme() -> remote::Reply {
    }
 }
 
-/// Opens Cindercord's settings on the tab named in `body` (its id or title;
+/// Opens User Settings on the tab of Cindercord named in `body` (its id or title;
 /// empty opens the first tab), for the debug shell's `POST /ui/settings`.
 fn open_settings_tab(body: &[u8]) -> remote::Reply {
    let tab = String::from_utf8_lossy(body).trim().to_owned();
@@ -1120,8 +1120,11 @@ fn open_settings_tab(body: &[u8]) -> remote::Reply {
    };
    match settings_pages::open_tab(tab) {
       Ok(()) => {
-         crate::modal::force_redraw();
-         remote::ok_json(&Done::Started)
+         if settings::show_cindercord() {
+            remote::ok_json(&Done::Started)
+         } else {
+            remote::err("503 Service Unavailable", "Discord did not open its settings")
+         }
       },
       Err(SurfaceError::Invalid) => {
          remote::err(

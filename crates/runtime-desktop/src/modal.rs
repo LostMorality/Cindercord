@@ -4133,6 +4133,25 @@ fn settings_drawn_recently() -> bool {
    drawn_recently(&SETTINGS_AT)
 }
 
+/// Waits up to `wait` for Settings to draw after `since`, on the clock of
+/// [`gpui::now_ms`], `false` if it never did. Says `true` at once where its
+/// draws are not seen.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+pub fn settings_drawn_since(since: u64, wait: std::time::Duration) -> bool {
+   if ORIG_SETTINGS_LAYER.get().is_none() {
+      return true;
+   }
+   let since = since.max(1);
+   let end = std::time::Instant::now() + wait;
+   while std::time::Instant::now() < end {
+      if SETTINGS_AT.load(Ordering::Acquire) >= since {
+         return true;
+      }
+      std::thread::sleep(std::time::Duration::from_millis(50));
+   }
+   false
+}
+
 /// Whether a plugin page drawn inside Settings owns the open page menu, so
 /// Settings draws it over itself and the workspace overlay leaves it alone.
 pub fn settings_holds_menu() -> bool {

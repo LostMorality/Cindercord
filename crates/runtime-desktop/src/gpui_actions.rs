@@ -57,6 +57,11 @@ struct Pending {
 static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+/// The focus ids the main window had last, the newest at the end.
+static FOCUSED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// How many of them are kept.
+const FOCUSED_MAX: usize = 4;
+
 /// How long a dispatch waits for the main window to render.
 const WAIT: Duration = Duration::from_secs(5);
 /// How long it waits on a targeted redraw before redrawing every window.
@@ -89,9 +94,47 @@ fn pending() -> MutexGuard<'static, Vec<Pending>> {
    PENDING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn focused() -> MutexGuard<'static, Vec<u64>> {
+   FOCUSED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Notes what `window` has focused, for [`dispatch`].
+///
+/// # Safety
+///
+/// `window` is a live `&mut Window` in one of its renders.
+unsafe fn note_focus(window: *const c_void) {
+   // SAFETY: forwarded from the caller.
+   let id = unsafe { crate::composer::draft::window_focus(window) };
+   let mut kept = focused();
+   if id == 0 || kept.last() == Some(&id) {
+      return;
+   }
+   kept.retain(|&old| old != id);
+   kept.push(id);
+   if kept.len() > FOCUSED_MAX {
+      kept.remove(0);
+   }
+}
+
+/// How many focus ids [`dispatch_from`] can go back over.
+pub fn focus_history() -> usize {
+   focused().len()
+}
+
 /// Hands the main window the unit action `name` and returns once it has it.
 /// Its handlers run when the window's update ends.
+///
+/// Discord handles its actions below the root, and a press on something that
+/// takes no focus, such as a modal of ours, leaves the window with none, so
+/// the action would reach nobody. The last focus is given back then.
 pub fn dispatch(name: &str) -> Result<(), DiscordError> {
+   dispatch_from(name, 0)
+}
+
+/// [`dispatch`], giving a window without focus the one it had `back` changes
+/// before its last. An element that is gone by now takes no action.
+pub fn dispatch_from(name: &str, back: usize) -> Result<(), DiscordError> {
    let (actions, dispatch) = ACTIONS.get().ok_or(DiscordError::NotInBuild {
       what: "GPUI's action dispatch",
    })?;
@@ -102,6 +145,11 @@ pub fn dispatch(name: &str) -> Result<(), DiscordError> {
       })?
       .vtable;
    with_window(move |window, app| {
+      let last = focused().iter().rev().nth(back).copied();
+      if let Some(last) = last {
+         // SAFETY: the caller's live Window, and an id it had focused.
+         unsafe { crate::composer::draft::restore_focus(window, last, back > 0) };
+      }
       // SAFETY: the caller's live Window and App. A unit's box is a dangling
       // pointer and its vtable, which reports size 0, so the window owns and
       // later drops a box that holds no allocation.
@@ -159,6 +207,8 @@ pub unsafe fn deliver(window: *mut c_void, app: *mut c_void) {
    if window.is_null() || app.is_null() {
       return;
    }
+   // SAFETY: the caller's live Window.
+   unsafe { note_focus(window) };
    let waiting = mem::take(&mut *pending());
    for Pending { task, done, .. } in waiting {
       let _ = done.send(task(window, app));

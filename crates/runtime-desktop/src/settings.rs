@@ -1171,13 +1171,7 @@ pub fn open_page(page: u8) -> bool {
    }
    *PENDING_PAGE.lock().unwrap_or_else(PoisonError::into_inner) = Some((page, Instant::now()));
    #[cfg(any(x86_desktop, target_os = "macos"))]
-   let opened = match crate::gpui_actions::dispatch(OPEN_USER_SETTINGS) {
-      Ok(()) => true,
-      Err(err) => {
-         log::warn!("desktop settings: {OPEN_USER_SETTINGS}: {err}");
-         false
-      },
-   };
+   let opened = open_user_settings();
    #[cfg(not(any(x86_desktop, target_os = "macos")))]
    let opened = false;
    if !opened {
@@ -1442,16 +1436,33 @@ pub fn open_inside() -> bool {
    open_for_plugin()
 }
 
-/// Opens User Settings on Cindercord's tab. Blocks until the main window has
-/// Discord's open action, so it runs off the UI thread.
+/// Dispatches Discord's open action until Settings draws, going back over
+/// what had focus when the window's last one is gone.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+fn open_user_settings() -> bool {
+   const DRAW: std::time::Duration = std::time::Duration::from_millis(1200);
+   for back in 0..crate::gpui_actions::focus_history().max(1) {
+      let since = gpui::now_ms();
+      if let Err(err) = crate::gpui_actions::dispatch_from(OPEN_USER_SETTINGS, back) {
+         log::warn!("desktop settings: {OPEN_USER_SETTINGS}: {err}");
+         return false;
+      }
+      if crate::modal::settings_drawn_since(since, DRAW) {
+         return true;
+      }
+   }
+   log::warn!("desktop settings: {OPEN_USER_SETTINGS} reached nothing that opens Settings");
+   false
+}
+
+/// Opens User Settings on Cindercord's tab. Blocks until Settings draws, so it
+/// runs off the UI thread.
 pub fn show_cindercord() -> bool {
    if !open_for_plugin() {
       return false;
    }
    #[cfg(any(x86_desktop, target_os = "macos"))]
-   let shown = crate::gpui_actions::dispatch(OPEN_USER_SETTINGS)
-      .inspect_err(|err| log::warn!("desktop settings: {OPEN_USER_SETTINGS}: {err}"))
-      .is_ok();
+   let shown = open_user_settings();
    #[cfg(not(any(x86_desktop, target_os = "macos")))]
    let shown = false;
    shown

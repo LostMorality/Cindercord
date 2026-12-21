@@ -3379,7 +3379,8 @@ pub(super) fn stack_reads_in_place(ix: &Index<'_>, func: &Func<'_>) -> Option<us
             .map(|reg| vals[usize::from(reg)]);
          if matches!(at, Some(Val::Stack(_))) && insn.memory_index() != iced_x86::Register::None {
             let access = info.info(&insn).op_access(op);
-            if !matches!(access, OpAccess::Write | OpAccess::CondWrite) {
+            // An address alone reads nothing.
+            if !matches!(access, OpAccess::Write | OpAccess::CondWrite | OpAccess::NoMemAccess) {
                reads = None;
             }
             continue;

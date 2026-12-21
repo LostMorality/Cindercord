@@ -303,6 +303,9 @@ struct Facts {
    /// and [`GONE`] once one of them holds something else: any other register
    /// may point at the same slot.
    outside: u64,
+   /// The registers that may hold something [`Facts::frames`] doesn't tell of,
+   /// a bit each. None where no path is known to come from.
+   elsewhere: u64,
 }
 
 /// [`Facts::outside`]'s bit for a slot no register is known to reach.
@@ -311,10 +314,18 @@ const GONE: u64 = 1 << 32;
 impl Facts {
    /// Adds `other`'s facts, and tells whether any was new.
    fn merge(&mut self, other: &Self) -> bool {
-      let counts =
-         |facts: &Self| (facts.held.len(), facts.spills.len(), facts.frames.len(), facts.outside);
+      let counts = |facts: &Self| {
+         (
+            facts.held.len(),
+            facts.spills.len(),
+            facts.frames.len(),
+            facts.outside,
+            facts.elsewhere,
+         )
+      };
       let before = counts(self);
       self.outside |= other.outside;
+      self.elsewhere |= other.elsewhere;
       self.held.extend(&other.held);
       self.spills.extend(&other.spills);
       self.frames.extend(&other.frames);
@@ -335,6 +346,22 @@ impl Facts {
    /// Whether `base` is no known address in the frame.
    fn is_outside(&self, sp: Reg, base: Reg) -> bool {
       base != sp && !self.frames.iter().any(|held| held.0 == base)
+   }
+
+   /// The offset from the stack pointer of what is at `base + offset`, when it
+   /// is the same one on every path.
+   fn frame_slot(&self, sp: Reg, base: Reg, offset: isize) -> Option<isize> {
+      if base == sp {
+         return Some(offset);
+      }
+      if self.elsewhere & 1 << base != 0 {
+         return None;
+      }
+      let mut held = self.frames.iter().filter(|held| held.0 == base);
+      match (held.next(), held.next()) {
+         (Some(&(_, by)), None) => Some(offset.wrapping_add(by)),
+         _ => None,
+      }
    }
 
    /// Whether `step` may copy what is held somewhere not followed, with
@@ -408,11 +435,17 @@ impl Facts {
          let held = self.frames.iter().filter(move |held| held.0 == from).map(|held| held.1);
          own.into_iter().chain(held)
       };
+      let unsure = |from: Reg| from != isa.sp() && self.elsewhere & 1 << from != 0;
       let mut found: Vec<Held> = Vec::new();
+      let mut sure = 0;
       match step.op {
-         Op::Move { dst, src } => found.extend(of(src).map(|at| (dst, at))),
+         Op::Move { dst, src } => {
+            found.extend(of(src).map(|at| (dst, at)));
+            sure |= u64::from(!unsure(src)) << dst;
+         },
          Op::Offset { reg, base, offset } => {
             found.extend(of(base).map(|at| (reg, at.wrapping_add(offset))));
+            sure |= u64::from(!unsure(base)) << reg;
          },
          Op::Select {
             dst,
@@ -425,12 +458,19 @@ impl Facts {
             let by = isize::from(increment);
             found.extend(of(if_true).map(|at| (dst, at)));
             found.extend(of(if_false).map(|at| (dst, at.wrapping_add(by))));
+            sure |= u64::from(!unsure(if_true) && !unsure(if_false)) << dst;
          },
          _ => {},
       }
       if let Some((reg, by)) = step.writeback {
          found.extend(of(reg).map(|at| (reg, at.wrapping_add(by))));
+         sure |= u64::from(!unsure(reg)) << reg;
       }
+      self.elsewhere |= u64::from(step.writes);
+      if returns {
+         self.elsewhere |= u64::from(isa.caller_saved());
+      }
+      self.elsewhere &= !sure;
       self.frames.retain(|&(reg, _)| {
          step.writes & 1 << reg == 0 && !(returns && isa.caller_saved() & 1 << reg != 0)
       });
@@ -442,6 +482,7 @@ impl Facts {
          }
       } else if step.moves_sp || step.writes & 1 << isa.sp() != 0 {
          self.frames.clear();
+         self.elsewhere = u64::MAX;
       }
    }
 }
@@ -462,6 +503,26 @@ struct Incoming {
 /// offset every time, so this never settles there.
 const PASSES: usize = 16;
 
+/// What `step` writes to memory, as the base, the offset and the bytes. A
+/// vector store only counts with `any`.
+fn written(step: &Step, any: bool) -> Option<(u8, isize, isize)> {
+   match step.op {
+      Op::Store {
+         base, offset, size, ..
+      } => Some((base, offset, isize::from(size))),
+      Op::StorePair {
+         base, offset, size, ..
+      } => Some((base, offset, 2 * isize::from(size))),
+      Op::VecStore {
+         base, offset, size, ..
+      } if any => Some((base, offset, isize::from(size))),
+      Op::VecStorePair {
+         base, offset, size, ..
+      } if any => Some((base, offset, 2 * isize::from(size))),
+      _ => None,
+   }
+}
+
 /// Goes over `steps` once and tells whether `incoming` learned anything. With
 /// no `incoming`, every step follows from the one laid out before it.
 fn follow_once(
@@ -474,7 +535,10 @@ fn follow_once(
    let any = incoming.is_some();
    let mut learned = false;
    let mut branched = false;
-   let mut now = Facts::default();
+   let mut now = Facts {
+      elsewhere: u64::MAX,
+      ..Facts::default()
+   };
    for (index, step) in steps.iter().enumerate() {
       if let Some(facts) = incoming.as_ref().and_then(|incoming| incoming.targets.get(&step.at)) {
          now.merge(facts);
@@ -510,24 +574,17 @@ fn follow_once(
       spilled.extend(in_frame);
       // A pair of W registers writes eight bytes total. A spill immediately
       // past them survives, but a write to either half of the spill kills it.
-      let written = match step.op {
-         Op::Store {
-            base, offset, size, ..
-         } => Some((base, offset, isize::from(size))),
-         Op::StorePair {
-            base, offset, size, ..
-         } => Some((base, offset, 2 * isize::from(size))),
-         Op::VecStore {
-            base, offset, size, ..
-         } if any => Some((base, offset, isize::from(size))),
-         Op::VecStorePair {
-            base, offset, size, ..
-         } if any => Some((base, offset, 2 * isize::from(size))),
-         _ => None,
-      };
-      if let Some((base, offset, bytes)) = written {
-         now.spills
-            .retain(|&(reg, slot, _)| reg != base || slot + 8 <= offset || offset + bytes <= slot);
+      if let Some((base, offset, bytes)) = written(step, any) {
+         let apart = |slot: isize, offset: isize| slot + 8 <= offset || offset + bytes <= slot;
+         let mut spills = std::mem::take(&mut now.spills);
+         let in_frame = now.frame_slot(isa.sp(), base, offset);
+         spills.retain(|&(reg, slot, _)| {
+            (reg != base || apart(slot, offset))
+               && in_frame
+                  .zip(now.frame_slot(isa.sp(), reg, slot))
+                  .is_none_or(|(offset, slot)| apart(slot, offset))
+         });
+         now.spills = spills;
       }
       // A store through an index can land on any slot, or on none: what the
       // slots hold is no longer known, but on some path it is still there.
@@ -953,6 +1010,24 @@ fn a_slot_is_the_same_one_through_any_frame_register() {
    // lea r12, [r12 + 8] is past it.
    let past = &[0x4D, 0x8D, 0x64, 0x24, 0x08][..];
    assert_eq!(held(&[save, slot, past, reload_through]), Some(vec![]));
+   // mov [r12], rsi; mov [rsp + 0x20], rsi: either replaces it for both.
+   let replace_through = &[0x49, 0x89, 0x34, 0x24][..];
+   let replace = &[0x48, 0x89, 0x74, 0x24, 0x20][..];
+   for reload in [reload, reload_through] {
+      for replace in [replace, replace_through] {
+         assert_eq!(held(&[slot, save_through, replace, reload]), Some(vec![]));
+         assert_eq!(held(&[slot, save, replace, reload]), Some(vec![]));
+      }
+   }
+   // Past the slot, the write leaves it.
+   assert_eq!(held(&[slot, save, past, replace_through, reload]), Some(vec![0]));
+   // test esi, esi; je +3; mov r12, rbx: r12 may be elsewhere, so the slot may
+   // still hold it.
+   let maybe = &[0x85, 0xF6, 0x74, 0x03, 0x49, 0x89, 0xDC][..];
+   assert_eq!(held(&[slot, save, maybe, replace_through, reload]), Some(vec![0]));
+   // test esi, esi; je +5; lea r12, [r12 + 8]: one slot or the next.
+   let either = &[&[0x85, 0xF6, 0x74, 0x05][..], past].concat();
+   assert_eq!(held(&[slot, save, either, replace_through, reload]), Some(vec![0]));
 }
 
 #[cfg(desktop_locators)]

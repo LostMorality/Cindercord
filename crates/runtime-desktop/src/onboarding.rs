@@ -125,8 +125,9 @@ fn spec() -> PageModalSpec {
    }
 }
 
-/// Closes the modal, which saves it, and opens the catalog in its place.
+/// Saves and closes the modal and opens the catalog in its place.
 fn choose_plugins() {
+   finish();
    modal::close_page(PAGE.load(Ordering::Acquire));
    let opened = thread::Builder::new()
       .name("sunbird-catalog".to_owned())

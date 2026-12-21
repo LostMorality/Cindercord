@@ -416,13 +416,46 @@ const MAX_PENDING_CLICKS: usize = 512;
 struct ClickTable<T = PendingClick> {
    order: VecDeque<u64>,
    map:   HashMap<u64, T>,
+   /// The build that last registered each token.
+   seen:  HashMap<u64, u64>,
+   /// The last whole menu built, which may still be open.
+   menu:  u64,
+   /// What is being built.
+   build: u64,
+}
+
+/// What rows are about to be registered for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Building {
+   Menu,
+   /// A submenu, a toolbar, or a single press, over a menu that may be open.
+   Part,
 }
 
 impl<T: PartialEq> ClickTable<T> {
+   fn new() -> Self {
+      Self {
+         order: VecDeque::new(),
+         map:   HashMap::new(),
+         seen:  HashMap::new(),
+         menu:  0,
+         build: 0,
+      }
+   }
+
+   /// Starts a menu or a part of one, whose rows are all kept.
+   const fn begin(&mut self, building: Building) {
+      self.build += 1;
+      if matches!(building, Building::Menu) {
+         self.menu = self.build;
+      }
+   }
+
    /// Keeps `value` under a fresh token, forgetting the oldest past
-   /// [`MAX_PENDING_CLICKS`]. A value already held keeps its token and
-   /// becomes the newest, since an open menu registers its rows again every
-   /// frame while a submenu built once on opening must stay clickable.
+   /// [`MAX_PENDING_CLICKS`] that is on neither the last menu nor what is
+   /// being built. A value already held keeps its token and becomes the
+   /// newest, since an open menu registers its rows again every frame while a
+   /// submenu built once on opening must stay clickable.
    fn insert(&mut self, value: T) -> u64 {
       if let Some(at) = self
          .order
@@ -431,27 +464,39 @@ impl<T: PartialEq> ClickTable<T> {
          && let Some(token) = self.order.remove(at)
       {
          self.order.push_back(token);
+         // A part of the open menu doesn't take a row off it.
+         if self.seen.get(&token) != Some(&self.menu) {
+            self.seen.insert(token, self.build);
+         }
          return token;
       }
       let token = NEXT_CLICK_TOKEN.fetch_add(1, Ordering::Relaxed);
       while self.order.len() >= MAX_PENDING_CLICKS {
-         if let Some(old) = self.order.pop_front() {
-            self.map.remove(&old);
-         }
+         let Some(old) = self
+            .order
+            .iter()
+            .position(|token| {
+               self
+                  .seen
+                  .get(token)
+                  .is_none_or(|&build| build != self.build && build != self.menu)
+            })
+            .and_then(|at| self.order.remove(at))
+         else {
+            break;
+         };
+         self.map.remove(&old);
+         self.seen.remove(&old);
       }
       self.order.push_back(token);
       self.map.insert(token, value);
+      self.seen.insert(token, self.build);
       token
    }
 }
 
 static NEXT_CLICK_TOKEN: AtomicU64 = AtomicU64::new(1);
-static CLICKS: LazyLock<Mutex<ClickTable>> = LazyLock::new(|| {
-   Mutex::new(ClickTable {
-      order: VecDeque::new(),
-      map:   HashMap::new(),
-   })
-});
+static CLICKS: LazyLock<Mutex<ClickTable>> = LazyLock::new(|| Mutex::new(ClickTable::new()));
 /// The action worker's queue, while one runs.
 static WORKER_TX: Mutex<Option<mpsc::SyncSender<PendingClick>>> = Mutex::new(None);
 /// Presses waiting behind a running action; more are dropped, never waited on.
@@ -465,12 +510,20 @@ struct PendingSubmenu {
    message: Option<MessageCopy>,
 }
 
-static SUBMENUS: LazyLock<Mutex<ClickTable<PendingSubmenu>>> = LazyLock::new(|| {
-   Mutex::new(ClickTable {
-      order: VecDeque::new(),
-      map:   HashMap::new(),
-   })
-});
+static SUBMENUS: LazyLock<Mutex<ClickTable<PendingSubmenu>>> =
+   LazyLock::new(|| Mutex::new(ClickTable::new()));
+
+/// Starts registering the rows of a menu or a part of one.
+fn begin_rows(building: Building) {
+   CLICKS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .begin(building);
+   SUBMENUS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .begin(building);
+}
 
 /// Plugin submenus' builder vtable, entering [`build_submenu`] through an
 /// `sret_callee` thunk on arm64.
@@ -886,6 +939,7 @@ pub fn toolbar_buttons(message: u64) -> Vec<ToolbarButton> {
       id:      message,
       channel: crate::rows::channel(message).unwrap_or_default(),
    };
+   begin_rows(Building::Part);
    actions
       .iter()
       .filter(|action| action.kind == MenuTarget::MessageToolbar && action.parent.is_none())
@@ -2664,6 +2718,7 @@ fn add_rows(
    if matches!(target, Target::Guild(_) | Target::Folder(_)) {
       ITEM_IDS.lock().unwrap_or_else(PoisonError::into_inner).begin(target, &actions);
    }
+   begin_rows(Building::Menu);
    let mut placed = Vec::new();
    let mut rest = Vec::new();
    for action in &visible {
@@ -3007,7 +3062,12 @@ unsafe extern "C" fn select_detour<const SLOT: usize>(
    let (token, click) = unsafe { (item_token(id), item_click(id)) };
    let ours = token
       .filter(|&token| crate::menus::holds(token))
-      .or_else(|| click.map(register_click));
+      .or_else(|| {
+         click.map(|click| {
+            begin_rows(Building::Part);
+            register_click(click)
+         })
+      });
    if let Some(token) = ours
       && let Some(rc) = gpui::alloc_rc_u64(token)
    {
@@ -3255,6 +3315,10 @@ fn surface_rows(
    opened: Option<&crate::menus::Opened>,
 ) -> Vec<crate::menus::Shown> {
    opened.map_or_else(Vec::new, |opened| {
+      SURFACE_SUBMENUS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .begin(Building::Menu);
       place_surface_rows(menu, vec, crate::menus::rows(opened))
    })
 }
@@ -3479,12 +3543,7 @@ struct SurfaceChild {
 
 /// `menus` submenus' children by submenu token.
 static SURFACE_SUBMENUS: LazyLock<Mutex<ClickTable<Vec<SurfaceChild>>>> =
-   LazyLock::new(|| {
-      Mutex::new(ClickTable {
-         order: VecDeque::new(),
-         map:   HashMap::new(),
-      })
-   });
+   LazyLock::new(|| Mutex::new(ClickTable::new()));
 
 /// `menus` submenus' builder vtable, entering [`build_surface_submenu`].
 static SURFACE_SUBMENU_VTBL: OnceLock<Option<RcFnVtbl>> = OnceLock::new();
@@ -3808,6 +3867,7 @@ unsafe extern "C" fn build_submenu(out: *mut RawMenuVec, data: *const u64) -> *m
          pending.target,
          pending.message.as_ref(),
       );
+      begin_rows(Building::Part);
       for child in &children {
          if let Some(mut item) = action_item(syms, child, pending.target, pending.message.as_ref())
          {
@@ -4135,10 +4195,7 @@ mod tests {
 
    #[test]
    fn a_row_registered_again_keeps_its_token() {
-      let mut table = ClickTable {
-         order: VecDeque::new(),
-         map:   HashMap::new(),
-      };
+      let mut table = ClickTable::new();
       let row = |action| PendingClick {
          action,
          target: Target::Guild(7),
@@ -4146,6 +4203,7 @@ mod tests {
       };
       let child = table.insert(row(1));
       for _ in 0..MAX_PENDING_CLICKS * 2 {
+         table.begin(Building::Menu);
          for action in 2..12 {
             table.insert(row(action));
          }
@@ -4483,6 +4541,44 @@ mod tests {
       assert_eq!(copy.snapshot, snapshot(&copy));
       assert!(stored_copy(target, Some(&copy)).is_none());
       assert!(stored_copy(Target::User(1), None).is_none());
+   }
+
+   #[test]
+   fn a_menu_keeps_every_row_while_it_may_be_open() {
+      let rows = MAX_PENDING_CLICKS + 100;
+      let mut table = ClickTable::new();
+      let fill = |table: &mut ClickTable<usize>, building| {
+         table.begin(building);
+         (0..rows).map(|row| table.insert(row)).collect::<Vec<_>>()
+      };
+      let kept = |table: &ClickTable<usize>, tokens: &[u64]| {
+         tokens
+            .iter()
+            .filter(|token| table.map.contains_key(token))
+            .count()
+      };
+      let menu = fill(&mut table, Building::Menu);
+      assert_eq!(kept(&table, &menu), rows);
+      // A submenu keeps its rows and the menu's, the next one in its place.
+      let submenu = fill(&mut table, Building::Part);
+      assert_eq!([kept(&table, &menu), kept(&table, &submenu)], [rows; 2]);
+      let next = fill(&mut table, Building::Part);
+      assert_eq!([kept(&table, &menu), kept(&table, &next)], [rows; 2]);
+      assert_eq!(kept(&table, &submenu), 0);
+      // Another menu replaces them all.
+      let other = fill(&mut table, Building::Menu);
+      assert_eq!(kept(&table, &other), rows);
+      assert_eq!([kept(&table, &menu), kept(&table, &next)], [0; 2]);
+      // A redrawn menu keeps its tokens, and them all while a part opens.
+      assert_eq!(fill(&mut table, Building::Menu), other);
+      table.begin(Building::Part);
+      assert_eq!(table.insert(0), other[0]);
+      for row in rows..rows * 2 {
+         table.insert(row);
+      }
+      assert_eq!(kept(&table, &other), rows);
+      assert_eq!(table.order.len(), table.map.len());
+      assert_eq!(table.order.len(), table.seen.len());
    }
 
    #[test]

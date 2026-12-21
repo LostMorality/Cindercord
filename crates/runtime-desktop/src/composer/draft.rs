@@ -151,6 +151,28 @@ pub unsafe fn window_focus(window: *const c_void) -> u64 {
    }
 }
 
+/// Focuses `id` in `window` if it has no focus, or whatever it has with
+/// `over`. GPUI drops an id whose element is gone.
+///
+/// # Safety
+///
+/// `window` is the live `&mut Window` in one of its renders, and `id` one
+/// [`window_focus`] read from it.
+pub unsafe fn restore_focus(window: *mut c_void, id: u64, over: bool) {
+   let Some(focus) = FOCUS.get() else { return };
+   // SAFETY: the caller's live `Window`, whose `Option<FocusId>` at
+   // `focused` is the bare id when set.
+   unsafe {
+      if over || window_focus(window) == 0 {
+         window
+            .cast::<u8>()
+            .add(focus.focused)
+            .cast::<u64>()
+            .write_unaligned(id);
+      }
+   }
+}
+
 /// Gives `window`'s focus back to `channel`'s message box, as a press on
 /// something floating over it would otherwise leave it elsewhere. GPUI
 /// works out focus and blur events from this field on its next draw, as

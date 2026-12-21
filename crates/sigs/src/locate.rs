@@ -4769,6 +4769,20 @@ mod tests {
       assert!(arity(&[0xF2, 0x0F, 0x10, 0x44, 0x24, 0x10, 0xC3]).1);
       // movups xmm0, [rsp + 0x10]; ret: the eighth and the ninth.
       assert!(!arity(&[0x0F, 0x10, 0x44, 0x24, 0x10, 0xC3]).1);
+      // sub rsp, 0x40; xor eax, eax; `through [rsp + rax * 8]`; add rsp, 0x40;
+      // ret: an address alone reads no argument, a load may.
+      let indexed = |through: u8| {
+         arity(
+            &[
+               &[0x48, 0x83, 0xEC, 0x40, 0x31, 0xC0, 0x48, through, 0x14, 0xC4][..],
+               &[0x48, 0x83, 0xC4, 0x40, 0xC3],
+            ]
+            .concat(),
+         )
+         .1
+      };
+      assert!(indexed(0x8D));
+      assert!(!indexed(0x8B));
    }
 
    #[test]

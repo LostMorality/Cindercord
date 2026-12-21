@@ -33,6 +33,20 @@ pub mod draft;
 /// The draft hooks are x86-64 only; elsewhere nothing is refocused.
 #[cfg(not(x86_desktop))]
 pub mod draft {
+   /// Reads no focus off x86-64.
+   ///
+   /// # Safety
+   /// Always safe; kept `unsafe` to match the x86-64 signature.
+   pub const unsafe fn window_focus(_window: *const std::ffi::c_void) -> u64 {
+      0
+   }
+
+   /// Focuses nothing off x86-64.
+   ///
+   /// # Safety
+   /// Always safe; kept `unsafe` to match the x86-64 signature.
+   pub const unsafe fn restore_focus(_window: *mut std::ffi::c_void, _id: u64, _over: bool) {}
+
    /// Refocuses nothing off x86-64.
    ///
    /// # Safety
