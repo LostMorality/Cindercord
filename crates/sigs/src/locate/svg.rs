@@ -48,6 +48,28 @@ pub struct SvgBuilders {
    pub style_box: usize,
 }
 
+/// The functions loading [`BUNDLED_SVG`] and where each one does, `path` being
+/// the register `Svg::path` takes the asset in.
+fn bundled_draws<'a>(ix: &'a Index<'_>, path: op::Reg) -> Vec<(Func<'a>, usize)> {
+   let mut draws = ix
+      .text(BUNDLED_SVG)
+      .into_iter()
+      .flat_map(|anchor| ix.loads_of(anchor..anchor + 1))
+      .filter_map(|(site, _)| Some((ix.function(site)?, site)))
+      .collect::<Vec<_>>();
+   draws.dedup_by_key(|(func, _)| func.start);
+   // 2.0.101966 also names the asset in a table of icons, off the register
+   // `Svg::path` takes it in.
+   if draws.len() > 1 {
+      draws.retain(|(func, site)| {
+         func.flat_steps().iter().any(
+            |step| step.at == *site && matches!(step.op, Op::Addr { reg, .. } if reg == path),
+         )
+      });
+   }
+   draws
+}
+
 /// Locates [`SvgBuilders`] in the function drawing `BUNDLED_SVG`.
 ///
 /// `svg()` is the call before the path is loaded, `path` the call after it,
@@ -61,23 +83,7 @@ pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
    let (Some(first), Some(second), Some(size_arg)) = (isa.arg(0), isa.arg(1), isa.arg(2)) else {
       return Err("no argument registers".to_owned());
    };
-   let mut draws = ix
-      .text(BUNDLED_SVG)
-      .into_iter()
-      .flat_map(|anchor| ix.loads_of(anchor..anchor + 1))
-      .filter_map(|(site, _)| Some((ix.function(site)?, site)))
-      .collect::<Vec<_>>();
-   draws.dedup_by_key(|(func, _)| func.start);
-   // 2.0.101966 also names the asset in a table of icons, off the register
-   // `Svg::path` takes it in.
-   if draws.len() > 1 {
-      let path = if isa.sret() == first { size_arg } else { second };
-      draws.retain(|(func, site)| {
-         func.flat_steps().iter().any(
-            |step| step.at == *site && matches!(step.op, Op::Addr { reg, .. } if reg == path),
-         )
-      });
-   }
+   let draws = bundled_draws(ix, if isa.sret() == first { size_arg } else { second });
    let (func, load) = one("bundled SVG draw", &draws)?;
    // macOS arm64 sets up a call's return slot and arguments in outlined stubs,
    // so a stub can be the first call after the path load.
