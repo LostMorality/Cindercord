@@ -23,7 +23,7 @@
 //! ```
 //!
 //! It is found among the functions panicking in a `src/clipboard.rs` as the
-//! one a vtable points at that stores `-1` through its first argument on at
+//! one a vtable points at, itself or through a jump, that stores `-1` through its first argument on at
 //! least two paths.
 
 use phoenix_hook::image::Format;
@@ -56,7 +56,9 @@ pub fn clipboard_read(ix: &Index<'_>) -> Found<usize> {
    }
    let out = ix.isa.arg(0).ok_or("ISA has no first argument register")?;
    let found = ix.source(SOURCE).filter(|func| {
-      if ix.image.pointers_to(func.start).is_empty() {
+      // 101989's vtable points at a jump to it.
+      let listed = |at: usize| !ix.image.pointers_to(at).is_empty();
+      if !listed(func.start) && !ix.call_sites(func.start).into_iter().any(listed) {
          return false;
       }
       let steps = func.steps();
