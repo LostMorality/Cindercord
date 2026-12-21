@@ -13,6 +13,7 @@ use phoenix_sigs::locate::favorite_media::{
 use crate::gpui::{
    self,
    RawAnyElement,
+   RawDiv,
    RcFnVtbl,
 };
 
@@ -35,6 +36,32 @@ pub type DrawFn =
 /// The vtable of the closure behind [`Components::push`].
 pub const fn vtable(draw: DrawFn) -> RcFnVtbl {
    RcFnVtbl::for_u64(draw as *const c_void)
+}
+
+/// Fills `out` with what `build` makes of the closure's number, or nothing.
+///
+/// # Safety
+///
+/// The arguments are those GPUI calls the closure behind
+/// [`Components::push`] with.
+pub unsafe fn draw(
+   out: *mut RawAnyElement,
+   slot: *const u64,
+   app: usize,
+   build: impl Fn(u64) -> Option<RawDiv> + std::panic::RefUnwindSafe,
+) -> *mut RawAnyElement {
+   let element = std::panic::catch_unwind(|| {
+      // SAFETY: the closure holds the number [`Components::push`] gave it.
+      let payload = unsafe { slot.read() };
+      gpui::with_app(app as *mut c_void, || build(payload)).and_then(gpui::div_any)
+   })
+   .ok()
+   .flatten();
+   if let Some(element) = element.or_else(|| gpui::div_any(gpui::raw_div()?)) {
+      // SAFETY: `out` is the closure's uninitialised return slot.
+      unsafe { out.write(element) };
+   }
+   out
 }
 
 /// Discord's calls for making a keyed component and adding it to a node.

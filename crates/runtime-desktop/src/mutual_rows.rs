@@ -2,7 +2,8 @@
 //! text and roles under each server's name.
 //!
 //! [`phoenix_sigs::locate::profile_tabs::server_row`] finds the row and the
-//! column in it. Plugins answer on a worker thread, and the last answer stays
+//! column in it. Newer builds make the rows from leyline nodes, which take the
+//! line as a component of ours. Plugins answer on a worker thread, and the last answer stays
 //! up until the next is in.
 
 use std::{
@@ -17,6 +18,7 @@ use std::{
       atomic::{
          AtomicBool,
          AtomicIsize,
+         AtomicU64,
          Ordering,
       },
       mpsc,
@@ -28,12 +30,23 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
+use phoenix_sigs::locate::profile_tabs::{
+   ItemRow,
+   NodeRow,
+   ServerRow,
+};
 use serde::Deserialize;
 
 use crate::{
+   component::{
+      self,
+      Components,
+   },
    gpui::{
       self,
+      RawAnyElement,
       RawDiv,
+      RcFnVtbl,
    },
    popout::{
       Colors,
@@ -47,6 +60,10 @@ use crate::{
 type NextFn = unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8;
 /// `(out: &mut Div, node, &name, &extra) -> out`.
 type ColumnFn = unsafe extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8;
+/// `(&{ &profile, .. }, bool) -> node`, the newer profile's tabs.
+type TabsFn = unsafe extern "C" fn(*const *const u8, usize) -> usize;
+/// `(column, Option<node>) -> column`.
+type AddFn = unsafe extern "C" fn(usize, usize) -> usize;
 
 const KIND: &str = crate::profile::SERVER_ROWS;
 const MAX_LINES: usize = 4096;
@@ -62,6 +79,14 @@ static NEXT: OnceLock<NextFn> = OnceLock::new();
 static COLUMN: OnceLock<ColumnFn> = OnceLock::new();
 static CURSOR: AtomicIsize = AtomicIsize::new(0);
 static GUILD: AtomicIsize = AtomicIsize::new(0);
+static TABS: OnceLock<TabsFn> = OnceLock::new();
+static ADD: OnceLock<AddFn> = OnceLock::new();
+static COMPONENTS: OnceLock<Components> = OnceLock::new();
+/// The shown user's id in the newer profile.
+static USER: AtomicIsize = AtomicIsize::new(0);
+/// The user whose newer profile was built last.
+static SHOWN: AtomicU64 = AtomicU64::new(0);
+static LINE_VTBL: RcFnVtbl = component::vtable(draw_line);
 /// Each user and server's line.
 static LINES: LazyLock<Mutex<HashMap<(u64, u64), Entry>>> = LazyLock::new(Mutex::default);
 static WORKER: OnceLock<mpsc::Sender<(u64, u64)>> = OnceLock::new();
@@ -121,36 +146,84 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
+   let hooked = match &found {
+      ServerRow::Item(row) => install_items(image, row),
+      ServerRow::Node(row) => install_nodes(image, ix, row),
+   };
+   if hooked.is_some() {
+      log::info!("mutual server rows: hooked {found:x?}");
+   }
+}
+
+fn install_items(image: &Image<'static>, found: &ItemRow) -> Option<()> {
    CURSOR.store(found.cursor, Ordering::Release);
    GUILD.store(found.guild, Ordering::Release);
    // SAFETY: both run before Discord's threads, and each detour takes what the
    // locator read off its target.
    unsafe {
-      let Some(original) = crate::hook::<ColumnFn>(
+      let original = crate::hook::<ColumnFn>(
          image,
          found.column,
          column as *const () as usize,
          "mutual server name",
-      ) else {
-         return;
-      };
+      )?;
       let _ = COLUMN.set(original);
-      let Some(original) = crate::hook::<NextFn>(
+      let original = crate::hook::<NextFn>(
          image,
          found.next,
          next as *const () as usize,
          "mutual server row",
-      ) else {
-         return;
-      };
+      )?;
       let _ = NEXT.set(original);
    }
-   log::info!("mutual server rows: hooked {found:x?}");
+   Some(())
+}
+
+fn install_nodes(
+   image: &Image<'static>,
+   ix: &crate::located::LazyIndex<'_>,
+   found: &NodeRow,
+) -> Option<()> {
+   let components = match Components::locate(ix) {
+      Ok(components) => components,
+      Err(err) => {
+         log::warn!("mutual server rows: {err}");
+         return None;
+      },
+   };
+   let _ = COMPONENTS.set(components);
+   USER.store(found.user, Ordering::Release);
+   GUILD.store(found.guild, Ordering::Release);
+   let island = found
+      .frame
+      .island(phoenix_hook::x86::Abi::of(image).arg(2));
+   // SAFETY: both run before Discord's threads. The detours take what the
+   // locator read off their targets, and the island only sets the third
+   // argument register, which the two-argument call does not read.
+   unsafe {
+      let original = crate::hook::<TabsFn>(
+         image,
+         found.tabs,
+         tabs as *const () as usize,
+         "mutual servers' profile",
+      )?;
+      let _ = TABS.set(original);
+      match image.hook_call(found.call, &island, add as *const () as usize) {
+         Ok(target) => {
+            let _ = ADD.set(std::mem::transmute::<usize, AddFn>(target));
+         },
+         Err(err) => {
+            log::warn!("mutual server rows: name column hook failed: {err}");
+            return None;
+         },
+      }
+   }
+   Some(())
 }
 
 /// Whether the rows are hooked.
 pub fn hooked() -> bool {
-   NEXT.get().is_some()
+   NEXT.get().is_some() || ADD.get().is_some()
 }
 
 /// Asks again for `user`'s lines, or everyone's, when they next draw.
@@ -219,6 +292,73 @@ unsafe extern "C" fn column(out: *mut u8, node: usize, name: usize, extra: usize
       });
    }
    returned
+}
+
+unsafe extern "C" fn tabs(view: *const *const u8, open: usize) -> usize {
+   // SAFETY: the tabs' own first argument, whose first field is the profile,
+   // which keeps its user's id at the decoded field.
+   let user = unsafe {
+      view
+         .as_ref()
+         .filter(|profile| !profile.is_null())
+         .map_or(0, |profile| {
+            profile
+               .offset(USER.load(Ordering::Acquire))
+               .cast::<u64>()
+               .read_unaligned()
+         })
+   };
+   SHOWN.store(user, Ordering::Release);
+   let original = *TABS.wait();
+   // SAFETY: the original with Discord's own arguments.
+   unsafe { original(view, open) }
+}
+
+unsafe extern "C" fn add(column: usize, child: usize, frame: *const u8) -> usize {
+   let original = *ADD.wait();
+   // SAFETY: the original with Discord's own arguments.
+   let column = unsafe { original(column, child) };
+   if column == 0
+      || frame.is_null()
+      || !crate::surfaces::any(phoenix_runtime::Surface::Profile, KIND)
+   {
+      return column;
+   }
+   std::panic::catch_unwind(|| {
+      // SAFETY: the island hands over the row's frame, whose slot holds the
+      // server's id for the whole row.
+      let guild = unsafe {
+         frame
+            .offset(GUILD.load(Ordering::Acquire))
+            .cast::<u64>()
+            .read_unaligned()
+      };
+      let user = SHOWN.load(Ordering::Acquire);
+      let components = COMPONENTS.get()?;
+      known(user, guild)?;
+      let key = format!("sunbird-mutual-line-{user}-{guild}");
+      // SAFETY: the node Discord's call just handed back, on the render
+      // thread, which gets the returned one in its place.
+      Some(unsafe { components.push(column, &key, guild, &LINE_VTBL) })
+   })
+   .ok()
+   .flatten()
+   .unwrap_or(column)
+}
+
+unsafe extern "C" fn draw_line(
+   out: *mut RawAnyElement,
+   slot: *const u64,
+   _window: usize,
+   app: usize,
+) -> *mut RawAnyElement {
+   // SAFETY: GPUI calls the closure with its slot and a return slot.
+   unsafe {
+      component::draw(out, slot, app, |guild| {
+         let user = SHOWN.load(Ordering::Acquire);
+         draw(user, guild, &*known(user, guild)?)
+      })
+   }
 }
 
 /// What the plugins last said, asking them when it may have changed.

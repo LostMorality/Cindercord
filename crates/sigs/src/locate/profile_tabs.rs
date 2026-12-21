@@ -14,6 +14,7 @@ use crate::{
    Found,
    index::{
       Func,
+      Funcs,
       Index,
       Isa,
       Op,
@@ -23,9 +24,12 @@ use crate::{
       flow,
    },
    locate::{
+      Frame,
       gpui::gpui,
       mouse_input,
       profile::profile_body,
+      rows,
+      stack_arity,
    },
 };
 
@@ -76,9 +80,18 @@ pub struct TabBar {
    pub push: usize,
 }
 
-/// One row of the "Mutual Servers" tab.
+/// How the rows of the "Mutual Servers" tab are built.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct ServerRow {
+pub enum ServerRow {
+   /// Each by a function of its own, from GPUI elements.
+   Item(ItemRow),
+   /// All in one loop, from leyline nodes.
+   Node(NodeRow),
+}
+
+/// A row built by the list's iterator.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ItemRow {
    /// `(out, iter) -> out`, the next row.
    pub next:   usize,
    /// `(out: &mut Div, ..) -> out`, the column with the server's name.
@@ -87,6 +100,23 @@ pub struct ServerRow {
    pub cursor: isize,
    /// The server's id in an item.
    pub guild:  isize,
+}
+
+/// A row built in the list's own loop.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct NodeRow {
+   /// `(&{ &profile, .. }, bool) -> node`, the profile's tabs, which build the
+   /// list.
+   pub tabs:  usize,
+   /// The shown user's id in the profile.
+   pub user:  isize,
+   /// The last call for the column with the server's name, `(column,
+   /// Option<node>) -> column`.
+   pub call:  usize,
+   /// What the row's frame slots are addressed from.
+   pub frame: Frame,
+   /// The slot keeping the server's id.
+   pub guild: isize,
 }
 
 /// The full profile's render. Since 101966 the binary has a second profile,
@@ -380,6 +410,136 @@ fn empty_arms(ix: &Index<'_>, func: &Func<'_>, div_new: usize) -> Vec<usize> {
 }
 
 pub fn server_row(ix: &Index<'_>) -> Found<ServerRow> {
+   item_row(ix).map(ServerRow::Item).or_else(|item| {
+      node_row(ix)
+         .map(ServerRow::Node)
+         .map_err(|node| format!("{item}, and as nodes: {node}"))
+   })
+}
+
+/// The rows the list builds in one loop:
+///
+/// ```text
+/// next: cmp rcx, end; je done
+///       mov r14, [rcx+guild]; mov [rbp+slot], r14
+///       call name; ..; call go_to_server_label
+///       ..
+///       call child(row, avatar); ..
+///       call child_opt(column, joined); call child(row, column)
+///       call into; call push; jmp next
+/// ```
+fn node_row(ix: &Index<'_>) -> Found<NodeRow> {
+   const LABEL: &[u8] = b"USER_PROFILE_MUTUAL_GUILD_GO_TO_SERVER_A11Y_LABEL";
+   let labels = ix.literal(LABEL);
+   let (mut rows, mut misses) = (Vec::new(), Vec::new());
+   for list in labels.callers().iter() {
+      match list_loop(ix, list, &labels) {
+         Ok(row) => rows.push(row),
+         Err(miss) => misses.push(miss),
+      }
+   }
+   match rows.as_slice() {
+      [row] => Ok(*row),
+      [] => Err(misses.join("; ")),
+      _ => Err(format!("{} mutual server lists", rows.len())),
+   }
+}
+
+/// [`node_row`] in `list`, which calls one of `labels`.
+fn list_loop(ix: &Index<'_>, list: &Func<'_>, labels: &Funcs<'_>) -> Found<NodeRow> {
+   const RBP: Reg = 5;
+   let steps = list.steps();
+   let label = steps
+      .iter()
+      .position(|step| matches!(step.op, Op::Call(callee) if labels.iter().any(|func| func.start == callee)))
+      .ok_or("the mutual server list calls for no label")?;
+   let item = ix.isa.arg(0).ok_or("no argument registers")?;
+   let (loaded, slot) = (label.saturating_sub(2 * NEAR)..label)
+      .find_map(|at| {
+         let Op::Load { reg, base, offset: 1.., size: 8 } = steps[at].op else {
+            return None;
+         };
+         let Op::Store { value: Value::Reg(kept), base: RBP, offset, size: 8 } = steps.get(at + 1)?.op
+         else {
+            return None;
+         };
+         (base == item && kept == reg).then_some((at, offset))
+      })
+      .ok_or("the mutual server list keeps no server id")?;
+   let top = steps[loaded.saturating_sub(NEAR)].at..=steps[loaded].at;
+   let again = steps
+      .iter()
+      .skip(label)
+      .position(|step| matches!(step.op, Op::Jump(to) if top.contains(&to)))
+      .map(|at| at + label)
+      .ok_or("the mutual server list has no loop")?;
+   let calls = steps[label..again]
+      .iter()
+      .filter_map(|step| {
+         match step.op {
+            Op::Call(callee) => Some((step, callee)),
+            _ => None,
+         }
+      })
+      .collect::<Vec<_>>();
+   let [.., (_, before), (call, add), (_, child), _, _] = calls.as_slice() else {
+      return Err("the mutual server list builds no row".to_owned());
+   };
+   if before != child || add == child {
+      return Err(format!(
+         "the mutual server row ends in {before:#x}, {add:#x} and {child:#x}"
+      ));
+   }
+   if !rows::hookable(ix, call) {
+      return Err(format!("the name column's call at {:#x} cannot be hooked", call.at));
+   }
+   let tabs = list.callers().one("mutual server list's tabs")?;
+   if let Some(words @ 1..) = stack_arity(ix, &tabs) {
+      return Err(format!("the profile's tabs take {words} stack arguments"));
+   }
+   Ok(NodeRow {
+      tabs: tabs.start,
+      user: shown_user(ix, &tabs.steps())?,
+      call: call.at,
+      frame: Frame::Reg(iced_x86::Register::RBP),
+      guild: slot,
+   })
+}
+
+/// Where the profile the tabs take first keeps its user, from their lookup
+/// of the user's profile: `(store, user, Option<guild>)`.
+fn shown_user(ix: &Index<'_>, steps: &[Step]) -> Found<isize> {
+   let arg = |index| ix.isa.arg(index).ok_or("too few argument registers");
+   let (first, id, some, guild) = (arg(0)?, arg(1)?, arg(2)?, arg(3)?);
+   let state = steps
+      .iter()
+      .take(4 * NEAR)
+      .find_map(|step| {
+         match step.op {
+            Op::Load { reg, base, offset: 0, size: 8 } if base == first => Some(reg),
+            _ => None,
+         }
+      })
+      .ok_or("the profile's tabs read no profile")?;
+   steps
+      .split(|step| matches!(step.op, Op::Call(_)))
+      .find_map(|before| {
+         let field = |into| {
+            before.iter().rev().find_map(|step| {
+               match step.op {
+                  Op::Load { reg, base, offset, size: 8 } if reg == into && base == state => {
+                     Some(offset)
+                  },
+                  _ => None,
+               }
+            })
+         };
+         (field(guild)? == field(some)? + 8).then(|| field(id)).flatten()
+      })
+      .ok_or_else(|| "the profile's tabs look up no user".to_owned())
+}
+
+fn item_row(ix: &Index<'_>) -> Found<ItemRow> {
    let row = ix
       .literal(b"profile-mutual-guild-menu")
       .one("mutual server row")?;
@@ -411,7 +571,7 @@ pub fn server_row(ix: &Index<'_>) -> Found<ServerRow> {
       })
       .ok_or("the mutual server row builds no name column of its own")?;
    let (cursor, guild) = item(ix, &steps, key)?;
-   Ok(ServerRow {
+   Ok(ItemRow {
       next: row.start,
       column,
       cursor,

@@ -13,7 +13,10 @@ use std::{
 use phoenix_hook::image::Image;
 
 use crate::{
-   component::Components,
+   component::{
+      Components,
+      draw,
+   },
    gpui::{
       self,
       RawAnyElement,
@@ -212,27 +215,6 @@ fn push(node: usize, key: &str, payload: u64, vtbl: &'static RcFnVtbl) -> usize 
       unsafe { components.push(node, key, payload, vtbl) }
    })
    .unwrap_or(node)
-}
-
-/// Fills `out` with what `build` makes of the closure's number, or nothing.
-unsafe fn draw(
-   out: *mut RawAnyElement,
-   slot: *const u64,
-   app: usize,
-   build: impl Fn(u64) -> Option<RawDiv> + std::panic::RefUnwindSafe,
-) -> *mut RawAnyElement {
-   let element = std::panic::catch_unwind(|| {
-      // SAFETY: the closure holds the number `push` gave it.
-      let payload = unsafe { slot.read() };
-      gpui::with_app(app as *mut c_void, || build(payload)).and_then(gpui::div_any)
-   })
-   .ok()
-   .flatten();
-   if let Some(element) = element.or_else(|| gpui::div_any(gpui::raw_div()?)) {
-      // SAFETY: `out` is the closure's uninitialised return slot.
-      unsafe { out.write(element) };
-   }
-   out
 }
 
 unsafe extern "C" fn draw_cover(
