@@ -1051,6 +1051,30 @@ pub struct TargetMenu {
    pub id_arg: usize,
    /// `None` when the menu is built from the message menu's `MenuItem`s.
    pub items: Option<ItemMenu>,
+   /// Set when `build` leaves naming the rows to a function it calls.
+   pub model: Option<ModelMenu>,
+}
+
+/// The two halves the person menu is built in since 101966: one function
+/// lists the rows and the builder turns the list into items, a submenu's
+/// before the menu's own.
+#[cfg(desktop_locators)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct ModelMenu {
+   /// Lists the rows, taking the arguments of the builder.
+   pub list:    usize,
+   /// The function turning one row into an item, which runs the rows step on
+   /// a submenu's items.
+   pub submenu: Option<(usize, usize)>,
+}
+
+#[cfg(desktop_locators)]
+impl TargetMenu {
+   /// The function holding the row ids and the names of the menu's places.
+   #[must_use]
+   pub fn named(&self) -> usize {
+      self.model.map_or(self.build, |model| model.list)
+   }
 }
 
 /// The items 101056 rebuilt the server menu on. Each one carries a string id,
@@ -1274,12 +1298,21 @@ fn builder_through_helpers(ix: &Index<'_>, loaders: &[Vec<usize>]) -> Vec<usize>
 #[cfg(desktop_locators)]
 const MENU_HEAD: usize = 64;
 
+/// Names only the person menu's rows are listed under.
+#[cfg(desktop_locators)]
+const USER_MENU_IDS: &[&[u8]] = &[b"GuildUserContextMenu", b"DMUserContextMenu"];
+
 /// A menu built for one id, which comes in by value: nothing loads from that
 /// argument, which is what tells a snowflake from a pointer.
 #[cfg(desktop_locators)]
 fn target_menu(ix: &Index<'_>, what: &str, ids: &[&[u8]]) -> Found<usize> {
+   target_builder(ix, what, builder_of(ix, what, ids)?)
+}
+
+/// Checks that `build` takes what the runtime forwards and its id by value.
+#[cfg(desktop_locators)]
+fn target_builder(ix: &Index<'_>, what: &str, build: usize) -> Found<usize> {
    let id = ix.isa.slot_arg(0).ok_or("ISA has no first argument register")?;
-   let build = builder_of(ix, what, ids)?;
    crate::locate::hookable(ix, build)?;
    let func = ix.func(build)?;
    if crate::locate::stack_arity(ix, &func).is_some_and(|args| args > 8) {
@@ -1374,6 +1407,56 @@ fn menu_rows(ix: &Index<'_>, build: usize, item_size: usize) -> Found<usize> {
    only(behind, "the menu rows step")
 }
 
+/// The person menu of builds that list its rows in a function of its own: the
+/// caller of that list which runs the rows step on the message menu's items.
+#[cfg(desktop_locators)]
+fn model_menu(
+   ix: &Index<'_>,
+   what: &str,
+   ids: &[&[u8]],
+   item_size: usize,
+) -> Found<TargetMenu> {
+   let list = builder_of(ix, what, ids)?;
+   let mut callers = ix.func(list)?.callers().iter().map(|func| func.start).collect::<Vec<_>>();
+   callers.sort_unstable();
+   callers.dedup();
+   let found = callers
+      .into_iter()
+      .filter_map(|build| {
+         let build = target_builder(ix, what, build).ok()?;
+         Some((build, menu_rows(ix, build, item_size).ok()?))
+      })
+      .collect::<Vec<_>>();
+   let (build, rows) = only(found, &format!("the {what} menu's list caller"))?;
+   let runs_rows = |start: usize| ix.func(start).is_ok_and(|func| func.calls().contains(&rows));
+   let mut submenus = ix
+      .func(build)?
+      .calls()
+      .into_iter()
+      .filter(|&callee| callee != rows)
+      .filter_map(|callee| ix.func(callee).ok())
+      .flat_map(|func| func.calls())
+      .filter(|&callee| callee != build && callee != rows && runs_rows(callee))
+      .collect::<Vec<_>>();
+   submenus.sort_unstable();
+   submenus.dedup();
+   let submenu = match submenus[..] {
+      [] => None,
+      [one] => {
+         let func = ix.func(one)?;
+         Some((func.start, func.end))
+      },
+      _ => return Err(format!("the {what} menu builds submenus in {} places", submenus.len())),
+   };
+   Ok(TargetMenu {
+      build,
+      rows,
+      id_arg: 0,
+      items: None,
+      model: Some(ModelMenu { list, submenu }),
+   })
+}
+
 /// The menus on a person, a channel and a server.
 ///
 /// One builder covers every place a person is right clicked (the member list,
@@ -1397,13 +1480,16 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
                rows,
                id_arg: 0,
                items: None,
+               model: None,
             })
          },
          Err(err) => item_menu(ix, build).map_err(|other| format!("{what} menu: {err}; {other}")),
       }
    };
    let menus = TargetMenus {
-      user:     menu("user", &[b"GuildUserContextMenu", b"DMUserContextMenu"]),
+      user:     menu("user", USER_MENU_IDS).or_else(|err| {
+         model_menu(ix, "user", USER_MENU_IDS, item_size).map_err(|other| format!("{err}; {other}"))
+      }),
       channel:  menu("channel", &[
          b"COLLAPSE_ALL_CATEGORIES",
          b"EDIT_CHANNEL",
@@ -1479,6 +1565,7 @@ fn item_menu(ix: &Index<'_>, build: usize) -> Found<TargetMenu> {
          action_tag,
          style,
       }),
+      model: None,
    })
 }
 
@@ -3939,10 +4026,13 @@ pub const USER_LOCATIONS: [&str; 7] = [
    "ContextMenu",
 ];
 
-/// [`UserLocation`] in the user menu builder `build`: the options field
-/// whose word lands in the frame slot the builder fills with one of
-/// [`USER_LOCATIONS`] when the caller left it out.
+/// [`UserLocation`] in the user menu builder `build`.
+///
+/// The options field whose word lands in the frame slot the builder fills with
+/// one of [`USER_LOCATIONS`] when the caller left it out. 101966 keeps the name
+/// in a register until the paths meet, so the slot of its length tells there.
 #[cfg(desktop_locators)]
+#[expect(clippy::too_many_lines, reason = "one pass over each instruction kind")]
 pub fn user_location(ix: &Index<'_>, build: usize) -> Found<UserLocation> {
    if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
       return Err("the user menu location is Windows x86-64 only".to_owned());
@@ -3963,6 +4053,8 @@ pub fn user_location(ix: &Index<'_>, build: usize) -> Found<UserLocation> {
    let mut read = HashSet::new();
    let mut slot_fields = HashMap::<(Reg, isize), HashSet<isize>>::new();
    let mut slot_names = HashMap::<(Reg, isize), HashSet<usize>>::new();
+   let mut length = [None::<u64>; 32];
+   let mut slot_lengths = HashMap::<(Reg, isize), HashSet<u64>>::new();
    flow::walk(ix.isa, &steps, |_, step, vals| {
       let (from_options, from_arg) = match step.op {
          Op::Load {
@@ -4000,12 +4092,16 @@ pub fn user_location(ix: &Index<'_>, build: usize) -> Found<UserLocation> {
          {
             slot_names.entry((base, offset)).or_default().insert(target);
          }
+         if let Some(len) = length[usize::from(value)] {
+            slot_lengths.entry((base, offset)).or_default().insert(len);
+         }
       }
       for reg in 0..32_u8 {
          if step.writes & 1 << reg != 0 {
             options &= !(1 << reg);
             field[usize::from(reg)] = None;
             addr[usize::from(reg)] = None;
+            length[usize::from(reg)] = None;
          }
       }
       match step.op {
@@ -4024,10 +4120,14 @@ pub fn user_location(ix: &Index<'_>, build: usize) -> Found<UserLocation> {
             }
          },
          Op::Addr { reg, target } => addr[usize::from(reg)] = Some(target),
+         Op::Imm { reg, value } => {
+            length[usize::from(reg)] =
+               USER_LOCATIONS.iter().any(|name| name.len() as u64 == value).then_some(value);
+         },
          _ => {},
       }
    });
-   let offset = single(
+   let by_name = single(
       slot_fields
          .iter()
          .filter(|(slot, _)| slot_names.get(slot).is_some_and(|names| names.len() >= 2))
@@ -4035,7 +4135,19 @@ pub fn user_location(ix: &Index<'_>, build: usize) -> Found<UserLocation> {
          .filter(|at| read.contains(&(at + 8)))
          .collect(),
       "user menu location field",
-   )?;
+   );
+   let offset = by_name.or_else(|err| {
+      single(
+         slot_fields
+            .iter()
+            .filter(|(slot, _)| slot_lengths.get(slot).is_some_and(|lengths| lengths.len() >= 3))
+            .flat_map(|(_, fields)| fields.iter().map(|at| at - 8))
+            .filter(|at| read.contains(at))
+            .collect(),
+         "user menu location length",
+      )
+      .map_err(|other| format!("{err}; {other}"))
+   })?;
    Ok(UserLocation { arg: first, offset })
 }
 
@@ -4762,6 +4874,7 @@ mod tests {
                   style: super::ItemStyle::default(),
                }
             }),
+            model:  None,
          })
       };
       let menus = super::TargetMenus {
@@ -5449,7 +5562,7 @@ mod build_tests {
       let items = guild.items.unwrap();
       let dropdown = super::server_dropdown(&ix, items.new).unwrap();
       println!("server dropdown {dropdown:x?}");
-      let location = super::user_location(&ix, targets.user.unwrap().build).unwrap();
+      let location = super::user_location(&ix, targets.user.unwrap().named()).unwrap();
       println!("user location {location:x?}");
       assert_ne!(extras.link, extras.media);
       assert_eq!(location.arg, 4);

@@ -1178,7 +1178,7 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| {
          let item = menu::message_context_menu(ix)?.layout.size;
          let menus = menu::target_menus(ix, item)?;
-         menu::user_location(ix, menus.user?.build).map(|found| format!("{found:x?}"))
+         menu::user_location(ix, menus.user?.named()).map(|found| format!("{found:x?}"))
       },
    },
    #[cfg(desktop_locators)]

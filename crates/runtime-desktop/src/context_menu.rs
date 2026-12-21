@@ -214,6 +214,9 @@ static TARGET_ORIG: [OnceLock<BuildTargetFn>; 4] = [const { OnceLock::new() }; 4
 static TARGET_ROWS_SLOT: [OnceLock<usize>; 4] = [const { OnceLock::new() }; 4];
 /// Which argument after the return slot each builder takes its id in.
 static TARGET_ID_ARG: [OnceLock<usize>; 4] = [const { OnceLock::new() }; 4];
+/// The function the person menu makes a submenu's items in, whose rows step
+/// must not take the menu's own rows.
+static SUBMENU_ITEMS: OnceLock<(usize, usize)> = OnceLock::new();
 /// The item type each rows step walks, when it isn't the message menu's.
 static ROWS_ITEMS: [OnceLock<ItemRows>; 4] = [const { OnceLock::new() }; 4];
 static SELECT_ORIG: OnceLock<(ItemSelectFn, u64)> = OnceLock::new();
@@ -1559,7 +1562,7 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
    // Read before the user menu's builder is hooked: the locator decodes its
    // code, which the hook overwrites.
    let user_location = match &menus.user {
-      Ok(user) => crate::located::get("menu::user_location", || user_location(ix, user.build)),
+      Ok(user) => crate::located::get("menu::user_location", || user_location(ix, user.named())),
       Err(err) => Err(err.clone()),
    };
    // A menu on items of its own adds rows only where their alignment decodes.
@@ -1578,6 +1581,9 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
          .inspect_err(|err| log::warn!("desktop context menu: no rows on the {what} menu: {err}"))
          .ok()
          .filter(|menu| menu.items.is_none() || align.is_some())
+         .filter(|menu| {
+            cfg!(windows) || menu.model.is_none_or(|model| model.submenu.is_none())
+         })
          .map(|menu| (what, *menu, align))
    });
    // The rows steps come first: without one a builder's detour has nothing to
@@ -1652,6 +1658,9 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       } {
          let _ = TARGET_ROWS_SLOT[kind_idx].set(rows_slot);
          let _ = TARGET_ID_ARG[kind_idx].set(menu.id_arg);
+         if let Some((start, end)) = menu.model.and_then(|model| model.submenu) {
+            let _ = SUBMENU_ITEMS.set((start, end));
+         }
          let _ = TARGET_ORIG[kind_idx].set(build_fn);
          log::info!("desktop context menu: hooked the {what} menu @ {:#x}", menu.build);
       }
@@ -1887,6 +1896,41 @@ unsafe extern "C" fn target_detour<const KIND: usize>(
    out
 }
 
+/// Whether the rows step runs on a submenu of the person menu, whose items
+/// Discord makes before the menu's own.
+#[cfg(windows)]
+fn in_submenu() -> bool {
+   /// The rows detour's caller, with room for frames of ours.
+   const FRAMES: usize = 4;
+
+   #[link(name = "kernel32")]
+   unsafe extern "system" {
+      fn RtlCaptureStackBackTrace(
+         skip: u32,
+         count: u32,
+         frames: *mut *mut c_void,
+         hash: *mut u32,
+      ) -> u16;
+   }
+
+   let Some(&(start, end)) = SUBMENU_ITEMS.get() else {
+      return false;
+   };
+   let mut frames = [std::ptr::null_mut::<c_void>(); FRAMES];
+   // SAFETY: the buffer holds the frames asked for.
+   let count = unsafe {
+      RtlCaptureStackBackTrace(0, 4, frames.as_mut_ptr(), std::ptr::null_mut())
+   };
+   frames[..usize::from(count).min(FRAMES)]
+      .iter()
+      .any(|&frame| (start..end).contains(&(frame as usize)))
+}
+
+#[cfg(not(windows))]
+const fn in_submenu() -> bool {
+   false
+}
+
 /// Appends the plugin rows to the items a builder just finished, which is the
 /// last moment they are still a `Vec<MenuItem>`.
 unsafe extern "C" fn rows_detour<const SLOT: usize>(
@@ -1905,6 +1949,7 @@ unsafe extern "C" fn rows_detour<const SLOT: usize>(
    if !items.is_null()
       && let Some((expected, target)) = BUILDING.get()
       && expected == SLOT
+      && !in_submenu()
    {
       BUILDING.set(None);
       let opened = OPENED.take();
