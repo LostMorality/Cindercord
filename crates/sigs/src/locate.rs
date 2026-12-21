@@ -1109,7 +1109,13 @@ pub const LOCATORS: &[Locator] = &[
    Locator {
       name:     "message context menu",
       families: DESKTOP,
-      run:      |ix| menu::message_context_menu(ix).map(|menu| format!("{menu:x?}")),
+      run:      |ix| {
+         let menu = menu::message_context_menu(ix)?;
+         menu
+            .with_color
+            .ok_or("message menu danger color setter not found")?;
+         Ok(format!("{menu:x?}"))
+      },
    },
    #[cfg(desktop_locators)]
    Locator {

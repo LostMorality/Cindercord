@@ -714,23 +714,11 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
    // `with_icon` keeps the icon as a `u16` first thing, from build 101557
    // after picking the item variant's slot for it, 17 steps in on macOS
    // x86-64 behind its frame pointer.
-   let stores_icon = |callee: usize| {
-      ix.func(callee).is_ok_and(|func| {
-         func.flat_steps().iter().take(24).any(|step| {
-            matches!(step.op, Op::Store {
-               value: Value::Reg(stored),
-               size: 2,
-               ..
-            } if stored == value)
-               || stores_u16_indexed(ix, step, value)
-         })
-      })
-   };
    let icon_calls = calls.iter().filter_map(|&(at, callee)| {
       matches!(regs[at][usize::from(value)], Val::Imm(_)).then_some(callee)
    });
    let mut icon_targets = icon_calls.collect::<Vec<_>>();
-   icon_targets.retain(|&callee| stores_icon(callee));
+   icon_targets.retain(|&callee| ix.func(callee).is_ok_and(|f| stores_value(ix, &f, value, 2)));
    let with_icon = most_common(icon_targets, 2).ok_or("MenuItem::with_icon not found")?;
    let after_icon = calls
       .windows(2)
@@ -739,7 +727,7 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
    let vec_push = VecPush::decode(ix, pushed)?;
    let size = vec_push.size();
 
-   let with_color = with_color(ix, &build, &calls, &regs, [with_icon, with_id, pushed], value);
+   let with_color = with_color(ix, [with_icon, with_id, pushed], value);
 
    let decoded = action_cores(ix, calls.iter().map(|&(_, callee)| callee).collect());
    // A constructor of another shape may decode too, so most must agree.
@@ -837,25 +825,32 @@ fn action_cores(ix: &Index<'_>, callees: Vec<usize>) -> Vec<ActionCore> {
    decoded
 }
 
-/// `MenuItem::with_color`, the small setter called with 2 (danger) within
-/// two calls after `with_icon`, and with nothing else. Up to 2.0.2 the builder
-/// calls it right before the push; 2.0.100825 builds the message's own
-/// actions (Delete Message among them) in a helper the builder calls, and
-/// runs another setter between the two there.
+#[cfg(desktop_locators)]
+fn stores_value(ix: &Index<'_>, func: &Func<'_>, value: Reg, bytes: u8) -> bool {
+   func.flat_steps().iter().take(24).any(|step| {
+      matches!(step.op, Op::Store {
+         value: Value::Reg(stored), size, ..
+      } if stored == value && size == bytes)
+         || stores_indexed(ix, step, value, bytes)
+   })
+}
+
+/// The danger setter takes 2 within two calls of the icon setter. Since
+/// 101652 the message actions are no longer a direct callee of the menu
+/// builder, so look at the callers of the item type's icon setter itself.
 #[cfg(desktop_locators)]
 fn with_color(
    ix: &Index<'_>,
-   build: &Func<'_>,
-   calls: &[(usize, usize)],
-   regs: &[Regs],
    [with_icon, with_id, vec_push]: [usize; 3],
    value: Reg,
 ) -> Option<usize> {
-   // The 2.0.2 setter is 33 bytes, a wrapper around the store.
    const SETTER: usize = 0x80;
    const AFTER: usize = 2;
-   let mut setters = HashMap::<usize, bool>::new();
-   let mut scan = |calls: &[(usize, usize)], regs: &[Regs]| {
+   let mut setters = Vec::new();
+   for caller in ix.func(with_icon).ok()?.flat_callers() {
+      let steps = caller.flat_steps();
+      let calls = call_steps(&steps);
+      let regs = regs_of(ix, &steps);
       for (index, &(_, callee)) in calls.iter().enumerate() {
          if callee != with_icon {
             continue;
@@ -864,41 +859,17 @@ fn with_color(
             if [with_icon, with_id, vec_push].contains(&setter) {
                break;
             }
-            if !ix.func(setter).is_ok_and(|func| func.size() <= SETTER) {
-               continue;
+            if regs[at][usize::from(value)] == Val::Imm(u64::from(ITEM_DANGER))
+               && ix
+                  .func(setter)
+                  .is_ok_and(|f| f.size() <= SETTER && stores_value(ix, &f, value, 1))
+            {
+               setters.push(setter);
             }
-            let danger = regs[at][usize::from(value)] == Val::Imm(2);
-            *setters.entry(setter).or_insert(true) &= danger;
          }
       }
-   };
-   scan(calls, regs);
-   let mut helpers = calls
-      .iter()
-      .map(|&(_, callee)| callee)
-      .filter(|&callee| callee != build.start)
-      .collect::<Vec<_>>();
-   helpers.sort_unstable();
-   helpers.dedup();
-   for helper in helpers {
-      let Ok(func) = ix.func(helper) else {
-         continue;
-      };
-      if !func.calls().contains(&with_icon) {
-         continue;
-      }
-      let steps = func.flat_steps();
-      let regs = regs_of(ix, &steps);
-      scan(&call_steps(&steps), &regs);
    }
-   match setters
-      .into_iter()
-      .filter_map(|(setter, danger)| danger.then_some(setter))
-      .collect::<Vec<_>>()[..]
-   {
-      [only] => Some(only),
-      _ => None,
-   }
+   only(setters, "the menu item color setter").ok()
 }
 
 /// Each call in `steps` with its step index.
@@ -2474,10 +2445,10 @@ enum VectorStep {
    Unsourced,
 }
 
-/// Whether `step` stores `value`'s low 16 bits through an index register,
-/// which [`Op`] leaves as [`Op::Other`] for having no fixed offset.
+/// Whether `step` stores the low one or two `bytes` of `value` through an index
+/// register, which [`Op`] leaves as [`Op::Other`] for having no fixed offset.
 #[cfg(desktop_locators)]
-fn stores_u16_indexed(ix: &Index<'_>, step: &Step, value: Reg) -> bool {
+fn stores_indexed(ix: &Index<'_>, step: &Step, value: Reg, bytes: u8) -> bool {
    use iced_x86::{
       Mnemonic,
       OpKind,
@@ -2489,8 +2460,19 @@ fn stores_u16_indexed(ix: &Index<'_>, step: &Step, value: Reg) -> bool {
          insn.op0_kind() == OpKind::Memory
             && insn.memory_index() != Register::None
             && insn.op1_kind() == OpKind::Register
-            && insn.op1_register().is_gpr16()
-            && Reg::try_from(insn.op1_register().number()) == Ok(value)
+            && match bytes {
+               // `ah` to `bh` are the second byte of a register.
+               1 => {
+                  insn.op1_register().is_gpr8()
+                     && !matches!(
+                        insn.op1_register(),
+                        Register::AH | Register::CH | Register::DH | Register::BH
+                     )
+               },
+               2 => insn.op1_register().is_gpr16(),
+               _ => false,
+            }
+            && Reg::try_from(insn.op1_register().full_register().number()) == Ok(value)
       })
 }
 
@@ -4344,7 +4326,7 @@ mod tests {
       rewrites_local,
       slot_stores,
       store_span,
-      stores_u16_indexed,
+      stores_indexed,
       unknown_slot_write,
       writes_vec,
    };
@@ -5528,18 +5510,25 @@ mod tests {
    }
 
    #[test]
-   fn an_icon_can_be_stored_through_an_index() {
-      let stores = |code: &[u8], value: u8| {
+   fn an_icon_or_color_can_be_stored_through_an_index() {
+      let stores = |code: &[u8], value: u8, bytes: u8| {
          let image = image(Format::Elf, [code, &[0xC3]].concat());
          let ix = Index::new(&image, SYSV);
          let steps = op::decode(&image, SYSV, BASE, BASE + code.len() + 1);
-         stores_u16_indexed(&ix, &steps[0], value)
+         stores_indexed(&ix, &steps[0], value, bytes)
       };
       // mov [rax + rcx * 2], dx
-      assert!(stores(&[0x66, 0x89, 0x14, 0x48], 2));
-      assert!(!stores(&[0x66, 0x89, 0x14, 0x48], 1));
+      assert!(stores(&[0x66, 0x89, 0x14, 0x48], 2, 2));
+      assert!(!stores(&[0x66, 0x89, 0x14, 0x48], 1, 2));
+      assert!(!stores(&[0x66, 0x89, 0x14, 0x48], 2, 1));
       // mov [rax + rcx * 2], edx
-      assert!(!stores(&[0x89, 0x14, 0x48], 2));
+      assert!(!stores(&[0x89, 0x14, 0x48], 2, 2));
+      // mov [rdx + rax + 0x20], r8b
+      assert!(stores(&[0x44, 0x88, 0x44, 0x02, 0x20], 8, 1));
+      // mov [rax + rcx], dl, then dh
+      assert!(stores(&[0x88, 0x14, 0x08], 2, 1));
+      assert!(!stores(&[0x88, 0x34, 0x08], 2, 1));
+      assert!(!stores(&[0x88, 0x34, 0x08], 6, 1));
    }
 
    #[test]
