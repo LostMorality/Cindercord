@@ -28,6 +28,7 @@ use crate::{
    },
    modal::{
       self,
+      ModalButton,
       ModalSection,
       PageModalSpec,
    },
@@ -93,8 +94,8 @@ fn spec() -> PageModalSpec {
       sections: vec![
          ModalSection::Text {
             title: None,
-            text:  "Cindercord is running inside Discord. Choose how it starts; you can change this \
-                    any time in User Settings -> Cindercord -> General."
+            text:  "Cindercord is running inside Discord. No plugins are installed until you pick \
+                    them: press Choose plugins, or open User Settings -> Plugin Catalog later."
                .to_owned(),
          },
          switch(
@@ -111,8 +112,31 @@ fn spec() -> PageModalSpec {
             config.auto_update,
             |config, on| config.auto_update = on,
          ),
+         ModalSection::Footer(vec![ModalButton {
+            label:    "Choose plugins".to_owned(),
+            icon:     None,
+            size:     None,
+            danger:   false,
+            primary:  true,
+            on_press: Arc::new(choose_plugins),
+         }]),
       ],
       frames:   Vec::new(),
+   }
+}
+
+/// Closes the modal, which saves it, and opens the catalog in its place.
+fn choose_plugins() {
+   modal::close_page(PAGE.load(Ordering::Acquire));
+   let opened = thread::Builder::new()
+      .name("sunbird-catalog".to_owned())
+      .spawn(|| {
+         if let Err(err) = crate::settings_pages::open_tab(crate::gpui::Tab::Catalog.id()) {
+            log::warn!("onboarding: the plugin catalog didn't open: {err:?}");
+         }
+      });
+   if let Err(err) = opened {
+      log::warn!("onboarding: {err}");
    }
 }
 

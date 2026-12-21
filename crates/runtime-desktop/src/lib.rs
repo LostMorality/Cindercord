@@ -874,9 +874,6 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    mana_theme::load_persisted(&home);
    // `recovery` stages plugins for the loader it installs on every OS.
    phoenix_runtime::update::adopt_staged(&home, &home.join("plugins"));
-   if let Err(err) = phoenix_runtime::initial_plugins::prepare_desktop(&home) {
-      log::warn!("default plugins: {err}");
-   }
    let prepared = PREPARED
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -1965,7 +1962,6 @@ impl Platform for Desktop {
          return;
       };
       let _ = std::fs::create_dir_all(state.plugins_dir());
-      phoenix_runtime::initial_plugins::start_downloads();
       // Equicord theme sync reads its folder and fetches theme links off the
       // UI thread, so the Themes tab is current before it is first opened.
       gpui::themes::sync_on_start();
