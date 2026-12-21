@@ -197,6 +197,12 @@ pub fn member_row(ix: &Index<'_>) -> Found<MemberRow> {
    .or_else(|err| name_builder(ix, &anchors).map_err(|_| err))
 }
 
+/// The arguments `func` takes on the stack.
+fn stack_words(ix: &Index<'_>, func: &Func<'_>) -> usize {
+   let registers = (0..16).take_while(|&n| ix.isa.arg(n).is_some()).count();
+   super::stack_arity(ix, func).map_or(0, |args| args - registers)
+}
+
 /// Locates [`MemberName::Builder`]: each row loads its user id from a frame
 /// slot next to formatting `member-{}-{}`, itself or through a helper, and
 /// hands the same slot to one name builder as its first argument.
@@ -242,10 +248,7 @@ fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
       ));
    };
    let func = ix.func(builder)?;
-   let registers = (0..16).take_while(|&n| ix.isa.arg(n).is_some()).count();
-   let stack_words =
-      |func: &Func<'_>| super::stack_arity(ix, func).map_or(0, |args| args - registers);
-   let stack_args = stack_words(&func);
+   let stack_args = stack_words(ix, &func);
    // Newer builds compile a row and its builder again for another list. arm64
    // hooks the builder at its entry, so it covers the shared one alone.
    let copies = if matches!(ix.isa, Isa::X86_64 { .. }) {
@@ -258,7 +261,7 @@ fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
          .filter(|&count| count.1 != builder && only_rows(count))
          .map(|&(_, copy)| copy)
          .filter(|copy| named.contains(copy) && named.contains(&builder))
-         .filter(|&copy| ix.func(copy).is_ok_and(|func| stack_words(&func) == stack_args))
+         .filter(|&copy| ix.func(copy).is_ok_and(|func| stack_words(ix, &func) == stack_args))
          .collect::<Vec<_>>()
    } else {
       Vec::new()
@@ -1200,9 +1203,11 @@ fn option_user(steps: &[Step], anchor: usize, base: Reg) -> Option<(usize, usize
          .rev()
          .find(|&before| matches!(load(&steps[before]), Some((_, base, 0)) if base == from))?;
       let (tag, props, _) = load(&steps[tag_at])?;
-      let some = steps[tag_at + 1..]
+      let held_tag = steps[tag_at + 1..]
          .iter()
-         .take_while(|step| step.writes & 1 << tag == 0)
+         .take_while(|step| step.writes & 1 << tag == 0);
+      let some = held_tag
+         .clone()
          .find_map(|step| frame_slot(store(step)).filter(|&(reg, _)| reg == tag))
          .map(|(_, some)| some)?;
       let tested = steps.iter().any(|step| {
@@ -1214,6 +1219,15 @@ fn option_user(steps: &[Step], anchor: usize, base: Reg) -> Option<(usize, usize
                value: 0,
             }
       });
+      // 2.0.101966 tests the tag in its register as it spills it.
+      let tested = tested
+         || held_tag.clone().any(|step| {
+            matches!(step.op, Op::Test {
+               lhs,
+               rhs: Value::Reg(rhs),
+               size: 8,
+            } if lhs == tag && rhs == tag)
+         });
       (props == from && tested)
          .then_some((usize::try_from(some).ok()?, usize::try_from(user).ok()?))
    })
