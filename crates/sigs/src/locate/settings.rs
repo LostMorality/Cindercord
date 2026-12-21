@@ -1739,7 +1739,7 @@ pub fn optimistic_delete_of<'ix>(ix: &'ix Index<'ix>) -> Found<OptimisticDelete>
 /// validates its value and calls the same apply helper.
 pub fn user_settings_set(ix: &Index<'_>) -> Found<usize> {
    const CALLERS: usize = 4;
-   const REPEATS: usize = 50;
+   const REPEATS: usize = 30;
 
    let mut found = Vec::new();
    let sources = ["ops/settings.rs", "ops/settings/edits.rs"];
