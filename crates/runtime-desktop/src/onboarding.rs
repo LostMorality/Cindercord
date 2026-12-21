@@ -131,8 +131,9 @@ fn choose_plugins() {
    let opened = thread::Builder::new()
       .name("sunbird-catalog".to_owned())
       .spawn(|| {
-         if let Err(err) = crate::settings_pages::open_tab(crate::gpui::Tab::Catalog.id()) {
-            log::warn!("onboarding: the plugin catalog didn't open: {err:?}");
+         crate::gpui::select_tab(crate::gpui::Tab::Catalog);
+         if !crate::settings::show_cindercord() {
+            phoenix_runtime::toast("Open User Settings -> Plugin Catalog to pick plugins");
          }
       });
    if let Err(err) = opened {

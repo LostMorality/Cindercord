@@ -1442,6 +1442,21 @@ pub fn open_inside() -> bool {
    open_for_plugin()
 }
 
+/// Opens User Settings on Cindercord's tab. Blocks until the main window has
+/// Discord's open action, so it runs off the UI thread.
+pub fn show_cindercord() -> bool {
+   if !open_for_plugin() {
+      return false;
+   }
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   let shown = crate::gpui_actions::dispatch(OPEN_USER_SETTINGS)
+      .inspect_err(|err| log::warn!("desktop settings: {OPEN_USER_SETTINGS}: {err}"))
+      .is_ok();
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+   let shown = false;
+   shown
+}
+
 /// Opens Cindercord's settings for the `settings-pages` surface's `open`.
 pub fn open_cindercord() -> bool {
    open_for_plugin()
