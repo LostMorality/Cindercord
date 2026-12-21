@@ -571,6 +571,13 @@ fn follow_once(
                .map(move |&(_, by)| (isa.sp(), slot.wrapping_add(by), at))
          })
          .collect::<Vec<_>>();
+      // Known by its slots alone, so writes to those slots replace it on
+      // every path a write reaches.
+      spilled.retain(|&(base, ..)| {
+         base == isa.sp()
+            || now.elsewhere & 1 << base != 0
+            || !now.frames.iter().any(|held| held.0 == base)
+      });
       spilled.extend(in_frame);
       // A pair of W registers writes eight bytes total. A spill immediately
       // past them survives, but a write to either half of the spill kills it.
@@ -1028,6 +1035,15 @@ fn a_slot_is_the_same_one_through_any_frame_register() {
    // test esi, esi; je +5; lea r12, [r12 + 8]: one slot or the next.
    let either = &[&[0x85, 0xF6, 0x74, 0x05][..], past].concat();
    assert_eq!(held(&[slot, save, either, replace_through, reload]), Some(vec![0]));
+   // Saved through r12 while it is one slot or the next: replacing one leaves
+   // it in the other, replacing both leaves it nowhere.
+   let replace_next = &[0x48, 0x89, 0x74, 0x24, 0x28][..];
+   let saved_either = [slot, either, save_through];
+   assert_eq!(held(&[&saved_either[..], &[replace, reload_through]].concat()), Some(vec![0]));
+   assert_eq!(
+      held(&[&saved_either[..], &[replace, replace_next, reload_through]].concat()),
+      Some(vec![])
+   );
 }
 
 #[cfg(desktop_locators)]

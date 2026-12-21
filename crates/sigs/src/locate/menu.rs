@@ -3377,10 +3377,13 @@ pub(super) fn stack_reads_in_place(ix: &Index<'_>, func: &Func<'_>) -> Option<us
             .then(|| Reg::try_from(base.number()).ok())
             .flatten()
             .map(|reg| vals[usize::from(reg)]);
+         let access = info.info(&insn).op_access(op);
+         // An address alone reads nothing.
+         if access == OpAccess::NoMemAccess {
+            continue;
+         }
          if matches!(at, Some(Val::Stack(_))) && insn.memory_index() != iced_x86::Register::None {
-            let access = info.info(&insn).op_access(op);
-            // An address alone reads nothing.
-            if !matches!(access, OpAccess::Write | OpAccess::CondWrite | OpAccess::NoMemAccess) {
+            if !matches!(access, OpAccess::Write | OpAccess::CondWrite) {
                reads = None;
             }
             continue;
@@ -5903,6 +5906,10 @@ mod tests {
       assert_eq!(framed(&[0x48, 0x8B, 0x0C, 0xC4]), None);
       // add [rsp + rax*8], rcx
       assert_eq!(framed(&[0x48, 0x01, 0x0C, 0xC4]), None);
+      // lea rcx, [rsp + 0x18]; ret: an address alone, past the eighth.
+      assert_eq!(reads(&[0x48, 0x8D, 0x4C, 0x24, 0x18, 0xC3]), Some(0));
+      // mov rax, [rsp + 0x18]; ret
+      assert_eq!(reads(&[0x48, 0x8B, 0x44, 0x24, 0x18, 0xC3]), Some(9));
    }
 
    #[test]
