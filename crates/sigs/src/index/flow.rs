@@ -346,7 +346,12 @@ fn follow_once(
             || step
                .untraced_load
                .is_some_and(|read| now.spills.iter().any(|&(base, slot, _)| read.reaches(base, slot)))
-            || step.moves_sp && now.spills.iter().any(|&(base, ..)| base == isa.sp());
+            || step.moves_sp && now.spills.iter().any(|&(base, ..)| base == isa.sp())
+            // A slot's base moved by an amount nobody knows may still reach it.
+            || now
+               .spills
+               .iter()
+               .any(|&(base, ..)| step.untraced & step.writes & 1 << base != 0);
       }
       let (spilled, aliases) = carried(step, &now.held, &now.spills, any);
       // A pair of W registers writes eight bytes total. A spill immediately
@@ -743,4 +748,48 @@ fn a_spill_moves_with_its_base() {
    // and rsp, -32; sub rsp, rcx: nowhere known.
    assert_eq!(held(&[0x48, 0x83, 0xE4, 0xE0], 0x20), None);
    assert_eq!(held(&[0x48, 0x29, 0xCC], 0x20), None);
+}
+
+#[cfg(desktop_locators)]
+#[test]
+fn a_spill_whose_base_moves_by_an_unknown_amount_is_lost() {
+   use phoenix_hook::image::Format;
+
+   use crate::index::{
+      op,
+      test_image::{
+         BASE,
+         image,
+      },
+   };
+
+   const SYSV: Isa = Isa::X86_64 { win64: false };
+   // mov [rbx + 0x20], rdi; `between`; mov rax, [rbx + 0x20]; ret
+   let held = |between: &[u8]| {
+      let code = [
+         &[0x48, 0x89, 0x7B, 0x20][..],
+         between,
+         &[0x48, 0x8B, 0x43, 0x20, 0xC3],
+      ]
+      .concat();
+      let end = BASE + code.len();
+      let image = image(Format::Elf, code);
+      let steps = op::decode(&image, SYSV, BASE, end);
+      let mut last = Vec::new();
+      follow_any(SYSV, &steps, 7, |step, holds| {
+         if step.op == Op::Ret {
+            last = holds(0);
+         }
+      })
+      .then_some(last)
+   };
+   assert_eq!(held(&[]), Some(vec![0]));
+   // add rbx, rcx
+   assert_eq!(held(&[0x48, 0x01, 0xCB]), None);
+   // lea rbx, [rbx + rcx]
+   assert_eq!(held(&[0x48, 0x8D, 0x1C, 0x0B]), None);
+   // inc rbx
+   assert_eq!(held(&[0x48, 0xFF, 0xC3]), None);
+   // mov rbx, rcx is another address altogether.
+   assert_eq!(held(&[0x48, 0x89, 0xCB]), Some(vec![]));
 }
