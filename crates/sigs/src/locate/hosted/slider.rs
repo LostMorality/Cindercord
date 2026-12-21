@@ -36,8 +36,14 @@ use crate::{
 };
 
 /// Slider ids Discord passes `Slider::new` as literals. 101056 dropped
-/// menu-saturation.
-const ANCHORS: [&[u8]; 3] = [b"menu-saturation", b"image-crop-zoom", b"checkpoint-volume"];
+/// menu-saturation, and 2.0.101966 wrapped the crop zoom's slider.
+const ANCHORS: [&[u8]; 5] = [
+   b"menu-saturation",
+   b"image-crop-zoom",
+   b"checkpoint-volume",
+   b"soundboard-volume-slider",
+   b"app-voice-sensitivity",
+];
 /// The tail of the state's type name (`leyline::slider::value::SliderState`
 /// on 100825), which the functions holding one name.
 const STATE: &[u8] = b"::SliderState";

@@ -44,7 +44,8 @@ const SHORT: usize = 0x100;
 const LISTENERS: std::ops::Range<isize> = 0x40..0x4000;
 
 /// A `RefCell` borrow taken this many steps after the load of its `Rc`.
-const BORROW_REACH: usize = 8;
+/// 2.0.101966 writes the flag 13 steps on, after the first fields.
+const BORROW_REACH: usize = 16;
 
 /// `gpui::ScrollHandle`, an `Rc<RefCell<ScrollHandleState>>`, and where a
 /// `Div` keeps one. Offsets into the handle count from its `Rc` allocation.
@@ -197,12 +198,20 @@ fn clamp_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<Clamp> {
          _ => None,
       }
    };
+   let bounds = sized(16)?;
+   // 2.0.101966 also scrolls to the active item here, which writes more words,
+   // and writes the range as two floats, still right after the bounds.
+   let range = bounds + 16;
+   let wrote = |at: usize, len: usize| {
+      isize::try_from(at).is_ok_and(|at| writes.contains(&(at, len)))
+   };
+   let ranged = wrote(range, 8) || wrote(range, 4) && wrote(range + 4, 4);
    Some(Clamp {
       tracked:       usize::try_from(tracked).ok()?,
       scroll_offset: usize::try_from(scroll_offset).ok()?,
       borrow:        usize::try_from(borrow).ok()?,
-      bounds:        sized(16)?,
-      max_offset:    sized(8)?,
+      bounds,
+      max_offset:    if ranged { range } else { sized(8)? },
    })
 }
 
@@ -273,7 +282,7 @@ fn biased_writes(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<(isize, usize
             reg,
             base: from,
             offset,
-         } if reg != from => {
+         } => {
             if let Some(&at) = bias.get(&from) {
                bias.insert(reg, at + offset);
             }

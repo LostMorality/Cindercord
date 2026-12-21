@@ -3158,13 +3158,45 @@ pub const WINDOWS_RESTART_SCRIPT: &str = r#"
             }
             "#;
 
+/// The prefix of the variables [`WINDOWS_RESTART_SCRIPT`] reads.
+#[cfg(desktop_locators)]
+pub const RESTART_PREFIX: &str = "ZED_RESTART_";
+
+/// The prefix since 2.0.101966, whose script is otherwise the same.
+#[cfg(desktop_locators)]
+pub const GPUI_RESTART_PREFIX: &str = "GPUI_RESTART_";
+
+/// GPUI's Windows restart script in the image.
+#[cfg(desktop_locators)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RestartScript {
+   pub at:   usize,
+   pub len:  usize,
+   /// Whether it reads [`GPUI_RESTART_PREFIX`]'s variables, not
+   /// [`RESTART_PREFIX`]'s.
+   pub gpui: bool,
+}
+
 /// Where [`WINDOWS_RESTART_SCRIPT`] sits, read from the image alone.
 #[cfg(desktop_locators)]
-pub fn windows_restart_script(image: &Image<'_>) -> Found<usize> {
-   crate::one(
-      "Windows restart script",
-      &image.find_data(WINDOWS_RESTART_SCRIPT.as_bytes()),
-   )
+pub fn windows_restart_script(image: &Image<'_>) -> Found<RestartScript> {
+   let renamed = WINDOWS_RESTART_SCRIPT.replace(RESTART_PREFIX, GPUI_RESTART_PREFIX);
+   let scripts = [(WINDOWS_RESTART_SCRIPT, false), (&renamed, true)]
+      .into_iter()
+      .flat_map(|(script, gpui)| {
+         image
+            .find_data(script.as_bytes())
+            .into_iter()
+            .map(move |at| {
+               RestartScript {
+                  at,
+                  len: script.len(),
+                  gpui,
+               }
+            })
+      })
+      .collect::<Vec<_>>();
+   crate::one("Windows restart script", &scripts)
 }
 
 /// The `ClientAccessGate` read the runtime makes answer "no gate".
@@ -3176,9 +3208,15 @@ pub fn windows_restart_script(image: &Image<'_>) -> Found<usize> {
 pub fn access_gate<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    const STUB: usize = 64;
 
+   // 2.0.101966 reports the blocked page through its rollout health log line
+   // instead of an analytics event.
    let page = ix
       .literal(b"desktop_access_gate_blocked")
-      .one("access gate page")?;
+      .one("access gate page")
+      .or_else(|_| {
+         ix.literal(b"access gate shown blocked")
+            .one("access gate page")
+      })?;
    let reads = page
       .calls()
       .windows(2)
@@ -3220,6 +3258,12 @@ fn gate_read_by_cmp<'ix>(ix: &'ix Index<'ix>, page: &Func<'ix>) -> Found<Func<'i
       .collect::<Vec<Func<'ix>>>();
    reads.sort_unstable_by_key(|func| func.start);
    reads.dedup_by_key(|func| func.start);
+   // The page of 2.0.101966 also compares an unrelated enum with 2. It asks
+   // the gate twice: whether one stands, then whether that one blocks.
+   if reads.len() > 1 {
+      let calls = page.calls();
+      reads.retain(|read| calls.iter().filter(|&&callee| callee == read.start).count() > 1);
+   }
 
    crate::one("access gate read", &reads)
 }

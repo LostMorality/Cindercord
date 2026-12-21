@@ -345,17 +345,22 @@ pub enum SectionArgs {
    Packed,
 }
 
-/// The one function that loads both the Privacy and Notifications pages'
-/// loading ids, and the page byte it reads first.
+/// The one function that loads the settings pages' loading ids, and the page
+/// byte it reads first.
 ///
 /// The byte is read off `self` or a copy of it, at an offset a page byte sits
 /// at. 2.0.100825 dropped `account-loading`, which this used to find it by
 /// alone.
 pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
-   const HEAD: usize = 96;
+   // 2.0.102047 opens the packed closure with the span's own checks.
+   const HEAD: usize = 160;
 
-   let func = ix
-      .literal(b"privacy-loading")
+   // 2.0.101966 rebuilt the Privacy and Notifications pages without theirs.
+   let func = [&b"privacy-loading"[..], b"accessibility-loading"]
+      .into_iter()
+      .map(|id| ix.literal(id))
+      .find(|loads| !loads.is_empty())
+      .ok_or("no settings page loading id is loaded")?
       .one("settings page loading ids load")?;
    // The hidden return pointer takes the first argument register on x86-64
    // and x8 on arm64, so `self` arrives second or first.
@@ -1062,6 +1067,26 @@ fn named<'a>(
    (0..count).find(|&index| name_of(index) == Some(name.as_bytes()))
 }
 
+/// Whether `callee` is the `fn(state, page: u8, cx)` that stores the page
+/// into its first argument at `offset`, which every setter calls since
+/// 2.0.101966.
+fn stores_page(ix: &Index<'_>, callee: usize, offset: isize) -> bool {
+   /// Steps to the store, 62 on 2.0.101989.
+   const HEAD: usize = 96;
+   let (Ok(func), Some(state)) = (ix.func(callee), ix.isa.arg(0)) else {
+      return false;
+   };
+   if func.start != callee {
+      return false;
+   }
+   let mut stored = false;
+   flow::follow(ix.isa, &func.head(HEAD), state, |step, holds| {
+      stored |= matches!(step.op, Op::Store { base, offset: at, size: 1, .. }
+         if at == offset && holds(base));
+   });
+   stored
+}
+
 /// Settings' page-changed handler, `fn(state, cx)`.
 ///
 /// It is one of the functions that can panic in
@@ -1084,8 +1109,17 @@ pub fn settings_page_changed(ix: &Index<'_>, page_offset: usize) -> Found<usize>
          .iter()
          .any(|step| matches!(step.op, Op::Load { offset: at, size: 1, .. } if at == offset))
    };
-   let stores =
-      |step: &Step| matches!(step.op, Op::Store { offset: at, size: 1, .. } if at == offset);
+   let stores = |step: &Step| {
+      match step.op {
+         Op::Store {
+            offset: at,
+            size: 1,
+            ..
+         } => at == offset,
+         Op::Call(callee) => stores_page(ix, callee, offset),
+         _ => false,
+      }
+   };
    let found = ix
       .source("settings/user/host/load.rs")
       .into_iter()
@@ -1203,8 +1237,8 @@ pub struct PageSelect {
 /// Discord's page setter and the select its callers gate it on.
 ///
 /// The setter is the one caller of the page-changed handler (`changed`) that
-/// stores its second argument into its first at the page offset and that a
-/// select gates. The select is the last call before a call of the setter,
+/// stores its second argument into its first at the page offset, itself or
+/// through [`stores_page`], and that a select gates. The select is the last call before a call of the setter,
 /// followed by a compare and a branch.
 pub fn settings_page_select(
    ix: &Index<'_>,
@@ -1227,8 +1261,16 @@ pub fn settings_page_select(
       .iter()
       .filter(|func| {
          func.flat_steps().iter().take(HEAD).any(|step| {
-            matches!(step.op, Op::Store { value: Value::Reg(value), base, offset: at, size: 1 }
-               if value == page && base == state && at == offset)
+            match step.op {
+               Op::Store {
+                  value: Value::Reg(value),
+                  base,
+                  offset: at,
+                  size: 1,
+               } => value == page && base == state && at == offset,
+               Op::Call(callee) => stores_page(ix, callee, offset),
+               _ => false,
+            }
          })
       })
       .map(|func| func.start)

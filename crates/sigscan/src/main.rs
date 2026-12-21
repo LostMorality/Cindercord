@@ -520,7 +520,7 @@ fn check(
             let abi = x86::Abi::of(image);
             if abi == x86::Abi::Win64 {
                checks.report("Windows restart", || {
-                  locate::windows_restart_script(image).map(at)
+                  locate::windows_restart_script(image).map(|script| at(script.at))
                });
             }
             if macho {

@@ -68,6 +68,16 @@ pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
       .filter_map(|(site, _)| Some((ix.function(site)?, site)))
       .collect::<Vec<_>>();
    draws.dedup_by_key(|(func, _)| func.start);
+   // 2.0.101966 also names the asset in a table of icons, off the register
+   // `Svg::path` takes it in.
+   if draws.len() > 1 {
+      let path = if isa.sret() == first { size_arg } else { second };
+      draws.retain(|(func, site)| {
+         func.flat_steps().iter().any(
+            |step| step.at == *site && matches!(step.op, Op::Addr { reg, .. } if reg == path),
+         )
+      });
+   }
    let (func, load) = one("bundled SVG draw", &draws)?;
    // macOS arm64 sets up a call's return slot and arguments in outlined stubs,
    // so a stub can be the first call after the path load.
@@ -171,7 +181,7 @@ pub fn asset_load(ix: &Index<'_>) -> Found<usize> {
          .filter(|_| (3..=200).contains(&len) && index < 100_000)?;
       path
          .iter()
-         .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(byte))
+         .all(|byte| byte.is_ascii_alphanumeric() || b"/._-:".contains(byte))
          .then_some(())
    };
    let mut slots = ix
