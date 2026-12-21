@@ -501,6 +501,7 @@ struct Incoming {
 /// How often [`follow_any`] goes over a function to carry facts back along its
 /// jumps, one more jump each time. A loop that moves an address on finds a new
 /// offset every time, so this never settles there.
+#[cfg(desktop_locators)]
 const PASSES: usize = 16;
 
 /// What `step` writes to memory, as the base, the offset and the bytes. A
