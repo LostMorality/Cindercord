@@ -83,6 +83,15 @@ unsafe extern "system" {
    fn VkKeyScanExW(unit: u16, layout: *mut c_void) -> i16;
 }
 
+#[link(name = "kernel32")]
+unsafe extern "system" {
+   fn TrySubmitThreadpoolCallback(
+      callback: unsafe extern "system" fn(*mut c_void, *mut c_void),
+      context: *mut c_void,
+      environment: *const c_void,
+   ) -> i32;
+}
+
 thread_local! {
    /// The window thread's own keyboard state, while an input holds keys.
    static OWN_STATE: Cell<Option<[u8; 256]>> = const { Cell::new(None) };
@@ -212,30 +221,52 @@ fn pay(owed: &mut VecDeque<Message>) -> bool {
    owed.is_empty()
 }
 
-/// Keeps paying on a thread. If none can start, the next input pays.
-fn pay_later() {
-   static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Whether something is paying what is owed.
+static PAYING: AtomicBool = AtomicBool::new(false);
 
-   if RUNNING.swap(true, Ordering::AcqRel) {
+/// Keeps paying on a thread, else on the system thread pool. If neither can
+/// start, the next input pays.
+fn pay_later() {
+   if PAYING.swap(true, Ordering::AcqRel) {
       return;
    }
    let started = thread::Builder::new()
       .name("cindercord-input".to_owned())
-      .spawn(|| {
-         loop {
-            thread::sleep(Duration::from_millis(50));
-            let mut owed = owed();
-            if pay(&mut owed) {
-               // Before the lock goes, so a release owed next starts a new thread.
-               RUNNING.store(false, Ordering::Release);
-               return;
-            }
-         }
-      });
-   if let Err(error) = started {
-      RUNNING.store(false, Ordering::Release);
-      log::warn!("input: could not start a thread to finish a press: {error}");
+      .spawn(drain_safely);
+   let Err(error) = started else {
+      return;
+   };
+   // SAFETY: `drain_pooled` takes no context and outlives every callback.
+   if unsafe { TrySubmitThreadpoolCallback(drain_pooled, ptr::null_mut(), ptr::null()) } != 0 {
+      return;
    }
+   PAYING.store(false, Ordering::Release);
+   log::warn!("input: could not start a thread to finish a press: {error}");
+}
+
+/// Pays until nothing is owed.
+fn drain() {
+   loop {
+      thread::sleep(Duration::from_millis(50));
+      let mut owed = owed();
+      if pay(&mut owed) {
+         // Before the lock goes, so a release owed next starts a new drain.
+         PAYING.store(false, Ordering::Release);
+         return;
+      }
+   }
+}
+
+/// [`drain`], letting a later release start another if this one panics, and
+/// never unwinding into the thread pool.
+fn drain_safely() {
+   if std::panic::catch_unwind(drain).is_err() {
+      PAYING.store(false, Ordering::Release);
+   }
+}
+
+unsafe extern "system" fn drain_pooled(_instance: *mut c_void, _context: *mut c_void) {
+   drain_safely();
 }
 
 /// Discord's window, as one input found it. All of that input's messages go
