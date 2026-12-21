@@ -44,6 +44,8 @@ const PAIR_REACH: usize = 6;
 /// The most a folder click's listener spans, as built: the open check, the
 /// store, the flip, the reload and `cx.notify()`.
 const CLICK_SIZE: usize = 0x100;
+/// The most a flip spans that only calls the setter and reports the click.
+const WRAPPER_SIZE: usize = 0x60;
 
 /// Opening and closing a folder through Discord's own code.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -167,8 +169,26 @@ fn store(ix: &Index<'_>, reload: usize, client: usize) -> Found<Store> {
    ))
 }
 
-/// The function that calls every one of `flip`'s callees but one.
+/// The function that calls every one of `flip`'s callees but one. From
+/// 2.0.101966 `flip` is `setter(store, id, open)` and then the report, and the
+/// arrow keys call that setter.
 fn sibling(ix: &Index<'_>, flip: usize) -> Found<usize> {
+   let click = ix.func(flip)?;
+   if click.size() <= WRAPPER_SIZE
+      && let [setter, _report] = click.calls()[..]
+   {
+      let others = ix
+         .func(setter)?
+         .flat_callers()
+         .iter()
+         .filter(|func| func.start != flip)
+         .count();
+      return if others == 1 {
+         Ok(setter)
+      } else {
+         Err(format!("the folder setter {setter:#x} has {others} other callers"))
+      };
+   }
    let callees = |func: &Func<'_>| func.calls().into_iter().collect::<BTreeSet<_>>();
    let flips = callees(&ix.func(flip)?);
    let first = ix.func(flip)?.call(0)?;
