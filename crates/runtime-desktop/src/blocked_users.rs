@@ -9,6 +9,10 @@
 //! front of each row's own Unblock or Unignore button. A search matching no
 //! one leaves Discord's own list, as the original does.
 //!
+//! Where the page is built of leyline nodes, the box and the buttons are
+//! components, which draw once the page is built, so the box keeps its text
+//! for the next build ([`TEXT`]).
+//!
 //! The names searched come from the relationships and users Discord keeps in
 //! its local store, read off the UI thread into a cache.
 
@@ -44,20 +48,34 @@ use phoenix_hook::image::Image;
 use phoenix_runtime::store::Cell;
 use phoenix_sigs::locate::blocked_users::{
    self,
+   CHILD,
+   Children,
    LAST_INDEX,
 };
 
-use crate::gpui::{
-   self,
-   BtnSize,
-   BtnVariant,
-   RawAnyElement,
-   RcFnVtbl,
+use crate::{
+   component::{
+      self,
+      Components,
+   },
+   gpui::{
+      self,
+      BtnSize,
+      BtnVariant,
+      RawAnyElement,
+      RcFnVtbl,
+   },
 };
 
 /// The section builder, `fn(out, page, is_blocked, ids, len, window, cx)`.
 type SectionFn =
    unsafe extern "C" fn(*mut RawAnyElement, usize, u8, *const u64, usize, usize, usize) -> usize;
+/// The section builder where the page is built of nodes, `fn(page,
+/// is_blocked, ids, len, f32, u8, ptr) -> node`.
+type NodeSectionFn =
+   unsafe extern "C" fn(usize, u8, *const u64, usize, f32, u8, usize) -> usize;
+/// `fn(&mut node) -> &mut contents`.
+type ContentsFn = unsafe extern "C" fn(*mut usize) -> *mut u8;
 /// The rows' collector, `fn(out, closure)`.
 type RowsFn = unsafe extern "C" fn(*mut usize, *const usize) -> usize;
 
@@ -80,10 +98,16 @@ const QUERY: &str = "select json_extract(cast(r.v as text), '$.user_id'), \
                      json_extract(cast(r.v as text), '$.type') = 2";
 
 static SECTION: OnceLock<SectionFn> = OnceLock::new();
+static NODE_SECTION: OnceLock<NodeSectionFn> = OnceLock::new();
 static ROWS: OnceLock<RowsFn> = OnceLock::new();
+static NODES: OnceLock<Nodes> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 static ON: AtomicBool = AtomicBool::new(false);
 static PROFILE_VTBL: RcFnVtbl = RcFnVtbl::for_u64(profile_press as *const c_void);
+static SEARCH_VTBL: RcFnVtbl = component::vtable(draw_search);
+static BUTTON_VTBL: RcFnVtbl = component::vtable(draw_profile_button);
+/// The search box's text, for the page's next build.
+static TEXT: Mutex<String> = Mutex::new(String::new());
 static NAMES: Mutex<Names> = Mutex::new(Names {
    by_user: None,
    read_at: None,
@@ -105,6 +129,74 @@ struct Names {
    reading: bool,
 }
 
+/// This build's calls for changing the page's nodes.
+struct Nodes {
+   components: Components,
+   contents:   ContentsFn,
+   children:   Children,
+}
+
+impl Nodes {
+   fn locate(ix: &crate::located::LazyIndex<'_>) -> Result<Self, String> {
+      let components = Components::locate(ix)?;
+      let children = crate::located::get("blocked_users::children", || {
+         let poster = crate::located::FAVORITE_MEDIA
+            .get(ix)?
+            .poster
+            .ok_or("no component node on this build")?;
+         blocked_users::children(ix, poster.push)
+      })?;
+      Ok(Self {
+         components,
+         // SAFETY: the locator found this call taking a node's handle where a
+         // child is added to it, returning the contents.
+         contents: unsafe { std::mem::transmute::<usize, ContentsFn>(children.contents) },
+         children,
+      })
+   }
+
+   /// `node` with a component keyed `key` as its child at `at(count)`, where
+   /// `count` is how many it had.
+   ///
+   /// # Safety
+   ///
+   /// As for [`Components::push`].
+   unsafe fn insert(
+      &self,
+      node: usize,
+      key: &str,
+      payload: u64,
+      vtbl: &'static RcFnVtbl,
+      at: impl FnOnce(usize) -> usize,
+   ) -> usize {
+      // SAFETY: the caller's.
+      let mut node = unsafe { self.components.push(node, key, payload, vtbl) };
+      // SAFETY: the live node, whose contents hold its children as the
+      // locator read them: the list's own once there are two, else the one.
+      let children = unsafe {
+         let contents = (self.contents)(&raw mut node);
+         let data = contents.add(self.children.data);
+         let capacity = contents.add(self.children.capacity).cast::<usize>().read();
+         if capacity < 2 {
+            return node;
+         }
+         let [list, len] = data.cast::<[usize; 2]>().read();
+         if list == 0 || len < 2 || len > capacity {
+            return node;
+         }
+         std::slice::from_raw_parts_mut(
+            ptr::with_exposed_provenance_mut::<[u64; CHILD / size_of::<u64>()]>(list),
+            len,
+         )
+      };
+      let at = at(children.len() - 1);
+      if let Some(after) = children.get_mut(at..) {
+         after.rotate_right(1);
+      }
+      node
+   }
+}
+
 /// Finds this build's blocked accounts and hooks them, from
 /// [`crate::prepare`].
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -117,6 +209,17 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
+   if found.nodes {
+      match Nodes::locate(ix) {
+         Ok(nodes) => {
+            let _ = NODES.set(nodes);
+         },
+         Err(err) => {
+            log::warn!("blocked users: {err}");
+            return;
+         },
+      }
+   }
    let detour: RowsFn = rows_detour;
    // SAFETY: `found.rows` takes two register arguments, both forwarded.
    match unsafe { image.hook_entry(found.rows, detour as usize) } {
@@ -130,12 +233,23 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    }
-   let detour: SectionFn = section_detour;
-   // SAFETY: `found.section` takes these seven arguments, all forwarded.
-   match unsafe { image.hook_entry(found.section, detour as usize) } {
+   let detour = if found.nodes {
+      node_section_detour as NodeSectionFn as usize
+   } else {
+      section_detour as SectionFn as usize
+   };
+   // SAFETY: `found.section` takes the detour's seven arguments, all
+   // forwarded.
+   match unsafe { image.hook_entry(found.section, detour) } {
       Ok(orig) => {
-         // SAFETY: as above, for the section builder.
-         let _ = SECTION.set(unsafe { std::mem::transmute::<usize, SectionFn>(orig) });
+         // SAFETY: as above, for the section builder of the page's kind.
+         unsafe {
+            if found.nodes {
+               let _ = NODE_SECTION.set(std::mem::transmute::<usize, NodeSectionFn>(orig));
+            } else {
+               let _ = SECTION.set(std::mem::transmute::<usize, SectionFn>(orig));
+            }
+         }
          READY.store(true, Ordering::Release);
          log::info!("blocked users: hooked the section @ {:#x}", found.section);
       },
@@ -209,6 +323,45 @@ unsafe extern "C" fn section_detour(
    ret
 }
 
+unsafe extern "C" fn node_section_detour(
+   page: usize,
+   is_blocked: u8,
+   ids: *const u64,
+   len: usize,
+   size: f32,
+   flag: u8,
+   context: usize,
+) -> usize {
+   let Some(&orig) = NODE_SECTION.get() else {
+      return 0;
+   };
+   let nodes = NODES.get().filter(|_| ON.load(Ordering::Acquire));
+   let Some(nodes) = nodes else {
+      // SAFETY: the builder, with its own arguments.
+      return unsafe { orig(page, is_blocked, ids, len, size, flag, context) };
+   };
+   let searched = is_blocked != 0 && len > 0;
+   if searched {
+      let _ = panic::catch_unwind(|| {
+         read_soon();
+         let text = TEXT.lock().unwrap_or_else(PoisonError::into_inner);
+         // SAFETY: the page's `len` live ids.
+         keep_matches(unsafe { std::slice::from_raw_parts(ids, len) }, &text);
+      });
+   }
+   BUILDING.set(true);
+   // SAFETY: the builder, with its own arguments.
+   let node = unsafe { orig(page, is_blocked, ids, len, size, flag, context) };
+   BUILDING.set(false);
+   MATCHES.take();
+   if !searched || node == 0 {
+      return node;
+   }
+   // SAFETY: the section's node, not yet handed to the page. The box goes
+   // under its header, the first child.
+   unsafe { nodes.insert(node, FIELD, 0, &SEARCH_VTBL, |count| count.min(1)) }
+}
+
 unsafe extern "C" fn rows_detour(out: *mut usize, closure: *const usize) -> usize {
    let Some(&orig) = ROWS.get() else {
       return 0;
@@ -242,13 +395,29 @@ unsafe extern "C" fn rows_detour(out: *mut usize, closure: *const usize) -> usiz
    // SAFETY: the collector, over ids and a last index that outlive the call.
    let ret = unsafe { orig(out, words.as_ptr()) };
    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-      // SAFETY: the collector wrote a `Vec<AnyElement>` (cap, ptr, len) to
-      // `out`, one row for each id.
-      let rows = unsafe {
-         let [_, rows, len] = out.cast::<[usize; 3]>().read();
-         if rows == 0 || len != ids.len() || len == 0 {
-            return;
+      // SAFETY: the collector wrote a `Vec` (cap, ptr, len) to `out`, one row
+      // for each id.
+      let [_, rows, len] = unsafe { out.cast::<[usize; 3]>().read() };
+      if rows == 0 || len != ids.len() || len == 0 {
+         return;
+      }
+      if let Some(nodes) = NODES.get() {
+         // SAFETY: on this page the rows are nodes.
+         let rows = unsafe {
+            std::slice::from_raw_parts_mut(ptr::with_exposed_provenance_mut::<usize>(rows), len)
+         };
+         for (row, &user) in rows.iter_mut().zip(&ids) {
+            let key = format!("cindercord-profile-{user}");
+            // SAFETY: `row` is the live node built for `user`, its own button
+            // last.
+            *row = unsafe {
+               nodes.insert(*row, &key, user, &BUTTON_VTBL, |count| count.saturating_sub(1))
+            };
          }
+         return;
+      }
+      // SAFETY: elsewhere they are elements.
+      let rows = unsafe {
          std::slice::from_raw_parts_mut(
             ptr::with_exposed_provenance_mut::<RawAnyElement>(rows),
             len,
@@ -274,22 +443,39 @@ unsafe fn search(ids: *const u64, len: usize, window: usize, cx: usize) -> Optio
    // SAFETY: the caller's live `Context`.
    let app = unsafe { ptr::with_exposed_provenance::<usize>(cx).read() };
    // SAFETY: the render's live window and app.
+   let (field, text) = unsafe { search_box(window, app) }?;
+   // SAFETY: the caller's ids.
+   keep_matches(unsafe { std::slice::from_raw_parts(ids, len) }, &text);
+   Some(field)
+}
+
+/// Keeps whoever of `ids` `text` matches for the rows built next.
+fn keep_matches(ids: &[u64], text: &str) {
+   let names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+   let found = matching(ids, names.by_user.as_ref(), text);
+   drop(names);
+   MATCHES.set((!found.is_empty()).then_some(found));
+}
+
+/// The search box and the text in it.
+///
+/// # Safety
+///
+/// `window` and `app` are the ones being drawn.
+unsafe fn search_box(window: usize, app: usize) -> Option<(RawAnyElement, String)> {
+   // SAFETY: the caller's.
    let (mut field, text) = unsafe {
       crate::modal::own_field(
          ptr::with_exposed_provenance_mut(window),
          ptr::with_exposed_provenance_mut(app),
          FIELD,
          PLACEHOLDER,
-         &(Arc::new(|_| crate::modal::force_redraw()) as Arc<dyn Fn(String) + Send + Sync>),
+         &(Arc::new(|text: String| {
+            keep_text(&text);
+            crate::modal::force_redraw();
+         }) as Arc<dyn Fn(String) + Send + Sync>),
       )
    }?;
-   // SAFETY: the caller's ids.
-   let ids = unsafe { std::slice::from_raw_parts(ids, len) };
-   let names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
-   let found = matching(ids, names.by_user.as_ref(), &text);
-   drop(names);
-   MATCHES.set((!found.is_empty()).then_some(found));
-
    let mut wrap = gpui::raw_div()?;
    gpui::style_div(&mut wrap, |s| {
       s.length(s.at.size[0], gpui::gpui_px(FIELD_WIDTH));
@@ -297,7 +483,69 @@ unsafe fn search(ids: *const u64, len: usize, window: usize, cx: usize) -> Optio
    // Its corners stay round where no `Div` can be named.
    crate::modal::set_div_id(&mut wrap, FIELD);
    gpui::push_any(&mut wrap, &mut field).then_some(())?;
-   gpui::div_any(wrap)
+   Some((gpui::div_any(wrap)?, text))
+}
+
+/// Keeps the box's `text` for the page's next build, and whether it changed.
+fn keep_text(text: &str) -> bool {
+   let mut kept = TEXT.lock().unwrap_or_else(PoisonError::into_inner);
+   if *kept == text {
+      return false;
+   }
+   text.clone_into(&mut kept);
+   true
+}
+
+/// The search box's component.
+unsafe extern "C" fn draw_search(
+   out: *mut RawAnyElement,
+   _: *const u64,
+   window: usize,
+   app: usize,
+) -> *mut RawAnyElement {
+   let field = panic::catch_unwind(|| {
+      // SAFETY: the window and app GPUI draws the component with.
+      let (field, text) = unsafe { search_box(window, app) }?;
+      if keep_text(&text) {
+         crate::modal::force_redraw();
+      }
+      Some(field)
+   });
+   // SAFETY: `out` is the component's own return slot.
+   unsafe { finish(out, field.ok().flatten()) }
+}
+
+/// A row's profile button's component, with the row's user id.
+unsafe extern "C" fn draw_profile_button(
+   out: *mut RawAnyElement,
+   user: *const u64,
+   _window: usize,
+   _app: usize,
+) -> *mut RawAnyElement {
+   let button = panic::catch_unwind(|| {
+      // SAFETY: the component's payload, the id `rows_detour` gave it.
+      let button = profile_button(unsafe { user.read() })?;
+      let mut wrap = gpui::raw_div()?;
+      gpui::style_div(&mut wrap, |s| {
+         s.length(s.at.margin[1], gpui::gpui_px(GAP));
+      });
+      gpui::div_any(gpui::push_raw_button(wrap, button))
+   });
+   // SAFETY: `out` is the component's own return slot.
+   unsafe { finish(out, button.ok().flatten()) }
+}
+
+/// Writes `element` to `out`, or an empty one, as Discord needs one back.
+///
+/// # Safety
+///
+/// `out` is a component's return slot.
+unsafe fn finish(out: *mut RawAnyElement, element: Option<RawAnyElement>) -> *mut RawAnyElement {
+   if let Some(element) = element.or_else(|| gpui::div_any(gpui::raw_div()?)) {
+      // SAFETY: the caller's.
+      unsafe { out.write(element) };
+   }
+   out
 }
 
 /// The users of `ids` whose id is `text` or whose names hold it, none for an
@@ -328,15 +576,7 @@ unsafe fn add_profile_button(row: &mut RawAnyElement, user: u64) {
    let Some(root) = (unsafe { crate::views::root_div(row) }) else {
       return;
    };
-   let button = gpui::build_raw_button(
-      &format!("cindercord-profile-{user}"),
-      "Show User Profile",
-      BtnVariant::Secondary,
-      BtnSize::Medium,
-      &raw const PROFILE_VTBL,
-      user,
-   );
-   let (Some(button), Some(pair)) = (button, gpui::h_row(GAP, false)) else {
+   let (Some(button), Some(pair)) = (profile_button(user), gpui::h_row(GAP, false)) else {
       return;
    };
    let mut pair = gpui::push_raw_button(pair, button);
@@ -351,6 +591,17 @@ unsafe fn add_profile_button(row: &mut RawAnyElement, user: u64) {
          }
       });
    }
+}
+
+fn profile_button(user: u64) -> Option<gpui::RawButton> {
+   gpui::build_raw_button(
+      &format!("cindercord-profile-{user}"),
+      "Show User Profile",
+      BtnVariant::Secondary,
+      BtnSize::Medium,
+      &raw const PROFILE_VTBL,
+      user,
+   )
 }
 
 /// The profile button's press, with the user id it was built with.

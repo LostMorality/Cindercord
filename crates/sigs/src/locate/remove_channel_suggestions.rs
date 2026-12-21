@@ -21,7 +21,9 @@
 //! ..
 //! test flag, 1           ; after the walk, when `start` was never reached
 //! jne  done
+//! ..                     ; from 2.0.101652 on, the divider push inlined
 //! call suggested_section
+//! done:
 //! ```
 //!
 //! The patch turns `sete` (`0F 94`) into `setno` (`0F 91`). `cmp` of two
@@ -29,6 +31,8 @@
 //! the builder skips the section and its rows the same way it does for a
 //! server with nothing suggested. Only the opcode byte changes, which a thread
 //! runs old or new whole.
+//!
+//! The flag is a byte register, or from 2.0.101652 on a byte of the frame.
 
 use iced_x86::{
    Decoder,
@@ -56,8 +60,9 @@ const HEADER: &[u8] = b"suggested-header";
 const DIVIDER: &[u8] = b"divider-suggested";
 /// The most steps between `mov flag, 1` and the call to the section.
 const TO_CALL: usize = 6;
-/// The most steps between `test flag, 1` and the call to the section.
-const TEST_TO_CALL: usize = 24;
+/// The most steps between `test flag, 1` and the call to the section. A build
+/// compiled for speed inlines the divider push between them.
+const TEST_TO_CALL: usize = 48;
 
 /// What `sigscan` prints for this locator.
 pub fn probe(ix: &Index<'_>) -> Found<String> {
@@ -104,14 +109,11 @@ pub fn suggested_flag(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
       .find_map(set_one)
       .ok_or_else(|| {
          format!(
-            "no `mov reg8, 1` before the section call at {:#x}",
+            "no `mov flag, 1` before the section call at {:#x}",
             steps[first].at
          )
       })?;
-   let tested = steps[last.saturating_sub(TEST_TO_CALL)..last]
-      .iter()
-      .filter_map(|step| decode(ix, step))
-      .any(|insn| is_test_one(&insn, flag));
+   let tested = skips_tail(ix, &steps, last, flag);
    if !tested {
       return Err(format!(
          "no `test {flag:?}, 1` before the tail's section call at {:#x}",
@@ -123,7 +125,7 @@ pub fn suggested_flag(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
       .enumerate()
       .filter(|(_, step)| {
          decode(ix, step)
-            .is_some_and(|insn| insn.mnemonic() == Mnemonic::Sete && insn.op0_register() == flag)
+            .is_some_and(|insn| insn.mnemonic() == Mnemonic::Sete && Flag::of(&insn) == Some(flag))
       })
       .map(|(at, _)| at)
       .collect::<Vec<usize>>();
@@ -157,34 +159,80 @@ pub fn suggested_flag(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
    Ok(vec![CodePatch::at(ix, at + opcode, &[SETNO])?])
 }
 
+/// Whether a `test flag, 1` shortly before the tail's section call at
+/// `steps[last]` is followed by a `jne` to just past that call, so the flag
+/// alone decides whether the tail runs.
+fn skips_tail(ix: &Index<'_>, steps: &[Step], last: usize, flag: Flag) -> bool {
+   let past = steps[last + 1..]
+      .iter()
+      .find(|step| ix.image.read(step.at, usize::from(step.len)) != Some(&[0x90][..]))
+      .map(|step| step.at);
+   steps[last.saturating_sub(TEST_TO_CALL)..last]
+      .windows(2)
+      .filter(|pair| decode(ix, &pair[0]).is_some_and(|insn| is_test_one(&insn, flag)))
+      .any(|pair| {
+         decode(ix, &pair[1]).is_some_and(|insn| {
+            insn.mnemonic() == Mnemonic::Jne
+               && usize::try_from(insn.near_branch_target()).ok() == past
+         })
+      })
+}
+
 /// The second opcode byte of `setno`.
 const SETNO: u8 = 0x91;
 
 /// Where in `sete r8`'s bytes the `94` opcode byte sits: after an optional
-/// REX prefix and the `0F` escape, before a register `ModRM`.
+/// REX prefix and the `0F` escape, before a register or frame byte `ModRM`.
 fn setno_site(bytes: &[u8]) -> Option<usize> {
    match bytes {
       [0x0F, 0x94, modrm] if modrm >> 6 == 3 => Some(1),
       [rex, 0x0F, 0x94, modrm] if rex & 0xF0 == 0x40 && modrm >> 6 == 3 => Some(2),
+      // `rbp` with an 8-bit or 32-bit displacement.
+      [0x0F, 0x94, 0x45, _] | [0x0F, 0x94, 0x85, _, _, _, _] => Some(1),
       _ => None,
    }
 }
 
-/// The 8-bit register `insn` sets to 1, if it is `mov reg8, 1`.
-fn set_one(insn: Instruction) -> Option<Register> {
-   (insn.mnemonic() == Mnemonic::Mov
-      && insn.op0_kind() == OpKind::Register
-      && insn.op0_register().size() == 1
-      && matches!(insn.op1_kind(), OpKind::Immediate8)
-      && insn.immediate(1) == 1)
-      .then(|| insn.op0_register())
+/// Where the builder keeps the flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flag {
+   Reg(Register),
+   /// The byte at this offset from `rbp`.
+   Frame(u64),
 }
 
-/// Whether `insn` is `test reg, 1`.
-fn is_test_one(insn: &Instruction, reg: Register) -> bool {
+impl Flag {
+   /// The byte `insn` has as its first operand.
+   fn of(insn: &Instruction) -> Option<Self> {
+      match insn.op0_kind() {
+         OpKind::Register if insn.op0_register().size() == 1 => {
+            Some(Self::Reg(insn.op0_register()))
+         },
+         OpKind::Memory
+            if insn.memory_base() == Register::RBP
+               && insn.memory_index() == Register::None
+               && insn.memory_size().size() == 1 =>
+         {
+            Some(Self::Frame(insn.memory_displacement64()))
+         },
+         _ => None,
+      }
+   }
+}
+
+/// The flag `insn` sets to 1, if it is `mov flag, 1`.
+fn set_one(insn: Instruction) -> Option<Flag> {
+   (insn.mnemonic() == Mnemonic::Mov
+      && matches!(insn.op1_kind(), OpKind::Immediate8)
+      && insn.immediate(1) == 1)
+      .then(|| Flag::of(&insn))
+      .flatten()
+}
+
+/// Whether `insn` is `test flag, 1`.
+fn is_test_one(insn: &Instruction, flag: Flag) -> bool {
    insn.mnemonic() == Mnemonic::Test
-      && insn.op0_kind() == OpKind::Register
-      && insn.op0_register() == reg
+      && Flag::of(insn) == Some(flag)
       && insn.op1_kind() == OpKind::Immediate8
       && insn.immediate(1) == 1
 }
@@ -205,6 +253,11 @@ mod tests {
       assert_eq!(setno_site(&[0x0F, 0x94, 0xC0]), Some(1));
       assert_eq!(setno_site(&[0x0F, 0x94, 0x45]), None);
       assert_eq!(setno_site(&[0x40, 0x0F, 0x95, 0xC6]), None);
+      assert_eq!(
+         setno_site(&[0x0F, 0x94, 0x85, 0xA7, 0, 0, 0]),
+         Some(1)
+      );
+      assert_eq!(setno_site(&[0x0F, 0x94, 0x80, 0xA7, 0, 0, 0]), None);
    }
 }
 

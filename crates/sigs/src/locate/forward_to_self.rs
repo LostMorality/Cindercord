@@ -48,8 +48,8 @@ const NO_TAG: u8 = 2;
 /// From 2.0.101321 on Windows the render calls only one of the searches
 /// directly, and reaches the other through a page selector's trait object.
 /// Its filter is then the one copy, among every search's, with the same
-/// instructions as the reached copy's apart from the branch targets: the
-/// same capture offset, row stride and id offset.
+/// instructions as the reached copy's apart from the branch targets and the
+/// frame slot the rows are in: the same capture offset and id offset.
 pub fn forward_to_self(ix: &Index<'_>) -> Found<[CodePatch; 2]> {
    match ix.isa {
       Isa::X86_64 { .. } => {},
@@ -101,7 +101,8 @@ pub fn forward_to_self(ix: &Index<'_>) -> Found<[CodePatch; 2]> {
 }
 
 /// A filter's tag test: the immediate byte patched, and the instruction
-/// bytes from the capture load to the id compare, less the branches.
+/// bytes from the capture load to the id compare, less the branches and the
+/// offsets into the function's own frame.
 #[derive(Clone, PartialEq, Eq)]
 struct Filter {
    site: usize,
@@ -190,9 +191,23 @@ fn current_tag_test(ix: &Index<'_>, steps: &[Step], at: usize) -> Option<Filter>
       .iter()
       .filter(|step| !matches!(step.op, Op::Branch(_)))
    {
-      shape.extend_from_slice(ix.image.read(step.at, usize::from(step.len))?);
+      shape.extend_from_slice(frameless(ix.image.read(step.at, usize::from(step.len))?));
    }
    Some(Filter { site, shape })
+}
+
+/// A load's bytes without the displacement of a frame slot it indexes into,
+/// which differs between copies of one closure: `mov r64, [rbp+reg+disp32]`.
+fn frameless(bytes: &[u8]) -> &[u8] {
+   match bytes {
+      // REX.W, `8B /r`, mod 10 with a SIB whose base is rbp.
+      [rex, 0x8B, modrm, sib, _, _, _, _]
+         if rex & 0xF9 == 0x48 && modrm & 0xC7 == 0x84 && sib & 7 == 5 =>
+      {
+         &bytes[..4]
+      },
+      _ => bytes,
+   }
 }
 
 /// Whether `step` is `cmp r64, [base + 8]`.

@@ -197,6 +197,11 @@ fn take_store(isa: Isa, steps: &[Step], at: usize) -> Option<usize> {
    {
       return None;
    }
+   // A logging call lays out `fmt::Arguments` with an args count of 3 too,
+   // but stores the args pointer after it: `n` is the iterator's last field.
+   if stores_past(&steps[store + 1..call], base, field) {
+      return None;
+   }
    // x86-64 stores through the argument register. arm64 points the argument
    // at the iterator, before or after the stores.
    let arg = isa.slot_arg(0)?;
@@ -241,6 +246,14 @@ fn take_store(isa: Isa, steps: &[Step], at: usize) -> Option<usize> {
       laid_out |= offset == start;
    }
    laid_out.then_some(code)
+}
+
+/// Whether `steps` store into `base` past `field`.
+fn stores_past(steps: &[Step], base: Reg, field: isize) -> bool {
+   steps.iter().any(|step| {
+      matches!(step.op, Op::Store { base: to, offset, .. } | Op::StorePair { base: to, offset, .. }
+         if to == base && offset > field)
+   })
 }
 
 /// The error a reaction future returns for a super reaction without Nitro.

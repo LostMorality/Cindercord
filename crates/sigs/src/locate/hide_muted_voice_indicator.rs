@@ -30,9 +30,12 @@
 //! the guild mute test the selector opens with calls: the clock and the guild
 //! settings lookup.
 
+use std::collections::HashMap;
+
 use iced_x86::{
    Decoder,
    DecoderOptions,
+   Instruction,
    Mnemonic,
    OpKind,
    Register,
@@ -51,6 +54,9 @@ use crate::{
 /// The calls in the selector that pair `can_view` and `is_channel_muted`:
 /// one for the voice flags and one for the stream flag.
 const PAIRS: usize = 2;
+
+/// The most steps back from a channel test's call to its argument moves.
+const ARG_REACH: usize = 12;
 
 /// The most steps between the `can_view` call and the `is_channel_muted` call
 /// of a pair: the test, the branch and the two argument moves.
@@ -147,6 +153,13 @@ pub fn activity_gate(ix: &Index<'_>) -> Found<ActivityGate> {
 /// to back [`PAIRS`] times, both with its context and the same channel, the
 /// second only when the first returned true.
 fn channel_tests(ix: &Index<'_>, steps: &[Step]) -> Found<(usize, usize)> {
+   let mut into = HashMap::<usize, Vec<usize>>::new();
+   for (at, step) in steps.iter().enumerate() {
+      if let Op::Branch(target) | Op::Jump(target) = step.op {
+         into.entry(target).or_default().push(at);
+      }
+   }
+   let flow = Flow { ix, steps, into };
    let mut pairs = Vec::new();
    for (at, step) in steps.iter().enumerate() {
       let Op::Call(first) = step.op else {
@@ -165,7 +178,7 @@ fn channel_tests(ix: &Index<'_>, steps: &[Step]) -> Found<(usize, usize)> {
          matches!(step.op, Op::Branch(_))
             && decode_mnemonic(ix, step) == Some(Mnemonic::Je)
       });
-      let same_args = same_arguments(ix, &steps[..at], between);
+      let same_args = same_arguments(&flow, at, at + 1 + next);
       if first != second && tested && skipped && same_args {
          pairs.push((first, second));
       }
@@ -186,29 +199,108 @@ fn channel_tests(ix: &Index<'_>, steps: &[Step]) -> Found<(usize, usize)> {
    }
 }
 
-/// Whether the two moves before the first call set `rcx` and `rdx` from the
-/// same registers as the two moves before the second.
-fn same_arguments(ix: &Index<'_>, before_first: &[Step], before_second: &[Step]) -> bool {
-   let sources = |steps: &[Step]| {
-      let moves = steps
+/// Whether `rcx` and `rdx` reach the calls at `steps[first]` and
+/// `steps[second]` from the same registers or frame slots. A build compiled
+/// for speed keeps the context in a frame slot and loads it a few steps early.
+fn same_arguments(flow: &Flow<'_, '_>, first: usize, second: usize) -> bool {
+   let sources = flow.trace(first, [None; 2], true);
+   sources.is_some() && sources == flow.trace(second, [None; 2], true)
+}
+
+/// A function's steps with the branches into each address.
+struct Flow<'ix, 'a> {
+   ix:    &'a Index<'ix>,
+   steps: &'a [Step],
+   into:  HashMap<usize, Vec<usize>>,
+}
+
+impl Flow<'_, '_> {
+   /// Where a `mov` in the [`ARG_REACH`] steps before `steps[end]` set `rcx`
+   /// and `rdx` from, adding to `found`, when nothing else writes them after
+   /// it and nothing calls. Where a branch lands on the way, every path into
+   /// that step must set them the same way, followed once when `follow`.
+   fn trace(
+      &self,
+      end: usize,
+      mut found: [Option<Source>; 2],
+      follow: bool,
+   ) -> Option<[Source; 2]> {
+      for index in (end.saturating_sub(ARG_REACH)..end).rev() {
+         let step = &self.steps[index];
+         if matches!(step.op, Op::Call(_)) {
+            return None;
+         }
+         let code = self.ix.image.read(step.at, usize::from(step.len))?;
+         let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
+         let slot = match insn.op0_register().full_register() {
+            _ if insn.op0_kind() != OpKind::Register => None,
+            _ if matches!(insn.mnemonic(), Mnemonic::Cmp | Mnemonic::Test) => None,
+            Register::RCX => Some(0),
+            Register::RDX => Some(1),
+            _ => None,
+         };
+         if let Some(slot) = slot
+            && found[slot].is_none()
+         {
+            if insn.mnemonic() != Mnemonic::Mov || insn.op0_register().size() != 8 {
+               return None;
+            }
+            found[slot] = Some(Source::of(&insn)?);
+         }
+         if let [Some(rcx), Some(rdx)] = found {
+            return Some([rcx, rdx]);
+         }
+         if let Some(jumps) = self.into.get(&step.at) {
+            return follow.then(|| self.join(index, jumps, found)).flatten();
+         }
+      }
+      None
+   }
+
+   /// The sources every path into `steps[index]` agrees on: the branches in
+   /// `jumps` and the step before unless it jumps or returns.
+   fn join(
+      &self,
+      index: usize,
+      jumps: &[usize],
+      found: [Option<Source>; 2],
+   ) -> Option<[Source; 2]> {
+      let falls = index
+         .checked_sub(1)
+         .is_some_and(|prev| !matches!(self.steps[prev].op, Op::Jump(_) | Op::Ret));
+      let mut paths = jumps
          .iter()
-         .rev()
-         .take(3)
-         .filter_map(|step| {
-            let code = ix.image.read(step.at, usize::from(step.len))?;
-            let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
-            (insn.mnemonic() == Mnemonic::Mov
-               && insn.op0_kind() == OpKind::Register
-               && insn.op1_kind() == OpKind::Register
-               && matches!(insn.op0_register(), Register::RCX | Register::RDX))
-               .then(|| (insn.op0_register(), insn.op1_register()))
-         })
-         .collect::<Vec<(Register, Register)>>();
-      let rcx = moves.iter().find(|(dst, _)| *dst == Register::RCX)?.1;
-      let rdx = moves.iter().find(|(dst, _)| *dst == Register::RDX)?.1;
-      Some((rcx, rdx))
-   };
-   matches!((sources(before_first), sources(before_second)), (Some(a), Some(b)) if a == b)
+         .map(|&jump| self.trace(jump, found, false))
+         .collect::<Option<Vec<_>>>()?;
+      if falls {
+         paths.push(self.trace(index, found, false)?);
+      }
+      let first = *paths.first()?;
+      paths.iter().all(|path| *path == first).then_some(first)
+   }
+}
+
+/// Where an argument `mov` reads from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+   Reg(Register),
+   /// A slot of the frame, `rbp` or `rsp` plus this.
+   Frame(Register, u64),
+}
+
+impl Source {
+   fn of(insn: &Instruction) -> Option<Self> {
+      match insn.op1_kind() {
+         OpKind::Register => Some(Self::Reg(insn.op1_register())),
+         OpKind::Memory
+            if matches!(insn.memory_base(), Register::RBP | Register::RSP)
+               && insn.memory_index() == Register::None =>
+         {
+            Some(Self::Frame(insn.memory_base(), insn.memory_displacement64()))
+         },
+         _ => None,
+      }
+   }
 }
 
 /// Whether `step` is `test al, al`.

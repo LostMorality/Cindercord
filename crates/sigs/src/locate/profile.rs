@@ -32,6 +32,9 @@ const SIXTH_ARG: isize = 0x28;
 /// Fields of `ProfileView` sit past its header and theme state, well into the
 /// struct.
 const MIN_FIELD: isize = 0x100;
+/// How many calls up from the body's caller its render is looked for: the
+/// text style's helper, then the render.
+const MAX_WRAPPERS: usize = 4;
 /// The body picks its layout and parts of it on the view byte many times.
 const MIN_VIEW_TESTS: usize = 4;
 
@@ -66,19 +69,25 @@ pub fn probe(ix: &Index<'_>) -> Found<String> {
 
 /// The profile's render.
 ///
-/// The one small caller of the one function loading
-/// `QUICK_DM`, and the user id field, the one field of `self` the body hands
-/// a lookup right after its builder, which the builder also passes on.
+/// The one small caller of the one function loading `QUICK_DM`, or, where the
+/// body takes `self` first, the function up its callers that reads the
+/// profile itself; and the user id field, the first field of `self` the body
+/// hands a lookup.
 pub fn profile(ix: &Index<'_>) -> Found<Profile> {
    let body = profile_body(ix)?;
-   let render = body.callers().one("the profile body's caller")?;
-   if !render.calls().contains(&body.start) {
+   let wrapper = body.callers().one("the profile body's caller")?;
+   if !wrapper.calls().contains(&body.start) {
       return Err(format!(
          "{:#x} reaches the profile body only through a jump",
-         render.start
+         wrapper.start
       ));
    }
-   let this = this_argument(ix, &render)?;
+   let (render, this) = if own_self(ix, &body).is_some() {
+      (outer_render(ix, wrapper)?, 0)
+   } else {
+      let this = this_argument(ix, &wrapper)?;
+      (wrapper, this)
+   };
    let (user, this_reg) = user_field(ix, &body)?;
    let view = view_field(&body, this_reg, user)?;
    crate::locate::entry_hookable(ix, render.start)?;
@@ -136,6 +145,75 @@ fn this_argument(ix: &Index<'_>, render: &Func<'_>) -> Found<usize> {
    crate::one("the render argument passed as self", &stored)
 }
 
+/// `ProfileView`'s render above `wrapper`, which names the element and calls
+/// the body: the nearest function up the callers that reads fields of its
+/// first argument after `out`, the text style and window helpers between them
+/// only passing `self` on.
+fn outer_render<'a>(ix: &'a Index<'_>, wrapper: Func<'a>) -> Found<Func<'a>> {
+   let mut passed = std::collections::BTreeSet::from([wrapper.start]);
+   let mut level = vec![wrapper];
+   for _ in 0..MAX_WRAPPERS {
+      let mut above = std::collections::BTreeSet::new();
+      for func in &level {
+         above.extend(func.callers().iter().map(|caller| caller.start));
+      }
+      level = above
+         .into_iter()
+         .filter(|start| passed.insert(*start))
+         .map(|start| ix.func(start))
+         .collect::<Found<Vec<_>>>()?;
+      let renders = level
+         .iter()
+         .filter(|func| reads_self(ix, func))
+         .map(|func| func.start)
+         .collect::<Vec<_>>();
+      if !renders.is_empty() {
+         return ix.func(crate::one("the profile's render", &renders)?);
+      }
+   }
+   Err("no caller of the profile body reads the profile".to_owned())
+}
+
+/// Whether `func` loads a field of its first argument after `out`, as far in
+/// as `ProfileView`'s own fields sit.
+fn reads_self(ix: &Index<'_>, func: &Func<'_>) -> bool {
+   let Some(first) = ix.isa.slot_arg(0) else {
+      return false;
+   };
+   let mut reads = false;
+   flow::follow(ix.isa, &func.flat_steps(), first, |step, holds| {
+      reads |= matches!(
+         step.op,
+         Op::Load { base, offset, .. } if offset >= MIN_FIELD && holds(base)
+      );
+   });
+   reads
+}
+
+/// The register the body keeps its first argument after `out` in, when that
+/// argument is `self`: the body reads the profile's one-byte fields off it.
+fn own_self(ix: &Index<'_>, body: &Func<'_>) -> Option<Reg> {
+   let first = ix.isa.slot_arg(0)?;
+   let steps = body.flat_steps();
+   let kept = steps.iter().find_map(|step| {
+      match step.op {
+         Op::Move { dst, src } if src == first => Some(dst),
+         _ => None,
+      }
+   })?;
+   let reads = steps
+      .iter()
+      .filter(|step| {
+         matches!(
+            step.op,
+            Op::CmpMem { base, offset, size: 1, .. } | Op::Load { base, offset, size: 1, .. }
+               if base == kept && offset >= MIN_FIELD
+         )
+      })
+      .count();
+   (reads >= MIN_VIEW_TESTS).then_some(kept)
+}
+
 /// The register the stack pointer lives in.
 fn stack_pointer(ix: &Index<'_>) -> Found<u8> {
    match ix.isa {
@@ -144,19 +222,27 @@ fn stack_pointer(ix: &Index<'_>) -> Found<u8> {
    }
 }
 
-/// The user id field: the body hands its builder `self` in the builder's
-/// first argument after `out`, then loads one field of that register into the
-/// first argument of a call, the profile store's lookup. The builder must pass
-/// the same field on as well. Also the register the body keeps `self` in.
+/// The user id field: the body loads one field of `self` into the first
+/// argument of a call, the profile store's lookup. Where the body hands `self`
+/// to a builder first, the builder must pass the same field on as well. Also
+/// the register the body keeps `self` in.
 fn user_field(ix: &Index<'_>, body: &Func<'_>) -> Found<(isize, u8)> {
    let steps = body.flat_steps();
    let first = ix.isa.slot_arg(0).ok_or("no register for self")?;
-   let (builder, this) = builder_self(ix, body)?;
-   let at = steps
-      .iter()
-      .position(|step| step.at == builder.0)
-      .ok_or("the builder call is not a step")?;
-   let after = &steps[at + 1..];
+   let (builder, this) = match own_self(ix, body) {
+      Some(this) => (None, this),
+      None => builder_self(ix, body).map(|(builder, this)| (Some(builder), this))?,
+   };
+   let after = match builder {
+      Some((site, _)) => {
+         let at = steps
+            .iter()
+            .position(|step| step.at == site)
+            .ok_or("the builder call is not a step")?;
+         &steps[at + 1..]
+      },
+      None => &steps[..],
+   };
    let user = after
       .iter()
       .enumerate()
@@ -177,11 +263,13 @@ fn user_field(ix: &Index<'_>, body: &Func<'_>) -> Found<(isize, u8)> {
          (reg == first && base == this && offset >= MIN_FIELD && called).then_some(offset)
       })
       .ok_or_else(|| format!("{:#x} looks up no field of self", body.start))?;
-   let passed = passed_fields(ix, &ix.func(builder.1)?)?;
-   if !passed.contains(&user) {
-      return Err(format!(
-         "the body looks up self+{user:#x}, its builder passes {passed:#x?}"
-      ));
+   if let Some((_, builder)) = builder {
+      let passed = passed_fields(ix, &ix.func(builder)?)?;
+      if !passed.contains(&user) {
+         return Err(format!(
+            "the body looks up self+{user:#x}, its builder passes {passed:#x?}"
+         ));
+      }
    }
    Ok((user, this))
 }
@@ -515,7 +603,10 @@ pub fn banner(ix: &Index<'_>) -> Found<ProfileBanner> {
    if sites.iter().filter(|&&(_, callee)| callee == builder).count() != 1 {
       return Err(format!("the body calls the banner builder {builder:#x} more than once"));
    }
-   let (_, this) = builder_self(ix, &body)?;
+   let this = match own_self(ix, &body) {
+      Some(this) => this,
+      None => builder_self(ix, &body)?.1,
+   };
    let mut uses = std::collections::BTreeMap::<isize, (usize, bool)>::new();
    for step in body.flat_steps() {
       let (offset, modal) = match step.op {

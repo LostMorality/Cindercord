@@ -302,6 +302,168 @@ fn entity_reads(
    reads
 }
 
+/// The entity reads written out inside `steps` rather than called, as
+/// `(lookup, entities offset, text length offsets tested after them)`.
+///
+/// ```text
+/// mov rcx, [cx]; add rcx, entities; mov edx, [id]; mov r8d, [id + 4]; call lookup
+/// ...; cmp qword [state + len], 0
+/// ```
+fn inlined_reads(ix: &Index<'_>, steps: &[Step]) -> Vec<(usize, usize, Vec<usize>)> {
+   /// The most steps from the map's offset to the lookup's call.
+   const SETUP: usize = 5;
+   /// The most steps from the lookup to the test of the text, past the
+   /// check of the entity's type.
+   const CHECKED: usize = 16;
+   let (Some(map), Some(id), Some(version)) = (ix.isa.arg(0), ix.isa.arg(1), ix.isa.arg(2)) else {
+      return Vec::new();
+   };
+   let mut reads = Vec::<(usize, usize, Vec<usize>)>::new();
+   for (at, step) in steps.iter().enumerate() {
+      let Op::Call(lookup) = step.op else { continue };
+      let setup = &steps[at.saturating_sub(SETUP)..at];
+      let entities = setup.iter().rev().find_map(|step| {
+         match step.op {
+            Op::Offset { reg, base, offset } if reg == map && base == map && offset > 0 => {
+               Some(offset.unsigned_abs())
+            },
+            _ => None,
+         }
+      });
+      let half = |half| {
+         setup.iter().rev().find_map(|step| {
+            match step.op {
+               Op::Load {
+                  reg,
+                  offset,
+                  size: 4,
+                  ..
+               } if reg == half => Some(offset),
+               _ => None,
+            }
+         })
+      };
+      let (Some(entities), Some(low), Some(high)) = (entities, half(id), half(version)) else {
+         continue;
+      };
+      if high != low + 4 {
+         continue;
+      }
+      let lens = steps[at + 1..]
+         .iter()
+         .take(CHECKED)
+         .take_while(|step| !matches!(step.op, Op::Call(_)))
+         .filter_map(|step| {
+            match step.op {
+               Op::CmpMem {
+                  offset,
+                  size: 8,
+                  value: 0,
+                  ..
+               } if offset >= 8 => Some(offset.unsigned_abs()),
+               _ => None,
+            }
+         });
+      match reads
+         .iter_mut()
+         .find(|read| (read.0, read.1) == (lookup, entities))
+      {
+         Some(read) => read.2.extend(lens),
+         None => reads.push((lookup, entities, lens.collect())),
+      }
+   }
+   for (.., lens) in &mut reads {
+      lens.sort_unstable();
+      lens.dedup();
+   }
+   reads
+}
+
+/// The draft observer of a build whose binary no longer names its file, with
+/// its entity lookup, the entities' offset and the text's length offset: the
+/// one function nothing calls that opens with its pane's editor, reads it
+/// where it stands and tests one length of it.
+fn unnamed_observer<'ix>(
+   ix: &'ix Index<'_>,
+   this: crate::index::Reg,
+   editor: usize,
+   opening: usize,
+) -> Found<(crate::index::Func<'ix>, usize, usize, usize)> {
+   let takes_editor = ix.heads(opening, |head| {
+      head.iter().any(|step| {
+         matches!(step.op, Op::Offset { base, offset, .. }
+            if base == this && offset > 0 && offset.unsigned_abs() == editor)
+      })
+   });
+   let found = takes_editor.iter().filter_map(|func| {
+      if func.callers().iter().next().is_some() {
+         return None;
+      }
+      let reads = inlined_reads(ix, &func.steps());
+      let mut tested = reads
+         .iter()
+         .filter_map(|(lookup, entities, lens)| {
+            match lens.as_slice() {
+               &[len] => Some((*lookup, *entities, len)),
+               _ => None,
+            }
+         });
+      let (lookup, entities, len) = tested.next()?;
+      tested
+         .next()
+         .is_none()
+         .then_some((*func, lookup, entities, len))
+   });
+   one("draft observer", &found.collect::<Vec<_>>())
+}
+
+/// `RichTextState`'s selection, off the state whose text length is at `len`:
+/// `insert_text` picks it when the marked range is empty.
+fn selection(ix: &Index<'_>, this: crate::index::Reg, len: usize) -> Found<usize> {
+   /// How many steps `insert_text` takes to pick its range.
+   const PICK: usize = 28;
+   let picks = ix.heads(PICK, |head| {
+      let loads = |at: usize| {
+         head.iter().any(|step| {
+            matches!(step.op, Op::Load { base, offset, size: 8, .. }
+               if base == this && offset >= 0 && offset.unsigned_abs() == at)
+         })
+      };
+      let offsets = head
+         .iter()
+         .filter_map(|step| {
+            match step.op {
+               Op::Offset { base, offset, .. } if base == this && offset > 0 => {
+                  Some(offset.unsigned_abs())
+               },
+               _ => None,
+            }
+         })
+         .collect::<Vec<_>>();
+      loads(0)
+         && loads(len - 8)
+         && loads(len)
+         && offsets.contains(&8)
+         && offsets.contains(&0x10)
+         && offsets.iter().any(|&at| at > len && offsets.contains(&(at + 8)))
+   });
+   let pick = picks.one("rich text insert")?;
+   pick
+      .head(PICK)
+      .iter()
+      .filter_map(|step| {
+         match step.op {
+            Op::Offset { base, offset, .. } if base == this && offset > 0 => {
+               Some(offset.unsigned_abs())
+            },
+            _ => None,
+         }
+      })
+      .filter(|&at| at > len)
+      .min()
+      .ok_or_else(|| "rich text insert picks no selection".to_owned())
+}
+
 /// The draft's change observer, the one function of the chat pane's
 /// `pane_composer_change.rs`, and from it the entity read it repeats and the
 /// text it tests;
@@ -311,8 +473,6 @@ fn entity_reads(
 pub fn composer_draft(ix: &Index<'_>) -> Found<ComposerDraft> {
    /// How many steps into the observer its editor's address is taken.
    const OPENING: usize = 24;
-   /// How many steps `insert_text` takes to pick its range.
-   const PICK: usize = 28;
    let (Some(this), Some(cx)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
       return Err("no argument registers".to_owned());
    };
@@ -323,6 +483,17 @@ pub fn composer_draft(ix: &Index<'_>) -> Found<ComposerDraft> {
    let mut found = ix.source("chat\\pane_composer_change.rs");
    if found.iter().next().is_none() {
       found = ix.source("chat/pane_composer_change.rs");
+   }
+   if found.iter().next().is_none() {
+      let (change, lookup, entities, len) = unnamed_observer(ix, this, editor, OPENING)?;
+      return Ok(ComposerDraft {
+         change: change.start,
+         lookup,
+         entities,
+         text: len - 8,
+         selection: selection(ix, this, len)?,
+         marked: 0,
+      });
    }
    let change = found.one("draft observer")?;
    let steps = change.steps();
@@ -351,52 +522,12 @@ pub fn composer_draft(ix: &Index<'_>) -> Found<ComposerDraft> {
    {
       return Err(format!("draft observer never loads the text at +{text:#x}"));
    }
-   let picks = ix.heads(PICK, |head| {
-      let loads = |at: usize| {
-         head.iter().any(|step| {
-            matches!(step.op, Op::Load { base, offset, size: 8, .. }
-               if base == this && offset >= 0 && offset.unsigned_abs() == at)
-         })
-      };
-      let offsets = head
-         .iter()
-         .filter_map(|step| {
-            match step.op {
-               Op::Offset { base, offset, .. } if base == this && offset > 0 => {
-                  Some(offset.unsigned_abs())
-               },
-               _ => None,
-            }
-         })
-         .collect::<Vec<_>>();
-      loads(0)
-         && loads(text)
-         && loads(len)
-         && offsets.contains(&8)
-         && offsets.contains(&0x10)
-         && offsets.iter().any(|&at| at > len && offsets.contains(&(at + 8)))
-   });
-   let pick = picks.one("rich text insert")?;
-   let selection = pick
-      .head(PICK)
-      .iter()
-      .filter_map(|step| {
-         match step.op {
-            Op::Offset { base, offset, .. } if base == this && offset > 0 => {
-               Some(offset.unsigned_abs())
-            },
-            _ => None,
-         }
-      })
-      .filter(|&at| at > len)
-      .min()
-      .ok_or("rich text insert picks no selection")?;
    Ok(ComposerDraft {
       change: change.start,
       lookup,
       entities,
       text,
-      selection,
+      selection: selection(ix, this, len)?,
       marked: 0,
    })
 }

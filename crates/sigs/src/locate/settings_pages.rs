@@ -11,8 +11,8 @@
 //! `animate` runs for reduced motion, which lands on the target at once.
 //!
 //! The sidebar's own fade runs only when a check before it answers true
-//! (`test al, al; je skip`), and the skipped path uses full opacity, so the
-//! `je` becomes a `jmp`.
+//! (`test al, al; je skip`), and the skipped path uses full opacity, the
+//! constant the fade clamps to, so the `je` becomes a `jmp`.
 
 use crate::{
    Found,
@@ -23,16 +23,18 @@ use crate::{
       Op,
       Step,
    },
-   locate::CodePatch,
+   locate::{
+      CodePatch,
+      no_modal_animation::{
+         drop_keep_alive,
+         loads_spring,
+      },
+   },
    one,
 };
 
 const LAYER: &[u8] = b"settings-layer";
 const SIDEBAR_FADE: &[u8] = b"standard-sidebar-view-fade";
-/// `push 8`, the spring tag, popped into the register both configs store.
-const SPRING: [u8; 2] = [0x6A, 0x08];
-/// `pop rax`, which follows [`SPRING`].
-const POP_RAX: [u8; 1] = [0x58];
 /// The animation config tag that runs no transition.
 const INSTANT: u8 = 0x0A;
 /// `cmp edx, 300_000_000`, the closed layer's keep-alive.
@@ -45,8 +47,8 @@ const JMP_SHORT: u8 = 0xEB;
 
 /// The patches dropping the settings view's open and close animation:
 ///
-/// - The `push 8` tag of the card's springs becomes `push 0xA`, so the card
-///   appears and goes at once.
+/// - The `push 8` or `mov r32, 8` tag of the card's springs becomes `0xA`, so
+///   the card appears and goes at once.
 /// - The keep-alive's 300 ms becomes 0, so closed settings unmount on their
 ///   next frame.
 /// - The sidebar fade's `je` becomes `jmp`, so the sidebar shows at full
@@ -73,14 +75,14 @@ pub fn settings_animation(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
    })?;
    Ok(vec![
       CodePatch::at(ix, tag, &[INSTANT])?,
-      CodePatch::whole(ix, keep_alive, &[0; 4])?,
+      keep_alive,
       CodePatch::at(ix, skip, &[JMP_SHORT])?,
    ])
 }
 
-/// The card helper's spring tag and keep-alive immediate: the one function
-/// the host calls, called by nothing else, that holds exactly one of each.
-fn card(ix: &Index<'_>, host: &Func<'_>) -> Found<(usize, usize)> {
+/// The card helper's spring tag and keep-alive patch: the one function the
+/// host calls, called by nothing else, that holds exactly one of each.
+fn card(ix: &Index<'_>, host: &Func<'_>) -> Found<(usize, CodePatch)> {
    let mut callees = host.calls();
    callees.sort_unstable();
    callees.dedup();
@@ -98,15 +100,12 @@ fn card(ix: &Index<'_>, host: &Func<'_>) -> Found<(usize, usize)> {
       if func.callers().iter().any(|caller| caller.start != host.start) {
          continue;
       }
-      found.push((tags[0], alives[0]));
+      found.push((tags[0], drop_keep_alive(ix, &list, alives[0])));
    }
-   let (tag, site) = one("settings card helper", &found)?;
-   if !aligned(site) {
-      return Err(format!(
-         "settings keep-alive {site:#x} straddles an aligned word"
-      ));
+   match found.pop() {
+      Some((tag, patch)) if found.is_empty() => Ok((tag, patch?)),
+      _ => Err(format!("settings card helper matched {} times", found.len() + 1)),
    }
-   Ok((tag, site))
 }
 
 /// Each step with its bytes, skipping any unmapped one.
@@ -117,43 +116,87 @@ fn insns<'a>(ix: &'a Index<'_>, steps: &'a [Step]) -> Vec<(&'a Step, &'a [u8])> 
       .collect()
 }
 
-/// The tag byte of every `push 8` directly followed by `pop rax`.
+/// The tag byte of every spring tag load.
 fn spring_tags(list: &[(&Step, &[u8])]) -> Vec<usize> {
    list
       .windows(2)
-      .filter(|pair| pair[0].1 == SPRING && pair[1].1 == POP_RAX)
+      .filter(|pair| loads_spring(pair[0].1, pair[1].1))
       .map(|pair| pair[0].0.at + 1)
       .collect()
 }
 
-/// The immediate of every `cmp edx, 300_000_000`.
+/// The index of every `cmp edx, 300_000_000`.
 fn keep_alives(list: &[(&Step, &[u8])]) -> Vec<usize> {
    list
       .iter()
-      .filter(|(_, bytes)| *bytes == KEEP_ALIVE)
-      .map(|(step, _)| step.at + 2)
+      .enumerate()
+      .filter(|(_, (_, bytes))| *bytes == KEEP_ALIVE)
+      .map(|(at, _)| at)
       .collect()
 }
 
-/// The `je` of the one `test al, al; je rel8` directly before a step `loads`
-/// picks, which loads the sidebar fade's id.
+/// The `je` of the one `test al, al; je rel8` that skips the sidebar fade:
+/// it jumps to a `movss` of the constant the fade clamps the same register to,
+/// and the fade load `loads` picks sits between it and where that path
+/// rejoins. A build compiled for speed puts more code before the load, and
+/// the skip path out of line.
 fn fade_skip(list: &[(&Step, &[u8])], loads: impl Fn(&Step) -> bool) -> Found<usize> {
+   let fades = list
+      .iter()
+      .enumerate()
+      .filter(|(_, (step, _))| loads(step))
+      .map(|(at, _)| at)
+      .collect::<Vec<_>>();
+   let fade = one("settings sidebar fade load", &fades)?;
+   let index = |addr: usize| list.iter().position(|(step, _)| step.at == addr);
    let sites = list
-      .windows(3)
-      .filter(|three| {
-         three[0].1 == TEST_AL
-            && three[1].1.len() == 2
-            && three[1].1[0] == JE_SHORT
-            && loads(three[2].0)
+      .windows(2)
+      .enumerate()
+      .take(fade)
+      .filter_map(|(at, pair)| {
+         let (je, insn) = pair[1];
+         let ([JE_SHORT, _], Op::Branch(target)) = (insn, je.op) else {
+            return None;
+         };
+         if pair[0].1 != TEST_AL {
+            return None;
+         }
+         let skip = index(target)?;
+         let clamp = movss_constant(list[skip])?;
+         let rejoin = match list.get(skip + 1)?.0 {
+            Step { op: Op::Jump(back), .. } => *back,
+            next => next.at,
+         };
+         // The fade path runs from the fade load to the rejoin, around the
+         // skip's own `movss`.
+         let path = list[fade..]
+            .iter()
+            .take_while(|(step, _)| step.at < rejoin)
+            .filter(|(step, _)| step.at != target);
+         (at + 1 < fade && list[fade].0.at < rejoin)
+            .then_some(je.at)
+            .filter(|_| path.clone().any(|&item| movss_constant(item) == Some(clamp)))
       })
-      .map(|three| three[1].0.at)
       .collect::<Vec<_>>();
    one("settings sidebar fade skip", &sites)
 }
 
-/// A 4-byte immediate at `site` sits in one aligned 8-byte word.
-const fn aligned(site: usize) -> bool {
-   site / 8 == (site + 3) / 8
+/// The register and constant's address of a `movss xmm, [rip + disp32]`.
+const fn movss_constant((step, insn): (&Step, &[u8])) -> Option<(u8, usize)> {
+   let (rex, rest) = match insn {
+      [0xF3, rex @ 0x40..=0x4F, rest @ ..] => (*rex, rest),
+      [0xF3, rest @ ..] => (0x40, rest),
+      _ => return None,
+   };
+   let [0x0F, 0x10, modrm, d0, d1, d2, d3] = *rest else {
+      return None;
+   };
+   if modrm & 0xC7 != 0x05 {
+      return None;
+   }
+   let reg = ((rex & 4) << 1) | ((modrm >> 3) & 7);
+   let disp = i32::from_le_bytes([d0, d1, d2, d3]) as isize;
+   Some((reg, (step.at + insn.len()).wrapping_add_signed(disp)))
 }
 
 /// What `sigscan` prints for this locator.
@@ -165,6 +208,9 @@ pub fn probe(ix: &Index<'_>) -> Found<String> {
 mod tests {
    use super::*;
    use crate::index::Native;
+
+   const SPRING: [u8; 2] = [0x6A, 0x08];
+   const POP_RAX: [u8; 1] = [0x58];
 
    fn step(at: usize, len: u8, op: Op) -> Step {
       Step {
@@ -192,52 +238,56 @@ mod tests {
          (&steps[3], &[0x59u8][..]),
       ];
       assert_eq!(spring_tags(&list), [0x11]);
+      let list = [
+         (&steps[0], &[0xB9u8, 8, 0, 0, 0][..]),
+         (&steps[1], &[0xB9u8, 8, 1, 0, 0][..]),
+         (&steps[2], &[0x90u8][..]),
+      ];
+      assert_eq!(spring_tags(&list), [0x11]);
    }
 
    #[test]
-   fn the_keep_alive_points_at_its_immediate() {
+   fn the_keep_alive_is_found_by_its_bytes() {
       let steps = [other(0x7E, 6), other(0x84, 6)];
       let list = [
-         (&steps[0], &KEEP_ALIVE[..]),
-         (&steps[1], &[0x81u8, 0xFA, 0, 0, 0, 0][..]),
+         (&steps[0], &[0x81u8, 0xFA, 0, 0, 0, 0][..]),
+         (&steps[1], &KEEP_ALIVE[..]),
       ];
-      assert_eq!(keep_alives(&list), [0x80]);
-      assert!(aligned(0x80));
-      assert!(aligned(0x84));
-      assert!(!aligned(0x85));
+      assert_eq!(keep_alives(&list), [1]);
    }
 
    #[test]
-   fn the_fade_skip_is_the_je_before_the_fade_load() {
+   fn the_fade_skip_jumps_to_the_fade_clamp() {
       const FADE: usize = 0x5000;
-      let load = |target| {
-         step(
-            0,
-            7,
-            Op::Addr {
-               reg: 0,
-               target,
-            },
-         )
-      };
+      let load = step(0xCC, 7, Op::Addr { reg: 0, target: FADE });
       let steps = [
          other(0xC8, 2),
-         step(0xCA, 2, Op::Branch(0x131)),
-         Step { at: 0xCC, ..load(FADE) },
-         other(0xD3, 2),
-         step(0xD5, 2, Op::Branch(0x200)),
-         Step { at: 0xD7, ..load(0x6000) },
+         step(0xCA, 2, Op::Branch(0xDE)),
+         load,
+         other(0xD3, 9),
+         step(0xDC, 2, Op::Jump(0xE7)),
+         other(0xDE, 9),
+         other(0xE7, 2),
       ];
-      let list = [
+      let movss = |disp: u32| {
+         let mut insn = vec![0xF3u8, 0x44, 0x0F, 0x10, 0x05];
+         insn.extend(disp.to_le_bytes());
+         insn
+      };
+      let (clamp, skip, other_constant) = (movss(0xF24), movss(0xF19), movss(0xF1D));
+      let mut list = vec![
          (&steps[0], &TEST_AL[..]),
-         (&steps[1], &[JE_SHORT, 0x65][..]),
+         (&steps[1], &[JE_SHORT, 0x12][..]),
          (&steps[2], &[0x48u8, 0x8D, 0x15, 0, 0, 0, 0][..]),
-         (&steps[3], &TEST_AL[..]),
-         (&steps[4], &[JE_SHORT, 0x10][..]),
-         (&steps[5], &[0x48u8, 0x8D, 0x15, 0, 0, 0, 0][..]),
+         (&steps[3], &clamp[..]),
+         (&steps[4], &[JMP_SHORT, 0x09][..]),
+         (&steps[5], &skip[..]),
+         (&steps[6], &[0x90u8, 0x90][..]),
       ];
       let picks = |step: &Step| matches!(step.op, Op::Addr { target, .. } if target == FADE);
+      assert_eq!(movss_constant(list[3]), Some((8, 0x1000)));
       assert_eq!(fade_skip(&list, picks), Ok(0xCA));
-      assert!(fade_skip(&list[..2], picks).is_err());
+      list[5].1 = &other_constant[..];
+      assert!(fade_skip(&list, picks).is_err());
    }
 }

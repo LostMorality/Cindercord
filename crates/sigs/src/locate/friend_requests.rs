@@ -43,6 +43,9 @@
 //! mov  rcx, [rbx + out]           ; the element's slot
 //! ```
 //!
+//! Newer builds load the index first, take the arguments with
+//! `cmp qword [rax], 0; mov qword [rax], 0` and copy the closure after.
+//!
 //! Both the shim and the page call the section header builder, the one
 //! function loading [`SENT_HEADER`]. The row renderer, the one function
 //! loading [`ROW_EXTRAS`], copies the row's relationship type out of its
@@ -52,6 +55,7 @@ use iced_x86::{
    Decoder,
    DecoderOptions,
    Instruction,
+   MemorySize,
    Mnemonic,
    OpKind,
    Register,
@@ -80,8 +84,11 @@ pub const RELATIONSHIP: usize = 0x6A;
 const RC_HEADER: u64 = 0x10;
 /// How far past the type's copy the renderer branches on it.
 const TO_BRANCH: usize = 300;
-/// The most instructions from the type's reload to its three compares.
-const COMPARES: usize = 16;
+/// The most instructions from the type's reload to its three compares. Newer
+/// builds spill six argument registers in between.
+const COMPARES: usize = 24;
+/// The most instructions from loading the item shim's arguments to zeroing them.
+const TAKE_REACH: usize = 4;
 
 /// Where the Friends page's rows are stored and drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -185,7 +192,7 @@ fn check_renderer(ix: &Index<'_>) -> Found<()> {
 }
 
 /// A `movzx reg, byte [rbp + slot]` soon followed by `cmp reg, 4`,
-/// `cmp reg, 3` and `cmp reg, 2`.
+/// `cmp reg, 3` and `cmp reg, 2`, the compares maybe on a copy of `reg`.
 fn branches_on_type(code: &[Instruction], slot: u64) -> bool {
    code.iter().take(TO_BRANCH).enumerate().any(|(at, insn)| {
       if insn.mnemonic() != Mnemonic::Movzx
@@ -195,18 +202,41 @@ fn branches_on_type(code: &[Instruction], slot: u64) -> bool {
       {
          return false;
       }
-      let reg = insn.op0_register();
-      let compared = |value: u64| {
-         code[at + 1..].iter().take(COMPARES).any(|cmp| {
-            cmp.mnemonic() == Mnemonic::Cmp
-               && cmp.op0_kind() == OpKind::Register
-               && cmp.op0_register() == reg
-               && matches!(cmp.op1_kind(), OpKind::Immediate8to32 | OpKind::Immediate32)
-               && cmp.immediate(1) == value
-         })
-      };
-      compared(4) && compared(3) && compared(2)
+      let compared = compares(&code[at + 1..], insn.op0_register().full_register());
+      [4, 3, 2].iter().all(|value| compared.contains(value))
    })
+}
+
+/// The values the next [`COMPARES`] instructions compare `reg`, or a full
+/// copy of it, with. A copy stops counting once it is written otherwise.
+fn compares(code: &[Instruction], reg: Register) -> Vec<u64> {
+   let mut held = vec![reg];
+   let mut values = Vec::new();
+   for insn in code.iter().take(COMPARES) {
+      if insn.op_count() == 0 || insn.op0_kind() != OpKind::Register {
+         continue;
+      }
+      let dest = insn.op0_register();
+      let full = dest.full_register();
+      match insn.mnemonic() {
+         Mnemonic::Cmp
+            if held.contains(&full)
+               && matches!(insn.op1_kind(), OpKind::Immediate8to32 | OpKind::Immediate32) =>
+         {
+            values.push(insn.immediate(1));
+         },
+         Mnemonic::Cmp | Mnemonic::Test => {},
+         Mnemonic::Mov
+            if insn.op1_kind() == OpKind::Register
+               && dest.size() >= 4
+               && held.contains(&insn.op1_register().full_register()) =>
+         {
+            held.push(full);
+         },
+         _ => held.retain(|kept| *kept != full),
+      }
+   }
+   values
 }
 
 /// `func` as the list item shim: its start, the index's offset in its
@@ -215,29 +245,37 @@ fn branches_on_type(code: &[Instruction], slot: u64) -> bool {
 fn item_shim(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, u64, u64, u64)> {
    let code = insns(ix, func).ok()?;
    let head = code.iter().take(40).collect::<Vec<_>>();
-   // mov rbx, rcx; mov rax, [rcx]; mov rcx, [rax]; and qword [rax], 0
-   let start = head.windows(4).position(|four| {
-      is_mov_reg(four[0], Register::RCX)
-         && is_load(four[1], Register::RAX, Register::RCX, 0)
-         && is_load(four[2], Register::RCX, Register::RAX, 0)
-         && four[3].mnemonic() == Mnemonic::And
-         && four[3].op0_kind() == OpKind::Memory
-         && four[3].memory_base() == Register::RAX
-         && four[3].memory_displacement64() == 0
-   })?;
-   let closure = head[start].op0_register();
-   let state = head[start..]
+   // mov rax, [rcx], then the arguments are read and zeroed: taken once.
+   let args = head
+      .iter()
+      .position(|insn| is_load(insn, Register::RAX, Register::RCX, 0))?;
+   let near = &head[args + 1..head.len().min(args + 1 + TAKE_REACH)];
+   let taken = near.iter().position(|insn| zeroes_args(insn))?;
+   if !near[..taken].iter().any(|insn| reads_args(insn)) {
+      return None;
+   }
+   // Older builds copy the closure out of rcx first, newer ones after the take.
+   let closure = head
+      .iter()
+      .take_while(|insn| !writes(insn, Register::RCX))
+      .find(|insn| is_mov_reg(insn, Register::RCX))?
+      .op0_register();
+   let state = head[args..]
       .iter()
       .find(|insn| is_mov_reg(insn, Register::RDX))?
       .op0_register();
-   let index_load = head[start + 4..].iter().find(|insn| {
-      insn.mnemonic() == Mnemonic::Mov
-         && insn.op_count() == 2
-         && insn.op1_kind() == OpKind::Memory
-         && insn.memory_base() == Register::RAX
-         && insn.memory_index() == Register::None
-         && insn.memory_displacement64() != 0
-   })?;
+   let index_load = head[args + 1..]
+      .iter()
+      .take_while(|insn| !writes(insn, Register::RAX))
+      .find(|insn| {
+         insn.mnemonic() == Mnemonic::Mov
+            && insn.op_count() == 2
+            && insn.op0_kind() == OpKind::Register
+            && insn.op1_kind() == OpKind::Memory
+            && insn.memory_base() == Register::RAX
+            && insn.memory_index() == Register::None
+            && insn.memory_displacement64() != 0
+      })?;
    let index_reg = index_load.op0_register();
    let index = index_load.memory_displacement64();
    // imul rax, index, 0x70; add rax, [state + rows + 8]; ...; cmp index, [state + rows + 0x10]
@@ -342,6 +380,41 @@ fn is_lea(insn: &Instruction, dst: Register, disp: u64) -> bool {
       && insn.memory_index() == Register::None
       && insn.memory_base() != Register::RBP
       && insn.memory_displacement64() == disp
+}
+
+/// `and qword [rax], 0` or `mov qword [rax], 0`.
+fn zeroes_args(insn: &Instruction) -> bool {
+   matches!(insn.mnemonic(), Mnemonic::And | Mnemonic::Mov)
+      && at_args(insn)
+      && insn.memory_size() == MemorySize::UInt64
+      && matches!(insn.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
+      && insn.immediate(1) == 0
+}
+
+/// `mov reg, [rax]` or `cmp qword [rax], 0`.
+fn reads_args(insn: &Instruction) -> bool {
+   match insn.mnemonic() {
+      Mnemonic::Mov => is_load(insn, insn.op0_register(), Register::RAX, 0),
+      Mnemonic::Cmp => at_args(insn) && insn.op1_kind() != OpKind::Register,
+      _ => false,
+   }
+}
+
+/// An instruction whose first operand is `[rax]`.
+fn at_args(insn: &Instruction) -> bool {
+   insn.op_count() == 2
+      && insn.op0_kind() == OpKind::Memory
+      && insn.memory_base() == Register::RAX
+      && insn.memory_index() == Register::None
+      && insn.memory_displacement64() == 0
+}
+
+/// Whether `insn` overwrites `reg` (compares and pushes only read it).
+fn writes(insn: &Instruction, reg: Register) -> bool {
+   insn.op_count() > 0
+      && insn.op0_kind() == OpKind::Register
+      && insn.op0_register().full_register() == reg
+      && !matches!(insn.mnemonic(), Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push)
 }
 
 /// `mov reg, src` between 64-bit registers.

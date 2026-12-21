@@ -5,9 +5,9 @@
 //! a muted server still reports voice, video, streams and events. Natively
 //! each server list guild keeps a packed media state that one selector
 //! computes, and the folder badge (a callee of the loader of
-//! `guild-folder-media-badge`) reads it from every guild in the folder and
-//! hands it to a normalizer with a tail jump. The selector ends with a call
-//! to the same normalizer.
+//! `guild-folder-media-badge`, or of its callee) reads it from every guild in
+//! the folder, tags it `0xFF01 << 48` and hands it to a normalizer. The
+//! selector ends with a call to the same normalizer.
 //!
 //! The selector opens with the guild's mute test, the one both server menus
 //! (the loaders of `UNMUTE_SERVER`) call too. From 2.0.101321 one menu calls
@@ -68,6 +68,13 @@ const NEAR: usize = 12;
 /// The furthest the guard's target sits before the normalizer call: the tail
 /// that packs the flags.
 const TAIL: usize = 0x100;
+
+/// How deep below a `guild-folder-media-badge` loader the folder badge sits.
+const BADGE_DEPTH: usize = 2;
+/// The top 16 bits of the packed state the folder badge normalizes.
+const STATE_TAG: u64 = 0xFF01;
+/// The most steps from that tag's load to the normalizer's call.
+const TAG_REACH: usize = 2;
 
 /// `test r/m8, r8` and `cmp r/m8, r8`, the same `ModRM` after them.
 const TEST_RM8: u8 = 0x84;
@@ -146,33 +153,48 @@ pub(crate) fn guarded_selector(ix: &Index<'_>) -> Found<Guarded> {
    }
 }
 
-/// The functions a callee of a `guild-folder-media-badge` loader tail jumps
-/// to: the media state normalizer the folder badge ends in.
+/// The functions the folder badge ends in, a call or tail jump right after it
+/// tags the packed state `0xFF01 << 48`: the media state normalizer. The
+/// badge is a callee of a `guild-folder-media-badge` loader, or from
+/// 2.0.101652 on a callee of one of its callees.
 fn normalizers(ix: &Index<'_>) -> Found<HashSet<usize>> {
    let loaders = ix.literal(MEDIA_BADGE).into_iter().collect::<Vec<_>>();
    if loaders.is_empty() {
       return Err("no guild media badge in this build".to_owned());
    }
-   let mut callees = loaders
-      .iter()
-      .flat_map(crate::index::Func::calls)
-      .collect::<Vec<usize>>();
-   callees.sort_unstable();
-   callees.dedup();
-   let found = callees
-      .into_iter()
-      .filter_map(|callee| ix.function(callee).filter(|func| func.start == callee))
-      .flat_map(|func| {
-         func.steps().into_iter().filter_map(move |step| {
-            match step.op {
-               Op::Jump(target) if !(func.start..func.end).contains(&target) => Some(target),
+   let mut seen = HashSet::new();
+   let mut level = loaders.iter().flat_map(crate::index::Func::calls).collect::<Vec<usize>>();
+   let mut found = HashSet::new();
+   for _ in 0..BADGE_DEPTH {
+      let mut next = Vec::new();
+      for callee in level {
+         if !seen.insert(callee) {
+            continue;
+         }
+         let Some(func) = ix.function(callee).filter(|func| func.start == callee) else {
+            continue;
+         };
+         let steps = func.steps();
+         found.extend(steps.windows(TAG_REACH + 1).filter_map(|window| {
+            let (last, before) = window.split_last()?;
+            let tagged = before.iter().any(|step| {
+               matches!(step.op, Op::Imm { value, .. } if value >> 48 == STATE_TAG)
+            });
+            match last.op {
+               Op::Call(target) | Op::Jump(target)
+                  if tagged && !(func.start..func.end).contains(&target) =>
+               {
+                  Some(target)
+               },
                _ => None,
             }
-         })
-      })
-      .collect::<HashSet<usize>>();
+         }));
+         next.extend(func.calls());
+      }
+      level = next;
+   }
    if found.is_empty() {
-      return Err("the guild media badge's callees make no tail jump".to_owned());
+      return Err("the guild media badge hands no tagged state to a normalizer".to_owned());
    }
    Ok(found)
 }

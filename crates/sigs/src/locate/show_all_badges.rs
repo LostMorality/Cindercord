@@ -80,11 +80,12 @@ fn collapse_branch(ix: &Index<'_>) -> Found<Collapse> {
 
 /// The collapse branch in `func`, when `func` is the layout helper.
 ///
-/// The helper tests the flag in `r8b` once and branches on it with `je`.
-/// The fall-through passes 6 in `rdx` to a vector truncate (`mov rax,
-/// [rcx+10h]; sub rax, rdx; jbe`), then computes the overflow with
-/// `sub reg, 6; cmovae rax, reg`. The branch target is `xor eax, eax`, the
-/// zero overflow.
+/// The helper tests the flag in `r8b` once and branches on it with `je`,
+/// at most a `mov` between them. The fall-through passes 6 in `rdx` to a
+/// vector truncate (`mov rax, [rcx+10h]; sub rax, rdx; jbe`), or from
+/// 2.0.101652 on truncates inline by storing 6 as the length at `+10h`, and
+/// computes the overflow with `sub reg, 6; cmovae overflow, reg`. The branch
+/// target zeroes that overflow register.
 fn collapse_in(ix: &Index<'_>, func: &Func<'_>) -> Option<Collapse> {
    let steps = func.steps();
    let insns = steps
@@ -104,7 +105,8 @@ fn collapse_in(ix: &Index<'_>, func: &Func<'_>) -> Option<Collapse> {
    let [test] = tests[..] else {
       return None;
    };
-   let branch_at = test + 1;
+   let gap = usize::from(insns.get(test + 1)?.mnemonic() == Mnemonic::Mov);
+   let branch_at = test + 1 + gap;
    let branch = insns.get(branch_at)?;
    if branch.mnemonic() != Mnemonic::Je || branch.condition_code() != ConditionCode::e {
       return None;
@@ -118,13 +120,38 @@ fn collapse_in(ix: &Index<'_>, func: &Func<'_>) -> Option<Collapse> {
    }
    let zeroes = &insns[land];
    if zeroes.mnemonic() != Mnemonic::Xor
-      || zeroes.op0_register() != Register::EAX
-      || zeroes.op1_register() != Register::EAX
+      || zeroes.op0_kind() != OpKind::Register
+      || zeroes.op0_register() != zeroes.op1_register()
    {
       return None;
    }
    let fall = &insns[branch_at + 1..land];
    let fall_steps = &steps[branch_at + 1..land];
+   let overflow = fall.windows(2).any(|pair| {
+      pair[0].mnemonic() == Mnemonic::Sub
+         && pair[0].op0_kind() == OpKind::Register
+         && is_imm(&pair[0], 1, CAP)
+         && pair[1].mnemonic() == Mnemonic::Cmovae
+         && pair[1].op0_register().full_register() == zeroes.op0_register().full_register()
+         && pair[1].op1_register() == pair[0].op0_register()
+   });
+   if !overflow {
+      return None;
+   }
+   let inline_truncate = fall.iter().any(|insn| {
+      insn.mnemonic() == Mnemonic::Mov
+         && insn.op0_kind() == OpKind::Memory
+         && insn.memory_index() == Register::None
+         && insn.memory_displacement64() == 0x10
+         && insn.memory_size().size() == 8
+         && is_imm(insn, 1, CAP)
+   });
+   if inline_truncate {
+      return Some(Collapse {
+         branch: steps[branch_at],
+         insn:   *branch,
+      });
+   }
    // 6 into rdx, by `push 6; pop rdx` or `mov edx, 6`.
    let six_in_rdx = fall.windows(2).any(|pair| {
       pair[0].mnemonic() == Mnemonic::Push
@@ -152,17 +179,6 @@ fn collapse_in(ix: &Index<'_>, func: &Func<'_>) -> Option<Collapse> {
       return None;
    };
    if !truncates(ix, callee) {
-      return None;
-   }
-   let overflow = fall.windows(2).any(|pair| {
-      pair[0].mnemonic() == Mnemonic::Sub
-         && pair[0].op0_kind() == OpKind::Register
-         && is_imm(&pair[0], 1, CAP)
-         && pair[1].mnemonic() == Mnemonic::Cmovae
-         && pair[1].op0_register() == Register::RAX
-         && pair[1].op1_register() == pair[0].op0_register()
-   });
-   if !overflow {
       return None;
    }
    Some(Collapse {

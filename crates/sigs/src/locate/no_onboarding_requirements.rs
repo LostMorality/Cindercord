@@ -25,6 +25,7 @@ use crate::{
    index::{
       Index,
       Isa,
+      Op,
    },
    locate::{
       CodePatch,
@@ -151,14 +152,16 @@ fn flag_check(ix: &Index<'_>, helper: usize, state: usize) -> Found<usize> {
 }
 
 /// The delete check: in a function calling the builder, the `cmp reg8, 0xFF;
-/// je rel32` whose fall-through calls the builder and whose target calls the
-/// delete confirmation's builder.
+/// je rel32` whose fall-through calls the builder and whose target leads to the
+/// delete confirmation.
 fn delete_check(ix: &Index<'_>, builder: usize) -> Found<usize> {
+   let question = b"Are you sure you want to delete **{channelName}**";
    let confirm = ix
-      .literal(b"Are you sure you want to delete **{channelName}**")
+      .literal(question)
       .into_iter()
       .map(|func| func.start)
       .collect::<Vec<_>>();
+   let asked = ix.text(question);
    let mut found = Vec::new();
    for caller in ix.funcs(ix.call_sites(builder)) {
       for step in caller.steps() {
@@ -178,7 +181,12 @@ fn delete_check(ix: &Index<'_>, builder: usize) -> Found<usize> {
             continue;
          };
          let warns = calls_through(ix, branch + 6, builder);
-         let confirms = confirm.iter().any(|&c| calls_through(ix, target, c));
+         // The confirmation is built by a function of its own, or in place.
+         let confirms = confirm.iter().any(|&c| calls_through(ix, target, c))
+            || caller.steps().iter().any(|step| {
+               step.at >= target
+                  && matches!(step.op, Op::Addr { target, .. } if asked.contains(&target))
+            });
          if warns && confirms {
             found.push(branch);
          }

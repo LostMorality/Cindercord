@@ -33,6 +33,19 @@
 //! (`31 D2`), so your preview gets the turn the frame carries, the one
 //! everyone else sees. `xor` sets flags `call` ignores, `turn` reads none,
 //! and both bytes share a word, so a thread runs the old or new pair whole.
+//!
+//! From 2.0.101652 on `turn` is inlined and the preview calls `compose`
+//! itself:
+//!
+//! ```text
+//! mov  cl, [frame + mirrored]
+//! mov  dl, [frame + mirrored + 1]
+//! ..   stores
+//! mov  r8d, eax                  ; 41 89 C0, the flip
+//! call compose
+//! ```
+//!
+//! and the `mov r8d, eax` becomes `xor r8d, r8d` (`45 31 C0`), in one word too.
 
 use iced_x86::{
    Decoder,
@@ -60,6 +73,11 @@ const PREVIEW: &[u8] = b"video: camera previews fall back to the RGBA path";
 const PASS_FLIP: [u8; 2] = [0x89, 0xC2];
 /// `xor edx, edx`.
 const NO_FLIP: [u8; 2] = [0x31, 0xD2];
+/// `mov r8d, eax` and `xor r8d, r8d`, the flip passed to an inlined `turn`.
+const PASS_FLIP_R8: [u8; 3] = [0x41, 0x89, 0xC0];
+const NO_FLIP_R8: [u8; 3] = [0x45, 0x31, 0xC0];
+/// The most steps before `compose`'s call that load the turn.
+const INLINE_REACH: usize = 4;
 /// The most instructions `compose` may take to reach its `xor al, r8b`.
 const COMPOSE_STEPS: usize = 8;
 
@@ -75,17 +93,27 @@ pub fn preview_flip(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
    }
    let preview = ix.literal(PREVIEW).one("camera preview path")?;
    let steps = preview.steps();
+   let decoded = steps
+      .iter()
+      .map(|step| decode_run(ix, step.at as u64, 1).first().copied())
+      .collect::<Vec<_>>();
    let sites = steps
       .iter()
       .enumerate()
       .filter_map(|(at, step)| {
          match step.op {
-            Op::Call(target) if is_turn(ix, target) => Some(at),
+            Op::Call(target) if is_turn(ix, target) => Some((at, false)),
+            Op::Call(target)
+               if loads_turn(&decoded[at.saturating_sub(INLINE_REACH)..at])
+                  && reaches_compose(ix, target as u64) =>
+            {
+               Some((at, true))
+            },
             _ => None,
          }
       })
-      .collect::<Vec<usize>>();
-   let [call] = sites[..] else {
+      .collect::<Vec<_>>();
+   let [(call, inline)] = sites[..] else {
       return Err(format!(
          "{} calls to a frame turn in {preview:?}, expected one",
          sites.len()
@@ -95,14 +123,43 @@ pub fn preview_flip(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
       .checked_sub(1)
       .map(|at| &steps[at])
       .ok_or_else(|| format!("the frame turn call opens {preview:?}"))?;
+   let (pass, none) = if inline {
+      (&PASS_FLIP_R8[..], &NO_FLIP_R8[..])
+   } else {
+      (&PASS_FLIP[..], &NO_FLIP[..])
+   };
    let shipped = ix.image.read(mov.at, usize::from(mov.len));
-   if shipped != Some(&PASS_FLIP[..]) {
+   if shipped != Some(pass) {
       return Err(format!(
-         "{:#x} before the frame turn call is {shipped:x?}, not `mov edx, eax`",
+         "{:#x} before the frame turn call is {shipped:x?}, not {pass:x?}",
          mov.at
       ));
    }
-   Ok(vec![CodePatch::whole(ix, mov.at, &NO_FLIP)?])
+   Ok(vec![CodePatch::whole(ix, mov.at, none)?])
+}
+
+/// Whether `before`, the instructions before a call, end in `mov r8d, eax`
+/// after loading the mirrored byte to `cl` and the turns after it to `dl`
+/// from one base, with only stores to memory between.
+fn loads_turn(before: &[Option<Instruction>]) -> bool {
+   let Some((Some(flip), rest)) = before.split_last() else {
+      return false;
+   };
+   let passes = flip.mnemonic() == Mnemonic::Mov
+      && flip.op0_register() == Register::R8D
+      && flip.op1_register() == Register::EAX;
+   let mut loads = rest.iter().flatten().filter(|insn| insn.op0_kind() == OpKind::Register);
+   let (Some(mirrored), Some(turns), None) = (loads.next(), loads.next(), loads.next()) else {
+      return false;
+   };
+   passes
+      && is_byte_load(mirrored, Register::CL)
+      && is_byte_load(turns, Register::DL)
+      && mirrored.memory_base() == turns.memory_base()
+      && turns.memory_displacement64() == mirrored.memory_displacement64() + 1
+      && rest.iter().flatten().all(|insn| {
+         insn.op0_kind() == OpKind::Register || insn.mnemonic() == Mnemonic::Mov
+      })
 }
 
 /// Whether `addr` is `turn`: it moves the flip to `r8d`, loads the mirrored

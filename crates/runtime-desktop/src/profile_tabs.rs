@@ -23,6 +23,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
+use phoenix_sigs::locate::profile_tabs::Choose;
 
 use crate::{
    gpui::{
@@ -46,12 +47,14 @@ use crate::{
 type CollectFn = unsafe extern "C" fn(*mut u8, usize) -> *mut u8;
 /// `(&view, kinds, len) -> kind`.
 type ChooseFn = unsafe extern "C" fn(*const u8, *const u8, usize) -> u8;
+/// `(&mut stored, kinds, len) -> whether the stored kind is listed`.
+type ListedFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> bool;
 /// `(&mut view, cx)`, after a press stored its kind.
 type PressedFn = unsafe extern "C" fn(*mut u8, usize) -> usize;
 /// `(out: &mut Div, &Location) -> out`.
 type ContentFn = unsafe extern "C" fn(*mut u8, usize) -> *mut u8;
-/// `() -> pixels`.
-type GapFn = unsafe extern "C" fn() -> f32;
+/// `() -> pixels`, or `(&zoom) -> factor`, where the first reads no argument.
+type GapFn = unsafe extern "C" fn(*const u8) -> f32;
 /// `(out: &mut Div, parent: &mut Div, &mut TabBar) -> out`.
 type PushFn = unsafe extern "C" fn(*mut u8, *mut RawDiv, *mut u8) -> *mut u8;
 
@@ -68,6 +71,7 @@ const GAP_LEFT: f32 = 16.0 / 24.0;
 
 static COLLECT: OnceLock<CollectFn> = OnceLock::new();
 static CHOOSE: OnceLock<ChooseFn> = OnceLock::new();
+static LISTED: OnceLock<ListedFn> = OnceLock::new();
 static PRESSED: OnceLock<PressedFn> = OnceLock::new();
 static CONTENT: OnceLock<ContentFn> = OnceLock::new();
 static GAP: OnceLock<GapFn> = OnceLock::new();
@@ -78,6 +82,9 @@ static STORED: AtomicIsize = AtomicIsize::new(0);
 thread_local! {
    /// Whether the bar being built has the plugin's tab.
    static ADDED: Cell<bool> = const { Cell::new(false) };
+   /// The view's field [`listed`] lent [`KIND`] to, while the panel it opens
+   /// is not drawn yet.
+   static LENT: Cell<*mut u8> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 /// The users and item ids listeners name by their place plus one, so a press
@@ -163,15 +170,30 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       };
       let _ = PRESSED.set(original);
-      let Some(original) = crate::hook::<ChooseFn>(
-         image,
-         found.choose,
-         choose as *const () as usize,
-         "open profile tab",
-      ) else {
-         return;
-      };
-      let _ = CHOOSE.set(original);
+      match found.choose {
+         Choose::Function(target) => {
+            let Some(original) = crate::hook::<ChooseFn>(
+               image,
+               target,
+               choose as *const () as usize,
+               "open profile tab",
+            ) else {
+               return;
+            };
+            let _ = CHOOSE.set(original);
+         },
+         Choose::Listed(site) => {
+            let Some(original) = crate::hook_call::<ListedFn>(
+               image,
+               site,
+               listed as *const () as usize,
+               "open profile tab",
+            ) else {
+               return;
+            };
+            let _ = LISTED.set(original);
+         },
+      }
       let Some(original) = crate::hook::<CollectFn>(
          image,
          found.collect,
@@ -215,9 +237,9 @@ fn install_bar(image: &Image<'static>, bar: phoenix_sigs::locate::profile_tabs::
    }
 }
 
-unsafe extern "C" fn gap() -> f32 {
-   // SAFETY: the original takes nothing.
-   let original = unsafe { GAP.wait()() };
+unsafe extern "C" fn gap(zoom: *const u8) -> f32 {
+   // SAFETY: the original with Discord's own argument, if it takes one.
+   let original = unsafe { GAP.wait()(zoom) };
    if ADDED.get() {
       original * GAP_LEFT
    } else {
@@ -302,6 +324,30 @@ unsafe extern "C" fn choose(view: *const u8, kinds: *const u8, len: usize) -> u8
    unsafe { original(view, kinds, len) }
 }
 
+/// Discord opens the kind `stored` holds when this says it is listed, else
+/// the first one, which is never the plugin's while there is another. For the
+/// plugin's tab the field gets [`KIND`] until [`content`] draws it.
+unsafe extern "C" fn listed(stored: *mut u8, kinds: *const u8, len: usize) -> bool {
+   let original = *LISTED.wait();
+   LENT.set(std::ptr::null_mut());
+   if !stored.is_null() && !kinds.is_null() && (1..=MAX_TABS).contains(&len) {
+      // SAFETY: the view's own field, and the kinds Discord listed.
+      let (kind, kinds) = unsafe { (stored.read(), std::slice::from_raw_parts(kinds, len)) };
+      match picked(kind, kinds) {
+         Some(KIND) if kind == PICKED => {
+            // SAFETY: as above; the render holds the view for the whole draw.
+            unsafe { stored.write(KIND) };
+            LENT.set(stored);
+            return true;
+         },
+         Some(_) => return false,
+         None => {},
+      }
+   }
+   // SAFETY: the original with Discord's own arguments.
+   unsafe { original(stored, kinds, len) }
+}
+
 /// The tab to open when `stored` is the plugin's or none, else Discord's
 /// choice.
 fn picked(stored: u8, listed: &[u8]) -> Option<u8> {
@@ -336,6 +382,11 @@ unsafe extern "C" fn pressed(view: *mut u8, cx: usize) -> usize {
 
 unsafe extern "C" fn content(out: *mut u8, location: usize) -> *mut u8 {
    let original = *CONTENT.wait();
+   let lent = LENT.replace(std::ptr::null_mut());
+   if !lent.is_null() {
+      // SAFETY: the view's field `listed` took earlier in this same draw.
+      unsafe { lent.write(PICKED) };
+   }
    // SAFETY: the original with Discord's own arguments.
    let returned = unsafe { original(out, location) };
    let _ = std::panic::catch_unwind(|| {

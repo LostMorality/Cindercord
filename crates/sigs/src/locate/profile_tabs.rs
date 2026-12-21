@@ -1,11 +1,23 @@
 //! The full profile's tabs and the rows of its "Mutual Servers" tab.
 
+use std::ops::Range;
+
+use iced_x86::{
+   Decoder,
+   DecoderOptions,
+   Mnemonic,
+   OpKind,
+   Register,
+};
+
 use crate::{
    Found,
    index::{
       Func,
       Index,
+      Isa,
       Op,
+      Reg,
       Step,
       Value,
       flow,
@@ -26,8 +38,8 @@ const FAR_FIELD: isize = 0x1000;
 pub struct Tabs {
    /// `(out: &mut Vec<{kind: u8, label: SharedString}>, iter) -> out`.
    pub collect: usize,
-   /// `(&self, kinds: *const u8, len) -> kind`, the open tab.
-   pub choose:  usize,
+   /// How the open tab is picked.
+   pub choose:  Choose,
    /// The call in the tab's press which follows the store of its kind.
    pub press:   usize,
    /// The stored kind, off the view.
@@ -36,10 +48,22 @@ pub struct Tabs {
    pub content: usize,
 }
 
+/// Where the open tab's kind is picked out of the listed ones.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Choose {
+   /// `(&self, kinds: *const u8, len) -> kind`, a function of its own.
+   Function(usize),
+   /// In the render itself, which calls `(&stored, kinds: *const u8, len) ->
+   /// bool` here for whether the stored kind is listed, then takes that kind
+   /// from its field, or else the first one listed.
+   Listed(usize),
+}
+
 /// Two calls of the profile's render which lay its tab bar out.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TabBar {
-   /// `() -> f32`, the gap between two tabs in pixels.
+   /// `() -> f32`, the gap between two tabs in pixels, or `(&zoom) -> f32`,
+   /// what that gap is multiplied by.
    pub gap:  usize,
    /// `(out: &mut Div, parent: &mut Div, &mut TabBar) -> out`, which adds the
    /// bar to the profile.
@@ -76,9 +100,10 @@ pub fn tabs(ix: &Index<'_>) -> Found<Tabs> {
          })
       }),
    )?;
-   let choose = one(
-      "open profile tab",
-      callees.iter().copied().filter(|&callee| {
+   let mut chosen = callees
+      .iter()
+      .copied()
+      .filter(|&callee| {
          ix.function(callee).is_some_and(|func| {
             func.size() < CHOOSE_MAX
                && func
@@ -86,8 +111,13 @@ pub fn tabs(ix: &Index<'_>) -> Found<Tabs> {
                   .iter()
                   .any(|step| matches!(step.op, Op::Offset { offset, .. } if offset == stored))
          })
-      }),
-   )?;
+      })
+      .peekable();
+   let choose = if chosen.peek().is_some() {
+      Choose::Function(one("open profile tab", chosen)?)
+   } else {
+      Choose::Listed(listed(ix, &render, stored)?)
+   };
    Ok(Tabs {
       collect,
       choose,
@@ -97,9 +127,35 @@ pub fn tabs(ix: &Index<'_>) -> Found<Tabs> {
    })
 }
 
+/// The render's call asking whether the kind `stored` off its view is listed:
+/// it takes that field's address, which the render then reads the kind from.
+fn listed(ix: &Index<'_>, render: &Func<'_>, stored: isize) -> Found<usize> {
+   let first = ix.isa.arg(0).ok_or("no first argument register")?;
+   let steps = render.steps();
+   let found = steps.iter().enumerate().filter_map(|(at, step)| {
+      let Op::Offset { reg: field, offset, .. } = step.op else {
+         return None;
+      };
+      if offset != stored {
+         return None;
+      }
+      let near = &steps[at + 1..steps.len().min(at + 1 + 2 * NEAR)];
+      let call = near.iter().position(|step| matches!(step.op, Op::Call(_)))?;
+      let passed = near[..call]
+         .iter()
+         .any(|step| matches!(step.op, Op::Move { dst, src } if dst == first && src == field));
+      let read = near[call..].iter().any(|step| {
+         matches!(step.op, Op::Load { base, offset: 0, size: 1, .. } if base == field)
+      });
+      (passed && read).then_some(near[call].at)
+   });
+   one("listed profile tab", found)
+}
+
 /// The bar's type name stands in its `into_any_element`, which the push calls
 /// before GPUI's own. The gap is the first length after the list of tabs that
-/// is asked for without an argument.
+/// is asked for without an argument, or the zoom of the first one read out of
+/// a table there.
 pub fn bar(ix: &Index<'_>) -> Found<TabBar> {
    let render = ix.literal(b"UserProfileModalV2Tabs").one("profile tabs")?;
    let collect = tabs(ix)?.collect;
@@ -135,9 +191,52 @@ pub fn bar(ix: &Index<'_>) -> Found<TabBar> {
          ix.function(callee)
             .is_some_and(|func| takes_nothing(ix, &func))
       })
-      .ok_or("the profile's tabs ask for no gap")?
-      .0;
+      .map(|&(site, _)| site)
+      .or_else(|| scaled_gap(ix, &render, listed..push))
+      .ok_or("the profile's tabs ask for no gap")?;
    Ok(TabBar { gap, push })
+}
+
+/// The call in `range` for the zoom which a spacing just read out of its
+/// table is multiplied by:
+///
+/// ```text
+/// movss xmm7, [rcx + rax*4]
+/// lea   rcx, [zoom]
+/// call  zoom_of
+/// nop
+/// mulss xmm7, xmm0
+/// ```
+fn scaled_gap(ix: &Index<'_>, render: &Func<'_>, range: Range<usize>) -> Option<usize> {
+   if !matches!(ix.isa, Isa::X86_64 { .. }) {
+      return None;
+   }
+   let code = ix.image.read(range.start, range.end - range.start)?;
+   let code = Decoder::with_ip(64, code, range.start as u64, DecoderOptions::NONE)
+      .into_iter()
+      .filter(|insn| insn.mnemonic() != Mnemonic::Nop)
+      .collect::<Vec<_>>();
+   let calls = render.calls_at();
+   code
+      .windows(2)
+      .enumerate()
+      .filter(|(_, pair)| {
+         pair[0].mnemonic() == Mnemonic::Call
+            && pair[1].mnemonic() == Mnemonic::Mulss
+            && pair[1].op1_kind() == OpKind::Register
+            && pair[1].op1_register() == Register::XMM0
+      })
+      .find(|&(at, pair)| {
+         code[at.saturating_sub(NEAR)..at].iter().any(|insn| {
+            insn.mnemonic() == Mnemonic::Movss
+               && insn.op0_register() == pair[1].op0_register()
+               && insn.op1_kind() == OpKind::Memory
+               && insn.memory_index() != Register::None
+               && insn.memory_index_scale() == 4
+         })
+      })
+      .and_then(|(_, pair)| usize::try_from(pair[0].ip()).ok())
+      .filter(|&at| calls.iter().any(|&(site, _)| site == at))
 }
 
 /// Whether `func` is short and fills its first argument register itself.
@@ -253,6 +352,7 @@ fn item(ix: &Index<'_>, steps: &[Step], key: usize) -> Found<(isize, isize)> {
             _ => None,
          }
       })
+      .or_else(|| inlined_id(&steps[key..]))
       .ok_or("the mutual server menu takes no id")?;
    let (item, guild) = steps
       .iter()
@@ -284,6 +384,48 @@ fn item(ix: &Index<'_>, steps: &[Step], key: usize) -> Found<(isize, isize)> {
       })
       .ok_or("the mutual server row reads no item")?;
    Ok((cursor, guild))
+}
+
+/// Newer builds inline the menu: the key goes into its struct, then its
+/// length, then the id, from the register the menu took last before.
+fn inlined_id(from_key: &[Step]) -> Option<Reg> {
+   let [load, keep, rest @ ..] = from_key else {
+      return None;
+   };
+   let Op::Addr { reg: key, .. } = load.op else {
+      return None;
+   };
+   let Op::Store {
+      value: Value::Reg(kept),
+      base,
+      offset: at,
+      size: 8,
+   } = keep.op
+   else {
+      return None;
+   };
+   if kept != key {
+      return None;
+   }
+   let [len, id, ..] = rest else {
+      return None;
+   };
+   let len_kept = matches!(len.op, Op::Store {
+      value: Value::Imm(_),
+      base: len_base,
+      offset,
+      size: 8,
+   } if len_base == base && offset == at + 8);
+   let Op::Store {
+      value: Value::Reg(id),
+      base: id_base,
+      offset,
+      size: 8,
+   } = id.op
+   else {
+      return None;
+   };
+   (len_kept && id_base == base && offset > at + 8 && id != key).then_some(id)
 }
 
 fn one<T: PartialEq + std::fmt::Debug>(what: &str, found: impl Iterator<Item = T>) -> Found<T> {

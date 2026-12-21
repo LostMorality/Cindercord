@@ -321,6 +321,15 @@ pub fn owner_crown(ix: &Index<'_>, row: &MemberRow) -> Found<OwnerCrown> {
                   size: 1,
                   value: 0,
                } => prop(code.stack(at, base, offset)?, 1),
+               // Newer builds load the flag and test the register.
+               Op::Load {
+                  reg,
+                  base,
+                  offset,
+                  size: 1,
+               } if tests_alone(code.steps.get(at + 1..at + 3)?, reg) => {
+                  prop(code.stack(at, base, offset)?, 1)
+               },
                _ => None,
             })
             .ok_or("owner crown flag not found")?;
@@ -338,6 +347,19 @@ pub fn owner_crown(ix: &Index<'_>, row: &MemberRow) -> Found<OwnerCrown> {
       return Err(format!("member rows disagree on their props: {found:x?}"));
    };
    Ok(OwnerCrown { rows, flag, user })
+}
+
+/// Whether `next` is `test reg, reg` and a branch on it.
+const fn tests_alone(next: &[Step], reg: Reg) -> bool {
+   let [test, branch] = next else {
+      return false;
+   };
+   matches!(test.op, Op::Test {
+      lhs,
+      rhs: Value::Reg(rhs),
+      size: 1,
+   } if lhs == reg && rhs == reg)
+      && matches!(branch.op, Op::Branch(_))
 }
 
 /// Locates the `dyn Any` vtable of the store a server's member list is drawn

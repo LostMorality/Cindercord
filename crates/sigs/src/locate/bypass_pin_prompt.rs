@@ -27,7 +27,7 @@ use crate::{
 
 /// The steps decoded from the start of the shared function: its prologue,
 /// the argument copies and the call building the message, then the test.
-const HEAD: usize = 40;
+const HEAD: usize = 64;
 
 /// The same for the other copies, whose message lookup runs first.
 const COPY_HEAD: usize = 96;
@@ -100,7 +100,7 @@ fn branch(
       .find_map(|step| {
          match step.op {
             Op::Move { dst, src } if src == flag => Some(dst),
-            _ => None,
+            _ => byte_copy(ix, step).and_then(|(dst, src)| (src == flag).then_some(dst)),
          }
       })
       .ok_or_else(|| format!("the pin toggle {func:?} keeps no copy of its third argument"))?;
@@ -155,6 +155,16 @@ fn branch(
       _ => return Err(format!("the act-now branch at {:#x} is no je", skip.at)),
    };
    Ok((patch, direct))
+}
+
+/// The registers of a `mov dst8, src8` with a REX prefix, `REX 88 /r`.
+fn byte_copy(ix: &Index<'_>, step: &Step) -> Option<(u8, u8)> {
+   match *ix.image.read(step.at, usize::from(step.len))? {
+      [rex, 0x88, modrm] if rex & 0xF0 == 0x40 && modrm >> 6 == 3 => {
+         Some(((rex & 1) << 3 | modrm & 7, (rex >> 2 & 1) << 3 | modrm >> 3 & 7))
+      },
+      _ => None,
+   }
 }
 
 /// Whether `step` is `test r, r` on the byte or wider register `reg`.

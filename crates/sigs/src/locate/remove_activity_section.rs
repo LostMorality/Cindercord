@@ -69,6 +69,8 @@ const TITLE: &[u8] = b"CONTENT_INVENTORY_MEMBERLIST_GROUP_TITLE";
 const MANA_LIST: &str = "mana_member_list.rs";
 /// The most steps from the registration's table load to its call.
 const TO_REGISTER: usize = 6;
+/// The most calls between the table's first function and the renderer.
+const TO_TABLE: usize = 5;
 /// The size of a `TypeId`.
 const TYPE_ID: usize = 16;
 
@@ -114,13 +116,48 @@ pub fn section_branch(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
    Ok(vec![CodePatch::at(ix, site, &[0xEB])?])
 }
 
-/// The `TypeId` the friends crate registers the table starting with
-/// `renderer` under.
+/// The `TypeId` the friends crate registers the renderer's table under. The
+/// table starts with the renderer itself, or with the first of a few functions
+/// between the two.
 fn provider_type_id(ix: &Index<'_>, renderer: usize) -> Found<[u8; TYPE_ID]> {
-   let [table] = ix.image.pointers_to(renderer)[..] else {
-      return Err(format!(
-         "expected one table holding the renderer {renderer:#x}"
-      ));
+   let mut level = vec![renderer];
+   let mut why = String::new();
+   for _ in 0..=TO_TABLE {
+      let mut found = Vec::new();
+      for &entry in &level {
+         match registered(ix, entry) {
+            Ok(type_id) => found.push(type_id),
+            Err(err) => why = err,
+         }
+      }
+      match found[..] {
+         [] => {},
+         [type_id] => return Ok(type_id),
+         _ => return Err("the activity section is registered more than once".into()),
+      }
+      let mut above = level
+         .iter()
+         .filter_map(|&entry| ix.func(entry).ok())
+         .flat_map(|func| {
+            func
+               .callers()
+               .iter()
+               .map(|caller| caller.start)
+               .collect::<Vec<_>>()
+         })
+         .collect::<Vec<usize>>();
+      above.sort_unstable();
+      above.dedup();
+      level = above;
+   }
+   Err(why)
+}
+
+/// The `TypeId` the friends crate registers the table starting with `entry`
+/// under.
+fn registered(ix: &Index<'_>, entry: usize) -> Found<[u8; TYPE_ID]> {
+   let [table] = ix.image.pointers_to(entry)[..] else {
+      return Err(format!("expected one table holding {entry:#x}"));
    };
    let init = ix
       .loaders(table..table + 1)
