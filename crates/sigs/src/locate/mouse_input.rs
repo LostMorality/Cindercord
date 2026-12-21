@@ -124,7 +124,7 @@ pub fn mouse_input(ix: &Index<'_>, dispatch: usize, first: u32) -> Found<MouseIn
 }
 
 /// The jump tables `steps` read, by address.
-fn tables(steps: &[Step]) -> impl Iterator<Item = usize> + '_ {
+pub(super) fn tables(steps: &[Step]) -> impl Iterator<Item = usize> + '_ {
    steps.iter().enumerate().filter_map(|(at, step)| {
       let Op::Addr { reg, target } = step.op else {
          return None;
@@ -139,7 +139,7 @@ fn tables(steps: &[Step]) -> impl Iterator<Item = usize> + '_ {
    })
 }
 
-fn target(ix: &Index<'_>, func: &Func<'_>, table: usize, index: usize) -> Option<usize> {
+pub(super) fn target(ix: &Index<'_>, func: &Func<'_>, table: usize, index: usize) -> Option<usize> {
    let offset = ix.image.read_u32(table + 4 * index)?.cast_signed();
    let target = table.checked_add_signed(isize::try_from(offset).ok()?)?;
    (func.start..func.end).contains(&target).then_some(target)

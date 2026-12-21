@@ -1656,7 +1656,7 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          if ix.image.format == phoenix_hook::image::Format::Pe {
-            gpui::window_validation(ix).map(|offset| format!("+{offset:#x}"))
+            gpui::forced_redraw(ix).map(|found| format!("{found:x?}"))
          } else {
             Ok("not a Windows build".to_owned())
          }

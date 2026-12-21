@@ -36,6 +36,7 @@ use crate::{
          },
       },
       ARG,
+      mouse_input,
       regs_of,
       seeded_steps,
    },
@@ -742,13 +743,142 @@ const fn pick_addr(op: Op) -> Option<usize> {
    }
 }
 
-/// The field GPUI's `Zed::Window` `WndProc` checks `wParam` against, as
-/// `wParam == *(rc + disp32)`. Only Windows builds have the window procedure.
+/// What GPUI's window procedure takes for a forced redraw.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ForcedRedraw {
+   /// `WM_GPUI_FORCE_UPDATE_WINDOW`: `0x405`, or `0x404` since 2.0.101966.
+   pub message:    u32,
+   /// Where the window's `Rc` keeps the word the message's `wParam` must be.
+   pub validation: usize,
+}
+
+/// `WM_USER + 1`, the first of GPUI's own messages.
+const FIRST_MESSAGE: u32 = 0x401;
+const FORCE_UPDATE_MESSAGE: u32 = 0x405;
+
+/// Locates [`ForcedRedraw`], from the field GPUI's `Zed::Window` `WndProc`
+/// checks `wParam` against. Only Windows builds have the window procedure.
+pub fn forced_redraw(ix: &Index<'_>) -> Found<ForcedRedraw> {
+   window_validation(ix)
+      .map(|validation| {
+         ForcedRedraw {
+            message: FORCE_UPDATE_MESSAGE,
+            validation,
+         }
+      })
+      .or_else(|inline| handed_redraw(ix).map_err(|handed| format!("{inline}; {handed}")))
+}
+
+/// [`forced_redraw`] since 2.0.101966, whose procedure picks its messages out
+/// of a bit mask the same way but hands them to a method, which checks
+/// `wParam` first and then switches on the message. The one drawing with
+/// `force` set is the case calling with a third argument of one.
+fn handed_redraw(ix: &Index<'_>) -> Found<ForcedRedraw> {
+   const REACH: usize = 12;
+   const HEAD: usize = 20;
+   const CASE: usize = 6;
+   if ix.isa != (Isa::X86_64 { win64: true }) {
+      return Err("no handed window messages here".to_owned());
+   }
+   let (Some(this), Some(force), Some(wparam)) = (ix.isa.arg(0), ix.isa.arg(2), ix.isa.arg(3))
+   else {
+      return Err("no argument registers".to_owned());
+   };
+   let steps = window_proc(ix)?.steps();
+   let biased = |step: &Step| matches!(step.op, Op::Offset { offset: -0x401, .. });
+   let mut found = Vec::new();
+   for at in (0..steps.len()).filter(|&at| biased(&steps[at])) {
+      let near = &steps[at + 1..steps.len().min(at + 1 + REACH)];
+      let Some(bt) = near.iter().position(|step| matches!(step.native, Native::X86(iced_x86::Mnemonic::Bt)))
+      else {
+         continue;
+      };
+      let mask = near[..bt].iter().rev().find_map(|step| {
+         match step.op {
+            Op::Imm { value, .. } => Some(value),
+            _ => None,
+         }
+      });
+      let inner = near[bt..].iter().find_map(|step| {
+         match step.op {
+            Op::Offset { reg, offset, .. } if reg == this => usize::try_from(offset).ok(),
+            _ => None,
+         }
+      });
+      let handler = near[bt..].iter().find_map(|step| {
+         match step.op {
+            Op::Call(callee) => Some(callee),
+            _ => None,
+         }
+      });
+      let (Some(mask), Some(inner), Some(handler)) = (mask, inner, handler) else {
+         continue;
+      };
+      let func = ix.func(handler)?;
+      let body = func.steps();
+      let Some(field) = body.iter().take(HEAD).find_map(|step| {
+         compared_field(ix, step, wparam, this)
+      }) else {
+         continue;
+      };
+      for table in mouse_input::tables(&body[..body.len().min(HEAD * 2)]) {
+         for message in (0..64).filter(|&message| mask >> message & 1 == 1) {
+            let Some(start) = mouse_input::target(ix, &func, table, message)
+               .and_then(|start| body.iter().position(|step| step.at == start))
+            else {
+               continue;
+            };
+            let case = &body[start..body.len().min(start + CASE)];
+            let forced = case
+               .iter()
+               .take_while(|step| !matches!(step.op, Op::Branch(_)))
+               .scan(false, |set, step| {
+                  *set |= matches!(step.op, Op::Imm { reg, value: 1 } if reg == force);
+                  Some(*set && matches!(step.op, Op::Call(_)))
+               })
+               .any(|drawn| drawn);
+            if forced && let Ok(message) = u32::try_from(message) {
+               found.push((FIRST_MESSAGE + message, inner + field));
+            }
+         }
+      }
+   }
+   let (message, validation) = crate::one("GPUI forced redraw message", &found)?;
+   Ok(ForcedRedraw {
+      message,
+      validation: validation_offset(&[validation])?,
+   })
+}
+
+/// The offset `step` compares all of `value` with off `base`.
+fn compared_field(ix: &Index<'_>, step: &Step, value: Reg, base: Reg) -> Option<usize> {
+   use iced_x86::{
+      Decoder,
+      DecoderOptions,
+      OpKind,
+      Register,
+   };
+   if !matches!(step.native, Native::X86(iced_x86::Mnemonic::Cmp)) {
+      return None;
+   }
+   let code = ix.image.read(step.at, 15)?;
+   let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
+   let is = |reg: Register, wanted: Reg| reg.is_gpr64() && reg.number() == usize::from(wanted);
+   (insn.op0_kind() == OpKind::Register
+      && insn.op1_kind() == OpKind::Memory
+      && insn.memory_index() == Register::None
+      && is(insn.op0_register(), value)
+      && is(insn.memory_base(), base))
+   .then(|| usize::try_from(insn.memory_displacement64()).ok())
+   .flatten()
+}
+
+/// The field the window procedure checks inline, as `wParam == *(rc + disp32)`.
 ///
 /// Its messages from `WM_USER+1`, `WM_GPUI_FORCE_UPDATE_WINDOW` (`0x405`) among
 /// them, share one check: `msg - 0x401`, bounded, picked out of a bit mask by
 /// `bt`, then `cmp wparam, [rc + disp32]`.
-pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
+fn window_validation(ix: &Index<'_>) -> Found<usize> {
    use iced_x86::{
       Decoder,
       DecoderOptions,
@@ -791,7 +921,7 @@ pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
       let near = &steps[at + 1..steps.len().min(at + 1 + REACH)];
       let Some(bt) = near
          .iter()
-         .position(|step| matches!(step.native, Native::X86(Mnemonic::Bt)))
+         .position(|step| matches!(step.native, Native::X86(iced_x86::Mnemonic::Bt)))
       else {
          continue;
       };
