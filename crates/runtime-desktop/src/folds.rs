@@ -46,7 +46,7 @@ const BLOCKED: u8 = 1;
 
 /// What the grouping function fills, only its kind for no group.
 #[repr(C)]
-struct Group {
+pub struct Group {
    start: usize,
    first: u64,
    count: usize,
@@ -59,8 +59,8 @@ struct Label {
    text: SharedString,
 }
 
-type Message = *const u8;
-type GroupFn = unsafe extern "C" fn(*mut Group, *const Message, usize, usize) -> *mut Group;
+pub type Message = *const u8;
+pub type GroupFn = unsafe extern "C" fn(*mut Group, *const Message, usize, usize) -> *mut Group;
 /// The last two are narrow integers, handed on whole.
 type RowFn = unsafe extern "C" fn(
    *mut c_void,
@@ -87,6 +87,8 @@ struct Fold {
 
 static FOUND: OnceLock<Folds> = OnceLock::new();
 static GROUP: OnceLock<GroupFn> = OnceLock::new();
+/// What answers in place of Discord's grouping, from [`chain`].
+static CHAINED: OnceLock<GroupFn> = OnceLock::new();
 static ROW: OnceLock<RowFn> = OnceLock::new();
 static LABEL: OnceLock<LabelFn> = OnceLock::new();
 static MESSAGES: OnceLock<MessagesFn> = OnceLock::new();
@@ -170,6 +172,20 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
+/// Has `next` answer in place of Discord's grouping at `address`, when it is
+/// the function hooked here, as one function takes one hook. Discord's own
+/// goes to `ready` before `next` runs. Whether it was.
+pub fn chain(address: usize, next: GroupFn, ready: impl FnOnce(GroupFn)) -> bool {
+   let (Some(found), Some(&original)) = (FOUND.get(), GROUP.get()) else {
+      return false;
+   };
+   if found.group != address || CHAINED.get().is_some() {
+      return false;
+   }
+   ready(original);
+   CHAINED.set(next).is_ok()
+}
+
 pub fn added(fold: MessageFold) -> Result<(), UiRefusal> {
    if GROUP.get().is_none() || crate::discord::host_allocator().1.is_none() {
       return Err(UiRefusal::NotFoundInThisBuild);
@@ -237,7 +253,7 @@ unsafe extern "C" fn group(
    len: usize,
    index: usize,
 ) -> *mut Group {
-   let original = *GROUP.wait();
+   let original = *CHAINED.get().unwrap_or_else(|| GROUP.wait());
    // SAFETY: forwards Discord's arguments.
    let ret = unsafe { original(out, messages, len, index) };
    if ACTIVE.load(Ordering::Acquire) && index < len {

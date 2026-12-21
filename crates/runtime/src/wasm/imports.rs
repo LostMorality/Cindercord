@@ -1724,13 +1724,26 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
       api(&owner(accessor), method, request.path, request.body).await
    }
 
-   #[expect(clippy::unused_async_trait_impl, reason = "the generated trait declares it async")]
    async fn command(
-      _accessor: &Accessor<T, Self>,
+      accessor: &Accessor<T, Self>,
       name: String,
-      _args: String,
+      args: String,
    ) -> Result<String, String> {
-      Err(format!("Discord has no {name} command anymore"))
+      if name != "publish_presence" {
+         return Err(format!("Discord has no {name} command anymore"));
+      }
+      off_thread(&owner(accessor), move || {
+         let args = serde_json::from_str::<Json>(&args).unwrap_or_default();
+         crate::platform()
+            .ok_or(crate::discord::DiscordError::NotStarted)
+            .and_then(|platform| {
+               platform.publish_presence(args["application_id"].as_str().unwrap_or_default())
+            })
+            .map(|()| "null".to_owned())
+            .map_err(|err| err.to_string())
+      })
+      .await
+      .ok_or("no thread")?
    }
 
    async fn mark_read(accessor: &Accessor<T, Self>, guilds: Vec<u64>) -> Result<(), String> {

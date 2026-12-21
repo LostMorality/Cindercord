@@ -182,6 +182,7 @@ mod audio;
 mod menus;
 mod plugin_store;
 mod presence;
+#[cfg(windows)] mod presence_refresh;
 mod profile;
 #[cfg(all(windows, x86_desktop))]
 mod profile_tabs;
@@ -1166,6 +1167,11 @@ impl Platform for Desktop {
    #[cfg(any(x86_desktop, target_os = "macos"))]
    fn mark_read(&self, guilds: &[u64]) -> Result<(), DiscordError> {
       read_state::mark_read(guilds)
+   }
+
+   #[cfg(windows)]
+   fn publish_presence(&self, application: &str) -> Result<(), DiscordError> {
+      presence_refresh::refresh(application)
    }
 
    fn set_game_activity(&self, shown: bool) -> Result<(), DiscordError> {

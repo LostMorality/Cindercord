@@ -86,6 +86,9 @@ use sunbird_sdk::{
 };
 
 const PRESENCE_OP: u32 = 3;
+/// The details of the status Phoenix sets for a moment to send its presence
+/// again, which nobody is to see.
+const REFRESH: &str = "presence-refresh";
 const PROFILES_KEY: &str = "profiles";
 const SELECTED_KEY: &str = "selectedProfileId";
 const EDIT_KEY: &str = "config";
@@ -702,20 +705,30 @@ async fn apply() {
       "{{\"activity\":{}}}",
       activity.as_deref().unwrap_or("null")
    );
-   STATE.with_borrow_mut(|state| state.activity = activity);
+   let app = activity
+      .as_deref()
+      .and_then(Value::parse)
+      .and_then(|value| value.get("application_id"))
+      .and_then(|app| app.text())
+      .unwrap_or_default();
+   let old = STATE.with_borrow_mut(|state| std::mem::replace(&mut state.activity, activity));
    redraw_preview();
+   if STATE.with_borrow(|state| state.activity == old) {
+      return;
+   }
    match call(Surface::Presence.name(), PresenceOp::SetActivity.name(), &args) {
       Ok(_) => {},
       // Desktop has no presence surface, and it needs a grant this plugin
       // lacks. Have the client send its presence again so `gateway_send`
       // adds the activity to it now.
-      Err(UiError::NotFoundInThisBuild | UiError::Refused) => republish().await,
+      Err(UiError::NotFoundInThisBuild | UiError::Refused) => republish(&app).await,
       Err(err) => write(Level::Warn, &format!("set-activity: {}", err.name())),
    }
 }
 
-async fn republish() {
-   if let Err(err) = command("publish_presence".to_owned(), "{}".to_owned()).await {
+async fn republish(app: &str) {
+   let args = format!("{{\"application_id\":{}}}", app.to_json());
+   if let Err(err) = command("publish_presence".to_owned(), args).await {
       if !WARNED.replace(true) {
          write(Level::Warn, &format!("publish_presence: {err}"));
          toast("CustomRPC: shows with your next presence update");
@@ -730,24 +743,34 @@ fn apply_soon() {
 }
 
 fn with_activity(data: &str) -> Option<String> {
-   let activity = STATE.with_borrow(|state| state.activity.clone())?;
-   let ours = Value::parse(&activity)?;
    let value = Value::parse(data)?;
    let mut items = value
       .get("activities")
       .map(|list| list.items())
       .unwrap_or_default();
+   let all = items.len();
+   items.retain(|item| {
+      item.get("details").and_then(|details| details.text()).as_deref() != Some(REFRESH)
+   });
+   let refresh = items.len() != all;
+   let put = |items: &[Value]| {
+      let list = items.iter().map(Value::to_text).collect::<Vec<_>>().join(",");
+      value.set("activities", &format!("[{list}]")).then(|| value.to_text())
+   };
+   let ours = STATE.with_borrow(|state| state.activity.as_deref().and_then(Value::parse));
+   let Some(ours) = ours else {
+      return refresh.then(|| put(&items)).flatten();
+   };
    let name = ours.get("name").and_then(|name| name.text());
    let app = ours.get("application_id").and_then(|app| app.text());
    if items.iter().any(|item| {
       item.get("name").and_then(|name| name.text()) == name
          && item.get("application_id").and_then(|app| app.text()) == app
    }) {
-      return None;
+      return refresh.then(|| put(&items)).flatten();
    }
    items.push(ours);
-   let list = items.iter().map(Value::to_text).collect::<Vec<_>>().join(",");
-   value.set("activities", &format!("[{list}]")).then(|| value.to_text())
+   put(&items)
 }
 
 // Page.

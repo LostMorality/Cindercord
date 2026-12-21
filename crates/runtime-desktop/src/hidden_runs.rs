@@ -78,6 +78,11 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    }
+   #[cfg(x86_desktop)]
+   if chained(found.lookup, found.divider) {
+      log::info!("hidden messages: sharing the run lookup @ {:#x}", found.lookup);
+      return;
+   }
    let detour: LookupFn = lookup_detour;
    // SAFETY: `found.lookup` takes these four arguments, all forwarded.
    match unsafe { image.hook_entry(found.lookup, detour as usize) } {
@@ -89,6 +94,32 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       },
       Err(err) => log::warn!("hidden messages: lookup hook failed: {err}"),
    }
+}
+
+/// Runs [`lookup_detour`] from the hook `folds` has on the same function.
+#[cfg(x86_desktop)]
+fn chained(lookup: usize, divider: usize) -> bool {
+   use crate::folds::{
+      Group,
+      GroupFn,
+      Message,
+   };
+
+   unsafe extern "C" fn next(
+      out: *mut Group,
+      messages: *const Message,
+      len: usize,
+      index: usize,
+   ) -> *mut Group {
+      // SAFETY: forwards Discord's arguments, whose slot both types describe.
+      unsafe { lookup_detour(out.cast(), messages, len, index) }.cast()
+   }
+
+   crate::folds::chain(lookup, next, |orig| {
+      // SAFETY: the same function, whose slot both types describe.
+      let orig = unsafe { std::mem::transmute::<GroupFn, LookupFn>(orig) };
+      let _ = LOOKUP.set((orig, divider));
+   })
 }
 
 /// Merges the bars while `on`.

@@ -1621,6 +1621,12 @@ pub trait Platform: Sync {
       Err(DiscordError::NotOnThisPlatform)
    }
 
+   /// Has Discord send its presence again, as `application` when it is one.
+   /// Blocks for a moment. Desktop only.
+   fn publish_presence(&self, _application: &str) -> Result<(), DiscordError> {
+      Err(DiscordError::NotOnThisPlatform)
+   }
+
    /// Changes whether the account shares the games it plays, through Discord's
    /// own user settings update. Desktop only.
    fn set_game_activity(&self, _shown: bool) -> Result<(), DiscordError> {
