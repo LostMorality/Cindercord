@@ -122,6 +122,7 @@ use phoenix_sigs::{
          MessageMenu,
          SearchResultMenu,
          SubmenuLayout,
+         TargetAligns,
          TargetMenus,
       },
       message::{
@@ -312,14 +313,6 @@ pub static TARGET_MENUS: Locator<TargetMenus> = Locator::new("menu::target_menus
    let item = MESSAGE_CONTEXT_MENU.get(ix)?.layout.size;
    menu::target_menus(ix, item)
 });
-pub static SEARCH_RESULT_MENU: Locator<SearchResultMenu> =
-   Locator::new("menu::search_result_menu", |ix| {
-      // The `MenuItem` stride and `Message::channel_id` come from the message
-      // menu, which is located and cached already.
-      let message = MESSAGE_CONTEXT_MENU.get(ix)?;
-      menu::search_result_menu(ix, message.layout.size, message.message_channel_offset)
-   });
-
 #[cfg(x86_desktop)]
 pub static SERVER_DROPDOWN: Locator<menu::ServerDropdown> =
    Locator::new("menu::server_dropdown", |ix| {
@@ -329,6 +322,18 @@ pub static SERVER_DROPDOWN: Locator<menu::ServerDropdown> =
          .items
          .ok_or("the server menu is made of message menu items")?;
       menu::server_dropdown(ix, items.new)
+   });
+pub static MESSAGE_ITEM_ALIGN: Locator<usize> = Locator::new("menu::message_item_align", |ix| {
+   menu::push_align(ix, MESSAGE_CONTEXT_MENU.get(ix)?.vec_push)
+});
+pub static TARGET_ALIGNS: Locator<TargetAligns> = Locator::new("menu::target_aligns", |ix| {
+   Ok(menu::target_aligns(ix, &TARGET_MENUS.get(ix)?))
+});
+pub static SEARCH_RESULT_MENU: Locator<SearchResultMenu> =
+   Locator::new("menu::search_result_menu", |ix| {
+      // The message menu is located and cached already.
+      let message = MESSAGE_CONTEXT_MENU.get(ix)?;
+      menu::search_result_menu(ix, &message)
    });
 pub static DM_ROW: Locator<DmRow> = Locator::new("rows::dm_row", |ix| rows::dm_row(ix));
 #[cfg(x86_desktop)]
@@ -609,10 +614,12 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &HIDDEN_CURSOR,
       #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
       &PICTURE,
+      &MESSAGE_ITEM_ALIGN,
       &TARGET_MENUS,
-      &SEARCH_RESULT_MENU,
       #[cfg(x86_desktop)]
       &SERVER_DROPDOWN,
+      &TARGET_ALIGNS,
+      &SEARCH_RESULT_MENU,
       &DM_ROW,
       #[cfg(x86_desktop)]
       &PROFILE_NAME,

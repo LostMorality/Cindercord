@@ -1190,9 +1190,32 @@ pub const LOCATORS: &[Locator] = &[
             Ok("arm64 not supported yet".to_owned())
          } else {
             let menu = menu::message_context_menu(ix)?;
-            menu::search_result_menu(ix, menu.layout.size, menu.message_channel_offset)
-               .map(|found| format!("{found:x?}"))
+            let found = menu::search_result_menu(ix, &menu)?;
+            Ok(format!("{} {found:x?}", hookable(ix, found.build)?))
          }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "menu aligns",
+      families: DESKTOP,
+      run:      |ix| {
+         let chat = menu::message_context_menu(ix)?;
+         let message = menu::push_align(ix, chat.vec_push)?;
+         if menu::linux_arm64(ix) {
+            return Ok(format!("message {message:#x}, no target menus yet"));
+         }
+         let targets = menu::target_menus(ix, chat.layout.size)?;
+         let targets = menu::target_aligns(ix, &targets);
+         for (what, align) in [
+            ("person", &targets.user),
+            ("channel", &targets.channel),
+            ("group dm", &targets.group_dm),
+            ("server", &targets.guild),
+         ] {
+            align.as_ref().map_err(|err| format!("{what} menu: {err}"))?;
+         }
+         Ok(format!("message {message:#x} {targets:x?}"))
       },
    },
    Locator {
@@ -4354,20 +4377,30 @@ fn stack_arity_where(
    func: &Func<'_>,
    mut include: impl FnMut(&crate::index::Step) -> bool,
 ) -> Option<usize> {
+   let width = isize::try_from(ix.image.pointer_width).ok()?;
+   // A read that starts partway into a slot, or ends in one, reads that
+   // argument too.
+   let slot = |at: isize| stack_arg(ix, at - at.rem_euclid(width));
    let mut highest = None::<usize>;
    crate::index::flow::walk(ix.isa, &framed_steps(func), |_, step, vals| {
       if !include(step) {
          return;
       }
       let (base, first, last) = match step.op {
-         Op::Load { base, offset, .. } | Op::VecLoad { base, offset, .. } => (base, offset, offset),
-         Op::LoadPair { base, offset, size, .. } | Op::VecLoadPair { base, offset, size, .. } => {
-            (base, offset, offset + isize::from(size))
-         },
+         Op::Load {
+            base, offset, size, ..
+         } => (base, offset, offset + isize::from(size.max(1)) - 1),
+         Op::VecLoad { base, offset, .. } => (base, offset, offset),
+         Op::LoadPair {
+            base, offset, size, ..
+         }
+         | Op::VecLoadPair {
+            base, offset, size, ..
+         } => (base, offset, offset + 2 * isize::from(size.max(1)) - 1),
          _ => return,
       };
       if let crate::index::flow::Val::Stack(at) = vals[usize::from(base)] {
-         highest = highest.max(stack_arg(ix, at + first)).max(stack_arg(ix, at + last));
+         highest = highest.max(slot(at + first)).max(slot(at + last));
       }
    });
    highest.map(|arg| arg + 1)
@@ -4612,6 +4645,45 @@ mod tests {
       arm64(&[0xA940_27E8, 0xD65F_03C0], |ix| {
          assert!(passes_on(ix, &ix.func(BASE).unwrap()).is_err());
       });
+   }
+
+   #[test]
+   fn a_hook_refuses_a_pair_that_ends_in_the_ninth_argument() {
+      // sub x10, sp, #12; ldp x8, x9, [x10]; ret
+      arm64(&[0xD100_33EA, 0xA940_2548, 0xD65F_03C0], |ix| {
+         assert!(passes_on(ix, &ix.func(BASE).unwrap()).is_err());
+      });
+      // sub x10, sp, #16; ldp x8, x9, [x10]; ret
+      arm64(&[0xD100_43EA, 0xA940_2548, 0xD65F_03C0], |ix| {
+         assert!(passes_on(ix, &ix.func(BASE).unwrap()).is_ok());
+      });
+   }
+
+   #[test]
+   fn a_hook_refuses_a_partial_read_of_the_ninth_argument() {
+      use phoenix_hook::image::{
+         Format,
+         FunctionStarts,
+      };
+
+      use crate::index::{
+         Index,
+         Isa,
+      };
+      // `mov eax, [rsp + disp]; ret`, one System V function.
+      let arity = |disp: u8| {
+         let mut code = vec![0x8B, 0x44, 0x24, disp, 0xC3];
+         let end = BASE + code.len();
+         code.push(1);
+         let mut image = image(Format::MachO, code);
+         image.function_starts = Some(FunctionStarts::new(end, 1, BASE - 1));
+         let ix = Index::new(&image, Isa::X86_64 { win64: false });
+         let func = ix.func(BASE).unwrap();
+         (super::stack_arity(&ix, &func), passes_on(&ix, &func).is_ok())
+      };
+      // The upper half of the eighth argument, then of the ninth.
+      assert_eq!(arity(0x14), (Some(8), true));
+      assert_eq!(arity(0x1C), (Some(9), false));
    }
 
    #[test]

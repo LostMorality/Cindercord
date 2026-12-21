@@ -474,6 +474,9 @@ pub struct Step {
    /// [`Reg`], whatever `op` it lowered to. The stack pointer's moves are in
    /// `writeback` or `op` instead.
    pub writes:    u32,
+   /// The base register of an x86 `mov` to `[base + index * scale + offset]`,
+   /// which has no fixed place to give, so `op` leaves it as [`Op::Other`].
+   pub indexed_store: Option<Reg>,
    pub native:    Native,
 }
 
@@ -669,7 +672,8 @@ fn x86_mov(instruction: &Instruction, rip_target: Option<usize>) -> Op {
                   store: true,
                }
             },
-            (None, Some(base), Some(value)) => {
+            // A store through an index register has no fixed offset to give.
+            (None, Some(base), Some(value)) if gpr(instruction.memory_index()).is_none() => {
                Op::Store {
                   value,
                   base,
@@ -997,6 +1001,13 @@ fn x86(
             OpKind::Immediate8to64 | OpKind::Immediate32to64
          ))
       .then(|| instruction.immediate(0));
+      // Rebased as `op` is, so it names the same slots.
+      let indexed_store = (instruction.mnemonic() == Mnemonic::Mov
+         && instruction.op0_kind() == OpKind::Memory
+         && gpr(instruction.memory_index()).is_some())
+      .then(|| gpr(instruction.memory_base()))
+      .flatten()
+      .map(|base| if base == RBP && frame.is_some() { SP } else { base });
       let opens = op == (Op::Move { dst: RBP, src: SP })
          && steps.len() == 1
          && image.read(steps[0].at, 1) == Some(&[0x55][..]);
@@ -1012,6 +1023,7 @@ fn x86(
          op: rebased,
          writeback,
          writes,
+         indexed_store,
          native: Native::X86(instruction.mnemonic()),
       });
    }
@@ -1204,6 +1216,7 @@ fn aarch64(code: &[u8], pc: usize, steps: &mut Vec<Step>) {
          op,
          writeback,
          writes,
+         indexed_store: None,
          native: Native::Arm64(insn),
       });
    }

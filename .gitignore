@@ -112,6 +112,7 @@
 !plugins/tsconfig.json
 
 !scripts/
+!scripts/*.mjs
 !scripts/*.nu
 !scripts/*.ps1
 !scripts/*.py

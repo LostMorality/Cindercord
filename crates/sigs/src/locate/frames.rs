@@ -370,6 +370,7 @@ mod tests {
          op,
          writeback: None,
          writes,
+         indexed_store: None,
          native: Native::X86(iced_x86::Mnemonic::Nop),
       }
    }

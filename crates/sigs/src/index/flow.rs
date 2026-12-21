@@ -228,52 +228,115 @@ pub fn follow(
    entry: Reg,
    mut visit: impl FnMut(&Step, &dyn Fn(Reg) -> bool),
 ) {
-   let mut copies = 1_u32 << entry;
-   let mut spills = Vec::<(Reg, isize)>::new();
+   let _ = follow_from(isa, steps, entry, false, |step, held| {
+      visit(step, &|reg| held.iter().any(|held| held.0 == reg));
+   });
+}
+
+/// [`follow`] on every path, addresses offset from `entry` included.
+///
+/// A branch target also gets every copy and spill a branch to it carries, and
+/// nothing is carried past a return or a jump, so `held(reg)` gives each
+/// offset from `entry` that `reg` may hold on some path, rather than only on
+/// the one laid out before.
+///
+/// Returns whether that is every offset. When it is not, a register may hold
+/// one more, so callers have to refuse the function.
+#[cfg(desktop_locators)]
+#[must_use]
+pub fn follow_any(
+   isa: Isa,
+   steps: &[Step],
+   entry: Reg,
+   mut visit: impl FnMut(&Step, &dyn Fn(Reg) -> Vec<isize>),
+) -> bool {
+   follow_from(isa, steps, entry, true, |step, held| {
+      visit(step, &|reg| held.iter().filter(|held| held.0 == reg).map(|held| held.1).collect());
+   })
+}
+
+/// A register and an offset from what `entry` held that it may hold.
+type Held = (Reg, isize);
+
+/// A slot at a base register's offset, and the offset from `entry` saved in
+/// it.
+type Saved = (Reg, isize, isize);
+
+/// What is held and spilled at a place.
+#[derive(Default)]
+struct Facts {
+   held:   Vec<Held>,
+   spills: Vec<Saved>,
+}
+
+impl Facts {
+   /// Adds `other`'s facts, and tells whether any was new.
+   fn merge(&mut self, other: &Self) -> bool {
+      let before = (self.held.len(), self.spills.len());
+      self.held.extend(&other.held);
+      self.held.sort_unstable();
+      self.held.dedup();
+      self.spills.extend(&other.spills);
+      self.spills.sort_unstable();
+      self.spills.dedup();
+      before != (self.held.len(), self.spills.len())
+   }
+}
+
+/// What the branches and jumps of a function carry to where they go.
+#[derive(Default)]
+struct Incoming {
+   targets:  HashMap<usize, Facts>,
+   /// What an indirect jump carries: a jump table's arms are not known, so it
+   /// may reach any block laid out after an ending.
+   indirect: Facts,
+}
+
+/// How often [`follow_any`] goes over a function to carry facts back along its
+/// jumps, one more jump each time. A loop that moves an address on finds a new
+/// offset every time, so this never settles there.
+const PASSES: usize = 16;
+
+fn follow_from(
+   isa: Isa,
+   steps: &[Step],
+   entry: Reg,
+   any: bool,
+   mut visit: impl FnMut(&Step, &[Held]),
+) -> bool {
+   if !any {
+      return !follow_once(isa, steps, entry, None, visit);
+   }
+   let mut incoming = Incoming::default();
+   for _ in 0..PASSES {
+      if !follow_once(isa, steps, entry, Some(&mut incoming), |_, _| ()) {
+         break;
+      }
+   }
+   !follow_once(isa, steps, entry, Some(&mut incoming), &mut visit)
+}
+
+/// Goes over `steps` once and tells whether `incoming` learned anything. With
+/// no `incoming`, every step follows from the one laid out before it.
+fn follow_once(
+   isa: Isa,
+   steps: &[Step],
+   entry: Reg,
+   mut incoming: Option<&mut Incoming>,
+   mut visit: impl FnMut(&Step, &[Held]),
+) -> bool {
+   let any = incoming.is_some();
+   let mut learned = false;
+   let mut now = Facts {
+      held:   vec![(entry, 0)],
+      spills: Vec::new(),
+   };
    for (index, step) in steps.iter().enumerate() {
-      let holds = |reg: Reg| copies & 1 << reg != 0;
-      visit(step, &holds);
-      let (spill, alias) = match step.op {
-         Op::Store {
-            value: Value::Reg(value),
-            base,
-            offset,
-            size: 8,
-         } if holds(value) => (Some((base, offset)), None),
-         Op::StorePair {
-            values: [first, second],
-            base,
-            offset,
-            size: 8,
-         } if holds(first) || holds(second) => {
-            (
-               Some((base, if holds(first) { offset } else { offset + 8 })),
-               None,
-            )
-         },
-         Op::Move { dst, src } if holds(src) => (None, Some(dst)),
-         Op::Load {
-            reg,
-            base,
-            offset,
-            size: 8,
-         } if spills.contains(&(base, offset)) => (None, Some(reg)),
-         Op::LoadPair {
-            regs: [first, second],
-            base,
-            offset,
-            size: 8,
-         } => {
-            let slot = |at| spills.contains(&(base, at));
-            let reg = if slot(offset) {
-               Some(first)
-            } else {
-               slot(offset + 8).then_some(second)
-            };
-            (None, reg)
-         },
-         _ => (None, None),
-      };
+      if let Some(facts) = incoming.as_ref().and_then(|incoming| incoming.targets.get(&step.at)) {
+         now.merge(facts);
+      }
+      visit(step, &now.held);
+      let (spilled, aliases) = carried(step, &now.held, &now.spills, any);
       // A pair of W registers writes eight bytes total. A spill immediately
       // past them survives, but a write to either half of the spill kills it.
       let written = match step.op {
@@ -286,18 +349,105 @@ pub fn follow(
          _ => None,
       };
       if let Some((base, offset, bytes)) = written {
-         spills.retain(|&(reg, slot)| reg != base || slot + 8 <= offset || offset + bytes <= slot);
+         now.spills
+            .retain(|&(reg, slot, _)| reg != base || slot + 8 <= offset || offset + bytes <= slot);
       }
-      copies &= !step.writes;
+      // A store through an index can land on any slot, or on none: what the
+      // slots hold is no longer known, but on some path it is still there.
+      if !any && let Some(base) = step.indexed_store {
+         now.spills.retain(|&(reg, ..)| reg != base);
+      }
+      now.held.retain(|&(reg, _)| step.writes & 1 << reg == 0);
       if calls(step) && !probes_stack(isa, steps, index) {
-         copies &= !isa.caller_saved();
+         now.held
+            .retain(|&(reg, _)| isa.caller_saved() & 1 << reg == 0);
       }
-      spills.retain(|&(base, _)| step.writes & 1 << base == 0);
-      spills.extend(spill);
-      if let Some(dst) = alias {
-         copies |= 1 << dst;
+      now.spills
+         .retain(|&(base, ..)| step.writes & 1 << base == 0);
+      now.spills.extend(spilled);
+      now.held.extend(aliases);
+      let Some(incoming) = incoming.as_deref_mut() else {
+         continue;
+      };
+      let away = jumps_away(step);
+      if let Op::Branch(target) | Op::Jump(target) = step.op {
+         learned |= incoming.targets.entry(target).or_default().merge(&now);
+      } else if away {
+         learned |= incoming.indirect.merge(&now);
+      }
+      // Nothing runs on past an ending, so what follows only has what is
+      // carried to it.
+      if away || matches!(step.op, Op::Jump(_) | Op::Ret) {
+         now = Facts::default();
+         now.merge(&incoming.indirect);
       }
    }
+   learned
+}
+
+/// The slots `step` saves what is `held` in, and the registers it copies or
+/// reloads it to, `derived` addresses included.
+fn carried(
+   step: &Step,
+   held: &[Held],
+   spills: &[Saved],
+   derived: bool,
+) -> (Vec<Saved>, Vec<Held>) {
+   let of = |from: Reg| {
+      held
+         .iter()
+         .filter(move |&&(reg, _)| reg == from)
+         .map(|&(_, at)| at)
+   };
+   let reload = |to: Reg, from: Reg, slot: isize| {
+      spills
+         .iter()
+         .filter(move |&&(base, offset, _)| (base, offset) == (from, slot))
+         .map(move |&(.., at)| (to, at))
+   };
+   let mut saved = Vec::new();
+   let mut aliases = Vec::new();
+   match step.op {
+      Op::Store {
+         value: Value::Reg(value),
+         base,
+         offset,
+         size: 8,
+      } => saved.extend(of(value).map(|at| (base, offset, at))),
+      Op::StorePair {
+         values: [first, second],
+         base,
+         offset,
+         size: 8,
+      } => {
+         saved.extend(of(first).map(|at| (base, offset, at)));
+         saved.extend(of(second).map(|at| (base, offset + 8, at)));
+      },
+      Op::Move { dst, src } => aliases.extend(of(src).map(|at| (dst, at))),
+      Op::Offset { reg, base, offset } if derived => {
+         aliases.extend(of(base).map(|at| (reg, at.wrapping_add(offset))));
+      },
+      Op::Load {
+         reg,
+         base,
+         offset,
+         size: 8,
+      } => aliases.extend(reload(reg, base, offset)),
+      Op::LoadPair {
+         regs: [first, second],
+         base,
+         offset,
+         size: 8,
+      } => {
+         aliases.extend(reload(first, base, offset));
+         aliases.extend(reload(second, base, offset + 8));
+      },
+      _ => {},
+   }
+   if derived && let Some((reg, by)) = step.writeback {
+      aliases.extend(of(reg).map(|at| (reg, at.wrapping_add(by))));
+   }
+   (saved, aliases)
 }
 
 /// Whether the call at `steps[index]` is Windows' `__chkstk`, which a frame
@@ -377,4 +527,50 @@ fn paired_word_store_only_kills_overlapping_spills() {
          assert_eq!(held, Some(survives));
       });
    }
+}
+
+#[cfg(desktop_locators)]
+#[test]
+fn a_store_through_an_index_may_replace_a_spill() {
+   use phoenix_hook::image::Format;
+
+   use crate::index::{
+      Index,
+      op,
+      test_image::{
+         BASE,
+         image,
+      },
+   };
+
+   const SYSV: Isa = Isa::X86_64 { win64: false };
+   // mov [rsp + 0x20], rdi; `store`; mov rax, [rsp + 0x20]; ret
+   let reloads = |store: &[u8]| {
+      let code = [
+         &[0x48, 0x89, 0x7C, 0x24, 0x20][..],
+         store,
+         &[0x48, 0x8B, 0x44, 0x24, 0x20, 0xC3],
+      ]
+      .concat();
+      let end = BASE + code.len();
+      let image = image(Format::Elf, code);
+      let ix = Index::new(&image, SYSV);
+      let steps = op::decode(&image, SYSV, BASE, end);
+      let (mut held, mut may_hold) = (None, None);
+      follow(ix.isa, &steps, 7, |step, holds| {
+         if step.op == Op::Ret {
+            held = Some(holds(0));
+         }
+      });
+      assert!(follow_any(ix.isa, &steps, 7, |step, holds| {
+         if step.op == Op::Ret {
+            may_hold = Some(holds(0) == [0]);
+         }
+      }));
+      (held, may_hold)
+   };
+   // mov [rsp + rax + 0x20], rdx
+   assert_eq!(reloads(&[0x48, 0x89, 0x54, 0x04, 0x20]), (Some(false), Some(true)));
+   // mov [rbx + rax + 0x20], rdx
+   assert_eq!(reloads(&[0x48, 0x89, 0x54, 0x03, 0x20]), (Some(true), Some(true)));
 }

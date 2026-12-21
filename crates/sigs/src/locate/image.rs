@@ -440,6 +440,7 @@ mod tests {
          op,
          writeback: None,
          writes,
+         indexed_store: None,
          native: Native::Thumb(0),
       }
    }

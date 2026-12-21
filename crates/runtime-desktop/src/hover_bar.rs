@@ -622,8 +622,10 @@ enum Job {
 /// The message's JSON as the row or menu last read it, else its ids, and its
 /// channel: the JSON's, else the channel whose message box was drawn last.
 fn message_of(message: u64) -> (String, u64) {
-   let json = crate::context_menu::menu_message(message)
-      .or_else(|| crate::rows::json(message).map(|json| json.to_string()));
+   // An old menu copy may predate an edit the row cache already has.
+   let json = crate::context_menu::chat_menu_message(message, true)
+      .or_else(|| crate::rows::json(message).map(|json| json.to_string()))
+      .or_else(|| crate::context_menu::chat_menu_message(message, false));
    let channel = json
       .as_deref()
       .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
