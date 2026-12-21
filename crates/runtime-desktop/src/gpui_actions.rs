@@ -188,22 +188,6 @@ fn untried(kept: &[u64], tried: &[u64]) -> Option<u64> {
       .copied()
 }
 
-#[cfg(test)]
-mod tests {
-   use super::untried;
-
-   #[test]
-   fn goes_from_the_newest_focus_to_the_first_then_back() {
-      let kept = [1, 2, 3, 4];
-      let mut tried = Vec::new();
-      while let Some(next) = untried(&kept, &tried) {
-         tried.push(next);
-      }
-      assert_eq!(tried, [4, 1, 3, 2]);
-      assert_eq!(untried(&[], &[]), None);
-   }
-}
-
 /// Runs one action in the main window's next overlay render.
 pub fn with_window(
    task: impl FnOnce(*mut c_void, *mut c_void) -> Result<(), DiscordError> + Send + 'static,
@@ -251,5 +235,21 @@ pub unsafe fn deliver(window: *mut c_void, app: *mut c_void) {
    let waiting = mem::take(&mut *pending());
    for Pending { task, done, .. } in waiting {
       let _ = done.send(task(window, app));
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::untried;
+
+   #[test]
+   fn goes_from_the_newest_focus_to_the_first_then_back() {
+      let kept = [1, 2, 3, 4];
+      let mut tried = Vec::new();
+      while let Some(next) = untried(&kept, &tried) {
+         tried.push(next);
+      }
+      assert_eq!(tried, [4, 1, 3, 2]);
+      assert_eq!(untried(&[], &[]), None);
    }
 }
