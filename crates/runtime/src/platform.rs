@@ -198,6 +198,8 @@ pub enum Tweak {
    /// Keeps the profile popout's role list drawn whole.
    ExpandProfileRoles,
    StayAfterForward,
+   /// Discord's own Delete on a message deletes it without asking.
+   NoDeleteConfirm,
    /// Stops F1 from opening Discord's help page.
    NoF1,
    /// Pressing a mention of a user Discord has not loaded fetches their profile.
@@ -417,6 +419,7 @@ impl FromStr for Tweak {
          "folder-column" => Self::FolderColumn,
          "expand-profile-roles" => Self::ExpandProfileRoles,
          "stay-after-forward" => Self::StayAfterForward,
+         "no-delete-confirm" => Self::NoDeleteConfirm,
          "no-f1" => Self::NoF1,
          "open-unloaded-users" => Self::OpenUnloadedUsers,
          "super-reactions" => Self::SuperReactions,

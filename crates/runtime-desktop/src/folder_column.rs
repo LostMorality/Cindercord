@@ -262,7 +262,8 @@ fn hook_area(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    };
    match site {
       FolderArea::Wrapper(site) => {
-         // SAFETY: during startup, the wrapper receives the five arguments of `area`.
+         // SAFETY: during startup, the wrapper receives the five arguments of
+         // `area`.
          if let Some(original) =
             unsafe { hook_drawer::<AreaFn>(image, site, area as *const () as usize, "folder area") }
          {
@@ -270,8 +271,9 @@ fn hook_area(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          }
       },
       FolderArea::Closure(site) => {
-         // SAFETY: during startup, the closure takes a Div and the three references
-         // the locator checked. The hook handles the return slot on both ISAs.
+         // SAFETY: during startup, the closure takes a Div and the three
+         // references the locator checked. The hook handles the return slot on
+         // both ISAs.
          if let Some(original) = unsafe {
             hook_drawer::<ClosureFn>(image, site, closure as *const () as usize, "folder area")
          } {
@@ -282,34 +284,27 @@ fn hook_area(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 }
 
 unsafe extern "C" fn closure(out: *mut u8, div: usize, args: *const Captures) -> *mut u8 {
-   if crate::rail_row::drawing() {
-      // SAFETY: the original reads its three live references during this call,
-      // and the `Div` it returned is turned before anyone else has it.
-      return unsafe {
-         let at_rest = Captures {
-            sliding: &0,
-            ..args.read()
-         };
-         let returned = CLOSURE.wait()(out, div, &raw const at_rest);
-         if !returned.is_null() {
-            crate::rail_row::turn_area(returned);
-         }
-         returned
-      };
-   }
-   let collapsed = Captures {
-      sliding:  &1,
+   let row = crate::rail_row::drawing();
+   // The settled path only checks the flag. The hidden column path also
+   // reads the height and progress, both zero.
+   let override_args = Captures {
+      sliding:  if row { &0 } else { &1 },
       height:   &0.0,
       progress: &0.0,
    };
-   let args = if collapse_area() {
-      &raw const collapsed
+   let args = if row || collapse_area() {
+      &raw const override_args
    } else {
       args
    };
-   // SAFETY: forwards the original arguments or three live references read during
-   // this call.
-   unsafe { CLOSURE.wait()(out, div, args) }
+   // SAFETY: forwards the original arguments or three live references read
+   // during this call.
+   let returned = unsafe { CLOSURE.wait()(out, div, args) };
+   if row && !returned.is_null() {
+      // SAFETY: the closure just returned the live server area to its drawer.
+      unsafe { crate::rail_row::turn_area(returned) };
+   }
+   returned
 }
 
 fn collapse_area() -> bool {
@@ -449,7 +444,7 @@ pub fn ready() -> bool {
 /// The row also turns open folders and moves the panel and channel list.
 pub fn ready_for_row() -> bool {
    ready()
-      && AREA.get().is_some()
+      && (AREA.get().is_some() || CLOSURE.get().is_some())
       && PANEL_BOXED.load(Ordering::Acquire)
       && SPANS.load(Ordering::Acquire)
 }

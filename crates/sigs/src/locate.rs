@@ -92,7 +92,6 @@ pub mod message_toolbar;
 #[cfg(desktop_locators)]
 pub mod modal;
 pub mod menu;
-#[cfg(desktop_locators)]
 pub mod pending;
 #[cfg(x86_desktop)]
 pub mod picture_draw;
@@ -1203,6 +1202,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "delete command",
+      families: DESKTOP,
+      run:      |ix| chat::delete_command(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "pane commands",
       families: DESKTOP,
       run:      |ix| chat::pane_commands(ix).map(|found| format!("{found:x?}")),
@@ -1296,6 +1301,18 @@ pub const LOCATORS: &[Locator] = &[
          }
          mobile::viewer_star(ix)
             .map(|patches| patches.map(|patch| format!("{:#x}", patch.site)).join(", "))
+      },
+   },
+   Locator {
+      name:     "own message delete",
+      families: MOBILE,
+      run:      |ix| {
+         match (ix.isa, ix.image.format) {
+            (crate::index::Isa::Aarch64, phoenix_hook::image::Format::Elf) => {
+               pending::pending_delete(ix, Family::Mobile).map(|found| found.to_string())
+            },
+            _ => Ok("arm64 Android only".to_owned()),
+         }
       },
    },
    Locator {
@@ -2015,15 +2032,7 @@ pub const LOCATORS: &[Locator] = &[
    Locator {
       name:     "pending delete",
       families: DESKTOP,
-      run:      |ix| {
-         pending::pending_delete(ix)
-            .map(|found| {
-               let copy = found
-                  .replay_remove
-                  .map_or_else(String::new, |copy| format!(" (replay copy {copy:#x})"));
-               format!("record {:#x}, remove {:#x}{copy}", found.record, found.remove)
-            })
-      },
+      run:      |ix| pending::pending_delete(ix, Family::Desktop).map(|found| found.to_string()),
    },
    #[cfg(desktop_locators)]
    Locator {

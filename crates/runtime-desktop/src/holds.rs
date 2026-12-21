@@ -78,6 +78,7 @@ pub enum Hold {
    HorizontalServers(RowLook),
    ExpandRoles,
    StayAfterForward,
+   NoDeleteConfirm,
    OpenUnloadedUsers,
    SuperReactions,
    QuickReactions(u8),
@@ -137,6 +138,7 @@ impl Hold {
          Self::HorizontalServers(_) => "horizontal server list",
          Self::ExpandRoles => "profile roles",
          Self::StayAfterForward => "forwarding",
+         Self::NoDeleteConfirm => "delete confirmation",
          Self::OpenUnloadedUsers => "user links",
          Self::SuperReactions => "super reactions",
          Self::QuickReactions(_) => "quick reactions",
@@ -228,6 +230,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::HorizontalServers(_) => crate::rail_row::ready(),
       Hold::ExpandRoles => roles::acquire(),
       Hold::StayAfterForward => forward::acquire(),
+      Hold::NoDeleteConfirm => crate::delete_confirm::ready(),
       Hold::OpenUnloadedUsers => user_link::acquire(),
       #[cfg(all(target_os = "linux", x86_desktop))]
       Hold::WheelLineHeight => wheel::acquire(),
@@ -363,6 +366,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::FolderColumn
          | Hold::HorizontalServers(_)
          | Hold::NoMessageFade
+         | Hold::NoDeleteConfirm
          | Hold::NativeTitlebar
          | Hold::CtrlEnterSend
          | Hold::GifPaste
@@ -447,6 +451,7 @@ fn apply(held: &[Held]) {
    crate::blocked_users::enable(held.iter().any(|entry| entry.hold == Hold::BlockedUserTools));
    #[cfg(target_os = "linux")]
    crate::titlebar::enable(held.iter().any(|entry| entry.hold == Hold::NativeTitlebar));
+   crate::delete_confirm::skip(held.iter().any(|entry| entry.hold == Hold::NoDeleteConfirm));
    #[cfg(x86_desktop)]
    crate::message_fade::enable(held.iter().any(|entry| entry.hold == Hold::NoMessageFade));
    #[cfg(any(x86_desktop, target_os = "macos"))]

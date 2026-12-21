@@ -30,6 +30,7 @@ mod cred_watch;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod ctrl_enter;
 mod custom_sounds;
+mod delete_confirm;
 mod discord;
 mod discord_pins;
 #[cfg(any(windows, target_os = "linux"))] mod discord_prompt;
@@ -115,7 +116,6 @@ mod observers;
 mod onboarding;
 mod os;
 mod patch_hold;
-mod pending_delete;
 mod popout;
 #[cfg(x86_desktop)]
 mod profiles;
@@ -307,7 +307,13 @@ use phoenix_runtime::{
       StoreError,
    },
 };
-use phoenix_sigs::registry::GatewayRegistry;
+use phoenix_sigs::{
+   locate::{
+      Family,
+      pending,
+   },
+   registry::GatewayRegistry,
+};
 use rquickjs::{
    Ctx,
    Object,
@@ -716,6 +722,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("alt_krisp", || alt_krisp::install(&image, &ix));
    tweak_patches::install(&ix);
    feature("hover_bar", || hover_bar::install(&ix));
+   feature("delete_confirm", || delete_confirm::install(&image, &ix));
    feature("user_link", || user_link::install(&ix));
    feature("reactions", || reactions::install(&ix));
    feature("super_reactions", || super_reactions::install(&image, &ix));
@@ -802,7 +809,24 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       feature("optimistic_delete", || {
          accessories::install_optimistic_delete(&image, &ix);
       });
-      feature("pending_delete", || pending_delete::install(&image, &ix));
+      feature("pending_delete", || {
+         match located::get("pending::pending_delete", || {
+            pending::pending_delete(&ix, Family::Desktop)
+         }) {
+            Ok(found) => {
+               // SAFETY: `found` is of this client, whose threads have not
+               // started, and `hook` returns the trampoline.
+               unsafe {
+                  phoenix_runtime::pending_delete::install(found, |target, detour| {
+                     hook::<usize>(&image, target, detour, "pending delete hook failed")
+                  });
+               }
+            },
+            Err(err) => {
+               log::warn!("pending delete: {err}, your own deleted messages leave the screen");
+            },
+         }
+      });
    }
    feature("message", || message::install(&ix));
    health::log_summary();
@@ -1528,6 +1552,7 @@ impl Platform for Desktop {
          Tweak::HorizontalServers(look) => Hold::HorizontalServers(look),
          Tweak::ExpandProfileRoles => Hold::ExpandRoles,
          Tweak::StayAfterForward => Hold::StayAfterForward,
+         Tweak::NoDeleteConfirm => Hold::NoDeleteConfirm,
          Tweak::OpenUnloadedUsers => Hold::OpenUnloadedUsers,
          Tweak::SuperReactions => Hold::SuperReactions,
          Tweak::SpotifyKeepPlayingInVoice => Hold::Spotify(spotify::Tweak::NoAutoPause),

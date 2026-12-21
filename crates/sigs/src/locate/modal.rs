@@ -1026,15 +1026,15 @@ fn boxed_listener(
 /// `modal-layer-scrim` calls.
 pub fn animation_frame(ix: &Index<'_>) -> Found<usize> {
    const DEPTH: usize = 4;
-   const VISITS: usize = 96;
+   const VISITS: usize = 256;
    let scrim = one("modal-layer-scrim", &ix.text(b"modal-layer-scrim"))?;
    let roots = ix
       .loads_of(scrim..scrim + 1)
       .into_iter()
       .filter_map(|(site, _)| Some((ix.function(site)?.steps(), site)))
       .flat_map(|(steps, site)| {
-         // The scrim's animation is one of the first two calls. Inlining
-         // the element ID hash can put dozens of instructions between them.
+         // Older arm64 builds call helpers for the element ID hash, newer
+         // ones inline it. Count calls to cover both layouts.
          steps
             .into_iter()
             .skip_while(move |step| step.at != site)
@@ -1046,7 +1046,7 @@ pub fn animation_frame(ix: &Index<'_>) -> Found<usize> {
                   _ => None,
                }
             })
-            .take(2)
+            .take(5)
       })
       .filter(|&callee| ix.func(callee).is_ok())
       .collect::<BTreeSet<usize>>();

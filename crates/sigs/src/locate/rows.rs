@@ -1477,7 +1477,7 @@ pub(super) const fn load(step: &Step) -> Option<(Reg, Reg, isize)> {
 }
 
 /// `(value, base, offset)` of an 8-byte register store.
-const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
+pub(super) const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
    match step.op {
       Op::Store {
          value: Value::Reg(value),

@@ -64,6 +64,7 @@ use phoenix_sigs::{
       },
       chat::{
          self,
+         DeleteCommand,
          PaneCommands,
       },
       commands::{
@@ -440,6 +441,8 @@ pub static BUILTIN_SECTIONS: Locator<BuiltinSections> =
 pub static GUILD_AFK: Locator<GuildAfk> =
    Locator::new("call_idle::guild_afk", |ix| call_idle::guild_afk(ix));
 pub static VIEWS: Locator<Views> = Locator::new("views::views", |ix| views::views(ix));
+pub static DELETE_COMMAND: Locator<DeleteCommand> =
+   Locator::new("chat::delete_command", |ix| chat::delete_command(ix));
 pub static PANE_COMMANDS: Locator<PaneCommands> =
    Locator::new("chat::pane_commands", |ix| chat::pane_commands(ix));
 pub static AVATAR_VIEWER: Locator<AvatarViewer> =
@@ -639,6 +642,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &BUILTIN_SECTIONS,
       &GUILD_AFK,
       &VIEWS,
+      &DELETE_COMMAND,
       &PANE_COMMANDS,
       &SCENE_DRAW,
       #[cfg(all(windows, x86_desktop))]

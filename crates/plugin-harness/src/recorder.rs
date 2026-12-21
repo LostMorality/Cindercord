@@ -612,10 +612,13 @@ impl Platform for Recorder {
       } else {
          None
       };
-      if database.ends_with(format!("{ACCOUNT}/cache.sqlite")) {
-         self.with(|state| state.discord.save(database))?;
-      }
-      let result = phoenix_runtime::store::sqlite(database, sql, args);
+      // A concurrent plugin query must not rebuild the fixture under this read.
+      let result = self.with(|state| {
+         if database.ends_with(format!("{ACCOUNT}/cache.sqlite")) {
+            state.discord.save(database)?;
+         }
+         phoenix_runtime::store::sqlite(database, sql, args)
+      });
       if let Some(deliver) = after {
          deliver();
       }

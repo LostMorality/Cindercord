@@ -2451,6 +2451,11 @@ impl Guest {
       match hold {
          settings::Hold::Tweak(name) => {
             let tweak = name.parse::<Tweak>().map_err(|()| ui::UiError::NotFoundInThisBuild)?;
+            if tweak == Tweak::NoDeleteConfirm
+               && !self.plugin.permissions.allows(Permission::DiscordWrite)
+            {
+               return Err(ui::UiError::Refused);
+            }
             platform.take(&self.plugin.name, tweak)
          },
          settings::Hold::Hide(id) => platform.hide(&self.plugin.name, id),

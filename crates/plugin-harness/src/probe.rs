@@ -39,9 +39,9 @@ use crate::cache::Table;
 pub enum Error {
    #[error("{path}: {source}")]
    Io { path: String, source: io::Error },
-   #[error("{path}: the debug shell answered {status}")]
+   #[error("{path}: the server answered {status}")]
    Status { path: String, status: String },
-   #[error("{path}: the debug shell's answer is not the JSON expected")]
+   #[error("{path}: unexpected response")]
    Shape { path: String },
    #[error(
       "buttons are pressed only on the harness's account, and this one is in {servers} real \
@@ -132,17 +132,37 @@ const WAIT: Duration = Duration::from_secs(40);
 
 /// One request to the debug shell at `shell`, and the body of its answer.
 pub fn ask(shell: &str, token: &str, method: &str, path: &str, body: &[u8]) -> Result<String, Error> {
+   request(shell, Auth::Shell(token), method, path, body)
+}
+
+#[derive(Clone, Copy)]
+pub enum Auth<'a> {
+   Shell(&'a str),
+   Microcord(&'a str),
+}
+
+pub fn request(
+   address: &str,
+   auth: Auth<'_>,
+   method: &str,
+   path: &str,
+   body: &[u8],
+) -> Result<String, Error> {
    let failed = |source| {
       Error::Io {
          path: path.to_owned(),
          source,
       }
    };
-   let mut stream = TcpStream::connect(shell).map_err(failed)?;
+   let (header, token) = match auth {
+      Auth::Shell(token) => ("X-Sunbird-Token", token),
+      Auth::Microcord(token) => ("Content-Type: application/json\r\nAuthorization", token),
+   };
+   let mut stream = TcpStream::connect(address).map_err(failed)?;
    stream.set_read_timeout(Some(WAIT)).map_err(failed)?;
    write!(
       stream,
-      "{method} {path} HTTP/1.1\r\nHost: {shell}\r\nX-Sunbird-Token: {token}\r\nContent-Length: \
+      "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{header}: {token}\r\nContent-Length: \
        {}\r\nConnection: close\r\n\r\n",
       body.len()
    )
@@ -154,7 +174,7 @@ pub fn ask(shell: &str, token: &str, method: &str, path: &str, body: &[u8]) -> R
    let answer = String::from_utf8_lossy(&answer);
    let (head, body) = answer.split_once("\r\n\r\n").unwrap_or((&answer, ""));
    let status = head.lines().next().unwrap_or_default();
-   if status.split(' ').nth(1) != Some("200") {
+   if !matches!(status.split(' ').nth(1), Some("200" | "201" | "204")) {
       return Err(Error::Status {
          path:   path.to_owned(),
          status: status.to_owned(),
@@ -594,6 +614,19 @@ pub fn placed(shell: &str, token: &str, log: &str, row: bool) -> Result<Report, 
 /// 1 << 50.
 const MADE: u32 = 52;
 
+/// Check before enabling plugins or changing any settings on a live client.
+pub fn check_test_guilds(shell: &str, token: &str) -> Result<(), Error> {
+   let real = count(
+      shell,
+      token,
+      &format!("SELECT k FROM guilds WHERE CAST(k AS INTEGER) >> {MADE} != 0"),
+   )?;
+   if real > 0 {
+      return Err(Error::Real { servers: real });
+   }
+   Ok(())
+}
+
 /// Presses every button of every plugin that is on, and fails where a plugin
 /// then holds an error or a hook no longer stands.
 ///
@@ -606,14 +639,7 @@ pub fn buttons(shell: &str, token: &str) -> Result<Report, Error> {
          path: path.to_owned(),
       }
    };
-   let real = count(
-      shell,
-      token,
-      &format!("SELECT k FROM guilds WHERE CAST(k AS INTEGER) >> {MADE} != 0"),
-   )?;
-   if real > 0 {
-      return Err(Error::Real { servers: real });
-   }
+   check_test_guilds(shell, token)?;
 
    let plugins = ask(shell, token, "GET", "/plugins", &[])?;
    let plugins = serde_json::from_str::<Vec<Plugin>>(&plugins).map_err(|_| shape("/plugins"))?;

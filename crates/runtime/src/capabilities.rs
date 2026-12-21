@@ -76,6 +76,7 @@ pub enum MobileTweak {
    StreamCodecs(Preferences),
    NoHaptics,
    OpenUnloadedUsers,
+   NoDeleteConfirm,
    FavoriteMedia,
 }
 
@@ -87,6 +88,7 @@ impl TryFrom<Tweak> for MobileTweak {
          Tweak::StreamCodecs(options) => Ok(Self::StreamCodecs(options)),
          Tweak::NoHaptics => Ok(Self::NoHaptics),
          Tweak::OpenUnloadedUsers => Ok(Self::OpenUnloadedUsers),
+         Tweak::NoDeleteConfirm => Ok(Self::NoDeleteConfirm),
          Tweak::FavoriteMedia => Ok(Self::FavoriteMedia),
          Tweak::HideFriendRequestCount
          | Tweak::HideMessageRequestCount

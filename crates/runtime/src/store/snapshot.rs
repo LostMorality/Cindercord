@@ -318,9 +318,12 @@ struct Handle {
 }
 
 thread_local! {
-   #[allow(
-      clippy::missing_const_for_thread_local,
-      reason = "fires on Android only, where the initializer is already const"
+   #[cfg_attr(
+      target_os = "android",
+      allow(
+         clippy::missing_const_for_thread_local,
+         reason = "Android Clippy flags this already-const initializer"
+      )
    )]
    static OPENING: Cell<Option<Arc<View>>> = const { Cell::new(None) };
 }
