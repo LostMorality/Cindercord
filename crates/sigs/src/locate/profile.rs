@@ -116,7 +116,7 @@ fn render_of<'a>(body: &Func<'a>) -> Found<Func<'a>> {
                      || caller.size() <= MAX_THEMED && caller.calls().contains(&render.start)
                })
          })
-         .cloned()
+         .copied()
          .ok_or(err)
    })
 }
@@ -642,9 +642,10 @@ pub fn probe_banner(ix: &Index<'_>) -> Found<String> {
 }
 
 /// The body's one call of the one function loading `"profile-banner"`, and
-/// the byte of `self` the body tests most, which the full profile's layout
-/// is picked on (`cmp byte [self+variant], 1`, or a load compared against 1
-/// since 101966).
+/// the byte of `self` picking the layout.
+///
+/// That byte is the one the body tests most (`cmp byte [self+variant], 1`,
+/// or a load compared against 1 since 101966).
 pub fn banner(ix: &Index<'_>) -> Found<ProfileBanner> {
    let body = profile_body(ix)?;
    let builders = ix
