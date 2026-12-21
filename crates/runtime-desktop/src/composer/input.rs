@@ -66,6 +66,16 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 /// [`DRAWN`] keeps the channel from before.
 static BY_WINDOW: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
 
+/// Reads of a message box's text, answered before the edits of the same draw.
+static READS: Mutex<Vec<Read>> = Mutex::new(Vec::new());
+static NEXT_READ: AtomicU64 = AtomicU64::new(0);
+
+struct Read {
+   id:      u64,
+   channel: u64,
+   done:    mpsc::Sender<String>,
+}
+
 struct Edit {
    channel: u64,
    change:  Arc<Change>,
@@ -160,7 +170,9 @@ unsafe extern "C" fn field_detour(
    out
 }
 
-pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
+/// The open channel, for a caller that waits on its message box's next draw,
+/// which GPUI's own thread can't.
+fn waited_channel(desktop: &Desktop) -> Result<u64, UiRefusal> {
    INPUT.get().ok_or(UiRefusal::NotFoundInThisBuild)?;
    if UI_THREAD
       .get()
@@ -168,11 +180,35 @@ pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
    {
       return Err(UiRefusal::Failed);
    }
-   let channel = desktop
+   desktop
       .here()
       .channel
       .and_then(|id| id.parse().ok())
-      .ok_or(UiRefusal::Failed)?;
+      .ok_or(UiRefusal::Failed)
+}
+
+/// What the open channel's message box holds.
+pub fn text(desktop: &Desktop) -> Option<String> {
+   let channel = waited_channel(desktop).ok()?;
+   let id = NEXT_READ.fetch_add(1, Ordering::Relaxed);
+   let (done, reply) = mpsc::channel();
+   READS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .push(Read { id, channel, done });
+   super::buttons::invalidate_composers();
+   let text = reply.recv_timeout(Duration::from_secs(1)).ok();
+   if text.is_none() {
+      READS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .retain(|read| read.id != id);
+   }
+   text
+}
+
+pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
+   let channel = waited_channel(desktop)?;
    request(
       channel,
       Change::Insert(text.to_owned()),
@@ -412,11 +448,26 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       unsafe { pane.add(input.editor).cast::<u64>().read_unaligned() },
       LIST_DRAWN.get(),
    );
+   let cx = ptr::with_exposed_provenance::<*mut c_void>(cx);
+   let reads: Vec<_> = READS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .extract_if(.., |read| read.channel == channel as u64)
+      .collect();
+   if !reads.is_empty() {
+      // SAFETY: the pane owns this editor entity, unleased now that its
+      // render has returned, and the Context still borrows the App.
+      let text = unsafe { crate::modal::editor_text(cx.read(), pane.add(input.editor)) };
+      if let Some(text) = text {
+         for read in reads {
+            let _ = read.done.send(text.clone());
+         }
+      }
+   }
    let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
    if !pending.iter().any(|edit| edit.channel == channel as u64) {
       return;
    }
-   let cx = ptr::with_exposed_provenance::<*mut c_void>(cx);
    let edits: Vec<_> = pending
       .extract_if(.., |edit| edit.channel == channel as u64)
       .collect();

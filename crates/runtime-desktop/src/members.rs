@@ -585,6 +585,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       Ok(_) => log::warn!("desktop members: the member row hooks no name calls, skipping"),
       Err(err) => log::warn!("desktop members: {err}, skipping"),
    }
+   install_dm_row(image, dm);
+}
+
+fn install_dm_row(image: &Image<'static>, dm: Result<DmRow, String>) {
    match dm {
       Ok(DmRow {
          site,

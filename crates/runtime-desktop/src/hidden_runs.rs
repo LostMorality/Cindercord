@@ -136,18 +136,18 @@ pub fn enable(on: bool) {
 
 unsafe extern "C" fn row_detour<const SLOT: usize>(
    out: usize,
-   a: usize,
-   b: usize,
-   c: usize,
-   d: usize,
-   e: usize,
+   a1: usize,
+   a2: usize,
+   a3: usize,
+   a4: usize,
+   a5: usize,
 ) -> usize {
    let Some(&orig) = ROWS[SLOT].get() else {
       return 0;
    };
    let outer = BUILDING.replace(true);
    // SAFETY: the builder, with its own arguments.
-   let ret = unsafe { orig(out, a, b, c, d, e) };
+   let ret = unsafe { orig(out, a1, a2, a3, a4, a5) };
    BUILDING.set(outer);
    ret
 }

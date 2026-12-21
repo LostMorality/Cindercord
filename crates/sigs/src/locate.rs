@@ -849,23 +849,26 @@ pub const LOCATORS: &[Locator] = &[
       name:     "native text fields",
       families: DESKTOP,
       run:      |ix| {
-         fields::text_fields(ix).map(|found| {
-            format!(
-               "single={:#x}, multi={:#x}, ti={:#x}, ta={:#x}, get={:#x}, set={:#x}{} {:x?}",
-               found.cx_new_single,
-               found.cx_new_multiline,
-               found.text_input_new,
-               found.text_area_new,
-               found.text_get,
-               found.set_value,
-               match found.set_value_arg {
-                  fields::ValueArg::Borrowed => "",
-                  fields::ValueArg::Windowless => " (no window)",
-                  fields::ValueArg::Promoted => " (data, len)",
-               },
-               found.layout,
-            )
-         })
+         let found = fields::text_fields(ix)?;
+         found
+            .layout
+            .editor_id
+            .ok_or("composer editor id not found")?;
+         Ok(format!(
+            "single={:#x}, multi={:#x}, ti={:#x}, ta={:#x}, get={:#x}, set={:#x}{} {:x?}",
+            found.cx_new_single,
+            found.cx_new_multiline,
+            found.text_input_new,
+            found.text_area_new,
+            found.text_get,
+            found.set_value,
+            match found.set_value_arg {
+               fields::ValueArg::Borrowed => "",
+               fields::ValueArg::Windowless => " (no window)",
+               fields::ValueArg::Promoted => " (data, len)",
+            },
+            found.layout,
+         ))
       },
    },
    #[cfg(desktop_locators)]

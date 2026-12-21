@@ -115,6 +115,7 @@ members  = [
   "platform-indicators",
   "platform-spoofer",
   "plugin-presets",
+  "preview-message",
   "profile-images",
   "profile-sets",
   "quest-runner",
