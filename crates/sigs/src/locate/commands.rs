@@ -319,6 +319,9 @@ pub struct BuiltinCode {
    /// Option<Matched>`, `Matched` being the command, the section's `String`,
    /// a flag byte, then the `&str` after the name.
    pub matcher:      Callee,
+   /// Whether the matcher takes a pointer and a `bool` for its eligibility
+   /// check between `len` and `intl`, as from 2.0.101966.
+   pub matcher_wide: bool,
    /// `by_id(out, state, channel, id, len, intl, intl_vtable) ->
    /// Option<Command>` for a `-{kind}` id.
    pub by_id:        Callee,
@@ -362,16 +365,21 @@ pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> 
    for (func, most, what) in [
       (collect.start, 2, "collect"),
       (make.start, 5, "convert"),
-      (matcher.func, 7, "matcher"),
       (by_id.start, 7, "lookup by id"),
    ] {
       at_most(ix, func, most, what)?;
    }
+   let matcher_wide = match reached_arity(ix, &ix.func(matcher.func)?) {
+      Some(9) => true,
+      Some(8 | 10..) => return Err("the built-in command matcher's arguments changed".into()),
+      _ => false,
+   };
    Ok(BuiltinCode {
       collect: Callee::of(ix, &collect),
       convert: Callee::of(ix, &convert),
       make: Callee::of(ix, &make),
       matcher,
+      matcher_wide,
       by_id: Callee::of(ix, &by_id),
       command_size,
       id_at,

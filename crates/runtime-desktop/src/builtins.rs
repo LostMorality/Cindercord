@@ -79,6 +79,17 @@ const WORD: usize = size_of::<usize>();
 type CollectFn = unsafe extern "C" fn(*mut u8, *mut usize) -> *mut u8;
 type ConvertFn = unsafe extern "C" fn(*mut u8, Word, *const u8, Word, Word) -> *mut u8;
 type LookupFn = unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, Word) -> *mut u8;
+type WideLookupFn = unsafe extern "C" fn(
+   *mut u8,
+   Word,
+   Word,
+   *const u8,
+   usize,
+   Word,
+   Word,
+   Word,
+   Word,
+) -> *mut u8;
 type SubmitFn = unsafe extern "C" fn(*mut u8, Word, u64, *const u8, usize, Word) -> *mut u8;
 type ExecuteFn =
    unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, *mut u8) -> *mut u8;
@@ -148,6 +159,7 @@ static IDS_FIT: AtomicU8 = AtomicU8::new(UNSURE);
 
 static COLLECT: OnceLock<CollectFn> = OnceLock::new();
 static MATCHER: OnceLock<LookupFn> = OnceLock::new();
+static WIDE_MATCHER: OnceLock<WideLookupFn> = OnceLock::new();
 static BY_ID: OnceLock<LookupFn> = OnceLock::new();
 static SUBMIT: OnceLock<SubmitFn> = OnceLock::new();
 static EXECUTE: OnceLock<ExecuteFn> = OnceLock::new();
@@ -529,7 +541,11 @@ unsafe fn hook_runs(
    let hooked = unsafe {
       [
          hook!(image, code.collect => collect, &COLLECT),
-         hook!(image, code.matcher => matcher, &MATCHER),
+         if code.matcher_wide {
+            hook!(image, code.matcher => wide_matcher, &WIDE_MATCHER)
+         } else {
+            hook!(image, code.matcher => matcher, &MATCHER)
+         },
          hook!(image, code.by_id => by_id, &BY_ID),
          hook!(image, submit => submit_detour, &SUBMIT),
          hook!(image, run.execute => execute, &EXECUTE),
@@ -1379,8 +1395,6 @@ unsafe fn text_at<'a>(text: *const u8, len: usize) -> Option<&'a str> {
    std::str::from_utf8(unsafe { std::slice::from_raw_parts(text, len) }).ok()
 }
 
-/// Matches the composer's text to a plugin command, so it shows its options,
-/// and asks for fresh suggestions as an option is typed.
 unsafe extern "C" fn matcher(
    out: *mut u8,
    state: Word,
@@ -1390,7 +1404,51 @@ unsafe extern "C" fn matcher(
    intl: Word,
    intl_vtable: Word,
 ) -> *mut u8 {
-   let orig = orig(&MATCHER);
+   // SAFETY: the matcher's own arguments, forwarded whole when it is not ours.
+   unsafe {
+      if matched(out, state, text, len, intl, intl_vtable) {
+         return out;
+      }
+      orig(&MATCHER)(out, state, channel, text, len, intl, intl_vtable)
+   }
+}
+
+/// [`matcher`] with what the eligibility check takes in between.
+unsafe extern "C" fn wide_matcher(
+   out: *mut u8,
+   state: Word,
+   channel: Word,
+   text: *const u8,
+   len: usize,
+   eligible: Word,
+   flag: Word,
+   intl: Word,
+   intl_vtable: Word,
+) -> *mut u8 {
+   // SAFETY: as in `matcher`.
+   unsafe {
+      if matched(out, state, text, len, intl, intl_vtable) {
+         return out;
+      }
+      orig(&WIDE_MATCHER)(out, state, channel, text, len, eligible, flag, intl, intl_vtable)
+   }
+}
+
+/// Matches the composer's text to a plugin command, so it shows its options,
+/// and asks for fresh suggestions as an option is typed. False leaves `out`
+/// untouched.
+///
+/// # Safety
+///
+/// The arguments are the matcher's.
+unsafe fn matched(
+   out: *mut u8,
+   state: Word,
+   text: *const u8,
+   len: usize,
+   intl: Word,
+   intl_vtable: Word,
+) -> bool {
    // SAFETY: the composer's text, `len` bytes.
    let typed = unsafe { text_at(text, len) };
    let found = std::panic::catch_unwind(|| {
@@ -1412,8 +1470,7 @@ unsafe extern "C" fn matcher(
       Some((located, entry, command, rest, section))
    });
    let Ok(Some((located, entry, command, rest, section))) = found else {
-      // SAFETY: forwards the matcher's arguments.
-      return unsafe { orig(out, state, channel, text, len, intl, intl_vtable) };
+      return false;
    };
    let tail = located.code.command_size;
    // SAFETY: `out` holds a whole match: the command, the section's `String`
@@ -1427,7 +1484,7 @@ unsafe extern "C" fn matcher(
       write_word(out, tail + 4 * WORD, rest.as_ptr() as usize);
       write_word(out, tail + 5 * WORD, rest.len());
    }
-   out
+   true
 }
 
 /// What is typed for option `name`: Discord writes `name:value` pills, so the
@@ -2503,6 +2560,7 @@ mod tests {
          convert:      callee,
          make:         callee,
          matcher:      callee,
+         matcher_wide: false,
          by_id:        callee,
          command_size: 0x238,
          id_at:        0x190,
