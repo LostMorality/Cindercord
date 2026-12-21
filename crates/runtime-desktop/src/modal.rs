@@ -3628,7 +3628,7 @@ fn install_transitions(ix: &LazyIndex<'_>) {
 // ---------------------------------------------------------------------------
 
 /// Lazily initializes a single-line or multi-line `Entity<FieldState>` on the
-/// GPUI main thread and writes its static placeholder.
+/// GPUI main thread and writes its static placeholder, on reuse as well.
 unsafe fn ensure_field_entity(
    app: *mut c_void,
    window: *mut c_void,
@@ -3641,6 +3641,11 @@ unsafe fn ensure_field_entity(
       .unwrap_or_else(PoisonError::into_inner);
    let slot = guard.slot(which);
    if let Some(ent) = *slot {
+      drop(guard);
+      // A reused field keeps the hint it was made with, and the same slot can
+      // be asked for with another one.
+      // SAFETY: as this function's; `ent` came from this `app`.
+      unsafe { write_placeholder(app, &ent, placeholder) };
       return Some(ent);
    }
    // SAFETY: as this function's.
@@ -7142,6 +7147,16 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       interactive,
       instance_id,
    } = active_modal().render_frame(Instant::now())?;
+   // The frame took the field's starting text; a frame that bails before
+   // drawing the field gives it back for the next one.
+   let mut keep_init = KeepInit(
+      match &modal_snapshot {
+         Snapshot::CodeEditor(ed) => ed.pending_init.clone(),
+         Snapshot::InstallUrl(inst) => inst.pending_init.clone(),
+         _ => None,
+      }
+      .map(|init| (instance_id, init)),
+   );
    if animating {
       schedule_next_frame(window, app);
    }
@@ -7556,7 +7571,34 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    if let Some(menu) = unsafe { crate::popout::build_menu(window, app) } {
       scrim = gpui::push_div(scrim, menu);
    }
+   keep_init.0 = None;
    Some(scrim)
+}
+
+/// A field's starting text that goes back to its modal when dropped, unless
+/// the frame that took it drew it.
+struct KeepInit(Option<(u64, String)>);
+
+impl Drop for KeepInit {
+   fn drop(&mut self) {
+      let Some((instance_id, text)) = self.0.take() else {
+         return;
+      };
+      let mut state = active_modal();
+      // A modal that replaced this one keeps its own text.
+      if state.instance_id == instance_id {
+         match state.active.as_mut() {
+            Some(ActiveModal::CodeEditor(editor)) => {
+               editor.pending_init.get_or_insert(text);
+            },
+            Some(ActiveModal::InstallUrl(install)) => {
+               install.pending_init.get_or_insert(text);
+            },
+            _ => {},
+         }
+      }
+      drop(state);
+   }
 }
 
 #[cfg(test)]
