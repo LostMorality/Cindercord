@@ -947,6 +947,11 @@ pub fn mana_name(icon: &str) -> Option<&'static str> {
    ICON_NAMES.get()?.get(usize::from(id)).map(String::as_str)
 }
 
+/// The Mana icon `id` names, as [`map_icon`] numbers them.
+pub fn icon_name(id: u16) -> Option<&'static str> {
+   ICON_NAMES.get()?.get(usize::from(id)).map(String::as_str)
+}
+
 /// A plugin's icon as a Mana icon id: `res://ic_mana_angle_brackets` is
 /// `AngleBrackets`. Without an icon, the puzzle piece mobile shows too.
 pub fn map_icon(icon: Option<&str>) -> Option<u16> {

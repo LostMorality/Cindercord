@@ -8,6 +8,11 @@
 //! a click handler of ours, and adds it after. The toolbar has no member list
 //! button where Discord shows no member list, and plugin buttons follow it
 //! there.
+//!
+//! Builds whose toolbar takes `Div`s have one builder for the member list
+//! button and its wrapper. After it, [`members_detour`] pushes plugin buttons
+//! drawn like the chat bar's into the toolbar it returns, which every channel
+//! header has.
 
 use std::{
    cell::Cell,
@@ -32,11 +37,15 @@ use phoenix_sigs::{
    locate::channel,
 };
 
-use crate::gpui::{
-   self,
-   RcFnVtbl,
-   Scratch,
-   SharedString,
+use crate::{
+   gpui::{
+      self,
+      RcFnVtbl,
+      Scratch,
+      SharedString,
+   },
+   modal,
+   popout,
 };
 
 /// `button(out, id, id_len, icon, tooltip, selected, _, cx) -> out`.
@@ -53,6 +62,13 @@ type ButtonFn = unsafe extern "C" fn(
 /// `append(out, &mut toolbar, &mut button) -> out`.
 type AppendFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
 
+/// `members(out, toolbar, captures) -> out`, adding the member list button.
+type MembersFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut c_void) -> *mut u8;
+
+/// A header button's box and icon, as large as Discord's own.
+const BOX_PX: f32 = 32.0;
+const ICON_PX: f32 = 20.0;
+
 /// A plugin's header button, as drawn.
 #[derive(Clone)]
 pub struct HeaderButton {
@@ -66,6 +82,7 @@ pub struct HeaderButton {
 
 static BUTTON: OnceLock<ButtonFn> = OnceLock::new();
 static APPEND: OnceLock<AppendFn> = OnceLock::new();
+static MEMBERS: OnceLock<MembersFn> = OnceLock::new();
 static MEMBERS_ID: AtomicUsize = AtomicUsize::new(0);
 static ON_CLICK: AtomicUsize = AtomicUsize::new(0);
 static TOOLBAR_SIZE: AtomicUsize = AtomicUsize::new(0);
@@ -95,7 +112,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       match crate::located::get("channel::channel_toolbar", || channel::channel_toolbar(ix)) {
          Ok(found) => found,
          Err(err) => {
-            log::warn!("header buttons: {err}, none are drawn");
+            if let Err(other) = install_members(image, ix) {
+               log::warn!("header buttons: {err}; {other}, none are drawn");
+            }
             return;
          },
       };
@@ -114,6 +133,26 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       append_detour as *const () as usize,
    );
    READY.store(hooked, Ordering::Release);
+}
+
+/// Hooks the member list button's builder on builds without an icon button
+/// `append` of their own.
+fn install_members(
+   image: &Image<'static>,
+   ix: &crate::located::LazyIndex<'_>,
+) -> Result<(), String> {
+   let child_div = crate::located::GPUI.get(ix)?.div_child_div;
+   let members = crate::located::get("channel::toolbar_members", || {
+      channel::toolbar_members(ix, child_div)
+   })?;
+   let hooked = hook(
+      image,
+      &MEMBERS,
+      members,
+      members_detour as *const () as usize,
+   );
+   READY.store(hooked, Ordering::Release);
+   Ok(())
 }
 
 /// Hooks `target` with `detour` and stores its original in `slot`.
@@ -215,6 +254,89 @@ unsafe extern "C" fn append_detour(out: *mut u8, toolbar: *mut u8, button: *mut 
       crate::health::slot_drawn(phoenix_runtime::MountSlot::HeaderActions);
    }
    toolbar
+}
+
+unsafe extern "C" fn members_detour(
+   out: *mut u8,
+   toolbar: *mut u8,
+   captures: *mut c_void,
+) -> *mut u8 {
+   let members = *MEMBERS.wait();
+   // SAFETY: forwards the builder's own arguments.
+   let toolbar = unsafe { members(out, toolbar, captures) };
+   if toolbar.is_null() || !ready() {
+      return toolbar;
+   }
+   let buttons = BUTTONS
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone();
+   if !buttons.is_empty() {
+      for button in &buttons {
+         let _ = std::panic::catch_unwind(|| {
+            if let Some(cell) = drawn(button) {
+               // SAFETY: the builder just returned the toolbar's whole `Div`.
+               unsafe { gpui::push_into(toolbar, cell) };
+            }
+         });
+      }
+      crate::health::slot_drawn(phoenix_runtime::MountSlot::HeaderActions);
+   }
+   toolbar
+}
+
+/// `button` as an icon in a box of its own, with its label as the tooltip.
+fn drawn(button: &HeaderButton) -> Option<gpui::RawDiv> {
+   let icon = gpui::intern_str(&format!(
+      "icons/{}.svg",
+      crate::context_menu::icon_name(button.icon)?
+   ));
+   let colors = popout::Colors::now();
+   let mut cell = gpui::h_row(0.0, false)?;
+   gpui::style_div(&mut cell, |s| {
+      s.lengths(&s.at.size, gpui::zoomed(BOX_PX));
+      s.lengths(&s.at.padding, gpui::zoomed((BOX_PX - ICON_PX) / 2.0));
+      s.lengths(&s.at.corner_radii, gpui::zoomed(8.0));
+      s.float(s.at.flex_shrink, 0.0);
+   });
+   gpui::hover_background(&mut cell, button.element, colors.hover);
+   let mut icon = gpui::svg_any(icon, gpui::zoomed(ICON_PX), colors.icon)?;
+   gpui::push_any(&mut cell, &mut icon);
+   gpui::pointing(&mut cell);
+   // Ids start at 1, so the data pointer is never null.
+   modal::listen_mouse_down(
+      &mut cell,
+      ptr::without_provenance_mut(usize::try_from(button.id).ok()?),
+      &PRESS_VTBL,
+   );
+   let mut tipped = popout::with_tip(cell, button.element, Some(&button.label))?;
+   let mut holder = gpui::raw_div()?;
+   gpui::style_div(&mut holder, |s| s.float(s.at.flex_shrink, 0.0));
+   gpui::push_any(&mut holder, &mut tipped);
+   Some(holder)
+}
+
+/// A press on a drawn button. It is zero-sized, so the button's id rides in
+/// its data pointer, which GPUI never reads or frees.
+static PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(pressed as *const c_void);
+
+/// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
+unsafe fn pressed(
+   data: *const u8,
+   _event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != modal::PHASE_BUBBLE || !modal::hovered(hitbox, window) {
+         return;
+      }
+      // SAFETY: GPUI hands mouse listeners the live `&mut App`.
+      unsafe { modal::stop_propagation(app) };
+      let _ = worker().send(data as u64);
+   });
 }
 
 /// Builds `button` like the member list button and adds it to `toolbar`,

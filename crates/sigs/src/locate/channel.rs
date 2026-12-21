@@ -27,6 +27,10 @@ use crate::{
    locate::{
       CodePatch,
       Frame,
+      abi::{
+         Abi,
+         Arg,
+      },
       clickable::moved_block,
       rows,
       selectable::holders,
@@ -734,6 +738,27 @@ pub fn channel_toolbar(ix: &Index<'_>) -> Found<ChannelToolbar> {
       toolbar_size,
       on_click,
    })
+}
+
+/// The builder adding the member list button to the header toolbar on builds
+/// that wrap the button in a `Div` first, `members(out, toolbar, _) -> out`.
+///
+/// `child_div` is `Div::child<Div>`. The leyline toolbars load the same id
+/// without calling it.
+pub fn toolbar_members(ix: &Index<'_>, child_div: usize) -> Found<usize> {
+   let mut builders = ix
+      .text(TOOLBAR_MEMBERS_ID)
+      .into_iter()
+      .flat_map(|at| ix.loads_of(at..at + 1))
+      .filter_map(|(load, _)| ix.function(load))
+      .filter(|func| func.calls().contains(&child_div))
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   builders.sort_unstable();
+   builders.dedup();
+   let members = one("members toolbar builder", &builders)?;
+   Abi::sret(&[Arg::Ptr, Arg::Ptr]).check(ix, "members toolbar builder", members)?;
+   Ok(members)
 }
 
 /// Where a click handler setter stores the handler in the button it takes,

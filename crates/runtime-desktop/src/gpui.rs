@@ -2224,7 +2224,6 @@ pub unsafe fn child_div(out: *mut u8, parent: *mut RawDiv, mut child: RawDiv) {
 ///
 /// # Safety
 /// `out` holds an initialised `Div` which nothing else touches.
-#[cfg(all(windows, x86_desktop))]
 pub unsafe fn push_into(out: *mut u8, child: RawDiv) {
    let Some(size) = layout().map(|layout| layout.div.size) else {
       return;

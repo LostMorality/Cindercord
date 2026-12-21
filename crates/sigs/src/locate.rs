@@ -2724,7 +2724,15 @@ pub const LOCATORS: &[Locator] = &[
       name:     "channel toolbar",
       families: DESKTOP,
       run:      |ix| {
-         let found = channel::channel_toolbar(ix)?;
+         let found = match channel::channel_toolbar(ix) {
+            Ok(found) => found,
+            Err(err) => {
+               let child_div = gpui::gpui(ix)?.div_child_div;
+               let members = channel::toolbar_members(ix, child_div)
+                  .map_err(|other| format!("{err}; {other}"))?;
+               return Ok(format!("members {}", hookable(ix, members)?));
+            },
+         };
          Ok(format!(
             "button {}, append {}, id {:#x}, sizes {:#x}/{:#x}, click +{:#x}",
             hookable(ix, found.button)?,
