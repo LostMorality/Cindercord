@@ -41,8 +41,9 @@ const GROUP: [isize; 4] = [0, 8, 0x10, 0x18];
 pub const NONE: u8 = 0xFF;
 /// Which argument of the row is its group.
 const GATE: usize = 2;
-/// How many arguments the row takes.
-const ROW_ARGS: usize = 5;
+/// How many arguments the row takes: one more since 101966, which the detour
+/// hands on.
+const ROW_ARGS: [usize; 2] = [5, 6];
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Folds {
@@ -54,7 +55,7 @@ pub struct Folds {
    /// The word of a message that is all ones unless it starts something, like
    /// a summary, that a group can't reach across.
    pub start:    usize,
-   /// `row(_, _, &group, u32, u32)`.
+   /// `row(_, _, &group, u32, u32)`, with one more word since 101966.
    pub row:      usize,
    /// The first message's id in the row's group.
    pub first:    usize,
@@ -87,9 +88,11 @@ pub fn folds(ix: &Index<'_>) -> Found<Folds> {
       ));
    }
    // System V passes all of them in registers.
-   let on_stack = ix.isa.arg(ROW_ARGS - 1).is_none().then_some(ROW_ARGS);
    let args = stack_arity(ix, &row);
-   if args != on_stack {
+   if !ROW_ARGS
+      .iter()
+      .any(|&count| args == ix.isa.arg(count - 1).is_none().then_some(count))
+   {
       return Err(format!("the folded row takes {args:?} arguments"));
    }
    let (kept, revision) = kept(ix, group)?;

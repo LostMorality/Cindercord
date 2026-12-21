@@ -46,6 +46,8 @@
 //! ```
 //!
 //! and the `mov r8d, eax` becomes `xor r8d, r8d` (`45 31 C0`), in one word too.
+//! Where that `mov`'s first byte ends a word, its other two become
+//! `B0 00`, which makes it `mov r8b, 0`: `compose` reads the flip's byte alone.
 
 use iced_x86::{
    Decoder,
@@ -76,6 +78,8 @@ const NO_FLIP: [u8; 2] = [0x31, 0xD2];
 /// `mov r8d, eax` and `xor r8d, r8d`, the flip passed to an inlined `turn`.
 const PASS_FLIP_R8: [u8; 3] = [0x41, 0x89, 0xC0];
 const NO_FLIP_R8: [u8; 3] = [0x45, 0x31, 0xC0];
+/// What follows the prefix of `mov r8d, eax` in `mov r8b, 0`.
+const NO_FLIP_R8B: [u8; 2] = [0xB0, 0x00];
 /// The most steps before `compose`'s call that load the turn.
 const INLINE_REACH: usize = 4;
 /// The most instructions `compose` may take to reach its `xor al, r8b`.
@@ -135,7 +139,14 @@ pub fn preview_flip(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
          mov.at
       ));
    }
-   Ok(vec![CodePatch::whole(ix, mov.at, none)?])
+   let patch = CodePatch::whole(ix, mov.at, none).or_else(|err| {
+      if inline {
+         CodePatch::whole(ix, mov.at + 1, &NO_FLIP_R8B)
+      } else {
+         Err(err)
+      }
+   })?;
+   Ok(vec![patch])
 }
 
 /// Whether `before`, the instructions before a call, end in `mov r8d, eax`
