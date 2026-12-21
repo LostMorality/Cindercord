@@ -2723,15 +2723,6 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
-      name:     "ready text",
-      families: DESKTOP,
-      run:      |ix| {
-         let parse = ready_parse(ix)?;
-         hookable(ix, ready::ready_text(ix, &parse)?)
-      },
-   },
-   #[cfg(desktop_locators)]
-   Locator {
       name:     "ready supplemental text",
       families: DESKTOP,
       run:      |ix| {
@@ -2748,7 +2739,7 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          let parse = ready_parse(ix)?;
-         let source = ready::ready_source(ix, ready::ready_text(ix, &parse)?)?;
+         let source = ready::ready_source(ix, &parse)?;
          Ok(format!(
             "{} (text {})",
             hookable(ix, source.handler)?,

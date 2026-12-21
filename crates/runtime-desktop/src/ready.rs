@@ -33,8 +33,8 @@ type SupplementalFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8
 /// method returning its pointer pair in registers on Win64 and System V alike.
 type SourceFn = unsafe fn(*const u8) -> (*const u8, usize);
 
-/// Largest READY rewritten. Above it Phoenix streams READY in entries, which
-/// no rewrite has been tried on.
+/// Largest READY rewritten. Above it 101652 streams READY in entries, which no
+/// rewrite has been tried on.
 const TEXT_MAX: usize = 2 * 1024 * 1024;
 /// How many rewritten READYs stay alive, so a hydration of the previous one
 /// still reading its JSON never reads freed memory.
@@ -94,7 +94,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let found = crate::located::get("ready::ready_source", || {
       let handler = gateway::original_handler("READY").ok_or("no READY handler")?;
       let parse = ready::ready_parse(ix, handler)?;
-      ready::ready_source(ix, ready::ready_text(ix, &parse)?)
+      ready::ready_source(ix, &parse)
    });
    let source = match found {
       Ok(source) => source,

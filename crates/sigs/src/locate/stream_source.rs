@@ -31,6 +31,8 @@ use crate::{
 };
 
 const START_AS_OP: &[u8] = b"discord_desktop_voice::voice::op_runner::run<discord_desktop_voice::voice::op_runner::account_op_then<discord_desktop_voice::voice::go_live::start_as::";
+/// The same op on 101989, where the start can hold a picker's click.
+const START_HOLDING_OP: &[u8] = b"discord_desktop_voice::voice::op_runner::run<discord_desktop_voice::voice::op_runner::account_op_then<discord_desktop_voice::voice::go_live::start_as_holding<()>::";
 const STOP_TILE_OP: &[u8] = b"discord_desktop_voice::voice::op_runner::run<discord_desktop_voice::voice::op_runner::account_op_then<discord_desktop_voice::voice::watch_and_leave::op_offering_feedback<discord_desktop_voice::voice::watch_and_leave::stream_op_with_feedback<discord_desktop_voice::voice::watch_and_leave::stop_stream_tile::";
 /// The largest wrapper that opens the window on its default tab, 62 bytes on
 /// Windows 101321.
@@ -65,19 +67,25 @@ pub fn controls(ix: &Index<'_>) -> Found<StreamControls> {
 
 /// 101652 inlines the three-argument tile wrapper. Its callee on all three
 /// pins saves Window, both optional preset words and the source, then loads App.
+/// 101989 also inlines the op's own function into that callee.
 fn start_entry(ix: &Index<'_>) -> Found<usize> {
    let [Some(source), Some(preset), Some(value), Some(window)] = [0, 1, 2, 3].map(|n| ix.isa.arg(n)) else {
       return Err("Go Live requires four argument registers".into());
    };
-   let tiles = walk(ix, START_AS_OP)?.callers().filter(|f| {
+   let tile = |f: &Func<'_>| {
       f.head(20).windows(5).any(|steps| matches!(
          [steps[0].op, steps[1].op, steps[2].op, steps[3].op, steps[4].op],
          [Op::Move { src: a, .. }, Op::Move { src: b, .. }, Op::Move { src: c, .. },
           Op::Store { value: Value::Reg(d), size: 8, .. }, Op::Load { size: 8, .. }]
             if [a, b, c, d] == [window, value, preset, source]
       ))
-   });
-   Ok(tiles.one("Go Live source tiles")?.start)
+   };
+   let op = if ix.literal(START_AS_OP).is_empty() { START_HOLDING_OP } else { START_AS_OP };
+   let top = walk(ix, op)?;
+   if tile(&top) {
+      return Ok(top.start);
+   }
+   Ok(top.callers().filter(tile).one("Go Live source tiles")?.start)
 }
 
 /// The default tab's opener: a small wrapper, called directly, around the

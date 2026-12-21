@@ -5,6 +5,7 @@ use crate::{
    index::{
       Func,
       Index,
+      Isa,
       Op,
       Reg,
       Value,
@@ -58,7 +59,7 @@ pub fn supplemental_text(ix: &Index<'_>, handler: usize) -> Found<usize> {
 /// The session's READY parse for text under 2 MB, `fn(out, ptr, len) -> out`:
 /// the caller of [`ready_parse`] that stores the text it takes into its reader
 /// as it opens.
-pub fn ready_text(ix: &Index<'_>, parse: &Func<'_>) -> Found<usize> {
+fn ready_text(ix: &Index<'_>, parse: &Func<'_>) -> Found<usize> {
    let ptr = ix.isa.slot_arg(0).ok_or("no text argument register")?;
    let len = ix.isa.slot_arg(1).ok_or("no length argument register")?;
    parse
@@ -72,17 +73,58 @@ pub fn ready_text(ix: &Index<'_>, parse: &Func<'_>) -> Found<usize> {
 /// READY's text through.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ReadySource {
-   /// The handler, a future's poll `fn(out, self, cx) -> out` that passes the
-   /// text to [`ready_text`].
+   /// The handler, a future's poll `fn(out, self, cx) -> out` that parses the
+   /// text.
    pub handler: usize,
    /// `fn(&Arc<Frame>) -> &str`. Discord reads READY's text through it again
    /// after the parse to hydrate guilds from the spans the parse recorded.
    pub text:    usize,
 }
 
-/// The caller of [`ready_text`] at `text` and the call whose result it passes
-/// as the text.
-pub fn ready_source(ix: &Index<'_>, text: usize) -> Found<ReadySource> {
+/// The caller of [`ready_text`] and the call whose result it passes as the
+/// text. 101966 walks every READY in steps and parses none whole, which leaves
+/// only the handler's own reads.
+pub fn ready_source(ix: &Index<'_>, parse: &Func<'_>) -> Found<ReadySource> {
+   ready_text(ix, parse).map_or_else(
+      |err| walked_source(ix).map_err(|walked| format!("{err}, {walked}")),
+      |text| parsed_source(ix, text),
+   )
+}
+
+/// The handler timing the walk's last step, and the accessor whose length it
+/// compares with [`WHOLE_MAX`].
+fn walked_source(ix: &Index<'_>) -> Found<ReadySource> {
+   const FINISH: &[u8] = b"ready.parse_finish";
+   /// One past the longest READY that 101652 parses whole.
+   const WHOLE_MAX: u64 = 0x20_0001;
+   /// Steps from the accessor's return to the compare.
+   const NEAR: usize = 4;
+   let len = match ix.isa {
+      Isa::X86_64 { .. } => 2,
+      _ => 1,
+   };
+   let handler = ix.literal(FINISH).one("READY walk")?;
+   let steps = handler.steps();
+   let read = steps.iter().enumerate().find_map(|(at, step)| {
+      let Op::Call(source) = step.op else {
+         return None;
+      };
+      steps[at + 1..]
+         .iter()
+         .take(NEAR)
+         .any(|step| {
+            matches!(step.op, Op::Cmp { reg, value: WHOLE_MAX } if reg == len)
+         })
+         .then_some(source)
+   });
+   Ok(ReadySource {
+      handler: handler.start,
+      text:    read.ok_or("READY walk measures no text")?,
+   })
+}
+
+/// The caller of the parse at `text` and the call whose result it passes.
+fn parsed_source(ix: &Index<'_>, text: usize) -> Found<ReadySource> {
    let ptr = ix.isa.slot_arg(0).ok_or("no text argument register")?;
    let ret = ix.isa.ret();
    let mut found = Vec::new();

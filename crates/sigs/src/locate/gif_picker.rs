@@ -391,11 +391,12 @@ pub fn gif_send(ix: &Index<'_>) -> Found<usize> {
 ///
 /// Discord keeps them for the session under the locale and media format
 /// alone, and the read writes `u64::MAX` to `out` when nothing is cached. The
-/// picker's constructor and `gif_shared` call it, the only client GIF op with
-/// two callers that writes that miss.
+/// picker's constructor and `gif_shared` call it, plus a third caller on
+/// 101989. It is the only client GIF op with several callers that writes that
+/// miss.
 pub fn gif_front_page(ix: &Index<'_>) -> Found<usize> {
    ix.source("client/src/ops/gif_picker.rs")
-      .filter(|func| func.callers().iter().count() == 2 && writes_miss(ix, func))
+      .filter(|func| func.callers().iter().count() >= 2 && writes_miss(ix, func))
       .one("GIF front page cache read")
       .map(|func| func.start)
 }
