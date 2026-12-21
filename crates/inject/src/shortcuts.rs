@@ -50,6 +50,10 @@ const SHELL_LINK: Guid = Guid::new(0x0002_1401_0000_0000_C000_0000_0000_0046);
 const ISHELL_LINK_W: Guid = Guid::new(0x0002_14F9_0000_0000_C000_0000_0000_0046);
 const IPERSIST_FILE: Guid = Guid::new(0x0000_010B_0000_0000_C000_0000_0000_0046);
 
+const MAIN: &str = "Cindercord.lnk";
+const SAFE_MODE: &str = "Cindercord (Safe Mode).lnk";
+const UNINSTALL: &str = "Uninstall Cindercord.lnk";
+
 const APARTMENT_THREADED: u32 = 2;
 const INPROC_SERVER: u32 = 1;
 /// `MAX_PATH`, which `GetPath` and `GetIconLocation` truncate to.
@@ -211,33 +215,24 @@ fn create(
    )
 }
 
-/// The Start Menu and Desktop shortcuts, and a Start Menu one for safe mode,
-/// which only opens the access gate, for when a plugin or a Discord build the
-/// runtime doesn't know yet breaks it. Adds them when missing, or removes them.
-pub fn sync(app: &Path, launcher: &Path, remove: bool) -> misstep::Result<()> {
+/// Adds the missing ones of Cindercord's shortcuts: Start Menu and Desktop,
+/// and Start Menu ones to uninstall it and for safe mode, which only opens
+/// the access gate, for when a plugin or a Discord build the runtime doesn't
+/// know yet breaks it.
+pub fn add(app: &Path, launcher: &Path) -> misstep::Result<()> {
    let programs = known_folder(&FOLDER_PROGRAMS)?;
    let desktop = known_folder(&FOLDER_DESKTOP)?;
    let links = [
-      (programs.join("Cindercord.lnk"), "", "Discord with Cindercord"),
-      (desktop.join("Cindercord.lnk"), "", "Discord with Cindercord"),
+      (programs.join(MAIN), "", "Discord with Cindercord"),
+      (desktop.join(MAIN), "", "Discord with Cindercord"),
       (
-         programs.join("Cindercord (Safe Mode).lnk"),
+         programs.join(SAFE_MODE),
          "--no-runtime",
          "Discord with Cindercord's plugins turned off",
       ),
+      (programs.join(UNINSTALL), "--uninstall", "Removes Cindercord from this PC"),
    ];
    let icon = crate::discord::client(app).unwrap_or_else(|| app.join("Discord.exe"));
-   if remove {
-      for (lnk, ..) in &links {
-         let _ = fs::remove_file(lnk);
-      }
-      init_com()?;
-      // Back to Discord, since the launcher they start is about to go.
-      for lnk in discord_links()? {
-         let _ = retarget(&lnk, |path| same_path(path, launcher), &icon);
-      }
-      return Ok(());
-   }
    init_com()?;
    for (lnk, args, description) in &links {
       if !lnk.exists() {
@@ -249,6 +244,68 @@ pub fn sync(app: &Path, launcher: &Path, remove: bool) -> misstep::Result<()> {
          link.set_icon(launcher)?;
          link.save()?;
       }
+   }
+   Ok(())
+}
+
+/// Removes Cindercord's shortcuts and hands every other one that starts
+/// `launcher` to `discord`. Without a Discord left for them, those go too.
+pub fn remove(launcher: &Path, discord: Option<&Path>) -> misstep::Result<()> {
+   delete(&[MAIN, SAFE_MODE, UNINSTALL])?;
+   hand_over(launcher, discord)
+}
+
+/// Removes Sunbird's shortcuts and points every other one that starts its
+/// `old` launcher, such as a taskbar pin, at `launcher`.
+pub fn take_over(old: &Path, launcher: &Path) -> misstep::Result<()> {
+   delete(&["Sunbird.lnk", "Sunbird (access gate only).lnk"])?;
+   hand_over(old, Some(launcher))
+}
+
+/// Adds a Start Menu and a Desktop shortcut that start Discord itself.
+pub fn add_discord(exe: &Path) -> misstep::Result<()> {
+   init_com()?;
+   for folder in [&FOLDER_PROGRAMS, &FOLDER_DESKTOP] {
+      let lnk = known_folder(folder)?.join("Discord.lnk");
+      if !lnk.exists() {
+         create(&lnk, exe, "", "Discord")?;
+      }
+   }
+   Ok(())
+}
+
+/// Deletes the shortcuts called `names` from the Start Menu and the Desktop.
+fn delete(names: &[&str]) -> misstep::Result<()> {
+   for folder in [&FOLDER_PROGRAMS, &FOLDER_DESKTOP] {
+      let folder = known_folder(folder)?;
+      for name in names {
+         let _ = fs::remove_file(folder.join(name));
+      }
+   }
+   Ok(())
+}
+
+/// Points every shortcut that starts `from` at `to`, or deletes it without
+/// one. `from` is about to go, so an icon taken from it moves too.
+fn hand_over(from: &Path, to: Option<&Path>) -> misstep::Result<()> {
+   init_com()?;
+   for lnk in links()? {
+      // One that can't be read or saved leaves the rest to be moved.
+      let Some(shortcut) = Shortcut::load(&lnk)
+         .ok()
+         .filter(|shortcut| same_path(&shortcut.target, from))
+      else {
+         continue;
+      };
+      let Some(to) = to else {
+         let _ = fs::remove_file(&lnk);
+         continue;
+      };
+      let icon = shortcut.icon.as_os_str().is_empty() || same_path(&shortcut.icon, from);
+      let _ = shortcut
+         .set_target(to)
+         .and_then(|()| if icon { shortcut.set_icon(to) } else { Ok(()) })
+         .and_then(|()| shortcut.save());
    }
    Ok(())
 }

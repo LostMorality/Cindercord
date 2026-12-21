@@ -17,7 +17,9 @@ The Android version (translator and plugins for Discord Phoenix on phones) is in
 
 1. Download `Cindercord-windows-x86_64.exe` from the [latest release](https://github.com/LostMorality/Cindercord/releases/latest). On an ARM PC (Snapdragon), take `Cindercord-windows-aarch64.exe`.
 2. Double-click it. The file isn't signed, so Windows may show "Windows protected your PC": press **More info**, then **Run anyway**.
-3. If Discord Phoenix isn't on your PC yet, Cindercord offers to download it for you. Then Discord opens with Cindercord loaded.
+3. Press **Install Cindercord**. That's the only question: it downloads Discord Phoenix if you need it, sets everything up and opens Discord. Your normal Discord app stays as it is.
+
+**Already using Sunbird or Equicord 2?** The same window offers to replace it. Your Sunbird plugins, themes and settings come along, and the old mod is uninstalled for you.
 
 From then on, start Discord with the **Cindercord** shortcut. It updates itself.
 
@@ -74,15 +76,11 @@ Then run the tests (`cargo +stable-x86_64-pc-windows-gnu test -p phoenix-runtime
 
 ## Uninstalling
 
-Quit Discord, then press Win+R and run:
+Open the Start Menu and pick **Uninstall Cindercord**, or remove it in Windows Settings > Apps > Installed apps. Opening the file you downloaded again offers it too, along with repairing Discord.
 
-```
-%LOCALAPPDATA%\Cindercord\Cindercord.exe --uninstall
-```
+It asks whether to keep your plugins, themes and settings for next time or delete them as well, then does the rest: it closes Discord, removes Cindercord with its shortcuts and its autostart entry, and points Discord's own shortcuts and `discord://` links back at Discord. Discord Phoenix stays installed, unless Cindercord downloaded it and you still have your normal Discord app.
 
-It removes the Cindercord shortcuts (Start Menu and Desktop), the "Cindercord" autostart entry, hands `discord://` links back to Discord, and deletes `%LOCALAPPDATA%\Cindercord\`. If it says that folder could not be deleted, delete it by hand once Discord and Cindercord have exited. Discord itself is not changed.
-
-Your settings, plugins and themes in `%LOCALAPPDATA%\DiscordPhoenix\cindercord\` are left in place, so a reinstall picks them up again. Delete that folder too if you want them gone.
+For scripts: `Cindercord.exe --quiet` installs and `Cindercord.exe --quiet --uninstall` uninstalls (keeping your settings) without asking anything.
 
 ## Building on your PC
 

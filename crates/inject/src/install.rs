@@ -182,16 +182,30 @@ pub fn stage(package: &Package, work: &Path, progress: &Progress) -> misstep::Re
    Ok(app)
 }
 
+/// Runs `work` again for up to two seconds while it fails: an antivirus or a
+/// Discord that just closed holds on to its files for a moment.
+pub fn patiently<T>(mut work: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+   for _ in 0..10 {
+      match work() {
+         Err(err) if err.kind() != io::ErrorKind::NotFound => {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+         },
+         done => return done,
+      }
+   }
+   work()
+}
+
 /// Puts the unpacked `staged` in place of `app`, moving one already there
 /// aside to `aside`, and back when `staged` can't take its place.
 pub fn replace(staged: &Path, app: &Path, aside: &Path) -> io::Result<()> {
    let moved = app.exists();
    if moved {
-      fs::rename(app, aside)?;
+      patiently(|| fs::rename(app, aside))?;
    }
-   if let Err(err) = fs::rename(staged, app) {
+   if let Err(err) = patiently(|| fs::rename(staged, app)) {
       if moved {
-         let _ = fs::rename(aside, app);
+         let _ = patiently(|| fs::rename(aside, app));
       }
       return Err(err);
    }
@@ -270,6 +284,27 @@ impl<R: Read> Read for Cancelable<'_, R> {
 
 #[cfg(test)]
 mod tests {
+   #[test]
+   fn waits_out_a_busy_file_but_not_a_missing_one() {
+      use std::io;
+
+      let mut left = 2;
+      let done = super::patiently(|| {
+         if left == 0 {
+            return Ok(());
+         }
+         left -= 1;
+         Err(io::ErrorKind::PermissionDenied.into())
+      });
+      assert!(done.is_ok() && left == 0);
+      let mut tries = 0;
+      let missing = super::patiently(|| -> io::Result<()> {
+         tries += 1;
+         Err(io::ErrorKind::NotFound.into())
+      });
+      assert!(missing.is_err() && tries == 1);
+   }
+
    use super::*;
 
    #[test]

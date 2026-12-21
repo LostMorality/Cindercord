@@ -487,30 +487,6 @@ fn range_size(header: &str, from: u64) -> Option<u64> {
    size.parse().ok()
 }
 
-/// Writes up to `cap` bytes of `url`'s body to `dest`, allowing each network
-/// operation `limit`,
-/// telling `progress` the bytes written so far; an error from it stops the
-/// download.
-pub fn download_large(
-   url: &str,
-   dest: &Path,
-   limit: Duration,
-   cap: usize,
-   mut progress: impl FnMut(u64) -> misstep::Result<()>,
-) -> misstep::Result<()> {
-   let mut file = BufWriter::new(File::create(dest).context("creating the download")?);
-   let mut written = 0u64;
-   if get(url, limit, None, cap, None, |chunk, _| {
-      file.write_all(chunk).context("writing the download")?;
-      written += chunk.len() as u64;
-      progress(written)
-   })? == Found::No
-   {
-      misstep::bail!("{url}: HTTP 404, the release has no such file");
-   }
-   Ok(file.flush().context("writing the download")?)
-}
-
 /// Whether a request for `original` may go on to `last`. Checked on every
 /// redirect hop and again on the URL the body comes from. Release downloads
 /// hop to another host, which must be https; a local http test site may only

@@ -13,7 +13,17 @@
 //! `phoenix.dll` there before each launch, replacing itself first when the
 //! release ships a newer launcher. Every download must match the SHA-256 and
 //! size `latest.json` lists. Discord's own files stay untouched, so its
-//! updates never undo Cindercord. `--uninstall` removes both.
+//! updates never undo Cindercord.
+//!
+//! The first run asks one question, then does the rest by itself: it uses a
+//! Discord Phoenix it supports, or downloads the build the channel's
+//! `discord.json` pins into `%LOCALAPPDATA%\DiscordPhoenix\app`, the official
+//! installer's folder, and takes over from Sunbird or Equicord 2 when the user
+//! wants that (`others.rs`). Opened again from where it was downloaded, it
+//! offers to open, repair or uninstall Cindercord. `--uninstall`, which
+//! Windows' Installed apps and a Start Menu shortcut run, removes all of it.
+//! `--quiet` answers every question with its first choice, shows nothing and
+//! doesn't start Discord.
 //!
 //! `--channel <stable|prerelease>`, or `SUNBIRD_CHANNEL`, saves the update
 //! channel in `launcher.conf` before the download, so an install whose
@@ -26,11 +36,10 @@
 //! `%LOCALAPPDATA%` and asks which to use when it finds several.
 //!
 //! Built on Sunbird (github.com/sunbird-tools/sunbird) and Equicord (github.com/Equicord).
-//! When it finds none, it offers to install Discord Phoenix into
-//! `%LOCALAPPDATA%\DiscordPhoenix\app`, the official installer's folder: the
-//! build the channel's `discord.json` pins, or the newest on one of Discord's
-//! channels. `--install-discord` offers the same and replaces the Discord
-//! there, keeping its data, then exits without starting it.
+//! `--install-discord` lists the pinned build and the newest on each of
+//! Discord's channels, and replaces the Discord in the official installer's
+//! folder with the one picked, keeping its data, then exits without starting
+//! it.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -41,7 +50,8 @@
 #[cfg(windows)] mod install;
 #[cfg(any(windows, test))] mod loaders;
 #[cfg(windows)] mod manifest;
-#[cfg(windows)] mod setup;
+#[cfg(windows)] mod others;
+#[cfg(windows)] mod registry;
 #[cfg(windows)] mod shortcuts;
 #[cfg(any(windows, test))] mod version_info;
 
@@ -82,7 +92,6 @@ mod windows {
       ptr,
       sync::atomic::{
          AtomicBool,
-         AtomicU64,
          Ordering,
       },
       thread,
@@ -94,9 +103,14 @@ mod windows {
       ResultExt,
    };
 
-   use crate::manifest::{
-      Expected,
-      Manifest,
+   use crate::{
+      loaders::Package,
+      manifest::{
+         Expected,
+         Manifest,
+      },
+      others::Others,
+      registry,
    };
 
    type Handle = *mut c_void;
@@ -187,28 +201,6 @@ mod windows {
       fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
    }
 
-   #[link(name = "advapi32")]
-   unsafe extern "system" {
-      fn RegDeleteKeyValueW(key: isize, sub_key: *const u16, value: *const u16) -> i32;
-      fn RegGetValueW(
-         key: isize,
-         sub_key: *const u16,
-         value: *const u16,
-         flags: u32,
-         kind: *mut u32,
-         data: *mut c_void,
-         len: *mut u32,
-      ) -> i32;
-      fn RegSetKeyValueW(
-         key: isize,
-         sub_key: *const u16,
-         value: *const u16,
-         kind: u32,
-         data: *const c_void,
-         len: u32,
-      ) -> i32;
-   }
-
    #[link(name = "user32")]
    unsafe extern "system" {
       fn LoadIconW(instance: Handle, name: *const u16) -> Handle;
@@ -253,7 +245,18 @@ mod windows {
       }
    }
 
+   /// Set by `--quiet`: no dialog opens, every question takes its first
+   /// answer, and Discord is not started.
+   static QUIET: AtomicBool = AtomicBool::new(false);
+
+   fn quiet() -> bool {
+      QUIET.load(Ordering::Relaxed)
+   }
+
    pub fn alert(text: &str) {
+      if quiet() {
+         eprintln!("{text}");
+      }
       message(text, 0x10);
    }
 
@@ -267,6 +270,9 @@ mod windows {
    }
 
    fn message(text: &str, kind: u32) -> i32 {
+      if quiet() {
+         return 6;
+      }
       let title = wide(PRODUCT);
       if let Some(show) = task_dialog() {
          let (headline, detail) = text.split_once("\n\n").unwrap_or((text, ""));
@@ -638,6 +644,13 @@ mod windows {
          .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
    }
 
+   /// Tells a newer launcher that the user agreed to replace the other mods.
+   const REPLACE_VAR: &str = "CINDERCORD_REPLACE";
+
+   /// Left in Cindercord's home when it downloaded Discord Phoenix onto a PC
+   /// that had none, so uninstalling takes that away too.
+   const PLACED_FILE: &str = "placed-discord.txt";
+
    /// Where the launcher saves the Discord install it starts.
    const DISCORD_FILE: &str = "discord.txt";
 
@@ -666,11 +679,10 @@ mod windows {
    }
 
    /// The folder holding Discord's executable: `--discord`'s, saved when this
-   /// run installs Cindercord, else `SUNBIRD_DISCORD`'s, else the saved one
-   /// unless this run installs, else the only Phoenix install found or the
-   /// one the user picks, which is saved. With none found, the one the user
-   /// installs from the `wanted` channel's pins. `None` when the user closed a
-   /// picker.
+   /// run installs Cindercord, else `SUNBIRD_DISCORD`'s, else the saved one,
+   /// else the only Phoenix install found or the one the user picks, which is
+   /// saved. With none found, it offers to download the one the `wanted`
+   /// channel pins. `None` when the user said no or closed a picker.
    fn discord_app(
       local: &Path,
       home: &Path,
@@ -686,7 +698,7 @@ mod windows {
          (crate::discord::app_in(&dir).unwrap_or(dir), installing)
       } else if let Some(dir) = var {
          (crate::discord::app_in(&dir).unwrap_or(dir), false)
-      } else if let Some(app) = saved_app(home).filter(|_| !installing) {
+      } else if let Some(app) = saved_app(home) {
          (app, false)
       } else {
          let mut found = crate::discord::installs(local);
@@ -694,10 +706,19 @@ mod windows {
             0 => {
                let app = default_app(local);
                // Never over a Discord already there.
-               let missing = crate::discord::client(&app).is_none();
-               if missing && install_discord(local, home, channel(local, &app, wanted)?)?.is_none()
-               {
-                  return Ok(None);
+               if crate::discord::client(&app).is_none() {
+                  let pin = discord_pins(channel(local, &app, wanted)?)
+                     .and_then(|pins| tested(&pins))
+                     .context(NO_DISCORD)?;
+                  let question = format!(
+                     "Download Discord Phoenix?\n\nCindercord runs on Discord Phoenix, Discord's \
+                      new desktop app, and it isn't on this PC. {}",
+                     download_note(&pin)
+                  );
+                  if !ask(&question) || !place_discord(home, &app, &pin, None)? {
+                     return Ok(None);
+                  }
+                  save_app(home, &app);
                }
                return Ok(Some(app));
             },
@@ -725,7 +746,7 @@ mod windows {
          }
          if let Some(pins) = pins
             && crate::loaders::unsupported(&pins, PLATFORM, &build)
-            && let Some(pin) = crate::loaders::pin(&pins, PLATFORM).filter(crate::install::usable)
+            && let Some(pin) = tested(&pins)
          {
             let target = default_app(local);
             let current = crate::discord::phoenix(&target);
@@ -762,6 +783,248 @@ mod windows {
       // SAFETY: the launcher is single-threaded.
       unsafe { env::set_var(DISCORD_VAR, crate::discord::saved_path(&app)) };
       Ok(Some(app))
+   }
+
+   const NO_DISCORD: &str = "Cindercord couldn't check which Discord to download.\n\nCheck your \
+                             internet connection, then open Cindercord again.";
+
+   /// The Discord `pins` lists as the one Cindercord is tested with.
+   fn tested(pins: &str) -> Option<Package> {
+      crate::loaders::pin(pins, PLATFORM).filter(crate::install::usable)
+   }
+
+   fn download_note(package: &Package) -> String {
+      let size = package
+         .size
+         .map_or_else(String::new, |size| format!(", {} MB", size.div_ceil(1 << 20)));
+      format!(
+         "It is downloaded straight from Discord (version {}{size}). Your normal Discord app stays \
+          as it is.",
+         package.version
+      )
+   }
+
+   /// The Discord a first install runs in.
+   enum Plan {
+      Use(PathBuf),
+      /// Downloads the tested build into the official installer's folder.
+      Place(Package),
+   }
+
+   /// Any Discord Phoenix on this PC that Cindercord supports, the saved and
+   /// the official installer's first, else a download of the tested one.
+   /// Offline, whichever Phoenix is there.
+   fn plan(local: &Path, home: &Path, channel: Channel) -> misstep::Result<Plan> {
+      let pins = discord_pins(channel);
+      let mut found: Vec<PathBuf> = saved_app(home)
+         .into_iter()
+         .chain(crate::discord::installs(local))
+         .filter(|app| crate::discord::phoenix(app).is_some())
+         .collect();
+      let supported = found.iter().position(|app| {
+         let build = crate::discord::effective(home, app);
+         !pins.as_deref().zip(build.as_deref()).is_some_and(|(pins, build)| {
+            crate::loaders::unsupported(pins, PLATFORM, build)
+         })
+      });
+      if let Some(index) = supported {
+         return Ok(Plan::Use(found.swap_remove(index)));
+      }
+      if let Some(pin) = pins.as_deref().and_then(tested) {
+         return Ok(Plan::Place(pin));
+      }
+      found
+         .into_iter()
+         .next()
+         .map(Plan::Use)
+         .context(NO_DISCORD)
+   }
+
+   /// What the first install does, for the one question it asks. `current` is
+   /// the version of the Discord a download replaces.
+   fn consent(plan: &Plan, current: Option<&str>, others: &Others) -> (String, String, Vec<String>) {
+      let discord = match (plan, current) {
+         (Plan::Use(_), _) => "It runs in the Discord Phoenix already on this PC.".to_owned(),
+         (Plan::Place(package), None) => {
+            format!(
+               "It runs on Discord Phoenix, Discord's new desktop app. {}",
+               download_note(package)
+            )
+         },
+         (Plan::Place(package), Some(current)) => {
+            format!(
+               "It replaces Discord Phoenix {current} with {}, the version it is tested with. Your \
+                login and settings stay.",
+               package.version
+            )
+         },
+      };
+      let mut content = format!(
+         "Cindercord adds plugins and themes to Discord and sets everything up for you.\n\n\
+          {discord}\n\nIf Discord is open, it closes and any call ends."
+      );
+      if !others.equicord.is_empty() {
+         content.push_str(
+            "\n\nEquicord 2 is taken out of Discord first, because the two can't run together.",
+         );
+      }
+      if others.is_empty() {
+         return ("Install Cindercord?".to_owned(), content, vec![
+            "Install Cindercord\nOpens Discord when it is done".to_owned(),
+         ]);
+      }
+      let names = others.names();
+      let note = if others.sunbird.is_some() {
+         "Keeps your Sunbird plugins, themes and settings"
+      } else {
+         "Opens Discord when it is done"
+      };
+      let choice = others.equicord.is_empty();
+      let recommended = if choice { " (recommended)" } else { "" };
+      let mut labels = vec![format!("Replace {names}{recommended}\n{note}")];
+      if choice {
+         labels.push(format!("Install Cindercord and keep {names}\nYou open the one you want"));
+      }
+      (format!("Replace {names} with Cindercord?"), content, labels)
+   }
+
+   /// The first install: asks once, then gets Discord ready. The folder
+   /// holding Discord's executable and whether to replace the other mods, or
+   /// `None` when the user said no.
+   fn set_up(
+      local: &Path,
+      home: &Path,
+      wanted: Option<Channel>,
+   ) -> misstep::Result<Option<(PathBuf, bool)>> {
+      let target = default_app(local);
+      let selected = wanted.unwrap_or(channel(local, &target, None)?);
+      let plan = plan(local, home, selected)?;
+      let others = Others::find(local);
+      let current = crate::discord::phoenix(&target);
+      let version = current
+         .as_deref()
+         .map(|exe| crate::discord::version(exe).unwrap_or_else(|| "(unknown version)".to_owned()));
+      let (headline, content, labels) = consent(&plan, version.as_deref(), &others);
+      let replace = match command_links(&headline, &content, &labels) {
+         Choice::Picked(index) => index == 0 && !others.is_empty(),
+         Choice::NoDialog if ask(&format!("{headline}\n\n{content}")) => !others.is_empty(),
+         _ => return Ok(None),
+      };
+      let app = match plan {
+         Plan::Use(app) => app,
+         Plan::Place(package) => {
+            if !place_discord(home, &target, &package, current.as_deref())? {
+               return Ok(None);
+            }
+            target
+         },
+      };
+      save_app(home, &app);
+      // SAFETY: the launcher is single-threaded.
+      unsafe { env::set_var(DISCORD_VAR, crate::discord::saved_path(&app)) };
+      Ok(Some((app, replace)))
+   }
+
+   /// Closes the Discord in `app` with its helpers.
+   fn close_discord(app: &Path) -> misstep::Result<()> {
+      if let Some(exe) = crate::discord::client(app) {
+         finish_processes(running(&exe, false), true)?;
+         finish_processes(running(&exe, true), true)?;
+      }
+      Ok(())
+   }
+
+   /// Uninstalls Sunbird and Equicord 2 once Cindercord is ready to start in
+   /// `app`. Sunbird's plugins and settings are copied over first.
+   fn replace_others(local: &Path, home: &Path, app: &Path) -> misstep::Result<()> {
+      let others = Others::find(local);
+      if others.is_empty() {
+         return Ok(());
+      }
+      for app in crate::discord::installs(local) {
+         close_discord(&app)?;
+      }
+      for app in &others.equicord {
+         let exe = phoenix_exe(app)?;
+         crate::install::patiently(|| crate::others::remove_equicord(app, &exe)).with_context(|| {
+            format!(
+               "Cindercord couldn't take Equicord 2 out of {}.\n\nQuit Discord, then open \
+                Cindercord again.",
+               app.display()
+            )
+         })?;
+      }
+      let Some(sunbird) = others.sunbird else {
+         return Ok(());
+      };
+      let launcher = home.join(LAUNCHER);
+      let old = sunbird.join(crate::others::SUNBIRD_LAUNCHER);
+      finish_processes(running(&old, true), true)?;
+      let old_app = saved_app(&sunbird).unwrap_or_else(|| default_app(local));
+      crate::others::carry(
+         &crate::discord::data_dir(local, &old_app).join("sunbird"),
+         &crate::discord::data_dir(local, app).join("cindercord"),
+      )
+      .context(
+         "Cindercord couldn't copy your Sunbird plugins and settings, so Sunbird is still \
+          installed.",
+      )?;
+      // Missing shortcuts never stop Discord from starting.
+      let _ = crate::shortcuts::take_over(&old, &launcher);
+      let run = Some(crate::others::SUNBIRD);
+      if let Some(command) = registry::read(registry::RUN_KEY, run) {
+         if let Some(command) = moved_command(&command, &old, &launcher) {
+            registry::write(registry::RUN_KEY, Some(PRODUCT), &command);
+         }
+         registry::remove(registry::RUN_KEY, run);
+      }
+      release_links(app, &old);
+      if let Err(err) = remove_folder(&sunbird) {
+         alert(&format!(
+            "Cindercord replaced Sunbird, but a few of its files are left.\n\nYou can delete {} \
+             ({err}).",
+            sunbird.display()
+         ));
+      }
+      Ok(())
+   }
+
+   /// `command`, which runs `from`, running `to` with the same arguments.
+   fn moved_command(command: &str, from: &Path, to: &Path) -> Option<String> {
+      let prefix = format!("\"{}\"", from.display());
+      let head = command.get(..prefix.len())?;
+      head
+         .eq_ignore_ascii_case(&prefix)
+         .then(|| format!("\"{}\"{}", to.display(), &command[prefix.len()..]))
+   }
+
+   /// Deletes `dir` and what is in it.
+   fn remove_folder(dir: &Path) -> io::Result<()> {
+      match crate::install::patiently(|| fs::remove_dir_all(dir)) {
+         Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+         _ => Ok(()),
+      }
+   }
+
+   /// What someone who opened the downloaded launcher again wants.
+   enum Wish {
+      Open,
+      ChangeDiscord,
+      Uninstall,
+   }
+
+   /// Asks it, `None` when they closed the dialog.
+   fn wish() -> Option<Wish> {
+      match command_links("Cindercord is already installed", "What would you like to do?", &[
+         "Open Cindercord\nGets the newest version first".to_owned(),
+         "Repair or change Discord\nDownloads Discord again, or another version of it".to_owned(),
+         "Uninstall Cindercord\nYou can keep your plugins and settings".to_owned(),
+      ]) {
+         Choice::Picked(1) => Some(Wish::ChangeDiscord),
+         Choice::Picked(2) => Some(Wish::Uninstall),
+         Choice::Declined => None,
+         _ => Some(Wish::Open),
+      }
    }
 
    fn discord_pins(channel: Channel) -> Option<String> {
@@ -926,6 +1189,9 @@ mod windows {
    fn command_links(instruction: &str, content: &str, labels: &[String]) -> Choice {
       /// The first button's id; Cancel is 2.
       const FIRST: i32 = 100;
+      if quiet() {
+         return Choice::Picked(0);
+      }
       let Some(show) = task_dialog() else {
          return Choice::NoDialog;
       };
@@ -1009,6 +1275,9 @@ mod windows {
    /// Shows the progress dialog until the user cancels or `watch` finishes,
    /// false without the task dialog.
    fn show_progress(instruction: &str, opening: &str, watch: &Watch<'_>) -> bool {
+      if quiet() {
+         return false;
+      }
       let Some(show) = task_dialog() else {
          return false;
       };
@@ -1188,6 +1457,128 @@ mod windows {
       text
    }
 
+   /// Takes `--quiet` out of the launcher's own arguments.
+   fn take_quiet(args: &mut Vec<OsString>) -> bool {
+      let found = args
+         .iter()
+         .take_while(|arg| *arg != "--")
+         .position(|arg| arg == "--quiet");
+      if let Some(at) = found {
+         args.remove(at);
+      }
+      found.is_some()
+   }
+
+   /// What this run starts.
+   struct Start {
+      /// The folder holding Discord's executable.
+      app:     PathBuf,
+      /// Whether this is the first install, whose question covers closing
+      /// Discord.
+      first:   bool,
+      /// Whether the user agreed to replace the other mods.
+      replace: bool,
+   }
+
+   /// Asks what the launcher needs to know and gets Discord ready. `None` when
+   /// there is nothing to start.
+   fn choose(
+      local: &Path,
+      home: &Path,
+      args: &[OsString],
+      asked_app: Option<PathBuf>,
+      asked: Option<Channel>,
+   ) -> misstep::Result<Option<Start>> {
+      let installing =
+         !dev_run(args) && !same_file(&env::current_exe()?, &home.join(LAUNCHER));
+      let first = installing && !home.join(LAUNCHER).is_file();
+      if installing && !first && !quiet() && env::args_os().len() == 1 {
+         match wish() {
+            Some(Wish::Open) => {},
+            Some(Wish::ChangeDiscord) => {
+               let channel = channel(local, &default_app(local), None)?;
+               if install_discord(local, home, channel)?.is_none() {
+                  return Ok(None);
+               }
+            },
+            Some(Wish::Uninstall) => return uninstall(local, home, None).map(|()| None),
+            None => return Ok(None),
+         }
+      }
+      let named = asked_app.is_some() || env::var_os(DISCORD_VAR).is_some_and(|dir| !dir.is_empty());
+      if first && !named {
+         let chosen = set_up(local, home, asked)?;
+         return Ok(chosen.map(|(app, replace)| Start { app, first, replace }));
+      }
+      let Some(app) = discord_app(local, home, asked_app, installing, asked)? else {
+         return Ok(None);
+      };
+      let others = if installing { Others::find(local) } else { Others::default() };
+      let mut replace = false;
+      if first && !others.is_empty() || !others.equicord.is_empty() {
+         let title = others.names();
+         let sunbird = if others.sunbird.is_some() {
+            " Your Sunbird plugins, themes and settings are kept."
+         } else {
+            ""
+         };
+         let equicord = if others.equicord.is_empty() {
+            ""
+         } else {
+            " Equicord 2 and Cindercord can't run together."
+         };
+         replace = ask(&format!(
+            "Replace {title} with Cindercord?\n\nDiscord closes and any call ends.{sunbird}{equicord}"
+         ));
+         if !replace && !others.equicord.is_empty() {
+            return Ok(None);
+         }
+      }
+      Ok(Some(Start { app, first, replace }))
+   }
+
+   /// What became of a Discord that was already running.
+   enum Open {
+      /// None is left.
+      Closed,
+      /// It keeps running, with Cindercord in it.
+      Modded,
+      /// The user kept it running without Cindercord.
+      Kept,
+   }
+
+   /// Closes the running `exe`, asking first unless `agreed`. A second Discord
+   /// hands off to the running one and exits, so Cindercord would never run in
+   /// the Discord the user sees.
+   fn close_running(exe: &Path, dll: &Path, no_runtime: bool, agreed: bool) -> misstep::Result<Open> {
+      let open = running(exe, false);
+      if !open.is_empty() {
+         let with_cindercord = open.iter().any(|&(_, pid)| has_module(pid, dll));
+         let restart = if agreed {
+            // The question before the install said so.
+            true
+         } else if no_runtime {
+            ask(
+               "Discord is already running.\n\nRestart it in Cindercord's safe mode, without \
+                plugins? A call you are in will end.",
+            )
+         } else {
+            !with_cindercord
+               && ask(
+                  "Discord is already running without Cindercord.\n\nRestart it with Cindercord? \
+                   A call you are in will end.",
+               )
+         };
+         finish_processes(open, restart)?;
+         return Ok(match (restart, with_cindercord) {
+            (true, _) => Open::Closed,
+            (false, true) => Open::Modded,
+            (false, false) => Open::Kept,
+         });
+      }
+      Ok(Open::Closed)
+   }
+
    pub fn run() -> misstep::Result<()> {
       let local = env::var_os("LOCALAPPDATA")
          .filter(|dir| !dir.is_empty())
@@ -1195,35 +1586,35 @@ mod windows {
          .context("Windows didn't say where your AppData folder is (LOCALAPPDATA is unset).")?;
       let home = local.join(PRODUCT);
       let (self_updated, channel_var) = take_env();
-      let mut args = env::args_os().skip(1).peekable();
+      let agreed = env::var_os(REPLACE_VAR).is_some();
+      // SAFETY: the launcher is single-threaded.
+      unsafe { env::remove_var(REPLACE_VAR) };
+      let mut args: Vec<OsString> = env::args_os().skip(1).collect();
+      QUIET.store(take_quiet(&mut args), Ordering::Relaxed);
+      let mut args = args.into_iter().peekable();
       if let Some(pid) = wait_pid(&mut args)? {
          wait_for_exit(pid, Duration::from_secs(15));
       }
       let asked = asked_channel(&mut args, channel_var.as_deref())?;
       let asked_app = discord_arg(&mut args)?;
       if args.peek().is_some_and(|arg| arg == "--uninstall") {
-         uninstall(&local, &home, asked_app.as_deref());
-         return Ok(());
+         return uninstall(&local, &home, asked_app.as_deref());
       }
       if args.peek().is_some_and(|arg| arg == "--install-discord") {
          return reinstall_discord(&local, &home, asked);
       }
       let args: Vec<OsString> = args.collect();
-      let installing =
-         !dev_run(&args) && !same_file(&env::current_exe()?, &home.join(LAUNCHER));
-      let mut args = args.into_iter().peekable();
-      let Some(app) = discord_app(&local, &home, asked_app, installing, asked)? else {
+      let Some(Start { app, first, replace }) = choose(&local, &home, &args, asked_app, asked)? else {
          return Ok(());
       };
+      let replace = replace || agreed;
+      let mut args = args.into_iter().peekable();
       let mut no_runtime = false;
       while args
          .next_if(|arg| arg == "--no-runtime" || arg == "--gate-only")
          .is_some()
       {
          no_runtime = true;
-      }
-      if !get_phoenix(&local, &home, &app)? {
-         return Ok(());
       }
       let exe = phoenix_exe(&app)?;
       let explicit = args.next_if(|arg| is_dll(arg));
@@ -1238,6 +1629,11 @@ mod windows {
       } else {
          home.join(LAUNCHER)
       };
+      if replace {
+         // A newer launcher that takes over from this one finishes the job.
+         // SAFETY: the launcher is single-threaded.
+         unsafe { env::set_var(REPLACE_VAR, "1") };
+      }
       let dll = if let Some(path) = &explicit {
          PathBuf::from(path)
       } else if let Some(dll) = install(&local, &home, &app, self_updated, asked)? {
@@ -1250,32 +1646,23 @@ mod windows {
          .context("Cindercord couldn't find its phoenix.dll. Open Cindercord again to download it.")?;
       args.next_if(|arg| arg == "--");
       let args: Vec<OsString> = args.collect();
+      if replace {
+         // SAFETY: the launcher is single-threaded.
+         unsafe { env::remove_var(REPLACE_VAR) };
+         replace_others(&local, &home, &app)?;
+      }
+      if quiet() {
+         return Ok(());
+      }
 
-      // A second Discord hands off to the running one and exits, so Cindercord
-      // would never run in the Discord the user sees.
-      let open = running(&exe, false);
-      if !open.is_empty() {
-         let with_cindercord = open.iter().any(|&(_, pid)| has_module(pid, &dll));
-         let restart = if no_runtime {
-            ask(
-               "Discord is already running.\n\nRestart it in Cindercord's safe mode, without \
-                plugins? A call you are in will end.",
-            )
-         } else {
-            !with_cindercord
-               && ask(
-                  "Discord is already running without Cindercord.\n\nRestart it with Cindercord? \
-                   A call you are in will end.",
-               )
-         };
-         finish_processes(open, restart)?;
-         if !restart {
-            // Brings the running Discord forward, or leaves it as the user chose.
-            if with_cindercord {
-               Command::new(&exe).args(&args).current_dir(&app).spawn()?;
-            }
+      match close_running(&exe, &dll, no_runtime, first)? {
+         Open::Closed => {},
+         Open::Modded => {
+            // Brings it forward.
+            Command::new(&exe).args(&args).current_dir(&app).spawn()?;
             return Ok(());
-         }
+         },
+         Open::Kept => return Ok(()),
       }
 
       if let Err(err) = crate::discord::apply(&home, &app) {
@@ -1381,7 +1768,7 @@ mod windows {
    fn place_discord(
       home: &Path,
       app: &Path,
-      package: &crate::loaders::Package,
+      package: &Package,
       current: Option<&Path>,
    ) -> misstep::Result<bool> {
       if current.is_none() && app.exists() && fs::read_dir(app)?.next().is_some() {
@@ -1426,6 +1813,10 @@ mod windows {
       }
       // What Cindercord staged for the Discord this replaced.
       let _ = fs::remove_dir_all(home.join("discord"));
+      if current.is_none() {
+         let _ = fs::create_dir_all(home)
+            .and_then(|()| fs::write(home.join(PLACED_FILE), &package.version));
+      }
       if current.is_some() && let Err(err) = crate::discord::carry_login() {
          alert(&format!("{err:#}"));
       }
@@ -1473,258 +1864,6 @@ mod windows {
          "Discord Phoenix is not installed in {}. Install it first, then open Cindercord again.",
          app.display()
       );
-   }
-
-   /// On a PC without Discord Phoenix, offers to download the build the
-   /// release pins and installs it in `app`, the official installer's folder.
-   /// False when the user says no or cancels.
-   fn get_phoenix(local: &Path, home: &Path, app: &Path) -> misstep::Result<bool> {
-      if *app != default_app(local)
-         || crate::discord::phoenix(app).is_some()
-         || crate::discord::client(app).is_some()
-      {
-         return Ok(true);
-      }
-      let site = site()?;
-      let pins = crate::http::text(&format!("{site}/discord.json"), Duration::from_secs(20))
-         .context(
-            "Cindercord couldn't check which Discord to download. Check your internet connection, \
-             then open Cindercord again.",
-         )?
-         .context("Cindercord has no release yet, so it can't download Discord Phoenix.")?;
-      let distro = crate::setup::pinned(&pins, PLATFORM, &site)
-         .context("Cindercord's release lists no Discord Phoenix it can download.")?;
-      if !ask(&format!(
-         "Cindercord runs on Discord Phoenix, Discord's new desktop app, and it isn't on this PC \
-          yet.\n\nDownload it from Discord now? It's about {} MB. Your normal Discord app stays \
-          as it is.",
-         distro.size.div_ceil(1 << 20)
-      )) {
-         return Ok(false);
-      }
-      let fetched = with_progress(
-         "Getting Discord Phoenix ready",
-         &|step: &dyn Fn(crate::setup::Step) -> misstep::Result<()>| {
-            crate::setup::fetch(&distro, home, step).map(|_| ())
-         },
-      );
-      match fetched {
-         Progress::Done(result) => {
-            result.context(
-               "Cindercord couldn't download Discord Phoenix. Check your internet connection, \
-                then open Cindercord again.",
-            )?;
-         },
-         Progress::Canceled => return Ok(false),
-      }
-      crate::discord::apply(home, app)
-         .context("Cindercord downloaded Discord Phoenix but couldn't install it.")?;
-      Ok(true)
-   }
-
-   /// How a [`with_progress`] job ended.
-   enum Progress {
-      Done(misstep::Result<()>),
-      Canceled,
-   }
-
-   /// A job that reports its steps, run by [`with_progress`].
-   type ProgressJob<'a> =
-      dyn Fn(&dyn Fn(crate::setup::Step) -> misstep::Result<()>) -> misstep::Result<()> + Sync + 'a;
-
-   /// What the progress dialog shows, shared with the job's thread.
-   struct ProgressState {
-      done:     AtomicU64,
-      total:    AtomicU64,
-      /// 0 downloading, 1 checking, 2 unpacking.
-      phase:    AtomicU64,
-      /// The phase the bar was last set up for.
-      shown:    AtomicU64,
-      finished: AtomicBool,
-      cancel:   AtomicBool,
-   }
-
-   const TDN_TIMER: u32 = 4;
-   const TDN_BUTTON_CLICKED: u32 = 2;
-   const TDM_CLICK_BUTTON: u32 = 0x466;
-   const TDM_SET_PROGRESS_BAR_POS: u32 = 0x46A;
-   const TDM_SET_PROGRESS_BAR_MARQUEE: u32 = 0x46B;
-   const TDM_SET_MARQUEE_PROGRESS_BAR: u32 = 0x467;
-   const TDM_UPDATE_ELEMENT_TEXT: u32 = 0x472;
-   const ID_CANCEL: usize = 2;
-
-   /// Feeds the progress dialog from its [`ProgressState`] and turns Cancel
-   /// into a request the job sees at its next step.
-   unsafe extern "system" fn on_event(
-      window: Handle,
-      message: u32,
-      _: usize,
-      _: isize,
-      data: isize,
-   ) -> i32 {
-      // SAFETY: `data` is the `ProgressState` that outlives the dialog.
-      let state = unsafe { &*(data as *const ProgressState) };
-      match message {
-         TDN_BUTTON_CLICKED if !state.finished.load(Ordering::Acquire) => {
-            // Keeps the dialog until the job has stopped and cleaned up.
-            state.cancel.store(true, Ordering::Release);
-            let text = wide("Canceling...");
-            // SAFETY: a live dialog and a NUL-terminated string.
-            unsafe { SendMessageW(window, TDM_UPDATE_ELEMENT_TEXT, 0, text.as_ptr() as isize) };
-            1
-         },
-         TDN_TIMER => {
-            if state.finished.load(Ordering::Acquire) {
-               // SAFETY: a live dialog.
-               unsafe { SendMessageW(window, TDM_CLICK_BUTTON, ID_CANCEL, 0) };
-               return 0;
-            }
-            if state.cancel.load(Ordering::Acquire) {
-               return 0;
-            }
-            let (done, total) = (
-               state.done.load(Ordering::Relaxed),
-               state.total.load(Ordering::Relaxed).max(1),
-            );
-            let mb = |bytes: u64| bytes.div_ceil(1 << 20);
-            let (text, percent) = match state.phase.load(Ordering::Relaxed) {
-               0 => {
-                  (
-                     format!("Downloading: {} of {} MB", mb(done), mb(total)),
-                     Some(usize::try_from(done.min(total) * 100 / total).unwrap_or(100)),
-                  )
-               },
-               1 => ("Checking the download...".to_owned(), None),
-               _ => ("Unpacking...".to_owned(), None),
-            };
-            let text = wide(text);
-            // SAFETY: a live dialog and a NUL-terminated string.
-            unsafe {
-               SendMessageW(window, TDM_UPDATE_ELEMENT_TEXT, 0, text.as_ptr() as isize);
-               let phase = state.phase.load(Ordering::Relaxed);
-               if state.shown.swap(phase, Ordering::Relaxed) != phase {
-                  // The bar sweeps while checking and unpacking, which have no
-                  // byte counts.
-                  SendMessageW(
-                     window,
-                     TDM_SET_MARQUEE_PROGRESS_BAR,
-                     usize::from(percent.is_none()),
-                     0,
-                  );
-                  SendMessageW(
-                     window,
-                     TDM_SET_PROGRESS_BAR_MARQUEE,
-                     usize::from(percent.is_none()),
-                     30,
-                  );
-               }
-               if let Some(percent) = percent {
-                  SendMessageW(window, TDM_SET_PROGRESS_BAR_POS, percent, 0);
-               }
-            }
-            0
-         },
-         _ => 0,
-      }
-   }
-
-   /// Runs `job` on its own thread behind a task dialog with a progress bar
-   /// and Cancel, or without a dialog where Windows has none.
-   fn with_progress(instruction: &str, job: &ProgressJob<'_>) -> Progress {
-      use crate::setup::Step;
-      type Show = unsafe extern "system" fn(*const TaskConfig, *mut i32, *mut i32, *mut i32) -> i32;
-
-      let state = ProgressState {
-         done:     AtomicU64::new(0),
-         total:    AtomicU64::new(0),
-         phase:    AtomicU64::new(0),
-         shown:    AtomicU64::new(u64::MAX),
-         finished: AtomicBool::new(false),
-         cancel:   AtomicBool::new(false),
-      };
-      let step = |step: Step| {
-         if state.cancel.load(Ordering::Acquire) {
-            misstep::bail!("canceled");
-         }
-         match step {
-            Step::Downloading { done, total } => {
-               state.done.store(done, Ordering::Relaxed);
-               state.total.store(total, Ordering::Relaxed);
-               state.phase.store(0, Ordering::Relaxed);
-            },
-            Step::Checking => state.phase.store(1, Ordering::Relaxed),
-            Step::Unpacking => state.phase.store(2, Ordering::Relaxed),
-         }
-         Ok(())
-      };
-      let result = thread::scope(|scope| {
-         let worker = scope.spawn(|| {
-            let result = job(&step);
-            state.finished.store(true, Ordering::Release);
-            result
-         });
-         // SAFETY: a NUL-terminated name.
-         let comctl = unsafe { LoadLibraryW(wide("comctl32.dll").as_ptr()) };
-         let show = if comctl.is_null() {
-            ptr::null_mut()
-         } else {
-            // SAFETY: a loaded module and a NUL-terminated name.
-            unsafe { GetProcAddress(comctl, c"TaskDialogIndirect".as_ptr().cast()) }
-         };
-         if !show.is_null() {
-            // SAFETY: `TaskDialogIndirect`'s signature in `commctrl.h`.
-            let show: Show = unsafe { std::mem::transmute(show) };
-            let title = wide(PRODUCT);
-            let instruction = wide(instruction);
-            let content = wide("Starting...");
-            let config = TaskConfig {
-               size:              size_of::<TaskConfig>().try_into().unwrap_or(u32::MAX),
-               parent:            ptr::null_mut(),
-               instance:          ptr::null_mut(),
-               // `TDF_ALLOW_DIALOG_CANCELLATION | TDF_SHOW_PROGRESS_BAR |
-               // TDF_CALLBACK_TIMER`.
-               flags:             0x8 | 0x200 | 0x800,
-               // `TDCBF_CANCEL_BUTTON`.
-               common_buttons:    0x8,
-               title:             title.as_ptr(),
-               icon:              ptr::null(),
-               instruction:       instruction.as_ptr(),
-               content:           content.as_ptr(),
-               button_count:      0,
-               buttons:           ptr::null(),
-               default_button:    0,
-               radio_count:       0,
-               radios:            ptr::null(),
-               default_radio:     0,
-               verification:      ptr::null(),
-               expanded:          ptr::null(),
-               expanded_control:  ptr::null(),
-               collapsed_control: ptr::null(),
-               footer_icon:       ptr::null(),
-               footer:            ptr::null(),
-               callback:          Some(on_event),
-               callback_data:     (&raw const state) as isize,
-               width:             0,
-            };
-            // SAFETY: the config's strings and `state` outlive the call.
-            unsafe {
-               show(
-                  &raw const config,
-                  ptr::null_mut(),
-                  ptr::null_mut(),
-                  ptr::null_mut(),
-               )
-            };
-         }
-         worker
-            .join()
-            .unwrap_or_else(|_| Err(misstep::report!("the download stopped unexpectedly")))
-      });
-      if state.cancel.load(Ordering::Acquire) {
-         Progress::Canceled
-      } else {
-         Progress::Done(result)
-      }
    }
 
    fn set_restart_env(launcher: &Path, explicit_dll: Option<&Path>, no_runtime: bool) {
@@ -1876,8 +2015,9 @@ mod windows {
          })?;
          // Missing shortcuts never stop Discord from starting, and a shortcut
          // the user deleted stays deleted until they run the installer again.
-         let _ = crate::shortcuts::sync(app, &launcher, false);
+         let _ = crate::shortcuts::add(app, &launcher);
       }
+      register(home, &launcher);
       // Discord's own shortcuts start it at the access gate while this fails.
       // Routed shortcuts start the saved install, so only its are routed.
       if saved_app(home).as_deref() == Some(app) {
@@ -2207,50 +2347,122 @@ mod windows {
       Ok(())
    }
 
-   /// `HKEY_CURRENT_USER`, a sign-extended predefined handle.
-   const HKEY_CURRENT_USER: isize = 0x8000_0001_u32.cast_signed() as isize;
-   const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-   const LINK_KEY: &str = r"Software\Classes\discord\shell\open\command";
+   /// Lists Cindercord under Windows' Installed apps, whose Uninstall button
+   /// runs `launcher`.
+   fn register(home: &Path, launcher: &Path) {
+      let launcher = launcher.display();
+      for (name, text) in [
+         ("DisplayName", PRODUCT.to_owned()),
+         ("DisplayIcon", launcher.to_string()),
+         ("DisplayVersion", env!("CARGO_PKG_VERSION").to_owned()),
+         ("Publisher", PRODUCT.to_owned()),
+         ("InstallLocation", home.display().to_string()),
+         ("URLInfoAbout", REPO.to_owned()),
+         ("UninstallString", format!("\"{launcher}\" --uninstall")),
+         ("QuietUninstallString", format!("\"{launcher}\" --quiet --uninstall")),
+      ] {
+         registry::write(registry::UNINSTALL_KEY, Some(name), &text);
+      }
+      for name in ["NoModify", "NoRepair"] {
+         registry::write_number(registry::UNINSTALL_KEY, name, 1);
+      }
+   }
 
-   /// Removes the shortcuts, the autostart entry, the `discord://` link the
-   /// runtime pointed at the launcher, and `home`. Files a running Discord or
-   /// launcher still holds stay until they exit, and the user is told so.
-   /// Discord's shortcuts and links go back to the install `asked` names,
-   /// else the saved one, else the official installer's.
-   fn uninstall(local: &Path, home: &Path, asked: Option<&Path>) {
+   /// Whether the PC has the Discord app that isn't Phoenix's own installer's.
+   fn has_other_discord(local: &Path) -> bool {
+      ["Discord", "DiscordPTB", "DiscordCanary"]
+         .iter()
+         .any(|name| local.join(name).join("Update.exe").is_file())
+   }
+
+   /// `--uninstall`: asks, then removes the shortcuts, the autostart and
+   /// Installed apps entries, the `discord://` link the runtime pointed at the
+   /// launcher, and `home`, and Cindercord's settings when asked to. Discord's
+   /// shortcuts and links go back to the install `asked` names, else the saved
+   /// one, else the official installer's. A Discord Phoenix Cindercord itself
+   /// downloaded goes too when there is another Discord to go back to.
+   fn uninstall(local: &Path, home: &Path, asked: Option<&Path>) -> misstep::Result<()> {
       let launcher = home.join(LAUNCHER);
       let app = asked
          .and_then(crate::discord::app_in)
          .or_else(|| saved_app(home))
          .unwrap_or_else(|| default_app(local));
-      let _ = crate::shortcuts::sync(&app, &launcher, true);
-      // SAFETY: both strings are NUL-terminated and outlive the call. A
-      // value that isn't there is not an error worth reporting.
-      unsafe {
-         RegDeleteKeyValueW(
-            HKEY_CURRENT_USER,
-            wide(RUN_KEY).as_ptr(),
-            wide(PRODUCT).as_ptr(),
+      let placed = home.join(PLACED_FILE).is_file();
+      let taken = (placed && has_other_discord(local)).then(|| default_app(local));
+      let content = format!(
+         "Discord closes and any call ends. {}",
+         if taken.is_some() {
+            "The Discord Phoenix that Cindercord downloaded is removed too. Your normal Discord app \
+             stays as it is."
+         } else {
+            "Discord itself stays installed."
+         }
+      );
+      let everything = match command_links("Uninstall Cindercord?", &content, &[
+         "Uninstall Cindercord\nKeeps your plugins, themes and settings in case you come back"
+            .to_owned(),
+         "Uninstall and delete everything\nYour Cindercord plugins, themes and settings are gone \
+          for good"
+            .to_owned(),
+      ]) {
+         Choice::Picked(index) => index == 1,
+         Choice::NoDialog if ask(&format!("Uninstall Cindercord?\n\n{content}")) => false,
+         _ => return Ok(()),
+      };
+      close_discord(&app)?;
+      let mut left = Vec::new();
+      let mut clear = |dir: &Path| {
+         if remove_folder(dir).is_err() {
+            left.push(dir.display().to_string());
+         }
+      };
+      if everything {
+         let mut apps = crate::discord::installs(local);
+         apps.extend([app.clone(), default_app(local)]);
+         for app in &apps {
+            clear(&crate::discord::data_dir(local, app).join("cindercord"));
+         }
+      }
+      if let Some(taken) = &taken {
+         close_discord(taken)?;
+         clear(taken);
+      }
+      let discord = crate::discord::client(&app);
+      let _ = crate::shortcuts::remove(&launcher, discord.as_deref());
+      if placed && let Some(exe) = &discord {
+         let _ = crate::shortcuts::add_discord(exe);
+      }
+      registry::remove(registry::RUN_KEY, Some(PRODUCT));
+      registry::remove_key(registry::UNINSTALL_KEY);
+      release_links(&app, &launcher);
+      if env::current_exe().is_ok_and(|me| same_file(&me, &launcher)) {
+         // Windows lets a running program be moved but not deleted.
+         let aside = env::temp_dir().join(format!("{PRODUCT}-{}.old", std::process::id()));
+         let _ = fs::rename(&launcher, aside);
+      }
+      clear(home);
+      if !left.is_empty() {
+         alert(&format!(
+            "Cindercord is uninstalled, but some files are still in use.\n\nRestart your PC, then \
+             delete:\n{}",
+            left.join("\n")
+         ));
+      } else if everything {
+         inform("Cindercord is uninstalled.\n\nIts plugins, themes and settings are deleted too.");
+      } else {
+         inform(
+            "Cindercord is uninstalled.\n\nYour plugins, themes and settings are kept for if you \
+             install it again.",
          );
       }
-      release_links(&app, &launcher);
-      match fs::remove_dir_all(home) {
-         Err(err) if err.kind() != io::ErrorKind::NotFound => {
-            alert(&format!(
-               "The shortcuts are removed, but {} could not be deleted ({err}). Quit Discord and \
-                delete it.",
-               home.display()
-            ));
-         },
-         _ => inform("Cindercord is uninstalled. Discord itself was not changed."),
-      }
+      Ok(())
    }
 
    /// Hands `discord://` links back to Discord when they open `launcher`.
    /// Without a Discord to point them at, the command is removed, and
    /// Discord registers itself again on its next start.
    fn release_links(app: &Path, launcher: &Path) {
-      let Some(current) = read_default(LINK_KEY) else {
+      let Some(current) = registry::read(registry::LINK_KEY, None) else {
          return;
       };
       let ours = launcher.as_os_str().to_string_lossy().to_lowercase();
@@ -2258,23 +2470,10 @@ mod windows {
          return;
       }
       let discord = crate::discord::phoenix(app).or_else(|| crate::discord::client(app));
-      let sub_key = wide(LINK_KEY);
       if let Some(command) = discord.and_then(|exe| restored_link(&current, launcher, &exe)) {
-         let data = wide(&command);
-         // SAFETY: NUL-terminated strings and `data`'s length in bytes.
-         unsafe {
-            RegSetKeyValueW(
-               HKEY_CURRENT_USER,
-               sub_key.as_ptr(),
-               ptr::null(),
-               1,
-               data.as_ptr().cast(),
-               u32::try_from(size_of_val(data.as_slice())).unwrap_or(u32::MAX),
-            );
-         }
+         registry::write(registry::LINK_KEY, None, &command);
       } else {
-         // SAFETY: a NUL-terminated key, and null for its default value.
-         unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, sub_key.as_ptr(), ptr::null()) };
+         registry::remove(registry::LINK_KEY, None);
       }
    }
 
@@ -2290,35 +2489,10 @@ mod windows {
       Some(format!("\"{}\" {}", discord.display(), &current[prefix.len()..]))
    }
 
-   /// The default value of `HKEY_CURRENT_USER\{sub_key}`, when it is a string.
-   fn read_default(sub_key: &str) -> Option<String> {
-      /// `RRF_RT_REG_SZ`.
-      const STRING: u32 = 0x2;
-      let sub_key = wide(sub_key);
-      let mut buf = vec![0u16; 2048];
-      let mut len = u32::try_from(size_of_val(buf.as_slice())).unwrap_or(u32::MAX);
-      // SAFETY: `sub_key` is NUL-terminated and `len` is `buf`'s size in bytes.
-      let read = unsafe {
-         RegGetValueW(
-            HKEY_CURRENT_USER,
-            sub_key.as_ptr(),
-            ptr::null(),
-            STRING,
-            ptr::null_mut(),
-            buf.as_mut_ptr().cast(),
-            &raw mut len,
-         )
-      };
-      if read != 0 {
-         return None;
-      }
-      let units = &buf[..(len as usize / 2).min(buf.len())];
-      let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
-      Some(String::from_utf16_lossy(&units[..end]))
-   }
-
    #[cfg(test)]
    mod tests {
+      use std::path::Path;
+
       #[test]
       fn quotes_windows_arguments_for_restart() {
          for (arg, quoted) in [
@@ -2331,6 +2505,55 @@ mod windows {
             super::append_quoted(&mut command, arg.as_ref());
             assert_eq!(String::from_utf16(&command).unwrap(), quoted);
          }
+      }
+
+      #[test]
+      fn takes_quiet_from_its_own_arguments_only() {
+         let mut args = ["--uninstall", "--quiet", "--", "--quiet"].map(Into::into).to_vec();
+         assert!(super::take_quiet(&mut args));
+         assert_eq!(args, ["--uninstall", "--", "--quiet"]);
+         assert!(!super::take_quiet(&mut args));
+      }
+
+      #[test]
+      fn moves_an_autostart_entry_to_the_new_launcher() {
+         let (old, new) = (Path::new(r"C:\S\sunbird.exe"), Path::new(r"C:\C\Cindercord.exe"));
+         assert_eq!(
+            super::moved_command(r#""c:\s\Sunbird.exe" -- --start-minimized"#, old, new).as_deref(),
+            Some(r#""C:\C\Cindercord.exe" -- --start-minimized"#)
+         );
+         assert_eq!(super::moved_command(r#""C:\other.exe""#, old, new), None);
+         assert_eq!(super::moved_command("", old, new), None);
+      }
+
+      #[test]
+      fn asks_one_question_that_fits_what_is_installed() {
+         let place = super::Plan::Place(super::Package {
+            version: "2.0.1".to_owned(),
+            url:     String::new(),
+            sha256:  String::new(),
+            size:    Some(5 << 20),
+         });
+         let (title, text, labels) = super::consent(&place, None, &super::Others::default());
+         assert_eq!(title, "Install Cindercord?");
+         assert!(text.contains("2.0.1, 5 MB") && text.contains("normal Discord app stays"));
+         assert_eq!(labels.len(), 1);
+
+         let mut others = super::Others {
+            sunbird: Some("S".into()),
+            ..super::Others::default()
+         };
+         let (title, text, labels) = super::consent(&place, Some("2.0.0"), &others);
+         assert_eq!(title, "Replace Sunbird with Cindercord?");
+         assert!(text.contains("replaces Discord Phoenix 2.0.0 with 2.0.1"));
+         assert_eq!(labels.len(), 2);
+
+         others.equicord.push("E".into());
+         let (title, text, labels) =
+            super::consent(&super::Plan::Use("D".into()), Some("2.0.1"), &others);
+         assert_eq!(title, "Replace Sunbird and Equicord 2 with Cindercord?");
+         assert!(text.contains("already on this PC") && text.contains("can't run together"));
+         assert_eq!(labels.len(), 1);
       }
 
       #[test]
