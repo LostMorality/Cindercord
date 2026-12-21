@@ -434,11 +434,15 @@ pub struct GifSearch {
    pub spawn:         usize,
 }
 
+/// The most calls `search` makes. 101989 makes three.
+const SEARCH_CALLS: usize = 4;
+
 /// The picker's searches.
 ///
 /// The constructor reading the front page also runs the change handler, and
-/// the handler and `search` are the only callers of a task builder that loads
-/// the vtable of an async block in the picker's file.
+/// the handler and `search` call a task builder that loads the vtable of an
+/// async block in the picker's file. 101989 also spawns one from the picker's
+/// render, which calls far more than `search` does.
 pub fn gif_search(ix: &Index<'_>) -> Found<GifSearch> {
    let front = gif_front_page(ix)?;
    let blocks = ix
@@ -483,12 +487,18 @@ pub fn gif_search(ix: &Index<'_>) -> Found<GifSearch> {
             .iter()
             .map(|func| func.start)
             .collect::<Vec<_>>();
-         if let [a, b] = from[..]
-            && near.contains(&a) != near.contains(&b)
+         if !(2..=3).contains(&from.len()) {
+            continue;
+         }
+         let (changed, others): (Vec<_>, Vec<_>) = from.iter().partition(|at| near.contains(at));
+         let small = others
+            .into_iter()
+            .filter(|&at| ix.function(at).is_some_and(|func| func.calls().len() <= SEARCH_CALLS))
+            .collect::<Vec<_>>();
+         if let ([query_changed], [search]) = (&changed[..], &small[..])
             && spawns(&spawn)
          {
-            let (query_changed, search) = if near.contains(&a) { (a, b) } else { (b, a) };
-            found.insert((search, query_changed, spawn.start));
+            found.insert((*search, *query_changed, spawn.start));
          }
       }
    }

@@ -93,8 +93,7 @@ fn start_entry(ix: &Index<'_>) -> Found<usize> {
 /// in tables or pass a tab.
 fn open_entry(ix: &Index<'_>) -> Found<(usize, bool)> {
    let open = ix
-      .literal(b"MediaEngineStore.supportsInApp")
-      .and(&ix.literal(b"browser picker"))
+      .literal(b"browser picker")
       .one("the Go Live window's open")?;
    let wrappers = || open.callers().filter(|f| f.size() <= OPENER && f.calls().len() == 1);
    let direct = wrappers().filter(|f| !f.callers().is_empty());
