@@ -275,7 +275,7 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
       },
       None => (func.start, &flat[..], message, &flat[..], config),
    };
-   let head = &message_steps[..message_steps.len().min(HEAD)];
+   let head = &message_steps[..message_steps.len().min(BLOCK)];
 
    let mut fields = Vec::new();
    flow::follow(ix.isa, &without_restores(ix.isa, head), message, |step, holds| {
