@@ -5,8 +5,8 @@
 //! [`enter`] reads every place into a [`Call`] and [`forward`] puts them back,
 //! each with unwind info, since Discord's Rust unwinds through them.
 //!
-//! [`Call::x`] holds the eight places, the first four from the integer
-//! registers, and [`Call::d`] the four float registers.
+//! [`Call::x`] holds the first twelve places, the first four from the
+//! integer registers, and [`Call::d`] the four float registers.
 
 use super::Call;
 
@@ -21,13 +21,13 @@ unsafe extern "C-unwind" {
 /// Calls `target` with the places of `call`.
 ///
 /// # Safety
-/// `target` takes what `call` holds, in at most eight places.
+/// `target` takes what `call` holds, in at most twelve places.
 pub unsafe fn forward(target: unsafe extern "C" fn(), call: &Call) -> usize {
    // SAFETY: forwarded from the caller.
    unsafe { sunbird_elements_forward(target, call) }
 }
 
-// `Call` is `#[repr(C)]`: `x` at 0, `d` at 0x40. A caller's place `n` is at
+// `Call` is `#[repr(C)]`: `x` at 0, `d` at 0x60. A caller's place `n` is at
 // `rsp + 8 + 8 * n` on entry, under the return address.
 std::arch::global_asm!(
    ".text",
@@ -37,28 +37,36 @@ std::arch::global_asm!(
    ".seh_proc sunbird_elements_enter",
    "sunbird_elements_enter:",
    // Home space, then the `Call`, keeping `rsp` 16-byte aligned for the call.
-   "sub rsp, 0x88",
-   ".seh_stackalloc 0x88",
+   "sub rsp, 0xA8",
+   ".seh_stackalloc 0xA8",
    ".seh_endprologue",
    "mov [rsp + 0x20], rcx",
    "mov [rsp + 0x28], rdx",
    "mov [rsp + 0x30], r8",
    "mov [rsp + 0x38], r9",
-   "mov rcx, [rsp + 0xB0]",
+   "mov rcx, [rsp + 0xD0]",
    "mov [rsp + 0x40], rcx",
-   "mov rcx, [rsp + 0xB8]",
+   "mov rcx, [rsp + 0xD8]",
    "mov [rsp + 0x48], rcx",
-   "mov rcx, [rsp + 0xC0]",
+   "mov rcx, [rsp + 0xE0]",
    "mov [rsp + 0x50], rcx",
-   "mov rcx, [rsp + 0xC8]",
+   "mov rcx, [rsp + 0xE8]",
    "mov [rsp + 0x58], rcx",
-   "movsd qword ptr [rsp + 0x60], xmm0",
-   "movsd qword ptr [rsp + 0x68], xmm1",
-   "movsd qword ptr [rsp + 0x70], xmm2",
-   "movsd qword ptr [rsp + 0x78], xmm3",
+   "mov rcx, [rsp + 0xF0]",
+   "mov [rsp + 0x60], rcx",
+   "mov rcx, [rsp + 0xF8]",
+   "mov [rsp + 0x68], rcx",
+   "mov rcx, [rsp + 0x100]",
+   "mov [rsp + 0x70], rcx",
+   "mov rcx, [rsp + 0x108]",
+   "mov [rsp + 0x78], rcx",
+   "movsd qword ptr [rsp + 0x80], xmm0",
+   "movsd qword ptr [rsp + 0x88], xmm1",
+   "movsd qword ptr [rsp + 0x90], xmm2",
+   "movsd qword ptr [rsp + 0x98], xmm3",
    "lea rcx, [rsp + 0x20]",
    "call rax",
-   "add rsp, 0x88",
+   "add rsp, 0xA8",
    "ret",
    ".seh_endproc",
    "",
@@ -67,9 +75,9 @@ std::arch::global_asm!(
    ".p2align 4",
    ".seh_proc sunbird_elements_forward",
    "sunbird_elements_forward:",
-   // Home space and places four to seven, aligned for the call.
-   "sub rsp, 0x48",
-   ".seh_stackalloc 0x48",
+   // Home space and places four to eleven, aligned for the call.
+   "sub rsp, 0x68",
+   ".seh_stackalloc 0x68",
    ".seh_endprologue",
    "mov rax, rcx",
    "mov rcx, [rdx + 0x20]",
@@ -80,16 +88,24 @@ std::arch::global_asm!(
    "mov [rsp + 0x30], rcx",
    "mov rcx, [rdx + 0x38]",
    "mov [rsp + 0x38], rcx",
-   "movsd xmm0, qword ptr [rdx + 0x40]",
-   "movsd xmm1, qword ptr [rdx + 0x48]",
-   "movsd xmm2, qword ptr [rdx + 0x50]",
-   "movsd xmm3, qword ptr [rdx + 0x58]",
+   "mov rcx, [rdx + 0x40]",
+   "mov [rsp + 0x40], rcx",
+   "mov rcx, [rdx + 0x48]",
+   "mov [rsp + 0x48], rcx",
+   "mov rcx, [rdx + 0x50]",
+   "mov [rsp + 0x50], rcx",
+   "mov rcx, [rdx + 0x58]",
+   "mov [rsp + 0x58], rcx",
+   "movsd xmm0, qword ptr [rdx + 0x60]",
+   "movsd xmm1, qword ptr [rdx + 0x68]",
+   "movsd xmm2, qword ptr [rdx + 0x70]",
+   "movsd xmm3, qword ptr [rdx + 0x78]",
    "mov rcx, [rdx]",
    "mov r8, [rdx + 0x10]",
    "mov r9, [rdx + 0x18]",
    "mov rdx, [rdx + 0x08]",
    "call rax",
-   "add rsp, 0x48",
+   "add rsp, 0x68",
    "ret",
    ".seh_endproc",
 );

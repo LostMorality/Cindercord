@@ -3769,7 +3769,7 @@ pub fn search_result_menu(ix: &Index<'_>, chat: &MessageMenu) -> Found<SearchRes
       ));
    }
    crate::locate::hookable(ix, build)?;
-   crate::locate::passes_on(ix, &func)?;
+   crate::locate::passes_on(ix, &func, 8)?;
    Abi::sret(&[Ptr]).check(ix, "the search result menu", build)?;
 
    let push = search_push(ix, &func, chat)?;

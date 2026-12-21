@@ -4458,19 +4458,28 @@ fn stack_arity_where(
    highest.map(|arg| arg + 1)
 }
 
-/// Whether a hook that passes eight arguments on, as the element rule hooks
-/// do, hands `func` all of its own: none read past the eighth integer one,
-/// which arm64 and System V pass on the stack, or the eighth of any kind on
-/// Win64, which gives every argument the next place. An x86 float on the
+/// How many arguments the element rule hooks pass on: the integer registers of
+/// arm64, as many on System V, and twelve places on Win64.
+#[cfg(desktop_locators)]
+pub(crate) const fn element_places(isa: crate::index::Isa) -> usize {
+   match isa {
+      crate::index::Isa::X86_64 { win64: true } => 12,
+      _ => 8,
+   }
+}
+
+/// Whether a hook that passes `most` arguments on hands `func` all of its own:
+/// none read past that integer one, which arm64 and System V pass on the
+/// stack, or that one of any kind on Win64, which gives every argument the
+/// next place. An x86 float on the
 /// stack is read by an SSE instruction, which [`stack_arity`] leaves out, so
 /// every slot any x86 memory operand spans counts too.
 #[cfg(desktop_locators)]
-pub(crate) fn passes_on(ix: &Index<'_>, func: &Func<'_>) -> Found<()> {
-   const PASSED: usize = 8;
+pub(crate) fn passes_on(ix: &Index<'_>, func: &Func<'_>, most: usize) -> Found<()> {
    let in_place = menu::stack_reads_in_place(ix, func)
       .ok_or_else(|| format!("{func:?} reads its stack through an index"))?;
    match stack_arity(ix, func).max(Some(in_place)) {
-      Some(arity) if arity > PASSED => {
+      Some(arity) if arity > most => {
          Err(format!(
             "{func:?} takes {arity} arguments, more than a hook passes on"
          ))
@@ -4682,7 +4691,7 @@ mod tests {
    fn a_hook_refuses_a_pair_of_arguments_past_the_eighth() {
       // ldp x8, x9, [sp]; ret
       arm64(&[0xA940_27E8, 0xD65F_03C0], |ix| {
-         assert!(passes_on(ix, &ix.func(BASE).unwrap()).is_err());
+         assert!(passes_on(ix, &ix.func(BASE).unwrap(), 8).is_err());
       });
    }
 
@@ -4690,11 +4699,11 @@ mod tests {
    fn a_hook_refuses_a_pair_that_ends_in_the_ninth_argument() {
       // sub x10, sp, #12; ldp x8, x9, [x10]; ret
       arm64(&[0xD100_33EA, 0xA940_2548, 0xD65F_03C0], |ix| {
-         assert!(passes_on(ix, &ix.func(BASE).unwrap()).is_err());
+         assert!(passes_on(ix, &ix.func(BASE).unwrap(), 8).is_err());
       });
       // sub x10, sp, #16; ldp x8, x9, [x10]; ret
       arm64(&[0xD100_43EA, 0xA940_2548, 0xD65F_03C0], |ix| {
-         assert!(passes_on(ix, &ix.func(BASE).unwrap()).is_ok());
+         assert!(passes_on(ix, &ix.func(BASE).unwrap(), 8).is_ok());
       });
    }
 
@@ -4718,7 +4727,7 @@ mod tests {
          image.function_starts = Some(FunctionStarts::new(end, 1, BASE - 1));
          let ix = Index::new(&image, Isa::X86_64 { win64: false });
          let func = ix.func(BASE).unwrap();
-         (super::stack_arity(&ix, &func), passes_on(&ix, &func).is_ok())
+         (super::stack_arity(&ix, &func), passes_on(&ix, &func, 8).is_ok())
       };
       // mov eax, [rsp + disp]; ret: the upper half of the eighth argument,
       // then of the ninth.

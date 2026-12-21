@@ -32,6 +32,7 @@ use crate::{
       kept,
       off_stack,
       one_decoded,
+      element_places,
       passes_on,
       regs_of,
       seeded_steps,
@@ -147,8 +148,8 @@ pub fn element_layout(ix: &Index<'_>) -> Found<ElementLayout> {
          return Err("no Drawable::request_layout calls the div layout".to_owned());
       }
       let div_layout = window_first(ix, &chain, window)?;
-      passes_on(ix, &ix.func(div_layout)?)?;
-      passes_on(ix, children)?;
+      passes_on(ix, &ix.func(div_layout)?, element_places(ix.isa))?;
+      passes_on(ix, children, element_places(ix.isa))?;
       Ok(ElementLayout {
          div_layout,
          children_layout: children.start,
@@ -722,7 +723,7 @@ pub fn node_layout(ix: &Index<'_>) -> Found<NodeLayout> {
       .map(|func| func.start)
       .collect::<Vec<_>>();
    let request = one("TaffyLayoutEngine::request_layout", &found)?;
-   passes_on(ix, &ix.func(request)?)?;
+   passes_on(ix, &ix.func(request)?, element_places(ix.isa))?;
    let to_taffy = ix.func(request)?.call(0)?;
    let style = node_style(ix)?;
    let read = reads(ix, &to_taffy);

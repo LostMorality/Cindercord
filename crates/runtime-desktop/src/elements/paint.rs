@@ -127,7 +127,7 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
 ///
 /// # Safety
 /// `x` are the arguments of the hooked paint function `kind`.
-unsafe fn repaint(kind: usize, x: &mut [usize; 8]) {
+unsafe fn repaint(kind: usize, x: &mut [usize; super::PLACES]) {
    let window = x[0];
    #[cfg(x86_desktop)]
    if kind == IMAGE
@@ -194,7 +194,7 @@ unsafe fn repaint(kind: usize, x: &mut [usize; 8]) {
    clippy::cast_ptr_alignment,
    reason = "vec_of requires eight-byte alignment"
 )]
-unsafe fn turn_marker(x: &mut [usize; 8]) -> Option<(*mut Floats, Floats)> {
+unsafe fn turn_marker(x: &mut [usize; super::PLACES]) -> Option<(*mut Floats, Floats)> {
    let found = FOUND.get().filter(|_| crate::rail_row::active())?;
    let subject = found.paints.subject[QUAD];
    let stack = found.paints.clips?;
@@ -244,7 +244,7 @@ unsafe fn turn_marker(x: &mut [usize; 8]) -> Option<(*mut Floats, Floats)> {
 /// # Safety
 /// `x` are the arguments of `paint_quad`.
 #[cfg(x86_desktop)]
-unsafe fn square(x: &mut [usize; 8]) {
+unsafe fn square(x: &mut [usize; super::PLACES]) {
    let Some(found) = FOUND.get().filter(|_| crate::blocked_users::held()) else {
       return;
    };

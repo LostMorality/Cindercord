@@ -2,7 +2,10 @@
 //!
 //! Read off the input dispatcher: its table by event has each mouse event's
 //! case copy the event's position into `Window::mouse_position`, and its
-//! modifiers, five bytes, into `Window::modifiers`. x86-64 only.
+//! modifiers, five bytes, into `Window::modifiers`. From 2.0.101966 the presses,
+//! releases and moves pick their button first, in tables of their own, so there
+//! the copies are told apart by the tag of the event they are saved as. x86-64
+//! only.
 
 use std::ops::Range;
 
@@ -19,6 +22,7 @@ use crate::{
       Op,
       Reg,
       Step,
+      Value,
    },
 };
 
@@ -57,6 +61,7 @@ pub struct MouseInput {
 
 /// What one case copies: the event's position and modifiers, the window's
 /// position, and every word it reads of the event.
+#[derive(Clone, PartialEq, Eq)]
 struct Case {
    position:  usize,
    modifiers: usize,
@@ -78,6 +83,9 @@ pub fn mouse_input(ix: &Index<'_>, dispatch: usize, first: u32) -> Found<MouseIn
          Some([case(DOWN)?, case(UP)?, case(MOVE)?, case(WHEEL)?])
       })
       .collect::<Vec<_>>();
+   if found.is_empty() {
+      found.extend(tagged(ix, &steps, first));
+   }
    if found.len() != 1 {
       return Err(format!("{} tables copy the mouse's position", found.len()));
    }
@@ -123,6 +131,47 @@ pub fn mouse_input(ix: &Index<'_>, dispatch: usize, first: u32) -> Found<MouseIn
    })
 }
 
+/// What the copies of a press, a release, a move and the wheel hold, each found
+/// by the tag it writes into the event it saves for later.
+fn tagged(ix: &Index<'_>, steps: &[Step], first: u32) -> Option<[Case; 4]> {
+   let copies = steps
+      .iter()
+      .enumerate()
+      .filter(|(_, step)| {
+         matches!(float(ix, step), Some(Float::Load(load)) if load.size == 8)
+      })
+      .filter_map(|(at, _)| {
+         let from = steps[..at]
+            .iter()
+            .rposition(|step| matches!(step.op, Op::Jump(_)))
+            .map_or(0, |jump| jump + 1);
+         let block = &steps[from.max(at.saturating_sub(CASE))..steps.len().min(at + CASE)];
+         let end = block
+            .iter()
+            .position(|step| matches!(step.op, Op::Jump(_)))
+            .unwrap_or(block.len());
+         let tag = block[..end].iter().find_map(|step| {
+            match step.op {
+               Op::Store {
+                  value: Value::Imm(tag),
+                  size: 4,
+                  ..
+               } => u32::try_from(tag).ok(),
+               _ => None,
+            }
+         })?;
+         Some((tag, copied(ix, &block[..end])?))
+      })
+      .collect::<Vec<_>>();
+   let one = |index: usize| {
+      let tag = first + u32::try_from(index).ok()?;
+      let mut held = copies.iter().filter(|copy| copy.0 == tag).map(|copy| &copy.1);
+      let found = held.next()?;
+      held.all(|other| other == found).then(|| found.clone())
+   };
+   Some([one(DOWN)?, one(UP)?, one(MOVE)?, one(WHEEL)?])
+}
+
 /// The jump tables `steps` read, by address.
 pub(super) fn tables(steps: &[Step]) -> impl Iterator<Item = usize> + '_ {
    steps.iter().enumerate().filter_map(|(at, step)| {
@@ -149,7 +198,11 @@ pub(super) fn target(ix: &Index<'_>, func: &Func<'_>, table: usize, index: usize
 /// to another and modifiers from the first.
 fn case(ix: &Index<'_>, steps: &[Step], start: usize) -> Option<Case> {
    let at = steps.iter().position(|step| step.at == start)?;
-   let steps = &steps[at..steps.len().min(at + CASE)];
+   copied(ix, &steps[at..steps.len().min(at + CASE)])
+}
+
+/// What `steps`, one case, copy.
+fn copied(ix: &Index<'_>, steps: &[Step]) -> Option<Case> {
    let (event, position, pointer) = steps.iter().enumerate().find_map(|(i, step)| {
       let Float::Load(load) = float(ix, step)? else {
          return None;

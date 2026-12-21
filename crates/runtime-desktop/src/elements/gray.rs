@@ -36,7 +36,7 @@ pub fn wanted() -> bool {
 ///
 /// # Safety
 /// `x` are the arguments of Discord's call of `paint_image`.
-pub unsafe fn paint(stack: Stack<'_>, x: &mut [usize; 8]) {
+pub unsafe fn paint(stack: Stack<'_>, x: &mut [usize; super::PLACES]) {
    let Some(picture) = PICTURE.get() else {
       return;
    };

@@ -17,6 +17,7 @@ use crate::{
    },
    locate::{
       kept,
+      element_places,
       passes_on,
       regs_of,
       selectable::holders,
@@ -304,7 +305,7 @@ pub fn svg_layout(ix: &Index<'_>, svg: &SvgBuilders) -> Found<SvgLayout> {
    found.sort_unstable();
    found.dedup();
    let layout = one("Svg's layout", &found)?;
-   passes_on(ix, &ix.func(layout)?)?;
+   passes_on(ix, &ix.func(layout)?, element_places(ix.isa))?;
    Ok(SvgLayout {
       layout,
       style_box: svg.style_box,

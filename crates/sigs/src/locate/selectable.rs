@@ -531,12 +531,12 @@ fn zeroes(ix: &Index<'_>, step: &Step) -> impl Iterator<Item = (Reg, isize)> {
 
 /// The handle's constructor: three allocations of alignment 8 from one
 /// allocator, two `Rc`s and a box, in or calling into
-/// `components/selectable.rs`. Linux builds move its borrow check, the only
+/// `components/selectable.rs`, and a second box from 2.0.101966. Linux builds move its borrow check, the only
 /// panic, into a function of its own, and 100825 builds the first `Rc` in a
 /// helper taking no arguments. Helpers count only when no function makes all
 /// three itself, since on Windows 2498 twelve reach three through one.
 fn handle_new<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
-   const ALLOCATIONS: usize = 3;
+   const ALLOCATIONS: std::ops::RangeInclusive<usize> = 3..=4;
    const LONGEST: usize = 0x400;
    let source = ix.source(SOURCE);
    let mut near = source.callers().into_iter().collect::<Vec<Func<'ix>>>();
@@ -562,11 +562,11 @@ fn handle_new<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    };
    let (own, rest): (Vec<Func<'ix>>, Vec<Func<'ix>>) = near
       .into_iter()
-      .partition(|func| allocations(ix, func) == ALLOCATIONS);
+      .partition(|func| ALLOCATIONS.contains(&allocations(ix, func)));
    let found = if own.is_empty() {
       rest
          .into_iter()
-         .filter(|func| with_helpers(func) == ALLOCATIONS)
+         .filter(|func| ALLOCATIONS.contains(&with_helpers(func)))
          .collect::<Vec<Func<'ix>>>()
    } else {
       own
