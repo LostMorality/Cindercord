@@ -315,7 +315,8 @@ impl Body {
    }
 
    /// Follows values through the body in order. Control flow is not
-   /// merged: after a jump or return only callee-saved registers keep theirs.
+   /// merged: after a jump or return only callee-saved registers keep theirs,
+   /// and those with none take what every earlier branch there agrees on.
    #[expect(clippy::too_many_lines, reason = "one pass over each instruction kind")]
    pub fn flow(&self, ix: &Index<'_>) -> Flow {
       let abi = self.abi;
@@ -330,8 +331,12 @@ impl Body {
       }
       let mut flow = Flow::default();
       let mut info = InstructionInfoFactory::new();
+      let mut branches = Branches::default();
       for (n, insn) in self.code.iter().enumerate() {
          let depth = self.depth.get(n).copied().flatten();
+         if n > 0 && leaves(&self.code[n - 1]) {
+            branches.fill(insn.ip(), &mut state);
+         }
          // A struct built in the frame is often filled through a register
          // holding its address.
          let slot = self.slot(n).or_else(|| {
@@ -561,14 +566,53 @@ impl Body {
                None => state.slots.remove(&(-depth - 8)),
             };
          }
-         if matches!(
-            insn.flow_control(),
-            FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::Return
-         ) {
+         branches.note(insn, abi, &state);
+         if leaves(insn) {
             state.regs.retain(|reg, _| abi.saved.contains(reg));
          }
       }
       flow
+   }
+}
+
+/// Whether the next instruction only runs when something jumps to it.
+fn leaves(insn: &Instruction) -> bool {
+   matches!(
+      insn.flow_control(),
+      FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::Return
+   )
+}
+
+/// The callee-saved registers' values at each branch's target, those its
+/// branches so far agree on.
+#[derive(Default)]
+struct Branches(HashMap<u64, HashMap<Register, Val>>);
+
+impl Branches {
+   fn note(&mut self, insn: &Instruction, abi: Abi, state: &State) {
+      if !matches!(
+         insn.flow_control(),
+         FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
+      ) {
+         return;
+      }
+      self
+         .0
+         .entry(insn.near_branch_target())
+         .and_modify(|held| held.retain(|reg, value| state.regs.get(reg) == Some(value)))
+         .or_insert_with(|| {
+            abi.saved
+               .iter()
+               .filter_map(|&reg| Some((reg, *state.regs.get(&reg)?)))
+               .collect()
+         });
+   }
+
+   /// Gives registers of `state` without a value the one they have at `at`.
+   fn fill(&self, at: u64, state: &mut State) {
+      for (&reg, &value) in self.0.get(&at).into_iter().flatten() {
+         state.regs.entry(reg).or_insert(value);
+      }
    }
 }
 

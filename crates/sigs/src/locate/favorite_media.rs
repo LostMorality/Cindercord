@@ -72,6 +72,9 @@ pub struct FavoriteMedia {
    pub embed_animated_call: usize,
    pub animated_test:       AnimatedTest,
    pub render:              usize,
+   /// Whether the renderer takes a flag before its last argument, as builds
+   /// from 101966 do.
+   pub render_flag:         bool,
    pub clickable:           usize,
    pub click_flag:          ClickFlag,
    pub animation:           usize,
@@ -327,7 +330,7 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
    };
    let (accessory, gif_format, animated) = accessory_selector(ix, abi)?;
    let video = video_star(ix, abi, accessory, animated).ok();
-   let render = attachment_renderer(ix, animation)?;
+   let (render, render_flag) = attachment_renderer(ix, animation)?;
    let poster = video
       .as_ref()
       .and_then(|video| poster_star(ix, abi, render, video).ok());
@@ -352,6 +355,7 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
          Err(()) => AnimatedTest::Extension,
       },
       render,
+      render_flag,
       clickable,
       click_flag,
       animation,
@@ -640,8 +644,9 @@ fn media_args(flow: &Flow, id: i64) -> Found<(usize, usize)> {
 }
 
 /// The render's `into_any(out, root)` calls on its return slot each follow
-/// a `children` call. The animated branch's pushes the accessory from the
-/// selector's `out` slot; the player branch's never reads it.
+/// a `children` call, which takes a root in the frame too, unlike the new
+/// `Div` an empty element finishes. The animated branch's pushes the accessory
+/// from the selector's `out` slot; the player branch's never reads it.
 fn player_finish(body: &Body, flow: &Flow, out: i64) -> Found<(usize, usize)> {
    let mut player = Vec::new();
    let mut animated = 0;
@@ -655,6 +660,9 @@ fn player_finish(body: &Body, flow: &Flow, out: i64) -> Found<(usize, usize)> {
       ) else {
          continue;
       };
+      if !matches!(last.int(1), Some(Val::Frame(_))) {
+         continue;
+      }
       if (earlier.index..last.index).any(|n| body.slot(n) == Some(out)) {
          animated += 1;
       } else {
@@ -753,12 +761,23 @@ fn accessory_selector(ix: &Index<'_>, abi: Abi) -> Found<(usize, u8, usize)> {
 /// Discord's attachment media renderer. Its thirteenth argument asks for
 /// animated playback, the only route to the animated component that draws the
 /// GIF star; without it every item becomes a plain image.
-fn attachment_renderer(ix: &Index<'_>, animation: usize) -> Found<usize> {
-   Ok(ix
+fn attachment_renderer(ix: &Index<'_>, animation: usize) -> Found<(usize, bool)> {
+   let render = ix
       .literal(b"media-{}")
       .filter(|func| renderer_abi(ix, *func, animation))
-      .one("attachment media renderer")?
-      .start)
+      .one("attachment media renderer")?;
+   let flag = locate::stack_arity(ix, &render) == Some(renderer_args(ix).0 + 1);
+   Ok((render.start, flag))
+}
+
+/// The attachment renderer's argument count, floats left out where they have
+/// registers of their own, and where its playback flag is above its return
+/// address.
+const fn renderer_args(ix: &Index<'_>) -> (usize, isize) {
+   match ix.isa {
+      Isa::X86_64 { win64: true } => (17, 0x68),
+      _ => (14, 0x20),
+   }
 }
 
 /// The renderer's media wrapper takes `!playing` as its first byte argument:
@@ -830,14 +849,11 @@ fn clickable_wrapper(ix: &Index<'_>, abi: Abi, render: usize) -> Found<(usize, C
    only(found, "attachment media click wrappers")
 }
 
-/// The renderer takes seventeen arguments, three of them floats: it reads the
-/// last from the stack, a byte from the thirteenth (the playback flag) and
+/// The renderer takes seventeen arguments, or eighteen with a flag before the
+/// last, three of them floats: it reads the last from the stack, a byte from the thirteenth (the playback flag) and
 /// tests the `MediaItem`'s optional animation.
 fn renderer_abi(ix: &Index<'_>, func: Func<'_>, animation: usize) -> bool {
-   let (ints, play) = match ix.isa {
-      Isa::X86_64 { win64: true } => (17, 0x68),
-      _ => (14, 0x20),
-   };
+   let (ints, play) = renderer_args(ix);
    let steps = func.steps();
    let mut reads_play = false;
    crate::index::flow::walk(ix.isa, &steps, |_, step, vals| {
@@ -853,7 +869,7 @@ fn renderer_abi(ix: &Index<'_>, func: Func<'_>, animation: usize) -> bool {
       }
    });
    reads_play
-      && locate::stack_arity(ix, &func) == Some(ints)
+      && locate::stack_arity(ix, &func).is_some_and(|args| args == ints || args == ints + 1)
       && steps.iter().any(|s| {
          matches!(s.op, Op::CmpMem { offset, size: 8, value: u64::MAX, .. }
             if usize::try_from(offset).ok() == Some(animation))
@@ -1305,6 +1321,14 @@ fn play_cover(ix: &Index<'_>, abi: Abi, body: &Body, flow: &Flow, shared: usize)
       .filter(|start| called.contains(start))
       .collect::<Vec<_>>();
    helpers.sort_unstable();
+   // Newer builds also draw a bare cover for media without the hover controls.
+   // The one with them names the id again, as the group they follow.
+   let named = |helper: &usize| helpers.iter().filter(|at| *at == helper).count();
+   let mut grouped = helpers.clone();
+   grouped.retain(|helper| named(helper) > 1);
+   if !grouped.is_empty() {
+      helpers = grouped;
+   }
    helpers.dedup();
    let sites = helpers
       .into_iter()

@@ -76,7 +76,8 @@ type RenderFn = unsafe extern "C" fn(
    u8,
    usize,
    usize,
-   u8,
+   usize,
+   usize,
    usize,
 ) -> usize;
 /// `(builder, clickable, captures)`, the captures holding the `MediaItem`
@@ -159,7 +160,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let _ = FOUND.set(found);
    // Installation runs before Discord starts its threads, and each locator
    // checks the ABI its detour below takes.
-   // SAFETY: the renderer reads exactly seventeen arguments, three of them
+   // SAFETY: the renderer reads seventeen or eighteen arguments, three of them
    // floats, a byte flag in the thirteenth, and the MediaItem animation.
    if let Some(orig) = unsafe {
       crate::hook_sret(
@@ -711,6 +712,9 @@ extern "C" fn clickable_pointer(builder: usize, captures: *const usize) -> usize
    }
 }
 
+/// Takes a word past the arguments of a renderer without the flag before its
+/// last one. The caller's frame holds that word, and the renderer never reads
+/// it.
 extern "C" fn render(
    message: usize,
    index: usize,
@@ -727,9 +731,15 @@ extern "C" fn render(
    play: u8,
    a14: usize,
    a15: usize,
-   a16: u8,
-   context: usize,
+   a16: usize,
+   a17: usize,
+   a18: usize,
 ) -> usize {
+   let context = if FOUND.get().is_some_and(|found| found.render_flag) {
+      a18
+   } else {
+      a17
+   };
    let play = if play == 0
       && !item.is_null()
       && ENABLED.load(Ordering::Acquire)
@@ -752,7 +762,7 @@ extern "C" fn render(
    let result = unsafe {
       RENDER.wait()(
          message, index, item, width, height, scale, a7, a8, a9, a10, a11, a12, play, a14, a15,
-         a16, context,
+         a16, a17, a18,
       )
    };
    RENDERING_MEDIA.set(outer);
