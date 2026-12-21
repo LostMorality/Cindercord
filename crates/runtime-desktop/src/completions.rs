@@ -51,6 +51,8 @@ type BuildFn = unsafe extern "C" fn(
    Word,
    Word,
    Word,
+   Word,
+   Word,
 ) -> *mut u8;
 
 /// Discord's emoji search keeps its first 20 matches (gbd95647), and plugin
@@ -108,9 +110,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let target = found.build;
    let _ = FOUND.set(found);
    // SAFETY: the x64 locator verifies the first argument is the return slot and
-   // exactly twelve integer words include it. The native C ABI forwards the
-   // Win64 shadow space and eight stack arguments, or the six SysV stack
-   // arguments, before inspecting out.
+   // at most fourteen integer words include it. The detour forwards all
+   // fourteen; a build taking fewer never reads the rest.
    let Some(orig) = (unsafe {
       crate::hook::<BuildFn>(
          image,
@@ -193,11 +194,13 @@ unsafe extern "C" fn build(
    a9: Word,
    a10: Word,
    a11: Word,
+   a12: Word,
+   a13: Word,
 ) -> *mut u8 {
    // The jump is written just before `BUILD` is set, all before Discord runs.
    let original = *BUILD.wait();
    // SAFETY: forwards Discord's arguments to the original builder.
-   let ret = unsafe { original(out, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
+   let ret = unsafe { original(out, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13) };
    if ACTIVE.load(Ordering::Acquire)
       && !out.is_null()
       && let Some(found) = FOUND.get()
