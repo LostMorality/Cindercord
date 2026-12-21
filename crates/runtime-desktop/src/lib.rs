@@ -1131,7 +1131,7 @@ fn open_settings_tab(body: &[u8]) -> remote::Reply {
       Err(SurfaceError::Invalid) => {
          remote::err(
             "400 Bad Request",
-            "unknown tab; try themes, plugins, catalog, equicord, general, updater",
+            "unknown tab; try settings, plugins, themes, catalog, equicord, updater",
          )
       },
       Err(_) => {
