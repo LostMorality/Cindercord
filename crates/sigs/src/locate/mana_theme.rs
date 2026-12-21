@@ -931,6 +931,9 @@ fn decode_drop_layout(
 /// `App::set_global::<ManaTheme>` invokes immediately afterwards to rebuild
 /// Discord's GPUI component `Theme` global (colors, fonts, shadows) from the
 /// newly installed `ManaTheme`.
+///
+/// It names the shadows it rebuilds until 2.0.101966, whose shadows no longer
+/// follow the theme. There it is the one function most callers call next.
 fn locate_sync_theme(ix: &Index<'_>, set_global: usize) -> Found<usize> {
    let func = ix.func(set_global)?;
    let shadow_loaders: Vec<usize> = ix
@@ -938,17 +941,30 @@ fn locate_sync_theme(ix: &Index<'_>, set_global: usize) -> Found<usize> {
       .iter()
       .map(|f| f.start)
       .collect();
+   let callers = func.callers();
    let mut next_callees = Vec::new();
-   for caller in func.callers() {
-      let calls = caller.calls();
-      for pair in calls.windows(2) {
-         if pair[0] == set_global && shadow_loaders.binary_search(&pair[1]).is_ok() {
-            next_callees.push(pair[1]);
-         }
-      }
+   for caller in callers.iter() {
+      let mut next = caller
+         .calls()
+         .windows(2)
+         .filter(|pair| pair[0] == set_global)
+         .map(|pair| pair[1])
+         .collect::<Vec<_>>();
+      next.sort_unstable();
+      next.dedup();
+      next_callees.extend(next);
    }
    next_callees.sort_unstable();
+   let shared: Vec<usize> = next_callees
+      .chunk_by(|a, b| a == b)
+      .filter(|run| run.len() > 1 && run.len() * 2 > callers.len())
+      .map(|run| run[0])
+      .collect();
    next_callees.dedup();
+   next_callees.retain(|callee| shadow_loaders.binary_search(callee).is_ok());
+   if next_callees.is_empty() {
+      next_callees = shared;
+   }
    one("ManaTheme sync_theme", &next_callees)
 }
 
