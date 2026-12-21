@@ -176,11 +176,11 @@ impl Nodes {
       let children = unsafe {
          let contents = (self.contents)(&raw mut node);
          let data = contents.add(self.children.data);
-         let capacity = contents.add(self.children.capacity).cast::<usize>().read();
+         let capacity = contents.add(self.children.capacity).cast::<usize>().read_unaligned();
          if capacity < 2 {
             return node;
          }
-         let [list, len] = data.cast::<[usize; 2]>().read();
+         let [list, len] = data.cast::<[usize; 2]>().read_unaligned();
          if list == 0 || len < 2 || len > capacity {
             return node;
          }
@@ -493,6 +493,7 @@ fn keep_text(text: &str) -> bool {
       return false;
    }
    text.clone_into(&mut kept);
+   drop(kept);
    true
 }
 
