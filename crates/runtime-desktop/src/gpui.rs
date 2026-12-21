@@ -3887,6 +3887,8 @@ mod tests {
                   };
                   *count
                ],
+               press: None,
+               tag:   false,
             }
          })
          .collect()

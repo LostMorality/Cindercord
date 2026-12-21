@@ -250,6 +250,7 @@ use phoenix_runtime::{
    DiscordBuild,
    Error,
    FloatingPanelLook,
+   Gesture,
    HeldKeys,
    Here,
    Holding,
@@ -1747,6 +1748,16 @@ impl Platform for Desktop {
    #[cfg(any(x86_desktop, arm64_desktop))]
    fn composer_text(&self) -> Option<String> {
       composer::input::text(self)
+   }
+
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   fn start_gesture(&self, message: u64, gesture: Gesture) -> Result<(), UiRefusal> {
+      double_click::pane::queue(message, gesture)
+   }
+
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+   fn start_gesture(&self, _message: u64, _gesture: Gesture) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
    }
 
    fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {

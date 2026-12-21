@@ -9,7 +9,7 @@ interface files {
    /// file returns already-exists, even if the picker lets the user select it.
    save-as: async func(suggested: string) -> result<option<file>, file-error>;
 
-   /// A fresh directory under Sunbird's exports folder for one export.
+   /// A fresh directory under Cindercord's exports folder for one export.
    new-folder: func() -> result<folder, file-error>;
 
    resource folder {

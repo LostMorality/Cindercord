@@ -1947,6 +1947,11 @@ pub trait Platform: Sync {
       None
    }
 
+   /// Starts `gesture` on `message` as a double tap that picked it would.
+   fn start_gesture(&self, _message: u64, _gesture: Gesture) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Registers a wasm plugin's slash command with the platform's `/` list.
    fn command_added(&self, _command: &WasmCommand) -> Result<(), CommandRefusal> {
       Err(CommandRefusal::NotOnThisPlatform)

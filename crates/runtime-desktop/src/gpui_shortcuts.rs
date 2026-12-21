@@ -260,6 +260,7 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
    }
    // SAFETY: this dispatcher's window and app stay live until it returns.
    unsafe { press_after(window, app) };
+   crate::double_click::pane::run_queued(window, app.cast());
    result
 }
 

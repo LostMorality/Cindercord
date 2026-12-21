@@ -94,7 +94,7 @@ impl Permission {
          Self::DiscordRead => "read anything as you",
          Self::DiscordWrite => "change anything as you",
          Self::Http => "any host",
-         Self::Files => "write new files in Sunbird's exports folder",
+         Self::Files => "write new files in Cindercord's exports folder",
          Self::Messages => "read and rewrite",
          Self::GlobalShortcuts => "keys pressed in any app",
          Self::Hooks => "full access",

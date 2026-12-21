@@ -167,7 +167,7 @@ impl Manifest {
 }
 
 /// One interface a plugin may import, and the grant that allows it.
-const GRANTED: [(&str, Option<Permission>); 28] = [
+const GRANTED: [(&str, Option<Permission>); 29] = [
    ("types", None),
    ("entities", None),
    ("host", None),
@@ -1650,6 +1650,16 @@ fn manifest(bytes: &[u8]) -> Option<Manifest> {
 #[cfg(test)]
 mod platform_tests {
    use super::*;
+
+   #[test]
+   fn files_asks_only_for_the_grants_its_functions_need() {
+      let http = BTreeSet::from([Permission::Http]);
+      let files = BTreeSet::from([Permission::Files]);
+      assert_eq!(files_grants(["save", "open", "show-picture", "picked-file"]), http);
+      assert_eq!(files_grants(["save-as", "new-folder", "[method]file.write"]), files);
+      assert_eq!(files_grants(["save", "save-as"]), &http | &files);
+      assert!(files_grants([]).is_empty());
+   }
 
    fn foreign_component(extra: &str) -> Vec<u8> {
       component(&format!(

@@ -1,6 +1,8 @@
-//! `files`: saving into the user's Downloads folder, the file picker, pictures
-//! in memory and write-only exports, where only this host holds paths and open
-//! files. `apps`: opening the app links Equicord's `OpenInApp` makes.
+//! `files` and `apps`.
+//!
+//! `files` saves into the user's Downloads folder, picks files, holds pictures
+//! in memory and writes exports, where only this host holds paths and open
+//! files. `apps` opens the app links Equicord's `OpenInApp` makes.
 
 use std::{
    fs::{
