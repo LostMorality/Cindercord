@@ -134,9 +134,9 @@ Installed copies read `https://github.com/LostMorality/Cindercord/releases/lates
 
 The exe is not code-signed, so Windows SmartScreen warns on first run: click **More info**, then **Run anyway**.
 
-## Help and contributing
+## Something wrong?
 
-Found a bug or have an idea? [Open an issue](https://github.com/LostMorality/Cindercord/issues). Take tokens, messages and account details out of logs and screenshots first. To change code, read [CONTRIBUTING.md](CONTRIBUTING.md).
+Found a bug or have an idea? Message **nolifepops** on Discord. Take tokens, messages and account details out of logs and screenshots first.
 
 ## Licence
 
