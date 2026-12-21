@@ -10,6 +10,9 @@
 //!
 //! The caller loads `SessionRedirector` as the gate's argument, calls it and
 //! tests `test al, al; je skip`, where `skip` returns without redirecting.
+//!
+//! 2.0.101966 dropped the redirect along with the campaign's own module, so
+//! there is nothing to turn off.
 
 use iced_x86::Mnemonic;
 
@@ -27,6 +30,8 @@ use crate::{
 
 /// The location the gate is asked about.
 const LOCATION: &[u8] = b"SessionRedirector";
+/// The module of the campaign, in the type names of a build that has it.
+const MODULE: &[u8] = b"hexagon_campaign::";
 /// What every campaign experiment's name holds, which the gate loads.
 const CAMPAIGN: &[u8] = b"-campaign";
 /// The most instructions between loading the location and calling the gate.
@@ -46,11 +51,16 @@ const TEST_AL: [u8; 2] = [0x84, 0xC0];
 /// (`74`) becomes `jmp short` (`EB`), a near one (`0F 84 rel32`) `nop; jmp
 /// rel32` (`90 E9`), which ends where the `je` did, so its displacement
 /// stays.
+///
+/// None on a build without the campaign, which never redirects.
 pub fn startup_redirect(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return Err("the startup quest redirect is only located on x86-64".into());
    }
    let hits = ix.text(LOCATION);
+   if hits.is_empty() && ix.text(MODULE).is_empty() {
+      return Ok(Vec::new());
+   }
    let [hit] = hits[..] else {
       return Err(format!(
          "{} copies of the {:?} location",
@@ -131,5 +141,11 @@ fn skip_branch(ix: &Index<'_>, after: &[Step]) -> Option<Step> {
 
 /// What `sigscan` prints for this locator.
 pub fn probe(ix: &Index<'_>) -> Found<String> {
-   startup_redirect(ix).map(|patches| format!("{patches:x?}"))
+   startup_redirect(ix).map(|patches| {
+      if patches.is_empty() {
+         "not needed on this build: nothing redirects to Quests".into()
+      } else {
+         format!("{patches:x?}")
+      }
+   })
 }
