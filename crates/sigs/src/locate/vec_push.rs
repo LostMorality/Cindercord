@@ -220,11 +220,14 @@ pub fn reserve(ix: &Index<'_>, func: usize) -> Option<GrowLayout> {
    let writes_vec = {
       let steps = seeded_steps(ix, ix.func(func).ok()?.flat_steps(), &[(vec, 0)]);
       let regs = regs_of(ix, &steps);
+      // The registers that may hold it on some path, not only on all.
+      let may = super::menu::arg_holders(ix, &steps, vec)?;
       let first_call = steps
          .iter()
          .position(|step| super::menu::hands_off_or_leaves(&steps, step));
       let on_stack = super::menu::stack_handed(ix, &steps, &regs, |index, reg| {
-         crate::locate::arg_offset(regs[index][usize::from(reg)]).is_some()
+         may[index] & 1 << reg != 0
+            || crate::locate::arg_offset(regs[index][usize::from(reg)]).is_some()
       });
       steps
          .iter()
@@ -232,7 +235,9 @@ pub fn reserve(ix: &Index<'_>, func: usize) -> Option<GrowLayout> {
          .enumerate()
          .any(|(index, (step, regs))| {
             let in_vec = |reg: crate::index::Reg| {
-               matches!(regs[usize::from(reg)], Val::Stack(at) if at >= ARG / 2).then_some(0)
+               (may[index] & 1 << reg != 0
+                  || matches!(regs[usize::from(reg)], Val::Stack(at) if at >= ARG / 2))
+               .then_some(0)
             };
             match step.op {
                // Only the grow call it makes first may get the Vec.

@@ -1133,6 +1133,8 @@ fn x86(
    // `(rbp - rsp, rbp - rsp once the prologue ends)` turns each `rbp` access
    // into the `rsp` one the other builds lower to.
    let mut frame = None::<(isize, Option<isize>)>;
+   // The `rep movs`es, by index, and the bytes each copies at a time.
+   let mut copies = Vec::new();
    while steps.len() < limit && decoder.can_decode() {
       decoder.decode_out(&mut instruction);
       if instruction.is_invalid() {
@@ -1184,12 +1186,8 @@ fn x86(
          ))
       .then(|| instruction.immediate(0));
       // Rebased as `op` is, so it names the same slots.
-      let indexed_store = (instruction.mnemonic() == Mnemonic::Mov
-         && instruction.op0_kind() == OpKind::Memory
-         && gpr(instruction.memory_index()).is_some())
-      .then(|| gpr(instruction.memory_base()))
-      .flatten()
-      .map(|base| if base == RBP && frame.is_some() { SP } else { base });
+      let indexed_store = x86_indexed_store(&instruction)
+         .map(|base| if base == RBP && frame.is_some() { SP } else { base });
       let opens = op == (Op::Move { dst: RBP, src: SP })
          && steps.len() == 1
          && image.read(steps[0].at, 1) == Some(&[0x55][..]);
@@ -1204,7 +1202,8 @@ fn x86(
       let Ok(len) = u8::try_from(instruction.len()) else {
          break;
       };
-
+      let block = untraced_load.as_ref().and_then(|_| x86_copy_size(&instruction));
+      copies.extend(block.map(|size| (steps.len(), size)));
       steps.push(Step {
          at,
          len,
@@ -1218,6 +1217,62 @@ fn x86(
          native: Native::X86(instruction.mnemonic()),
       });
    }
+   for (copy, size) in copies {
+      x86_size_copy(steps, copy, size);
+   }
+}
+
+/// Gives the read of the `rep movs` at `steps[copy]`, which copies `size`
+/// bytes at a time, its length when its count is known.
+#[cfg(desktop_locators)]
+fn x86_size_copy(steps: &mut [Step], copy: usize, size: usize) {
+   if let Some(count) = x86_copy_count(steps, copy)
+      && let Some(len) = count.checked_mul(size).and_then(|len| isize::try_from(len).ok())
+      && let Some(read) = &mut steps[copy].untraced_load
+   {
+      read.span = Some((0, len));
+   }
+}
+
+/// The base of a `mov` to memory that also adds an index register.
+#[cfg(desktop_locators)]
+fn x86_indexed_store(instruction: &Instruction) -> Option<Reg> {
+   (instruction.mnemonic() == Mnemonic::Mov
+      && instruction.op0_kind() == OpKind::Memory
+      && gpr(instruction.memory_index()).is_some())
+   .then(|| gpr(instruction.memory_base()))?
+}
+
+/// The bytes a `rep movs` copies at a time.
+#[cfg(desktop_locators)]
+fn x86_copy_size(instruction: &Instruction) -> Option<usize> {
+   (instruction.has_rep_prefix()
+      && instruction.op0_kind() == OpKind::MemoryESRDI
+      && instruction.op1_kind() == OpKind::MemorySegRSI)
+      .then(|| instruction.memory_size().size())
+}
+
+/// The count the block of the `rep movs` at `steps[copy]` loads into `rcx` for
+/// it, when no jump can get between the two.
+#[cfg(desktop_locators)]
+fn x86_copy_count(steps: &[Step], copy: usize) -> Option<usize> {
+   const RCX: Reg = 1;
+   let leaves = |step: &Step| {
+      matches!(step.op, Op::Call(_) | Op::Branch(_) | Op::Jump(_) | Op::Ret)
+         || matches!(step.native, Native::X86(Mnemonic::Call | Mnemonic::Jmp))
+   };
+   let set = steps[..copy].iter().rposition(|step| leaves(step) || step.writes & 1 << RCX != 0)?;
+   let Op::Imm { reg: RCX, value } = steps[set].op else {
+      return None;
+   };
+   let between = steps[set].at + 1..=steps[copy].at;
+   let entered = steps.iter().any(|step| {
+      match step.op {
+         Op::Branch(target) | Op::Jump(target) => between.contains(&target),
+         _ => crate::index::flow::jumps_away(step),
+      }
+   });
+   (!entered).then(|| usize::try_from(value).ok())?
 }
 
 #[allow(

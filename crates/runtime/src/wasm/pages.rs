@@ -64,6 +64,8 @@ pub(crate) enum Made {
    Radio(ui::Select),
    Checkbox(ui::Checkbox),
    Badge(ui::Badge),
+   ColorPicker(u32, u64),
+   ColorSwatches(ui::ColorSwatches, u64),
    Markup(String),
    HoverRow,
    Panes { width: u32, height: u32 },
@@ -77,6 +79,19 @@ pub(crate) enum Made {
 }
 
 impl Made {
+   const fn pick_color(&mut self, rgb: u32, revision: u64) -> bool {
+      let (color, current) = match self {
+         Self::ColorPicker(color, current) => (color, current),
+         Self::ColorSwatches(swatches, current) => (&mut swatches.color, current),
+         _ => return false,
+      };
+      if *current != revision {
+         return false;
+      }
+      *color = rgb;
+      true
+   }
+
    /// Whether what the user did in it is drawn from the node rather than
    /// held by the platform, as a range's dragged pair is.
    const fn picks(&self) -> bool {
@@ -237,6 +252,15 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
             color: badge.color,
          }
       },
+      &Made::ColorPicker(color, revision) => PageKind::ColorPicker { color, revision },
+      Made::ColorSwatches(swatches, revision) => {
+         PageKind::ColorSwatches {
+            color:    swatches.color,
+            default:  swatches.default,
+            presets:  swatches.presets.clone(),
+            revision: *revision,
+         }
+      },
       Made::Markup(text) => PageKind::Markup(text.clone()),
       Made::HoverRow => PageKind::HoverRow,
       &Made::Panes { width, height } => PageKind::Panes { width, height },
@@ -262,26 +286,7 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
             marks: marks(slider),
          }
       },
-      Made::Range(range) => {
-         // What the drag last reported, until `update-range` replaces it.
-         let (low, high) = data
-            .typed
-            .as_deref()
-            .and_then(|pair| pair.split_once(','))
-            .and_then(|(low, high)| Some((low.parse().ok()?, high.parse().ok()?)))
-            // A span wide enough to overflow reports NaN, which clamp below
-            // would panic on.
-            .filter(|&(low, high): &(f32, f32)| low.is_finite() && high.is_finite())
-            .unwrap_or((range.low, range.high));
-         let low = low.clamp(range.min, range.max);
-         PageKind::Range {
-            min:    range.min,
-            max:    range.max,
-            step:   range.step,
-            low,
-            high:   high.clamp(low, range.max),
-         }
-      },
+      Made::Range(range) => range_kind(range, data.typed.as_deref()),
       Made::Progress(progress) => {
          PageKind::Progress {
             // `clamp` keeps a NaN, which would reach the bar.
@@ -300,6 +305,25 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
       key,
       kind,
       children: children.iter().map(|child| draw(child, keys)).collect(),
+   }
+}
+
+/// `typed` is what the drag last reported, until `update-range` replaces it.
+fn range_kind(range: &ui::Range, typed: Option<&str>) -> PageKind {
+   let (low, high) = typed
+      .and_then(|pair| pair.split_once(','))
+      .and_then(|(low, high)| Some((low.parse().ok()?, high.parse().ok()?)))
+      // A span wide enough to overflow reports NaN, which clamp below would
+      // panic on.
+      .filter(|&(low, high): &(f32, f32)| low.is_finite() && high.is_finite())
+      .unwrap_or((range.low, range.high));
+   let low = low.clamp(range.min, range.max);
+   PageKind::Range {
+      min: range.min,
+      max: range.max,
+      step: range.step,
+      low,
+      high: high.clamp(low, range.max),
    }
 }
 
@@ -687,6 +711,7 @@ pub fn event(id: u64, event: PageEvent) {
          PageEvent::Pressed(key)
          | PageEvent::Toggled(key, _)
          | PageEvent::Typed(key, _)
+         | PageEvent::Picked { node: key, .. }
          | PageEvent::Dragged { node: key, .. } => page.keys.get(key).and_then(Weak::upgrade),
          PageEvent::Dismissed => Some(Arc::clone(&page.root)),
       };
@@ -706,6 +731,7 @@ pub fn event(id: u64, event: PageEvent) {
    let mut data = lock(&node);
    let tag = data.tag;
    let mut select = data.made.picks();
+   let mut pick = None;
    let ui_event = match event {
       PageEvent::Pressed(_) => UiEvent::Press,
       PageEvent::Toggled(_, on) => {
@@ -719,6 +745,12 @@ pub fn event(id: u64, event: PageEvent) {
       PageEvent::Typed(_, text) => {
          data.typed = Some(text.clone());
          UiEvent::Input(text)
+      },
+      PageEvent::Picked {
+         color, revision, ..
+      } => {
+         pick = Some((Arc::clone(&node), color, revision));
+         UiEvent::Input(format!("#{color:06x}"))
       },
       PageEvent::Dragged {
          low, high, scale, ..
@@ -750,6 +782,13 @@ pub fn event(id: u64, event: PageEvent) {
    let place = place_here();
    session.run(Box::new(move |accessor, exports| {
       Box::pin(async move {
+         // A plugin update can overtake a queued pick. Validate while holding
+         // the plugin store, immediately before the callback.
+         if let Some((node, color, revision)) = pick
+            && !lock(&node).made.pick_color(color, revision)
+         {
+            return Ok(());
+         }
          if let Some(node) = feedback {
             redraw(&node);
          }
@@ -759,4 +798,13 @@ pub fn event(id: u64, event: PageEvent) {
          }
       })
    }));
+}
+
+#[test]
+fn a_queued_pick_cannot_overwrite_a_newer_color() {
+   let mut made = Made::ColorPicker(0xAB_CDEF, 2);
+   assert!(!made.pick_color(0, 1));
+   assert!(matches!(made, Made::ColorPicker(0xAB_CDEF, 2)));
+   assert!(made.pick_color(0x12_3456, 2));
+   assert!(matches!(made, Made::ColorPicker(0x12_3456, 2)));
 }

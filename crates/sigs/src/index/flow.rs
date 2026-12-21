@@ -8,7 +8,10 @@
 //!   with the fall-through unless a jump or return ends it. Back edges and jump
 //!   tables end the fall-through but are not followed.
 
-use std::collections::HashMap;
+use std::{
+   borrow::Cow,
+   collections::HashMap,
+};
 
 use crate::index::{
    Isa,
@@ -243,6 +246,11 @@ pub fn follow(
 /// Returns whether that is every offset. When it is not, because a loop moves
 /// the address on or a step copies it where [`Op`] doesn't tell, a register
 /// may hold one more, so callers have to refuse the function.
+///
+/// A load through an index into the frame, `lea r12, [rsp + rcx * 8]; mov rax,
+/// [r12]`, is taken for one from a local array, not from a slot a register was
+/// saved in: the compiler only reaches those at their own offset, and builds
+/// walk arrays next to them.
 #[cfg(desktop_locators)]
 #[must_use]
 pub fn follow_any(
@@ -288,19 +296,153 @@ type Saved = (Reg, isize, isize);
 struct Facts {
    held:   Vec<Held>,
    spills: Vec<Saved>,
+   /// The registers that may hold an address in the frame, and its offset
+   /// from the stack pointer: a slot is the same one through each of them.
+   frames: Vec<Held>,
+   /// The registers outside the frame a slot was saved through, a bit each,
+   /// and [`GONE`] once one of them holds something else: any other register
+   /// may point at the same slot.
+   outside: u64,
 }
+
+/// [`Facts::outside`]'s bit for a slot no register is known to reach.
+const GONE: u64 = 1 << 32;
 
 impl Facts {
    /// Adds `other`'s facts, and tells whether any was new.
    fn merge(&mut self, other: &Self) -> bool {
-      let before = (self.held.len(), self.spills.len());
+      let counts =
+         |facts: &Self| (facts.held.len(), facts.spills.len(), facts.frames.len(), facts.outside);
+      let before = counts(self);
+      self.outside |= other.outside;
       self.held.extend(&other.held);
-      self.held.sort_unstable();
-      self.held.dedup();
       self.spills.extend(&other.spills);
+      self.frames.extend(&other.frames);
+      self.dedup();
+      before != counts(self)
+   }
+
+   /// Leaves each fact once.
+   fn dedup(&mut self) {
+      for facts in [&mut self.held, &mut self.frames] {
+         facts.sort_unstable();
+         facts.dedup();
+      }
       self.spills.sort_unstable();
       self.spills.dedup();
-      before != (self.held.len(), self.spills.len())
+   }
+
+   /// Whether `base` is no known address in the frame.
+   fn is_outside(&self, sp: Reg, base: Reg) -> bool {
+      base != sp && !self.frames.iter().any(|held| held.0 == base)
+   }
+
+   /// Whether `step` may copy what is held somewhere not followed, with
+   /// `spills` the [`Self::reachable_spills`].
+   fn loses(&self, sp: Reg, step: &Step, spills: &[Saved]) -> bool {
+      self.held.iter().any(|&(reg, _)| step.untraced & 1 << reg != 0)
+         || step
+            .untraced_load
+            .is_some_and(|read| spills.iter().any(|&(base, slot, _)| read.reaches(base, slot)))
+         || step.moves_sp && self.spills.iter().any(|&(base, ..)| base == sp)
+         || self.loads_unknown_slot(sp, step)
+         // A slot's base moved by an amount nobody knows may still reach it.
+         || spills
+            .iter()
+            .any(|&(base, ..)| step.untraced & step.writes & 1 << base != 0)
+   }
+
+   /// Whether `step` loads a word that may be a slot saved through a register
+   /// other than the one it loads through.
+   fn loads_unknown_slot(&self, sp: Reg, step: &Step) -> bool {
+      let base = match step.op {
+         Op::Load { base, size: 8, .. } | Op::LoadPair { base, size: 8, .. } => Some(base),
+         _ => step.untraced_load.map(|read| read.base),
+      };
+      base.is_some_and(|base| self.outside & !(1 << base) != 0 && self.is_outside(sp, base))
+   }
+
+   /// Notes the slots `step` just `saved` outside the frame, and the bases
+   /// that no longer reach theirs.
+   fn track_outside(&mut self, isa: Isa, step: &Step, saved: &[Saved], returns: bool) {
+      for &(base, ..) in saved {
+         if self.is_outside(isa.sp(), base) {
+            self.outside |= 1 << base;
+         }
+      }
+      let mut lost = u64::from(step.writes);
+      if returns {
+         lost |= u64::from(isa.caller_saved());
+      }
+      if let Some((reg, _)) = moved_base(step) {
+         lost &= !(1 << reg);
+      }
+      if self.outside & lost != 0 {
+         self.outside = self.outside & !lost | GONE;
+      }
+   }
+
+   /// The spills, those in the frame once more from each register that may
+   /// hold an address in it.
+   fn reachable_spills(&self, sp: Reg) -> Cow<'_, [Saved]> {
+      if self.frames.is_empty() || self.spills.is_empty() {
+         return Cow::Borrowed(&self.spills);
+      }
+      let mut spills = self.spills.clone();
+      for &(reg, by) in &self.frames {
+         spills.extend(
+            self
+               .spills
+               .iter()
+               .filter(|&&(base, ..)| base == sp)
+               .map(|&(_, slot, at)| (reg, slot.wrapping_sub(by), at)),
+         );
+      }
+      Cow::Owned(spills)
+   }
+
+   /// Notes the frame addresses `step` leaves in registers.
+   fn track_frames(&mut self, isa: Isa, step: &Step, returns: bool) {
+      let of = |from: Reg| {
+         let own = (from == isa.sp()).then_some(0);
+         let held = self.frames.iter().filter(move |held| held.0 == from).map(|held| held.1);
+         own.into_iter().chain(held)
+      };
+      let mut found: Vec<Held> = Vec::new();
+      match step.op {
+         Op::Move { dst, src } => found.extend(of(src).map(|at| (dst, at))),
+         Op::Offset { reg, base, offset } => {
+            found.extend(of(base).map(|at| (reg, at.wrapping_add(offset))));
+         },
+         Op::Select {
+            dst,
+            if_true,
+            if_false,
+            increment,
+            size: 8,
+            ..
+         } => {
+            let by = isize::from(increment);
+            found.extend(of(if_true).map(|at| (dst, at)));
+            found.extend(of(if_false).map(|at| (dst, at.wrapping_add(by))));
+         },
+         _ => {},
+      }
+      if let Some((reg, by)) = step.writeback {
+         found.extend(of(reg).map(|at| (reg, at.wrapping_add(by))));
+      }
+      self.frames.retain(|&(reg, _)| {
+         step.writes & 1 << reg == 0 && !(returns && isa.caller_saved() & 1 << reg != 0)
+      });
+      self.frames.extend(found.into_iter().filter(|&(reg, _)| reg != isa.sp()));
+      // The same addresses, from where the stack pointer is now.
+      if let Some((_, by)) = moved_base(step).filter(|&(reg, _)| reg == isa.sp()) {
+         for (_, at) in &mut self.frames {
+            *at = at.wrapping_sub(by);
+         }
+      } else if step.moves_sp || step.writes & 1 << isa.sp() != 0 {
+         self.frames.clear();
+      }
    }
 }
 
@@ -309,7 +451,7 @@ impl Facts {
 struct Incoming {
    targets:  HashMap<usize, Facts>,
    /// What an indirect jump carries: a jump table's arms are not known, so it
-   /// may reach any block laid out after an ending.
+   /// may reach any step past the block the function opens with.
    indirect: Facts,
    /// Whether a step may have copied what is held somewhere not followed.
    lost:     bool,
@@ -331,29 +473,41 @@ fn follow_once(
 ) -> bool {
    let any = incoming.is_some();
    let mut learned = false;
+   let mut branched = false;
    let mut now = Facts::default();
    for (index, step) in steps.iter().enumerate() {
       if let Some(facts) = incoming.as_ref().and_then(|incoming| incoming.targets.get(&step.at)) {
          now.merge(facts);
+      }
+      if let Some(incoming) = incoming.as_ref().filter(|_| branched) {
+         now.merge(&incoming.indirect);
       }
       if let Some(seeds) = seeds.get(index) {
          let new = seeds.iter().filter(|held| !now.held.contains(held)).copied().collect::<Vec<_>>();
          now.held.extend(new);
       }
       visit(step, &now.held);
+      let spills = now.reachable_spills(isa.sp());
       if let Some(incoming) = incoming.as_deref_mut() {
-         incoming.lost |= now.held.iter().any(|&(reg, _)| step.untraced & 1 << reg != 0)
-            || step
-               .untraced_load
-               .is_some_and(|read| now.spills.iter().any(|&(base, slot, _)| read.reaches(base, slot)))
-            || step.moves_sp && now.spills.iter().any(|&(base, ..)| base == isa.sp())
-            // A slot's base moved by an amount nobody knows may still reach it.
-            || now
-               .spills
-               .iter()
-               .any(|&(base, ..)| step.untraced & step.writes & 1 << base != 0);
+         incoming.lost |= now.loses(isa.sp(), step, &spills);
       }
-      let (spilled, aliases) = carried(step, &now.held, &now.spills, any);
+      let (mut spilled, aliases) = carried(step, &now.held, &spills, any);
+      drop(spills);
+      let returns = calls(step) && !probes_stack(isa, steps, index);
+      if any {
+         now.track_outside(isa, step, &spilled, returns);
+      }
+      // A slot saved through another register is one of the frame's, too.
+      let in_frame = spilled
+         .iter()
+         .flat_map(|&(base, slot, at)| {
+            now.frames
+               .iter()
+               .filter(move |held| held.0 == base)
+               .map(move |&(_, by)| (isa.sp(), slot.wrapping_add(by), at))
+         })
+         .collect::<Vec<_>>();
+      spilled.extend(in_frame);
       // A pair of W registers writes eight bytes total. A spill immediately
       // past them survives, but a write to either half of the spill kills it.
       let written = match step.op {
@@ -381,7 +535,7 @@ fn follow_once(
          now.spills.retain(|&(reg, ..)| reg != base);
       }
       now.held.retain(|&(reg, _)| step.writes & 1 << reg == 0);
-      if calls(step) && !probes_stack(isa, steps, index) {
+      if returns {
          now.held
             .retain(|&(reg, _)| isa.caller_saved() & 1 << reg == 0);
       }
@@ -400,10 +554,15 @@ fn follow_once(
          now.spills.retain(|&(base, ..)| base != isa.sp());
       }
       now.held.extend(aliases);
+      if any {
+         now.track_frames(isa, step, returns);
+         now.dedup();
+      }
       let Some(incoming) = incoming.as_deref_mut() else {
          continue;
       };
       let away = jumps_away(step);
+      branched |= away || matches!(step.op, Op::Branch(_) | Op::Jump(_) | Op::Ret);
       if let Op::Branch(target) | Op::Jump(target) = step.op {
          learned |= incoming.targets.entry(target).or_default().merge(&now);
       } else if away {
@@ -413,7 +572,6 @@ fn follow_once(
       // carried to it.
       if away || matches!(step.op, Op::Jump(_) | Op::Ret) {
          now = Facts::default();
-         now.merge(&incoming.indirect);
       }
    }
    learned
@@ -752,6 +910,209 @@ fn a_spill_moves_with_its_base() {
 
 #[cfg(desktop_locators)]
 #[test]
+fn a_slot_is_the_same_one_through_any_frame_register() {
+   use phoenix_hook::image::Format;
+
+   use crate::index::{
+      op,
+      test_image::{
+         BASE,
+         image,
+      },
+   };
+
+   const SYSV: Isa = Isa::X86_64 { win64: false };
+   // What rax may hold at the end, when every path was followed.
+   let held = |code: &[&[u8]]| {
+      let code = [&code.concat()[..], &[0xC3]].concat();
+      let end = BASE + code.len();
+      let image = image(Format::Elf, code);
+      let steps = op::decode(&image, SYSV, BASE, end);
+      let mut last = Vec::new();
+      follow_any(SYSV, &steps, 7, |step, holds| {
+         if step.op == Op::Ret {
+            last = holds(0);
+         }
+      })
+      .then_some(last)
+   };
+   // mov [rsp + 0x20], rdi; mov rax, [rsp + 0x20]
+   let save = &[0x48, 0x89, 0x7C, 0x24, 0x20][..];
+   let reload = &[0x48, 0x8B, 0x44, 0x24, 0x20][..];
+   // lea r12, [rsp + 0x20]; mov [r12], rdi; mov rax, [r12]
+   let slot = &[0x4C, 0x8D, 0x64, 0x24, 0x20][..];
+   let save_through = &[0x49, 0x89, 0x3C, 0x24][..];
+   let reload_through = &[0x49, 0x8B, 0x04, 0x24][..];
+   assert_eq!(held(&[save, slot, reload_through]), Some(vec![0]));
+   assert_eq!(held(&[slot, save, reload_through]), Some(vec![0]));
+   assert_eq!(held(&[slot, save_through, reload]), Some(vec![0]));
+   // sub rsp, 8 between: the register still points at the slot.
+   let push = &[0x48, 0x83, 0xEC, 0x08][..];
+   assert_eq!(held(&[slot, save, push, reload_through]), Some(vec![0]));
+   assert_eq!(held(&[slot, save_through, push, reload]), Some(vec![]));
+   // lea r12, [r12 + 8] is past it.
+   let past = &[0x4D, 0x8D, 0x64, 0x24, 0x08][..];
+   assert_eq!(held(&[save, slot, past, reload_through]), Some(vec![]));
+}
+
+#[cfg(desktop_locators)]
+#[test]
+fn a_slot_outside_the_frame_is_only_known_through_its_own_base() {
+   use phoenix_hook::image::Format;
+
+   use crate::index::{
+      op,
+      test_image::{
+         BASE,
+         image,
+      },
+   };
+
+   const SYSV: Isa = Isa::X86_64 { win64: false };
+   // What rax may hold at the end, when every path was followed.
+   let held = |code: &[&[u8]]| {
+      let code = [&code.concat()[..], &[0xC3]].concat();
+      let end = BASE + code.len();
+      let image = image(Format::Elf, code);
+      let steps = op::decode(&image, SYSV, BASE, end);
+      let mut last = Vec::new();
+      follow_any(SYSV, &steps, 7, |step, holds| {
+         if step.op == Op::Ret {
+            last = holds(0);
+         }
+      })
+      .then_some(last)
+   };
+   // mov [rbx + 0x20], rdi; mov r12, rbx; mov rax, [r12 + 0x20]
+   let save = &[0x48, 0x89, 0x7B, 0x20][..];
+   let copy = &[0x49, 0x89, 0xDC][..];
+   let reload_copy = &[0x49, 0x8B, 0x44, 0x24, 0x20][..];
+   assert_eq!(held(&[save, copy, reload_copy]), None);
+   assert_eq!(held(&[copy, save, reload_copy]), None);
+   // mov rax, [rbx + 0x20] and mov rax, [rbx + 0x28]
+   assert_eq!(held(&[save, copy, &[0x48, 0x8B, 0x43, 0x20]]), Some(vec![0]));
+   assert_eq!(held(&[save, copy, &[0x48, 0x8B, 0x43, 0x28]]), Some(vec![]));
+   // xor ebx, ebx; mov rax, [rbx + 0x20]: rbx no longer reaches it, and the
+   // word it does reach may be it.
+   assert_eq!(held(&[save, &[0x31, 0xDB, 0x48, 0x8B, 0x43, 0x20]]), None);
+   // mov rax, [rsp + 0x20]: the frame is elsewhere.
+   assert_eq!(held(&[save, &[0x48, 0x8B, 0x44, 0x24, 0x20]]), Some(vec![]));
+   // Nothing saved: any load is fine.
+   assert_eq!(held(&[copy, reload_copy]), Some(vec![]));
+}
+
+#[cfg(desktop_locators)]
+#[test]
+fn an_address_two_registers_merge_is_held_once() {
+   use phoenix_hook::image::Format;
+
+   use crate::index::{
+      op,
+      test_image::{
+         BASE,
+         image,
+      },
+   };
+
+   const SYSV: Isa = Isa::X86_64 { win64: false };
+   // mov rbx, rdi; cmove rdi, rbx; mov [rsp + 0x20], rdi; mov rax, [rsp + 0x20];
+   // ret
+   let code = [
+      &[0x48, 0x89, 0xFB, 0x48, 0x0F, 0x44, 0xFB][..],
+      &[0x48, 0x89, 0x7C, 0x24, 0x20, 0x48, 0x8B, 0x44, 0x24, 0x20, 0xC3],
+   ]
+   .concat();
+   let end = BASE + code.len();
+   let image = image(Format::Elf, code);
+   let steps = op::decode(&image, SYSV, BASE, end);
+   let mut last = Vec::new();
+   assert!(follow_any(SYSV, &steps, 7, |step, held| {
+      if step.op == Op::Ret {
+         last = vec![held(7), held(0)];
+      }
+   }));
+   assert_eq!(last, [[0], [0]]);
+}
+
+#[cfg(desktop_locators)]
+#[test]
+fn a_copy_of_the_frame_next_to_a_spill_leaves_it_followed() {
+   use phoenix_hook::image::Format;
+
+   use crate::index::{
+      op,
+      test_image::{
+         BASE,
+         image,
+      },
+   };
+
+   const SYSV: Isa = Isa::X86_64 { win64: false };
+   // mov [rsp + 0x20], rdi; lea rsi, [rsp + `from`]; `count`; mov rdi, rbx;
+   // rep movsq; ret
+   let followed = |from: u8, count: &[u8], after: &[u8]| {
+      let code = [
+         &[0x48, 0x89, 0x7C, 0x24, 0x20, 0x48, 0x8D, 0x74, 0x24, from][..],
+         count,
+         &[0x48, 0x89, 0xDF, 0xF3, 0x48, 0xA5],
+         after,
+         &[0xC3],
+      ]
+      .concat();
+      let end = BASE + code.len();
+      let image = image(Format::Elf, code);
+      let steps = op::decode(&image, SYSV, BASE, end);
+      follow_any(SYSV, &steps, 7, |_, _| {})
+   };
+   // mov ecx, 2
+   let two = &[0xB9, 2, 0, 0, 0][..];
+   assert!(followed(0x28, two, &[]));
+   assert!(followed(0x10, two, &[]));
+   assert!(!followed(0x18, two, &[]));
+   assert!(!followed(0x20, two, &[]));
+   // mov ecx, 3 reaches the spill from there.
+   assert!(!followed(0x10, &[0xB9, 3, 0, 0, 0], &[]));
+   // mov ecx, eax
+   assert!(!followed(0x28, &[0x89, 0xC1], &[]));
+   // je back to the mov rdi, rbx, with any count
+   assert!(!followed(0x28, two, &[0x74, 0xF8]));
+   // jmp rax
+   assert!(!followed(0x28, two, &[0xFF, 0xE0]));
+}
+
+#[cfg(desktop_locators)]
+#[test]
+fn an_indirect_jump_may_reach_any_step() {
+   use phoenix_hook::image::Format;
+
+   use crate::index::{
+      op,
+      test_image::{
+         BASE,
+         image,
+      },
+   };
+
+   const SYSV: Isa = Isa::X86_64 { win64: false };
+   // mov rax, rdi; xor edi, edi; jmp rsi; xor eax, eax; mov [rax + 0x18],
+   // rdx; ret
+   let code = vec![
+      0x48, 0x89, 0xF8, 0x31, 0xFF, 0xFF, 0xE6, 0x31, 0xC0, 0x48, 0x89, 0x50, 0x18, 0xC3,
+   ];
+   let end = BASE + code.len();
+   let image = image(Format::Elf, code);
+   let steps = op::decode(&image, SYSV, BASE, end);
+   let mut stored = Vec::new();
+   assert!(follow_any(SYSV, &steps, 7, |step, holds| {
+      if let Op::Store { base, .. } = step.op {
+         stored = holds(base);
+      }
+   }));
+   assert_eq!(stored, [0]);
+}
+
+#[cfg(desktop_locators)]
+#[test]
 fn a_spill_whose_base_moves_by_an_unknown_amount_is_lost() {
    use phoenix_hook::image::Format;
 
@@ -790,6 +1151,6 @@ fn a_spill_whose_base_moves_by_an_unknown_amount_is_lost() {
    assert_eq!(held(&[0x48, 0x8D, 0x1C, 0x0B]), None);
    // inc rbx
    assert_eq!(held(&[0x48, 0xFF, 0xC3]), None);
-   // mov rbx, rcx is another address altogether.
-   assert_eq!(held(&[0x48, 0x89, 0xCB]), Some(vec![]));
+   // mov rbx, rcx: rcx may have been a copy of it.
+   assert_eq!(held(&[0x48, 0x89, 0xCB]), None);
 }

@@ -209,6 +209,7 @@ pub(super) unsafe fn inside_menu(
          app,
          compact: false,
          listing: super::Listing::Off,
+         interactive: true,
       };
       tree.menu(rows, open.at)
    })
