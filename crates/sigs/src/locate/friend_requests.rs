@@ -330,14 +330,19 @@ fn row_stores(ix: &Index<'_>, func: &Func<'_>, rows: u64) -> Vec<(usize, u64)> {
       return Vec::new();
    };
    code
-      .windows(9)
-      .filter_map(|nine| {
-         let [keep, lea, _, call, len, lea2, store_len, load, store] = nine else {
+      .windows(8)
+      .enumerate()
+      .filter_map(|(at, eight)| {
+         let [lea, _, call, len, lea2, store_len, load, store] = eight else {
             return None;
          };
          let state = lea.memory_base();
-         let fresh = keep.memory_displacement64();
-         let ok = is_frame_store(keep)
+         let fresh = load.memory_displacement64();
+         // Newer builds reload the state from the frame between the two.
+         let kept = code[at.saturating_sub(2)..at]
+            .iter()
+            .any(|keep| is_frame_store(keep) && keep.memory_displacement64() == fresh);
+         let ok = kept
             && is_lea(lea, Register::RCX, rows)
             && state != Register::RBP
             && call.mnemonic() == Mnemonic::Call
@@ -354,7 +359,6 @@ fn row_stores(ix: &Index<'_>, func: &Func<'_>, rows: u64) -> Vec<(usize, u64)> {
             && store_len.op1_register() == len.op0_register()
             && load.op1_kind() == OpKind::Memory
             && load.memory_base() == Register::RBP
-            && load.memory_displacement64() == fresh
             && store.op0_kind() == OpKind::Memory
             && store.memory_base() == Register::RCX
             && store.memory_displacement64() == 0
