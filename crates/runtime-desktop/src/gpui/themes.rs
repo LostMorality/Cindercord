@@ -78,6 +78,7 @@ use super::{
    RawDiv,
    ThemeFilter,
    UiState,
+   gpui_px,
    matches_query,
    plugins::{
       GEAR_SVG,
@@ -85,12 +86,14 @@ use super::{
       frame,
       grid,
    },
+   svg_any,
 };
 use crate::{
    gpui_theme::{
       self,
       ThemeFile,
    },
+   icon_packs,
    looks::{
       self,
       Owner,
@@ -244,6 +247,11 @@ fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
    if !url.starts_with("https://") {
       return Err("links must start with https://".to_owned());
    }
+   fetch_from(url, |next| next.starts_with("https://"))
+}
+
+/// GETs `url`, following redirects only to where `allowed` says.
+fn fetch_from(url: &str, allowed: fn(&str) -> bool) -> Result<Vec<u8>, String> {
    let request = Request {
       url:              url.to_owned(),
       method:           "GET".to_owned(),
@@ -251,8 +259,7 @@ fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
       body:             None,
       follow_redirects: false,
    };
-   let response =
-      fetch::send_within(request, |next| next.starts_with("https://")).map_err(|err| err.to_string())?;
+   let response = fetch::send_within(request, allowed).map_err(|err| err.to_string())?;
    if !(200..300).contains(&response.status) {
       return Err(format!("HTTP {}", response.status));
    }
@@ -371,9 +378,20 @@ fn sync_equicord() {
    });
 }
 
+/// Imports `bytes` from a local file: an icon pack manifest (with relative
+/// assets copied from `base_dir`) or a theme.
+fn import_local(name: &str, bytes: &[u8], base_dir: Option<&std::path::Path>) -> Result<String, String> {
+   if phoenix_themes::icon_packs::is_manifest(bytes) {
+      let hint = name.trim_end_matches(".json");
+      icon_packs::install_from_dir(hint, bytes, base_dir).map(|pack| format!("Imported {pack}"))
+   } else {
+      save(name, bytes)
+   }
+}
+
 pub(super) fn import_file() {
    std::thread::spawn(|| {
-      let Some(path) = phoenix_ui_desktop::pick_path(&phoenix_ui_desktop::Pick::THEME) else {
+      let Some(path) = phoenix_ui_desktop::pick_path(&phoenix_ui_desktop::Pick::ANY) else {
          return;
       };
       let name = path
@@ -387,25 +405,41 @@ pub(super) fn import_file() {
             .read_to_end(&mut bytes)
       });
       let result = match read {
-         Ok(_) => save(&name, &bytes),
+         Ok(_) if bytes.len() > MAX_THEME_BYTES => {
+            Err(format!("{name} is larger than {MAX_THEME_BYTES} bytes"))
+         },
+         Ok(_) => import_local(&name, &bytes, path.parent()),
          Err(err) => Err(format!("Reading {name}: {err}")),
       };
       report(result);
    });
 }
 
-/// Asks for a link and imports the theme it serves, over HTTPS only and
-/// without Discord's session.
+/// Asks for a link and imports the theme or icon pack it serves, over HTTPS
+/// (or local-network HTTP) and without Discord's session.
 pub(super) fn import_url() {
    crate::modal::open_prompt(crate::modal::Prompt {
-      title:     "Theme link (https://.../name.theme.css)".to_owned(),
+      title:     "Theme or icon pack link (https://...)".to_owned(),
       on_submit: Arc::new(|url| report(download(&url))),
    });
 }
 
 fn download(url: &str) -> Result<String, String> {
-   let body = fetch_bytes(url).map_err(|err| format!("Downloading the theme: {err}"))?;
+   if !url.starts_with("https://") && !fetch::local_http(url) {
+      return Err("Links must use https, or http on the local network".to_owned());
+   }
+   let body = fetch_from(url, |next| {
+      next.starts_with("https://") || fetch::local_http(next)
+   })
+   .map_err(|err| format!("Downloading: {err}"))?;
+   if phoenix_themes::icon_packs::is_manifest(&body) {
+      return icon_packs::install_from_url(url, &body).map(|pack| format!("Imported {pack}"));
+   }
    let (file, done) = save_file(url, &body)?;
+   // Only links [`fetch_bytes`] takes are fetched again on a start.
+   if !url.starts_with("https://") {
+      return Ok(done);
+   }
    let url = url.to_owned();
    update_store(|store| {
       store.links.insert(file, url);
@@ -601,8 +635,18 @@ const PENCIL_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 
                           d=\"M4 16.5 L15.5 5 L19 8.5 L7.5 20 H4Z M16.9 3.6 L18.3 2.2 A1.4 1.4 0 \
                           0 1 20.3 2.2 L21.8 3.7 A1.4 1.4 0 0 1 21.8 5.7 L20.4 7.1Z\"/></svg>";
 
-/// Asks before deleting `file`: only importing it again brings it back.
-pub(super) fn confirm_delete(file: String) {
+const TRASH_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
+                         d=\"M9 2 H15 V4 H20 V6 H4 V4 H9Z M5.5 7.5 H18.5 L17.4 20.2 A2 2 0 0 1 \
+                         15.4 22 H8.6 A2 2 0 0 1 6.6 20.2Z\"/></svg>";
+
+/// Asks before deleting something, with `text` and a `label` button that
+/// closes the page and then runs `delete`.
+fn confirm(
+   title: String,
+   text: &'static str,
+   label: &'static str,
+   on_delete: impl Fn() + Send + Sync + 'static,
+) {
    use crate::modal::{
       ModalButton,
       ModalSection,
@@ -612,15 +656,14 @@ pub(super) fn confirm_delete(file: String) {
    let page_id = Arc::new(OnceLock::<u64>::new());
    let close_id = Arc::clone(&page_id);
    let id = crate::modal::open_page(PageModalSpec {
-      title:    format!("Delete {file}?"),
+      title,
       sections: vec![
          ModalSection::Text {
             title: None,
-            text:  "The file is removed from the themes folder. Import it again to get it back."
-               .to_owned(),
+            text:  text.to_owned(),
          },
          ModalSection::Footer(vec![ModalButton {
-            label:    "Delete".to_owned(),
+            label:    label.to_owned(),
             icon:     None,
             size:     None,
             danger:   true,
@@ -629,13 +672,24 @@ pub(super) fn confirm_delete(file: String) {
                if let Some(&id) = close_id.get() {
                   crate::modal::close_page(id);
                }
-               delete(file.clone());
+               on_delete();
             }),
          }]),
       ],
       frames:   Vec::new(),
    });
    let _ = page_id.set(id);
+}
+
+/// Asks before deleting `file`: only importing it again brings it back.
+pub(super) fn confirm_delete(file: &str) {
+   let deleted = file.to_owned();
+   confirm(
+      format!("Delete {file}?"),
+      "The file is removed from the themes folder. Import it again to get it back.",
+      "Delete",
+      move || delete(deleted.clone()),
+   );
 }
 
 /// The theme watcher applies what the editor saves to the theme in effect.
@@ -1240,7 +1294,7 @@ fn counts(themes: &[Listed]) -> String {
 }
 
 /// What the switches do and the last action's result, the count, the search
-/// box with the filter and the import buttons, then a card per theme.
+/// box with the filter and the import buttons, then a card per theme and one per icon pack.
 pub(super) fn render_tab(
    b: &Builder,
    root: RawDiv,
@@ -1288,7 +1342,20 @@ pub(super) fn render_tab(
       })
       .map(|listed| card(b, listed, supported))
       .collect();
-   b.push_div(root, grid(b, "Themes", cards, empty, None))
+   let root = b.push_div(root, grid(b, "Themes", cards, empty, None));
+   let showing = icon_packs::showing();
+   let packs = icon_packs::packs();
+   let empty = if packs.is_empty() {
+      "Import an icon pack from a link or a file, or put one in the icon-packs folder."
+   } else {
+      "No icon packs match your search."
+   };
+   let cards = packs
+      .iter()
+      .filter(|pack| matches_query(&pack.name, Some(&pack.description), &query))
+      .map(|pack| pack_card(b, pack, showing.as_deref()))
+      .collect();
+   b.push_div(root, grid(b, "Icon packs", cards, empty, None))
 }
 
 /// The import and folder buttons beside the filter.
@@ -1502,6 +1569,172 @@ fn links(theme: &ThemeFile) -> Vec<(&'static str, &'static str, String)> {
    .into_iter()
    .filter_map(|(id, label, url)| url.map(|url| (id, label, url)))
    .collect()
+}
+
+/// A pack's preview icon, name and description on the left, with its settings,
+/// delete button and switch on the right.
+fn pack_card(b: &Builder, pack: &phoenix_themes::icon_packs::Pack, active: Option<&str>) -> RawDiv {
+   let mut desc = pack.description.clone();
+   let count = format!("{} icons", pack.icons);
+   for part in (!pack.author.is_empty())
+      .then(|| format!("by {}", pack.author))
+      .into_iter()
+      .chain([count])
+   {
+      if !desc.is_empty() {
+         desc.push_str(" · ");
+      }
+      desc.push_str(&part);
+   }
+   let text = card_text(b, &pack.name, &desc, None);
+   let info = if let Some(preview) = pack.preview.as_deref()
+      && let Some(path) = crate::icons::register(preview)
+      && let Some(mut icon) = svg_any(path, gpui_px(22.0), b.theme.text)
+   {
+      let mut row = b.h_row(10.0, false);
+      b.push_any(&mut row, &mut icon);
+      b.push_div(row, text)
+   } else {
+      text
+   };
+   let mut controls = b.h_row(8.0, false);
+   if let Some(mut gear) = b.icon_button(
+      &format!("sunbird-icon-pack-settings-{}", pack.folder),
+      GEAR_SVG,
+      "\u{2699}",
+      "Settings",
+      Action::OpenIconPack(pack.folder.clone()),
+   ) {
+      b.push_any(&mut controls, &mut gear);
+   }
+   if let Some(mut trash) = b.tinted_icon_button(
+      &format!("sunbird-icon-pack-delete-{}", pack.folder),
+      TRASH_SVG,
+      "Uninstall",
+      "Uninstall",
+      b.theme.danger,
+      Action::DeleteIconPack(pack.folder.clone()),
+   ) {
+      b.push_any(&mut controls, &mut trash);
+   }
+   controls = b.push_div(
+      controls,
+      b.switch_row(
+         &format!("sunbird-icon-pack-{}", pack.folder),
+         "",
+         None,
+         active == Some(pack.folder.as_str()),
+         Action::ToggleIconPack(pack.folder.clone()),
+      ),
+   );
+   frame(b, info, controls)
+}
+
+/// Turns pack `folder` on, replacing the one showing, or off, back to
+/// Discord's own icons. Applying writes `icons.json`, so it runs off the UI
+/// thread.
+pub(super) fn toggle_icon_pack(folder: String, on: bool) {
+   std::thread::spawn(move || {
+      let result = icon_packs::set_enabled(&folder, on).map(|changed| {
+         if on {
+            format!("Icon pack {folder} on")
+         } else if changed {
+            format!("Icon pack {folder} off")
+         } else {
+            format!("Icon pack {folder} is off")
+         }
+      });
+      report(result);
+      crate::modal::force_redraw();
+   });
+}
+
+/// Opens pack `folder`'s settings: what it is, and uninstalling it.
+pub(super) fn open_icon_pack(folder: &str) {
+   use crate::modal::{
+      ModalButton,
+      ModalSection,
+      PageModalSpec,
+   };
+
+   let Some(pack) = icon_packs::packs().into_iter().find(|pack| pack.folder == folder) else {
+      return;
+   };
+   let mut lines = vec![format!("{} icons", pack.icons)];
+   if !pack.author.is_empty() {
+      lines.push(format!("Author: {}", pack.author));
+   }
+   if !pack.version.is_empty() {
+      lines.push(format!("Version: {}", pack.version));
+   }
+   lines.push(format!("Folder: icon-packs/{}", pack.folder));
+   let text = if pack.description.is_empty() {
+      lines.join("\n")
+   } else {
+      format!("{}\n\n{}", pack.description, lines.join("\n"))
+   };
+   let page_id = Arc::new(OnceLock::<u64>::new());
+   let close_id = Arc::clone(&page_id);
+   let uninstall_id = Arc::clone(&page_id);
+   let deleted = pack.folder.clone();
+   let id = crate::modal::open_page(PageModalSpec {
+      title:    format!("{} icon pack", pack.name),
+      sections: vec![
+         ModalSection::Text {
+            title: None,
+            text,
+         },
+         ModalSection::Footer(vec![
+            ModalButton {
+               label:    "Uninstall".to_owned(),
+               icon:     None,
+               size:     None,
+               danger:   true,
+               primary:  false,
+               on_press: Arc::new(move || {
+                  if let Some(&id) = uninstall_id.get() {
+                     crate::modal::close_page(id);
+                  }
+                  confirm_delete_icon_pack(&deleted);
+               }),
+            },
+            ModalButton {
+               label:    "Close".to_owned(),
+               icon:     None,
+               size:     None,
+               danger:   false,
+               primary:  true,
+               on_press: Arc::new(move || {
+                  if let Some(&id) = close_id.get() {
+                     crate::modal::close_page(id);
+                  }
+               }),
+            },
+         ]),
+      ],
+      frames:   Vec::new(),
+   });
+   let _ = page_id.set(id);
+}
+
+/// Asks before uninstalling `folder`: importing it again brings it back.
+pub(super) fn confirm_delete_icon_pack(folder: &str) {
+   let deleted = folder.to_owned();
+   confirm(
+      format!("Delete icon pack {folder}?"),
+      "The pack is removed from the icon-packs folder. Import it again to get it back.",
+      "Delete",
+      move || delete_icon_pack(deleted.clone()),
+   );
+}
+
+/// Deletes pack `folder`, off the UI thread.
+pub(super) fn delete_icon_pack(folder: String) {
+   std::thread::spawn(move || {
+      let result = icon_packs::remove(&folder).map(|()| format!("Uninstalled {folder}"));
+      report(result);
+      crate::modal::force_redraw();
+   });
 }
 
 #[cfg(test)]

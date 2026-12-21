@@ -10,6 +10,8 @@ pub mod css;
 pub mod decode;
 pub mod elements;
 pub mod equicord;
+pub mod icon_packs;
+pub mod icons;
 pub mod images;
 pub mod import;
 pub mod imports;
@@ -31,6 +33,7 @@ pub use css::{
    ThemeMeta,
    ThemeMode,
 };
+pub use icons::icon_name;
 pub use images::{
    DataImage,
    ImageKind,

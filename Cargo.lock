@@ -1415,6 +1415,7 @@ dependencies = [
  "flub",
  "gif",
  "image-webp",
+ "log",
  "png",
  "resvg",
  "serde",

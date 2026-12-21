@@ -2830,6 +2830,8 @@ mod windows {
 
       #[test]
       fn waits_for_a_process_to_exit() {
+         use std::os::windows::process::CommandExt as _;
+
          let started = std::time::Instant::now();
          super::wait_for_exit(u32::MAX, std::time::Duration::from_secs(15));
          assert!(started.elapsed() < std::time::Duration::from_secs(1));
