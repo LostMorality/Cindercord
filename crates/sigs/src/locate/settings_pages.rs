@@ -219,6 +219,7 @@ mod tests {
          op,
          writeback: None,
          writes: 0,
+         untraced: 0,
          indexed_store: None,
          native: Native::Thumb(0),
       }
