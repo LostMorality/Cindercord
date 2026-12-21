@@ -25,9 +25,6 @@ type StrFn = unsafe extern "C" fn(
    *const RcFnVtbl,
    usize,
 ) -> *mut u8;
-type KeyFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
-type IdFn =
-   unsafe extern "C" fn(*mut u8, *const u8, *mut gpui::RcInner, *const RcFnVtbl, usize) -> *mut u8;
 type PushFn = unsafe extern "C" fn(usize, *mut u8) -> usize;
 
 /// `Fn::call(&self, (&mut Window, &mut App)) -> AnyElement` for a component
@@ -101,54 +98,27 @@ impl Components {
       // `element`, into `node`.
       unsafe {
          let fallback = (self.node_new)();
-         match self.component {
-            PosterComponent::Str(component) => {
-               std::mem::transmute::<usize, StrFn>(component)(
-                  element.as_mut_ptr(),
-                  key.as_ptr(),
-                  key.len(),
-                  rc,
-                  vtbl,
-                  fallback,
-               );
-            },
-            PosterComponent::Fallback { component, tag, .. } => {
-               let Some(boxed_node) = gpui::alloc_box_usize(fallback) else {
-                  return node;
-               };
-               let mut boxed = gpui::Scratch::<POSTER_ELEMENT_CAP>::zeroed();
-               boxed
-                  .as_mut_ptr()
-                  .cast::<[u64; 2]>()
-                  .write_unaligned([tag, boxed_node as u64]);
-               std::mem::transmute::<usize, StrFn>(component)(
-                  element.as_mut_ptr(),
-                  key.as_ptr(),
-                  key.len(),
-                  rc,
-                  vtbl,
-                  boxed.as_mut_ptr() as usize,
-               );
-            },
-            PosterComponent::Id {
-               key: make_id,
-               component,
-            } => {
-               let mut id = gpui::Scratch::<64>::zeroed();
-               std::mem::transmute::<usize, KeyFn>(make_id)(
-                  id.as_mut_ptr(),
-                  key.as_ptr(),
-                  key.len(),
-               );
-               std::mem::transmute::<usize, IdFn>(component)(
-                  element.as_mut_ptr(),
-                  id.as_ptr(),
-                  rc,
-                  vtbl,
-                  fallback,
-               );
-            },
-         }
+         let mut boxed = gpui::Scratch::<POSTER_ELEMENT_CAP>::zeroed();
+         let fallback = if let Some(tag) = self.component.box_tag {
+            let Some(boxed_node) = gpui::alloc_box_usize(fallback) else {
+               return node;
+            };
+            boxed
+               .as_mut_ptr()
+               .cast::<[u64; 2]>()
+               .write_unaligned([tag, boxed_node as u64]);
+            boxed.as_mut_ptr() as usize
+         } else {
+            fallback
+         };
+         std::mem::transmute::<usize, StrFn>(self.component.build)(
+            element.as_mut_ptr(),
+            key.as_ptr(),
+            key.len(),
+            rc,
+            vtbl,
+            fallback,
+         );
          (self.push)(node, element.as_mut_ptr())
       }
    }
