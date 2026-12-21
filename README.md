@@ -2,6 +2,13 @@
 
 Cindercord adds plugins and themes to Discord Phoenix, Discord's new native desktop client.
 
+- **About 150 plugins built in**, each with its own switch and settings: message logger, translate, profile sets, better folders, hidden client badges, quest runner and more. See the [full list](docs/plugins.md).
+- **Equicord's plugins**: the ones that can run on Phoenix install from Equicord's own source, unchanged.
+- **Themes and Quick CSS**, copied over from your old setup.
+- **Updates itself**, both Cindercord and its plugins.
+
+Client mods are against Discord's terms of service. Use it at your own risk.
+
 Built on Sunbird (github.com/sunbird-tools/sunbird) and Equicord (github.com/Equicord).
 
 The Android version (translator and plugins for Discord Phoenix on phones) is in [mobile/](mobile/).
@@ -14,6 +21,14 @@ The Android version (translator and plugins for Discord Phoenix on phones) is in
 
 From then on, start Discord with the **Cindercord** shortcut. It updates itself.
 
+On the first start a **Welcome to Cindercord** window asks how it should start: with Windows or not, and whether it updates on launch. You can change that any time.
+
+### Using it
+
+Open **User Settings** and scroll to **Cindercord**. **Plugins** turns plugins on and off and holds their settings, **Themes** picks your theme, and **Equicord** installs Equicord's plugins.
+
+Need help with a problem? Type `/debug-private` in any chat: it shows your version, Discord build and plugins, only to you. `/debug-public` posts the same thing for others to see, and `/plugins-private` and `/plugins-public` list just your plugins.
+
 ### Coming from Equicord or Vencord?
 
 You don't have to set anything up again. Cindercord reads what you already have (it only reads, it never changes your old setup):
@@ -24,14 +39,16 @@ You don't have to set anything up again. Cindercord reads what you already have 
 
 This works the same whether you used Discord, Discord PTB or Discord Canary, since they all keep Equicord's settings in the same place.
 
-It ships as two files:
+### What gets installed
+
+Cindercord is two files:
 
 - `Cindercord.exe`, the launcher. It installs itself to `%LOCALAPPDATA%\Cindercord\`, keeps itself and the DLL up to date, and starts Discord Phoenix with Cindercord loaded.
 - `phoenix.dll`, the runtime that runs inside Discord.
 
 Settings, plugins and themes live in `%LOCALAPPDATA%\DiscordPhoenix\cindercord\`.
 
-The plugin list, how to write a plugin and the plugin API are described in the upstream Sunbird README, kept as [README-SUNBIRD.md](README-SUNBIRD.md), and in [crates/runtime/phoenix.d.ts](crates/runtime/phoenix.d.ts).
+How to write a plugin and the plugin API are described in the upstream Sunbird README, kept as [README-SUNBIRD.md](README-SUNBIRD.md), and in [crates/runtime/phoenix.d.ts](crates/runtime/phoenix.d.ts).
 
 ## Equicord plugins
 
@@ -89,22 +106,21 @@ Without `windres.exe` on `PATH` the build still works, but the files get no vers
 To try a local build as an update feed, write its manifest and point the launcher at a local web server:
 
 ```powershell
-pwsh scripts/make-latest.ps1 -Assets ..\build\out -Version 0.6.9
+pwsh scripts/make-latest.ps1 -Assets ..\build\out -Version 0.8.6
 # serve ..\build\out on http://127.0.0.1:8000, then:
 $env:SUNBIRD_SITE = "http://127.0.0.1:8000"
 ```
 
 ## Making a release
 
-1. Set `version` in the root `Cargo.toml`, commit, and push.
-2. Push a tag: `git tag v0.6.9 && git push origin v0.6.9`.
+Every push to `main` that changes more than documentation releases by itself, as the next `v<version>-cc.<n>` (`<version>` is the one in the root `Cargo.toml`). Pushing a `v*` tag releases under that tag instead. Nothing is published unless the full CI passes.
 
-The `Cindercord release` workflow (`.github/workflows/cindercord-release.yml`) then:
+The `Cindercord release` workflow (`.github/workflows/cindercord-release.yml`):
 
 - builds the launcher and DLL for x64 and arm64 with MSVC and a static C runtime,
 - bundles the plugins (`web/tools/bundle-plugins.ts`),
 - writes `latest.json` with `scripts/make-latest.ps1`,
-- uploads everything to the GitHub release for that tag.
+- uploads everything to the GitHub release.
 
 Release assets:
 
@@ -119,6 +135,10 @@ Release assets:
 Installed copies read `https://github.com/LostMorality/Cindercord/releases/latest/download/latest.json`. Every file they download must match the SHA-256 and size listed there, or it is thrown away and the old file stays. `latest.json` also keeps Sunbird's `version.json` fields (`loader`, `loader_crcs`, `launcher_crcs`, `plugins`, `wasm_plugins`).
 
 The exe is not code-signed, so Windows SmartScreen warns on first run: click **More info**, then **Run anyway**.
+
+## Help and contributing
+
+Found a bug or have an idea? [Open an issue](https://github.com/LostMorality/Cindercord/issues). Take tokens, messages and account details out of logs and screenshots first. To change code, read [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Licence
 
