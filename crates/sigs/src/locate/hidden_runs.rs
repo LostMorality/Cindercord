@@ -17,9 +17,9 @@
 //! mov  [rcx + 0x18], kind
 //! ```
 //!
-//! The function building a row's data, `fn(out, list, index, cx)`, is the one
-//! that shows the count. It hands the run to a small function only it calls,
-//! which collects the ids of a run of spam:
+//! The functions building a row's data are the ones that show the count. Each
+//! hands the run, itself or through the function drawing the bar, to a small
+//! function which collects the ids of a run of spam:
 //!
 //! ```text
 //! mov   rax, [rdx]
@@ -57,6 +57,10 @@ pub const IGNORED: u8 = 2;
 const COUNT: u64 = 0x10;
 /// Where a run keeps its kind.
 const KIND: u64 = 0x18;
+/// The most builders of a row's data a build has.
+pub const MAX_ROWS: usize = 4;
+/// The most arguments one of them takes.
+pub const ROW_ARGS: usize = 6;
 /// The longest the function collecting the ids of a run of spam gets.
 const IDS_BYTES: usize = 0x80;
 
@@ -73,12 +77,13 @@ pub struct Run {
 }
 
 /// Where hidden messages are put in runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HiddenRuns {
    /// The run lookup, `fn(out, messages, len, index) -> out`.
    pub lookup:  usize,
-   /// The row data's builder, `fn(out, list, index, cx)`.
-   pub row:     usize,
+   /// The row data's builders, `fn(out, ..) -> out` of up to
+   /// [`ROW_ARGS`] integer arguments. At most [`MAX_ROWS`].
+   pub rows:    Vec<usize>,
    /// Where a message keeps the divider above it, -1 for none.
    pub divider: usize,
 }
@@ -88,7 +93,7 @@ pub fn probe(ix: &Index<'_>) -> Found<String> {
    hidden_runs(ix).map(|found| format!("{found:x?}"))
 }
 
-/// The run lookup and the row data's builder.
+/// The run lookup and the row data's builders.
 pub fn hidden_runs(ix: &Index<'_>) -> Found<HiddenRuns> {
    if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
       return Err("runs of hidden messages are only located on Win64".into());
@@ -99,20 +104,40 @@ pub fn hidden_runs(ix: &Index<'_>) -> Found<HiddenRuns> {
       .one("hidden message run lookup")?;
    let divider = divider(&code(ix, &lookup))
       .ok_or_else(|| format!("{lookup:?} compares no one divider with -1"))?;
-   let row = lookup
-      .callers()
-      .filter(|func| {
-         func.calls_at().iter().any(|&(_, callee)| {
-            ix.call_sites(callee).len() == 1
-               && ix.func(callee).is_ok_and(|callee| {
-                  callee.end - callee.start <= IDS_BYTES && reads_run(&code(ix, &callee))
-               })
+   let callers: Vec<_> = lookup.callers().into_iter().collect();
+   let mut ids: Vec<usize> = callers
+      .iter()
+      .flat_map(Func::calls_at)
+      .map(|(_, callee)| callee)
+      .filter(|&callee| {
+         ix.func(callee).is_ok_and(|callee| {
+            callee.end - callee.start <= IDS_BYTES && reads_run(&code(ix, &callee))
          })
       })
-      .one("hidden message row data")?;
+      .collect();
+   ids.sort_unstable();
+   ids.dedup();
+   let &[ids] = ids.as_slice() else {
+      return Err(format!("hidden message ids are collected at {ids:x?}"));
+   };
+   let mut takers: Vec<usize> = ix.func(ids)?.callers().into_iter().map(|func| func.start).collect();
+   takers.push(ids);
+   let rows: Vec<usize> = callers
+      .iter()
+      .filter(|func| {
+         func
+            .calls_at()
+            .iter()
+            .any(|(_, callee)| takers.contains(callee))
+      })
+      .map(|func| func.start)
+      .collect();
+   if rows.is_empty() || rows.len() > MAX_ROWS {
+      return Err(format!("hidden message row data is built at {rows:x?}"));
+   }
    Ok(HiddenRuns {
       lookup: lookup.start,
-      row: row.start,
+      rows,
       divider,
    })
 }

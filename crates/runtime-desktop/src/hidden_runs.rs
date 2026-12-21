@@ -34,18 +34,22 @@ use phoenix_sigs::locate::hidden_runs::{
    self,
    BLOCKED,
    IGNORED,
+   MAX_ROWS,
    Run,
    SHOWN,
 };
 
 /// The run lookup, `fn(out, messages, len, index) -> out`.
 type LookupFn = unsafe extern "C" fn(*mut Run, *const *const u8, usize, usize) -> *mut Run;
-/// The row data's builder, `fn(out, list, index, cx)`.
-type RowFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
+/// A row data's builder. One of fewer arguments ignores the rest, which are
+/// whatever its caller's frame holds.
+type RowFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> usize;
 
 /// The lookup and where a message keeps the divider above it.
 static LOOKUP: OnceLock<(LookupFn, usize)> = OnceLock::new();
-static ROW: OnceLock<RowFn> = OnceLock::new();
+static ROWS: [OnceLock<RowFn>; MAX_ROWS] = [const { OnceLock::new() }; MAX_ROWS];
+const ROW_DETOURS: [RowFn; MAX_ROWS] =
+   [row_detour::<0>, row_detour::<1>, row_detour::<2>, row_detour::<3>];
 static ON: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
@@ -65,18 +69,19 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
-   let detour: RowFn = row_detour;
-   // SAFETY: `found.row` takes four register arguments, all forwarded.
-   match unsafe { image.hook_entry(found.row, detour as usize) } {
-      Ok(orig) => {
-         // SAFETY: `orig` runs the builder's displaced prologue, stored before
-         // the builder can reach the detour.
-         let _ = ROW.set(unsafe { std::mem::transmute::<usize, RowFn>(orig) });
-      },
-      Err(err) => {
-         log::warn!("hidden messages: row hook failed: {err}");
-         return;
-      },
+   for ((&row, detour), slot) in found.rows.iter().zip(ROW_DETOURS).zip(&ROWS) {
+      // SAFETY: `row` takes at most `RowFn`'s arguments, all forwarded.
+      match unsafe { image.hook_entry(row, detour as usize) } {
+         Ok(orig) => {
+            // SAFETY: `orig` runs the builder's displaced prologue, stored
+            // before the builder can reach the detour.
+            let _ = slot.set(unsafe { std::mem::transmute::<usize, RowFn>(orig) });
+         },
+         Err(err) => {
+            log::warn!("hidden messages: row hook failed: {err}");
+            return;
+         },
+      }
    }
    #[cfg(x86_desktop)]
    if chained(found.lookup, found.divider) {
@@ -129,13 +134,20 @@ pub fn enable(on: bool) {
    }
 }
 
-unsafe extern "C" fn row_detour(out: usize, list: usize, index: usize, cx: usize) -> usize {
-   let Some(&orig) = ROW.get() else {
+unsafe extern "C" fn row_detour<const SLOT: usize>(
+   out: usize,
+   a: usize,
+   b: usize,
+   c: usize,
+   d: usize,
+   e: usize,
+) -> usize {
+   let Some(&orig) = ROWS[SLOT].get() else {
       return 0;
    };
    let outer = BUILDING.replace(true);
    // SAFETY: the builder, with its own arguments.
-   let ret = unsafe { orig(out, list, index, cx) };
+   let ret = unsafe { orig(out, a, b, c, d, e) };
    BUILDING.set(outer);
    ret
 }
