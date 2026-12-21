@@ -640,8 +640,12 @@ fn ensure_worker() {
 /// Hands `press` to the action worker, and says so when none can take it.
 fn send_press(press: PendingClick) {
    if !queue_press(press) {
-      phoenix_ui_desktop::toast("A plugin's menu action is still busy, try again");
+      say_busy();
    }
+}
+
+fn say_busy() {
+   phoenix_ui_desktop::toast("A plugin's menu action is still busy, try again");
 }
 
 /// Whether `press` reached an action worker, starting a new one when the
@@ -714,10 +718,15 @@ fn run_press(click: &PendingClick) {
    };
    match (owner, message) {
       (Some(Owner::Wasm { action, child }), Some((id, channel))) => {
-         phoenix_runtime::wasm_action_press(action, child, &json(id, channel));
+         if !phoenix_runtime::wasm_action_press(action, child, &json(id, channel)) {
+            say_busy();
+         }
       },
       (Some(Owner::Wasm { action, child }), None) => {
-         phoenix_runtime::wasm_menu_press(action, child, click.target.kind(), click.target.id());
+         let (kind, id) = (click.target.kind(), click.target.id());
+         if !phoenix_runtime::wasm_menu_press(action, child, kind, id) {
+            say_busy();
+         }
       },
       (Some(Owner::Tab(tab)), Some((id, channel))) => {
          match author_of(&json(id, channel)) {

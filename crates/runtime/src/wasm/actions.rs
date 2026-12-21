@@ -734,9 +734,12 @@ pub fn menu_children(id: u64, target: MenuTarget, on: u64) -> Option<Vec<ChoiceS
    )
 }
 
-pub fn menu_press(id: u64, child: Option<u32>, target: MenuTarget, on: u64) {
+/// Whether the press was taken: `false` when the plugin is too far behind to
+/// queue it. One of a row that is gone is taken and does nothing.
+#[must_use]
+pub fn menu_press(id: u64, child: Option<u32>, target: MenuTarget, on: u64) -> bool {
    let (Some((session, tag)), Some(target)) = (registered(id), to_wit(target)) else {
-      return;
+      return true;
    };
    session.run(Box::new(move |accessor, instance| {
       Box::pin(async move {
@@ -747,12 +750,14 @@ pub fn menu_press(id: u64, child: Option<u32>, target: MenuTarget, on: u64) {
             .call_on_menu_action(accessor, tag, child, target, on)
             .await
       })
-   }));
+   }))
 }
 
-pub fn press(id: u64, child: Option<u32>, message: &str) {
+/// Whether the press was taken, as [`menu_press`] tells.
+#[must_use]
+pub fn press(id: u64, child: Option<u32>, message: &str) -> bool {
    let Some((session, tag)) = registered(id) else {
-      return;
+      return true;
    };
    let lease = lease_of(message);
    session.run(Box::new(move |accessor, instance| {
@@ -770,7 +775,7 @@ pub fn press(id: u64, child: Option<u32>, message: &str) {
          lease.end();
          pressed
       })
-   }));
+   }))
 }
 
 pub fn gif_press(id: u64, gif: PickedGif) {

@@ -86,9 +86,12 @@ pub enum Subject {
 
 impl Subject {
    pub fn press(&self, action: u64, child: Option<u32>) {
-      match self {
+      let taken = match self {
          Self::Message(message) => phoenix_runtime::wasm_action_press(action, child, message),
          Self::Menu(target, id) => phoenix_runtime::wasm_menu_press(action, child, *target, *id),
+      };
+      if !taken {
+         phoenix_runtime::toast("A plugin's menu action is still busy, try again");
       }
    }
 

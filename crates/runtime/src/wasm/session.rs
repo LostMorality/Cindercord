@@ -143,8 +143,8 @@ impl Session {
       }
    }
 
-   /// Queues async work, run by the executor.
-   pub(crate) fn run(self: &Arc<Self>, job: Job) {
+   /// Queues async work, run by the executor, and whether it had room to.
+   pub(crate) fn run(self: &Arc<Self>, job: Job) -> bool {
       {
          let mut jobs = lock(&self.jobs);
          if jobs.len() >= QUEUED {
@@ -152,11 +152,12 @@ impl Session {
                "[{}] {QUEUED} callbacks queued, dropped one",
                self.shared.name
             );
-            return;
+            return false;
          }
          jobs.push_back(job);
       }
       self.schedule();
+      true
    }
 
    fn schedule(self: &Arc<Self>) {

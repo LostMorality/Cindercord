@@ -2736,7 +2736,8 @@ impl Action<'_> {
    ///
    /// When the plugin is still running ten seconds later.
    pub fn press(&self, message: &Message) {
-      phoenix_runtime::wasm_action_press(self.id, None, &message.json());
+      let taken = phoenix_runtime::wasm_action_press(self.id, None, &message.json());
+      assert!(taken, "the plugin is too far behind to take the press");
       self.app.settle();
    }
 
@@ -2746,7 +2747,8 @@ impl Action<'_> {
    ///
    /// When the plugin is still running ten seconds later.
    pub fn press_row(&self, row: u32, message: &Message) {
-      phoenix_runtime::wasm_action_press(self.id, Some(row), &message.json());
+      let taken = phoenix_runtime::wasm_action_press(self.id, Some(row), &message.json());
+      assert!(taken, "the plugin is too far behind to take the press");
       self.app.settle();
    }
 }
@@ -2782,7 +2784,8 @@ impl UserAction<'_> {
    ///
    /// When the plugin is still running ten seconds later.
    pub fn press(&self, user: User) {
-      phoenix_runtime::wasm_menu_press(self.id, None, MenuTarget::User, user.0);
+      let taken = phoenix_runtime::wasm_menu_press(self.id, None, MenuTarget::User, user.0);
+      assert!(taken, "the plugin is too far behind to take the press");
       self.app.settle();
    }
 
@@ -2798,7 +2801,8 @@ impl UserAction<'_> {
 
    /// Presses submenu `row` in this action's menu on `user` and waits.
    pub fn press_row(&self, row: u32, user: User) {
-      phoenix_runtime::wasm_menu_press(self.id, Some(row), MenuTarget::User, user.0);
+      let taken = phoenix_runtime::wasm_menu_press(self.id, Some(row), MenuTarget::User, user.0);
+      assert!(taken, "the plugin is too far behind to take the press");
       self.app.settle();
    }
 }
@@ -2825,7 +2829,8 @@ impl ChannelAction<'_> {
 
    /// Presses the row in the menu on `channel` and waits for the plugin to finish.
    pub fn press(&self, channel: Channel) {
-      phoenix_runtime::wasm_menu_press(self.id, None, MenuTarget::Channel, channel.0);
+      let taken = phoenix_runtime::wasm_menu_press(self.id, None, MenuTarget::Channel, channel.0);
+      assert!(taken, "the plugin is too far behind to take the press");
       self.app.settle();
    }
 
@@ -2841,7 +2846,8 @@ impl ChannelAction<'_> {
 
    /// Presses submenu `row` in this action's menu on `channel` and waits.
    pub fn press_row(&self, row: u32, channel: Channel) {
-      phoenix_runtime::wasm_menu_press(self.id, Some(row), MenuTarget::Channel, channel.0);
+      let taken = phoenix_runtime::wasm_menu_press(self.id, Some(row), MenuTarget::Channel, channel.0);
+      assert!(taken, "the plugin is too far behind to take the press");
       self.app.settle();
    }
 }

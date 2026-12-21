@@ -906,14 +906,17 @@ pub fn wasm_slot_press(plugin: &str, slot: MountSlot) -> bool {
 }
 
 /// Runs wasm action `action` on `message`, or its submenu row `child`.
-pub fn wasm_action_press(action: u64, child: Option<u32>, message: &str) {
-   wasm::actions::press(action, child, message);
+/// `false` when its plugin is too far behind to take the press.
+#[must_use]
+pub fn wasm_action_press(action: u64, child: Option<u32>, message: &str) -> bool {
+   wasm::actions::press(action, child, message)
 }
 
 /// Runs wasm menu row `action` on the thing the menu is on, or its submenu
-/// row `child`.
-pub fn wasm_menu_press(action: u64, child: Option<u32>, target: MenuTarget, id: u64) {
-   wasm::actions::menu_press(action, child, target, id);
+/// row `child`. `false` when its plugin is too far behind to take the press.
+#[must_use]
+pub fn wasm_menu_press(action: u64, child: Option<u32>, target: MenuTarget, id: u64) -> bool {
+   wasm::actions::menu_press(action, child, target, id)
 }
 
 /// Runs wasm GIF picker action `action` on `gif`.
