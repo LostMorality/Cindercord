@@ -2597,16 +2597,19 @@ fn returns_pushed_local(
    };
    let mut all_states = crate::locate::regs_of(ix, &body);
    unspill_slot(ix, &body, &mut all_states);
-   // A call or tail jump handed the slot could rewrite it after the copy.
-   let on_stack = stack_handed(ix, &body, &all_states, |val| arg_offset(val).is_some());
-   let hands_slot = body
-      .iter()
-      .zip(&all_states)
-      .zip(on_stack)
-      .any(|((step, regs), on_stack)| {
-         hands_off(&body, step)
-            && (on_stack || call_regs(ix).any(|reg| arg_offset(regs[usize::from(reg)]).is_some()))
-      });
+   // A call or tail jump handed the slot could rewrite it after the copy, on
+   // any path: a register two of them merge in may hold it on one only.
+   let Some(holders) = slot_holders(ix, &body) else {
+      return false;
+   };
+   let may_hold = |index: usize, reg: Reg| {
+      holders[index] & 1 << reg != 0
+         || arg_offset(all_states[index][usize::from(reg)]).is_some()
+   };
+   let on_stack = stack_handed(ix, &body, &all_states, may_hold);
+   let hands_slot = body.iter().zip(on_stack).enumerate().any(|(index, (step, on_stack))| {
+      hands_off(&body, step) && (on_stack || call_regs(ix).any(|reg| may_hold(index, reg)))
+   });
    if hands_slot {
       return false;
    }
@@ -2700,7 +2703,9 @@ fn extends_vec(ix: &Index<'_>, callee: usize, layout: GrowLayout) -> bool {
    };
    let steps = seeded_steps(ix, func.flat_steps(), &[(raw, 0)]);
    let states = regs_of(ix, &steps);
-   let on_stack = stack_handed(ix, &steps, &states, |val| arg_offset(val).is_some());
+   let on_stack = stack_handed(ix, &steps, &states, |index, reg| {
+      arg_offset(states[index][usize::from(reg)]).is_some()
+   });
    let mut reserved = false;
    for (at, ((step, regs), on_stack)) in steps.iter().zip(&states).zip(on_stack).enumerate() {
       let vec = |reg: Reg| arg_offset(regs[usize::from(reg)]);
@@ -2839,7 +2844,7 @@ fn rewrites_local(
       ix,
       steps,
       states,
-      |val| matches!(val, Val::Stack(at) if vec.contains(&at)),
+      |index, reg| matches!(states[index][usize::from(reg)], Val::Stack(at) if vec.contains(&at)),
    );
    steps
       .iter()
@@ -2991,14 +2996,28 @@ fn unspill_slot(ix: &Index<'_>, steps: &[Step], states: &mut [crate::index::flow
    }
 }
 
+/// For each of `steps`, [`seeded_steps`] with the return slot, a bit for each
+/// register that may hold the slot or an address in it before the step, on any
+/// path. `None` when it can't be followed.
+#[cfg(desktop_locators)]
+fn slot_holders(ix: &Index<'_>, steps: &[Step]) -> Option<Vec<u32>> {
+   let mut holders = Vec::with_capacity(steps.len());
+   flow::follow_any(ix.isa, steps, ix.isa.sret(), |_, held| {
+      let regs = (0..32).filter(|&reg| !held(reg).is_empty());
+      holders.push(regs.fold(0, |regs, reg| regs | 1 << reg));
+   })
+   .then_some(holders)
+}
+
 /// For each of `steps`, whether it is a call or tail jump that can get a value
-/// `tracked` picks out as a stack argument.
+/// `tracked` picks out, by the index of a step and a register before it, as a
+/// stack argument.
 #[cfg(desktop_locators)]
 pub(super) fn stack_handed(
    ix: &Index<'_>,
    steps: &[Step],
    states: &[crate::index::flow::Regs],
-   tracked: impl Fn(crate::index::flow::Val) -> bool,
+   tracked: impl Fn(usize, Reg) -> bool,
 ) -> Vec<bool> {
    // Each frame word that has held such a value. Steps run in address order
    // across branches, so a write on one arm doesn't clear a word the other
@@ -3007,19 +3026,20 @@ pub(super) fn stack_handed(
    steps
       .iter()
       .zip(states)
-      .map(|(step, regs)| {
+      .enumerate()
+      .map(|(index, (step, regs))| {
          if hands_off_or_leaves(steps, step) {
             passes_on_stack(ix, steps, step, regs, &stored)
          } else {
-            track_stores(ix, step, regs, &mut stored, &tracked);
+            track_stores(ix, step, regs, &mut stored, |reg| tracked(index, reg));
             false
          }
       })
       .collect()
 }
 
-/// `stored`, the frame words that have held a value `tracked` picks out,
-/// after `step` writes the frame. Words stay in it once there, so a write
+/// `stored`, the frame words that have held the value of a register `tracked`
+/// picks out, after `step` writes the frame. Words stay in it once there, so a write
 /// that only some paths make can't hide one.
 #[cfg(desktop_locators)]
 fn track_stores(
@@ -3027,14 +3047,14 @@ fn track_stores(
    step: &Step,
    regs: &crate::index::flow::Regs,
    stored: &mut Vec<isize>,
-   tracked: impl Fn(crate::index::flow::Val) -> bool,
+   tracked: impl Fn(Reg) -> bool,
 ) {
    if let Some(pushed) = pushed(ix, step) {
       let Some(at) = frame_of(regs, ix.isa.sp()).map(|sp| sp - 8) else {
          return;
       };
       let holds = match pushed {
-         Pushed::Reg(value) => tracked(regs[usize::from(value)]),
+         Pushed::Reg(value) => tracked(value),
          Pushed::Mem { base, offset } => {
             frame_of(regs, base).is_some_and(|word| stored.contains(&(word + offset)))
          },
@@ -3067,7 +3087,7 @@ fn track_stores(
       let Some(value) = value else {
          continue;
       };
-      if tracked(regs[usize::from(value)]) {
+      if tracked(value) {
          stored.push(at + 8 * isize::try_from(word).unwrap_or(0));
       }
    }
@@ -3188,7 +3208,7 @@ fn stack_reads(ix: &Index<'_>, func: &Func<'_>, depth: u8) -> Option<usize> {
 /// a compare, or a load of part of one. Any part of an argument counts as all
 /// of it. `None` when one indexes off the stack, which can reach any.
 #[cfg(desktop_locators)]
-fn stack_reads_in_place(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+pub(super) fn stack_reads_in_place(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
    use iced_x86::OpKind;
 
    use crate::index::flow::Val;
@@ -3287,14 +3307,18 @@ fn menu_vec_fill(
          });
       }
    });
+   let lost = || "the search result menu moves its return slot on where it can't be followed".to_owned();
    if !settled {
-      return Err("the search result menu moves its return slot on too often to follow".to_owned());
+      return Err(lost());
    }
    // And each that gets an address inside it, such as `out + 8`, or the
    // slot or an address in it on the stack.
    let seeded = seeded_steps(ix, steps.to_vec(), &[(sret, 0)]);
    let states = regs_of(ix, &seeded);
-   let on_stack = stack_handed(ix, &seeded, &states, |val| arg_offset(val).is_some());
+   let holders = slot_holders(ix, &seeded).ok_or_else(lost)?;
+   let on_stack = stack_handed(ix, &seeded, &states, |index, reg| {
+      holders[index] & 1 << reg != 0 || arg_offset(states[index][usize::from(reg)]).is_some()
+   });
    for ((step, regs), on_stack) in seeded.iter().zip(&states).zip(on_stack) {
       if hands_off_or_leaves(&seeded, step)
          && (on_stack
@@ -3479,7 +3503,9 @@ fn push_layout(ix: &Index<'_>, build: &Func<'_>, push: VecPush) -> Found<usize> 
             slot: ARG + 16,
             bias: 1,
          };
-         let on_stack = stack_handed(ix, &steps, &states, |val| arg_offset(val).is_some());
+         let on_stack = stack_handed(ix, &steps, &states, |index, reg| {
+            arg_offset(states[index][usize::from(reg)]).is_some()
+         });
          let (mut stepped, mut handed) = (false, None);
          for ((step, regs), on_stack) in steps.iter().zip(&states).zip(on_stack) {
             let vec = |reg: Reg| arg_offset(regs[usize::from(reg)]);
@@ -4565,6 +4591,19 @@ mod tests {
    }
 
    #[test]
+   fn a_slot_handed_on_down_one_arm_is_handed_on() {
+      // `reload`; je over the lea; lea rdi, [rsp + `local`]; call
+      let merged = |local: u8, reload: &[u8]| {
+         let arms = [reload, &[0x74, 0x05, 0x48, 0x8D, 0x7C, 0x24, local]].concat();
+         returns_through_saved_slot(&[&arms[..], &[0xE8, 0, 0, 0, 0]].concat())
+      };
+      // mov rdi, [rsp - 0x10]
+      assert!(!merged(0x60, &[0x48, 0x8B, 0x7C, 0x24, 0xF0]));
+      // lea rdi, [rsp + 0x50] instead of the slot
+      assert!(merged(0x60, &[0x48, 0x8D, 0x7C, 0x24, 0x50]));
+   }
+
+   #[test]
    fn a_branch_straight_to_the_return_skips_the_copies() {
       // test esi, esi; jne to the copies' first step, then past them all to
       // the ret
@@ -5109,6 +5148,14 @@ mod tests {
       // add qword ptr [rsp + 0x28], 1, then the word under it
       assert_eq!(size(&[0x48, 0x83, 0x44, 0x24, 0x28, 0x01]), None);
       assert_eq!(size(&[0x48, 0x83, 0x44, 0x24, 0x20, 0x01]), Some(ITEM));
+      // test al, al; je over mov qword [rsp + 0x28], 0x18, which only one arm
+      // stores
+      assert_eq!(
+         size(&[0x84, 0xC0, 0x74, 0x09, 0x48, 0xC7, 0x44, 0x24, 0x28, 0x18, 0, 0, 0]),
+         None
+      );
+      // The store itself, then a branch both ways of which it reaches.
+      assert_eq!(size(&[0x84, 0xC0, 0x74, 0x01, 0x90]), Some(ITEM));
    }
 
    #[test]
@@ -5467,9 +5514,9 @@ mod tests {
       assert!(error.contains("reaches 1 calls or tail jumps"), "{error}");
       let error = reaches_on(&head, false, &tail, &jump, &[0xC3]);
       assert!(error.contains("reaches 0 calls or tail jumps"), "{error}");
-      // push rdi; xor edi, edi; call; pop rcx; ret
+      // push rdi; xor edi, edi; call; pop rcx; ret: rcx may hold it after.
       let error = reaches(&[0x57, 0x31, 0xFF], false, &[0x59, 0xC3], &reads);
-      assert!(error.contains("reaches 1 calls or tail jumps"), "{error}");
+      assert!(error.contains("can't be followed"), "{error}");
       // A call that leaves it doesn't hide it from the next that reads it.
       let tail = [&call(BASE + head.len() + 5, BASE + 2 * STRIDE)[..], &[
          0x48, 0x83, 0xC4, 0x18, 0xC3,

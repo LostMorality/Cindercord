@@ -488,6 +488,10 @@ pub struct Step {
    /// The base register of an x86 `mov` to `[base + index * scale + offset]`,
    /// which has no fixed place to give, so `op` leaves it as [`Op::Other`].
    pub indexed_store: Option<Reg>,
+   /// The registers whose value the instruction may copy or derive another
+   /// from without `op` saying so, a bit per [`Reg`]: a store of one through
+   /// an index, a `push`, an `xchg` or an `add` of two registers.
+   pub untraced:  u32,
    pub native:    Native,
 }
 
@@ -936,6 +940,52 @@ fn x86_writes(info: &mut InstructionInfoFactory, instruction: &Instruction) -> u
       .fold(0, |writes, reg| writes | 1 << reg)
 }
 
+/// The registers [`Step::untraced`] has for `instruction`, lowered to `op`: the
+/// ones it reads as a value, while it writes something. One it only reads or
+/// writes memory through stays where it was.
+#[cfg(desktop_locators)]
+fn x86_untraced(info: &mut InstructionInfoFactory, instruction: &Instruction, op: Op) -> u32 {
+   if instruction.flow_control() != FlowControl::Next
+      || !matches!(
+         op,
+         Op::Other | Op::Logic { .. } | Op::LogicMem { .. } | Op::Atomic { .. } | Op::Global { .. }
+      )
+   {
+      return 0;
+   }
+   let bit = |register: Register| {
+      Some(register)
+         .filter(|register| register.is_gpr64())
+         .and_then(gpr)
+         .map_or(0, |reg| 1 << reg)
+   };
+   if instruction.mnemonic() == Mnemonic::Lea {
+      return bit(instruction.memory_base()) | bit(instruction.memory_index());
+   }
+   let used = info.info_options(instruction, InstructionInfoOptions::NO_MEMORY_USAGE);
+   let writes = |access| {
+      matches!(
+         access,
+         OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+      )
+   };
+   let operands = 0..instruction.op_count();
+   if instruction.mnemonic() != Mnemonic::Push
+      && !operands.clone().any(|index| writes(used.op_access(index)))
+   {
+      return 0;
+   }
+   operands
+      .filter(|&index| {
+         instruction.op_kind(index) == OpKind::Register
+            && matches!(
+               used.op_access(index),
+               OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+            )
+      })
+      .fold(0, |regs, index| regs | bit(instruction.op_register(index)))
+}
+
 #[cfg(desktop_locators)]
 fn x86(
    image: &Image<'_>,
@@ -976,7 +1026,14 @@ fn x86(
       }
       let at = usize::try_from(instruction.ip()).unwrap_or(0);
       let op = x86_op(image, &instruction, pushed);
-      let writes = if registers { x86_writes(&mut info, &instruction) } else { 0 };
+      let (writes, untraced) = if registers {
+         (
+            x86_writes(&mut info, &instruction),
+            x86_untraced(&mut info, &instruction, op),
+         )
+      } else {
+         (0, 0)
+      };
       let moves_sp = instruction.op_count() == 2
          && instruction.op0_register() == Register::RSP
          && !matches!(instruction.op1_kind(), OpKind::Register | OpKind::Memory);
@@ -1035,6 +1092,7 @@ fn x86(
          writeback,
          writes,
          indexed_store,
+         untraced,
          native: Native::X86(instruction.mnemonic()),
       });
    }
@@ -1228,8 +1286,23 @@ fn aarch64(code: &[u8], pc: usize, steps: &mut Vec<Step>) {
          writeback,
          writes,
          indexed_store: None,
+         untraced: arm64_untraced(insn),
          native: Native::Arm64(insn),
       });
+   }
+}
+
+/// The registers [`Step::untraced`] has for `insn`: what `str xt, [xn, xm]`
+/// stores and what `add xd, xn, xm` adds.
+const fn arm64_untraced(insn: Insn) -> u32 {
+   const fn bit(reg: u32) -> u32 {
+      let reg = reg & 0x1F;
+      if reg == 31 { 0 } else { 1 << reg }
+   }
+   match insn {
+      Insn::Other(word) if word & 0xFFE0_0C00 == 0xF820_0800 => bit(word),
+      Insn::Other(word) if word & 0xFF20_0000 == 0x8B00_0000 => bit(word >> 5) | bit(word >> 16),
+      _ => 0,
    }
 }
 

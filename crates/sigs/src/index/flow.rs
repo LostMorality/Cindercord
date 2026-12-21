@@ -240,8 +240,9 @@ pub fn follow(
 /// offset from `entry` that `reg` may hold on some path, rather than only on
 /// the one laid out before.
 ///
-/// Returns whether that is every offset. When it is not, a register may hold
-/// one more, so callers have to refuse the function.
+/// Returns whether that is every offset. When it is not, because a loop moves
+/// the address on or a step copies it where [`Op`] doesn't tell, a register
+/// may hold one more, so callers have to refuse the function.
 #[cfg(desktop_locators)]
 #[must_use]
 pub fn follow_any(
@@ -290,6 +291,8 @@ struct Incoming {
    /// What an indirect jump carries: a jump table's arms are not known, so it
    /// may reach any block laid out after an ending.
    indirect: Facts,
+   /// Whether a step may have copied what is held somewhere not followed.
+   lost:     bool,
 }
 
 /// How often [`follow_any`] goes over a function to carry facts back along its
@@ -313,7 +316,8 @@ fn follow_from(
          break;
       }
    }
-   !follow_once(isa, steps, entry, Some(&mut incoming), &mut visit)
+   let learned = follow_once(isa, steps, entry, Some(&mut incoming), &mut visit);
+   !learned && !incoming.lost
 }
 
 /// Goes over `steps` once and tells whether `incoming` learned anything. With
@@ -336,6 +340,9 @@ fn follow_once(
          now.merge(facts);
       }
       visit(step, &now.held);
+      if let Some(incoming) = incoming.as_deref_mut() {
+         incoming.lost |= now.held.iter().any(|&(reg, _)| step.untraced & 1 << reg != 0);
+      }
       let (spilled, aliases) = carried(step, &now.held, &now.spills, any);
       // A pair of W registers writes eight bytes total. A spill immediately
       // past them survives, but a write to either half of the spill kills it.
@@ -426,6 +433,18 @@ fn carried(
       Op::Move { dst, src } => aliases.extend(of(src).map(|at| (dst, at))),
       Op::Offset { reg, base, offset } if derived => {
          aliases.extend(of(base).map(|at| (reg, at.wrapping_add(offset))));
+      },
+      Op::Select {
+         dst,
+         if_true,
+         if_false,
+         increment,
+         size: 8,
+         ..
+      } if derived => {
+         let by = isize::from(increment);
+         aliases.extend(of(if_true).map(|at| (dst, at)));
+         aliases.extend(of(if_false).map(|at| (dst, at.wrapping_add(by))));
       },
       Op::Load {
          reg,
@@ -573,4 +592,56 @@ fn a_store_through_an_index_may_replace_a_spill() {
    assert_eq!(reloads(&[0x48, 0x89, 0x54, 0x04, 0x20]), (Some(false), Some(true)));
    // mov [rbx + rax + 0x20], rdx
    assert_eq!(reloads(&[0x48, 0x89, 0x54, 0x03, 0x20]), (Some(true), Some(true)));
+}
+
+#[cfg(desktop_locators)]
+#[test]
+fn a_copy_no_op_tells_of_leaves_the_rest_unknown() {
+   use phoenix_hook::image::Format;
+
+   use crate::index::{
+      op,
+      test_image::{
+         BASE,
+         image,
+      },
+   };
+
+   const SYSV: Isa = Isa::X86_64 { win64: false };
+   // What rax may hold at the end, when every path was followed.
+   let held = |code: &[u8]| {
+      let code = [code, &[0xC3]].concat();
+      let end = BASE + code.len();
+      let image = image(Format::Elf, code);
+      let steps = op::decode(&image, SYSV, BASE, end);
+      let mut last = Vec::new();
+      follow_any(SYSV, &steps, 7, |step, holds| {
+         if step.op == Op::Ret {
+            last = holds(0);
+         }
+      })
+      .then_some(last)
+   };
+   // xor eax, eax; mov [rsp + rax + 0x20], rdi; mov rax, [rsp + 0x20]
+   assert_eq!(
+      held(&[
+         0x31, 0xC0, 0x48, 0x89, 0x7C, 0x04, 0x20, 0x48, 0x8B, 0x44, 0x24, 0x20,
+      ]),
+      None
+   );
+   // push rdi; pop rax
+   assert_eq!(held(&[0x57, 0x58]), None);
+   // xchg rax, rdi
+   assert_eq!(held(&[0x48, 0x97]), None);
+   // lea rax, [rdi + rcx]
+   assert_eq!(held(&[0x48, 0x8D, 0x04, 0x0F]), None);
+   // movq xmm0, rdi
+   assert_eq!(held(&[0x66, 0x48, 0x0F, 0x6E, 0xC7]), None);
+   // mov [rdi + rcx], rdx only writes through it; test rdi, rdi writes nothing
+   assert_eq!(held(&[0x48, 0x89, 0x14, 0x0F, 0x48, 0x85, 0xFF]), Some(vec![]));
+   // lea rax, [rdi + 8]; cmove rax, rdi
+   assert_eq!(
+      held(&[0x48, 0x8D, 0x47, 0x08, 0x48, 0x0F, 0x44, 0xC7]),
+      Some(vec![0, 8])
+   );
 }

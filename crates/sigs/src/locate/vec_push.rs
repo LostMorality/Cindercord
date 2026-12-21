@@ -155,7 +155,7 @@ fn grow_args(ix: &Index<'_>, steps: &[Step], regs: &[Regs], call: usize) -> Opti
    let sp = regs[call][usize::from(ix.isa.sp())];
    let size = match ix.isa.arg(4) {
       Some(reg) => regs[call][usize::from(reg)],
-      None => win64_fifth(ix, &steps[..call], regs, sp, fifth)?,
+      None => win64_fifth(ix, steps, regs, call, sp, fifth)?,
    };
    let Val::Imm(size) = size else {
       return None;
@@ -223,8 +223,8 @@ pub fn reserve(ix: &Index<'_>, func: usize) -> Option<GrowLayout> {
       let first_call = steps
          .iter()
          .position(|step| super::menu::hands_off_or_leaves(&steps, step));
-      let on_stack = super::menu::stack_handed(ix, &steps, &regs, |val| {
-         crate::locate::arg_offset(val).is_some()
+      let on_stack = super::menu::stack_handed(ix, &steps, &regs, |index, reg| {
+         crate::locate::arg_offset(regs[index][usize::from(reg)]).is_some()
       });
       steps
          .iter()
@@ -283,13 +283,15 @@ pub fn inline_reserve(
 }
 
 /// The fifth Win64 argument, the last word stored to `[sp + slot]` before
-/// the hand-off: `0x20` for a call, `0x28` for a tail jump. Unknown when the
-/// last write that reaches it, or may, is anything but a whole word.
+/// the hand-off `steps[call]`: `0x20` for a call, `0x28` for a tail jump.
+/// Unknown when the last write that reaches it, or may, is anything but a
+/// whole word, or when a path to the hand-off goes around that write.
 #[cfg(desktop_locators)]
 fn win64_fifth(
    ix: &Index<'_>,
    steps: &[Step],
    regs: &[Regs],
+   call: usize,
    sp: Val,
    slot: isize,
 ) -> Option<Val> {
@@ -297,17 +299,30 @@ fn win64_fifth(
       return None;
    };
    let word = sp + slot;
-   steps.iter().zip(regs).rev().find_map(|(step, regs)| {
-      let bytes = stack_write(ix, step, regs)?;
-      if bytes.start >= word + 8 || bytes.end <= word {
-         return None;
-      }
-      Some(match step.op {
-         Op::Store { value, size: 8, .. } if bytes.start == word => {
-            flow::imm_of(value, regs).map_or(Val::Unknown, Val::Imm)
-         },
-         _ => Val::Unknown,
-      })
+   let (at, start) = (0..call).rev().find_map(|at| {
+      let bytes = stack_write(ix, &steps[at], &regs[at])?;
+      (bytes.start < word + 8 && bytes.end > word).then_some((at, bytes.start))
+   })?;
+   Some(match steps[at].op {
+      Op::Store { value, size: 8, .. } if start == word && passes_through(steps, at, call) => {
+         flow::imm_of(value, &regs[at]).map_or(Val::Unknown, Val::Imm)
+      },
+      _ => Val::Unknown,
+   })
+}
+
+/// Whether every path to `steps[to]` runs `steps[from]`, laid out before it,
+/// with nothing but the steps between them after that: no jump from outside
+/// lands between them, and none goes where its target isn't known.
+#[cfg(desktop_locators)]
+fn passes_through(steps: &[Step], from: usize, to: usize) -> bool {
+   let between = steps[from].at + 1..=steps[to].at;
+   steps.iter().enumerate().all(|(index, step)| {
+      (from..to).contains(&index)
+         || match step.op {
+            Op::Branch(target) | Op::Jump(target) => !between.contains(&target),
+            _ => !flow::jumps_away(step),
+         }
    })
 }
 

@@ -441,6 +441,7 @@ mod tests {
          writeback: None,
          writes,
          indexed_store: None,
+         untraced: 0,
          native: Native::Thumb(0),
       }
    }

@@ -679,14 +679,19 @@ impl Serializer {
    }
 
    /// Whether the call after the key loaded at step `key_at` takes it, `len`
-   /// bytes long, so a longer key that starts with it doesn't count.
+   /// bytes long, so a longer key that starts with it doesn't count, nor one
+   /// something else replaces before the call.
    fn takes(&self, ix: &Index<'_>, key_at: usize, len: usize) -> bool {
       let sized = ix
          .isa
          .arg(2)
          .zip(u64::try_from(len).ok())
          .map(|(reg, value)| Op::Imm { reg, value });
-      sized.is_some() && self.last_write(ix, key_at, 2) == sized && self.takes_last(key_at)
+      let loaded = self.code.get(key_at).map(|step| step.op);
+      sized.is_some()
+         && self.last_write(ix, key_at, 2) == sized
+         && self.last_write(ix, key_at, 1) == loaded
+         && self.takes_last(key_at)
    }
 
    /// The offset of the field the call after the key loaded at step `key_at`
@@ -835,15 +840,16 @@ mod tests {
       vec![0x48, 0x8D, 0x4B, offset.to_le_bytes()[0]]
    }
 
-   /// `mov edx, 2`, standing in for a key's load: the length of `id`.
-   const KEY: [u8; 5] = [0xBA, 2, 0, 0, 0];
-   /// `mov edx, 15`, for a longer key.
-   const LONG_KEY: [u8; 5] = [0xBA, 15, 0, 0, 0];
+   /// `lea rsi, [rip]; mov edx, 2`, a key's load and the length of `id`.
+   const KEY: [u8; 12] = [0x48, 0x8D, 0x35, 0, 0, 0, 0, 0xBA, 2, 0, 0, 0];
+   /// `lea rsi, [rip]; mov edx, 15`, for a longer key.
+   const LONG_KEY: [u8; 12] = [0x48, 0x8D, 0x35, 0, 0, 0, 0, 0xBA, 15, 0, 0, 0];
    /// `call` to the next instruction, standing in for a field's serializer.
    const CALL: [u8; 5] = [0xE8, 0, 0, 0, 0];
 
    /// What `read` makes of a serializer of `code`, with the message in `rbx`
-   /// moved by 0x100, loading each of `keys` at its step.
+   /// moved by 0x100, loading each of `keys` in the first step of the part of
+   /// `code` it names.
    fn serializer_at(
       code: &[&[u8]],
       keys: &[(usize, &[u8])],
@@ -852,17 +858,22 @@ mod tests {
       let bytes = code.concat();
       let image = image(Format::Elf, bytes.clone());
       let ix = Index::new(&image, SYSV);
+      let steps = op::decode(&image, SYSV, BASE, BASE + bytes.len());
+      let first_step = |part: usize| {
+         let at = BASE + code[..part].iter().map(|part| part.len()).sum::<usize>();
+         steps.iter().position(|step| step.at == at).expect("a part")
+      };
       let serializer = Serializer {
-         code:  op::decode(&image, SYSV, BASE, BASE + bytes.len()),
          keys:  keys
             .iter()
-            .map(|&(step, bytes)| {
+            .map(|&(part, bytes)| {
                KeyLoad {
-                  step,
+                  step:  first_step(part),
                   bytes: bytes.to_vec(),
                }
             })
             .collect(),
+         code:  steps,
          moved: 0x100,
          base:  3,
       };
@@ -906,6 +917,12 @@ mod tests {
       );
       // No call reads it.
       assert_eq!(id_field(&[&lea(0x18), &KEY], &[(1, b"id")]), None);
+      // `mov rsi, [rbx + 0x20]` passes another key than the one loaded.
+      let other_key = [0x48, 0x8B, 0x73, 0x20];
+      assert_eq!(
+         id_field(&[&lea(0x18), &KEY, &other_key, &CALL], &[(1, b"id")]),
+         None
+      );
    }
 
    #[test]

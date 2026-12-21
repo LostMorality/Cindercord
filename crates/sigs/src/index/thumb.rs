@@ -117,6 +117,7 @@ pub fn decode(image: &Image<'_>, code: &[u8], start: usize, steps: &mut Vec<Step
          writeback,
          writes: (written | by_op) & !(1 << SP | 1 << 15),
          indexed_store: None,
+         untraced: 0,
          native: Native::Thumb(native),
       });
       index += if wide { 2 } else { 1 };

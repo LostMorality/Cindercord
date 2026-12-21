@@ -532,6 +532,8 @@ pub(crate) fn seeded_steps(
          },
          writeback: None,
          writes: 0,
+         indexed_store: None,
+         untraced: 0,
          ..first
       }
    });
@@ -4454,27 +4456,14 @@ fn stack_arity_where(
 /// do, hands `func` all of its own: none read past the eighth integer one,
 /// which arm64 and System V pass on the stack, or the eighth of any kind on
 /// Win64, which gives every argument the next place. An x86 float on the
-/// stack is read by an SSE instruction, which [`stack_arity`] leaves out.
+/// stack is read by an SSE instruction, which [`stack_arity`] leaves out, so
+/// every slot any x86 memory operand spans counts too.
 #[cfg(desktop_locators)]
 pub(crate) fn passes_on(ix: &Index<'_>, func: &Func<'_>) -> Found<()> {
    const PASSED: usize = 8;
-   let mut floats = None::<usize>;
-   if matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
-      crate::index::flow::walk(ix.isa, &framed_steps(func), |_, step, vals| {
-         let Some(code) = ix.image.read(step.at, usize::from(step.len)) else {
-            return;
-         };
-         let insn = iced_x86::Decoder::new(64, code, iced_x86::DecoderOptions::NONE).decode();
-         if step.op == Op::Other
-            && (0..insn.op_count()).any(|op| insn.op_kind(op) == iced_x86::OpKind::Memory)
-            && let Some((base, offset, _)) = memory_operand(&insn)
-            && let Val::Stack(at) = vals[usize::from(base)]
-         {
-            floats = floats.max(stack_arg(ix, at + offset).map(|arg| arg + 1));
-         }
-      });
-   }
-   match stack_arity(ix, func).max(floats) {
+   let in_place = menu::stack_reads_in_place(ix, func)
+      .ok_or_else(|| format!("{func:?} reads its stack through an index"))?;
+   match stack_arity(ix, func).max(Some(in_place)) {
       Some(arity) if arity > PASSED => {
          Err(format!(
             "{func:?} takes {arity} arguments, more than a hook passes on"
@@ -4714,9 +4703,9 @@ mod tests {
          Index,
          Isa,
       };
-      // `mov eax, [rsp + disp]; ret`, one System V function.
-      let arity = |disp: u8| {
-         let mut code = vec![0x8B, 0x44, 0x24, disp, 0xC3];
+      // One System V function.
+      let arity = |code: &[u8]| {
+         let mut code = code.to_vec();
          let end = BASE + code.len();
          code.push(1);
          let mut image = image(Format::MachO, code);
@@ -4725,9 +4714,14 @@ mod tests {
          let func = ix.func(BASE).unwrap();
          (super::stack_arity(&ix, &func), passes_on(&ix, &func).is_ok())
       };
-      // The upper half of the eighth argument, then of the ninth.
-      assert_eq!(arity(0x14), (Some(8), true));
-      assert_eq!(arity(0x1C), (Some(9), false));
+      // mov eax, [rsp + disp]; ret: the upper half of the eighth argument,
+      // then of the ninth.
+      assert_eq!(arity(&[0x8B, 0x44, 0x24, 0x14, 0xC3]), (Some(8), true));
+      assert_eq!(arity(&[0x8B, 0x44, 0x24, 0x1C, 0xC3]), (Some(9), false));
+      // movsd xmm0, [rsp + 0x10]; ret: the eighth alone.
+      assert!(arity(&[0xF2, 0x0F, 0x10, 0x44, 0x24, 0x10, 0xC3]).1);
+      // movups xmm0, [rsp + 0x10]; ret: the eighth and the ninth.
+      assert!(!arity(&[0x0F, 0x10, 0x44, 0x24, 0x10, 0xC3]).1);
    }
 
    #[test]
