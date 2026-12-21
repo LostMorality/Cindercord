@@ -19,6 +19,7 @@ use std::{
       Mutex,
       PoisonError,
       atomic::{
+         AtomicBool,
          AtomicU32,
          Ordering,
       },
@@ -81,6 +82,9 @@ pub const fn themes_window(ex_style: u32) -> bool {
    let overlay_tool = EX_TOOLWINDOW | EX_TOPMOST;
    ex_style & (EX_TRANSPARENT | EX_NOACTIVATE) == 0 && ex_style & overlay_tool != overlay_tool
 }
+
+/// JS plugins can apply a shader theme before wasm plugins are registered.
+static LOADED: AtomicBool = AtomicBool::new(false);
 
 /// Whether a native library draws behind the window, so translucent
 /// surfaces have something opaque under them.
@@ -222,6 +226,11 @@ pub fn changed() {
    check();
 }
 
+pub fn started() {
+   LOADED.store(true, Ordering::Release);
+   check();
+}
+
 /// [`check`] on a thread of its own, for callers that hold Discord's UI
 /// thread or a theme lock.
 pub fn check_soon() {
@@ -282,6 +291,9 @@ impl Reason {
 /// Why no shader draws under the theme showing, when one should and a
 /// reason is known. `None` while one draws or is still starting.
 fn reason() -> Option<Reason> {
+   if !LOADED.load(Ordering::Acquire) {
+      return None;
+   }
    if !crate::mana_theme::background_shader() {
       return wallpaper::failure().map(Reason::Wallpaper);
    }

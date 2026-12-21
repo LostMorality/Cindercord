@@ -691,7 +691,7 @@ const fn to_wit(target: MenuTarget) -> Option<ui::MenuTarget> {
       MenuTarget::User => Some(ui::MenuTarget::User),
       MenuTarget::Channel => Some(ui::MenuTarget::Channel),
       MenuTarget::Guild => Some(ui::MenuTarget::Guild),
-      MenuTarget::Message | MenuTarget::MessageToolbar => None,
+      MenuTarget::Message | MenuTarget::MessageToolbar | MenuTarget::Folder => None,
    }
 }
 
