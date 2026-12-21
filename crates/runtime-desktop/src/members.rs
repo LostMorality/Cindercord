@@ -524,6 +524,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    if let Ok(MemberRow {
       func,
       name: MemberName::Builder {
+         copies,
          sites,
          stack_args,
          adds,
@@ -531,7 +532,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       ..
    }) = &member
    {
-      install_builder(image, *func, sites, *stack_args, adds);
+      let builders = std::iter::once(func).chain(copies).copied().collect::<Vec<_>>();
+      install_builder(image, &builders, sites, *stack_args, adds);
    }
    if !gpui::supports_accessories() {
       log::warn!("desktop members: GPUI text/push primitives unavailable, skipping");
@@ -782,8 +784,11 @@ fn install_name(
 type BuilderFn =
    unsafe extern "C" fn(u64, usize, usize, usize, usize, usize, usize, usize) -> *mut c_void;
 
+/// The builder and the copies newer builds compile of it.
 #[cfg(x86_desktop)]
-static ORIG_BUILDER: OnceLock<BuilderFn> = OnceLock::new();
+const BUILDERS: usize = 3;
+#[cfg(x86_desktop)]
+static ORIG_BUILDERS: [OnceLock<BuilderFn>; BUILDERS] = [const { OnceLock::new() }; BUILDERS];
 /// `(row, &parts) -> row`, adding the built name to the row.
 #[cfg(x86_desktop)]
 type AddNameFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
@@ -806,7 +811,7 @@ std::thread_local! {
 #[cfg(x86_desktop)]
 fn install_builder(
    image: &Image<'static>,
-   builder: usize,
+   builders: &[usize],
    sites: &[usize],
    stack_args: usize,
    adds: &[usize],
@@ -822,13 +827,33 @@ fn install_builder(
       log::warn!("desktop members: {} member name adds, skipping", adds.len());
       return;
    }
-   // SAFETY: `builder` returns a node handle and reads at most the eight
-   // arguments `BuilderFn` forwards, checked above.
-   let _ = ORIG_BUILDER.set(unsafe { std::mem::transmute::<usize, BuilderFn>(builder) });
+   if builders.len() > BUILDERS {
+      log::warn!("desktop members: {} member name builders, skipping", builders.len());
+      return;
+   }
+   for (&builder, orig) in builders.iter().zip(&ORIG_BUILDERS) {
+      // SAFETY: `builder` returns a node handle and reads at most the eight
+      // arguments `BuilderFn` forwards, checked above.
+      let _ = orig.set(unsafe { std::mem::transmute::<usize, BuilderFn>(builder) });
+   }
+   let detours: [usize; BUILDERS] = [
+      builder_detour::<0> as *const () as usize,
+      builder_detour::<1> as *const () as usize,
+      builder_detour::<2> as *const () as usize,
+   ];
    for &site in sites {
+      let called = callee_at(image, site);
+      let Some((&builder, detour)) = builders
+         .iter()
+         .zip(detours)
+         .find(|(builder, _)| Some(**builder) == called)
+      else {
+         log::warn!("desktop members: {site:#x} calls {called:x?}, not a name builder");
+         continue;
+      };
       // SAFETY: runs from `prepare` before Discord threads execute, with no
       // island code; the detour takes and forwards the builder's arguments.
-      match unsafe { image.hook_call(site, &[], builder_detour as *const () as usize) } {
+      match unsafe { image.hook_call(site, &[], detour) } {
          Ok(target) if target == builder => {
             log::info!("desktop members: hooked the member name builder @ {site:#x}");
          },
@@ -858,10 +883,9 @@ fn install_builder(
    }
 }
 
-/// Where a member row's props keep its owner flag and user id, once every row
-/// is observed.
+/// The located rows, set once every one of them is observed.
 #[cfg(x86_desktop)]
-static OWNER_CROWN: OnceLock<(usize, usize)> = OnceLock::new();
+static OWNER_CROWN: OnceLock<Vec<rows::CrownRow>> = OnceLock::new();
 
 /// Observes every member row's entry with [`row_entered`], which has Discord
 /// draw its own crown for a member a plugin crowned.
@@ -883,10 +907,10 @@ fn install_owner_crown(
       },
    };
    let mut hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
-   for &row in &crown.rows {
+   for (at, row) in crown.rows.iter().enumerate() {
       // SAFETY: the locator identified each member row function's entry. The
       // observer stub preserves the whole native call.
-      match unsafe { member_hook::observe(image, row, row_entered, 0) } {
+      match unsafe { member_hook::observe(image, row.func, row_entered, at) } {
          Ok(hook) => hooks.push(hook),
          Err(err) => {
             log::warn!("desktop members: member row hook failed: {err}");
@@ -894,14 +918,17 @@ fn install_owner_crown(
          },
       }
    }
-   let _ = OWNER_CROWN.set((crown.flag, crown.user));
+   let _ = OWNER_CROWN.set(crown.rows);
 }
 
 /// Sets the owner flag in a row's props for a member a plugin crowned.
 #[cfg(x86_desktop)]
-extern "C" fn row_entered(_ctx: usize, regs: &member_hook::Regs) {
+extern "C" fn row_entered(at: usize, regs: &member_hook::Regs) {
    let args = regs.args();
-   let (Some(&(flag, user)), Ok(props)) = (OWNER_CROWN.get(), usize::try_from(args[1])) else {
+   let (Some(&rows::CrownRow { flag, user, .. }), Ok(props)) = (
+      OWNER_CROWN.get().and_then(|rows| rows.get(at)),
+      usize::try_from(args[1]),
+   ) else {
       return;
    };
    if props == 0 || !MEMBERS.active() {
@@ -1013,7 +1040,7 @@ unsafe extern "C" fn add_name_detour<const SITE: usize>(
 /// Arguments past the builder's own are the caller's stack, read and passed
 /// back untouched.
 #[cfg(x86_desktop)]
-unsafe extern "C" fn builder_detour(
+unsafe extern "C" fn builder_detour<const COPY: usize>(
    user_id: u64,
    a1: usize,
    a2: usize,
@@ -1023,7 +1050,7 @@ unsafe extern "C" fn builder_detour(
    a6: usize,
    a7: usize,
 ) -> *mut c_void {
-   let Some(orig) = ORIG_BUILDER.get() else {
+   let Some(orig) = ORIG_BUILDERS[COPY].get() else {
       return std::ptr::null_mut();
    };
    BUILT_FOR.set(user_id);

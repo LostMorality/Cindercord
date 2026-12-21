@@ -39,6 +39,8 @@ use crate::{
 const MEMBER_ID: &[u8] = b"member-{}-{}";
 /// The owner crown's label message.
 const OWNER_LABEL: &[u8] = b"GUILD_OWNER";
+/// What the name builder calls the element of a gradient role's name.
+const NAME_GRADIENT: &[u8] = b"member-role-name-gradient";
 const DM_NAME_BOX: &[u8] = b"dm-name-bounds";
 const DM_STATUS: &[u8] = b"dm-status";
 /// Discord's text style for member and author names, which `header::name_style`
@@ -96,6 +98,9 @@ pub enum MemberName {
    /// reads `stack_args` words of arguments from the stack, and after each the
    /// call adding its node to the row, `(row, &parts) -> row`.
    Builder {
+      /// Other compiled copies of the builder, each with a row of its own,
+      /// whose calls `sites` and `adds` cover too.
+      copies:     Vec<usize>,
       sites:      Vec<usize>,
       stack_args: usize,
       adds:       Vec<usize>,
@@ -106,8 +111,14 @@ pub enum MemberName {
 /// crown from, in the props each takes as its second argument.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct OwnerCrown {
-   /// The row functions, each checked to be hookable at its entry.
-   pub rows: Vec<usize>,
+   pub rows: Vec<CrownRow>,
+}
+
+/// A member row function and where its props keep what its crown is drawn from.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct CrownRow {
+   /// The row function, checked to be hookable at its entry.
+   pub func: usize,
    /// The byte telling whether the member owns the server.
    pub flag: usize,
    /// The member's user id.
@@ -215,6 +226,7 @@ fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
    let only_rows = |&(rows, builder): &(usize, usize)| {
       ix.func(builder).is_ok_and(|func| func.flat_call_sites().len() == rows)
    };
+   let candidates = counts.clone();
    if counts.iter().any(only_rows) {
       counts.retain(only_rows);
    }
@@ -230,9 +242,36 @@ fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
       ));
    };
    let func = ix.func(builder)?;
-   let sites = func.flat_call_sites();
+   let registers = (0..16).take_while(|&n| ix.isa.arg(n).is_some()).count();
+   let stack_words =
+      |func: &Func<'_>| super::stack_arity(ix, func).map_or(0, |args| args - registers);
+   let stack_args = stack_words(&func);
+   // Newer builds compile a row and its builder again for another list. arm64
+   // hooks the builder at its entry, so it covers the shared one alone.
+   let copies = if matches!(ix.isa, Isa::X86_64 { .. }) {
+      let named = loaders(ix, &ix.text(NAME_GRADIENT))
+         .iter()
+         .map(|func| func.start)
+         .collect::<Vec<_>>();
+      candidates
+         .iter()
+         .filter(|&count| count.1 != builder && only_rows(count))
+         .map(|&(_, copy)| copy)
+         .filter(|copy| named.contains(copy) && named.contains(&builder))
+         .filter(|&copy| ix.func(copy).is_ok_and(|func| stack_words(&func) == stack_args))
+         .collect::<Vec<_>>()
+   } else {
+      Vec::new()
+   };
+   let mut sites = Vec::new();
    let mut adds = Vec::new();
-   for row in func.flat_callers().iter() {
+   let mut calls = Vec::new();
+   for &builder in std::iter::once(&builder).chain(&copies) {
+      let func = ix.func(builder)?;
+      sites.extend(func.flat_call_sites());
+      calls.extend(func.flat_callers().iter().map(|&row| (builder, row)));
+   }
+   for (builder, row) in calls {
       let code = Code::new(ix, row.flat_steps());
       for built in (0..code.steps.len()).filter(|&at| callee(&code.steps[at]) == Some(builder)) {
          let add = adds_name(ix.isa, &code, built)
@@ -259,11 +298,10 @@ fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
       return Err(format!("member name call at {site:#x} cannot be hooked"));
    }
    super::entry_hookable(ix, builder)?;
-   let registers = (0..16).take_while(|&n| ix.isa.arg(n).is_some()).count();
-   let stack_args = super::stack_arity(ix, &func).map_or(0, |args| args - registers);
    Ok(MemberRow {
       func:   builder,
       name:   MemberName::Builder {
+         copies,
          sites,
          stack_args,
          adds,
@@ -278,7 +316,7 @@ fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
 /// byte it copied from its props at entry. The id is the prop it copied into
 /// the slot it hands the name builder.
 pub fn owner_crown(ix: &Index<'_>, row: &MemberRow) -> Found<OwnerCrown> {
-   let MemberName::Builder { .. } = row.name else {
+   let MemberName::Builder { copies, .. } = &row.name else {
       return Err("rows build no name nodes".to_owned());
    };
    let (Some(first), Some(props)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
@@ -290,8 +328,16 @@ pub fn owner_crown(ix: &Index<'_>, row: &MemberRow) -> Found<OwnerCrown> {
       starts.dedup();
       starts
    };
-   let builder = ix.func(row.func)?;
-   let rows = starts(&builder);
+   let builders = std::iter::once(&row.func)
+      .chain(copies)
+      .copied()
+      .collect::<Vec<_>>();
+   let mut rows = Vec::new();
+   for &builder in &builders {
+      rows.extend(starts(&ix.func(builder)?));
+   }
+   rows.sort_unstable();
+   rows.dedup();
    let labels = loaders(ix, &ix.text(OWNER_LABEL))
       .into_iter()
       .filter(|func| starts(func) == rows)
@@ -299,7 +345,7 @@ pub fn owner_crown(ix: &Index<'_>, row: &MemberRow) -> Found<OwnerCrown> {
    let [label] = labels[..] else {
       return Err(format!("owner crown label matched {} times", labels.len()));
    };
-   let mut found = rows
+   let rows = rows
       .iter()
       .map(|&start| {
          super::entry_hookable(ix, start)?;
@@ -333,20 +379,23 @@ pub fn owner_crown(ix: &Index<'_>, row: &MemberRow) -> Found<OwnerCrown> {
                _ => None,
             })
             .ok_or("owner crown flag not found")?;
-         let built = call(builder.start).ok_or("member name call not found")?;
+         let built = builders
+            .iter()
+            .find_map(|&builder| call(builder))
+            .ok_or("member name call not found")?;
          let user = match code.regs[built][usize::from(first)] {
             Val::Spilled { slot, bias: 0 } => prop(slot, 8),
             _ => None,
          }
          .ok_or("member row user id not found")?;
-         Ok((flag, user))
+         Ok(CrownRow {
+            func: start,
+            flag,
+            user,
+         })
       })
       .collect::<Found<Vec<_>>>()?;
-   found.dedup();
-   let &[(flag, user)] = &found[..] else {
-      return Err(format!("member rows disagree on their props: {found:x?}"));
-   };
-   Ok(OwnerCrown { rows, flag, user })
+   Ok(OwnerCrown { rows })
 }
 
 /// Whether `next` is `test reg, reg` and a branch on it.
