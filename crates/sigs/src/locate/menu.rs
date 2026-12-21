@@ -3346,7 +3346,8 @@ fn stack_reads(ix: &Index<'_>, func: &Func<'_>, depth: u8) -> Option<usize> {
 /// a compare, or a load of part of one. Any part of an argument counts as all
 /// of it, and so does a write over it, which a hook has to have a place for.
 /// `None` when one that isn't only a write indexes off the stack, which can
-/// reach any.
+/// reach any. An argument whose address is taken counts as read, since
+/// whatever gets the address can read it.
 #[cfg(desktop_locators)]
 pub(super) fn stack_reads_in_place(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
    use iced_x86::{
@@ -3378,8 +3379,20 @@ pub(super) fn stack_reads_in_place(ix: &Index<'_>, func: &Func<'_>) -> Option<us
             .flatten()
             .map(|reg| vals[usize::from(reg)]);
          let access = info.info(&insn).op_access(op);
-         // An address alone reads nothing.
+         // An address alone reads nothing here, but one inside an argument
+         // lets whatever it goes to read that argument.
          if access == OpAccess::NoMemAccess {
+            if let Some(Val::Stack(at)) = at
+               && insn.memory_index() == iced_x86::Register::None
+               && let Ok(disp) = isize::try_from(insn.memory_displacement64().cast_signed())
+            {
+               let start = at + disp;
+               reads = reads.map(|reads| {
+                  (start - width + 1..=start)
+                     .filter_map(|at| crate::locate::stack_arg(ix, at))
+                     .fold(reads, |reads, arg| reads.max(arg + 1))
+               });
+            }
             continue;
          }
          if matches!(at, Some(Val::Stack(_))) && insn.memory_index() != iced_x86::Register::None {
@@ -5906,8 +5919,10 @@ mod tests {
       assert_eq!(framed(&[0x48, 0x8B, 0x0C, 0xC4]), None);
       // add [rsp + rax*8], rcx
       assert_eq!(framed(&[0x48, 0x01, 0x0C, 0xC4]), None);
-      // lea rcx, [rsp + 0x18]; ret: an address alone, past the eighth.
-      assert_eq!(reads(&[0x48, 0x8D, 0x4C, 0x24, 0x18, 0xC3]), Some(0));
+      // lea rcx, [rsp + 0x18]; ret: the ninth's address, which counts as it.
+      assert_eq!(reads(&[0x48, 0x8D, 0x4C, 0x24, 0x18, 0xC3]), Some(9));
+      // lea rcx, [rsp + 0x8]: a local's address reads nothing.
+      assert_eq!(framed(&[0x48, 0x8D, 0x4C, 0x24, 0x08]), Some(0));
       // mov rax, [rsp + 0x18]; ret
       assert_eq!(reads(&[0x48, 0x8B, 0x44, 0x24, 0x18, 0xC3]), Some(9));
    }
