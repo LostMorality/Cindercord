@@ -1661,32 +1661,6 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
          hooked_rows.push((step, slot));
       }
    }
-   let builder_detours = [
-      target_detour::<0> as *const () as usize,
-      target_detour::<1> as *const () as usize,
-      target_detour::<2> as *const () as usize,
-      target_detour::<3> as *const () as usize,
-      target_detour::<4> as *const () as usize,
-   ];
-   let hook = |kind: usize, what: &str, build: usize, id_arg, rows| {
-      // SAFETY: installed before Discord threads run. The locator checked
-      // that the builder fits the eight arguments the detour forwards.
-      if let Some(orig) = unsafe {
-         crate::hook_sret::<BuildTargetFn>(
-            image,
-            build,
-            builder_detours[kind],
-            &format!("desktop context menu: {what} menu hook failed"),
-         )
-      } {
-         let _ = TARGET_ORIG[kind].set(Builder {
-            build: orig,
-            id_arg,
-            rows,
-         });
-         log::info!("desktop context menu: hooked the {what} menu @ {build:#x}");
-      }
-   };
    for (kind, menu) in menus.into_iter().enumerate() {
       if let Some((what, menu, _)) = menu
          && let Some(&(_, slot)) = hooked_rows.iter().find(|&&(addr, _)| addr == menu.rows)
@@ -1694,7 +1668,8 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
          if let Some((start, end)) = menu.model.and_then(|model| model.submenu) {
             let _ = SUBMENU_ITEMS.set((start, end));
          }
-         hook(kind, what, menu.build, menu.id_arg, BuilderRows::Step(slot));
+         let rows = BuilderRows::Step(slot);
+         hook_builder(image, kind, what, menu.build, menu.id_arg, rows);
       }
    }
    if let Ok(Some(menu)) =
@@ -1703,13 +1678,8 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       && let Some(align) = guild
       && let Some(rows) = item_rows(image, None, &menu.items, align)
    {
-      hook(
-         4,
-         "folder",
-         menu.build,
-         menu.id_arg,
-         BuilderRows::Returned(rows),
-      );
+      let rows = BuilderRows::Returned(rows);
+      hook_builder(image, 4, "folder", menu.build, menu.id_arg, rows);
    }
    if TARGET_ORIG[0].get().is_some() {
       match user_location {
@@ -1725,6 +1695,41 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
          },
          Err(err) => log::warn!("desktop context menu: {err}, no user list rows"),
       }
+   }
+}
+
+/// Hooks the `what` menu's builder with `target_detour::<kind>`.
+fn hook_builder(
+   image: &Image<'static>,
+   kind: usize,
+   what: &str,
+   build: usize,
+   id_arg: usize,
+   rows: BuilderRows,
+) {
+   let detours = [
+      target_detour::<0> as *const () as usize,
+      target_detour::<1> as *const () as usize,
+      target_detour::<2> as *const () as usize,
+      target_detour::<3> as *const () as usize,
+      target_detour::<4> as *const () as usize,
+   ];
+   // SAFETY: installed before Discord threads run. The locator checked
+   // that the builder fits the eight arguments the detour forwards.
+   if let Some(orig) = unsafe {
+      crate::hook_sret::<BuildTargetFn>(
+         image,
+         build,
+         detours[kind],
+         &format!("desktop context menu: {what} menu hook failed"),
+      )
+   } {
+      let _ = TARGET_ORIG[kind].set(Builder {
+         build: orig,
+         id_arg,
+         rows,
+      });
+      log::info!("desktop context menu: hooked the {what} menu @ {build:#x}");
    }
 }
 
