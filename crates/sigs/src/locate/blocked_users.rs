@@ -32,8 +32,8 @@
 //!
 //! Since 2.0.101652 the page is built of leyline nodes instead. The section
 //! is `fn(page, is_blocked, ids, len, f32, u8, ptr) -> node`, a row is a node
-//! too, and the loop is a function of its own between the collector and the
-//! row's builder. A node's children are 32-byte entries, one of them inline,
+//! too, and the loop may be a function of its own between the collector and
+//! the row's builder. A node's children are 32-byte entries, one of them inline,
 //! which [`children`] finds from the call that adds one:
 //!
 //! ```text
@@ -123,18 +123,21 @@ pub fn blocked_users(ix: &Index<'_>) -> Found<BlockedUsers> {
          .filter(|func| func.calls_at().iter().any(|&(_, callee)| callee == rows))
          .one("blocked accounts section")
    };
-   let (collector, section, nodes) = if let Ok(section) = section_of(above.start) {
-      (above, section, false)
+   // The loop is its own function only on some builds.
+   let (collector, section) = if let Ok(section) = section_of(above.start) {
+      (above, section)
    } else {
       let collector = only_caller(ix, &above)?;
       let section = section_of(collector.start)?;
-      (collector, section, true)
+      (collector, section)
    };
+   let start = head(ix, &section)?;
+   // Only the older shape is handed somewhere to write its element.
+   let nodes = reads_shown(&start, Register::RCX);
    if ix.call_sites(collector.start).len() != 1 {
       return Err("the blocked accounts rows are collected in more than one place".into());
    }
-   let page = if nodes { Register::RCX } else { Register::RDX };
-   if !reads_shown(&head(ix, &section)?, page) {
+   if !nodes && !reads_shown(&start, Register::RDX) {
       return Err(format!("{section:?} reads no shown count off its page"));
    }
    if nodes {
