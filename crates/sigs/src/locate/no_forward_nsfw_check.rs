@@ -6,11 +6,10 @@
 //! `2` attachments disabled, ... `0xFF` none), and the picker greys the row
 //! out with the reason's text while the send path refuses the forward.
 //!
-//! The reason renderer loads a table of the reasons' intl keys, the first
-//! `MESSAGE_FORWARDING_NSFW_NOT_ALLOWED`, and its only caller is the picker
-//! row. A few calls down from the row sits the checker, which asks one
-//! `is_nsfw(channel)` helper about the source and the destination and
-//! refuses twice with reason `0`:
+//! The checker looks an experiment up under the location
+//! `getDestinationIsUnavailable`. Before that it asks one `is_nsfw(channel)`
+//! helper about the source and the destination and refuses twice with reason
+//! `0`:
 //!
 //! - `mov ecx, eax; xor cl, 1; or cl, bpl; xor edx, edx; mov eax, 0; cmp cl,
 //!   1; jne refuse` when the source is NSFW and the destination is not.
@@ -21,11 +20,6 @@
 //! is called from the checker alone. Windows 2.0.100825 keeps one checker
 //! with both refusals; the age-restricted check after them stays, as in
 //! Equicord's `BetterForwards`.
-
-use std::collections::{
-   HashSet,
-   VecDeque,
-};
 
 use crate::{
    Found,
@@ -38,16 +32,8 @@ use crate::{
    locate::CodePatch,
 };
 
-/// The intl key of reason `0`, the first entry of the renderer's key table.
-const KEY: &[u8] = b"MESSAGE_FORWARDING_NSFW_NOT_ALLOWED";
-/// Hops from the picker row down to the checker: the row's reason getter, its
-/// dispatch on the kind of item forwarded, and the checker, three on Windows.
-const HOPS: usize = 4;
-/// The most callers a function on the way may have. The dispatch has three,
-/// allocators and drops thousands.
-const FAN_IN: usize = 16;
-/// The most functions walked from the picker row.
-const WALK: usize = 2048;
+/// The location the checker's experiment is asked about.
+const LOCATION: &[u8] = b"getDestinationIsUnavailable";
 /// The steps between the helper call and its refusal's `jne`.
 const REACH: usize = 8;
 /// The refusals each checker holds.
@@ -62,41 +48,18 @@ pub fn refusals(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return Err("the forward NSFW check is only located on x86-64".into());
    }
-   let renderers = renderers(ix)?;
-   let rows = renderers
-      .iter()
-      .flat_map(|&renderer| ix.call_sites(renderer))
-      .filter_map(|site| ix.function(site).map(|func| func.start))
-      .collect::<HashSet<_>>();
-   if rows.is_empty() {
-      return Err("the forward reason renderer has no caller".into());
-   }
    let mut found = Vec::new();
-   let mut seen = rows.clone();
-   let mut queue = rows.iter().map(|&row| (row, 0)).collect::<VecDeque<_>>();
-   while let Some((start, hops)) = queue.pop_front() {
-      let Ok(func) = ix.func(start) else {
-         continue;
-      };
-      if let Some(patches) = checker(ix, start, func.end, &func.steps())? {
-         found.push((start, patches));
-         continue;
-      }
-      if hops == HOPS {
-         continue;
-      }
-      for next in func.calls() {
-         if seen.len() < WALK && ix.call_sites(next).len() <= FAN_IN && seen.insert(next) {
-            queue.push_back((next, hops + 1));
-         }
+   for func in ix.literal(LOCATION).iter() {
+      if let Some(patches) = checker(ix, func.start, func.end, &func.steps())? {
+         found.push((func.start, patches));
       }
    }
    match found.as_slice() {
-      [] => Err("no forward checker with both NSFW refusals under the picker row".into()),
+      [] => Err("no forward checker with both NSFW refusals names its location".into()),
       [(_, patches)] => Ok(patches.clone()),
       many => {
          Err(format!(
-            "{} forward checkers under the picker row: {:#x?}",
+            "{} forward checkers name their location: {:#x?}",
             many.len(),
             many.iter().map(|(start, _)| *start).collect::<Vec<_>>()
          ))
@@ -107,28 +70,6 @@ pub fn refusals(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
 /// What `sigscan` prints for this locator.
 pub fn probe(ix: &Index<'_>) -> Found<String> {
    refusals(ix).map(|patches| format!("{} refusals: {patches:x?}", patches.len()))
-}
-
-/// The functions that load the reason keys' table, whose first entry points
-/// at [`KEY`].
-fn renderers(ix: &Index<'_>) -> Found<Vec<usize>> {
-   let mut renderers = ix
-      .text(KEY)
-      .into_iter()
-      .flat_map(|key| ix.image.pointers_to(key))
-      .flat_map(|table| {
-         ix.loaders(table..table + 1)
-            .iter()
-            .map(|func| func.start)
-            .collect::<Vec<_>>()
-      })
-      .collect::<Vec<_>>();
-   renderers.sort_unstable();
-   renderers.dedup();
-   if renderers.is_empty() {
-      return Err("no function loads the forward reason key table".into());
-   }
-   Ok(renderers)
 }
 
 /// The refusal patches when `steps`, the function `start..end`, is the
