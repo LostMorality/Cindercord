@@ -681,9 +681,11 @@ pub struct NodeLayout {
    /// `TaffyLayoutEngine::request_layout(engine, &mut Style, children,
    /// count)`, where every element hands the layout engine its finished
    /// style. `rem_size` and `scale_factor` ride in the first two float
-   /// registers.
-   pub request: usize,
-   pub style:   NodeStyle,
+   /// registers. Later builds take the node's key ahead of the style.
+   pub request:   usize,
+   /// Which argument the style is: the count of children is two past it.
+   pub style_arg: usize,
+   pub style:     NodeStyle,
 }
 
 /// The fields of the full `Style` a `node` rule writes, encoded as their
@@ -708,11 +710,47 @@ pub struct NodeStyle {
 /// them. Its first call turns the `Style` into taffy's, and reads each field
 /// `node_style` finds where it has it, a set of edges or sizes by its first
 /// field or the address of it handed to a helper.
+///
+/// Later builds keep each node between frames and copy the fields into it
+/// there, in the one such function that reads them all off its style.
 pub fn node_layout(ix: &Index<'_>) -> Found<NodeLayout> {
    const HEAD: usize = 24;
-   let found = ix
-      .literal(b"we should avoid taffy layout errors")
-      .and(&ix.source("src/taffy.rs"))
+   /// Where the style is once a node's key comes before it.
+   const KEYED: usize = 2;
+   let named = ix.literal(b"we should avoid taffy layout errors").and(&ix.source("src/taffy.rs"));
+   let style = node_style(ix)?;
+   let fields = [
+      style.display,
+      style.position,
+      style.padding[0],
+      style.margin[0],
+      style.inset[0],
+      style.gap[0],
+      style.size[0],
+      style.min_size[0],
+      style.max_size[0],
+   ];
+   let keyed = named
+      .iter()
+      .filter(|func| {
+         let Some(arg) = ix.isa.arg(KEYED) else {
+            return false;
+         };
+         let read = spans(ix, func, arg);
+         fields.iter().all(|field| read.iter().any(|span| span.contains(field)))
+      })
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   if !keyed.is_empty() {
+      let request = one("TaffyLayoutEngine::request_layout", &keyed)?;
+      passes_on(ix, &ix.func(request)?, element_places(ix.isa))?;
+      return Ok(NodeLayout {
+         request,
+         style_arg: KEYED,
+         style,
+      });
+   }
+   let found = named
       .filter(|func| {
          [(1, 0), (2, 2), (3, 2)]
             .into_iter()
@@ -725,19 +763,7 @@ pub fn node_layout(ix: &Index<'_>) -> Found<NodeLayout> {
    let request = one("TaffyLayoutEngine::request_layout", &found)?;
    passes_on(ix, &ix.func(request)?, element_places(ix.isa))?;
    let to_taffy = ix.func(request)?.call(0)?;
-   let style = node_style(ix)?;
    let read = reads(ix, &to_taffy);
-   let fields = [
-      style.display,
-      style.position,
-      style.padding[0],
-      style.margin[0],
-      style.inset[0],
-      style.gap[0],
-      style.size[0],
-      style.min_size[0],
-      style.max_size[0],
-   ];
    for field in fields {
       if !read.contains(&field) {
          return Err(format!("{to_taffy:?} reads no Style field at {field:#x}"));
@@ -745,6 +771,7 @@ pub fn node_layout(ix: &Index<'_>) -> Found<NodeLayout> {
    }
    Ok(NodeLayout {
       request,
+      style_arg: 1,
       style,
    })
 }
@@ -900,6 +927,46 @@ fn reads(ix: &Index<'_>, func: &Func<'_>) -> Vec<usize> {
       }
    });
    offsets
+}
+
+/// The bytes `func` loads through the argument in `arg`, or a register holding
+/// it, whatever kind of register they go to.
+fn spans(ix: &Index<'_>, func: &Func<'_>, arg: Reg) -> Vec<std::ops::Range<usize>> {
+   let mut spans = Vec::new();
+   flow::follow(ix.isa, &func.steps(), arg, |step, holds| {
+      let (base, offset, len) = match (step.op, step.untraced_load) {
+         (
+            Op::Load {
+               base, offset, size, ..
+            }
+            | Op::VecLoad {
+               base, offset, size, ..
+            },
+            _,
+         ) => (base, offset, usize::from(size)),
+         (
+            Op::LoadPair {
+               base, offset, size, ..
+            }
+            | Op::VecLoadPair {
+               base, offset, size, ..
+            },
+            _,
+         ) => (base, offset, 2 * usize::from(size)),
+         (
+            _,
+            Some(crate::index::op::Read {
+               base,
+               span: Some((offset, len)),
+            }),
+         ) => (base, offset, len.unsigned_abs()),
+         _ => return,
+      };
+      if let (true, Ok(offset)) = (holds(base), usize::try_from(offset)) {
+         spans.push(offset..offset + len);
+      }
+   });
+   spans
 }
 
 #[cfg(test)]

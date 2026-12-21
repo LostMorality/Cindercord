@@ -110,18 +110,23 @@ fn adding() -> bool {
 }
 
 /// `(engine, &mut Style, rem, scale, children, count)`, the rem size and
-/// scale floats.
+/// scale floats. Later builds take the node's key ahead of the style.
 ///
 /// # Safety
 /// `call` is Discord's, of the layout engine's entry.
 unsafe fn request_layout(call: Call) -> usize {
-   let rem = call.float(0, 2);
+   let Some(found) = FOUND.get() else {
+      // SAFETY: the caller's call.
+      return unsafe { NODE.pass(&call) };
+   };
+   let style = found.nodes.style_arg;
+   let rem = call.float(0, style + 1);
    if (4.0..=256.0).contains(&rem) {
       let _ = REM.try_with(|cell| cell.set(rem));
    }
    // SAFETY: the style the engine is handed, `&mut Style`, and the number of
    // children.
-   guard("styling a layout node", || unsafe { style_node(call.x[1], call.int(3, 2)) });
+   guard("styling a layout node", || unsafe { style_node(call.int(style, 0), call.int(style + 2, 2)) });
    // SAFETY: the caller's call.
    unsafe { NODE.pass(&call) }
 }
