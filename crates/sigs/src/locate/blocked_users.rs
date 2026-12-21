@@ -123,13 +123,12 @@ pub fn blocked_users(ix: &Index<'_>) -> Found<BlockedUsers> {
          .filter(|func| func.calls_at().iter().any(|&(_, callee)| callee == rows))
          .one("blocked accounts section")
    };
-   let (collector, section, nodes) = match section_of(above.start) {
-      Ok(section) => (above, section, false),
-      Err(_) => {
-         let collector = only_caller(ix, &above)?;
-         let section = section_of(collector.start)?;
-         (collector, section, true)
-      },
+   let (collector, section, nodes) = if let Ok(section) = section_of(above.start) {
+      (above, section, false)
+   } else {
+      let collector = only_caller(ix, &above)?;
+      let section = section_of(collector.start)?;
+      (collector, section, true)
    };
    if ix.call_sites(collector.start).len() != 1 {
       return Err("the blocked accounts rows are collected in more than one place".into());

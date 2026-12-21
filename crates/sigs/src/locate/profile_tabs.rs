@@ -152,6 +152,8 @@ fn listed(ix: &Index<'_>, render: &Func<'_>, stored: isize) -> Found<usize> {
    one("listed profile tab", found)
 }
 
+/// Finds the bar and its gap.
+///
 /// The bar's type name stands in its `into_any_element`, which the push calls
 /// before GPUI's own. The gap is the first length after the list of tabs that
 /// is asked for without an argument, or the zoom of the first one read out of
