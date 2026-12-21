@@ -261,7 +261,7 @@ pub fn carry_login() -> misstep::Result<()> {
       if err.raw_os_error() == Some(ERROR_NOT_FOUND) {
          return Ok(());
       }
-      misstep::bail!("Sunbird couldn't read Discord's saved login: {err}");
+      misstep::bail!("Cindercord couldn't read Discord's saved login: {err}");
    }
    // SAFETY: CredEnumerateW returned `count` credential pointers at `list`.
    let credentials = unsafe { slice::from_raw_parts(list, count as usize) };
@@ -306,7 +306,7 @@ pub fn carry_login() -> misstep::Result<()> {
    unsafe { CredFree(list.cast()) };
    result.map_err(|err| {
       misstep::report!(
-         "Sunbird installed the Discord update but couldn't carry over your login, so Discord may \
+         "Cindercord installed the Discord update but couldn't carry over your login, so Discord may \
           ask you to sign in again: {err}"
       )
    })
