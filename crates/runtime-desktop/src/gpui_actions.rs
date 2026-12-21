@@ -57,7 +57,8 @@ struct Pending {
 static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-/// The focus ids the main window had last, the newest at the end.
+/// The focus id the main window had first, which is Discord's own view under
+/// everything, then the ones it had last, the newest at the end.
 static FOCUSED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// How many of them are kept.
 const FOCUSED_MAX: usize = 4;
@@ -110,16 +111,14 @@ unsafe fn note_focus(window: *const c_void) {
    if id == 0 || kept.last() == Some(&id) {
       return;
    }
+   if kept.first() == Some(&id) {
+      return;
+   }
    kept.retain(|&old| old != id);
    kept.push(id);
    if kept.len() > FOCUSED_MAX {
-      kept.remove(0);
+      kept.remove(1);
    }
-}
-
-/// How many focus ids [`dispatch_from`] can go back over.
-pub fn focus_history() -> usize {
-   focused().len()
 }
 
 /// Hands the main window the unit action `name` and returns once it has it.
@@ -129,12 +128,16 @@ pub fn focus_history() -> usize {
 /// takes no focus, such as a modal of ours, leaves the window with none, so
 /// the action would reach nobody. The last focus is given back then.
 pub fn dispatch(name: &str) -> Result<(), DiscordError> {
-   dispatch_from(name, 0)
+   dispatch_from(name, &[]).map(|_| ())
 }
 
-/// [`dispatch`], giving a window without focus the one it had `back` changes
-/// before its last. An element that is gone by now takes no action.
-pub fn dispatch_from(name: &str, back: usize) -> Result<(), DiscordError> {
+/// [`dispatch`] from the last focus that is not in `tried`, and says which
+/// that was. An element that is gone by now takes no action, so a caller that
+/// sees nothing happen adds the focus to `tried` and goes again.
+///
+/// `None` is a window that had no other focus. With `tried` empty the action
+/// still went out, from whatever has focus.
+pub fn dispatch_from(name: &str, tried: &[u64]) -> Result<Option<u64>, DiscordError> {
    let (actions, dispatch) = ACTIONS.get().ok_or(DiscordError::NotInBuild {
       what: "GPUI's action dispatch",
    })?;
@@ -144,11 +147,18 @@ pub fn dispatch_from(name: &str, back: usize) -> Result<(), DiscordError> {
          what: "a unit action by that name",
       })?
       .vtable;
+   let tried = tried.to_vec();
+   let (used, from) = mpsc::channel();
    with_window(move |window, app| {
-      let last = focused().iter().rev().nth(back).copied();
-      if let Some(last) = last {
+      let last = untried(&focused(), &tried);
+      let _ = used.send(last);
+      match last {
          // SAFETY: the caller's live Window, and an id it had focused.
-         unsafe { crate::composer::draft::restore_focus(window, last, back > 0) };
+         Some(last) => unsafe {
+            crate::composer::draft::restore_focus(window, last, !tried.is_empty());
+         },
+         None if !tried.is_empty() => return Ok(()),
+         None => {},
       }
       // SAFETY: the caller's live Window and App. A unit's box is a dangling
       // pointer and its vtable, which reports size 0, so the window owns and
@@ -162,7 +172,36 @@ pub fn dispatch_from(name: &str, back: usize) -> Result<(), DiscordError> {
          );
       }
       Ok(())
-   })
+   })?;
+   Ok(from.try_recv().ok().flatten())
+}
+
+/// The one of `kept` to go for after `tried`: the newest, then the first,
+/// then the rest from the newest back.
+fn untried(kept: &[u64], tried: &[u64]) -> Option<u64> {
+   let newest = kept.last();
+   newest
+      .into_iter()
+      .chain(kept.first())
+      .chain(kept.iter().rev())
+      .find(|id| !tried.contains(id))
+      .copied()
+}
+
+#[cfg(test)]
+mod tests {
+   use super::untried;
+
+   #[test]
+   fn goes_from_the_newest_focus_to_the_first_then_back() {
+      let kept = [1, 2, 3, 4];
+      let mut tried = Vec::new();
+      while let Some(next) = untried(&kept, &tried) {
+         tried.push(next);
+      }
+      assert_eq!(tried, [4, 1, 3, 2]);
+      assert_eq!(untried(&[], &[]), None);
+   }
 }
 
 /// Runs one action in the main window's next overlay render.

@@ -44,6 +44,7 @@ use std::{
          AtomicBool,
          AtomicU8,
          AtomicU16,
+         AtomicU64,
          AtomicUsize,
          Ordering,
       },
@@ -326,6 +327,13 @@ const OPEN_USER_SETTINGS: &str = "nav::UserSettings";
 
 /// A Cindercord row was clicked and page 24 is still to be selected.
 static PENDING: AtomicBool = AtomicBool::new(false);
+/// When the sidebar took a [`PENDING`], on the clock of [`gpui::now_ms`], 0
+/// once a page change of Discord's was answered since.
+static TAKEN_AT: AtomicU64 = AtomicU64::new(0);
+/// Whether the [`PENDING`] to come is that answer.
+static RETAKE: AtomicBool = AtomicBool::new(false);
+/// How long after [`TAKEN_AT`] such a page change is Discord still opening.
+const OPENING_MS: u64 = 500;
 static PAGE_OFFSET: AtomicUsize = AtomicUsize::new(0);
 /// [`locate::SettingsTitle::state_arg`].
 static HEADER_STATE_ARG: AtomicUsize = AtomicUsize::new(0);
@@ -1071,6 +1079,9 @@ unsafe extern "C" fn sidebar_detour(
    AFTER_EXPERIENCE.set(false);
    NEXT_CATEGORY.set(ptr::null_mut());
    if PENDING.swap(false, Ordering::AcqRel) {
+      if !RETAKE.swap(false, Ordering::AcqRel) {
+         TAKEN_AT.store(gpui::now_ms().max(1), Ordering::Release);
+      }
       select_phoenix(host_state, cx);
    } else if let Some(page) = take_pending_page() {
       select_page(host_state, page, cx);
@@ -1205,11 +1216,22 @@ unsafe extern "C" fn select_detour(
    unsafe { orig(state, page, cx, spare) }
 }
 
+/// Whether the sidebar took a pending page just now, which newer builds follow
+/// with one more change to the page they open on. Says so once per opening.
+fn still_opening() -> bool {
+   let taken = TAKEN_AT.swap(0, Ordering::AcqRel);
+   taken != 0 && gpui::now_ms().saturating_sub(taken) < OPENING_MS
+}
+
 unsafe extern "C" fn page_changed_detour(state: *mut c_void, cx: *mut c_void) -> usize {
    // Opening the settings changes the page before the sidebar first draws, which
    // is when a Cindercord page asked for beforehand is still to be selected.
    let pending = PENDING.load(Ordering::Acquire);
-   if !SELECTING.get() && !pending && OPEN.swap(false, Ordering::AcqRel) {
+   if !SELECTING.get() && !pending && OPEN.load(Ordering::Acquire) && still_opening() {
+      RETAKE.store(true, Ordering::Release);
+      PENDING.store(true, Ordering::Release);
+      refresh();
+   } else if !SELECTING.get() && !pending && OPEN.swap(false, Ordering::AcqRel) {
       crate::settings_pages::leave();
       phoenix_runtime::offer_pending_restart();
    }
@@ -1440,16 +1462,23 @@ pub fn open_inside() -> bool {
 /// what had focus when the window's last one is gone.
 #[cfg(any(x86_desktop, target_os = "macos"))]
 fn open_user_settings() -> bool {
-   const DRAW: std::time::Duration = std::time::Duration::from_millis(1200);
-   for back in 0..crate::gpui_actions::focus_history().max(1) {
+   const DRAW: std::time::Duration = std::time::Duration::from_millis(700);
+   const TRIES: usize = 6;
+   let mut tried = Vec::new();
+   while tried.len() < TRIES {
       let since = gpui::now_ms();
-      if let Err(err) = crate::gpui_actions::dispatch_from(OPEN_USER_SETTINGS, back) {
-         log::warn!("desktop settings: {OPEN_USER_SETTINGS}: {err}");
-         return false;
-      }
-      if crate::modal::settings_drawn_since(since, DRAW) {
+      let from = match crate::gpui_actions::dispatch_from(OPEN_USER_SETTINGS, &tried) {
+         Ok(from) => from,
+         Err(err) => {
+            log::warn!("desktop settings: {OPEN_USER_SETTINGS}: {err}");
+            return false;
+         },
+      };
+      if (from.is_some() || tried.is_empty()) && crate::modal::settings_drawn_since(since, DRAW) {
          return true;
       }
+      let Some(from) = from else { break };
+      tried.push(from);
    }
    log::warn!("desktop settings: {OPEN_USER_SETTINGS} reached nothing that opens Settings");
    false

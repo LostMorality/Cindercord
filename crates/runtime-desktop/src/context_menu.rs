@@ -4547,9 +4547,11 @@ mod tests {
    fn a_menu_keeps_every_row_while_it_may_be_open() {
       let rows = MAX_PENDING_CLICKS + 100;
       let mut table = ClickTable::new();
-      let fill = |table: &mut ClickTable<usize>, building| {
+      let fill = |table: &mut ClickTable<usize>, building, menu: usize| {
          table.begin(building);
-         (0..rows).map(|row| table.insert(row)).collect::<Vec<_>>()
+         (0..rows)
+            .map(|row| table.insert(menu * rows + row))
+            .collect::<Vec<_>>()
       };
       let kept = |table: &ClickTable<usize>, tokens: &[u64]| {
          tokens
@@ -4557,23 +4559,23 @@ mod tests {
             .filter(|token| table.map.contains_key(token))
             .count()
       };
-      let menu = fill(&mut table, Building::Menu);
+      let menu = fill(&mut table, Building::Menu, 0);
       assert_eq!(kept(&table, &menu), rows);
       // A submenu keeps its rows and the menu's, the next one in its place.
-      let submenu = fill(&mut table, Building::Part);
+      let submenu = fill(&mut table, Building::Part, 1);
       assert_eq!([kept(&table, &menu), kept(&table, &submenu)], [rows; 2]);
-      let next = fill(&mut table, Building::Part);
+      let next = fill(&mut table, Building::Part, 2);
       assert_eq!([kept(&table, &menu), kept(&table, &next)], [rows; 2]);
       assert_eq!(kept(&table, &submenu), 0);
       // Another menu replaces them all.
-      let other = fill(&mut table, Building::Menu);
+      let other = fill(&mut table, Building::Menu, 3);
       assert_eq!(kept(&table, &other), rows);
       assert_eq!([kept(&table, &menu), kept(&table, &next)], [0; 2]);
       // A redrawn menu keeps its tokens, and them all while a part opens.
-      assert_eq!(fill(&mut table, Building::Menu), other);
+      assert_eq!(fill(&mut table, Building::Menu, 3), other);
       table.begin(Building::Part);
-      assert_eq!(table.insert(0), other[0]);
-      for row in rows..rows * 2 {
+      assert_eq!(table.insert(3 * rows), other[0]);
+      for row in 4 * rows..5 * rows {
          table.insert(row);
       }
       assert_eq!(kept(&table, &other), rows);
