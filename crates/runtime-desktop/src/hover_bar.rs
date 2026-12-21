@@ -690,7 +690,11 @@ fn run(job: Job) {
          let (json, channel) = message_of(press.message);
          match press.owner {
             Owner::Native => crate::file_download::pressed(&json),
-            Owner::Wasm => phoenix_runtime::wasm_action_press(press.button, None, &json),
+            Owner::Wasm => {
+               if !phoenix_runtime::wasm_action_press(press.button, None, &json) {
+                  phoenix_ui_desktop::toast("A plugin's button is still busy, try again");
+               }
+            },
             Owner::Js => {
                if let Some(engine) = phoenix_runtime::engine() {
                   crate::js::ui::press_hover_button(&engine, press.button, press.message, channel);
