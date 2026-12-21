@@ -224,16 +224,41 @@ fn pay(owed: &mut VecDeque<Message>) -> bool {
 /// Whether something is paying what is owed.
 static PAYING: AtomicBool = AtomicBool::new(false);
 
-/// Keeps paying on a thread, else on the system thread pool. If neither can
-/// start, the next input pays.
+/// The thread that pays what is owed. It starts once and waits between
+/// releases, so a later one needs no new thread.
+static WORKER: Mutex<Option<thread::Thread>> = Mutex::new(None);
+
+/// Wakes the paying thread, or starts it the first time.
+fn wake_worker() -> Result<(), io::Error> {
+   let mut worker = WORKER.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(worker) = worker.as_ref() {
+      worker.unpark();
+      return Ok(());
+   }
+   let handle = thread::Builder::new().name("cindercord-input".to_owned()).spawn(work)?;
+   *worker = Some(handle.thread().clone());
+   drop(worker);
+   Ok(())
+}
+
+/// Pays whenever woken with something owed, for as long as Discord runs.
+fn work() {
+   loop {
+      if PAYING.load(Ordering::Acquire) {
+         drain_safely();
+      }
+      thread::park();
+   }
+}
+
+/// Keeps paying on its own thread, else on the system thread pool. That thread
+/// stays once it runs, so only failing to start it at all leaves what is left
+/// for the next input.
 fn pay_later() {
    if PAYING.swap(true, Ordering::AcqRel) {
       return;
    }
-   let started = thread::Builder::new()
-      .name("cindercord-input".to_owned())
-      .spawn(drain_safely);
-   let Err(error) = started else {
+   let Err(error) = wake_worker() else {
       return;
    };
    // SAFETY: `drain_pooled` takes no context and outlives every callback.
