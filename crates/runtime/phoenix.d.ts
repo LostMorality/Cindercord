@@ -2306,6 +2306,9 @@ declare namespace Phoenix {
     addSettingsEntry?(options: { label: string; icon?: Icon; onPress(): void }): Remover;
     /// Copies `text` to the device clipboard.
     copy(text: string): void;
+    /// Last measured window size in floating-panel points, or null if unavailable.
+    /// On Linux the measurement updates on pointer movement. Desktop only.
+    windowSize?(): { width: number; height: number } | null;
     /// Opens an `https://`, `http://` or `discord://` link in the default browser, and throws for
     /// anything else. Links off Discord need `http`. Desktop only for now.
     openUrl?(url: string): void;
