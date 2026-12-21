@@ -237,9 +237,10 @@ trait DesktopHost {
       Err(Error::Unsupported)
    }
 
-   /// Asks for one file matching `pick` with the native picker.
-   fn pick_path(_pick: &Pick<'_>) -> Option<PathBuf> {
-      None
+   /// Asks for one file matching `pick` with the native picker. A suggested
+   /// name switches it from Open to Save As.
+   fn pick_path(_pick: &Pick<'_>, _save: Option<&str>) -> Result<Option<PathBuf>, Error> {
+      Err(Error::Unsupported)
    }
 
    fn notify(_title: &str, _body: &str) {}
@@ -433,7 +434,16 @@ impl Pick<'_> {
 /// Opens the native OS file picker for one file matching `pick`.
 #[must_use]
 pub fn pick_path(pick: &Pick<'_>) -> Option<PathBuf> {
-   Os::pick_path(pick)
+   Os::pick_path(pick, None).ok().flatten()
+}
+
+/// Asks where to save a new file. Blocks until the user chooses or cancels.
+pub fn save_path(suggested: &str) -> Result<Option<PathBuf>, Error> {
+   let pick = Pick {
+      title: "Save As",
+      ..Pick::ANY
+   };
+   Os::pick_path(&pick, Some(suggested))
 }
 
 /// The pointer now, or `None` where this OS has no reader yet.
@@ -483,7 +493,7 @@ pub fn window_size() -> Option<(f32, f32)> {
 /// install (`(file_name, bytes)`).
 #[must_use]
 pub fn pick_plugin_file() -> Option<(String, Vec<u8>)> {
-   let path = Os::pick_path(&Pick::PLUGIN)?;
+   let path = pick_path(&Pick::PLUGIN)?;
    let name = path.file_name()?.to_string_lossy().into_owned();
    let bytes = std::fs::read(&path).ok()?;
    Some((name, bytes))

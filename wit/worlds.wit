@@ -50,16 +50,16 @@ world with-http {
    import http;
 }
 
+world with-files {
+   import files;
+}
+
 world with-messages {
    import messages;
 }
 
 world with-native {
    import native;
-}
-
-world with-files {
-   import files;
 }
 
 world with-apps {
@@ -90,9 +90,9 @@ world plugin {
    include with-rewrite;
    include with-discord-write;
    include with-http;
+   include with-files;
    include with-messages;
    include with-native;
-   include with-files;
    include with-apps;
    include with-plugins;
    include with-gateway-send;

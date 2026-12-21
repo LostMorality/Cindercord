@@ -167,7 +167,7 @@ impl Manifest {
 }
 
 /// One interface a plugin may import, and the grant that allows it.
-const GRANTED: [(&str, Option<Permission>); 29] = [
+const GRANTED: [(&str, Option<Permission>); 28] = [
    ("types", None),
    ("entities", None),
    ("host", None),
@@ -187,9 +187,9 @@ const GRANTED: [(&str, Option<Permission>); 29] = [
    ("discord", Some(Permission::DiscordRead)),
    ("discord-write", Some(Permission::DiscordWrite)),
    ("http", Some(Permission::Http)),
+   ("files", Some(Permission::Files)),
    ("messages", Some(Permission::Messages)),
    ("native", Some(Permission::Native)),
-   ("files", Some(Permission::Http)),
    ("apps", Some(Permission::Http)),
    ("plugins", Some(Permission::Hooks)),
    ("gateway-send", Some(Permission::GatewaySend)),
@@ -708,9 +708,9 @@ impl Host {
    fn grants(&self, name: &str, component: &Component) -> Result<BTreeSet<Permission>, WasmError> {
       let mut grants = BTreeSet::new();
       for (import, item) in component.component_type().imports(&self.engine) {
-         if !matches!(item.ty, ComponentItem::ComponentInstance(_)) {
+         let ComponentItem::ComponentInstance(instance) = &item.ty else {
             continue;
-         }
+         };
          let interface = import
             .strip_prefix("sunbird:plugin/")
             .and_then(|rest| rest.split('@').next());
@@ -722,7 +722,11 @@ impl Host {
                import: import.to_owned(),
             });
          };
-         grants.extend(*grant);
+         if interface == Some("files") {
+            grants.extend(files_grants(instance.exports(&self.engine).map(|(name, _)| name)));
+         } else {
+            grants.extend(*grant);
+         }
       }
       Ok(grants)
    }
@@ -1523,6 +1527,7 @@ pub fn grants_of(name: &str, bytes: &[u8]) -> Result<Permissions, WasmError> {
       }
    };
    let mut grants = BTreeSet::new();
+   let mut types = None;
    // Only the outer component's instance imports, the ones the host links,
    // since a nested component's imports may be satisfied inside the plugin.
    let mut depth = 0_usize;
@@ -1553,11 +1558,37 @@ pub fn grants_of(name: &str, bytes: &[u8]) -> Result<Permissions, WasmError> {
          if let Some((_, grant)) =
             interface.and_then(|interface| GRANTED.iter().find(|(known, _)| *known == interface))
          {
-            grants.extend(*grant);
+            if interface == Some("files") {
+               let types = match &types {
+                  Some(types) => types,
+                  None => types.insert(wasmparser::Validator::new().validate_all(bytes).map_err(broken)?),
+               };
+               match types.component_item_for_import(import.name.name).map(|item| &item.ty) {
+                  Some(wasmparser::component_types::ComponentEntityType::Instance(id)) => {
+                     grants.extend(files_grants(types[*id].exports.keys().map(String::as_str)));
+                  },
+                  _ => grants.extend([Permission::Http, Permission::Files]),
+               }
+            } else {
+               grants.extend(*grant);
+            }
          }
       }
    }
    Ok(Permissions::Declared(grants))
+}
+
+/// The grants a plugin's `files` import reaches, by the names it imports:
+/// saving into Downloads, the picker and pictures need `http`, as they always
+/// have; Save As and exports need `files`.
+fn files_grants<'a>(imported: impl IntoIterator<Item = &'a str>) -> BTreeSet<Permission> {
+   imported
+      .into_iter()
+      .map(|name| match name {
+         "save" | "open" | "show-picture" | "picked-file" => Permission::Http,
+         _ => Permission::Files,
+      })
+      .collect()
 }
 
 /// The version a component's manifest names.
