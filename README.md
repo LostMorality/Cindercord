@@ -2,7 +2,7 @@
 
 Cindercord adds plugins and themes to Discord Phoenix, Discord's new native desktop client.
 
-- **About 150 plugins built in**, each with its own switch and settings: message logger, translate, profile sets, better folders, hidden client badges, quest runner and more. See the [full list](docs/plugins.md).
+- **You pick your plugins.** Nothing is installed or turned on for you. There are about 150 to choose from, each with its own switch and settings: message logger, translate, profile sets, better folders, hidden client badges, quest runner and more. See the [full list](docs/plugins.md).
 - **Equicord's plugins**: the ones that can run on Phoenix install from Equicord's own source, unchanged.
 - **Themes and Quick CSS**, copied over from your old setup.
 - **Updates itself**, both Cindercord and its plugins.
@@ -23,11 +23,11 @@ The Android version (translator and plugins for Discord Phoenix on phones) is in
 
 From then on, start Discord with the **Cindercord** shortcut. It updates itself.
 
-On the first start a **Welcome to Cindercord** window asks how it should start: with Windows or not, and whether it updates on launch. You can change that any time.
+On the first start a **Welcome to Cindercord** window asks how it should start: with Windows or not, and whether it updates on launch. You can change that any time. Its **Choose plugins** button opens the plugin list, where you install only what you want.
 
 ### Using it
 
-Open **User Settings** and scroll to **Cindercord**. **Plugins** turns plugins on and off and holds their settings, **Themes** picks your theme, and **Equicord** installs Equicord's plugins.
+Open **User Settings** and scroll to **Cindercord**. **Plugin Catalog** is where you install plugins, **Plugins** turns yours on and off and holds their settings, **Themes** picks your theme, and **Equicord** installs Equicord's plugins.
 
 Need help with a problem? Type `/debug-private` in any chat: it shows your version, Discord build and plugins, only to you. `/debug-public` posts the same thing for others to see, and `/plugins-private` and `/plugins-public` list just your plugins.
 

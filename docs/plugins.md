@@ -1,6 +1,6 @@
-# Bundled plugins
+# Plugins you can install
 
-156 plugins ship with Cindercord for Windows. Turn them on in **User Settings**, on the **Plugins** page under **Cindercord**. Equicord's own plugins are on the **Equicord** page next to it.
+156 plugins to pick from. None are installed until you choose them: open **User Settings**, go to **Plugin Catalog** under **Cindercord** and press **Install** on the ones you want. Equicord's own plugins are on the **Equicord** page next to it.
 
 This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 

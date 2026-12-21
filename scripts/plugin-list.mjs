@@ -16,9 +16,9 @@ const plugins = (Array.isArray(index) ? index : index.plugins)
 const cell = text => (text ?? "").replace(/\s*\(Desktop\)$/, "").replace(/\s+/g, " ").replaceAll("|", "\\|");
 const rows = plugins.map(({ name, description }) => `| [${name}](../plugins/${name}) | ${cell(description)} |`);
 
-writeFileSync(new URL("../docs/plugins.md", import.meta.url), `# Bundled plugins
+writeFileSync(new URL("../docs/plugins.md", import.meta.url), `# Plugins you can install
 
-${plugins.length} plugins ship with Cindercord for Windows. Turn them on in **User Settings**, on the **Plugins** page under **Cindercord**. Equicord's own plugins are on the **Equicord** page next to it.
+${plugins.length} plugins to pick from. None are installed until you choose them: open **User Settings**, go to **Plugin Catalog** under **Cindercord** and press **Install** on the ones you want. Equicord's own plugins are on the **Equicord** page next to it.
 
 This list is written by \`scripts/plugin-list.mjs\` from a release's catalog.
 
