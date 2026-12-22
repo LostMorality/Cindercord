@@ -1022,7 +1022,9 @@ unsafe extern "C" fn node_add_detour(
       return row;
    }
    match std::panic::catch_unwind(|| MEMBERS.lookup(user_id)) {
-      Ok(Some(drawn)) => crate::headers::append_to_node(row, drawn, ICON_SIZE),
+      Ok(Some(drawn)) => {
+         crate::headers::append_to_node(row, drawn, ICON_SIZE, crate::headers::NameRow::Member)
+      },
       _ => row,
    }
 }
@@ -1048,7 +1050,7 @@ unsafe extern "C" fn add_name_detour<const SITE: usize>(
          if OWNER_CROWN.get().is_some() {
             drawn.retain(|item| !item.crown);
          }
-         crate::headers::append_to_node(row, drawn, ICON_SIZE)
+         crate::headers::append_to_node(row, drawn, ICON_SIZE, crate::headers::NameRow::Member)
       },
       _ => row,
    }

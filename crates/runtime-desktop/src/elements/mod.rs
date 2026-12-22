@@ -82,6 +82,7 @@ macro_rules! hook {
    }};
 }
 
+pub mod gradient;
 mod layout;
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub mod lens;
@@ -492,7 +493,7 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
             || sheet.is_some_and(|sheet| paints_px(sheet) || (row && lays_out(sheet))),
       ),
       (&layout::SVG, ending(Target::Svg)),
-      (glyph, ending(Target::Text)),
+      (glyph, ending(Target::Text) || gradient::wanted()),
       (picture, ending(Target::Image) || graying() || lens),
       (svg, ending(Target::Icon)),
       // The server row turns its markers there, and the blocked users' search
@@ -671,8 +672,8 @@ struct Flushed {
    generation: u64,
    /// Whether the hooks went in for the debug shell.
    recording:  bool,
-   /// Whether the image hook is needed for grayscale or the lens.
-   images:     (bool, bool),
+   /// Extra image and text paints needed outside a theme.
+   paints:     (bool, bool, bool),
    /// Whether they went in for the body's padding.
    padding:    bool,
 }
@@ -727,17 +728,17 @@ impl Flushed {
          _ => false,
       };
       let recording = inspecting() || crate::edits::clicking();
-      let images = (graying(), lensing());
-      let images_changed = std::mem::replace(&mut self.images, images) != images;
+      let paints = (graying(), lensing(), gradient::wanted());
+      let paints_changed = std::mem::replace(&mut self.paints, paints) != paints;
       let padding = padding();
       let padded = std::mem::replace(&mut self.padding, padding) != padding;
       let lit = LIT_CHANGED.swap(false, Ordering::AcqRel) || padded;
       if same {
-         if recording != self.recording || images_changed || padded {
+         if recording != self.recording || paints_changed || padded {
             self.recording = recording;
             sync(sheet(|_| true).as_deref().map(Deref::deref));
          }
-         return fonts || lit || images_changed;
+         return fonts || lit || paints_changed;
       }
       self.recording = recording;
       self.generation += 1;

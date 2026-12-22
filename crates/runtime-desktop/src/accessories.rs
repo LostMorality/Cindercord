@@ -121,7 +121,7 @@ pub struct RenderedAccessory {
    pub tint:       Option<u32>,
    /// Mixed into the body text's own color, its alpha the share. Only the body
    /// text takes it, and a tint wins over it.
-   pub text_color: Option<u32>,
+   pub text_color: Option<BodyColor>,
    /// Discord's own SVG icons with their colors, drawn in place of `text`
    /// where icons can be drawn.
    pub icons:      Vec<gpui::Icon>,
@@ -194,7 +194,14 @@ impl RenderedAccessory {
          Decoration::MessageText => {
             Self {
                priority: rendered.priority,
-               text_color: rendered.tint,
+               text_color: rendered.tint.map(|tint| {
+                  let mut stops = rendered
+                     .pieces
+                     .iter()
+                     .filter(|p| p.text.is_empty() && p.icons.is_empty())
+                     .filter_map(|p| p.color);
+                  BodyColor::Mix(tint, [stops.next(), stops.next()])
+               }),
                ..Self::default()
             }
          },
@@ -683,11 +690,11 @@ pub fn gray_media(ids: impl IntoIterator<Item = u64>) -> bool {
 
 /// How plugins recolor a message's body text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BodyColor {
+pub enum BodyColor {
    /// A tint, in place of the text's color.
    Tint(u32),
    /// A text color, mixed into the text's color by its alpha.
-   Mix(u32),
+   Mix(u32, [Option<u32>; 2]),
 }
 
 impl BodyColor {
@@ -695,11 +702,13 @@ impl BodyColor {
    fn over(self, own: u32) -> u32 {
       match self {
          Self::Tint(argb) => argb_to_rgba(argb),
-         Self::Mix(argb) => {
-            let [r, g, b, share] = argb_to_rgba(argb).to_be_bytes();
+         Self::Mix(argb, stops) => {
             let own = Color::from_rgba_u32(own);
-            own.mix(Color::rgba(r, g, b, own.a), f32::from(share) / 255.0)
-               .to_rgba_u32()
+            let mix = |argb| {
+               let [r, g, b, share] = argb_to_rgba(argb).to_be_bytes();
+               own.mix(Color::rgba(r, g, b, own.a), f32::from(share) / 255.0)
+            };
+            crate::elements::gradient::text(mix(argb), stops.map(|stop| stop.map(mix)), None)
          },
       }
    }
@@ -710,10 +719,9 @@ impl BodyColor {
 fn cached_body_color(message_id: u64) -> Option<BodyColor> {
    let cache = CACHE.read().ok()?;
    let items = cache.get(message_id)?.shown();
-   let last = |color: fn(&RenderedAccessory) -> Option<u32>| items.iter().rev().find_map(color);
-   let color = last(|item| item.tint)
+   let color = items.iter().rev().find_map(|item| item.tint)
       .map(BodyColor::Tint)
-      .or_else(|| last(|item| item.text_color).map(BodyColor::Mix));
+      .or_else(|| items.iter().rev().find_map(|item| item.text_color));
    drop(cache);
    color
 }
@@ -1300,12 +1308,12 @@ mod tests {
    fn text_color_mixes_into_the_theme_text_by_its_alpha() {
       let theme = 0xDBDE_E1FF;
       // 0x4D is 30% of 255: each channel moves 30% of the way to red.
-      assert_eq!(BodyColor::Mix(0x4DFF_0000).over(theme), 0xE69B_9DFF);
-      assert_eq!(BodyColor::Mix(0xFFFF_0000).over(theme), 0xFF00_00FF);
+      assert_eq!(BodyColor::Mix(0x4DFF_0000, [None; 2]).over(theme), 0xE69B_9DFF);
+      assert_eq!(BodyColor::Mix(0xFFFF_0000, [None; 2]).over(theme), 0xFF00_00FF);
       // No alpha counts as opaque, as for every plugin color.
-      assert_eq!(BodyColor::Mix(0x00FF_0000).over(theme), 0xFF00_00FF);
+      assert_eq!(BodyColor::Mix(0x00FF_0000, [None; 2]).over(theme), 0xFF00_00FF);
       // The text keeps its own alpha.
-      assert_eq!(BodyColor::Mix(0xFF00_FF00).over(0x1020_3080), 0x00FF_0080);
+      assert_eq!(BodyColor::Mix(0xFF00_FF00, [None; 2]).over(0x1020_3080), 0x00FF_0080);
       // A tint ignores the theme's color.
       assert_eq!(BodyColor::Tint(0xFF00_FF00).over(theme), 0x00FF_00FF);
    }

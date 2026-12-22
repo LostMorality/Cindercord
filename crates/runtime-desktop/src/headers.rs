@@ -822,7 +822,7 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
       node,
       drawn,
       header_icon_size(&symbols.nodes),
-      true,
+      NameRow::Message,
    )
 }
 
@@ -864,6 +864,14 @@ fn header_icon_size(nodes: &Nodes) -> f32 {
       .map_or(ICON_SIZE, |style| style.height)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NameRow {
+   Message,
+   Member,
+   #[cfg(x86_desktop)]
+   Profile,
+}
+
 /// Appends `drawn` to `node` as the member list's name builder hook does, its
 /// icons in `icon_size` px boxes, or leaves it as it is before the header
 /// hooks are in.
@@ -872,25 +880,28 @@ pub fn append_to_node(
    node: *mut c_void,
    drawn: Vec<RenderedAccessory>,
    icon_size: f32,
-) -> *mut c_void {
-   SYMBOLS.get().map_or(node, |symbols| {
-      append_drawn(&symbols.nodes, node, drawn, icon_size, false)
-   })
-}
-
-/// As [`append_to_node`], for a name's row in a profile: the full profile's
-/// keeps no gap between its children, so the tags bring their own there.
-#[cfg(x86_desktop)]
-pub fn append_to_name(
-   mut node: *mut c_void,
-   drawn: Vec<RenderedAccessory>,
-   icon_size: f32,
+   row: NameRow,
 ) -> *mut c_void {
    let Some(symbols) = SYMBOLS.get() else {
       return node;
    };
-   let refine = symbols
-      .nodes
+   if row == NameRow::Profile {
+      append_to_name(&symbols.nodes, node, drawn, icon_size)
+   } else {
+      append_drawn(&symbols.nodes, node, drawn, icon_size, row)
+   }
+}
+
+/// For a name's row in a profile: the full profile's keeps no gap between its
+/// children, so it gets the popout's, or the tags bring their own.
+#[cfg(x86_desktop)]
+fn append_to_name(
+   nodes: &Nodes,
+   mut node: *mut c_void,
+   drawn: Vec<RenderedAccessory>,
+   icon_size: f32,
+) -> *mut c_void {
+   let refine = nodes
       .text
       .as_ref()
       .and_then(|fns| fns.style.as_ref())
@@ -900,15 +911,25 @@ pub fn append_to_name(
    let spaced = refine
       .filter(|_| !node.is_null())
       .is_none_or(|refine| unsafe { crate::gpui::keeps_gap(refine(&raw mut node)) });
+   let spaced = spaced
+      || (!node.is_null()
+         && nodes
+            .text
+            .as_ref()
+            .and_then(|fns| fns.node)
+            // SAFETY: the live row, which `refine` made this handle's own.
+            .and_then(|getter| unsafe { Style::of_node(getter, node) })
+            .map(|style| style.length(style.at.gap[0], crate::gpui::zoomed(TAG_LEAD)))
+            .is_some());
    let lead = if spaced { 0.0 } else { TAG_LEAD };
-   append_spaced(&symbols.nodes, node, drawn, icon_size, false, lead)
+   append_spaced(nodes, node, drawn, icon_size, false, lead)
 }
 
 /// Appends the decorations' icons to `node` in `icon_size` px boxes, or their
 /// text where they drew none, and returns the node's handle. With
-/// `pad_icons`, icons also get a space after them, before text or whatever
-/// follows, and the last item does too: what comes next in a header row keeps
-/// no gap of its own, so it would otherwise touch the icons. Member rows space
+/// [`NameRow::Message`], icons also get a space after them, before text or
+/// whatever follows, and the last item does too: what comes next in a header
+/// row keeps no gap of its own, so it would otherwise touch the icons. Member rows space
 /// their children themselves, so there an empty node before a leading icon
 /// doubles the gap, as the margin Electron's icons add to their row's does.
 fn append_drawn(
@@ -916,8 +937,9 @@ fn append_drawn(
    node: *mut c_void,
    drawn: Vec<RenderedAccessory>,
    icon_size: f32,
-   pad_icons: bool,
+   row: NameRow,
 ) -> *mut c_void {
+   let pad_icons = row == NameRow::Message;
    let lead = if pad_icons { TAG_LEAD } else { 0.0 };
    append_spaced(nodes, node, drawn, icon_size, pad_icons, lead)
 }
@@ -948,7 +970,7 @@ fn append_spaced(
          && pad_icons
          && !item.tag
          && (first || after_text)
-         && (!item.icons.is_empty() || item.text.is_empty())
+         && !item.icons.is_empty()
       {
          node = append_text(node, nodes.child_node, fns, " ", None, false);
          if node.is_null() {
@@ -1257,7 +1279,7 @@ pub mod arm64 {
       icon_size: f32,
    ) -> *mut c_void {
       SYMBOLS.get().map_or(node, |symbols| {
-         append_drawn(&symbols.nodes, node, drawn, icon_size, false)
+         append_drawn(&symbols.nodes, node, drawn, icon_size, super::NameRow::Member)
       })
    }
 

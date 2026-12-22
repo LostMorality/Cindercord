@@ -362,7 +362,11 @@ fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendere
             icons: piece.icons.into_iter().map(Glyph::from).collect(),
          }
       })
-      .filter(|piece| !piece.text.is_empty() || !piece.icons.is_empty())
+      .filter(|piece| {
+         !piece.text.is_empty()
+            || !piece.icons.is_empty()
+            || (decoration == Decoration::MessageText && piece.color.is_some())
+      })
       .collect::<Vec<_>>();
    // Answering at all is what hides a toolbar's buttons and grays pictures.
    let draws = !pieces.is_empty()

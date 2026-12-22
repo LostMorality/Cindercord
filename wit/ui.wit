@@ -420,7 +420,8 @@ interface ui {
    record rendered {
       pieces: list<piece>,
       /// Under a message's content, also the color of its author and text. At `message-text`,
-      /// mixed into the body text's own color with its alpha as the share, and at `message-row`
+      /// mixed into the body text's own color with its alpha as the share. Up to two additional
+      /// stops can follow as color-only pieces, each mixed by its own alpha. At `message-row`
       /// washed over the row's background, its alpha the strength.
       tint: option<argb>,
    }

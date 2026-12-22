@@ -110,6 +110,22 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
             square(&mut call.x);
          }
       }
+      if KIND == GLYPH && let Some(found) = FOUND.get() {
+         let slot = found.paints.subject[GLYPH];
+         if call.x[slot] != 0 && super::gradient::registered() {
+            // SAFETY: paint_glyph reads a four-float HSLA from this argument.
+            let color = unsafe { (call.x[slot] as *const Floats).read_unaligned() };
+            // SAFETY: the live window of this glyph.
+            if let Some(tint) = unsafe {
+               super::gradient::glyph(call.x[0], call.float(0, 1), call.float(1, 1), color)
+            } {
+               call.x[slot] = FLOATS.with(|cell| {
+                  cell.set(tint);
+                  cell.as_ptr() as usize
+               });
+            }
+         }
+      }
       // SAFETY: `Window`'s paint function's own arguments, decoded by `paints`.
       unsafe { repaint(KIND, &mut call.x) };
    });
