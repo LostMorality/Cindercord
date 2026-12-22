@@ -831,6 +831,7 @@ fn icon_piece(icon: &NicknameIcon) -> Option<Piece> {
       color: None,
       icons: drawn.into_iter().collect(),
       press: None,
+      owner: None,
    })
 }
 
@@ -846,6 +847,7 @@ fn line(text: &str) -> Vec<Piece> {
       icons: Vec::new(),
       press: None,
       tag:   false,
+      owner: None,
    }]
 }
 

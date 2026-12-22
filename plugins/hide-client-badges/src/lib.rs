@@ -173,7 +173,7 @@ struct HideClientBadges;
    settings: Options,
    grants: [discord_write],
    description: "Hides client mod badges, and optionally Nitro and boost badges, so profiles show only Discord's own",
-   version: "0.1.1",
+   version: "0.1.2",
    author: "Cindercord",
 )]
 impl Plugin for HideClientBadges {
