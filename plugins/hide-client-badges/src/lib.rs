@@ -28,6 +28,7 @@ const MOD_ICON: &str = "phx_u_";
 const MOD_ICON_URL: &str = "/badge-icons/phx_u_";
 /// How often the hooks move behind the other plugins' badge hooks.
 const REORDER_MS: u32 = 60_000;
+const FIRST_REORDER_MS: u32 = 500;
 
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
 enum Hook {
@@ -181,9 +182,12 @@ impl Plugin for HideClientBadges {
    }
 
    async fn deferred(_tag: Hook, _id: u64) {
+      // Plugins start one after another, so the first turns come quickly.
+      let mut wait = FIRST_REORDER_MS;
       loop {
-         sleep(REORDER_MS).await;
+         sleep(wait).await;
          hook();
+         wait = (wait * 2).min(REORDER_MS);
       }
    }
 
