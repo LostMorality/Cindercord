@@ -3013,6 +3013,10 @@ fn frame_of(regs: &crate::index::flow::Regs, reg: Reg) -> Option<isize> {
 /// For each of `steps`, the registers that may hold an address in the frame
 /// bytes `range` before it on some path, or one moved on from there, and the
 /// frame offset it is at. `None` when they can't be followed.
+///
+/// An address outside `range` may be moved into it once two paths merge, so
+/// those are followed too, as far as they can be: an index into some other
+/// local, which nothing can follow, says nothing about `range`.
 #[cfg(desktop_locators)]
 fn frame_holders(
    ix: &Index<'_>,
@@ -3020,19 +3024,54 @@ fn frame_holders(
    states: &[crate::index::flow::Regs],
    range: &std::ops::Range<isize>,
 ) -> Option<Vec<Vec<flow::Held>>> {
-   let seeds = states
+   // What the walk knows before each step, and what one that takes a frame
+   // address from the stack pointer leaves before the next: two paths may
+   // merge there already.
+   let known = states
       .iter()
-      .map(|regs| {
+      .enumerate()
+      .map(|(index, regs)| {
+         let taken = index.checked_sub(1).and_then(|before| {
+            let (reg, base, offset) = match steps[before].op {
+               Op::Offset { reg, base, offset } => (reg, base, offset),
+               Op::Move { dst, src } => (dst, src, 0),
+               _ => return None,
+            };
+            let at = frame_of(&states[before], base).filter(|_| base == ix.isa.sp())?;
+            Some((reg, at.wrapping_add(offset)))
+         });
          (0..32)
-            .filter(|&reg| reg != ix.isa.sp())
             .filter_map(|reg| Some((reg, frame_of(regs, reg)?)))
+            .chain(taken)
+            .filter(|&(reg, _)| reg != ix.isa.sp())
+            .collect::<Vec<_>>()
+      })
+      .collect::<Vec<_>>();
+   let follow = |seeds: &[Vec<flow::Held>]| {
+      let mut holders = Vec::with_capacity(steps.len());
+      let followed = flow::follow_seeds(ix.isa, steps, seeds, |_, held| {
+         holders.push(held.to_vec());
+      });
+      (followed, holders)
+   };
+   let inside = known
+      .iter()
+      .map(|held| {
+         held
+            .iter()
             .filter(|(_, at)| range.contains(at))
+            .copied()
             .collect()
       })
       .collect::<Vec<_>>();
-   let mut holders = Vec::with_capacity(steps.len());
-   flow::follow_seeds(ix.isa, steps, &seeds, |_, held| holders.push(held.to_vec()))
-      .then_some(holders)
+   let (true, mut holders) = follow(&inside) else {
+      return None;
+   };
+   let (_, anywhere) = follow(&known);
+   for (held, more) in holders.iter_mut().zip(anywhere) {
+      held.extend(more);
+   }
+   Some(holders)
 }
 
 /// Whether `step` writes any of the 24 bytes of the `Vec` at frame offset
@@ -4754,6 +4793,23 @@ mod tests {
       };
       assert!(store(0x20));
       assert!(!store(0x40));
+   }
+
+   #[test]
+   fn an_address_moved_into_the_vec_after_a_join_can_rewrite_it() {
+      // test al, al; jne other; lea rbx, [rsp + one]; jmp both; other: lea
+      // rbx, [rsp + other]; both: add rbx, moved; mov qword ptr [rbx], 0
+      let store = |one: u8, other: u8, moved: u8| {
+         rewrites(&[
+            0x84, 0xC0, 0x75, 0x07, 0x48, 0x8D, 0x5C, 0x24, one, 0xEB, 0x05, 0x48, 0x8D, 0x5C,
+            0x24, other, 0x48, 0x83, 0xC3, moved, 0x48, 0xC7, 0x03, 0, 0, 0, 0,
+         ])
+      };
+      assert!(store(0x10, 0x18, 0x10));
+      // From either arm alone.
+      assert!(store(0x10, 0x60, 0x10));
+      assert!(store(0x60, 0x10, 0x10));
+      assert!(!store(0x10, 0x18, 0x40));
    }
 
    #[test]

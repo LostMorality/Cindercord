@@ -175,7 +175,7 @@ fn startup_card(b: &Builder) -> RawDiv {
       b.switch_row(
          "sunbird-auto-update",
          "Auto-update Cindercord on launch",
-         Some("Download the newest Cindercord loader each time the launcher starts Discord."),
+         Some("Download the newest Cindercord loader and update plugins each time the launcher starts Discord."),
          config.auto_update,
          Action::SetStartupSetting(|config, on| config.auto_update = on),
       ),
