@@ -50,7 +50,10 @@ use crate::{
          Selector,
          Target,
       },
-      web::Surface,
+      web::{
+         Surface,
+         When,
+      },
    },
    read::{
       Lines,
@@ -170,6 +173,7 @@ impl Elements {
             lines: Lines::default(),
             rules: Vec::new(),
             important: Vec::new(),
+            within_dark: false,
             darkened: Vec::new(),
             count: 0,
             props: 0,
@@ -228,13 +232,23 @@ struct Reader<'a> {
    rules:    Vec<Rule>,
    /// The rules of what is `!important`, which apply after all the others.
    important: Vec<Rule>,
-   /// The web surfaces, and their `:hover`, a rule for dark mode has styled.
-   darkened: Vec<(Surface, &'static str)>,
+   /// Whether the block being read is for dark mode only.
+   within_dark: bool,
+   /// The web surfaces the rules for dark mode have styled.
+   darkened: Vec<Darkened>,
    /// The rules with those a color will derive.
    count:    usize,
    props:    usize,
    faces:    Vec<Face>,
    problems: Vec<Problem>,
+}
+
+/// A web surface a rule for dark mode has styled.
+#[derive(PartialEq, Eq)]
+struct Darkened {
+   select: &'static str,
+   hover:  &'static str,
+   when:   When,
 }
 
 /// One selector of a list, whether it says `:hover`, and the element it names.
@@ -307,7 +321,10 @@ impl Reader<'_> {
                ));
             }
             if scope.includes(self.mode) {
+               let outside = self.within_dark;
+               self.within_dark |= scope == Scope::Dark;
                self.read(body, base, depth + 1);
+               self.within_dark = outside;
             }
             Ok(())
          },
@@ -391,7 +408,10 @@ impl Reader<'_> {
       for (text, surface, hover) in found {
          match surface {
             Some(surface) => {
-               if self.applies(surface, hover) && !named.contains(&(surface, hover)) {
+               let known = named.iter().any(|&(other, over): &(Surface, _)| {
+                  other.select == surface.select && over == hover
+               });
+               if !known && self.applies(surface, hover) {
                   named.push((surface, hover));
                }
             },
@@ -403,8 +423,12 @@ impl Reader<'_> {
       }
       for (surface, hover) in named {
          let select = format!("{}{hover}", surface.select);
+         let before = self.props;
          if let Err(why) = self.rule(&select, body, base, Some(surface)) {
             self.problem(list.at, why);
+         }
+         if self.props > before {
+            self.styled(surface, hover);
          }
       }
       if others.is_empty() {
@@ -414,24 +438,39 @@ impl Reader<'_> {
    }
 
    /// Whether a rule for `surface` applies in this mode. As with variables, a
-   /// darker or midnight variant only fills in where no other rule for dark
-   /// mode was: the client has a single dark mode.
-   fn applies(&mut self, surface: Surface, hover: &'static str) -> bool {
-      if surface.scope.includes(self.mode) {
-         if surface.scope == Scope::Dark && !self.darkened.contains(&(surface, hover)) {
-            self.darkened.push((surface, hover));
-         }
-         return true;
+   /// darker or midnight variant only fills in where neither a rule for dark
+   /// mode nor the other variant was: the client has a single dark mode.
+   fn applies(&self, surface: Surface, hover: &str) -> bool {
+      match surface.when {
+         When::Always => true,
+         When::Light => self.mode == ThemeMode::Light,
+         When::Dark => self.mode == ThemeMode::Dark,
+         When::Darker | When::Midnight => {
+            self.mode == ThemeMode::Dark
+               && self
+                  .darkened
+                  .iter()
+                  .filter(|known| known.select == surface.select && known.hover == hover)
+                  .all(|known| known.when == surface.when)
+         },
       }
-      if surface.scope != Scope::DarkVariant || self.mode != ThemeMode::Dark {
-         return false;
+   }
+
+   /// Notes that a rule styled `surface`, if it was for dark mode only.
+   fn styled(&mut self, surface: Surface, hover: &'static str) {
+      let when = match surface.when {
+         When::Always if self.within_dark => When::Dark,
+         When::Always | When::Light => return,
+         when => when,
+      };
+      let styled = Darkened {
+         select: surface.select,
+         hover,
+         when,
+      };
+      if !self.darkened.contains(&styled) {
+         self.darkened.push(styled);
       }
-      let known = (surface.in_dark(), hover);
-      if self.darkened.contains(&known) {
-         return false;
-      }
-      self.darkened.push(known);
-      true
    }
 
    /// One rule per selector of the list, sharing the block's properties. A
@@ -653,7 +692,16 @@ mod tests {
       assert_eq!(backgrounds(darker), slice::from_ref(&one));
       assert_eq!(backgrounds(&format!("{darker}{midnight}")), slice::from_ref(&one));
       assert_eq!(backgrounds(&format!("{dark}{darker}")), slice::from_ref(&two));
-      assert_eq!(backgrounds(&format!("{darker}{dark}")), [one, two], "the last one applies");
+      let nested = ".theme-dark { .sidebar_a { background: #222; } }";
+      assert_eq!(backgrounds(&format!("{nested}{darker}")), slice::from_ref(&two));
+      let listed = ".theme-darker .sidebar_a, .theme-midnight .sidebar_a { background: #111; }";
+      assert_eq!(backgrounds(listed), slice::from_ref(&one));
+      let layout = ".theme-dark .sidebar_a { display: grid; }";
+      assert_eq!(backgrounds(&format!("{layout}{darker}")), slice::from_ref(&one));
+      let again = ".theme-darker .sidebar_a { background: #222; }";
+      let both = [one, two];
+      assert_eq!(backgrounds(&format!("{darker}{again}")), both, "every rule of the variant");
+      assert_eq!(backgrounds(&format!("{darker}{dark}")), both, "the last one applies");
    }
 
    #[test]

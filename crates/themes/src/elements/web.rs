@@ -65,11 +65,34 @@ pub(super) const SURFACES: [Named; 14] = [
    outer("peopleColumn", "#friends-tab-panel"),
 ];
 
+/// The mode a web selector names. The client has a single dark mode, the web
+/// has three.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum When {
+   Always,
+   Light,
+   Dark,
+   Darker,
+   Midnight,
+}
+
+impl When {
+   fn of(scope: Scope, word: &str) -> Self {
+      match scope {
+         Scope::Both => Self::Always,
+         Scope::Light => Self::Light,
+         Scope::Dark => Self::Dark,
+         Scope::DarkVariant if word.to_ascii_lowercase().contains("midnight") => Self::Midnight,
+         Scope::DarkVariant => Self::Darker,
+      }
+   }
+}
+
 /// What a web selector styles here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Surface {
    pub(super) select: &'static str,
-   pub(super) scope:  Scope,
+   pub(super) when:   When,
    inner:             bool,
 }
 
@@ -81,11 +104,11 @@ impl Surface {
    pub(super) fn read(text: &str) -> Option<Self> {
       let mut words = parts(text);
       let Named { select, inner, .. } = surface(words.pop()?)?;
-      let mut scope = Scope::Both;
+      let mut when = When::Always;
       for word in words {
          match classify_compound(word, 0) {
             Some(Scope::Both) => {},
-            Some(inside) => scope = inside,
+            Some(scope) => when = When::of(scope, word),
             None => {
                surface(word)?;
             },
@@ -93,17 +116,9 @@ impl Surface {
       }
       Some(Self {
          select,
-         scope,
+         when,
          inner,
       })
-   }
-
-   /// The same surface in a rule for dark mode.
-   pub(super) const fn in_dark(self) -> Self {
-      Self {
-         scope: Scope::Dark,
-         ..self
-      }
    }
 
    /// Whether `prop` is part of the look a web rule brings. Its layout is
@@ -233,9 +248,11 @@ mod tests {
 
    #[test]
    fn a_theme_class_in_front_decides_the_mode() {
-      let scope = |text| Surface::read(text).map(|surface| surface.scope);
-      assert_eq!(scope(".theme-light .chat_a"), Some(Scope::Light));
-      assert_eq!(scope(".theme-dark .sidebar_b .panels_a"), Some(Scope::Dark));
-      assert_eq!(scope(".chat_a"), Some(Scope::Both));
+      let when = |text| Surface::read(text).map(|surface| surface.when);
+      assert_eq!(when(".theme-light .chat_a"), Some(When::Light));
+      assert_eq!(when(".theme-dark .sidebar_b .panels_a"), Some(When::Dark));
+      assert_eq!(when(".theme-darker .chat_a"), Some(When::Darker));
+      assert_eq!(when(".theme-midnight .chat_a"), Some(When::Midnight));
+      assert_eq!(when(".chat_a"), Some(When::Always));
    }
 }
