@@ -86,8 +86,14 @@ pub fn mention_style(ix: &Index<'_>) -> Found<MentionStyle> {
          .collect::<Vec<_>>(),
       "the style of a text position",
    )?;
+   // Build 102113 picks the color straight from the painters' file, and those
+   // before it one call further in.
+   let mut pickers = callees(ix, &painters);
+   pickers.extend(painters.iter().copied());
+   pickers.sort_unstable_by_key(|func| func.start);
+   pickers.dedup_by_key(|func| func.start);
    let (tag, color) = only(
-      shared(&callees(ix, &shapers), &callees(ix, &painters))
+      shared(&callees(ix, &shapers), &pickers)
          .filter_map(|func| role_fields(ix, func))
          .collect::<Vec<_>>(),
       "a mention's role color",
@@ -329,7 +335,9 @@ pub struct MemberGroup {
 
 /// [`MemberGroup`], given any copy of `text_color`.
 pub fn member_group(ix: &Index<'_>, text_color: usize) -> Found<MemberGroup> {
-   let list = ix.source("channel-members/src/mana_member_list.rs");
+   // Build 102113 moved it from the crate `channel-members` to
+   // `channel-members-view`.
+   let list = ix.source("src/mana_member_list.rs");
    let header = ix
       .literal(b"CHANNEL_MEMBERS_A11Y_LABEL")
       .filter(|func| {
@@ -578,11 +586,29 @@ pub struct VoiceName {
    pub user:   isize,
 }
 
+const VOICE_NAME: &[u8] = b"voice-user-name-leaf";
+
 /// [`VoiceName`], from the row's call that hands the person and the color on
 /// and the call before it that takes the color's address.
 pub fn voice_name(ix: &Index<'_>) -> Found<VoiceName> {
-   const NAME: &[u8] = b"voice-user-name-leaf";
-   let row = ix.literal(NAME).one("the voice user row")?;
+   let rows = ix.literal(VOICE_NAME);
+   let mut named = Vec::new();
+   let mut error = "no voice user row".to_owned();
+   // Build 101966 added a second, smaller row that keeps these elsewhere.
+   for row in rows.iter() {
+      match voice_row(ix, row) {
+         Ok(name) => named.push(name),
+         Err(why) => error = why,
+      }
+   }
+   match named.as_slice() {
+      [] => Err(error),
+      &[name] => Ok(name),
+      _ => Err(format!("the voice user row matched {} times", named.len())),
+   }
+}
+
+fn voice_row(ix: &Index<'_>, row: &Func<'_>) -> Found<VoiceName> {
    let steps = row.flat_steps();
    let frame = frame_reg(ix);
    let user = steps
@@ -592,7 +618,7 @@ pub fn voice_name(ix: &Index<'_>) -> Found<VoiceName> {
          let Op::Addr { reg, target } = step.op else {
             return None;
          };
-         (ix.image.read(target, NAME.len()) == Some(NAME))
+         (ix.image.read(target, VOICE_NAME.len()) == Some(VOICE_NAME))
             .then(|| id_number(&steps, at, reg, frame))
             .flatten()
       })
@@ -773,10 +799,18 @@ fn dialogs(ix: &Index<'_>) -> Found<[DialogName; 2]> {
       return Err("the reactor's name is made in fewer calls".to_owned());
    };
 
+   // Since build 101966 the reactor's row reaches it through a lone jump that
+   // the voter's row skips.
+   let text = past_jump(ix, text);
+   let line = past_jump(ix, line);
    let voter = ix
-      .func(text)?
-      .callers()
-      .and(&ix.source("poll_voters.rs"))
+      .source("poll_voters.rs")
+      .filter(|func| {
+         func
+            .calls()
+            .into_iter()
+            .any(|callee| past_jump(ix, callee) == text)
+      })
       .one("the poll voter row")?;
    let second = ix.isa.arg(1).ok_or("no second argument register")?;
    let calls = voter.calls();
@@ -805,7 +839,7 @@ fn dialogs(ix: &Index<'_>) -> Found<[DialogName; 2]> {
       let site = only(
          made
             .windows(2)
-            .filter(|p| p[0].1 == text && p[1].1 == line)
+            .filter(|p| past_jump(ix, p[0].1) == text && past_jump(ix, p[1].1) == line)
             .map(|p| p[1].0)
             .collect(),
          "dialog name",
@@ -821,6 +855,22 @@ fn dialogs(ix: &Index<'_>) -> Found<[DialogName; 2]> {
       Ok::<_, String>(DialogName { avatar, user, site })
    };
    Ok([row(reactor)?, row(voter)?])
+}
+
+/// Where `func` leads when all it does is jump there, or else `func`.
+fn past_jump(ix: &Index<'_>, func: usize) -> usize {
+   let steps = ix
+      .func(func)
+      .map_or_else(|_| Vec::new(), |func| func.steps());
+   match steps.as_slice() {
+      &[
+         Step {
+            op: Op::Jump(target),
+            ..
+         },
+      ] => target,
+      _ => func,
+   }
 }
 
 fn first_word(ix: &Index<'_>, func: &Func<'_>, arg: Reg) -> Option<isize> {
