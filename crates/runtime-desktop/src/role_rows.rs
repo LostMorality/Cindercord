@@ -112,7 +112,7 @@ fn install_heading(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    for site in sites {
       // SAFETY: before Discord's threads, and the detour passes on every
       // argument the call gives it.
-      let original = unsafe {
+      let hooked = unsafe {
          crate::hook_call::<HeadingFn>(
             image,
             site,
@@ -121,8 +121,8 @@ fn install_heading(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          )
       };
       // Every site calls the one builder.
-      if let Some(original) = original {
-         let _ = HEADING.set(original);
+      if let Some(builder) = hooked {
+         let _ = HEADING.set(builder);
       }
    }
 }
