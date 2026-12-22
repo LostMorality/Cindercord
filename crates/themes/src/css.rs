@@ -9,6 +9,7 @@ use serde::{
 };
 
 use crate::{
+   discord_vars::discord_var,
    params::{
       self,
       Param,
@@ -305,6 +306,20 @@ fn classify_list(selector_list: &str, depth: usize) -> Option<Scope> {
 fn classify_selector(selector_list: &str) -> Option<Scope> {
    classify_list(selector_list, 0)
 }
+
+/// Where a global block's own `background` is kept, for the wallpaper. No
+/// custom property can have this name.
+pub(crate) const PAGE_BACKGROUND: &str = "--:background";
+
+/// Whether a global block's declaration `name: value` may hold the picture the
+/// wallpaper is read from.
+pub(crate) fn may_be_page_picture(name: &str, value: &str) -> bool {
+   let name = name.trim();
+   let value = value.to_ascii_lowercase();
+   (name.eq_ignore_ascii_case("background") || name.eq_ignore_ascii_case("background-image"))
+      && (value.contains("url(") || value.contains("var("))
+}
+
 /// Strips `/* ... */` comments while reading `@name`, `@description`,
 /// `@author`, `@version`, `@source`, `@website`, `@invite`, `@mode` and
 /// `@param` tags.
@@ -373,6 +388,10 @@ fn strip_comments_and_meta(css: &str) -> (String, ThemeMeta) {
 /// Extracts `--name: value` declarations from a single declaration block body.
 fn parse_declarations(body: &str, out: &mut BTreeMap<String, String>) {
    for (name, raw_val) in declarations(body, 0).filter_map(|declaration| declaration.said.ok()) {
+      if may_be_page_picture(name, raw_val) {
+         out.insert(PAGE_BACKGROUND.to_owned(), strip_important(raw_val).to_owned());
+         continue;
+      }
       if !name.starts_with("--") || name.contains([' ', '\t', '\r', '\n', '{', '}', '(', ')']) {
          continue;
       }
@@ -654,9 +673,10 @@ impl Unread {
 
 /// A mode's variables with `var()` put in, as CSS reads them: one that refers
 /// to itself or to one without a value has none, so `var()` takes its
-/// fallback.
+/// fallback. One the theme does not set has Discord's own value.
 pub(crate) struct Vars<'a> {
    raw:  &'a BTreeMap<String, String>,
+   mode: ThemeMode,
    read: BTreeMap<String, Result<String, String>>,
    /// The least number of variables above it each was too deep under.
    deep: BTreeMap<String, usize>,
@@ -665,9 +685,10 @@ pub(crate) struct Vars<'a> {
 }
 
 impl<'a> Vars<'a> {
-   pub(crate) const fn new(raw: &'a BTreeMap<String, String>) -> Self {
+   pub(crate) const fn new(raw: &'a BTreeMap<String, String>, mode: ThemeMode) -> Self {
       Self {
          raw,
+         mode,
          read: BTreeMap::new(),
          deep: BTreeMap::new(),
          open: Vec::new(),
@@ -692,13 +713,18 @@ impl<'a> Vars<'a> {
       if let Some(read) = self.read.get(name) {
          return read.clone().map_err(Unread::Why);
       }
-      let raw = self.raw.get(name).ok_or_else(|| Unread::Why(format!("no :root defines {name}")))?;
+      let raw = self
+         .raw
+         .get(name)
+         .cloned()
+         .or_else(|| discord_var(name, self.mode))
+         .ok_or_else(|| Unread::Why(format!("no :root defines {name}")))?;
       let above = self.open.len();
       if above >= self.deep.get(name).copied().unwrap_or(MAX_VAR_DEPTH) {
          return Err(Unread::Deep);
       }
       self.open.push(name.to_owned());
-      let value = self.text(raw, 0);
+      let value = self.text(&raw, 0);
       self.open.pop();
       match value {
          Err(Unread::Deep) => {
@@ -740,10 +766,11 @@ impl<'a> Vars<'a> {
    }
 }
 
-/// Resolves every custom property in `vars`, one without a value as empty.
+/// Resolves every custom property in `vars` for `mode`, one without a value as
+/// empty.
 #[must_use]
-pub fn resolve_all_vars(vars: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-   let mut resolver = Vars::new(vars);
+pub fn resolve_all_vars(vars: &BTreeMap<String, String>, mode: ThemeMode) -> BTreeMap<String, String> {
+   let mut resolver = Vars::new(vars, mode);
    vars.keys().map(|key| (key.clone(), resolver.get(key).unwrap_or_default())).collect()
 }
 

@@ -54,7 +54,7 @@ fn data_image<'a>(images: &'a BTreeMap<String, ThemeImage>, var: &str) -> &'a ph
 fn assert_colour_functions_parse(spec: &ThemeSpec) -> usize {
    let mut raw = spec.root.clone();
    raw.extend(spec.dark.clone());
-   let resolved = phoenix_themes::css::resolve_all_vars(&raw);
+   let resolved = phoenix_themes::css::resolve_all_vars(&raw, ThemeMode::Dark);
    let mut seen = 0;
    for (name, value) in &resolved {
       let lower = value.trim().to_ascii_lowercase();

@@ -6,7 +6,10 @@ use std::{
 };
 
 use crate::{
-   aliases::build_token_map,
+   aliases::{
+      build_token_map,
+      keep_native_channels,
+   },
    color::{
       Color,
       parse_number,
@@ -425,7 +428,9 @@ impl ThemeSpec {
    #[must_use]
    pub fn resolve(&self, base_mode: ThemeMode) -> ResolvedPalette {
       let mode = self.meta.mode.unwrap_or(base_mode);
-      let resolved_vars = resolve_all_vars(&self.vars(mode));
+      let raw = self.vars(mode);
+      let mut resolved_vars = resolve_all_vars(&raw, mode);
+      keep_native_channels(&raw, &mut resolved_vars);
       let radius_scale = extract_radius_scale(&resolved_vars).or(self.radius_scale);
       let tokens = build_token_map(&resolved_vars, mode);
       let fonts = parse_fonts(&resolved_vars);

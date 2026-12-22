@@ -8,7 +8,10 @@ use crate::{
       Color,
       parse_css_color,
    },
-   css::ThemeMode,
+   css::{
+      PAGE_BACKGROUND,
+      ThemeMode,
+   },
 };
 
 /// Non-color control variables that must never be passed as Mana color tokens.
@@ -27,6 +30,8 @@ pub(crate) fn is_control_var(name: &str) -> bool {
          | "--font"
          | "--colors"
          | "--background-image-url"
+         | "--app-bg"
+         | PAGE_BACKGROUND
    )
 }
 
@@ -312,6 +317,22 @@ fn expand_channels(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String
       "redesign-channel-name-text",
    ]);
    put(tokens, pick(vars, &["--channel-selected-bg"]), &["interactive-background-selected"]);
+}
+
+/// Empties the channel colours that only name a variable the theme does not
+/// set, so the rows keep Discord's live colours instead of the web's.
+pub(crate) fn keep_native_channels(raw: &BTreeMap<String, String>, resolved: &mut BTreeMap<String, String>) {
+   for (name, value) in raw.range("--channel-".to_owned()..).take_while(|(name, _)| name.starts_with("--channel-")) {
+      let named = value
+         .trim()
+         .strip_prefix("var(")
+         .and_then(|rest| rest.strip_suffix(')'))
+         .map(str::trim)
+         .filter(|inner| !inner.contains([',', '(', ')']));
+      if named.is_some_and(|named| !raw.contains_key(&named.to_ascii_lowercase())) {
+         resolved.insert(name.clone(), String::new());
+      }
+   }
 }
 
 /// Discord web variable names `BetterDiscord` and Vencord themes set that the

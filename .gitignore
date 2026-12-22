@@ -42,6 +42,7 @@
 !crates/*/src/
 !crates/*/src/**/
 !crates/*/src/**/*.rs
+!crates/themes/src/discord_vars.txt
 !crates/plugin-harness/tests/
 !crates/plugin-harness/tests/plugins/
 !crates/plugin-harness/tests/plugins/*.rs

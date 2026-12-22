@@ -26,6 +26,7 @@ use crate::{
       Vars,
       classify_media,
       global_scope,
+      may_be_page_picture,
       strip_important,
    },
    elements::{
@@ -160,7 +161,7 @@ impl Elements {
       let read = |mode| {
          let vars = spec.vars(mode);
          let mut reader = Reader {
-            vars: Vars::new(&vars),
+            vars: Vars::new(&vars, mode),
             mode,
             text: 0,
             lines: Lines::default(),
@@ -296,6 +297,12 @@ impl Reader<'_> {
          _ if word.starts_with('@') => Err(format!("{word} is not read")),
          (_, Some((body, base)), None) => self.rule(head, body, base),
          (_, None, _) if head.starts_with("--") => Ok(()),
+         (_, None, _)
+            if scoped
+               && head.split_once(':').is_some_and(|(name, value)| may_be_page_picture(name, value)) =>
+         {
+            Ok(())
+         },
          (_, None, _) if scoped => {
             Err(format!("{head:?}: a block of a mode holds variables and rules"))
          },
@@ -393,7 +400,9 @@ impl Reader<'_> {
          .into_iter()
          .map(|(_, important, (_, said))| (important, said))
          .partition::<Vec<_>, _>(|&(important, _)| important);
-      self.take(&written, &kinds, &plain)?;
+      if !plain.is_empty() || important.is_empty() {
+         self.take(&written, &kinds, &plain)?;
+      }
       if !important.is_empty() {
          let before = self.rules.len();
          self.take(&written, &kinds, &important)?;
@@ -525,8 +534,10 @@ mod tests {
       );
       let lines = hovered.problems.iter().map(|problem| problem.line).collect::<Vec<_>>();
       assert_eq!(lines, [2, 3], "{:?}", hovered.problems);
-      let scoped = read("* { gap: 1px; }\nbody { --x: 1px; #a { gap: 1px; } }");
-      assert_eq!(scoped.problems.len(), 1, "{:?}", scoped.problems);
+      let scoped = read(
+         "* { gap: 1px; }\nbody { --x: 1px; background: url(https://a.b/c.png); #a { gap: 1px; } }",
+      );
+      assert_eq!(scoped.problems.len(), 1, "the picture is the wallpaper's: {:?}", scoped.problems);
       ends(&scoped.dark, &["#a"]);
    }
 
@@ -537,11 +548,11 @@ mod tests {
           gap: 3px; }",
       );
       assert!(found.problems.is_empty(), "{:?}", found.problems);
-      ends(&found.dark, &["#a", "#b", "#a", "#a", "#b", "#b::text"]);
+      ends(&found.dark, &["#a", "#a", "#a", "#b", "#b::text"]);
       let props = |at: usize| found.dark.rules[at].props.to_vec();
       assert_eq!(props(0), [Prop::Gap(Len::Px(2.0)), Prop::Size(Sizes::Size, Axis::Width, Len::Px(1.0))]);
-      assert_eq!(props(1), Vec::<Prop>::new());
-      assert_eq!(props(3), [Prop::Gap(Len::Px(1.0))]);
+      assert_eq!(props(1), [Prop::Gap(Len::Px(3.0))]);
+      assert_eq!(props(2), [Prop::Gap(Len::Px(1.0))]);
    }
 
    #[test]

@@ -306,7 +306,7 @@ fn border(
       });
    }
    let said = parts.iter().filter(|&&part| part != "solid").copied().collect::<Vec<_>>();
-   let [first, second] = said[..] else {
+   let (&[first, second], true) = (&said[..], said.len() + 1 >= parts.len()) else {
       return Some(Err(format!("{name} is `<width> solid <color>` or none")));
    };
    let (width, color_text) = match Len::parse(first) {
@@ -594,6 +594,7 @@ mod tests {
          ("flex-wrap", "balance", "flex-wrap is one of"),
          ("overflow", "scroll", "visible, clip or hidden"),
          ("border", "1px dashed #333", "solid"),
+         ("border", "1px solid solid #333", "solid"),
          ("border-style", "dashed", "solid or none"),
          ("border-left", "50% solid #333", "length in px"),
          ("width", "calc(100% - 4px)", "one unit"),

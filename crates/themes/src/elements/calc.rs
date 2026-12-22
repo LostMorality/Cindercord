@@ -43,6 +43,13 @@ fn open(text: &str) -> Option<&str> {
    word.eq_ignore_ascii_case("calc(").then_some(rest)
 }
 
+/// Where the digits of `text` from `from` on end, points included if `points`.
+fn digits(text: &str, from: usize, points: bool) -> usize {
+   text[from..]
+      .find(|c: char| !c.is_ascii_digit() && (!points || c != '.'))
+      .map_or(text.len(), |at| at + from)
+}
+
 struct Reader<'a> {
    rest:  &'a str,
    depth: usize,
@@ -55,8 +62,8 @@ impl Reader<'_> {
          // CSS wants space on both sides, which tells `1px - 2px` from `1px -2px`.
          let after = self.rest.trim_start();
          let sign = match after.as_bytes() {
-            [b'+', b' ', ..] => 1.0,
-            [b'-', b' ', ..] => -1.0,
+            [b'+', space, ..] if space.is_ascii_whitespace() => 1.0,
+            [b'-', space, ..] if space.is_ascii_whitespace() => -1.0,
             _ => return Some(left),
          };
          if after.len() == self.rest.len() {
@@ -108,17 +115,22 @@ impl Reader<'_> {
          return Some(value);
       }
       let signed = usize::from(self.rest.starts_with(['+', '-']));
-      let digits = self.rest[signed..]
-         .find(|c: char| !c.is_ascii_digit() && c != '.')
-         .map_or(self.rest.len(), |at| at + signed);
+      let mut digits = digits(self.rest, signed, true);
+      if let [b'e' | b'E', power @ ..] = &self.rest.as_bytes()[digits..] {
+         let from = digits + 1 + usize::from(matches!(power, [b'+' | b'-', ..]));
+         let to = self::digits(self.rest, from, false);
+         if to > from {
+            digits = to;
+         }
+      }
       let number = self.rest[..digits].parse().ok()?;
       let rest = &self.rest[digits..];
       let ends = rest.find(|c: char| !c.is_ascii_alphabetic() && c != '%').unwrap_or(rest.len());
       let unit = match &rest[..ends] {
          "" => Unit::None,
-         "px" => Unit::Px,
-         "dpx" => Unit::Dpx,
          "%" => Unit::Percent,
+         unit if unit.eq_ignore_ascii_case("px") => Unit::Px,
+         unit if unit.eq_ignore_ascii_case("dpx") => Unit::Dpx,
          _ => return None,
       };
       self.rest = &rest[ends..];
@@ -141,6 +153,11 @@ mod tests {
          ("calc(100% / 4)", Len::Fraction(0.25)),
          ("calc(-1 * 8px)", Len::Px(-8.0)),
          ("calc(1dpx * 2)", Len::Dpx(2.0)),
+         ("calc(12px\t+\n4px)", Len::Px(16.0)),
+         ("calc(12px\n-\t4px)", Len::Px(8.0)),
+         ("calc(1e2px + 2.5E+1px)", Len::Px(125.0)),
+         ("calc(50e-1px)", Len::Px(5.0)),
+         ("calc(4PX * 2)", Len::Px(8.0)),
       ] {
          assert_eq!(read(text), Some(Ok(want)), "{text}");
       }
@@ -153,6 +170,9 @@ mod tests {
          "calc(4px -4px)",
          "calc(4px- 4px)",
          "calc(4em)",
+         "calc(4e)",
+         "calc(4e+px)",
+         "calc(1e99px)",
          "calc()",
          "calc(4px",
          "calc(4px) 1",

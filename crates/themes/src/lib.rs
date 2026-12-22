@@ -8,6 +8,7 @@ pub mod color;
 mod color_fn;
 pub mod css;
 pub mod decode;
+mod discord_vars;
 pub mod elements;
 pub mod equicord;
 pub mod icon_packs;

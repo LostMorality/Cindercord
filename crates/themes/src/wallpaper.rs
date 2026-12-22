@@ -1,6 +1,9 @@
-//! A theme's window wallpaper (`--background-image`, `--background-filter`,
-//! `--background-position`, `--background-size`) and its font families
-//! (`--main-font`, `--code-font`), read from resolved custom properties.
+//! A theme's window wallpaper and font families, from its custom properties.
+//!
+//! The wallpaper is `--background-image`, `--background-filter`,
+//! `--background-position` and `--background-size`, the fonts `--main-font`
+//! and `--code-font`. A picture may also be `--app-bg` or the page's own
+//! `background`.
 //!
 //! `BetterDiscord` themes like `ClearVision` paint the whole app over a picture
 //! and lay translucent shading over it. The native client has no element to
@@ -14,6 +17,7 @@ use std::{
 
 use crate::{
    color::parse_number,
+   css::PAGE_BACKGROUND,
    images::{
       DataImage,
       ImageTable,
@@ -226,10 +230,16 @@ pub fn parse_wallpaper(vars: &BTreeMap<String, String>) -> Option<Wallpaper> {
 
 /// [`parse_wallpaper`] that also takes an inlined picture from `images`, and
 /// system24's `--background-image: on` switch with its
-/// `--background-image-url`.
+/// `--background-image-url`. The page's own `background` comes last.
 #[must_use]
 pub fn parse_wallpaper_with(vars: &BTreeMap<String, String>, images: &ImageTable) -> Option<Wallpaper> {
-   let value = first(vars, &["--background-image", "--app-background-image"])?;
+   let value = first(vars, &["--background-image", "--app-background-image"]).or_else(|| {
+      // A theme may use these for a plain colour.
+      ["--app-bg", PAGE_BACKGROUND]
+         .iter()
+         .find_map(|key| vars.get(*key).filter(|value| first_image(value, images).is_some()))
+         .map(String::as_str)
+   })?;
    let value = if value.trim().eq_ignore_ascii_case("on") {
       first(vars, &["--background-image-url"])?
    } else {
@@ -324,6 +334,30 @@ mod tests {
          .iter()
          .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
          .collect()
+   }
+
+   #[test]
+   fn reads_the_pages_own_picture() {
+      let wallpaper = |css: &str| {
+         crate::ThemeSpec::parse_css(css)
+            .resolve(crate::ThemeMode::Dark)
+            .wallpaper
+            .map(|wallpaper| wallpaper.url)
+      };
+      let url = |url: &str| Some(url.to_owned());
+      let app = ":root { --app-bg: url(https://a.b/app.png); } ";
+      let body = "body { background: #000 url('https://a.b/body.png') center / cover !important; }";
+      assert_eq!(wallpaper(app), url("https://a.b/app.png"));
+      assert_eq!(wallpaper(body), url("https://a.b/body.png"));
+      assert_eq!(wallpaper(&format!("{app}{body}")), url("https://a.b/app.png"));
+      assert_eq!(wallpaper(&format!(":root {{ --app-bg: #111; }} {body}")), url("https://a.b/body.png"));
+      assert_eq!(wallpaper(&format!(":root {{ --background-image: none; }} {app}{body}")), None);
+      assert_eq!(
+         wallpaper(":root { --pic: url(https://a.b/v.png); } html { background-image: var(--pic); }"),
+         url("https://a.b/v.png")
+      );
+      assert_eq!(wallpaper("body { background: #000; }"), None);
+      assert_eq!(wallpaper(".card { background: url(https://a.b/card.png); }"), None);
    }
 
    #[test]
