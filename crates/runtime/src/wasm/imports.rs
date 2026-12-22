@@ -4163,11 +4163,22 @@ pub fn mounted_by(id: u64) -> Option<(String, u32)> {
 }
 
 /// Sends a press to the plugin that mounted the button with platform id `id`.
+/// The session logs one its plugin is too far behind to take.
 pub fn pressed(id: u64) {
+   let _ = pressed_by(id, crate::account::current_user());
+}
+
+/// Sends `user`'s press as [`pressed`] does. `false` when the plugin is too far
+/// behind to take it.
+#[must_use]
+pub fn pressed_by(id: u64, user: Option<u64>) -> bool {
    let setting = lock(&SETTING_KEYS).get(&id).cloned();
    match setting {
-      Some((plugin, key)) => crate::press(&plugin, &key),
-      None => send_mounted(id, None, UiEvent::Press),
+      Some((plugin, key)) => {
+         crate::press(&plugin, &key);
+         true
+      },
+      None => send_mounted(id, None, UiEvent::Press, user),
    }
 }
 
@@ -4209,43 +4220,60 @@ pub fn pressed_in(id: u64, channel: Option<u64>) {
          .and_then(|state| crate::store::database(&state.files_dir()).ok())
          .and_then(|database| crate::markup::channel_guild(&database, channel))
    };
-   send_mounted_at(id, None, UiEvent::Press, Place {
+   let place = Place {
       channel: Some(channel),
       guild,
-   });
+   };
+   let user = crate::account::current_user();
+   let _ = send_mounted_at(id, None, UiEvent::Press, place, user);
 }
 
 /// The key of shortcut `id` was let go after a press.
 pub fn released(id: u64) {
-   send_mounted(id, None, UiEvent::Dismissed);
+   let user = crate::account::current_user();
+   let _ = send_mounted(id, None, UiEvent::Dismissed, user);
 }
 
 pub fn menu_toggled(id: u64, tag: u32, on: bool) {
-   send_mounted(id, Some(tag), UiEvent::Toggled(on));
+   let user = crate::account::current_user();
+   let _ = send_mounted(id, Some(tag), UiEvent::Toggled(on), user);
 }
 
-fn send_mounted(id: u64, row: Option<u32>, event: UiEvent) {
+fn send_mounted(id: u64, row: Option<u32>, event: UiEvent, user: Option<u64>) -> bool {
    if !lock(&MOUNTS).contains_key(&id) {
-      return;
+      return true;
    }
-   send_mounted_at(id, row, event, place_here());
+   send_mounted_at(id, row, event, place_here(), user)
 }
 
-fn send_mounted_at(id: u64, row: Option<u32>, event: UiEvent, place: Place) {
+/// Whether `user`'s event was taken: `false` when the plugin is too far behind
+/// to queue it. One for a button that is gone, or made by an account no longer
+/// signed in, is taken and does nothing. A release always gets there, as the
+/// plugin may be holding something for it.
+fn send_mounted_at(
+   id: u64,
+   row: Option<u32>,
+   event: UiEvent,
+   place: Place,
+   user: Option<u64>,
+) -> bool {
    let Some((session, tag)) = lock(&MOUNTS)
       .get(&id)
       .and_then(|mount| Some((mount.session.upgrade()?, row.unwrap_or(mount.tag))))
    else {
-      return;
+      return true;
    };
    session.run(Box::new(move |accessor, exports| {
       Box::pin(async move {
+         if !matches!(event, UiEvent::Dismissed) && super::actions::switched_from(user) {
+            return Ok(());
+         }
          match exports.ui.as_ref() {
             Some(handler) => handler.call_on_event(accessor, tag, event, place).await,
             None => Ok(()),
          }
       })
-   }));
+   }))
 }
 
 #[cfg(test)]

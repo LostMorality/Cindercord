@@ -512,7 +512,11 @@ pub fn visible(contribution: ContributionId, on: Option<Subject>) -> Option<Outc
 /// has none.
 pub fn press(contribution: ContributionId, on: Option<Subject>, user: Option<u64>) -> bool {
    match owner(contribution) {
-      Some(Owned::Button(id)) => phoenix_runtime::wasm_button_pressed(id),
+      Some(Owned::Button(id)) => {
+         if !phoenix_runtime::wasm_button_pressed_by(id, user) {
+            phoenix_runtime::toast("A plugin's button is still busy, try again");
+         }
+      },
       Some(Owned::Action(action)) => press_action(action, on, user),
       Some(Owned::Status(action)) => press_action(action, Subject::status(user), user),
       Some(Owned::Decorator(_) | Owned::Tab(_)) | None => return false,

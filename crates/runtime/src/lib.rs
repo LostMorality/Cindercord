@@ -890,9 +890,18 @@ pub fn wasm_tab_opened(tab: u64, user: u64, opener: TabOpener) -> bool {
    wasm::tabs::opened(tab, user, opener)
 }
 
-/// Sends a press to the wasm button or shortcut the platform holds as `id`.
+/// Sends a press to the wasm button or shortcut the platform holds as `id`,
+/// made just now.
 pub fn wasm_button_pressed(id: u64) {
    wasm::imports::pressed(id);
+}
+
+/// Sends `user`'s press to the wasm button the platform holds as `id`. `user`
+/// is who was signed in at the press. `false` when its plugin is too far behind
+/// to take the press.
+#[must_use]
+pub fn wasm_button_pressed_by(id: u64, user: Option<u64>) -> bool {
+   wasm::imports::pressed_by(id, user)
 }
 
 /// The key of wasm shortcut `id` was let go after it was pressed.
