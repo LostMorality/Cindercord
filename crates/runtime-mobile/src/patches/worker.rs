@@ -449,8 +449,12 @@ fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
    }
    // A wasm tab's page arrives later, when its plugin shows a tree.
    if let Place::User(Some(user)) = &place
-      && wasm::tab_opened(contribution, user)
+      && let Some(taken) = wasm::tab_opened(contribution, user)
    {
+      if !taken {
+         // No page is coming, so the profile's next opening asks again.
+         patches().pending.remove(&(contribution, place));
+      }
       return Vec::new();
    }
    // A message action's `visible` decides on the message, so it gets the
