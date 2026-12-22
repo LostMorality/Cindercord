@@ -291,7 +291,11 @@ static USER_LOCATION: OnceLock<UserLocation> = OnceLock::new();
 /// Whether this build hooked the menu for `target`.
 pub fn supports(target: MenuTarget) -> bool {
    match target {
-      MenuTarget::Message => MENU_SYMS.get().is_some(),
+      MenuTarget::Message => {
+         MENU_SYMS
+            .get()
+            .is_some_and(|syms| syms.item_align.is_some() || SEARCH_MENU.get().is_some())
+      },
       MenuTarget::User => TARGET_ORIG[0].get().is_some(),
       MenuTarget::Channel => TARGET_ORIG[1].get().is_some() || TARGET_ORIG[3].get().is_some(),
       MenuTarget::Guild => TARGET_ORIG[2].get().is_some(),
@@ -513,10 +517,12 @@ struct QueuedPress {
    user:  Option<u64>,
 }
 
-/// Whether a press made as `pressed` may still run for `now`. An account
-/// that isn't known yet is no switch.
-fn same_account(pressed: Option<u64>, now: Option<u64>) -> bool {
-   pressed.zip(now).is_none_or(|(pressed, now)| pressed == now)
+impl QueuedPress {
+   /// Whether it may still run while `now` is signed in. A switch can pass
+   /// through nobody being signed in, so that matches only itself.
+   fn runs_for(&self, now: Option<u64>) -> bool {
+      self.user == now
+   }
 }
 /// Presses waiting behind a running action; more are dropped, never waited on.
 const PRESS_QUEUE: usize = 64;
@@ -753,14 +759,14 @@ fn spawn_worker() -> Option<mpsc::SyncSender<QueuedPress>> {
    match std::thread::Builder::new()
       .name("sunbird-msg-act".to_owned())
       .spawn(move || {
-         while let Ok(QueuedPress { click: press, user }) = rx.recv() {
-            if !same_account(user, phoenix_runtime::account::current_user()) {
+         while let Ok(queued) = rx.recv() {
+            if !queued.runs_for(phoenix_runtime::account::current_user()) {
                log::info!("context menu: dropped a press made before an account switch");
                continue;
             }
-            let on = press.target.id();
+            let on = queued.click.target.id();
             // One row's panic leaves the presses queued behind it to run.
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_press(&press))).is_err()
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_press(&queued))).is_err()
             {
                log::error!("context menu: a menu row press panicked");
                forget_answers(on);
@@ -776,7 +782,13 @@ fn spawn_worker() -> Option<mpsc::SyncSender<QueuedPress>> {
 }
 
 /// Runs one press of a plugin's menu row.
-fn run_press(click: &PendingClick) {
+fn run_press(queued: &QueuedPress) {
+   let click = &queued.click;
+   // Taking the engine can wait for a plugin's script to finish.
+   let engine = || {
+      phoenix_runtime::engine()
+         .filter(|_| queued.runs_for(phoenix_runtime::account::current_user()))
+   };
    // A later menu may have cached another version of the message. With no copy
    // from the menu, the message may have been stored since it looked.
    let json = |id, channel| {
@@ -812,7 +824,7 @@ fn run_press(click: &PendingClick) {
          }
       },
       (Some(Owner::Js), Some((id, channel))) => {
-         if let Some(engine) = phoenix_runtime::engine() {
+         if let Some(engine) = engine() {
             crate::js::ui::invoke_message_action(
                &engine,
                click.action,
@@ -823,7 +835,7 @@ fn run_press(click: &PendingClick) {
          }
       },
       (Some(Owner::Js), None) => {
-         if let Some(engine) = phoenix_runtime::engine() {
+         if let Some(engine) = engine() {
             crate::js::ui::invoke_menu_action(
                &engine,
                click.action,
@@ -4336,10 +4348,21 @@ mod tests {
 
    #[test]
    fn a_press_from_another_account_does_not_run() {
-      assert!(same_account(Some(1), Some(1)));
-      assert!(!same_account(Some(1), Some(2)));
-      assert!(same_account(None, Some(1)));
-      assert!(same_account(Some(1), None));
+      let made_by = |user| {
+         QueuedPress {
+            click: PendingClick {
+               action:  1,
+               target:  Target::User(2),
+               message: None,
+            },
+            user,
+         }
+      };
+      assert!(made_by(Some(1)).runs_for(Some(1)));
+      assert!(made_by(None).runs_for(None));
+      assert!(!made_by(Some(1)).runs_for(Some(2)));
+      assert!(!made_by(Some(1)).runs_for(None));
+      assert!(!made_by(None).runs_for(Some(1)));
    }
 
    #[test]

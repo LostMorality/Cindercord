@@ -796,6 +796,16 @@ pub fn menu_children(id: u64, target: MenuTarget, on: u64) -> Option<Vec<ChoiceS
    )
 }
 
+/// Whether the account in front is no longer `user`, who made a press that
+/// waited behind the plugin's other callbacks.
+fn switched_from(user: Option<u64>) -> bool {
+   let switched = crate::account::current_user() != user;
+   if switched {
+      log::info!("dropped a menu press made before an account switch");
+   }
+   switched
+}
+
 /// Whether the press was taken: `false` when the plugin is too far behind to
 /// queue it. One of a row that is gone is taken and does nothing.
 #[must_use]
@@ -803,8 +813,12 @@ pub fn menu_press(id: u64, child: Option<u32>, target: MenuTarget, on: u64) -> b
    let (Some((session, tag)), Some(target)) = (registered(id), to_wit(target)) else {
       return true;
    };
+   let user = crate::account::current_user();
    session.run(Box::new(move |accessor, instance| {
       Box::pin(async move {
+         if switched_from(user) {
+            return Ok(());
+         }
          let Some(handler) = instance.menu.as_ref() else {
             return Ok(());
          };
@@ -837,8 +851,12 @@ fn run_message_action(
    message: &str,
 ) -> bool {
    let lease = lease_of(message);
+   let user = crate::account::current_user();
    session.run(Box::new(move |accessor, instance| {
       Box::pin(async move {
+         if switched_from(user) {
+            return Ok(());
+         }
          let Some(handler) = instance.ui.as_ref() else {
             return Ok(());
          };
