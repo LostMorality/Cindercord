@@ -107,14 +107,16 @@ impl ui::HostProfileTab for Guest {
 }
 
 /// Sends `opened(user)` to the plugin behind tab `tab`. A click is dropped
-/// when another account has taken over by the time it gets there.
-pub fn opened(tab: u64, user: u64, opener: TabOpener) {
+/// when another account has taken over by the time it gets there. `false` when
+/// the plugin is too far behind to take it.
+#[must_use]
+pub fn opened(tab: u64, user: u64, opener: TabOpener) -> bool {
    let Some((session, tag)) = lock(&TABS)
       .iter()
       .find(|registration| registration.tab.id == tab)
       .and_then(|registration| Some((registration.session.upgrade()?, registration.tag)))
    else {
-      return;
+      return true;
    };
    let place = place_here();
    session.run(Box::new(move |accessor, exports| {
@@ -133,5 +135,5 @@ pub fn opened(tab: u64, user: u64, opener: TabOpener) {
             None => Ok(()),
          }
       })
-   }));
+   }))
 }

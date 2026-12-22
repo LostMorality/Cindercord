@@ -820,7 +820,9 @@ fn run_press(queued: &QueuedPress) {
             // Reading the message can outlast an account switch.
             _ if !queued.runs_for(phoenix_runtime::account::current_user()) => {},
             Some(user) => {
-               phoenix_runtime::wasm_tab_opened(tab, user, TabOpener::Click(queued.user));
+               if !phoenix_runtime::wasm_tab_opened(tab, user, TabOpener::Click(queued.user)) {
+                  say_busy();
+               }
             },
             None => phoenix_ui_desktop::toast("This message has no author to show"),
          }

@@ -297,7 +297,8 @@ pub fn tab_opened(contribution: ContributionId, user: &str) -> bool {
       return false;
    };
    if let Ok(user) = user.parse() {
-      phoenix_runtime::wasm_tab_opened(tab, user, TabOpener::Page);
+      // The plugin's session logs one it is too far behind to take.
+      let _ = phoenix_runtime::wasm_tab_opened(tab, user, TabOpener::Page);
    }
    true
 }

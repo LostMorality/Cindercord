@@ -884,9 +884,10 @@ pub fn wasm_page_event(page: u64, event: PageEvent) {
 }
 
 /// Tells the plugin behind wasm profile tab `tab` that `opener` opened it on
-/// `user`.
-pub fn wasm_tab_opened(tab: u64, user: u64, opener: TabOpener) {
-   wasm::tabs::opened(tab, user, opener);
+/// `user`. `false` when the plugin is too far behind to take it.
+#[must_use]
+pub fn wasm_tab_opened(tab: u64, user: u64, opener: TabOpener) -> bool {
+   wasm::tabs::opened(tab, user, opener)
 }
 
 /// Sends a press to the wasm button or shortcut the platform holds as `id`.
