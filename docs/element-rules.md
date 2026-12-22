@@ -58,7 +58,8 @@ The debug shell records the IDs of the containers Discord lays out, and DevTools
 | `background: #16181d`, `background: rgb(22 24 29 / 50%)` | yes | any color the token reader reads |
 | `background-tint: #ffffff20` | yes | the color of a solid background Discord set itself, its alpha times the tint's, whatever rules set before: the hover and selection fills Discord's components draw keep their states and fades. On a container or `::box` |
 | `color: #fff` | yes | on a container, also the text painted inside it, unless its `:hover` sets a color; on `svg`, the icon |
-| `border: 2px solid #333`, `border: 1px solid rgb(83, 96, 121)` | yes | solid only |
+| `border: 2px solid #333`, `border-left: 3px solid rgb(83, 96, 121)` | yes | solid only, and one color for all four sides |
+| `border: none`, `border-top: 0`, `border-style: none` | yes | |
 | `border-color: #333`, `border-top-width: 0`, `border-width: 1px 0` | yes | |
 | `border-radius: 16px`, `border-top-left-radius: 0` | yes | |
 | `padding: 4px 8px`, `margin-right: 12px`, `inset: 0`, `top: 100%` | yes | one to four values; a percentage is of the parent |
@@ -81,8 +82,9 @@ The debug shell records the IDs of the containers Discord lays out, and DevTools
 | `content: "chat"`, `content: ""` | yes | on `::before` and `::after`, which are added only with one: up to 200 bytes, in `#x`'s font and color unless they set their own |
 | `font-family: "DM Mono"`, `font-size: 16px`, `font-weight: 500`, `line-height: 16px` | yes | on `::before` and `::after`, their text; on a container they reach none of Discord's text, which brings its own font, so change a family everywhere with `@font-face` |
 | `line-height: 1.5` | no | write px |
-| `color: #fff !important` | no | a later rule wins |
-| `width: calc(100%)` | no | |
+| `color: #fff !important` | yes | applies after every rule without it; a `:hover` rule still shows while hovered |
+| `width: calc(100% / 3)`, `padding: calc((4px + 2px) * 2)` | yes | when it comes down to one unit |
+| `width: calc(100% - 12px)` | no | the layout engine takes one length, not a sum of two units |
 | `width: 12` | no | a length has a unit; `0` alone does not need one |
 | `border-width: 1dpx` | yes | a pixel at any zoom, for hairlines |
 | `colour: #fff` | no | unknown property |

@@ -8,6 +8,7 @@
 //! left out and named with its line in [`Elements::problems`], and the rest
 //! loads.
 
+mod calc;
 pub mod props;
 pub mod rules;
 pub mod selector;
@@ -25,6 +26,7 @@ use crate::{
       Vars,
       classify_media,
       global_scope,
+      strip_important,
    },
    elements::{
       props::{
@@ -93,6 +95,10 @@ impl Sheet {
    const MOST_PROPS: usize = 1 << 16;
    /// How many problems a sheet reports.
    const MOST_PROBLEMS: usize = 100;
+
+   fn over() -> String {
+      format!("a sheet has at most {} rules, one for each selector", Self::MOST)
+   }
 }
 
 /// A theme's element rules: those in effect in each mode, read as the tokens
@@ -159,6 +165,7 @@ impl Elements {
             text: 0,
             lines: Lines::default(),
             rules: Vec::new(),
+            important: Vec::new(),
             count: 0,
             props: 0,
             faces: Vec::new(),
@@ -168,6 +175,7 @@ impl Elements {
             reader.text = number;
             reader.read_text(text);
          }
+         reader.rules.append(&mut reader.important);
          let rules = with_derived(reader.rules);
          let sheet = Sheet {
             index: Index::new(&rules),
@@ -213,6 +221,8 @@ struct Reader<'a> {
    text:     usize,
    lines:    Lines,
    rules:    Vec<Rule>,
+   /// The rules of what is `!important`, which apply after all the others.
+   important: Vec<Rule>,
    /// The rules with those a color will derive.
    count:    usize,
    props:    usize,
@@ -336,11 +346,10 @@ impl Reader<'_> {
    /// list one of whose selectors cannot be read is left out whole, and a
    /// declaration that does nothing on one of them is reported once.
    fn rule(&mut self, head: &str, body: &str, base: usize) -> Result<(), String> {
-      let over = || format!("a sheet has at most {} rules, one for each selector", Sheet::MOST);
       let mut written = Vec::new();
       for text in list(head) {
          if self.count + written.len() == Sheet::MOST {
-            return Err(over());
+            return Err(Sheet::over());
          }
          let (text, block) = text
             .strip_suffix(":hover")
@@ -358,8 +367,8 @@ impl Reader<'_> {
       }
       let mut read = Vec::new();
       for Said { at, said } in declarations(body, base) {
-         match said.and_then(|(name, value)| Ok((name, self.declaration(name, value)?))) {
-            Ok(said) => read.push((at, said)),
+         match said.and_then(|(name, value)| self.declaration(name, value).map(|said| (name, said))) {
+            Ok((name, (important, said))) => read.push((at, important, (name, said))),
             Err(why) => self.problem(at, why),
          }
       }
@@ -370,7 +379,7 @@ impl Reader<'_> {
             kinds.push((kind, *text));
          }
       }
-      for (at, (name, said)) in &read {
+      for (at, _, (name, said)) in &read {
          let refused = kinds.iter().find(|((target, block), _)| {
             !said.iter().all(|prop| accepts(*target, *block, prop))
          });
@@ -380,13 +389,34 @@ impl Reader<'_> {
             self.problem(*at, format!("{text}{hover}: {name} does nothing on {word}{hover}"));
          }
       }
+      let (important, plain) = read
+         .into_iter()
+         .map(|(_, important, (_, said))| (important, said))
+         .partition::<Vec<_>, _>(|&(important, _)| important);
+      self.take(&written, &kinds, &plain)?;
+      if !important.is_empty() {
+         let before = self.rules.len();
+         self.take(&written, &kinds, &important)?;
+         self.important.extend(self.rules.drain(before..));
+      }
+      Ok(())
+   }
+
+   /// Adds a rule for each selector `written`, sharing what of `read` its
+   /// kind takes.
+   fn take(
+      &mut self,
+      written: &[(&str, Block, Selector)],
+      kinds: &[((Target, Block), &str)],
+      read: &[(bool, Vec<Prop>)],
+   ) -> Result<(), String> {
       let blocks = kinds
          .iter()
          .map(|&((target, block), _)| {
             read
                .iter()
-               .filter(|(_, (_, said))| said.iter().all(|prop| accepts(target, block, prop)))
-               .flat_map(|(_, (_, said))| said.iter().cloned())
+               .filter(|(_, said)| said.iter().all(|prop| accepts(target, block, prop)))
+               .flat_map(|(_, said)| said.iter().cloned())
                .collect::<Arc<[Prop]>>()
          })
          .collect::<Vec<_>>();
@@ -397,7 +427,7 @@ impl Reader<'_> {
          .collect::<Vec<_>>();
       let mut count = 0;
       let mut sharing = Vec::new();
-      for (_, block, selector) in &written {
+      for (_, block, selector) in written {
          let kind = (selector.target(), *block);
          let at = kinds.iter().position(|&(known, _)| known == kind).unwrap_or_default();
          let derives = matches!(kind, (Target::Div | Target::Svg, Block::Set)) && colored[at];
@@ -405,24 +435,28 @@ impl Reader<'_> {
          sharing.push(at);
       }
       if self.count + count > Sheet::MOST {
-         return Err(over());
+         return Err(Sheet::over());
       }
       if self.props + props > Sheet::MOST_PROPS {
          return Err(format!("a sheet holds at most {} properties", Sheet::MOST_PROPS));
       }
       self.count += count;
       self.props += props;
-      for ((_, block, selector), at) in written.into_iter().zip(sharing) {
-         self.rules.push(Rule::new(selector, block, blocks[at].clone()));
+      for ((_, block, selector), at) in written.iter().zip(sharing) {
+         self.rules.push(Rule::new(selector.clone(), *block, blocks[at].clone()));
       }
       Ok(())
    }
 
-   fn declaration(&mut self, name: &str, value: &str) -> Result<Vec<Prop>, String> {
+   /// The properties of a declaration, and whether it is `!important`.
+   fn declaration(&mut self, name: &str, value: &str) -> Result<(bool, Vec<Prop>), String> {
       if name.starts_with("--") {
          return Err("a variable goes in :root".to_owned());
       }
-      declaration(&name.to_ascii_lowercase(), &self.vars.expand(value)?)
+      let value = self.vars.expand(value)?;
+      let bare = strip_important(&value);
+      let props = declaration(&name.to_ascii_lowercase(), bare)?;
+      Ok((bare != value.trim(), props))
    }
 }
 
@@ -433,7 +467,11 @@ mod tests {
       ThemeSpec,
       color::Color,
       elements::{
-         props::Len,
+         props::{
+            Axis,
+            Len,
+            Sizes,
+         },
          selector::Level,
       },
    };
@@ -490,6 +528,20 @@ mod tests {
       let scoped = read("* { gap: 1px; }\nbody { --x: 1px; #a { gap: 1px; } }");
       assert_eq!(scoped.problems.len(), 1, "{:?}", scoped.problems);
       ends(&scoped.dark, &["#a"]);
+   }
+
+   #[test]
+   fn what_is_important_applies_after_every_other_rule() {
+      let found = read(
+         "#a { gap: 1px !important; gap: 2px; width: 1px; }\n#b { color: #fff ! IMPORTANT; }\n#a { \
+          gap: 3px; }",
+      );
+      assert!(found.problems.is_empty(), "{:?}", found.problems);
+      ends(&found.dark, &["#a", "#b", "#a", "#a", "#b", "#b::text"]);
+      let props = |at: usize| found.dark.rules[at].props.to_vec();
+      assert_eq!(props(0), [Prop::Gap(Len::Px(2.0)), Prop::Size(Sizes::Size, Axis::Width, Len::Px(1.0))]);
+      assert_eq!(props(1), Vec::<Prop>::new());
+      assert_eq!(props(3), [Prop::Gap(Len::Px(1.0))]);
    }
 
    #[test]

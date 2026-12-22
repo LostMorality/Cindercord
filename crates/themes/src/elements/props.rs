@@ -5,8 +5,10 @@ use crate::{
       Color,
       parse_css_color,
    },
-   css::strip_important,
-   elements::selector::Target,
+   elements::{
+      calc,
+      selector::Target,
+   },
    read::{
       list,
       words,
@@ -173,9 +175,16 @@ pub enum Len {
 impl Len {
    const FARTHEST: f32 = 10_000.0;
 
+   pub(super) const fn near(value: f32) -> f32 {
+      value.clamp(-Self::FARTHEST, Self::FARTHEST)
+   }
+
    fn parse(text: &str) -> Result<Self, String> {
       let number = |text: &str| text.parse::<f32>().ok().filter(|value| value.is_finite());
-      let far = |value: f32| value.clamp(-Self::FARTHEST, Self::FARTHEST);
+      let far = Self::near;
+      if let Some(worked_out) = calc::read(text) {
+         return worked_out;
+      }
       let len = if text == "auto" {
          Self::Auto
       } else if let Some(percent) = text.strip_suffix('%').and_then(number) {
@@ -194,11 +203,8 @@ impl Len {
 }
 
 /// The properties one declaration stands for, or why it stands for none.
-/// `var()` has been put in already.
+/// `var()` has been put in already, and `!important` taken off.
 pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
-   if strip_important(text) != text.trim() {
-      return Err("there is no !important: a later rule wins".to_owned());
-   }
    let parts = words(text);
    let one = || match parts[..] {
       [one] => Ok(one),
@@ -218,6 +224,9 @@ pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
    if let Some((edges, set)) = edge(name) {
       return sides(edges, set, &parts, &len);
    }
+   if let Some(props) = border(name, &parts, &color) {
+      return props;
+   }
    if let Some(flex) = Flex::read(name, &parts) {
       return flex.map(|prop| vec![prop]);
    }
@@ -225,22 +234,11 @@ pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
       return props;
    }
    let prop = match name {
+      "background" if one()? == "none" => Prop::Background(Color::TRANSPARENT),
       "background" | "background-color" => Prop::Background(color(one()?)?),
       "background-tint" => Prop::BackgroundTint(color(one()?)?),
       "color" => Prop::TextColor(color(one()?)?),
       "border-color" => Prop::BorderColor(color(one()?)?),
-      "border" => {
-         let said = parts.iter().filter(|&&part| part != "solid").collect::<Vec<_>>();
-         let [width, color_text] = said[..] else {
-            return Err("border is `<width> solid <color>`".to_owned());
-         };
-         let width = plain(len(width)?, name)?;
-         let mut props = (0..4)
-            .map(|side| Prop::Edge(Edges::BorderWidth, side, width))
-            .collect::<Vec<_>>();
-         props.push(Prop::BorderColor(color(color_text)?));
-         return Ok(props);
-      },
       "opacity" => Prop::Opacity(number("", 0.0, 1.0)?),
       "gap" if one()? == "auto" => return Err("gap cannot be auto".to_owned()),
       "gap" => Prop::Gap(len(one()?)?),
@@ -284,6 +282,43 @@ pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
       _ => return Err(format!("unknown property {name:?}")),
    };
    Ok(vec![prop])
+}
+
+/// `border`, `border-left`, `border-inline` and the like, in any order as CSS
+/// has them, and `border-style`. A border has one color for all its sides.
+fn border(
+   name: &str,
+   parts: &[&str],
+   color: &impl Fn(&str) -> Result<Color, String>,
+) -> Option<Result<Vec<Prop>, String>> {
+   let style = name.strip_suffix("-style");
+   let (_, set) = edge(&format!("{}-width", style.unwrap_or(name)))
+      .filter(|&(edges, _)| edges == Edges::BorderWidth)?;
+   let wide = |width| set.iter().map(move |&side| Prop::Edge(Edges::BorderWidth, side, width));
+   let gone = matches!(parts, ["none" | "hidden"]);
+   if gone || (style.is_none() && matches!(parts, ["0" | "0px"])) {
+      return Some(Ok(wide(Len::Px(0.0)).collect()));
+   }
+   if style.is_some() {
+      return Some(match parts {
+         ["solid"] => Ok(Vec::new()),
+         _ => Err(format!("{name} is solid or none")),
+      });
+   }
+   let said = parts.iter().filter(|&&part| part != "solid").copied().collect::<Vec<_>>();
+   let [first, second] = said[..] else {
+      return Some(Err(format!("{name} is `<width> solid <color>` or none")));
+   };
+   let (width, color_text) = match Len::parse(first) {
+      Ok(width) => (Ok(width), second),
+      Err(why) => (Len::parse(second).map_err(|_| why), first),
+   };
+   let read = || {
+      let mut props = wide(plain(width?, name)?).collect::<Vec<_>>();
+      props.push(Prop::BorderColor(color(color_text)?));
+      Ok(props)
+   };
+   Some(read())
 }
 
 /// `gap` and `overflow` given an axis each, and their one-axis forms: `gap`'s
@@ -529,6 +564,24 @@ mod tests {
    }
 
    #[test]
+   fn a_border_is_read_in_any_order_on_any_side_and_can_be_none() {
+      let width = |side, px| Prop::Edge(Edges::BorderWidth, side, Len::Px(px));
+      let red = Prop::BorderColor(Color::rgb(0xFF, 0, 0));
+      for (name, text, want) in [
+         ("border-left", "3px solid #f00", vec![width(3, 3.0), red.clone()]),
+         ("border-inline", "#f00 solid 1px", vec![width(3, 1.0), width(1, 1.0), red]),
+         ("border", "none", (0..4).map(|side| width(side, 0.0)).collect()),
+         ("border-top", "0", vec![width(0, 0.0)]),
+         ("border-style", "solid", Vec::new()),
+         ("border-bottom-style", "none", vec![width(2, 0.0)]),
+         ("background", "none", vec![Prop::Background(Color::TRANSPARENT)]),
+         ("width", "calc(100% / 4)", vec![Prop::Size(Sizes::Size, Axis::Width, Len::Fraction(0.25))]),
+      ] {
+         assert_eq!(declaration(name, text), Ok(want), "{name}: {text}");
+      }
+   }
+
+   #[test]
    fn what_a_declaration_cannot_say_is_refused_with_why() {
       for (name, text, why) in [
          ("font-family", "monospace", "in quotes"),
@@ -541,6 +594,9 @@ mod tests {
          ("flex-wrap", "balance", "flex-wrap is one of"),
          ("overflow", "scroll", "visible, clip or hidden"),
          ("border", "1px dashed #333", "solid"),
+         ("border-style", "dashed", "solid or none"),
+         ("border-left", "50% solid #333", "length in px"),
+         ("width", "calc(100% - 4px)", "one unit"),
          ("opacity", "1px", "0 to 1"),
          ("font-weight", "500px", "1 to 1000"),
          ("content", "attr(title)", "quoted line"),
