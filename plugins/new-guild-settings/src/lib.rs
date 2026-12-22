@@ -506,7 +506,7 @@ struct NewGuildSettings;
    settings: Options,
    grants: [gateway, discord_write],
    description: "Automatically applies mute and notification settings when joining new servers, or to any server from its right-click menu",
-   version: "0.2.0",
+   version: "0.2.1",
    author: "RedBoardDev",
 )]
 impl Plugin for NewGuildSettings {

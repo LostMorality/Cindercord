@@ -320,7 +320,7 @@ struct BetterPlusReacts;
 #[sunbird_sdk::plugin(
    grants: [messages, discord_write, gateway],
    description: "The number of plusses before an emoji picks the message to react to: ++:emoji: reacts to the second newest",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cindercord",
    tags: Hook,
 )]

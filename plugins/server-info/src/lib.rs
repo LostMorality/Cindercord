@@ -810,7 +810,7 @@ struct ServerInfo;
    platform: "desktop",
    grants: [gateway, discord_read],
    description: "Adds Server Info to the server menu: details, friends, mutual members, blocked and ignored users in the server",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cindercord",
    settings: Options,
 )]

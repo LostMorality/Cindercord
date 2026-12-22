@@ -657,7 +657,7 @@ struct CleanChannelName;
    settings: Options,
    grants: [rewrite, discord_write, surfaces],
    description: "Removes emoji and decoration from channel names",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cindercord",
 )]
 impl Plugin for CleanChannelName {

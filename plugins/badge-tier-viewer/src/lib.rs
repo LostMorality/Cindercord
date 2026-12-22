@@ -299,7 +299,7 @@ struct BadgeTierViewer;
    platform: "desktop",
    settings: Options,
    description: "Adds Badge tiers to the menu on people, showing every tier of their badges, which are unlocked and what the locked ones take",
-   version: "0.1.0",
+   version: "0.1.1",
    author: "Cindercord",
 )]
 impl Plugin for BadgeTierViewer {

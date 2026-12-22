@@ -365,7 +365,7 @@ struct YandexTranslate;
    settings: Options,
    grants: [gateway, http],
    description: "Translates messages with Yandex Translate, free and without an API key",
-   version: "0.1.0",
+   version: "0.1.1",
    author: "Cindercord",
 )]
 impl Plugin for YandexTranslate {

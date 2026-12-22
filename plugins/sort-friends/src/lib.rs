@@ -36,7 +36,7 @@ struct SortFriends;
    settings: Options,
    grants: [],
    description: "Sorts friend requests by date of receipt (Desktop)",
-   version: "0.1.0",
+   version: "0.1.1",
    author: "Cindercord",
 )]
 impl Plugin for SortFriends {

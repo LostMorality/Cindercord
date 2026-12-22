@@ -273,7 +273,7 @@ struct BetterMutualServers;
    grants: [gateway, surfaces],
    platform: "desktop",
    description: "Shows when someone joined and their top roles under each server in a profile's mutual servers",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cindercord",
 )]
 impl Plugin for BetterMutualServers {

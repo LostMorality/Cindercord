@@ -1346,7 +1346,7 @@ struct PermissionsViewer;
    tags: Hook,
    settings: Options,
    description: "Shows someone's roles and permissions on a server and in a channel",
-   version: "1.3.0",
+   version: "1.3.1",
    author: "yuax",
 )]
 impl Plugin for PermissionsViewer {

@@ -148,7 +148,7 @@ struct SearchFix;
 #[sunbird_sdk::plugin(
    grants: [discord_write],
    description: "Fixes the \"We dropped the magnifying glass!\" error on search pages past Discord's 5000 result offset by reading them from the other end",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cindercord",
 )]
 impl Plugin for SearchFix {

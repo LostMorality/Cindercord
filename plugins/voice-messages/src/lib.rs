@@ -852,7 +852,7 @@ struct VoiceMessages;
 #[sunbird_sdk::plugin(
    grants: [discord_write, http, surfaces],
    description: "Sends an Ogg Opus audio file as a voice message with /voicemessage, and records, previews and sends voice clips from a channel's menu or /voicemessage without a file",
-   version: "0.3.0",
+   version: "0.3.1",
    author: "Cindercord",
 )]
 impl Plugin for VoiceMessages {

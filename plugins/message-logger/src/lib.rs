@@ -1120,7 +1120,7 @@ struct MessageLogger;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write, http, files],
    description: "Keeps deleted messages and edit history",
-   version: "0.4.5",
+   version: "0.4.6",
    author: "amaanq",
    tags: Hook,
    settings: Options,

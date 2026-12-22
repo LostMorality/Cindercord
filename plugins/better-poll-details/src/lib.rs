@@ -268,7 +268,7 @@ struct BetterPollDetails;
 #[sunbird_sdk::plugin(
    grants: [gateway, discord_read],
    description: "Shows poll vote counts and percentages before you vote or the poll ends",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cindercord",
    tags: Hook,
 )]

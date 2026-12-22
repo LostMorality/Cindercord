@@ -1590,7 +1590,7 @@ struct CustomRpc;
    settings: Options,
    grants: [discord_write, gateway_send, surfaces, http, files],
    description: "Add a fully customisable Rich Presence (Game status) to your Discord profile",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cindercord",
 )]
 impl Plugin for CustomRpc {

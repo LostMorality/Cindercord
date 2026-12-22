@@ -22,7 +22,7 @@ struct MutedServersActivityBadge;
    platform: "desktop",
    grants: [],
    description: "Keeps the servers activity badge visible even when server is muted (Desktop)",
-   version: "0.1.0",
+   version: "0.1.1",
    author: "Cindercord",
 )]
 impl Plugin for MutedServersActivityBadge {

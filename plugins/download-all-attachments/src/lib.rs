@@ -152,7 +152,7 @@ struct DownloadAllAttachments;
    settings: Options,
    grants: [http, files],
    description: "Adds Download all to the message menu and hover bar, which saves every attachment of a message to your Downloads folder",
-   version: "0.1.0",
+   version: "0.1.1",
    author: "Cindercord",
 )]
 impl Plugin for DownloadAllAttachments {

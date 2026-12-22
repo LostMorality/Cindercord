@@ -29,6 +29,9 @@ const MOD_ICON_URL: &str = "/badge-icons/phx_u_";
 /// How often the hooks move behind the other plugins' badge hooks.
 const REORDER_MS: u32 = 60_000;
 const FIRST_REORDER_MS: u32 = 500;
+/// How long the hooks from before a move stay. A response runs only the hooks that were there when
+/// its request went out, so dropping them at once would let one on its way through unfiltered.
+const OVERLAP_MS: u32 = 10_000;
 
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
 enum Hook {
@@ -72,20 +75,19 @@ thread_local! {
    static HOOKS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Registers the hooks anew. Response hooks run in the order they were made, so making them again
-/// puts them after any badge-adding hook another plugin made since.
-fn hook() {
-   HOOKS.with_borrow_mut(|hooks| {
-      hooks.clear();
-      hooks.push(intercept_responses(Hook::Profile.into(), &Route {
+/// Registers the hooks anew and returns the ones they replace. Response hooks run in the order they
+/// were made, so making them again puts them after any badge-adding hook another plugin made since.
+fn hook() -> Vec<Interceptor> {
+   HOOKS.replace(vec![
+      intercept_responses(Hook::Profile.into(), &Route {
          method:   Some(Method::Get),
          endpoint: Api::Profile.into(),
-      }));
-      hooks.push(intercept_responses(Hook::Badges.into(), &Route {
+      }),
+      intercept_responses(Hook::Badges.into(), &Route {
          method:   Some(Method::Get),
          endpoint: Api::Badges.into(),
-      }));
-   });
+      }),
+   ])
 }
 
 /// The user id in `/users/{id}/...`, with `@me` as the signed-in user.
@@ -171,12 +173,12 @@ struct HideClientBadges;
    settings: Options,
    grants: [discord_write],
    description: "Hides client mod badges, and optionally Nitro and boost badges, so profiles show only Discord's own",
-   version: "0.1.0",
+   version: "0.1.1",
    author: "Cindercord",
 )]
 impl Plugin for HideClientBadges {
    async fn init() -> Result<(), String> {
-      hook();
+      drop(hook());
       defer(Hook::Profile.into(), 0);
       Ok(())
    }
@@ -186,7 +188,9 @@ impl Plugin for HideClientBadges {
       let mut wait = FIRST_REORDER_MS;
       loop {
          sleep(wait).await;
-         hook();
+         let replaced = hook();
+         sleep(OVERLAP_MS.min(wait)).await;
+         drop(replaced);
          wait = (wait * 2).min(REORDER_MS);
       }
    }

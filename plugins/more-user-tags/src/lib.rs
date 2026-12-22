@@ -846,7 +846,7 @@ struct MoreUserTags;
    tags: Hook,
    grants: [gateway, surfaces],
    description: "Adds tags for webhooks and moderator roles (owner, admin, etc.) next to names in chat and the member list",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cindercord",
 )]
 impl Plugin for MoreUserTags {

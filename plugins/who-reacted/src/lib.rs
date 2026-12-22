@@ -292,7 +292,7 @@ struct WhoReacted;
    settings: Options,
    grants: [gateway, discord_read],
    description: "Lists who added each reaction under a message, from its message menu",
-   version: "0.1.0",
+   version: "0.1.1",
    author: "Cindercord",
 )]
 impl Plugin for WhoReacted {

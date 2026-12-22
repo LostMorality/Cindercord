@@ -680,7 +680,7 @@ struct GifProviderSwitcher;
    settings: Options,
    grants: [discord_write, http],
    description: "Searches GIFs on Tenor, Giphy, or Klipy",
-   version: "0.4.0",
+   version: "0.4.1",
    author: "MLB-11, Lunascape, V",
    tags: Hook,
 )]

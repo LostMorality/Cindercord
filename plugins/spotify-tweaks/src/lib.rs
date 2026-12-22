@@ -34,7 +34,7 @@ struct SpotifyTweaks;
    settings: Options,
    grants: [],
    description: "Keeps Spotify playing while you talk in voice, keeps its activity while you are idle and lets free accounts use Listen Along",
-   version: "0.3.0",
+   version: "0.3.1-cc.1",
    author: "spikers",
 )]
 impl Plugin for SpotifyTweaks {}

@@ -670,7 +670,7 @@ struct SilentTyping;
    settings: Options,
    grants: [discord_write, gateway, rewrite, messages, plugins, surfaces],
    description: "Hide that you are typing, everywhere or in the places you pick",
-   version: "2.0.0",
+   version: "2.0.1",
    author: "mantikafasi, TANK-49",
 )]
 impl Plugin for SilentTyping {

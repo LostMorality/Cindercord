@@ -798,7 +798,7 @@ struct ProfileImages;
    grants: [discord_read, surfaces],
    platform: "desktop",
    description: "View someone's avatar, banner and decoration, or a server's icon and banner, full size from the menu on them",
-   version: "1.4.0",
+   version: "1.4.1",
    author: "Cindercord",
 )]
 impl Plugin for ProfileImages {

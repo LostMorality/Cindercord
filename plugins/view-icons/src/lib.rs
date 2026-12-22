@@ -488,7 +488,7 @@ struct ViewIcons;
    platform: "desktop",
    grants: [discord_read, surfaces],
    description: "Makes avatars and banners in user profiles clickable, adds View Icon/Banner/Avatar Decoration entries in the user, server and group channel context menu (Desktop)",
-   version: "1.3.0",
+   version: "1.3.1",
    author: "acasamit",
 )]
 impl Plugin for ViewIcons {

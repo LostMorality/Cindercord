@@ -1545,7 +1545,7 @@ struct BulkExpressionCloner;
    settings: Options,
    grants: [discord_write, http, surfaces],
    description: "Clone emojis in bulk from any server or message into servers you manage, making new servers when slots run out",
-   version: "0.2.0",
+   version: "0.2.1",
    author: "Cindercord",
    platform: "desktop",
 )]

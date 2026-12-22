@@ -158,7 +158,7 @@ struct LastActive;
    platform: "desktop",
    grants: [discord_read],
    description: "Jump to the last message from yourself or another user in a channel",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cindercord",
    tags: Hook,
 )]

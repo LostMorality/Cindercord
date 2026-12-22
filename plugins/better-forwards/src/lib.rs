@@ -238,7 +238,7 @@ struct BetterForwards;
    settings: Options,
    grants: [discord_write],
    description: "Resends forwards Discord refuses as quoted text, and can keep you in the channel after forwarding",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cindercord",
    tags: Hook,
 )]

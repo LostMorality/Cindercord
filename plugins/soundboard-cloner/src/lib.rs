@@ -1975,7 +1975,7 @@ struct SoundboardCloner;
    settings: Options,
    grants: [discord_write, http, files, surfaces],
    description: "Copy soundboard sounds from any server you're in, or Discord's defaults, into servers you manage, making new servers when slots run out. Right-click a server and pick Clone Sounds. Sounds can also be saved to your PC.",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "Cindercord",
    platform: "desktop",
 )]
