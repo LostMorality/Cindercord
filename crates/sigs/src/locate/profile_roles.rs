@@ -54,10 +54,13 @@ pub fn role_list(ix: &Index<'_>) -> Found<RoleList> {
    })
 }
 
-/// `(&group id, count, ..) -> node`, the heading over a group of the member
-/// list. Several functions load the group's accessible label, mostly message
-/// tables, but the list's rows call only one of them.
-pub fn group_header(ix: &Index<'_>) -> Found<usize> {
+/// The calls of `(&group id, count, ..) -> node`, the heading over a group of
+/// the member list.
+///
+/// Several functions load the group's accessible label, mostly message tables,
+/// but the list's rows call only one of them. Role colors watch its entry,
+/// which takes one hook, so a press hooks the calls.
+pub fn group_header(ix: &Index<'_>) -> Found<Vec<usize>> {
    let rows = ix
       .literal(b"member-group-host-")
       .one("member list rows")?
@@ -65,7 +68,7 @@ pub fn group_header(ix: &Index<'_>) -> Found<usize> {
    ix.literal(b"CHANNEL_MEMBERS_A11Y_LABEL")
       .filter(|func| rows.contains(&func.start))
       .one("member group heading")
-      .map(|func| func.start)
+      .map(|func| ix.call_sites(func.start))
 }
 
 /// The patches that draw every role and leave out the toggle under them.

@@ -785,6 +785,16 @@ pub struct WasmTab {
    pub priority: i32,
 }
 
+/// Who opened a wasm profile tab.
+#[derive(Clone, Copy, Debug)]
+pub enum TabOpener {
+   /// A click made by this account, `None` while signed out. It does nothing
+   /// once another account is in front.
+   Click(Option<u64>),
+   /// The page being drawn, which waits for the plugin whoever is in front.
+   Page,
+}
+
 /// How a floating panel opens, beside the [`PageSpec`] it draws.
 #[expect(
    clippy::struct_excessive_bools,

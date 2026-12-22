@@ -1489,7 +1489,7 @@ pub const LOCATORS: &[Locator] = &[
          if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
             return Ok("pressed on Windows x86-64 only".to_owned());
          }
-         profile_roles::group_header(ix).map(|found| format!("{found:#x}"))
+         profile_roles::group_header(ix).map(|found| format!("{found:x?}"))
       },
    },
    #[cfg(x86_desktop)]

@@ -99,23 +99,31 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn install_heading(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = crate::located::get("profile_roles::group_header", || {
+   let found = crate::located::get("profile_roles::group_header_calls", || {
       phoenix_sigs::locate::profile_roles::group_header(ix)
    });
-   match found {
+   let sites = match found {
+      Ok(sites) => sites,
+      Err(err) => {
+         log::warn!("member group heading: {err}");
+         return;
+      },
+   };
+   for site in sites {
       // SAFETY: before Discord's threads, and the detour passes on every
-      // argument its three callers give it.
-      Ok(target) => unsafe {
-         if let Some(original) = crate::hook::<HeadingFn>(
+      // argument the call gives it.
+      let original = unsafe {
+         crate::hook_call::<HeadingFn>(
             image,
-            target,
+            site,
             heading as *const () as usize,
             "member group heading",
-         ) {
-            let _ = HEADING.set(original);
-         }
-      },
-      Err(err) => log::warn!("member group heading: {err}"),
+         )
+      };
+      // Every site calls the one builder.
+      if let Some(original) = original {
+         let _ = HEADING.set(original);
+      }
    }
 }
 

@@ -167,6 +167,7 @@ pub use platform::{
    SurfaceError,
    SurfaceListener,
    SurfaceOwner,
+   TabOpener,
    TapModifiers,
    TextStyle,
    ThemeInfo,
@@ -882,10 +883,10 @@ pub fn wasm_page_event(page: u64, event: PageEvent) {
    wasm::pages::event(page, event);
 }
 
-/// Tells the plugin behind wasm profile tab `tab` it opened on `user`. Naming
-/// the `account` that opened it drops this once another one is in front.
-pub fn wasm_tab_opened(tab: u64, user: u64, account: Option<u64>) {
-   wasm::tabs::opened(tab, user, account);
+/// Tells the plugin behind wasm profile tab `tab` that `opener` opened it on
+/// `user`.
+pub fn wasm_tab_opened(tab: u64, user: u64, opener: TabOpener) {
+   wasm::tabs::opened(tab, user, opener);
 }
 
 /// Sends a press to the wasm button or shortcut the platform holds as `id`.

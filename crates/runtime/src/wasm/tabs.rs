@@ -13,6 +13,7 @@ use std::sync::{
 use wasmtime::component::Resource;
 
 use crate::{
+   TabOpener,
    WasmTab,
    wasm::{
       Guest,
@@ -105,9 +106,9 @@ impl ui::HostProfileTab for Guest {
    }
 }
 
-/// Sends `opened(user)` to the plugin behind tab `tab`. With an `account`, it
-/// is dropped when another one has taken over by the time it gets there.
-pub fn opened(tab: u64, user: u64, account: Option<u64>) {
+/// Sends `opened(user)` to the plugin behind tab `tab`. A click is dropped
+/// when another account has taken over by the time it gets there.
+pub fn opened(tab: u64, user: u64, opener: TabOpener) {
    let Some((session, tag)) = lock(&TABS)
       .iter()
       .find(|registration| registration.tab.id == tab)
@@ -118,7 +119,9 @@ pub fn opened(tab: u64, user: u64, account: Option<u64>) {
    let place = place_here();
    session.run(Box::new(move |accessor, exports| {
       Box::pin(async move {
-         if account.is_some() && super::actions::switched_from(account) {
+         if let TabOpener::Click(account) = opener
+            && super::actions::switched_from(account)
+         {
             return Ok(());
          }
          match exports.ui.as_ref() {
