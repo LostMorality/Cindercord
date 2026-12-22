@@ -98,6 +98,14 @@ impl Surface {
       })
    }
 
+   /// The same surface in a rule for dark mode.
+   pub(super) const fn in_dark(self) -> Self {
+      Self {
+         scope: Scope::Dark,
+         ..self
+      }
+   }
+
    /// Whether `prop` is part of the look a web rule brings. Its layout is
    /// made for the web's boxes, and would break the ones here. An inner box
    /// that is see-through shows the outer one, which is the same element here.

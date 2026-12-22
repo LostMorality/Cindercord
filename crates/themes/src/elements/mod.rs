@@ -23,6 +23,7 @@ use crate::{
    ThemeSpec,
    css::{
       MAX_MEDIA_DEPTH,
+      Scope,
       ThemeMode,
       Vars,
       classify_media,
@@ -169,6 +170,7 @@ impl Elements {
             lines: Lines::default(),
             rules: Vec::new(),
             important: Vec::new(),
+            darkened: Vec::new(),
             count: 0,
             props: 0,
             faces: Vec::new(),
@@ -226,6 +228,8 @@ struct Reader<'a> {
    rules:    Vec<Rule>,
    /// The rules of what is `!important`, which apply after all the others.
    important: Vec<Rule>,
+   /// The web surfaces, and their `:hover`, a rule for dark mode has styled.
+   darkened: Vec<(Surface, &'static str)>,
    /// The rules with those a color will derive.
    count:    usize,
    props:    usize,
@@ -386,9 +390,8 @@ impl Reader<'_> {
       let mut others = Vec::new();
       for (text, surface, hover) in found {
          match surface {
-            Some(surface) if !surface.scope.includes(self.mode) => {},
             Some(surface) => {
-               if !named.contains(&(surface, hover)) {
+               if self.applies(surface, hover) && !named.contains(&(surface, hover)) {
                   named.push((surface, hover));
                }
             },
@@ -408,6 +411,27 @@ impl Reader<'_> {
          return Ok(());
       }
       self.rule(&others.join(", "), body, base, None)
+   }
+
+   /// Whether a rule for `surface` applies in this mode. As with variables, a
+   /// darker or midnight variant only fills in where no other rule for dark
+   /// mode was: the client has a single dark mode.
+   fn applies(&mut self, surface: Surface, hover: &'static str) -> bool {
+      if surface.scope.includes(self.mode) {
+         if surface.scope == Scope::Dark && !self.darkened.contains(&(surface, hover)) {
+            self.darkened.push((surface, hover));
+         }
+         return true;
+      }
+      if surface.scope != Scope::DarkVariant || self.mode != ThemeMode::Dark {
+         return false;
+      }
+      let known = (surface.in_dark(), hover);
+      if self.darkened.contains(&known) {
+         return false;
+      }
+      self.darkened.push(known);
+      true
    }
 
    /// One rule per selector of the list, sharing the block's properties. A
@@ -540,6 +564,8 @@ impl Reader<'_> {
 
 #[cfg(test)]
 mod tests {
+   use std::slice;
+
    use super::*;
    use crate::{
       ThemeSpec,
@@ -609,6 +635,25 @@ mod tests {
       assert_eq!(found.dark.rules[1].props[0], Prop::Background(Color::TRANSPARENT));
       let found = read(".channelTextArea_a { border-radius: 4px; }");
       ends(&found.dark, &[message_box]);
+   }
+
+   #[test]
+   fn a_darker_variant_fills_in_for_a_web_class_in_dark_mode() {
+      let backgrounds = |css: &str| {
+         let found = read(css);
+         assert_eq!(found.light.rules.len(), 0, "{css}");
+         let props = found.dark.rules.iter().flat_map(|rule| rule.props.iter());
+         props.cloned().collect::<Vec<_>>()
+      };
+      let one = Prop::Background(Color::rgb(0x11, 0x11, 0x11));
+      let two = Prop::Background(Color::rgb(0x22, 0x22, 0x22));
+      let darker = ".theme-darker .sidebar_a { background: #111; }";
+      let midnight = ".theme-midnight .sidebar_a { background: #222; }";
+      let dark = ".theme-dark .sidebar_a { background: #222; }";
+      assert_eq!(backgrounds(darker), slice::from_ref(&one));
+      assert_eq!(backgrounds(&format!("{darker}{midnight}")), slice::from_ref(&one));
+      assert_eq!(backgrounds(&format!("{dark}{darker}")), slice::from_ref(&two));
+      assert_eq!(backgrounds(&format!("{darker}{dark}")), [one, two], "the last one applies");
    }
 
    #[test]

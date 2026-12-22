@@ -71,7 +71,7 @@ A theme for Discord's web client names its elements by a word and a hash that ch
 | `nowPlayingColumn_` | `#friends-active-now` |
 | `peopleColumn_` | `#friends-tab-panel` |
 
-Such a rule brings its background color, borders and corners. The rest of it is the layout of the web's boxes and is left out without a word. In front may stand other classes of the table and what holds the whole window (`.visual-refresh .sidebar_5e434`); `.theme-dark` or `.theme-light` there decides the mode. At the end may stand `:hover`, on an element whose selector ends in its ID. A selector with any other class, or with `::before`, is left out. In a list with a class of the table only it is, in any other the whole list is.
+Such a rule brings its background color, borders and corners. The rest of it is the layout of the web's boxes and is left out without a word. In front may stand other classes of the table and what holds the whole window (`.visual-refresh .sidebar_5e434`); `.theme-dark` or `.theme-light` there decides the mode, and `.theme-darker` or `.theme-midnight` fills in for a missing `.theme-dark`. At the end may stand `:hover`, on an element whose selector ends in its ID. A selector with any other class, or with `::before`, is left out. In a list with a class of the table only it is, in any other the whole list is.
 
 ## Properties
 
