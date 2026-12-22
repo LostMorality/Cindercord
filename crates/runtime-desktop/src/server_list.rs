@@ -314,7 +314,7 @@ extern "C" fn item(
 /// before them in the server row.
 fn decorate(sret: *mut RawAnyElement) {
    let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
-   if buttons.is_empty() {
+   if buttons.is_empty() && !crate::server_button::any() {
       return;
    }
    let row = crate::rail_row::drawing();
@@ -339,14 +339,13 @@ fn decorate(sret: *mut RawAnyElement) {
       return;
    }
    let mut first = true;
-   for button in buttons.iter() {
-      if let Some(mut pill) = pill(button) {
-         if row && first {
-            style_div(&mut pill, crate::rail_row::next_to_home);
-         }
-         first = false;
-         column = push_div(column, pill);
+   let like_servers = crate::server_button::draw(row);
+   for mut pill in like_servers.into_iter().chain(buttons.iter().filter_map(pill)) {
+      if row && first {
+         style_div(&mut pill, crate::rail_row::next_to_home);
       }
+      first = false;
+      column = push_div(column, pill);
    }
    drop(buttons);
    write_any(column, sret);

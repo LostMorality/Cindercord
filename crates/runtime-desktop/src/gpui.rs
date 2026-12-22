@@ -681,9 +681,12 @@ impl ThemeFilter {
 }
 
 #[derive(Clone)]
-#[expect(
-   clippy::struct_excessive_bools,
-   reason = "each bool is one independent dropdown's open state"
+#[cfg_attr(
+   x86_desktop,
+   expect(
+      clippy::struct_excessive_bools,
+      reason = "each bool is one independent dropdown's open state"
+   )
 )]
 struct UiState {
    tab:                 Tab,

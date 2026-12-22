@@ -1,0 +1,43 @@
+name: macOS
+
+on:
+  pull_request:
+  push:
+    branches: ["review/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS
+    runs-on: macos-latest
+    env:
+      TOOLCHAIN: stable-aarch64-apple-darwin
+      PACKAGES: >-
+        -p phoenix-hook -p phoenix-sigs -p phoenix-runtime
+        -p phoenix-runtime-desktop -p phoenix-ui-desktop -p phoenix-loader
+        -p phoenix-inject -p phoenix-wire -p phoenix-themes
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Clippy
+        run: |
+          # shellcheck disable=SC2086
+          cargo "+$TOOLCHAIN" clippy --locked --all-targets $PACKAGES -- -D warnings
+      - name: Tests
+        run: |
+          # shellcheck disable=SC2086
+          cargo "+$TOOLCHAIN" test --locked --no-fail-fast $PACKAGES
+      - name: Build
+        run: cargo "+$TOOLCHAIN" build --locked --release -p phoenix-loader -p phoenix-inject

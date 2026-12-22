@@ -11,13 +11,16 @@
 //! | `insert` | `{text}` | `null` |
 //! | `set-overlay` | `{text: string \| null, tone?: "normal" \| "warning" \| "danger"}` | `null` |
 //! | `set-popup` | `{items: [string] \| null, selected?, title?}` | `null` |
+//! | `set-strip` | `{chips: [{text, kind?, hint?}] \| null, place?, anchor?}` | `null` |
+//! | `set-pager` | `{page, pages} \| {pages: null}` | `null` |
 //! | `set-hold-shortcut` | `{id, keys: "ctrl+shift+k" \| null}` | `null` |
 //!
 //! Events: `draft-changed`, `key` (filter, `{handled: true}` swallows the
 //! key), `paste` (filter, `{text}` or `{cancel: true}`), `autocomplete`
 //! (filter, `{items: [{id}]}` reorders), `button-context`, `hold` and
 //! `popup` (`{action: "pick", index, item}` or `{action: "dismiss"}`, to
-//! the popup's plugin).
+//! the popup's plugin; a pager sends `{action: "page", page}` and
+//! `{action: "page-close"}`).
 //!
 //! Offsets are UTF-16, the selection and the draft are the active window's
 //! message box. Filters run on GPUI's thread and block it, so they fire
@@ -42,11 +45,12 @@ use serde_json::{
    json,
 };
 
+#[cfg(x86_desktop)]
+use super::popup::Nav;
 use super::popup::{
    self,
    Chip,
    ChipKind,
-   Nav,
    Place,
    Tone,
 };
@@ -58,6 +62,8 @@ use crate::surfaces::{
 const AREA: Surface = Surface::Composer;
 /// The longest text an edit, popup row or line takes.
 const MAX_TEXT: usize = 64 * 1024;
+/// The most pages a pager counts.
+const MAX_PAGES: usize = 99_999;
 /// The most characters of a strip's `anchor` laid out.
 const MAX_ANCHOR: usize = 512;
 /// The most hold shortcuts one plugin sets.
@@ -69,6 +75,7 @@ const MAX_HOLDS: usize = 32;
    clippy::struct_field_names,
    reason = "mirrors the DOM KeyboardEvent: its `key` and one flag per modifier"
 )]
+#[cfg_attr(not(x86_desktop), allow(dead_code, reason = "only the x86 key hook uses it"))]
 pub struct Key<'a> {
    pub key:    &'a str,
    pub ctrl:   bool,
@@ -132,6 +139,21 @@ fn send(kind: &'static str, plugin: Option<String>, payload: String) {
    });
 }
 
+fn offset(value: Option<&Value>) -> Result<usize, SurfaceError> {
+   value
+      .and_then(Value::as_u64)
+      .and_then(|value| usize::try_from(value).ok())
+      .ok_or(SurfaceError::Invalid)
+}
+
+/// [`offset`], or `default` for an argument left out.
+fn offset_or(value: Option<&Value>, default: usize) -> Result<usize, SurfaceError> {
+   match value {
+      None | Some(Value::Null) => Ok(default),
+      value => offset(value),
+   }
+}
+
 /// Runs `call`, answering JSON.
 pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
    let args: Value = if call.args.trim().is_empty() {
@@ -145,12 +167,6 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
          .and_then(Value::as_str)
          .filter(|text| text.len() <= MAX_TEXT)
          .map(str::to_owned)
-         .ok_or(SurfaceError::Invalid)
-   };
-   let offset = |value: Option<&Value>| -> Result<usize, SurfaceError> {
-      value
-         .and_then(Value::as_u64)
-         .and_then(|value| usize::try_from(value).ok())
          .ok_or(SurfaceError::Invalid)
    };
    match call.op {
@@ -209,10 +225,7 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
             },
             Some(_) => return Err(SurfaceError::Invalid),
          };
-         let selected = match args.get("selected") {
-            None | Some(Value::Null) => 0,
-            selected => offset(selected)?,
-         };
+         let selected = offset_or(args.get("selected"), 0)?;
          let title = args.get("title").and_then(Value::as_str);
          popup::set_popup(call.plugin, channel, title, &items, selected);
          Ok("null".to_owned())
@@ -221,6 +234,12 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
          let channel = drawn()?;
          let chips = parse_chips(args.get("chips"))?;
          popup::set_strip(call.plugin, channel, chips, parse_place(&args)?);
+         Ok("null".to_owned())
+      },
+      "set-pager" => {
+         let channel = drawn()?;
+         let (page, pages) = (offset_or(args.get("page"), 1)?, offset_or(args.get("pages"), 0)?);
+         popup::set_pager(call.plugin, channel, page, pages.min(MAX_PAGES));
          Ok("null".to_owned())
       },
       "set-hold-shortcut" => hold_shortcut(call.plugin, &args),
@@ -346,7 +365,7 @@ fn current() -> Option<super::draft::Draft> {
 }
 
 #[cfg(not(x86_desktop))]
-fn current() -> Option<String> {
+const fn current() -> Option<String> {
    None
 }
 
@@ -372,6 +391,10 @@ const fn keys_hooked() -> bool {
    false
 }
 
+#[cfg_attr(
+   not(x86_desktop),
+   allow(clippy::missing_const_for_fn, reason = "reads a hook on x86")
+)]
 fn draft_ready() -> Result<(), SurfaceError> {
    if draft_located() {
       Ok(())
@@ -422,6 +445,7 @@ mod input {
 use input::Change;
 
 /// Tells `draft-changed` listeners about a new draft, its JSON.
+#[cfg_attr(not(x86_desktop), allow(dead_code, reason = "only the x86 key hook uses it"))]
 pub(super) fn changed(payload: String) {
    if surfaces::any(AREA, "draft-changed") {
       send("draft-changed", None, payload);
@@ -435,6 +459,16 @@ pub(super) fn picked(plugin: &str, row: Option<(usize, &str)>) {
       Some((index, item)) => json!({ "action": "pick", "index": index, "item": item }),
       None => json!({ "action": "dismiss" }),
    };
+   send("popup", Some(plugin.to_owned()), payload.to_string());
+}
+
+/// Tells the pager's plugin which page was picked, or with `None` that it
+/// was closed.
+pub(super) fn paged(plugin: &str, page: Option<usize>) {
+   let payload = page.map_or_else(
+      || json!({ "action": "page-close" }),
+      |page| json!({ "action": "page", "page": page }),
+   );
    send("popup", Some(plugin.to_owned()), payload.to_string());
 }
 
@@ -557,6 +591,7 @@ fn set_hold(plugin: &str, id: &str, keys: Option<Hold>) -> Result<(), SurfaceErr
 }
 
 /// The holds `key` presses.
+#[cfg_attr(not(x86_desktop), allow(dead_code, reason = "only the x86 key hook uses it"))]
 fn holds_of(key: &Key<'_>) -> Vec<Hold> {
    HOLDS
       .lock()
@@ -602,6 +637,9 @@ pub unsafe fn key_down(window: *const std::ffi::c_void, key: &Key<'_>) -> bool {
          return false;
       };
       let bare = !key.ctrl && !key.shift && !key.alt && !key.meta;
+      if bare && popup::pager_key(channel, key.key) {
+         return true;
+      }
       if bare && popup::open_on(channel) {
          match popup::navigate(channel, key.key) {
             Nav::Pass => {},
@@ -641,6 +679,7 @@ pub unsafe fn key_down(window: *const std::ffi::c_void, key: &Key<'_>) -> bool {
    .unwrap_or(false)
 }
 
+#[cfg_attr(not(x86_desktop), allow(dead_code, reason = "only the x86 key hook uses it"))]
 fn is_paste(key: &Key<'_>) -> bool {
    let ctrl_v = key.ctrl && !key.shift && !key.alt && !key.meta && key.key.eq_ignore_ascii_case("v");
    let shift_insert = key.shift && !key.ctrl && !key.alt && !key.meta && key.key == "insert";

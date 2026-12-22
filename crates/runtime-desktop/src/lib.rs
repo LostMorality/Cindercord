@@ -8,6 +8,7 @@ mod accessories;
 mod account_standing;
 mod file_download;
 mod alt_krisp;
+#[cfg(x86_desktop)] mod autocomplete_floor;
 mod avatar_viewer;
 mod backdrop;
 mod badges;
@@ -141,6 +142,7 @@ mod rows;
 mod safe_mode;
 mod scrolling;
 mod selectable;
+mod server_button;
 mod server_icon;
 mod server_list;
 mod server_tooltip;
@@ -755,6 +757,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("codecs", || codecs::install(&image, &ix));
    #[cfg(all(target_os = "linux", x86_desktop))]
    feature("wheel", || wheel::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("autocomplete_floor", || autocomplete_floor::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("message_fade", || message_fade::install(&image, &ix));
    #[cfg(x86_desktop)]
@@ -3116,6 +3120,7 @@ fn open_url(url: &str) -> Result<(), UiRefusal> {
    // passed on its command line to the running window.
    #[cfg(windows)]
    if phoenix_runtime::remote::in_app(url) {
+      quiet::hold(Duration::from_secs(8));
       return std::env::current_exe()
          .and_then(|exe| std::process::Command::new(exe).arg(url).spawn())
          .map(drop)

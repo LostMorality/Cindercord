@@ -65,7 +65,9 @@ interface settings {
       /// Six hex digits prefixed with #. Reads and writes as value.text.
       color(string),
       multiselect(multiselect),
-      /// Read-only, true for a danger notice.
+      /// Read-only, true for a danger notice. On desktop, a plain notice whose
+      /// key starts with card: opens a titled card around the fields after it,
+      /// and one whose key starts with heading: titles a group of fields.
       notice(bool),
    }
 

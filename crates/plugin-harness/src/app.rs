@@ -414,6 +414,20 @@ pub enum Change {
    DmUpdated { channel: u64, recipient: u64 },
    /// Channel `channel` is deleted or closed.
    ChannelDeleted { channel: u64 },
+   /// The account just finished quest `quest`.
+   QuestCompleted { quest: u64 },
+}
+
+#[derive(Serialize)]
+struct QuestStatus {
+   quest_id:     String,
+   completed_at: String,
+   claimed_at:   Option<String>,
+}
+
+#[derive(Serialize)]
+struct QuestUpdate {
+   user_status: QuestStatus,
 }
 
 #[derive(Serialize)]
@@ -672,6 +686,16 @@ impl Change {
                partial:  false,
             };
             ("USER_SETTINGS_PROTO_UPDATE", serde_json::to_string(&update))
+         },
+         Self::QuestCompleted { quest } => {
+            let update = QuestUpdate {
+               user_status: QuestStatus {
+                  quest_id:     quest.to_string(),
+                  completed_at: timestamp(SystemTime::now()),
+                  claimed_at:   None,
+               },
+            };
+            ("QUESTS_USER_STATUS_UPDATE", serde_json::to_string(&update))
          },
       };
       let data = data.expect("a change's fields are strings, numbers and bools");

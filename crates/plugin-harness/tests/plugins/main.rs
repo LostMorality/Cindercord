@@ -27,6 +27,7 @@ mod emoji_spam;
 mod example;
 mod fake_profile_themes;
 mod favorite_anything;
+mod find_reply;
 mod fix_embeds;
 mod font_changer;
 mod game_activity_toggle;

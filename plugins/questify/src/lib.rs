@@ -1,12 +1,30 @@
-//! Questify's alerts: a notification and an alert sound when a quest completes, when new quests
-//! show up and when new excluded quests show up, each sound with its own volume and a preview
-//! button, plus hiding quests from the quests page.
+//! Questify, a port of Equicord's: a quest button in the server list, alerts for finished and new
+//! quests, and the quests page in the order you want without the quests you don't.
+
+mod alert;
+mod page;
+mod quest;
 
 use std::cell::{
    Cell,
    RefCell,
 };
 
+use alert::{
+   Alert,
+   json_string,
+   notify_completed,
+   notify_new,
+};
+use page::Action;
+use quest::{
+   Quest,
+   Status,
+   arrange,
+   field,
+   parse_iso,
+   text,
+};
 use sunbird::plugin::{
    discord::{
       Endpoint,
@@ -16,6 +34,7 @@ use sunbird::plugin::{
       Request,
       Response,
       Route,
+      get,
    },
    discord_write::intercept_responses,
    entities::Body,
@@ -27,7 +46,9 @@ use sunbird::plugin::{
    },
    host::{
       current_user,
+      defer,
       now,
+      sleep,
    },
    json::{
       Kind as JsonKind,
@@ -39,146 +60,51 @@ use sunbird::plugin::{
    },
    settings::{
       self,
-      Choice,
-      Kind,
-      Select,
-      Spec,
-      SwitchSpec,
       Value as Setting,
    },
    storage,
-   surfaces::call,
-   ui::notify,
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
+   ui::{
+      Choice as DialogChoice,
+      choose,
+      notify,
+      open_url,
+   },
+};
+use sunbird_sdk::{
+   MenusKind,
+   MenusOp,
+   SettingsPagesOp,
+   Surface,
 };
 
 /// The gateway event Discord sends when a quest's progress changes.
 const STATUS_UPDATE: &str = "QUESTS_USER_STATUS_UPDATE";
 /// How long after `completed_at` a status update still counts as the quest completing.
 const COMPLETED_WITHIN_MS: u64 = 5_000;
-/// The sound select's value for no sound.
-const NO_SOUND: &str = "none";
-
-const HIDE: &str = "hide";
+const QUESTS_PATH: &str = "/quests/@me";
+const TAG_QUESTS: u32 = 0;
 const TAG_CLAIMED: u32 = 1;
-const CLAIMED_PATH: &str = "/quests/@me/claimed";
-/// The setting before the alerts were split, read when a split switch was never set.
-const LEGACY_NOTIFY: &str = "notify";
-
-/// One of the three alerts and its settings keys.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Alert {
-   Completed,
-   New,
-   Excluded,
-}
-
-impl Alert {
-   const ALL: [Self; 3] = [Self::Completed, Self::New, Self::Excluded];
-
-   const fn notify_key(self) -> &'static str {
-      match self {
-         Self::Completed => "notifyOnQuestComplete",
-         Self::New => "notifyOnNewQuests",
-         Self::Excluded => "notifyOnNewExcludedQuests",
-      }
-   }
-
-   const fn sound_key(self) -> &'static str {
-      match self {
-         Self::Completed => "questCompletedAlertSound",
-         Self::New => "newQuestAlertSound",
-         Self::Excluded => "newExcludedQuestAlertSound",
-      }
-   }
-
-   const fn volume_key(self) -> &'static str {
-      match self {
-         Self::Completed => "questCompletedAlertVolume",
-         Self::New => "newQuestAlertVolume",
-         Self::Excluded => "newExcludedQuestAlertVolume",
-      }
-   }
-
-   const fn preview_key(self) -> &'static str {
-      match self {
-         Self::Completed => "questCompletedAlertPreview",
-         Self::New => "newQuestAlertPreview",
-         Self::Excluded => "newExcludedQuestAlertPreview",
-      }
-   }
-
-   const fn default_notify(self) -> bool {
-      !matches!(self, Self::Excluded)
-   }
-
-   const fn default_sound(self) -> &'static str {
-      match self {
-         Self::Completed => "bop_message1",
-         Self::New => "discodo",
-         Self::Excluded => NO_SOUND,
-      }
-   }
-
-   fn from_preview_key(key: &str) -> Option<Self> {
-      Self::ALL.into_iter().find(|alert| alert.preview_key() == key)
-   }
-
-   /// The notification switch, falling back to the old single switch when it was turned off.
-   fn notifies(self) -> bool {
-      match settings::get(self.notify_key()) {
-         Setting::Switch(on) => on,
-         _ if self != Self::Excluded && matches!(settings::get(LEGACY_NOTIFY), Setting::Switch(false)) => false,
-         _ => self.default_notify(),
-      }
-   }
-
-   /// The picked sound, or `None` for no sound.
-   fn sound(self) -> Option<String> {
-      let sound = match settings::get(self.sound_key()) {
-         Setting::Text(sound) => sound,
-         _ => self.default_sound().to_owned(),
-      };
-      let sound = sound.trim();
-      (!sound.is_empty() && sound != NO_SOUND).then(|| sound.to_owned())
-   }
-
-   /// The volume, 0 to 100.
-   fn volume(self) -> f64 {
-      match settings::get(self.volume_key()) {
-         Setting::Number(volume) if volume.is_finite() => volume.clamp(0.0, 100.0),
-         Setting::Text(text) => text.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map_or(100.0, |v| v.clamp(0.0, 100.0)),
-         _ => 100.0,
-      }
-   }
-
-   /// Plays the alert's sound, when one is picked, and returns the audio surface's id for it.
-   fn play(self) -> Option<u64> {
-      let sound = self.sound()?;
-      let args = format!("{{\"sound\":{},\"volume\":{}}}", json_string(&sound), self.volume());
-      match call("audio", "play", &args) {
-         Ok(answer) => Value::parse(&answer).and_then(|answer| answer.get("id")?.unsigned()),
-         Err(err) => {
-            write(Level::Warn, &format!("alert sound {sound} didn't play: {}", err.name()));
-            None
-         },
-      }
-   }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Hide {
-   None,
-   Claimed,
-   All,
-}
-
-fn hide() -> Hide {
-   match settings::get(HIDE) {
-      Setting::Text(value) if value == "claimed" => Hide::Claimed,
-      Setting::Text(value) if value == "all" => Hide::All,
-      _ => Hide::None,
-   }
-}
+const TAG_DECISION: u32 = 2;
+const TAG_PROFILE: u32 = 3;
+/// The page Discord shows its quests on.
+const QUEST_HOME: &str = "discord://-/quest-home";
+/// The server list button's id and its menu's.
+const BUTTON: &str = "quests";
+/// The user agreed to turning everything off.
+const AGREED: &str = "agreedToDisable";
+/// Discord asks for the quests itself when it starts, so the first look waits for that.
+const FIRST_LOOK_MS: u32 = 30_000;
+const LOOK_MS: u32 = 60_000;
+/// Discord's own answer when there is nothing to promote.
+const NO_CREATIVE: &str = r#"{"creative_type":4,"creative_content":{"ad_content_id":"0"},"starts_at":null,"ends_at":null}"#;
+/// The badges for finishing a quest and for having had Orbs.
+const QUEST_BADGES: [&str; 2] = ["quest_completed", "orb_profile_badge"];
+const ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#fff" d="M7.5 21.7a8.95 8.95 0 0 1 9 0 1 1 0 0 0 1-1.73c-.6-.35-1.24-.64-1.9-.87.54-.3 1.05-.65 1.52-1.07a3.98 3.98 0 0 0 5.49-1.8.77.77 0 0 0-.24-.95 3.98 3.98 0 0 0-2.02-.76A4 4 0 0 0 23 10.47a.76.76 0 0 0-.71-.71 4.06 4.06 0 0 0-1.6.22 3.99 3.99 0 0 0 .54-5.35.77.77 0 0 0-.95-.24c-.75.36-1.37.95-1.77 1.67V6a4 4 0 0 0-4.9-3.9.77.77 0 0 0-.6.72 4 4 0 0 0 3.7 4.17c.89 1.3 1.3 2.95 1.3 4.51 0 3.66-2.75 6.5-6 6.5s-6-2.84-6-6.5c0-1.56.41-3.21 1.3-4.51A4 4 0 0 0 11 2.82a.77.77 0 0 0-.6-.72 4.01 4.01 0 0 0-4.9 3.96A4.02 4.02 0 0 0 3.73 4.4a.77.77 0 0 0-.95.24 3.98 3.98 0 0 0 .55 5.35 4 4 0 0 0-1.6-.22.76.76 0 0 0-.72.71l-.01.28a4 4 0 0 0 2.65 3.77c-.75.06-1.45.33-2.02.76-.3.22-.4.62-.24.95a4 4 0 0 0 5.49 1.8c.47.42.98.78 1.53 1.07-.67.23-1.3.52-1.91.87a1 1 0 1 0 1 1.73Z"/></svg>"##;
 
 /// Quest ids already seen, already counted as completed, and excluded ids already seen.
 #[derive(Default, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
@@ -188,92 +114,32 @@ struct Known {
    excluded: Option<Vec<String>>,
 }
 
+/// The ids of the quests the user ignores.
+#[derive(Default, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
+struct Ignored {
+   ids: Vec<String>,
+}
+
+/// A quest Discord leaves out of the list, by the region or platform. It comes as an id or as a
+/// whole quest.
+struct Excluded {
+   id:    String,
+   name:  String,
+   quest: Option<Quest>,
+}
+
 thread_local! {
    static HOOKS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
    static STATUS: RefCell<Option<Subscription>> = const { RefCell::new(None) };
+   static PRESSES: RefCell<Option<Listener>> = const { RefCell::new(None) };
    /// The preview playing from the settings page: its alert and the audio surface's id.
    static PREVIEW: Cell<Option<(Alert, u64)>> = const { Cell::new(None) };
-}
-
-fn json_string(text: &str) -> String {
-   let mut out = String::with_capacity(text.len() + 2);
-   out.push('"');
-   for ch in text.chars() {
-      match ch {
-         '"' => out.push_str("\\\""),
-         '\\' => out.push_str("\\\\"),
-         '\n' => out.push_str("\\n"),
-         '\r' => out.push_str("\\r"),
-         '\t' => out.push_str("\\t"),
-         ch if u32::from(ch) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(ch))),
-         ch => out.push(ch),
-      }
-   }
-   out.push('"');
-   out
-}
-
-fn field(value: &Value, path: &[&str]) -> Option<Value> {
-   let (first, rest) = path.split_first()?;
-   let next = value.get(first)?;
-   if rest.is_empty() {
-      Some(next)
-   } else {
-      field(&next, rest)
-   }
-}
-
-fn text(value: &Value, path: &[&str]) -> Option<String> {
-   field(value, path)?.text().filter(|text| !text.is_empty())
-}
-
-/// Days since 1970-01-01 of a proleptic Gregorian date.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-   let year = if month <= 2 { year - 1 } else { year };
-   let era = year.div_euclid(400);
-   let yoe = year - era * 400;
-   let mp = (month + 9) % 12;
-   let doy = (153 * mp + 2) / 5 + day - 1;
-   let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-   era * 146_097 + doe - 719_468
-}
-
-/// Milliseconds since the epoch of an ISO 8601 time like
-/// `2026-12-11T10:00:00.000000+00:00`.
-fn parse_iso(text: &str) -> Option<u64> {
-   let num = |range: std::ops::Range<usize>| -> Option<i64> {
-      let part = text.get(range)?;
-      part.bytes().all(|byte| byte.is_ascii_digit()).then(|| part.parse().ok())?
-   };
-   let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
-   let (hour, minute, second) = (num(11..13)?, num(14..16)?, num(17..19)?);
-   let mut rest = text.get(19..)?;
-   if let Some(fraction) = rest.strip_prefix('.') {
-      let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
-      rest = &fraction[digits..];
-   }
-   let offset = match rest.as_bytes().first() {
-      None | Some(b'Z' | b'z') => 0,
-      Some(sign @ (b'+' | b'-')) => {
-         let hours: i64 = rest.get(1..3)?.parse().ok()?;
-         let minutes: i64 = rest.get(4..6).or_else(|| rest.get(3..5))?.parse().ok()?;
-         let total = (hours * 60 + minutes) * 60;
-         if *sign == b'-' { -total } else { total }
-      },
-      _ => return None,
-   };
-   let seconds =
-      days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second - offset;
-   u64::try_from(seconds).ok()?.checked_mul(1000)
-}
-
-/// The quest's name as the original shows it: upper case, without a trailing "QUEST".
-fn normalize_name(name: &str) -> String {
-   let upper = name.trim().to_uppercase();
-   match upper.strip_suffix("QUEST") {
-      Some(stripped) => stripped.trim().to_owned(),
-      None => upper,
-   }
+   /// The quests as Discord last sent them.
+   static QUESTS: RefCell<Vec<Quest>> = const { RefCell::new(Vec::new()) };
+   /// When the quests were last asked for, by Discord or by the plugin.
+   static LOOKED: Cell<u64> = const { Cell::new(0) };
+   /// What the button was last given.
+   static BUTTON_NOW: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 fn names_key(me: u64) -> String {
@@ -281,18 +147,12 @@ fn names_key(me: u64) -> String {
 }
 
 /// Remembers the names of the quests in a response, so a completion can name its quest.
-fn remember_names(quests: &[Value], me: u64) {
+fn remember_names(quests: &[Quest], me: u64) {
    let entries = quests
       .iter()
-      .filter_map(|quest| {
-         let id = text(quest, &["id"])?;
-         let name = text(quest, &["config", "messages", "quest_name"])?;
-         Some(format!("{}:{}", json_string(&id), json_string(&name)))
-      })
+      .map(|quest| format!("{}:{}", json_string(&quest.id), json_string(&quest.name)))
       .collect::<Vec<_>>();
-   if !entries.is_empty() {
-      let _ = storage::set(&names_key(me), &format!("{{{}}}", entries.join(",")));
-   }
+   let _ = storage::set(&names_key(me), &format!("{{{}}}", entries.join(",")));
 }
 
 fn quest_name(id: &str, me: u64) -> Option<String> {
@@ -312,86 +172,127 @@ fn save_known(me: u64, known: &Known) {
    let _ = storage::set(&known_key(me), &known.to_json());
 }
 
-fn notify_completed(name: &str) {
-   notify(
-      "Quest Completed!",
-      Some(&format!("The {} Quest has completed.", normalize_name(name))),
-      false,
-   );
+fn ignored_key(me: u64) -> String {
+   format!("ignored:{me}")
 }
 
-fn notify_new(quests: &[(String, String)], excluded: bool) {
-   let (title, body) = match quests {
-      [] => return,
-      [(id, name)] if excluded => {
-         (
-            "New Excluded Quest Detected!",
-            format!("The excluded {} Quest was detected. ID: {id}", normalize_name(name)),
-         )
-      },
-      [(_, name)] => ("New Quest Detected!", format!("The {} Quest is now available.", normalize_name(name))),
-      many if excluded => {
-         (
-            "New Excluded Quests Detected!",
-            format!(
-               "{} new excluded Quests were detected. Check the console for their Quest IDs.",
-               many.len()
-            ),
-         )
-      },
-      many => ("New Quests Detected!", format!("{} new Quests are now available.", many.len())),
-   };
-   if excluded {
-      let ids = quests.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>();
-      write(Level::Info, &format!("new excluded quests: {}", ids.join(", ")));
-   }
-   notify(title, Some(&body), false);
+fn load_ignored() -> Vec<String> {
+   current_user()
+      .and_then(|me| Ignored::parse(&storage::get(&ignored_key(me))?))
+      .unwrap_or_default()
+      .ids
 }
 
-/// The id and name of an `excluded_quests` entry, which is either an id or a quest object.
-fn excluded_entry(entry: &Value) -> Option<(String, String)> {
-   if entry.kind() == JsonKind::Text {
-      let id = entry.text().filter(|id| !id.is_empty())?;
-      return Some((id.clone(), id));
+fn save_ignored(ids: Vec<String>) {
+   if let Some(me) = current_user() {
+      let _ = storage::set(&ignored_key(me), &Ignored { ids }.to_json());
    }
-   let id = text(entry, &["id"]).or_else(|| text(entry, &["quest_id"]))?;
-   let name = text(entry, &["config", "messages", "quest_name"]).unwrap_or_else(|| id.clone());
-   Some((id, name))
+}
+
+impl Excluded {
+   fn parse(entry: &Value) -> Option<Self> {
+      if entry.kind() == JsonKind::Text {
+         let id = entry.text().filter(|id| !id.is_empty())?;
+         return Some(Self {
+            name: id.clone(),
+            id,
+            quest: None,
+         });
+      }
+      if entry.get("config").is_some()
+         && let Some(quest) = Quest::parse(entry)
+      {
+         return Some(Self {
+            id:    quest.id.clone(),
+            name:  quest.name.clone(),
+            quest: Some(quest),
+         });
+      }
+      let id = text(entry, &["id"]).or_else(|| text(entry, &["quest_id"]))?;
+      Some(Self {
+         name: id.clone(),
+         id,
+         quest: None,
+      })
+   }
+}
+
+/// What a quest has to pass to count on the button and to be announced.
+struct Rules {
+   hide:    quest::Filter,
+   quiet:   quest::Filter,
+   groups:  [quest::Group; 4],
+   ignored: Vec<String>,
+   now:     u64,
+}
+
+impl Rules {
+   fn load() -> Self {
+      Self {
+         hide:    page::hide_filter(),
+         quiet:   page::quiet_filter(),
+         groups:  page::groups(),
+         ignored: load_ignored(),
+         now:     now(),
+      }
+   }
+
+   /// Whether the quest is left off the quests page.
+   fn hides(&self, quest: &Quest) -> bool {
+      let status = quest.status(&self.ignored, self.now);
+      self
+         .groups
+         .iter()
+         .any(|group| group.hidden && group.status == status)
+         || self.hide.matches(quest)
+   }
+
+   /// Whether the quest is open, not ignored and wanted on the button.
+   fn counts(&self, quest: &Quest) -> bool {
+      quest.status(&self.ignored, self.now) == Status::Unclaimed
+         && !self.hides(quest)
+         && !self.quiet.matches(quest)
+   }
+
+   /// Whether a new quest gets no alert.
+   fn silences(&self, quest: &Quest) -> bool {
+      self.ignored.contains(&quest.id) || self.hides(quest) || self.quiet.matches(quest)
+   }
+
+   /// Whether "Mark All Ignored" takes the quest.
+   fn ignorable(&self, quest: &Quest) -> bool {
+      quest.status(&self.ignored, self.now) == Status::Unclaimed && !self.hides(quest)
+   }
 }
 
 /// Compares a quests response with the last one: new quests and new excluded quests get their
 /// alerts, and completions get theirs when the gateway event isn't in this build. The first
 /// response only records what is there, as the original stays quiet on first load.
-fn announce(quests: &[Value], excluded: Option<&[Value]>, me: u64) {
+fn announce(quests: &[Quest], excluded: Option<&[Excluded]>, me: u64, rules: &Rules) {
    // An empty list would forget every quest and announce them all next time.
    if quests.is_empty() {
       return;
    }
    remember_names(quests, me);
    let stored = load_known(me);
-   let first = stored.is_none();
+   let quiet = stored.is_none() || page::everything_disabled();
    let known = stored.unwrap_or_default();
    let gateway = STATUS.with_borrow(Option::is_some);
    let mut current = Known::default();
    let mut new = Vec::new();
    let mut completed = Vec::new();
    for quest in quests {
-      let Some(id) = text(quest, &["id"]) else {
-         continue;
-      };
-      let name = text(quest, &["config", "messages", "quest_name"]).unwrap_or_else(|| id.clone());
-      let done = text(quest, &["user_status", "completed_at"]).is_some();
-      let claimed = text(quest, &["user_status", "claimed_at"]).is_some();
-      if !known.seen.contains(&id) {
-         new.push((id.clone(), name.clone()));
+      let seen = known.seen.contains(&quest.id);
+      if !seen && !rules.silences(quest) {
+         new.push((quest.id.clone(), quest.name.clone()));
       }
-      if done {
-         if !gateway && !claimed && !known.ready.contains(&id) && known.seen.contains(&id) {
-            completed.push(name);
+      if quest.completed {
+         if !gateway && !quest.claimed && seen && !known.ready.contains(&quest.id) {
+            completed.push(quest.name.as_str());
          }
-         current.ready.push(id.clone());
+         current.ready.push(quest.id.clone());
       }
-      current.seen.push(id);
+      current.seen.push(quest.id.clone());
    }
    // Completions the gateway already counted stay counted while Discord's list catches up.
    for id in &known.ready {
@@ -402,20 +303,23 @@ fn announce(quests: &[Value], excluded: Option<&[Value]>, me: u64) {
    let mut new_excluded = Vec::new();
    match excluded {
       Some(entries) => {
-         let before = known.excluded.as_deref();
-         let mut ids = Vec::with_capacity(entries.len());
-         for (id, name) in entries.iter().filter_map(excluded_entry) {
-            if before.is_some_and(|before| !before.contains(&id)) {
-               new_excluded.push((id.clone(), name));
-            }
-            ids.push(id);
+         if let Some(before) = &known.excluded {
+            new_excluded.extend(
+               entries
+                  .iter()
+                  .filter(|entry| {
+                     !before.contains(&entry.id)
+                        && !entry.quest.as_ref().is_some_and(|quest| rules.silences(quest))
+                  })
+                  .map(|entry| (entry.id.clone(), entry.name.clone())),
+            );
          }
-         current.excluded = Some(ids);
+         current.excluded = Some(entries.iter().map(|entry| entry.id.clone()).collect());
       },
       None => current.excluded = known.excluded,
    }
    save_known(me, &current);
-   if first {
+   if quiet {
       return;
    }
    if !new.is_empty() {
@@ -432,10 +336,206 @@ fn announce(quests: &[Value], excluded: Option<&[Value]>, me: u64) {
    }
    for name in completed {
       if Alert::Completed.notifies() {
-         notify_completed(&name);
+         notify_completed(name);
       }
       Alert::Completed.play();
    }
+}
+
+/// Takes in a quests response: alerts, the button, and the quests as the page should get them,
+/// `None` when they stay as they are.
+fn take_in(json: &Value) -> Option<String> {
+   let items = json.get("quests")?.items();
+   let parsed = items.iter().filter_map(Quest::parse).collect::<Vec<_>>();
+   let excluded = json
+      .get("excluded_quests")
+      .map(|list| list.items().iter().filter_map(Excluded::parse).collect::<Vec<_>>());
+   LOOKED.set(now());
+   if !parsed.is_empty() {
+      let mut ignored = load_ignored();
+      let before = ignored.len();
+      ignored.retain(|id| {
+         parsed.iter().any(|quest| quest.id == *id)
+            || excluded
+               .iter()
+               .flatten()
+               .any(|entry| entry.id == *id)
+      });
+      if ignored.len() != before {
+         save_ignored(ignored);
+      }
+   }
+   let rules = Rules::load();
+   if let Some(me) = current_user() {
+      announce(&parsed, excluded.as_deref(), me, &rules);
+   }
+   let page = if page::everything_disabled() {
+      (!items.is_empty()).then(|| "[]".to_owned())
+   } else if parsed.len() == items.len() {
+      let order = arrange(&parsed, &rules.groups, &rules.hide, &rules.ignored, rules.now);
+      reordered(&items, &order)
+   } else {
+      write(Level::Warn, "a quest without an id, the page stays as it is");
+      None
+   };
+   QUESTS.set(parsed);
+   refresh_button();
+   page
+}
+
+/// The items in their new order as JSON, `None` when nothing moved.
+fn reordered(items: &[Value], order: &[usize]) -> Option<String> {
+   if order.len() == items.len() && order.iter().enumerate().all(|(at, &from)| at == from) {
+      return None;
+   }
+   let kept = order
+      .iter()
+      .filter_map(|&index| Some(items.get(index)?.to_text()))
+      .collect::<Vec<_>>();
+   Some(format!("[{}]", kept.join(",")))
+}
+
+/// The claimed quests in the order picked for them.
+fn claimed(items: &[Value]) -> Option<String> {
+   if page::everything_disabled() {
+      return (!items.is_empty()).then(|| "[]".to_owned());
+   }
+   let parsed = items.iter().filter_map(Quest::parse).collect::<Vec<_>>();
+   if parsed.len() != items.len() {
+      return None;
+   }
+   let groups = page::groups().map(|group| {
+      quest::Group {
+         hidden: false,
+         ..group
+      }
+   });
+   let order = arrange(&parsed, &groups, &quest::Filter::default(), &[], now());
+   reordered(items, &order)
+}
+
+/// Asks Discord for the quests, as it only does so on start and on the quests page.
+async fn fetch() {
+   LOOKED.set(now());
+   match get(QUESTS_PATH.to_owned()).await {
+      Ok(answer) if (200..300).contains(&answer.status) => {
+         match Value::parse(&answer.body) {
+            Some(json) => drop(take_in(&json)),
+            None => write(Level::Warn, "the quests answer isn't JSON"),
+         }
+      },
+      Ok(answer) => write(Level::Warn, &format!("no quests: status {}", answer.status)),
+      Err(err) => write(Level::Warn, &format!("no quests: {err:?}")),
+   }
+}
+
+/// Shows, changes or takes away the server list button.
+fn refresh_button() {
+   let rules = Rules::load();
+   let count =
+      QUESTS.with_borrow(|quests| quests.iter().filter(|quest| rules.counts(quest)).count());
+   let args = if current_user().is_none() || page::everything_disabled() || !page::button_shows(count)
+   {
+      format!("{{\"id\":\"{BUTTON}\",\"remove\":true}}")
+   } else {
+      let (pill, badge) = page::indicators();
+      let badge = if badge && count > 0 {
+         let (color, dark) = page::badge_color();
+         format!("{{\"text\":\"{count}\",\"color\":{color},\"dark\":{dark}}}")
+      } else {
+         "null".to_owned()
+      };
+      format!(
+         "{{\"id\":\"{BUTTON}\",\"label\":\"Quests\",\"icon\":{},\"unread\":{},\"badge\":{badge}}}",
+         json_string(ICON),
+         pill && count > 0,
+      )
+   };
+   if BUTTON_NOW.with_borrow(|now| now.as_deref() == Some(args.as_str())) {
+      return;
+   }
+   match call(Surface::Menus.name(), MenusOp::ServerButton.name(), &args) {
+      Ok(_) => BUTTON_NOW.set(Some(args)),
+      Err(err) => write(Level::Warn, &format!("no quest button: {}", err.name())),
+   }
+}
+
+fn open_menu() {
+   let rules = Rules::load();
+   let ignorable = QUESTS.with_borrow(|quests| quests.iter().any(|quest| rules.ignorable(quest)));
+   let row = |id: &str, label: &str, enabled: bool| {
+      format!("{{\"id\":\"{id}\",\"label\":\"{label}\",\"disabled\":{}}}", !enabled)
+   };
+   let rows = [
+      row("ignore-all", "Mark All Ignored", ignorable),
+      row("reset-ignored", "Reset Ignored List", !rules.ignored.is_empty()),
+      row("fetch", "Fetch Quests", true),
+   ]
+   .join(",");
+   let args = format!("{{\"id\":\"{BUTTON}\",\"rows\":[{rows}]}}");
+   if let Err(err) = call(Surface::Menus.name(), MenusOp::ServerMenu.name(), &args) {
+      write(Level::Warn, &format!("no quest menu: {}", err.name()));
+   }
+}
+
+fn press(button: &str) {
+   match page::action(button) {
+      Action::OpenQuests => {
+         if let Err(err) = open_url(QUEST_HOME) {
+            write(Level::Warn, &format!("the quests page didn't open: {err:?}"));
+         }
+      },
+      Action::ContextMenu => open_menu(),
+      Action::PluginSettings => {
+         let opened = call(
+            Surface::SettingsPages.name(),
+            SettingsPagesOp::Open.name(),
+            "{\"own\":true}",
+         );
+         if let Err(err) = opened {
+            write(Level::Warn, &format!("the settings didn't open: {}", err.name()));
+         }
+      },
+      Action::Nothing => {},
+   }
+}
+
+async fn pick(row: &str) {
+   match row {
+      "ignore-all" => {
+         let rules = Rules::load();
+         let more = QUESTS.with_borrow(|quests| {
+            quests
+               .iter()
+               .filter(|quest| rules.ignorable(quest))
+               .map(|quest| quest.id.clone())
+               .collect::<Vec<_>>()
+         });
+         let mut ids = rules.ignored;
+         ids.extend(more);
+         save_ignored(ids);
+         refresh_button();
+      },
+      "reset-ignored" => {
+         save_ignored(Vec::new());
+         refresh_button();
+      },
+      "fetch" => fetch().await,
+      _ => {},
+   }
+}
+
+/// Marks the quest a status update is about, so the button follows without a new list.
+fn mark(status: &Value, id: &str) {
+   let completed = text(status, &["completed_at"]).is_some();
+   let claimed_at = text(status, &["claimed_at"]);
+   QUESTS.with_borrow_mut(|quests| {
+      if let Some(quest) = quests.iter_mut().find(|quest| quest.id == id) {
+         quest.completed |= completed;
+         quest.claimed |= claimed_at.is_some();
+      }
+   });
+   refresh_button();
 }
 
 /// A quest's progress changed: when it completed in the last five seconds, isn't claimed, was
@@ -446,6 +546,7 @@ fn status_update(payload: &Payload) {
    let Some(id) = text(&status, &["quest_id"]) else {
       return;
    };
+   mark(&status, &id);
    if text(&status, &["claimed_at"]).is_some() {
       return;
    }
@@ -469,116 +570,38 @@ fn status_update(payload: &Payload) {
    };
    known.ready.push(id);
    save_known(me, &known);
+   if page::everything_disabled() {
+      return;
+   }
    if Alert::Completed.notifies() {
       notify_completed(&name);
    }
    Alert::Completed.play();
 }
 
-/// Discord's sound names for the sound selects, with the defaults kept when the list can't load.
-fn sound_choices() -> Vec<Choice> {
-   let mut names = call("audio", "sounds", "{}")
-      .ok()
-      .and_then(|answer| Value::parse(&answer))
-      .map(|list| list.items().iter().filter_map(Value::text).collect::<Vec<_>>())
-      .unwrap_or_default();
-   for alert in Alert::ALL {
-      let sound = alert.default_sound();
-      if sound != NO_SOUND && !names.iter().any(|name| name == sound) {
-         names.push(sound.to_owned());
-      }
+/// Asks before everything goes off, and turns the switch back when the user would rather not.
+async fn confirm_disabling() {
+   if storage::get(AGREED).is_some() {
+      return;
    }
-   names.sort();
-   names.dedup();
-   std::iter::once(Choice {
-      value: NO_SOUND.to_owned(),
-      label: "None".to_owned(),
-   })
-   .chain(names.into_iter().map(|name| {
-      Choice {
-         label: name.replace(['_', '-'], " "),
-         value: name,
+   let option = |label: &str, danger: bool| {
+      DialogChoice {
+         label: label.to_owned(),
+         icon: None,
+         danger,
       }
-   }))
-   .collect()
-}
-
-fn define_settings() {
-   let sounds = sound_choices();
-   let mut specs = Vec::with_capacity(13);
-   let texts = [
-      (
-         Alert::Completed,
-         "Notify on quest completion",
-         "Show a notification when a quest completes",
-         "Quest completed sound",
-         "The sound played when a quest completes",
-      ),
-      (
-         Alert::New,
-         "Notify on new quests",
-         "Show a notification when new quests show up",
-         "New quest sound",
-         "The sound played when new quests show up",
-      ),
-      (
-         Alert::Excluded,
-         "Notify on new excluded quests",
-         "Show a notification when new excluded quests show up",
-         "New excluded quest sound",
-         "The sound played when new excluded quests show up",
-      ),
-   ];
-   for (alert, notify_title, notify_description, sound_title, sound_description) in texts {
-      specs.push(Spec {
-         key:         alert.notify_key().to_owned(),
-         title:       notify_title.to_owned(),
-         description: Some(notify_description.to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: alert.default_notify(),
-            holds:   None,
-         }),
-      });
-      specs.push(Spec {
-         key:         alert.sound_key().to_owned(),
-         title:       sound_title.to_owned(),
-         description: Some(sound_description.to_owned()),
-         kind:        Kind::Select(Select {
-            options: sounds.clone(),
-            default: alert.default_sound().to_owned(),
-         }),
-      });
-      specs.push(Spec {
-         key:         alert.volume_key().to_owned(),
-         title:       "Volume".to_owned(),
-         description: Some(format!("How loud the {} plays, 0 to 100", sound_title.to_lowercase())),
-         kind:        Kind::Number(100.0),
-      });
-      specs.push(Spec {
-         key:         alert.preview_key().to_owned(),
-         title:       "Preview".to_owned(),
-         description: Some(format!("Plays the {}, press again to stop it", sound_title.to_lowercase())),
-         kind:        Kind::Button(None),
-      });
+   };
+   let picked = choose(
+      Some("Are you sure?".to_owned()),
+      Some("This will completely disable Quest functionality.".to_owned()),
+      vec![option("Continue", true), option("Cancel", false)],
+   )
+   .await;
+   if picked == Some(0) {
+      let _ = storage::set(AGREED, "true");
+   } else {
+      settings::set(page::DISABLE_EVERYTHING, &Setting::Switch(false));
    }
-   specs.push(Spec {
-      key:         HIDE.to_owned(),
-      title:       "Hide".to_owned(),
-      description: Some("Quests to leave off the quests page".to_owned()),
-      kind:        Kind::Select(Select {
-         options: [("none", "None"), ("claimed", "Claimed quests"), ("all", "All quests")]
-            .into_iter()
-            .map(|(value, label)| {
-               Choice {
-                  value: value.to_owned(),
-                  label: label.to_owned(),
-               }
-            })
-            .collect(),
-         default: "none".to_owned(),
-      }),
-   });
-   settings::define(&specs);
 }
 
 /// Whether audio id `id` still plays.
@@ -614,30 +637,36 @@ fn preview(alert: Alert) {
 
 struct Questify;
 
+fn path(prefix: &str, suffix: &str) -> Route {
+   Route {
+      method:   Some(Method::Get),
+      endpoint: Endpoint::Path(Pattern {
+         prefix: prefix.to_owned(),
+         suffix: (!suffix.is_empty()).then(|| suffix.to_owned()),
+      }),
+   }
+}
+
 #[sunbird_sdk::plugin(
+   platform: "desktop",
    grants: [discord_write, gateway, surfaces],
-   description: "Notifies you of finished and new quests with alert sounds, and hides the ones you don't want",
-   version: "0.2.1",
+   description: "Enhance your Quest experience with a suite of features, or disable them entirely if they're not your thing",
+   version: "1.0.0",
+   min_sunbird: "2026.12.20.1823",
    author: "Glitxh, based on Equicord's Questify by Etorix",
 )]
 impl Plugin for Questify {
    async fn init() -> Result<(), String> {
-      define_settings();
-      let hook = intercept_responses(0, &Route {
-         method:   Some(Method::Get),
-         endpoint: Endpoint::Path(Pattern {
-            prefix: "/quests/@me".to_owned(),
-            suffix: Some("/@me".to_owned()),
-         }),
-      });
-      let claimed = intercept_responses(TAG_CLAIMED, &Route {
-         method:   Some(Method::Get),
-         endpoint: Endpoint::Path(Pattern {
-            prefix: CLAIMED_PATH.to_owned(),
-            suffix: Some("/claimed".to_owned()),
-         }),
-      });
-      HOOKS.set(vec![hook, claimed]);
+      page::define();
+      if page::everything_disabled() {
+         let _ = storage::set(AGREED, "true");
+      }
+      HOOKS.set(vec![
+         intercept_responses(TAG_QUESTS, &path(QUESTS_PATH, "/@me")),
+         intercept_responses(TAG_CLAIMED, &path("/quests/@me/claimed", "/claimed")),
+         intercept_responses(TAG_DECISION, &path("/quests/decision", "/decision")),
+         intercept_responses(TAG_PROFILE, &path("/users/", "/profile")),
+      ]);
       let all = Filter {
          channel: None,
          guild:   None,
@@ -648,11 +677,55 @@ impl Plugin for Questify {
          Err(err) => {
             write(
                Level::Info,
-               &format!("{STATUS_UPDATE} unavailable ({}), completions come from the quests list", err.name()),
+               &format!(
+                  "{STATUS_UPDATE} unavailable ({}), completions come from the quests list",
+                  err.name()
+               ),
             );
          },
       }
+      match listen(0, Surface::Menus.name(), MenusKind::ServerButton.name(), "null") {
+         Ok(listener) => {
+            PRESSES.set(Some(listener));
+            refresh_button();
+         },
+         Err(err) => write(Level::Info, &format!("no quest button here: {}", err.name())),
+      }
+      defer(0, 0);
       Ok(())
+   }
+
+   async fn deferred(_tag: u32, looks: u64) {
+      sleep(if looks == 0 { FIRST_LOOK_MS } else { LOOK_MS }).await;
+      if current_user().is_some() {
+         let due = page::fetch_interval().is_some_and(|seconds| {
+            let last = LOOKED.get();
+            last == 0 || now().saturating_sub(last) >= seconds * 1000
+         });
+         if due {
+            fetch().await;
+         }
+         // A quest may have run out since.
+         refresh_button();
+      }
+      defer(0, 1);
+   }
+
+   async fn account_switched(_user: u64) {
+      QUESTS.set(Vec::new());
+      LOOKED.set(0);
+      refresh_button();
+   }
+
+   async fn surface_event(_tag: u32, _area: String, _kind: String, payload: String) {
+      let Some(json) = Value::parse(&payload) else {
+         return;
+      };
+      if let Some(button) = text(&json, &["button"]) {
+         press(&button);
+      } else if let Some(row) = text(&json, &["row"]) {
+         pick(&row).await;
+      }
    }
 
    async fn setting_pressed(key: String) {
@@ -662,9 +735,21 @@ impl Plugin for Questify {
    }
 
    async fn setting_changed(key: String, _value: Setting) {
-      if PREVIEW.get().is_some_and(|(alert, _)| alert.sound_key() == key || alert.volume_key() == key) {
+      if PREVIEW
+         .get()
+         .is_some_and(|(alert, _)| alert.sound_key() == key || alert.volume_key() == key)
+      {
          stop_preview();
       }
+      if key == page::DISABLE_EVERYTHING {
+         if page::everything_disabled() {
+            confirm_disabling().await;
+         } else {
+            storage::delete(AGREED);
+         }
+      }
+      page::reorder(&key);
+      refresh_button();
    }
 
    async fn gateway_event(_tag: u32, payload: &Payload) {
@@ -680,39 +765,51 @@ impl Plugin for Questify {
       if !(200..300).contains(&status) {
          return None;
       }
-      let json = body.json()?;
-      if tag == TAG_CLAIMED {
-         if hide() == Hide::None {
-            return None;
-         }
-         if json.get("quests").is_some() {
-            json.set("quests", "[]");
-            return None;
-         }
-         return (json.kind() == JsonKind::Array).then(|| {
-            Response {
-               status,
-               body: "[]".to_owned(),
+      match tag {
+         TAG_QUESTS => {
+            let json = body.json()?;
+            if let Some(quests) = take_in(&json) {
+               json.set("quests", &quests);
             }
-         });
-      }
-      let quests = json.get("quests")?.items();
-      let excluded = json.get("excluded_quests").map(|list| list.items());
-      if let Some(me) = current_user() {
-         announce(&quests, excluded.as_deref(), me);
-      }
-      let kept = match hide() {
-         Hide::None => return None,
-         Hide::Claimed => {
-            quests
-               .iter()
-               .filter(|quest| text(quest, &["user_status", "claimed_at"]).is_none())
-               .map(Value::to_text)
-               .collect::<Vec<_>>()
          },
-         Hide::All => Vec::new(),
-      };
-      json.set("quests", &format!("[{}]", kept.join(",")));
+         TAG_CLAIMED => {
+            let json = body.json()?;
+            if json.kind() == JsonKind::Array {
+               return Some(Response {
+                  status,
+                  body: claimed(&json.items())?,
+               });
+            }
+            let quests = claimed(&json.get("quests")?.items())?;
+            json.set("quests", &quests);
+         },
+         TAG_DECISION
+            if page::everything_disabled()
+               || page::feature_disabled(page::ACCOUNT_PANEL_PROMO) =>
+         {
+            let json = body.json()?;
+            field(&json, &["quest", "id"])?;
+            json.set("quest", "null");
+            json.set("creative", NO_CREATIVE);
+            json.set("ad_identifiers", "null");
+            json.set("ad_context", "null");
+         },
+         TAG_PROFILE if !page::everything_disabled() && page::feature_disabled(page::BADGES) => {
+            let json = body.json()?;
+            let badges = json.get("badges")?.items();
+            let kept = badges
+               .iter()
+               .filter(|badge| {
+                  !text(badge, &["id"]).is_some_and(|id| QUEST_BADGES.contains(&id.as_str()))
+               })
+               .map(Value::to_text)
+               .collect::<Vec<_>>();
+            if kept.len() < badges.len() {
+               json.set("badges", &format!("[{}]", kept.join(",")));
+            }
+         },
+         _ => {},
+      }
       None
    }
 }

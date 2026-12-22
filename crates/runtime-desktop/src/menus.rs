@@ -257,6 +257,8 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
             .collect();
          serde_json::to_string(&targets).map_err(|_| SurfaceError::Failed)
       },
+      crate::server_button::KIND => crate::server_button::set(call.plugin, call.args),
+      crate::server_button::MENU => crate::server_button::menu(call.plugin, call.args),
       op => Err(unhooked(Surface::Menus, op)),
    }
 }
@@ -266,6 +268,7 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
 pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
    match listener.kind.as_str() {
       "rows" | "pressed" => {},
+      crate::server_button::KIND => return Ok(()),
       #[cfg(windows)]
       crate::link_open::KIND => return Ok(()),
       kind => return Err(unhooked(Surface::Menus, kind)),
@@ -282,6 +285,9 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
 
 /// Stops what [`listened`] started.
 pub fn unlistened(listener: &SurfaceListener) {
+   if listener.kind == crate::server_button::KIND {
+      crate::server_button::forget(&listener.plugin);
+   }
    if listener.kind == "rows" {
       answers().forget_listener(listener.id);
    }

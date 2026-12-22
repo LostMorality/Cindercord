@@ -22,10 +22,14 @@ use std::{
       },
    },
    thread,
-   time::Duration,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSEHWHEEL: u32 = 0x020E;
 const WM_KEYDOWN: u32 = 0x0100;
@@ -408,10 +412,33 @@ fn settle() {
    thread::sleep(Duration::from_millis(20));
 }
 
-/// Moves the pointer Discord sees, which is how something is hovered.
+/// When a move last came in here, while its hover is kept.
+static HOVERED: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn hovered() -> MutexGuard<'static, Option<Instant>> {
+   HOVERED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether to keep Windows' word that the pointer left from Discord. Windows
+/// sends it straight after a posted move, as the real pointer is elsewhere,
+/// which would end the hover before anyone could look at it.
+pub(crate) fn keep_hover(message: u32) -> bool {
+   const HOLDS: Duration = Duration::from_secs(10);
+   message == WM_MOUSELEAVE && hovered().is_some_and(|at| at.elapsed() < HOLDS)
+}
+
+/// Moves the pointer Discord sees, which is how something is hovered. The
+/// hover stays until the next move; a position left of or above the window
+/// ends it.
 pub fn hover(x: i32, y: i32) -> Result<(), String> {
    let _turn = turn();
-   Target::find()?.mouse(WM_MOUSEMOVE, 0, x, y)
+   let target = Target::find()?;
+   if x < 0 || y < 0 {
+      *hovered() = None;
+      return target.post(WM_MOUSELEAVE, 0, 0);
+   }
+   *hovered() = Some(Instant::now());
+   target.mouse(WM_MOUSEMOVE, 0, x, y)
 }
 
 /// Clicks `count` times at a position, with `mods` held.

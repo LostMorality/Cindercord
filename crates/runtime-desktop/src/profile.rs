@@ -864,6 +864,10 @@ pub fn answers(kind: &str, payload: &str) -> Vec<String> {
 
 /// Whether nickname icons draw beside the display name, as Equicord's do, or
 /// in a row under the card.
+#[cfg_attr(
+   not(x86_desktop),
+   allow(clippy::missing_const_for_fn, reason = "reads a hook on x86")
+)]
 fn beside_name() -> bool {
    #[cfg(x86_desktop)]
    let hooked = crate::profiles::name_hooked();

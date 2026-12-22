@@ -47,6 +47,7 @@ const PILL: f32 = 24.0;
 const PILL_GAP: f32 = 4.0;
 const BUTTON: f32 = 24.0;
 const MENU_WIDTH: f32 = 188.0;
+const MENU_MAX: f32 = 320.0;
 const MENU_PADDING: f32 = 8.0;
 const MENU_ROW: f32 = 34.0;
 /// Between the popout and what it opened from, and the window's edge.
@@ -71,6 +72,7 @@ static MOVED: Mutex<Option<(f32, f32)>> = Mutex::new(None);
 static OUTSIDE_VTBL: RcFnVtbl = RcFnVtbl::zst(outside_press as *const c_void);
 static MEMBER_VTBL: RcFnVtbl = RcFnVtbl::zst(member_press as *const c_void);
 static COPY_VTBL: RcFnVtbl = RcFnVtbl::zst(copy_press as *const c_void);
+static ROW_VTBL: RcFnVtbl = RcFnVtbl::zst(row_press as *const c_void);
 static BUTTON_VTBL: RcFnVtbl = RcFnVtbl::zst(button_press as *const c_void);
 static SHIELD_VTBL: RcFnVtbl = RcFnVtbl::zst(shield_press as *const c_void);
 static UNSHIELD_VTBL: RcFnVtbl = RcFnVtbl::zst(unshield_press as *const c_void);
@@ -113,9 +115,24 @@ struct Spec {
    /// A muted line under the list, such as "and 12 more".
    #[serde(default)]
    more:  Option<String>,
-   /// A right-click menu's only row, in place of everything above.
+   /// A right-click menu's rows, in place of everything above.
    #[serde(skip)]
-   menu:  Option<CopyRow>,
+   menu:  Option<Menu>,
+}
+
+#[derive(Clone)]
+enum Menu {
+   /// One row, which copies its value.
+   Copy(CopyRow),
+   Rows(ButtonMenu),
+}
+
+/// The menu of a plugin's button in the server list.
+#[derive(Clone)]
+struct ButtonMenu {
+   plugin: String,
+   button: String,
+   rows:   Vec<crate::server_button::Row>,
 }
 
 #[derive(Clone)]
@@ -211,7 +228,7 @@ pub unsafe fn pressed_at(hitbox: *const c_void, user: u64) -> bool {
 
 /// # Safety
 /// `hitbox` is the live `&Hitbox` GPUI handed a mouse listener.
-unsafe fn bounds(hitbox: *const c_void) -> Option<[f32; 4]> {
+pub unsafe fn bounds(hitbox: *const c_void) -> Option<[f32; 4]> {
    let moves = MOVES.get()?;
    // SAFETY: the hitbox's `bounds` is an origin then a size, two `f32` each,
    // at the offset `sigs` decoded.
@@ -223,6 +240,11 @@ unsafe fn bounds(hitbox: *const c_void) -> Option<[f32; 4]> {
          .read_unaligned()
    };
    bounds.iter().all(|side| side.is_finite()).then_some(bounds)
+}
+
+/// What a mouse-move listener needs, once found.
+pub fn moves() -> Option<&'static MouseMove> {
+   MOVES.get()
 }
 
 /// Runs the `popout` operation.
@@ -268,6 +290,50 @@ fn parse(args: &str) -> Result<Spec, SurfaceError> {
 
 /// Opens a right-click menu at `at` whose row copies `value`.
 pub fn open_menu(at: (f32, f32), label: &'static str, value: &str) {
+   let row = CopyRow {
+      label,
+      value: value.to_owned(),
+   };
+   show_menu(at, MENU_WIDTH, Menu::Copy(row));
+}
+
+/// Opens the menu of `plugin`'s server list button `button` at `at`, or gives
+/// the one already open these rows.
+pub fn open_rows(
+   at: (f32, f32),
+   plugin: &str,
+   button: &str,
+   rows: Vec<crate::server_button::Row>,
+) {
+   let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(Open {
+      spec: Spec {
+         menu: Some(Menu::Rows(shown)),
+         ..
+      },
+      ..
+   }) = open.as_mut()
+      && shown.plugin == plugin
+      && shown.button == button
+   {
+      shown.rows = rows;
+      drop(open);
+      crate::modal::refresh_overlays();
+      return;
+   }
+   drop(open);
+   let widest = rows.iter().map(|row| row.label.chars().count()).max();
+   let letters = f32::from(u8::try_from(widest.unwrap_or(0)).unwrap_or(u8::MAX));
+   let width = 7.5f32.mul_add(letters, 2.0f32.mul_add(MENU_PADDING, 24.0));
+   let menu = ButtonMenu {
+      plugin: plugin.to_owned(),
+      button: button.to_owned(),
+      rows,
+   };
+   show_menu(at, width.clamp(MENU_WIDTH, MENU_MAX), Menu::Rows(menu));
+}
+
+fn show_menu(at: (f32, f32), width: f32, menu: Menu) {
    *OPEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(Open {
       anchor:       Anchor {
          at:   [at.0, at.1, 0.0, 0.0],
@@ -276,7 +342,7 @@ pub fn open_menu(at: (f32, f32), label: &'static str, value: &str) {
       spec:         Spec {
          id:    "menu".to_owned(),
          open:  true,
-         width: MENU_WIDTH,
+         width,
          side:  Side::Right,
          title: Title {
             text:    String::new(),
@@ -288,10 +354,7 @@ pub fn open_menu(at: (f32, f32), label: &'static str, value: &str) {
          pills: Vec::new(),
          note:  None,
          more:  None,
-         menu:  Some(CopyRow {
-            label,
-            value: value.to_owned(),
-         }),
+         menu:  Some(menu),
       },
       over_profile: false,
    });
@@ -337,7 +400,7 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .as_ref()
-      .filter(|open| !open.over_profile && open.spec.menu.is_none())
+      .filter(|open| !open.over_profile && !matches!(open.spec.menu, Some(Menu::Copy(_))))
       .map(|open| (open.anchor, open.spec.clone()))?;
    // SAFETY: the caller's contract.
    unsafe { draw(anchor, &spec, window, app) }
@@ -353,7 +416,7 @@ pub unsafe fn build_menu(window: *mut c_void, app: *mut c_void) -> Option<RawDiv
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .as_ref()
-      .filter(|open| open.spec.menu.is_some())
+      .filter(|open| matches!(open.spec.menu, Some(Menu::Copy(_))))
       .map(|open| (open.anchor, open.spec.clone()))?;
    // SAFETY: the caller's contract.
    unsafe { draw(anchor, &spec, window, app) }
@@ -388,7 +451,11 @@ unsafe fn draw(
    app: *mut c_void,
 ) -> Option<RawDiv> {
    crate::modal::register_dismiss("sunbird-popout", window, app);
-   let size = (at_zoom(spec.width), at_zoom(height(spec)));
+   let size = if spec.menu.is_some() {
+      (spec.width, height(spec))
+   } else {
+      (at_zoom(spec.width), at_zoom(height(spec)))
+   };
    let bounds = crate::floating_panels::window_size();
    let (left, top) = if spec.menu.is_some() {
       let [x, y, ..] = anchor.at;
@@ -438,10 +505,14 @@ pub fn shield(over: &mut RawDiv) -> Option<RawDiv> {
 /// The popout's height at 100% zoom, estimated from its lines: where it goes
 /// is decided before GPUI lays it out.
 fn height(spec: &Spec) -> f32 {
-   if spec.menu.is_some() {
-      return 2.0f32.mul_add(MENU_PADDING, MENU_ROW);
-   }
    let count = |count: usize| f32::from(u16::try_from(count).unwrap_or(u16::MAX));
+   match &spec.menu {
+      Some(Menu::Copy(_)) => return 2.0f32.mul_add(MENU_PADDING, MENU_ROW),
+      Some(Menu::Rows(menu)) => {
+         return 2.0f32.mul_add(MENU_PADDING, count(menu.rows.len()) * MENU_ROW);
+      },
+      None => {},
+   }
    let list = if spec.note.is_some() {
       ROW
    } else if spec.rows.is_empty() {
@@ -554,17 +625,26 @@ fn card(spec: &Spec, user: u64) -> Option<RawDiv> {
    );
    // Discord's own may be see-through under a theme, over the chat.
    surface[3] = 1.0;
+   // Discord's right-click menus keep their size at any zoom.
+   let size = if spec.menu.is_some() {
+      gpui::gpui_px
+   } else {
+      zoomed
+   };
    let mut card = gpui::v_stack(0.0)?;
    gpui::style_div(&mut card, |s| {
-      s.length(s.at.size[0], zoomed(spec.width));
-      s.length(s.at.max_size[1], zoomed(MAX_HEIGHT));
+      s.length(s.at.size[0], size(spec.width));
+      // A menu shows all its rows.
+      if spec.menu.is_none() {
+         s.length(s.at.max_size[1], zoomed(MAX_HEIGHT));
+      }
       let padding = if spec.menu.is_some() {
          MENU_PADDING
       } else {
          PADDING
       };
-      s.lengths(&s.at.padding, zoomed(padding));
-      s.lengths(&s.at.corner_radii, zoomed(8.0));
+      s.lengths(&s.at.padding, size(padding));
+      s.lengths(&s.at.corner_radii, size(8.0));
       s.lengths(&s.at.border_widths, gpui::gpui_px(1.0));
       s.hsla(s.at.border_color, colors.border);
       s.hsla(s.at.text_color, colors.text);
@@ -575,8 +655,15 @@ fn card(spec: &Spec, user: u64) -> Option<RawDiv> {
    if let Some(moves) = MOVES.get() {
       crate::modal::listen_mouse_move(&mut card, moves, &CARD_MOVE_VTBL);
    }
-   if let Some(row) = &spec.menu {
-      return Some(gpui::push_div(card, menu_row(row, &colors)?));
+   match &spec.menu {
+      Some(Menu::Copy(row)) => return Some(gpui::push_div(card, menu_row(row, &colors)?)),
+      Some(Menu::Rows(menu)) => {
+         for (index, row) in menu.rows.iter().enumerate() {
+            card = gpui::push_div(card, button_row(index, row, &colors)?);
+         }
+         return Some(card);
+      },
+      None => {},
    }
    card = gpui::push_div(card, header(spec, user, &colors)?);
    if let Some(note) = spec.note.as_deref() {
@@ -611,22 +698,62 @@ fn card(spec: &Spec, user: u64) -> Option<RawDiv> {
    Some(card)
 }
 
-/// A right-click menu's row, drawn like Discord's own.
-fn menu_row(row: &CopyRow, colors: &Colors) -> Option<RawDiv> {
+/// An empty row of a right-click menu.
+fn menu_line() -> Option<RawDiv> {
    let mut line = gpui::h_row(8.0, false)?;
    gpui::style_div(&mut line, |s| {
       s.length(s.at.size[0], gpui::W_FULL);
-      s.length(s.at.size[1], zoomed(MENU_ROW));
-      s.lengths(&[s.at.padding[1], s.at.padding[3]], zoomed(8.0));
-      s.lengths(&s.at.corner_radii, zoomed(4.0));
+      s.length(s.at.size[1], gpui::gpui_px(MENU_ROW));
+      s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui::gpui_px(8.0));
+      s.lengths(&s.at.corner_radii, gpui::gpui_px(4.0));
    });
+   Some(line)
+}
+
+/// Row `index` of a server list button's menu.
+fn button_row(
+   index: usize,
+   row: &crate::server_button::Row,
+   colors: &Colors,
+) -> Option<RawDiv> {
+   let mut color = if row.danger {
+      let danger = crate::mana_theme::sunbird_palette().danger;
+      token(
+         "text-feedback-critical",
+         crate::mana_theme::color_to_hsla(danger, None),
+      )
+   } else {
+      colors.strong
+   };
+   let mut line = menu_line()?;
+   if row.disabled {
+      color[3] *= 0.5;
+   } else {
+      gpui::pointing(&mut line);
+      #[cfg(all(windows, x86_desktop))]
+      gpui::hover_background(
+         &mut line,
+         &format!("sunbird-popout-menu-row-{index}"),
+         colors.hover,
+      );
+      let slot = std::ptr::without_provenance_mut::<u8>(index + 1);
+      crate::modal::listen_mouse_down(&mut line, slot, &ROW_VTBL);
+   }
+   let label = text_in(&row.label, 14.0, MEDIUM, color, true, gpui::gpui_px)?;
+   Some(gpui::push_div(line, label))
+}
+
+/// A right-click menu's row, drawn like Discord's own.
+fn menu_row(row: &CopyRow, colors: &Colors) -> Option<RawDiv> {
+   let mut line = menu_line()?;
    gpui::pointing(&mut line);
    #[cfg(all(windows, x86_desktop))]
    gpui::hover_background(&mut line, "sunbird-popout-menu-row", colors.hover);
    crate::modal::listen_mouse_down(&mut line, std::ptr::dangling_mut::<u8>(), &COPY_VTBL);
-   line = gpui::push_div(line, text(row.label, 14.0, MEDIUM, colors.strong, true)?);
+   let label = text_in(row.label, 14.0, MEDIUM, colors.strong, true, gpui::gpui_px)?;
+   line = gpui::push_div(line, label);
    if let Some(mut icon) = crate::icons::path(&crate::profile::icon_spec("Id"))
-      .and_then(|path| gpui::svg_any(path, zoomed(18.0), colors.icon))
+      .and_then(|path| gpui::svg_any(path, gpui::gpui_px(18.0), colors.icon))
    {
       gpui::push_any(&mut line, &mut icon);
    }
@@ -700,6 +827,18 @@ pub fn with_tip(cell: RawDiv, id: &str, tip: Option<&str>) -> Option<RawAnyEleme
 /// One line of `text`, cut at its box's edge. `grows` takes the room left in
 /// the row.
 pub fn text(content: &str, px: f32, weight: f32, color: [f32; 4], grows: bool) -> Option<RawDiv> {
+   text_in(content, px, weight, color, grows, zoomed)
+}
+
+/// [`text`] with its size in what `size` makes of pixels.
+pub fn text_in(
+   content: &str,
+   px: f32,
+   weight: f32,
+   color: [f32; 4],
+   grows: bool,
+   size: fn(f32) -> u64,
+) -> Option<RawDiv> {
    let shown = content
       .chars()
       .map(|letter| if letter.is_control() { ' ' } else { letter })
@@ -707,8 +846,8 @@ pub fn text(content: &str, px: f32, weight: f32, color: [f32; 4], grows: bool) -
       .collect::<String>();
    let mut line = gpui::raw_div()?;
    gpui::style_div(&mut line, |s| {
-      s.length(s.at.font_size, zoomed(px));
-      s.length(s.at.line_height, zoomed(px + 4.0));
+      s.length(s.at.font_size, size(px));
+      s.length(s.at.line_height, size(px + 4.0));
       s.hsla(s.at.text_color, color);
       if let Some(field) = s.at.font_weight {
          s.float(field, weight);
@@ -861,7 +1000,7 @@ unsafe fn card_move(
    });
 }
 
-fn inside([left, top, width, height]: [f32; 4], (x, y): (f32, f32)) -> bool {
+pub fn inside([left, top, width, height]: [f32; 4], (x, y): (f32, f32)) -> bool {
    x >= left && y >= top && x < left + width && y < top + height
 }
 
@@ -961,11 +1100,51 @@ unsafe fn copy_press(
          .as_ref()
          .and_then(|open| open.spec.menu.clone());
       close();
-      if let Some(row) = row
+      if let Some(Menu::Copy(row)) = row
          && let Err(err) = phoenix_ui_desktop::copy(&row.value)
       {
          log::warn!("popout: copy: {err}");
       }
+   });
+}
+
+/// Tells a plugin which row of its button's menu was pressed. `data` is the
+/// row's place plus one.
+///
+/// # Safety
+/// Called by GPUI with the Rust ABI of a mouse-down listener.
+unsafe fn row_press(
+   data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != crate::modal::PHASE_BUBBLE
+         || !crate::modal::hovered(hitbox, window)
+         || !crate::double_click::primary_press(event.cast())
+      {
+         return;
+      }
+      // SAFETY: GPUI hands mouse listeners the live `&mut App`.
+      unsafe { crate::modal::stop_propagation(app) };
+      let menu = OPEN
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .as_ref()
+         .and_then(|open| open.spec.menu.clone());
+      let Some(Menu::Rows(menu)) = menu else {
+         return;
+      };
+      let Some(row) = data.addr().checked_sub(1).and_then(|at| menu.rows.get(at)) else {
+         return;
+      };
+      if !row.keep {
+         close();
+      }
+      crate::server_button::row_pressed(menu.plugin, &menu.button, &row.id);
    });
 }
 

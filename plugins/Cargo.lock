@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "find-reply"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -969,7 +969,7 @@ dependencies = [
 
 [[package]]
 name = "questify"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]

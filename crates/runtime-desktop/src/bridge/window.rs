@@ -43,6 +43,7 @@ unsafe extern "system" {
    fn IsIconic(hwnd: Hwnd) -> i32;
    fn IsZoomed(hwnd: Hwnd) -> i32;
    fn IsWindowVisible(hwnd: Hwnd) -> i32;
+   fn PostMessageW(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> i32;
    fn ShowWindow(hwnd: Hwnd, how: i32) -> i32;
    fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
 }
@@ -162,6 +163,10 @@ pub struct Change {
    /// Puts it under every other window.
    #[serde(default)]
    back: bool,
+   /// Has Discord draw as the window in use, or as one that isn't, wherever
+   /// it is.
+   #[serde(default)]
+   active: Option<bool>,
 }
 
 /// `POST /ui/window`. Whatever was in front before stays in front.
@@ -174,6 +179,7 @@ pub fn change(change: Change) -> Result<Reply, String> {
    const SHOW_BEHIND: i32 = 4;
    const MINIMIZE_BEHIND: i32 = 7;
    const BOTTOM: Hwnd = 1;
+   const WM_ACTIVATE: u32 = 0x6;
    let hwnd = discord();
    if hwnd == 0 {
       return Err("Discord has no window yet".to_owned());
@@ -204,6 +210,9 @@ pub fn change(change: Change) -> Result<Reply, String> {
       if change.back {
          let flags = NO_SIZE | NO_MOVE | NO_ACTIVATE;
          placed &= SetWindowPos(hwnd, BOTTOM, 0, 0, 0, 0, flags) != 0;
+      }
+      if let Some(active) = change.active {
+         placed &= PostMessageW(hwnd, WM_ACTIVATE, usize::from(active), 0) != 0;
       }
       placed
    };

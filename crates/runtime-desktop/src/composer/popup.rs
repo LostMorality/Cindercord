@@ -57,6 +57,10 @@ pub const MAX_ROWS: usize = 10;
 /// The longest row or line drawn, in characters.
 const MAX_CHARS: usize = 200;
 const WARNING: u32 = 0xFFF0_B232;
+/// The page buttons a pager shows at once, before its gaps.
+const PAGER_BUTTONS: usize = 5;
+/// The longest page number typed into a pager's gap.
+const PAGER_DIGITS: usize = 5;
 
 /// How a plugin's line reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +183,95 @@ pub const MAX_CHIPS: usize = 6;
 /// The longest chip text, in characters, as the original's 11rem cap.
 const MAX_CHIP_CHARS: usize = 24;
 
+/// A page picker centred over the message box, drawn as Discord's own
+/// paginator with a close button after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pager {
+   plugin:  String,
+   channel: u64,
+   /// From 1.
+   page:    usize,
+   pages:   usize,
+   /// The gap being typed into and its digits so far.
+   typing:  Option<(Gap, String)>,
+}
+
+/// Which run of left out pages a gap stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gap {
+   Before,
+   After,
+}
+
+/// One cell between a pager's Back and Next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PagerCell {
+   Page(usize),
+   Gap(Gap),
+}
+
+/// What a press on the pager does, carried in its listener's data pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PagerPress {
+   Page(usize),
+   Gap(Gap),
+   Close,
+   /// The panel around the buttons.
+   Panel,
+}
+
+impl PagerPress {
+   /// Never 0, so the data pointer is never null.
+   const fn pack(self) -> usize {
+      match self {
+         Self::Panel => 1,
+         Self::Close => 2,
+         Self::Gap(Gap::Before) => 3,
+         Self::Gap(Gap::After) => 4,
+         Self::Page(page) => 4 + page,
+      }
+   }
+
+   const fn unpack(data: usize) -> Self {
+      match data {
+         0 | 1 => Self::Panel,
+         2 => Self::Close,
+         3 => Self::Gap(Gap::Before),
+         4 => Self::Gap(Gap::After),
+         page => Self::Page(page - 4),
+      }
+   }
+}
+
+/// The cells Discord's paginator shows on `page` of `pages`, both from 1.
+fn pager_cells(page: usize, pages: usize) -> Vec<PagerCell> {
+   let ahead = PAGER_BUTTONS.div_ceil(2);
+   let behind = PAGER_BUTTONS / 2;
+   let (start, end) = if page <= ahead {
+      (1, PAGER_BUTTONS)
+   } else if page + behind > pages {
+      ((pages + 1).saturating_sub(PAGER_BUTTONS), pages)
+   } else {
+      (page + 1 - ahead, page + behind)
+   };
+   let (mut start, mut end) = (start.max(1), end.min(pages));
+   let mut cells = Vec::with_capacity(PAGER_BUTTONS + 2);
+   if start > 1 {
+      cells.extend([PagerCell::Page(1), PagerCell::Gap(Gap::Before)]);
+      start += 2;
+   }
+   let more = end < pages;
+   if more {
+      end -= 2;
+   }
+   cells.extend((start..=end).map(PagerCell::Page));
+   if more {
+      cells.extend([PagerCell::Gap(Gap::After), PagerCell::Page(pages)]);
+   }
+   cells
+}
+
+static PAGER: Mutex<Option<Pager>> = Mutex::new(None);
 static LINES: Mutex<Vec<Line>> = Mutex::new(Vec::new());
 static POPUP: Mutex<Option<Popup>> = Mutex::new(None);
 static STRIP: Mutex<Option<Strip>> = Mutex::new(None);
@@ -260,6 +353,117 @@ pub fn set_strip(plugin: &str, channel: u64, chips: Vec<Chip>, place: Place) {
    super::buttons::invalidate_composers();
 }
 
+/// Opens `plugin`'s pager at `page` of `pages` on `channel`, or closes it
+/// when there is only one page. Another plugin's pager is replaced.
+pub fn set_pager(plugin: &str, channel: u64, page: usize, pages: usize) {
+   let mut slot = PAGER.lock().unwrap_or_else(PoisonError::into_inner);
+   if pages > 1 {
+      *slot = Some(Pager {
+         plugin: plugin.to_owned(),
+         channel,
+         page: page.clamp(1, pages),
+         pages,
+         typing: None,
+      });
+   } else if slot.as_ref().is_some_and(|open| open.plugin == plugin) {
+      *slot = None;
+   } else {
+      return;
+   }
+   drop(slot);
+   super::buttons::invalidate_composers();
+}
+
+/// Applies the bare key `key` to the gap being typed into on `channel`:
+/// answers whether it was taken.
+#[cfg_attr(not(x86_desktop), allow(dead_code, reason = "only the x86 key hook uses it"))]
+pub fn pager_key(channel: u64, key: &str) -> bool {
+   let mut slot = PAGER.lock().unwrap_or_else(PoisonError::into_inner);
+   let Some(pager) = slot.as_mut().filter(|pager| pager.channel == channel) else {
+      return false;
+   };
+   let told = match pager_typed(pager, key) {
+      Typed::Ignored => return false,
+      Typed::Taken => None,
+      Typed::Went(page) => Some((pager.plugin.clone(), page)),
+   };
+   drop(slot);
+   super::buttons::invalidate_composers();
+   if let Some((plugin, page)) = told {
+      super::surface::paged(&plugin, Some(page));
+   }
+   true
+}
+
+/// What a key did to a pager.
+#[derive(Debug, PartialEq, Eq)]
+enum Typed {
+   /// No gap is being typed into, so the key is the draft's.
+   Ignored,
+   Taken,
+   /// Enter went to this page.
+   Went(usize),
+}
+
+/// [`pager_key`] on `pager`.
+fn pager_typed(pager: &mut Pager, key: &str) -> Typed {
+   let Some((_, digits)) = pager.typing.as_mut() else {
+      return Typed::Ignored;
+   };
+   match key {
+      "enter" => {
+         let page = digits.parse::<usize>().ok().map(|page| page.clamp(1, pager.pages));
+         pager.typing = None;
+         if let Some(page) = page {
+            pager.page = page;
+            return Typed::Went(page);
+         }
+      },
+      "escape" => pager.typing = None,
+      "backspace" => {
+         digits.pop();
+      },
+      _ if key.len() == 1
+         && key.as_bytes()[0].is_ascii_digit()
+         && digits.len() < PAGER_DIGITS =>
+      {
+         digits.push_str(key);
+      },
+      _ => {},
+   }
+   Typed::Taken
+}
+
+/// Runs `press` on the open pager.
+fn pager_pressed(press: PagerPress) {
+   let mut slot = PAGER.lock().unwrap_or_else(PoisonError::into_inner);
+   let Some(pager) = slot.as_mut() else {
+      return;
+   };
+   let plugin = pager.plugin.clone();
+   let told = match press {
+      PagerPress::Panel => return,
+      PagerPress::Gap(gap) => {
+         pager.typing = Some((gap, String::new()));
+         None
+      },
+      PagerPress::Page(page) => {
+         pager.page = page.clamp(1, pager.pages);
+         pager.typing = None;
+         Some(Some(pager.page))
+      },
+      PagerPress::Close => {
+         *slot = None;
+         Some(None)
+      },
+   };
+   drop(slot);
+   super::buttons::invalidate_composers();
+   if let Some(page) = told {
+      super::surface::paged(&plugin, page);
+   }
+}
+
 /// Drops what `plugin` floats, when it stops.
 pub fn forget(plugin: &str) {
    let lines = {
@@ -284,12 +488,21 @@ pub fn forget(plugin: &str) {
       }
       open
    };
-   if lines || popup || strip {
+   let pager = {
+      let mut pager = PAGER.lock().unwrap_or_else(PoisonError::into_inner);
+      let open = pager.as_ref().is_some_and(|open| open.plugin == plugin);
+      if open {
+         *pager = None;
+      }
+      open
+   };
+   if lines || popup || strip || pager {
       super::buttons::invalidate_composers();
    }
 }
 
 /// Whether a popup is open on `channel`.
+#[cfg_attr(not(x86_desktop), allow(dead_code, reason = "only the x86 key hook uses it"))]
 pub fn open_on(channel: u64) -> bool {
    POPUP
       .lock()
@@ -299,6 +512,7 @@ pub fn open_on(channel: u64) -> bool {
 }
 
 /// Applies the bare key `key` to the popup open on `channel`.
+#[cfg_attr(not(x86_desktop), allow(dead_code, reason = "only the x86 key hook uses it"))]
 pub fn navigate(channel: u64, key: &str) -> Nav {
    let mut slot = POPUP.lock().unwrap_or_else(PoisonError::into_inner);
    let nav = step(&mut slot, channel, key);
@@ -391,9 +605,15 @@ pub fn decorate(sret: *mut RawAnyElement, channel: u64) {
       .unwrap_or_else(PoisonError::into_inner)
       .clone()
       .filter(|strip| strip.channel == channel);
-   if popup.is_none() && lines.is_empty() && strip.is_none() {
+   let pager = PAGER
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone()
+      .filter(|pager| pager.channel == channel);
+   if popup.is_none() && lines.is_empty() && strip.is_none() && pager.is_none() {
       return;
    }
+   let pager = pager.and_then(|pager| pager_row(&pager));
    let float = if popup.is_some() || strip.is_some() {
       let Some(float) = floating(popup.as_ref(), strip.as_ref()) else {
          return;
@@ -425,7 +645,7 @@ pub fn decorate(sret: *mut RawAnyElement, channel: u64) {
       unsafe { ptr::write(sret, bar) };
       return;
    }
-   for float in [float, side].into_iter().flatten() {
+   for float in [float, side, pager].into_iter().flatten() {
       wrap = push_div(wrap, float);
    }
    write_any(wrap, sret);
@@ -671,6 +891,182 @@ fn strip_row(strip: &Strip) -> Option<RawDiv> {
    Some(row)
 }
 
+/// `name` in the theme, or `fallback` where it has none.
+fn token(name: &str, fallback: phoenix_themes::Color) -> phoenix_themes::Color {
+   mana_theme::read_token(name).unwrap_or(fallback)
+}
+
+/// The pager in a row as wide as the box, sitting right on top of it.
+fn pager_row(pager: &Pager) -> Option<RawDiv> {
+   let palette = mana_theme::sunbird_palette();
+   let hsla = |color| mana_theme::color_to_hsla(color, None);
+   let strong = hsla(token("text-strong", palette.text));
+   let mut panel = gpui::h_row(10.0, false)?;
+   style_div(&mut panel, |s| {
+      s.solid_background(hsla(mana_theme::floored(token(
+         "background-base-lowest",
+         palette.bg_surface,
+      ))));
+      s.lengths(&s.at.padding, zoomed(10.0));
+      s.float(s.at.flex_shrink, 0.0);
+   });
+   let mut buttons = gpui::h_row(0.0, false)?;
+   buttons = push_div(buttons, pager_end(pager, false, strong)?);
+   for cell in pager_cells(pager.page, pager.pages) {
+      let cell = match cell {
+         PagerCell::Page(page) => pager_page(page, page == pager.page, strong)?,
+         PagerCell::Gap(gap) => pager_gap(pager, gap)?,
+      };
+      buttons = push_div(buttons, cell);
+   }
+   buttons = push_div(buttons, pager_end(pager, true, strong)?);
+   panel = push_div(panel, buttons);
+
+   let mut close = gpui::h_row(0.0, false)?;
+   if let Some(mut cross) = gpui::svg_any(
+      "icons/XLarge.svg",
+      zoomed(20.0),
+      hsla(token("interactive-text-default", palette.text_muted)),
+   ) {
+      push_any(&mut close, &mut cross);
+   } else {
+      close = push_div(close, text_div("\u{d7}", strong, 20.0)?);
+   }
+   pager_listen(&mut close, PagerPress::Close);
+   panel = push_div(panel, close);
+   modal::listen_mouse_down(
+      &mut panel,
+      ptr::without_provenance_mut(PagerPress::Panel.pack()),
+      &PAGER_VTBL,
+   );
+
+   let mut row = gpui::h_row(0.0, false)?;
+   style_div(&mut row, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.length(s.at.inset[2], gpui::fraction(1.0));
+      s.length(s.at.inset[1], gpui_px(0.0));
+      s.length(s.at.inset[3], gpui_px(0.0));
+      s.set(s.at.justify_content, JUSTIFY_CENTER);
+   });
+   Some(push_div(row, panel))
+}
+
+fn pager_listen(div: &mut RawDiv, press: PagerPress) {
+   gpui::pointing(div);
+   modal::listen_mouse_down(div, ptr::without_provenance_mut(press.pack()), &PAGER_VTBL);
+}
+
+/// A pager button's box: 28px, fully round, tinted under the pointer.
+fn pager_button(id: &str, color: [f32; 4], plain: bool) -> Option<RawDiv> {
+   let mut cell = gpui::h_row(0.0, false)?;
+   style_div(&mut cell, |s| {
+      s.length(s.at.size[1], zoomed(28.0));
+      s.length(s.at.min_size[0], zoomed(28.0));
+      s.lengths(&s.at.margin, zoomed(4.0));
+      s.lengths(&s.at.corner_radii, zoomed(14.0));
+      pad(s, 6.0, 0.0);
+      s.set(s.at.justify_content, JUSTIFY_CENTER);
+      s.hsla(s.at.text_color, color);
+   });
+   if plain && gpui::supports_hover_style() {
+      let palette = mana_theme::sunbird_palette();
+      let tint = mana_theme::read_token("background-mod-normal").map_or_else(
+         || mana_theme::color_to_hsla(palette.text, Some(0.08)),
+         |tint| mana_theme::color_to_hsla(tint, None),
+      );
+      gpui::hover_style(&mut cell, id, |s| s.solid_background(tint));
+   }
+   Some(cell)
+}
+
+fn pager_label(text: &str, color: [f32; 4]) -> Option<RawDiv> {
+   let mut label = text_div(text, color, 14.0)?;
+   style_div(&mut label, |s| {
+      if let Some(field) = s.at.font_weight {
+         s.float(field, 600.0);
+      }
+      s.length(s.at.line_height, zoomed(16.0));
+      s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
+   });
+   Some(label)
+}
+
+fn pager_page(page: usize, selected: bool, strong: [f32; 4]) -> Option<RawDiv> {
+   let color = if selected { [0.0, 0.0, 1.0, 1.0] } else { strong };
+   let mut cell = pager_button(&format!("phoenix-pager-{page}"), color, !selected)?;
+   if selected {
+      let fill = token("brand-500", mana_theme::sunbird_palette().accent);
+      style_div(&mut cell, |s| s.solid_background(mana_theme::color_to_hsla(fill, None)));
+   }
+   cell = push_div(cell, pager_label(&page.to_string(), color)?);
+   pager_listen(&mut cell, PagerPress::Page(page));
+   Some(cell)
+}
+
+/// Back or, when `next`, Next, faded and dead at its end of the pages.
+fn pager_end(pager: &Pager, next: bool, strong: [f32; 4]) -> Option<RawDiv> {
+   let to = if next {
+      (pager.page < pager.pages).then_some(pager.page + 1)
+   } else {
+      (pager.page > 1).then(|| pager.page - 1)
+   };
+   let [h, s, l, a] = strong;
+   let color = if to.is_some() { strong } else { [h, s, l, a * 0.5] };
+   let id = if next { "phoenix-pager-next" } else { "phoenix-pager-back" };
+   let mut cell = pager_button(id, color, to.is_some())?;
+   style_div(&mut cell, |s| {
+      let (right, left) = if next { (8.0, 12.0) } else { (12.0, 8.0) };
+      s.length(s.at.padding[1], zoomed(right));
+      s.length(s.at.padding[3], zoomed(left));
+   });
+   let path = if next { "icons/ChevronSmallRight.svg" } else { "icons/ChevronSmallLeft.svg" };
+   let mut icon = gpui::svg_any(path, zoomed(14.0), color);
+   let mut label = pager_label(if next { "Next" } else { "Back" }, color)?;
+   if icon.is_some() {
+      style_div(&mut label, |s| s.length(s.at.margin[if next { 1 } else { 3 }], zoomed(4.0)));
+   }
+   if !next && let Some(icon) = &mut icon {
+      push_any(&mut cell, icon);
+   }
+   cell = push_div(cell, label);
+   if next && let Some(icon) = &mut icon {
+      push_any(&mut cell, icon);
+   }
+   if let Some(to) = to {
+      pager_listen(&mut cell, PagerPress::Page(to));
+   }
+   Some(cell)
+}
+
+/// The dots of a run of left out pages, or the box a page is typed into.
+fn pager_gap(pager: &Pager, gap: Gap) -> Option<RawDiv> {
+   let palette = mana_theme::sunbird_palette();
+   let color = mana_theme::color_to_hsla(token("text-default", palette.text), None);
+   let typed = pager.typing.as_ref().filter(|(at, _)| *at == gap);
+   let mut cell = gpui::h_row(0.0, false)?;
+   style_div(&mut cell, |s| {
+      s.length(s.at.size[0], zoomed(if typed.is_some() { 50.0 } else { 28.0 }));
+      s.set(s.at.justify_content, JUSTIFY_CENTER);
+      for (edge, px) in s.at.margin.iter().zip([8.0, 4.0, 8.0, 4.0]) {
+         s.length(*edge, zoomed(px));
+      }
+      if typed.is_some() {
+         s.length(s.at.size[1], zoomed(28.0));
+         s.lengths(&s.at.corner_radii, zoomed(4.0));
+         s.lengths(&s.at.border_widths, gpui_px(1.0));
+         s.hsla(s.at.border_color, mana_theme::color_to_hsla(palette.accent, None));
+      }
+   });
+   let text = typed.map_or_else(|| "\u{2026}".to_owned(), |(_, digits)| format!("{digits}|"));
+   let mut label = pager_label(&text, color)?;
+   if typed.is_none() {
+      style_div(&mut label, |s| s.length(s.at.font_size, zoomed(12.0)));
+   }
+   cell = push_div(cell, label);
+   pager_listen(&mut cell, PagerPress::Gap(gap));
+   Some(cell)
+}
+
 fn text_div(text: &str, color: [f32; 4], size: f32) -> Option<RawDiv> {
    let mut div = raw_div()?;
    style_div(&mut div, |s| {
@@ -737,6 +1133,55 @@ unsafe fn chip_press(
    });
 }
 
+/// A press on the pager, or in the capture phase anywhere else.
+static PAGER_VTBL: RcFnVtbl = RcFnVtbl {
+   drop_in_place: noop_drop as *const c_void,
+   size:          0,
+   align:         1,
+   call_once:     pager_press as *const c_void,
+   call_mut:      pager_press as *const c_void,
+   call:          pager_press as *const c_void,
+   extra:         ptr::null(),
+};
+
+/// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
+unsafe fn pager_press(
+   data: *const u8,
+   _event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   let _ = panic::catch_unwind(|| {
+      let press = PagerPress::unpack(data.addr());
+      let inside = modal::hovered(hitbox, window);
+      if phase == modal::PHASE_CAPTURE {
+         // Like the original, a press anywhere else closes it and still
+         // does what it was for.
+         if press == PagerPress::Panel && !inside {
+            pager_pressed(PagerPress::Close);
+         }
+         return;
+      }
+      if phase != modal::PHASE_BUBBLE || !inside {
+         return;
+      }
+      // SAFETY: GPUI hands mouse listeners the live `&mut App`.
+      unsafe { modal::stop_propagation(app) };
+      if matches!(press, PagerPress::Gap(_)) {
+         let channel =
+            PAGER.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|pager| pager.channel);
+         if let Some(channel) = channel {
+            // The typed page number arrives through the box's keys.
+            // SAFETY: GPUI hands mouse listeners the live `&mut Window`.
+            unsafe { super::draft::refocus(window, channel) };
+         }
+      }
+      pager_pressed(press);
+   });
+}
+
 /// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
 unsafe fn row_press(
    data: *const u8,
@@ -796,6 +1241,63 @@ mod tests {
       assert_eq!(step(&mut slot, 7, "escape"), Nav::Dismissed("autocorrect".to_owned()));
       assert!(slot.is_none());
       assert_eq!(step(&mut slot, 7, "enter"), Nav::Pass);
+   }
+
+   #[test]
+   fn a_pager_shows_the_pages_discord_does() {
+      let text = |page, pages| {
+         pager_cells(page, pages)
+            .into_iter()
+            .map(|cell| {
+               match cell {
+                  PagerCell::Page(page) => page.to_string(),
+                  PagerCell::Gap(_) => "-".to_owned(),
+               }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+      };
+      assert_eq!(text(1, 2), "1 2");
+      assert_eq!(text(5, 5), "1 2 3 4 5");
+      assert_eq!(text(1, 9), "1 2 3 - 9");
+      assert_eq!(text(5, 9), "1 - 5 - 9");
+      assert_eq!(text(9, 9), "1 - 7 8 9");
+      assert_eq!(text(4, 6), "1 - 4 5 6");
+   }
+
+   #[test]
+   fn a_pager_press_survives_its_pointer() {
+      for press in [
+         PagerPress::Panel,
+         PagerPress::Close,
+         PagerPress::Gap(Gap::Before),
+         PagerPress::Gap(Gap::After),
+         PagerPress::Page(1),
+         PagerPress::Page(77),
+      ] {
+         assert_ne!(press.pack(), 0);
+         assert_eq!(PagerPress::unpack(press.pack()), press);
+      }
+   }
+
+   #[test]
+   fn a_page_number_is_typed_into_a_gap() {
+      let mut pager = Pager {
+         plugin:  "find-reply".to_owned(),
+         channel: 7,
+         page:    1,
+         pages:   30,
+         typing:  None,
+      };
+      assert_eq!(pager_typed(&mut pager, "4"), Typed::Ignored, "keys go to the draft");
+      pager.typing = Some((Gap::After, String::new()));
+      for key in ["1", "x", "9", "backspace", "2"] {
+         assert_eq!(pager_typed(&mut pager, key), Typed::Taken);
+      }
+      assert_eq!(pager_typed(&mut pager, "enter"), Typed::Went(12));
+      assert_eq!((pager.page, pager.typing.is_none()), (12, true));
+      pager.typing = Some((Gap::Before, "99".to_owned()));
+      assert_eq!(pager_typed(&mut pager, "enter"), Typed::Went(30), "past the last page");
    }
 
    #[test]

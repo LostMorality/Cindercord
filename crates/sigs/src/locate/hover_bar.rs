@@ -30,13 +30,18 @@ pub struct HoverBar {
    /// renders read off their state and the one the bar's `msg-bar-{id}` key
    /// formats.
    pub message_id: usize,
+   /// `fn(bar, &shown: u8, ctx) -> El`, which adds the bar's own first
+   /// button, Add Reaction, after the quick reactions and their divider. Only
+   /// the render calls it, on every message it draws.
+   pub first:      usize,
 }
 
 /// Locates [`HoverBar`].
 ///
 /// The builder is the one function loading both `hover-bar` and its
 /// fallback accessible name. It has two callers: the render, which ends one
-/// path in a tail jump to the other, and that other form.
+/// path in a tail jump to the other, and that other form. The first button is
+/// the function naming `ADD_REACTION` that only the render calls.
 pub fn hover_bar(ix: &Index<'_>) -> Found<HoverBar> {
    let builder = ix
       .literal(b"hover-bar")
@@ -70,11 +75,21 @@ pub fn hover_bar(ix: &Index<'_>) -> Found<HoverBar> {
    if first_word(ix, alternate)? != message_id {
       return Err("the hover bar renders read different first words".to_owned());
    }
+   let first = ix
+      .literal(b"ADD_REACTION")
+      .and(&ix.literal(b"Add Reaction"))
+      .filter(|func| {
+         let callers = func.callers();
+         let mut starts = callers.iter().map(|caller| caller.start);
+         starts.next() == Some(render.start) && starts.next().is_none()
+      })
+      .one("hover bar's Add Reaction button")?;
    Ok(HoverBar {
       builder: builder.start,
       render: render.start,
       alternate: alternate.start,
       message_id,
+      first: first.start,
    })
 }
 
@@ -112,7 +127,7 @@ fn first_word(ix: &Index<'_>, func: &Func<'_>) -> Found<usize> {
 pub fn probe(ix: &Index<'_>) -> Found<String> {
    let bar = hover_bar(ix)?;
    Ok(format!(
-      "builder {:#x}, render {:#x}, alternate {:#x}, message id +{:#x}",
-      bar.builder, bar.render, bar.alternate, bar.message_id
+      "builder {:#x}, render {:#x}, alternate {:#x}, message id +{:#x}, first button {:#x}",
+      bar.builder, bar.render, bar.alternate, bar.message_id, bar.first
    ))
 }

@@ -7,9 +7,15 @@
 //! read here in one cached call. Nothing here raises the window, moves the
 //! user's pointer or takes their focus.
 
-use std::time::{
-   Duration,
-   Instant,
+use std::{
+   sync::{
+      Mutex,
+      PoisonError,
+   },
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_runtime::remote::{
@@ -133,8 +139,14 @@ fn numbers<const N: usize>(raw: &str) -> Option<[i32; N]> {
       .ok()
 }
 
+/// How long what a request sets off may not bring Discord to the front.
+const HOLD: std::time::Duration = std::time::Duration::from_secs(8);
+
 /// Answers the routes of this module, or `None` for any other.
 pub fn route(method: &str, path: &str, query: &str, body: &[u8]) -> Option<Reply> {
+   if method == "POST" {
+      crate::quiet::hold(HOLD);
+   }
    let done = match (method, path) {
       ("GET", "/ui/state") => Ok(window::state()),
       ("GET", "/ui/tree") => show(query),
@@ -320,11 +332,25 @@ enum Input {
    },
 }
 
+/// When input last came in over the debug shell.
+static DRIVEN: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether the debug shell is typing or clicking right now, so its window
+/// counts as the active one though it stays behind the others.
+pub fn driving() -> bool {
+   const HOLDS: Duration = Duration::from_secs(5);
+   DRIVEN
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .is_some_and(|at| at.elapsed() < HOLDS)
+}
+
 fn send(input: Input) -> Result<Reply, String> {
    #[derive(serde::Serialize)]
    struct Sent {
       sent: bool,
    }
+   *DRIVEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
    match input {
       Input::Click {
          x,

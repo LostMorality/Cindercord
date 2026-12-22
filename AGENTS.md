@@ -98,7 +98,8 @@ On Windows the debug shell reads and drives Discord's window without a pointer, 
 - `POST /ui/press`: `{"on":{<query>},"how":"invoke|focus|toggle|expand|collapse|select|scroll|value","value"}`, as a screen reader would, for elements that are scrolled away too.
 - `POST /ui/input`: `click`, `move`, `drag` (`from`, `to`, `ms`), `scroll`, `text` and `key` by position.
 - `POST /ui/wait`: `{"on":{<query>},"gone","ms"}`, until an element shows up or leaves.
-- `POST /ui/window`: `{"show":"maximize|minimize|restore","size":[w,h],"back":true}`.
+- `POST /ui/window`: `{"show":"maximize|minimize|restore","size":[w,h],"back":true,"active":true}`. `active` makes
+  Discord draw as the window in use without bringing it forward.
 - `POST /themes/elements`: `{"record":bool,"reset":bool}` records the containers Discord lays out while it is on, and `GET` lists them: ID path, count and the `style` each was last laid out with, theme rules included, in the units theme rules take. `POST /themes/elements/light` with `{"path":[..]}` paints one red, `{}` stops.
 - `GET|POST /themes/quick-css` with `{"css"}` reads or replaces the live CSS, `POST /themes/reload` reads the themes again, and `GET /themes/tokens` lists the color tokens.
 - `GET|POST /gpui/actions`: lists Discord's own actions, or runs one by `{"name"}` as its keystroke would.

@@ -298,6 +298,23 @@ fn page_actions(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalButton> {
    actions
 }
 
+/// A read-only field: a card's or group's title by its key, else a notice.
+fn notice_section(setting: &phoenix_runtime::Setting, danger: bool) -> ModalSection {
+   let title = setting.title.clone();
+   let text = setting.description.clone().unwrap_or_default();
+   if !danger && setting.key.starts_with("card:") {
+      ModalSection::Card { title, text }
+   } else if !danger && setting.key.starts_with("heading:") {
+      ModalSection::Heading { title, text }
+   } else {
+      ModalSection::Notice {
+         title,
+         text,
+         danger,
+      }
+   }
+}
+
 /// One setting on a plugin's modal. Each change shows the page again.
 fn setting_section(
    plugin: &str,
@@ -342,13 +359,7 @@ fn setting_section(
          }
       },
       Control::Shortcut { keys, default } => shortcut_section(plugin, key, setting, keys, default),
-      Control::Notice { danger } => {
-         ModalSection::Notice {
-            title:  setting.title.clone(),
-            text:   setting.description.clone().unwrap_or_default(),
-            danger: *danger,
-         }
-      },
+      Control::Notice { danger } => notice_section(setting, *danger),
       Control::Text(value) => field_section(plugin, setting, value.clone()),
       Control::Slider {
          value,

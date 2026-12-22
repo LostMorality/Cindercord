@@ -440,6 +440,11 @@ names! {
       /// `word` the highlighted chip sits over the end of `anchor`, the text of
       /// the caret's line up to the middle of the word.
       SetStrip = "set-strip",
+      /// Args `{page, pages}`, answers `null`. Discord's page picker with a
+      /// close button, centred over the box; `pages: null` closes it. Presses
+      /// arrive as `popup` events `{action: "page", page}` and
+      /// `{action: "page-close"}`, the latter also for a press anywhere else.
+      SetPager = "set-pager",
    }
 }
 
@@ -531,6 +536,10 @@ names! {
    MenusOp {
       /// Args `{}`, answers `[target]`.
       Targets = "targets",
+      /// Args `{id, label, icon, unread?, selected?, badge?: {text, color, dark?}}` or `{id, remove: true}`, answers `null`: a button right under Home that looks like a server's, `icon` SVG source, `label` its tooltip and `color` 0xRRGGBB. Needs a `server-button` listener first; goes when that stops.
+      ServerButton = "server-button",
+      /// Args `{id, rows: [{id, label, danger?, disabled?, keep?}]}`, answers `null`: opens a menu where the button `id` was last pressed, or changes the rows of the one open; `keep` leaves it open on a press.
+      ServerMenu = "server-menu",
    }
 }
 
@@ -543,6 +552,8 @@ names! {
       Pressed = "pressed",
       /// Filter: payload `{url}` for a web link Discord is about to open, answer `{url}` with an app link to open instead, or `{resolve: true}` for a shortlink the host follows redirects of and asks about again (options: `null`).
       OpenLink = "open-link",
+      /// Event: payload `{id, button: "left"|"middle"|"right"}` for a press on the plugin's own server list button, `{id, row}` for one on its menu (options: `null`).
+      ServerButton = "server-button",
    }
 }
 
@@ -704,8 +715,9 @@ names! {
       AddHeaderButton = "add-header-button",
       /// Args `{id}`, answers `null`.
       RemoveHeaderButton = "remove-header-button",
-      /// Args `{page?, tab?}`, answers `null`. `tab` is one of Cindercord's
-      /// own tabs (`"themes"`, `"plugins"`, ...).
+      /// Args `{page?, tab?, own?}`, answers `null`. `tab` is one of
+      /// Cindercord's own tabs (`"themes"`, `"plugins"`, ...), and `own: true`
+      /// opens the calling plugin's settings.
       Open = "open",
    }
 }

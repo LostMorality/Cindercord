@@ -55,7 +55,6 @@ use std::{
    sync::{
       Mutex,
       MutexGuard,
-      OnceLock,
       PoisonError,
       mpsc,
    },
@@ -88,10 +87,13 @@ use serde_json::{
    json,
 };
 
-use crate::surfaces::{
-   any,
-   emit,
-   unhooked,
+use crate::{
+   gpui::plugin_page::open_from_store,
+   surfaces::{
+      any,
+      emit,
+      unhooked,
+   },
 };
 
 /// How long a wasm caller waits for the JS engine before a read fails.
@@ -118,8 +120,6 @@ static JS_SEEN: Mutex<Vec<PluginInfo>> = Mutex::new(Vec::new());
 static SWITCHES: Mutex<Option<BTreeMap<String, bool>>> = Mutex::new(None);
 /// Guards the files in `<home>/plugin-store`.
 static FILES: Mutex<()> = Mutex::new(());
-/// Opens a plugin's settings page, registered by the settings UI.
-static OPENER: OnceLock<fn(&str) -> bool> = OnceLock::new();
 
 type Job = Box<dyn FnOnce() + Send>;
 static WORKER: Mutex<Option<mpsc::Sender<Job>>> = Mutex::new(None);
@@ -128,10 +128,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Registers what `open-settings` calls to show a plugin's page. The first
-/// registration wins.
-pub fn set_opener(open: fn(&str) -> bool) {
-   let _ = OPENER.set(open);
+/// Shows `plugin`'s own settings page, for the settings-pages surface. It
+/// needs no `hooks`, unlike opening another plugin's page.
+pub fn open_own(plugin: &str) {
+   let plugin = plugin.to_owned();
+   // A call holds the plugin's engine, and the page reads its settings.
+   std::thread::spawn(move || {
+      if !open_from_store(&plugin) {
+         log::warn!("settings pages: {plugin}'s settings did not open");
+      }
+   });
 }
 
 /// Who called: a wasm plugin can wait, a JS one holds the engine.
@@ -664,13 +670,10 @@ fn uninstall(caller: &Caller, args: &Value) -> Result<Value, SurfaceError> {
 
 fn open_settings(caller: &Caller, args: &Value) -> Result<Value, SurfaceError> {
    let name = text_arg(args, "plugin")?.to_owned();
-   let Some(&open) = OPENER.get() else {
-      return Err(unhooked(Surface::PluginStore, "open-settings"));
-   };
    run(caller, true, move || {
       let plugins = all_blocking();
       let plugin = named(&plugins, &name).ok_or(SurfaceError::Invalid)?;
-      if open(&plugin.name) {
+      if open_from_store(&plugin.name) {
          Ok(Value::Null)
       } else {
          Err(SurfaceError::Failed)

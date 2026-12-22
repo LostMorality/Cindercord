@@ -236,6 +236,7 @@ pub fn edit(change: Change) -> Result<(), UiRefusal> {
 }
 
 /// The pane's editor `Entity`, once located.
+#[cfg_attr(not(x86_desktop), allow(dead_code, reason = "only the x86 key hook uses it"))]
 pub(super) fn editor_offset() -> Option<usize> {
    INPUT.get().map(|input| input.editor)
 }
@@ -432,7 +433,11 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       let cell = window.byte_add(input.active).read();
       cell.add(2).cast::<u8>().read()
    };
-   if active != 1 {
+   #[cfg(windows)]
+   let driven = crate::bridge::driving();
+   #[cfg(not(windows))]
+   let driven = false;
+   if active != 1 && !driven {
       return;
    }
    DRAWN.store(channel as u64, Ordering::Relaxed);

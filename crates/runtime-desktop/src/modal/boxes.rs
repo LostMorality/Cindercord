@@ -105,6 +105,7 @@ fn layout(s: &Style, style: &BoxStyle) {
    }
 }
 
+#[cfg_attr(not(x86_desktop), allow(dead_code, reason = "only the x86 hover style uses it"))]
 fn hover_look(s: &Style, hover: &BoxHover) {
    if let Some(color) = hover.background.as_deref().and_then(variable) {
       s.solid_background(color);

@@ -777,7 +777,7 @@ fn dispatch(req: &Request) -> Reply {
          if !in_app(url.trim()) {
             return err(
                "400 Bad Request",
-               "open takes a discord://-/ user or channel link",
+               "open takes a discord://-/ user, channel or quest-home link",
             );
          }
          match crate::platform().map(|platform| platform.open_url(url.trim())) {
@@ -1053,8 +1053,8 @@ impl<'a> From<&'a PluginInfo> for PluginJson<'a> {
    }
 }
 
-/// Whether `url` is a link Discord opens inside its own window: a user, or a
-/// channel with an optional message.
+/// Whether `url` is a link Discord opens inside its own window: a user, a
+/// channel with an optional message, or the Quests page with an optional quest.
 #[must_use]
 pub fn in_app(url: &str) -> bool {
    let id =
@@ -1063,6 +1063,8 @@ pub fn in_app(url: &str) -> bool {
       return false;
    };
    match path.split('/').collect::<Vec<_>>()[..] {
+      ["quest-home"] => true,
+      [quest] if let Some(quest) = quest.strip_prefix("quest-home#") => id(quest),
       ["users", user] => id(user),
       ["channels", guild, channel] => (guild == "@me" || id(guild)) && id(channel),
       ["channels", guild, channel, message] => {
@@ -1368,6 +1370,8 @@ mod tests {
          "channels/@me/2",
          "channels/3/4",
          "channels/3/4/5",
+         "quest-home",
+         "quest-home#6",
       ] {
          assert!(in_app(&format!("discord://-/{url}")), "{url}");
       }
@@ -1379,6 +1383,9 @@ mod tests {
          "channels/a/4",
          "invite/x",
          "channels/3/4 --x",
+         "quest-home#",
+         "quest-home#x",
+         "quest-home/6",
       ] {
          assert!(!in_app(&format!("discord://-/{url}")), "{url}");
       }

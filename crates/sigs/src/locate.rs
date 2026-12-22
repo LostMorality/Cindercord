@@ -6,6 +6,8 @@ pub mod abi;
 #[cfg(desktop_locators)]
 pub mod autocomplete;
 #[cfg(desktop_locators)]
+pub mod autocomplete_surface;
+#[cfg(desktop_locators)]
 pub mod badge;
 #[cfg(desktop_locators)]
 pub mod blocked_users;
@@ -1609,6 +1611,18 @@ pub const LOCATORS: &[Locator] = &[
             hookable(ix, found.wayland)?,
             hookable(ix, found.x11)?
          ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "autocomplete fill",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            Ok("arm64 not supported yet".to_owned())
+         } else {
+            autocomplete_surface::fills(ix).map(|fills| format!("{fills:x?}"))
+         }
       },
    },
    #[cfg(desktop_locators)]

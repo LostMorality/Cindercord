@@ -1,11 +1,13 @@
 //! Plugins' buttons in the bar Desktop shows over the message under the
 //! pointer: wasm `ui.add-hover-button` and JS `phoenix.ui.addHoverBarButton`.
 //!
-//! The bar is a leyline node its render returns
-//! ([`phoenix_sigs::locate::hover_bar`]). The render's detour adds one keyed
-//! component per button after Discord's own, the same component node the
-//! video poster's star is drawn through, whose closure draws a GPUI icon
-//! button with the button's label as its tooltip.
+//! The bar is a leyline node its render fills
+//! ([`phoenix_sigs::locate::hover_bar`]). The render's detour notes the
+//! message, and the detour on its Add Reaction button adds one keyed component
+//! per button ahead of it, where Equicord's popover buttons go: after the
+//! quick reactions, inside the box that fades in and out. It is the same
+//! component node the video poster's star is drawn through, whose closure
+//! draws a GPUI icon button with the button's label as its tooltip.
 //!
 //! A press on a wasm button runs [`phoenix_runtime::wasm_action_press`] with
 //! no child (and a conditional one asks
@@ -16,6 +18,7 @@
 //! plugin answers, then the windows redraw.
 
 use std::{
+   cell::Cell,
    collections::{
       HashMap,
       VecDeque,
@@ -108,15 +111,22 @@ static READY: AtomicBool = AtomicBool::new(false);
 static BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
 
 type RenderFn = unsafe extern "C" fn(*const u8, usize, usize) -> usize;
+type FirstFn = unsafe extern "C" fn(usize, *const u8, *const c_void) -> usize;
 
-/// What the render's detour calls, from the locators.
+thread_local! {
+   /// The message whose bar this thread is rendering, 0 outside a render.
+   static RENDERING: Cell<u64> = const { Cell::new(0) };
+}
+
+/// What the detours need from the locators.
 struct Hooked {
-   render:     RenderFn,
    message_id: usize,
    components: Components,
 }
 
 static HOOKED: OnceLock<Hooked> = OnceLock::new();
+static RENDER: OnceLock<RenderFn> = OnceLock::new();
+static FIRST: OnceLock<FirstFn> = OnceLock::new();
 /// Mana's `Clickable`, which the buttons sit in for their tooltips.
 static CLICKABLE: OnceLock<clickable::Clickable> = OnceLock::new();
 /// The image hooks go through when `prepare` passes none.
@@ -127,9 +137,10 @@ const CLICKABLE_CAP: usize = 0x400;
 /// `TooltipPlacement::Above`.
 const TOOLTIP_ABOVE: u8 = 0;
 const CURSOR_POINTING_HAND: u8 = 5;
-/// Discord's bar icons are 20 px in 32 px squares.
+/// Discord's bar icons are 20 px in 28 px rounded squares.
 const ICON_REMS: f32 = 1.25;
-const PAD_REMS: f32 = 0.375;
+const PAD_REMS: f32 = 0.25;
+const RADIUS_REMS: f32 = 0.25;
 /// How long a plugin's answer to "show on this message?" holds before it is
 /// asked again.
 const ANSWER_TTL: Duration = Duration::from_secs(5);
@@ -199,8 +210,20 @@ fn hook(image: &'static Image<'static>, bar: &HoverBar, components: Components) 
    }) else {
       return;
    };
+   let _ = RENDER.set(render);
+   // SAFETY: as above, found as `fn(bar, &shown, ctx) -> bar`.
+   let Some(first) = (unsafe {
+      crate::hook::<FirstFn>(
+         image,
+         bar.first,
+         first as *const () as usize,
+         "hover bar: button hook failed",
+      )
+   }) else {
+      return;
+   };
+   let _ = FIRST.set(first);
    let hooked = Hooked {
-      render,
       message_id: bar.message_id,
       components,
    };
@@ -306,34 +329,45 @@ pub fn buttons() -> Vec<Button> {
    buttons
 }
 
-/// The render's detour: Discord's bar, then the plugins' buttons after its own.
+/// The render's detour: notes the message for [`first`].
 unsafe extern "C" fn render(state: *const u8, cx: usize, flag: usize) -> usize {
-   let hooked = HOOKED
-      .get()
-      .expect("the detour only runs once HOOKED is set");
-   // SAFETY: Discord's own arguments, forwarded whole.
-   let bar = unsafe { (hooked.render)(state, cx, flag) };
-   if bar == 0 || state.is_null() {
-      return bar;
-   }
-   panic::catch_unwind(AssertUnwindSafe(|| {
+   let message = match HOOKED.get() {
       // SAFETY: `state` is the render's live state, whose message id the
       // locator found both renders read at `message_id`.
-      let message = unsafe { state.add(hooked.message_id).cast::<u64>().read_unaligned() };
-      if message == 0 {
-         return bar;
-      }
-      // SAFETY: `bar` is the node the render just built and returned.
-      unsafe { decorate(bar, message, hooked) }
-   }))
-   .unwrap_or(bar)
+      Some(hooked) if !state.is_null() => unsafe {
+         state.add(hooked.message_id).cast::<u64>().read_unaligned()
+      },
+      _ => 0,
+   };
+   let outer = RENDERING.replace(message);
+   // SAFETY: Discord's own arguments, forwarded whole.
+   let bar = unsafe { RENDER.wait()(state, cx, flag) };
+   RENDERING.set(outer);
+   bar
+}
+
+/// Add Reaction's detour: the plugins' buttons, then Discord's own.
+unsafe extern "C" fn first(bar: usize, shown: *const u8, ctx: *const c_void) -> usize {
+   let message = RENDERING.take();
+   let bar = match HOOKED.get() {
+      Some(hooked) if bar != 0 && message != 0 => {
+         panic::catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: `bar` is the row the render is filling, passed by value.
+            unsafe { decorate(bar, message, hooked) }
+         }))
+         .unwrap_or(bar)
+      },
+      _ => bar,
+   };
+   // SAFETY: Discord's own arguments, with the row the buttons went into.
+   unsafe { FIRST.wait()(bar, shown, ctx) }
 }
 
 /// `bar` with a component node for each button shown on `message`.
 ///
 /// # Safety
 ///
-/// `bar` is a live node the hover bar render returned on this thread.
+/// `bar` is the live node the hover bar render is filling on this thread.
 unsafe fn decorate(mut bar: usize, message: u64, hooked: &Hooked) -> usize {
    for button in buttons() {
       if !visible(&button, message) {
@@ -389,26 +423,37 @@ unsafe extern "C" fn draw(
 fn element(button: &Button, slot: u64) -> Option<RawAnyElement> {
    let cell = icon_button(button, slot)?;
    match CLICKABLE.get() {
-      Some(found) => Some(tooltipped(cell, &button.id.to_string(), &button.tooltip, found)),
+      Some(found) => {
+         let id = button.id.to_string();
+         Some(tooltipped(cell, &id, &button.tooltip, TOOLTIP_ABOVE, found))
+      },
       None => gpui::div_any(cell),
    }
 }
 
 fn icon_button(button: &Button, slot: u64) -> Option<RawDiv> {
    let palette = crate::mana_theme::sunbird_palette();
-   let color = crate::mana_theme::color_to_hsla(
-      if button.danger {
-         palette.danger
-      } else {
-         palette.icon
-      },
-      None,
-   );
+   let token = |name: &str, fallback, alpha| {
+      crate::mana_theme::read_token(name).map_or_else(
+         || crate::mana_theme::color_to_hsla(fallback, alpha),
+         |color| crate::mana_theme::color_to_hsla(color, None),
+      )
+   };
+   let color = if button.danger {
+      crate::mana_theme::color_to_hsla(palette.danger, None)
+   } else {
+      token("interactive-text-default", palette.icon, None)
+   };
    let mut cell = h_row(0.0, false)?;
    style_div(&mut cell, |s| {
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
       s.lengths(&s.at.padding, gpui_rems(PAD_REMS));
+      s.lengths(&s.at.corner_radii, gpui_rems(RADIUS_REMS));
    });
+   if crate::gpui::supports_hover_style() {
+      let hover = token("interactive-background-hover", palette.text, Some(0.08));
+      crate::gpui::hover_background(&mut cell, &format!("sunbird-hover-cell-{}", button.id), hover);
+   }
    if let Some(mut icon) = button
       .icon
       .as_ref()
@@ -440,11 +485,23 @@ pub fn has_tooltips() -> bool {
 /// `cell` inside a Mana `Clickable` showing `tooltip` above it, or `None`
 /// when no `Clickable` was located.
 pub fn with_tooltip(cell: RawDiv, id: &str, tooltip: &str) -> Option<RawAnyElement> {
-   CLICKABLE.get().map(|found| tooltipped(cell, id, tooltip, found))
+   with_tooltip_at(cell, id, tooltip, TOOLTIP_ABOVE)
 }
 
-/// `cell` inside a Mana `Clickable` labeled with `tooltip`, shown above it.
-fn tooltipped(cell: RawDiv, id: &str, tooltip: &str, found: &clickable::Clickable) -> RawAnyElement {
+/// As [`with_tooltip`], with the tooltip on the side `place` is: 0 above, 1
+/// below, 2 left, 3 right.
+pub fn with_tooltip_at(cell: RawDiv, id: &str, tooltip: &str, place: u8) -> Option<RawAnyElement> {
+   CLICKABLE.get().map(|found| tooltipped(cell, id, tooltip, place, found))
+}
+
+/// `cell` inside a Mana `Clickable` labeled with `tooltip`.
+fn tooltipped(
+   cell: RawDiv,
+   id: &str,
+   tooltip: &str,
+   place: u8,
+   found: &clickable::Clickable,
+) -> RawAnyElement {
    type NewFn = unsafe extern "C" fn(*mut u8, *const u8, usize, *mut gpui::SharedString) -> *mut u8;
    type IntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut u8) -> *mut RawAnyElement;
    let mut inner = std::mem::MaybeUninit::<RawAnyElement>::uninit();
@@ -468,7 +525,7 @@ fn tooltipped(cell: RawDiv, id: &str, tooltip: &str, found: &clickable::Clickabl
       ptr::copy_nonoverlapping(at, div.as_mut_ptr(), found.inner_size);
       push_any(&mut div, &mut inner);
       ptr::copy_nonoverlapping(div.as_mut_ptr(), at, found.inner_size);
-      built.put(found.tooltip, TOOLTIP_ABOVE);
+      built.put(found.tooltip, place);
       into_any(out.as_mut_ptr(), built.as_mut_ptr());
       out.assume_init()
    }

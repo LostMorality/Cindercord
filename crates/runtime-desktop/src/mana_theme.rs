@@ -1316,6 +1316,11 @@ pub fn gradient_tinted(color: Color) -> Color {
    color.mix(tint, share)
 }
 
+/// Whether Discord shows a gradient behind its surfaces.
+pub fn has_gradient() -> bool {
+   GRADIENT_TINT.load(Ordering::Relaxed) != 0 && !SUNBIRD_THEMED.load(Ordering::Relaxed)
+}
+
 /// What the gradient in `theme` (a `ManaTheme` whose gradient tag is `tag`)
 /// shows at the window's bottom left, where the user area floats, and the
 /// share of it Discord's surfaces let through. Discord lays an overlay of
@@ -1489,6 +1494,28 @@ pub fn card_fill() -> Option<[f32; 4]> {
 pub fn card_floor_color() -> Option<[f32; 4]> {
    STATE.lock().unwrap_or_else(PoisonError::into_inner).active_spec.as_ref()?;
    Some(color_to_hsla(read_token(LOWEST_BACKGROUND)?, Some(1.0)))
+}
+
+/// `fill` laid over the theme's opaque floor, or `fill` itself while no theme
+/// shows or it hides everything behind it already.
+#[must_use]
+pub fn floored(fill: Color) -> Color {
+   if fill.a == u8::MAX {
+      return fill;
+   }
+   let themed = STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .active_spec
+      .is_some();
+   themed
+      .then(|| read_token(LOWEST_BACKGROUND))
+      .flatten()
+      .map_or(fill, |floor| {
+         floor
+            .with_alpha(u8::MAX)
+            .mix(fill.with_alpha(u8::MAX), f32::from(fill.a) / 255.0)
+      })
 }
 
 /// The fill of a popout card's own surface while a theme shows, opaque.

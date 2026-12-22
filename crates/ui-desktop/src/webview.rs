@@ -119,6 +119,7 @@ unsafe extern "system" fn key_hook(code: i32, wparam: usize, lparam: isize) -> i
       ) && crate::global_keys::window_key(msg.message, msg.wparam, msg.time);
       if held
          || global
+         || crate::input::keep_hover(msg.message)
          || (matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) && take_key(msg.wparam, msg.lparam))
       {
          // Taken: Discord gets nothing to dispatch.

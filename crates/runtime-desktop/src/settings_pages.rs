@@ -114,6 +114,9 @@ struct Open {
    /// `"themes"`) or title.
    #[serde(default)]
    tab:  Option<String>,
+   /// The calling plugin's own settings instead of either.
+   #[serde(default)]
+   own:  bool,
 }
 
 /// Runs `call`, answering JSON.
@@ -129,7 +132,11 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       },
       "open" => {
          let args: Open = if call.args.trim() == "null" { Open::default() } else { parse(call.args)? };
-         open(call.plugin, args.page.as_deref(), args.tab.as_deref())?;
+         if args.own {
+            crate::plugin_store::open_own(call.plugin);
+         } else {
+            open(call.plugin, args.page.as_deref(), args.tab.as_deref())?;
+         }
       },
       other => return Err(unhooked(Surface::SettingsPages, other)),
    }

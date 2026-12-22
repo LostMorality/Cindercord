@@ -222,6 +222,16 @@ pub enum ModalSection {
       text:   String,
       danger: bool,
    },
+   /// Starts a card: a side bar down everything until the next card.
+   Card {
+      title: String,
+      text:  String,
+   },
+   /// Titles a group of settings, usually inside a card.
+   Heading {
+      title: String,
+      text:  String,
+   },
    /// Buttons in a page's footer, left of its Close.
    Footer(Vec<ModalButton>),
    /// Makes the page a plugin's dialog: `subtitle` under its title, `size`
@@ -4953,8 +4963,11 @@ fn build_page_body(
    let mut body = gpui::v_stack(14.0)?;
    gpui::style_div(&mut body, |s| s.length(s.at.size[0], W_FULL));
    let mut settings_start = None;
+   // The body around the open card, which `body` is while one is open.
+   let mut outer: Option<RawDiv> = None;
    for (sec_idx, section) in spec.sections.iter().enumerate() {
-      if settings_start.is_some_and(|first| sec_idx > first) {
+      let boxed = matches!(section, ModalSection::Card { .. } | ModalSection::Heading { .. });
+      if settings_start.is_some_and(|first| sec_idx > first) && outer.is_none() && !boxed {
          let mut divider = gpui::raw_div()?;
          gpui::style_div(&mut divider, |s| {
             s.length(s.at.size[1], gpui_px(1.0));
@@ -5082,6 +5095,17 @@ fn build_page_body(
                }
             }
             body = push_section(body, block, frame);
+         },
+         ModalSection::Card { title, text } => {
+            let around = match outer.take() {
+               Some(around) => gpui::push_div(around, body),
+               None => body,
+            };
+            outer = Some(around);
+            body = gpui::push_div(card()?, section_title(title, text, 19.0)?);
+         },
+         ModalSection::Heading { title, text } => {
+            body = gpui::push_div(body, section_title(title, text, 16.0)?);
          },
          ModalSection::Notice {
             title,
@@ -5259,7 +5283,40 @@ fn build_page_body(
          },
       }
    }
-   Some(body)
+   Some(match outer {
+      Some(around) => gpui::push_div(around, body),
+      None => body,
+   })
+}
+
+/// A [`ModalSection::Card`]'s box.
+fn card() -> Option<RawDiv> {
+   let mut card = gpui::v_stack(14.0)?;
+   gpui::style_div(&mut card, |s| {
+      s.length(s.at.size[0], W_FULL);
+      s.lengths(&s.at.padding, gpui_px(8.0));
+      s.lengths(&s.at.corner_radii, gpui_px(3.0));
+      s.length(s.at.border_widths[3], gpui_px(3.0));
+      let bar = crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().text, None);
+      s.hsla(s.at.border_color, bar);
+   });
+   Some(card)
+}
+
+/// A card's or heading's title over what it is for.
+fn section_title(title: &str, text: &str, font_px: f32) -> Option<RawDiv> {
+   let mut block = gpui::v_stack(5.0)?;
+   let mut heading = plain_text_div(title, None, font_px)?;
+   gpui::style_div(&mut heading, |s| {
+      if let Some(weight) = s.at.font_weight {
+         s.float(weight, if font_px > 16.0 { 600.0 } else { 500.0 });
+      }
+   });
+   block = gpui::push_div(block, heading);
+   for line in text.lines() {
+      block = gpui::push_div(block, plain_text_div(line, None, 14.0)?);
+   }
+   Some(block)
 }
 
 fn setting_column(width: f32) -> Option<RawDiv> {

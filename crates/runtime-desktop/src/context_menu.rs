@@ -1826,6 +1826,10 @@ fn item_rows(
 }
 
 /// Whether the menu under a server's name takes rows.
+#[cfg_attr(
+   not(x86_desktop),
+   allow(clippy::missing_const_for_fn, reason = "reads a hook on x86")
+)]
 fn dropdown_hooked() -> bool {
    #[cfg(x86_desktop)]
    return DROPDOWN_ITEMS_ORIG.get().is_some();

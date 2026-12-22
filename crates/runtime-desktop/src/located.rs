@@ -560,6 +560,11 @@ pub static FOLDER_OPEN: Locator<locate::folder_icon::OpenTile> =
    });
 pub static GUILD_ICON: Locator<locate::guild_icon::GuildIcon> =
    Locator::new("guild_icon::guild_icon", |ix| locate::guild_icon::guild_icon(ix));
+#[cfg(x86_desktop)]
+pub static AUTOCOMPLETE_FILLS: Locator<locate::autocomplete_surface::Fills> =
+   Locator::new("autocomplete_surface::fills", |ix| {
+      locate::autocomplete_surface::fills(ix)
+   });
 pub static FOLDER_TOGGLE: Locator<locate::folder_toggle::FolderToggle> =
    Locator::new("folder_toggle::folder_toggle", |ix| {
       locate::folder_toggle::folder_toggle(ix)
