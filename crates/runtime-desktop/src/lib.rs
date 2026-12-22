@@ -54,6 +54,17 @@ mod equicord_import;
 #[cfg(x86_desktop)]
 mod favorite_media;
 mod fix_codeblock_gap;
+#[cfg(x86_desktop)]
+mod media_actions;
+/// Only x86 builds hook the favorite star the buttons sit beside.
+#[cfg(not(x86_desktop))]
+mod media_actions {
+   pub const fn active() -> bool {
+      false
+   }
+
+   pub const fn note_row(_message: u64, _event: *const std::ffi::c_void) {}
+}
 mod fetch;
 mod floating_panels;
 mod floor_relative_time;
@@ -291,6 +302,7 @@ use phoenix_runtime::{
    WasmDecorator,
    WasmGifAction,
    WasmHoverButton,
+   WasmMediaAction,
    WasmTab,
    account::FrontAccount,
    discord::{
@@ -2495,6 +2507,23 @@ impl Platform for Desktop {
 
    fn open_media(&self, items: &[MediaItem], index: usize) -> Result<(), UiRefusal> {
       media_viewer::open(items, index)
+   }
+
+   fn media_action_added(&self, action: &WasmMediaAction) -> Result<(), UiRefusal> {
+      #[cfg(x86_desktop)]
+      return media_actions::added(action);
+      #[cfg(not(x86_desktop))]
+      {
+         let _ = action;
+         Err(UiRefusal::NotFoundInThisBuild)
+      }
+   }
+
+   fn media_action_removed(&self, action: &WasmMediaAction) {
+      #[cfg(x86_desktop)]
+      media_actions::removed(action.id);
+      #[cfg(not(x86_desktop))]
+      let _ = action;
    }
 
    fn completions_added(&self, rows: WasmCompletions) -> Result<(), UiRefusal> {

@@ -178,6 +178,7 @@ pub use platform::{
    WasmDecorator,
    WasmGifAction,
    WasmHoverButton,
+   WasmMediaAction,
    WasmTab,
    steps_fit,
 };
@@ -953,6 +954,12 @@ pub fn wasm_surface_filter(listener: u64, payload: &str) -> Option<String> {
 /// listener `listener`.
 pub fn wasm_surface_event(listener: u64, payload: &str) {
    wasm::surfaces::event(listener, payload);
+}
+
+/// Runs wasm media button `action` on `message`, the message the pressed
+/// media is in.
+pub fn wasm_media_press(action: u64, message: &str) {
+   wasm::actions::media_press(action, message);
 }
 
 /// Redraws the platform's settings pages.

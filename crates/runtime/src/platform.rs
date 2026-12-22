@@ -1451,6 +1451,14 @@ pub struct MediaItem {
    pub height: Option<u32>,
 }
 
+/// A wasm plugin's button on the images and videos in messages.
+#[derive(Clone, Debug)]
+pub struct WasmMediaAction {
+   pub id:     u64,
+   pub plugin: String,
+   pub row:    ChoiceSpec,
+}
+
 /// The GIF a picker menu row was pressed on.
 #[derive(Clone, Debug)]
 pub struct PickedGif {
@@ -2215,6 +2223,14 @@ pub trait Platform: Sync {
    fn open_media(&self, _items: &[MediaItem], _index: usize) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
+
+   /// Adds `action` as a button on the media in messages. Pressing it reaches
+   /// [`crate::wasm_media_press`].
+   fn media_action_added(&self, _action: &WasmMediaAction) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn media_action_removed(&self, _action: &WasmMediaAction) {}
 
    /// Adds `completions` to the message box's `:` autocomplete.
    fn completions_added(&self, _completions: WasmCompletions) -> Result<(), UiRefusal> {

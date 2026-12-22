@@ -537,6 +537,9 @@ interface ui {
       height: option<u32>,
    }
 
+   /// Dropping it takes the button down.
+   resource media-action;
+
    /// A row in the message box's `:` autocomplete.
    record completion {
       /// What the text after `:` matches by prefix, like `jolly`.
@@ -651,6 +654,11 @@ interface ui {
    /// Opens Discord's media viewer on `items` at `index`. Every url needs the plugin's image
    /// grant for its host. Desktop only.
    open-media: func(items: list<media-item>, index: u32) -> result<_, ui-error>;
+   /// A button on the images and videos in messages, beside Discord's favorite star and shown
+   /// with it, drawn as `row`'s icon with its label as a tooltip, else as its label. Its tag gets
+   /// `ui-handler.on-message-action` with the message the media is in, and no `child`. Desktop
+   /// only.
+   add-media-action: func(tag: u32, row: choice) -> result<media-action, ui-error>;
    /// Rows in the message box's `:` autocomplete, matched by name. Desktop only.
    /// Up to 1024 rows per plugin, with nonempty names of at most 256 bytes and inserts
    /// of at most 2048 bytes. The host can also refuse rows when its shared list is full.
