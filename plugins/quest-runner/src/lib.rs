@@ -48,8 +48,9 @@ use sunbird::plugin::{
    },
    settings::{
       self,
+      Field,
+      FieldKind,
       Kind as SettingKind,
-      Spec,
       SwitchSpec,
       Value as Setting,
    },
@@ -97,6 +98,35 @@ fn switch(key: &str, default: bool) -> bool {
    }
 }
 
+fn entry(key: String, title: &str, description: String, kind: FieldKind) -> Field {
+   Field {
+      key,
+      title: title.to_owned(),
+      description: (!description.is_empty()).then_some(description),
+      kind,
+   }
+}
+
+/// A titled card, which holds the fields after it up to the next card.
+fn card(title: &str, text: &str) -> Field {
+   entry(format!("card:{title}"), title, text.to_owned(), FieldKind::Notice(false))
+}
+
+const ABOUT: &str = "QuestRunner does your Discord quests for you. Press Accept on a quest and it \
+   finishes it on its own. You only come back to claim the reward, and solve the captcha Discord \
+   shows when you claim.\n\n\
+   Video quests: it reports the video in the background in real time, every few seconds, so it \
+   takes as long as the video. By default it watches one video at a time.\n\n\
+   Every quest it can do gets a Complete button below, even kinds you turned off. Press Stop to \
+   stop that quest.\n\n\
+   Play quests: it tells Discord you are playing, with no game running. They can't go faster than \
+   their real time, because Discord's servers time them, but several can run at once.";
+const BEFORE: &str = "Automating quests breaks Discord's Terms of Service. Discord can suspend \
+   quest access, or worse, on accounts it catches. Use it on an account you're fine risking.";
+const DIFFERENT: &str = "Questify is mostly a better quest page: sorting, hiding, alerts and \
+   more.\n\nQuestRunner only finishes quests. Use both, or either one alone.";
+const IDLE: &str = "Nothing running. Accept a quest and it shows up here.";
+
 impl Options {
    fn load() -> Self {
       Self {
@@ -107,30 +137,35 @@ impl Options {
       }
    }
 
-   fn specs() -> Vec<Spec> {
-      let spec = |key: &str, title: &str, description: &str, default| {
-         Spec {
-            key:         key.to_owned(),
-            title:       title.to_owned(),
-            description: Some(description.to_owned()),
-            kind:        SettingKind::Switch(SwitchSpec {
+   fn fields() -> [Field; 4] {
+      let field = |key: &str, title: &str, description: &str, default| {
+         entry(
+            key.to_owned(),
+            title,
+            description.to_owned(),
+            FieldKind::Basic(SettingKind::Switch(SwitchSpec {
                default,
                holds: None,
-            }),
-         }
+            })),
+         )
       };
-      vec![
-         spec("autoEnroll", "Accept quests", "Accept new quests for you as soon as they appear.", false),
-         spec("videos", "Videos", "Finish video quests for you, in real time.", true),
-         spec(
+      [
+         field(
+            "autoEnroll",
+            "Auto Enroll",
+            "Accept new quests for you as soon as they appear.",
+            false,
+         ),
+         field("videos", "Videos", "Finish video quests for you, in real time.", true),
+         field(
             "oneVideoAtATime",
-            "One video at a time",
+            "One Video At A Time",
             "Watch one video quest at a time, like a normal person would.",
             true,
          ),
-         spec(
+         field(
             "direct",
-            "Direct heartbeats",
+            "Direct",
             "Also finish play, activity, Xbox and PlayStation quests by telling Discord directly. \
              Riskier: Discord can catch it.",
             false,
@@ -633,12 +668,7 @@ fn draw_panel(state: &mut State) {
       .quests
       .get(&quest)
       .map_or_else(|| quest.to_string(), |quest| quest.name.clone());
-   #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "seconds")]
-   let (done, target) = (run.done.max(0.0) as u64, run.target.max(0.0) as u64);
-   let mut subtitle = match run.kind {
-      Kind::Video => format!("Watching {done}/{target}s"),
-      Kind::Direct => format!("Playing {}/{} min", done / 60, target.div_ceil(60)),
-   };
+   let mut subtitle = note(run);
    if ids.len() > 1 {
       let _ = write!(subtitle, " (+{} more)", ids.len() - 1);
    }
@@ -662,47 +692,82 @@ fn draw_panel(state: &mut State) {
    }));
 }
 
-/// What the settings page says about `quest`, and whether its button stops it.
+/// Where a run is, as the panel and the settings page say it.
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "seconds")]
+fn note(run: &Run) -> String {
+   let (done, target) = (run.done.max(0.0) as u64, run.target.max(0.0) as u64);
+   match run.kind {
+      Kind::Video => format!("Watching {done}/{target}s"),
+      Kind::Direct => format!("{}/{} min (direct)", done / 60, target.div_ceil(60)),
+   }
+}
+
+/// What the settings page says about a quest that isn't running, and whether its button stops it.
 fn status_of(state: &State, quest: &Quest, options: &Options, at: u64) -> (&'static str, bool) {
    let forced = state.forced.contains(&quest.id);
-   if let Some(run) = state.runs.get(&quest.id) {
-      return match run.kind {
-         Kind::Video => ("Running", true),
-         Kind::Direct => ("Running (direct heartbeats)", true),
-      };
-   }
    if state.paused.contains(&quest.id) {
-      return ("Stopped by you", false);
+      return ("stopped by you. Press Complete to start it again", false);
    }
    if quest.task(options, forced).is_none() {
-      return ("Turned off in settings", false);
+      return ("this kind of quest is turned off. Press Complete to do it anyway", false);
    }
    if !quest.enrolled {
       return if wants_enroll(state, quest, options, at) {
-         ("Accepting soon", true)
+         ("accepting it soon", true)
       } else {
-         ("Not accepted", false)
+         ("not accepted yet", false)
       };
    }
    if state.yielded.get(&quest.id).is_some_and(|since| at.saturating_sub(*since) < YIELD_MS) {
-      return ("Another Discord app is running it", false);
+      return ("another Discord app is running it", false);
    }
    if at.saturating_sub(state.failed_at.get(&quest.id).copied().unwrap_or(0)) < RETRY_MS {
-      return ("Trying again soon", true);
+      return ("trying again soon", true);
    }
-   ("Waiting for its turn", true)
+   ("waiting for its turn", true)
 }
 
-fn page(state: &State, options: &Options) -> Vec<Spec> {
+fn stops(state: &State, quest: &Quest, options: &Options) -> bool {
+   state.runs.contains_key(&quest.id) || status_of(state, quest, options, now()).1
+}
+
+fn page(state: &State, options: &Options) -> Vec<Field> {
    let at = now();
-   let mut specs = Options::specs();
    let mut quests = state
       .quests
       .values()
       .filter(|quest| quest.live && !quest.completed && (quest.video.is_some() || quest.direct.is_some()))
       .collect::<Vec<_>>();
    quests.sort_unstable_by_key(|quest| quest.id);
-   for quest in quests {
+   let button = |quest: &Quest, label: &str, text: &str| {
+      entry(
+         format!("{QUEST_KEY}{}", quest.id),
+         label,
+         format!("{}\n{text}", quest.name),
+         FieldKind::Basic(SettingKind::Button(None)),
+      )
+   };
+   let mut fields = vec![
+      card("What is this?", ABOUT),
+      card("Before you use it", BEFORE),
+      card("How is this different from Questify?", DIFFERENT),
+      card("Running now", if state.runs.is_empty() { IDLE } else { "" }),
+   ];
+   let (running, waiting): (Vec<_>, Vec<_>) = quests
+      .into_iter()
+      .partition(|quest| state.runs.contains_key(&quest.id));
+   for quest in running {
+      fields.push(button(quest, "Stop", &note(&state.runs[&quest.id])));
+   }
+   if !waiting.is_empty() {
+      fields.push(entry(
+         "heading:Waiting".to_owned(),
+         "Waiting",
+         String::new(),
+         FieldKind::Notice(false),
+      ));
+   }
+   for quest in waiting {
       let (status, stops) = status_of(state, quest, options, at);
       let label = if stops {
          "Stop"
@@ -711,34 +776,31 @@ fn page(state: &State, options: &Options) -> Vec<Spec> {
       } else {
          "Accept and finish"
       };
-      specs.push(Spec {
-         key:         format!("{QUEST_KEY}{}", quest.id),
-         title:       label.to_owned(),
-         description: Some(format!("{}: {status}", quest.name)),
-         kind:        SettingKind::Button(None),
-      });
+      fields.push(button(quest, label, status));
    }
-   specs
+   fields.push(card("Settings", ""));
+   fields.extend(Options::fields());
+   fields
 }
 
 /// Redraws the panel, and the settings page when what it says changed.
 fn show() {
    let options = Options::load();
-   let specs = STATE.with_borrow_mut(|state| {
+   let fields = STATE.with_borrow_mut(|state| {
       draw_panel(state);
-      let specs = page(state, &options);
-      let drawn = specs
+      let fields = page(state, &options);
+      let drawn = fields
          .iter()
-         .map(|spec| format!("{}|{}|{:?}", spec.key, spec.title, spec.description))
+         .map(|field| format!("{}|{}|{:?}", field.key, field.title, field.description))
          .collect::<Vec<_>>()
          .join("\n");
       (drawn != state.page).then(|| {
          state.page = drawn;
-         specs
+         fields
       })
    });
-   if let Some(specs) = specs {
-      settings::define(&specs);
+   if let Some(fields) = fields {
+      settings::define_page(&fields);
    }
 }
 
@@ -1149,13 +1211,15 @@ fn route(method: Method, suffix: &str) -> Route {
 struct QuestRunner;
 
 #[sunbird_sdk::plugin(
+   platform: "desktop",
    tags: Hook,
    grants: [discord_write, gateway],
    description: "Finishes quests you accept: videos in real time, and play quests by direct heartbeats if you turn that on",
-   version: "1.1.0",
+   version: "1.2.0",
    author: "Cindercord",
    warning: "Automating quests is against Discord's rules and can get quest access suspended",
    enabled: false,
+   min_sunbird: "2026.12.20.1823",
 )]
 impl Plugin for QuestRunner {
    async fn init() -> Result<(), String> {
@@ -1260,7 +1324,7 @@ impl Plugin for QuestRunner {
          state
             .quests
             .get(&quest)
-            .is_some_and(|cached| status_of(state, cached, &options, now()).1)
+            .is_some_and(|cached| stops(state, cached, &options))
       });
       if stops { stop(quest) } else { complete(quest) }
    }
