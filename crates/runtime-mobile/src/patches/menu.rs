@@ -24,7 +24,10 @@ use crate::patches::{
    Slot,
    SlotKind,
    targets,
-   wasm::Subject,
+   wasm::{
+      ChildPress,
+      Subject,
+   },
    worker::{
       Job,
       WORKER_THREAD,
@@ -61,7 +64,12 @@ impl Answer {
          },
          Self::Submenu { action, on, user } => {
             if let Ok(child) = u32::try_from(index) {
-               queue(Job::ActionChild(action, child, on, user));
+               queue(Job::ActionChild(ChildPress {
+                  action,
+                  child,
+                  on,
+                  user,
+               }));
             }
          },
       }

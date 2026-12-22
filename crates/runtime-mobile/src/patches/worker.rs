@@ -71,7 +71,10 @@ use crate::{
       targets::Target,
       tree,
       wasm,
-      wasm::Subject,
+      wasm::{
+         ChildPress,
+         Subject,
+      },
    },
 };
 
@@ -134,8 +137,7 @@ pub enum Job {
       items:  Vec<MenuItem>,
       answer: Answer,
    },
-   /// Press a wasm action's child row on a subject, for who tapped.
-   ActionChild(u64, u32, Subject, Option<u64>),
+   ActionChild(ChildPress),
    /// Close menu `menu`, answering `index`.
    CloseMenu {
       menu:  u32,
@@ -320,8 +322,8 @@ pub fn run(job: Job) -> Vec<Op> {
          answer,
       } => patches().open_menu(title.as_deref(), body.as_ref(), items, answer),
       Job::CloseMenu { menu, index } => patches().close_menu(menu, index),
-      Job::ActionChild(action, child, on, user) => {
-         on.press(action, Some(child), user);
+      Job::ActionChild(press) => {
+         press.run();
          Vec::new()
       },
       Job::OpenPage {

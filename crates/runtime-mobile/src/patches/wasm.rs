@@ -124,6 +124,20 @@ impl Subject {
    }
 }
 
+/// `user`'s press of child row `child` of wasm action `action` on `on`.
+pub struct ChildPress {
+   pub action: u64,
+   pub child:  u32,
+   pub on:     Subject,
+   pub user:   Option<u64>,
+}
+
+impl ChildPress {
+   pub fn run(&self) {
+      self.on.press(self.action, Some(self.child), self.user);
+   }
+}
+
 /// The sheet a wasm action with children opens.
 #[derive(Clone)]
 struct Submenu {
