@@ -12,6 +12,7 @@ mod calc;
 pub mod props;
 pub mod rules;
 pub mod selector;
+mod web;
 
 use std::{
    fmt,
@@ -48,6 +49,7 @@ use crate::{
          Selector,
          Target,
       },
+      web::Surface,
    },
    read::{
       Lines,
@@ -295,7 +297,7 @@ impl Reader<'_> {
          ("@import", ..) => Err("a theme is one file: @import is not read".to_owned()),
          _ if word.starts_with('@') && scoped => Err(format!("{word} is not read inside a mode")),
          _ if word.starts_with('@') => Err(format!("{word} is not read")),
-         (_, Some((body, base)), None) => self.rule(head, body, base),
+         (_, Some((body, base)), None) => self.rules(statement, body, base),
          (_, None, _) if head.starts_with("--") => Ok(()),
          (_, None, _)
             if scoped
@@ -349,10 +351,44 @@ impl Reader<'_> {
       Ok(())
    }
 
+   /// The rules of a list: of the elements it names, and of those its web
+   /// classes stand for. A theme for the web lists classes nothing here stands
+   /// for next to those, so there each is left out by itself.
+   fn rules(&mut self, list: &Statement<'_>, body: &str, base: usize) -> Result<(), String> {
+      let found = crate::read::list(list.head)
+         .map(|text| {
+            let (select, hover) =
+               text.strip_suffix(":hover").map_or((text, ""), |select| (select, ":hover"));
+            (text, Surface::read(select), hover)
+         })
+         .collect::<Vec<_>>();
+      if found.iter().all(|(_, surface, _)| surface.is_none()) {
+         return self.rule(list.head, body, base, None);
+      }
+      for (text, surface, hover) in found {
+         let written = match surface {
+            Some(surface) if !surface.scope.includes(self.mode) => continue,
+            Some(surface) => self.rule(&format!("{}{hover}", surface.select), body, base, Some(surface)),
+            None => self.rule(text, body, base, None),
+         };
+         if let Err(why) = written {
+            self.problem(list.at, why);
+         }
+      }
+      Ok(())
+   }
+
    /// One rule per selector of the list, sharing the block's properties. A
    /// list one of whose selectors cannot be read is left out whole, and a
    /// declaration that does nothing on one of them is reported once.
-   fn rule(&mut self, head: &str, body: &str, base: usize) -> Result<(), String> {
+   /// Of a web `surface`'s rule only the look is taken.
+   fn rule(
+      &mut self,
+      head: &str,
+      body: &str,
+      base: usize,
+      surface: Option<Surface>,
+   ) -> Result<(), String> {
       let mut written = Vec::new();
       for text in list(head) {
          if self.count + written.len() == Sheet::MOST {
@@ -375,9 +411,15 @@ impl Reader<'_> {
       let mut read = Vec::new();
       for Said { at, said } in declarations(body, base) {
          match said.and_then(|(name, value)| self.declaration(name, value).map(|said| (name, said))) {
+            Ok((_, (_, said)))
+               if surface.is_some_and(|surface| !said.iter().all(|prop| surface.takes(prop))) => {},
             Ok((name, (important, said))) => read.push((at, important, (name, said))),
             Err(why) => self.problem(at, why),
          }
+      }
+      // Nothing of its look is left.
+      if surface.is_some() && read.is_empty() && !body.trim().is_empty() {
+         return Ok(());
       }
       let mut kinds = Vec::new();
       for (text, block, selector) in &written {
@@ -510,6 +552,37 @@ mod tests {
       assert_eq!(rules[0].props[0], Prop::Background(Color::rgb(0x46, 0xAE, 0xC5)));
       assert!(rules[0].props.contains(&Prop::BorderColor(Color::rgb(0x33, 0x33, 0x33))));
       assert_eq!(rules[2].block, Block::Hover);
+   }
+
+   #[test]
+   fn a_web_class_gives_its_element_the_look_and_not_the_layout() {
+      let found = read(
+         ".sidebar_a1, #x { background: #101112; width: 10px; }\n.panels_a, .other_b { \
+          border-radius: 4px; display: none; }\n.theme-light .chat_c { background: #fff; \
+          }\n.visual-refresh { .member_d:hover { background: #333; } }\n.membersWrap_e { \
+          background: #222; }\n.members_e { background: transparent; }",
+      );
+      ends(&found.dark, &["#sidebar-nav", "#x", "#user-panels", "#member", "#member-list-aside"]);
+      let rules = &found.dark.rules;
+      assert_eq!(rules[0].props.len(), 1, "no width");
+      assert!(rules[1].props.len() > 1, "an ID keeps its layout");
+      assert!(!rules[2].props.contains(&Prop::Hidden));
+      assert_eq!(rules[3].block, Block::Hover);
+      assert_eq!(rules[4].props[0], Prop::Background(Color::rgb(0x22, 0x22, 0x22)));
+      assert_eq!(found.light.rules.len(), 6);
+      assert_eq!(found.problems.len(), 1, "the class nothing stands for: {found:?}");
+      assert_eq!(found.problems[0].line, 3);
+   }
+
+   #[test]
+   fn every_surface_is_a_selector() {
+      let doc = include_str!("../../../../docs/element-rules.md");
+      for (word, select, _) in web::SURFACES {
+         assert!(Selector::parse(select).is_ok(), "{word}: {select}");
+         let class = format!("`{word}_`");
+         let row = doc.lines().find(|line| line.starts_with('|') && line.contains(&class));
+         assert!(row.is_some_and(|row| row.contains(&format!("| `{select}` |"))), "{class}: {row:?}");
+      }
    }
 
    #[test]

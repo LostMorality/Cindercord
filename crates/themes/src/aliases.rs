@@ -323,10 +323,11 @@ fn expand_channels(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String
 /// set, so the rows keep Discord's live colours instead of the web's.
 pub(crate) fn keep_native_channels(raw: &BTreeMap<String, String>, resolved: &mut BTreeMap<String, String>) {
    for (name, value) in raw.range("--channel-".to_owned()..).take_while(|(name, _)| name.starts_with("--channel-")) {
+      let value = value.trim();
       let named = value
-         .trim()
-         .strip_prefix("var(")
-         .and_then(|rest| rest.strip_suffix(')'))
+         .get(..4)
+         .filter(|function| function.eq_ignore_ascii_case("var("))
+         .and_then(|_| value[4..].strip_suffix(')'))
          .map(str::trim)
          .filter(|inner| !inner.contains([',', '(', ')']));
       if named.is_some_and(|named| !raw.contains_key(&named.to_ascii_lowercase())) {

@@ -1,0 +1,193 @@
+//! The class names of Discord's web client, read as the elements they stand
+//! for, so that a theme written for the web also gives the panels its colors.
+//!
+//! A web class is a word and a hash that changes with Discord's builds
+//! (`sidebar_5e434`), so themes also write `[class*="sidebar_"]`. Only words
+//! that name one surface of the window are read: `container_` or `title_`
+//! name hundreds of elements.
+
+use crate::{
+   css::{
+      Scope,
+      classify_compound,
+   },
+   elements::props::{
+      Edges,
+      Prop,
+   },
+   read::bare,
+};
+
+/// The selector of the element a class word stands for, and whether the web
+/// draws it inside another word of the same element.
+pub(super) const SURFACES: [(&str, &str, bool); 14] = [
+   ("sidebar", "#sidebar-nav", false),
+   ("sidebarList", "#sidebar-nav > #channels", false),
+   ("privateChannels", "#dm-list-box", false),
+   ("panels", "#user-panels", false),
+   ("guilds", "#rail-nav > #rail", false),
+   ("chat", "#chat-pane", false),
+   ("chatContent", "#chat-pane", true),
+   ("channelTextArea", "#composer-area > div:not([id]):not(:nth-child(3))", false),
+   ("membersWrap", "#member-list-aside", false),
+   ("members", "#member-list-aside", true),
+   ("member", "#member", false),
+   ("newMessagesBar", "#new-messages-bar-controls::box", false),
+   ("nowPlayingColumn", "#friends-active-now", false),
+   ("peopleColumn", "#friends-main", false),
+];
+
+/// What a web selector styles here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Surface {
+   pub(super) select: &'static str,
+   pub(super) scope:  Scope,
+   inner:             bool,
+}
+
+impl Surface {
+   /// Reads `select` if its last part is a web class of [`SURFACES`] and the
+   /// parts in front hold it: other surfaces, or what holds the whole window
+   /// (`.visual-refresh`, `#app-mount`). A surface is one element, so the
+   /// parts in front only say in which mode the rule applies.
+   pub(super) fn read(select: &str) -> Option<Self> {
+      let mut words = parts(select);
+      let (_, inner, found) = surface(words.pop()?)?;
+      let mut scope = Scope::Both;
+      for word in words {
+         match classify_compound(word, 0) {
+            Some(Scope::Both) => {},
+            Some(inside) => scope = inside,
+            None => {
+               surface(word)?;
+            },
+         }
+      }
+      Some(Self {
+         select: found,
+         scope,
+         inner,
+      })
+   }
+
+   /// Whether `prop` is part of the look a web rule brings. Its layout is
+   /// made for the web's boxes, and would break the ones here. An inner box
+   /// that is see-through shows the outer one, which is the same element here.
+   pub(super) const fn takes(self, prop: &Prop) -> bool {
+      match prop {
+         Prop::Background(color) => !(self.inner && color.a == 0),
+         Prop::BorderColor(_) | Prop::Edge(Edges::BorderWidth | Edges::Radius, ..) => true,
+         _ => false,
+      }
+   }
+}
+
+/// The compound selectors of `select`, without its combinators. `+` and `~`
+/// stay, as parts nothing reads.
+fn parts(select: &str) -> Vec<&str> {
+   let mut parts = Vec::new();
+   let mut start = 0;
+   let cuts = bare(select).filter(|&(_, byte)| byte.is_ascii_whitespace() || byte == b'>');
+   for (at, _) in cuts.chain([(select.len(), b' ')]) {
+      let part = &select[start..at];
+      start = at + 1;
+      if !part.is_empty() {
+         parts.push(part);
+      }
+   }
+   parts
+}
+
+/// The surface all the classes of `compound` name.
+fn surface(compound: &str) -> Option<(&'static str, bool, &'static str)> {
+   let mut rest = compound;
+   let mut found: Option<(&str, bool, &str)> = None;
+   while !rest.is_empty() {
+      let (class, after) = class(rest)?;
+      let (word, _) = class.split_once('_')?;
+      let &(word, select, inner) = SURFACES.iter().find(|&&(known, ..)| known == word)?;
+      if found.is_some_and(|(known, ..)| known != word) {
+         return None;
+      }
+      found = Some((word, inner, select));
+      rest = after;
+   }
+   found
+}
+
+/// The class a compound starts with, `.name`, `[class^="name"]` or
+/// `[class*="name"]`, and what follows it.
+fn class(text: &str) -> Option<(&str, &str)> {
+   if let Some(name) = text.strip_prefix('.') {
+      let end = name
+         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+         .unwrap_or(name.len());
+      return Some(name.split_at(end));
+   }
+   let inside = text.strip_prefix("[class")?;
+   let inside = inside.strip_prefix("^=").or_else(|| inside.strip_prefix("*="))?;
+   let (value, after) = inside.split_once(']')?;
+   let value = ['"', '\'']
+      .into_iter()
+      .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote))
+      .unwrap_or(value);
+   Some((value, after))
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn select(text: &str) -> Option<&'static str> {
+      Surface::read(text).map(|surface| surface.select)
+   }
+
+   #[test]
+   fn a_class_of_one_surface_is_read_however_it_is_written() {
+      for text in [
+         ".sidebar_5e434",
+         ".sidebar__5e434",
+         "[class^=\"sidebar_\"]",
+         "[class*='sidebar_']",
+         "[class*=sidebar_]",
+         ".sidebar_5e434[class*=\"sidebar_\"]",
+         ".visual-refresh .sidebar_5e434",
+         "#app-mount > .sidebar_5e434",
+      ] {
+         assert_eq!(select(text), Some("#sidebar-nav"), "{text}");
+      }
+      assert_eq!(select(".sidebar_5e434 .panels_5e434"), Some("#user-panels"));
+      assert_eq!(select(".sidebar_a>.sidebarList_b"), Some("#sidebar-nav > #channels"));
+   }
+
+   #[test]
+   fn what_may_be_another_element_is_not_read() {
+      for text in [
+         "",
+         ".container_5e434",
+         ".sidebar",
+         "[class*=\"sidebar\"]",
+         "[class$=\"sidebar_\"]",
+         "[class*=\"sidebar_\"",
+         ".sidebar_5e434.hidden_5e434",
+         ".sidebar_a.panels_b",
+         ".sidebar_a .link_b",
+         ".modal_a .sidebar_b",
+         ".sidebar_a + .chat_b",
+         ".sidebar_a::before",
+         ".sidebar_a:not(.b)",
+         "div.sidebar_a",
+         "#sidebar-nav",
+      ] {
+         assert_eq!(select(text), None, "{text}");
+      }
+   }
+
+   #[test]
+   fn a_theme_class_in_front_decides_the_mode() {
+      let scope = |text| Surface::read(text).map(|surface| surface.scope);
+      assert_eq!(scope(".theme-light .chat_a"), Some(Scope::Light));
+      assert_eq!(scope(".theme-dark .sidebar_b .panels_a"), Some(Scope::Dark));
+      assert_eq!(scope(".chat_a"), Some(Scope::Both));
+   }
+}

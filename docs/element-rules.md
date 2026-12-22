@@ -41,7 +41,8 @@ The debug shell records the IDs of the containers Discord lays out, and DevTools
 | `*`, `body`, `#app-mount` | no | the token reader's, like `:root`: they hold variables and rules, and a property in them does nothing |
 | `Avatar` | no | a type name is never what a rule styles |
 | `dm-list` | no | an ID is written `#dm-list` |
-| `.dm` | no | there are no classes |
+| `.sidebar_5e434`, `[class*="sidebar_"]` | yes | a class of the web client that names one surface, see [Web class names](#web-class-names) |
+| `.dm` | no | there are no other classes |
 | `div#x` | no | an ID stands alone |
 | `#a + #b`, `#a ~ #b` | no | a path holds ancestors, not siblings |
 | `#a img` | no | the images an element paints are `#a::image` |
@@ -50,6 +51,27 @@ The debug shell records the IDs of the containers Discord lays out, and DevTools
 | `#a:nth-child(2n+1)` | no | a position is a number, `odd` or `even` |
 | `#a:not(#b, #c)` | no | `:not(#b):not(#c)` |
 | `div:nth-child(2)::text` | no | what is painted is found by names alone |
+
+## Web class names
+
+A theme for Discord's web client names its elements by a word and a hash that changes with each build (`.sidebar_5e434`), or by the word alone (`[class^="sidebar_"]`, `[class*="sidebar_"]`). The words that name one surface are read as the element that stands for it:
+
+| Web class | Element |
+|---|---|
+| `sidebar_` | `#sidebar-nav` |
+| `sidebarList_` | `#sidebar-nav > #channels` |
+| `privateChannels_` | `#dm-list-box` |
+| `panels_` | `#user-panels` |
+| `guilds_` | `#rail-nav > #rail` |
+| `chat_`, `chatContent_` | `#chat-pane` |
+| `channelTextArea_` | `#composer-area > div:not([id]):not(:nth-child(3))` |
+| `membersWrap_`, `members_` | `#member-list-aside` |
+| `member_` | `#member` |
+| `newMessagesBar_` | `#new-messages-bar-controls::box` |
+| `nowPlayingColumn_` | `#friends-active-now` |
+| `peopleColumn_` | `#friends-main` |
+
+Such a rule brings its background color, borders and corners. The rest of it is the layout of the web's boxes and is left out without a word. In front may stand other classes of the table and what holds the whole window (`.visual-refresh .sidebar_5e434`); `.theme-dark` or `.theme-light` there decides the mode. At the end may stand `:hover`, on an element whose selector ends in its ID. A selector with any other class, or with `::before`, is left out, and in a list only it is.
 
 ## Properties
 

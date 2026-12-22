@@ -171,7 +171,7 @@ fn split_top_level(s: &str, split: impl Fn(u8) -> bool) -> Vec<&str> {
 /// Classifies one compound selector (`:root.theme-dark`, `html`,
 /// `:is(.theme-dark, .theme-light .theme-dark)`), or returns `None` if any of
 /// its simple tokens targets a component.
-fn classify_compound(compound: &str, depth: usize) -> Option<Scope> {
+pub(crate) fn classify_compound(compound: &str, depth: usize) -> Option<Scope> {
    let bytes = compound.as_bytes();
    let mut has_dark = false;
    let mut has_variant = false;
@@ -314,10 +314,13 @@ pub(crate) const PAGE_BACKGROUND: &str = "--:background";
 /// Whether a global block's declaration `name: value` may hold the picture the
 /// wallpaper is read from.
 pub(crate) fn may_be_page_picture(name: &str, value: &str) -> bool {
-   let name = name.trim();
    let value = value.to_ascii_lowercase();
-   (name.eq_ignore_ascii_case("background") || name.eq_ignore_ascii_case("background-image"))
-      && (value.contains("url(") || value.contains("var("))
+   is_page_background(name) && (value.contains("url(") || value.contains("var("))
+}
+
+fn is_page_background(name: &str) -> bool {
+   let name = name.trim();
+   name.eq_ignore_ascii_case("background") || name.eq_ignore_ascii_case("background-image")
 }
 
 /// Strips `/* ... */` comments while reading `@name`, `@description`,
@@ -387,9 +390,12 @@ fn strip_comments_and_meta(css: &str) -> (String, ThemeMeta) {
 
 /// Extracts `--name: value` declarations from a single declaration block body.
 fn parse_declarations(body: &str, out: &mut BTreeMap<String, String>) {
+   let mut picture = None;
    for (name, raw_val) in declarations(body, 0).filter_map(|declaration| declaration.said.ok()) {
-      if may_be_page_picture(name, raw_val) {
-         out.insert(PAGE_BACKGROUND.to_owned(), strip_important(raw_val).to_owned());
+      if is_page_background(name) {
+         // Without a picture it takes back the one above it in this block. In
+         // another block it may be another element's, over this one's.
+         picture = may_be_page_picture(name, raw_val).then(|| strip_important(raw_val));
          continue;
       }
       if !name.starts_with("--") || name.contains([' ', '\t', '\r', '\n', '{', '}', '(', ')']) {
@@ -399,6 +405,9 @@ fn parse_declarations(body: &str, out: &mut BTreeMap<String, String>) {
       if !val.is_empty() {
          out.insert(name.to_ascii_lowercase(), val.to_owned());
       }
+   }
+   if let Some(picture) = picture {
+      out.insert(PAGE_BACKGROUND.to_owned(), picture.to_owned());
    }
 }
 
