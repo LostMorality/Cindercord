@@ -882,9 +882,10 @@ pub fn wasm_page_event(page: u64, event: PageEvent) {
    wasm::pages::event(page, event);
 }
 
-/// Tells the plugin behind wasm profile tab `tab` that it opened on `user`.
-pub fn wasm_tab_opened(tab: u64, user: u64) {
-   wasm::tabs::opened(tab, user);
+/// Tells the plugin behind wasm profile tab `tab` that `account` opened it on
+/// `user`.
+pub fn wasm_tab_opened(tab: u64, user: u64, account: Option<u64>) {
+   wasm::tabs::opened(tab, user, account);
 }
 
 /// Sends a press to the wasm button or shortcut the platform holds as `id`.

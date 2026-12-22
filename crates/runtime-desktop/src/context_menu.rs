@@ -818,7 +818,7 @@ fn run_press(queued: &QueuedPress) {
          match author_of(&json(id, channel)) {
             // Reading the message can outlast an account switch.
             _ if !queued.runs_for(phoenix_runtime::account::current_user()) => {},
-            Some(user) => phoenix_runtime::wasm_tab_opened(tab, user),
+            Some(user) => phoenix_runtime::wasm_tab_opened(tab, user, queued.user),
             None => phoenix_ui_desktop::toast("This message has no author to show"),
          }
       },

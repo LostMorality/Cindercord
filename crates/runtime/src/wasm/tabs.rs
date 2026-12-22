@@ -105,8 +105,9 @@ impl ui::HostProfileTab for Guest {
    }
 }
 
-/// Sends `opened(user)` to the plugin behind tab `tab`.
-pub fn opened(tab: u64, user: u64) {
+/// Sends `opened(user)` to the plugin behind tab `tab`, unless another account
+/// than `account` has taken over by the time it gets there.
+pub fn opened(tab: u64, user: u64, account: Option<u64>) {
    let Some((session, tag)) = lock(&TABS)
       .iter()
       .find(|registration| registration.tab.id == tab)
@@ -117,6 +118,9 @@ pub fn opened(tab: u64, user: u64) {
    let place = place_here();
    session.run(Box::new(move |accessor, exports| {
       Box::pin(async move {
+         if super::actions::switched_from(account) {
+            return Ok(());
+         }
          match exports.ui.as_ref() {
             Some(handler) => {
                handler

@@ -797,7 +797,7 @@ pub fn menu_children(id: u64, target: MenuTarget, on: u64) -> Option<Vec<ChoiceS
 }
 
 /// A press waits behind the plugin's other callbacks, long enough to switch.
-fn switched_from(user: Option<u64>) -> bool {
+pub(super) fn switched_from(user: Option<u64>) -> bool {
    crate::account::current_user() != user
 }
 
