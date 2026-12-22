@@ -408,10 +408,7 @@ impl Reader<'_> {
       for (text, surface, hover) in found {
          match surface {
             Some(surface) => {
-               let known = named.iter().any(|&(other, over): &(Surface, _)| {
-                  other.select == surface.select && over == hover
-               });
-               if !known && self.applies(surface, hover) {
+               if !named.contains(&(surface, hover)) {
                   named.push((surface, hover));
                }
             },
@@ -422,6 +419,9 @@ impl Reader<'_> {
          }
       }
       for (surface, hover) in named {
+         if !self.applies(surface, hover) {
+            continue;
+         }
          let select = format!("{}{hover}", surface.select);
          let before = self.props;
          if let Err(why) = self.rule(&select, body, base, Some(surface)) {
@@ -702,6 +702,23 @@ mod tests {
       let both = [one, two];
       assert_eq!(backgrounds(&format!("{darker}{again}")), both, "every rule of the variant");
       assert_eq!(backgrounds(&format!("{darker}{dark}")), both, "the last one applies");
+   }
+
+   #[test]
+   fn a_list_that_names_dark_mode_counts_as_a_rule_for_it() {
+      let found = read(
+         ".sidebar_a, .theme-dark .sidebar_a { background: #222; }
+          .theme-darker .sidebar_a { background: #111; }",
+      );
+      let two = Prop::Background(Color::rgb(0x22, 0x22, 0x22));
+      let mut props = found.dark.rules.iter().flat_map(|rule| rule.props.iter());
+      assert!(props.all(|prop| *prop == two));
+   }
+
+   #[test]
+   fn an_inner_box_in_a_list_leaves_the_outer_one() {
+      let found = read(".chatContent_a, .chat_a { background: transparent; }");
+      assert_eq!(found.dark.rules.len(), 1);
    }
 
    #[test]
