@@ -504,7 +504,20 @@ impl<T: PartialEq> ClickTable<T> {
 static NEXT_CLICK_TOKEN: AtomicU64 = AtomicU64::new(1);
 static CLICKS: LazyLock<Mutex<ClickTable>> = LazyLock::new(|| Mutex::new(ClickTable::new()));
 /// The action worker's queue, while one runs.
-static WORKER_TX: Mutex<Option<mpsc::SyncSender<PendingClick>>> = Mutex::new(None);
+static WORKER_TX: Mutex<Option<mpsc::SyncSender<QueuedPress>>> = Mutex::new(None);
+
+/// A press waiting for the action worker, and who was signed in when it was
+/// made, so one still waiting after an account switch never runs.
+struct QueuedPress {
+   click: PendingClick,
+   user:  Option<u64>,
+}
+
+/// Whether a press made as `pressed` may still run for `now`. An account
+/// that isn't known yet is no switch.
+fn same_account(pressed: Option<u64>, now: Option<u64>) -> bool {
+   pressed.zip(now).is_none_or(|(pressed, now)| pressed == now)
+}
 /// Presses waiting behind a running action; more are dropped, never waited on.
 const PRESS_QUEUE: usize = 64;
 
@@ -697,8 +710,9 @@ fn ensure_worker() {
 }
 
 /// Hands `press` to the action worker, and says so when none can take it.
-fn send_press(press: PendingClick) {
-   if !queue_press(press) {
+fn send_press(click: PendingClick) {
+   let user = phoenix_runtime::account::current_user();
+   if !queue_press(QueuedPress { click, user }) {
       say_busy();
    }
 }
@@ -709,7 +723,7 @@ fn say_busy() {
 
 /// Whether `press` reached an action worker, starting a new one when the
 /// last failed to start or stopped.
-fn queue_press(press: PendingClick) -> bool {
+fn queue_press(press: QueuedPress) -> bool {
    let mut tx = WORKER_TX.lock().unwrap_or_else(PoisonError::into_inner);
    let press = match tx.as_ref() {
       Some(worker) => {
@@ -734,12 +748,16 @@ fn queue_press(press: PendingClick) -> bool {
    sent
 }
 
-fn spawn_worker() -> Option<mpsc::SyncSender<PendingClick>> {
-   let (tx, rx) = mpsc::sync_channel::<PendingClick>(PRESS_QUEUE);
+fn spawn_worker() -> Option<mpsc::SyncSender<QueuedPress>> {
+   let (tx, rx) = mpsc::sync_channel::<QueuedPress>(PRESS_QUEUE);
    match std::thread::Builder::new()
       .name("sunbird-msg-act".to_owned())
       .spawn(move || {
-         while let Ok(press) = rx.recv() {
+         while let Ok(QueuedPress { click: press, user }) = rx.recv() {
+            if !same_account(user, phoenix_runtime::account::current_user()) {
+               log::info!("context menu: dropped a press made before an account switch");
+               continue;
+            }
             let on = press.target.id();
             // One row's panic leaves the presses queued behind it to run.
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_press(&press))).is_err()
@@ -4315,6 +4333,14 @@ mod tests {
    use std::time::Instant;
 
    use super::*;
+
+   #[test]
+   fn a_press_from_another_account_does_not_run() {
+      assert!(same_account(Some(1), Some(1)));
+      assert!(!same_account(Some(1), Some(2)));
+      assert!(same_account(None, Some(1)));
+      assert!(same_account(Some(1), None));
+   }
 
    #[test]
    fn a_row_registered_again_keeps_its_token() {
