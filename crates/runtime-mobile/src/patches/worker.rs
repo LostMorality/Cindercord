@@ -80,7 +80,8 @@ pub enum Job {
    ConfirmDelete(i32, Place),
    Evaluate(ContributionId, Place),
    Evaluated(ContributionId, Place, Outcome),
-   Press(ContributionId, Place),
+   /// The user is who was signed in at the tap.
+   Press(ContributionId, Place, Option<u64>),
    Suggest,
    Pick {
       input: i32,
@@ -133,12 +134,8 @@ pub enum Job {
       items:  Vec<MenuItem>,
       answer: Answer,
    },
-   /// Press wasm action `action` on `on` with its child row `child`.
-   ActionChild {
-      action: u64,
-      child:  u32,
-      on:     Subject,
-   },
+   /// Press a wasm action's child row on a subject, for who tapped.
+   ActionChild(u64, u32, Subject, Option<u64>),
    /// Close menu `menu`, answering `index`.
    CloseMenu {
       menu:  u32,
@@ -323,8 +320,8 @@ pub fn run(job: Job) -> Vec<Op> {
          answer,
       } => patches().open_menu(title.as_deref(), body.as_ref(), items, answer),
       Job::CloseMenu { menu, index } => patches().close_menu(menu, index),
-      Job::ActionChild { action, child, on } => {
-         on.press(action, Some(child));
+      Job::ActionChild(action, child, on, user) => {
+         on.press(action, Some(child), user);
          Vec::new()
       },
       Job::OpenPage {
@@ -352,7 +349,7 @@ pub fn run(job: Job) -> Vec<Op> {
       Job::Evaluated(contribution, place, outcome) => {
          patches().evaluated(contribution, place, outcome)
       },
-      Job::Press(contribution, place) => press(contribution, &place),
+      Job::Press(contribution, place, user) => press(contribution, &place, user),
       Job::Suggest => patches().suggested(),
       Job::Pick { input, name } => patches().pick(input, &name),
       Job::Submit { input, text, frame } => commands::submit(input, &text, &frame),
@@ -412,10 +409,14 @@ fn callback(call: impl FnOnce(&Engine)) -> Vec<Op> {
    Vec::new()
 }
 
-/// Runs `contribution`'s press in the engine that owns it.
-fn press(contribution: ContributionId, place: &Place) -> Vec<Op> {
+/// Runs `contribution`'s press in the engine that owns it, unless the account
+/// is no longer `user`, who tapped.
+fn press(contribution: ContributionId, place: &Place, user: Option<u64>) -> Vec<Op> {
+   if phoenix_runtime::account::current_user() != user {
+      return Vec::new();
+   }
    let context = press_context(place);
-   if wasm::press(contribution, subject(place, &context)) {
+   if wasm::press(contribution, subject(place, &context), user) {
       return Vec::new();
    }
    callback(|engine| {

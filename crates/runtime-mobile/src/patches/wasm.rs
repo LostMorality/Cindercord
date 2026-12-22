@@ -87,8 +87,8 @@ pub enum Subject {
 }
 
 impl Subject {
-   pub fn press(&self, action: u64, child: Option<u32>) {
-      let user = phoenix_runtime::account::current_user();
+   /// `user` is who was signed in at the tap.
+   pub fn press(&self, action: u64, child: Option<u32>, user: Option<u64>) {
       let taken = match self {
          Self::Message(message) => phoenix_runtime::wasm_action_press(action, child, message, user),
          Self::Menu(target, id) => {
@@ -108,9 +108,9 @@ impl Subject {
       }
    }
 
-   /// You, in the sheet where you set your status.
-   fn status() -> Option<Self> {
-      phoenix_runtime::account::current_user().map(|me| Self::Menu(MenuTarget::Status, me))
+   /// `user`, in the sheet where they set their status.
+   fn status(user: Option<u64>) -> Option<Self> {
+      user.map(|me| Self::Menu(MenuTarget::Status, me))
    }
 
    /// `rows` as the plugin labels them for this menu now, the same ones.
@@ -469,38 +469,42 @@ pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
 pub fn visible(contribution: ContributionId, on: Option<Subject>) -> Option<Outcome> {
    let (action, on) = match owner(contribution)? {
       Owned::Action(action) => (action, on),
-      Owned::Status(action) => (action, Subject::status()),
+      Owned::Status(action) => {
+         let user = phoenix_runtime::account::current_user();
+         (action, Subject::status(user))
+      },
       Owned::Decorator(_) | Owned::Button(_) | Owned::Tab(_) => return None,
    };
    let shown = on.map_or(Some(false), |on| on.asked(action));
    Some(shown.map_or(Outcome::Busy, Outcome::Shown))
 }
 
-/// Sends a press of `contribution` to its wasm owner. `false` when it has
-/// none.
-pub fn press(contribution: ContributionId, on: Option<Subject>) -> bool {
+/// Sends `user`'s press of `contribution` to its wasm owner. `false` when it
+/// has none.
+pub fn press(contribution: ContributionId, on: Option<Subject>, user: Option<u64>) -> bool {
    match owner(contribution) {
       Some(Owned::Button(id)) => phoenix_runtime::wasm_button_pressed(id),
-      Some(Owned::Action(action)) => press_action(action, on),
-      Some(Owned::Status(action)) => press_action(action, Subject::status()),
+      Some(Owned::Action(action)) => press_action(action, on, user),
+      Some(Owned::Status(action)) => press_action(action, Subject::status(user), user),
       Some(Owned::Decorator(_) | Owned::Tab(_)) | None => return false,
    }
    true
 }
 
-/// Presses wasm action `action` on `on`, or opens the sheet of its rows.
-fn press_action(action: u64, on: Option<Subject>) {
+/// Presses wasm action `action` on `on` for `user`, or opens the sheet of its
+/// rows.
+fn press_action(action: u64, on: Option<Subject>, user: Option<u64>) {
    let Some(on) = on else {
       return;
    };
    let Some(submenu) = submenus().get(&action).cloned() else {
-      on.press(action, None);
+      on.press(action, None, user);
       return;
    };
    queue(Job::Menu {
       title:  Some(submenu.title),
       body:   None,
       items:  items(&on.children(action, submenu.rows)),
-      answer: Answer::Submenu { action, on },
+      answer: Answer::Submenu { action, on, user },
    });
 }

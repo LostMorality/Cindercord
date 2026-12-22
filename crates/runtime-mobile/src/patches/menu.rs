@@ -43,8 +43,13 @@ pub struct MenuItem {
 pub enum Answer {
    /// A thread waiting in [`show`].
    Wait(Sender<i32>),
-   /// Wasm action `action`, pressed on `on`, whose child row is chosen.
-   Submenu { action: u64, on: Subject },
+   /// Wasm action `action`, pressed on `on` by `user`, whose child row is
+   /// chosen.
+   Submenu {
+      action: u64,
+      on:     Subject,
+      user:   Option<u64>,
+   },
 }
 
 impl Answer {
@@ -54,9 +59,9 @@ impl Answer {
          Self::Wait(sender) => {
             let _ = sender.send(index);
          },
-         Self::Submenu { action, on } => {
+         Self::Submenu { action, on, user } => {
             if let Ok(child) = u32::try_from(index) {
-               queue(Job::ActionChild { action, child, on });
+               queue(Job::ActionChild(action, child, on, user));
             }
          },
       }

@@ -288,7 +288,8 @@ impl Patches {
             place,
             dismiss,
          } => {
-            queue(Job::Press(contribution, place));
+            let user = phoenix_runtime::account::current_user();
+            queue(Job::Press(contribution, place, user));
             let slot = self.slots.iter().find(|slot| slot.all.contains(&node));
             if dismiss && let Some(sheet) = slot.and_then(|slot| self.mirror.sheet_of(slot.parent))
             {
