@@ -37,7 +37,6 @@ use std::{
       PoisonError,
       atomic::{
          AtomicBool,
-         AtomicU32,
          AtomicU64,
          AtomicUsize,
          Ordering,
@@ -800,8 +799,7 @@ static SCALE_FADE: OnceLock<ScaleFadeSymbols> = OnceLock::new();
 static PUMP_RUNNING: AtomicBool = AtomicBool::new(false);
 /// Set while one mouse press is dispatched if it landed on the modal card.
 static PRESS_IN_CARD: AtomicBool = AtomicBool::new(false);
-static REDRAW_MESSAGE: AtomicU32 = AtomicU32::new(0);
-static WINDOW_VAL_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static FORCE_UPDATE: OnceLock<phoenix_sigs::locate::gpui::ForceUpdate> = OnceLock::new();
 
 // Discord's `modal-layer-card` spring parameters (open underdamped, close overdamped).
 const MODAL_SCALE_FROM: f32 = 0.90;
@@ -3308,21 +3306,23 @@ pub fn refresh_overlays() {
 /// Forces every visible GPUI window in this process to re-render, from any
 /// thread.
 pub fn force_redraw() {
-   let offset = WINDOW_VAL_OFFSET.load(Ordering::Acquire);
-   Os::force_redraw(REDRAW_MESSAGE.load(Ordering::Relaxed), offset);
+   Os::force_redraw(FORCE_UPDATE.get().copied());
 }
 
-/// Locates GPUI's own message for a forced redraw, which [`force_redraw`]
-/// posts, and the field its `wParam` is checked against.
+/// Locates the message GPUI's window procedure redraws for and the field it
+/// checks that message's `wParam` against, which [`force_redraw`] posts.
 #[cfg(windows)]
 pub fn install_redraw(ix: &crate::located::LazyIndex<'_>) {
-   match crate::located::get("gpui::forced_redraw", || {
-      phoenix_sigs::locate::gpui::forced_redraw(ix)
+   match crate::located::get("gpui::force_update", || {
+      phoenix_sigs::locate::gpui::force_update(ix)
    }) {
       Ok(found) => {
-         REDRAW_MESSAGE.store(found.message, Ordering::Relaxed);
-         WINDOW_VAL_OFFSET.store(found.validation, Ordering::Release);
-         log::info!("desktop redraw: {found:x?}");
+         let _ = FORCE_UPDATE.set(found);
+         log::info!(
+            "desktop redraw: message {:#x}, window validation +{:#x}",
+            found.message,
+            found.validation
+         );
       },
       Err(err) => log::warn!("desktop redraw: {err}, forced redraws do nothing"),
    }

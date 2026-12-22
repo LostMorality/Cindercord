@@ -72,6 +72,7 @@ pub mod remote;
 pub mod repos;
 mod settings;
 pub mod store;
+pub mod timestamps;
 pub mod traffic;
 pub mod uistate;
 pub mod update;

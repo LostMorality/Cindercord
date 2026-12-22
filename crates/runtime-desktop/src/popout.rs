@@ -452,7 +452,7 @@ unsafe fn draw(
 ) -> Option<RawDiv> {
    crate::modal::register_dismiss("sunbird-popout", window, app);
    let size = if spec.menu.is_some() {
-      (spec.width, height(spec))
+      (spec.width, height(spec).min(menu_room()))
    } else {
       (at_zoom(spec.width), at_zoom(height(spec)))
    };
@@ -500,6 +500,11 @@ pub fn shield(over: &mut RawDiv) -> Option<RawDiv> {
    (crate::modal::listen_mouse_down(&mut after, data, &UNSHIELD_VTBL)
       && crate::modal::listen_mouse_down(over, data, &SHIELD_VTBL))
    .then_some(after)
+}
+
+/// The tallest a right-click menu can be in Discord's window.
+fn menu_room() -> f32 {
+   crate::floating_panels::window_size().map_or(f32::MAX, |(_, height)| 2.0f32.mul_add(-GAP, height))
 }
 
 /// The popout's height at 100% zoom, estimated from its lines: where it goes
@@ -634,7 +639,7 @@ fn card(spec: &Spec, user: u64) -> Option<RawDiv> {
    let mut card = gpui::v_stack(0.0)?;
    gpui::style_div(&mut card, |s| {
       s.length(s.at.size[0], size(spec.width));
-      // A menu shows all its rows.
+      // A menu shows all the rows its window has room for.
       if spec.menu.is_none() {
          s.length(s.at.max_size[1], zoomed(MAX_HEIGHT));
       }
@@ -658,10 +663,16 @@ fn card(spec: &Spec, user: u64) -> Option<RawDiv> {
    match &spec.menu {
       Some(Menu::Copy(row)) => return Some(gpui::push_div(card, menu_row(row, &colors)?)),
       Some(Menu::Rows(menu)) => {
+         let room = menu_room();
+         let mut list = gpui::v_stack(0.0)?;
          for (index, row) in menu.rows.iter().enumerate() {
-            card = gpui::push_div(card, button_row(index, row, &colors)?);
+            list = gpui::push_div(list, button_row(index, row, &colors)?);
          }
-         return Some(card);
+         if height(spec) > room {
+            let rows = 2.0f32.mul_add(-MENU_PADDING, room);
+            list = crate::modal::scrollable(list, "sunbird-popout-menu", rows);
+         }
+         return Some(gpui::push_div(card, list));
       },
       None => {},
    }

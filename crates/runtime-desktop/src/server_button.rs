@@ -240,7 +240,7 @@ fn ready() -> bool {
 
 /// Whether `plugin` hears its buttons' presses. Without that a press would do
 /// nothing.
-fn heard(plugin: &str) -> bool {
+pub fn heard(plugin: &str) -> bool {
    crate::surfaces::of(Surface::Menus, KIND)
       .iter()
       .any(|listener| listener.plugin == plugin)
@@ -262,6 +262,11 @@ pub fn set(plugin: &str, args: &str) -> Result<String, SurfaceError> {
    if !heard(plugin) {
       return Err(SurfaceError::Invalid);
    }
+   let own = |button: &Button| button.plugin == plugin && button.id == args.id;
+   // Every icon registered stays, so a refused button must not add one.
+   if !buttons().iter().any(|slot| slot.as_ref().is_none_or(own)) {
+      return Err(SurfaceError::Refused);
+   }
    let mut badge = args.badge.filter(|badge| !badge.text.is_empty());
    if let Some(badge) = &mut badge {
       badge.text = badge.text.chars().take(MAX_BADGE).collect();
@@ -272,11 +277,9 @@ pub fn set(plugin: &str, args: &str) -> Result<String, SurfaceError> {
    let icon = crate::icons::register(&icon).ok_or(SurfaceError::Failed)?;
    let now = Instant::now();
    let mut held = buttons();
-   let known = held.iter().position(|slot| {
-      slot
-         .as_ref()
-         .is_some_and(|button| button.plugin == plugin && button.id == args.id)
-   });
+   let known = held
+      .iter()
+      .position(|slot| slot.as_ref().is_some_and(own));
    let Some(slot) = known.or_else(|| held.iter().position(Option::is_none)) else {
       return Err(SurfaceError::Refused);
    };

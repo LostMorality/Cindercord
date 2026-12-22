@@ -52,8 +52,10 @@ pub enum Target {
    Action,
    /// The first rows of the message long-press menu.
    ActionTop,
-   /// The menu a held channel opens, above its last group.
+   /// The menu a held channel or DM opens, above its last group.
    ChannelAction,
+   /// The top of the same menu.
+   ChannelActionTop,
    /// A server's menu, above its last group.
    ServerAction,
    /// The end of a profile's main tab.
@@ -72,10 +74,12 @@ pub enum Target {
    Author,
    /// The expression sheet's search row, shown only on its GIFs tab.
    GifPicker,
+   /// The account sheet, where you set your status, under its statuses.
+   Status,
 }
 
 impl Target {
-   pub const ALL: [Self; 16] = [
+   pub const ALL: [Self; 18] = [
       Self::Header,
       Self::Composer,
       Self::Content,
@@ -84,6 +88,7 @@ impl Target {
       Self::Action,
       Self::ActionTop,
       Self::ChannelAction,
+      Self::ChannelActionTop,
       Self::ServerAction,
       Self::Profile,
       Self::ProfileName,
@@ -92,6 +97,7 @@ impl Target {
       Self::Member,
       Self::Author,
       Self::GifPicker,
+      Self::Status,
    ];
 
    /// The target whose contributions this one draws.
@@ -117,7 +123,7 @@ impl Target {
          },
          Self::Action | Self::ActionTop => aid == aids::MESSAGE_ACTIONS,
          // Discord names nothing in this menu, so its sheet is the anchor.
-         Self::ChannelAction => aid.is_empty(),
+         Self::ChannelAction | Self::ChannelActionTop => aid.is_empty(),
          Self::ServerAction => aid == aids::SERVER_MENU_BUTTON,
          Self::Profile | Self::ProfileName | Self::Tab | Self::TabPage => {
             aid == aids::PROFILE_TAB_PAGES
@@ -128,6 +134,7 @@ impl Target {
          },
          Self::Author => matches!(message_part(aid), Some((MessagePart::Author, _))),
          Self::GifPicker => aid == aids::EXPRESSION_SEARCH,
+         Self::Status => aid == aids::STATUS_INVISIBLE,
       }
    }
 
@@ -177,7 +184,7 @@ impl Target {
                place:  seen.menu_on.clone().unwrap_or(Place::Screen),
             })
          },
-         Self::ChannelAction | Self::ServerAction => {
+         Self::ChannelAction | Self::ChannelActionTop | Self::ServerAction => {
             self.place_in_menu(mirror, id, seen.menu_on.clone()?)
          },
          Self::Profile => {
@@ -226,21 +233,25 @@ impl Target {
                place:  Place::Screen,
             })
          },
+         Self::Status => after(mirror, statuses(mirror, id)?, Place::Screen),
       }
    }
 
    /// Where rows go in the menu on `place`, above its last group, which holds
-   /// Leave Server in servers that are not yours.
+   /// Leave Server in servers that are not yours, or at its top.
    fn place_in_menu(self, mirror: &Mirror, id: i32, place: Place) -> Option<Placement> {
       let groups = match (self, &place) {
-         (Self::ChannelAction, Place::Channel(_)) => channel_groups(mirror, id)?,
+         (Self::ChannelAction | Self::ChannelActionTop, Place::Channel(_)) => {
+            channel_groups(mirror, id)?
+         },
          (Self::ServerAction, Place::Guild(_)) => server_groups(mirror, id)?,
          _ => return None,
       };
-      let last = *mirror.kids(groups).last()?;
+      let (first, last) = (*mirror.kids(groups).first()?, *mirror.kids(groups).last()?);
+      let top = self == Self::ChannelActionTop;
       mirror.has_kids(last).then_some(Placement {
          parent: groups,
-         before: Some(last),
+         before: Some(if top { first } else { last }),
          place,
       })
    }
@@ -248,7 +259,10 @@ impl Target {
    /// Whether this target is a menu's rows, whose `visible` is asked each time
    /// one opens.
    pub const fn menu(self) -> bool {
-      matches!(self, Self::ChannelAction | Self::ServerAction)
+      matches!(
+         self,
+         Self::ChannelAction | Self::ChannelActionTop | Self::ServerAction
+      )
    }
 
    /// Whether drawing this target needs a plugin's `render` or `visible`.
@@ -264,6 +278,12 @@ impl Target {
             | Self::Member
             | Self::Author
       )
+   }
+
+   /// Whether this target is a sheet, drawn anew each time it opens, about
+   /// something that may have changed since it was last open.
+   pub const fn reopens(self) -> bool {
+      matches!(self, Self::Action | Self::ActionTop | Self::Status)
    }
 
    /// The name in DM row `id` when it stretches across its row, as it does
@@ -356,6 +376,23 @@ fn channel_groups(mirror: &Mirror, sheet: i32) -> Option<i32> {
 fn server_groups(mirror: &Mirror, button: i32) -> Option<i32> {
    let header = mirror.parent(mirror.parent(mirror.parent(button)?)?)?;
    after(mirror, header, Place::Screen)?.before
+}
+
+/// The account sheet's section of statuses, which holds status row `id`:
+/// `sections > [section > [header, frame > group > [status, divider, …]],
+/// …]`. Another list's row with that id has no Online beside it, or sits in
+/// another shape.
+fn statuses(mirror: &Mirror, id: i32) -> Option<i32> {
+   let group = mirror.parent(id)?;
+   mirror
+      .kids(group)
+      .iter()
+      .find(|row| mirror.accessibility_id(**row) == Some(aids::STATUS_ONLINE))?;
+   let section = mirror.parent(mirror.parent(group)?)?;
+   let [header, _] = mirror.kids(section) else {
+      return None;
+   };
+   (mirror.kind(*header) == Some(&ViewKind::Text)).then_some(section)
 }
 
 /// Right after `node`, among its siblings.
@@ -693,7 +730,7 @@ impl Templates {
                .collect()
          },
          Target::Mark => marks(contributions, outcome),
-         Target::Action | Target::ChannelAction => {
+         Target::Action | Target::ChannelAction | Target::ChannelActionTop | Target::Status => {
             self.group(Self::action_rows(contributions, place, outcome))
          },
          Target::ServerAction => {
@@ -1221,6 +1258,11 @@ mod tests {
             .place(&mirror, 23, aid, &channel)
             .is_none()
       );
+
+      let placed = Target::ChannelActionTop
+         .place(&mirror, 10, "", &channel)
+         .unwrap();
+      assert_eq!((placed.parent, placed.before), (15, Some(16)));
    }
 
    fn create(id: i32, kind: ViewKind, aid: Option<&str>) -> Op {
@@ -1318,6 +1360,58 @@ mod tests {
          .unwrap();
       assert_eq!(nitro_member.parent, 43);
       assert_eq!(nitro_member.before, Some(47));
+   }
+
+   #[test]
+   fn places_rows_under_the_statuses_of_the_account_sheet() {
+      let mut mirror = Mirror::default();
+      let ops = [
+         Op::Root { id: 1 },
+         view(1),
+         // sections > [section > [header, frame > group > [online, divider,
+         // invisible]], accounts]
+         view(10),
+         view(11),
+         create(12, ViewKind::Text, None),
+         view(13),
+         view(14),
+         create(15, ViewKind::View, Some(aids::STATUS_ONLINE)),
+         view(16),
+         create(17, ViewKind::View, Some(aids::STATUS_INVISIBLE)),
+         view(18),
+         kids(14, &[15, 16, 17]),
+         kids(13, &[14]),
+         kids(11, &[12, 13]),
+         kids(10, &[11, 18]),
+         // Another list with a row of the same id, and no Online beside it.
+         view(20),
+         view(21),
+         create(22, ViewKind::Text, None),
+         view(23),
+         view(24),
+         create(25, ViewKind::View, Some(aids::STATUS_INVISIBLE)),
+         kids(24, &[25]),
+         kids(23, &[24]),
+         kids(21, &[22, 23]),
+         kids(20, &[21]),
+         kids(1, &[10, 20]),
+      ];
+      mirror.apply(&ops, true);
+      let seen = Seen::default();
+
+      assert!(Target::Status.matches(aids::STATUS_INVISIBLE));
+      assert!(!Target::Status.matches(aids::STATUS_ONLINE));
+      let placed = Target::Status
+         .place(&mirror, 17, aids::STATUS_INVISIBLE, &seen)
+         .unwrap();
+      assert_eq!(placed.parent, 10);
+      assert_eq!(placed.before, Some(18));
+      assert_eq!(placed.place, Place::Screen);
+      assert!(
+         Target::Status
+            .place(&mirror, 25, aids::STATUS_INVISIBLE, &seen)
+            .is_none()
+      );
    }
 
    #[test]

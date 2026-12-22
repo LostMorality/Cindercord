@@ -104,7 +104,7 @@ fn calls(ix: &Index<'_>, steps: &[Step], color: Reg) -> Vec<Fill> {
          let call = steps[at + 1..]
             .iter()
             .take(NEAR)
-            .find(|next| matches!(next.op, Op::Call(_)))?;
+            .find(|next| matches!(next.op, Op::Call(_)) || next.writes & 1 << color != 0)?;
          match call.op {
             Op::Call(target) if super::rows::hookable(ix, call) => Some(Fill {
                site: call.at,

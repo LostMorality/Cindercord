@@ -472,7 +472,7 @@ interface ui {
       /// A person, wherever one is right clicked: the member list, a message's author, a voice
       /// channel, a DM.
       user,
-      /// A channel in the server's channel list or a group DM.
+      /// A channel in the server's channel list, a group DM, or on phones any DM.
       channel,
       /// A server in the server list.
       guild,
@@ -496,7 +496,7 @@ interface ui {
       /// `MenuRow` names. Names stay strings so a new one never changes this interface. Where a
       /// menu lacks that row, like Roles on someone who isn't in the server, ours stays at the
       /// end. Desktop answers `not-found-in-this-build` for a name it doesn't know, and phones
-      /// take only `before` `first`, the top of the message menu.
+      /// take only `before` `first`, the top of the message menu or a channel's.
       place: func(side: menu-side, row: string) -> result<_, ui-error>;
    }
 
@@ -638,6 +638,11 @@ interface ui {
    add-message-button: func(tag: u32, action: message-action) -> result<action, ui-error>;
    /// A row in the context menu on a person, a channel or a server. Desktop only.
    add-menu-action: func(tag: u32, target: menu-target, action: menu-action) -> result<action, ui-error>;
+   /// A row under the statuses in the menu where you set your status (Online, Idle, Do Not
+   /// Disturb, Invisible), which is the account sheet on a phone. Its callbacks are
+   /// `menu-handler`'s, with `user` and your own id. On Desktop only the x86-64 Windows and Linux
+   /// clients have it.
+   add-status-action: func(tag: u32, action: menu-action) -> result<action, ui-error>;
    /// A row in the menu a right click on a GIF in the GIF picker opens. Its tag gets
    /// `gif-handler.on-gif-action`. Desktop only.
    add-gif-action: func(tag: u32, row: choice) -> result<gif-action, ui-error>;

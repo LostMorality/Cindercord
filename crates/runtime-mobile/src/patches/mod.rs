@@ -457,6 +457,9 @@ struct Patches {
    confirmations:  HashMap<i32, delete_confirm::Question>,
    /// How often each pending answer found its plugin busy.
    busy:           HashMap<(ContributionId, Place), u8>,
+   /// The pending answers a later opening asked for again, which are asked
+   /// once more when they come.
+   stale:          HashSet<(ContributionId, Place)>,
    next_id:        i32,
    /// The channel last seen open.
    channel:        Option<String>,
@@ -597,14 +600,14 @@ pub fn add(contribution: Contribution) {
    queue(Job::Refresh(target));
 }
 
-/// Moves contribution `id` from `from` to `target`, `false` when it is
-/// elsewhere.
+/// Moves contribution `id` from `from` to `target`, `false` when it is in
+/// neither.
 pub fn retarget(id: ContributionId, from: Target, target: Target) -> bool {
    let mut state = patches();
    let Some(contribution) = state
       .contributions
       .iter_mut()
-      .find(|contribution| contribution.id == id && contribution.target == from)
+      .find(|contribution| contribution.id == id && [from, target].contains(&contribution.target))
    else {
       return false;
    };
@@ -628,6 +631,8 @@ pub fn remove(id: ContributionId) {
    state
       .results
       .retain(|(contribution, _), _| *contribution != id);
+   // An answer on its way for it asks nothing further.
+   state.stale.retain(|(contribution, _)| *contribution != id);
    drop(state);
    queue(Job::Refresh(target));
 }
@@ -845,6 +850,10 @@ pub fn forget(plugin: &str) {
    state
       .results
       .retain(|(contribution, _), _| !gone.contains(contribution));
+   // An answer on its way for one of them asks nothing further.
+   state
+      .stale
+      .retain(|(contribution, _)| !gone.contains(contribution));
    let had_commands = state
       .commands
       .iter()

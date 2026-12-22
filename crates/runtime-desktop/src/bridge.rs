@@ -147,6 +147,9 @@ pub fn route(method: &str, path: &str, query: &str, body: &[u8]) -> Option<Reply
    if method == "POST" {
       crate::quiet::hold(HOLD);
    }
+   if method == "POST" && matches!(path, "/ui/click" | "/ui/input" | "/ui/press") {
+      *DRIVEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+   }
    let done = match (method, path) {
       ("GET", "/ui/state") => Ok(window::state()),
       ("GET", "/ui/tree") => show(query),
@@ -350,7 +353,6 @@ fn send(input: Input) -> Result<Reply, String> {
    struct Sent {
       sent: bool,
    }
-   *DRIVEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
    match input {
       Input::Click {
          x,

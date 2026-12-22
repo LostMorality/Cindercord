@@ -133,6 +133,9 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       "open" => {
          let args: Open = if call.args.trim() == "null" { Open::default() } else { parse(call.args)? };
          if args.own {
+            if !crate::gpui::supports_accessories() {
+               return Err(SurfaceError::NotFoundInThisBuild);
+            }
             crate::plugin_store::open_own(call.plugin);
          } else {
             open(call.plugin, args.page.as_deref(), args.tab.as_deref())?;

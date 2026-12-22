@@ -15,7 +15,7 @@ use phoenix_sigs::locate::gpui::KeyDown;
 
 use crate::shortcuts::{self, Modifiers};
 
-type Dispatch = unsafe fn(*mut c_void, *mut u8, *mut c_void) -> (bool, bool);
+pub type Dispatch = unsafe fn(*mut c_void, *mut u8, *mut c_void) -> (bool, bool);
 type DropEvent = unsafe fn(*mut u8);
 
 static ORIGINAL: OnceLock<Dispatch> = OnceLock::new();
@@ -50,6 +50,11 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 
 pub fn ready() -> bool {
    ORIGINAL.get().is_some()
+}
+
+/// The dispatcher's original, which takes an owned `PlatformInput`.
+pub fn original() -> Option<Dispatch> {
+   ORIGINAL.get().copied()
 }
 
 /// Presses Discord's shortcut for `key` (one ASCII character) with Ctrl, or
@@ -139,9 +144,53 @@ unsafe fn is_key(ptr: *const u8, len: usize, name: &[u8]) -> bool {
    len == name.len() && !ptr.is_null() && unsafe { std::slice::from_raw_parts(ptr, len) } == name
 }
 
+/// Offers a key to the composer's surfaces, and whether one took it.
+///
+/// # Safety
+///
+/// `window` is the dispatcher's live window, and `event` a live key-down whose
+/// key string is `key`.
+#[cfg(x86_desktop)]
+unsafe fn composer_key(
+   window: *mut c_void,
+   event: *mut u8,
+   (ptr, len): (*const u8, usize),
+   mods: Modifiers,
+   meta: bool,
+   repeat: bool,
+) -> bool {
+   if !(1..=32).contains(&len) || ptr.is_null() {
+      return false;
+   }
+   // SAFETY: the key string owns len live bytes until the event is dropped.
+   let Ok(key) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) }) else {
+      return false;
+   };
+   // SAFETY: key-down's `Option<String>` key_char, None as a capacity past
+   // `isize::MAX`.
+   let text = unsafe { key_char(event.add(KEY_DOWN.wait().key_char)) };
+   let key = crate::composer::surface::Key {
+      key,
+      ctrl: mods.ctrl,
+      shift: mods.shift,
+      alt: mods.alt,
+      meta,
+      text,
+      repeat,
+   };
+   // SAFETY: the dispatcher's live window on GPUI's thread.
+   unsafe { crate::composer::surface::key_down(window, &key) }
+}
+
 unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool, bool) {
    let original = *ORIGINAL.wait();
    let layout = KEY_DOWN.wait();
+   // SAFETY: forwards the host's live window, owned event, and app.
+   if let Some(result) =
+      unsafe { crate::autoscroll::input(window, event, app, layout.tag, *DROP_EVENT.wait()) }
+   {
+      return result;
+   }
    let mut copy = false;
    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
    // SAFETY: the event this call owns.
@@ -189,30 +238,17 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
          unsafe { (DROP_EVENT.wait())(event) };
          return (false, true);
       }
+      let mods = Modifiers {
+         ctrl,
+         shift: shift == 1,
+         alt: alt == 1,
+      };
       #[cfg(x86_desktop)]
-      if (1..=32).contains(&len) && !ptr.is_null() {
-         // SAFETY: the key string owns len live bytes until the event is dropped.
-         let key = unsafe { std::slice::from_raw_parts(ptr, len) };
-         // SAFETY: key-down's `Option<String>` key_char, None as a capacity
-         // past `isize::MAX`.
-         let text = unsafe { key_char(event.add(layout.key_char)) };
-         if let Ok(key) = std::str::from_utf8(key) {
-            let key = crate::composer::surface::Key {
-               key,
-               ctrl,
-               shift: shift == 1,
-               alt: alt == 1,
-               meta: extra_modifier,
-               text,
-               repeat: held != 0,
-            };
-            // SAFETY: the dispatcher's live window on GPUI's thread.
-            if unsafe { crate::composer::surface::key_down(window, &key) } {
-               // SAFETY: this call takes ownership of the same input the original would drop.
-               unsafe { (DROP_EVENT.wait())(event) };
-               return (false, true);
-            }
-         }
+      // SAFETY: the dispatcher's live window and the key-down this call owns.
+      if unsafe { composer_key(window, event, (ptr, len), mods, extra_modifier, held != 0) } {
+         // SAFETY: this call takes ownership of the same input the original would drop.
+         unsafe { (DROP_EVENT.wait())(event) };
+         return (false, true);
       }
       // SAFETY: the dispatcher's live window.
       if enter
@@ -229,11 +265,6 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
          // SAFETY: forwards the host's live window, owned event, and app.
          return unsafe { original(window, event, app) };
       }
-      let mods = Modifiers {
-         ctrl,
-         shift: shift == 1,
-         alt: alt == 1,
-      };
       // SAFETY: the key string owns len live bytes until the event is dropped.
       if unsafe { take_shortcut(ptr, len, mods, extra_modifier, held != 0) } {
          // SAFETY: this call takes ownership of the same input the original would drop.

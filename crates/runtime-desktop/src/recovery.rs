@@ -86,8 +86,7 @@ fn run() {
          alert(
             TITLE,
             &format!(
-               "The update check failed: {err}\n\nTry again later from the Cindercord tray \
-                menu."
+               "The update check failed: {err}\n\nRestart Discord to try again."
             ),
          );
          return;

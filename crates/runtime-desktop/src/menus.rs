@@ -285,7 +285,9 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
 
 /// Stops what [`listened`] started.
 pub fn unlistened(listener: &SurfaceListener) {
-   if listener.kind == crate::server_button::KIND {
+   if listener.kind == crate::server_button::KIND
+      && !crate::server_button::heard(&listener.plugin)
+   {
       crate::server_button::forget(&listener.plugin);
    }
    if listener.kind == "rows" {
