@@ -296,7 +296,9 @@ pub fn tab_opened(contribution: ContributionId, user: &str) -> bool {
       return false;
    };
    if let Ok(user) = user.parse() {
-      phoenix_runtime::wasm_tab_opened(tab, user, phoenix_runtime::account::current_user());
+      // This asks for the page, which stays pending until the plugin shows
+      // one, so it is sent whoever is signed in by then.
+      phoenix_runtime::wasm_tab_opened(tab, user, None);
    }
    true
 }
