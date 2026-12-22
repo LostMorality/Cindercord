@@ -551,7 +551,8 @@ unsafe fn mouse_press(
       if let Some(press) = recall(data as u64) {
          // SAFETY: GPUI hands mouse listeners the live `&mut App`.
          unsafe { modal::stop_propagation(app) };
-         let _ = worker().send(Job::Press(press));
+         let user = phoenix_runtime::account::current_user();
+         let _ = worker().send(Job::Press(press, user));
       }
    });
 }
@@ -673,7 +674,8 @@ fn forget_answers(button: u64) {
 #[derive(Clone, Copy)]
 enum Job {
    Ask(Press),
-   Press(Press),
+   /// With who was signed in at the press.
+   Press(Press, Option<u64>),
 }
 
 /// The message's JSON as the row or menu last read it, else its ids, and its
@@ -743,17 +745,22 @@ fn run(job: Job) {
          };
          answered(press, shown.unwrap_or(false));
       },
-      Job::Press(press) => {
+      Job::Press(press, user) => {
+         if phoenix_runtime::account::current_user() != user {
+            return;
+         }
          let (json, channel) = message_of(press.message);
          match press.owner {
             Owner::Native => crate::file_download::pressed(&json),
             Owner::Wasm => {
-               if !phoenix_runtime::wasm_action_press(press.button, None, &json) {
+               if !phoenix_runtime::wasm_action_press(press.button, None, &json, user) {
                   phoenix_ui_desktop::toast("A plugin's button is still busy, try again");
                }
             },
             Owner::Js => {
-               if let Some(engine) = phoenix_runtime::engine() {
+               let engine = phoenix_runtime::engine()
+                  .filter(|_| phoenix_runtime::account::current_user() == user);
+               if let Some(engine) = engine {
                   crate::js::ui::press_hover_button(&engine, press.button, press.message, channel);
                }
             },

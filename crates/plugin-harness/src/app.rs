@@ -2916,7 +2916,8 @@ impl Action<'_> {
    ///
    /// When the plugin is still running ten seconds later.
    pub fn press(&self, message: &Message) {
-      let taken = phoenix_runtime::wasm_action_press(self.id, None, &message.json());
+      let me = phoenix_runtime::account::current_user();
+      let taken = phoenix_runtime::wasm_action_press(self.id, None, &message.json(), me);
       assert!(taken, "the plugin is too far behind to take the press");
       self.app.settle();
    }
@@ -2927,7 +2928,8 @@ impl Action<'_> {
    ///
    /// When the plugin is still running ten seconds later.
    pub fn press_row(&self, row: u32, message: &Message) {
-      let taken = phoenix_runtime::wasm_action_press(self.id, Some(row), &message.json());
+      let me = phoenix_runtime::account::current_user();
+      let taken = phoenix_runtime::wasm_action_press(self.id, Some(row), &message.json(), me);
       assert!(taken, "the plugin is too far behind to take the press");
       self.app.settle();
    }
@@ -2983,7 +2985,8 @@ impl UserAction<'_> {
    ///
    /// When the plugin is still running ten seconds later.
    pub fn press(&self, user: User) {
-      let taken = phoenix_runtime::wasm_menu_press(self.id, None, MenuTarget::User, user.0);
+      let me = phoenix_runtime::account::current_user();
+      let taken = phoenix_runtime::wasm_menu_press(self.id, None, MenuTarget::User, user.0, me);
       assert!(taken, "the plugin is too far behind to take the press");
       self.app.settle();
    }
@@ -3000,7 +3003,9 @@ impl UserAction<'_> {
 
    /// Presses submenu `row` in this action's menu on `user` and waits.
    pub fn press_row(&self, row: u32, user: User) {
-      let taken = phoenix_runtime::wasm_menu_press(self.id, Some(row), MenuTarget::User, user.0);
+      let me = phoenix_runtime::account::current_user();
+      let taken =
+         phoenix_runtime::wasm_menu_press(self.id, Some(row), MenuTarget::User, user.0, me);
       assert!(taken, "the plugin is too far behind to take the press");
       self.app.settle();
    }
@@ -3028,7 +3033,8 @@ impl ServerAction<'_> {
 
    /// Presses the row in the menu on `server` and waits for the plugin to finish.
    pub fn press(&self, server: Server) {
-      let taken = phoenix_runtime::wasm_menu_press(self.id, None, MenuTarget::Guild, server.0);
+      let me = phoenix_runtime::account::current_user();
+      let taken = phoenix_runtime::wasm_menu_press(self.id, None, MenuTarget::Guild, server.0, me);
       assert!(taken, "the plugin is too far behind to take the press");
       self.app.settle();
    }
@@ -3056,7 +3062,9 @@ impl ChannelAction<'_> {
 
    /// Presses the row in the menu on `channel` and waits for the plugin to finish.
    pub fn press(&self, channel: Channel) {
-      let taken = phoenix_runtime::wasm_menu_press(self.id, None, MenuTarget::Channel, channel.0);
+      let me = phoenix_runtime::account::current_user();
+      let taken =
+         phoenix_runtime::wasm_menu_press(self.id, None, MenuTarget::Channel, channel.0, me);
       assert!(taken, "the plugin is too far behind to take the press");
       self.app.settle();
    }
@@ -3073,7 +3081,9 @@ impl ChannelAction<'_> {
 
    /// Presses submenu `row` in this action's menu on `channel` and waits.
    pub fn press_row(&self, row: u32, channel: Channel) {
-      let taken = phoenix_runtime::wasm_menu_press(self.id, Some(row), MenuTarget::Channel, channel.0);
+      let me = phoenix_runtime::account::current_user();
+      let taken =
+         phoenix_runtime::wasm_menu_press(self.id, Some(row), MenuTarget::Channel, channel.0, me);
       assert!(taken, "the plugin is too far behind to take the press");
       self.app.settle();
    }

@@ -510,16 +510,14 @@ static CLICKS: LazyLock<Mutex<ClickTable>> = LazyLock::new(|| Mutex::new(ClickTa
 /// The action worker's queue, while one runs.
 static WORKER_TX: Mutex<Option<mpsc::SyncSender<QueuedPress>>> = Mutex::new(None);
 
-/// A press waiting for the action worker, and who was signed in when it was
-/// made, so one still waiting after an account switch never runs.
+/// A press waiting for the action worker, and who was signed in at the time.
 struct QueuedPress {
    click: PendingClick,
    user:  Option<u64>,
 }
 
 impl QueuedPress {
-   /// Whether it may still run while `now` is signed in. A switch can pass
-   /// through nobody being signed in, so that matches only itself.
+   /// `None` matches only itself: a switch can pass through nobody signed in.
    fn runs_for(&self, now: Option<u64>) -> bool {
       self.user == now
    }
@@ -761,7 +759,6 @@ fn spawn_worker() -> Option<mpsc::SyncSender<QueuedPress>> {
       .spawn(move || {
          while let Ok(queued) = rx.recv() {
             if !queued.runs_for(phoenix_runtime::account::current_user()) {
-               log::info!("context menu: dropped a press made before an account switch");
                continue;
             }
             let on = queued.click.target.id();
@@ -785,7 +782,7 @@ fn spawn_worker() -> Option<mpsc::SyncSender<QueuedPress>> {
 fn run_press(queued: &QueuedPress) {
    let click = &queued.click;
    // Taking the engine can wait for a plugin's script to finish.
-   let engine = || {
+   let checked_engine = || {
       phoenix_runtime::engine()
          .filter(|_| queued.runs_for(phoenix_runtime::account::current_user()))
    };
@@ -807,13 +804,13 @@ fn run_press(queued: &QueuedPress) {
    };
    match (owner, message) {
       (Some(Owner::Wasm { action, child }), Some((id, channel))) => {
-         if !phoenix_runtime::wasm_action_press(action, child, &json(id, channel)) {
+         if !phoenix_runtime::wasm_action_press(action, child, &json(id, channel), queued.user) {
             say_busy();
          }
       },
       (Some(Owner::Wasm { action, child }), None) => {
          let (kind, id) = (click.target.kind(), click.target.id());
-         if !phoenix_runtime::wasm_menu_press(action, child, kind, id) {
+         if !phoenix_runtime::wasm_menu_press(action, child, kind, id, queued.user) {
             say_busy();
          }
       },
@@ -824,7 +821,7 @@ fn run_press(queued: &QueuedPress) {
          }
       },
       (Some(Owner::Js), Some((id, channel))) => {
-         if let Some(engine) = engine() {
+         if let Some(engine) = checked_engine() {
             crate::js::ui::invoke_message_action(
                &engine,
                click.action,
@@ -835,7 +832,7 @@ fn run_press(queued: &QueuedPress) {
          }
       },
       (Some(Owner::Js), None) => {
-         if let Some(engine) = engine() {
+         if let Some(engine) = checked_engine() {
             crate::js::ui::invoke_menu_action(
                &engine,
                click.action,

@@ -796,24 +796,25 @@ pub fn menu_children(id: u64, target: MenuTarget, on: u64) -> Option<Vec<ChoiceS
    )
 }
 
-/// Whether the account in front is no longer `user`, who made a press that
-/// waited behind the plugin's other callbacks.
+/// A press waits behind the plugin's other callbacks, long enough to switch.
 fn switched_from(user: Option<u64>) -> bool {
-   let switched = crate::account::current_user() != user;
-   if switched {
-      log::info!("dropped a menu press made before an account switch");
-   }
-   switched
+   crate::account::current_user() != user
 }
 
 /// Whether the press was taken: `false` when the plugin is too far behind to
-/// queue it. One of a row that is gone is taken and does nothing.
+/// queue it. One of a row that is gone, or made by another account than
+/// `user`, is taken and does nothing.
 #[must_use]
-pub fn menu_press(id: u64, child: Option<u32>, target: MenuTarget, on: u64) -> bool {
+pub fn menu_press(
+   id: u64,
+   child: Option<u32>,
+   target: MenuTarget,
+   on: u64,
+   user: Option<u64>,
+) -> bool {
    let (Some((session, tag)), Some(target)) = (registered(id), to_wit(target)) else {
       return true;
    };
-   let user = crate::account::current_user();
    session.run(Box::new(move |accessor, instance| {
       Box::pin(async move {
          if switched_from(user) {
@@ -831,16 +832,17 @@ pub fn menu_press(id: u64, child: Option<u32>, target: MenuTarget, on: u64) -> b
 
 /// Whether the press was taken, as [`menu_press`] tells.
 #[must_use]
-pub fn press(id: u64, child: Option<u32>, message: &str) -> bool {
+pub fn press(id: u64, child: Option<u32>, message: &str, user: Option<u64>) -> bool {
    registered(id)
-      .is_none_or(|(session, tag)| run_message_action(&session, tag, child, message))
+      .is_none_or(|(session, tag)| run_message_action(&session, tag, child, message, user))
 }
 
 /// Runs media button `id` on `message`, through the plugin's message action
 /// handler.
 pub fn media_press(id: u64, message: &str) {
    if let Some((session, tag)) = registered_in(&MEDIA_REGISTRATIONS, id) {
-      run_message_action(&session, tag, None, message);
+      let user = crate::account::current_user();
+      run_message_action(&session, tag, None, message, user);
    }
 }
 
@@ -849,9 +851,9 @@ fn run_message_action(
    tag: u32,
    child: Option<u32>,
    message: &str,
+   user: Option<u64>,
 ) -> bool {
    let lease = lease_of(message);
-   let user = crate::account::current_user();
    session.run(Box::new(move |accessor, instance| {
       Box::pin(async move {
          if switched_from(user) {
