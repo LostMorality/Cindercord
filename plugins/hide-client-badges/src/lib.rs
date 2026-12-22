@@ -29,7 +29,7 @@ const MOD_ICON_URL: &str = "/badge-icons/phx_u_";
 /// How often the hooks move behind the other plugins' badge hooks.
 const REORDER_MS: u32 = 60_000;
 const FIRST_REORDER_MS: u32 = 500;
-/// How long the hooks from before a move stay. A response runs only the hooks that were there when
+/// How long the hooks from before a move stay at least. A response runs only the hooks that were there when
 /// its request went out, so dropping them at once would let one on its way through unfiltered.
 const OVERLAP_MS: u32 = 10_000;
 
@@ -186,11 +186,14 @@ impl Plugin for HideClientBadges {
    async fn deferred(_tag: Hook, _id: u64) {
       // Plugins start one after another, so the first turns come quickly.
       let mut wait = FIRST_REORDER_MS;
+      let mut replaced = Vec::new();
       loop {
          sleep(wait).await;
-         let replaced = hook();
-         sleep(OVERLAP_MS.min(wait)).await;
-         drop(replaced);
+         replaced.retain_mut(|(age, _)| {
+            *age += wait;
+            *age < OVERLAP_MS
+         });
+         replaced.push((0, hook()));
          wait = (wait * 2).min(REORDER_MS);
       }
    }

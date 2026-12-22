@@ -290,17 +290,30 @@ pub fn tab_removed(tab: &WasmTab) {
    take_down(Owned::Tab(tab.id));
 }
 
-/// Tells the wasm tab behind `contribution` it opened on `user`'s profile,
-/// returning whether its plugin took that, or `None` when a wasm tab does not
-/// own `contribution`.
-pub fn tab_opened(contribution: ContributionId, user: &str) -> Option<bool> {
+/// What came of telling a profile tab it opened.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TabOpening {
+   /// No wasm tab owns the contribution.
+   NotWasm,
+   /// The plugin draws the page when it gets to it.
+   Taken,
+   /// The plugin is too far behind to hear of it.
+   Refused,
+}
+
+/// Tells the wasm tab behind `contribution` it opened on `user`'s profile.
+pub fn tab_opened(contribution: ContributionId, user: &str) -> TabOpening {
    let Some(Owned::Tab(tab)) = owner(contribution) else {
-      return None;
+      return TabOpening::NotWasm;
    };
    let taken = user
       .parse()
       .is_ok_and(|user| phoenix_runtime::wasm_tab_opened(tab, user, TabOpener::Page));
-   Some(taken)
+   if taken {
+      TabOpening::Taken
+   } else {
+      TabOpening::Refused
+   }
 }
 
 /// The contribution standing in for wasm tab `tab`.

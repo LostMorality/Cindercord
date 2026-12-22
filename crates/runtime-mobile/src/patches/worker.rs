@@ -74,6 +74,7 @@ use crate::{
       wasm::{
          ChildPress,
          Subject,
+         TabOpening,
       },
    },
 };
@@ -448,14 +449,16 @@ fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
       return decorate(contribution, place);
    }
    // A wasm tab's page arrives later, when its plugin shows a tree.
-   if let Place::User(Some(user)) = &place
-      && let Some(taken) = wasm::tab_opened(contribution, user)
-   {
-      if !taken {
-         // No page is coming, so the profile's next opening asks again.
-         patches().pending.remove(&(contribution, place));
+   if let Place::User(Some(user)) = &place {
+      match wasm::tab_opened(contribution, user) {
+         TabOpening::NotWasm => {},
+         TabOpening::Taken => return Vec::new(),
+         TabOpening::Refused => {
+            // No page is coming, so the profile's next opening asks again.
+            patches().pending.remove(&(contribution, place));
+            return Vec::new();
+         },
       }
-      return Vec::new();
    }
    // A message action's `visible` decides on the message, so it gets the
    // same context as the press.
