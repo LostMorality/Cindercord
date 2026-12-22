@@ -129,7 +129,6 @@ members  = [
   "relationship-notifier",
   "reverse-image-search",
   "reviewdb",
-  "role-color-everywhere",
   "scroll-speed-fix",
   "search-fix",
   "self-forward",

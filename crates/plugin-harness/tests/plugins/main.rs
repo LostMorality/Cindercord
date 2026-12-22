@@ -69,7 +69,6 @@ mod quick_delete;
 mod quick_mention;
 mod read_all;
 mod reverse_image_search;
-mod role_color_everywhere;
 mod scroll_speed_fix;
 mod send_and_forget;
 mod send_timestamps;
