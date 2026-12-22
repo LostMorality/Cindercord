@@ -69,7 +69,7 @@ A theme for Discord's web client names its elements by a word and a hash that ch
 | `member_` | `#member` |
 | `newMessagesBar_` | `#new-messages-bar-controls::box` |
 | `nowPlayingColumn_` | `#friends-active-now` |
-| `peopleColumn_` | `#friends-main` |
+| `peopleColumn_` | `#friends-tab-panel` |
 
 Such a rule brings its background color, borders and corners. The rest of it is the layout of the web's boxes and is left out without a word. In front may stand other classes of the table and what holds the whole window (`.visual-refresh .sidebar_5e434`); `.theme-dark` or `.theme-light` there decides the mode. At the end may stand `:hover`, on an element whose selector ends in its ID. A selector with any other class, or with `::before`, is left out, and in a list only it is.
 

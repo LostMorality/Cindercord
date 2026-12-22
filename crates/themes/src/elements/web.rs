@@ -18,6 +18,11 @@ use crate::{
    read::bare,
 };
 
+/// The message box, and the box in it that Discord fills again.
+const MESSAGE_BOX: &str = "#composer-area > div:not([id]):not(:nth-child(3))";
+const MESSAGE_BOX_FILL: &str =
+   "#composer-area > div:not([id]):not(:nth-child(3)) > div:nth-child(2)";
+
 /// The selector of the element a class word stands for, and whether the web
 /// draws it inside another word of the same element.
 pub(super) const SURFACES: [(&str, &str, bool); 14] = [
@@ -28,13 +33,13 @@ pub(super) const SURFACES: [(&str, &str, bool); 14] = [
    ("guilds", "#rail-nav > #rail", false),
    ("chat", "#chat-pane", false),
    ("chatContent", "#chat-pane", true),
-   ("channelTextArea", "#composer-area > div:not([id]):not(:nth-child(3))", false),
+   ("channelTextArea", MESSAGE_BOX, false),
    ("membersWrap", "#member-list-aside", false),
    ("members", "#member-list-aside", true),
    ("member", "#member", false),
    ("newMessagesBar", "#new-messages-bar-controls::box", false),
    ("nowPlayingColumn", "#friends-active-now", false),
-   ("peopleColumn", "#friends-main", false),
+   ("peopleColumn", "#friends-tab-panel", false),
 ];
 
 /// What a web selector styles here.
@@ -79,6 +84,11 @@ impl Surface {
          Prop::BorderColor(_) | Prop::Edge(Edges::BorderWidth | Edges::Radius, ..) => true,
          _ => false,
       }
+   }
+
+   /// The box inside that hides the background, and has to let it through.
+   pub(super) fn cover(self) -> Option<&'static str> {
+      (self.select == MESSAGE_BOX).then_some(MESSAGE_BOX_FILL)
    }
 }
 

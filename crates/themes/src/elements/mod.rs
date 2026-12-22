@@ -438,6 +438,10 @@ impl Reader<'_> {
             self.problem(*at, format!("{text}{hover}: {name} does nothing on {word}{hover}"));
          }
       }
+      let cover = surface.and_then(Surface::cover).filter(|_| {
+         let mut said = read.iter().flat_map(|(.., (_, said))| said);
+         said.any(|prop| matches!(prop, Prop::Background(_)))
+      });
       let (important, plain) = read
          .into_iter()
          .map(|(_, important, (_, said))| (important, said))
@@ -450,7 +454,7 @@ impl Reader<'_> {
          self.take(&written, &kinds, &important)?;
          self.important.extend(self.rules.drain(before..));
       }
-      Ok(())
+      cover.map_or(Ok(()), |cover| self.rule(cover, "background: transparent", base, None))
    }
 
    /// Adds a rule for each selector `written`, sharing what of `read` its
@@ -572,6 +576,16 @@ mod tests {
       assert_eq!(found.light.rules.len(), 6);
       assert_eq!(found.problems.len(), 1, "the class nothing stands for: {found:?}");
       assert_eq!(found.problems[0].line, 3);
+   }
+
+   #[test]
+   fn the_fill_in_the_message_box_lets_a_web_background_through() {
+      let message_box = "#composer-area > div:not([id]):not(:nth-child(3))";
+      let found = read(".channelTextArea_a { background: #123456; }");
+      ends(&found.dark, &[message_box, &format!("{message_box} > div:nth-child(2)")]);
+      assert_eq!(found.dark.rules[1].props[0], Prop::Background(Color::TRANSPARENT));
+      let found = read(".channelTextArea_a { border-radius: 4px; }");
+      ends(&found.dark, &[message_box]);
    }
 
    #[test]
