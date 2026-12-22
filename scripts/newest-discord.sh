@@ -9,6 +9,8 @@
 # `versions` prints one "<channel> <platform> <version>" line per build.
 # `check` scans each build and exits 1 when a locator misses on stable or PTB.
 # A miss on Canary is only a warning, since most Canary builds never ship.
+# In a workflow it also sets the output `complete` to whether every build was
+# scanned, so one that couldn't be is tried again.
 # Needs what check-discord.sh needs.
 set -eu
 
@@ -62,6 +64,7 @@ cache=${3:-distro}
 summary=${GITHUB_STEP_SUMMARY:-/dev/null}
 printf '| Channel | Platform | Discord | Missed |\n|---|---|---|---|\n' >>"$summary"
 failed=0
+complete=true
 for channel in $channels; do
    for platform in $platforms; do
       manifest "$channel" "$platform"
@@ -88,6 +91,7 @@ for channel in $channels; do
          missed=none
       elif [ "$missed" = 0 ]; then
          missed='not checked'
+         complete=false
       fi
       echo "| $channel | $platform | $found | $missed |" >>"$summary"
       if [ "$status" != 0 ] && [ "$channel" != canary ]; then
@@ -96,4 +100,5 @@ for channel in $channels; do
       rm -f "$cache"/*.distro
    done
 done
+echo "complete=$complete" >>"${GITHUB_OUTPUT:-/dev/null}"
 exit $failed

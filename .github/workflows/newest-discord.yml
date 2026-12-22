@@ -33,10 +33,12 @@ jobs:
           sudo apt-get install -qy brotli
           rustup toolchain install stable --profile minimal
           cargo +stable build --locked --release -p sigscan
-      - if: steps.scanned.outputs.cache-hit != 'true' || github.event_name == 'workflow_dispatch'
+      - id: scan
+        if: steps.scanned.outputs.cache-hit != 'true' || github.event_name == 'workflow_dispatch'
         run: sh scripts/newest-discord.sh check target/release/sigscan "$RUNNER_TEMP/distro"
-      # Kept after a miss too, which is what keeps it to one report.
-      - if: ${{ !cancelled() && steps.scanned.outputs.cache-hit != 'true' }}
+      # Kept after a miss too, which is what keeps it to one report, but not when
+      # a build couldn't be scanned.
+      - if: ${{ !cancelled() && steps.scan.outputs.complete == 'true' && steps.scanned.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: scanned.txt
