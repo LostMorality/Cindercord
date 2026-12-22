@@ -359,6 +359,10 @@ mod tests {
       assert_eq!(wallpaper("body { background: #000; }"), None);
       let reset = "body { background: url(https://a.b/x.png); background-image: none; }";
       assert_eq!(wallpaper(reset), None, "taken back in its own block");
+      let kept = "body { background: url(https://a.b/x.png) !important; background-image: none; }";
+      assert_eq!(wallpaper(kept), url("https://a.b/x.png"), "a plain reset yields to it");
+      let taken = kept.replace("none;", "none !important;");
+      assert_eq!(wallpaper(&taken), None);
       let holder = "#app-mount { background: transparent; }";
       assert_eq!(wallpaper(&format!("{body} {holder}")), url("https://a.b/body.png"));
       assert_eq!(wallpaper(".card { background: url(https://a.b/card.png); }"), None);

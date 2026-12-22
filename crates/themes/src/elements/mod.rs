@@ -233,6 +233,22 @@ struct Reader<'a> {
    problems: Vec<Problem>,
 }
 
+/// One selector of a list, whether it says `:hover`, and the element it names.
+fn written(text: &str) -> Result<(&str, Block, Selector), String> {
+   let (text, block) =
+      text.strip_suffix(":hover").map_or((text, Block::Set), |text| (text, Block::Hover));
+   if text.contains(":hover") {
+      return Err(format!("{text:?}: :hover goes at the very end"));
+   }
+   let selector = Selector::parse(text)?;
+   let last = selector.last();
+   let named = last.target == Target::Div && (last.pattern().is_some() || last.tests.id);
+   if block == Block::Hover && !named {
+      return Err(format!("{text:?}: :hover goes on a container with an ID"));
+   }
+   Ok((text, block, selector))
+}
+
 impl Reader<'_> {
    fn read_text(&mut self, css: &str) {
       let (text, unclosed) = blank_comments(css);
@@ -353,7 +369,8 @@ impl Reader<'_> {
 
    /// The rules of a list: of the elements it names, and of those its web
    /// classes stand for. A theme for the web lists classes nothing here stands
-   /// for next to those, so there each is left out by itself.
+   /// for next to those, so there each is left out by itself. The others share
+   /// one block, as in any list.
    fn rules(&mut self, list: &Statement<'_>, body: &str, base: usize) -> Result<(), String> {
       let found = crate::read::list(list.head)
          .map(|text| {
@@ -365,17 +382,32 @@ impl Reader<'_> {
       if found.iter().all(|(_, surface, _)| surface.is_none()) {
          return self.rule(list.head, body, base, None);
       }
+      let mut named = Vec::new();
+      let mut others = Vec::new();
       for (text, surface, hover) in found {
-         let written = match surface {
-            Some(surface) if !surface.scope.includes(self.mode) => continue,
-            Some(surface) => self.rule(&format!("{}{hover}", surface.select), body, base, Some(surface)),
-            None => self.rule(text, body, base, None),
-         };
-         if let Err(why) = written {
+         match surface {
+            Some(surface) if !surface.scope.includes(self.mode) => {},
+            Some(surface) => {
+               if !named.contains(&(surface, hover)) {
+                  named.push((surface, hover));
+               }
+            },
+            None => match written(text) {
+               Ok(_) => others.push(text),
+               Err(why) => self.problem(list.at, why),
+            },
+         }
+      }
+      for (surface, hover) in named {
+         let select = format!("{}{hover}", surface.select);
+         if let Err(why) = self.rule(&select, body, base, Some(surface)) {
             self.problem(list.at, why);
          }
       }
-      Ok(())
+      if others.is_empty() {
+         return Ok(());
+      }
+      self.rule(&others.join(", "), body, base, None)
    }
 
    /// One rule per selector of the list, sharing the block's properties. A
@@ -394,22 +426,13 @@ impl Reader<'_> {
          if self.count + written.len() == Sheet::MOST {
             return Err(Sheet::over());
          }
-         let (text, block) = text
-            .strip_suffix(":hover")
-            .map_or((text, Block::Set), |text| (text, Block::Hover));
-         if text.contains(":hover") {
-            return Err(format!("{text:?}: :hover goes at the very end"));
-         }
-         let selector = Selector::parse(text)?;
-         let last = selector.last();
-         let named = last.target == Target::Div && (last.pattern().is_some() || last.tests.id);
-         if block == Block::Hover && !named {
-            return Err(format!("{text:?}: :hover goes on a container with an ID"));
-         }
-         written.push((text, block, selector));
+         written.push(self::written(text)?);
       }
       let mut read = Vec::new();
       for Said { at, said } in declarations(body, base) {
+         if surface.is_some() && matches!(said, Ok((name, _)) if !Surface::styles(name)) {
+            continue;
+         }
          match said.and_then(|(name, value)| self.declaration(name, value).map(|said| (name, said))) {
             Ok((_, (_, said)))
                if surface.is_some_and(|surface| !said.iter().all(|prop| surface.takes(prop))) => {},
@@ -589,9 +612,27 @@ mod tests {
    }
 
    #[test]
+   fn a_web_class_says_nothing_about_layout_it_leaves_out() {
+      let found = read(".sidebar_a { background: #123456; display: grid; mask: none; gap: 1ch; }");
+      assert_eq!(found.problems.len(), 0, "{:?}", found.problems);
+      assert_eq!(found.dark.rules[0].props[..], [Prop::Background(Color::rgb(0x12, 0x34, 0x56))]);
+      let found = read(".sidebar_a { background: nonsense; }");
+      assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+   }
+
+   #[test]
+   fn a_web_class_in_a_long_list_leaves_the_block_shared() {
+      let others = (0..200).map(|n| format!("#x{n}")).collect::<Vec<_>>().join(", ");
+      let block = "background: #123456; ".repeat(500);
+      let found = read(&format!(".sidebar_a, .sidebar_b, {others} {{ {block} }}"));
+      assert_eq!(found.problems.len(), 0, "{:?}", found.problems);
+      assert_eq!(found.dark.rules.len(), 201);
+   }
+
+   #[test]
    fn every_surface_is_a_selector() {
       let doc = include_str!("../../../../docs/element-rules.md");
-      for (word, select, _) in web::SURFACES {
+      for web::Named { word, select, .. } in web::SURFACES {
          assert!(Selector::parse(select).is_ok(), "{word}: {select}");
          let class = format!("`{word}_`");
          let row = doc.lines().find(|line| line.starts_with('|') && line.contains(&class));

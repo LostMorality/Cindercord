@@ -391,11 +391,17 @@ fn strip_comments_and_meta(css: &str) -> (String, ThemeMeta) {
 /// Extracts `--name: value` declarations from a single declaration block body.
 fn parse_declarations(body: &str, out: &mut BTreeMap<String, String>) {
    let mut picture = None;
+   let mut firm = false;
    for (name, raw_val) in declarations(body, 0).filter_map(|declaration| declaration.said.ok()) {
       if is_page_background(name) {
          // Without a picture it takes back the one above it in this block. In
          // another block it may be another element's, over this one's.
-         picture = may_be_page_picture(name, raw_val).then(|| strip_important(raw_val));
+         let value = strip_important(raw_val);
+         let important = value != raw_val.trim();
+         if important || !firm {
+            picture = may_be_page_picture(name, raw_val).then_some(value);
+            firm = important;
+         }
          continue;
       }
       if !name.starts_with("--") || name.contains([' ', '\t', '\r', '\n', '{', '}', '(', ')']) {

@@ -23,23 +23,46 @@ const MESSAGE_BOX: &str = "#composer-area > div:not([id]):not(:nth-child(3))";
 const MESSAGE_BOX_FILL: &str =
    "#composer-area > div:not([id]):not(:nth-child(3)) > div:nth-child(2)";
 
-/// The selector of the element a class word stands for, and whether the web
-/// draws it inside another word of the same element.
-pub(super) const SURFACES: [(&str, &str, bool); 14] = [
-   ("sidebar", "#sidebar-nav", false),
-   ("sidebarList", "#sidebar-nav > #channels", false),
-   ("privateChannels", "#dm-list-box", false),
-   ("panels", "#user-panels", false),
-   ("guilds", "#rail-nav > #rail", false),
-   ("chat", "#chat-pane", false),
-   ("chatContent", "#chat-pane", true),
-   ("channelTextArea", MESSAGE_BOX, false),
-   ("membersWrap", "#member-list-aside", false),
-   ("members", "#member-list-aside", true),
-   ("member", "#member", false),
-   ("newMessagesBar", "#new-messages-bar-controls::box", false),
-   ("nowPlayingColumn", "#friends-active-now", false),
-   ("peopleColumn", "#friends-tab-panel", false),
+/// A class word and the element it stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Named {
+   pub(super) word:   &'static str,
+   pub(super) select: &'static str,
+   /// Whether the web draws it inside another word of the same element.
+   inner:             bool,
+}
+
+const fn outer(word: &'static str, select: &'static str) -> Named {
+   Named {
+      word,
+      select,
+      inner: false,
+   }
+}
+
+const fn inner(word: &'static str, select: &'static str) -> Named {
+   Named {
+      word,
+      select,
+      inner: true,
+   }
+}
+
+pub(super) const SURFACES: [Named; 14] = [
+   outer("sidebar", "#sidebar-nav"),
+   outer("sidebarList", "#sidebar-nav > #channels"),
+   outer("privateChannels", "#dm-list-box"),
+   outer("panels", "#user-panels"),
+   outer("guilds", "#rail-nav > #rail"),
+   outer("chat", "#chat-pane"),
+   inner("chatContent", "#chat-pane"),
+   outer("channelTextArea", MESSAGE_BOX),
+   outer("membersWrap", "#member-list-aside"),
+   inner("members", "#member-list-aside"),
+   outer("member", "#member"),
+   outer("newMessagesBar", "#new-messages-bar-controls::box"),
+   outer("nowPlayingColumn", "#friends-active-now"),
+   outer("peopleColumn", "#friends-tab-panel"),
 ];
 
 /// What a web selector styles here.
@@ -51,13 +74,13 @@ pub(super) struct Surface {
 }
 
 impl Surface {
-   /// Reads `select` if its last part is a web class of [`SURFACES`] and the
+   /// Reads `text` if its last part is a web class of [`SURFACES`] and the
    /// parts in front hold it: other surfaces, or what holds the whole window
    /// (`.visual-refresh`, `#app-mount`). A surface is one element, so the
    /// parts in front only say in which mode the rule applies.
-   pub(super) fn read(select: &str) -> Option<Self> {
-      let mut words = parts(select);
-      let (_, inner, found) = surface(words.pop()?)?;
+   pub(super) fn read(text: &str) -> Option<Self> {
+      let mut words = parts(text);
+      let Named { select, inner, .. } = surface(words.pop()?)?;
       let mut scope = Scope::Both;
       for word in words {
          match classify_compound(word, 0) {
@@ -69,7 +92,7 @@ impl Surface {
          }
       }
       Some(Self {
-         select: found,
+         select,
          scope,
          inner,
       })
@@ -84,6 +107,13 @@ impl Surface {
          Prop::BorderColor(_) | Prop::Edge(Edges::BorderWidth | Edges::Radius, ..) => true,
          _ => false,
       }
+   }
+
+   /// Whether `name` is a property of the look, and so worth a word when its
+   /// value can't be read.
+   pub(super) fn styles(name: &str) -> bool {
+      let name = name.to_ascii_lowercase();
+      name.starts_with("background") || name.starts_with("border")
    }
 
    /// The box inside that hides the background, and has to let it through.
@@ -109,17 +139,17 @@ fn parts(select: &str) -> Vec<&str> {
 }
 
 /// The surface all the classes of `compound` name.
-fn surface(compound: &str) -> Option<(&'static str, bool, &'static str)> {
+fn surface(compound: &str) -> Option<Named> {
    let mut rest = compound;
-   let mut found: Option<(&str, bool, &str)> = None;
+   let mut found: Option<Named> = None;
    while !rest.is_empty() {
       let (class, after) = class(rest)?;
       let (word, _) = class.split_once('_')?;
-      let &(word, select, inner) = SURFACES.iter().find(|&&(known, ..)| known == word)?;
-      if found.is_some_and(|(known, ..)| known != word) {
+      let named = *SURFACES.iter().find(|named| named.word == word)?;
+      if found.is_some_and(|known| known != named) {
          return None;
       }
-      found = Some((word, inner, select));
+      found = Some(named);
       rest = after;
    }
    found
