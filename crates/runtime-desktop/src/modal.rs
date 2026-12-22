@@ -5313,10 +5313,15 @@ fn section_title(title: &str, text: &str, font_px: f32) -> Option<RawDiv> {
       }
    });
    block = gpui::push_div(block, heading);
-   for line in text.lines() {
-      block = gpui::push_div(block, plain_text_div(line, None, 14.0)?);
+   let mut lines = text.lines().filter(|line| !line.is_empty()).peekable();
+   if lines.peek().is_none() {
+      return Some(block);
    }
-   Some(block)
+   let mut paragraphs = gpui::v_stack(8.0)?;
+   for line in lines {
+      paragraphs = gpui::push_div(paragraphs, plain_text_div(line, None, 14.0)?);
+   }
+   Some(gpui::push_div(block, paragraphs))
 }
 
 fn setting_column(width: f32) -> Option<RawDiv> {

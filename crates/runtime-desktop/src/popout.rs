@@ -717,6 +717,8 @@ fn menu_line() -> Option<RawDiv> {
       s.length(s.at.size[1], gpui::gpui_px(MENU_ROW));
       s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui::gpui_px(8.0));
       s.lengths(&s.at.corner_radii, gpui::gpui_px(4.0));
+      // Keeps its height in a menu long enough to scroll.
+      s.float(s.at.flex_shrink, 0.0);
    });
    Some(line)
 }

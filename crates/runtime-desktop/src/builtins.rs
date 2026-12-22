@@ -401,6 +401,10 @@ const fn sections_fit(code: &BuiltinCode, sections: &BuiltinSections) -> bool {
    const MAX_SECTION: usize = 0x200;
    sections.section_size <= MAX_SECTION
       && sections.section_size.is_multiple_of(WORD)
+      && sections.commands_at <= MAX_SECTION
+      && sections.name_at <= MAX_SECTION
+      && sections.app_id_at <= MAX_SECTION
+      && code.command_size <= usize::MAX - 3 * WORD
       && sections.commands_at + 4 * WORD <= sections.section_size
       && sections.name_at + 3 * WORD <= sections.section_size
       && sections.app_id_at + WORD <= sections.section_size

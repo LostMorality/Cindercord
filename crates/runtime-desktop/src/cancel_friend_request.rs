@@ -9,11 +9,19 @@
 //! as a failed patch, so patch health only flags a build where the button
 //! changed and a patch should be looked for again.
 
+use std::sync::atomic::{
+   AtomicBool,
+   Ordering,
+};
+
 use phoenix_sigs::locate::cancel_friend_request;
 
 use crate::patch_hold::PatchHold;
 
 static PATCH: PatchHold = PatchHold::new("friend request button");
+
+/// The button is a menu trigger here, which the plugin covers by itself.
+static COVERED: AtomicBool = AtomicBool::new(false);
 
 /// Finds this build's sites, from [`crate::prepare`].
 pub fn install(ix: &crate::located::LazyIndex<'_>) {
@@ -30,9 +38,15 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
          "friend request button: {trigger:#x} is a relationship menu trigger, nothing to patch; \
           the plugin's profile button cancels instead"
       );
+      COVERED.store(true, Ordering::Relaxed);
       return;
    }
    PATCH.install(found);
+}
+
+/// Whether the plugin does without the patch on this build.
+pub fn covered() -> bool {
+   COVERED.load(Ordering::Relaxed)
 }
 
 pub fn acquire() -> bool {

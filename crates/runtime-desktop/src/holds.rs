@@ -210,6 +210,12 @@ pub fn missing(owner: &str) -> Vec<&'static str> {
 }
 
 fn note(owner: &str, hold: &Hold, taken: bool) {
+   if !taken
+      && matches!(hold, Hold::Patch(Patch::CancelFriendRequest))
+      && crate::cancel_friend_request::covered()
+   {
+      return;
+   }
    let what = hold.what();
    let mut missing = MISSING.lock().unwrap_or_else(PoisonError::into_inner);
    let at = missing
