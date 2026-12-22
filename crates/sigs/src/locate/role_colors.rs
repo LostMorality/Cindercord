@@ -801,16 +801,12 @@ fn dialogs(ix: &Index<'_>) -> Found<[DialogName; 2]> {
 
    // Since build 101966 the reactor's row reaches it through a lone jump that
    // the voter's row skips.
-   let text = past_jump(ix, text);
-   let line = past_jump(ix, line);
+   let text = past_jump(ix, text)?;
+   let line = past_jump(ix, line)?;
+   let leads = |from: usize, to: usize| past_jump(ix, from).is_ok_and(|end| end == to);
    let voter = ix
       .source("poll_voters.rs")
-      .filter(|func| {
-         func
-            .calls()
-            .into_iter()
-            .any(|callee| past_jump(ix, callee) == text)
-      })
+      .filter(|func| func.calls().into_iter().any(|callee| leads(callee, text)))
       .one("the poll voter row")?;
    let second = ix.isa.arg(1).ok_or("no second argument register")?;
    let calls = voter.calls();
@@ -839,7 +835,7 @@ fn dialogs(ix: &Index<'_>) -> Found<[DialogName; 2]> {
       let site = only(
          made
             .windows(2)
-            .filter(|p| past_jump(ix, p[0].1) == text && past_jump(ix, p[1].1) == line)
+            .filter(|p| leads(p[0].1, text) && leads(p[1].1, line))
             .map(|p| p[1].0)
             .collect(),
          "dialog name",
@@ -858,11 +854,8 @@ fn dialogs(ix: &Index<'_>) -> Found<[DialogName; 2]> {
 }
 
 /// Where `func` leads when all it does is jump there, or else `func`.
-fn past_jump(ix: &Index<'_>, func: usize) -> usize {
-   let steps = ix
-      .func(func)
-      .map_or_else(|_| Vec::new(), |func| func.steps());
-   match steps.as_slice() {
+fn past_jump(ix: &Index<'_>, func: usize) -> Found<usize> {
+   Ok(match ix.func(func)?.steps().as_slice() {
       &[
          Step {
             op: Op::Jump(target),
@@ -870,7 +863,7 @@ fn past_jump(ix: &Index<'_>, func: usize) -> usize {
          },
       ] => target,
       _ => func,
-   }
+   })
 }
 
 fn first_word(ix: &Index<'_>, func: &Func<'_>, arg: Reg) -> Option<isize> {
