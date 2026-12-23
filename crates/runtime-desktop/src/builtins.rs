@@ -79,17 +79,8 @@ const WORD: usize = size_of::<usize>();
 type CollectFn = unsafe extern "C" fn(*mut u8, *mut usize) -> *mut u8;
 type ConvertFn = unsafe extern "C" fn(*mut u8, Word, *const u8, Word, Word) -> *mut u8;
 type LookupFn = unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, Word) -> *mut u8;
-type WideLookupFn = unsafe extern "C" fn(
-   *mut u8,
-   Word,
-   Word,
-   *const u8,
-   usize,
-   Word,
-   Word,
-   Word,
-   Word,
-) -> *mut u8;
+type WideMatcherFn =
+   unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, Word, Word, Word) -> *mut u8;
 type SubmitFn = unsafe extern "C" fn(*mut u8, Word, u64, *const u8, usize, Word) -> *mut u8;
 type ExecuteFn =
    unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, *mut u8) -> *mut u8;
@@ -166,7 +157,7 @@ static IDS_FIT: AtomicU8 = AtomicU8::new(UNSURE);
 
 static COLLECT: OnceLock<CollectFn> = OnceLock::new();
 static MATCHER: OnceLock<LookupFn> = OnceLock::new();
-static WIDE_MATCHER: OnceLock<WideLookupFn> = OnceLock::new();
+static WIDE_MATCHER: OnceLock<WideMatcherFn> = OnceLock::new();
 static BY_ID: OnceLock<LookupFn> = OnceLock::new();
 static SUBMIT: OnceLock<SubmitFn> = OnceLock::new();
 static EXECUTE: OnceLock<ExecuteFn> = OnceLock::new();
@@ -573,7 +564,7 @@ unsafe fn hook_runs(
    let hooked = unsafe {
       [
          hook!(image, code.collect => collect, &COLLECT),
-         if code.matcher_wide {
+         if code.wide_matcher {
             hook!(image, code.matcher => wide_matcher, &WIDE_MATCHER)
          } else {
             hook!(image, code.matcher => matcher, &MATCHER)
@@ -1436,44 +1427,54 @@ unsafe extern "C" fn matcher(
    intl: Word,
    intl_vtable: Word,
 ) -> *mut u8 {
-   // SAFETY: the matcher's own arguments, forwarded whole when it is not ours.
+   // SAFETY: both paths use the matcher's original arguments.
    unsafe {
-      if matched(out, state, text, len, intl, intl_vtable) {
+      if match_command(out, state, text, len, intl, intl_vtable) {
          return out;
       }
       orig(&MATCHER)(out, state, channel, text, len, intl, intl_vtable)
    }
 }
 
-/// [`matcher`] with what the eligibility check takes in between.
+/// Windows 2.0.101989 added visibility arguments only to the matcher.
 unsafe extern "C" fn wide_matcher(
    out: *mut u8,
    state: Word,
    channel: Word,
    text: *const u8,
    len: usize,
-   eligible: Word,
+   context: Word,
    flag: Word,
    intl: Word,
    intl_vtable: Word,
 ) -> *mut u8 {
-   // SAFETY: as in `matcher`.
+   // SAFETY: the locator checked the text and intl pairs. Forward both
+   // visibility arguments unchanged for Discord's own commands.
    unsafe {
-      if matched(out, state, text, len, intl, intl_vtable) {
+      if match_command(out, state, text, len, intl, intl_vtable) {
          return out;
       }
-      orig(&WIDE_MATCHER)(out, state, channel, text, len, eligible, flag, intl, intl_vtable)
+      orig(&WIDE_MATCHER)(
+         out,
+         state,
+         channel,
+         text,
+         len,
+         context,
+         flag,
+         intl,
+         intl_vtable,
+      )
    }
 }
 
 /// Matches the composer's text to a plugin command, so it shows its options,
-/// and asks for fresh suggestions as an option is typed. False leaves `out`
-/// untouched.
+/// and asks for fresh suggestions as an option is typed.
 ///
 /// # Safety
 ///
-/// The arguments are the matcher's.
-unsafe fn matched(
+/// The result slot, state, text slice and intl pair come from a matcher.
+unsafe fn match_command(
    out: *mut u8,
    state: Word,
    text: *const u8,
@@ -2341,6 +2342,68 @@ mod tests {
       assert!(SECTION_ICON.bytes().all(|byte| byte.is_ascii_hexdigit()));
    }
 
+   #[test]
+   fn wide_matcher_forwards_the_extra_arguments_before_intl() {
+      unsafe extern "C" fn original(
+         out: *mut u8,
+         state: Word,
+         channel: Word,
+         text: *const u8,
+         len: usize,
+         context: Word,
+         flag: Word,
+         intl: Word,
+         vtable: Word,
+      ) -> *mut u8 {
+         let args = [
+            state,
+            channel,
+            Word::new(text as usize),
+            Word::new(len),
+            context,
+            flag,
+            intl,
+            vtable,
+         ];
+         // SAFETY: the test supplies a separate buffer large enough for all
+         // eight words. Copying bytes requires only byte alignment.
+         unsafe {
+            std::ptr::copy_nonoverlapping(args.as_ptr().cast::<u8>(), out, size_of_val(&args));
+         }
+         out
+      }
+      let text = "shrug";
+      let mut words = [0_usize; 8];
+      let out = words.as_mut_ptr().cast();
+      WIDE_MATCHER.set(original).unwrap();
+      // SAFETY: the matcher forwards the initialized arguments to the test
+      // function above when there is no plugin state.
+      let result = unsafe {
+         wide_matcher(
+            out,
+            Word::new(2),
+            Word::new(3),
+            text.as_ptr(),
+            text.len(),
+            Word::new(6),
+            Word::new(1),
+            Word::new(8),
+            Word::new(9),
+         )
+      };
+      assert_eq!(result, out);
+      assert_eq!(words, [
+         2,
+         3,
+         text.as_ptr() as usize,
+         text.len(),
+         6,
+         1,
+         8,
+         9
+      ]);
+   }
+
    /// One parsed option: a name `String`, then its value's three words.
    fn item(name: &'static str, value: [usize; 3]) -> [usize; 6] {
       [
@@ -2631,7 +2694,7 @@ mod tests {
          convert:      callee,
          make:         callee,
          matcher:      callee,
-         matcher_wide: false,
+         wide_matcher: false,
          by_id:        callee,
          command_size: 0x238,
          id_at:        0x190,
