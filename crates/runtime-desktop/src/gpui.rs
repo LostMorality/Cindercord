@@ -2484,17 +2484,15 @@ pub fn markup_div(prepared: &crate::markup::Prepared) -> Option<RawDiv> {
 }
 
 /// `prepared` at the size of a message's own text, all of it in `color` when
-/// there is one. `spoilers` tells its opened spoilers from another text's.
+/// there is one.
 pub fn message_text_div(
    prepared: &crate::markup::Prepared,
-   spoilers: u64,
    color: Option<[f32; 4]>,
    note: Option<&str>,
 ) -> Option<RawDiv> {
    Some(markup::draw_message(
       &Builder::new(SYMBOLS.get()?),
       prepared,
-      spoilers,
       color,
       note,
    ))

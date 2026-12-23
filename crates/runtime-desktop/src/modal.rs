@@ -6240,10 +6240,7 @@ impl Tree<'_> {
          PageKind::MessageText { text, color, note } => {
             let color = color.as_deref().and_then(boxes::variable);
             let prepared = crate::markup::prepare_dialog(text)?;
-            let mut spoilers = std::hash::DefaultHasher::new();
-            std::hash::Hash::hash(text, &mut spoilers);
-            let key = std::hash::Hasher::finish(&spoilers);
-            gpui::message_text_div(&prepared, key, color, note.as_deref())
+            gpui::message_text_div(&prepared, color, note.as_deref())
          },
          PageKind::ServerIcon { guild, size } => crate::server_icon::div(*guild, *size),
          PageKind::Slider {

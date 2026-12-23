@@ -298,7 +298,57 @@ static SUGGESTED: Mutex<Option<Suggested>> = Mutex::new(None);
 static OFFERED: Mutex<Option<Offered>> = Mutex::new(None);
 type Offered = HashMap<(String, String, String), (String, bool)>;
 const MOST_OFFERED: usize = 4096;
-type Suggested = HashMap<(String, String), (String, Vec<Suggestion>)>;
+type Suggested = HashMap<(String, String), Suggestions>;
+
+#[derive(Default)]
+struct Suggestions {
+   generation: u64,
+   query:      Option<String>,
+   /// The text last asked about, kept after a pick.
+   asked:      String,
+   values:     Vec<Suggestion>,
+}
+
+impl Suggestions {
+   /// Discord accepts a pick only while its label stays listed. Cancel any
+   /// outstanding query so its reply can't displace the chosen value.
+   ///
+   /// A row labelled with the text it was suggested for (`true` beside its
+   /// value) is typed as often as picked, so the plugin is still asked about
+   /// the text and its rows replace these; its answer lists that row again.
+   fn request(&mut self, typed: &str, picked: Option<(String, bool)>) -> Option<u64> {
+      if let Some((value, echo)) = picked {
+         self.values.retain(|kept| kept.label != typed);
+         self.values.insert(0, Suggestion {
+            label: typed.to_owned(),
+            value,
+         });
+         self.values.truncate(MAX_CHOICES);
+         if !echo {
+            self.generation = self.generation.wrapping_add(1);
+            self.query = None;
+            return None;
+         }
+      }
+      if self.query.as_deref() == Some(typed) {
+         return None;
+      }
+      self.generation = self.generation.wrapping_add(1);
+      self.query = Some(typed.to_owned());
+      typed.clone_into(&mut self.asked);
+      Some(self.generation)
+   }
+
+   fn is_current(&self, generation: u64, typed: &str) -> bool {
+      self.generation == generation && self.query.as_deref() == Some(typed)
+   }
+
+   fn answer(&mut self, generation: u64, typed: &str, values: Vec<Suggestion>) {
+      if self.is_current(generation, typed) {
+         self.values = values;
+      }
+   }
+}
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let located = crate::located::BUILTIN_TABLE.get(ix).and_then(|table| {
@@ -1160,7 +1210,7 @@ fn offers(command: &str, parameter: &Parameter) -> Vec<Choice> {
       .unwrap_or_else(PoisonError::into_inner)
       .as_ref()
       .and_then(|suggested| suggested.get(&key))
-      .cloned()
+      .map(|list| (list.asked.clone(), list.values.clone()))
    else {
       return Vec::new();
    };
@@ -1296,35 +1346,15 @@ fn refresh(command: &str, parameter: &str, typed: String, wait: bool) {
       .cloned();
    let mut suggested = SUGGESTED.lock().unwrap_or_else(PoisonError::into_inner);
    let cached = suggested.get_or_insert_with(HashMap::new);
-   // A pick leaves its label as the text, and Discord only takes a value its
-   // choices still list, so the pick stays listed first.
-   if let Some((value, echo)) = picked {
-      let (_, values) = cached.entry(key.clone()).or_default();
-      values.retain(|kept| kept.label != typed);
-      values.insert(0, Suggestion {
-         label: typed.clone(),
-         value,
-      });
-      values.truncate(MAX_CHOICES);
-      // A row labelled with the text it was suggested for is typed as often
-      // as picked, so the plugin is still asked about the text and its rows
-      // replace these; its answer lists that row again.
-      if !echo {
-         return;
-      }
-   }
-   if cached.get(&key).is_some_and(|(asked, _)| *asked == typed) {
+   let list = cached.entry(key.clone()).or_default();
+   let Some(generation) = list.request(&typed, picked) else {
       return;
-   }
-   let values = cached
-      .get(&key)
-      .map_or_else(Vec::new, |(_, values)| values.clone());
-   cached.insert(key.clone(), (typed.clone(), values));
+   };
    drop(suggested);
    let channel = Some(SUBMITTED.get()).filter(|&channel| channel != 0);
    if let Some(asks) = ASKS.get_or_init(suggester) {
       let (answered, waiting) = mpsc::channel();
-      if asks.send((key, typed, channel, answered)).is_ok() && wait {
+      if asks.send((key, generation, typed, channel, answered)).is_ok() && wait {
          let _ = waiting.recv_timeout(SUGGEST_WAIT);
       }
    }
@@ -1332,35 +1362,34 @@ fn refresh(command: &str, parameter: &str, typed: String, wait: bool) {
 
 /// What to ask, and who waits for the answer; dropping it unanswered ends the
 /// wait.
-type Ask = ((String, String), String, Option<u64>, mpsc::Sender<()>);
+type Ask = ((String, String), u64, String, Option<u64>, mpsc::Sender<()>);
 static ASKS: OnceLock<Option<mpsc::Sender<Ask>>> = OnceLock::new();
 
 /// One thread asking plugins for suggestions off Discord's threads, skipping
 /// text typed over since it was queued.
 fn suggester() -> Option<mpsc::Sender<Ask>> {
    let (asks, queued) = mpsc::channel::<Ask>();
-   let asking = |key: &(String, String), typed: &str| {
+   let asking = |key: &(String, String), generation: u64, typed: &str| {
       SUGGESTED
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
          .as_ref()
          .and_then(|suggested| suggested.get(key))
-         .is_some_and(|(asked, _)| asked == typed)
+         .is_some_and(|list| list.is_current(generation, typed))
    };
    std::thread::Builder::new()
       .name("sunbird-suggest".to_owned())
       .spawn(move || {
-         for (key, typed, channel, answered) in queued {
-            if !asking(&key, &typed) {
+         for (key, generation, typed, channel, answered) in queued {
+            if !asking(&key, generation, &typed) {
                continue;
             }
             let values = js::suggest(&key.0, &key.1, typed.clone(), channel);
             let mut suggested = SUGGESTED.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(values) = values
-               && let Some((asked, kept)) = suggested.get_or_insert_with(HashMap::new).get_mut(&key)
-               && *asked == typed
+               && let Some(list) = suggested.as_mut().and_then(|cached| cached.get_mut(&key))
             {
-               *kept = values;
+               list.answer(generation, &typed, values);
             }
             drop(suggested);
             let _ = answered.send(());
@@ -2414,6 +2443,37 @@ mod tests {
          value[1],
          value[2],
       ]
+   }
+
+   #[test]
+   fn a_late_suggestion_reply_cannot_replace_a_pick() {
+      let mut list = Suggestions::default();
+      let choice = Suggestion {
+         label: "Paris".to_owned(),
+         value: "par".to_owned(),
+      };
+      let empty = list.request("", None).unwrap();
+      list.answer(empty, "", vec![choice.clone()]);
+      assert_eq!(list.values.first(), Some(&choice));
+      let first_pa = list.request("pa", None).unwrap();
+      assert_eq!(list.request("pa", None), None);
+      assert_eq!(list.request(&choice.label, Some((choice.value.clone(), false))), None);
+      assert!(!list.is_current(first_pa, "pa"));
+      list.answer(first_pa, "pa", Vec::new());
+      assert_eq!(list.values, std::slice::from_ref(&choice));
+      // Retyping the same text queues a fresh ask without reviving the old one.
+      let second_pa = list.request("pa", None).unwrap();
+      assert_ne!(first_pa, second_pa);
+      assert!(!list.is_current(first_pa, "pa"));
+      assert!(list.is_current(second_pa, "pa"));
+      list.answer(first_pa, "pa", Vec::new());
+      assert_eq!(list.values, [choice]);
+      let fresh = Suggestion {
+         label: "Panama".to_owned(),
+         value: "pan".to_owned(),
+      };
+      list.answer(second_pa, "pa", vec![fresh.clone()]);
+      assert_eq!(list.values, [fresh]);
    }
 
    #[test]

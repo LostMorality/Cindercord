@@ -1,6 +1,6 @@
 # Plugins you can install
 
-163 plugins to pick from. None are installed until you choose them: open **User Settings**, go to **Plugin Catalog** under **Cindercord** and press **Install** on the ones you want. Equicord's own plugins are on the **Equicord** page next to it.
+165 plugins to pick from. None are installed until you choose them: open **User Settings**, go to **Plugin Catalog** under **Cindercord** and press **Install** on the ones you want. Equicord's own plugins are on the **Equicord** page next to it.
 
 This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 
@@ -34,6 +34,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [clean-channel-name](../plugins/clean-channel-name) | Removes emoji and decoration from channel names |
 | [clear-urls](../plugins/clear-urls) | Removes tracking parameters from links you send and receive |
 | [clickable-roles](../plugins/clickable-roles) | Click on roles in user profiles and the member list to see which members have them |
+| [clip-upload](../plugins/clip-upload) | Sends an MP4 of up to 25 MiB as a Discord clip with `/clip` (Desktop) |
 | [collapse-channels](../plugins/collapse-channels) | Collapses the channel list to the server rail and brings it back, from a header button or a shortcut |
 | [copy-user-urls](../plugins/copy-user-urls) | Adds Copy User URL to user and message menus |
 | [cordmuffin-updater](../plugins/cordmuffin-updater) | Keeps Cindercord and its plugins up to date, shows what's new, and watches a plugin repository for new builds |
@@ -157,6 +158,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [translate](../plugins/translate) | Translates messages from the message menu, or every message in selected servers and channels, using Kagi or Google |
 | [translate-it-all](../plugins/translate-it-all) | Translate messages with Google or Yandex Translate, plus Toki Pona, Sitelen Pona and Shavian |
 | [typing-indicator](../plugins/typing-indicator) | Shows a typing icon at the end of a channel's row in the channel list while someone types in it (Desktop Phoenix on Windows) |
+| [unindent](../plugins/unindent) | Removes shared leading indentation from fenced code blocks |
 | [unsuppress-embeds](../plugins/unsuppress-embeds) | Suppresses or unsuppresses embeds on messages from the message menu |
 | [valid-reply](../plugins/valid-reply) | Loads replied-to messages Discord left out, so replies stop showing "could not be loaded" |
 | [valid-user](../plugins/valid-user) | Fixes mentions of people Phoenix hasn't loaded showing up as @unknown-user |
