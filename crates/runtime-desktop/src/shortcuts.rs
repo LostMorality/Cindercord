@@ -133,6 +133,7 @@ pub fn take(key: &str, mods: Modifiers, held: bool) -> bool {
          }
       }
    }
+   #[cfg(any(x86_desktop, target_os = "macos"))]
    if !held && !mods.ctrl && !mods.shift && !mods.alt {
       crate::tab_bar::digit(key);
    }

@@ -2005,6 +2005,9 @@ fn see_page() {
 }
 
 /// A number key pressed outside a text box, which picks the tab at its place.
+/// ARM Windows and Linux go without it: nothing there tells whether a text box
+/// has the focus, and the key must still type into one.
+#[cfg(any(x86_desktop, target_os = "macos"))]
 pub fn digit(key: &str) {
    if !UP.load(Ordering::Acquire) {
       return;
