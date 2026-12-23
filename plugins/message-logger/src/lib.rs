@@ -1,7 +1,10 @@
 /// Plain text for hosts that cannot draw Discord markup themselves.
+mod history;
+mod import;
 mod logs;
 mod markup;
-mod history;
+mod pictures;
+mod rows;
 
 use std::{
    cell::{
@@ -97,6 +100,7 @@ use sunbird::plugin::{
       add_message_action,
       add_message_button,
       add_message_fold,
+      current_place,
       decorate,
       mount,
       open_dialog,
@@ -235,6 +239,105 @@ struct Options {
       default = 100.0
    )]
    logs_at_once:         f64,
+   #[setting(
+      key = "ShowWhereMessageIsFrom",
+      title = "Show where logs are from",
+      description = "Show message channel/author name and server name",
+      default = false
+   )]
+   show_from:            bool,
+   #[setting(
+      key = "whitelistedIds",
+      title = "Always logged",
+      description = "Server, channel, or user IDs to always show in message log",
+      default = ""
+   )]
+   whitelisted:          String,
+   #[setting(
+      key = "ignoreWebhooks",
+      title = "Ignore webhooks",
+      description = "Whether to ignore messages by webhooks",
+      default = false
+   )]
+   ignore_webhooks:      bool,
+   #[setting(
+      key = "ignoreMutedGuilds",
+      title = "Ignore muted servers",
+      description = "Messages in muted servers will not be logged. Whitelisted users/channels in \
+                     them will still be logged",
+      default = false
+   )]
+   ignore_muted_guilds:  bool,
+   #[setting(
+      key = "ignoreMutedCategories",
+      title = "Ignore muted categories",
+      description = "Messages in channels belonging to muted categories will not be logged. \
+                     Whitelisted users/channels in them will still be logged",
+      default = false
+   )]
+   ignore_muted_groups:  bool,
+   #[setting(
+      key = "ignoreMutedChannels",
+      title = "Ignore muted channels",
+      description = "Messages in muted channels will not be logged. Whitelisted users/channels in \
+                     them will still be logged",
+      default = false
+   )]
+   ignore_muted:         bool,
+   #[setting(
+      key = "alwaysLogDirectMessages",
+      title = "Always log DMs",
+      description = "Always log DMs, whatever the lists above say",
+      default = true
+   )]
+   always_dms:           bool,
+   #[setting(
+      key = "alwaysLogCurrentChannel",
+      title = "Always log open channel",
+      description = "Always log current selected channel. Ignored channels/users will still be \
+                     ignored",
+      default = true
+   )]
+   always_current:       bool,
+   #[setting(
+      key = "messageLimit",
+      title = "Most logs to save",
+      description = "Maximum number of messages to save. Older messages are deleted when the \
+                     limit is reached. 0 means there is no limit",
+      default = 0.0
+   )]
+   message_limit:        f64,
+   #[setting(
+      key = "clearLogsOnRestart",
+      title = "Clear logs on restart",
+      description = "Clear logs when Discord restarts",
+      default = false
+   )]
+   clear_on_restart:     bool,
+   #[setting(
+      key = "saveImages",
+      title = "Save deleted attachments",
+      description = "Keep a copy of the pictures and files of deleted messages. Needs Keep \
+                     history across restarts",
+      default = false
+   )]
+   save_images:          bool,
+   #[setting(
+      key = "attachmentSizeLimitInMegabytes",
+      title = "Largest attachment in MB",
+      description = "Maximum size of an attachment in megabytes to save. Attachments larger than \
+                     this size will not be saved",
+      default = 12.0
+   )]
+   attachment_limit:     f64,
+   #[setting(
+      key = "attachmentFileExtensions",
+      title = "Attachment types to save",
+      description = "Comma separated list of file extensions to save. Attachments with file \
+                     extensions not in this list will not be saved",
+      default = "png,jpg,jpeg,gif,webp,mp4,webm,mp3,ogg,wav"
+   )]
+   attachment_endings:   String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -264,13 +367,19 @@ enum Hook {
    Media,
    LogsRoot,
    LogsStatic,
+   LogsTabs,
+   /// The tabs where they are buttons.
    LogsDeleted,
    LogsEdited,
    LogsGhost,
+   LogsImport,
    LogsSearch,
    LogsSort,
    LogsMore,
    LogsLoad,
+   LogsPictures,
+   KeepPictures,
+   Muted,
    LogsClearVisible,
    LogsClear,
    HeaderLogs,
@@ -280,12 +389,12 @@ enum Hook {
    LoggerGuild,
    Persist,
    Prune,
-   /// The menu button of the `n`th row drawn in the logs.
-   LogsRow(u32),
+   /// The nth row of the right-click menu on the nth log drawn.
+   LogsRow(u32, u32),
 }
 
 impl Hook {
-   const PLAIN: [Hook; 41] = [
+   const PLAIN: [Hook; 46] = [
       Hook::History,
       Hook::Deleted,
       Hook::Create,
@@ -311,13 +420,18 @@ impl Hook {
       Hook::Media,
       Hook::LogsRoot,
       Hook::LogsStatic,
+      Hook::LogsTabs,
       Hook::LogsDeleted,
       Hook::LogsEdited,
       Hook::LogsGhost,
+      Hook::LogsImport,
       Hook::LogsSearch,
       Hook::LogsSort,
       Hook::LogsMore,
       Hook::LogsLoad,
+      Hook::LogsPictures,
+      Hook::KeepPictures,
+      Hook::Muted,
       Hook::LogsClearVisible,
       Hook::LogsClear,
       Hook::HeaderLogs,
@@ -330,12 +444,16 @@ impl Hook {
    ];
    /// Where the logs' row tags start, clear of the plain ones.
    const ROWS: u32 = 0x1000;
+   /// Tags set aside for each log's menu.
+   const ACTIONS: u32 = 16;
 }
 
 impl From<Hook> for u32 {
    fn from(tag: Hook) -> Self {
       match tag {
-         Hook::LogsRow(n) => Hook::ROWS.saturating_add(n),
+         Hook::LogsRow(log, action) => {
+            Hook::ROWS.saturating_add(log.saturating_mul(Hook::ACTIONS).saturating_add(action))
+         },
          plain => Hook::PLAIN
             .iter()
             .position(|each| *each == plain)
@@ -350,7 +468,8 @@ impl TryFrom<u32> for Hook {
 
    fn try_from(tag: u32) -> Result<Self, u32> {
       if tag >= Hook::ROWS && tag != u32::MAX {
-         return Ok(Hook::LogsRow(tag - Hook::ROWS));
+         let at = tag - Hook::ROWS;
+         return Ok(Hook::LogsRow(at / Hook::ACTIONS, at % Hook::ACTIONS));
       }
       usize::try_from(tag)
          .ok()
@@ -447,6 +566,7 @@ thread_local! {
    /// Clicks on Discord's own "(edited)" mark, which open the edit history.
    static EDITED_CLICK: RefCell<Option<Mounted>> = const { RefCell::new(None) };
    static NAMES: RefCell<Names> = RefCell::new(Names::default());
+   static MUTED: RefCell<Muted> = RefCell::new(Muted::default());
    /// Whether the host draws Discord markup under messages, naming mentions
    /// and dating timestamps itself.
    static HOST_MARKUP: Flag<bool> = const { Flag::new(false) };
@@ -502,8 +622,9 @@ impl markup::Names for InGuild<'_> {
 }
 
 struct IgnoredMeta {
-   author: Option<u64>,
-   bot:    bool,
+   author:  Option<u64>,
+   bot:     bool,
+   webhook: bool,
 }
 
 struct State {
@@ -539,8 +660,9 @@ impl State {
       }
       let user = message.author();
       self.ignored.insert(id, IgnoredMeta {
-         author: user.as_ref().and_then(|author| author.id()),
-         bot:    user.is_some_and(|author| author.bot()),
+         author:  user.as_ref().and_then(|author| author.id()),
+         bot:     user.is_some_and(|author| author.bot()),
+         webhook: by_webhook(&message.json()),
       });
    }
 
@@ -593,10 +715,140 @@ fn excluded(
    guild: Option<u64>,
    bot: Option<bool>,
 ) -> bool {
-   (options.ignore_bots && bot == Some(true))
-      || excluded_id(&options.ignore_users, author)
-      || excluded_id(&options.ignore_channels, channel)
-      || excluded_id(&options.ignore_guilds, guild)
+   // The original's order: the person first, then the channel, then the server,
+   // and for each the list of what is always logged before the list of what
+   // never is.
+   let always = &options.whitelisted;
+   if excluded_id(always, author) {
+      return false;
+   }
+   if options.always_dms && direct(channel) {
+      return false;
+   }
+   if options.ignore_bots && bot == Some(true) {
+      return true;
+   }
+   if excluded_id(&options.ignore_users, author) {
+      return true;
+   }
+   if excluded_id(always, channel) {
+      return false;
+   }
+   if excluded_id(&options.ignore_channels, channel) {
+      return true;
+   }
+   !excluded_id(always, guild) && excluded_id(&options.ignore_guilds, guild)
+}
+
+/// Whether `channel` is a DM with one person.
+fn direct(channel: Option<u64>) -> bool {
+   channel.is_some_and(|channel| DMS.with_borrow(|dms| dms.values().any(|dm| *dm == channel)))
+}
+
+/// What the user has muted, for the settings that skip it. A message kept
+/// before stays.
+#[derive(Default)]
+struct Muted {
+   /// Each with the time its mute ends, in milliseconds.
+   guilds:   HashMap<u64, u64>,
+   channels: HashMap<u64, u64>,
+   /// The channels in a muted category.
+   grouped:  HashMap<u64, u64>,
+}
+
+/// Whether a webhook sent `message`.
+fn by_webhook(message: &sunbird::plugin::json::Value) -> bool {
+   message
+      .get("webhook_id")
+      .is_some_and(|id| id.unsigned().is_some())
+}
+
+fn muted(options: &Options, author: Option<u64>, channel: Option<u64>, guild: Option<u64>) -> bool {
+   if !(options.ignore_muted_guilds || options.ignore_muted_groups || options.ignore_muted) {
+      return false;
+   }
+   let kept = [author, channel, guild]
+      .into_iter()
+      .any(|id| excluded_id(&options.whitelisted, id))
+      || (options.always_dms && direct(channel))
+      || (options.always_current && channel.is_some() && current_place().channel == channel);
+   !kept
+      && MUTED.with_borrow(|muted| {
+         let at = now();
+         let held = |muted: &HashMap<u64, u64>, id: Option<u64>| {
+            id.and_then(|id| muted.get(&id)).is_some_and(|end| *end > at)
+         };
+         (options.ignore_muted_guilds && held(&muted.guilds, guild))
+            || (options.ignore_muted_groups && held(&muted.grouped, channel))
+            || (options.ignore_muted && held(&muted.channels, channel))
+      })
+}
+
+/// Reads what is muted, for good or until a time still to come.
+async fn learn_muted() {
+   const ACTIVE: &str = "json_extract(o.value, '$.muted') = 1 AND coalesce(json_extract(o.value, \
+                         '$.mute_config.end_time'), '9') > strftime('%Y-%m-%dT%H:%M:%S', 'now')";
+   let options = Options::load();
+   if !(options.ignore_muted_guilds || options.ignore_muted_groups || options.ignore_muted) {
+      return;
+   }
+   let account = STATE.with_borrow(|state| state.account);
+   // An ID and when its mute ends, which is never for one without a time.
+   let ends = |found: Vec<Vec<Cell>>| -> HashMap<u64, u64> {
+      found
+         .iter()
+         .filter_map(|row| {
+            let end = cell_text(row.get(1)).and_then(|end| import::time(&end));
+            Some((cell_text(row.first())?.parse().ok()?, end.unwrap_or(u64::MAX)))
+         })
+         .collect()
+   };
+   let guilds = rows(
+      format!(
+         "SELECT k, json_extract(CAST(v AS TEXT), '$.mute_config.end_time') FROM \
+          user_guild_settings WHERE {}",
+         ACTIVE.replace("o.value", "CAST(v AS TEXT)")
+      ),
+      Vec::new(),
+   )
+   .await;
+   let overrides = |column: &str| {
+      format!(
+         "SELECT json_extract(o.value, '$.channel_id'){column} FROM user_guild_settings s, \
+          json_each(json_extract(CAST(s.v AS TEXT), '$.channel_overrides')) o WHERE {ACTIVE}"
+      )
+   };
+   let channels = ends(
+      rows(
+         overrides(", json_extract(o.value, '$.mute_config.end_time')"),
+         Vec::new(),
+      )
+      .await,
+   );
+   let parent = "json_extract(CAST(v AS TEXT), '$.parent_id') || ''";
+   let grouped = rows(
+      format!(
+         "SELECT substr(k, -20), {parent} FROM channels WHERE {parent} IN ({})",
+         overrides("")
+      ),
+      Vec::new(),
+   )
+   .await
+   .iter()
+   .filter_map(|row| {
+      let group: u64 = cell_text(row.get(1))?.parse().ok()?;
+      Some((cell_text(row.first())?.parse().ok()?, *channels.get(&group)?))
+   })
+   .collect();
+   // Another account signed in meanwhile, which reads its own.
+   if STATE.with_borrow(|state| state.account) != account {
+      return;
+   }
+   MUTED.set(Muted {
+      guilds: ends(guilds),
+      channels,
+      grouped,
+   });
 }
 
 /// Whether the ignore settings hide a kept entry, checked each time one is
@@ -606,6 +858,19 @@ fn excluded(
 fn excluded_entry(options: &Options, entry: &Entry, account: Option<u64>) -> bool {
    (options.ignore_self && (account.is_none() || entry.author == account))
       || excluded(options, entry.author, entry.channel, entry.guild, entry.bot)
+      || webhooks_out(options, entry.author, || {
+         entry
+            .message
+            .as_deref()
+            .and_then(sunbird::plugin::json::Value::parse)
+            .is_some_and(|message| by_webhook(&message))
+      })
+}
+
+/// Whether the webhook setting skips a message by `author`, where `webhook`
+/// says if one sent it.
+fn webhooks_out(options: &Options, author: Option<u64>, webhook: impl FnOnce() -> bool) -> bool {
+   options.ignore_webhooks && !excluded_id(&options.whitelisted, author) && webhook()
 }
 
 fn ignored(options: &Options, message: &Message) -> bool {
@@ -616,8 +881,17 @@ fn ignored(options: &Options, message: &Message) -> bool {
          author.as_ref().and_then(|author| author.id()),
          message.channel(),
          message.guild(),
-         Some(author.is_some_and(|author| author.bot())),
+         Some(author.as_ref().is_some_and(|author| author.bot())),
       )
+      || muted(
+         options,
+         author.as_ref().and_then(|author| author.id()),
+         message.channel(),
+         message.guild(),
+      )
+      || webhooks_out(options, author.and_then(|author| author.id()), || {
+         by_webhook(&message.json())
+      })
 }
 
 /// Whether `ignoreSelf` skips `author`'s message. Until the account is known
@@ -869,6 +1143,7 @@ fn bind(id: Option<u64>) {
       PLAIN.with_borrow_mut(HashSet::clear);
       PLACEHOLDERS.with_borrow_mut(HashSet::clear);
       DMS.with_borrow_mut(HashMap::clear);
+      MUTED.take();
       NAMES.set(Names::default());
       FOLD.take();
       DIALOG.take();
@@ -1115,11 +1390,26 @@ fn history_text(entry: &Entry, names: &impl markup::Names) -> String {
 fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
    let options = Options::load();
    let marked = STATE.with_borrow_mut(|state| {
-      let (author, bot, channel, guild, has_author, copy) = match state.seen.get(&id) {
+      let (author, bot, webhook) = match (state.seen.get(&id), state.ignored.get(&id)) {
+         (Some(entry), _) => {
+            let webhook = webhooks_out(&options, entry.author, || {
+               entry
+                  .message
+                  .as_deref()
+                  .and_then(sunbird::plugin::json::Value::parse)
+                  .is_some_and(|message| by_webhook(&message))
+            });
+            (entry.author, entry.bot, webhook)
+         },
+         (None, Some(meta)) => {
+            let webhook = webhooks_out(&options, meta.author, || meta.webhook);
+            (meta.author, Some(meta.bot), webhook)
+         },
+         (None, None) => (None, None, false),
+      };
+      let (channel, guild, has_author, copy) = match state.seen.get(&id) {
          Some(entry) => {
             (
-               entry.author,
-               entry.bot,
                channel.or(entry.channel),
                guild.or(entry.guild),
                entry.author.is_some(),
@@ -1127,15 +1417,14 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
             )
          },
          None => {
-            match state.ignored.get(&id) {
-               Some(meta) => (meta.author, Some(meta.bot), channel, guild, true, false),
-               None => (None, None, channel, guild, false, false),
-            }
+            (channel, guild, state.ignored.contains_key(&id), false)
          },
       };
       // Without a known author it stays unknown until `fill_deleted` reads
       // the message from Phoenix's store, which settles the other filters.
-      let skipped = if has_author {
+      let skipped = webhook
+         || muted(&options, author, channel, guild)
+         || if has_author {
          own(&options, author, state.account) || excluded(&options, author, channel, guild, bot)
       } else {
          excluded(&options, None, channel, guild, None)
@@ -1168,6 +1457,9 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
    history::changed(id);
    if !copy {
       defer(Hook::Fill.into(), id);
+   }
+   if options.save_images {
+      defer(Hook::KeepPictures.into(), id);
    }
    true
 }
@@ -1466,17 +1758,21 @@ fn clear_history(ids: &[u64]) {
    history::clear_rows(ids);
 }
 
-/// The rows of the "Message Logger" submenu on a message. They are fixed when the row is added,
-/// so each blacklist row adds the id, or takes it back out when it is already there.
-/// Server, user, channel: the original's order.
-const MESSAGE_LOGGER_ROWS: [&str; 7] = [
+/// The rows of the "Message Logger" submenu on a message. They are fixed when
+/// the row is added, so each list row adds the id, or takes it back out when it
+/// is already there. Server, user, channel: the original's order.
+const MESSAGE_LOGGER_ROWS: [&str; 11] = [
    "Open Logs",
    "Open Logs For Server",
    "Open Logs For User",
    "Open Logs For Channel",
    "Blacklist Server",
+   "Whitelist Server",
    "Blacklist User",
+   "Whitelist User",
    "Blacklist Channel",
+   "Whitelist Channel",
+   "Remove Message History (Permanent)",
 ];
 
 /// The original's `LogsIcon`, a receipt.
@@ -1533,46 +1829,117 @@ impl IdKind {
    }
 }
 
-fn blacklisted(kind: IdKind, id: u64) -> bool {
-   excluded_id(&kind.list(&Options::load()), Some(id))
+/// The original's two lists: what is never logged, which here is one for each
+/// kind of id, and what always is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listed {
+   Black,
+   White,
 }
 
-/// Adds `id` to the matching ignore list, or takes it out when it is already there.
-fn toggle_blacklist(kind: IdKind, id: u64) {
-   use sunbird::plugin::settings::Value as SettingValue;
-
-   let list = kind.list(&Options::load());
-   let had = excluded_id(&list, Some(id));
-   let wanted = id.to_string();
-   let mut ids: Vec<&str> = list
-      .split(|c: char| c == ',' || c.is_ascii_whitespace())
-      .filter(|value| !value.is_empty() && *value != wanted)
-      .collect();
-   if !had {
-      ids.push(&wanted);
+impl Listed {
+   const fn name(self) -> &'static str {
+      match self {
+         Listed::Black => "Blacklist",
+         Listed::White => "Whitelist",
+      }
    }
-   if !sunbird::plugin::settings::set(kind.key(), &SettingValue::Text(ids.join(", "))) {
-      toast("Couldn't change the blacklist");
+
+   const fn other(self) -> Listed {
+      match self {
+         Listed::Black => Listed::White,
+         Listed::White => Listed::Black,
+      }
+   }
+
+   fn key(self, kind: IdKind) -> &'static str {
+      match self {
+         Listed::Black => kind.key(),
+         Listed::White => "whitelistedIds",
+      }
+   }
+
+   fn ids(self, kind: IdKind, options: &Options) -> String {
+      match self {
+         Listed::Black => kind.list(options),
+         Listed::White => options.whitelisted.clone(),
+      }
+   }
+
+   fn has(self, kind: IdKind, id: u64, options: &Options) -> bool {
+      excluded_id(&self.ids(kind, options), Some(id))
+   }
+
+   /// Puts `id` on the list or takes it off. Returns whether the setting took
+   /// it.
+   fn set(self, kind: IdKind, id: u64, on: bool) -> bool {
+      use sunbird::plugin::settings::Value as SettingValue;
+
+      let list = self.ids(kind, &Options::load());
+      let wanted = id.to_string();
+      let mut ids: Vec<&str> = list
+         .split(|c: char| c == ',' || c.is_ascii_whitespace())
+         .filter(|value| !value.is_empty() && *value != wanted)
+         .collect();
+      if on {
+         ids.push(&wanted);
+      }
+      sunbird::plugin::settings::set(self.key(kind), &SettingValue::Text(ids.join(", ")))
+   }
+}
+
+/// Adds `id` to `list`, taking it off the other, or takes it out when it is
+/// already there.
+fn toggle_listed(list: Listed, kind: IdKind, id: u64) {
+   let options = Options::load();
+   let had = list.has(kind, id, &options);
+   let other = list.other();
+   let moved = other.has(kind, id, &options);
+   if !had && moved && !other.set(kind, id, false) {
+      toast(&format!(
+         "Couldn't change the {}",
+         other.name().to_lowercase()
+      ));
+      return;
+   }
+   if !list.set(kind, id, !had) {
+      // Back where it was, rather than on neither list.
+      if !had && moved {
+         let _ = other.set(kind, id, true);
+      }
+      toast(&format!(
+         "Couldn't change the {}",
+         list.name().to_lowercase()
+      ));
       return;
    }
    if had {
-      toast(&format!("Removed {} From Blacklist", kind.name()));
+      toast(&format!("Removed {} From {}", kind.name(), list.name()));
    } else {
-      toast(&format!("Blacklisted {}", kind.name()));
+      toast(&format!("{}ed {}", list.name(), kind.name()));
    }
 }
 
-/// The submenu rows for a user, channel or server menu, saying what the blacklist row will do.
-fn target_rows(target: MenuTarget, listed: bool) -> Vec<String> {
+/// The submenu rows for a user, channel or server menu, saying what the list
+/// rows will do.
+fn target_rows(target: MenuTarget, id: Option<u64>) -> Vec<String> {
    let kind = IdKind::of(target);
+   let options = Options::load();
+   let on = |list: Listed| id.is_some_and(|id| list.has(kind, id, &options));
+   let row = |list: Listed| {
+      if on(list.other()) {
+         format!("Move {} to {}", kind.name(), list.name())
+      } else if on(list) {
+         format!("Remove {} From {}", kind.name(), list.name())
+      } else {
+         format!("{} {}", list.name(), kind.name())
+      }
+   };
    vec![
       "Open Logs".to_owned(),
       format!("Open Logs For {}", kind.name()),
-      if listed {
-         format!("Unblacklist {}", kind.name())
-      } else {
-         format!("Blacklist {}", kind.name())
-      },
+      row(Listed::Black),
+      row(Listed::White),
    ]
 }
 
@@ -1654,7 +2021,7 @@ fn add_logger_menus(menu: &mut Vec<Option<Action>>) {
       (Hook::LoggerChannel, MenuTarget::Channel),
       (Hook::LoggerGuild, MenuTarget::Guild),
    ] {
-      let rows = target_rows(target, false);
+      let rows = target_rows(target, None);
       let labels: Vec<&str> = rows.iter().map(String::as_str).collect();
       match add_menu_action(tag.into(), target, &logger(&labels)) {
          Ok(action) => menu.push(Some(action)),
@@ -1800,8 +2167,8 @@ struct MessageLogger;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write, http, files, database],
    description: "Keeps deleted messages and edit history",
-   version: "0.6.1-cc.1",
-   min_sunbird: "2026.12.23.1659",
+   version: "0.6.2-cc.1",
+   min_sunbird: "2026.12.23.1956",
    author: "amaanq",
    tags: Hook,
    settings: Options,
@@ -1823,6 +2190,7 @@ impl Plugin for MessageLogger {
          intercept(Hook::Delete.into(), Event::MessageDelete.name(), all)?,
          intercept(Hook::Bulk.into(), Event::MessageDeleteBulk.name(), all)?,
          subscribe(Hook::Ready.into(), Event::Ready.name(), all)?,
+         subscribe(Hook::Muted.into(), "USER_GUILD_SETTINGS_UPDATE", all)?,
       ];
       let (history, deleted) = match decorate(Hook::History.into(), MARKUP, 1) {
          Ok(history) => {
@@ -1970,6 +2338,22 @@ impl Plugin for MessageLogger {
                return Verdict::Keep;
             }
             let author = message.author().and_then(|author| author.id());
+            // An edit can leave out that a webhook sent the message.
+            if STATE.with_borrow(|state| {
+               let (meta, old) = (state.ignored.get(&id), state.seen.get(&id));
+               let author = author
+                  .or_else(|| meta?.author)
+                  .or_else(|| old?.author);
+               webhooks_out(&options, author, || {
+                  meta.is_some_and(|meta| meta.webhook)
+                     || old
+                        .and_then(|entry| entry.message.as_deref())
+                        .and_then(sunbird::plugin::json::Value::parse)
+                        .is_some_and(|message| by_webhook(&message))
+               })
+            }) {
+               return Verdict::Keep;
+            }
             let Some((old, author)) = STATE.with_borrow(|state| {
                let old = state.seen.get(&id);
                let author = author.or_else(|| old.and_then(|entry| entry.author));
@@ -2141,6 +2525,10 @@ impl Plugin for MessageLogger {
       if tag == Hook::Ready {
          read_account();
          learn_dms().await;
+         learn_muted().await;
+      }
+      if tag == Hook::Muted {
+         defer(Hook::Muted.into(), 0);
       }
    }
 
@@ -2439,14 +2827,42 @@ impl Plugin for MessageLogger {
          logs::load().await;
          return;
       }
+      if tag == Hook::LogsPictures {
+         logs::load_pictures().await;
+         return;
+      }
+      if tag == Hook::Muted {
+         // Phoenix stores the change it was just told about.
+         sleep(1000).await;
+         learn_muted().await;
+         return;
+      }
+      if tag == Hook::KeepPictures {
+         let copy = |id: u64| {
+            STATE.with_borrow(|state| state.seen.get(&id).and_then(|entry| entry.message.clone()))
+         };
+         let mut message = copy(id);
+         if message.is_none() {
+            // `Fill` reads it from Phoenix's store meanwhile.
+            sleep(1000).await;
+            message = copy(id);
+         }
+         if let Some(message) = message {
+            pictures::keep(id, &message).await;
+         }
+         return;
+      }
       if tag == Hook::Prune {
          sleep(3_600_000).await;
          history::prune();
+         learn_muted().await;
          defer(Hook::Prune.into(), 0);
          return;
       }
       if tag == Hook::Dms {
          learn_dms().await;
+         // Turned on in a running client, there is no `READY` to learn it on.
+         learn_muted().await;
          return;
       }
       if tag == Hook::Names {
@@ -2485,7 +2901,10 @@ impl Plugin for MessageLogger {
    async fn setting_changed(key: OptionsKey, settings: Options) {
       match key {
          OptionsKey::KeepAcrossRestarts => history::enabled(settings.keep_across_restarts),
-         OptionsKey::DaysToKeep => history::prune(),
+         OptionsKey::DaysToKeep | OptionsKey::MessageLimit => history::prune(),
+         OptionsKey::IgnoreMutedGuilds
+         | OptionsKey::IgnoreMutedGroups
+         | OptionsKey::IgnoreMuted => learn_muted().await,
          OptionsKey::CollapseDeleted => refold(),
          OptionsKey::ShowLogsButton => place_header(Options::load().show_logs_button),
          OptionsKey::DeleteStyle
@@ -2495,7 +2914,9 @@ impl Plugin for MessageLogger {
          | OptionsKey::IgnoreBots
          | OptionsKey::IgnoreUsers
          | OptionsKey::IgnoreChannels
-         | OptionsKey::IgnoreGuilds => redraw(None),
+         | OptionsKey::IgnoreGuilds
+         | OptionsKey::Whitelisted
+         | OptionsKey::AlwaysDms => redraw(None),
          _ => {},
       }
    }
@@ -2505,6 +2926,7 @@ impl Plugin for MessageLogger {
          "clearSaved" => clear_saved(),
          "openLogs" => logs::open(None),
          "exportLogs" => logs::export().await,
+         "importLogs" => logs::import().await,
          _ => {},
       }
    }
@@ -2548,23 +2970,38 @@ impl Plugin for MessageLogger {
                logs::open(None);
                return;
             };
-            let picked = match child % 3 {
-               1 => message.guild().map(|id| (IdKind::Server, id)),
-               2 => author.map(|id| (IdKind::User, id)),
+            // The logs of each kind of id, then each kind's two lists, then the message's own row.
+            let (place, list) = match child {
+               1..=3 => (child - 1, None),
+               4..=9 => {
+                  let list = if child % 2 == 0 { Listed::Black } else { Listed::White };
+                  ((child - 4) / 2, Some(list))
+               },
+               _ => {
+                  if logged_message(id) {
+                     remove(id);
+                  } else {
+                     toast("Nothing logged for this message");
+                  }
+                  return;
+               },
+            };
+            let picked = match place {
+               0 => message.guild().map(|id| (IdKind::Server, id)),
+               1 => author.map(|id| (IdKind::User, id)),
                _ => message.channel().map(|id| (IdKind::Channel, id)),
             };
             let Some((kind, target)) = picked else {
-               toast(match child % 3 {
-                  1 => "Not in a server",
-                  2 => "Unknown author",
+               toast(match place {
+                  0 => "Not in a server",
+                  1 => "Unknown author",
                   _ => "Unknown channel",
                });
                return;
             };
-            if child >= 4 {
-               toggle_blacklist(kind, target);
-            } else {
-               logs::open(Some(kind.query(target)));
+            match list {
+               Some(list) => toggle_listed(list, kind, target),
+               None => logs::open(Some(kind.query(target))),
             }
          },
          _ => {},
@@ -2600,7 +3037,7 @@ impl Plugin for MessageLogger {
    fn menu_children(tag: Hook, target: MenuTarget, id: u64) -> Vec<Choice> {
       match tag {
          Hook::LoggerUser | Hook::LoggerChannel | Hook::LoggerGuild => {
-            plain_rows(target_rows(target, blacklisted(IdKind::of(target), id)))
+            plain_rows(target_rows(target, Some(id)))
          },
          _ => Vec::new(),
       }
@@ -2620,13 +3057,18 @@ impl Plugin for MessageLogger {
             let kind = IdKind::of(target);
             match child {
                Some(1) => logs::open(Some(kind.query(id))),
-               Some(2) => toggle_blacklist(kind, id),
+               Some(2) => toggle_listed(Listed::Black, kind, id),
+               Some(3) => toggle_listed(Listed::White, kind, id),
                _ => logs::open(None),
             }
          },
          _ => {},
       }
    }
+}
+
+fn logged_message(id: u64) -> bool {
+   STATE.with_borrow(|state| state.seen.get(&id).is_some_and(has_history))
 }
 
 /// The chat a channel or person menu is on: the channel, or the person's DM.
@@ -3053,9 +3495,120 @@ fn define_settings() {
          kind:        Kind::Number(100.0),
       },
       Spec {
+         key:         "ShowWhereMessageIsFrom".to_owned(),
+         title:       "Show where logs are from".to_owned(),
+         description: Some("Show message channel/author name and server name".to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default: false,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "whitelistedIds".to_owned(),
+         title:       "Always logged".to_owned(),
+         description: Some("Server, channel, or user IDs to always show in message log".to_owned()),
+         kind:        Kind::Text("".to_owned()),
+      },
+      Spec {
+         key:         "ignoreWebhooks".to_owned(),
+         title:       "Ignore webhooks".to_owned(),
+         description: Some("Whether to ignore messages by webhooks".to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default: false,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "ignoreMutedGuilds".to_owned(),
+         title:       "Ignore muted servers".to_owned(),
+         description: Some("Messages in muted servers will not be logged. Whitelisted users/channels in them will still be logged".to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default: false,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "ignoreMutedCategories".to_owned(),
+         title:       "Ignore muted categories".to_owned(),
+         description: Some("Messages in channels belonging to muted categories will not be logged. Whitelisted users/channels in them will still be logged".to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default: false,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "ignoreMutedChannels".to_owned(),
+         title:       "Ignore muted channels".to_owned(),
+         description: Some("Messages in muted channels will not be logged. Whitelisted users/channels in them will still be logged".to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default: false,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "alwaysLogDirectMessages".to_owned(),
+         title:       "Always log DMs".to_owned(),
+         description: Some("Always log DMs, whatever the lists above say".to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default: true,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "alwaysLogCurrentChannel".to_owned(),
+         title:       "Always log open channel".to_owned(),
+         description: Some("Always log current selected channel. Ignored channels/users will still be ignored".to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default: true,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "messageLimit".to_owned(),
+         title:       "Most logs to save".to_owned(),
+         description: Some("Maximum number of messages to save. Older messages are deleted when the limit is reached. 0 means there is no limit".to_owned()),
+         kind:        Kind::Number(0.0),
+      },
+      Spec {
+         key:         "clearLogsOnRestart".to_owned(),
+         title:       "Clear logs on restart".to_owned(),
+         description: Some("Clear logs when Discord restarts".to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default: false,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "saveImages".to_owned(),
+         title:       "Save deleted attachments".to_owned(),
+         description: Some("Keep a copy of the pictures and files of deleted messages. Needs Keep history across restarts".to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default: false,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "attachmentSizeLimitInMegabytes".to_owned(),
+         title:       "Largest attachment in MB".to_owned(),
+         description: Some("Maximum size of an attachment in megabytes to save. Attachments larger than this size will not be saved".to_owned()),
+         kind:        Kind::Number(12.0),
+      },
+      Spec {
+         key:         "attachmentFileExtensions".to_owned(),
+         title:       "Attachment types to save".to_owned(),
+         description: Some("Comma separated list of file extensions to save. Attachments with file extensions not in this list will not be saved".to_owned()),
+         kind:        Kind::Text("png,jpg,jpeg,gif,webp,mp4,webm,mp3,ogg,wav".to_owned()),
+      },
+      Spec {
          key:         "openLogs".to_owned(),
          title:       "Open logs".to_owned(),
          description: Some("Browse and search every deleted and edited message".to_owned()),
+         kind:        Kind::Button(None),
+      },
+      Spec {
+         key:         "importLogs".to_owned(),
+         title:       "Import logs".to_owned(),
+         description: Some("Import logs from a file, from here or from Equicord".to_owned()),
          kind:        Kind::Button(None),
       },
       Spec {

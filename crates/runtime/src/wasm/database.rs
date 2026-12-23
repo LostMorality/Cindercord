@@ -62,6 +62,13 @@ impl ToSql for Value {
 fn open(home: &Path, name: &str) -> Result<Connection, String> {
    let dir = home.join("databases");
    std::fs::create_dir_all(&dir).map_err(|_| "cannot create plugin database directory")?;
+   // `SQLITE_OPEN_NOFOLLOW` turns down a link anywhere in the path, and the
+   // home can lie behind one, as macOS's `/var` does. Only the file itself has
+   // to be no link.
+   #[cfg(unix)]
+   let dir = dir
+      .canonicalize()
+      .map_err(|_| "cannot resolve plugin database directory")?;
    // A digest keeps plugin names distinct even on case-insensitive filesystems.
    let path = dir.join(format!("{}.sqlite", crate::repos::sha256(name.as_bytes())));
    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -333,6 +340,24 @@ mod tests {
       );
       assert!(run(&mut open(&dir, "One").unwrap(), false, read).is_err());
       drop(conn);
+      std::fs::remove_dir_all(dir).unwrap();
+   }
+
+   #[cfg(unix)]
+   #[test]
+   fn opens_behind_a_linked_home_but_not_through_a_linked_file() {
+      let dir = std::env::temp_dir().join(format!("sunbird-linked-db-{}", std::process::id()));
+      let (home, link) = (dir.join("home"), dir.join("link"));
+      std::fs::create_dir_all(&home).unwrap();
+      std::os::unix::fs::symlink(&home, &link).unwrap();
+      drop(open(&link, "one").unwrap());
+      let file = |name: &str| {
+         home
+            .join("databases")
+            .join(format!("{}.sqlite", crate::repos::sha256(name.as_bytes())))
+      };
+      std::os::unix::fs::symlink(file("one"), file("two")).unwrap();
+      assert!(open(&link, "two").is_err());
       std::fs::remove_dir_all(dir).unwrap();
    }
 

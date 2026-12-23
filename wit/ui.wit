@@ -154,7 +154,8 @@ interface ui {
 
    /// A container drawn the way CSS would draw one. Lengths are in pixels. Colors are names of
    /// Discord's theme variables without the dashes, like `background-secondary`, and follow the
-   /// user's theme; one Discord doesn't have draws nothing.
+   /// user's theme; one Discord doesn't have draws nothing. `#rrggbb` and `#rrggbbaa` are colors of
+   /// their own.
    record box-style {
       /// A row instead of a column.
       row: bool,
@@ -189,7 +190,7 @@ interface ui {
       text: string,
       size: u32,
       weight: u32,
-      /// A theme variable as in `box-style`, or the text's own color.
+      /// A theme variable as in `box-style`, a `#rrggbb`, or the text's own color.
       color: option<string>,
       opacity: f32,
       /// Keeps to one line and cuts off what doesn't fit.
@@ -199,6 +200,8 @@ interface ui {
    enum dialog-size { small, medium, large }
 
    record dialog {
+      /// Empty on desktop, the first child of `root` is drawn in the title's place, from one edge
+      /// of the dialog to the other.
       title: string,
       /// Under the title, muted.
       subtitle: option<string>,
@@ -347,6 +350,10 @@ interface ui {
       /// markdown) drawn like a message, where a click on a user's mention opens their profile.
       /// Refused like `create-segmented` where there is none.
       create-markup: static func(tag: u32, text: string) -> result<node, ui-error>;
+      /// `text` like `create-markup`, at the size of a message's own text. With `color`, a theme
+      /// variable or a `#rrggbb`, all its text takes that color. `note` is drawn small and muted right after
+      /// the last word, like Discord's "(edited)". Phones refuse with `not-on-this-platform`.
+      create-message-text: static func(tag: u32, text: string, color: option<string>, note: option<string>) -> result<node, ui-error>;
 
       /// Two columns `height` pixels tall at most with a line between them, each scrolling on its
       /// own: the first child, `width` pixels wide, and the others beside it. Phones refuse with
@@ -383,6 +390,11 @@ interface ui {
       create-tabs: static func(tag: u32, select: select) -> result<node, ui-error>;
       /// `wrong-kind` on a node not made with `create-tabs`.
       update-tabs: func(select: select) -> result<_, ui-error>;
+      /// `create-tabs` as Discord's own tab bar: the tabs spread over its width on a line under all
+      /// of them.
+      create-tab-bar: static func(tag: u32, select: select) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-tab-bar`.
+      update-tab-bar: func(select: select) -> result<_, ui-error>;
    }
 
    /// 0xAARRGGBB.
@@ -613,7 +625,8 @@ interface ui {
    /// tag gets `dismissed` when the user closes it.
    open-page: func(title: string, root: borrow<node>) -> result<mounted, ui-error>;
    /// `root` as a Discord dialog, with the buttons in `footer` in its footer in place of Close.
-   /// Footer buttons send `press` to their tags and Enter presses the primary one. The root's tag
+   /// Footer buttons send `press` to their tags and Enter presses the primary one. A danger button
+   /// there is tinted, and solid while `active`. The root's tag
    /// gets `dismissed` when the user closes the dialog. Phones show it as a page with the footer
    /// under `root`.
    open-dialog: func(dialog: dialog, root: borrow<node>, footer: option<borrow<node>>) -> result<mounted, ui-error>;

@@ -130,31 +130,61 @@ fn begin(ticket: u64) -> Option<u64> {
       .map(|_| run)
 }
 
-/// Plays a WAV once, in place of the one playing before it. False when it
-/// can't be played, not when a stop came since `ticket`.
+/// How long a WAV of [`write_wav`] plays.
+#[cfg(windows)]
+fn length(wav: &[u8]) -> std::time::Duration {
+   let word = |at: usize| {
+      wav.get(at..at + 4)
+         .and_then(|bytes| bytes.try_into().ok())
+         .map_or(0, u32::from_le_bytes)
+   };
+   let (each_second, size) = (word(28), word(40));
+   std::time::Duration::from_millis(u64::from(size) * 1000 / u64::from(each_second).max(1))
+}
+
+/// Plays a WAV once, in place of the one playing before it, and returns when it
+/// ended or was stopped. False when it can't be played, not when a stop came
+/// since `ticket`.
+#[cfg(windows)]
+pub fn play(wav: Vec<u8>, ticket: u64) -> bool {
+   let length = length(&wav);
+   let run = match start(wav, ticket) {
+      Ok(Some(run)) => run,
+      Ok(None) => return true,
+      Err(()) => return false,
+   };
+   let started = std::time::Instant::now();
+   while RUN.load(Ordering::SeqCst) == run && started.elapsed() < length {
+      std::thread::sleep(std::time::Duration::from_millis(50));
+   }
+   true
+}
+
+/// The run that plays `wav`, `None` when a stop came since `ticket`.
 #[cfg(windows)]
 #[expect(
    clippy::significant_drop_tightening,
    reason = "the bytes must not change hands before the sound started"
 )]
-pub fn play(wav: Vec<u8>, ticket: u64) -> bool {
+fn start(wav: Vec<u8>, ticket: u64) -> Result<Option<u64>, ()> {
    use std::sync::PoisonError;
 
    let mut playing = PLAYING.lock().unwrap_or_else(PoisonError::into_inner);
-   if begin(ticket).is_none() {
-      return true;
-   }
+   let Some(run) = begin(ticket) else {
+      return Ok(None);
+   };
    stop_playing();
    let playing = playing.insert(wav);
    // SAFETY: the bytes stay in `PLAYING` until `stop_playing` returned, which
    // is what an asynchronous sound from memory asks for.
-   unsafe {
+   let started = unsafe {
       PlaySoundW(
          playing.as_ptr().cast(),
          std::ptr::null_mut(),
          SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
-      ) != 0
-   }
+      )
+   };
+   if started == 0 { Err(()) } else { Ok(Some(run)) }
 }
 
 #[cfg(windows)]
@@ -190,8 +220,8 @@ fn stop_playing() {
 }
 
 /// Plays a WAV once through the system's own player, in place of the one
-/// playing before it. False when it can't be played, not when a stop came
-/// since `ticket`.
+/// playing before it, and returns when it ends. False when it can't be played,
+/// not when a stop came since `ticket`.
 #[cfg(not(windows))]
 pub fn play(wav: Vec<u8>, ticket: u64) -> bool {
    let Some(run) = begin(ticket) else {
@@ -214,17 +244,15 @@ pub fn play(wav: Vec<u8>, ticket: u64) -> bool {
       let _ = std::fs::remove_file(&path);
       return false;
    };
-   std::thread::spawn(move || {
-      let mut next = Some(first);
-      while let Some(child) = next {
-         next = if finished(child, run) || self::ticket() != run {
-            None
-         } else {
-            start(&mut players, &path)
-         };
-      }
-      let _ = std::fs::remove_file(&path);
-   });
+   let mut next = Some(first);
+   while let Some(child) = next {
+      next = if finished(child, run) || self::ticket() != run {
+         None
+      } else {
+         start(&mut players, &path)
+      };
+   }
+   let _ = std::fs::remove_file(&path);
    true
 }
 
@@ -316,6 +344,14 @@ mod tests {
       assert_eq!(half.len(), full.len());
       assert!((8_190..=8_193).contains(&peak(&half)));
       assert_eq!(peak(&wav(&full, 0).unwrap()), 0);
+   }
+
+   #[cfg(windows)]
+   #[test]
+   fn a_wav_tells_its_length() {
+      let second = write_wav(&vec![0.0; 96_000], 48_000, 2, 100).unwrap();
+      assert_eq!(length(&second), std::time::Duration::from_secs(1));
+      assert_eq!(length(b"RIFF"), std::time::Duration::ZERO);
    }
 
    #[test]

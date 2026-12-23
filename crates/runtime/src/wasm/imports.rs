@@ -2843,6 +2843,24 @@ impl<T: Send> sounds::HostWithStore<T> for HasSelf<Guest> {
       .unwrap_or(Err(ui::UiError::Failed))
    }
 
+   async fn keep_file(
+      accessor: &Accessor<T, Self>,
+      name: String,
+      bytes: Vec<u8>,
+   ) -> Result<sounds::SoundFile, ui::UiError> {
+      let plugin = owner(accessor);
+      let owner = plugin.name.clone();
+      off_thread(&plugin, move || {
+         let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+         platform
+            .keep_sound_file(&owner, &name, &bytes)
+            .map(sound_file)
+            .map_err(refusal)
+      })
+      .await
+      .unwrap_or(Err(ui::UiError::Failed))
+   }
+
    async fn preview(
       accessor: &Accessor<T, Self>,
       source: sounds::SoundSource,
@@ -3488,6 +3506,22 @@ impl ui::HostNode for Guest {
       self.update_made(&node, Made::Tabs(select))
    }
 
+   fn create_tab_bar(
+      &mut self,
+      tag: u32,
+      select: ui::Select,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Tabs, Made::TabBar(select))
+   }
+
+   fn update_tab_bar(
+      &mut self,
+      node: Resource<Node>,
+      select: ui::Select,
+   ) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::TabBar(select))
+   }
+
    fn create_radio(
       &mut self,
       tag: u32,
@@ -3554,6 +3588,20 @@ impl ui::HostNode for Guest {
 
    fn create_markup(&mut self, tag: u32, text: String) -> Result<Resource<Node>, ui::UiError> {
       self.create_control(tag, PageControl::Markup, Made::Markup(text))
+   }
+
+   fn create_message_text(
+      &mut self,
+      tag: u32,
+      text: String,
+      color: Option<String>,
+      note: Option<String>,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Markup, Made::MessageText {
+         text,
+         color,
+         note,
+      })
    }
 
    fn create_hover_row(&mut self, tag: u32) -> Result<Resource<Node>, ui::UiError> {

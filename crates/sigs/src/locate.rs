@@ -30,6 +30,8 @@ pub mod codecs;
 #[cfg(desktop_locators)]
 pub mod commands;
 #[cfg(desktop_locators)]
+pub mod reply_commands;
+#[cfg(desktop_locators)]
 pub mod composer;
 #[cfg(desktop_locators)]
 pub mod counts;
@@ -2116,6 +2118,23 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "hitbox behavior",
+      families: DESKTOP,
+      run:      |ix| {
+         on_elements_target(ix, || {
+            let gpui = gpui::gpui(ix)?;
+            let layout = gpui_layout::gpui_layouts(ix, &gpui)?;
+            let svg = svg::svg_builders(ix)?;
+            let img = image::img_builders(ix, &layout.div)?;
+            let styles = elements::element_styles(ix, &gpui, &layout, &svg, &img)?;
+            let listeners = modal::dismiss(ix, &layout.div)?.mouse_down_listeners;
+            elements::hitbox_behavior(ix, &layout, styles.hover, listeners)
+               .map(|found| format!("+{found:#x}"))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "element paints",
       families: DESKTOP,
       run:      |ix| {
@@ -3008,6 +3027,19 @@ pub const LOCATORS: &[Locator] = &[
       name:     "no unblock to jump",
       families: DESKTOP,
       run:      |ix| no_unblock_to_jump::jump_gates(ix).map(|patches| format!("{patches:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "commands while replying",
+      families: DESKTOP,
+      run:      |ix| {
+         let table = commands::builtin_table(ix)?;
+         let code = commands::builtin_code(ix, &table)?;
+         let sections = commands::builtin_sections(ix, &table, &code)?;
+         let text_only = reply_commands::text_only(ix, &sections)?;
+         let reply = reply_commands::open_reply(ix, &sections)?;
+         Ok(format!("{text_only:x?} {reply:x?}"))
+      },
    },
    #[cfg(desktop_locators)]
    Locator {

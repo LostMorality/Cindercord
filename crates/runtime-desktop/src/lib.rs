@@ -96,6 +96,7 @@ mod gpui_shortcuts;
 mod gpui_theme;
 mod headers;
 mod health;
+mod here_guild;
 #[cfg(x86_desktop)] mod hidden_runs;
 mod holds;
 mod hover_bar;
@@ -135,6 +136,7 @@ mod read_state;
 mod ready;
 mod recovery;
 #[cfg(any(x86_desktop, target_os = "macos"))] mod redraw;
+mod reply_commands;
 #[cfg(windows)] mod restart;
 #[cfg(x86_desktop)] mod role_colors;
 mod role_details;
@@ -412,6 +414,14 @@ fn page_modal(id: u64, page: &PageSpec, footer: bool) -> modal::PageModalSpec {
       }]));
    }
    if let Some(dialog) = &page.dialog {
+      // A panel and a page inside Settings draw no heading apart from the body.
+      if footer && page.title.is_empty() && !root.children.is_empty() {
+         sections.push(modal::ModalSection::Head {
+            page:     id,
+            root:     root.children.remove(0),
+            on_event: Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event)),
+         });
+      }
       sections.push(modal::ModalSection::Dialog {
          subtitle: dialog.subtitle.clone(),
          size:     dialog.size,
@@ -448,14 +458,16 @@ fn footer_buttons(id: u64, node: &PageNode, buttons: &mut Vec<modal::ModalButton
    } = &node.kind
    {
       let (key, disabled) = (node.key, *disabled);
+      let danger = *style == ButtonStyle::Danger;
       buttons.push(modal::ModalButton {
          label:    label.clone(),
          // Discord's own dialog button, which takes neither of these.
          icon:     None,
          size:     None,
-         danger:   *style == ButtonStyle::Danger && !disabled,
-         primary:  (*style == ButtonStyle::Primary || *active) && !disabled,
-         look: None,
+         danger:   danger && !disabled,
+         // Enter never presses a danger button, `active` or not.
+         primary:  (*style == ButtonStyle::Primary || *active) && !danger && !disabled,
+         look:     (danger && *active && !disabled).then_some(gpui::BtnVariant::CriticalPrimary),
          on_press: Arc::new(move || {
             if !disabled {
                phoenix_runtime::wasm_page_event(id, PageEvent::Pressed(key));
@@ -741,6 +753,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("no_onboarding_delay", || no_onboarding_delay::install(&ix));
    feature("no_push_to_talk", || no_push_to_talk::install(&ix));
    feature("no_unblock_to_jump", || no_unblock_to_jump::install(&ix));
+   feature("reply_commands", || reply_commands::install(&image, &ix));
    feature("keep_image_links", || keep_image_links::install(&ix));
    feature("floor_relative_time", || floor_relative_time::install(&ix));
    feature("alt_krisp", || alt_krisp::install(&image, &ix));
@@ -1084,24 +1097,31 @@ fn remove_build_expiry(image: &Image<'static>, ix: &crate::located::LazyIndex<'_
    }
 }
 
-/// The server `channel` is in, remembered for the last channel asked about,
-/// since `here` runs on every draw. A miss is asked again after a while, as
-/// the channel may not be cached yet.
-fn here_guild(database: &Path, channel: u64) -> Option<u64> {
-   const RETRY: Duration = Duration::from_secs(3);
-   /// The database, channel, its guild and when it was looked up.
-   type Looked = (PathBuf, u64, Option<u64>, std::time::Instant);
-   static LAST: Mutex<Option<Looked>> = Mutex::new(None);
-   let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some((path, known, guild, at)) = last.as_ref()
-      && *known == channel
-      && path == database
-      && (guild.is_some() || at.elapsed() < RETRY)
-   {
-      return *guild;
+/// The server `channel` is in. `here` runs on every draw, so a channel the
+/// cache doesn't hold yet is only looked up again after a while.
+fn here_server(database: &Path, channel: u64) -> Option<u64> {
+   struct Miss {
+      database: PathBuf,
+      channel:  u64,
+      at:       std::time::Instant,
    }
-   let guild = phoenix_runtime::markup::channel_guild(database, channel);
-   *last = Some((database.to_path_buf(), channel, guild, std::time::Instant::now()));
+   const RETRY: Duration = Duration::from_secs(3);
+   static MISSED: Mutex<Option<Miss>> = Mutex::new(None);
+   let mut missed = MISSED.lock().unwrap_or_else(PoisonError::into_inner);
+   if missed.as_ref().is_some_and(|miss| {
+      miss.channel == channel && miss.database == database && miss.at.elapsed() < RETRY
+   }) {
+      return None;
+   }
+   let guild = here_guild::guild(database, channel);
+   *missed = guild.is_none().then(|| {
+      Miss {
+         database: database.to_path_buf(),
+         channel,
+         at: std::time::Instant::now(),
+      }
+   });
+   drop(missed);
    guild
 }
 
@@ -1636,6 +1656,7 @@ impl Platform for Desktop {
          Tweak::NoOnboardingDelay => Hold::NoOnboardingDelay,
          Tweak::NoPushToTalk => Hold::NoPushToTalk,
          Tweak::NoUnblockToJump => Hold::NoUnblockToJump,
+         Tweak::CommandsWhileReplying => Hold::Patch(Patch::CommandsWhileReplying),
          Tweak::KeepImageLinks => Hold::KeepImageLinks,
          Tweak::FloorRelativeTime => Hold::FloorRelativeTime,
          Tweak::ForwardToSelf => Hold::ForwardToSelf,
@@ -1728,6 +1749,15 @@ impl Platform for Desktop {
       sound_files::add(plugin)
    }
 
+   fn keep_sound_file(
+      &self,
+      plugin: &str,
+      name: &str,
+      bytes: &[u8],
+   ) -> Result<SoundFile, UiRefusal> {
+      sound_files::keep_sound(plugin, name, bytes)
+   }
+
    fn adopt_sound_file(&self, plugin: &str, name: &str) -> Result<Option<SoundFile>, UiRefusal> {
       custom_sounds::adopt(plugin, name)
    }
@@ -1793,8 +1823,8 @@ impl Platform for Desktop {
       };
       let guild = channel
          .as_deref()
-         .and_then(|channel| channel.parse().ok())
-         .and_then(|channel| here_guild(&database, channel))
+         .and_then(|channel| channel.parse::<u64>().ok())
+         .and_then(|channel| here_server(&database, channel))
          .map(|guild| guild.to_string());
       Here {
          channel,

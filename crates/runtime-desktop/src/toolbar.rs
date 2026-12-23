@@ -149,6 +149,10 @@ static TITLE: OnceLock<MembersFn> = OnceLock::new();
 static MEMBERS_ID: AtomicUsize = AtomicUsize::new(0);
 static ON_CLICK: AtomicUsize = AtomicUsize::new(0);
 static TOOLBAR_SIZE: AtomicUsize = AtomicUsize::new(0);
+/// `Interactivity`'s `HitboxBehavior`, 0 until it is found.
+static BEHAVIOR: AtomicUsize = AtomicUsize::new(0);
+/// `HitboxBehavior::BlockMouse`.
+const BLOCK_MOUSE: u8 = 1;
 static READY: AtomicBool = AtomicBool::new(false);
 static TITLE_READY: AtomicBool = AtomicBool::new(false);
 static BUTTONS: RwLock<Vec<HeaderButton>> = RwLock::new(Vec::new());
@@ -174,7 +178,20 @@ static CLICK_VTBL: RcFnVtbl = RcFnVtbl {
 /// Hooks the toolbar icon button builder and `append` from
 /// [`crate::prepare`], before Discord's threads run.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   match crate::located::get("channel::title_help", || channel::title_help(ix)) {
+   let blocks = crate::located::HITBOX_BEHAVIOR.get(ix);
+   if let Ok(behavior) = &blocks {
+      BEHAVIOR.store(*behavior, Ordering::Release);
+   }
+   let help = crate::located::get("channel::title_help", || channel::title_help(ix));
+   // Windows asks what is under the pointer before it sends a press, and takes
+   // one in the title bar as a window drag unless the button blocks the bar.
+   let help = help.and_then(|help| {
+      match &blocks {
+         Err(err) if cfg!(windows) => Err(format!("title bar buttons can't take clicks: {err}")),
+         _ => Ok(help),
+      }
+   });
+   match help {
       Ok(help) => {
          let hooked = hook(image, &TITLE, help, title_detour as *const () as usize);
          TITLE_READY.store(hooked, Ordering::Release);
@@ -395,8 +412,9 @@ unsafe fn push(div: *mut u8, place: Place) {
          s.length(s.at.padding[1], title_steps(buttons.len()));
       });
    }
+   let mut added = false;
    for (index, button) in buttons.iter().enumerate() {
-      let _ = std::panic::catch_unwind(|| {
+      let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
          if let Some(mut cell) = drawn(button, place) {
             if place == Place::TitleBar {
                gpui::style_div(&mut cell, |s| {
@@ -406,10 +424,13 @@ unsafe fn push(div: *mut u8, place: Place) {
             }
             // SAFETY: the caller's.
             unsafe { gpui::push_into(div, cell) };
+            added = true;
          }
-      });
+      }));
    }
-   crate::health::slot_drawn(phoenix_runtime::MountSlot::HeaderActions);
+   if added {
+      crate::health::slot_drawn(phoenix_runtime::MountSlot::HeaderActions);
+   }
 }
 
 /// `button` as an icon in a box of its own, with its label as the tooltip.
@@ -464,7 +485,26 @@ fn drawn(button: &HeaderButton, place: Place) -> Option<gpui::RawDiv> {
    let mut holder = gpui::raw_div()?;
    gpui::style_div(&mut holder, |s| s.float(s.at.flex_shrink, 0.0));
    gpui::push_any(&mut holder, &mut tipped);
+   if place == Place::TitleBar && !block_behind(&mut holder) && cfg!(windows) {
+      static SAID: std::sync::Once = std::sync::Once::new();
+      SAID.call_once(|| log::warn!("header buttons: one in the title bar can't take clicks"));
+      return None;
+   }
    Some(holder)
+}
+
+/// Keeps the pointer from reaching what is behind `div`, GPUI's `occlude`.
+/// What is inside `div` still takes it. False when the build's field for it
+/// isn't known.
+fn block_behind(div: &mut gpui::RawDiv) -> bool {
+   let behavior = BEHAVIOR.load(Ordering::Acquire);
+   let Some(interactivity) = modal::interactivity(div).filter(|_| behavior != 0) else {
+      return false;
+   };
+   // SAFETY: `behavior` is the one byte `HitboxBehavior` `sigs` found inside
+   // the live div's `Interactivity`, which has a variant of this value.
+   unsafe { *interactivity.add(behavior) = BLOCK_MOUSE };
+   true
 }
 
 /// A press on a drawn button. It is zero-sized, so the button's id rides in

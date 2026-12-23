@@ -30,6 +30,7 @@ use std::{
 
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_NCHITTEST: u32 = 0x0084;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSEHWHEEL: u32 = 0x020E;
 const WM_KEYDOWN: u32 = 0x0100;
@@ -77,6 +78,15 @@ unsafe extern "system" {
    fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
    fn PostThreadMessageW(thread: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
    fn ClientToScreen(hwnd: *mut c_void, point: *mut Point) -> i32;
+   fn SendMessageTimeoutW(
+      hwnd: *mut c_void,
+      msg: u32,
+      wparam: usize,
+      lparam: isize,
+      flags: u32,
+      timeout: u32,
+      result: *mut usize,
+   ) -> isize;
    fn ScreenToClient(hwnd: *mut c_void, point: *mut Point) -> i32;
    fn RegisterWindowMessageW(name: *const u16) -> u32;
    fn GetKeyboardState(state: *mut u8) -> i32;
@@ -441,7 +451,65 @@ pub fn hover(x: i32, y: i32) -> Result<(), String> {
    target.mouse(WM_MOUSEMOVE, 0, x, y)
 }
 
-/// Clicks `count` times at a position, with `mods` held.
+/// What part of its frame the window says a position is, which is what Windows
+/// asks before it gives a real press to the window.
+const fn frame_part(hit: usize) -> Option<&'static str> {
+   match hit {
+      1 => None,
+      2 => Some("the bar that drags the window"),
+      8 => Some("the minimize button"),
+      9 => Some("the maximize button"),
+      20 => Some("the close button"),
+      10..=17 => Some("the window's edge"),
+      _ => Some("no part of the window's page"),
+   }
+}
+
+/// Refuses a position where a real press would go to the window's frame and
+/// never reach what is drawn there. The pointer has to be there already, as
+/// GPUI answers from where it last saw it.
+fn reaches(target: &Target, x: i32, y: i32) -> Result<(), String> {
+   const SMTO_ABORTIFHUNG: u32 = 2;
+   const TRIES: u32 = 8;
+   let mut point = Point { x, y };
+   // SAFETY: converts `point` in place for a window of this process.
+   unsafe { ClientToScreen(target.hwnd, &raw mut point) };
+   let mut part = None;
+   let mut clear = false;
+   // A busy window answers before it has taken the move, so one answer isn't
+   // enough either way.
+   for _ in 0..TRIES {
+      let mut hit = 0;
+      // SAFETY: asks a window of this process, which writes `hit` alone.
+      let answered = unsafe {
+         SendMessageTimeoutW(
+            target.hwnd,
+            WM_NCHITTEST,
+            0,
+            packed(point.x, point.y),
+            SMTO_ABORTIFHUNG,
+            1000,
+            &raw mut hit,
+         )
+      };
+      if answered == 0 {
+         return Err("the window didn't say what is there".to_owned());
+      }
+      part = frame_part(hit);
+      if part.is_none() && clear {
+         return Ok(());
+      }
+      clear = part.is_none();
+      settle();
+   }
+   Err(part.map_or_else(
+      || "the window kept changing its mind on what is there".to_owned(),
+      |part| format!("a real click at {x},{y} goes to {part}, not to what is drawn there"),
+   ))
+}
+
+/// Clicks `count` times at a position, with `mods` held. Fails where a real
+/// click would not get through.
 pub fn click(x: i32, y: i32, button: Button, count: u8, mods: u8) -> Result<(), String> {
    let _turn = turn();
    let target = Target::find()?;
@@ -449,6 +517,7 @@ pub fn click(x: i32, y: i32, button: Button, count: u8, mods: u8) -> Result<(), 
    let keys = mouse_keys(mods);
    target.mouse(WM_MOUSEMOVE, 0, x, y)?;
    settle();
+   reaches(&target, x, y)?;
    target.holding(mods, || {
       for _ in 0..count.clamp(1, 3) {
          target.mouse(down, keys | bit, x, y)?;
@@ -638,6 +707,15 @@ mod tests {
       assert_eq!(key("f25"), None);
       assert_eq!(key("nothing"), None);
       assert_eq!(key(""), None);
+   }
+
+   #[test]
+   fn only_the_frame_takes_a_press_from_the_page() {
+      assert_eq!(frame_part(1), None);
+      assert_eq!(frame_part(2), Some("the bar that drags the window"));
+      assert_eq!(frame_part(12), Some("the window's edge"));
+      assert_eq!(frame_part(20), Some("the close button"));
+      assert!(frame_part(0).is_some() && frame_part(usize::MAX).is_some());
    }
 
    #[test]

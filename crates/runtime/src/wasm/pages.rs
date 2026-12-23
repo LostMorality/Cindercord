@@ -67,15 +67,27 @@ pub(crate) enum Made {
    ColorPicker(u32, u64),
    ColorSwatches(ui::ColorSwatches, u64),
    Markup(String),
+   MessageText {
+      text:  String,
+      color: Option<String>,
+      note:  Option<String>,
+   },
    HoverRow,
-   Panes { width: u32, height: u32 },
+   Panes {
+      width:  u32,
+      height: u32,
+   },
    ContextMenu,
    ClickMenu,
-   Avatar { url: String, size: u32 },
+   Avatar {
+      url:  String,
+      size: u32,
+   },
    Box(Box<ui::BoxStyle>),
    Label(ui::Label),
    ServerIcon(u64, u32),
    Tabs(ui::Select),
+   TabBar(ui::Select),
 }
 
 impl Made {
@@ -97,7 +109,12 @@ impl Made {
    const fn picks(&self) -> bool {
       matches!(
          self,
-         Self::Select(_) | Self::Segmented(_) | Self::Radio(_) | Self::Range(_) | Self::Tabs(_)
+         Self::Select(_)
+            | Self::Segmented(_)
+            | Self::Radio(_)
+            | Self::Range(_)
+            | Self::Tabs(_)
+            | Self::TabBar(_)
       )
    }
 }
@@ -209,6 +226,14 @@ impl Page {
 
 static PAGES: Mutex<BTreeMap<u64, Page>> = Mutex::new(BTreeMap::new());
 
+/// The choices of the pick-one control `data`, and the one it shows.
+fn picks(data: &NodeData, select: &ui::Select) -> (Vec<SelectEntry>, Option<String>) {
+   (
+      entries(select),
+      data.typed.clone().or_else(|| select.selected.clone()),
+   )
+}
+
 /// `node`'s subtree as the platforms draw it, numbering nodes into `keys`.
 fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeData>>>) -> PageNode {
    let data = lock(node);
@@ -217,28 +242,24 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
    let kind = match &data.made {
       Made::Component(component) => kind(&data, component),
       Made::Select(select) => {
-         PageKind::Select {
-            entries:  entries(select),
-            selected: data.typed.clone().or_else(|| select.selected.clone()),
-         }
+         let (entries, selected) = picks(&data, select);
+         PageKind::Select { entries, selected }
       },
       Made::Segmented(select) => {
-         PageKind::Segmented {
-            entries:  entries(select),
-            selected: data.typed.clone().or_else(|| select.selected.clone()),
-         }
+         let (entries, selected) = picks(&data, select);
+         PageKind::Segmented { entries, selected }
       },
       Made::Tabs(select) => {
-         PageKind::Tabs {
-            entries:  entries(select),
-            selected: data.typed.clone().or_else(|| select.selected.clone()),
-         }
+         let (entries, selected) = picks(&data, select);
+         PageKind::Tabs { entries, selected }
+      },
+      Made::TabBar(select) => {
+         let (entries, selected) = picks(&data, select);
+         PageKind::TabBar { entries, selected }
       },
       Made::Radio(select) => {
-         PageKind::Radio {
-            entries:  entries(select),
-            selected: data.typed.clone().or_else(|| select.selected.clone()),
-         }
+         let (entries, selected) = picks(&data, select);
+         PageKind::Radio { entries, selected }
       },
       Made::Checkbox(checkbox) => {
          PageKind::Checkbox {
@@ -262,6 +283,13 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
          }
       },
       Made::Markup(text) => PageKind::Markup(text.clone()),
+      Made::MessageText { text, color, note } => {
+         PageKind::MessageText {
+            text:  text.clone(),
+            color: color.clone(),
+            note:  note.clone(),
+         }
+      },
       Made::HoverRow => PageKind::HoverRow,
       &Made::Panes { width, height } => PageKind::Panes { width, height },
       Made::ContextMenu => PageKind::ContextMenu,

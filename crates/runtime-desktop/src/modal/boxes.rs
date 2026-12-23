@@ -60,8 +60,22 @@ fn present_name(name: &str) -> Option<&'static str> {
    })
 }
 
-/// The theme's color for the variable `name`.
-fn variable(name: &str) -> Option<[f32; 4]> {
+/// The theme's color for the variable `name`, or the color a `#rrggbb` or
+/// `#rrggbbaa` is.
+pub(super) fn variable(name: &str) -> Option<[f32; 4]> {
+   if let Some(hex) = name.strip_prefix('#') {
+      // A sign would parse too.
+      if !hex.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+         return None;
+      }
+      let color = u32::from_str_radix(hex, 16).ok()?;
+      let argb = match hex.len() {
+         6 => 0xFF00_0000 | color,
+         8 => color.rotate_right(8),
+         _ => return None,
+      };
+      return Some(gpui::argb_to_hsla(argb));
+   }
    mana_theme::read_token(name)
       .or_else(|| mana_theme::read_token(present_name(name)?))
       .map(|color| mana_theme::color_to_hsla(color, None))

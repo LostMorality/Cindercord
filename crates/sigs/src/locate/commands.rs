@@ -797,7 +797,7 @@ pub(super) fn reached_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
 
 /// Fails when `func` reads more arguments than `most`, the words a detour
 /// forwards: fewer would hand Discord stack garbage.
-fn at_most(ix: &Index<'_>, func: usize, most: usize, what: &str) -> Found<()> {
+pub(super) fn at_most(ix: &Index<'_>, func: usize, most: usize, what: &str) -> Found<()> {
    let func = ix.func(func)?;
    match reached_arity(ix, &func) {
       Some(arity) if arity > most => {

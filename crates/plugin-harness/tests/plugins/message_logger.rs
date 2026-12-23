@@ -194,7 +194,7 @@ scenario!(an_edit_before_the_first_draw_keeps_older_edits, |app| {
 scenario!(logs_list_and_clear_history_only_on_disk, |app| {
    let open = || {
       app.setting("openLogs").press();
-      app.page().press(1);
+      app.page().pick(0, "1");
       app.page().texts().join("\n")
    };
    let press = |label: &str| {
@@ -238,4 +238,208 @@ scenario!(logs_list_and_clear_history_only_on_disk, |app| {
    press("Clear All Logs");
    app.restart();
    assert!(!open().contains("old "));
+});
+
+scenario!(imports_the_originals_export, |app| {
+   const FILE: &str = r#"{"messages":[
+      {"message_id":"1318000000000000001","channel_id":"5","status":"DELETED","message":{
+         "id":"1318000000000000001","channel_id":"5","guildId":"6","content":"gone",
+         "timestamp":"2024-12-15T20:55:30.123Z","deleted":true,
+         "deletedTimestamp":"2024-12-15T15:56:00.000-05:00","attachments":[],"embeds":[],
+         "author":{"id":"7","username":"ann","globalName":"Ann","avatar":null}}},
+      {"message_id":"1318000000000000002","channel_id":"5","status":"EDITED","message":{
+         "id":"1318000000000000002","channel_id":"5","content":"after",
+         "timestamp":"2024-12-15T20:55:31.000Z","attachments":[],"embeds":[],
+         "editHistory":[{"content":"before","timestamp":"2024-12-15T20:57:00.000Z"}],
+         "author":{"id":"8","username":"bob"}}},
+      {"message_id":"nothing"},
+      {"message_id":"3","message":{"id":"3","timestamp":"never","editHistory":"no"}}
+   ]}"#;
+   if !uses_database() {
+      return;
+   }
+   let path = std::env::temp_dir().join(format!("sunbird-logs-{}.json", std::process::id()));
+   std::fs::write(&path, FILE).unwrap();
+   app.setting("daysToKeep").number(0.0);
+
+   // Nothing to put them in.
+   app.pick_path(&path);
+   app.setting("importLogs").press();
+   assert!(
+      app.toasts()
+         .iter()
+         .any(|toast| toast.contains("Keep history across restarts"))
+   );
+
+   app.setting("keepAcrossRestarts").switch(true);
+   app.setting("importLogs").press();
+   assert!(
+      app.toasts()
+         .iter()
+         .any(|toast| toast == "Successfully imported 2 logs")
+   );
+   // The same file again adds nothing.
+   app.pick_path(&path);
+   app.setting("importLogs").press();
+   std::fs::remove_file(&path).unwrap();
+   assert!(
+      app.toasts()
+         .iter()
+         .any(|toast| toast.contains("are here already"))
+   );
+
+   app.restart();
+   app.setting("openLogs").press();
+   let deleted = app.page().texts().join("\n");
+   assert!(
+      deleted.contains("Ann") && deleted.contains("gone"),
+      "{deleted}"
+   );
+   app.page().pick(0, "1");
+   let edited = app.page().texts().join("\n");
+   assert!(
+      ["bob", "before", "after"]
+         .iter()
+         .all(|text| edited.contains(text)),
+      "{edited}"
+   );
+   app.page().type_text(0, "from:bo !has:link");
+   assert!(app.page().texts().contains(&"after"));
+   app.page().type_text(0, "!from:bo");
+   assert!(!app.page().texts().contains(&"after"));
+});
+
+scenario!(
+   saves_only_the_newest_logs_and_clears_them_on_restart,
+   |app| {
+      if !uses_database() {
+         return;
+      }
+      let listed = || {
+         app.setting("openLogs").press();
+         app.page().pick(0, "1");
+         app.page().texts().join("\n")
+      };
+      app.setting("keepAcrossRestarts").switch(true);
+      app.setting("messageLimit").number(2.0);
+      for id in 900..905 {
+         let _ = app.receive(
+            Event::MessageCreate,
+            &Message::new(id).saying(&format!("old {id}.")),
+         );
+         let _ = app.receive(Event::MessageUpdate, &Message::new(id).saying("new"));
+      }
+      app.restart();
+      let left = listed();
+      assert!(
+         left.contains("old 904.") && left.contains("old 903."),
+         "{left}"
+      );
+      assert!(!left.contains("old 902."), "{left}");
+
+      app.setting("clearLogsOnRestart").switch(true);
+      app.restart();
+      assert!(!listed().contains("old "));
+   }
+);
+
+scenario!(keeps_the_pictures_of_deleted_messages, |app| {
+   if !uses_database() {
+      return;
+   }
+   app.setting("keepAcrossRestarts").switch(true);
+   app.setting("saveImages").switch(true);
+   for (id, name) in [(900, "cat.png"), (901, "notes.txt")] {
+      let _ = app.receive(Event::MessageCreate, &Message::new(id).file(name));
+   }
+   app.web("https://cdn.discordapp.com/", 200, &"picture");
+   for id in [900, 901] {
+      let _ = app.receive(Event::MessageDelete, &Message::new(id));
+   }
+   let fetched = app.fetched();
+   assert!(
+      fetched.iter().any(|url| url.contains("cat.png")),
+      "{fetched:?}"
+   );
+   assert!(
+      !fetched.iter().any(|url| url.contains("notes.txt")),
+      "{fetched:?}"
+   );
+});
+
+scenario!(an_ignored_webhook_is_not_logged_when_deleted, |app| {
+   if !uses_database() {
+      return;
+   }
+   app.setting("ignoreWebhooks").switch(true);
+   let from_hook = Message::new(900).saying("from a hook").webhook(77);
+   let _ = app.receive(Event::MessageCreate, &from_hook);
+   let _ = app.receive(
+      Event::MessageCreate,
+      &Message::new(901).saying("from a user"),
+   );
+   // An edit can leave out who sent the message.
+   let _ = app.receive(
+      Event::MessageUpdate,
+      &Message::new(900).saying("from a hook, edited"),
+   );
+   for id in [900, 901] {
+      let _ = app.receive(Event::MessageDelete, &Message::new(id));
+   }
+   app.setting("openLogs").press();
+   let listed = app.page().texts().join("\n");
+   assert!(listed.contains("from a user"), "{listed}");
+   assert!(!listed.contains("from a hook"), "{listed}");
+});
+
+scenario!(odd_dates_in_the_filter_find_nothing, |app| {
+   if !uses_database() {
+      return;
+   }
+   let _ = app.receive(Event::MessageCreate, &Message::new(900).saying("kept"));
+   let _ = app.receive(Event::MessageDelete, &Message::new(900));
+   app.setting("openLogs").press();
+   for odd in [
+      "before:9223372036854775807-1-1",
+      "after:-9223372036854775808-1-1",
+      "before:2026-99-99",
+      "after:--",
+   ] {
+      app.page().type_text(0, odd);
+      assert!(!app.page().texts().contains(&"kept"), "{odd}");
+   }
+   app.page().type_text(0, "");
+   assert!(app.page().texts().contains(&"kept"));
+});
+
+scenario!(an_import_counts_a_repeated_message_once, |app| {
+   const FILE: &str = r#"{"messages":[
+      {"message_id":"1318000000000000001","channel_id":"5","status":"DELETED","message":{
+         "id":"1318000000000000001","channel_id":"5","content":"gone","deleted":true,
+         "timestamp":"2024-12-15T20:55:30.123Z","attachments":[],"embeds":[],
+         "deletedTimestamp":"2024-12-15T15:56:00.000+9223372036854775807:00",
+         "author":{"id":"7","username":"ann"}}},
+      {"message_id":"1318000000000000001","channel_id":"5","status":"DELETED","message":{
+         "id":"1318000000000000001","channel_id":"5","content":"gone","deleted":true,
+         "timestamp":"2024-12-15T20:55:30.123Z","attachments":[],"embeds":[],
+         "deletedTimestamp":"2024-12-15T15:56:00.000Z",
+         "author":{"id":"7","username":"ann"}}}
+   ]}"#;
+   if !uses_database() {
+      return;
+   }
+   let path = std::env::temp_dir().join(format!("sunbird-twice-{}.json", std::process::id()));
+   std::fs::write(&path, FILE).unwrap();
+   app.setting("daysToKeep").number(0.0);
+   app.setting("keepAcrossRestarts").switch(true);
+   app.pick_path(&path);
+   app.setting("importLogs").press();
+   std::fs::remove_file(&path).unwrap();
+   let toasts = app.toasts();
+   assert!(
+      toasts
+         .iter()
+         .any(|toast| toast == "Successfully imported 1 logs" || toast == "Imported 1 of 2 logs"),
+      "{toasts:?}"
+   );
 });

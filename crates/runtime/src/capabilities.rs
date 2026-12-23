@@ -130,6 +130,7 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::AltKrisp
          | Tweak::GifSearchTenor
          | Tweak::GifSearchGiphy
+         | Tweak::CommandsWhileReplying
          | Tweak::BypassPinPrompt
          | Tweak::SkipBlockedProfilePrompt
          | Tweak::CancelFriendRequest

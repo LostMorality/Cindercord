@@ -371,6 +371,14 @@ pub static ELEMENT_STYLES: Locator<locate::elements::ElementStyles> =
       })?;
       locate::elements::element_styles(ix, &GPUI.get(ix)?, &layouts, &svg, &img)
    });
+pub static HITBOX_BEHAVIOR: Locator<usize> = Locator::new("elements::hitbox_behavior", |ix| {
+   locate::elements::hitbox_behavior(
+      ix,
+      &GPUI_LAYOUTS.get(ix)?,
+      ELEMENT_STYLES.get(ix)?.hover,
+      MODAL.get(ix)?.dismiss.mouse_down_listeners,
+   )
+});
 pub static ELEMENT_NODES: Locator<locate::elements::NodeLayout> =
    Locator::new("elements::node_layout", |ix| locate::elements::node_layout(ix));
 pub static ELEMENT_SVG: Locator<locate::svg::SvgLayout> = Locator::new("svg::svg_layout", |ix| {

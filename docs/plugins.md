@@ -1,12 +1,13 @@
 # Plugins you can install
 
-161 plugins to pick from. None are installed until you choose them: open **User Settings**, go to **Plugin Catalog** under **Cindercord** and press **Install** on the ones you want. Equicord's own plugins are on the **Equicord** page next to it.
+163 plugins to pick from. None are installed until you choose them: open **User Settings**, go to **Plugin Catalog** under **Cindercord** and press **Install** on the ones you want. Equicord's own plugins are on the **Equicord** page next to it.
 
 This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 
 | Plugin | What it does |
 | --- | --- |
 | [advanced-permissions](../plugins/advanced-permissions) | Opens channel permissions on the advanced view and hides the simplified card |
+| [all-discord-ringtones](../plugins/all-discord-ringtones) | Brings back every call sound Discord ever released: pick one, shuffle them, or let the season decide (Desktop) |
 | [alt-krisp-switch](../plugins/alt-krisp-switch) | Makes the Krisp switch turn noise suppression off instead of switching to Standard |
 | [always-expand-roles](../plugins/always-expand-roles) | Always expands the role list in profile popouts |
 | [always-super](../plugins/always-super) | Sends every reaction you add as a super reaction |
@@ -130,6 +131,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [quick-mention](../plugins/quick-mention) | Adds Quick Mention to the message menu |
 | [read-all](../plugins/read-all) | Adds a button under Home in the server list that marks every server as read |
 | [relationship-notifier](../plugins/relationship-notifier) | Notifies you when you lose a friend, a friend request, a server or a group |
+| [reply-commands](../plugins/reply-commands) | Keeps bots' slash commands in the / list while you reply to a message, and fills in who you are replying to (Desktop) |
 | [reverse-image-search](../plugins/reverse-image-search) | Searches the web for an image in a message, from the message menu |
 | [reviewdb](../plugins/reviewdb) | Read and write reviews of people and servers with ReviewDB, from their profile or the menu on them |
 | [search-fix](../plugins/search-fix) | Fixes the "We dropped the magnifying glass!" error on search pages past Discord's 5000 result offset by reading them from the other end |

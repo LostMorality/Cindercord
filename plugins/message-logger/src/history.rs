@@ -108,9 +108,17 @@ pub(super) async fn init(options: &Options) -> Result<(), String> {
          "CREATE INDEX IF NOT EXISTS history_chat ON history(account,channel,deleted,id)",
          vec![],
       ),
+      statement(pictures::SCHEMA, vec![]),
    ])
    .await?;
    ENABLED.set(options.keep_across_restarts);
+   if options.clear_on_restart {
+      database::execute("DELETE FROM history".into(), vec![]).await?;
+      let old: Vec<(String, u64)> = legacy_keys().collect();
+      for (name, _) in old {
+         storage::delete(&name);
+      }
+   }
    if options.keep_across_restarts {
       for (name, account) in legacy_keys() {
          if let Err(err) = migrate(&name, account).await {
@@ -131,7 +139,42 @@ pub(super) async fn init(options: &Options) -> Result<(), String> {
          storage::delete(&name);
       }
    }
+   if let Some(limited) = limited(options) {
+      database::transaction(vec![limited]).await?;
+   }
+   database::execute(pictures::ORPHANS.into(), vec![]).await?;
    Ok(())
+}
+
+/// Deletes what is over the setting's number of saved messages, the oldest
+/// first.
+fn limited(options: &Options) -> Option<Statement> {
+   let limit = options.message_limit;
+   // The cast can't truncate a number SQLite's integers hold.
+   let limit = (limit.is_finite() && limit >= 1.0).then(|| limit.min(1.0e15) as i64)?;
+   Some(statement(
+      "DELETE FROM history WHERE (account,id) IN (SELECT account,id FROM (SELECT \
+       account,id,row_number() OVER (PARTITION BY account ORDER BY id DESC) AS place FROM \
+       history) WHERE place > ?)",
+      vec![Value::Integer(limit)],
+   ))
+}
+
+/// Goes up whenever something is cleared, or another account is signed in.
+pub(super) fn generation() -> u64 {
+   PENDING.with_borrow(|pending| pending.generation)
+}
+
+/// Whether message `id` is in anybody's saved history.
+pub(super) async fn holds(id: u64) -> Result<bool, String> {
+   let query = "SELECT 1 FROM history WHERE id=? LIMIT 1".to_owned();
+   let found = database::query(query, vec![key(id)]).await?;
+   Ok(!found.rows.is_empty())
+}
+
+/// Whether anything is saved at all.
+pub(super) fn on() -> bool {
+   ENABLED.get()
 }
 
 #[derive(Default)]
@@ -141,6 +184,8 @@ struct Pending {
    dirty:      HashSet<u64>,
    commands:   Vec<Statement>,
    running:    bool,
+   /// Set after a failure the user was told about, until something saves again.
+   failed:     bool,
    generation: u64,
 }
 
@@ -217,6 +262,7 @@ pub(super) fn clear() {
       pending
          .commands
          .push(statement("DELETE FROM history", vec![]));
+      pending.commands.push(statement("DELETE FROM pictures", vec![]));
    });
    for (name, _) in legacy_keys() {
       storage::delete(&name);
@@ -234,6 +280,7 @@ pub(super) fn clear_chat(channel: u64) {
             "DELETE FROM history WHERE account=? AND channel=?",
             vec![key(account), key(channel)],
          ));
+         pending.commands.push(statement(pictures::ORPHANS, vec![]));
       });
    }
 }
@@ -255,6 +302,7 @@ pub(super) fn clear_rows(ids: &[u64]) {
                vec![key(account), key(*id)],
             ));
          }
+         pending.commands.push(statement(pictures::ORPHANS, vec![]));
       });
    }
 }
@@ -265,29 +313,39 @@ const PAGE: usize = 200;
 /// All of the account's saved history, for the logs, which list more than is in memory.
 pub(super) async fn logged() -> Vec<(u64, Entry)> {
    let mut all = Vec::new();
+   if let Err(err) = read_all(&mut all).await {
+      write(Level::Warn, &format!("reading the logs: {err}"));
+      toast("Could not read all of the saved logs");
+   }
+   all
+}
+
+/// The messages the account has saved history of.
+async fn known() -> Result<HashSet<u64>, String> {
+   let mut all = Vec::new();
+   read_all(&mut all).await?;
+   Ok(all.into_iter().map(|(id, _)| id).collect())
+}
+
+/// Adds the account's saved history to `all`, which keeps what was read before
+/// a failure.
+async fn read_all(all: &mut Vec<(u64, Entry)>) -> Result<(), String> {
    let Some(account) = STATE.with_borrow(|s| s.account).filter(|_| ENABLED.get()) else {
-      return all;
+      return Ok(());
    };
    let mut below = Value::Text("a".to_owned());
    loop {
-      let found = match database::query(
+      let found = database::query(
          format!(
             "SELECT id,entry FROM history WHERE account=? AND id<? ORDER BY id DESC LIMIT {PAGE}"
          ),
          vec![key(account), below],
       )
-      .await
-      {
-         Ok(found) => found.rows,
-         Err(err) => {
-            write(Level::Warn, &format!("reading the logs: {err}"));
-            toast("Could not read all of the saved logs");
-            return all;
-         },
-      };
+      .await?
+      .rows;
       let count = found.len();
       let Some([Value::Text(last), _]) = found.last().map(Vec::as_slice) else {
-         return all;
+         return Ok(());
       };
       below = Value::Text(last.clone());
       all.extend(found.iter().filter_map(|cells| match cells.as_slice() {
@@ -295,9 +353,54 @@ pub(super) async fn logged() -> Vec<(u64, Entry)> {
          _ => None,
       }));
       if count < PAGE {
-         return all;
+         return Ok(());
       }
    }
+}
+
+/// Saves `found` beside what is here already, which stays as it is, and returns
+/// how many were new.
+pub(super) async fn add(found: Vec<(u64, Entry)>) -> Result<usize, String> {
+   let options = Options::load();
+   let oldest = cutoff(&options);
+   let Some(account) = STATE.with_borrow(|s| s.account).filter(|_| ENABLED.get()) else {
+      return Err("history is off".to_owned());
+   };
+   let started = generation();
+   let mut known = known().await?;
+   let fresh: Vec<(u64, Entry)> = found
+      .into_iter()
+      .filter(|(id, entry)| {
+         last_at(entry) >= oldest
+            && !excluded_entry(&options, entry, Some(account))
+            && known.insert(*id)
+      })
+      .collect();
+   for part in fresh.chunks(PAGE) {
+      let writes = part
+         .iter()
+         .map(|(id, entry)| put(account, *id, entry, true))
+         .collect();
+      // The rest would come back after the user cleared the history, or be
+      // saved while another account is signed in.
+      if generation() != started || !ENABLED.get() {
+         return Err("the history changed meanwhile".to_owned());
+      }
+      database::transaction(writes).await?;
+      // One seen since startup has to be looked up again.
+      STATE.with_borrow_mut(|state| {
+         for (id, _) in part {
+            state.checked.remove(id);
+         }
+      });
+   }
+   let mut added = fresh.len();
+   if let Some(limited) = limited(&options) {
+      database::transaction(vec![limited]).await?;
+      let left = self::known().await?;
+      added = fresh.iter().filter(|(id, _)| left.contains(id)).count();
+   }
+   Ok(added)
 }
 
 pub(super) fn enabled(on: bool) {
@@ -320,14 +423,18 @@ pub(super) fn enabled(on: bool) {
 }
 
 pub(super) fn prune() {
-   let oldest = cutoff(&Options::load());
-   if ENABLED.get() && oldest > 0 {
+   let options = Options::load();
+   let oldest = cutoff(&options);
+   let limited = limited(&options);
+   if ENABLED.get() && (oldest > 0 || limited.is_some()) {
       queue(|pending| {
          pending
             .commands
             .push(statement("DELETE FROM history WHERE at < ?", vec![number(
                oldest,
             )]));
+         pending.commands.extend(limited);
+         pending.commands.push(statement(pictures::ORPHANS, vec![]));
       });
    }
 }
@@ -440,11 +547,69 @@ pub(super) async fn deleted(channel: u64, low: Option<u64>, high: Option<u64>) {
    }
 }
 
+/// Whether the database takes a write at all, tried with one that changes
+/// nothing.
+async fn writable() -> bool {
+   database::execute("DELETE FROM history WHERE account IS NULL".into(), vec![])
+      .await
+      .is_ok()
+}
+
+/// Whether `why` is about the disk, which a change without rows to write gets
+/// past, rather than about the statement itself.
+fn about_disk(why: &str) -> bool {
+   let why = why.to_lowercase();
+   [
+      "full",
+      "disk",
+      "i/o",
+      "readonly",
+      "read-only",
+      "locked",
+      "busy",
+   ]
+   .iter()
+   .any(|word| why.contains(word))
+}
+
+/// Commits `batch`. When that fails, runs its statements one by one, so one the
+/// database refuses cannot hold back the others. While nothing can be written,
+/// the rest goes back in line, before what came since.
+async fn commit(batch: Vec<Statement>) -> Result<(), String> {
+   let Err(why) = database::transaction(batch.clone()).await else {
+      return Ok(());
+   };
+   let mut refused = 0;
+   let mut left = batch.into_iter();
+   while let Some(one) = left.next() {
+      let Err(alone) = database::transaction(vec![one.clone()]).await else {
+         continue;
+      };
+      if about_disk(&alone) || !writable().await {
+         PENDING.with_borrow_mut(|pending| {
+            let newer = std::mem::take(&mut pending.commands);
+            pending.commands = std::iter::once(one).chain(left).chain(newer).collect();
+         });
+         return Err(why);
+      }
+      // Whatever was in the way may be gone by now.
+      if database::transaction(vec![one]).await.is_err() {
+         refused += 1;
+      }
+   }
+   if refused == 0 {
+      Ok(())
+   } else {
+      Err(format!("{refused} changes were refused: {why}"))
+   }
+}
+
 async fn drain() -> Result<(), String> {
    loop {
-      let batch = PENDING.with_borrow_mut(|p| std::mem::take(&mut p.commands));
+      let mut batch = PENDING.with_borrow_mut(|p| std::mem::take(&mut p.commands));
       if !batch.is_empty() {
-         database::transaction(batch).await?;
+         batch.extend(limited(&Options::load()));
+         commit(batch).await?;
          continue;
       }
       let Some(account) = STATE.with_borrow(|s| s.account) else {
@@ -487,9 +652,15 @@ async fn drain() -> Result<(), String> {
 }
 
 pub(super) async fn flush() {
-   if let Err(err) = drain().await {
+   let drained = drain().await;
+   let told = PENDING.with_borrow_mut(|pending| {
+      pending.running = false;
+      std::mem::replace(&mut pending.failed, drained.is_err())
+   });
+   if let Err(err) = drained {
       write(Level::Warn, &format!("message history: {err}"));
-      toast("Could not update message history");
+      if !told {
+         toast("Could not update message history");
+      }
    }
-   PENDING.with_borrow_mut(|p| p.running = false);
 }

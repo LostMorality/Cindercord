@@ -235,6 +235,13 @@ pub enum ModalSection {
       subtitle: Option<String>,
       size:     DialogSize,
    },
+   /// What a dialog without a title draws in its place, from one edge of the
+   /// dialog to the other.
+   Head {
+      page:     u64,
+      root:     PageNode,
+      on_event: Arc<dyn Fn(PageEvent) + Send + Sync>,
+   },
    /// The Role Details window's lists ([`crate::role_details`]).
    RoleDetails(Arc<crate::role_details::Details>),
    Code {
@@ -2303,6 +2310,11 @@ unsafe fn scrim_press(
       if phase != PHASE_BUBBLE || app.is_null() || !unsafe { (sym.is_hovered)(hitbox, window) } {
          return;
       }
+      // The frame on screen can still hold the scrim of a modal that closed
+      // since, and that one has nothing left to guard.
+      if active_modal().active.is_none() {
+         return;
+      }
       // Like Discord's backdrop, swallow the press so the chat underneath never
       // sees it (`cx.stop_propagation()`).
       // SAFETY: `propagate_event` is a `bool` in `App`, located by `sigs`.
@@ -2769,7 +2781,7 @@ fn multiline(section: &ModalSection) -> bool {
          || node.children.iter().any(holds)
    }
    match section {
-      ModalSection::Tree { root, .. } => holds(root),
+      ModalSection::Tree { root, .. } | ModalSection::Head { root, .. } => holds(root),
       ModalSection::Field { multiline, .. } => *multiline,
       _ => false,
    }
@@ -5162,7 +5174,7 @@ fn build_page_body(
             block = gpui::push_div(block, row);
             body = push_section(body, block, frame);
          },
-         ModalSection::Footer(_) | ModalSection::Dialog { .. } => {},
+         ModalSection::Footer(_) | ModalSection::Dialog { .. } | ModalSection::Head { .. } => {},
          ModalSection::RoleDetails(details) => {
             body = gpui::push_div(body, crate::role_details::draw(details)?);
          },
@@ -6173,6 +6185,9 @@ impl Tree<'_> {
          PageKind::Image { url, width, height } => image_div(url, *width, *height),
          PageKind::Select { entries, selected } => self.select(node, entries, selected.as_deref()),
          PageKind::Tabs { entries, selected } => self.tabs(node, entries, selected.as_deref()),
+         PageKind::TabBar { entries, selected } => {
+            self.tab_bar(node, entries, selected.as_deref())
+         },
          PageKind::Panes { width, height } => self.panes(node, *width, *height),
          PageKind::ContextMenu => self.with_menu(node, false),
          PageKind::ClickMenu => self.with_menu(node, true),
@@ -6211,21 +6226,7 @@ impl Tree<'_> {
             crate::floating_panels::leave_press_to_control(&mut wrap);
             gpui::push_any(&mut wrap, &mut group).then_some(wrap)
          },
-         PageKind::Checkbox { label, checked } => {
-            let on_event = Arc::clone(self.on_event);
-            let key = node.key;
-            let action = register_modal_action(ModalAction::Switch(Arc::new(move |on| {
-               on_event(PageEvent::Toggled(key, on));
-            })));
-            let checkbox = gpui::hosted::checkbox(
-               &self.id(node),
-               label,
-               *checked,
-               &raw const MODAL_SWITCH_VTBL,
-               action,
-            )?;
-            Self::control_row(checkbox, true)
-         },
+         PageKind::Checkbox { label, checked } => self.checkbox(node, label, *checked),
          PageKind::ColorPicker { color, revision }
          | PageKind::ColorSwatches {
             color, revision, ..
@@ -6236,6 +6237,14 @@ impl Tree<'_> {
          #[cfg(x86_desktop)]
          PageKind::HoverRow => self.hover_row(node),
          PageKind::Markup(text) => gpui::markup_div(&*crate::markup::prepare_dialog(text)?),
+         PageKind::MessageText { text, color, note } => {
+            let color = color.as_deref().and_then(boxes::variable);
+            let prepared = crate::markup::prepare_dialog(text)?;
+            let mut spoilers = std::hash::DefaultHasher::new();
+            std::hash::Hash::hash(text, &mut spoilers);
+            let key = std::hash::Hasher::finish(&spoilers);
+            gpui::message_text_div(&prepared, key, color, note.as_deref())
+         },
          PageKind::ServerIcon { guild, size } => crate::server_icon::div(*guild, *size),
          PageKind::Slider {
             min,
@@ -6289,6 +6298,22 @@ impl Tree<'_> {
          },
          _ => None,
       }
+   }
+
+   fn checkbox(&self, node: &PageNode, label: &str, checked: bool) -> Option<RawDiv> {
+      let on_event = Arc::clone(self.on_event);
+      let key = node.key;
+      let action = register_modal_action(ModalAction::Switch(Arc::new(move |on| {
+         on_event(PageEvent::Toggled(key, on));
+      })));
+      let checkbox = gpui::hosted::checkbox(
+         &self.id(node),
+         label,
+         checked,
+         &raw const MODAL_SWITCH_VTBL,
+         action,
+      )?;
+      Self::control_row(checkbox, true)
    }
 
    fn picker(&self, node: &PageNode, color: u32, revision: u64) -> Option<RawDiv> {
@@ -6617,6 +6642,65 @@ impl Tree<'_> {
             });
          }
          tab = gpui::push_div(tab, line);
+         if !picked {
+            let action = register_modal_action(ModalAction::PageButton(press));
+            gpui::pointing(&mut tab);
+            listen_mouse_down(&mut tab, (action + 1) as *mut u8, &MODAL_PRESS_VTBL);
+         }
+         row = gpui::push_div(row, tab);
+      }
+      Some(row)
+   }
+
+   /// Discord's own brand `TabBar`: 16px tabs spread over the width on a line
+   /// under all of them, the picked one, or the one under the pointer, over a
+   /// 2px line of the brand color.
+   fn tab_bar(
+      &self,
+      node: &PageNode,
+      entries: &[SelectEntry],
+      selected: Option<&str>,
+   ) -> Option<RawDiv> {
+      let brand = theme_color("text-brand", 1.0);
+      let mut row = gpui::h_row(0.0, false)?;
+      gpui::style_div(&mut row, |s| {
+         s.length(s.at.size[0], W_FULL);
+         s.set(s.at.justify_content, SPACE_AROUND);
+         s.length(s.at.border_widths[2], gpui_px(1.0));
+         s.hsla(s.at.border_color, theme_color("border-subtle", 1.0));
+      });
+      for (at, (entry, press)) in entries.iter().zip(self.picks(node, entries)).enumerate() {
+         let picked = selected == Some(entry.value.as_str());
+         let mut label = gpui::str_to_any(&entry.label)?;
+         let mut tab = gpui::raw_div()?;
+         gpui::style_div(&mut tab, |s| {
+            s.length(s.at.font_size, gpui_px(16.0));
+            s.length(s.at.line_height, gpui_px(20.0));
+            if let Some(weight) = s.at.font_weight {
+               s.float(weight, 500.0);
+            }
+            s.length(s.at.padding[2], gpui_px(12.0));
+            s.length(s.at.border_widths[2], gpui_px(2.0));
+            s.hsla(s.at.border_color, if picked { brand } else { [0.0; 4] });
+            let text = if picked {
+               brand
+            } else {
+               theme_color("text-subtle", 1.0)
+            };
+            s.hsla(s.at.text_color, text);
+         });
+         #[cfg(not(x86_desktop))]
+         let _ = at;
+         #[cfg(x86_desktop)]
+         if !picked && gpui::supports_hover_style() {
+            gpui::hover_style(&mut tab, &format!("{}-{at}", self.id(node)), |s| {
+               s.hsla(s.at.text_color, theme_color("text-strong", 1.0));
+               s.hsla(s.at.border_color, brand);
+            });
+         }
+         if !gpui::push_any(&mut tab, &mut label) {
+            return None;
+         }
          if !picked {
             let action = register_modal_action(ModalAction::PageButton(press));
             gpui::pointing(&mut tab);
@@ -7388,6 +7472,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       make_modal_button(id, label, variant, BtnSize::Medium, action)
    };
 
+   let mut head: Option<RawDiv> = None;
    let (title, subtitle, size_code, body_opt, footer_buttons): (
       String,
       Option<String>,
@@ -7407,6 +7492,29 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             app,
             interactive,
          );
+         head = spec.sections.iter().enumerate().find_map(|(section, found)| {
+            let ModalSection::Head {
+               page,
+               root,
+               on_event,
+            } = found
+            else {
+               return None;
+            };
+            let tree = Tree {
+               msym,
+               page: *page,
+               section,
+               on_event,
+               width: BodyWidth::Fitted(PAGE_WIDTH),
+               window,
+               app,
+               compact: false,
+               interactive,
+               listing: Listing::Off,
+            };
+            tree.build(root)
+         });
          let buttons = spec.sections.iter().filter_map(|section| {
             match section {
                ModalSection::Footer(buttons) => Some(buttons),
@@ -7437,13 +7545,13 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             ));
          }
          for (index, button) in buttons.into_iter().enumerate() {
-            let variant = if button.danger {
+            let variant = button.look.unwrap_or(if button.danger {
                BtnVariant::Critical
             } else if button.primary {
                BtnVariant::Primary
             } else {
                BtnVariant::Secondary
-            };
+            });
             footer.extend(footer_button(
                &format!("sunbird-page-footer-{index}"),
                &button.label,
@@ -7729,21 +7837,33 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    // An opaque floor right under the modal keeps it solid. It wraps the modal
    // itself, inside the scale and fade, so it always has the card's size and
    // moves with it; its corners stay inside the card's own.
-   let modal_any = match crate::mana_theme::card_floor_color() {
-      Some(floor) => {
-         let mut backed = gpui::raw_div()?;
-         gpui::style_div(&mut backed, |s| {
-            s.set(s.at.display, DISPLAY_FLEX);
+   let floor = crate::mana_theme::card_floor_color();
+   let modal_any = if floor.is_some() || head.is_some() {
+      let mut backed = gpui::raw_div()?;
+      gpui::style_div(&mut backed, |s| {
+         s.set(s.at.display, DISPLAY_FLEX);
+         if let Some(floor) = floor {
             s.solid_background(floor);
-            s.lengths(&s.at.corner_radii, gpui_px(CARD_FLOOR_RADIUS));
-         });
-         let mut modal_any = modal_any;
-         if !gpui::push_any(&mut backed, &mut modal_any) {
-            return None;
          }
-         gpui::div_any(backed)?
-      },
-      None => modal_any,
+         s.lengths(&s.at.corner_radii, gpui_px(CARD_FLOOR_RADIUS));
+      });
+      let mut modal_any = modal_any;
+      if !gpui::push_any(&mut backed, &mut modal_any) {
+         return None;
+      }
+      if let Some(head) = head {
+         let mut over = gpui::raw_div()?;
+         gpui::style_div(&mut over, |s| {
+            s.set(s.at.position, POSITION_ABSOLUTE);
+            s.length(s.at.inset[0], gpui_px(HEAD_TOP));
+            s.length(s.at.inset[1], gpui_px(0.0));
+            s.length(s.at.inset[3], gpui_px(0.0));
+         });
+         backed = gpui::push_div(backed, gpui::push_div(over, head));
+      }
+      gpui::div_any(backed)?
+   } else {
+      modal_any
    };
 
    let alpha = progress.clamp(0.0, 1.0);
@@ -7793,6 +7913,12 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    keep_init.0 = None;
    Some(scrim)
 }
+
+/// GPUI's `JustifyContent::SpaceAround`, as `StyleRefinement` stores it.
+const SPACE_AROUND: u8 = 8;
+
+/// How far below its own top a dialog draws its title.
+const HEAD_TOP: f32 = 24.0;
 
 /// A field's starting text that goes back to its modal when dropped, unless
 /// the frame that took it drew it.

@@ -5,6 +5,7 @@
 //! [`plugin_harness::Paths::from_env`] reads them, which
 //! `scripts/test-plugins.nu` sets up.
 
+mod all_discord_ringtones;
 mod always_expand_roles;
 mod always_super;
 mod anonymise_file_names;
@@ -37,8 +38,8 @@ mod gif_names;
 mod gif_paste;
 mod gif_shuffle;
 mod global_badges;
-mod hide_composer_buttons;
 mod hide_client_badges;
+mod hide_composer_buttons;
 mod hide_media;
 mod horizontal_server_list;
 mod ignore_calls;

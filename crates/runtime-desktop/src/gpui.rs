@@ -2483,6 +2483,23 @@ pub fn markup_div(prepared: &crate::markup::Prepared) -> Option<RawDiv> {
    Some(markup::draw(&b, prepared, 0, Some(crate::markup::palette().text)))
 }
 
+/// `prepared` at the size of a message's own text, all of it in `color` when
+/// there is one. `spoilers` tells its opened spoilers from another text's.
+pub fn message_text_div(
+   prepared: &crate::markup::Prepared,
+   spoilers: u64,
+   color: Option<[f32; 4]>,
+   note: Option<&str>,
+) -> Option<RawDiv> {
+   Some(markup::draw_message(
+      &Builder::new(SYMBOLS.get()?),
+      prepared,
+      spoilers,
+      color,
+      note,
+   ))
+}
+
 pub fn write_any(div: RawDiv, sret: *mut RawAnyElement) {
    if let Some(sym) = SYMBOLS.get() {
       Builder::new(sym).write_any(div, sret);

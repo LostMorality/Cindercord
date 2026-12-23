@@ -27,6 +27,7 @@ use crate::{
    plain_typing_dots,
    remove_activity_section,
    remove_channel_suggestions,
+   reply_commands,
    show_poll_vote_counts,
    settings_pages,
    show_all_badges,
@@ -36,6 +37,7 @@ use crate::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Patch {
+   CommandsWhileReplying,
    BypassPinPrompt,
    SkipBlockedProfilePrompt,
    CancelFriendRequest,
@@ -69,6 +71,7 @@ impl Patch {
    /// What the patch changes, for a plugin whose hold this build lacks.
    pub const fn what(self) -> &'static str {
       match self {
+         Self::CommandsWhileReplying => "commands while replying",
          Self::BypassPinPrompt => "pin prompt",
          Self::SkipBlockedProfilePrompt => "blocked profile prompt",
          Self::CancelFriendRequest => "friend request button",
@@ -101,6 +104,7 @@ impl Patch {
    /// Turns the patch on for one more hold. False where this build lacks it.
    pub fn acquire(self) -> bool {
       match self {
+         Self::CommandsWhileReplying => reply_commands::acquire(),
          Self::BypassPinPrompt => bypass_pin_prompt::acquire(),
          Self::SkipBlockedProfilePrompt => skip_blocked_profile_prompt::acquire(),
          Self::CancelFriendRequest => cancel_friend_request::acquire(),
@@ -133,6 +137,7 @@ impl Patch {
    /// Drops one hold [`Patch::acquire`] took.
    pub fn release(self) {
       match self {
+         Self::CommandsWhileReplying => reply_commands::release(),
          Self::BypassPinPrompt => bypass_pin_prompt::release(),
          Self::SkipBlockedProfilePrompt => skip_blocked_profile_prompt::release(),
          Self::CancelFriendRequest => cancel_friend_request::release(),

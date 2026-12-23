@@ -55,6 +55,11 @@ const LINE_PX: f32 = 22.0;
 /// Emojis in a line of text, and alone in a message.
 const EMOJI_PX: f32 = 22.0;
 const JUMBO_PX: f32 = 48.0;
+/// Discord's "(edited)" after a message's last word.
+const NOTE_PX: f32 = 10.0;
+/// A run without a space this long or longer may be wider than its line, so it
+/// breaks inside.
+const LONG_WORD: usize = 32;
 /// Markup under a message, like an older version of it, is drawn this much
 /// smaller than the message itself so the two read apart.
 const UNDER: f32 = 0.875;
@@ -130,6 +135,34 @@ struct Painter<'a> {
    palette: Palette,
    message: u64,
    base:    [f32; 4],
+   /// How much of a message's size it is drawn at.
+   scale:   f32,
+   /// Drawn small after the last word.
+   note:    Option<&'a str>,
+}
+
+/// `prepared` as a message's own text, all of it in `color` when there is one.
+pub(super) fn draw_message(
+   b: &Builder,
+   prepared: &Prepared,
+   color: Option<[f32; 4]>,
+   note: Option<&str>,
+) -> RawDiv {
+   let mut palette = crate::markup::palette();
+   if let Some(color) = color {
+      palette.text = color;
+      palette.muted = color;
+      palette.link = color;
+   }
+   let base = palette.text;
+   paint(prepared, &Painter {
+      b,
+      palette,
+      message: 0,
+      base,
+      scale: 1.0,
+      note,
+   })
 }
 
 /// `prepared` as a column of lines, its text in `base` (or Discord's muted
@@ -141,18 +174,29 @@ pub(super) fn draw(
    base: Option<[f32; 4]>,
 ) -> RawDiv {
    let palette = crate::markup::palette();
-   let painter = Painter {
+   paint(prepared, &Painter {
       b,
       palette,
       message,
       base: base.unwrap_or(palette.muted),
-   };
+      scale: UNDER,
+      note: None,
+   })
+}
+
+fn paint(prepared: &Prepared, painter: &Painter<'_>) -> RawDiv {
+   let b = painter.b;
    let mut column = b.v_stack(2.0);
    let mut quote: Option<RawDiv> = None;
    let jumbo = prepared.markup.jumbo;
-   for (at, block) in prepared.markup.blocks.iter().enumerate() {
+   let blocks = &prepared.markup.blocks;
+   let ends_in_line = matches!(blocks.last(), Some(Block::Line(_)));
+   for (at, block) in blocks.iter().enumerate() {
       let (drawn, quoted) = match block {
-         Block::Line(line) => (painter.line(prepared, line, at, jumbo), line.quote),
+         Block::Line(line) => {
+            let note = painter.note.filter(|_| at + 1 == blocks.len());
+            (painter.line(prepared, line, at, jumbo, note), line.quote)
+         },
          Block::Code { text, quote } => (painter.code_block(text), *quote),
       };
       let Some(drawn) = drawn else {
@@ -171,14 +215,16 @@ pub(super) fn draw(
    if let Some(bar) = quote {
       column = b.push_div(column, bar);
    }
+   if !ends_in_line && let Some(note) = painter.note.and_then(|note| painter.note(note)) {
+      column = b.push_div(column, note);
+   }
    column
 }
 
 impl Painter<'_> {
-   /// `px` of message-sized markup encoded at the size it is drawn under a
-   /// message.
+   /// `px` of message-sized markup encoded at the size it is drawn at.
    fn size(&self, px: f32) -> u64 {
-      (self.b.size)(px * UNDER)
+      (self.b.size)(px * self.scale)
    }
 
    fn quote_bar(&self) -> RawDiv {
@@ -216,7 +262,29 @@ impl Painter<'_> {
       Some(block)
    }
 
-   fn line(&self, prepared: &Prepared, line: &Line, at: usize, jumbo: bool) -> Option<RawDiv> {
+   /// `note` small, on the line the text beside it stands on.
+   fn note(&self, note: &str) -> Option<RawDiv> {
+      let look = Look {
+         px: NOTE_PX,
+         line: 16.0,
+         ..Look::base(self.palette.muted)
+      };
+      let mut drawn = self.text(note, &look, false)?;
+      self.b.style_div(&mut drawn, |s| {
+         s.length(s.at.padding[0], self.size(4.0));
+         s.length(s.at.padding[3], self.size(4.0));
+      });
+      Some(drawn)
+   }
+
+   fn line(
+      &self,
+      prepared: &Prepared,
+      line: &Line,
+      at: usize,
+      jumbo: bool,
+      note: Option<&str>,
+   ) -> Option<RawDiv> {
       let b = self.b;
       let mut look = Look::base(self.base);
       match line.kind {
@@ -236,11 +304,12 @@ impl Painter<'_> {
          },
          LineKind::Text => {},
       }
-      if line.spans.is_empty() {
+      if line.spans.is_empty() && note.is_none() {
          return self.text(" ", &look, false);
       }
       // A line of one plain run wraps inside one element.
       if line.bullet == 0
+         && note.is_none()
          && let [
             Span {
                item: Item::Text(text),
@@ -267,6 +336,9 @@ impl Painter<'_> {
       for (n, span) in line.spans.iter().enumerate() {
          row = self.span(prepared, span, &look, jumbo, (at, n), row);
       }
+      if let Some(note) = note.and_then(|note| self.note(note)) {
+         row = b.push_div(row, note);
+      }
       Some(row)
    }
 
@@ -284,7 +356,7 @@ impl Painter<'_> {
       let marks = span.style;
       let look = line_look.marked(marks, &self.palette);
       let spoiler = marks.has(Marks::SPOILER).then(|| {
-         let key = crate::markup::spoiler_key(self.message, line, n);
+         let key = prepared.spoiler_key(self.message, line, n);
          (key, crate::markup::revealed(key))
       });
       // Hidden spoilers keep their size, in a box of their color.
@@ -312,7 +384,7 @@ impl Painter<'_> {
          },
          Item::Text(text) if spoiler.is_some() => pieces.extend(self.text(text, &look, false)),
          Item::Text(text) => {
-            pieces.extend(words(text).filter_map(|word| self.text(word, &look, false)));
+            pieces.extend(words(text).filter_map(|word| self.word(word, &look)));
          },
          Item::Mention(mention) => pieces.extend(self.mention(prepared, *mention, &look, spoiler)),
          Item::Time { secs, style } => {
@@ -446,6 +518,19 @@ impl Painter<'_> {
          });
       }
       Some(pill)
+   }
+
+   /// One word of a wrapping row, never wider than the row.
+   fn word(&self, word: &str, look: &Look) -> Option<RawDiv> {
+      let long = word.chars().count() >= LONG_WORD;
+      let mut drawn = self.text(word, look, long)?;
+      if long {
+         self.b.style_div(&mut drawn, |s| {
+            s.length(s.at.min_size[0], gpui_px(0.0));
+            s.length(s.at.max_size[0], super::W_FULL);
+         });
+      }
+      Some(drawn)
    }
 
    /// `text` in `look` as a `Div`. Unless it may `wrap`, it keeps its width

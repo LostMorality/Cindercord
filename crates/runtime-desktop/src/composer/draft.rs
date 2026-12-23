@@ -18,13 +18,14 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::{
-   composer::{
-      ComposerDraft,
-   },
+   composer::ComposerDraft,
    gpui::composer_input::RichTextFocus,
 };
 
-use crate::located;
+use crate::{
+   located,
+   reply_commands::Reply,
+};
 
 type ChangeFn = unsafe extern "C" fn(usize, usize);
 type LookupFn = unsafe extern "C" fn(*mut u8, u32, u32) -> *mut u8;
@@ -57,6 +58,8 @@ pub struct Draft {
    pub channel:   u64,
    pub text:      String,
    pub selection: (usize, usize),
+   /// The open reply, where this build tells.
+   pub reply:     Option<Reply>,
 }
 
 impl Draft {
@@ -70,6 +73,10 @@ impl Draft {
          "selection": [self.selection.0, self.selection.1],
          "editing": false,
          "thread": false,
+         "reply": self.reply.map(|reply| serde_json::json!({
+            "message": reply.message.to_string(),
+            "author": reply.author.to_string(),
+         })),
       })
       .to_string()
    }
@@ -390,6 +397,7 @@ unsafe fn read(pane: usize, app: *mut u8, channel: u64) -> Option<Draft> {
       channel,
       text,
       selection,
+      reply: crate::reply_commands::open(),
    })
 }
 
@@ -447,6 +455,10 @@ mod tests {
          channel:   42,
          text:      "hi".to_owned(),
          selection: (1, 2),
+         reply:     Some(Reply {
+            message: 7,
+            author:  8,
+         }),
       };
       let value: serde_json::Value = serde_json::from_str(&draft.json()).unwrap();
       assert_eq!(value["channel"], "42");
@@ -454,5 +466,9 @@ mod tests {
       assert_eq!(value["selection"], serde_json::json!([1, 2]));
       assert_eq!(value["editing"], false);
       assert_eq!(value["thread"], false);
+      assert_eq!(
+         value["reply"],
+         serde_json::json!({ "message": "7", "author": "8" })
+      );
    }
 }

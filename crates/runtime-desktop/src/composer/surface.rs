@@ -5,7 +5,7 @@
 //!
 //! | op | args | answer |
 //! |---|---|---|
-//! | `get-draft` | `{}` | `{channel, text, selection: [start, end], editing, thread}` |
+//! | `get-draft` | `{}` | `{channel, text, selection: [start, end], editing, thread, reply}` |
 //! | `set-draft` | `{text, selection?: [start, end]}` | `null` |
 //! | `replace-range` | `{start, end, text}` | `null` |
 //! | `insert` | `{text}` | `null` |

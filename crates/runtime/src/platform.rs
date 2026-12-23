@@ -264,6 +264,8 @@ pub enum Tweak {
    GifSearchTenor,
    /// The GIF picker's "Search Klipy" line names Giphy.
    GifSearchGiphy,
+   /// The `/` list keeps apps' commands while a reply is open.
+   CommandsWhileReplying,
    /// Pinning and unpinning a message skip Discord's confirm dialog.
    BypassPinPrompt,
    /// Opening a blocked user's profile skips the prompt asking whether to view it.
@@ -428,6 +430,7 @@ const IDLE_TIMEOUT: &str = "idle-timeout-";
 impl FromStr for Tweak {
    type Err = ();
 
+   #[expect(clippy::too_many_lines, reason = "one line a name")]
    fn from_str(name: &str) -> Result<Self, ()> {
       Ok(match name {
          "hide-friend-request-count" => Self::HideFriendRequestCount,
@@ -470,6 +473,7 @@ impl FromStr for Tweak {
          "alt-krisp" => Self::AltKrisp,
          "gif-search-tenor" => Self::GifSearchTenor,
          "gif-search-giphy" => Self::GifSearchGiphy,
+         "commands-while-replying" => Self::CommandsWhileReplying,
          "bypass-pin-prompt" => Self::BypassPinPrompt,
          "skip-blocked-profile-prompt" => Self::SkipBlockedProfilePrompt,
          "cancel-friend-request" => Self::CancelFriendRequest,
@@ -1161,6 +1165,13 @@ pub enum PageKind {
    },
    /// Discord markup drawn like a message.
    Markup(String),
+   /// Markup at the size of a message's own text, all of it in `color` when
+   /// there is one, and `note` small after its last word.
+   MessageText {
+      text:  String,
+      color: Option<String>,
+      note:  Option<String>,
+   },
    /// The first child with its siblings floating over it on hover.
    HoverRow,
    /// The first child in a column `width` wide with the others beside it, each
@@ -1184,6 +1195,11 @@ pub enum PageKind {
    /// Text tabs, the picked one underlined. Picks report [`PageEvent::Typed`]
    /// like a select.
    Tabs {
+      entries:  Vec<SelectEntry>,
+      selected: Option<String>,
+   },
+   /// Text tabs spread over the width on a line under all of them.
+   TabBar {
       entries:  Vec<SelectEntry>,
       selected: Option<String>,
    },
@@ -2098,6 +2114,16 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Keeps `bytes` as a sound file of `plugin` known as `name`. Blocks.
+   fn keep_sound_file(
+      &self,
+      _plugin: &str,
+      _name: &str,
+      _bytes: &[u8],
+   ) -> Result<SoundFile, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Keeps a copy of the file imported for sound `name` among `plugin`'s.
    fn adopt_sound_file(&self, _plugin: &str, _name: &str) -> Result<Option<SoundFile>, UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
@@ -2108,7 +2134,7 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
-   /// Plays `source` once at `volume` percent. Blocks while it is read.
+   /// Plays `source` once at `volume` percent. Blocks until it ended.
    fn preview_sound(
       &self,
       _plugin: &str,

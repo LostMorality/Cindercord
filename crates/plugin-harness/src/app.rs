@@ -35,7 +35,10 @@ use phoenix_runtime::{
    ShortcutSpec,
    SoundSource,
    Tweak,
-   arguments::Input,
+   arguments::{
+      Argument,
+      Input,
+   },
    discord::{
       self,
    },
@@ -48,6 +51,7 @@ use serde::{
 };
 
 use crate::{
+   RawRequest,
    discord::{
       Device,
       Discord,
@@ -1118,6 +1122,8 @@ pub struct Message {
    #[serde(skip_serializing_if = "Option::is_none")]
    guild_id:   Option<String>,
    #[serde(skip_serializing_if = "Option::is_none")]
+   webhook_id: Option<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
    nonce:      Option<String>,
    flags:      u64,
    embeds:     Vec<Embed>,
@@ -1146,6 +1152,7 @@ impl Message {
          edited:     None,
          content:    String::new(),
          guild_id:   None,
+         webhook_id: None,
          nonce:      None,
          flags:      0,
          embeds:     Vec::new(),
@@ -1269,6 +1276,13 @@ impl Message {
    #[must_use]
    pub const fn silent(mut self) -> Self {
       self.flags |= SUPPRESS_NOTIFICATIONS;
+      self
+   }
+
+   /// Sent by webhook `id`.
+   #[must_use]
+   pub fn webhook(mut self, id: u64) -> Self {
+      self.webhook_id = Some(id.to_string());
       self
    }
 
@@ -1822,9 +1836,31 @@ impl App {
    /// When the plugin has no such command.
    #[must_use]
    pub fn command(&self, name: &str, typed: &str) -> CommandOutcome {
+      self.run_command(name, Input::Typed(typed))
+   }
+
+   /// [`App::command`] with the options `picked` in Discord's command UI,
+   /// files as the picker hands them over.
+   #[must_use]
+   pub fn command_with(&self, name: &str, picked: Vec<Argument>) -> CommandOutcome {
+      self.run_command(name, Input::Picked(picked))
+   }
+
+   /// Runs [`App::command_with`] during the next web request, before its
+   /// answer reaches the plugin.
+   pub fn command_on_fetch(&self, name: &str, picked: Vec<Argument>) {
+      let name = name.to_owned();
+      RECORDER.on_fetch(Box::new(move || {
+         let open = RECORDER.discord(|discord| discord.open());
+         commands::run(&name, Input::Picked(picked), open)
+            .unwrap_or_else(|| panic!("the plugin has no /{name}"));
+      }));
+   }
+
+   fn run_command(&self, name: &str, input: Input<'_>) -> CommandOutcome {
       let open = RECORDER.discord(|discord| discord.open());
-      let outcome = commands::run(name, Input::Typed(typed), open)
-         .unwrap_or_else(|| panic!("the plugin has no /{name}"));
+      let outcome =
+         commands::run(name, input, open).unwrap_or_else(|| panic!("the plugin has no /{name}"));
       self.settle();
       outcome
    }
@@ -1848,6 +1884,11 @@ impl App {
    #[must_use]
    pub fn sound_volume(&self, name: &str) -> Option<u8> {
       RECORDER.sound_volume(name)
+   }
+
+   /// Has the next file picker a plugin opens answer with the file at `path`.
+   pub fn pick_path(&self, path: &std::path::Path) {
+      RECORDER.pick_path(path.to_owned());
    }
 
    /// Scripts the next sound picker result. Unscripted picks cancel.
@@ -2409,6 +2450,13 @@ impl App {
       RECORDER.requests()
    }
 
+   /// Every request the plugin sent, to Discord's API and other sites, in
+   /// order, for tests of what one carries.
+   #[must_use]
+   pub fn raw_requests(&self) -> Vec<RawRequest> {
+      RECORDER.raw_requests()
+   }
+
    /// The toasts the plugin showed, in order.
    #[must_use]
    pub fn toasts(&self) -> Vec<String> {
@@ -2621,7 +2669,9 @@ impl Page<'_> {
          .into_iter()
          .filter_map(|node| {
             match &node.kind {
-               PageKind::Text { text, .. } => Some(text.as_str()),
+               PageKind::Text { text, .. } | PageKind::MessageText { text, .. } => {
+                  Some(text.as_str())
+               },
                PageKind::Label(label) => Some(label.text.as_str()),
                _ => None,
             }
@@ -2727,7 +2777,9 @@ impl Page<'_> {
          .nodes()
          .into_iter()
          .filter_map(|node| match &node.kind {
-            PageKind::Select { entries, .. } => Some((node.key, entries)),
+            PageKind::Select { entries, .. } | PageKind::TabBar { entries, .. } => {
+               Some((node.key, entries))
+            },
             _ => None,
          })
          .collect::<Vec<_>>();

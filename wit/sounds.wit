@@ -35,12 +35,16 @@ interface sounds {
    /// Asks for a sound file of at most 10 MiB and keeps a copy. None when the user cancels, `failed`
    /// for a file with no sound that can be read.
    add-file: async func() -> result<option<sound-file>, ui-error>;
+   /// Keeps `bytes`, a sound file of at most 10 MiB, as one known as `name`. `failed` for one with
+   /// no sound that can be read.
+   keep-file: async func(name: string, bytes: list<u8>) -> result<sound-file, ui-error>;
    /// Keeps the file `import-file` kept for sound `name` among this plugin's files as well. None
    /// when there is none.
    adopt-file: func(name: string) -> result<option<sound-file>, ui-error>;
    /// Deletes a kept file. A sound already replaced with it keeps playing it.
    delete-file: func(id: string) -> result<_, ui-error>;
-   /// Plays `source` once for the user, in place of the preview before it.
+   /// Plays `source` once for the user, in place of the preview before it. Returns when it ended,
+   /// another one started or `stop-preview` was called.
    preview: async func(source: sound-source, volume: u8) -> result<_, ui-error>;
    stop-preview: func();
 }

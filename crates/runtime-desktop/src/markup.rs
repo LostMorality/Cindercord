@@ -4,9 +4,13 @@
 //! [`crate::gpui::wrap_with_accessories`] draws it on every frame.
 
 use std::{
-   collections::HashSet,
+   collections::{
+      HashMap,
+      HashSet,
+   },
    sync::{
       Arc,
+      LazyLock,
       Mutex,
       OnceLock,
       PoisonError,
@@ -52,17 +56,17 @@ pub fn prepare(text: &str, message_id: u64) -> Option<Arc<Prepared>> {
 /// `text` prepared for a plugin's dialog, which has no message or server.
 /// Dialogs redraw every frame, so each text is parsed and its names read once.
 pub fn prepare_dialog(text: &str) -> Option<Arc<Prepared>> {
-   static PREPARED: Mutex<Vec<(String, Arc<Prepared>)>> = Mutex::new(Vec::new());
+   static PREPARED: LazyLock<Mutex<HashMap<String, Arc<Prepared>>>> = LazyLock::new(Mutex::default);
    let mut held = PREPARED.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some((_, prepared)) = held.iter().find(|(held, _)| held == text) {
+   if let Some(prepared) = held.get(text) {
       return Some(Arc::clone(prepared));
    }
    let prepared = prepare(text, 0)?;
-   // ponytail: emptied whole at 64 texts, an LRU if dialogs ever hold more.
-   if held.len() >= 64 {
+   // Emptied whole when full, well past what one dialog shows at once.
+   if held.len() >= 2048 {
       held.clear();
    }
-   held.push((text.to_owned(), Arc::clone(&prepared)));
+   held.insert(text.to_owned(), Arc::clone(&prepared));
    drop(held);
    Some(prepared)
 }

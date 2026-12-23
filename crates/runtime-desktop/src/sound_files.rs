@@ -86,13 +86,18 @@ pub fn add(plugin: &str) -> Result<Option<SoundFile>, UiRefusal> {
       return Ok(None);
    };
    let bytes = read(&picked).ok_or(UiRefusal::Failed)?;
-   if sound_clip::wav(&bytes, 100).is_none() {
-      return Err(UiRefusal::Failed);
-   }
    let name = picked
       .file_name()
       .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-   store(plugin, &name, &bytes).map(Some)
+   keep_sound(plugin, &name, &bytes).map(Some)
+}
+
+/// Keeps `bytes` as `name` when they hold a sound.
+pub fn keep_sound(plugin: &str, name: &str, bytes: &[u8]) -> Result<SoundFile, UiRefusal> {
+   if bytes.len() as u64 > MAX_BYTES || sound_clip::wav(bytes, 100).is_none() {
+      return Err(UiRefusal::Failed);
+   }
+   store(plugin, name, bytes)
 }
 
 /// Keeps `bytes` as a file the user knows as `name`.

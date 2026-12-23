@@ -420,6 +420,80 @@ pub fn element_styles(
    Ok(ElementStyles { style, hover })
 }
 
+/// Where an `Interactivity` keeps its `HitboxBehavior`: 0 lets the pointer
+/// reach what is behind the element too, 1 blocks it. GPUI's title bars drag
+/// the window wherever nothing above them blocks the pointer.
+///
+/// `Interactivity::should_insert_hitbox` opens by testing it, then the
+/// `Option<WindowControlArea>` stored beside it, and goes on to the hover box
+/// and every listener `Vec`'s length.
+pub fn hitbox_behavior(
+   ix: &Index<'_>,
+   layout: &GpuiLayout,
+   hover: usize,
+   mouse_down_listeners: usize,
+) -> Found<usize> {
+   const HEAD: usize = 8;
+   /// How far apart the compiler places two of the struct's one byte fields.
+   const NEAR: usize = 8;
+   let this = ix.isa.arg(0).ok_or("no first argument register")?;
+   // Offset, size, and what it is compared with where the compare says.
+   let reads = |steps: &[Step]| {
+      steps
+         .iter()
+         .zip(holders(ix.isa, steps, this))
+         .filter_map(|(step, holding)| {
+            let (base, offset, size, value) = match step.op {
+               Op::CmpMem {
+                  base,
+                  offset,
+                  size,
+                  value,
+               } => (base, offset, size, Some(value)),
+               Op::Load {
+                  base, offset, size, ..
+               } => (base, offset, size, None),
+               _ => return None,
+            };
+            (holding & 1 << base != 0)
+               .then(|| Some((usize::try_from(offset).ok()?, size, value)))
+               .flatten()
+         })
+         .collect::<Vec<_>>()
+   };
+   let flags = |steps: &[Step]| {
+      let [(behavior, 1, normal), (control, 1, none), ..] = reads(steps)[..] else {
+         return None;
+      };
+      // `HitboxBehavior::Normal` is 0, and no control area is a niche past the
+      // enum's values, which tells the two fields apart.
+      (normal.is_none_or(|value| value == 0)
+         && none.is_none_or(|value| value != 0)
+         && behavior != control
+         && behavior.abs_diff(control) <= NEAR
+         && behavior.max(control) < layout.div.interactivity_size)
+         .then_some(behavior)
+   };
+   // Of a `Vec`'s three words only the length is read here, wherever it is.
+   let word = ix.image.pointer_width;
+   let listeners = mouse_down_listeners..mouse_down_listeners + 3 * word;
+   let found = ix
+      .heads(HEAD, |head| flags(head).is_some())
+      .iter()
+      .filter_map(|func| {
+         let steps = func.steps();
+         let read = reads(&steps);
+         let reads = |wanted: &dyn Fn(usize) -> bool| {
+            read.iter().any(|&(at, size, _)| size == 8 && wanted(at))
+         };
+         (reads(&|at| at == hover) && reads(&|at| listeners.contains(&at)))
+            .then(|| flags(&steps))
+            .flatten()
+      })
+      .collect::<Vec<_>>();
+   only(found, "Interactivity's hitbox behavior")
+}
+
 /// Where `Div::style_mut` finds the base style: the box it loads from the
 /// `Interactivity` it loads from the `Div`.
 fn style_box(ix: &Index<'_>, style_mut: usize, interactivity: usize) -> Found<usize> {

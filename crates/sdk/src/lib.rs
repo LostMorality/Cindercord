@@ -229,6 +229,8 @@ names! {
       /// The GIF picker's "Search Klipy" line names Giphy, in the user's language. x86-64
       /// desktop.
       GifSearchGiphy = "gif-search-giphy",
+      /// The `/` list keeps apps' commands while a reply is open. x86-64 desktop.
+      CommandsWhileReplying = "commands-while-replying",
       /// Pinning and unpinning a message skip Discord's confirm dialog. Desktop; not found in this
       /// build until its patch lands.
       BypassPinPrompt = "bypass-pin-prompt",
@@ -436,7 +438,9 @@ names! {
 names! {
    /// `composer` operations for `surfaces::call`.
    ComposerOp {
-      /// Args `{}`, answers `{channel, text, selection: [start, end], editing: bool, thread: bool}`.
+      /// Args `{}`, answers `{channel, text, selection: [start, end], editing: bool, thread: bool,
+      /// reply: {message, author} | null}`. `reply` is what an open reply answers, `null` too where
+      /// this build can't tell.
       GetDraft = "get-draft",
       /// Args `{text, selection?: [start, end]}`, answers `null`.
       SetDraft = "set-draft",
@@ -467,7 +471,7 @@ names! {
 names! {
    /// `composer` event kinds for `surfaces::listen`.
    ComposerKind {
-      /// Event: payload `{channel, text, selection, editing}`.
+      /// Event: payload as `get-draft` answers.
       DraftChanged = "draft-changed",
       /// Filter: payload `{key, ctrl, shift, alt, meta, text}`, answer `{handled: bool}`.
       Key = "key",

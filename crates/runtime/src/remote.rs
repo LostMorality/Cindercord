@@ -723,6 +723,7 @@ pub fn query_param(query: &str, key: &str) -> Option<String> {
    Some(percent_decode(raw))
 }
 
+#[expect(clippy::too_many_lines, reason = "one arm per route")]
 fn dispatch(req: &Request) -> Reply {
    if let Some(reply) = crate::platform().and_then(|platform| platform.route(req)) {
       return reply;

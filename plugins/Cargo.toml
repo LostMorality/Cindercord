@@ -1,6 +1,7 @@
 [workspace]
 members  = [
   "advanced-permissions",
+  "all-discord-ringtones",
   "alt-krisp-switch",
   "always-expand-roles",
   "always-super",
@@ -128,6 +129,7 @@ members  = [
   "quick-mention",
   "read-all",
   "relationship-notifier",
+  "reply-commands",
   "reverse-image-search",
   "reviewdb",
   "scroll-speed-fix",

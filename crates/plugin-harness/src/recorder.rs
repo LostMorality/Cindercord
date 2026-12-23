@@ -92,6 +92,7 @@ use rquickjs::{
 };
 
 use crate::{
+   RawRequest,
    app::Api,
    discord::Discord,
 };
@@ -104,6 +105,7 @@ type Delivery = Box<dyn FnOnce() + Send>;
 struct State {
    query:    Option<[Delivery; 2]>,
    answer:   Option<Delivery>,
+   fetch:    Option<Delivery>,
    drawn:    Option<(u64, Arc<str>)>,
    trace:    Vec<String>,
    /// How many holds were handed out.
@@ -135,6 +137,8 @@ struct State {
    library:  Vec<SoundFile>,
    imported: Vec<String>,
    file:     Option<Result<bool, UiRefusal>>,
+   /// The file the next picker answers with.
+   path:     Option<PathBuf>,
    /// The tweaks the plugins hold.
    tweaks:   Vec<(u64, Tweak)>,
    /// The parts of Discord the plugins keep hidden, by the host's id.
@@ -146,6 +150,8 @@ struct State {
    parallel: bool,
    /// The URLs the plugins asked of them, oldest first.
    fetched:  Vec<String>,
+   /// Every request the plugins made, there and to Discord, oldest first.
+   raw:      Vec<RawRequest>,
    /// The panel drawn above the account's own, when one is.
    panel:    Option<PanelSpec>,
    /// The custom Home DM list layout when a plugin holds it.
@@ -300,6 +306,7 @@ impl Recorder {
          State {
             query:    None,
             answer:   None,
+            fetch:    None,
             drawn:    None,
             trace:    Vec::new(),
             holds:    0,
@@ -320,6 +327,7 @@ impl Recorder {
             library:  Vec::new(),
             imported: Vec::new(),
             file:     None,
+            path:     None,
             tweaks:   Vec::new(),
             hidden:   Vec::new(),
             web:      Vec::new(),
@@ -327,6 +335,7 @@ impl Recorder {
             switch:   None,
             parallel: false,
             fetched:  Vec::new(),
+            raw:      Vec::new(),
             panel:    None,
             dm_list:  None,
             lens:     None,
@@ -354,6 +363,10 @@ impl Recorder {
 
    pub fn before_answer(&self, deliver: Delivery) {
       self.with(|state| state.answer = Some(deliver));
+   }
+
+   pub fn on_fetch(&self, deliver: Delivery) {
+      self.with(|state| state.fetch = Some(deliver));
    }
 
    pub fn draw(&self, id: u64, message: String) {
@@ -474,8 +487,16 @@ impl Recorder {
       self.with(|state| state.fetched.clone())
    }
 
+   pub fn raw_requests(&self) -> Vec<RawRequest> {
+      self.with(|state| state.raw.clone())
+   }
+
    pub fn pick_sound(&self, result: Result<bool, UiRefusal>) {
       self.with(|state| state.file = Some(result));
+   }
+
+   pub fn pick_path(&self, path: PathBuf) {
+      self.with(|state| state.path = Some(path));
    }
 
    pub fn sound(&self, name: &str) -> Option<SoundSource> {
@@ -545,7 +566,9 @@ impl Recorder {
 
    /// Whether a picker or a recording has an answer waiting.
    pub fn picks_waiting(&self) -> bool {
-      self.with(|state| !state.picks.is_empty() || !state.pressing.is_empty())
+      self.with(|state| {
+         !state.picks.is_empty() || !state.pressing.is_empty() || state.path.is_some()
+      })
    }
 
    pub fn pick(&self, option: u32) {
@@ -623,9 +646,20 @@ impl Platform for Recorder {
       record(format!("http {} {}", request.method, request.url));
       self.with(|state| {
          state.fetched.push(request.url.clone());
+         state.raw.push(RawRequest {
+            method:  request.method.clone(),
+            url:     request.url.clone(),
+            headers: request.headers.clone(),
+            body:    request.body.clone().unwrap_or_default(),
+         });
          if let Some(user) = state.switch.take() {
             state.front = user;
          }
+      });
+      if let Some(deliver) = self.with(|state| state.fetch.take()) {
+         deliver();
+      }
+      self.with(|state| {
          state
             .web
             .iter()
@@ -683,7 +717,7 @@ impl Platform for Recorder {
       &self,
       method: &str,
       path: &str,
-      _headers: Vec<(String, String)>,
+      headers: Vec<(String, String)>,
       body: Vec<u8>,
    ) -> Result<Response, DiscordError> {
       record(format!(
@@ -691,6 +725,14 @@ impl Platform for Recorder {
          String::from_utf8_lossy(&body)
       ));
       let request = Api::parse(method, path, &body).ok_or(DiscordError::Unsupported)?;
+      self.with(|state| {
+         state.raw.push(RawRequest {
+            method: method.to_owned(),
+            url: path.to_owned(),
+            headers,
+            body,
+         });
+      });
       if let Some(deliver) = self.with(|state| state.answer.take()) {
          deliver();
       }
@@ -1312,7 +1354,11 @@ impl Platform for Recorder {
          "message1",
          "bit_message1",
          "halloween_message1",
+         "call_calling",
          "call_ringing",
+         "call_ringing_beat",
+         "halloween_call_ringing",
+         "winter_call_calling",
          "winter_call_ringing",
       ]
       .map(str::to_owned)
@@ -1362,6 +1408,11 @@ impl Platform for Recorder {
       Ok(holding)
    }
 
+   fn pick_file(&self, title: &str, _: &[String]) -> Result<Option<PathBuf>, UiRefusal> {
+      self.asked(format!("pick_file {title:?}"), Host::desktop_ui)?;
+      Ok(self.with(|state| state.path.take()))
+   }
+
    fn sound_files(&self, plugin: &str) -> Result<Vec<SoundFile>, UiRefusal> {
       self.asked(format!("sound_files {plugin:?}"), Host::desktop_ui)?;
       Ok(self.with(|state| state.library.clone()))
@@ -1381,6 +1432,27 @@ impl Platform for Recorder {
          state.library.push(file.clone());
          Ok(Some(file))
       })
+   }
+
+   fn keep_sound_file(
+      &self,
+      plugin: &str,
+      name: &str,
+      bytes: &[u8],
+   ) -> Result<SoundFile, UiRefusal> {
+      self.asked(
+         format!("keep_sound_file {plugin:?} {name:?} {}", bytes.len()),
+         Host::desktop_ui,
+      )?;
+      Ok(self.with(|state| {
+         let number = state.next();
+         let file = SoundFile {
+            id:   format!("{number} {name}"),
+            name: name.to_owned(),
+         };
+         state.library.push(file.clone());
+         file
+      }))
    }
 
    fn adopt_sound_file(&self, plugin: &str, name: &str) -> Result<Option<SoundFile>, UiRefusal> {
