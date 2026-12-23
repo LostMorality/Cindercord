@@ -283,7 +283,8 @@ fn in_sight() -> bool {
          }
          let [left, top, right, bottom] = rect;
          let along = |from: i32, to: i32, spot: i32| {
-            from + INSET + (to - from - 2 * INSET) * spot / (SPOTS - 1)
+            let inset = INSET.min((to - from) / 4);
+            from + inset + (to - from - 2 * inset) * spot / (SPOTS - 1)
          };
          let seen = (0..SPOTS * SPOTS).any(|spot| {
             let point = Point {

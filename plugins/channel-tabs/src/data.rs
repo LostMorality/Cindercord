@@ -68,6 +68,8 @@ struct Read {
    acked:    u64,
    last:     u64,
    mentions: u64,
+   /// Marked unread by hand, which the cache may not have yet.
+   by_hand:  bool,
 }
 
 #[derive(Default)]
@@ -335,6 +337,7 @@ impl Data {
       let read = self.reads.entry(id.to_owned()).or_default();
       read.acked = read.acked.max(message);
       read.mentions = 0;
+      read.by_hand = false;
    }
 
    /// Marked unread by hand from after `message` on.
@@ -344,6 +347,7 @@ impl Data {
       read.last = read.last.max(read.acked);
       read.acked = message;
       read.mentions = mentions;
+      read.by_hand = true;
    }
 
    /// Takes over what `fresh` found. The cache is written a little late, so
@@ -358,8 +362,9 @@ impl Data {
       self.guilds.extend(fresh.guilds);
       for (id, mut read) in fresh.reads {
          if let Some(held) = self.reads.get(&id)
-            && held.acked > read.acked
+            && (held.acked > read.acked || (held.by_hand && held.acked < read.acked))
          {
+            read.by_hand = held.by_hand;
             read.acked = held.acked;
             read.mentions = held.mentions;
          }
@@ -480,6 +485,7 @@ pub async fn load(places: Vec<Tab>) -> Data {
          acked:    number(&value, "ack_message_id"),
          last:     number(&value, "last_message_id"),
          mentions: number(&value, "mention_count"),
+         by_hand:  false,
       });
    }
    data

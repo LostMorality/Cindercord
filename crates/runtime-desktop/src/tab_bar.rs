@@ -323,6 +323,9 @@ enum Held {
    Edge,
 }
 
+/// How long the plugin gets to move a bookmark.
+const MOVED: Duration = Duration::from_secs(1);
+
 struct Drag {
    what:    Held,
    grab:    (f32, f32),
@@ -479,7 +482,15 @@ pub fn set(plugin: &str, args: &str) -> Result<String, SurfaceError> {
 /// moves for.
 fn change(shown: &mut Shown, bar: Bar, now: Instant) -> Option<Duration> {
    let mut lasts = None;
-   if let Some(drag) = shown.drag.as_mut() {
+   let order = |bar: &Bar| {
+      let marks = bar.marks.iter().flatten();
+      marks.map(|mark| mark.label.clone()).collect::<Vec<_>>()
+   };
+   // A badge can change before the bookmark moved.
+   if let Some(drag) = shown.drag.as_mut()
+      && (order(&shown.bar) != order(&bar)
+         || drag.swapped.is_none_or(|at| now.duration_since(at) > MOVED))
+   {
       drag.waits = false;
    }
    let had = |tabs: &[Tab], id| tabs.iter().any(|tab| tab.id == id);
