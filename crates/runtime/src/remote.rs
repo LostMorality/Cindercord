@@ -788,7 +788,11 @@ fn dispatch(req: &Request) -> Reply {
       ("GET", "/events") => EVENTS.recent(query, 50),
       ("GET", "/http") => crate::traffic::list(),
       _ if method == "GET" && path.starts_with("/http/") => {
-         crate::traffic::entry(&path["/http/".len()..])
+         let unredact = matches!(
+            query_param(query, "unredact").as_deref(),
+            Some("1" | "true")
+         );
+         crate::traffic::entry(&path["/http/".len()..], unredact)
       },
       ("POST", "/clear") => {
          clear_events();
@@ -819,7 +823,7 @@ fn dispatch(req: &Request) -> Reply {
              /plugins/<name>, POST /plugins/<name>/{{reload,enable,disable,setting,press}}, GET \
              /catalog, POST /catalog/{{refresh,install}}, GET /update, POST \
              /update/{{check,apply}}, POST /eval, POST /open, POST /complete, GET \
-             /logs[?match=&level=&limit=], GET /events[?match=&limit=], GET /http[/<id>], POST \
+             /logs[?match=&level=&limit=], GET /events[?match=&limit=], GET /http[/<id>[?unredact=1]], POST \
              /clear{routes}"
          );
          err("404 Not Found", &help)

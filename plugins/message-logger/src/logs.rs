@@ -1,11 +1,17 @@
 //! The logs dialog, as the original's "Open Logs" modal: Deleted, Edited and Ghost Pinged tabs, a
 //! filter, a menu on each log, sorting and clearing, plus an export of all of it to a JSON file.
 
-use std::cell::RefCell;
+use std::{
+   cell::RefCell,
+   collections::HashMap,
+};
 
 use crate::sunbird::plugin::{
    files::save,
-   host::local_offset,
+   host::{
+      defer,
+      local_offset,
+   },
    json::Value,
    log::{
       Level,
@@ -47,8 +53,10 @@ use crate::{
    Options,
    STATE,
    clear_history,
+   clear_saved,
    ensure_account,
    has_history,
+   history,
    last_at,
 };
 
@@ -105,6 +113,8 @@ struct Page {
    shown:       usize,
    /// The logs drawn, in order, so a row's menu button finds its log.
    visible:     Vec<(u64, Entry)>,
+   /// What the database holds, or `None` until it is read.
+   saved:       Option<HashMap<u64, Entry>>,
 }
 
 thread_local! {
@@ -296,17 +306,40 @@ fn placeholder(entry: &Entry) -> bool {
       && entry.changes.is_empty()
 }
 
-fn collect(tab: Option<Tab>, query: &str, newest: bool) -> Vec<Row> {
-   let (seen, account) = STATE.with_borrow(|state| {
-      let seen: Vec<(u64, Entry)> = state
+/// Every logged message, from memory first and then from `saved`. A message in memory that was
+/// compared with the database already is the newer of the two, even with no history left.
+fn logged(saved: Option<&HashMap<u64, Entry>>) -> (Vec<(u64, Entry)>, Option<u64>) {
+   STATE.with_borrow(|state| {
+      let listed = |entry: &Entry| has_history(entry) && !placeholder(entry);
+      let mut all: Vec<(u64, Entry)> = state
          .seen
          .iter()
-         .filter(|(_, entry)| entry.deleted_at.is_some() || !entry.changes.is_empty())
-         .filter(|(_, entry)| !placeholder(entry))
+         .filter(|(_, entry)| listed(entry))
          .map(|(id, entry)| (*id, entry.clone()))
          .collect();
-      (seen, state.account)
-   });
+      all.extend(
+         saved
+            .into_iter()
+            .flatten()
+            .filter(|(id, entry)| {
+               listed(entry)
+                  && state
+                     .seen
+                     .get(*id)
+                     .is_none_or(|known| !has_history(known) && !state.checked.contains(*id))
+            })
+            .map(|(id, entry)| (*id, entry.clone())),
+      );
+      (all, state.account)
+   })
+}
+
+fn collect(
+   (seen, account): (Vec<(u64, Entry)>, Option<u64>),
+   tab: Option<Tab>,
+   query: &str,
+   newest: bool,
+) -> Vec<Row> {
    let mut rows: Vec<Row> = seen
       .into_iter()
       .filter(|(_, entry)| tab.is_none_or(|tab| in_tab(tab, entry, account)))
@@ -373,23 +406,22 @@ fn draw_row(row: &Row, tab: Tab, index: usize) -> Result<Node, String> {
    Ok(item)
 }
 
-fn any_logs() -> bool {
-   STATE.with_borrow(|state| state.seen.values().any(|entry| has_history(entry) && !placeholder(entry)))
-}
-
 fn draw_body(page: &mut Page) -> Result<Node, String> {
    let scroll = node(Hook::LogsStatic, &Component::Scroll(Scroll {
       max_height: Some(LIST_HEIGHT),
       columns:    1,
    }))?;
    let list = node(Hook::LogsStatic, &Component::Column(stack(Space::Md, Align::Stretch)))?;
-   let rows = collect(Some(page.tab), &page.query, page.newest);
+   let found = logged(page.saved.as_ref());
+   let none = found.0.is_empty();
+   let rows = collect(found, Some(page.tab), &page.query, page.newest);
+   let read = page.saved.is_some();
    page.visible.clear();
    // As the original: "Empty eh" when nothing is logged at all, over the tab's own empty note.
-   if !any_logs() {
+   if none && read {
       list.insert(&text("Empty eh", TextStyle::Heading, None)?, None);
    }
-   if rows.is_empty() {
+   if rows.is_empty() && read {
       let (next, last) = page.tab.others();
       list.insert(&text(&format!("No results in {}.", page.tab.label()), TextStyle::Heading, None)?, None);
       list.insert(
@@ -428,6 +460,41 @@ fn redraw(page: &mut Page) {
 fn redraw_open() {
    PAGE.with_borrow_mut(|page| {
       if let Some(page) = page {
+         redraw(page);
+      }
+   });
+}
+
+/// Reads the saved logs into the open dialog.
+pub async fn load() {
+   let saved = history::logged().await.into_iter().collect();
+   PAGE.with_borrow_mut(|page| {
+      if let Some(page) = page {
+         page.saved = Some(saved);
+         redraw(page);
+      }
+   });
+}
+
+/// Lists only what is in memory, after the saved logs are cleared or turned off.
+pub fn forget_saved() {
+   PAGE.with_borrow_mut(|page| {
+      if let Some(page) = page {
+         page.saved = Some(HashMap::new());
+      }
+   });
+}
+
+/// Clears `ids` and takes them out of the open dialog.
+fn clear(ids: &[u64]) {
+   clear_history(ids);
+   PAGE.with_borrow_mut(|page| {
+      if let Some(page) = page {
+         if let Some(saved) = &mut page.saved {
+            for id in ids {
+               saved.remove(id);
+            }
+         }
          redraw(page);
       }
    });
@@ -498,9 +565,11 @@ fn try_open(query: String) -> Result<(), String> {
       newest,
       shown: logs_at_once(),
       visible: Vec::new(),
+      saved: None,
    };
    redraw(&mut page);
    PAGE.set(Some(page));
+   defer(Hook::LogsLoad.into(), 0);
    Ok(())
 }
 
@@ -595,8 +664,7 @@ async fn row_menu(index: u32) {
       4 => copy_id(entry.channel),
       5 => copy_id(entry.guild),
       _ => {
-         clear_history(&[id]);
-         redraw_open();
+         clear(&[id]);
       },
    }
 }
@@ -669,16 +737,13 @@ pub async fn event(tag: Hook, event: crate::ui_handler::Event) -> bool {
             return true;
          }
          if confirm(format!("Are you sure you want to clear {} logs", ids.len())).await {
-            clear_history(&ids);
-            redraw_open();
+            clear(&ids);
          }
       },
       (Hook::LogsClear, Event::Press) => {
          if confirm("Are you sure you want to clear all the logs".to_owned()).await {
-            let ids: Vec<u64> = STATE.with_borrow(|state| {
-               state.seen.iter().filter(|(_, entry)| has_history(entry)).map(|(id, _)| *id).collect()
-            });
-            clear_history(&ids);
+            clear_saved();
+            forget_saved();
             redraw_open();
          }
       },
@@ -777,7 +842,8 @@ fn record(row: &Row) -> String {
 /// Saves every logged message to a JSON file through the host's save dialog.
 pub async fn export() {
    ensure_account();
-   let rows = collect(None, "", false);
+   let saved = history::logged().await.into_iter().collect();
+   let rows = collect(logged(Some(&saved)), None, "", false);
    if rows.is_empty() {
       toast("No logs to export");
       return;

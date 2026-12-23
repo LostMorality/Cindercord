@@ -187,7 +187,7 @@ pub fn filter(id: u64, payload: &str) -> Option<String> {
    let (session, tag, area, kind) = registered(id)?;
    let payload = payload.to_owned();
    let answer = session
-      .blocking(async |accessor, exports| {
+      .blocking("surface filter", async |accessor, exports| {
          let Some(handler) = exports.surfaces.as_ref() else {
             return Ok(None);
          };
