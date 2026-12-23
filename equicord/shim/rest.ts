@@ -85,7 +85,7 @@ function sendOptions(extra: object | undefined): Record<string, unknown> {
     else if (k === "stickerIds") {
       if (Array.isArray(v) && v.length) out.sticker_ids = v;
     } else if (k === "attachmentsToUpload") {
-      if (Array.isArray(v) && v.length) phoenix.log.warn("[MessageActions] attachments can't be sent this way on Phoenix; sending the text only");
+      if (Array.isArray(v) && v.length) throw new Error("attachments can't be sent this way on Phoenix, so nothing was sent");
     } else if (k === "poll") out.poll = v;
     else out[k] = v;
   }

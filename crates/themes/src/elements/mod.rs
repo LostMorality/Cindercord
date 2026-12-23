@@ -335,9 +335,7 @@ fn shading(vars: &mut Vars<'_>) -> Option<String> {
 /// The rule for the icons Discord paints in its blurple itself, for which the
 /// web client has the theme's brand color.
 fn brand(vars: &mut Vars<'_>) -> Option<String> {
-   let color = vars
-      .expand("var(--background-brand, var(--brand-500))")
-      .ok()?;
+   let color = vars.expand("var(--background-brand)").ok()?;
    let Color { r, g, b, .. } =
       parse_css_color(&color).filter(|&color| color != Color::rgb(0x58, 0x65, 0xF2))?;
    Some(format!(

@@ -331,6 +331,8 @@ struct Drag {
    over:    Option<Target>,
    /// The width setting a drag of a tab's edge began with.
    width:   u16,
+   /// Whether the plugin still has to move a bookmark, whose IDs are places.
+   waits:   bool,
 }
 
 struct Shown {
@@ -477,6 +479,9 @@ pub fn set(plugin: &str, args: &str) -> Result<String, SurfaceError> {
 /// moves for.
 fn change(shown: &mut Shown, bar: Bar, now: Instant) -> Option<Duration> {
    let mut lasts = None;
+   if let Some(drag) = shown.drag.as_mut() {
+      drag.waits = false;
+   }
    let had = |tabs: &[Tab], id| tabs.iter().any(|tab| tab.id == id);
    shown.born.retain(|(_, at)| now.duration_since(*at) < ENTER);
    shown
@@ -1136,8 +1141,19 @@ fn icon(icon: &Icon, size: u64, radius: u64, letters: f32) -> Option<RawDiv> {
 }
 
 /// The asset path of a plugin's SVG or of Discord's own icon of that name.
-/// Assets stay for good, so only so many.
+/// Assets stay for good, so only so many; what no longer fits shows a puzzle
+/// piece.
 pub fn registered(svg: &str) -> Option<&'static str> {
+   own_icon(svg).or_else(|| {
+      static TOLD: AtomicBool = AtomicBool::new(false);
+      if !TOLD.swap(true, Ordering::Relaxed) {
+         log::warn!("an icon of the tab bar can't be drawn");
+      }
+      crate::icons::path(&IconSpec::Mana("PuzzlePiecePlus".to_owned()))
+   })
+}
+
+fn own_icon(svg: &str) -> Option<&'static str> {
    static ICONS: Mutex<Option<HashMap<String, &'static str>>> = Mutex::new(None);
    if !svg.trim_start().starts_with('<') {
       return crate::icons::path(&IconSpec::Mana(svg.to_owned()));
@@ -1537,6 +1553,7 @@ fn pressed(target: Target, button: Button, at: (f32, f32)) {
             swapped: None,
             over: None,
             width: shown.bar.width,
+            waits: false,
          }
       });
       if target == Target::Search {
@@ -1695,6 +1712,9 @@ fn drag(
       drag.over = Some(target);
       changed = true;
    }
+   if drag.waits {
+      return (changed, None);
+   }
    if drag
       .swapped
       .is_some_and(|last| now.duration_since(last) < SWAP)
@@ -1720,6 +1740,10 @@ fn drag(
             .as_ref()
             .and_then(|marks| marks.get(to))
             .map(|mark| mark.id);
+         if let Some(into) = into {
+            drag.what = Held::Mark(into);
+            drag.waits = true;
+         }
          serde_json::json!({ "what": "move-mark", "id": id, "to": into })
       },
       Held::Edge => return (changed, None),
@@ -1812,6 +1836,10 @@ fn dropped(shown: &mut Shown) -> Option<serde_json::Value> {
 /// Lets go of everything once the pointer leaves the window, which sends no
 /// move.
 fn watch() {
+   // Nothing tells there where the pointer is.
+   if cfg!(target_os = "macos") {
+      return;
+   }
    if WATCHING.swap(true, Ordering::AcqRel) {
       return;
    }

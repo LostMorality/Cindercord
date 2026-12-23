@@ -337,6 +337,15 @@ impl Data {
       read.mentions = 0;
    }
 
+   /// Marked unread by hand from after `message` on.
+   pub fn unread_from(&mut self, id: &str, message: u64, mentions: u64) {
+      self.counts.remove(id);
+      let read = self.reads.entry(id.to_owned()).or_default();
+      read.last = read.last.max(read.acked);
+      read.acked = message;
+      read.mentions = mentions;
+   }
+
    /// Takes over what `fresh` found. The cache is written a little late, so
    /// what was read or said since stays.
    pub fn update(&mut self, fresh: Self) {

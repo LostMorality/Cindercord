@@ -611,6 +611,9 @@ fn read_presence(raw: &Json, user_id: Option<u64>) -> Option<u64> {
       .and_then(presence_id)
       .or_else(|| raw.get("user_id").as_ref().and_then(presence_id))
       .or(user_id)?;
+   if raw.get("status").is_none() && raw.get("client_status").is_none() {
+      return None;
+   }
    let status = raw
       .get("status")
       .and_then(|status| status.text())

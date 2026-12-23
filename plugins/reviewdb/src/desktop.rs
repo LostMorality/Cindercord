@@ -66,11 +66,9 @@ pub(super) fn dismiss(tag: u32) {
 pub(super) fn reset(user: u64) {
    PROFILES.with_borrow_mut(|profiles| {
       let known = profiles.entry(user).or_default();
-      if known.offset != 0 {
-         known.loaded = false;
-         known.offset = 0;
-         known.page = None;
-      }
+      known.loaded = false;
+      known.offset = 0;
+      known.page = None;
    });
 }
 

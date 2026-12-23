@@ -600,8 +600,14 @@ function renderButtonEl(render: Fn, props: Props, names: string[]): El | undefin
 
 // Equicord's header bar is the title bar, apart from the channel toolbar.
 function headerIcon(el: El): string {
-  const svg = firstSvg(el.props.icon ? resolve(el.props.icon) : undefined) ?? iconSvg(el.props.icon);
-  return svg?.svg || "res://ic_mana_puzzle_piece_plus";
+  const fallback = "res://ic_mana_puzzle_piece_plus";
+  try {
+    const svg = firstSvg(el.props.icon ? resolve(el.props.icon) : undefined) ?? iconSvg(el.props.icon);
+    return svg?.svg || fallback;
+  } catch (e) {
+    warnOnce("a header button's icon failed to render", e);
+    return fallback;
+  }
 }
 
 function addToolbarButton(place: "titleBar" | "channel", key: string, id: string, render: Fn, priority: number) {

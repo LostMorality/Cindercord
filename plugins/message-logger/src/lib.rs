@@ -780,6 +780,8 @@ fn placeholder(message: &Message) -> bool {
    message
       .flags()
       .contains(MessageFlags::SUPPRESS_NOTIFICATIONS)
+      && message.attachments().is_empty()
+      && message.sticker_items().is_empty()
       && message.content().is_some_and(|content| {
          content
             .chars()
@@ -803,14 +805,17 @@ fn stale_nonce(nonce: u64) -> bool {
 
 /// The message a send is trying to hide, when this logger still has it. An
 /// ordinary send makes a fresh nonce, so one that is an existing message's id
-/// in the same channel is the SilentDelete signal.
-fn silent_original(channel: u64, nonce: u64) -> Option<u64> {
+/// by the same author in the same channel is the SilentDelete signal.
+fn silent_original(channel: u64, nonce: u64, author: Option<u64>) -> Option<u64> {
    STATE.with_borrow(|state| {
       state
          .seen
          .get(&nonce)
          .filter(|entry| {
-            entry.channel == Some(channel) && entry.message.is_some() && entry.deleted_at.is_none()
+            entry.channel == Some(channel)
+               && entry.message.is_some()
+               && entry.deleted_at.is_none()
+               && (entry.author.is_none() || author.is_none() || entry.author == author)
          })
          .map(|_| nonce)
    })
@@ -2064,7 +2069,8 @@ impl Plugin for MessageLogger {
                && let (Some(channel), Some(nonce)) = (message.channel(), message_nonce(&message))
                && nonce != id
             {
-               let known = silent_original(channel, nonce).is_some();
+               let author = message.author().and_then(|author| author.id());
+               let known = silent_original(channel, nonce, author).is_some();
                if known || (placeholder(&message) && stale_nonce(nonce)) {
                   if known {
                      mark_silent(nonce, Some(channel));

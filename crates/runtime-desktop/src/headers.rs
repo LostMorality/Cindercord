@@ -677,6 +677,7 @@ fn append_icons(
          }
          if let Some(style) = Style::of_node(getter, holder) {
             style.mark_icon(fill);
+            style.side_by_side();
          }
          Some(holder)
       })

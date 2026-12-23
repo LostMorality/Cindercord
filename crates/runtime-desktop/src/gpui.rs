@@ -1455,6 +1455,11 @@ impl Style {
       self.float(self.at.flex_shrink, 0.0);
    }
 
+   /// Lays the node's children out side by side.
+   pub fn side_by_side(&self) {
+      self.set(self.at.display, DISPLAY_FLEX);
+   }
+
    /// A name loses a pixel as soon as it shrinks at all. Give its suffix
    /// almost all the negative space, leaving the name and icons intact.
    pub fn clip_name_suffix(&self) {

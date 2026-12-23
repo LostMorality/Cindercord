@@ -721,7 +721,7 @@ struct Flushed {
    /// Whether the hooks went in for the debug shell.
    recording:  bool,
    /// Extra paints needed outside a theme.
-   paints:     [bool; 5],
+   paints:     [bool; 6],
    /// Whether they went in for the body's padding.
    padding:    bool,
 }
@@ -783,6 +783,7 @@ impl Flushed {
          gradient::wanted(),
          header_clicks(),
          recorded,
+         crate::tab_bar::measures(),
       ];
       let paints_changed = std::mem::replace(&mut self.paints, paints) != paints;
       let padding = padding();

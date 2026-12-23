@@ -259,8 +259,9 @@ fn in_sight() -> bool {
    }
    /// `GA_ROOT`.
    const ROOT: u32 = 2;
-   /// Spots looked at along each side.
-   const SPOTS: i32 = 6;
+   /// Spots looked at along each side, the outer ones just inside the edges.
+   const SPOTS: i32 = 8;
+   const INSET: i32 = 12;
    let class: Vec<u16> = "Zed::Window".encode_utf16().chain([0]).collect();
    let mut hwnd = 0;
    loop {
@@ -281,8 +282,9 @@ fn in_sight() -> bool {
             continue;
          }
          let [left, top, right, bottom] = rect;
-         let along =
-            |from: i32, to: i32, spot: i32| from + (to - from) * (2 * spot + 1) / (2 * SPOTS);
+         let along = |from: i32, to: i32, spot: i32| {
+            from + INSET + (to - from - 2 * INSET) * spot / (SPOTS - 1)
+         };
          let seen = (0..SPOTS * SPOTS).any(|spot| {
             let point = Point {
                x: along(left, right, spot % SPOTS),

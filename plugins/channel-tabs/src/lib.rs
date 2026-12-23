@@ -1177,9 +1177,21 @@ fn gateway(payload: &Payload) {
       ("MESSAGE_ACK", Some(channel)) => {
          let id = channel.to_string();
          let json = payload.json();
-         let last = json.get("message_id").and_then(|value| value.unsigned());
+         let last = json
+            .get("message_id")
+            .and_then(|value| value.unsigned())
+            .unwrap_or(0);
+         let by_hand = json.get("manual").and_then(|value| value.boolean()) == Some(true);
+         let mentions = json
+            .get("mention_count")
+            .and_then(|value| value.unsigned())
+            .unwrap_or(0);
          let shown = with(|state| {
-            state.data.read(&id, last.unwrap_or(0));
+            if by_hand {
+               state.data.unread_from(&id, last, mentions);
+            } else {
+               state.data.read(&id, last);
+            }
             state.shows(&id)
          });
          if shown {
@@ -1248,7 +1260,7 @@ fn gateway(payload: &Payload) {
          all_online(&payload.json());
          refresh();
       },
-      ("CHANNEL_CREATE", _) => defer(PEOPLE, 0),
+      ("CHANNEL_CREATE", _) => defer(PEOPLE, 300),
       _ => {},
    }
 }
@@ -1310,7 +1322,7 @@ impl Plugin for ChannelTabs {
       Ok(())
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn deferred(tag: u32, id: u64) {
       match tag {
          REFRESH => {
             sleep(300).await;
@@ -1342,6 +1354,8 @@ impl Plugin for ChannelTabs {
             draw();
          },
          PEOPLE => {
+            // The cache is written a little late.
+            sleep(u32::try_from(id).unwrap_or(300)).await;
             let dms = data::dms().await;
             with(|state| state.dms = dms);
          },

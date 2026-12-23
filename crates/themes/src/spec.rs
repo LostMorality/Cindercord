@@ -502,9 +502,9 @@ impl ThemeSpec {
       let scoped = match mode {
          ThemeMode::Dark => {
             match self.dark_look() {
-               DarkLook::Ash => &self.dark,
-               DarkLook::Dark => &self.darker,
-               DarkLook::Onyx => &self.midnight,
+               DarkLook::Dark if !self.darker.is_empty() => &self.darker,
+               DarkLook::Onyx if !self.midnight.is_empty() => &self.midnight,
+               _ => &self.dark,
             }
          },
          ThemeMode::Light => &self.light,

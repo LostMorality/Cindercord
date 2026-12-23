@@ -138,6 +138,7 @@ fn parse(text: &str) -> Option<(Node, Kind)> {
    let mut parser = Parser {
       rest:  text.trim(),
       depth: 0,
+      steps: 0,
    };
    let read = parser.factor()?;
    parser.rest.trim().is_empty().then_some(read)
@@ -146,11 +147,19 @@ fn parse(text: &str) -> Option<(Node, Kind)> {
 struct Parser<'a> {
    rest:  &'a str,
    depth: usize,
+   steps: usize,
 }
 
 impl Parser<'_> {
    /// How deep parentheses may nest.
    const DEEPEST: usize = 32;
+   /// How many operators one value may hold, as each nests the ones before.
+   const MOST: usize = 256;
+
+   fn step(&mut self) -> Option<()> {
+      self.steps += 1;
+      (self.steps <= Self::MOST).then_some(())
+   }
 
    fn take(&mut self, wanted: char) -> bool {
       let Some(rest) = self.rest.trim_start().strip_prefix(wanted) else {
@@ -170,6 +179,7 @@ impl Parser<'_> {
          } else {
             return Some(left);
          };
+         self.step()?;
          let right = self.product()?;
          if left.1 != right.1 {
             return None;
@@ -188,6 +198,7 @@ impl Parser<'_> {
          } else {
             return Some(left);
          };
+         self.step()?;
          let right = self.factor()?;
          let ((_, kind, Kind::Number) | (Op::Mul, Kind::Number, kind)) = (op, left.1, right.1)
          else {
@@ -270,6 +281,13 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn a_sum_only_grows_so_long() {
+      let sum = |terms: usize| format!("calc({})", vec!["1"; terms].join(" + "));
+      assert_eq!(number(&sum(200)), Some(200.0));
+      assert_eq!(number(&sum(100_000)), None);
+   }
 
    const WINDOW: Window = Window {
       width:  1920.0,

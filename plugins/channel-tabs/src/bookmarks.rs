@@ -186,7 +186,7 @@ impl Bookmarks {
       if from.1.is_some() && folder == Some(from.0) {
          return;
       }
-      if folder.is_some_and(|at| self.folder(at).is_none()) {
+      if self.entry(from).is_none() || folder.is_some_and(|at| self.folder(at).is_none()) {
          return;
       }
       let Some(entry) = self.remove(from) else {
