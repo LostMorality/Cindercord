@@ -677,6 +677,10 @@ fn across(top: f32, height: f32) -> Option<RawDiv> {
 }
 
 /// A row that scrolls sideways where it runs out of room.
+#[cfg_attr(
+   not(all(windows, x86_desktop)),
+   expect(clippy::unnecessary_wraps, reason = "scrolling can fail on Windows")
+)]
 fn scroller(row: RawDiv, id: &str) -> Option<RawDiv> {
    #[cfg(all(windows, x86_desktop))]
    {

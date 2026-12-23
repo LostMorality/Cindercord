@@ -133,7 +133,6 @@ pub fn take(key: &str, mods: Modifiers, held: bool) -> bool {
          }
       }
    }
-   #[cfg(windows)]
    if !held && !mods.ctrl && !mods.shift && !mods.alt {
       crate::tab_bar::digit(key);
    }
