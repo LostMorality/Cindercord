@@ -126,6 +126,7 @@ fn button(label: &str, primary: bool, on_press: impl Fn() + Send + Sync + 'stati
       size: None,
       danger: false,
       primary,
+      look: None,
       on_press: Arc::new(on_press),
    }
 }
@@ -243,6 +244,7 @@ fn spec(page: u64, tree: u64, items: &[MediaItem], index: usize) -> PageModalSpe
       title:    title(item.kind, index, items.len()),
       sections: vec![
          ModalSection::Tree {
+            label: None,
             page: tree,
             root,
             on_event: Arc::new(|_| {}),

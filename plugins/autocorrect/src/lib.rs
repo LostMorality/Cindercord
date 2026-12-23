@@ -346,7 +346,7 @@ fn define_settings(fixed: u64) {
    settings::define(&[
       Spec {
          key:         MODE.to_owned(),
-         title:       "Autocorrect".to_owned(),
+         title:       "Mode".to_owned(),
          description: Some(status),
          kind:        Kind::Select(Select {
             options: vec![
@@ -359,8 +359,8 @@ fn define_settings(fixed: u64) {
       },
       Spec {
          key:         SENSITIVITY.to_owned(),
-         title:       "How sure".to_owned(),
-         description: Some("How sure it must be before it fixes a word".to_owned()),
+         title:       "Sensitivity".to_owned(),
+         description: Some("How sure it has to be before fixing a word for you.".to_owned()),
          kind:        Kind::Select(Select {
             options: vec![
                choice("modest", "Very sure (fewer fixes)"),
@@ -371,22 +371,22 @@ fn define_settings(fixed: u64) {
       },
       switch_spec(
          NEXT_WORD,
-         "Guess the next word",
-         "After a space, shows words you often write next",
+         "Next Word",
+         "Suggest the next word after you type a space.",
          true,
       ),
       switch_spec(
          CAPITALIZE,
-         "Capitalize sentences",
-         "A fixed word that starts a sentence gets a capital letter",
+         "Capitalize Sentences",
+         "Capitalize the first word of a sentence when fixing it.",
          false,
       ),
-      switch_spec(TAB_ACCEPTS, "Tab accepts", "Tab takes the highlighted suggestion", false),
-      switch_spec(EDIT_MESSAGES, "When editing", "Also works while editing a sent message", true),
+      switch_spec(TAB_ACCEPTS, "Tab Accepts", "Tab picks the highlighted suggestion. The shortcut shown on the strip always works too.", false),
+      switch_spec(EDIT_MESSAGES, "Edit Messages", "Also work when editing a message.", true),
       Spec {
          key:         POSITION.to_owned(),
          title:       "Position".to_owned(),
-         description: Some("Where the suggestions sit above the chat box".to_owned()),
+         description: Some("Where the suggestions sit above the chat box.".to_owned()),
          kind:        Kind::Select(Select {
             options: vec![
                choice("word", "Above the word you're typing"),
@@ -397,11 +397,11 @@ fn define_settings(fixed: u64) {
             default: "word".to_owned(),
          }),
       },
-      switch_spec(KEY_HINTS, "Show key hints", "Shows which key takes the highlighted suggestion", true),
+      switch_spec(KEY_HINTS, "Key Hints", "Show which key picks the highlighted suggestion.", true),
       switch_spec(
          LEARN,
-         "Learn my words",
-         "Learns the words you use, so fixes and guesses fit how you write",
+         "Learn From Messages",
+         "Learn which words you use from messages you send. This stays on your PC.",
          true,
       ),
       Spec {
@@ -1278,7 +1278,7 @@ struct Autocorrect;
    platform: "desktop",
    grants: [surfaces, messages],
    description: "Fixes typos as you type, suggests words and the next word, and learns how you write (Desktop)",
-   version: "2.1.0",
+   version: "2.1.1",
    author: "Cindercord",
 )]
 impl Plugin for Autocorrect {

@@ -53,6 +53,7 @@ use phoenix_runtime::{
    ShareSources,
    ShortcutSpec,
    ShortcutWait,
+   SoundFile,
    SoundSource,
    ThemeInfo,
    Tweak,
@@ -130,7 +131,8 @@ struct State {
    banners:  Vec<(String, String)>,
    /// The themes and fonts the plugins have on.
    looks:    Vec<(u64, Look)>,
-   sounds:   Vec<(u64, String, SoundSource)>,
+   sounds:   Vec<ReplacedSound>,
+   library:  Vec<SoundFile>,
    imported: Vec<String>,
    file:     Option<Result<bool, UiRefusal>>,
    /// The tweaks the plugins hold.
@@ -173,6 +175,14 @@ impl State {
       self.holds += 1;
       self.holds
    }
+}
+
+/// A sound a plugin replaced, and the hold that gives it back.
+struct ReplacedSound {
+   held:   u64,
+   name:   String,
+   source: SoundSource,
+   volume: u8,
 }
 
 /// A scripted answer to a request to Discord.
@@ -307,6 +317,7 @@ impl Recorder {
             banners:  Vec::new(),
             looks:    Vec::new(),
             sounds:   Vec::new(),
+            library:  Vec::new(),
             imported: Vec::new(),
             file:     None,
             tweaks:   Vec::new(),
@@ -469,7 +480,23 @@ impl Recorder {
 
    pub fn sound(&self, name: &str) -> Option<SoundSource> {
       self.with(|state| {
-         state.sounds.iter().rev().find(|(_, sound, _)| sound == name).map(|(_, _, source)| *source)
+         state
+            .sounds
+            .iter()
+            .rev()
+            .find(|sound| sound.name == name)
+            .map(|sound| sound.source.clone())
+      })
+   }
+
+   pub fn sound_volume(&self, name: &str) -> Option<u8> {
+      self.with(|state| {
+         state
+            .sounds
+            .iter()
+            .rev()
+            .find(|sound| sound.name == name)
+            .map(|sound| sound.volume)
       })
    }
 
@@ -970,7 +997,7 @@ impl Platform for Recorder {
             Holding::StreamCodecs(id) => phoenix_runtime::codecs::release(id),
             Holding::Tweak(held) => {
                state.tweaks.retain(|(id, _)| *id != held);
-               state.sounds.retain(|(id, _, _)| *id != held);
+               state.sounds.retain(|sound| sound.held != held);
             },
             Holding::Hidden(held) => state.hidden.retain(|(id, _)| *id != held),
          }
@@ -1281,7 +1308,15 @@ impl Platform for Recorder {
 
    fn sounds(&self) -> Result<Vec<String>, UiRefusal> {
       self.asked("sounds".to_owned(), Host::desktop_ui)?;
-      Ok(vec!["message1".to_owned(), "call_ringing".to_owned()])
+      Ok([
+         "message1",
+         "bit_message1",
+         "halloween_message1",
+         "call_ringing",
+         "winter_call_ringing",
+      ]
+      .map(str::to_owned)
+      .to_vec())
    }
 
    fn import_sound(&self, plugin: &str, name: &str) -> Result<bool, UiRefusal> {
@@ -1300,18 +1335,90 @@ impl Platform for Recorder {
       plugin: &str,
       name: &str,
       source: SoundSource,
+      volume: u8,
    ) -> Result<Holding, UiRefusal> {
-      self.asked(format!("replace_sound {plugin:?} {name:?} {source:?}"), Host::desktop_ui)?;
+      self.asked(
+         format!("replace_sound {plugin:?} {name:?} {source:?} {volume}"),
+         Host::desktop_ui,
+      )?;
       let holding = self.with(|state| {
          if source == SoundSource::Imported && !state.imported.iter().any(|sound| sound == name) {
             return Err(UiRefusal::Failed);
          }
+         let gone = |id: &String| !state.library.iter().any(|file| file.id == *id);
+         if matches!(&source, SoundSource::File(id) if gone(id)) {
+            return Err(UiRefusal::Failed);
+         }
          let held = state.next();
-         state.sounds.push((held, name.to_owned(), source));
+         state.sounds.push(ReplacedSound {
+            held,
+            name: name.to_owned(),
+            source,
+            volume,
+         });
          Ok(Holding::Tweak(held))
       })?;
       self.keep(format!("{holding:?}"));
       Ok(holding)
+   }
+
+   fn sound_files(&self, plugin: &str) -> Result<Vec<SoundFile>, UiRefusal> {
+      self.asked(format!("sound_files {plugin:?}"), Host::desktop_ui)?;
+      Ok(self.with(|state| state.library.clone()))
+   }
+
+   fn add_sound_file(&self, plugin: &str) -> Result<Option<SoundFile>, UiRefusal> {
+      self.asked(format!("add_sound_file {plugin:?}"), Host::desktop_ui)?;
+      self.with(|state| {
+         if !state.file.take().unwrap_or(Ok(false))? {
+            return Ok(None);
+         }
+         let number = state.next();
+         let file = SoundFile {
+            id:   format!("{number} ding.mp3"),
+            name: "ding.mp3".to_owned(),
+         };
+         state.library.push(file.clone());
+         Ok(Some(file))
+      })
+   }
+
+   fn adopt_sound_file(&self, plugin: &str, name: &str) -> Result<Option<SoundFile>, UiRefusal> {
+      self.asked(
+         format!("adopt_sound_file {plugin:?} {name:?}"),
+         Host::desktop_ui,
+      )?;
+      Ok(self.with(|state| {
+         state.imported.iter().any(|sound| sound == name).then(|| {
+            let number = state.next();
+            let file = SoundFile {
+               id:   format!("{number} {name}"),
+               name: name.to_owned(),
+            };
+            state.library.push(file.clone());
+            file
+         })
+      }))
+   }
+
+   fn delete_sound_file(&self, plugin: &str, id: &str) -> Result<(), UiRefusal> {
+      self.asked(
+         format!("delete_sound_file {plugin:?} {id:?}"),
+         Host::desktop_ui,
+      )?;
+      self.with(|state| state.library.retain(|file| file.id != id));
+      Ok(())
+   }
+
+   fn preview_sound(&self, plugin: &str, source: SoundSource, volume: u8) -> Result<(), UiRefusal> {
+      self.asked(
+         format!("preview_sound {plugin:?} {source:?} {volume}"),
+         Host::desktop_ui,
+      )
+   }
+
+   fn stop_sound_preview(&self) {
+      record("stop_sound_preview".to_owned());
    }
 
    fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {

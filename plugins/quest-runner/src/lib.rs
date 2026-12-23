@@ -166,8 +166,7 @@ impl Options {
          field(
             "direct",
             "Direct",
-            "Also finish play, activity, Xbox and PlayStation quests by telling Discord directly. \
-             Riskier: Discord can catch it.",
+            "Also finish play, activity, Xbox and PlayStation quests by telling Discord directly. Riskier: this is the Questify way, which Discord can catch.",
             false,
          ),
       ]
@@ -1215,7 +1214,7 @@ struct QuestRunner;
    tags: Hook,
    grants: [discord_write, gateway],
    description: "Finishes quests you accept: videos in real time, and play quests by direct heartbeats if you turn that on",
-   version: "1.2.0",
+   version: "1.2.1",
    author: "Cindercord",
    warning: "Automating quests is against Discord's rules and can get quest access suspended",
    enabled: false,

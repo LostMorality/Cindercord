@@ -2338,6 +2338,17 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "sound by name",
+      families: DESKTOP,
+      run:      |ix| {
+         if sounds::bundled(ix)?.is_none() {
+            return Ok("names listed alone, no table to hook".to_owned());
+         }
+         hookable(ix, sounds::named(ix)?)
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "call idle",
       families: DESKTOP,
       run:      |ix| {

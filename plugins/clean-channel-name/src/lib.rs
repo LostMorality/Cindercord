@@ -77,8 +77,8 @@ use sunbird_sdk::{
 struct Options {
    #[setting(
       key = "ignoredChannels",
-      title = "Ignored channels",
-      description = "Comma separated list of channel IDs to leave untouched",
+      title = "Ignored Channels",
+      description = "Comma separated list of channel IDs to leave untouched.",
       default = ""
    )]
    ignored_channels: String,
@@ -657,7 +657,7 @@ struct CleanChannelName;
    settings: Options,
    grants: [rewrite, discord_write, surfaces],
    description: "Removes emoji and decoration from channel names",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Cindercord",
 )]
 impl Plugin for CleanChannelName {

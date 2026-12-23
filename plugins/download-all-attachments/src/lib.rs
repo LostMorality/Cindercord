@@ -38,9 +38,9 @@ const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
 struct Options {
    #[setting(
       key = "every_type",
-      title = "Every file type",
-      description = "Also save files that aren't pictures, video or audio. Only turn this on if \
-                     you trust what people send you",
+      title = "Download All File Types",
+      description = "Also download non-media attachments. Only enable this if you trust what \
+                     people send you.",
       default = false
    )]
    every_type: bool,
@@ -152,7 +152,7 @@ struct DownloadAllAttachments;
    settings: Options,
    grants: [http, files],
    description: "Adds Download all to the message menu and hover bar, which saves every attachment of a message to your Downloads folder",
-   version: "0.1.1",
+   version: "0.1.2",
    author: "Cindercord",
 )]
 impl Plugin for DownloadAllAttachments {

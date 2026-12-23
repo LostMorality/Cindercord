@@ -153,6 +153,8 @@ mod shortcuts;
 mod sidebar;
 #[cfg(x86_desktop)] mod simplified_permissions;
 mod slider;
+mod sound_clip;
+mod sound_files;
 mod sound_volume;
 mod spotify;
 mod staff;
@@ -259,12 +261,12 @@ use phoenix_runtime::{
    Look,
    LookError,
    MediaItem,
-   MenuTarget,
    MenuSide,
+   MenuTarget,
    MountSlot,
    Notice,
-   PageEvent,
    PageControl,
+   PageEvent,
    PageKind,
    PageNode,
    PageSpec,
@@ -273,6 +275,7 @@ use phoenix_runtime::{
    Platform,
    Plugin,
    ShortcutSpec,
+   SoundFile,
    SoundSource,
    Started,
    SurfaceCall,
@@ -329,11 +332,11 @@ use crate::{
    composer::buttons,
    counts::Count,
    holds::Hold,
+   os::{
+      DesktopOs,
+      Os,
+   },
    tweak_patches::Patch,
-};
-use crate::os::{
-   DesktopOs,
-   Os,
 };
 
 struct Desktop;
@@ -402,6 +405,7 @@ fn page_modal(id: u64, page: &PageSpec, footer: bool) -> modal::PageModalSpec {
          size: None,
          danger: false,
          primary: true,
+         look: None,
          on_press: Arc::new(move || {
             phoenix_runtime::wasm_page_event(id, PageEvent::Pressed(key));
          }),
@@ -419,6 +423,7 @@ fn page_modal(id: u64, page: &PageSpec, footer: bool) -> modal::PageModalSpec {
       }
    }
    sections.insert(0, modal::ModalSection::Tree {
+      label: None,
       page: id,
       root,
       on_event: Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event)),
@@ -450,6 +455,7 @@ fn footer_buttons(id: u64, node: &PageNode, buttons: &mut Vec<modal::ModalButton
          size:     None,
          danger:   *style == ButtonStyle::Danger && !disabled,
          primary:  (*style == ButtonStyle::Primary || *active) && !disabled,
+         look: None,
          on_press: Arc::new(move || {
             if !disabled {
                phoenix_runtime::wasm_page_event(id, PageEvent::Pressed(key));
@@ -1709,8 +1715,33 @@ impl Platform for Desktop {
       plugin: &str,
       name: &str,
       source: SoundSource,
+      volume: u8,
    ) -> Result<Holding, UiRefusal> {
-      custom_sounds::replace(plugin, name, source)
+      custom_sounds::replace(plugin, name, &source, volume)
+   }
+
+   fn sound_files(&self, plugin: &str) -> Result<Vec<SoundFile>, UiRefusal> {
+      sound_files::list(plugin).ok_or(UiRefusal::Failed)
+   }
+
+   fn add_sound_file(&self, plugin: &str) -> Result<Option<SoundFile>, UiRefusal> {
+      sound_files::add(plugin)
+   }
+
+   fn adopt_sound_file(&self, plugin: &str, name: &str) -> Result<Option<SoundFile>, UiRefusal> {
+      custom_sounds::adopt(plugin, name)
+   }
+
+   fn delete_sound_file(&self, plugin: &str, id: &str) -> Result<(), UiRefusal> {
+      sound_files::delete(plugin, id).ok_or(UiRefusal::Failed)
+   }
+
+   fn preview_sound(&self, plugin: &str, source: SoundSource, volume: u8) -> Result<(), UiRefusal> {
+      custom_sounds::preview(plugin, &source, volume)
+   }
+
+   fn stop_sound_preview(&self) {
+      sound_clip::stop();
    }
 
    fn import_sound(&self, _plugin: &str, name: &str) -> Result<bool, UiRefusal> {

@@ -17,10 +17,13 @@ use phoenix_runtime::{
    Control,
    PageEvent,
    PageNode,
+   SliderMark,
 };
 
 use super::{
    Action,
+   BtnSize,
+   BtnVariant,
    DesktopCompat,
    run,
    supports_accessories,
@@ -146,6 +149,7 @@ fn page_button(
       size: None,
       danger,
       primary: false,
+      look: None,
       on_press: Arc::new(on_press),
    }
 }
@@ -177,14 +181,7 @@ fn page(name: &str, tree: u64) -> Option<PageModalSpec> {
    }
    if plugin.state.is_on() {
       sections.push(ModalSection::Settings);
-      for (index, setting) in (1..).zip(&plugin.settings) {
-         sections.push(setting_section(
-            &plugin.name,
-            setting,
-            tree,
-            index * themes::KEYS,
-         ));
-      }
+      sections.extend(setting_sections(&plugin.name, &plugin.settings, tree));
    } else {
       sections.push(ModalSection::Text {
          title: Some("Settings".to_owned()),
@@ -298,6 +295,139 @@ fn page_actions(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalButton> {
    actions
 }
 
+/// Every setting, with the buttons after a `row:` notice in one row and the
+/// numbers of a `marks:` notice over the slider after it.
+fn setting_sections(
+   plugin: &str,
+   settings: &[phoenix_runtime::Setting],
+   tree: u64,
+) -> Vec<ModalSection> {
+   let mut sections = Vec::with_capacity(settings.len());
+   let mut left = (1..).zip(settings).peekable();
+   while let Some((index, setting)) = left.next() {
+      let plain = matches!(setting.control, Control::Notice { danger: false });
+      if plain && setting.key.starts_with("marks:") {
+         let marks = slider_marks(setting.description.as_deref().unwrap_or_default());
+         let marked = left.next_if(|(_, next)| matches!(next.control, Control::Slider { .. }));
+         if let Some((index, slider)) = marked {
+            let node = index * themes::KEYS;
+            sections.push(
+               slider_section(plugin, slider, tree, node, Some(marks))
+                  .unwrap_or_else(|| setting_section(plugin, slider, tree, node)),
+            );
+         }
+         continue;
+      }
+      if !plain || !setting.key.starts_with("row:") {
+         sections.push(setting_section(plugin, setting, tree, index * themes::KEYS));
+         continue;
+      }
+      let mut buttons = Vec::new();
+      while let Some((_, button)) =
+         left.next_if(|(_, next)| matches!(next.control, Control::Button))
+      {
+         buttons.push(row_button(plugin, button));
+      }
+      if !buttons.is_empty() {
+         sections.push(ModalSection::Buttons {
+            title: (!setting.title.is_empty()).then(|| setting.title.clone()),
+            buttons,
+         });
+      }
+   }
+   sections
+}
+
+/// The marks named in `numbers`, like `0, 10, 20`.
+fn slider_marks(numbers: &str) -> Vec<SliderMark> {
+   numbers
+      .split(',')
+      .filter_map(|number| {
+         let label = number.trim();
+         let value = label
+            .parse::<f32>()
+            .ok()
+            .filter(|value| value.is_finite())?;
+         Some(SliderMark {
+            value,
+            label: Some(label.to_owned()),
+         })
+      })
+      .collect()
+}
+
+/// A slider setting where this build can draw one. Its title carries the
+/// number it is on unless `marks` are there to read it from.
+fn slider_section(
+   plugin: &str,
+   setting: &phoenix_runtime::Setting,
+   tree: u64,
+   node: u32,
+   marks: Option<Vec<SliderMark>>,
+) -> Option<ModalSection> {
+   let Control::Slider {
+      value,
+      min,
+      max,
+      step,
+   } = setting.control
+   else {
+      return None;
+   };
+   if !themes::can_slide(min, max, step) {
+      return None;
+   }
+   let title = if marks.is_some() {
+      setting.title.clone()
+   } else {
+      format!("{}   {value}", setting.title)
+   };
+   let slider = themes::slider(node, value, min, max, step, marks.unwrap_or_default());
+   Some(tree_section(
+      plugin,
+      setting,
+      tree,
+      title,
+      slider,
+      move |text| {
+         let value = text.parse::<f64>().ok()?;
+         value
+            .is_finite()
+            .then(|| Chosen::Number(themes::snap_step(value, min, max, step)))
+      },
+   ))
+}
+
+/// A button in a row, whose description names its look and size.
+fn row_button(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalButton {
+   let words = setting.description.as_deref().unwrap_or_default();
+   let has = |word| words.split_whitespace().any(|found| found == word);
+   ModalButton {
+      size: has("medium").then_some(BtnSize::Medium),
+      primary: has("primary"),
+      look: [
+         ("critical", BtnVariant::CriticalPrimary),
+         ("positive", BtnVariant::Active),
+         ("overlay", BtnVariant::OverlayPrimary),
+      ]
+      .into_iter()
+      .find_map(|(word, look)| has(word).then_some(look)),
+      ..setting_button(&setting.title, has("danger"), plugin, &setting.key)
+   }
+}
+
+/// A button that presses setting `key`.
+fn setting_button(label: &str, danger: bool, plugin: &str, key: &str) -> ModalButton {
+   let (plugin, key) = (plugin.to_owned(), key.to_owned());
+   page_button(label, danger, move || {
+      #[cfg(windows)]
+      if let Some(page) = visible_page(&plugin) {
+         crate::shortcuts::global::allow_recording(page);
+      }
+      phoenix_runtime::press(&plugin, &key);
+   })
+}
+
 /// A read-only field: a card's or group's title by its key, else a notice.
 fn notice_section(setting: &phoenix_runtime::Setting, danger: bool) -> ModalSection {
    let title = setting.title.clone();
@@ -322,9 +452,10 @@ fn setting_section(
    tree: u64,
    node: u32,
 ) -> ModalSection {
+   if let Some(section) = slider_section(plugin, setting, tree, node, None) {
+      return section;
+   }
    let (plugin, key) = (plugin.to_owned(), setting.key.clone());
-   let labelled =
-      |title, control| themes::labelled(node, title, setting.description.as_deref(), control);
    match &setting.control {
       Control::Switch(checked) => {
          ModalSection::Switch {
@@ -349,46 +480,20 @@ fn setting_section(
          ModalSection::SettingAction {
             label:       label.to_owned(),
             description: description.map(str::to_owned),
-            button:      page_button(action, false, move || {
-               #[cfg(windows)]
-               if let Some(page) = visible_page(&plugin) {
-                  crate::shortcuts::global::allow_recording(page);
-               }
-               phoenix_runtime::press(&plugin, &key);
-            }),
+            button:      setting_button(action, false, &plugin, &key),
          }
       },
       Control::Shortcut { keys, default } => shortcut_section(plugin, key, setting, keys, default),
       Control::Notice { danger } => notice_section(setting, *danger),
       Control::Text(value) => field_section(plugin, setting, value.clone()),
-      Control::Slider {
-         value,
-         min,
-         max,
-         step,
-      } if themes::can_slide(*min, *max, *step) => {
-         let (min, max, step) = (*min, *max, *step);
-         let slider = themes::slider(node, *value, min, max, step);
-         tree_section(
-            &plugin,
-            setting,
-            tree,
-            labelled(format!("{}   {value}", setting.title), slider),
-            move |text| {
-               let value = text.parse::<f64>().ok()?;
-               value
-                  .is_finite()
-                  .then(|| Chosen::Number(themes::snap_step(value, min, max, step)))
-            },
-         )
-      },
       Control::Color(value) => {
          let swatch = themes::color(node, value.clone(), [0; 3]);
          tree_section(
             &plugin,
             setting,
             tree,
-            labelled(setting.title.clone(), swatch),
+            setting.title.clone(),
+            swatch,
             |text| {
                let text = text.trim();
                let digits = text.strip_prefix('#').unwrap_or(text);
@@ -455,11 +560,13 @@ fn tree_section(
    plugin: &str,
    setting: &phoenix_runtime::Setting,
    tree: u64,
+   title: String,
    root: PageNode,
    read: impl Fn(&str) -> Option<Chosen> + Send + Sync + 'static,
 ) -> ModalSection {
    let (plugin, key) = (plugin.to_owned(), setting.key.clone());
    ModalSection::Tree {
+      label: Some((title, setting.description.clone())),
       page: tree,
       root,
       on_event: Arc::new(move |event| {
@@ -687,7 +794,83 @@ mod tests {
       button_labels,
       page_actions,
       setting_section,
+      setting_sections,
    };
+
+   #[test]
+   fn buttons_after_a_row_notice_share_a_row() {
+      let setting = |key: &str, description: Option<&str>, control| {
+         phoenix_runtime::Setting {
+            key: key.into(),
+            title: key.trim_start_matches("row:").into(),
+            description: description.map(Into::into),
+            control,
+            multiline: false,
+         }
+      };
+      let row = |key| {
+         setting(key, None, phoenix_runtime::Control::Notice {
+            danger: false,
+         })
+      };
+      let button = |key, look| setting(key, look, phoenix_runtime::Control::Button);
+      let settings = [
+         button("before", None),
+         row("row:"),
+         button("import", Some("primary")),
+         button("reset", Some("danger")),
+         setting("on", None, phoenix_runtime::Control::Switch(true)),
+         button("after", None),
+         row("row:empty"),
+         row("marks:nothing"),
+      ];
+      let sections = setting_sections("test", &settings, 7);
+      assert_eq!(sections.len(), 4);
+      let super::ModalSection::Buttons { title, buttons } = &sections[1] else {
+         panic!("the notice makes a row");
+      };
+      assert_eq!(*title, None);
+      let looks = buttons
+         .iter()
+         .map(|button| (button.label.as_str(), button.primary, button.danger))
+         .collect::<Vec<_>>();
+      assert_eq!(looks, [("import", true, false), ("reset", false, true)]);
+   }
+
+   #[test]
+   fn a_row_button_takes_its_look_and_size_from_its_words() {
+      let look = |words: &str| {
+         let button = super::row_button("test", &phoenix_runtime::Setting {
+            key:         "go".into(),
+            title:       "Go".into(),
+            description: Some(words.into()),
+            control:     phoenix_runtime::Control::Button,
+            multiline:   false,
+         });
+         (
+            button.look.map(|look| look as u8),
+            matches!(button.size, Some(super::BtnSize::Medium)),
+         )
+      };
+      assert_eq!(look("critical medium"), (Some(2), true));
+      assert_eq!(look("positive"), (Some(4), false));
+      assert_eq!(look("overlay medium"), (Some(5), true));
+      assert_eq!(look("primary"), (None, false));
+   }
+
+   #[test]
+   fn slider_marks_keep_their_numbers_and_skip_the_rest() {
+      let marks = super::slider_marks("0, 10,x, inf, 20");
+      let found = marks
+         .iter()
+         .map(|mark| (mark.value.to_bits(), mark.label.as_deref()))
+         .collect::<Vec<_>>();
+      assert_eq!(found, [
+         (0.0_f32.to_bits(), Some("0")),
+         (10.0_f32.to_bits(), Some("10")),
+         (20.0_f32.to_bits(), Some("20")),
+      ]);
+   }
 
    #[test]
    fn a_button_can_supply_row_copy_without_changing_its_action() {
@@ -720,17 +903,16 @@ mod tests {
          control:     phoenix_runtime::Control::Color("#123abc".into()),
          multiline:   false,
       };
-      let super::ModalSection::Tree { root, page, .. } = setting_section("test", &setting, 7, 8)
+      let super::ModalSection::Tree {
+         label, root, page, ..
+      } = setting_section("test", &setting, 7, 8)
       else {
          panic!("color needs a tree");
       };
       assert_eq!(page, 7);
-      assert_eq!(root.children.len(), 3);
-      assert!(matches!(
-         root.children[2].kind,
-         phoenix_runtime::PageKind::Row { .. }
-      ));
-      assert_eq!(root.children[2].children.last().unwrap().key, 9);
+      assert_eq!(label, Some(("Accent".into(), Some("Highlight".into()))));
+      assert!(matches!(root.kind, phoenix_runtime::PageKind::Row { .. }));
+      assert_eq!(root.children.last().unwrap().key, 9);
    }
 
    #[test]

@@ -118,6 +118,7 @@ fn spec() -> PageModalSpec {
             size:     None,
             danger:   false,
             primary:  true,
+            look: None,
             on_press: Arc::new(choose_plugins),
          }]),
       ],

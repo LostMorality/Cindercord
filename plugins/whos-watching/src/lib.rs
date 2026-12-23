@@ -35,6 +35,17 @@ const STREAM_DELETE: &str = "STREAM_DELETE";
 const PER_LINE: usize = 3;
 const MAX_LINES: usize = 4;
 
+#[derive(sunbird_sdk::Settings)]
+struct Options {
+   #[setting(
+      key = "showPanel",
+      title = "Show Panel",
+      description = "Show spectators in a panel above your account while you stream",
+      default = true
+   )]
+   show_panel: bool,
+}
+
 #[derive(Default)]
 struct State {
    hooks:   Vec<Subscription>,
@@ -105,7 +116,7 @@ fn draw(state: &State) {
    let Some(panel) = &state.panel else {
       return;
    };
-   if state.streams.is_empty() {
+   if state.streams.is_empty() || !Options::load().show_panel {
       panel.update(None);
       return;
    }
@@ -129,9 +140,8 @@ fn draw(state: &State) {
       })
       .collect::<Vec<_>>();
    let title = match names.len() {
-      0 => "No one watching".to_owned(),
-      1 => "1 watching".to_owned(),
-      count => format!("{count} watching"),
+      0 => "No spectators".to_owned(),
+      count => format!("Spectators - {count}"),
    };
    let mut lines = names
       .chunks(PER_LINE)
@@ -155,9 +165,10 @@ struct WhosWatching;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
+   settings: Options,
    grants: [gateway],
    description: "Shows who is watching your stream in a panel above your account (Desktop)",
-   version: "0.1.0",
+   version: "0.1.1",
    author: "Cindercord",
 )]
 impl Plugin for WhosWatching {
@@ -181,6 +192,10 @@ impl Plugin for WhosWatching {
          state.me = current_user();
       });
       Ok(())
+   }
+
+   async fn setting_changed(_key: OptionsKey, _options: Options) {
+      STATE.with_borrow(draw);
    }
 
    async fn account_switched(user: u64) {

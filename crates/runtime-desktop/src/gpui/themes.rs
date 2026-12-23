@@ -16,9 +16,9 @@ use std::{
    sync::{
       Arc,
       Mutex,
+      Once,
       OnceLock,
       PoisonError,
-      Once,
       atomic::{
          AtomicBool,
          AtomicU64,
@@ -37,6 +37,7 @@ use phoenix_runtime::{
    PageNode,
    Platform as _,
    SelectEntry,
+   SliderMark,
    Space,
    TextStyle,
    fetch::{
@@ -57,11 +58,11 @@ use phoenix_themes::{
       self,
       MAX_THEME_BYTES,
    },
+   imports,
    params::{
       parse_hex,
       to_hex,
    },
-   imports,
    read_contained_theme,
 };
 use serde::{
@@ -663,6 +664,7 @@ fn confirm(
             text:  text.to_owned(),
          },
          ModalSection::Footer(vec![ModalButton {
+            look: None,
             label:    label.to_owned(),
             icon:     None,
             size:     None,
@@ -1064,6 +1066,7 @@ fn dialog(settings: &Settings) -> crate::modal::PageModalSpec {
       title:    settings.title.clone(),
       sections: vec![
          crate::modal::ModalSection::Tree {
+            label: None,
             page: tree,
             root,
             on_event,
@@ -1074,6 +1077,7 @@ fn dialog(settings: &Settings) -> crate::modal::PageModalSpec {
          },
          crate::modal::ModalSection::Footer(vec![
             crate::modal::ModalButton {
+               look: None,
                label:    "Reset".to_owned(),
                icon:     None,
                size:     None,
@@ -1082,6 +1086,7 @@ fn dialog(settings: &Settings) -> crate::modal::PageModalSpec {
                on_press: Arc::new(move || change(tree, None)),
             },
             crate::modal::ModalButton {
+               look: None,
                label:    "Done".to_owned(),
                icon:     None,
                size:     None,
@@ -1116,6 +1121,7 @@ fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
             *min,
             *max,
             slider_step(*min, *max),
+            Vec::new(),
          )
       },
       ParamKind::Number { default, .. } => {
@@ -1149,16 +1155,23 @@ fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
          node(key + 1, kind)
       },
    };
-   labelled(key, param.label.clone(), None, control)
+   labelled(key, param.label.clone(), control)
 }
 
-pub(super) const fn slider(key: u32, value: f64, min: f64, max: f64, step: f64) -> PageNode {
+pub(super) const fn slider(
+   key: u32,
+   value: f64,
+   min: f64,
+   max: f64,
+   step: f64,
+   marks: Vec<SliderMark>,
+) -> PageNode {
    node(key + 1, PageKind::Slider {
       min:   single(min),
       max:   single(max),
       step:  single(step),
       value: single(value),
-      marks: Vec::new(),
+      marks,
    })
 }
 
@@ -1180,32 +1193,16 @@ pub(super) fn color(key: u32, hex: String, default: [u8; 3]) -> PageNode {
    row
 }
 
-pub(super) fn labelled(
-   key: u32,
-   label: String,
-   description: Option<&str>,
-   control: PageNode,
-) -> PageNode {
+fn labelled(key: u32, label: String, control: PageNode) -> PageNode {
    let mut column = node(key, PageKind::Column {
       gap:   Space::Xs,
       align: Align::Stretch,
    });
    column.children.push(node(key + 4, PageKind::Text {
       text:  label,
-      style: if description.is_some() {
-         TextStyle::Body
-      } else {
-         TextStyle::Label
-      },
+      style: TextStyle::Label,
       color: None,
    }));
-   if let Some(description) = description {
-      column.children.push(node(key + 5, PageKind::Text {
-         text:  description.to_owned(),
-         style: TextStyle::Muted,
-         color: None,
-      }));
-   }
    column.children.push(control);
    column
 }
@@ -1686,6 +1683,7 @@ pub(super) fn open_icon_pack(folder: &str) {
          },
          ModalSection::Footer(vec![
             ModalButton {
+               look: None,
                label:    "Uninstall".to_owned(),
                icon:     None,
                size:     None,
@@ -1699,6 +1697,7 @@ pub(super) fn open_icon_pack(folder: &str) {
                }),
             },
             ModalButton {
+               look: None,
                label:    "Close".to_owned(),
                icon:     None,
                size:     None,

@@ -59,23 +59,23 @@ impl Preface {
 struct Options {
    #[setting(
       key = "resendOnFail",
-      title = "Resend on fail",
-      description = "Resends a forward that Discord refused as text with links to its files, and skips the NSFW check (Desktop). Could cause pings or spam",
+      title = "Resend On Fail",
+      description = "This will attempt to resend a forwarded message if the forward fails. Could cause unintentional pings or text spam. Bypasses NSFW restrictions.",
       default = true,
       tweak = NoForwardNsfwCheck
    )]
    resend_on_fail:       bool,
    #[setting(
       key = "forwardPreface",
-      title = "Forward preface",
-      description = "What each line of a resent forward starts with",
+      title = "Forward Preface",
+      description = "What should the forwarded message be prefaced with",
       default = Preface::Quote
    )]
    forward_preface:      Preface,
    #[setting(
       key = "dontFollowForwards",
-      title = "Don't follow forwards",
-      description = "Stays in the current channel after forwarding a message to one place (Desktop)",
+      title = "Don't Follow Forwards",
+      description = "After forwarding a single message, don't jump to it.",
       default = false,
       tweak = StayAfterForward
    )]
@@ -238,7 +238,7 @@ struct BetterForwards;
    settings: Options,
    grants: [discord_write],
    description: "Resends forwards Discord refuses as quoted text, and can keep you in the channel after forwarding",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Cindercord",
    tags: Hook,
 )]

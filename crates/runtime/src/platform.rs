@@ -533,11 +533,22 @@ impl FromStr for Tweak {
 }
 
 /// What plays in place of one of Discord's bundled sounds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SoundSource {
    Silence,
    /// The file imported for the sound.
    Imported,
+   /// Another bundled sound, by name.
+   Bundled(String),
+   /// A file kept for the plugin, by id.
+   File(String),
+}
+
+/// A sound file kept for a plugin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoundFile {
+   pub id:   String,
+   pub name: String,
 }
 
 /// Where a wasm plugin's decorator draws, and what an item's id names.
@@ -2065,16 +2076,49 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
-   /// Plays `source` in place of sound `name` for plugin `plugin`, until
-   /// [`Self::let_go`].
+   /// Plays `source` at `volume` percent in place of sound `name` for plugin
+   /// `plugin`, until [`Self::let_go`].
    fn replace_sound(
       &self,
       _plugin: &str,
       _name: &str,
       _source: SoundSource,
+      _volume: u8,
    ) -> Result<Holding, UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
+
+   /// The sound files kept for plugin `plugin`, oldest first.
+   fn sound_files(&self, _plugin: &str) -> Result<Vec<SoundFile>, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Asks plugin `plugin`'s user for a sound file and keeps a copy. Blocks.
+   fn add_sound_file(&self, _plugin: &str) -> Result<Option<SoundFile>, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Keeps a copy of the file imported for sound `name` among `plugin`'s.
+   fn adopt_sound_file(&self, _plugin: &str, _name: &str) -> Result<Option<SoundFile>, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Deletes the file `id` that [`Self::sound_files`] listed for `plugin`.
+   fn delete_sound_file(&self, _plugin: &str, _id: &str) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Plays `source` once at `volume` percent. Blocks while it is read.
+   fn preview_sound(
+      &self,
+      _plugin: &str,
+      _source: SoundSource,
+      _volume: u8,
+   ) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn stop_sound_preview(&self) {}
 
    /// Asks plugin `plugin`'s user for a sound file and keeps it for sound
    /// `name`. Blocks.

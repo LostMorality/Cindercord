@@ -50,8 +50,9 @@ const TIER_ICON: u32 = 20;
 struct Options {
    #[setting(
       key = "revealLocked",
-      title = "Reveal locked tiers",
-      description = "Shows the art of locked tiers the way it looks once unlocked",
+      title = "Reveal Locked",
+      description = "Show locked badge tiers the way they look once unlocked (same as the Reveal \
+                     locked tiers switch in the badge window).",
       default = false
    )]
    reveal_locked: bool,
@@ -299,7 +300,7 @@ struct BadgeTierViewer;
    platform: "desktop",
    settings: Options,
    description: "Adds Badge tiers to the menu on people, showing every tier of their badges, which are unlocked and what the locked ones take",
-   version: "0.1.1",
+   version: "0.1.2",
    author: "Cindercord",
 )]
 impl Plugin for BadgeTierViewer {

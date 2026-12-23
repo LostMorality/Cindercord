@@ -24,7 +24,7 @@ use sunbird_sdk::Tweak;
 struct Options {
    #[setting(
       key = "disableFade",
-      title = "Disable fade",
+      title = "Disable Fade",
       description = "Disable the crossfade animation",
       default = true
    )]
@@ -63,7 +63,7 @@ struct BetterSettings;
    settings: Options,
    grants: [],
    description: "Enhances your settings-menu-opening experience (Desktop)",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cindercord",
 )]
 impl Plugin for BetterSettings {

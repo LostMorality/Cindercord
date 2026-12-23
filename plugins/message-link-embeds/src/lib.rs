@@ -63,15 +63,15 @@ enum ListMode {
 struct Options {
    #[setting(
       key = "listMode",
-      title = "List mode",
-      description = "Whether the ID list is a blacklist or a whitelist",
+      title = "List Mode",
+      description = "Whether to use ID list as blacklist or whitelist",
       default = ListMode::Blacklist
    )]
    list_mode: ListMode,
    #[setting(
       key = "idList",
-      title = "ID list",
-      description = "Server, channel or user IDs to blacklist or whitelist, separated by commas",
+      title = "ID List",
+      description = "Guild/channel/user IDs to blacklist or whitelist (separate with comma)",
       default = ""
    )]
    id_list:   String,
@@ -510,7 +510,7 @@ struct MessageLinkEmbeds;
    tags: Hook,
    grants: [gateway, discord_read],
    description: "Shows a preview line under messages that link to another message",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cindercord",
 )]
 impl Plugin for MessageLinkEmbeds {

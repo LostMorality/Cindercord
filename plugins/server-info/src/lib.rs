@@ -69,8 +69,8 @@ enum Sorting {
 struct Options {
    #[setting(
       key = "sorting",
-      title = "Sort users by",
-      description = "Username or, if set, display name",
+      title = "Sorting",
+      description = "Username or if applicable Display Name",
       default = Sorting::DisplayName
    )]
    sorting: Sorting,
@@ -810,7 +810,7 @@ struct ServerInfo;
    platform: "desktop",
    grants: [gateway, discord_read],
    description: "Adds Server Info to the server menu: details, friends, mutual members, blocked and ignored users in the server",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Cindercord",
    settings: Options,
 )]

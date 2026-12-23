@@ -34,21 +34,21 @@ use sunbird::plugin::{
 struct Options {
    #[setting(
       key = "noBulletPoints",
-      title = "No bullet points",
-      description = "Stops you from typing markdown bullet points",
+      title = "No Bullet Points",
+      description = "Stops you from typing markdown bullet points (stinky)",
       default = false
    )]
    no_bullet_points:             bool,
    #[setting(
       key = "noOnboarding",
-      title = "Skip onboarding",
-      description = "Skips the server onboarding by telling Discord it is turned off",
+      title = "No Onboarding",
+      description = "Skips the server onboarding by gaslighting it",
       default = false
    )]
    no_onboarding:                bool,
    #[setting(
       key = "noModalAnimation",
-      title = "No modal animation",
+      title = "No Modal Animation",
       description = "Remove the 300ms long animation when opening or closing modals",
       default = false,
       tweak = NoModalAnimation
@@ -56,7 +56,7 @@ struct Options {
    no_modal_animation:           bool,
    #[setting(
       key = "noMirroredCamera",
-      title = "No mirrored camera",
+      title = "No Mirrored Camera",
       description = "Prevents the camera from being mirrored on your screen",
       default = false,
       tweak = NoMirroredCamera
@@ -64,7 +64,7 @@ struct Options {
    no_mirrored_camera:           bool,
    #[setting(
       key = "removeActivitySection",
-      title = "Remove activity section",
+      title = "Remove Activity Section",
       description = "Removes the activity section above member list",
       default = false,
       tweak = RemoveActivitySection
@@ -72,7 +72,7 @@ struct Options {
    remove_activity_section:      bool,
    #[setting(
       key = "showAllBadges",
-      title = "Show all badges",
+      title = "Show All Badges",
       description = "Shows every profile badge instead of collapsing the rest behind +n",
       default = false,
       tweak = ShowAllBadges
@@ -80,7 +80,7 @@ struct Options {
    show_all_badges:              bool,
    #[setting(
       key = "hideVoiceIndicatorForMutedChannels",
-      title = "Hide muted voice indicator",
+      title = "Hide Voice Indicator For Muted Channels",
       description = "Hide voice indicator in server list when only active channels are muted",
       default = false,
       tweak = HideMutedVoiceIndicator
@@ -88,7 +88,7 @@ struct Options {
    hide_muted_voice_indicator:   bool,
    #[setting(
       key = "removeChannelSuggestions",
-      title = "Remove channel suggestions",
+      title = "Remove Channel Suggestions",
       description = "Removes the Suggested channels category from the server sidebar",
       default = false,
       tweak = RemoveChannelSuggestions
@@ -96,7 +96,7 @@ struct Options {
    remove_channel_suggestions:   bool,
    #[setting(
       key = "disableAdoptTagPrompt",
-      title = "No adopt tag prompt",
+      title = "Disable Adopt Tag Prompt",
       description = "Disable the prompt to adopt tags",
       default = false,
       tweak = NoAdoptTagPrompt
@@ -104,7 +104,7 @@ struct Options {
    no_adopt_tag_prompt:          bool,
    #[setting(
       key = "restoreFileDownloadButton",
-      title = "File download button",
+      title = "Restore File Download Button",
       description = "Adds back the Download button at the top right corner of files",
       default = false,
       tweak = RestoreFileDownloadButton
@@ -112,7 +112,7 @@ struct Options {
    restore_file_download_button: bool,
    #[setting(
       key = "forceRoleIcon",
-      title = "Force role icons",
+      title = "Force Role Icon",
       description = "Forces role icons to display next to messages in compact mode",
       default = false,
       tweak = ForceRoleIcon
@@ -120,7 +120,7 @@ struct Options {
    force_role_icon:              bool,
    #[setting(
       key = "accountStandingButton",
-      title = "Account standing button",
+      title = "Account Standing Button",
       description = "Show an account standing button in the header bar",
       default = false,
       tweak = AccountStandingButton
@@ -180,7 +180,7 @@ struct EquiTweaks;
    settings: Options,
    grants: [discord_write, messages],
    description: "A collection of small tweaks and fixes for Discord (Desktop)",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Cindercord",
    tags: Hook,
 )]

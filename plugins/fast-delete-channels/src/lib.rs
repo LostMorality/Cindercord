@@ -80,29 +80,29 @@ enum Hook {
 struct Options {
    #[setting(
       key = "keyBind",
-      title = "Key",
-      description = "The key to toggle trash when pressed (a key code such as KeyZ, Digit1 or F2)",
+      title = "Key Bind",
+      description = "The key to toggle trash when pressed, as a key code like KeyZ, Digit1 or F2.",
       default = "KeyZ"
    )]
    key_bind:  String,
    #[setting(
       key = "reqCtrl",
-      title = "Require Ctrl",
-      description = "Require control to be held",
+      title = "Req Ctrl",
+      description = "Require control to be held.",
       default = true
    )]
    req_ctrl:  bool,
    #[setting(
       key = "reqShift",
-      title = "Require Shift",
-      description = "Require shift to be held",
+      title = "Req Shift",
+      description = "Require shift to be held.",
       default = true
    )]
    req_shift: bool,
    #[setting(
       key = "reqAlt",
-      title = "Require Alt",
-      description = "Require alt to be held",
+      title = "Req Alt",
+      description = "Require alt to be held.",
       default = false
    )]
    req_alt:   bool,
@@ -471,7 +471,7 @@ struct FastDeleteChannels;
    settings: Options,
    grants: [discord_write, gateway],
    description: "Hold the hotkey (Ctrl+Shift+Z) to show a trash icon on channels you can manage; click it to delete the channel",
-   version: "1.2.0",
+   version: "1.2.1",
    author: "Cindercord",
    tags: Hook,
 )]

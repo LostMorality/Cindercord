@@ -136,23 +136,42 @@ fn choices(options: &[(&str, &str)]) -> Vec<Choice> {
       .collect()
 }
 
-fn entry(key: &str, title: &str, kind: FieldKind) -> Field {
+/// A setting's name on the page, which the original makes from its key.
+fn titled(key: &str) -> String {
+   let mut title = String::new();
+   for (at, letter) in key.chars().enumerate() {
+      if at == 0 {
+         title.extend(letter.to_uppercase());
+      } else {
+         if letter.is_uppercase() {
+            title.push(' ');
+         }
+         title.push(letter);
+      }
+   }
+   title
+}
+
+fn entry(key: &str, description: &str, kind: FieldKind) -> Field {
    Field {
       key: key.to_owned(),
-      title: title.to_owned(),
-      description: None,
+      title: titled(key),
+      description: (!description.is_empty()).then(|| description.to_owned()),
       kind,
    }
 }
 
-fn heading(title: &str) -> Field {
-   entry(&format!("heading:{title}"), title, FieldKind::Notice(false))
+fn notice(key: &str, title: &str, description: &str) -> Field {
+   Field {
+      title: title.to_owned(),
+      ..entry(key, description, FieldKind::Notice(false))
+   }
 }
 
-fn switch(key: &str, title: &str) -> Field {
+fn switch(key: &str, description: &str) -> Field {
    entry(
       key,
-      title,
+      description,
       FieldKind::Basic(Kind::Switch(SwitchSpec {
          default: ON.contains(&key),
          holds:   None,
@@ -160,10 +179,10 @@ fn switch(key: &str, title: &str) -> Field {
    )
 }
 
-fn select(key: &str, title: &str, options: &[(&str, &str)]) -> Field {
+fn select(key: &str, description: &str, options: &[(&str, &str)]) -> Field {
    entry(
       key,
-      title,
+      description,
       FieldKind::Basic(Kind::Select(Select {
          options: choices(options),
          default: options.first().map_or("", |(value, _)| value).to_owned(),
@@ -171,37 +190,65 @@ fn select(key: &str, title: &str, options: &[(&str, &str)]) -> Field {
    )
 }
 
-fn slider(key: &str, title: &str, default: f64, min: f64, max: f64) -> Field {
-   entry(
-      key,
-      title,
-      FieldKind::Slider(Slider {
-         default,
-         min,
-         max,
-         step: 1.0,
-      }),
-   )
+/// A slider with `marks` over it, from the first to the last of them.
+fn slider(key: &str, description: &str, default: f64, marks: &[u8]) -> [Field; 2] {
+   let end = |mark: Option<&u8>| mark.map_or(default, |&mark| f64::from(mark));
+   let numbers = marks.iter().map(u8::to_string).collect::<Vec<_>>();
+   [
+      notice(&format!("marks:{key}"), "", &numbers.join(",")),
+      entry(
+         key,
+         description,
+         FieldKind::Slider(Slider {
+            default,
+            min: end(marks.first()),
+            max: end(marks.last()),
+            step: 1.0,
+         }),
+      ),
+   ]
 }
 
+/// The page, in the original's order.
 pub fn define() {
-   settings::define_page(&[
-      heading("Startup"),
+   let mut page = general();
+   page.extend(keyboard());
+   page.extend(behaviour());
+   settings::define_page(&page);
+}
+
+fn general() -> Vec<Field> {
+   let mut page = vec![
       select(STARTUP, "On startup", &[
          ("nothing", "Do nothing (open on the friends tab)"),
          ("remember", "Remember tabs from last session"),
          ("preset", "Open on a specific set of tabs"),
       ]),
-      entry(
-         SET_PRESET,
-         "Set to currently open tabs",
-         FieldKind::Basic(Kind::Button(None)),
-      ),
-      heading("Tabs"),
+      notice("heading:startup", "Startup tabs", ""),
+      notice("row:startup", "", ""),
+      Field {
+         title: "Set to currently open tabs".to_owned(),
+         ..entry(
+            SET_PRESET,
+            "primary medium",
+            FieldKind::Basic(Kind::Button(None)),
+         )
+      },
       switch(STATUS, "Show status indicators for DM's"),
+      switch(BOOKMARK_BAR, ""),
+      switch(BOOKMARK_DOT, "Show notification dot for bookmarks"),
       switch(
          FALLBACK,
          "Persist unread badge fallbacks across reloads for tabs and bookmarks",
+      ),
+      switch(
+         WIDER,
+         "Extend the length of tabs and bookmarks for larger monitors",
+      ),
+      entry(
+         HEIGHT,
+         "Tab height scale (percentage).",
+         FieldKind::Basic(Kind::Number(100.0)),
       ),
       switch(
          EXISTING,
@@ -216,91 +263,36 @@ pub fn define() {
          "Enable rapid navigation behavior - quickly navigating between channels will replace the \
           current tab instead of creating new ones",
       ),
-      slider(
-         RAPID_WITHIN,
-         "Time window (in seconds) for rapid navigation. Within this time, new channels replace \
-          the current tab instead of creating new ones.",
-         3.0,
-         1.0,
-         60.0,
-      ),
-      switch(
-         SWITCH,
-         "Automatically switch to new tabs opened from 'Open in New Tab' context menu",
-      ),
-      switch(
-         COMPACT,
-         "Open all newly created tabs in compact mode by default",
-      ),
-      switch(
-         ONE,
-         "Limit to one tab per server, so opening a new channel in that server will use the \
-          existing tab.",
-      ),
-      slider(
-         MOST,
-         "Maximum number of open tabs (0 = unlimited)",
-         0.0,
-         0.0,
-         20.0,
-      ),
-      heading("Bookmarks"),
-      switch(BOOKMARK_BAR, "Bookmark Bar"),
-      switch(BOOKMARK_DOT, "Show notification dot for bookmarks"),
-      switch(
-         INDEPENDENT,
-         "Bookmarks navigate independently without affecting the active tabs bar",
-      ),
-      heading("Appearance"),
-      select(POSITION, "Where to show the tab bar.", &[
-         ("top", "Top"),
-         ("bottom", "Bottom"),
-      ]),
-      switch(
-         WIDER,
-         "Extend the length of tabs and bookmarks for larger monitors",
-      ),
-      entry(
-         HEIGHT,
-         "Tab height scale (percentage).",
-         FieldKind::Basic(Kind::Number(100.0)),
-      ),
-      switch(
-         FOLLOW,
-         "New tab (+) button follows tabs instead of staying pinned to the right",
-      ),
-      switch(
-         HANDLE,
-         "Show resize handle when hovering over tabs to adjust tab width",
-      ),
-      switch(
-         EXPAND_SELECTED,
-         "Automatically expand compact tabs when selected to show the full channel name",
-      ),
-      switch(
-         EXPAND_HOVER,
-         "Automatically expand compact tabs on hover to show the full channel name",
-      ),
-      entry(
-         ANIMATIONS,
-         "Select which animations to enable",
-         FieldKind::Multiselect(Multiselect {
-            options: choices(&MOVES.map(|(value, label, _)| (value, label))),
-            default: MOVES
-               .iter()
-               .map(|(value, ..)| (*value).to_owned())
-               .collect(),
-         }),
-      ),
-      heading("Keyboard"),
-      switch(NUMBER_KEYS, "Enable number keys (1-9) to switch tabs"),
-      slider(
-         NUMBER_COUNT,
-         "Number of tabs accessible via number keys (1-9)",
-         3.0,
-         1.0,
-         9.0,
-      ),
+   ];
+   page.extend(slider(
+      RAPID_WITHIN,
+      "Time window (in seconds) for rapid navigation. Within this time, new channels replace the \
+       current tab instead of creating new ones.",
+      3.0,
+      &[1, 2, 3, 5, 10, 20, 30, 40, 50, 60],
+   ));
+   page.push(select(POSITION, "Where to show the tab bar.", &[
+      ("top", "Top"),
+      ("bottom", "Bottom"),
+   ]));
+   page
+}
+
+fn keyboard() -> Vec<Field> {
+   let mut page = vec![switch(
+      NUMBER_KEYS,
+      "Enable number keys (1-9) to switch tabs",
+   )];
+   page.extend(slider(
+      NUMBER_COUNT,
+      "Number of tabs accessible via number keys (1-9)",
+      3.0,
+      &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+   ));
+   page.extend([
+      switch(CLOSE_KEY, "Enable close tab keyboard shortcut"),
+      switch(NEW_KEY, "Enable new tab keyboard shortcut"),
+      switch(CYCLE_KEY, "Enable tab cycling keyboard shortcut"),
       switch(
          NUMBERS,
          "Show numbered badges on tabs to indicate keyboard shortcuts",
@@ -313,10 +305,70 @@ pub fn define() {
             ("right", "Right side (after content)"),
          ],
       ),
-      switch(CLOSE_KEY, "Enable close tab keyboard shortcut"),
-      switch(NEW_KEY, "Enable new tab keyboard shortcut"),
-      switch(CYCLE_KEY, "Enable tab cycling keyboard shortcut"),
    ]);
+   page
+}
+
+fn behaviour() -> Vec<Field> {
+   let mut page = vec![
+      Field {
+         title: "Animation Controls".to_owned(),
+         ..entry(
+            ANIMATIONS,
+            "Enable or disable specific animations for channel tabs. Each option can be toggled \
+             independently.",
+            FieldKind::Multiselect(Multiselect {
+               options: choices(&MOVES.map(|(value, label, _)| (value, label))),
+               default: MOVES
+                  .iter()
+                  .map(|(value, ..)| (*value).to_owned())
+                  .collect(),
+            }),
+         )
+      },
+      switch(
+         EXPAND_SELECTED,
+         "Automatically expand compact tabs when selected to show the full channel name",
+      ),
+      switch(
+         EXPAND_HOVER,
+         "Automatically expand compact tabs on hover to show the full channel name",
+      ),
+      switch(
+         SWITCH,
+         "Automatically switch to new tabs opened from 'Open in New Tab' context menu",
+      ),
+      switch(
+         INDEPENDENT,
+         "Bookmarks navigate independently without affecting the active tabs bar",
+      ),
+      switch(
+         HANDLE,
+         "Show resize handle when hovering over tabs to adjust tab width",
+      ),
+      switch(
+         COMPACT,
+         "Open all newly created tabs in compact mode by default",
+      ),
+      switch(
+         FOLLOW,
+         "New tab (+) button follows tabs instead of staying pinned to the right",
+      ),
+      switch(
+         ONE,
+         "Limit to one tab per server, so opening a new channel in that server will use the \
+          existing tab.",
+      ),
+   ];
+   page.extend(slider(
+      MOST,
+      "Maximum number of open tabs (0 = unlimited)",
+      0.0,
+      &[
+         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+      ],
+   ));
+   page
 }
 
 /// Sets the shortcuts that are turned on.
@@ -325,28 +377,32 @@ pub fn shortcuts() {
       (
          CLOSE_KEY,
          KEY_CLOSE,
-         "Keyboard shortcut to close the current tab",
+         "Close Tab",
+         "Close the currently active tab",
          "w",
          false,
       ),
       (
          NEW_KEY,
          KEY_NEW,
-         "Keyboard shortcut to open a new tab",
+         "New Tab",
+         "Open a new tab with the current channel",
          "t",
          false,
       ),
       (
          CYCLE_KEY,
          KEY_NEXT,
-         "Keyboard shortcut to cycle to the next tab",
+         "Cycle Tabs Forward",
+         "Switch to the next tab (wraps around to first)",
          "tab",
          false,
       ),
       (
          CYCLE_KEY,
          KEY_BACK,
-         "Keyboard shortcut to cycle to the previous tab",
+         "Cycle Tabs Backward",
+         "Switch to the previous tab (wraps around to last)",
          "tab",
          true,
       ),
@@ -354,11 +410,11 @@ pub fn shortcuts() {
    let on = all
       .into_iter()
       .filter(|(switch, ..)| is(switch))
-      .map(|(_, key, title, press, shift)| {
+      .map(|(_, key, title, about, press, shift)| {
          Shortcut {
             key:         key.to_owned(),
             title:       title.to_owned(),
-            description: None,
+            description: Some(about.to_owned()),
             default:     Keys {
                key: press.to_owned(),
                ctrl: true,

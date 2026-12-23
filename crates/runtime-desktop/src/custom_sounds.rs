@@ -3,8 +3,13 @@
 //! The app's sound loader finds a sound's MP3 through one lookup in the table
 //! compiled into the executable, which hands back a slice borrowing the
 //! table's bytes. A hook on that lookup hands back other bytes for a sound a
-//! plugin holds. Discord keeps what it loaded for the rest of the session, so
-//! a change to a sound that already played applies after a restart.
+//! plugin holds.
+//!
+//! Discord keeps what it loaded by name for the rest of the session. A second
+//! hook, on the function every play goes through, asks for a replaced sound by
+//! a name of its own that changes with the replacement, like `message1~3`, so
+//! Discord loads it anew. Where that function isn't found, a change to a sound
+//! that already played applies after a restart.
 
 use std::{
    borrow::Cow,
@@ -24,21 +29,30 @@ use std::{
       Mutex,
       OnceLock,
       PoisonError,
+      atomic::{
+         AtomicU32,
+         Ordering,
+      },
    },
 };
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
    Holding,
+   SoundFile,
    SoundSource,
    UiRefusal,
 };
 use phoenix_sigs::locate::sounds;
 use phoenix_ui_desktop::Pick;
 
-use crate::holds::{
-   self,
-   Hold,
+use crate::{
+   holds::{
+      self,
+      Hold,
+   },
+   sound_clip,
+   sound_files,
 };
 
 /// What the lookup writes into its return slot: `{FOUND, ptr, len}`.
@@ -54,6 +68,12 @@ const MISSING: isize = -2;
 
 /// The return slot first on every platform, as `hook_sret` takes it.
 type Lookup = unsafe extern "C" fn(*mut Found, *const u8, usize) -> *mut Found;
+
+/// The function every play goes through, given the bare name.
+type Named = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
+
+/// Stands between a sound's name and the number of its replacement.
+const MARK: char = '~';
 
 /// Larger files are refused, so a bad pick never fills memory.
 const MAX_FILE_BYTES: usize = 4 << 20;
@@ -117,12 +137,15 @@ struct Sound {
 #[derive(Clone, Default)]
 struct Slot {
    replacement: Option<Clip>,
+   /// The name the replacement goes by.
+   alias:       Option<Cow<'static, str>>,
    loaded:      bool,
 }
 
 static SOUNDS: OnceLock<Vec<Sound>> = OnceLock::new();
 static SLOTS: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
 static ORIGINAL: OnceLock<Lookup> = OnceLock::new();
+static NAMED: OnceLock<Named> = OnceLock::new();
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let bundled = match crate::located::get("sounds::bundled", || sounds::bundled(ix)) {
@@ -161,6 +184,24 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    if let Some(original) = hooked {
       let _ = ORIGINAL.set(original);
       log::info!("custom sounds: hooked @ {:#x}", bundled.lookup);
+      install_named(image, ix);
+   }
+}
+
+fn install_named(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let at = match crate::located::get("sounds::named", || sounds::named(ix)) {
+      Ok(at) => at,
+      Err(err) => {
+         return log::warn!("custom sounds: {err}, changes apply after a restart");
+      },
+   };
+   // SAFETY: runs before Discord's threads, and `named` takes the function's
+   // arguments with its return slot first, as `hook_sret` passes them.
+   let hooked =
+      unsafe { crate::hook_sret::<Named>(image, at, named as *const () as usize, "sound names") };
+   if let Some(original) = hooked {
+      let _ = NAMED.set(original);
+      log::info!("custom sounds: names hooked @ {at:#x}");
    }
 }
 
@@ -194,15 +235,57 @@ fn sound(name: &str) -> Result<(u16, &'static Sound), UiRefusal> {
    Ok((u16::try_from(at).map_err(|_| missing)?, &sounds[at]))
 }
 
-pub fn replace(plugin: &str, name: &str, source: SoundSource) -> Result<Holding, UiRefusal> {
+pub fn replace(
+   plugin: &str,
+   name: &str,
+   source: &SoundSource,
+   volume: u8,
+) -> Result<Holding, UiRefusal> {
    let (index, sound) = sound(name)?;
-   let clip = match source {
+   let clip = match *source {
       SoundSource::Silence => Clip::new(Cow::Borrowed(&SILENCE)),
       SoundSource::Imported => sound.imported().ok_or(UiRefusal::Failed)?,
+      SoundSource::Bundled(_) | SoundSource::File(_) => {
+         let bytes = source_bytes(plugin, source)?;
+         let bytes = if volume >= 100 && audio_header(&bytes) {
+            bytes
+         } else {
+            Cow::Owned(sound_clip::wav(&bytes, volume).ok_or(UiRefusal::Failed)?)
+         };
+         Clip::new(bytes)
+      },
    };
    holds::take(plugin, Hold::Sound(index, clip))
       .map(Holding::Tweak)
       .ok_or(UiRefusal::NotFoundInThisBuild)
+}
+
+/// Plays `source` once for the user.
+pub fn preview(plugin: &str, source: &SoundSource, volume: u8) -> Result<(), UiRefusal> {
+   let ticket = sound_clip::ticket();
+   let bytes = source_bytes(plugin, source)?;
+   let wav = sound_clip::wav(&bytes, volume).ok_or(UiRefusal::Failed)?;
+   sound_clip::play(wav, ticket)
+      .then_some(())
+      .ok_or(UiRefusal::Failed)
+}
+
+fn source_bytes(plugin: &str, source: &SoundSource) -> Result<Cow<'static, [u8]>, UiRefusal> {
+   match source {
+      SoundSource::Bundled(name) => {
+         sound(name)?
+            .1
+            .bundled()
+            .map(Cow::Borrowed)
+            .ok_or(UiRefusal::NotFoundInThisBuild)
+      },
+      SoundSource::File(id) => {
+         sound_files::bytes(plugin, id)
+            .map(Cow::Owned)
+            .ok_or(UiRefusal::Failed)
+      },
+      SoundSource::Silence | SoundSource::Imported => Err(UiRefusal::Failed),
+   }
 }
 
 /// The newest hold on each sound wins.
@@ -216,7 +299,14 @@ pub fn set<'a>(held: impl IntoIterator<Item = (u16, &'a Clip)>) {
       replacements[usize::from(index)] = Some(clip.clone());
    }
    for ((slot, clip), sound) in slots.iter_mut().zip(replacements).zip(sounds) {
-      if slot.loaded && slot.replacement != clip {
+      if slot.replacement == clip {
+         continue;
+      }
+      if NAMED.get().is_some() {
+         slot.alias = clip
+            .as_ref()
+            .map(|_| Cow::Owned(alias(short(&sound.name))));
+      } else if slot.loaded {
          log::info!(
             "custom sounds: {} already loaded, its change applies after a restart",
             sound.name
@@ -224,6 +314,13 @@ pub fn set<'a>(held: impl IntoIterator<Item = (u16, &'a Clip)>) {
       }
       slot.replacement = clip;
    }
+}
+
+/// A name for `sound` no replacement had before.
+fn alias(sound: &str) -> String {
+   static NEXT: AtomicU32 = AtomicU32::new(1);
+   let number = NEXT.fetch_add(1, Ordering::Relaxed);
+   format!("{sound}{MARK}{number}")
 }
 
 /// Asks for a sound file and keeps it as sound `name`'s.
@@ -256,7 +353,42 @@ pub fn import(name: &str) -> Result<bool, UiRefusal> {
    Ok(true)
 }
 
+/// Keeps a copy of the file imported for sound `name` among `plugin`'s.
+pub fn adopt(plugin: &str, name: &str) -> Result<Option<SoundFile>, UiRefusal> {
+   let (_, sound) = sound(name)?;
+   let path = sound.path().ok_or(UiRefusal::Failed)?;
+   if let Err(err) = fs::metadata(&path) {
+      if err.kind() == std::io::ErrorKind::NotFound {
+         return Ok(None);
+      }
+      log::warn!("custom sounds: the file for {name}: {err}");
+      return Err(UiRefusal::Failed);
+   }
+   let Some(bytes) = read(&path) else {
+      log::warn!("custom sounds: the file for {name} is no sound Discord reads");
+      return Err(UiRefusal::Failed);
+   };
+   sound_files::store(plugin, name, &bytes).map(Some)
+}
+
 impl Sound {
+   /// Discord's own bytes for the sound.
+   fn bundled(&self) -> Option<&'static [u8]> {
+      let original = ORIGINAL.get()?;
+      let mut found = Found {
+         tag: MISSING,
+         ptr: std::ptr::null(),
+         len: 0,
+      };
+      // SAFETY: the trampoline takes a slot for its result and the name.
+      unsafe { original(&raw mut found, self.name.as_ptr(), self.name.len()) };
+      if found.tag != FOUND || found.ptr.is_null() {
+         return None;
+      }
+      // SAFETY: a found sound borrows the table compiled into the executable.
+      Some(unsafe { slice::from_raw_parts(found.ptr, found.len) })
+   }
+
    fn path(&self) -> Option<PathBuf> {
       Some(
          phoenix_runtime::state()?
@@ -327,16 +459,81 @@ fn replacement(name: *const u8, len: usize) -> Option<&'static [u8]> {
    }
    // SAFETY: the loader passes a `&str` it formatted, live for the call.
    let name = unsafe { slice::from_raw_parts(name, len) };
-   let index = SOUNDS
-      .get()?
-      .binary_search_by(|sound| sound.name.as_bytes().cmp(name))
-      .ok()?;
+   let (index, aliased) = loaded_name(SOUNDS.get()?, name)?;
+   // With names of their own, a replacement never goes by the sound's, whose
+   // bytes Discord keeps for when the replacement ends.
+   if !aliased && NAMED.get().is_some() {
+      return None;
+   }
    let mut slots = lock(&SLOTS);
    let slot = slots.get_mut(index)?;
    slot.loaded = true;
    let clip = slot.replacement.clone();
    drop(slots);
-   clip.as_ref().map(Clip::serve)
+   match clip {
+      Some(clip) => Some(clip.serve()),
+      // Asked for just as the replacement ended.
+      None if aliased => SOUNDS.get()?.get(index)?.bundled(),
+      None => None,
+   }
+}
+
+/// The sound a loaded file name like `sounds/message1.mp3` or
+/// `sounds/message1~3.mp3` is for, and whether it is a replacement's name.
+fn loaded_name(sounds: &[Sound], name: &[u8]) -> Option<(usize, bool)> {
+   if let Ok(index) = sounds.binary_search_by(|sound| sound.name.as_bytes().cmp(name)) {
+      return Some((index, false));
+   }
+   let (plain, number) = str::from_utf8(name)
+      .ok()?
+      .strip_suffix(".mp3")?
+      .rsplit_once(MARK)?;
+   number.parse::<u32>().ok()?;
+   let plain = format!("{plain}.mp3");
+   let index = sounds
+      .binary_search_by(|sound| sound.name.cmp(&plain))
+      .ok()?;
+   Some((index, true))
+}
+
+/// The name to play in place of the bare `name`, when it is replaced.
+fn renamed(name: *const u8, len: usize) -> Option<&'static str> {
+   if name.is_null() || len > 64 {
+      return None;
+   }
+   // SAFETY: the caller passes a `&str`, live for the call.
+   let name = unsafe { slice::from_raw_parts(name, len) };
+   let index = SOUNDS
+      .get()?
+      .iter()
+      .position(|sound| short(&sound.name).as_bytes() == name)?;
+   lock(&SLOTS).get_mut(index)?.alias.as_mut().map(given)
+}
+
+/// The alias for good, as Discord may keep the name it is given. One no sound
+/// played under is freed with its replacement.
+fn given(alias: &mut Cow<'static, str>) -> &'static str {
+   match alias {
+      Cow::Borrowed(name) => name,
+      Cow::Owned(name) => {
+         let name = &*Box::leak(std::mem::take(name).into_boxed_str());
+         *alias = Cow::Borrowed(name);
+         name
+      },
+   }
+}
+
+unsafe extern "C" fn named(out: *mut u8, name: *const u8, len: usize) -> *mut u8 {
+   let renamed = panic::catch_unwind(AssertUnwindSafe(|| renamed(name, len)))
+      .ok()
+      .flatten();
+   let (name, len) = renamed.map_or((name, len), |name| (name.as_ptr(), name.len()));
+   // Set right after the hook went in, before Discord's threads.
+   let Some(original) = NAMED.get() else {
+      return out;
+   };
+   // SAFETY: the trampoline takes the arguments the caller passed.
+   unsafe { original(out, name, len) }
 }
 
 unsafe extern "C" fn lookup(out: *mut Found, name: *const u8, len: usize) -> *mut Found {
@@ -384,6 +581,33 @@ mod tests {
       assert!(audio_header(&SILENCE));
       let tagged = [b"ID3\x04\0\0\0\0\0\x01X".as_slice(), &SILENCE].concat();
       assert!(audio_header(&tagged));
+   }
+
+   #[test]
+   fn a_replacement_loads_under_its_own_name() {
+      let sounds = ["sounds/deafen.mp3", "sounds/message1.mp3"].map(|name| {
+         Sound {
+            name: name.to_owned(),
+            file: Mutex::default(),
+         }
+      });
+      let first = alias("message1");
+      let second = alias("message1");
+      assert_ne!(first, second);
+      let mut kept = Cow::Owned(second.clone());
+      assert_eq!(given(&mut kept), second);
+      assert_eq!(given(&mut kept).as_ptr(), kept.as_ptr());
+      let file = format!("sounds/{second}.mp3");
+      assert_eq!(loaded_name(&sounds, file.as_bytes()), Some((1, true)));
+      assert_eq!(loaded_name(&sounds, b"sounds/deafen.mp3"), Some((0, false)));
+      for other in [
+         b"sounds/mute.mp3".as_slice(),
+         b"sounds/mute~1.mp3",
+         b"sounds/deafen~x.mp3",
+         b"sounds/deafen~1",
+      ] {
+         assert_eq!(loaded_name(&sounds, other), None);
+      }
    }
 
    #[test]

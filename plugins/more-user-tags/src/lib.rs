@@ -250,20 +250,20 @@ fn specs() -> Vec<Spec> {
    let mut specs = vec![
       switch_spec(
          "dontShowForBots".to_owned(),
-         "Hide on bots".to_owned(),
-         "Don't show extra tags for bots",
+         "Dont Show For Bots".to_owned(),
+         "Don't show extra tags for bots (excluding webhooks)",
          false,
       ),
       switch_spec(
          "showWebhookTagFully".to_owned(),
-         "Followed webhooks".to_owned(),
-         "Show the Webhook tag in followed channels like announcements",
+         "Show Webhook Tag Fully".to_owned(),
+         "Show Webhook tag in followed channels like announcements",
          false,
       ),
       Spec {
          key:         "noAppsAllowed".to_owned(),
-         title:       "BOT, not APP".to_owned(),
-         description: Some("Show Discord's APP tag as BOT again (Desktop)".to_owned()),
+         title:       "No Apps Allowed".to_owned(),
+         description: Some("Replaces app for bot".to_owned()),
          kind:        Kind::Switch(SwitchSpec {
             default: false,
             holds:   Some(Hold::Tweak(Tweak::MoreUserTags.name().to_owned())),
@@ -846,7 +846,7 @@ struct MoreUserTags;
    tags: Hook,
    grants: [gateway, surfaces],
    description: "Adds tags for webhooks and moderator roles (owner, admin, etc.) next to names in chat and the member list",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Cindercord",
 )]
 impl Plugin for MoreUserTags {

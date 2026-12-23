@@ -135,16 +135,16 @@ pub use platform::{
    MessageFold,
    MountSlot,
    Notice,
+   PageControl,
    PageEvent,
    PageKind,
-   PageControl,
    PageNode,
    PageSpec,
    PanelButtonSpec,
    PanelHeight,
    PanelSpec,
-   PickedGif,
    PanelWidth,
+   PickedGif,
    Picker,
    Piece,
    Platform,
@@ -159,8 +159,9 @@ pub use platform::{
    ShareSources,
    ShortcutSpec,
    ShortcutWait,
-   SoundSource,
    SliderMark,
+   SoundFile,
+   SoundSource,
    Space,
    Surface,
    SurfaceCall,
@@ -184,7 +185,6 @@ pub use platform::{
    WasmTab,
    steps_fit,
 };
-
 pub use plugin_platform::PluginPlatform;
 pub use wasm::session::Busy;
 

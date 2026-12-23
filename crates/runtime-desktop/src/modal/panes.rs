@@ -191,6 +191,7 @@ pub(super) unsafe fn inside_menu(
          page,
          root,
          on_event,
+         ..
       } = part
       else {
          return None;

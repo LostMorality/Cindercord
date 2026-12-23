@@ -43,29 +43,58 @@ enum Hook {
 struct Options {
    #[setting(
       key = "hideAll",
-      title = "Hide mod badges",
-      description = "Hide every client mod badge on profiles and in the badge window",
+      title = "Hide All",
+      description = "Hide every client mod badge. Turn this off to pick which kinds to hide below.",
       default = true
    )]
    hide_mods:         bool,
    #[setting(
+      key = "hideVencord",
+      title = "Hide Vencord",
+      description = "Hide Vencord donor, custom and contributor badges.",
+      default = true
+   )]
+   hide_vencord:      bool,
+   #[setting(
+      key = "hideEquicord",
+      title = "Hide Equicord",
+      description = "Hide Equicord donor, custom, translator and contributor badges.",
+      default = true
+   )]
+   hide_equicord:     bool,
+   #[setting(
+      key = "hideOtherMods",
+      title = "Hide Other Mods",
+      description = "Hide other mods' badges from GlobalBadges (Aliucord, BetterDiscord, \
+                     Replugged, Nekocord, ReviewDB and more).",
+      default = true
+   )]
+   hide_other_mods:   bool,
+   #[setting(
+      key = "hidePlugins",
+      title = "Hide Plugins",
+      description = "Hide badges that plugins add, like FriendshipRanks.",
+      default = true
+   )]
+   hide_plugins:      bool,
+   #[setting(
       key = "keepOwn",
-      title = "Keep my own badges",
-      description = "Leave your own profile alone, so you still see all of your own badges",
+      title = "Keep Own",
+      description = "Leave your own profile alone, so you still see all of your own badges.",
       default = false
    )]
    keep_own:          bool,
    #[setting(
       key = "keepContributors",
-      title = "Keep contributors",
-      description = "Keep client mod contributor and translator badges",
+      title = "Keep Contributors",
+      description = "Keep Vencord and Equicord contributor and translator badges.",
       default = false
    )]
    keep_contributors: bool,
    #[setting(
       key = "hideNitroBoost",
-      title = "Hide Nitro and boosts",
-      description = "Also hide Discord's own Nitro and server boost badges on profiles",
+      title = "Hide Nitro Boost",
+      description = "Also hide Discord's own Nitro and server boost badges in profiles.",
       default = false
    )]
    hide_nitro_boost:  bool,
@@ -120,19 +149,37 @@ fn nitro_or_boost(id: &str) -> bool {
    id.starts_with("premium") || id.starts_with("guild_booster")
 }
 
-/// Whether a badge stays, given whether it is a mod badge and the text naming it.
-fn keep(options: &Options, is_mod: bool, name: &str, id: &str) -> bool {
-   if is_mod {
-      return !options.hide_mods || (options.keep_contributors && contributor(name));
+/// Whether the switch for a mod badge's kind hides it. `source` is the client
+/// mod GlobalBadges names, and a badge without one was added by some other
+/// plugin.
+fn hides(options: &Options, source: &str) -> bool {
+   if options.hide_mods {
+      return true;
    }
-   !(options.hide_nitro_boost && nitro_or_boost(id))
+   match source.to_ascii_lowercase().as_str() {
+      "" => options.hide_plugins,
+      "vencord" => options.hide_vencord,
+      "equicord" => options.hide_equicord,
+      _ => options.hide_other_mods,
+   }
+}
+
+/// Whether a mod badge stays. Only Vencord's and Equicord's own contributor
+/// badges are kept back, as other mods' badges can carry any text.
+fn keep_mod(options: &Options, badge: &Value, name: &str) -> bool {
+   let source = text_of(badge, "mod_source");
+   let own = source.eq_ignore_ascii_case("vencord") || source.eq_ignore_ascii_case("equicord");
+   (options.keep_contributors && own && contributor(name)) || !hides(options, &source)
 }
 
 fn keep_profile_badge(options: &Options, badge: &Value) -> bool {
    let icon = text_of(badge, "icon");
    let url = text_of(badge, "simple_icon_url");
    let is_mod = icon.starts_with(MOD_ICON) || url.contains(MOD_ICON_URL);
-   keep(options, is_mod, &text_of(badge, "description"), &text_of(badge, "id"))
+   if is_mod {
+      return keep_mod(options, badge, &text_of(badge, "description"));
+   }
+   !(options.hide_nitro_boost && nitro_or_boost(&text_of(badge, "id")))
 }
 
 fn keep_directory_badge(options: &Options, badge: &Value) -> bool {
@@ -141,7 +188,7 @@ fn keep_directory_badge(options: &Options, badge: &Value) -> bool {
       .any(|key| text_of(badge, key).contains(MOD_ICON_URL));
    // Discord's own entries here carry numeric ids with no Nitro or boost name to match, so only
    // mod badges are filtered in the badge window.
-   !is_mod || keep(options, true, &text_of(badge, "name"), "")
+   !is_mod || keep_mod(options, badge, &text_of(badge, "name"))
 }
 
 /// `data` with its `badges` array filtered, or none when nothing was dropped.
@@ -173,7 +220,7 @@ struct HideClientBadges;
    settings: Options,
    grants: [discord_write],
    description: "Hides client mod badges, and optionally Nitro and boost badges, so profiles show only Discord's own",
-   version: "0.1.2",
+   version: "0.1.3",
    author: "Cindercord",
 )]
 impl Plugin for HideClientBadges {
@@ -208,9 +255,6 @@ impl Plugin for HideClientBadges {
          return None;
       }
       let options = Options::load();
-      if !options.hide_mods && !options.hide_nitro_boost {
-         return None;
-      }
       if options.keep_own && is_own(&request.path) {
          return None;
       }

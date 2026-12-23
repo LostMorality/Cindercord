@@ -132,6 +132,20 @@ the code it bundles are in LICENSES/Frida.txt. Its source is at
 https://github.com/frida/frida, tag 17.27.4.
 
 
+Symphonia
+---------
+
+https://github.com/pdeljanov/Symphonia
+Copyright (c) The Project Symphonia Developers.
+Licensed under the Mozilla Public License, Version 2.0.
+
+phoenix.dll contains the symphonia 0.6.1 crate and its symphonia-core,
+symphonia-common, symphonia-metadata, symphonia-bundle-*, symphonia-codec-* and
+symphonia-format-* crates, unmodified, to read the sound files the user picks.
+Their source is on https://crates.io and in the repository above. The licence
+is in LICENSES/MPL-2.0.txt.
+
+
 Other Rust crates
 -----------------
 

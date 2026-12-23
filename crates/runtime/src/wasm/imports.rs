@@ -2759,11 +2759,61 @@ impl sounds::Host for Guest {
    }
 
    fn silence(&mut self, name: String) -> Result<Resource<Held>, ui::UiError> {
-      self.replace_sound(&name, SoundSource::Silence)
+      self.replace_sound(&name, SoundSource::Silence, 100)
    }
 
    fn use_imported(&mut self, name: String) -> Result<Resource<Held>, ui::UiError> {
-      self.replace_sound(&name, SoundSource::Imported)
+      self.replace_sound(&name, SoundSource::Imported, 100)
+   }
+
+   fn replace(
+      &mut self,
+      name: String,
+      source: sounds::SoundSource,
+      volume: u8,
+   ) -> Result<Resource<Held>, ui::UiError> {
+      self.replace_sound(&name, sound_source(source), volume.min(100))
+   }
+
+   fn kept_files(&mut self) -> Result<Vec<sounds::SoundFile>, ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let files = platform.sound_files(&self.plugin.name).map_err(refusal)?;
+      Ok(files.into_iter().map(sound_file).collect())
+   }
+
+   fn adopt_file(&mut self, name: String) -> Result<Option<sounds::SoundFile>, ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let adopted = platform
+         .adopt_sound_file(&self.plugin.name, &name)
+         .map_err(refusal)?;
+      Ok(adopted.map(sound_file))
+   }
+
+   fn delete_file(&mut self, id: String) -> Result<(), ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      platform
+         .delete_sound_file(&self.plugin.name, &id)
+         .map_err(refusal)
+   }
+
+   fn stop_preview(&mut self) {
+      if let Some(platform) = crate::platform() {
+         platform.stop_sound_preview();
+      }
+   }
+}
+
+fn sound_source(source: sounds::SoundSource) -> SoundSource {
+   match source {
+      sounds::SoundSource::Bundled(name) => SoundSource::Bundled(name),
+      sounds::SoundSource::File(id) => SoundSource::File(id),
+   }
+}
+
+fn sound_file(file: crate::SoundFile) -> sounds::SoundFile {
+   sounds::SoundFile {
+      id:   file.id,
+      name: file.name,
    }
 }
 
@@ -2774,6 +2824,37 @@ impl<T: Send> sounds::HostWithStore<T> for HasSelf<Guest> {
       off_thread(&plugin, move || {
          let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
          platform.import_sound(&owner, &name).map_err(refusal)
+      })
+      .await
+      .unwrap_or(Err(ui::UiError::Failed))
+   }
+
+   async fn add_file(
+      accessor: &Accessor<T, Self>,
+   ) -> Result<Option<sounds::SoundFile>, ui::UiError> {
+      let plugin = owner(accessor);
+      let owner = plugin.name.clone();
+      off_thread(&plugin, move || {
+         let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+         let added = platform.add_sound_file(&owner).map_err(refusal)?;
+         Ok(added.map(sound_file))
+      })
+      .await
+      .unwrap_or(Err(ui::UiError::Failed))
+   }
+
+   async fn preview(
+      accessor: &Accessor<T, Self>,
+      source: sounds::SoundSource,
+      volume: u8,
+   ) -> Result<(), ui::UiError> {
+      let plugin = owner(accessor);
+      let owner = plugin.name.clone();
+      off_thread(&plugin, move || {
+         let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+         platform
+            .preview_sound(&owner, sound_source(source), volume.min(100))
+            .map_err(refusal)
       })
       .await
       .unwrap_or(Err(ui::UiError::Failed))
@@ -2878,10 +2959,11 @@ impl Guest {
       &mut self,
       name: &str,
       source: SoundSource,
+      volume: u8,
    ) -> Result<Resource<Held>, ui::UiError> {
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
       let holding = platform
-         .replace_sound(&self.plugin.name, name, source)
+         .replace_sound(&self.plugin.name, name, source, volume)
          .map_err(refusal)?;
       self.held(holding)
    }

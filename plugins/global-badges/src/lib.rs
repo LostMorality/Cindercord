@@ -233,6 +233,9 @@ struct ProfileBadge {
    description:     String,
    icon:            String,
    simple_icon_url: String,
+   /// The client mod it came from, for plugins that filter badges. Discord
+   /// skips the field.
+   mod_source:      String,
 }
 
 #[derive(sunbird_sdk::ToJson)]
@@ -247,6 +250,7 @@ struct BadgesEntry {
    is_earnable:               bool,
    owned:                     bool,
    hidden:                    bool,
+   mod_source:                String,
    #[json(skip_if_none)]
    info_label:                Option<String>,
    #[json(skip_if_none)]
@@ -430,7 +434,7 @@ fn show_custom() -> bool {
 
 struct GlobalBadges;
 
-#[sunbird_sdk::plugin(settings: Options, grants: [discord_write, http], description: "Shows user badges from other Discord client mods on profiles", version: "0.5.8", author: "iFlex0x, wolfieeeeeeee", warning: "Fetches badges from Equibadges (badges.equicord.org)")]
+#[sunbird_sdk::plugin(settings: Options, grants: [discord_write, http], description: "Shows user badges from other Discord client mods on profiles", version: "0.5.9", author: "iFlex0x, wolfieeeeeeee", warning: "Fetches badges from Equibadges (badges.equicord.org)")]
 impl Plugin for GlobalBadges {
    async fn init() -> Result<(), String> {
       read_cache();
@@ -479,6 +483,7 @@ impl Plugin for GlobalBadges {
                      description:     badge.display_name(),
                      icon:            format!("phx_u_{}", to_hex(&badge.uri)),
                      simple_icon_url: badge.uri.clone(),
+                     mod_source:      badge.source.clone(),
                   }
                   .to_json()
                })
@@ -525,6 +530,7 @@ impl Plugin for GlobalBadges {
                      is_earnable:               true,
                      owned:                     true,
                      hidden:                    false,
+                     mod_source:                badge.source.clone(),
                      info_label:                show_custom.then(|| badge.source.clone()),
                      complex_icon_animated_url: badge.animated().then(|| badge.url(true)),
                   }

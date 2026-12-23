@@ -129,7 +129,7 @@ const TENOR_PAGE: &str = r"https?:\/\/(?!media\.)?tenor\.com\/";
 struct Options {
    #[setting(
       key = "enablePresence",
-      title = "Enable presence",
+      title = "Enable Presence",
       description = "Whether to show the presence",
       default = true
    )]
@@ -140,7 +140,7 @@ fn define_settings() {
    define(&[
       Spec {
          key:         "enablePresence".to_owned(),
-         title:       "Enable presence".to_owned(),
+         title:       "Enable Presence".to_owned(),
          description: Some("Whether to show the presence".to_owned()),
          kind:        Kind::Switch(SwitchSpec {
             default: true,
@@ -1590,7 +1590,7 @@ struct CustomRpc;
    settings: Options,
    grants: [discord_write, gateway_send, surfaces, http, files],
    description: "Add a fully customisable Rich Presence (Game status) to your Discord profile",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Cindercord",
 )]
 impl Plugin for CustomRpc {

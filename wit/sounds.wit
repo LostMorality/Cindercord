@@ -1,11 +1,23 @@
 package sunbird:plugin@0.1.0;
 
 /// Discord's bundled sounds on Desktop, like `message1`, `call_ringing` and `winter_user_join`.
-/// Discord reads a sound's file once, the first time it plays, so a change to a sound that already
-/// played applies after a restart.
+/// Discord reads a sound's file once, the first time it plays. A change to a sound applies the next
+/// time it plays, or after a restart in builds whose player isn't found.
 interface sounds {
    use ui.{ui-error};
    use tweaks.{held};
+
+   /// What to play: a bundled sound by name, or a file `add-file` kept by id.
+   variant sound-source {
+      bundled(string),
+      file(string),
+   }
+
+   /// A sound file kept for this plugin.
+   record sound-file {
+      id: string,
+      name: string,
+   }
 
    /// The sounds this Discord build bundles.
    names: func() -> result<list<string>, ui-error>;
@@ -16,4 +28,19 @@ interface sounds {
    /// Asks for an MP3, Ogg Vorbis, FLAC or WAV file of at most 4 MiB and keeps a copy for sound
    /// `name`. False when the user cancels, `failed` for any other file.
    import-file: async func(name: string) -> result<bool, ui-error>;
+   /// Plays `source` at `volume` percent, up to 100, in place of sound `name`.
+   replace: func(name: string, source: sound-source, volume: u8) -> result<held, ui-error>;
+   /// The files kept for this plugin, oldest first.
+   kept-files: func() -> result<list<sound-file>, ui-error>;
+   /// Asks for a sound file of at most 10 MiB and keeps a copy. None when the user cancels, `failed`
+   /// for a file with no sound that can be read.
+   add-file: async func() -> result<option<sound-file>, ui-error>;
+   /// Keeps the file `import-file` kept for sound `name` among this plugin's files as well. None
+   /// when there is none.
+   adopt-file: func(name: string) -> result<option<sound-file>, ui-error>;
+   /// Deletes a kept file. A sound already replaced with it keeps playing it.
+   delete-file: func(id: string) -> result<_, ui-error>;
+   /// Plays `source` once for the user, in place of the preview before it.
+   preview: async func(source: sound-source, volume: u8) -> result<_, ui-error>;
+   stop-preview: func();
 }

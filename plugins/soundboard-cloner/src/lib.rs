@@ -145,50 +145,63 @@ const PERM_CREATE_GUILD_EXPRESSIONS: u64 = 1 << 43;
 #[derive(sunbird_sdk::Settings)]
 struct Options {
    #[setting(
+      key = "marks:previewVolume",
+      title = "",
+      description = "0,25,50,75,100"
+   )]
+   #[expect(dead_code, reason = "the host draws the marks")]
+   volume_marks:         (),
+   #[setting(
       key = "previewVolume",
-      title = "Preview volume",
-      description = "How loud sounds play when you press ▶ in the cloner, 0 to 100. Some sounds are very loud, so this starts at half.",
-      default = 50.0
+      title = "Preview Volume",
+      description = "How loud sounds play when you press ▶ in the cloner. Some sounds are very \
+                     loud, so this starts at half.",
+      default = 50.0,
+      min = 0.0,
+      max = 100.0,
+      step = 1.0
    )]
    preview_volume:       f64,
    #[setting(
       key = "uploadDelay",
-      title = "Upload delay (ms)",
-      description = "Wait between uploads, in milliseconds. Rate limits are handled either way; a small wait just hits them less often.",
+      title = "Upload Delay",
+      description = "Wait between uploads, in milliseconds. Rate limits are handled either way; a \
+                     small wait just hits them less often.",
       default = 1500.0
    )]
    upload_delay:         f64,
    #[setting(
       key = "skipDuplicates",
-      title = "Skip duplicates",
+      title = "Skip Duplicates",
       description = "Skip sounds whose name already exists in the server they're going to",
       default = true
    )]
    skip_duplicates:      bool,
    #[setting(
       key = "keepEmojis",
-      title = "Copy emojis",
-      description = "Copy each sound's emoji too. Custom emojis Discord won't accept are dropped and the sound is still copied.",
+      title = "Keep Emojis",
+      description = "Copy each sound's emoji too. Custom emojis Discord won't accept are dropped \
+                     and the sound is still copied.",
       default = true
    )]
    keep_emojis:          bool,
    #[setting(
       key = "overflowServers",
-      title = "Make extra servers",
+      title = "Overflow Servers",
       description = "When the server runs out of sound slots, create new servers and keep going",
       default = false
    )]
    overflow_servers:     bool,
    #[setting(
       key = "maxOverflowServers",
-      title = "Max extra servers",
+      title = "Max Overflow Servers",
       description = "Most extra servers one clone may create",
       default = 3.0
    )]
    max_overflow_servers: f64,
    #[setting(
       key = "newServerName",
-      title = "New server name",
+      title = "New Server Name",
       description = "Name for servers the cloner creates",
       default = "Sound Vault"
    )]
@@ -1975,7 +1988,8 @@ struct SoundboardCloner;
    settings: Options,
    grants: [discord_write, http, files, surfaces],
    description: "Copy soundboard sounds from any server you're in, or Discord's defaults, into servers you manage, making new servers when slots run out. Right-click a server and pick Clone Sounds. Sounds can also be saved to your PC.",
-   version: "1.1.1",
+   version: "1.1.2",
+   min_sunbird: "2026.12.19.2012",
    author: "Cindercord",
    platform: "desktop",
 )]

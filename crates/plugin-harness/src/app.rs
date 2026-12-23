@@ -1844,6 +1844,12 @@ impl App {
       RECORDER.sound(name)
    }
 
+   /// How loud that replacement plays, in percent.
+   #[must_use]
+   pub fn sound_volume(&self, name: &str) -> Option<u8> {
+      RECORDER.sound_volume(name)
+   }
+
    /// Scripts the next sound picker result. Unscripted picks cancel.
    pub fn pick_sound(&self, result: Result<bool, phoenix_runtime::UiRefusal>) {
       RECORDER.pick_sound(result);

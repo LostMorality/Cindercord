@@ -66,8 +66,14 @@ interface settings {
       color(string),
       multiselect(multiselect),
       /// Read-only, true for a danger notice. On desktop, a plain notice whose
-      /// key starts with card: opens a titled card around the fields after it,
-      /// and one whose key starts with heading: titles a group of fields.
+      /// key starts with card: opens a card around the fields after it, titled
+      /// unless title and description are empty. One whose key starts with
+      /// heading: titles a group of fields. One whose key starts with row: puts
+      /// the buttons right after it side by side, and the words of a button's
+      /// description there pick its look: primary, danger, critical for solid
+      /// red, positive for green, overlay, or none of them for plain. The word
+      /// medium makes it bigger. One whose key starts with marks: puts the
+      /// numbers in its description, like 0,10,20, over the slider after it.
       notice(bool),
    }
 

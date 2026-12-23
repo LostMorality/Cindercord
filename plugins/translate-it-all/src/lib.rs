@@ -577,7 +577,8 @@ fn define_settings() {
       switch(
          "yandex",
          "Use Yandex Translate",
-         "Free, no account needed. Languages Yandex lacks, like Chinese (Traditional), use Google.",
+         "Use Yandex Translate instead of Google Translate. Free, no account or API key needed. \
+          Languages it doesn't have still use Google.",
          false,
       ),
       switch(
@@ -1372,7 +1373,7 @@ struct TranslateItAll;
 #[sunbird_sdk::plugin(
    grants: [gateway, http, surfaces],
    description: "Translate messages with Google or Yandex Translate, plus Toki Pona, Sitelen Pona and Shavian",
-   version: "1.1.2",
+   version: "1.1.3",
    author: "Cindercord",
    tags: Hook,
 )]

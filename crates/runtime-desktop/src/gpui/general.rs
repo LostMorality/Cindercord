@@ -398,6 +398,7 @@ pub(super) fn confirm_developer_mode() {
             size:     None,
             danger:   true,
             primary:  false,
+            look: None,
             on_press: Arc::new(move || {
                if let Some(&id) = close_id.get() {
                   crate::modal::close_page(id);

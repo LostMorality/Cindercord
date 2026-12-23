@@ -135,42 +135,53 @@ impl Size {
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
-   #[setting(key = "avatarButton", title = "Avatars", description = "Show avatars", default = true)]
+   #[setting(
+      key = "avatarButton",
+      title = "Avatar Button",
+      description = "Show the View Avatar button",
+      default = true
+   )]
    avatars:         bool,
-   #[setting(key = "bannerButton", title = "Banners", description = "Show banners", default = true)]
+   #[setting(
+      key = "bannerButton",
+      title = "Banner Button",
+      description = "Show the View Banner button",
+      default = true
+   )]
    banners:         bool,
    #[setting(
       key = "profileRow",
-      title = "Profile row buttons",
-      description = "Square buttons next to the ... button on profiles",
+      title = "Profile Row",
+      description = "Full profile: square buttons next to Message",
       default = true
    )]
    profile_row:     bool,
    #[setting(
       key = "pillsPopout",
-      title = "Pills in popouts",
-      description = "Pills on the banner of profile popouts",
+      title = "Pills Popout",
+      description = "Profile popout: buttons on the banner",
       default = true
    )]
    pills_popout:    bool,
    #[setting(
       key = "pillsModal",
-      title = "Pills in full profile",
-      description = "Pills on the banner of the full profile",
+      title = "Pills Modal",
+      description = "Full profile: buttons on the banner (only Banner when the square buttons are \
+                     on)",
       default = true
    )]
    pills_modal:     bool,
    #[setting(
       key = "pillsSidebar",
-      title = "Pills in DM sidebar",
-      description = "Pills on the banner of the DM profile panel",
+      title = "Pills Sidebar",
+      description = "DM side panel: buttons on the banner",
       default = true
    )]
    pills_sidebar:   bool,
    #[setting(
       key = "pillCorner",
-      title = "Pill corner",
-      description = "Which top corner of the banner the pills sit in",
+      title = "Pill Corner",
+      description = "Which corner of the banner the buttons sit in",
       default = Corner::Right
    )]
    pill_corner:     Corner,
@@ -183,38 +194,38 @@ struct Options {
    decoration:      bool,
    #[setting(
       key = "guildHeader",
-      title = "Server menu row",
-      description = "View a server's icon and banner from the menu on it",
+      title = "Guild Header",
+      description = "Server menu: rows for the server's icon and banner",
       default = true
    )]
    guild:           bool,
    #[setting(
       key = "prefer",
-      title = "Show first",
-      description = "When someone has a server avatar or banner, which one comes first",
+      title = "Prefer",
+      description = "When someone has a server avatar or banner, which one opens first (use the arrows in the viewer for the other)",
       default = Prefer::Server
    )]
    prefer:          Prefer,
    #[setting(
       key = "noBanner",
-      title = "No banner",
-      description = "When someone has no banner",
+      title = "No Banner",
+      description = "When someone has no banner (the colour button copies the colour code)",
       default = NoBanner::Color
    )]
    no_banner:       NoBanner,
-   #[setting(key = "format", title = "Still format", description = "Format for still images", default = Format::Webp)]
+   #[setting(key = "format", title = "Format", description = "Format for still images", default = Format::Webp)]
    format:          Format,
    #[setting(
       key = "animatedFormat",
-      title = "Animated format",
+      title = "Animated Format",
       description = "Format for animated images",
       default = AnimatedFormat::Webp
    )]
    animated_format: AnimatedFormat,
    #[setting(
       key = "imgSize",
-      title = "Image size",
-      description = "Size to open (copied links use the biggest, 4096)",
+      title = "Img Size",
+      description = "Image size to open (copy and open-link use the biggest, 4096)",
       default = Size::S1024
    )]
    size:            Size,
@@ -798,7 +809,7 @@ struct ProfileImages;
    grants: [discord_read, surfaces],
    platform: "desktop",
    description: "View someone's avatar, banner and decoration, or a server's icon and banner, full size from the menu on them",
-   version: "1.4.1",
+   version: "1.4.2",
    author: "Cindercord",
 )]
 impl Plugin for ProfileImages {

@@ -1607,6 +1607,7 @@ fn page_sections<'js>(
                         new_buttons.push((btn_id, func));
                      }
                      buttons.push(ModalButton {
+                        look: None,
                         label,
                         icon,
                         size,
@@ -2481,6 +2482,7 @@ fn page_button<'js>(
    let btn_id = NEXT_BTN.fetch_add(1, Ordering::Relaxed);
    buttons.push((btn_id, func));
    ModalButton {
+      look: None,
       label,
       icon: None,
       size: None,
@@ -2606,6 +2608,7 @@ fn profile_sections<'js>(
             sections.push(ModalSection::Buttons {
                title:   None,
                buttons: vec![ModalButton {
+                  look: None,
                   label,
                   icon: None,
                   size: None,

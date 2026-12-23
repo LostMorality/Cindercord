@@ -116,15 +116,15 @@ struct CharacterCounter;
    platform: "desktop",
    grants: [surfaces, gateway],
    description: "Shows how many characters the message box holds against the limit (Desktop)",
-   version: "0.2.0",
+   version: "0.2.1",
    author: "Cindercord",
 )]
 impl Plugin for CharacterCounter {
    async fn init() -> Result<(), String> {
       settings::define(&[Spec {
          key:         COLORS.to_owned(),
-         title:       "Colour effects".to_owned(),
-         description: Some("Turns yellow, then red, as you get closer to the character limit".to_owned()),
+         title:       "Color Effects".to_owned(),
+         description: Some("Enable yellow/red colouring as you get closer to the character limit".to_owned()),
          kind:        Kind::Switch(SwitchSpec {
             default: true,
             holds:   None,

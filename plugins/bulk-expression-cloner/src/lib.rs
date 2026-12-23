@@ -124,7 +124,7 @@ const PERM_CREATE_GUILD_EXPRESSIONS: u64 = 1 << 43;
 struct Options {
    #[setting(
       key = "uploadDelay",
-      title = "Upload delay (ms)",
+      title = "Upload Delay",
       description = "Delay between uploads in milliseconds. Rate limits are handled automatically \
                      either way; a small delay just hits them less often.",
       default = 1500.0
@@ -132,28 +132,28 @@ struct Options {
    upload_delay:            f64,
    #[setting(
       key = "skipDuplicates",
-      title = "Skip duplicates",
+      title = "Skip Duplicates",
       description = "Skip emojis whose name already exists in the destination",
       default = true
    )]
    skip_duplicates:         bool,
    #[setting(
       key = "createOverflowServers",
-      title = "Create overflow servers",
+      title = "Create Overflow Servers",
       description = "When the destination runs out of slots, create new servers and keep going",
       default = true
    )]
    create_overflow_servers: bool,
    #[setting(
       key = "maxOverflowServers",
-      title = "Max overflow servers",
+      title = "Max Overflow Servers",
       description = "Maximum number of extra servers a single clone may create",
       default = 5.0
    )]
    max_overflow_servers:    f64,
    #[setting(
       key = "newServerName",
-      title = "New server name",
+      title = "New Server Name",
       description = "Default name for servers created by the cloner",
       default = "Expression Vault"
    )]
@@ -1545,7 +1545,7 @@ struct BulkExpressionCloner;
    settings: Options,
    grants: [discord_write, http, surfaces],
    description: "Clone emojis in bulk from any server or message into servers you manage, making new servers when slots run out",
-   version: "0.2.1",
+   version: "0.2.2",
    author: "Cindercord",
    platform: "desktop",
 )]

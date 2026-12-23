@@ -121,7 +121,7 @@ const MOBILE_BUILD: u64 = 353_011;
 struct Options {
    #[setting(
       key = "showOthers",
-      title = "Show others",
+      title = "Show Others",
       description = "Show other people's custom typing styles. Off shows the plain dots \
                      everywhere, also where Discord draws styles itself.",
       default = true
@@ -157,7 +157,7 @@ fn define_settings() {
    define(&[
       Spec {
          key:         "showOthers".to_owned(),
-         title:       "Show others".to_owned(),
+         title:       "Show Others".to_owned(),
          description: Some(
             "Show other people's custom typing styles. Off shows the plain dots everywhere, also \
              where Discord draws styles itself."
@@ -689,7 +689,7 @@ struct OfficialCustomTypingIndicator;
    settings: Options,
    grants: [discord_write, gateway_send, surfaces],
    description: "Discord's own Nitro Custom Typing Indicator, now on desktop (Desktop)",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "Cindercord",
 )]
 impl Plugin for OfficialCustomTypingIndicator {

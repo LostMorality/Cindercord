@@ -66,6 +66,20 @@ serde                   = { features = [ "derive" ], version = "1" }
 serde_ignored           = "0.1"
 serde_json              = { features = [ "raw_value" ], version = "1" }
 syn                     = { default-features = false, features = [ "derive", "parsing", "printing", "proc-macro" ], version = "3" }
+symphonia               = { default-features = false, features = [
+  "aac",
+  "adpcm",
+  "all-meta",
+  "flac",
+  "isomp4",
+  "mkv",
+  "mp3",
+  "ogg",
+  "opt-simd",
+  "pcm",
+  "vorbis",
+  "wav"
+], version = "0.6" }
 sunhook-sys             = { git = "https://github.com/sunbird-tools/sunhook" }
 wasmtime                = { default-features = false, features = [
   "async",

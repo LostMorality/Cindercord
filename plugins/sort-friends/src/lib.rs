@@ -17,7 +17,7 @@ use sunbird_sdk::Tweak;
 struct Options {
    #[setting(
       key = "showDates",
-      title = "Show dates",
+      title = "Show Dates",
       description = "Show dates on friend requests",
       default = false,
       tweak = FriendRequestDates
@@ -36,7 +36,7 @@ struct SortFriends;
    settings: Options,
    grants: [],
    description: "Sorts friend requests by date of receipt (Desktop)",
-   version: "0.1.1",
+   version: "0.1.2",
    author: "Cindercord",
 )]
 impl Plugin for SortFriends {

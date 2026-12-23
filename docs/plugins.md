@@ -1,6 +1,6 @@
 # Plugins you can install
 
-156 plugins to pick from. None are installed until you choose them: open **User Settings**, go to **Plugin Catalog** under **Cindercord** and press **Install** on the ones you want. Equicord's own plugins are on the **Equicord** page next to it.
+161 plugins to pick from. None are installed until you choose them: open **User Settings**, go to **Plugin Catalog** under **Cindercord** and press **Install** on the ones you want. Equicord's own plugins are on the **Equicord** page next to it.
 
 This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 
@@ -28,8 +28,8 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [bypass-pin-prompt](../plugins/bypass-pin-prompt) | Pins and unpins messages without the confirmation prompt |
 | [call-timer](../plugins/call-timer) | Shows how long you have been in a voice call (Desktop, after a restart) |
 | [cancel-friend-request](../plugins/cancel-friend-request) | Adds a way to cancel outgoing friend requests from profiles |
+| [channel-tabs](../plugins/channel-tabs) | Group your commonly visited channels in tabs, like a browser |
 | [character-counter](../plugins/character-counter) | Shows how many characters the message box holds against the limit |
-| [channel-tabs](../plugins/channel-tabs) | Puts channels in tabs above the chat, as in a browser, with a bookmark bar under them |
 | [clean-channel-name](../plugins/clean-channel-name) | Removes emoji and decoration from channel names |
 | [clear-urls](../plugins/clear-urls) | Removes tracking parameters from links you send and receive |
 | [clickable-roles](../plugins/clickable-roles) | Click on roles in user profiles and the member list to see which members have them |
@@ -40,7 +40,8 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [custom-idle](../plugins/custom-idle) | Sets how long Discord waits without input before setting you idle, or never (Windows) |
 | [custom-rpc](../plugins/custom-rpc) | Add a fully customisable Rich Presence (Game status) to your Discord profile |
 | [custom-rpc-share](../plugins/custom-rpc-share) | Share CustomRPC presets as codes or files: built into CustomRPC's profile page |
-| [custom-sounds](../plugins/custom-sounds) | Silences or replaces individual Discord sounds. Restart Discord to change a sound that already played |
+| [custom-sounds](../plugins/custom-sounds) | Customizes Discord's sounds: silence one, set its volume, swap it for a seasonal version or your own file. Reads MP3, WAV, OGG, FLAC, M4A, AAC and WebM, but not Opus or WMA |
+| [custom-timestamps](../plugins/custom-timestamps) | Writes message times your own way, with seconds, on messages drawn after a change |
 | [dearrow](../plugins/dearrow) | Replaces YouTube titles and thumbnails in embeds using DeArrow |
 | [desktop-themes](../plugins/desktop-themes) | Live .theme.css themes on Desktop Phoenix |
 | [direct-file-download](../plugins/direct-file-download) | Directly download files from Discord instead of opening them in the browser: Save to Downloads in the image and file link menus, Save file in the message menu |
@@ -48,6 +49,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [dont-round-my-timestamps](../plugins/dont-round-my-timestamps) | Rounds relative times down, so 1.6 years ago reads "a year ago" |
 | [double-click-voice-channel](../plugins/double-click-voice-channel) | Requires double-clicking a voice channel to join it instead of a single click |
 | [download-all-attachments](../plugins/download-all-attachments) | Adds Download all to the message menu and hover bar, which saves every attachment of a message to your Downloads folder |
+| [edit-users](../plugins/edit-users) | Gives people a name only you see, from the menu on them or /editname |
 | [emoji-spam](../plugins/emoji-spam) | Reacts to a message with a series of emojis, or spells a word in letter emojis |
 | [equi-tweaks](../plugins/equi-tweaks) | A collection of small tweaks and fixes for Discord |
 | [equicord-toolbox](../plugins/equicord-toolbox) | Adds a button next to the inbox button in the channel header that houses Equicord quick actions |
@@ -56,7 +58,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [fast-delete-channels](../plugins/fast-delete-channels) | Hold the hotkey (Ctrl+Shift+Z) to show a trash icon on channels you can manage; click it to delete the channel |
 | [favorite-anything](../plugins/favorite-anything) | Adds the GIF favorite star to images, image links and videos (Windows, x86-64 Linux, Android and iOS media viewer) |
 | [favorite-emoji-first](../plugins/favorite-emoji-first) | Puts your favorite emojis first in emoji autocomplete, and adds emoji aliases |
-| [find-reply](../plugins/find-reply) | Jumps to the earliest reply to a message in the channel |
+| [find-reply](../plugins/find-reply) | Jumps to the earliest reply to a message in a channel (lets you follow past conversations more easily). |
 | [fix-codeblock-gap](../plugins/fix-codeblock-gap) | Removes the gap between a code block and the text under it |
 | [fix-embeds](../plugins/fix-embeds) | Rewrites X/Twitter, Instagram, TikTok, and custom links for working embeds |
 | [fix-file-extensions](../plugins/fix-file-extensions) | Renames uploads with odd file extensions to a supported format so Discord previews them |
@@ -86,6 +88,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [message-link-embeds](../plugins/message-link-embeds) | Shows a preview line under messages that link to another message |
 | [message-logger](../plugins/message-logger) | Keeps deleted messages and edit history |
 | [message-tags](../plugins/message-tags) | Saves text as tags that /name sends or a shortcut types, managed with /tags |
+| [middle-click-autoscroll](../plugins/middle-click-autoscroll) | Middle click to autoscroll: the list under the click scrolls toward the pointer until the next click, or until you let go after dragging |
 | [more-quick-reactions](../plugins/more-quick-reactions) | Shows more quick reactions in the message context menu and hover bar |
 | [more-user-tags](../plugins/more-user-tags) | Adds tags for webhooks and moderator roles (owner, admin, etc.) next to names in chat and the member list |
 | [muffinshelf](../plugins/muffinshelf) | A plugin store for things Cindercord doesn't ship: plugins from the sources you add, and your own GitHub links |
@@ -118,11 +121,12 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [platform-indicators](../plugins/platform-indicators) | Shows which devices people are online from: desktop, mobile, web or console |
 | [platform-spoofer](../plugins/platform-spoofer) | Pick what platform people see you on (phone, web, console and more) |
 | [plugin-presets](../plugins/plugin-presets) | Save which plugins are on, with their settings, as named presets. Switch between them, share them with private settings left out, and back up all your settings |
+| [preview-message](../plugins/preview-message) | Adds a button that shows how the message you are typing will look, as your other plugins would send it |
 | [profile-images](../plugins/profile-images) | View someone's avatar, banner and decoration, or a server's icon and banner, full size from the menu on them |
 | [profile-sets](../plugins/profile-sets) | Allows you to save and load different profile presets |
 | [quest-runner](../plugins/quest-runner) | Finishes quests you accept: videos in real time, and play quests by direct heartbeats if you turn that on |
-| [questify](../plugins/questify) | Notifies you of finished and new quests with alert sounds, and hides the ones you don't want |
-| [quick-delete](../plugins/quick-delete) | Adds a message action that deletes your message without asking to confirm |
+| [questify](../plugins/questify) | Enhance your Quest experience with a suite of features, or disable them entirely if they're not your thing |
+| [quick-delete](../plugins/quick-delete) | Deletes messages without asking to confirm |
 | [quick-mention](../plugins/quick-mention) | Adds Quick Mention to the message menu |
 | [read-all](../plugins/read-all) | Adds a button under Home in the server list that marks every server as read |
 | [relationship-notifier](../plugins/relationship-notifier) | Notifies you when you lose a friend, a friend request, a server or a group |
@@ -148,7 +152,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [stream-codec-selector](../plugins/stream-codec-selector) | Choose preferred video and audio codecs and a fallback video codec for streams |
 | [taptap](../plugins/taptap) | Double-tap a message to reply, or your own to edit |
 | [text-replace](../plugins/text-replace) | Rewrites your outgoing messages by find and replace rules |
-| [translate](../plugins/translate) | Translates messages from the message menu, or every message in selected channels, using Kagi or Google |
+| [translate](../plugins/translate) | Translates messages from the message menu, or every message in selected servers and channels, using Kagi or Google |
 | [translate-it-all](../plugins/translate-it-all) | Translate messages with Google or Yandex Translate, plus Toki Pona, Sitelen Pona and Shavian |
 | [typing-indicator](../plugins/typing-indicator) | Shows a typing icon at the end of a channel's row in the channel list while someone types in it (Desktop Phoenix on Windows) |
 | [unsuppress-embeds](../plugins/unsuppress-embeds) | Suppresses or unsuppresses embeds on messages from the message menu |

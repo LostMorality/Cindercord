@@ -156,6 +156,31 @@ pub fn names<'img>(image: &'img Image<'_>, bundled: &Bundled) -> Option<Vec<&'im
    Some(names)
 }
 
+/// The function that plays a bundled sound by its bare name, like `message1`.
+///
+/// Every play goes through it. It adds the ending to the name and asks the
+/// loader, which keeps what it loaded by the finished name. Longer names end
+/// in the same bytes, so only a load of their very start counts.
+pub fn named(ix: &Index<'_>) -> Found<usize> {
+   let sites = ix
+      .text(b"\xC0\x04.mp3\0")
+      .into_iter()
+      .flat_map(|at| ix.loads_of(at..at + 1))
+      .map(|(site, _)| site);
+   let named = ix
+      .funcs(sites)
+      .one("function that names a sound's file")?;
+   let callers = named.callers().len();
+   if !NAMED_CALLERS.contains(&callers) {
+      return Err(format!("{callers} functions play sounds by name"));
+   }
+   Ok(named.start)
+}
+
+/// Five functions play by name on every build so far. A helper anything else
+/// shares would have many more.
+const NAMED_CALLERS: std::ops::RangeInclusive<usize> = 1..=12;
+
 /// Discord's default message sound.
 const ANCHOR: &[u8] = b"sounds/message1.mp3";
 

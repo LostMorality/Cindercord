@@ -425,9 +425,14 @@ static SELECT_FN_VTBL: RcFnVtbl = RcFnVtbl::for_u64(select_callback as *const c_
 #[derive(Clone, Copy)]
 #[repr(u8)]
 pub enum BtnVariant {
-   Primary   = 0,
-   Secondary = 1,
-   Critical  = 3,
+   Primary         = 0,
+   Secondary       = 1,
+   /// Solid red, where `Critical` is only tinted.
+   CriticalPrimary = 2,
+   Critical        = 3,
+   /// Green.
+   Active          = 4,
+   OverlayPrimary  = 5,
 }
 
 #[derive(Clone, Copy)]
@@ -1140,6 +1145,7 @@ fn open_notices() {
                size:     None,
                danger:   false,
                primary:  false,
+               look: None,
                on_press: Arc::new(move || open_license(index)),
             }
          })
@@ -1169,6 +1175,7 @@ fn open_license(index: usize) {
                size:     None,
                danger:   false,
                primary:  false,
+               look: None,
                on_press: Arc::new(open_notices),
             }],
          },
@@ -1220,6 +1227,7 @@ fn confirm_repository(text: String) {
             size:     None,
             danger:   true,
             primary:  false,
+            look: None,
             on_press: Arc::new(move || {
                if let Some(&id) = close_id.get() {
                   crate::modal::close_page(id);

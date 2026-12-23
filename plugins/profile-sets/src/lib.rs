@@ -722,7 +722,7 @@ async fn row_event(what: u32, index: usize, event: Event) {
 #[sunbird_sdk::plugin(
    grants: [discord_write, http, surfaces, files],
    description: "Allows you to save and load different profile presets",
-   version: "2.0.0",
+   version: "2.0.1",
    author: "Cindercord",
    min_sunbird: "2026.12.19.2012",
    warning: "Loading a preset changes your profile; Nitro-only parts fail without Nitro",
@@ -737,8 +737,14 @@ impl Plugin for ProfileSets {
             kind:        FieldKind::Basic(Kind::Button(None)),
          },
          Field {
+            key:         format!("marks:{SIZE_KEY}"),
+            title:       String::new(),
+            description: Some("56,64,72,80,88,96".to_owned()),
+            kind:        FieldKind::Notice(false),
+         },
+         Field {
             key:         SIZE_KEY.to_owned(),
-            title:       "Avatar size".to_owned(),
+            title:       "Avatar Size".to_owned(),
             description: Some("Avatar size in preset list.".to_owned()),
             kind:        FieldKind::Slider(Slider {
                default: DEFAULT_SIZE,

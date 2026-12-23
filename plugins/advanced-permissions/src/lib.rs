@@ -24,8 +24,8 @@ enum Card {
 struct Options {
    #[setting(
       key = "simplifiedCard",
-      title = "Simplified permissions card",
-      description = "What to do with the simplified card above the advanced permissions",
+      title = "Simplified Card",
+      description = "What to do with Discord's simplified permissions card",
       default = Card::Hide
    )]
    simplified_card: Card,
@@ -68,7 +68,7 @@ struct AdvancedPermissions;
    settings: Options,
    grants: [],
    description: "Opens channel permissions on the advanced view and hides the simplified card (Desktop)",
-   version: "0.1.0",
+   version: "0.1.1",
    author: "Cindercord",
 )]
 impl Plugin for AdvancedPermissions {

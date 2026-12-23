@@ -3,16 +3,16 @@
 struct Options {
    #[setting(
       key = "lockout",
-      title = "Skip the lockout prevention check",
-      description = "Lets you save role and permission edits that take permissions away from you",
+      title = "Lockout",
+      description = "Bypass the permission lockout prevention (\"Pretty sure you don't want to do this\")",
       default = true,
       tweak = NoPermissionLockout
    )]
    lockout:    bool,
    #[setting(
       key = "onboarding",
-      title = "Skip the onboarding requirements check",
-      description = "Lets you edit or delete channels the server's onboarding needs",
+      title = "Onboarding",
+      description = "Bypass the onboarding requirements (\"Making this change will make your server incompatible [...]\")",
       default = true,
       tweak = NoOnboardingRequirements
    )]
@@ -26,7 +26,7 @@ struct PermissionFreeWill;
    settings: Options,
    grants: [],
    description: "Skips the permission lockout prevention and onboarding requirements checks (Desktop)",
-   version: "0.1.0",
+   version: "0.1.1",
    author: "Cindercord",
 )]
 impl Plugin for PermissionFreeWill {}

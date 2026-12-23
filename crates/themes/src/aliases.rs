@@ -247,7 +247,6 @@ fn expand_status_and_feedback(vars: &BTreeMap<String, String>, tokens: &mut BTre
 
    if let Some(danger) = pick(vars, &["--danger-color", "--status-danger", "--text-danger"]) {
       let dir = if danger.to_hsla().l > 0.55 { -1.0 } else { 1.0 };
-      let on_danger = danger.readable_foreground();
       for (name, color) in [
          ("status-danger", danger),
          ("text-feedback-critical", danger),
@@ -259,12 +258,6 @@ fn expand_status_and_feedback(vars: &BTreeMap<String, String>, tokens: &mut BTre
          ("control-critical-primary-background-default", danger),
          ("control-critical-primary-background-hover", danger.shift_lightness(0.06 * dir)),
          ("control-critical-primary-background-active", danger.shift_lightness(0.11 * dir)),
-         ("control-critical-primary-text-default", on_danger),
-         ("control-critical-primary-text-hover", on_danger),
-         ("control-critical-primary-text-active", on_danger),
-         ("control-critical-primary-icon-default", on_danger),
-         ("control-critical-primary-icon-hover", on_danger),
-         ("control-critical-primary-icon-active", on_danger),
       ] {
          tokens.insert(name.to_owned(), color);
       }

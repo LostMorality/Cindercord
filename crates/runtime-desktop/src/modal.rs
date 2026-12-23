@@ -185,6 +185,8 @@ pub struct ModalButton {
    pub danger:   bool,
    /// Drawn as the page's main action.
    pub primary:  bool,
+   /// Mana's own look to draw instead of the one the flags above pick.
+   pub look:     Option<BtnVariant>,
    pub on_press: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -222,15 +224,9 @@ pub enum ModalSection {
       danger: bool,
    },
    /// Starts a card: a side bar down everything until the next card.
-   Card {
-      title: String,
-      text:  String,
-   },
+   Card { title: String, text: String },
    /// Titles a group of settings, usually inside a card.
-   Heading {
-      title: String,
-      text:  String,
-   },
+   Heading { title: String, text: String },
    /// Buttons in a page's footer, left of its Close.
    Footer(Vec<ModalButton>),
    /// Makes the page a plugin's dialog: `subtitle` under its title, `size`
@@ -283,7 +279,10 @@ pub enum ModalSection {
       on_slide: crate::slider::OnSlide,
    },
    /// A wasm plugin's node tree, drawn as built, reporting to `on_event`.
+   ///
+   /// Under its setting's name and description where it is one's control.
    Tree {
+      label:    Option<(String, Option<String>)>,
       page:     u64,
       root:     PageNode,
       on_event: Arc<dyn Fn(PageEvent) + Send + Sync>,
@@ -3014,6 +3013,7 @@ pub fn open_choice(
                size:     None,
                danger:   option.danger,
                primary:  false,
+               look: None,
                on_press: Arc::new(move || {
                   finish_choice(&picked, i32::try_from(index).unwrap_or(-1));
                }),
@@ -5070,27 +5070,20 @@ fn build_page_body(
 ) -> Option<RawDiv> {
    let mut body = gpui::v_stack(14.0)?;
    gpui::style_div(&mut body, |s| s.length(s.at.size[0], W_FULL));
-   let mut settings_start = None;
+   // The body above the settings, which `body` is once they start.
+   let mut above: Option<RawDiv> = None;
    // The body around the open card, which `body` is while one is open.
    let mut outer: Option<RawDiv> = None;
    for (sec_idx, section) in spec.sections.iter().enumerate() {
-      let boxed = matches!(section, ModalSection::Card { .. } | ModalSection::Heading { .. });
-      if settings_start.is_some_and(|first| sec_idx > first) && outer.is_none() && !boxed {
-         let mut divider = gpui::raw_div()?;
-         gpui::style_div(&mut divider, |s| {
-            s.length(s.at.size[1], gpui_px(1.0));
-            s.solid_background(crate::mana_theme::color_to_hsla(
-               crate::mana_theme::sunbird_palette().border,
-               Some(0.35),
-            ));
-         });
-         body = gpui::push_div(body, divider);
-      }
       let frame = spec.frames.get(sec_idx).copied().unwrap_or_default();
       match section {
          ModalSection::Settings => {
-            settings_start = Some(sec_idx + 1);
-            body = gpui::push_div(body, gpui::text_block("Settings", "")?);
+            body = gpui::push_div(body, section_title("Settings", "", 16.0)?);
+            if above.is_none() {
+               let mut settings = gpui::v_stack(settings_gap(&spec.sections))?;
+               gpui::style_div(&mut settings, |s| s.length(s.at.size[0], W_FULL));
+               above = Some(std::mem::replace(&mut body, settings));
+            }
          },
          ModalSection::SettingAction {
             label,
@@ -5150,11 +5143,11 @@ fn build_page_body(
                row = if let Some(btn) = drawn {
                   gpui::push_div(row, btn)
                } else {
-                  let variant = match style {
+                  let variant = b.look.unwrap_or(match style {
                      ButtonStyle::Danger => BtnVariant::Critical,
                      ButtonStyle::Primary => BtnVariant::Primary,
                      _ => BtnVariant::Secondary,
-                  };
+                  });
                   push_modal_button(
                      row,
                      &format!("sunbird-modal-btn-{sec_idx}-{btn_idx}"),
@@ -5210,7 +5203,11 @@ fn build_page_body(
                None => body,
             };
             outer = Some(around);
-            body = gpui::push_div(card()?, section_title(title, text, 19.0)?);
+            body = if title.is_empty() && text.is_empty() {
+               plain_card()?
+            } else {
+               gpui::push_div(card()?, section_title(title, text, 19.0)?)
+            };
          },
          ModalSection::Heading { title, text } => {
             body = gpui::push_div(body, section_title(title, text, 16.0)?);
@@ -5298,8 +5295,8 @@ fn build_page_body(
             toggle,
             options,
          } => {
-            let mut block = if settings_start.is_some() {
-               setting_column(0.38)?
+            let mut block = if above.is_some() {
+               setting_block(label, description.as_deref())?
             } else {
                titled_block(6.0, Some(label), description.as_deref())?
             };
@@ -5313,11 +5310,7 @@ fn build_page_body(
                options,
                values: None,
             };
-            let mut block = select.push(block, settings_start.is_some());
-            if settings_start.is_some() {
-               block = setting_row(label, description.as_deref(), block)?;
-            }
-            body = push_section(body, block, frame);
+            body = push_section(body, select.push(block, above.is_some()), frame);
          },
          ModalSection::Keybind {
             label,
@@ -5354,21 +5347,15 @@ fn build_page_body(
                set: 0,
                on_change,
             };
-            let block = if settings_start.is_some() {
-               let input = field_block(
-                  window,
-                  app,
-                  setting_column(if *multiline { 0.5 } else { 0.38 })?,
-                  &field,
-               )?;
-               setting_row(label, description.as_deref(), input)?
+            let block = if above.is_some() {
+               setting_block(label, description.as_deref())?
             } else {
-               let block = titled_block(6.0, Some(label), description.as_deref())?;
-               field_block(window, app, block, &field)?
+               titled_block(6.0, Some(label), description.as_deref())?
             };
-            body = push_section(body, block, frame);
+            body = push_section(body, field_block(window, app, block, &field)?, frame);
          },
          ModalSection::Tree {
+            label,
             page,
             root,
             on_event,
@@ -5385,16 +5372,48 @@ fn build_page_body(
                interactive,
                listing: Listing::Off,
             };
-            if let Some(div) = tree.build(root) {
+            if let Some(mut div) = tree.build(root) {
+               if let Some((title, description)) = label {
+                  div = gpui::push_div(setting_block(title, description.as_deref())?, div);
+               }
                body = push_section(body, div, frame);
             }
          },
       }
    }
-   Some(match outer {
-      Some(around) => gpui::push_div(around, body),
-      None => body,
-   })
+   for around in [outer, above].into_iter().flatten() {
+      body = gpui::push_div(around, body);
+   }
+   Some(body)
+}
+
+/// Equicord's space between settings, or the smaller one of its lists of
+/// cards.
+fn settings_gap(sections: &[ModalSection]) -> f32 {
+   let plain = |section: &ModalSection| matches!(section, ModalSection::Card { title, text } if title.is_empty() && text.is_empty());
+   if sections.iter().any(plain) {
+      16.0
+   } else {
+      20.0
+   }
+}
+
+/// An untitled [`ModalSection::Card`]'s box, Equicord's `Card`.
+fn plain_card() -> Option<RawDiv> {
+   let mut card = gpui::v_stack(16.0)?;
+   gpui::style_div(&mut card, |s| {
+      s.length(s.at.size[0], W_FULL);
+      s.lengths(&s.at.padding, gpui_px(16.0));
+      s.lengths(&s.at.corner_radii, gpui_px(8.0));
+      s.lengths(&s.at.border_widths, gpui_px(1.0));
+      let border =
+         crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().border, None);
+      s.hsla(s.at.border_color, border);
+      if let Some(fill) = crate::mana_theme::read_token("card-background-default") {
+         s.solid_background(crate::mana_theme::color_to_hsla(fill, None));
+      }
+   });
+   Some(card)
 }
 
 /// A [`ModalSection::Card`]'s box.
@@ -5430,6 +5449,29 @@ fn section_title(title: &str, text: &str, font_px: f32) -> Option<RawDiv> {
       paragraphs = gpui::push_div(paragraphs, plain_text_div(line, None, 14.0)?);
    }
    Some(gpui::push_div(block, paragraphs))
+}
+
+/// A setting's name and description, for its control to go under at full
+/// width as Equicord's does.
+fn setting_block(label: &str, description: Option<&str>) -> Option<RawDiv> {
+   let mut block = gpui::v_stack(8.0)?;
+   gpui::style_div(&mut block, |s| s.length(s.at.size[0], W_FULL));
+   let mut text = gpui::v_stack(4.0)?;
+   let mut title = plain_text_div(label, None, 16.0)?;
+   gpui::style_div(&mut title, |s| {
+      if let Some(weight) = s.at.font_weight {
+         s.float(weight, 500.0);
+      }
+   });
+   text = gpui::push_div(text, title);
+   for line in description
+      .unwrap_or_default()
+      .lines()
+      .filter(|line| !line.is_empty())
+   {
+      text = gpui::push_div(text, plain_text_div(line, None, 14.0)?);
+   }
+   Some(gpui::push_div(block, text))
 }
 
 fn setting_column(width: f32) -> Option<RawDiv> {

@@ -4,6 +4,7 @@ use plugin_harness::{
    App,
    Event,
    Message,
+   Method,
    Read,
    Received,
    scenario,
@@ -61,14 +62,30 @@ scenario!(fetches_someone_unknown_then_updates_the_message, |app| {
    assert_eq!(app.requests(), [Api::Profile { user: STRANGER }]);
 });
 
-scenario!(asks_once_for_someone_discord_does_not_know, |app| {
+scenario!(
+   asks_both_ways_once_for_someone_discord_does_not_know,
+   |app| {
    app.reply(Api::Profile { user: STRANGER }, 404);
+   app.reply(
+      Api::Other {
+         method: Method::Get,
+         path:   format!("/users/{STRANGER}"),
+      },
+      404,
+   );
 
    assert!(mentioning(app, 901, &[STRANGER]).mentions().is_empty());
    assert!(app.edited().is_none());
    assert!(mentioning(app, 902, &[STRANGER]).mentions().is_empty());
-   assert_eq!(app.requests(), [Api::Profile { user: STRANGER }]);
-});
+      assert_eq!(app.requests(), [
+         Api::Profile { user: STRANGER },
+         Api::Other {
+            method: Method::Get,
+            path:   format!("/users/{STRANGER}"),
+         },
+      ]);
+}
+);
 
 scenario!(asks_for_nobody_in_a_message_that_mentions_many, |app| {
    let many = [STRANGER, STRANGER + 1, STRANGER + 2, STRANGER + 3];
