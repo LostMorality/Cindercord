@@ -282,7 +282,6 @@ pub mod buttons {
          RcFnVtbl,
          W_FULL,
          build_raw_button,
-         flex,
          gpui_px,
          gpui_rems,
          h_row,
@@ -305,15 +304,20 @@ pub mod buttons {
 
    /// A plugin button as the render draws it: its icon, else its label, in
    /// its `tint` while it has one.
+   #[derive(Default)]
    pub struct Button {
-      pub id:    u64,
-      pub label: String,
+      pub id:         u64,
+      pub label:      String,
       /// The plugin's ARGB tint.
       pub tint:       Option<u32>,
       /// An ARGB box behind the icon, like the account row's muted mic.
       pub background: Option<u32>,
       /// The SVG the plugin passed as its icon, registered for drawing.
       pub icon:       Option<&'static str>,
+      /// The part of the icon drawn over it in a color of its own.
+      pub mark:       Option<(&'static str, u32)>,
+      /// How wide the icon asks to be, in pixels.
+      pub width:      Option<f32>,
    }
 
    /// Where a plugin button goes.
@@ -745,23 +749,23 @@ pub mod buttons {
       static IN_BAR: Cell<bool> = const { Cell::new(false) };
    }
 
-   /// The emoji button's wrapper, which the plugin buttons join.
-   const ANCHOR: &[u8] = b"emoji-tooltip";
+   /// The message field, which the plugin buttons sit at the end of.
+   const ANCHOR: &[u8] = b"composer-field";
    /// The account row's microphone button and its menu chevron, which the
    /// account buttons go ahead of.
    const ACCOUNT_ANCHOR: &[u8] = b"account-input-pair";
-   /// The account row's buttons are 2rem boxes around 1.25rem icons.
-   const ACCOUNT_PAD_REMS: f32 = 0.375;
-   const ACCOUNT_GAP_REMS: f32 = 0.5;
-   /// The chat bar's icons sit 2.5rem apart, so they follow Discord's zoom:
-   /// 1.25rem boxes with 1.25rem between ours, and less before the emoji
-   /// button, whose element is wider than its icon.
+   /// The account row's buttons are 32px boxes around 20px icons, at any zoom.
+   const ACCOUNT_PAD_PX: f32 = 6.0;
+   const ACCOUNT_ICON_PX: f32 = 20.0;
+   const ACCOUNT_GAP_PX: f32 = 8.0;
+   /// An icon in the GIF picker, which follows Discord's zoom.
    pub const ICON_REMS: f32 = 1.25;
-   const GAP_REMS: f32 = 1.25;
-   const EMOJI_GAP_REMS: f32 = 0.875;
-   /// The bar puts less before the emoji button's wrapper than between its
-   /// other buttons, measured 0.375rem short.
-   const LEAD_REMS: f32 = 0.375;
+   /// The chat bar's own buttons: the box, the icon in it and the step from
+   /// one to the next, in pixels. The bar is `LINE_PX` high with one line.
+   const BOX_PX: f32 = 32.0;
+   const BAR_ICON_PX: f32 = 20.0;
+   const STEP_PX: f32 = 40.0;
+   const LINE_PX: f32 = 56.0;
    /// `CursorStyle::PointingHand`.
    const CURSOR_POINTING_HAND: u8 = 5;
 
@@ -803,6 +807,8 @@ pub mod buttons {
       }
       // SAFETY: the id, `len` bytes.
       let id = unsafe { std::slice::from_raw_parts(id, len) };
+      // SAFETY: `out` holds the div `Div::id` just returned.
+      unsafe { crate::tab_bar::placed(id, out) };
       if super::row_hidden(id) {
          // SAFETY: `out` holds the div `Div::id` just returned.
          style_div(unsafe { &mut *out }, |s| s.set(s.at.display, DISPLAY_NONE));
@@ -811,6 +817,8 @@ pub mod buttons {
       let in_panel = crate::user_panel::inside();
       #[cfg(any(x86_desktop, arm64_desktop))]
       let in_box = in_bar || super::input::in_field();
+      #[cfg(not(any(x86_desktop, arm64_desktop)))]
+      let in_box = in_bar;
       #[cfg(any(x86_desktop, arm64_desktop))]
       if in_box && id == b"composer-field" {
          super::input::FIELD_DRAWN.set(true);
@@ -819,7 +827,8 @@ pub mod buttons {
       if in_box && id == b"autocomplete-listbox" {
          super::input::LIST_DRAWN.set(true);
       }
-      if in_bar && id == ANCHOR {
+      // Newer clients draw the message field in a render of its own.
+      if in_box && id == ANCHOR {
          let _ = panic::catch_unwind(AssertUnwindSafe(|| join(out)));
       } else if in_panel && crate::user_panel::is_anchor(id) {
          crate::user_panel::join(out);
@@ -837,40 +846,40 @@ pub mod buttons {
       ORIG_ID.get().is_some()
    }
 
-   /// Lays the emoji button's wrapper out as a row and puts the plugin buttons
-   /// in it, ahead of the emoji button Discord adds next.
-   fn join(wrapper: *mut RawDiv) {
-      const ALIGN_CENTER: u8 = 4;
+   /// Leaves room at the end of the message field and puts the plugin buttons
+   /// in it, so they come before the gift button like the original's, on the
+   /// field's first line.
+   fn join(field: *mut RawDiv) {
       let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
       if buttons.is_empty() {
          return;
       }
-      // SAFETY: `wrapper` holds the div `Div::id` just returned, and gets back
-      // the div it becomes.
-      let div = unsafe { ptr::read(wrapper) };
-      let Some(mut div) = flex(div) else {
-         return;
-      };
-      style_div(&mut div, |s| {
-         s.lengths(&s.at.gap, gpui_rems(EMOJI_GAP_REMS));
-         s.set(s.at.align_items, ALIGN_CENTER);
-      });
       let Some(mut ours) = h_row(0.0, false) else {
          return;
       };
+      let count = f32::from(u8::try_from(buttons.len()).unwrap_or(u8::MAX));
       style_div(&mut ours, |s| {
-         s.lengths(&s.at.gap, gpui_rems(GAP_REMS));
-         s.length(s.at.padding[3], gpui_rems(LEAD_REMS));
+         s.lengths(&s.at.gap, gpui_px(STEP_PX - BOX_PX));
+         s.set(s.at.position, gpui::POSITION_ABSOLUTE);
+         s.length(s.at.inset[0], gpui_px((LINE_PX - BOX_PX) / 2.0));
+         s.length(s.at.inset[1], gpui_px(STEP_PX - BOX_PX));
       });
       for button in buttons.iter() {
-         if let Some(cell) = icon_button(button, 0.0) {
+         let icon = button.width.unwrap_or(BAR_ICON_PX);
+         let pad = Some(gpui_px((BOX_PX - icon) / 2.0));
+         if let Some(cell) = icon_button(button, gpui_px(icon), pad) {
             ours = push_cell(ours, cell, button, "sunbird-composer");
          }
       }
       drop(buttons);
-      div = push_div(div, ours);
-      // SAFETY: as above.
-      unsafe { ptr::write(wrapper, div) };
+      let joined = |mut div: RawDiv| {
+         style_div(&mut div, |s| {
+            s.length(s.at.padding[1], gpui_px(STEP_PX * count));
+         });
+         push_div(div, ours)
+      };
+      // SAFETY: `field` holds the div `Div::id` just returned.
+      unsafe { crate::gpui::remake(field.cast(), joined) };
       crate::health::slot_drawn(phoenix_runtime::MountSlot::ComposerActions);
    }
 
@@ -884,14 +893,15 @@ pub mod buttons {
       }
       let mut ours = h_row(0.0, false)?;
       style_div(&mut ours, |s| {
-         s.lengths(&s.at.gap, gpui_rems(ACCOUNT_GAP_REMS));
+         s.lengths(&s.at.gap, gpui_px(ACCOUNT_GAP_PX));
          s.set(s.at.align_items, ALIGN_CENTER);
          if pad_right {
-            s.length(s.at.padding[1], gpui_rems(ACCOUNT_GAP_REMS));
+            s.length(s.at.padding[1], gpui_px(ACCOUNT_GAP_PX));
          }
       });
       for button in buttons.iter() {
-         if let Some(cell) = icon_button(button, ACCOUNT_PAD_REMS) {
+         let pad = Some(gpui_px(ACCOUNT_PAD_PX));
+         if let Some(cell) = icon_button(button, gpui_px(ACCOUNT_ICON_PX), pad) {
             ours = push_cell(ours, cell, button, "sunbird-account");
          }
       }
@@ -906,11 +916,8 @@ pub mod buttons {
       let Some(ours) = build_account_row(true) else {
          return;
       };
-      // SAFETY: `pair` holds the div `Div::id` just returned, and gets back the
-      // div it becomes.
-      let div = unsafe { ptr::read(pair) };
-      // SAFETY: as above.
-      unsafe { ptr::write(pair, push_div(div, ours)) };
+      // SAFETY: `pair` holds the div `Div::id` just returned.
+      unsafe { crate::gpui::push_into(pair.cast(), ours) };
    }
 
    /// `row` with `cell` added, inside a tooltip of `button`'s label when
@@ -1029,10 +1036,31 @@ pub mod buttons {
          out.assume_init()
       }
    }
+   impl Button {
+      /// The button with `icon` drawn on it, a part of it that has a color of
+      /// its own over the rest.
+      #[must_use]
+      pub fn drawn(mut self, icon: Option<&phoenix_runtime::IconSpec>) -> Self {
+         use crate::icons;
+
+         let marked = icon.and_then(icons::marked);
+         self.width = icon.and_then(icons::width);
+         self.icon = marked
+            .as_ref()
+            .map(|(rest, ..)| rest)
+            .or(icon)
+            .and_then(icons::path);
+         self.mark = marked
+            .as_ref()
+            .and_then(|(_, mark, color)| Some((icons::path(mark)?, *color)));
+         self
+      }
+   }
+
    /// `button` drawn like the chat bar's own, with its label as a tooltip
    /// where Mana's `Clickable` was found.
    pub fn element(button: &Button) -> Option<RawAnyElement> {
-      let cell = icon_button(button, 0.0)?;
+      let cell = icon_button(button, gpui_rems(ICON_REMS), None)?;
       match CLICKABLE.get() {
          Some(found) => {
             let id = format!("sunbird-gif-{}", button.id);
@@ -1052,9 +1080,9 @@ pub mod buttons {
    }
 
    /// A button drawn like the chat bar's own: its icon in Discord's
-   /// interactive icon color, or the plugin's tint while it has one, with
-   /// `pad_rems` around it.
-   fn icon_button(button: &Button, pad_rems: f32) -> Option<RawDiv> {
+   /// interactive icon color, or the plugin's tint while it has one, `size`
+   /// wide with `pad` around it.
+   fn icon_button(button: &Button, size: u64, pad: Option<u64>) -> Option<RawDiv> {
       let color = button.tint.map_or_else(
          || crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().icon, None),
          gpui::argb_to_hsla,
@@ -1062,8 +1090,8 @@ pub mod buttons {
       let mut cell = h_row(0.0, false)?;
       style_div(&mut cell, |s| {
          s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
-         if pad_rems > 0.0 {
-            s.lengths(&s.at.padding, gpui_rems(pad_rems));
+         if let Some(pad) = pad {
+            s.lengths(&s.at.padding, pad);
          }
          if let Some(background) = button.background {
             s.solid_background(gpui::argb_to_hsla(background));
@@ -1072,9 +1100,22 @@ pub mod buttons {
       });
       if let Some(mut icon) = button
          .icon
-         .and_then(|path| svg_any(path, gpui_rems(ICON_REMS), color))
+         .and_then(|path| svg_any(path, size, color))
       {
          push_any(&mut cell, &mut icon);
+         if let Some((path, color)) = button.mark
+            && let Some(mut mark) = svg_any(path, size, gpui::argb_to_hsla(color))
+            && let Some(mut over) = raw_div()
+         {
+            style_div(&mut over, |s| {
+               let inset = pad.unwrap_or_else(|| gpui_px(0.0));
+               s.set(s.at.position, gpui::POSITION_ABSOLUTE);
+               s.length(s.at.inset[0], inset);
+               s.length(s.at.inset[3], inset);
+            });
+            push_any(&mut over, &mut mark);
+            cell = push_div(cell, over);
+         }
       } else {
          let mut label = raw_div()?;
          style_div(&mut label, |s| {
@@ -1224,7 +1265,7 @@ pub mod buttons {
    /// Puts the plugin buttons in a row ahead of the element `sret` holds, on
    /// desktops without the `Div::id` hook.
    fn decorate(sret: *mut RawAnyElement) {
-      // Where the buttons join the emoji button, the bar is left as is.
+      // Where the buttons join the message field, the bar is left as is.
       if ORIG_ID.get().is_some() {
          return;
       }

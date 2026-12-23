@@ -50,6 +50,7 @@ use crate::{
       sunbird_palette,
    },
    modal,
+   popout::token,
 };
 
 /// A plugin's button, as drawn.
@@ -90,7 +91,7 @@ struct Heights {
 
 /// Home's index among the entries.
 const HOME: usize = 0;
-/// Space between Home and the buttons, and under the last button.
+/// Space between Home and the buttons. The list puts as much under the last.
 const GAP_PX: f32 = 8.0;
 /// `AlignItems::Center`, and `JustifyContent::Center`.
 const ALIGN_CENTER: u8 = 4;
@@ -100,8 +101,10 @@ const CURSOR_POINTING_HAND: u8 = 5;
 /// A server's icon is this wide, and so are the buttons.
 const BUTTON_PX: f32 = 48.0;
 const FONT_PX: f32 = 11.0;
-const ICON_PX: f32 = 22.0;
-const ICON_PILL_PX: f32 = 40.0;
+/// An icon button is Discord's round button: a tile as large as a server's.
+const ICON_PX: f32 = 26.0;
+const TILE_PX: f32 = 40.0;
+const TILE_RADIUS_PX: f32 = 12.0;
 const SEMIBOLD: f32 = 600.0;
 
 static ORIGINAL: OnceLock<ItemFn> = OnceLock::new();
@@ -326,8 +329,6 @@ fn decorate(sret: *mut RawAnyElement) {
       s.set(s.at.align_items, ALIGN_CENTER);
       if row {
          crate::rail_row::beside_home(s);
-      } else {
-         s.length(s.at.padding[2], gpui_px(GAP_PX));
       }
    });
    // SAFETY: moves Home's element out of `sret`, which gets it back or the
@@ -382,14 +383,24 @@ fn pill(button: &Button) -> Option<RawDiv> {
       gpui::hover_background(
          &mut pill,
          &format!("sunbird-server-list-button-{}", button.id),
-         color_to_hsla(palette.bg_surface.mix(palette.text, 0.10), None),
+         if button.icon.is_some() {
+            token("background-brand", color_to_hsla(palette.accent, None))
+         } else {
+            color_to_hsla(palette.bg_surface.mix(palette.text, 0.10), None)
+         },
       );
    }
+   let front = token("text-default", color_to_hsla(palette.text, None));
    let icon = button
       .icon
-      .and_then(|path| gpui::svg_any(path, gpui_px(ICON_PX), color_to_hsla(palette.text_muted, None)));
+      .and_then(|path| gpui::svg_any(path, gpui_px(ICON_PX), front));
    if let Some(mut icon) = icon {
-      style_div(&mut pill, |s| s.length(s.at.size[1], gpui_px(ICON_PILL_PX)));
+      style_div(&mut pill, |s| {
+         s.lengths(&s.at.size, gpui_px(TILE_PX));
+         s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(0.0));
+         s.lengths(&s.at.corner_radii, gpui_px(TILE_RADIUS_PX));
+         s.float(s.at.flex_shrink, 0.0);
+      });
       if !push_any(&mut pill, &mut icon) {
          return None;
       }

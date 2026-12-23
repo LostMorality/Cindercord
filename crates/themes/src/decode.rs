@@ -2,7 +2,8 @@
 //!
 //! Formats: `PNG`, `JPEG`, `GIF`, `WebP` and
 //! `SVG` (animated `GIF` and `WebP` keep every frame with its delay; an `SVG`
-//! is drawn once, without its text or embedded pictures), scaled down to
+//! is drawn once, its text in the system's fonts, without embedded pictures),
+//! scaled down to
 //! what a window backdrop needs, then put through the theme's
 //! `--background-filter`.
 //!
@@ -149,12 +150,17 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
 /// Decodes `bytes`, sniffed by signature, into frames no larger than
 /// [`MAX_SIDE`] (or [`MAX_ANIMATED_SIDE`] for animations).
 pub fn decode(bytes: &[u8]) -> Result<Picture, DecodeError> {
+   decode_for(bytes, SVG_SIDE)
+}
+
+/// [`decode`], with an SVG drawn `side` pixels long on its longest side.
+pub fn decode_for(bytes: &[u8], side: u32) -> Result<Picture, DecodeError> {
    let picture = match kind_of(bytes) {
       ImageKind::Png => decode_png(bytes)?,
       ImageKind::Jpeg => decode_jpeg(bytes)?,
       ImageKind::Gif => decode_gif(bytes)?,
       ImageKind::Webp => decode_webp(bytes)?,
-      ImageKind::Svg => decode_svg(bytes)?,
+      ImageKind::Svg => decode_svg(bytes, side.clamp(1, SVG_SIDE))?,
       kind => return Err(DecodeError::Unsupported(kind)),
    };
    if picture.width == 0 || picture.height == 0 || picture.frames.is_empty() {
@@ -164,27 +170,37 @@ pub fn decode(bytes: &[u8]) -> Result<Picture, DecodeError> {
 }
 
 /// Draws an `SVG` with its longest side at [`SVG_SIDE`], whatever size it
-/// declares. Text and embedded pictures are left out: no fonts or files are
-/// read.
-fn decode_svg(bytes: &[u8]) -> Result<Picture, DecodeError> {
+/// declares. Text is set in the system's fonts; embedded pictures are left
+/// out, and no file a picture names is read.
+fn decode_svg(bytes: &[u8], side: u32) -> Result<Picture, DecodeError> {
    use resvg::{
       tiny_skia,
       usvg,
    };
-   let tree = usvg::Tree::from_data(bytes, &usvg::Options::default()).map_err(corrupt)?;
-   let size = tree.size();
-   let (declared_w, declared_h) = (size.width(), size.height());
+   let mut options = usvg::Options {
+      image_href_resolver: usvg::ImageHrefResolver {
+         resolve_data:   Box::new(|_, _, _| None),
+         resolve_string: Box::new(|_, _| None),
+      },
+      ..usvg::Options::default()
+   };
+   if has_text(bytes) {
+      options.fontdb = system_fonts();
+   }
+   let tree = usvg::Tree::from_data(bytes, &options).map_err(corrupt)?;
+   let natural = tree.size();
+   let (declared_w, declared_h) = (natural.width(), natural.height());
    if !(declared_w.is_finite() && declared_h.is_finite()) || declared_w <= 0.0 || declared_h <= 0.0 {
       return Err(DecodeError::Empty);
    }
-   #[expect(clippy::cast_precision_loss, reason = "SVG_SIDE is 2560, exact in f32")]
-   let scale = SVG_SIDE as f32 / declared_w.max(declared_h);
+   #[expect(clippy::cast_precision_loss, reason = "at most SVG_SIDE, exact in f32")]
+   let scale = side as f32 / declared_w.max(declared_h);
    #[expect(
       clippy::cast_possible_truncation,
       clippy::cast_sign_loss,
       reason = "declared * scale is positive and at most SVG_SIDE"
    )]
-   let side_px = |declared: f32| ((declared * scale).round() as u32).clamp(1, SVG_SIDE);
+   let side_px = |declared: f32| ((declared * scale).round() as u32).clamp(1, side);
    let (width, height) = (side_px(declared_w), side_px(declared_h));
    let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or(DecodeError::Empty)?;
    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
@@ -201,6 +217,89 @@ fn decode_svg(bytes: &[u8]) -> Result<Picture, DecodeError> {
       height,
       frames: vec![Frame { rgba, delay_ms: 0 }],
    })
+}
+
+/// Whether an `SVG` has text, the only reason to look at the system's fonts.
+fn has_text(bytes: &[u8]) -> bool {
+   bytes.windows(5).any(|word| word == b"<text")
+}
+
+/// The fonts installed on this computer, listed the first time a picture has
+/// text.
+fn system_fonts() -> std::sync::Arc<resvg::usvg::fontdb::Database> {
+   use std::sync::{
+      Arc,
+      LazyLock,
+   };
+
+   use resvg::usvg::fontdb::Database;
+
+   static FONTS: LazyLock<Arc<Database>> = LazyLock::new(|| {
+      let mut fonts = Database::new();
+      fonts.load_system_fonts();
+      Arc::new(fonts)
+   });
+   Arc::clone(&FONTS)
+}
+
+/// How wide `letter` is in the PC's font `family` at `weight`, as a share of
+/// the font's size.
+///
+/// `None` for a font or letter the PC lacks, and until the PC's fonts are read,
+/// which the first question starts in the background.
+#[must_use]
+pub fn advance(family: &str, weight: f32, letter: char) -> Option<f32> {
+   use std::{
+      collections::HashMap,
+      sync::{
+         Mutex,
+         Once,
+         OnceLock,
+      },
+   };
+
+   use resvg::usvg::fontdb::{
+      Family,
+      Query,
+      Weight,
+   };
+
+   type Widths = HashMap<(String, u16, char), Option<f32>>;
+   static READY: OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+   static START: Once = Once::new();
+   static KNOWN: Mutex<Option<Widths>> = Mutex::new(None);
+
+   START.call_once(|| {
+      let read = || drop(READY.set(system_fonts()));
+      drop(
+         std::thread::Builder::new()
+            .name("theme-fonts".to_owned())
+            .spawn(read),
+      );
+   });
+   let fonts = READY.get()?;
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_sign_loss,
+      reason = "clamped to the range of weights"
+   )]
+   let weight = weight.clamp(1.0, 1000.0) as u16;
+   let mut known = KNOWN.lock().ok()?;
+   *known
+      .get_or_insert_default()
+      .entry((family.to_owned(), weight, letter))
+      .or_insert_with(|| {
+         let id = fonts.query(&Query {
+            families: &[Family::Name(family)],
+            weight: Weight(weight),
+            ..Query::default()
+         })?;
+         fonts.with_face_data(id, |data, index| {
+            let face = ttf_parser::Face::parse(data, index).ok()?;
+            let wide = face.glyph_hor_advance(face.glyph_index(letter)?)?;
+            Some(f32::from(wide) / f32::from(face.units_per_em()))
+         })?
+      })
 }
 
 fn corrupt(err: impl std::fmt::Display) -> DecodeError {
@@ -744,6 +843,46 @@ mod tests {
       assert!(decode(b"<svg xmlns='http://www.w3.org/2000/svg' width='0' height='0'/>").is_err());
       assert!(decode(b"<svg broken").is_err());
       assert!(matches!(decode(b"\x89PNG\r\n\x1A\nbroken"), Err(DecodeError::Corrupt(_))));
+   }
+
+   #[test]
+   fn draws_the_text_of_an_svg() {
+      if super::system_fonts().is_empty() {
+         return;
+      }
+      let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="50">
+         <text x="10" y="40" font-family="sans-serif" font-size="40" fill="#ff0000">HI</text>
+      </svg>"##;
+      let picture = decode(svg).unwrap();
+      assert!(
+         picture.frames[0]
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .contains(&[255, 0, 0, 255])
+      );
+   }
+
+   #[test]
+   fn reads_no_file_an_svg_names() {
+      let path = std::env::temp_dir().join("phoenix-themes-named.svg");
+      std::fs::write(
+         &path,
+         r##"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><rect width="9" height="9" fill="#f00"/></svg>"##,
+      )
+      .unwrap();
+      let svg = format!(
+         r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><image href="{}" width="9" height="9"/></svg>"#,
+         path.display()
+      );
+      let picture = decode(svg.as_bytes());
+      let _ = std::fs::remove_file(&path);
+      assert!(
+         picture.unwrap().frames[0]
+            .rgba
+            .iter()
+            .all(|&byte| byte == 0)
+      );
    }
 
    #[test]

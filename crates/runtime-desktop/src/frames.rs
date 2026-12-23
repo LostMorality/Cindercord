@@ -13,7 +13,10 @@ pub use imp::{
    set_whole_frames,
 };
 #[cfg(all(windows, x86_desktop))]
-pub use imp::set_grab_frames;
+pub use imp::{
+   present_in,
+   set_grab_frames,
+};
 
 /// Who wants frames kept running. Frames stop only once no one does, so one
 /// owner turning animation off can't stall another's.
@@ -24,6 +27,8 @@ pub enum Animator {
    Native,
    /// An animated backdrop picture.
    Backdrop,
+   /// Still pictures over the backdrop that a theme's keyframes move.
+   Layers,
 }
 
 impl Animator {
@@ -32,6 +37,7 @@ impl Animator {
       match self {
          Self::Native => 1,
          Self::Backdrop => 2,
+         Self::Layers => 4,
       }
    }
 }
@@ -56,6 +62,9 @@ pub const fn set_animating_by(_owner: Animator, _on: bool) -> bool {
 
 #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
 pub const fn present_again(_pace_with_display: bool) {}
+
+#[cfg(not(all(windows, x86_desktop)))]
+pub const fn present_in(_ms: u32) {}
 
 #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
 pub const fn set_whole_frames(_on: bool) {}
@@ -130,6 +139,9 @@ mod imp {
       /// Set during a window's present when a native library asks for another
       /// frame: 0 none, 1 `needs_present`, 2 `needs_present` + `Os::frame_again`.
       static PRESENT_AGAIN: Cell<u8> = const { Cell::new(0) };
+      /// As [`PRESENT_AGAIN`], in how many milliseconds, 0 for none asked.
+      #[cfg(windows)]
+      static PRESENT_IN: Cell<u32> = const { Cell::new(0) };
    }
 
    pub fn install(ix: &crate::located::LazyIndex<'_>) {
@@ -218,6 +230,18 @@ mod imp {
       PRESENT_AGAIN.set(PRESENT_AGAIN.get().max(want));
    }
 
+   /// From inside a window's present: asks for that window's next frame in
+   /// `ms` milliseconds, for content that changes less often than the
+   /// display. The soonest frame asked for wins.
+   #[cfg(windows)]
+   pub fn present_in(ms: u32) {
+      let ms = ms.max(1);
+      PRESENT_IN.set(match PRESENT_IN.get() {
+         0 => ms,
+         asked => asked.min(ms),
+      });
+   }
+
    /// Discord's GPUI tracks damage: it redraws only what changed and skips the
    /// frames where nothing did, which would freeze animated content between UI
    /// changes. While animation is active, this sets Phoenix's
@@ -303,9 +327,22 @@ mod imp {
       // SAFETY: sunhook stores the original's entry before the jump goes in.
       let orig = unsafe { std::mem::transmute::<*mut c_void, PresentFn>(entry) };
       let outer = PRESENT_AGAIN.replace(0);
+      #[cfg(windows)]
+      let outer_in = PRESENT_IN.replace(0);
       // SAFETY: forwarding `&self`.
       unsafe { orig(window) };
       let wanted = PRESENT_AGAIN.replace(outer);
+      #[cfg(windows)]
+      if let wait @ 1.. = PRESENT_IN.replace(outer_in)
+         && wanted == 0
+         && ANIMATING.load(Ordering::Acquire)
+         && let Some(flag) = FOUND
+            .get()
+            .and_then(|found| needs_present(window, found.needs_present))
+      {
+         later::arm(flag, wait);
+         DRAWN_AT.store(now_ms(), Ordering::Relaxed);
+      }
       if wanted == 0 || !ANIMATING.load(Ordering::Acquire) {
          return;
       }
@@ -349,6 +386,90 @@ mod imp {
    #[cfg(windows)]
    fn now_ms() -> u64 {
       u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
+   }
+
+   /// Arms windows' `needs_present` a while after their present.
+   #[cfg(windows)]
+   mod later {
+      use std::cell::{
+         Cell,
+         RefCell,
+      };
+
+      use super::{
+         DesktopOs as _,
+         Os,
+         RC_VALUE,
+      };
+
+      #[link(name = "user32")]
+      unsafe extern "system" {
+         fn SetTimer(
+            hwnd: isize,
+            id: usize,
+            elapsed: u32,
+            proc: Option<unsafe extern "system" fn(isize, u32, usize, u32)>,
+         ) -> usize;
+         fn KillTimer(hwnd: isize, id: usize) -> i32;
+      }
+
+      thread_local! {
+         static TIMER: Cell<usize> = const { Cell::new(0) };
+         static FLAGS: RefCell<Vec<Held>> = const { RefCell::new(Vec::new()) };
+      }
+
+      /// A `needs_present` flag, with a strong count of its `Rc` so its window
+      /// can close before the timer fires.
+      struct Held(usize);
+
+      impl Held {
+         /// `flag` is what `needs_present` answered on this thread.
+         fn new(flag: usize) -> Self {
+            let held = Self(flag);
+            // SAFETY: the window holds the `Rc` now, and its counts are only
+            // touched on this thread, the one presenting.
+            unsafe { *held.strong() += 1 };
+            held
+         }
+
+         const fn strong(&self) -> *mut usize {
+            std::ptr::with_exposed_provenance_mut(self.0 - RC_VALUE)
+         }
+
+         /// Sets the flag and lets go. The last holder's few bytes are leaked
+         /// rather than freed with an allocator that isn't Discord's.
+         fn set(self) {
+            // SAFETY: as in `new`; the count taken there keeps it alive.
+            unsafe {
+               std::ptr::with_exposed_provenance_mut::<u8>(self.0).write(1);
+               *self.strong() -= 1;
+            }
+         }
+      }
+
+      /// Sets `flag` in `ms` milliseconds, or with the timer already running.
+      pub fn arm(flag: usize, ms: u32) {
+         FLAGS.with_borrow_mut(|flags| {
+            if !flags.iter().any(|held| held.0 == flag) {
+               flags.push(Held::new(flag));
+            }
+         });
+         if TIMER.get() == 0 {
+            // SAFETY: a timer of this thread, whose message loop runs the
+            // static callback.
+            TIMER.set(unsafe { SetTimer(0, 0, ms, Some(fire)) });
+         }
+      }
+
+      unsafe extern "system" fn fire(_: isize, _: u32, id: usize, _: u32) {
+         // SAFETY: the timer belongs to this thread.
+         unsafe { KillTimer(0, id) };
+         TIMER.set(0);
+         for held in FLAGS.take() {
+            held.set();
+         }
+         Os::request_frames();
+      }
    }
 
    /// Restarts present-only frames when GPUI's own refresh chain stalls.

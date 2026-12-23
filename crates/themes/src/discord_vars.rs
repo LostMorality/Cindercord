@@ -6,7 +6,10 @@ use std::{
    sync::LazyLock,
 };
 
-use crate::css::ThemeMode;
+use crate::css::{
+   DarkLook,
+   ThemeMode,
+};
 
 type Table = HashMap<&'static str, &'static str>;
 
@@ -16,6 +19,10 @@ struct Vars {
    colors: Table,
    both:   Table,
    dark:   Table,
+   /// What Discord's own Dark has otherwise than plain dark.
+   darker: Table,
+   /// The same for Onyx.
+   onyx:   Table,
    light:  Table,
 }
 
@@ -29,6 +36,8 @@ fn read(text: &'static str) -> Vars {
          "[colors]" => table = &mut vars.colors,
          "[both]" => table = &mut vars.both,
          "[dark]" => table = &mut vars.dark,
+         "[darker]" => table = &mut vars.darker,
+         "[midnight]" => table = &mut vars.onyx,
          "[light]" => table = &mut vars.light,
          _ => {
             if let Some((name, value)) = line.split_once(' ').filter(|_| !line.starts_with('#')) {
@@ -40,16 +49,39 @@ fn read(text: &'static str) -> Vars {
    vars
 }
 
-/// Discord's value of the custom property `name` in `mode`, which may point
-/// at others with `var()`.
-pub fn discord_var(name: &str, mode: ThemeMode) -> Option<String> {
+impl Vars {
+   /// What `look` has otherwise than plain dark.
+   const fn of_look(&self, look: DarkLook) -> Option<&Table> {
+      match look {
+         DarkLook::Ash => None,
+         DarkLook::Dark => Some(&self.darker),
+         DarkLook::Onyx => Some(&self.onyx),
+      }
+   }
+}
+
+/// The names of the variables `look` has otherwise than plain dark.
+pub fn changed_by(look: DarkLook) -> impl Iterator<Item = &'static str> {
+   VARS
+      .of_look(look)
+      .into_iter()
+      .flat_map(|table| table.keys().copied())
+}
+
+/// Discord's value of the custom property `name` in `mode`, whose dark is
+/// `look`, which may point at others with `var()`.
+pub fn discord_var(name: &str, mode: ThemeMode, look: DarkLook) -> Option<String> {
    let name = name.strip_prefix("--")?;
    let vars = &*VARS;
-   let scoped = match mode {
-      ThemeMode::Dark => &vars.dark,
-      ThemeMode::Light => &vars.light,
+   let (scoped, look) = match mode {
+      ThemeMode::Dark => (&vars.dark, vars.of_look(look)),
+      ThemeMode::Light => (&vars.light, None),
    };
-   if let Some(value) = scoped.get(name).or_else(|| vars.both.get(name)) {
+   if let Some(value) = look
+      .and_then(|table| table.get(name))
+      .or_else(|| scoped.get(name))
+      .or_else(|| vars.both.get(name))
+   {
       return Some((*value).to_owned());
    }
    let color = name.strip_suffix("-hsl").unwrap_or(name);
@@ -82,6 +114,14 @@ mod tests {
          for name in vars.colors.keys().chain(scoped.keys()) {
             let value = resolver.get(&format!("--{name}")).unwrap();
             assert!(parse_css_color(&value).is_some(), "{name}: {value}");
+         }
+         for look in [DarkLook::Dark, DarkLook::Onyx] {
+            let mut resolver = Resolver::new(&none, ThemeMode::Dark).in_look(look);
+            assert!(changed_by(look).count() > 100);
+            for name in changed_by(look) {
+               let value = resolver.get(&format!("--{name}")).unwrap();
+               assert!(parse_css_color(&value).is_some(), "{name}: {value}");
+            }
          }
          for name in vars.both.keys() {
             let value = resolver.get(&format!("--{name}")).unwrap();

@@ -45,6 +45,7 @@ const SIDEBAR_RESIZE: &[u8] = b"sidebar_resize::SidebarResize";
 const SIDEBAR_HANDLE_ID: &[u8] = b"channel-sidebar-resize";
 /// The channel header toolbar's member list button id.
 const TOOLBAR_MEMBERS_ID: &[u8] = b"tb-members";
+const TITLE_HELP_ID: &[u8] = b"help-link";
 /// The most bytes the width getter and the two small functions calling it
 /// take. The getter's third caller, which saves the width, takes 160 or more.
 const SMALL: usize = 0x60;
@@ -759,6 +760,24 @@ pub fn toolbar_members(ix: &Index<'_>, child_div: usize) -> Found<usize> {
    let members = one("members toolbar builder", &builders)?;
    Abi::sret(&[Arg::Ptr, Arg::Ptr]).check(ix, "members toolbar builder", members)?;
    Ok(members)
+}
+
+/// The builder adding the Help link after the Inbox in the title bar,
+/// `help(out, group, captures) -> out`. It runs, and hands the group on, where
+/// Discord shows no Help link too.
+pub fn title_help(ix: &Index<'_>) -> Found<usize> {
+   let mut builders = ix
+      .text(TITLE_HELP_ID)
+      .into_iter()
+      .flat_map(|at| ix.loads_of(at..at + 1))
+      .filter_map(|(load, _)| ix.function(load))
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   builders.sort_unstable();
+   builders.dedup();
+   let help = one("title bar help builder", &builders)?;
+   Abi::sret(&[Arg::Ptr, Arg::Ptr]).check(ix, "title bar help builder", help)?;
+   Ok(help)
 }
 
 /// Where a click handler setter stores the handler in the button it takes,

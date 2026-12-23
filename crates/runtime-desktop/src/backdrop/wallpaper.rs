@@ -22,11 +22,15 @@ use std::{
          Ordering,
       },
    },
-   time::Instant,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_themes::{
    DataImage,
+   ThemeImage,
    Wallpaper,
    WallpaperFilter,
    WallpaperSize,
@@ -34,7 +38,14 @@ use phoenix_themes::{
       self,
       Picture,
    },
+   layers::{
+      Layer,
+      Motion,
+   },
+   length::Window,
 };
+
+use crate::frames::Animator;
 
 /// The largest local picture read, matching the theme data limit.
 const MAX_FILE_BYTES: u64 = phoenix_themes::images::MAX_DATA_BYTES as u64;
@@ -83,6 +94,8 @@ pub struct Request {
    pub position: [f32; 2],
    /// 0 (invisible) to 1.
    pub opacity:  f32,
+   /// The pictures a theme lays over it, the lowest first.
+   pub layers:   Vec<Layer>,
 }
 
 impl Request {
@@ -100,6 +113,7 @@ impl Request {
          size: wallpaper.size,
          position: wallpaper.position,
          opacity: 1.0,
+         layers: wallpaper.layers.clone(),
       })
    }
 
@@ -110,7 +124,16 @@ impl Request {
          && self.size == other.size
          && self.position == other.position
          && self.opacity.to_bits() == other.opacity.to_bits()
+         && self.layers == other.layers
    }
+}
+
+/// A theme's picture over the wallpaper, ready to paint.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Overlay {
+   /// Premultiplied `RGBA8` frames.
+   pub picture: Picture,
+   pub layer:   Layer,
 }
 
 /// A decoded picture ready to paint.
@@ -126,6 +149,7 @@ pub struct Shown {
    /// The first frame's average colour as painted over black, what a
    /// see-through popout laid over the picture mostly shows.
    pub tint:       [u8; 3],
+   pub overlays:   Vec<Overlay>,
 }
 
 /// `picture`'s first frame averaged, its premultiplied pixels laid over black
@@ -165,8 +189,23 @@ impl Shown {
    #[must_use]
    #[cfg_attr(not(windows), allow(dead_code))]
    pub fn frame_now(&self) -> usize {
-      let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-      self.picture.frame_at(elapsed)
+      self.picture.frame_at(self.shown_ms())
+   }
+
+   /// How long it has been showing, in milliseconds.
+   #[must_use]
+   pub fn shown_ms(&self) -> u64 {
+      u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+   }
+
+   /// How long its layers look the same at a time, if any of them moves.
+   fn beat_ms(&self) -> Option<u64> {
+      self
+         .overlays
+         .iter()
+         .filter_map(|overlay| overlay.layer.motion.as_ref())
+         .map(Motion::beat_ms)
+         .min()
    }
 }
 
@@ -345,6 +384,11 @@ fn want(state: &mut State) {
 fn load_and_show(generation: u64, request: &Request) {
    let hooks = super::d3d::install();
    let loaded = hooks.and_then(|()| load(request));
+   let overlays = if loaded.is_ok() {
+      overlays(&request.layers)
+   } else {
+      Vec::new()
+   };
    let mut state = state();
    if state.generation != generation {
       return;
@@ -367,6 +411,7 @@ fn load_and_show(generation: u64, request: &Request) {
             opacity: request.opacity,
             started: Instant::now(),
             tint,
+            overlays,
          })));
          state.status = Status::Ready;
          drop(state);
@@ -374,6 +419,8 @@ fn load_and_show(generation: u64, request: &Request) {
          super::notify();
          if shown().is_some_and(|shown| shown.picture.animated()) {
             super::animate(true);
+         } else {
+            keep_moving(generation);
          }
          crate::modal::force_redraw();
       },
@@ -384,6 +431,112 @@ fn load_and_show(generation: u64, request: &Request) {
          drop(state);
          super::notify();
       },
+   }
+}
+
+/// Loads the pictures of `layers`. One that can't be is left out.
+fn overlays(layers: &[Layer]) -> Vec<Overlay> {
+   let (width, height, scale) = super::screen();
+   #[expect(clippy::cast_precision_loss, reason = "screen sides are exact in f32")]
+   let window = Window {
+      width: width as f32,
+      height: height as f32,
+      scale,
+   };
+   let moves = super::moves();
+   let read = |layer: &Layer| -> Result<Picture, String> {
+      let [_, _, wide, high] = layer.place(window);
+      #[expect(
+         clippy::cast_possible_truncation,
+         clippy::cast_sign_loss,
+         reason = "a float cast saturates, and the picture's side is limited after"
+      )]
+      let side = (wide.max(high) * layer.largest()).ceil() as u32;
+      let mut picture = match &layer.image {
+         ThemeImage::Url(url) => {
+            let bytes = phoenix_runtime::fetch::get(url).map_err(|err| err.to_string())?;
+            decode::decode_for(&bytes, side)
+         },
+         ThemeImage::Data(image) => decode::decode_for(&image.bytes, side),
+      }
+      .map_err(|err| err.to_string())?;
+      // They move by the theme's keyframes alone.
+      picture.frames.truncate(1);
+      for frame in &mut picture.frames {
+         decode::premultiply(&mut frame.rgba);
+      }
+      Ok(picture)
+   };
+   layers
+      .iter()
+      .filter_map(|layer| {
+         let picture = read(layer)
+            .inspect_err(|why| log::warn!("backdrop: a picture over the wallpaper: {why}"))
+            .ok()?;
+         let mut layer = layer.clone();
+         if !moves {
+            layer.motion = None;
+         }
+         Some(Overlay { picture, layer })
+      })
+      .collect()
+}
+
+/// The generation whose layers move, 0 for none.
+static MOVING: AtomicU64 = AtomicU64::new(0);
+
+/// In how many milliseconds the layers showing look different, while they
+/// move.
+pub fn next_beat() -> Option<u32> {
+   let moving = MOVING.load(Ordering::Acquire);
+   if moving == 0 {
+      return None;
+   }
+   let shown = shown().filter(|shown| shown.generation == moving)?;
+   let beat = shown.beat_ms()?;
+   u32::try_from(beat - shown.shown_ms() % beat).ok()
+}
+
+/// Keeps window frames coming for the layers of `generation` while it shows,
+/// and only while a window can be seen.
+fn keep_moving(generation: u64) {
+   /// How often the windows are looked at.
+   const LOOK: Duration = Duration::from_millis(500);
+   let now = move || shown().is_some_and(|shown| shown.generation == generation);
+   if !shown().is_some_and(|shown| shown.generation == generation && shown.beat_ms().is_some()) {
+      return;
+   }
+   let spawned = std::thread::Builder::new()
+      .name("sunbird-wallpaper-layers".to_owned())
+      .spawn(move || {
+         let mut moving = false;
+         while now() {
+            let seen = super::in_sight();
+            if seen {
+               MOVING.store(generation, Ordering::Release);
+               // Each time: an older generation's thread may just have let the
+               // frames stop.
+               crate::frames::set_animating_by(Animator::Layers, true);
+               if !moving {
+                  crate::modal::force_redraw();
+               }
+            } else if moving {
+               MOVING.store(0, Ordering::Release);
+               crate::frames::set_animating_by(Animator::Layers, false);
+            }
+            moving = seen;
+            std::thread::sleep(LOOK);
+         }
+         // A newer generation's layers may move already.
+         if MOVING
+            .compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+         {
+            crate::frames::set_animating_by(Animator::Layers, false);
+         }
+      });
+   if let Err(err) = spawned {
+      log::warn!("backdrop: the wallpaper's layers stay still: {err}");
    }
 }
 
@@ -504,7 +657,13 @@ pub fn draw_ended(cleared: bool) {
    clippy::significant_drop_tightening,
    reason = "as in load_and_show, the picture is set under the state lock so a newer generation can't be overwritten"
 )]
-pub fn show_for_test(picture: Picture, size: WallpaperSize, position: [f32; 2], opacity: f32) -> u64 {
+pub fn show_for_test(
+   picture: Picture,
+   size: WallpaperSize,
+   position: [f32; 2],
+   opacity: f32,
+   overlays: Vec<Overlay>,
+) -> u64 {
    let mut state = state();
    state.generation += 1;
    state.status = Status::Ready;
@@ -518,6 +677,7 @@ pub fn show_for_test(picture: Picture, size: WallpaperSize, position: [f32; 2], 
       opacity,
       started: Instant::now(),
       tint,
+      overlays,
    })));
    generation
 }
@@ -552,6 +712,7 @@ mod tests {
          size:     WallpaperSize::Cover,
          position: [0.5, 0.5],
          opacity:  1.0,
+         layers:   Vec::new(),
       };
       let mut b = a.clone();
       b.source = Source::Data(Arc::new((*image).clone()));

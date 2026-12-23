@@ -1076,7 +1076,11 @@ pub enum PageKind {
       width:  u32,
       height: u32,
    },
-   Icon(IconSpec),
+   Icon {
+      icon:  IconSpec,
+      /// 0xAARRGGBB, or the muted text color.
+      color: Option<u32>,
+   },
    Toggle {
       label: String,
       on:    bool,
@@ -1111,11 +1115,11 @@ pub enum PageKind {
    /// under the high one. A drag reports [`PageEvent::Dragged`]. Drawn by the
    /// platform itself, so it carries no marks.
    Range {
-      min:    f32,
-      max:    f32,
-      step:   f32,
-      low:    f32,
-      high:   f32,
+      min:  f32,
+      max:  f32,
+      step: f32,
+      low:  f32,
+      high: f32,
    },
    /// A radio group. Picks report [`PageEvent::Typed`] like a select.
    Radio {

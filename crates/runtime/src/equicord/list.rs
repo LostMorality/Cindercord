@@ -363,10 +363,14 @@ fn plain_path(path: &str) -> bool {
 /// The desktop status table: by `dir` (Equibored's `filePath`) and by name.
 #[derive(Default)]
 pub struct Compat {
-   by_dir:     HashMap<String, (String, Option<String>)>,
-   by_name:    HashMap<String, (String, Option<String>)>,
+   by_dir:      HashMap<String, (String, Option<String>)>,
+   by_name:     HashMap<String, (String, Option<String>)>,
    /// The Equicord commit the table was made against.
-   pub commit: Option<String>,
+   pub commit:  Option<String>,
+   /// That commit's Equicord version.
+   pub version: Option<String>,
+   /// The day of that commit, like `20261217`.
+   pub date:    Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -376,6 +380,10 @@ struct CompatFile {
    platform: Option<String>,
    #[serde(default, rename = "equicordCommit")]
    commit:   Option<String>,
+   #[serde(default, rename = "equicordVersion")]
+   version:  Option<String>,
+   #[serde(default, rename = "equicordDate")]
+   date:     Option<String>,
    plugins:  Vec<CompatRow>,
 }
 
@@ -404,6 +412,8 @@ impl Compat {
       }
       let mut compat = Self {
          commit: file.commit,
+         version: file.version,
+         date: file.date,
          ..Self::default()
       };
       for row in file.plugins {

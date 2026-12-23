@@ -11,6 +11,9 @@ use crate::read::{
    split_once,
 };
 
+/// [`Level::height`] of what is as high as its parent.
+pub const WHOLE_HEIGHT: u32 = u32::MAX;
+
 /// What the last part of a selector stands for, which decides when its rule
 /// is applied and what it can set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,7 +64,7 @@ impl Target {
          .map_or("div", |&(name, _)| name)
    }
 
-   /// Found while painting, by names alone.
+   /// Found while painting, by names alone, or added to an element.
    #[must_use]
    pub const fn painted(self) -> bool {
       matches!(
@@ -141,6 +144,8 @@ pub(crate) struct Tests {
    pub(crate) position: Option<Position>,
    /// `[id]`: a container that has an ID.
    pub(crate) id:       bool,
+   /// `:height(24dpx)`: a container Discord gave this height.
+   pub(crate) height:   Option<u32>,
 }
 
 impl Tests {
@@ -149,6 +154,7 @@ impl Tests {
          name,
          position: None,
          id: false,
+         height: None,
       }
    }
 
@@ -156,9 +162,16 @@ impl Tests {
       self.name.matches(level)
          && (!self.id || level.container && !level.name.is_empty())
          && self.position.is_none_or(|position| position.holds(level.place))
+         && (self.height.is_none() || self.height == level.height)
    }
 
-   /// One position or `[id]` from the front of `rest`, and what follows it.
+   /// Whether it asks for more than a name, which only a whole path tells.
+   const fn by_name(&self) -> bool {
+      self.position.is_none() && !self.id && self.height.is_none()
+   }
+
+   /// One position, height or `[id]` from the front of `rest`, and what follows
+   /// it.
    fn take<'a>(&mut self, rest: &'a str, token: &str) -> Result<&'a str, String> {
       if let Some(inside) = rest.strip_prefix('[') {
          let (inside, after) = inside
@@ -193,6 +206,20 @@ impl Tests {
             .filter(|&n| n > 0)
             .ok_or_else(|| format!("{token:?}: a position is a number from 1, `odd` or `even`"))
       };
+      if let (":height", Some(height)) = (word, argument) {
+         let height = if height == "100%" {
+            WHOLE_HEIGHT
+         } else {
+            let height = height.strip_suffix("dpx").ok_or_else(|| {
+               format!("{token:?}: a height is `100%` or a whole number of dpx, `:height(24dpx)`")
+            })?;
+            number(height)?
+         };
+         if self.height.replace(height).is_some() {
+            return Err(format!("{token:?}: one height to a part"));
+         }
+         return Ok(after);
+      }
       let position = match (word, argument) {
          (":first-child", None) => Position::Nth(1),
          (":last-child", None) => Position::NthLast(1),
@@ -204,7 +231,7 @@ impl Tests {
          _ => {
             return Err(format!(
                "{token:?}: the words after a colon are :first-child, :last-child, \
-                :nth-child(n), :nth-last-child(n) and :not(…), and :hover at the end"
+                :nth-child(n), :nth-last-child(n), :height(n) and :not(…), and :hover at the end"
             ));
          },
       };
@@ -243,7 +270,7 @@ impl Part {
    fn by_name(&self) -> bool {
       std::iter::once(&self.tests)
          .chain(&self.not)
-         .all(|tests| tests.position.is_none() && !tests.id)
+         .all(Tests::by_name)
    }
 }
 
@@ -302,7 +329,7 @@ impl Selector {
          }
          last.child = true;
       }
-      if last.target.painted() && !by_names(&parts) {
+      if last.target.painted() && !last.target.added() && !by_names(&without_height(&parts)) {
          return Err(format!(
             "{select:?}: what is painted is found by names alone, without `div`, icons or \
              positions"
@@ -328,6 +355,15 @@ impl Selector {
       by_names(&parts).then_some(Self { parts })
    }
 
+   /// Whether a part asks for a height.
+   pub(crate) fn asks_height(&self) -> bool {
+      let mut tests = self
+         .parts
+         .iter()
+         .flat_map(|part| std::iter::once(&part.tests).chain(&part.not));
+      tests.any(|tests| tests.height.is_some())
+   }
+
    pub(crate) fn target(&self) -> Target {
       self.last().target
    }
@@ -344,6 +380,17 @@ impl Selector {
          matches!(find(&self.parts, last, path, level), Found::Yes)
       })
    }
+}
+
+/// `parts` but for the height the box they end in may ask for.
+fn without_height(parts: &[Part]) -> Vec<Part> {
+   let mut parts = parts.to_vec();
+   if let [.., boxed, last] = &mut parts[..]
+      && last.target == Target::Box
+   {
+      boxed.tests.height = None;
+   }
+   parts
 }
 
 /// Whether every part is a plain name, but the last, which may name nothing.
@@ -558,6 +605,9 @@ pub struct Level<'a> {
    pub target:    Target,
    /// A container's own level, as opposed to a name a component pushed.
    pub container: bool,
+   /// The height Discord gave a container, if that is a whole number of
+   /// pixels and some rule asks.
+   pub height:    Option<u32>,
 }
 
 impl Level<'_> {
@@ -566,6 +616,7 @@ impl Level<'_> {
       place:     None,
       target:    Target::Div,
       container: true,
+      height:    None,
    };
 }
 
@@ -675,6 +726,10 @@ mod tests {
    fn selectors_match_paths_as_css_matches_the_dom() {
       let nav = [named("app"), Level::EMPTY, named("nav")];
       let child = [named("app"), at(Level::EMPTY, 2, 4)];
+      let tall = [named("app"), Level {
+         height: Some(24),
+         ..Level::EMPTY
+      }];
       let avatar = [named("mana::avatar::Avatar"), named("face")];
       let painted = [named("app"), named("nav"), Level {
          target: Target::Box,
@@ -704,6 +759,10 @@ mod tests {
          ("#nav::after", &painted, true),
          ("#app::after", &painted, false),
          ("#app::box", &painted, true),
+         ("#nav:height(24dpx)::box", &painted, false),
+         ("#app > div:height(24dpx)", &tall, true),
+         ("#app > div:height(32dpx)", &tall, false),
+         ("#app > div:height(24dpx)", &child, false),
       ] {
          let selector = Selector::parse(select).expect(select);
          assert_eq!(selector.matches(path), want, "{select}");
@@ -721,6 +780,10 @@ mod tests {
          ("#a:not(#b,#c)", "`:not(a):not(b)`"),
          ("#a[id]é", "after a colon"),
          ("#a:nth-child(2)é", "after a colon"),
+         ("#a:height(24px)", "24dpx"),
+         ("#a > div::text", "names alone"),
+         ("#a:height(24dpx)::text", "names alone"),
+         ("#a:height(24dpx) #b::box", "names alone"),
          ("#a:not(:first-child)é", "after a colon"),
       ] {
          let err = Selector::parse(select).expect_err(select);

@@ -65,6 +65,12 @@ mod media_actions {
 
    pub const fn note_row(_message: u64, _event: *const std::ffi::c_void) {}
 }
+#[cfg(x86_desktop)] mod blocked_users;
+#[cfg(windows)] mod bridge;
+#[cfg(windows)]
+#[path = "../../inject/src/channel.rs"]
+mod channel;
+#[cfg(all(x86_desktop, windows))] mod clipboard_paste;
 mod fetch;
 mod floating_panels;
 mod floor_relative_time;
@@ -75,54 +81,41 @@ mod folder_toggle;
 mod forward;
 mod forward_to_self;
 mod frames;
+#[cfg(x86_desktop)] mod friend_requests;
 mod gateway_send;
 mod gif_menu;
-mod hover_bar;
-#[cfg(any(x86_desktop, arm64_desktop))]
-mod gif_paste;
+#[cfg(any(x86_desktop, arm64_desktop))] mod gif_paste;
 mod gif_picker;
 mod gif_search_label;
 mod gpui;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod gpui_actions;
+mod gpui_font;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod gpui_shortcuts;
-#[cfg(all(x86_desktop, windows))]
-mod clipboard_paste;
-mod gpui_font;
 mod gpui_theme;
 mod headers;
 mod health;
+#[cfg(x86_desktop)] mod hidden_runs;
 mod holds;
+mod hover_bar;
 mod icon_packs;
 mod icons;
 mod idle_timeout;
 mod js;
 mod keep_image_links;
-#[cfg(target_os = "macos")]
-mod krisp;
-#[cfg(windows)]
-mod link_open;
+#[cfg(target_os = "macos")] mod krisp;
+#[cfg(windows)] mod link_open;
 mod located;
 mod looks;
 pub mod mana_theme;
-mod media_viewer;
 mod managed;
 mod markup;
+mod media_viewer;
 mod members;
 mod message;
-#[cfg(x86_desktop)]
-mod message_fade;
-#[cfg(x86_desktop)]
-mod simplified_permissions;
-#[cfg(x86_desktop)]
-mod blocked_users;
-#[cfg(x86_desktop)]
-mod hidden_runs;
-#[cfg(x86_desktop)]
-mod friend_requests;
-#[cfg(x86_desktop)]
-mod message_toolbar;
+#[cfg(x86_desktop)] mod message_fade;
+#[cfg(x86_desktop)] mod message_toolbar;
 mod modal;
 mod no_onboarding_delay;
 mod no_push_to_talk;
@@ -133,24 +126,17 @@ mod onboarding;
 mod os;
 mod patch_hold;
 mod popout;
-#[cfg(x86_desktop)]
-mod profiles;
+#[cfg(x86_desktop)] mod profiles;
+#[cfg(windows)] mod quiet;
 mod rail_row;
 mod reactions;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod read_state;
 mod ready;
 mod recovery;
-#[cfg(any(x86_desktop, target_os = "macos"))]
-mod redraw;
-#[cfg(windows)]
-mod bridge;
-#[cfg(windows)]
-mod quiet;
-#[cfg(windows)]
-mod restart;
-#[cfg(x86_desktop)]
-mod role_colors;
+#[cfg(any(x86_desktop, target_os = "macos"))] mod redraw;
+#[cfg(windows)] mod restart;
+#[cfg(x86_desktop)] mod role_colors;
 mod role_details;
 mod role_rows;
 mod roles;
@@ -165,36 +151,32 @@ mod server_tooltip;
 mod settings;
 mod shortcuts;
 mod sidebar;
+#[cfg(x86_desktop)] mod simplified_permissions;
 mod slider;
 mod sound_volume;
 mod spotify;
 mod staff;
 mod sticker;
 mod stream;
-#[cfg(all(windows, x86_desktop))]
-mod stream_source;
+#[cfg(all(windows, x86_desktop))] mod stream_source;
 mod super_reactions;
+mod tab_bar;
 mod timestamps;
-#[cfg(target_os = "linux")]
-mod titlebar;
+#[cfg(target_os = "linux")] mod titlebar;
 mod toolbar;
 mod unread_badge;
 mod user_link;
 mod user_panel;
 mod user_settings;
 #[cfg(windows)]
-#[path = "../../inject/src/channel.rs"]
-mod channel;
-#[cfg(windows)]
 #[path = "../../inject/src/version_info.rs"]
 mod version_info;
 mod views;
-#[cfg(any(x86_desktop, target_os = "macos"))]
-mod voice;
-#[cfg(any(x86_desktop, arm64_desktop))]
-mod voice_join;
+#[cfg(any(x86_desktop, target_os = "macos"))] mod voice;
+#[cfg(any(x86_desktop, arm64_desktop))] mod voice_join;
 #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
-#[cfg(all(target_os = "linux", x86_desktop))] mod window_track;
+#[cfg(all(target_os = "linux", x86_desktop))]
+mod window_track;
 
 // Round 2 tweaks, registered in `tweak_patches`.
 mod advanced_permissions;
@@ -1263,7 +1245,7 @@ impl Platform for Desktop {
 
    fn mount_button(
       &self,
-      _plugin: &str,
+      plugin: &str,
       slot: MountSlot,
       id: u64,
       button: &ButtonSpec,
@@ -1282,6 +1264,9 @@ impl Platform for Desktop {
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
          .insert(id, slot);
+      if slot == MountSlot::HeaderActions {
+         toolbar::belongs(id, plugin);
+      }
       self.update_button(id, button);
       Ok(())
    }
@@ -1309,6 +1294,9 @@ impl Platform for Desktop {
          button.active.then(|| button.color.unwrap_or(ACCENT))
       };
       let background = danger.then_some(DIMMED);
+      // An icon with a color of its own shows its state by itself.
+      let marked = button.icon.as_ref().and_then(icons::marked);
+      let tint = tint.filter(|_| danger || marked.is_none());
       match slot {
          Some(slot @ (MountSlot::ComposerActions | MountSlot::AccountActions)) => {
             let place = if slot == MountSlot::AccountActions {
@@ -1316,25 +1304,33 @@ impl Platform for Desktop {
             } else {
                buttons::Place::Composer
             };
-            let icon = button.icon.as_ref().and_then(icons::path);
-            buttons::set(place, buttons::Button {
+            let plain = buttons::Button {
                id,
                label,
                tint,
                background,
-               icon,
-            });
+               ..buttons::Button::default()
+            };
+            buttons::set(place, plain.drawn(button.icon.as_ref()));
          },
          Some(MountSlot::HeaderActions) => {
             let name = match &button.icon {
                Some(IconSpec::Mana(name)) => Some(name.as_str()),
                Some(IconSpec::Svg(_) | IconSpec::Url(_)) | None => None,
             };
-            // The toolbar draws only Mana icons, so anything else shows the
-            // plugin glyph.
+            // Discord's own button builder draws only Mana icons, so there
+            // anything else shows the plugin glyph.
             let icon = context_menu::map_icon(name).or_else(|| context_menu::map_icon(None));
             if let Some(icon) = icon {
-               toolbar::set(id, icon, label, 0);
+               let (place, priority) = toolbar::place(id);
+               toolbar::set(toolbar::HeaderButton {
+                  id,
+                  place,
+                  icon,
+                  art: button.icon.as_ref().and_then(icons::path),
+                  label,
+                  priority,
+               });
             }
          },
          Some(MountSlot::ServerList) => server_list::set(server_list::Button {
@@ -1350,6 +1346,7 @@ impl Platform for Desktop {
                tint,
                background,
                icon: button.icon.as_ref().and_then(icons::path),
+               ..buttons::Button::default()
             },
             button.menu.clone(),
          ),
@@ -1536,7 +1533,12 @@ impl Platform for Desktop {
          modal::recycle_page_later(None, &[id]);
          phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed);
       });
-      let shown = modal::open_page_closing(page_modal(id, page, true), Some(dismissed));
+      let look = page_modal(id, page, true);
+      let shown = if page.dialog.is_some() {
+         modal::open_page_over(look, Some(dismissed))
+      } else {
+         modal::open_page_closing(look, Some(dismissed))
+      };
       PAGES
          .lock()
          .unwrap_or_else(PoisonError::into_inner)

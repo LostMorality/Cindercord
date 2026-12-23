@@ -118,6 +118,13 @@ const KEY: &str = "SUNBIRD_PLUGIN_COMMAND";
 const SECTION: &str = "Cindercord";
 /// No app has it, and the list looks nothing up by it.
 const SECTION_APP: usize = 1;
+/// The icon name of the section's app, 32 hex digits as Discord drops any
+/// other. [`section_icon`] turns the address Discord builds from it into the
+/// logo's. Discord keeps the picture under this name: change it with the logo.
+const SECTION_ICON: &str = "63696e646572636f7264000000000001";
+/// Cindercord's logo.
+const LOGO: &str =
+   "https://raw.githubusercontent.com/LostMorality/Cindercord/main/crates/inject/cindercord.png";
 /// Built-in ids are `-{kind}`, which this never parses as.
 const ID: &str = "-sunbird-";
 /// How long Discord's UI thread waits for a plugin; a slower one sends late.
@@ -2088,7 +2095,7 @@ unsafe extern "C" fn used(
    }
 }
 
-/// Moves plugin commands of the bare `/` list into a Sunbird section.
+/// Moves plugin commands of the bare `/` list into a Cindercord section.
 unsafe extern "C" fn browse(
    out: *mut u8,
    a1: Word,
@@ -2152,7 +2159,7 @@ unsafe fn split(state: &State, sections: &BuiltinSections, vec: *mut u8) -> bool
          return true;
       }
       let moved = alloc(ours.len() * stride, WORD);
-      let Some(name) = host_string(SECTION) else {
+      let (Some(name), Some(icon)) = (host_string(SECTION), host_string(SECTION_ICON)) else {
          return false;
       };
       if moved.is_null() {
@@ -2202,9 +2209,23 @@ unsafe fn split(state: &State, sections: &BuiltinSections, vec: *mut u8) -> bool
       {
          write_word(fresh, sections.commands_at + index * WORD, word);
       }
+      let icon_at = sections.commands_at + 3 * WORD;
+      if icon_at + 3 * WORD <= size {
+         for (index, word) in icon.into_iter().enumerate() {
+            write_word(fresh, icon_at + index * WORD, word);
+         }
+      }
       write_word(vec, 2 * WORD, len + 1);
    }
    true
+}
+
+/// The logo's address, when `url` is the one Discord builds for the icon of
+/// the Cindercord section.
+pub fn section_icon(url: &str) -> Option<&'static str> {
+   let path = url.strip_prefix("https://cdn.discordapp.com/")?;
+   let (_, icon) = path.split_once(&format!("/{SECTION_APP}/{SECTION_ICON}"))?;
+   (icon.is_empty() || icon.starts_with(['.', '?'])).then_some(LOGO)
 }
 
 /// Names plugin commands, so the resolver hands them to the executor.
@@ -2238,7 +2259,7 @@ unsafe fn name(command: *const u8) -> Pair {
    }
 }
 
-/// Labels the plugin commands matching a typed `/` with the Sunbird section.
+/// Labels the plugin commands matching a typed `/` with the Cindercord section.
 unsafe fn typed(env: *mut u8) -> Pair {
    let orig = orig(&TYPED);
    // SAFETY: forwards the closure's environment.
@@ -2294,6 +2315,31 @@ fn label_typed(listed: Pair) -> Pair {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn only_the_sections_own_icon_becomes_the_logo() {
+      let cdn = "https://cdn.discordapp.com";
+      for end in [".webp?size=64", ".png", ""] {
+         let url = format!("{cdn}/app-icons/1/{SECTION_ICON}{end}");
+         assert_eq!(section_icon(&url), Some(LOGO));
+      }
+      for path in ["app-icons/11", "avatars/2"] {
+         assert_eq!(
+            section_icon(&format!("{cdn}/{path}/{SECTION_ICON}.png")),
+            None
+         );
+      }
+      assert_eq!(
+         section_icon(&format!("{cdn}/app-icons/1/{SECTION_ICON}0.png")),
+         None
+      );
+      assert_eq!(
+         section_icon(&format!("https://example.com/a/1/{SECTION_ICON}.png")),
+         None
+      );
+      assert_eq!(SECTION_ICON.len(), 32);
+      assert!(SECTION_ICON.bytes().all(|byte| byte.is_ascii_hexdigit()));
+   }
 
    /// One parsed option: a name `String`, then its value's three words.
    fn item(name: &'static str, value: [usize; 3]) -> [usize; 6] {

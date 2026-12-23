@@ -30,6 +30,7 @@ use crate::gpui::{
    self,
    Piece,
    RawAnyElement,
+   SharedString,
 };
 
 type RenderFn = unsafe extern "C" fn(*mut RawAnyElement, usize, usize, usize) -> *mut RawAnyElement;
@@ -341,6 +342,154 @@ fn div_shape() -> Option<(usize, usize)> {
       })?;
       Some((vtable, (at * 8).checked_sub(layout.div.interactivity)?))
    })
+}
+
+/// What a `SharedString` element looks like: its element vtable, and where
+/// the string sits in the arena allocation the element points at.
+fn text_shape() -> Option<(usize, usize)> {
+   const PROBE: &str = "cindercord letters";
+   static SHAPE: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+   *SHAPE.get_or_init(|| {
+      let probe = SharedString::from_static(PROBE);
+      let element = gpui::shared_to_any(SharedString::from_static(PROBE))?;
+      let [_, data, vtable, _] = words(&element);
+      let want = [probe.ptr.addr(), probe.len];
+      // SAFETY: `data` is the element's live arena allocation, which holds the
+      // moved string at its start, past a few words of the element's own.
+      let at = (0..16).find(|word| unsafe {
+         ptr::with_exposed_provenance::<usize>(data)
+            .add(*word)
+            .cast::<[usize; 2]>()
+            .read_unaligned()
+            == want
+      })?;
+      Some((
+         vtable,
+         (at * 8).checked_sub(std::mem::offset_of!(SharedString, ptr))?,
+      ))
+   })
+}
+
+/// Swaps each plain text among the children of the `Div` at `div` for what
+/// `with` makes of it, in a `Div` that `made` sees. A text one of Discord's
+/// own components holds counts, up to the next `Div`. How many were swapped.
+///
+/// # Safety
+///
+/// `div` is a live `Div` no one else touches during the call.
+pub unsafe fn swap_text(
+   div: *mut u8,
+   with: &dyn Fn(&str) -> Option<RawAnyElement>,
+   made: &dyn Fn(&mut gpui::RawDiv),
+) -> usize {
+   let (Some(layout), Some((text, offset)), Some((div_vtable, _))) =
+      (gpui::layout(), text_shape(), div_shape())
+   else {
+      return 0;
+   };
+   let swap = Swap {
+      text,
+      offset,
+      div: div_vtable,
+      with,
+      made,
+   };
+   // SAFETY: the caller's guarantee, at the decoded children offset.
+   swap.among(unsafe { items(div.add(layout.div.children)) }, 0)
+}
+
+/// What [`swap_text`] looks for, and what it does with it.
+struct Swap<'a> {
+   text:   usize,
+   offset: usize,
+   div:    usize,
+   with:   &'a dyn Fn(&str) -> Option<RawAnyElement>,
+   made:   &'a dyn Fn(&mut gpui::RawDiv),
+}
+
+impl Swap<'_> {
+   /// Components in components are followed this far.
+   const DEEPEST: usize = 4;
+
+   fn among(&self, items: &mut [RawAnyElement], depth: usize) -> usize {
+      items.iter_mut().map(|item| self.one(item, depth)).sum()
+   }
+
+   fn one(&self, item: &mut RawAnyElement, depth: usize) -> usize {
+      let [arena, data, held, _] = words(item);
+      if data == 0 || held == self.div {
+         return 0;
+      }
+      if held == self.text {
+         return usize::from(self.swap(item, data));
+      }
+      if depth >= Self::DEEPEST {
+         return 0;
+      }
+      // SAFETY: an element's vtable has the size of its allocation second.
+      let size = unsafe {
+         ptr::with_exposed_provenance::<usize>(held)
+            .add(1)
+            .read_unaligned()
+      };
+      let mut swapped = 0;
+      let mut word = 0;
+      while (word + 9) * 8 <= size {
+         // SAFETY: inside the element's allocation, word-aligned as it is.
+         let at = unsafe { ptr::with_exposed_provenance_mut::<usize>(data).add(word) };
+         match holds_children(at, arena) {
+            Some(children) => {
+               swapped += self.among(children, depth + 1);
+               word += 9;
+            },
+            None => word += 1,
+         }
+      }
+      swapped
+   }
+
+   fn swap(&self, item: &mut RawAnyElement, data: usize) -> bool {
+      let string = ptr::with_exposed_provenance::<u8>(data).wrapping_add(self.offset);
+      // SAFETY: a live element of the vtable the probe has, which keeps its
+      // string at the same place, valid until the element goes.
+      let text = unsafe {
+         SharedString::text_at(string).map(|(at, len)| std::slice::from_raw_parts(at, len))
+      };
+      let set = text
+         .and_then(|text| std::str::from_utf8(text).ok())
+         .and_then(self.with);
+      let (Some(mut set), Some(mut holder)) = (set, gpui::raw_div()) else {
+         return false;
+      };
+      (self.made)(&mut holder);
+      gpui::push_any(&mut holder, &mut set);
+      // The old element goes along unseen, for the arena to drop as ever.
+      // SAFETY: the child is moved out, and its place written again.
+      let mut old = hide(unsafe { ptr::read(item) });
+      gpui::push_any(&mut holder, &mut old);
+      let Some(whole) = gpui::div_any(holder) else {
+         return false;
+      };
+      // SAFETY: as above.
+      unsafe { ptr::write(item, whole) };
+      true
+   }
+}
+
+/// The one or two elements of `arena` at `at`, when a `SmallVec` of children
+/// is there with them inline: every word of theirs and its length say so.
+fn holds_children<'a>(at: *mut usize, arena: usize) -> Option<&'a mut [RawAnyElement]> {
+   // SAFETY: the caller has nine words at `at`.
+   let seen = unsafe { &*at.cast::<[usize; 9]>() };
+   let count = seen[8];
+   let whole = matches!(count, 1 | 2)
+      && seen[..count * 4]
+         .as_chunks::<4>()
+         .0
+         .iter()
+         .all(|item| item[0] == arena && item[1] != 0 && item[2] != 0 && item[3] == 0);
+   // SAFETY: `count` live elements of the arena the component is in.
+   whole.then(|| unsafe { std::slice::from_raw_parts_mut(at.cast::<RawAnyElement>(), count) })
 }
 
 /// An `AnyElement`'s words: arena, data, element vtable, and a zero.

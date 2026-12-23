@@ -449,6 +449,8 @@ pub const LENGTH_AUTO_TAG: u32 = 0xFFFF_FFFF;
 /// `Option<Display>`'s `None` variant of taffy's `Display { Block, Flex, Grid,
 /// None }`.
 pub const DISPLAY_NONE: u8 = 3;
+/// GPUI's `Display::Flex`.
+pub const DISPLAY_FLEX: u8 = 1;
 
 /// Encodes `Some(AbsoluteLength::Pixels(px))` in GPUI's `StyleRefinement`.
 pub fn gpui_px(px: f32) -> u64 {
@@ -1567,17 +1569,32 @@ impl Style {
    /// unused solid color.
    pub fn fade_background(&self, hsla: [f32; 4]) {
       const DOWN: f32 = 180.0;
+      let [h, s, l, _] = hsla;
+      self.gradient_background(DOWN, [([h, s, l, 0.0], 0.0), (hsla, 1.0)]);
+   }
+
+   /// `Some(Background::LinearGradient)` at `angle` degrees through two stops.
+   pub fn gradient_background(&self, angle: f32, stops: [([f32; 4], f32); 2]) {
       let field = self.at.background;
       if field + 0x48 <= self.at.bytes {
-         let [h, s, l, _] = hsla;
-         self.put(field, 1u64);
-         self.put(field + 8, [0u64; 2]);
-         self.put(field + 0x18, DOWN);
-         self.put(field + 0x1C, [h, s, l, 0.0, 0.0]);
-         self.put(field + 0x30, [h, s, l, hsla[3], 1.0]);
-         self.put(field + 0x44, 0u32);
+         self.put(field, gradient(angle, stops));
       }
    }
+}
+
+/// GPUI's `Background` as a linear gradient at `angle` degrees: tag `1`, then
+/// the angle and two stops of a color and a share of the way, past the unused
+/// solid color.
+pub fn gradient(angle: f32, stops: [([f32; 4], f32); 2]) -> [u32; 0x48 / 4] {
+   let mut words = [0; 0x48 / 4];
+   words[0] = 1;
+   words[6] = angle.to_bits();
+   for (at, (color, share)) in [7, 12].into_iter().zip(stops) {
+      for (word, value) in words[at..].iter_mut().zip(color.into_iter().chain([share])) {
+         *word = value.to_bits();
+      }
+   }
+   words
 }
 
 // ---------------------------------------------------------------------------
@@ -2254,6 +2271,17 @@ pub unsafe fn child_div(out: *mut u8, parent: *mut RawDiv, mut child: RawDiv) {
 /// # Safety
 /// `out` holds an initialised `Div` which nothing else touches.
 pub unsafe fn push_into(out: *mut u8, child: RawDiv) {
+   // SAFETY: the caller's.
+   unsafe { remake(out, |div| push_div(div, child)) };
+}
+
+/// Makes the `Div` at `out` into what `with` turns it into. Discord's place
+/// for it is only as big as its own `Div`, while a [`RawDiv`] has room to
+/// spare, so writing a whole one there runs over what lies behind it.
+///
+/// # Safety
+/// `out` holds an initialised `Div` which nothing else touches.
+pub unsafe fn remake(out: *mut u8, with: impl FnOnce(RawDiv) -> RawDiv) {
    let Some(size) = layout().map(|layout| layout.div.size) else {
       return;
    };
@@ -2261,10 +2289,10 @@ pub unsafe fn push_into(out: *mut u8, child: RawDiv) {
       return;
    }
    let mut div = RawDiv::zeroed();
-   // SAFETY: the `Div` moves out here and back, with the child in it.
+   // SAFETY: the `Div` moves out here and back as what it became.
    unsafe {
       ptr::copy_nonoverlapping(out, div.as_mut_ptr().cast::<u8>(), size);
-      let mut div = push_div(div, child);
+      let mut div = with(div);
       ptr::copy_nonoverlapping(div.as_mut_ptr().cast::<u8>(), out, size);
    }
 }
@@ -2277,8 +2305,12 @@ pub fn push_any(parent: &mut RawDiv, child: &mut RawAnyElement) -> bool {
 }
 
 pub fn str_to_any(text: &str) -> Option<RawAnyElement> {
+   shared_to_any(SharedString::from_str(text))
+}
+
+/// `ss` as an element.
+pub fn shared_to_any(mut ss: SharedString) -> Option<RawAnyElement> {
    let str_into_any = SYMBOLS.get()?.str_into_any?;
-   let mut ss = SharedString::from_str(text);
    // SAFETY: moves the `SharedString` into a 32-byte `AnyElement`.
    unsafe {
       let mut out = MaybeUninit::<RawAnyElement>::uninit();
@@ -3076,13 +3108,11 @@ thread_local! {
 }
 
 /// The `App` last seen. The process has one, which never moves.
-#[cfg(all(windows, x86_desktop))]
 static KNOWN_APP: std::sync::atomic::AtomicPtr<c_void> =
    std::sync::atomic::AtomicPtr::new(ptr::null_mut());
 
 /// The process's `App`, null before anything drew with it. Only for a detour
 /// on the render thread which is not handed one.
-#[cfg(all(windows, x86_desktop))]
 pub fn known_app() -> *mut c_void {
    KNOWN_APP.load(std::sync::atomic::Ordering::Acquire)
 }
@@ -3097,7 +3127,6 @@ pub fn with_app<T>(app: *mut c_void, build: impl FnOnce() -> T) -> T {
          APP.set(self.0);
       }
    }
-   #[cfg(all(windows, x86_desktop))]
    if !app.is_null() {
       KNOWN_APP.store(app, std::sync::atomic::Ordering::Release);
    }

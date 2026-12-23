@@ -90,19 +90,25 @@ pub(crate) fn with_derived(rules: Vec<Rule>) -> Vec<Rule> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Index {
    /// Container rules whose last part is a plain ID.
-   by_name:  HashMap<Box<[u8]>, Vec<u32>>,
+   by_name:     HashMap<Box<[u8]>, Vec<u32>>,
    /// Container rules any named container may match: `*` patterns and `div`.
-   patterns: Vec<u32>,
-   /// Container rules a container without an ID may match: those ending in `div`.
-   divs:     Vec<u32>,
+   patterns:    Vec<u32>,
+   /// Container rules a container without an ID may match: those ending in
+   /// `div`.
+   divs:        Vec<u32>,
    /// The other rules, by what they end in.
-   others:   Vec<(Target, u32)>,
+   others:      Vec<(Target, u32)>,
+   /// Whether a rule asks for the height of a container.
+   pub heights: bool,
 }
 
 impl Index {
    #[must_use]
    pub(crate) fn new(rules: &[Rule]) -> Self {
-      let mut index = Self::default();
+      let mut index = Self {
+         heights: rules.iter().any(|rule| rule.selector.asks_height()),
+         ..Self::default()
+      };
       for (number, rule) in (0u32..).zip(rules) {
          let last = rule.selector.last();
          if last.target != Target::Div {

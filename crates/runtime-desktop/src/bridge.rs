@@ -30,7 +30,7 @@ use phoenix_ui_desktop::input::{
 
 mod picture;
 mod tree;
-mod window;
+pub mod window;
 
 use tree::{
    Node,

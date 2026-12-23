@@ -902,8 +902,15 @@ struct RenderFrame {
    instance_id: u64,
 }
 
+/// The most dialogs a plugin can have open under its newest one, so one that
+/// opens them in a loop cannot pile them up without end.
+const MAX_BENEATH: usize = 8;
+
 struct ModalState {
    active:      Option<ActiveModal>,
+   /// Pages a dialog was opened over, oldest first. Closing what is on screen
+   /// uncovers the last.
+   beneath:     Vec<(u64, PageModalSpec)>,
    closing:     Option<ActiveModal>,
    transition:  Option<Transition>,
    instance_id: u64,
@@ -913,6 +920,7 @@ impl ModalState {
    const fn empty() -> Self {
       Self {
          active:      None,
+         beneath:     Vec::new(),
          closing:     None,
          transition:  None,
          instance_id: 0,
@@ -948,11 +956,35 @@ impl ModalState {
       self.active = Some(modal);
    }
 
+   /// Opens `modal` over the page on screen, which comes back once `modal`
+   /// closes. Anything else on screen is replaced, as [`Self::open`] does.
+   fn open_over(&mut self, modal: ActiveModal, now: Instant) {
+      if self.beneath.len() < MAX_BENEATH
+         && let Some(ActiveModal::Page { id, spec }) = self.active.as_ref()
+      {
+         self.beneath.push((*id, spec.clone()));
+      }
+      self.open(modal, now);
+   }
+
+   /// Takes page `id` out from under what covers it.
+   fn drop_beneath(&mut self, id: u64) -> bool {
+      let before = self.beneath.len();
+      self.beneath.retain(|(page, _)| *page != id);
+      self.beneath.len() != before
+   }
+
    fn close(&mut self, now: Instant) -> bool {
       let Some(taken) = self.active.take() else {
          return false;
       };
-      if let Some(restored) = uncover(&taken) {
+      let restored = uncover(&taken).or_else(|| {
+         self
+            .beneath
+            .pop()
+            .map(|(id, spec)| ActiveModal::Page { id, spec })
+      });
+      if let Some(restored) = restored {
          self.active = Some(restored);
          self.closing = None;
       } else {
@@ -1193,10 +1225,11 @@ fn wrap_scale_fade(
 /// Main-thread-owned GPUI `Entity<FieldState>` handles, lazily created on first
 /// render when `window` and `app` are live.
 struct FieldEntities {
-   url:    Option<RawEntity>,
-   secret: Option<RawEntity>,
-   code:   Option<RawEntity>,
-   search: Option<RawEntity>,
+   url:       Option<RawEntity>,
+   secret:    Option<RawEntity>,
+   code:      Option<RawEntity>,
+   search:    Option<RawEntity>,
+   bookmarks: Option<RawEntity>,
 }
 
 impl FieldEntities {
@@ -1206,6 +1239,7 @@ impl FieldEntities {
          FieldSlot::Url => &mut self.url,
          FieldSlot::Code => &mut self.code,
          FieldSlot::Search => &mut self.search,
+         FieldSlot::Bookmarks => &mut self.bookmarks,
       }
    }
 }
@@ -1216,6 +1250,7 @@ static FIELD_ENTITIES: LazyLock<Mutex<FieldEntities>> = LazyLock::new(|| {
       secret: None,
       code:   None,
       search: None,
+      bookmarks: None,
    })
 });
 
@@ -1829,6 +1864,7 @@ enum FieldSlot {
    Url,
    Code,
    Search,
+   Bookmarks,
 }
 
 /// A text box drawn on a page, and what it holds.
@@ -1859,6 +1895,34 @@ pub fn search_field_for(
    let text = unsafe { read_field_text(app, &ent) }.unwrap_or_default();
    // SAFETY: `ent` is the live search field's entity.
    let element = unsafe { field_element(tf, ent, None, placeholder) };
+   Some(PageField { element, text })
+}
+
+/// What the tab bar's search says while empty.
+const BOOKMARKS_HINT: &str = "Search bookmarks";
+
+/// Makes the tab bar's search field, which takes the window its later draws
+/// are not handed.
+///
+/// # Safety
+/// `app` and `window` are the live ones of the GPUI main thread.
+pub unsafe fn open_bookmark_field(app: *mut c_void, window: *mut c_void) -> bool {
+   // SAFETY: the caller's.
+   FIELD_SYM.get().is_some()
+      && unsafe { ensure_field_entity(app, window, FieldSlot::Bookmarks, BOOKMARKS_HINT) }.is_some()
+}
+
+/// The field [`open_bookmark_field`] made. Main thread only.
+pub fn bookmark_field() -> Option<PageField> {
+   let tf = FIELD_SYM.get()?;
+   let ent = (*FIELD_ENTITIES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .slot(FieldSlot::Bookmarks))?;
+   // SAFETY: the process's app on its main thread, and an entity of its own.
+   let text = unsafe { read_field_text(gpui::known_app(), &ent) }.unwrap_or_default();
+   // SAFETY: as above.
+   let element = unsafe { field_element(tf, ent, None, BOOKMARKS_HINT) };
    Some(PageField { element, text })
 }
 
@@ -2070,7 +2134,10 @@ fn lookup_modal_action(id: u64) -> Option<ModalAction> {
 /// thumb is settling. Both follow the OS pointer between frames, so frames
 /// have to keep coming while one is.
 pub fn drag_live() -> bool {
-   crate::floating_panels::dragging() || crate::slider::held() || crate::dm_list::dragging()
+   crate::floating_panels::dragging()
+      || crate::slider::held()
+      || crate::dm_list::dragging()
+      || crate::tab_bar::dragging()
 }
 
 // ---------------------------------------------------------------------------
@@ -2802,38 +2869,67 @@ type OnClose = Arc<dyn Fn() + Send + Sync>;
 /// What runs when the user closes the page with this id (its Close button or
 /// the scrim), but not when [`close_page`] closes it, and whether it also
 /// runs when another page takes this one's place.
-static ON_CLOSE: Mutex<Option<(u64, OnClose, bool)>> = Mutex::new(None);
+///
+/// One entry for the page on screen and one for each page beneath it.
+static ON_CLOSE: Mutex<Vec<(u64, OnClose, bool)>> = Mutex::new(Vec::new());
 
 /// [`open_page`], running `on_close` on a worker thread when the user closes
-/// it. Only the newest page keeps its `on_close`.
+/// it. A page this one replaces loses its `on_close`.
 pub fn open_page_closing(spec: PageModalSpec, on_close: Option<OnClose>) -> u64 {
-   open_page_with(spec, on_close, false)
+   open_page_with(spec, on_close, false, false)
+}
+
+/// [`open_page_closing`] for a dialog, which covers the page on screen
+/// instead of replacing it: that page is back once this one closes, as
+/// Discord's own dialogs stack.
+pub fn open_page_over(spec: PageModalSpec, on_close: Option<OnClose>) -> u64 {
+   open_page_with(spec, on_close, false, true)
 }
 
 /// [`open_page_closing`] for a page whose `on_close` frees what it holds,
 /// which also runs when another page replaces it. A dialog over it only
 /// covers it. The cleanup has to bear running after its own [`close_page`].
 pub fn open_page_freeing(spec: PageModalSpec, on_close: OnClose) -> u64 {
-   open_page_with(spec, Some(on_close), true)
+   open_page_with(spec, Some(on_close), true, false)
 }
 
-fn open_page_with(spec: PageModalSpec, on_close: Option<OnClose>, on_replace: bool) -> u64 {
+fn open_page_with(
+   spec: PageModalSpec,
+   on_close: Option<OnClose>,
+   on_replace: bool,
+   over: bool,
+) -> u64 {
    /// Held from the swap of the close slot to the page going on screen: a
    /// page opened between the two would free one that then ends up shown.
    static OPENING: Mutex<()> = Mutex::new(());
    resolve_pending_choice();
    let opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
    let id = NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed);
-   let replaced = std::mem::replace(
-      &mut *ON_CLOSE.lock().unwrap_or_else(PoisonError::into_inner),
-      on_close.map(|run| (id, run, on_replace)),
-   );
-   set_active(ActiveModal::Page { id, spec });
+   let covers = over && page_shown().is_some();
+   let mut closers = ON_CLOSE.lock().unwrap_or_else(PoisonError::into_inner);
+   let replaced = if covers {
+      Vec::new()
+   } else {
+      std::mem::take(&mut *closers)
+   };
+   closers.extend(on_close.map(|run| (id, run, on_replace)));
+   drop(closers);
+   let page = ActiveModal::Page { id, spec };
+   if covers {
+      clear_modal_selects();
+      active_modal().open_over(page, Instant::now());
+      refresh_overlays();
+   } else {
+      active_modal().beneath.clear();
+      set_active(page);
+   }
    drop(opening);
    // Off this thread, like a close, since the caller can be a plugin holding
    // the engine the cleanup takes.
-   if let Some((_, run, true)) = replaced {
-      page_work(move || run());
+   for (_, run, on_replace) in replaced {
+      if on_replace {
+         page_work(move || run());
+      }
    }
    id
 }
@@ -2841,11 +2937,8 @@ fn open_page_with(spec: PageModalSpec, on_close: Option<OnClose>, on_replace: bo
 /// Takes page `id`'s `on_close`, if it still has one.
 fn take_on_close(id: u64) -> Option<OnClose> {
    let mut slot = ON_CLOSE.lock().unwrap_or_else(PoisonError::into_inner);
-   if slot.as_ref().is_some_and(|(page, ..)| *page == id) {
-      slot.take().map(|(_, run, _)| run)
-   } else {
-      None
-   }
+   let at = slot.iter().position(|(page, ..)| *page == id)?;
+   Some(slot.remove(at).1)
 }
 
 /// Whether [`install`] hooked `Workspace::render_overlays`, which draws every
@@ -3011,19 +3104,27 @@ fn uncover(closing: &ActiveModal) -> Option<ActiveModal> {
    }
 }
 
-/// Swaps the sections of page `id`, on screen or under a choose dialog.
+/// Swaps the sections of page `id`, on screen or under a dialog.
 /// False when that page is gone.
 pub fn replace_page(id: u64, mut spec: PageModalSpec) -> bool {
    let mut guard = active_modal();
-   let slot = match guard.active.as_mut() {
+   let state = &mut *guard;
+   let shown = match state.active.as_mut() {
       Some(
          ActiveModal::Page { id: cur, spec }
          | ActiveModal::Choice {
             under: Some((cur, spec)),
             ..
          },
-      ) if *cur == id => spec,
-      _ => return false,
+      ) if *cur == id => Some(spec),
+      _ => None,
+   };
+   let covered = state
+      .beneath
+      .iter_mut()
+      .find_map(|(page, spec)| (*page == id).then_some(spec));
+   let Some(slot) = shown.or(covered) else {
+      return false;
    };
    // Keep a draft through a switch press or an async settings redefinition.
    if let Some((key, pending)) = secret_editor(slot) {
@@ -3054,6 +3155,13 @@ pub fn page_open(id: u64) -> bool {
 /// there to close, so a caller frees its boxes only when it was.
 pub fn close_page(id: u64) -> bool {
    let mut guard = active_modal();
+   ON_CLOSE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .retain(|(page, _, on_replace)| *page != id || *on_replace);
+   if guard.drop_beneath(id) {
+      return true;
+   }
    if let Some(
       ActiveModal::Choice { under, .. }
       | ActiveModal::InstallUrl(InstallUrlModal { under, .. })
@@ -5981,16 +6089,20 @@ impl Tree<'_> {
             });
             Some(gpui::push_div(wrap, switch))
          },
-         PageKind::Icon(icon @ (IconSpec::Svg(_) | IconSpec::Mana(_))) => {
+         PageKind::Icon {
+            icon: icon @ (IconSpec::Svg(_) | IconSpec::Mana(_)),
+            color: own,
+         } => {
             let draw = |icon: &IconSpec, color: Option<u32>| {
                let path = crate::icons::path(icon)?;
                let tint = argb_to_hsla(color.unwrap_or_else(col_muted));
-               let mut icon = gpui::svg_any(path, gpui_px(self.icon_px(icon)), tint)?;
+               let size = if own.is_some() { 16.0 } else { self.icon_px(icon) };
+               let mut icon = gpui::svg_any(path, gpui_px(size), tint)?;
                let mut wrap = gpui::raw_div()?;
                gpui::push_any(&mut wrap, &mut icon).then_some(wrap)
             };
-            let IconSpec::Svg(svg) = icon else {
-               return draw(icon, None);
+            let (IconSpec::Svg(svg), None) = (icon, own) else {
+               return draw(icon, *own);
             };
             let Some([(lines, stroke), (shapes, fill)]) = crate::icons::layers(svg) else {
                return draw(icon, crate::icons::fill(svg));
@@ -6012,7 +6124,10 @@ impl Tree<'_> {
             });
             Some(line)
          },
-         PageKind::Icon(IconSpec::Url(url)) => image_div(url, 20, 20),
+         PageKind::Icon {
+            icon: IconSpec::Url(url),
+            ..
+         } => image_div(url, 20, 20),
          PageKind::Image { url, width, height } => image_div(url, *width, *height),
          PageKind::Select { entries, selected } => self.select(node, entries, selected.as_deref()),
          PageKind::Tabs { entries, selected } => self.tabs(node, entries, selected.as_deref()),
@@ -7665,6 +7780,51 @@ impl Drop for KeepInit {
 
 #[cfg(test)]
 mod tests {
+   #[test]
+   fn a_dialog_over_a_dialog_gives_it_back() {
+      use std::time::Instant;
+
+      use super::{
+         ActiveModal,
+         ModalState,
+         PageModalSpec,
+      };
+
+      let page = |id| {
+         ActiveModal::Page {
+            id,
+            spec: PageModalSpec {
+               title:    id.to_string(),
+               sections: Vec::new(),
+               frames:   Vec::new(),
+            },
+         }
+      };
+      let shown = |state: &ModalState| {
+         match state.active.as_ref() {
+            Some(ActiveModal::Page { id, .. }) => Some(*id),
+            _ => None,
+         }
+      };
+      let now = Instant::now();
+      let mut state = ModalState::empty();
+      state.open_over(page(1), now);
+      assert_eq!(state.beneath.len(), 0, "nothing was open to cover");
+      state.open_over(page(2), now);
+      state.open_over(page(3), now);
+      assert_eq!(shown(&state), Some(3));
+
+      assert!(state.drop_beneath(2));
+      assert!(!state.drop_beneath(2));
+      assert!(state.close(now));
+      assert_eq!(shown(&state), Some(1));
+      assert!(state.closing.is_none());
+
+      assert!(state.close(now));
+      assert_eq!(shown(&state), None);
+      assert!(state.closing.is_some(), "the last one fades out");
+   }
+
    #[test]
    fn an_update_retires_only_the_sliders_it_dropped() {
       use phoenix_runtime::{

@@ -225,30 +225,50 @@ struct Options {
    middle_click:       Action,
 }
 
-// A filled glyph filling the chat bar's 20px box, a little past Mana's 16px
-// since an outline reads lighter, or the same struck through with a gap cut
-// around the line, as Discord draws its off states.
-fn glyph(path: &str, struck: bool) -> String {
-   let (open, line) = if struck {
+// The original's keyboard, struck through in red with a gap cut around the line
+// while typing is hidden. The cut goes over the drawing as a whole, since the
+// keyboard is moved into place.
+fn glyph(struck: bool) -> String {
+   let (open, close) = if struck {
       (
-         r##"<defs><mask id="cut"><rect width="24" height="24" fill="#fff"/><path d="M3 3 21 21" stroke="#000" stroke-width="5" stroke-linecap="round"/></mask></defs><g mask="url(#cut)">"##,
-         r##"<path d="M3 3 21 21" stroke="#000" stroke-width="2" stroke-linecap="round"/>"##,
+         r##"<defs><mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24"><path fill="#fff" d="M0 0h24v24H0Z"/><path stroke="#000" stroke-width="5.99068" d="M0 24 24 0"/></mask></defs><g mask="url(#cut)">"##,
+         r##"</g><path class="status-danger" fill="#f23f43" d="m21.178 1.70703 1.414 1.414L4.12103 21.593l-1.414-1.415L21.178 1.70703Z"/>"##,
       )
    } else {
-      ("<g>", "")
+      ("<g>", "</g>")
    };
    format!(
-      r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g>{open}<path fill="#000" fill-rule="evenodd" d="{path}"/></g>{line}</g></svg>"##
+      r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">{open}<path fill="currentColor" transform="translate(2 3)" d="{KEYBOARD}"/>{close}</svg>"##
    )
 }
 
-// Five keys, four keys offset under them, then the space bar.
 const KEYBOARD: &str = concat!(
-   "M3.5 4.5h17a2.5 2.5 0 0 1 2.5 2.5v10a2.5 2.5 0 0 1-2.5 2.5h-17A2.5 2.5 0 0 1 1 17V7a2.5 2.5 ",
-   "0 0 1 2.5-2.5Z",
-   "M4 7.5h2v2H4Z M7.5 7.5h2v2h-2Z M11 7.5h2v2h-2Z M14.5 7.5h2v2h-2Z M18 7.5h2v2h-2Z",
-   "M5.75 11h2v2h-2Z M9.25 11h2v2h-2Z M12.75 11h2v2h-2Z M16.25 11h2v2h-2Z",
-   "M7 14.5h10v2H7Z",
+   "M18.333 15.556H1.667a1.667 1.667 0 0 1 -1.667 -1.667v-10a1.667 1.667 0 0 1 1.667 ",
+   "-1.667h16.667a1.667 1.667 0 0 1 1.667 1.667v10a1.667 1.667 0 0 1 -1.667 1.667M4.444 ",
+   "6.25V4.861a0.417 0.417 0 0 0 -0.417 -0.417H2.639a0.417 0.417 0 0 0 -0.417 ",
+   "0.417V6.25a0.417 0.417 0 0 0 0.417 0.417h1.389a0.417 0.417 0 0 0 0.417 -0.417m3.333 ",
+   "0V4.861a0.417 0.417 0 0 0 -0.417 -0.417H5.973a0.417 0.417 0 0 0 -0.417 0.417V6.25a0.417 ",
+   "0.417 0 0 0 0.417 0.417h1.389a0.417 0.417 0 0 0 0.417 -0.417m3.333 0V4.861a0.417 0.417 0",
+   " 0 0 -0.417 -0.417h-1.389a0.417 0.417 0 0 0 -0.417 0.417V6.25a0.417 0.417 0 0 0 0.417 ",
+   "0.417h1.389a0.417 0.417 0 0 0 0.417 -0.417m3.333 0V4.861a0.417 0.417 0 0 0 -0.417 ",
+   "-0.417h-1.389a0.417 0.417 0 0 0 -0.417 0.417V6.25a0.417 0.417 0 0 0 0.417 ",
+   "0.417h1.389a0.417 0.417 0 0 0 0.417 -0.417m3.333 0V4.861a0.417 0.417 0 0 0 -0.417 ",
+   "-0.417h-1.389a0.417 0.417 0 0 0 -0.417 0.417V6.25a0.417 0.417 0 0 0 0.417 ",
+   "0.417h1.389a0.417 0.417 0 0 0 0.417 -0.417m-11.667 3.333V8.194a0.417 0.417 0 0 0 -0.417 ",
+   "-0.417H4.306a0.417 0.417 0 0 0 -0.417 0.417V9.583a0.417 0.417 0 0 0 0.417 ",
+   "0.417h1.389a0.417 0.417 0 0 0 0.417 -0.417m3.333 0V8.194a0.417 0.417 0 0 0 -0.417 ",
+   "-0.417H7.639a0.417 0.417 0 0 0 -0.417 0.417V9.583a0.417 0.417 0 0 0 0.417 ",
+   "0.417h1.389a0.417 0.417 0 0 0 0.417 -0.417m3.333 0V8.194a0.417 0.417 0 0 0 -0.417 ",
+   "-0.417h-1.389a0.417 0.417 0 0 0 -0.417 0.417V9.583a0.417 0.417 0 0 0 0.417 ",
+   "0.417h1.389a0.417 0.417 0 0 0 0.417 -0.417m3.333 0V8.194a0.417 0.417 0 0 0 -0.417 ",
+   "-0.417h-1.389a0.417 0.417 0 0 0 -0.417 0.417V9.583a0.417 0.417 0 0 0 0.417 ",
+   "0.417h1.389a0.417 0.417 0 0 0 0.417 -0.417m-11.667 3.333v-1.389a0.417 0.417 0 0 0 -0.417",
+   " -0.417H2.639a0.417 0.417 0 0 0 -0.417 0.417V12.917a0.417 0.417 0 0 0 0.417 ",
+   "0.417h1.389a0.417 0.417 0 0 0 0.417 -0.417m10 0v-1.389a0.417 0.417 0 0 0 -0.417 ",
+   "-0.417H5.973a0.417 0.417 0 0 0 -0.417 0.417V12.917a0.417 0.417 0 0 0 0.417 ",
+   "0.417h8.056a0.417 0.417 0 0 0 0.417 -0.417m3.333 0v-1.389a0.417 0.417 0 0 0 -0.417 ",
+   "-0.417h-1.389a0.417 0.417 0 0 0 -0.417 0.417V12.917a0.417 0.417 0 0 0 0.417 ",
+   "0.417h1.389a0.417 0.417 0 0 0 0.417 -0.417",
 );
 
 
@@ -393,7 +413,7 @@ impl State {
       };
       Component::Button(Button {
          label:    label.to_owned(),
-         icon:     Some(Icon::Svg(glyph(KEYBOARD, struck))),
+         icon:     Some(Icon::Svg(glyph(struck))),
          style:    ButtonStyle::Icon,
          active:   struck,
          disabled: false,
@@ -670,7 +690,7 @@ struct SilentTyping;
    settings: Options,
    grants: [discord_write, gateway, rewrite, messages, plugins, surfaces],
    description: "Hide that you are typing, everywhere or in the places you pick",
-   version: "2.0.1",
+   version: "2.0.2",
    author: "mantikafasi, TANK-49",
 )]
 impl Plugin for SilentTyping {

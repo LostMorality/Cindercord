@@ -364,6 +364,12 @@ pub fn summary() -> String {
    summary_of(&crate::plugins())
 }
 
+/// The Sunbird this Cindercord is merged up to, its version and stamp, as
+/// `scripts/sunbird-base.sh` writes them.
+const SUNBIRD: &str = include_str!("../assets/sunbird.txt");
+const SUNBIRD_SITE: &str = "https://github.com/sunbird-tools/sunbird";
+const EQUICORD_SITE: &str = "https://github.com/Equicord/Equicord";
+
 /// The summary for `plugins`, all of them, as [`crate::plugins`] lists them,
 /// laid out as Equicord's `/equicord-debug` lays out its own.
 fn summary_of(plugins: &[crate::PluginInfo]) -> String {
@@ -377,19 +383,20 @@ fn summary_of(plugins: &[crate::PluginInfo]) -> String {
    let stamp = crate::update::STAMP;
    let built = built_on(stamp);
 
-   let mut version = format!("v{}", env!("CARGO_PKG_VERSION"));
-   if let Some(hash) = commit(stamp) {
-      let _ = write!(
-         version,
-         " \u{2022} [{hash}](<{}/commit/{hash}>)",
-         crate::update::SITE
-      );
+   let mut info = vec![(
+      "Cindercord",
+      release(env!("CARGO_PKG_VERSION"), stamp, crate::update::SITE),
+   )];
+   if let Some((version, stamp)) = SUNBIRD.trim().split_once(' ') {
+      info.push(("Sunbird", release(version, stamp, SUNBIRD_SITE)));
    }
-   if let Some(day) = built {
-      let _ = write!(version, " - {}", day.label());
+   if let Some(((version, day), hash)) =
+      crate::equicord::table_version().zip(crate::equicord::table_commit())
+   {
+      let stamp = format!("{day}-{}", hash.get(..8).unwrap_or(hash));
+      info.push(("Equicord", release(version, &stamp, EQUICORD_SITE)));
    }
-   let mut info = vec![
-      ("Cindercord", version),
+   info.push(
       (
          "Client",
          format!(
@@ -397,9 +404,17 @@ fn summary_of(plugins: &[crate::PluginInfo]) -> String {
             detail("Discord").unwrap_or("unknown")
          ),
       ),
-   ];
+   );
    if let Some(system) = detail("System") {
       info.push(("Platform", platform_name(system)));
+   }
+
+   let on = plugins.iter().filter(|plugin| plugin.state.is_on()).count();
+   info.push(("Plugins", format!("{on} of {} on", plugins.len())));
+   let patches = detail("Patches");
+   let whole = patches.is_some_and(|patches| patches.starts_with("all "));
+   if let Some(patches) = patches.filter(|_| whole) {
+      info.push(("Patches", patches.to_owned()));
    }
 
    let failed = plugins
@@ -416,7 +431,6 @@ fn summary_of(plugins: &[crate::PluginInfo]) -> String {
       .copied()
       .collect::<Vec<_>>();
    notable.sort_unstable();
-   let patches = detail("Patches").filter(|patches| !patches.starts_with("all "));
    let outdated = built.is_some_and(|day| today().is_some_and(|today| today > day.number + 14));
 
    let mut warnings = Vec::new();
@@ -426,7 +440,7 @@ fn summary_of(plugins: &[crate::PluginInfo]) -> String {
    if crate::safe_mode() {
       warnings.push("Safe Mode (plugins are off this start)".to_owned());
    }
-   if let Some(patches) = patches {
+   if let Some(patches) = patches.filter(|_| !whole) {
       warnings.push(format!("Patches: {patches}"));
    }
    if !failed.is_empty() {
@@ -453,6 +467,19 @@ fn summary_of(plugins: &[crate::PluginInfo]) -> String {
    );
    for warning in warnings {
       let _ = write!(text, "\n\u{26a0}\u{fe0f} {warning}");
+   }
+   text
+}
+
+/// A version with the commit and day its stamp names, as Equicord writes its
+/// own: `v1.2.3 • [146126e](<link>) - Nov 22, 2026`.
+fn release(version: &str, stamp: &str, site: &str) -> String {
+   let mut text = format!("v{version}");
+   if let Some(hash) = commit(stamp) {
+      let _ = write!(text, " \u{2022} [{hash}](<{site}/commit/{hash}>)");
+   }
+   if let Some(day) = built_on(stamp) {
+      let _ = write!(text, " - {}", day.label());
    }
    text
 }
@@ -610,6 +637,27 @@ mod tests {
       assert_eq!(commit("20261122-146126e"), Some("146126e"));
       assert_eq!(commit("20261122-146126e-dirty"), None);
       assert_eq!(commit("unknown"), None);
+   }
+
+   #[test]
+   fn shows_what_it_is_built_on() {
+      let (version, stamp) = SUNBIRD.trim().split_once(' ').unwrap();
+      assert!(version.starts_with(|c: char| c.is_ascii_digit()));
+      assert!(commit(stamp).is_some() && built_on(stamp).is_some());
+
+      let text = summary_of(&[]);
+      for line in [
+         "**Sunbird**: v",
+         "**Equicord**: v",
+         "**Plugins**: 0 of 0 on",
+      ] {
+         assert!(text.contains(line), "{line} not in {text}");
+      }
+      assert_eq!(
+         release("1.2.3", "20261122-146126e", "https://x"),
+         "v1.2.3 \u{2022} [146126e](<https://x/commit/146126e>) - Nov 22, 2026"
+      );
+      assert_eq!(release("1.2.3", "unknown", "https://x"), "v1.2.3");
    }
 
    #[test]

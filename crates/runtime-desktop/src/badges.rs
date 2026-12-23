@@ -9,7 +9,8 @@
 //! (building its own `reqwest::RequestBuilder`, separate from
 //! `ReqwestTransport::send`). Hooking `libdiscord_media::fetch` and unwrapping
 //! `/badge-icons/phx_u_<hex>` back to the real `https://` URL makes custom
-//! badges render natively in both profile popouts and the Badge Directory.
+//! badges render natively in both profile popouts and the Badge Directory. The
+//! icon of the Cindercord section in the `/` list takes the same way.
 
 use std::{
    ffi::c_void,
@@ -119,6 +120,9 @@ unsafe fn media_fetch_detour(
          // `libdiscord_media`.
          let bytes = unsafe { slice::from_raw_parts(url_ptr, url_len) };
          let url = str::from_utf8(bytes).ok()?;
+        if let Some(logo) = crate::builtins::section_icon(url) {
+            return Some(logo);
+         }
          let decoded = unwrap_badge_url(url)?;
          // The returned future borrows `&str` across `.await` points, so intern
          // it to `'static` lifetime (bounded by distinct badge URLs seen).

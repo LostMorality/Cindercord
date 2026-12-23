@@ -9,6 +9,7 @@ use crate::{
       calc,
       selector::Target,
    },
+   images::ThemeImage,
    read::{
       list,
       words,
@@ -19,11 +20,31 @@ use crate::{
 #[derive(Clone, Debug, PartialEq)]
 pub enum Prop {
    Background(Color),
+   /// `linear-gradient()`, painted instead of a color.
+   Gradient(Gradient),
    /// The color of a solid background Discord set itself, its alpha times
    /// the tint's.
    BackgroundTint(Color),
+   /// A color laid over a box, its background and its inset shadows.
+   BackgroundOver(Color),
+   /// A picture that covers an added `::before` or `::after`.
+   Picture(ThemeImage),
    TextColor(Color),
+   /// The color of an icon Discord paints in its own blurple.
+   BrandColor(Color),
    BorderColor(Color),
+   /// `box-shadow`, the first on top; none for `none`.
+   Shadow(Vec<Shadow>),
+   /// `text-shadow`, or the glow of a `drop-shadow()`.
+   TextShadow(Vec<Shadow>),
+   /// The room after each letter.
+   LetterSpacing(Len),
+   /// `text-transform: uppercase`, or `none`.
+   Uppercase(bool),
+   /// `display: flex`.
+   FlexBox,
+   /// `join`: what a `::before` or `::after` goes along with.
+   Join(Join),
    /// A length on one side or corner, numbered from 0: top, right, bottom,
    /// left, or top left clockwise.
    Edge(Edges, u8, Len),
@@ -48,6 +69,16 @@ pub enum Prop {
    /// The text of an added `::before` or `::after`, which is added only
    /// with one.
    Content(String),
+}
+
+/// What an added `::before` or `::after` is laid out with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Join {
+   /// `join: before`: an `::after` goes inside the `::before`, after its text.
+   Before,
+   /// `join: text`: it goes beside the element's own text, in a row that fills
+   /// the room the element's other children leave.
+   Text,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +183,180 @@ impl Overflow {
    }
 }
 
+/// A `linear-gradient()` of two or three stops.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gradient {
+   /// Degrees clockwise from up, as CSS has them.
+   pub angle: f32,
+   /// The color, none for `currentcolor`, and its share of the way.
+   pub stops: Vec<(Option<Color>, f32)>,
+}
+
+impl Gradient {
+   fn read(text: &str) -> Option<Result<Self, String>> {
+      let inside = text.strip_prefix("linear-gradient(")?.strip_suffix(')')?;
+      Some(Self::stops(inside))
+   }
+
+   fn stops(inside: &str) -> Result<Self, String> {
+      let mut items = list(inside).map(str::trim).peekable();
+      let angle = items.peek().copied().and_then(Self::angle);
+      if angle.is_some() {
+         items.next();
+      }
+      let mut stops = Vec::new();
+      for item in items {
+         let (color, at) = match words(item)[..] {
+            [color] => (color, None),
+            [color, at] => {
+               let at = at.strip_suffix('%').and_then(|n| n.parse::<f32>().ok());
+               (
+                  color,
+                  Some(at.ok_or("a gradient's stop is at a share, such as 50%")? / 100.0),
+               )
+            },
+            _ => return Err(format!("{item:?} is not a color and a share")),
+         };
+         let color = if color.eq_ignore_ascii_case("currentcolor") {
+            None
+         } else {
+            let read = parse_css_color(color);
+            Some(read.ok_or_else(|| format!("{color:?} is not a color a gradient reads"))?)
+         };
+         stops.push((color, at));
+      }
+      if !(2..=3).contains(&stops.len()) {
+         return Err("a gradient has two or three colors".to_owned());
+      }
+      let last = stops.len() - 1;
+      let places = [0.0, if last == 2 { 0.5 } else { 1.0 }, 1.0];
+      let stops = stops
+         .into_iter()
+         .zip(places)
+         .map(|((color, at), place)| (color, at.unwrap_or(place).clamp(0.0, 1.0)))
+         .collect::<Vec<_>>();
+      if !stops.is_sorted_by(|a, b| a.1 <= b.1) {
+         return Err("a gradient's colors come in order".to_owned());
+      }
+      Ok(Self {
+         angle: angle.unwrap_or(180.0),
+         stops: Self::cleared(&stops),
+      })
+   }
+
+   /// `transparent` is black to a painter that mixes colors before their
+   /// alpha, so it takes the color beside it.
+   fn cleared(stops: &[(Option<Color>, f32)]) -> Vec<(Option<Color>, f32)> {
+      let shown = |at: usize| {
+         stops
+            .get(at)
+            .and_then(|stop| stop.0)
+            .filter(|color| color.a != 0)
+      };
+      let clear = |at: usize, color: Color| {
+         let beside = shown(at + 1).or_else(|| at.checked_sub(1).and_then(shown));
+         beside.map_or(color, |beside| Color { a: 0, ..beside })
+      };
+      stops
+         .iter()
+         .enumerate()
+         .map(|(at, &(color, place))| {
+            (
+               color.map(|color| {
+                  if color.a == 0 {
+                     clear(at, color)
+                  } else {
+                     color
+                  }
+               }),
+               place,
+            )
+         })
+         .collect()
+   }
+
+   fn angle(text: &str) -> Option<f32> {
+      Some(match words(text)[..] {
+         ["to", "top"] => 0.0,
+         ["to", "right"] => 90.0,
+         ["to", "bottom"] => 180.0,
+         ["to", "left"] => 270.0,
+         [degrees] => {
+            degrees
+               .strip_suffix("deg")?
+               .parse::<f32>()
+               .ok()?
+               .rem_euclid(360.0)
+         },
+         _ => return None,
+      })
+   }
+}
+
+/// One shadow of a box or of text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadow {
+   pub inset:  bool,
+   pub x:      f32,
+   pub y:      f32,
+   pub blur:   f32,
+   pub spread: f32,
+   pub color:  Color,
+   /// Whether its lengths are `dpx`, and not `px` at 100% zoom.
+   pub device: bool,
+}
+
+impl Shadow {
+   const MOST: usize = 4;
+
+   fn all(name: &str, text: &str) -> Result<Vec<Self>, String> {
+      if text == "none" {
+         return Ok(Vec::new());
+      }
+      let shadows = list(text)
+         .map(|one| Self::read(name, one))
+         .collect::<Result<Vec<_>, _>>()?;
+      if shadows.len() > Self::MOST {
+         return Err(format!("{name} has up to {} shadows", Self::MOST));
+      }
+      Ok(shadows)
+   }
+
+   fn read(name: &str, text: &str) -> Result<Self, String> {
+      let mut inset = false;
+      let mut color = None;
+      let mut device = false;
+      let mut lengths = Vec::new();
+      for word in words(text) {
+         let len = Len::parse(word);
+         if word == "inset" {
+            inset = true;
+         } else if let Ok(Len::Px(px) | Len::Dpx(px)) = len {
+            device |= matches!(len, Ok(Len::Dpx(_)));
+            lengths.push(px.clamp(-200.0, 200.0));
+         } else {
+            color = Some(
+               parse_css_color(word)
+                  .ok_or_else(|| format!("{word:?} is not a length or color {name} reads"))?,
+            );
+         }
+      }
+      let (&[x, y], more) = lengths
+         .split_first_chunk::<2>()
+         .filter(|(_, more)| more.len() <= 2)
+         .ok_or_else(|| format!("{name} is two to four lengths and a color"))?;
+      Ok(Self {
+         inset,
+         x,
+         y,
+         blur: more.first().copied().unwrap_or_default().max(0.0),
+         spread: more.get(1).copied().unwrap_or_default(),
+         color: color.ok_or_else(|| format!("{name} names its color"))?,
+         device,
+      })
+   }
+}
+
 /// A rule's block: what always holds, or the look under the pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Block {
@@ -204,6 +409,7 @@ impl Len {
 
 /// The properties one declaration stands for, or why it stands for none.
 /// `var()` has been put in already, and `!important` taken off.
+#[expect(clippy::too_many_lines, reason = "one arm for each property")]
 pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
    let parts = words(text);
    let one = || match parts[..] {
@@ -234,11 +440,55 @@ pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
       return props;
    }
    let prop = match name {
+      "background" | "background-image" if text.starts_with("linear-gradient(") => {
+         Prop::Gradient(Gradient::read(text).ok_or("a gradient ends with a parenthesis")??)
+      },
       "background" if one()? == "none" => Prop::Background(Color::TRANSPARENT),
       "background" | "background-color" => Prop::Background(color(one()?)?),
       "background-tint" => Prop::BackgroundTint(color(one()?)?),
+      "background-over" => Prop::BackgroundOver(color(one()?)?),
       "color" => Prop::TextColor(color(one()?)?),
+      "brand-color" => Prop::BrandColor(color(one()?)?),
       "border-color" => Prop::BorderColor(color(one()?)?),
+      "box-shadow" => Prop::Shadow(Shadow::all(name, text)?),
+      "text-shadow" => Prop::TextShadow(Shadow::all(name, text)?),
+      "filter" => {
+         let mut shadows = Vec::new();
+         for word in words(text) {
+            let inside = word
+               .strip_prefix("drop-shadow(")
+               .and_then(|rest| rest.strip_suffix(')'))
+               .filter(|inside| list(inside).count() == 1 && !inside.contains("inset"))
+               .ok_or("filter is drop-shadow()s")?;
+            let shadow = Shadow::read(name, inside)?;
+            // Its blur is a Gaussian's deviation, which is half that of the
+            // other shadows.
+            shadows.push(Shadow {
+               blur: shadow.blur * 2.0,
+               ..shadow
+            });
+         }
+         if shadows.is_empty() || shadows.len() > Shadow::MOST {
+            return Err(format!("filter has one to {} shadows", Shadow::MOST));
+         }
+         Prop::TextShadow(shadows)
+      },
+      "letter-spacing" if one()? == "normal" => Prop::LetterSpacing(Len::Px(0.0)),
+      "letter-spacing" => {
+         match Len::parse(one()?) {
+            Ok(len @ (Len::Px(px) | Len::Dpx(px))) if (-100.0..=100.0).contains(&px) => {
+               Prop::LetterSpacing(len)
+            },
+            _ => return Err("letter-spacing is -100px to 100px, in px or dpx".to_owned()),
+         }
+      },
+      "text-transform" => {
+         match one()? {
+            "uppercase" => Prop::Uppercase(true),
+            "none" => Prop::Uppercase(false),
+            _ => return Err("text-transform is uppercase or none".to_owned()),
+         }
+      },
       "opacity" => Prop::Opacity(number("", 0.0, 1.0)?),
       "gap" if one()? == "auto" => return Err("gap cannot be auto".to_owned()),
       "gap" => Prop::Gap(len(one()?)?),
@@ -258,15 +508,24 @@ pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
          }
       },
       "display" if one()? == "none" => Prop::Hidden,
-      "display" => return Err("display is none: an element is flex or block as Discord made it".into()),
+      "display" if one()? == "flex" => Prop::FlexBox,
+      "join" => {
+         match one()? {
+            "before" => Prop::Join(Join::Before),
+            "text" => Prop::Join(Join::Text),
+            _ => return Err("join is before or text".to_owned()),
+         }
+      },
+      "display" => return Err("display is flex or none".to_owned()),
       "overflow" => Prop::Overflow(Overflow::read(one()?)?),
-      "font-size" => Prop::FontSize(Len::Px(number("px", 1.0, 1000.0)?)),
-      "line-height" => Prop::LineHeight(Len::Px(number("px", 1.0, 1000.0)?)),
+      "font-size" => Prop::FontSize(letters(name, one()?)?),
+      "line-height" => Prop::LineHeight(letters(name, one()?)?),
       "font-weight" => Prop::FontWeight(number("", 1.0, 1000.0)?),
       "font-family" => {
          let first = list(text).next().unwrap_or_default();
          Prop::FontFamily(
             quoted(first)
+               .or_else(|| family(first))
                .ok_or("font-family names a family in quotes, such as \"DM Mono\"")?
                .to_owned(),
          )
@@ -282,6 +541,39 @@ pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
       _ => return Err(format!("unknown property {name:?}")),
    };
    Ok(vec![prop])
+}
+
+/// A family written without quotes, which is not one of CSS's own words for a
+/// kind of family.
+fn letters(name: &str, value: &str) -> Result<Len, String> {
+   match Len::parse(value) {
+      Ok(len @ (Len::Px(px) | Len::Dpx(px))) if (1.0..=1000.0).contains(&px) => Ok(len),
+      _ => Err(format!("{name} is 1px to 1000px, in px or dpx")),
+   }
+}
+
+fn family(name: &str) -> Option<&str> {
+   const KINDS: [&str; 13] = [
+      "serif",
+      "sans-serif",
+      "monospace",
+      "cursive",
+      "fantasy",
+      "system-ui",
+      "ui-serif",
+      "ui-sans-serif",
+      "ui-monospace",
+      "ui-rounded",
+      "math",
+      "inherit",
+      "initial",
+   ];
+   let name = name.trim();
+   let plain = name.starts_with(|c: char| c.is_ascii_alphabetic())
+      && name
+         .chars()
+         .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'));
+   (plain && !KINDS.iter().any(|kind| kind.eq_ignore_ascii_case(name))).then_some(name)
 }
 
 /// `border`, `border-left`, `border-inline` and the like, in any order as CSS
@@ -450,31 +742,64 @@ impl Edges {
 
 /// Whether `prop`, in `block` of a rule whose selector ends in `target`, can
 /// do anything. The loader leaves out the rest.
+#[expect(clippy::too_many_lines, reason = "one arm for each target")]
 pub(crate) const fn accepts(target: Target, block: Block, prop: &Prop) -> bool {
    use Prop::{
       AxisGap,
       Background,
+      BackgroundOver,
       BackgroundTint,
       BorderColor,
+      BrandColor,
       Content,
       Edge,
+      FlexBox,
+      FlexGrow,
       FontFamily,
       FontSize,
       FontWeight,
       Gap,
+      Gradient,
       Hidden,
+      LetterSpacing,
       LineHeight,
+      Picture,
       Position,
+      Shadow,
       Size,
       TextColor,
+      TextShadow,
+      Uppercase,
    };
    let rectangle = matches!(
       prop,
       Background(_) | BorderColor(_) | Edge(Edges::BorderWidth | Edges::Radius, ..)
    );
    let font = matches!(prop, FontFamily(_) | FontSize(_) | FontWeight(_) | LineHeight(_));
+   let two = match prop {
+      Gradient(gradient) => gradient.stops.len() == 2,
+      _ => false,
+   };
    match (target, block) {
-      (Target::Div, _) => !font && !matches!(prop, Content(_)),
+      (Target::Div, _) => {
+         match prop {
+            Gradient(_) => two,
+            LetterSpacing(_) | Uppercase(_) | FontWeight(_) => matches!(block, Block::Set),
+            _ => {
+               !font
+                  && !matches!(
+                     prop,
+                     Content(_)
+                        | Shadow(_)
+                        | TextShadow(_)
+                        | BackgroundOver(_)
+                        | BrandColor(_)
+                        | Picture(_)
+                        | Prop::Join(_)
+                  )
+            },
+         }
+      },
       (Target::Svg, Block::Set) => {
          matches!(prop, TextColor(_) | Size(Sizes::Size, ..) | Prop::Opacity(_) | Hidden)
       },
@@ -489,17 +814,32 @@ pub(crate) const fn accepts(target: Target, block: Block, prop: &Prop) -> bool {
                | Hidden
          )
       },
-      (Target::Text | Target::Icon, Block::Set) => matches!(prop, TextColor(_)),
-      (Target::Image, Block::Set) => matches!(prop, Edge(Edges::Radius, ..)),
-      (Target::Box, Block::Set) => rectangle || matches!(prop, BackgroundTint(_)),
-      (Target::Before | Target::After, Block::Set) => {
+      (Target::Text, Block::Set) => matches!(prop, TextColor(_)),
+      (Target::Icon, Block::Set) => matches!(prop, TextColor(_) | BrandColor(_)),
+      (Target::Image, Block::Set) => matches!(prop, Edge(Edges::Radius, ..) | Hidden),
+      (Target::Box, Block::Set) => {
          rectangle
-            || font
             || matches!(
                prop,
-               Edge(Edges::Inset | Edges::Padding, ..)
+               BackgroundTint(_) | BackgroundOver(_) | Gradient(_) | Shadow(_) | Size(Sizes::Size, ..)
+            )
+      },
+      (Target::Before | Target::After, Block::Set) => {
+         rectangle
+            || matches!((target, prop), (Target::After, Prop::Join(_)) | (_, Prop::Join(Join::Text)))
+            || font
+            || two
+            || matches!(
+               prop,
+               Edge(Edges::Inset | Edges::Padding | Edges::Margin, ..)
+                  | FlexGrow(_)
+                  | FlexBox
+                  | LetterSpacing(_)
+                  | TextShadow(_)
+                  | Uppercase(_)
                   | Size(Sizes::Size, ..)
                   | Content(_)
+                  | Picture(_)
                   | TextColor(_)
                   | Prop::Opacity(_)
                   | Position(_)
@@ -582,6 +922,73 @@ mod tests {
    }
 
    #[test]
+   fn gradients_and_shadows_are_read_as_css_writes_them() {
+      let read = |name: &str, text: &str| declaration(name, text).expect(name).remove(0);
+      let solid = Color::rgb(255, 0, 0);
+      let gone = Color { a: 0, ..solid };
+      let gradient = |angle, stops: &[(Option<Color>, f32)]| {
+         Prop::Gradient(Gradient {
+            angle,
+            stops: stops.to_vec(),
+         })
+      };
+      assert_eq!(
+         read(
+            "background",
+            "linear-gradient(90deg, transparent, #f00, transparent)"
+         ),
+         gradient(90.0, &[
+            (Some(gone), 0.0),
+            (Some(solid), 0.5),
+            (Some(gone), 1.0)
+         ]),
+      );
+      assert_eq!(
+         read(
+            "background-image",
+            "linear-gradient(to left, currentColor 50%, #f000)"
+         ),
+         gradient(270.0, &[(None, 0.5), (Some(gone), 1.0)]),
+      );
+      let shadow = Shadow {
+         inset:  false,
+         x:      0.0,
+         y:      0.0,
+         blur:   5.0,
+         spread: 0.0,
+         color:  solid,
+         device: false,
+      };
+      let thin = Shadow {
+         blur: 2.0,
+         device: true,
+         ..shadow
+      };
+      assert_eq!(
+         read(
+            "filter",
+            "drop-shadow(0 0 2.5px #f00) drop-shadow(0 0 1dpx #f00)"
+         ),
+         Prop::TextShadow(vec![shadow, thin]),
+      );
+      assert_eq!(
+         read("box-shadow", "inset 2px 0 #f00, 0 0 5px 1px rgb(255, 0, 0)"),
+         Prop::Shadow(vec![
+            Shadow {
+               inset: true,
+               x: 2.0,
+               blur: 0.0,
+               ..shadow
+            },
+            Shadow {
+               spread: 1.0,
+               ..shadow
+            },
+         ]),
+      );
+   }
+
+   #[test]
    fn what_a_declaration_cannot_say_is_refused_with_why() {
       for (name, text, why) in [
          ("font-family", "monospace", "in quotes"),
@@ -602,6 +1009,15 @@ mod tests {
          ("font-weight", "500px", "1 to 1000"),
          ("content", "attr(title)", "quoted line"),
          ("background", "rgb(1, 2)", "not a color"),
+         ("background", "linear-gradient(red)", "two or three"),
+         ("background", "linear-gradient(red 60%, blue 20%)", "in order"),
+         ("background", "linear-gradient(red 6px, blue)", "at a share"),
+         ("box-shadow", "1px red", "two to four"),
+         ("box-shadow", "0 0 3px", "names its color"),
+         ("filter", "blur(3px)", "drop-shadow()s"),
+         ("letter-spacing", "1em", "px"),
+         ("text-transform", "capitalize", "uppercase or none"),
+         ("display", "grid", "flex or none"),
          ("inset-top", "0", "unknown property"),
          ("padding-inline", "1px 2px 3px", "one or two for two"),
       ] {
@@ -616,6 +1032,7 @@ mod tests {
       let said = [
          ('b', "background", "#000"),
          ('T', "background-tint", "#fff"),
+         ('O', "background-over", "#fff"),
          ('c', "color", "#fff"),
          ('k', "border-color", "#fff"),
          ('w', "border-width", "1px"),
@@ -637,17 +1054,25 @@ mod tests {
          ('W', "flex-wrap", "wrap"),
          ('R', "row-gap", "1px"),
          ('X', "overflow-x", "hidden"),
+         ('2', "background", "linear-gradient(red, blue)"),
+         ('3', "background", "linear-gradient(red, blue, red)"),
+         ('S', "box-shadow", "0 0 3px red"),
+         ('h', "text-shadow", "0 0 3px red"),
+         ('l', "letter-spacing", "2px"),
+         ('u', "text-transform", "uppercase"),
+         ('F', "display", "flex"),
+         ('B', "brand-color", "red"),
       ];
       for (target, set, hover) in [
-         (Target::Div, "bTckwrpmigsnoaxvdGWRX", "bTckwrpmigsnoaxvdGWRX"),
+         (Target::Div, "bTckwrpmigsnoaxvdGWRX2luF", "bTckwrpmigsnoaxvdGWRX2F"),
          (Target::Svg, "csod", ""),
          (Target::Node, "pmigsnadR", ""),
          (Target::Text, "c", ""),
-         (Target::Icon, "c", ""),
-         (Target::Image, "r", ""),
-         (Target::Box, "bTkwr", ""),
-         (Target::Before, "bckwrpisoaft", ""),
-         (Target::After, "bckwrpisoaft", ""),
+         (Target::Icon, "cB", ""),
+         (Target::Image, "rd", ""),
+         (Target::Box, "bTOkwrs23S", ""),
+         (Target::Before, "bckwrpmisoaftG2hluF", ""),
+         (Target::After, "bckwrpmisoaftG2hluF", ""),
       ] {
          for (block, want) in [(Block::Set, set), (Block::Hover, hover)] {
             let taken = said

@@ -6,21 +6,23 @@ use std::{
 };
 
 use crate::{
-   aliases::{
-      build_token_map,
-      keep_native_channels,
-   },
+   aliases::build_token_map,
    color::{
       Color,
+      parse_css_color,
       parse_number,
    },
    css::{
+      DarkLook,
       FontFace,
+      LOOK_PARAM,
       ThemeMeta,
       ThemeMode,
+      Vars,
       parse_css,
-      resolve_all_vars,
+      resolve_in_look,
    },
+   discord_vars::changed_by,
    elements::Elements,
    images::{
       self,
@@ -28,6 +30,7 @@ use crate::{
       ImageTable,
       ThemeImage,
    },
+   layers,
    manifest::ThemeManifest,
    params::Picked,
    wallpaper::{
@@ -45,6 +48,10 @@ pub struct ThemeSpec {
    pub meta:         ThemeMeta,
    pub root:         BTreeMap<String, String>,
    pub dark:         BTreeMap<String, String>,
+   /// Dark mode in Discord's own Dark and Onyx looks, which stand in for
+   /// `dark` when picked.
+   pub darker:       BTreeMap<String, String>,
+   pub midnight:     BTreeMap<String, String>,
    pub light:        BTreeMap<String, String>,
    pub radius_scale: Option<f32>,
    /// Whether it declares a `@shader background`, which shader-background
@@ -319,6 +326,8 @@ impl ThemeSpec {
          meta:         parsed.meta,
          root:         parsed.root,
          dark:         parsed.dark,
+         darker:       parsed.darker,
+         midnight:     parsed.midnight,
          light:        parsed.light,
          has_shader:   crate::css::has_background_shader(&css),
          picked:       Picked::new(),
@@ -347,7 +356,8 @@ impl ThemeSpec {
    #[must_use]
    pub fn reads_params(&self) -> bool {
       !self.meta.params.is_empty()
-         && (self.source.iter().any(|css| css.contains("--param-"))
+         && (self.meta.params.iter().any(|param| param.name == LOOK_PARAM)
+            || self.source.iter().any(|css| css.contains("--param-"))
             || [&self.root, &self.dark, &self.light]
                .into_iter()
                .flat_map(BTreeMap::values)
@@ -402,6 +412,12 @@ impl ThemeSpec {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone())),
       );
+      for (look, over) in [
+         (&mut out.darker, &overlay.darker),
+         (&mut out.midnight, &overlay.midnight),
+      ] {
+         look.extend(over.iter().map(|(k, v)| (k.clone(), v.clone())));
+      }
       out.light.extend(
          overlay
             .light
@@ -429,20 +445,54 @@ impl ThemeSpec {
    pub fn resolve(&self, base_mode: ThemeMode) -> ResolvedPalette {
       let mode = self.meta.mode.unwrap_or(base_mode);
       let raw = self.vars(mode);
-      let mut resolved_vars = resolve_all_vars(&raw, mode);
-      keep_native_channels(&raw, &mut resolved_vars);
+      let look = self.dark_look();
+      let resolved_vars = resolve_in_look(&raw, mode, look);
       let radius_scale = extract_radius_scale(&resolved_vars).or(self.radius_scale);
-      let tokens = build_token_map(&resolved_vars, mode);
+      let mut tokens = build_token_map(&resolved_vars, mode);
+      if mode == ThemeMode::Dark {
+         let mut vars = Vars::new(&raw, mode).in_look(look);
+         for name in changed_by(look).filter(|&name| !raw.contains_key(&format!("--{name}"))) {
+            if tokens.contains_key(name) {
+               continue;
+            }
+            let value = vars.get(&format!("--{name}")).ok();
+            if let Some(color) = value.and_then(|value| parse_css_color(&value)) {
+               tokens.insert(name.to_owned(), color);
+            }
+         }
+      }
       let fonts = parse_fonts(&resolved_vars);
+      let mut wallpaper = parse_wallpaper_with(&resolved_vars, &self.images);
+      if let Some(wallpaper) = &mut wallpaper {
+         wallpaper.layers = layers::read(
+            &self.source,
+            &mut Vars::new(&raw, mode).in_look(look),
+            &self.images,
+            mode,
+         );
+      }
       ResolvedPalette {
          mode,
          tokens,
          radius_scale,
-         wallpaper: parse_wallpaper_with(&resolved_vars, &self.images),
+         wallpaper,
          font_files: font_files(&self.font_faces, &fonts, &self.images),
          fonts,
          images: images::images_by_var(&resolved_vars, &self.images),
       }
+   }
+
+   /// The dark look picked for it, which only a theme that has more than one
+   /// takes.
+   pub(crate) fn dark_look(&self) -> DarkLook {
+      self
+         .meta
+         .params
+         .iter()
+         .find(|param| param.name == LOOK_PARAM)
+         .map_or_else(DarkLook::default, |param| {
+            DarkLook::of(&param.css(&self.picked))
+         })
    }
 
    /// Its variables in `mode`, `:root`'s, that mode's and its `@param`s', as
@@ -450,7 +500,13 @@ impl ThemeSpec {
    pub(crate) fn vars(&self, mode: ThemeMode) -> BTreeMap<String, String> {
       let mut raw = self.root.clone();
       let scoped = match mode {
-         ThemeMode::Dark => &self.dark,
+         ThemeMode::Dark => {
+            match self.dark_look() {
+               DarkLook::Ash => &self.dark,
+               DarkLook::Dark => &self.darker,
+               DarkLook::Onyx => &self.midnight,
+            }
+         },
          ThemeMode::Light => &self.light,
       };
       raw.extend(scoped.iter().map(|(k, v)| (k.clone(), v.clone())));

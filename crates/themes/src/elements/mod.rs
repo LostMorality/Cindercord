@@ -9,19 +9,28 @@
 //! loads.
 
 mod calc;
+mod parts;
 pub mod props;
 pub mod rules;
 pub mod selector;
 mod web;
 
 use std::{
-   fmt,
+   fmt::{
+      self,
+      Write as _,
+   },
    sync::Arc,
 };
 
 use crate::{
    ThemeSpec,
+   color::{
+      Color,
+      parse_css_color,
+   },
    css::{
+      DarkLook,
       MAX_MEDIA_DEPTH,
       Scope,
       ThemeMode,
@@ -32,6 +41,11 @@ use crate::{
       strip_important,
    },
    elements::{
+      parts::{
+         Part,
+         SETTINGS_VARS,
+         without_em,
+      },
       props::{
          Block,
          Edges,
@@ -54,6 +68,10 @@ use crate::{
          Surface,
          When,
       },
+   },
+   images::{
+      ImageTable,
+      first_image,
    },
    read::{
       Lines,
@@ -164,25 +182,43 @@ impl Elements {
    /// The element rules of `texts`, read in turn as one sheet, with the
    /// variables of `spec`, whose tokens the token reader read from them.
    pub(crate) fn parse(texts: &[String], spec: &ThemeSpec) -> Self {
+      let look = spec.dark_look();
       let read = |mode| {
          let vars = spec.vars(mode);
          let mut reader = Reader {
-            vars: Vars::new(&vars, mode),
+            vars: Vars::new(&vars, mode).in_look(look),
+            images: &spec.images,
             mode,
+            look,
             text: 0,
             lines: Lines::default(),
             rules: Vec::new(),
             important: Vec::new(),
             within_dark: false,
             darkened: Vec::new(),
+            based: Vec::new(),
             count: 0,
             props: 0,
             faces: Vec::new(),
             problems: Vec::new(),
          };
+         if let Some(shading) = shading(&mut reader.vars) {
+            reader.read_text(&shading);
+         }
+         if let Some(brand) = brand(&mut reader.vars) {
+            reader.read_text(&brand);
+         }
          for (number, text) in texts.iter().enumerate() {
             reader.text = number;
             reader.read_text(text);
+         }
+         if !reader.based.is_empty()
+            && let Some(quiet) = like_the_web(&mut reader.vars)
+         {
+            let written = reader.rules.len();
+            reader.read_text(&quiet);
+            // Ahead of the theme's own, so those win.
+            reader.rules.rotate_left(written);
          }
          reader.rules.append(&mut reader.important);
          let rules = with_derived(reader.rules);
@@ -224,23 +260,29 @@ impl Elements {
 /// Reads statements into one mode's sheet, the at-rules of both, and what
 /// it leaves out.
 struct Reader<'a> {
-   vars:     Vars<'a>,
-   mode:     ThemeMode,
+   vars:        Vars<'a>,
+   /// The pictures the theme carries.
+   images:      &'a ImageTable,
+   mode:        ThemeMode,
+   /// Which dark look the rules for one apply in.
+   look:        DarkLook,
    /// The number of the text being read, and its lines.
-   text:     usize,
-   lines:    Lines,
-   rules:    Vec<Rule>,
+   text:        usize,
+   lines:       Lines,
+   rules:       Vec<Rule>,
    /// The rules of what is `!important`, which apply after all the others.
-   important: Vec<Rule>,
+   important:   Vec<Rule>,
    /// Whether the block being read is for dark mode only.
    within_dark: bool,
    /// The web surfaces the rules for dark mode have styled.
-   darkened: Vec<Darkened>,
+   darkened:    Vec<Darkened>,
+   /// The web parts whose layout is among the rules.
+   based:       Vec<&'static str>,
    /// The rules with those a color will derive.
-   count:    usize,
-   props:    usize,
-   faces:    Vec<Face>,
-   problems: Vec<Problem>,
+   count:       usize,
+   props:       usize,
+   faces:       Vec<Face>,
+   problems:    Vec<Problem>,
 }
 
 /// A web surface a rule for dark mode has styled.
@@ -249,6 +291,112 @@ struct Darkened {
    select: &'static str,
    hover:  &'static str,
    when:   When,
+}
+
+/// The rules `ClearVision`'s `main.css` has for `--background-shading`, which
+/// a theme built on it leaves to it: the whole window once, then each part
+/// again with a share that `--background-shading-percent` scales. They are
+/// read before the theme's own, so those win.
+fn shading(vars: &mut Vars<'_>) -> Option<String> {
+   /// The window's own share, over the shading itself.
+   const WINDOW: f32 = 0.1;
+   const PARTS: [(&str, f32); 9] = [
+      ("#guild-header-row", 0.2),
+      ("#channel-list-box", 0.2),
+      ("#dm-list-box", 0.2),
+      ("#channel-header", 0.5),
+      ("#chat-pane", 0.4),
+      ("#member-list-aside", 0.3),
+      ("#user-panels", 0.5),
+      ("#friends-tab-panel", 0.4),
+      ("#friends-active-now", 0.2),
+   ];
+   let color = parse_css_color(&vars.expand("var(--background-shading)").ok()?)?;
+   let percent = vars
+      .expand("var(--background-shading-percent, 100%)")
+      .ok()
+      .and_then(|percent| percent.trim().strip_suffix('%')?.trim().parse::<f32>().ok())
+      .filter(|percent| percent.is_finite())
+      .map_or(1.0, |percent| percent / 100.0);
+   let part = |select: &str, alpha: f32| {
+      let alpha = alpha.clamp(0.0, 1.0);
+      let Color { r, g, b, .. } = color;
+      format!("{select} {{ background: rgba({r}, {g}, {b}, {alpha:.3}) }}")
+   };
+   let shown = (1.0 - f32::from(color.a) / 255.0) * WINDOW.mul_add(-percent, 1.0);
+   let mut css = part("#workspace", 1.0 - shown);
+   css.push_str("#layer-cover::box { background: transparent }");
+   for (select, share) in PARTS {
+      css.push_str(&part(select, share * percent));
+   }
+   Some(css)
+}
+
+/// The rule for the icons Discord paints in its blurple itself, for which the
+/// web client has the theme's brand color.
+fn brand(vars: &mut Vars<'_>) -> Option<String> {
+   let color = vars
+      .expand("var(--background-brand, var(--brand-500))")
+      .ok()?;
+   let Color { r, g, b, .. } =
+      parse_css_color(&color).filter(|&color| color != Color::rgb(0x58, 0x65, 0xF2))?;
+   Some(format!(
+      "#folder BlobMask::icon {{ brand-color: rgb({r}, {g}, {b}) }}"
+   ))
+}
+
+/// The rules for what the web client draws unlike the native one: the window's
+/// own buttons in the quieter of its text colors, and no line above the page.
+fn like_the_web(vars: &mut Vars<'_>) -> Option<String> {
+   let quiet = vars.expand("var(--interactive-text-default)").ok()?;
+   let Color { r, g, b, .. } = parse_css_color(&quiet)?;
+   let mut rules = format!(
+      "#window-controls ::icon {{ color: rgb({r}, {g}, {b}) }} #app-body > div > div {{ \
+       border-top-width: 0 }} #sidebar-frame::box {{ border-width: 0dpx }} #sidebar-nav {{ \
+       margin-top: -1dpx }} #guild-header-row {{ margin-left: -2dpx }} #channel-list-box {{ \
+       padding-left: 3dpx }}"
+   );
+   // The tokens of these names are see-through under a web theme, for its
+   // picture to show behind the panels.
+   for (name, select) in [
+      ("base-low", "#channel-tabs-new, #channel-tabs-edge"),
+      ("surface-high", "#autocomplete::box"),
+   ] {
+      if let Ok(color) = vars.expand(&format!("var(--background-{name})"))
+         && let Some(Color { r, g, b, .. }) = parse_css_color(&color)
+      {
+         let _ = write!(rules, " {select} {{ background: rgb({r}, {g}, {b}) }}");
+      }
+   }
+   Some(rules)
+}
+
+/// Whether `body` blurs what is behind its element.
+fn blurs(body: &str) -> bool {
+   declarations(body, 0)
+      .filter_map(|said| said.said.ok())
+      .any(|(name, value)| name.eq_ignore_ascii_case("backdrop-filter") && value.contains("blur("))
+}
+
+/// A fill as it is without the blur behind it, which isn't drawn here: less of
+/// the text behind it is let through, as it would be sharp.
+fn unblurred(mut prop: Prop) -> Prop {
+   let denser = |color: &mut Color| {
+      let through = u16::from(255 - color.a) * 7 / 20;
+      color.a = 255 - u8::try_from(through).unwrap_or(u8::MAX);
+   };
+   match &mut prop {
+      Prop::Background(color) => denser(color),
+      Prop::Gradient(gradient) => {
+         gradient
+            .stops
+            .iter_mut()
+            .filter_map(|(color, _)| color.as_mut())
+            .for_each(denser);
+      },
+      _ => {},
+   }
+   prop
 }
 
 /// One selector of a list, whether it says `:hover`, and the element it names.
@@ -393,23 +541,30 @@ impl Reader<'_> {
    /// for next to those, so there each is left out by itself. The others share
    /// one block, as in any list.
    fn rules(&mut self, list: &Statement<'_>, body: &str, base: usize) -> Result<(), String> {
-      let found = crate::read::list(list.head)
-         .map(|text| {
-            let (select, hover) =
-               text.strip_suffix(":hover").map_or((text, ""), |select| (select, ":hover"));
-            (text, Surface::read(select), hover)
-         })
-         .collect::<Vec<_>>();
-      if found.iter().all(|(_, surface, _)| surface.is_none()) {
+      let mut found = Vec::new();
+      for text in crate::read::list(list.head) {
+         let before = found.len();
+         if let Some(surface) = Surface::read(text) {
+            found.push((text, Some(surface)));
+         } else {
+            let spread = web::spread(&web::settings(text));
+            let surfaces = spread.iter().filter_map(|text| Surface::read(text));
+            found.extend(surfaces.map(|surface| (text, Some(surface))));
+         }
+         if found.len() == before {
+            found.push((text, None));
+         }
+      }
+      if found.iter().all(|(_, surface)| surface.is_none()) {
          return self.rule(list.head, body, base, None);
       }
       let mut named = Vec::new();
       let mut others = Vec::new();
-      for (text, surface, hover) in found {
+      for (text, surface) in found {
          match surface {
             Some(surface) => {
-               if !named.contains(&(surface, hover)) {
-                  named.push((surface, hover));
+               if !named.contains(&surface) {
+                  named.push(surface);
                }
             },
             None => match written(text) {
@@ -418,17 +573,28 @@ impl Reader<'_> {
             },
          }
       }
-      for (surface, hover) in named {
-         if !self.applies(surface, hover) {
+      for surface in named {
+         if !self.applies(surface) {
             continue;
          }
-         let select = format!("{}{hover}", surface.select);
-         let before = self.props;
+         if surface.is_settings() {
+            self.settings(body)?;
+         }
+         let select = format!("{}{}", surface.select, surface.hover);
+         let (before, first) = (self.props, self.rules.len());
+         if let Some(frame) = surface.frame() {
+            // What it can't read is told of the surface itself, below.
+            let problems = self.problems.len();
+            _ = self.rule(frame.select, body, base, Some(frame));
+            self.problems.truncate(problems);
+         }
          if let Err(why) = self.rule(&select, body, base, Some(surface)) {
             self.problem(list.at, why);
          }
+         self.lines(surface, body)?;
          if self.props > before {
-            self.styled(surface, hover);
+            self.styled(surface);
+            self.laid_out(surface, first)?;
          }
       }
       if others.is_empty() {
@@ -437,27 +603,119 @@ impl Reader<'_> {
       self.rule(&others.join(", "), body, base, None)
    }
 
+   /// The fills that `body` gives the parts of the settings by its variables.
+   fn settings(&mut self, body: &str) -> Result<(), String> {
+      for (name, value) in declarations(body, 0).filter_map(|said| said.said.ok()) {
+         let Some((_, select)) = SETTINGS_VARS.iter().find(|(known, _)| *known == name) else {
+            continue;
+         };
+         let value = value.trim_end_matches("!important").trim_end();
+         if let Some(Color { r, g, b, a }) = self
+            .vars
+            .expand(value)
+            .ok()
+            .as_deref()
+            .and_then(parse_css_color)
+         {
+            let alpha = f32::from(a) / 255.0;
+            self.rule(
+               select,
+               &format!("background: rgba({r}, {g}, {b}, {alpha:.3})"),
+               0,
+               None,
+            )?;
+         }
+      }
+      Ok(())
+   }
+
+   /// What `body` says of the lines around `surface`, for the elements that
+   /// draw them here.
+   fn lines(&mut self, surface: Surface, body: &str) -> Result<(), String> {
+      for Said { said, .. } in declarations(body, 0) {
+         let Some((name, value)) = said.ok().filter(|(name, _)| {
+            name.eq_ignore_ascii_case("box-shadow") || name.starts_with("border")
+         }) else {
+            continue;
+         };
+         let Ok((important, props)) = self.declaration(name, value, None) else {
+            continue;
+         };
+         let end = if important { " !important" } else { "" };
+         for prop in &props {
+            for (select, line) in surface.lines(prop) {
+               let line = line.replace(';', &format!("{end};"));
+               self.rule(&select, &format!("{line}{end}"), 0, None)?;
+            }
+         }
+      }
+      Ok(())
+   }
+
    /// Whether a rule for `surface` applies in this mode. As with variables, a
    /// darker or midnight variant only fills in where neither a rule for dark
    /// mode nor the other variant was: the client has a single dark mode.
-   fn applies(&self, surface: Surface, hover: &str) -> bool {
+   fn applies(&self, surface: Surface) -> bool {
       match surface.when {
          When::Always => true,
          When::Light => self.mode == ThemeMode::Light,
          When::Dark => self.mode == ThemeMode::Dark,
+         When::Darker if self.look != DarkLook::Ash => {
+            self.mode == ThemeMode::Dark && self.look == DarkLook::Dark
+         },
+         When::Midnight if self.look != DarkLook::Ash => {
+            self.mode == ThemeMode::Dark && self.look == DarkLook::Onyx
+         },
          When::Darker | When::Midnight => {
             self.mode == ThemeMode::Dark
                && self
                   .darkened
                   .iter()
-                  .filter(|known| known.select == surface.select && known.hover == hover)
+                  .filter(|known| known.select == surface.select && known.hover == surface.hover)
                   .all(|known| known.when == surface.when)
          },
       }
    }
 
+   /// Puts the layout the web has for the part `surface` is ahead of the first
+   /// rules on it, those from `first` on.
+   fn laid_out(&mut self, surface: Surface, first: usize) -> Result<(), String> {
+      let Some(part) = surface
+         .part
+         .filter(|part| !self.based.contains(&part.select))
+      else {
+         return Ok(());
+      };
+      self.based.push(part.select);
+      let rules = self.rules.split_off(first);
+      let done = part
+         .base
+         .iter()
+         .try_for_each(|&(select, body)| self.rule(select, body, 0, None));
+      self.rules.extend(rules);
+      done
+   }
+
+   /// The pixels an `em` comes to in a web rule with this `body`: for its
+   /// `font-size`, and for all else.
+   fn ems(&mut self, part: &Part, body: &str) -> [f32; 2] {
+      let parent = part.parent_em();
+      let size = declarations(body, 0)
+         .filter_map(|said| said.said.ok())
+         .filter(|(name, _)| name.eq_ignore_ascii_case("font-size"))
+         .filter_map(|(name, value)| self.declaration(name, value, Some(parent)).ok())
+         .last();
+      let own = size.and_then(|(_, props)| {
+         match props[..] {
+            [Prop::FontSize(Len::Px(px) | Len::Dpx(px))] => Some(px),
+            _ => None,
+         }
+      });
+      [parent, own.unwrap_or_else(|| part.own_em())]
+   }
+
    /// Notes that a rule styled `surface`, if it was for dark mode only.
-   fn styled(&mut self, surface: Surface, hover: &'static str) {
+   fn styled(&mut self, surface: Surface) {
       let when = match surface.when {
          When::Always if self.within_dark => When::Dark,
          When::Always | When::Light => return,
@@ -465,7 +723,7 @@ impl Reader<'_> {
       };
       let styled = Darkened {
          select: surface.select,
-         hover,
+         hover: surface.hover,
          when,
       };
       if !self.darkened.contains(&styled) {
@@ -492,14 +750,34 @@ impl Reader<'_> {
          written.push(self::written(text)?);
       }
       let mut read = Vec::new();
+      let blurred = surface.is_some_and(Surface::is_settings) && blurs(body);
+      let ems = surface
+         .and_then(|surface| surface.part)
+         .map(|part| self.ems(part, body));
       for Said { at, said } in declarations(body, base) {
-         if surface.is_some() && matches!(said, Ok((name, _)) if !Surface::styles(name)) {
+         let skipped = |&(name, value): &(&str, &str)| {
+            surface.is_some_and(|surface| !surface.styles(name, value))
+         };
+         if said.as_ref().is_ok_and(skipped) {
             continue;
          }
-         match said.and_then(|(name, value)| self.declaration(name, value).map(|said| (name, said))) {
-            Ok((_, (_, said)))
-               if surface.is_some_and(|surface| !said.iter().all(|prop| surface.takes(prop))) => {},
-            Ok((name, (important, said))) => read.push((at, important, (name, said))),
+         let em = |name: &str| ems.map(|em| em[usize::from(!name.eq_ignore_ascii_case("font-size"))]);
+         let called = |name| surface.and_then(|surface| surface.part).map_or(name, |part| part.called(name));
+         match said
+            .map(|(name, value)| (called(name), value))
+            .and_then(|(name, value)| Ok((name, self.declaration(name, value, em(name))?)))
+         {
+            Ok((name, (important, said))) => {
+               let said = match surface {
+                  Some(surface) => {
+                     let taken = said.into_iter().filter_map(|prop| surface.takes(prop));
+                     Some(taken.map(|prop| if blurred { unblurred(prop) } else { prop }).collect::<Vec<_>>())
+                        .filter(|said| !said.is_empty())
+                  },
+                  None => Some(said),
+               };
+               read.extend(said.map(|said| (at, important, (name, said))));
+            },
             Err(why) => self.problem(at, why),
          }
       }
@@ -526,7 +804,7 @@ impl Reader<'_> {
       }
       let cover = surface.and_then(Surface::cover).filter(|_| {
          let mut said = read.iter().flat_map(|(.., (_, said))| said);
-         said.any(|prop| matches!(prop, Prop::Background(_)))
+         said.any(|prop| matches!(prop, Prop::Background(_) | Prop::Gradient(_)))
       });
       let (important, plain) = read
          .into_iter()
@@ -540,7 +818,7 @@ impl Reader<'_> {
          self.take(&written, &kinds, &important)?;
          self.important.extend(self.rules.drain(before..));
       }
-      cover.map_or(Ok(()), |cover| self.rule(cover, "background: transparent", base, None))
+      cover.map_or(Ok(()), |(select, body)| self.rule(select, body, base, None))
    }
 
    /// Adds a rule for each selector `written`, sharing what of `read` its
@@ -589,14 +867,30 @@ impl Reader<'_> {
       Ok(())
    }
 
-   /// The properties of a declaration, and whether it is `!important`.
-   fn declaration(&mut self, name: &str, value: &str) -> Result<(bool, Vec<Prop>), String> {
+   /// The properties of a declaration, and whether it is `!important`. `em`
+   /// is what one comes to in pixels, where that is known.
+   fn declaration(
+      &mut self,
+      name: &str,
+      value: &str,
+      em: Option<f32>,
+   ) -> Result<(bool, Vec<Prop>), String> {
       if name.starts_with("--") {
          return Err("a variable goes in :root".to_owned());
       }
-      let value = self.vars.expand(value)?;
+      let mut value = self.vars.expand(value)?;
+      if let Some(em) = em.filter(|_| !name.eq_ignore_ascii_case("content")) {
+         value = without_em(&value, em);
+      }
       let bare = strip_important(&value);
-      let props = declaration(&name.to_ascii_lowercase(), bare)?;
+      let name = name.to_ascii_lowercase();
+      let picture = matches!(&*name, "background" | "background-image" | "content")
+         .then(|| first_image(bare, self.images))
+         .flatten();
+      let props = match picture {
+         Some(picture) => vec![Prop::Picture(picture)],
+         None => declaration(&name, bare)?,
+      };
       Ok((bare != value.trim(), props))
    }
 }
@@ -623,11 +917,114 @@ mod tests {
       ThemeSpec::parse_css(&format!(":root {{ --accent: #46aec5; }}\n{css}")).elements()
    }
 
+   /// Stands for [`LIKE_THE_WEB`] in the texts of [`ends`].
+   const WEB: &str = "like the web";
+   /// The rules every web theme starts with.
+   const LIKE_THE_WEB: &[&str] = &[
+      "#window-controls ::icon",
+      "#app-body > div > div",
+      "#sidebar-frame::box",
+      "#sidebar-nav",
+      "#guild-header-row",
+      "#channel-list-box",
+      "#channel-tabs-new",
+      "#channel-tabs-edge",
+      "#autocomplete::box",
+   ];
+
    /// The selectors of `sheet`'s rules, written as `texts`.
    fn ends(sheet: &Sheet, texts: &[&str]) {
+      let texts = match texts.split_first() {
+         Some((&WEB, rest)) => [LIKE_THE_WEB, rest].concat(),
+         _ => texts.to_vec(),
+      };
       let want = texts.iter().map(|text| Selector::parse(text).expect(text)).collect::<Vec<_>>();
       let found = sheet.rules.iter().map(|rule| rule.selector.clone()).collect::<Vec<_>>();
       assert_eq!(found, want, "{texts:?}");
+   }
+
+   #[test]
+   fn what_lies_over_the_window_glows_as_on_the_web() {
+      let found = read(
+         ":is([role=\"menu\"], .popover_a, [class*=\"autocomplete_\"]) { box-shadow: 0 0 0 1px \
+          #fff; backdrop-filter: blur(16px); }\n[role=\"menu\"] [role^=\"menuitem\"]:is(:hover, \
+          [class*=\"focused_\"]) { background: #d6334a; color: #fff; }\n[class*=\"tooltip_\"] { \
+          background: #0a050c; color: #f3f1f6; }\n[class*=\"tooltipPointer\"] { border-top-color: \
+          #0a050c; }\n::-webkit-scrollbar-thumb { background-color: #333; border-color: \
+          transparent; }",
+      );
+      assert!(found.problems.is_empty(), "{:?}", found.problems);
+      ends(&found.dark, &[
+         WEB,
+         "#overlay-trap-* > #el > #el > ::box",
+         "#overlay-trap-* > #el > #mh* > ::box",
+         "#discovery-list > ::box",
+         "#autocomplete::box",
+         "#menu-item::text",
+         "#menu-item::icon",
+         "#menu-item-danger::text",
+         "#menu-item-danger::icon",
+         "#menu-item::box",
+         "#menu-item-danger::box",
+         "#mana-tooltip-of*::text",
+         "#mana-tooltip-of* > ::box",
+         "#mana-tooltip-of*::icon",
+         "#rail-scrollbar::box",
+         "#chat-scrollbar::box",
+         "#menu-scrollbar::box",
+      ]);
+      let dark = parse_css_color("#0a050c").expect("a color");
+      assert_eq!(*found.dark.rules[21].props, [Prop::TextColor(dark)]);
+   }
+
+   #[test]
+   fn the_settings_are_the_dialog_that_holds_the_list_of_pages() {
+      let window = ":is([class^=\"modal_\"], [class*=\" \
+                    modal_\"]):has(:is([class^=\"navScroller_\"], [class*=\" navScroller_\"]))";
+      let found = read(&format!(
+         "{window} {{ background: linear-gradient(180deg, rgba(6, 3, 8, 0.6), rgba(6, 3, 8, \
+          0.8)); backdrop-filter: blur(16px); border-color: #fff; }}\n{window} {{ \
+          --background-base-lower: rgba(6, 3, 8, 0.4); --other: #fff; }}\n[class*=\"modal_\"] \
+          [class*=\"sectionList_\"] [class*=\"item_\"][aria-current=\"page\"] {{ background: \
+          #d6334a; box-shadow: inset 2px 0 0 #fff; color: #fff; }}\n[class*=\"modal_\"] \
+          [class*=\"sectionList_\"] [class*=\"item_\"]:not([aria-current=\"page\"]):hover {{ \
+          background: #fff; }}\n[class*=\"modal_\"] [class*=\"sectionLabel_\"] {{ color: #fff; \
+          letter-spacing: 0.14em; }}\n[class*=\"modal_\"] [class*=\"contentHeader_\"] {{ \
+          box-shadow: 0 1px 0 #fff; }}\n[class*=\"modal_\"] [class*=\"nav_\"] {{ box-shadow: 1px \
+          0 0 #d6334a; }}"
+      ));
+      assert_eq!(found.problems, []);
+      let rules = &found.dark.rules[LIKE_THE_WEB.len()..];
+      ends(&found.dark, &[
+         WEB,
+         r"#layer-trap-user-settings #\{\}-scrim #\{\} > ::box",
+         r"#layer-trap-user-settings #\{\}-scrim #\{\}",
+         "#user-settings-sidebar-landmark",
+         "ActiveFill::box",
+         "#us-* > ::box",
+         "#user-settings-sidebar-scroller > Text::text",
+         r"#layer-trap-user-settings #\{\} > #el > #el > #el > ::box",
+         "#user-settings-sidebar-landmark > ::box",
+      ]);
+      // Without the blur, 35% of what showed through still does.
+      assert!(rules[0].props.iter().any(|prop| {
+         matches!(prop, Prop::Gradient(gradient)
+            if gradient.stops[0].0.is_some_and(|color| color.a == 220))
+      }));
+      let red = parse_css_color("#d6334a").expect("a color");
+      assert_eq!(*rules[7].props, [Prop::BorderColor(red)]);
+   }
+
+   #[test]
+   fn another_dialog_is_not_the_settings() {
+      let found = read("[class^=\"modal_\"]:has(.footer_a) { background: #fff; }");
+      assert!(
+         found
+            .dark
+            .rules
+            .iter()
+            .all(|rule| { !format!("{:?}", rule.selector).contains("user-settings") })
+      );
    }
 
    #[test]
@@ -654,16 +1051,130 @@ mod tests {
           }\n.visual-refresh { .member_d:hover { background: #333; } }\n.membersWrap_e { \
           background: #222; }\n.members_e { background: transparent; }",
       );
-      ends(&found.dark, &["#sidebar-nav", "#x", "#user-panels", "#member", "#member-list-aside"]);
+      ends(&found.dark, &[
+         WEB,
+         "#sidebar-nav",
+         "#x",
+         "#user-panels-host::before",
+         "#user-panels-host",
+         "#user-panels > #el::box",
+         "#rail-nav",
+         "#user-panels-host::before",
+         "#member",
+         "#member-list-aside",
+      ]);
       let rules = &found.dark.rules;
-      assert_eq!(rules[0].props.len(), 1, "no width");
-      assert!(rules[1].props.len() > 1, "an ID keeps its layout");
-      assert!(!rules[2].props.contains(&Prop::Hidden));
-      assert_eq!(rules[3].block, Block::Hover);
-      assert_eq!(rules[4].props[0], Prop::Background(Color::rgb(0x22, 0x22, 0x22)));
-      assert_eq!(found.light.rules.len(), 6);
+      assert_eq!(rules[9].props.len(), 1, "no width");
+      assert!(rules[10].props.len() > 1, "an ID keeps its layout");
+      assert!(!rules[15].props.contains(&Prop::Hidden));
+      assert_eq!(rules[16].block, Block::Hover);
+      assert_eq!(
+         rules[17].props[0],
+         Prop::Background(Color::rgb(0x22, 0x22, 0x22))
+      );
+      assert_eq!(found.light.rules.len(), 19);
       assert_eq!(found.problems.len(), 1, "the class nothing stands for: {found:?}");
       assert_eq!(found.problems[0].line, 3);
+   }
+
+   #[test]
+   fn the_strip_and_the_server_list_of_the_web_are_laid_out_here() {
+      let found = read(
+         ".panels_a { background: linear-gradient(#111, #222); box-shadow: 0 -1px 0 #fff; \
+          }\n.wrapper_5dqHTG { margin-bottom: 72px; padding-top: 10px; background: #0000; \
+          }\n.leading_3zSH5d { gap: 0; margin: 0 6px; }",
+      );
+      assert!(found.problems.is_empty(), "{found:?}");
+      let rules = &found.dark.rules;
+      ends(&found.dark, &[
+         WEB,
+         "#user-panels-host::before",
+         "#user-panels-host",
+         "#user-panels > #el::box",
+         "#rail-nav",
+         "#user-panels-host::before",
+         "#rail-nav",
+         "#nav-back",
+      ]);
+      assert_eq!(
+         rules[13].props[1],
+         Prop::BorderColor(Color::rgb(0xFF, 0xFF, 0xFF))
+      );
+      assert_eq!(rules[14].props[..], [Prop::Edge(
+         Edges::Padding,
+         0,
+         Len::Dpx(10.0)
+      )]);
+      assert_eq!(rules[15].props[..], [Prop::Edge(
+         Edges::Margin,
+         3,
+         Len::Dpx(12.0)
+      )]);
+   }
+
+   #[test]
+   fn a_shadow_that_is_a_line_is_drawn_as_one() {
+      let found = read(
+         "[class*=\"title_\"][class*=\"themed_\"] { box-shadow: 0 1px 0 #fff; \
+          }\n[class*=\"membersWrap_\"] { box-shadow: inset 1px 0 0 #fff, 0 0 9px #000; }",
+      );
+      assert!(found.problems.is_empty(), "{found:?}");
+      ends(&found.dark, &[
+         "#channel-header::after",
+         "#chat-pane",
+         "#member-list-aside",
+         "#member-list-aside::before",
+      ]);
+      let below = &found.dark.rules[0].props;
+      assert!(
+         below.contains(&Prop::Edge(Edges::Inset, 2, Len::Dpx(-2.0))),
+         "{below:?}"
+      );
+      assert!(
+         below.contains(&Prop::Background(Color::rgb(0xFF, 0xFF, 0xFF))),
+         "{below:?}"
+      );
+      let beside = &found.dark.rules[3].props;
+      assert!(
+         beside.contains(&Prop::Edge(Edges::Inset, 3, Len::Dpx(0.0))),
+         "{beside:?}"
+      );
+   }
+
+   #[test]
+   fn the_member_list_loses_the_line_beside_it_with_its_border() {
+      let line = "#app-body > div > div > div:not([id]):nth-child(1)";
+      let found = read(".membersWrap_a { border: none; }");
+      let rule = found
+         .dark
+         .rules
+         .iter()
+         .find(|rule| Ok(&rule.selector) == Selector::parse(line).as_ref());
+      assert_eq!(rule.expect("the line").props[..], [Prop::Background(
+         Color::TRANSPARENT
+      )]);
+   }
+
+   #[test]
+   fn a_title_alone_is_not_the_bar_above_the_chat() {
+      let found = read(".title_a { background: #fff; } .themed_a { background: #fff; }");
+      assert!(
+         !format!("{found:?}").contains("channel-header"),
+         "{found:?}"
+      );
+   }
+
+   #[test]
+   fn a_member_under_the_pointer_is_lit_by_what_the_web_lights_in_it() {
+      let found = read(
+         ".membersWrap_a .member_b:hover .layout_c, .membersWrap_a .member_b \
+          .childContainer_c:hover { background: #123456; }",
+      );
+      let rule = found.dark.rules.last().expect("the theme's rule");
+      assert_eq!(rule.props[..], [Prop::Background(Color::rgb(
+         0x12, 0x34, 0x56
+      ))]);
+      assert_eq!(rule.block, Block::Hover);
    }
 
    #[test]
@@ -674,6 +1185,112 @@ mod tests {
       assert_eq!(found.dark.rules[1].props[0], Prop::Background(Color::TRANSPARENT));
       let found = read(".channelTextArea_a { border-radius: 4px; }");
       ends(&found.dark, &[message_box]);
+      let found = read(".channelTextArea_a { border-color: #123456; }");
+      ends(&found.dark, &[
+         "#composer-area ColorLayer::box",
+         message_box,
+      ]);
+   }
+
+   #[test]
+   fn the_inside_of_the_message_box_has_the_fill_and_the_line_of_the_web() {
+      let found = read(
+         "[class*=\"channelTextArea_\"] [class*=\"scrollableContainer_\"] { background: \
+          #12345680; box-shadow: inset 0 0 0 1px #fff; transition: none; }",
+      );
+      assert!(found.problems.is_empty(), "{found:?}");
+      let rule = found.dark.rules.last().expect("the theme's rule");
+      assert_eq!(
+         rule.selector,
+         Selector::parse("#composer-scroller::before").expect("a selector")
+      );
+      assert_eq!(rule.props[..], [
+         Prop::Background(Color {
+            a: 0x80,
+            ..Color::rgb(0x12, 0x34, 0x56)
+         }),
+         Prop::BorderColor(Color::rgb(0xFF, 0xFF, 0xFF)),
+      ]);
+   }
+
+   #[test]
+   fn an_unread_marker_is_found_by_the_class_it_has_today() {
+      let found = read(".item__o8_Xq { box-shadow: 0 0 3px 1px red; }");
+      ends(&found.dark, &[WEB, "NativeHalfPill::box"]);
+      let old = "[class*=\"listItem_\"] [class*=\"pill_\"] [class*=\"item_\"] { background: red; }";
+      let found = read(old);
+      assert!(
+         found.dark.rules.is_empty(),
+         "nothing is called a pill anymore: {found:?}"
+      );
+   }
+
+   #[test]
+   fn what_a_message_holds_is_named_by_the_web() {
+      for (selector, native) in [
+         (
+            "[class*=\"messageListItem_\"] [class*=\"mentioned_\"]",
+            &["#message-mentioned::box", "#message-mentioned-hover::box"][..],
+         ),
+         (
+            "[class*=\"messageListItem_\"] [class*=\"mentioned_\"]::before",
+            &["#message-mentioned-bar::box"],
+         ),
+         (
+            "[class*=\"messageListItem_\"] [class*=\"message_\"]:hover",
+            &["#message-hover::box", "#message-mentioned-hover::box"],
+         ),
+         (".wrapper_NDaLCQ", &[
+            "#message-mention::box",
+            "#message-mention-channel::box",
+         ]),
+         (".mention", &["#message-mention::box"]),
+         ("[class*=\"markup_\"] code.inline", &[
+            "#message-code-inline::box",
+         ]),
+         ("[class*=\"markup_\"] pre code", &[
+            "#message-code-block::box",
+         ]),
+         (".markup_ku1OHH code", &[
+            "#message-code-inline::box",
+            "#message-code-block::box",
+         ]),
+         (
+            "[class*=\"markup_\"] blockquote [class*=\"blockquoteDivider_\"]",
+            &["#message-quote::box"],
+         ),
+         ("[class*=\"reaction_\"]", &[
+            "#message-reaction::box",
+            "#message-reaction-me::box",
+         ]),
+         ("[class*=\"reaction_\"][class*=\"reactionMe_\"]", &[
+            "#message-reaction-me::box",
+         ]),
+      ] {
+         let found = read(&format!("{selector} {{ background: red; padding: 2px; }}"));
+         assert_eq!(found.problems, [], "{selector}");
+         let ends_in = [&[WEB], native].concat();
+         ends(&found.dark, &ends_in);
+      }
+      let found = read("code { background: red; }\n.wrapper_5dqHTG { background: red; }");
+      assert_ne!(found.dark.rules.len(), 0);
+   }
+
+   #[test]
+   fn the_shadows_of_a_tab_are_put_on_what_it_paints() {
+      let found = read(
+         ".vc-channeltabs-tab-selected { border-color: #fff; box-shadow: inset 0 -2px 0 red; }",
+      );
+      assert_eq!(found.problems, []);
+      ends(&found.dark, &[
+         WEB,
+         "#channel-tab-selected::box",
+         "#channel-tab-selected",
+      ]);
+      assert!(matches!(found.dark.rules[9].props[..], [Prop::Shadow(_)]));
+      assert!(matches!(found.dark.rules[10].props[..], [
+         Prop::BorderColor(_)
+      ]));
    }
 
    #[test]
@@ -702,6 +1319,53 @@ mod tests {
       let both = [one, two];
       assert_eq!(backgrounds(&format!("{darker}{again}")), both, "every rule of the variant");
       assert_eq!(backgrounds(&format!("{darker}{dark}")), both, "the last one applies");
+   }
+
+   #[test]
+   fn a_picked_dark_look_takes_its_own_web_rules() {
+      let css = ".theme-dark .chat_a { border-radius: 1px } .theme-darker .chat_a { \
+                 border-radius: 2px } .theme-midnight .chat_a { border-radius: 3px } \
+                 .theme-darker { --a: #111 } .theme-midnight { --a: #222 }";
+      for (look, count) in [("Ash", 1), ("Dark", 2), ("Onyx", 2)] {
+         let mut spec = ThemeSpec::parse_css(css);
+         spec
+            .picked
+            .insert("dark_look".to_owned(), serde_json::json!(look));
+         let read = spec.elements();
+         assert_eq!(read.dark.rules.len(), count, "{look}");
+         assert_eq!(read.light.rules.len(), 0);
+      }
+   }
+
+   #[test]
+   fn shading_is_laid_once_on_the_window_and_again_on_its_parts() {
+      let read = read(
+         ":root { --background-shading: rgba(2, 1, 3, 0.6); } #chat-pane { background: #fff }",
+      );
+      assert_eq!(read.problems, []);
+      let of = |rule: &Rule| {
+         rule.props.iter().find_map(|prop| {
+            match prop {
+               Prop::Background(color) => Some(format!("{color:?}")),
+               _ => None,
+            }
+         })
+      };
+      let said = read.dark.rules.iter().filter_map(of).collect::<Vec<_>>();
+      assert_eq!(said.len(), 12);
+      // 1 - 0.4 * 0.9
+      assert!(said[0].contains("a: 163"), "{said:?}");
+      assert!(
+         said[11].contains("255"),
+         "the theme's own comes last: {said:?}"
+      );
+      assert_eq!(
+         self::tests::read("#chat-pane { background: #fff }")
+            .dark
+            .rules
+            .len(),
+         1
+      );
    }
 
    #[test]
@@ -1095,7 +1759,7 @@ mod tests {
                   elements.problems.is_empty() && !elements.dark.rules.is_empty()
                },
                "Properties" => {
-                  ["#x", "#x::after"]
+                  ["#x", "#x::after", "#x::box", "#x::icon"]
                      .iter()
                      .any(|select| reads(&format!("{select} {{ {example}; }}")))
                },

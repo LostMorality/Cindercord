@@ -166,6 +166,8 @@ pub fn draw_ended(serial: u64) {
          crate::frames::set_animating_by(crate::frames::Animator::Backdrop, true);
       }
       crate::frames::present_again(true);
+   } else if let Some(ms) = wallpaper::next_beat() {
+      crate::frames::present_in(ms);
    }
 }
 
@@ -212,6 +214,92 @@ fn screen() -> (u32, u32, f32) {
    #[expect(clippy::cast_precision_loss, reason = "a DPI is a few hundred, exact in f32")]
    let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
    (side(w, 1920), side(h, 1080), scale)
+}
+
+/// Whether Windows is set to show animations, which a page asks as
+/// `prefers-reduced-motion`.
+#[cfg(windows)]
+fn moves() -> bool {
+   /// `SPI_GETCLIENTAREAANIMATION`.
+   const CLIENT_AREA_ANIMATION: u32 = 0x1042;
+   #[link(name = "user32")]
+   unsafe extern "system" {
+      fn SystemParametersInfoW(action: u32, param: u32, value: *mut i32, update: u32) -> i32;
+   }
+   let mut on = 1;
+   // SAFETY: the action writes one BOOL, into `on`.
+   let read = unsafe { SystemParametersInfoW(CLIENT_AREA_ANIMATION, 0, &raw mut on, 0) };
+   read == 0 || on != 0
+}
+
+#[cfg(not(windows))]
+const fn moves() -> bool {
+   true
+}
+
+/// Whether any of Discord's windows can be seen: not minimized, and with some
+/// spot of it on top.
+#[cfg(windows)]
+fn in_sight() -> bool {
+   #[repr(C)]
+   #[derive(Clone, Copy, Default)]
+   struct Point {
+      x: i32,
+      y: i32,
+   }
+   #[link(name = "user32")]
+   unsafe extern "system" {
+      fn FindWindowExW(parent: isize, after: isize, class: *const u16, title: *const u16) -> isize;
+      fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+      fn IsWindowVisible(hwnd: isize) -> i32;
+      fn IsIconic(hwnd: isize) -> i32;
+      fn GetWindowRect(hwnd: isize, rect: *mut [i32; 4]) -> i32;
+      fn WindowFromPoint(point: Point) -> isize;
+      fn GetAncestor(hwnd: isize, flags: u32) -> isize;
+   }
+   /// `GA_ROOT`.
+   const ROOT: u32 = 2;
+   /// Spots looked at along each side.
+   const SPOTS: i32 = 6;
+   let class: Vec<u16> = "Zed::Window".encode_utf16().chain([0]).collect();
+   let mut hwnd = 0;
+   loop {
+      // SAFETY: window queries that take any handle, with a NUL-terminated
+      // class name and out pointers that live for each call.
+      unsafe {
+         hwnd = FindWindowExW(0, hwnd, class.as_ptr(), std::ptr::null());
+         if hwnd == 0 {
+            return false;
+         }
+         let (mut pid, mut rect) = (0, [0; 4]);
+         GetWindowThreadProcessId(hwnd, &raw mut pid);
+         if pid != std::process::id()
+            || IsWindowVisible(hwnd) == 0
+            || IsIconic(hwnd) != 0
+            || GetWindowRect(hwnd, &raw mut rect) == 0
+         {
+            continue;
+         }
+         let [left, top, right, bottom] = rect;
+         let along =
+            |from: i32, to: i32, spot: i32| from + (to - from) * (2 * spot + 1) / (2 * SPOTS);
+         let seen = (0..SPOTS * SPOTS).any(|spot| {
+            let point = Point {
+               x: along(left, right, spot % SPOTS),
+               y: along(top, bottom, spot / SPOTS),
+            };
+            GetAncestor(WindowFromPoint(point), ROOT) == hwnd
+         });
+         if seen {
+            return true;
+         }
+      }
+   }
+}
+
+#[cfg(not(windows))]
+const fn in_sight() -> bool {
+   true
 }
 
 #[cfg(not(windows))]

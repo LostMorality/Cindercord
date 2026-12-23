@@ -1735,6 +1735,13 @@ declare namespace Phoenix {
     onPress(ctx: UiContext): void;
   }
 
+  interface HeaderButtonOptions extends ButtonOptions {
+    /// Desktop Phoenix only: `titleBar` puts the button in the window's title bar beside Inbox,
+    /// `channel` (the default) in the channel toolbar. A build that is missing one of the two
+    /// uses the other.
+    place?: "titleBar" | "channel";
+  }
+
   interface ButtonPatch {
     icon?: Icon;
     label?: string;
@@ -1970,8 +1977,9 @@ declare namespace Phoenix {
   interface Ui {
     /// In the chat header, left of search. On Desktop Phoenix, in the channel toolbar after the
     /// member list button (where Discord shows one), with `label` as its tooltip and `icon` mapped
-    /// to Mana's icon of that name (`res://ic_mana_panel_open` is `PanelOpen`); `tint` is ignored.
-    addHeaderButton(options: ButtonOptions): ButtonRemover;
+    /// to Mana's icon of that name (`res://ic_mana_panel_open` is `PanelOpen`), or SVG source;
+    /// `tint` is ignored. `place: "titleBar"` moves it to the title bar.
+    addHeaderButton(options: HeaderButtonOptions): ButtonRemover;
     /// In the bar over the message under the pointer, Desktop Phoenix only. Builds whose bar is
     /// not hooked return a remover that does nothing.
     addHoverBarButton(options: HoverBarButtonOptions): ButtonRemover;

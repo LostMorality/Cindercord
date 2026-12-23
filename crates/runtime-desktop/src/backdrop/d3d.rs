@@ -94,11 +94,16 @@ mod imp {
    };
 
    use phoenix_hook::Inline;
-
-   use phoenix_themes::WallpaperSize;
+   use phoenix_themes::{
+      WallpaperSize,
+      decode::Picture,
+      layers::LayerFill,
+      length::Window,
+   };
 
    use crate::backdrop::wallpaper::{
       self,
+      Overlay,
       Shown,
    };
 
@@ -186,6 +191,7 @@ mod imp {
    const SRV_DIMENSION_TEXTURE2D: u32 = 4;
    const TOPOLOGY_TRIANGLE_LIST: u32 = 4;
    const BLEND_ONE: u32 = 2;
+   const BLEND_INV_SRC_COLOR: u32 = 4;
    const BLEND_INV_SRC_ALPHA: u32 = 6;
    const BLEND_OP_ADD: u32 = 1;
    const FILTER_LINEAR: u32 = 0x15;
@@ -815,7 +821,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
       }
       let Some(shown) = wallpaper::shown() else {
          if let Some(gpu) = GPU.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
-            gpu.texture = None;
+            gpu.textures.clear();
          }
          return;
       };
@@ -1186,7 +1192,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
       Ok((one(c"vs_main", c"vs_4_0")?, one(c"ps_main", c"ps_4_0")?))
    }
 
-   /// The picture's frame on the GPU.
+   /// A picture's frame on the GPU.
    struct Texture {
       generation: u64,
       frame:      usize,
@@ -1203,10 +1209,22 @@ float4 ps_main(Pixel pixel) : SV_Target {
       ps:       Com,
       sampler:  Com,
       blend:    Com,
+      /// `mix-blend-mode: screen`.
+      screen:   Com,
       raster:   Com,
       cbuffer:  Com,
       constant: Option<Constants>,
-      texture:  Option<Texture>,
+      /// The wallpaper's, then its layers', by their place among them.
+      textures: Vec<Texture>,
+   }
+
+   /// One picture of a draw.
+   struct Quad {
+      srv:       Ptr,
+      constants: Constants,
+      screen:    bool,
+      /// What of the target it is kept to.
+      clip:      Rect,
    }
 
    fn created(hr: i32, out: Ptr, what: &str) -> Result<Com, String> {
@@ -1220,7 +1238,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
    ///
    /// # Safety
    /// `d` must be a live `ID3D11Device`.
-   unsafe fn fixed_states(d: Ptr) -> Result<(Com, Com, Com), String> {
+   unsafe fn fixed_states(d: Ptr) -> Result<(Com, [Com; 2], Com), String> {
       // SAFETY: ID3D11Device methods on the caller's live device, with
       // descriptions and out pointers that live for each call.
       unsafe {
@@ -1243,30 +1261,33 @@ float4 ps_main(Pixel pixel) : SV_Target {
             &raw mut out,
          );
          let sampler = created(hr, out, "sampler")?;
-         let target = TargetBlend {
-            enable:     1,
-            src:        BLEND_ONE,
-            dest:       BLEND_INV_SRC_ALPHA,
-            op:         BLEND_OP_ADD,
-            src_alpha:  BLEND_ONE,
-            dest_alpha: BLEND_INV_SRC_ALPHA,
-            op_alpha:   BLEND_OP_ADD,
-            write_mask: 0xf,
+         let blend = |dest: u32| {
+            let target = TargetBlend {
+               enable: 1,
+               src: BLEND_ONE,
+               dest,
+               op: BLEND_OP_ADD,
+               src_alpha: BLEND_ONE,
+               dest_alpha: BLEND_INV_SRC_ALPHA,
+               op_alpha: BLEND_OP_ADD,
+               write_mask: 0xF,
+            };
+            let blend_desc = BlendDesc {
+               alpha_to_coverage: 0,
+               independent:       0,
+               targets:           [target; 8],
+            };
+            let mut out = null_mut();
+            let hr = com!(
+               d,
+               CREATE_BLEND_STATE,
+               (*const BlendDesc, *mut Ptr) -> i32,
+               &raw const blend_desc,
+               &raw mut out,
+            );
+            created(hr, out, "blend state")
          };
-         let blend_desc = BlendDesc {
-            alpha_to_coverage: 0,
-            independent:       0,
-            targets:           [target; 8],
-         };
-         let mut out = null_mut();
-         let hr = com!(
-            d,
-            CREATE_BLEND_STATE,
-            (*const BlendDesc, *mut Ptr) -> i32,
-            &raw const blend_desc,
-            &raw mut out,
-         );
-         let blend = created(hr, out, "blend state")?;
+         let blends = [blend(BLEND_INV_SRC_ALPHA)?, blend(BLEND_INV_SRC_COLOR)?];
          let raster_desc = RasterizerDesc {
             fill:              FILL_SOLID,
             cull:              CULL_NONE,
@@ -1288,7 +1309,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
             &raw mut out,
          );
          let raster = created(hr, out, "rasterizer state")?;
-         Ok((sampler, blend, raster))
+         Ok((sampler, blends, raster))
       }
    }
 
@@ -1344,7 +1365,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
                &raw mut out,
             );
             let ps = created(hr, out, "pixel shader")?;
-            let (sampler, blend, raster) = fixed_states(d)?;
+            let (sampler, [blend, screen], raster) = fixed_states(d)?;
             let buffer_desc = BufferDesc {
                byte_width:   u32::try_from(size_of::<Constants>()).unwrap_or(32),
                usage:        0,
@@ -1370,18 +1391,25 @@ float4 ps_main(Pixel pixel) : SV_Target {
                ps,
                sampler,
                blend,
+               screen,
                raster,
                cbuffer,
                constant: None,
-               texture: None,
+               textures: Vec::new(),
             })
          }
       }
 
-      /// Makes or refreshes the texture for the frame of `shown` showing.
-      fn texture(&mut self, context: Ptr, shown: &Shown, srgb: bool) -> Result<Ptr, String> {
-         let frame = shown.frame_now();
-         let picture = &shown.picture;
+      /// Makes or refreshes texture `slot`, one of those before it or the
+      /// next, with `frame` of `picture`, which `generation` shows there.
+      fn texture(
+         &mut self,
+         context: Ptr,
+         slot: usize,
+         (generation, srgb): (u64, bool),
+         picture: &Picture,
+         frame: usize,
+      ) -> Result<Ptr, String> {
          let rgba = &picture
             .frames
             .get(frame)
@@ -1389,11 +1417,11 @@ float4 ps_main(Pixel pixel) : SV_Target {
             .rgba;
          let pitch = picture.width * 4;
          let current = self
-            .texture
-            .as_ref()
-            .is_some_and(|texture| texture.generation == shown.generation && texture.srgb == srgb);
+            .textures
+            .get(slot)
+            .is_some_and(|texture| texture.generation == generation && texture.srgb == srgb);
          if !current {
-            self.texture = None;
+            self.textures.truncate(slot);
             let desc = Texture2dDesc {
                width: picture.width,
                height: picture.height,
@@ -1438,8 +1466,8 @@ float4 ps_main(Pixel pixel) : SV_Target {
                   &raw mut out,
                );
                let srv = created(hr, out, "picture view")?;
-               self.texture = Some(Texture {
-                  generation: shown.generation,
+               self.textures.push(Texture {
+                  generation,
                   frame,
                   srgb,
                   image: texture,
@@ -1447,7 +1475,10 @@ float4 ps_main(Pixel pixel) : SV_Target {
                });
             }
          }
-         let texture = self.texture.as_mut().ok_or("the picture texture is gone")?;
+         let texture = self
+            .textures
+            .get_mut(slot)
+            .ok_or("the picture texture is gone")?;
          if texture.frame != frame {
             // SAFETY: UpdateSubresource of the whole texture from a frame of
             // its size.
@@ -1470,15 +1501,16 @@ float4 ps_main(Pixel pixel) : SV_Target {
       }
    }
 
-   /// Where the picture lands in a `width` x `height` target: the shader's
-   /// `map` from CSS `background-size` and `background-position`.
+   /// Where the picture lands in a target of which only `shown` is seen: the
+   /// shader's `map` from CSS `background-size` and `background-position`.
    fn placement(
       target: (f32, f32),
+      shown: (f32, f32),
       picture: (f32, f32),
       size: WallpaperSize,
       position: [f32; 2],
    ) -> [f32; 4] {
-      let (tw, th) = target;
+      let (tw, th) = shown;
       let (pw, ph) = (picture.0.max(1.0), picture.1.max(1.0));
       let fill = match size {
          WallpaperSize::Cover => (tw / pw).max(th / ph),
@@ -1487,10 +1519,73 @@ float4 ps_main(Pixel pixel) : SV_Target {
       let (dw, dh) = ((pw * fill).max(1.0), (ph * fill).max(1.0));
       let (ox, oy) = ((tw - dw) * position[0], (th - dh) * position[1]);
       // A corner at 1.0 is the target's far edge, 0.5 of the triangle's 2.
-      [tw / dw, th / dh, -ox / dw, -oy / dh]
+      [target.0 / dw, target.1 / dh, -ox / dw, -oy / dh]
    }
 
-   /// Draws `shown` into `rtv` inside `rects` (all of it when empty).
+   /// Where a layer lands in a target of which only `seen` is seen, and what
+   /// of the target its box covers. `None` when that is nothing.
+   #[expect(
+      clippy::cast_precision_loss,
+      reason = "picture sides are at most 4096, exact in f32"
+   )]
+   fn laid(
+      overlay: &Overlay,
+      target: (f32, f32),
+      seen: (f32, f32),
+      ms: u64,
+   ) -> Option<(Constants, Rect)> {
+      let window = Window {
+         width:  seen.0,
+         height: seen.1,
+         scale:  crate::backdrop::screen().2,
+      };
+      let [left, top, width, height] = overlay.layer.place(window);
+      let (opacity, grown) = overlay.layer.look(ms);
+      let (wide, high) = (width * grown, height * grown);
+      // It grows about its middle, as CSS has it.
+      let (x, y) = (left + (width - wide) / 2.0, top + (height - high) / 2.0);
+      if opacity <= 0.0 || wide < 1.0 || high < 1.0 {
+         return None;
+      }
+      let picture = (overlay.picture.width as f32, overlay.picture.height as f32);
+      let (sx, sy) = (wide / picture.0.max(1.0), high / picture.1.max(1.0));
+      let (sx, sy) = match overlay.layer.fill {
+         LayerFill::Stretch => (sx, sy),
+         LayerFill::Cover => (sx.max(sy), sx.max(sy)),
+         LayerFill::Contain => (sx.min(sy), sx.min(sy)),
+      };
+      let (dw, dh) = ((picture.0 * sx).max(1.0), (picture.1 * sy).max(1.0));
+      let [px, py] = overlay.layer.position;
+      let (px, py) = ((wide - dw).mul_add(px, x), (high - dh).mul_add(py, y));
+      #[expect(
+         clippy::cast_possible_truncation,
+         reason = "clamped to the target, whose sides fit"
+      )]
+      let at = |edge: f32, side: f32| edge.clamp(0.0, side) as i32;
+      let clip = Rect {
+         left:   at(x.floor(), target.0),
+         top:    at(y.floor(), target.1),
+         right:  at((x + wide).ceil(), target.0),
+         bottom: at((y + high).ceil(), target.1),
+      };
+      let constants = Constants {
+         map:  [target.0 / dw, target.1 / dh, -px / dw, -py / dh],
+         tint: [opacity, 0.0, 0.0, 0.0],
+      };
+      (clip.left < clip.right && clip.top < clip.bottom).then_some((constants, clip))
+   }
+
+   /// What `a` and `b` share, if anything.
+   fn shared(a: Rect, b: Rect) -> Option<Rect> {
+      let both = Rect {
+         left:   a.left.max(b.left),
+         top:    a.top.max(b.top),
+         right:  a.right.min(b.right),
+         bottom: a.bottom.min(b.bottom),
+      };
+      (both.left < both.right && both.top < both.bottom).then_some(both)
+   }
+
    /// `IDXGIResource`.
    const IID_DXGI_RESOURCE: Guid = Guid(0x035f_3ab4, 0x482e, 0x4e50, [
       0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8, 0x96, 0x0b,
@@ -1525,6 +1620,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
       fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
       fn GetClassNameW(hwnd: isize, name: *mut u16, max: i32) -> i32;
       fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+      fn GetClientRect(hwnd: isize, rect: *mut Rect) -> i32;
    }
 
    const GWL_EXSTYLE: i32 = -20;
@@ -1682,6 +1778,24 @@ float4 ps_main(Pixel pixel) : SV_Target {
       themed
    }
 
+   /// How much of the back buffer of the window being drawn is seen. GPUI
+   /// keeps it larger than a maximized window's inside.
+   fn seen(buffer: (f32, f32)) -> (f32, f32) {
+      let Some(hwnd) = crate::gpui_theme::drawing_renderer().and_then(window_of) else {
+         return buffer;
+      };
+      let mut inside = Rect::default();
+      // SAFETY: a window `window_of` found alive, and a rectangle to fill in.
+      let read = unsafe { GetClientRect(hwnd.cast_signed(), &raw mut inside) };
+      if read == 0 || inside.right <= 0 || inside.bottom <= 0 {
+         return buffer;
+      }
+      #[expect(clippy::cast_precision_loss, reason = "window sides are exact in f32")]
+      let (width, height) = (inside.right as f32, inside.bottom as f32);
+      (width.min(buffer.0), height.min(buffer.1))
+   }
+
+   /// Draws `shown` into `rtv` inside `rects` (all of it when empty).
    fn paint(context: Ptr, rtv: Ptr, rects: &[Rect], shown: &Shown) -> Result<(), String> {
       let rtv = std::mem::ManuallyDrop::new(Com(rtv));
       let mut view = ViewDesc::default();
@@ -1717,26 +1831,20 @@ float4 ps_main(Pixel pixel) : SV_Target {
          .query(&IID_CONTEXT1)
          .ok_or("Discord's Direct3D context has no Direct3D 11.1 interface")?;
       let c = context1.get();
-      let srv = gpu.texture(c, shown, srgb)?;
       #[expect(clippy::cast_precision_loss, reason = "texture sides are at most 16384, exact in f32")]
       let (width, height) = (desc.width as f32, desc.height as f32);
-      #[expect(clippy::cast_precision_loss, reason = "picture sides are at most 4096, exact in f32")]
-      let constants = Constants {
-         map:  placement(
-            (width, height),
-            (shown.picture.width as f32, shown.picture.height as f32),
-            shown.size,
-            shown.position,
-         ),
-         tint: [shown.opacity.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
-      };
-      let full = [Rect {
+      let full = Rect {
          left:   0,
          top:    0,
          right:  i32::try_from(desc.width).unwrap_or(i32::MAX),
          bottom: i32::try_from(desc.height).unwrap_or(i32::MAX),
-      }];
-      let rects = if rects.is_empty() { &full[..] } else { rects };
+      };
+      let quads = quads(c, gpu, shown, srgb, (width, height), full)?;
+      let rects = if rects.is_empty() {
+         std::slice::from_ref(&full)
+      } else {
+         rects
+      };
       let viewport = Viewport {
          x: 0.0,
          y: 0.0,
@@ -1745,18 +1853,64 @@ float4 ps_main(Pixel pixel) : SV_Target {
          min_depth: 0.0,
          max_depth: 1.0,
       };
-      draw(c, gpu, rtv.get(), srv, constants, &viewport, rects);
+      draw(c, gpu, rtv.get(), &quads, &viewport, rects);
       drop(gpu_slot);
       Ok(())
    }
 
-   /// Draws `srv` into `target` over `rects` with `gpu`'s own context state.
+   /// The wallpaper and its layers over a `target` of size `full`, their
+   /// textures made.
+   #[expect(
+      clippy::cast_precision_loss,
+      reason = "picture sides are at most 4096, exact in f32"
+   )]
+   fn quads(
+      c: Ptr,
+      gpu: &mut Gpu,
+      shown: &Shown,
+      srgb: bool,
+      target: (f32, f32),
+      full: Rect,
+   ) -> Result<Vec<Quad>, String> {
+      let seen = seen(target);
+      let of = (shown.generation, srgb);
+      let mut quads = vec![Quad {
+         srv:       gpu.texture(c, 0, of, &shown.picture, shown.frame_now())?,
+         constants: Constants {
+            map:  placement(
+               target,
+               seen,
+               (shown.picture.width as f32, shown.picture.height as f32),
+               shown.size,
+               shown.position,
+            ),
+            tint: [shown.opacity.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+         },
+         screen:    false,
+         clip:      full,
+      }];
+      let ms = shown.shown_ms();
+      for (slot, overlay) in (1..).zip(&shown.overlays) {
+         // Made in turn, whether it shows this moment or not.
+         let srv = gpu.texture(c, slot, of, &overlay.picture, 0)?;
+         if let Some((constants, clip)) = laid(overlay, target, seen, ms) {
+            quads.push(Quad {
+               srv,
+               constants,
+               screen: overlay.layer.screen,
+               clip,
+            });
+         }
+      }
+      Ok(quads)
+   }
+
+   /// Draws `quads` into `target` over `rects` with `gpu`'s own context state.
    fn draw(
       c: Ptr,
       gpu: &mut Gpu,
       target: Ptr,
-      srv: Ptr,
-      constants: Constants,
+      quads: &[Quad],
       viewport: &Viewport,
       rects: &[Rect],
    ) {
@@ -1773,44 +1927,60 @@ float4 ps_main(Pixel pixel) : SV_Target {
             gpu.state.get(),
             &raw mut previous,
          );
-         if gpu.constant != Some(constants) {
-            com!(
-               c,
-               UPDATE_SUBRESOURCE,
-               (Ptr, u32, *const c_void, *const c_void, u32, u32),
-               gpu.cbuffer.get(),
-               0,
-               null(),
-               (&raw const constants).cast(),
-               0,
-               0,
-            );
-            gpu.constant = Some(constants);
-         }
          com!(c, OM_SET_RENDER_TARGETS, (u32, *const Ptr, Ptr), 1, &raw const target, null_mut());
          com!(c, RS_SET_VIEWPORTS, (u32, *const Viewport), 1, std::ptr::from_ref::<Viewport>(viewport));
          com!(c, RS_SET_STATE, (Ptr), gpu.raster.get());
-         let factor = [0.0f32; 4];
-         com!(
-            c,
-            OM_SET_BLEND_STATE,
-            (Ptr, *const [f32; 4], u32),
-            gpu.blend.get(),
-            &raw const factor,
-            u32::MAX,
-         );
          com!(c, IA_SET_PRIMITIVE_TOPOLOGY, (u32), TOPOLOGY_TRIANGLE_LIST);
          com!(c, VS_SET_SHADER, (Ptr, *const Ptr, u32), gpu.vs.get(), null(), 0);
          com!(c, PS_SET_SHADER, (Ptr, *const Ptr, u32), gpu.ps.get(), null(), 0);
          let cbuffer = gpu.cbuffer.get();
          com!(c, VS_SET_CONSTANT_BUFFERS, (u32, u32, *const Ptr), 0, 1, &raw const cbuffer);
          com!(c, PS_SET_CONSTANT_BUFFERS, (u32, u32, *const Ptr), 0, 1, &raw const cbuffer);
-         com!(c, PS_SET_SHADER_RESOURCES, (u32, u32, *const Ptr), 0, 1, &raw const srv);
          let sampler = gpu.sampler.get();
          com!(c, PS_SET_SAMPLERS, (u32, u32, *const Ptr), 0, 1, &raw const sampler);
-         for rect in rects {
-            com!(c, RS_SET_SCISSOR_RECTS, (u32, *const Rect), 1, std::ptr::from_ref::<Rect>(rect));
-            com!(c, DRAW, (u32, u32), 3, 0);
+         for quad in quads {
+            if gpu.constant != Some(quad.constants) {
+               com!(
+                  c,
+                  UPDATE_SUBRESOURCE,
+                  (Ptr, u32, *const c_void, *const c_void, u32, u32),
+                  gpu.cbuffer.get(),
+                  0,
+                  null(),
+                  (&raw const quad.constants).cast(),
+                  0,
+                  0,
+               );
+               gpu.constant = Some(quad.constants);
+            }
+            let blend = if quad.screen { &gpu.screen } else { &gpu.blend };
+            let factor = [0.0f32; 4];
+            com!(
+               c,
+               OM_SET_BLEND_STATE,
+               (Ptr, *const [f32; 4], u32),
+               blend.get(),
+               &raw const factor,
+               u32::MAX,
+            );
+            com!(
+               c,
+               PS_SET_SHADER_RESOURCES,
+               (u32, u32, *const Ptr),
+               0,
+               1,
+               &raw const quad.srv
+            );
+            for rect in rects.iter().filter_map(|rect| shared(*rect, quad.clip)) {
+               com!(
+                  c,
+                  RS_SET_SCISSOR_RECTS,
+                  (u32, *const Rect),
+                  1,
+                  &raw const rect
+               );
+               com!(c, DRAW, (u32, u32), 3, 0);
+            }
          }
          // Our state keeps no hold on Discord's window target.
          com!(c, OM_SET_RENDER_TARGETS, (u32, *const Ptr, Ptr), 0, null(), null_mut());
@@ -2021,17 +2191,24 @@ float4 ps_main(Pixel pixel) : SV_Target {
 
       #[test]
       fn placement_covers_and_centers() {
+         let wide = (200.0, 100.0);
          // A square picture covering a 2:1 target is scaled to its width and
          // cropped evenly top and bottom.
-         let map = placement((200.0, 100.0), (50.0, 50.0), WallpaperSize::Cover, [0.5, 0.5]);
+         let map = placement(wide, wide, (50.0, 50.0), WallpaperSize::Cover, [0.5, 0.5]);
          assert!((map[0] - 1.0).abs() < 1e-6);
          assert!((map[1] - 0.5).abs() < 1e-6);
          assert!(map[2].abs() < 1e-6);
          assert!((map[3] - 0.25).abs() < 1e-6);
          // Contained, it is scaled to the height and centered across.
-         let map = placement((200.0, 100.0), (50.0, 50.0), WallpaperSize::Contain, [0.5, 0.5]);
+         let map = placement(wide, wide, (50.0, 50.0), WallpaperSize::Contain, [0.5, 0.5]);
          assert!((map[0] - 2.0).abs() < 1e-6);
          assert!((map[2] + 0.5).abs() < 1e-6);
+         // A taller target than is seen keeps the picture where it was.
+         let map = placement((200.0, 150.0), wide, (50.0, 50.0), WallpaperSize::Cover, [
+            0.5, 0.5,
+         ]);
+         assert!((map[1] - 0.75).abs() < 1.0e-6);
+         assert!((map[3] - 0.25).abs() < 1.0e-6);
       }
 
       /// One test for everything touching the process-wide hooks and state.
@@ -2044,6 +2221,7 @@ float4 ps_main(Pixel pixel) : SV_Target {
             WallpaperSize::Cover,
             [0.5, 0.5],
             1.0,
+            Vec::new(),
          );
 
          // Outside a renderer draw a clear is only a clear.
@@ -2079,11 +2257,51 @@ float4 ps_main(Pixel pixel) : SV_Target {
          assert_eq!(pixels[8], [0, 255, 0, 255], "outside it, untouched");
 
          // Half opacity leaves the window half see-through, premultiplied.
-         let _ = wallpaper::show_for_test(halves(4, 2), WallpaperSize::Cover, [0.5, 0.5], 0.5);
+         let _ = wallpaper::show_for_test(
+            halves(4, 2),
+            WallpaperSize::Cover,
+            [0.5, 0.5],
+            0.5,
+            Vec::new(),
+         );
          TEST_DRAW.set(Some(3));
          target.clear([0.0, 0.0, 0.0, 0.0]);
          let left = target.read()[0];
          assert!((126..=129).contains(&left[2]) && (126..=129).contains(&left[3]), "{left:?}");
+
+         // A layer lightens what is under its box: blue over red is magenta.
+         let css = ":root { --background-image: url(https://a.b/c.png) } body::before { content: ''; \
+                    position: fixed; left: 0; top: 0; width: 50%; height: 50%; mix-blend-mode: \
+                    screen; background: url(https://a.b/d.png) 0 0 / 100% 100%; opacity: .5 }";
+         let palette =
+            phoenix_themes::ThemeSpec::parse_css(css).resolve(phoenix_themes::ThemeMode::Dark);
+         let layer = palette.wallpaper.expect("wallpaper").layers.remove(0);
+         let blue = Picture {
+            width:  1,
+            height: 1,
+            frames: vec![Frame {
+               rgba:     vec![0, 0, 255, 255],
+               delay_ms: 0,
+            }],
+         };
+         let over = Overlay {
+            picture: blue,
+            layer,
+         };
+         let _ =
+            wallpaper::show_for_test(halves(4, 2), WallpaperSize::Cover, [0.5, 0.5], 1.0, vec![
+               over,
+            ]);
+         TEST_DRAW.set(Some(4));
+         target.clear([0.0, 0.0, 0.0, 0.0]);
+         let pixels = target.read();
+         let under = pixels[0];
+         assert!(
+            (126..=129).contains(&under[0]) && under[2] == 255 && under[3] == 255,
+            "{under:?}"
+         );
+         assert_eq!(pixels[4 * 16], [0, 0, 255, 255], "below its box");
+         assert_eq!(pixels[15], [255, 0, 0, 255], "beside its box");
          TEST_DRAW.set(None);
       }
    }

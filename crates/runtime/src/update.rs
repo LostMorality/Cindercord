@@ -586,7 +586,8 @@ impl Site {
          }
       })?;
       let mut site = Self::parse(&body)?;
-      site.registry = crate::plugin_registry::fetch();
+      site.registry = crate::plugin_registry::fetch()
+         .without(|name| site.plugins.contains_key(name) || site.wasm_plugins.contains_key(name));
       Ok(site)
    }
 
@@ -869,12 +870,15 @@ fn load_catalog() -> Catalog {
    let fetched = get(&asset_url("index.json"))
       .map_err(String::from)
       .and_then(|body| serde_json::from_slice::<Vec<Listed>>(&body).map_err(|err| err.to_string()));
-   let mut releases = crate::plugin_registry::fetch();
+   let mut releases = crate::plugin_registry::fetch().without(|name| {
+      fetched
+         .as_ref()
+         .is_ok_and(|listed| listed.iter().any(|item| item.name == name))
+   });
    let fetched = if releases.names.is_empty() {
       fetched
    } else {
       let mut listed = fetched.unwrap_or_default();
-      listed.retain(|item| !releases.names.contains(&item.name));
       releases.unconfirmed.append(&mut releases.available);
       listed.extend(
          releases

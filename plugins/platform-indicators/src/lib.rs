@@ -3,6 +3,7 @@ use std::{
    collections::{
       HashMap,
       HashSet,
+      VecDeque,
    },
 };
 
@@ -435,24 +436,76 @@ impl Presence {
    }
 }
 
+const MAX_DRAWN: usize = 8_192;
+const BATCH_REDRAW_THRESHOLD: usize = 8;
+
 #[derive(Default)]
 struct State {
-   presences: HashMap<u64, Presence>,
-   drawn:     HashSet<u64>,
-   bots:      HashSet<u64>,
-   self_id:   Option<u64>,
-   members:   Option<sunbird::plugin::ui::Decorator>,
-   headers:   Option<sunbird::plugin::ui::Decorator>,
+   presences:            HashMap<u64, Presence>,
+   drawn:                HashSet<u64>,
+   drawn_order:          VecDeque<u64>,
+   bots:                 HashSet<u64>,
+   self_id:              Option<u64>,
+   options:              Option<Options>,
+   members:              Option<sunbird::plugin::ui::Decorator>,
+   headers:              Option<sunbird::plugin::ui::Decorator>,
+   pending_invalidation: Vec<u64>,
+   batching:             bool,
+   force_full_redraw:    bool,
    /// The `profile` surface's nickname-icons hook, where the host has one.
-   profile:   Option<Listener>,
+   profile:              Option<Listener>,
    /// Users whose profile asked for icons, so presence changes redraw them.
-   profiled:  HashSet<u64>,
+   profiled:             HashSet<u64>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
    static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
    static RESPONSES: RefCell<Vec<sunbird::plugin::discord::Interceptor>> = const { RefCell::new(Vec::new()) };
+}
+
+fn invalidate_user(state: &State, user_id: u64) {
+   if let Some(decorator) = state.members.as_ref() {
+      decorator.invalidate(Some(user_id));
+   }
+   if let Some(decorator) = state.headers.as_ref() {
+      decorator.invalidate(Some(user_id));
+   }
+}
+
+fn begin_batch() {
+   STATE.with_borrow_mut(|state| {
+      state.batching = true;
+      state.force_full_redraw = false;
+      state.pending_invalidation.clear();
+   });
+}
+
+fn end_batch() {
+   let full_redraw = STATE.with_borrow_mut(|state| {
+      state.batching = false;
+      let force = std::mem::take(&mut state.force_full_redraw);
+      let pending = std::mem::take(&mut state.pending_invalidation);
+      if force {
+         return true;
+      }
+      let mut drawn_changed = Vec::with_capacity(BATCH_REDRAW_THRESHOLD + 1);
+      for id in pending {
+         if state.drawn.contains(&id) && !drawn_changed.contains(&id) {
+            drawn_changed.push(id);
+            if drawn_changed.len() > BATCH_REDRAW_THRESHOLD {
+               return true;
+            }
+         }
+      }
+      for id in drawn_changed {
+         invalidate_user(state, id);
+      }
+      false
+   });
+   if full_redraw {
+      update();
+   }
 }
 
 fn set_presence(user_id: u64, presence: Option<Presence>) {
@@ -481,12 +534,11 @@ fn set_presence(user_id: u64, presence: Option<Presence>) {
          .get(&user_id)
          .map(Presence::key)
          .unwrap_or_default();
-      if after != before && state.drawn.contains(&user_id) {
-         if let Some(decorator) = state.members.as_ref() {
-            decorator.invalidate(Some(user_id));
-         }
-         if let Some(decorator) = state.headers.as_ref() {
-            decorator.invalidate(Some(user_id));
+      if after != before {
+         if state.batching {
+            state.pending_invalidation.push(user_id);
+         } else if state.drawn.contains(&user_id) {
+            invalidate_user(state, user_id);
          }
       }
       after != before
@@ -496,27 +548,78 @@ fn set_presence(user_id: u64, presence: Option<Presence>) {
    }
 }
 
-fn read_presence(raw: &Json, user_id: Option<u64>) {
-   if raw.kind() != sunbird::plugin::json::Kind::Object {
+fn presence_id(value: &Json) -> Option<u64> {
+   value
+      .text()
+      .and_then(|id| id.parse::<u64>().ok())
+      .or_else(|| value.unsigned())
+}
+
+fn read_sessions(sessions: &[Json]) {
+   let self_id = STATE.with_borrow(|state| state.self_id);
+   let Some(self_id) = self_id else {
       return;
+   };
+   let mut platforms = HashMap::new();
+   let mut status = None;
+   for session in sessions {
+      let Some(status_text) = session.get("status").and_then(|status| status.text()) else {
+         continue;
+      };
+      let Some(status_value) = Status::from_str(&status_text) else {
+         continue;
+      };
+      if session
+         .get("session_id")
+         .and_then(|id| id.text())
+         .as_deref()
+         == Some("all")
+      {
+         status = Some(status_value);
+      } else if let Some(client) = session
+         .get("client_info")
+         .and_then(|client_info| client_info.get("client"))
+         .and_then(|client| client.text())
+         .and_then(|client| Platform::from_str(&client))
+      {
+         platforms.entry(client).or_insert(status_value);
+      }
+   }
+   if let Some(status) = status {
+      set_presence(
+         self_id,
+         Some(Presence {
+            status: Some(status),
+            platforms,
+         }),
+      );
+   }
+}
+
+/// Reads one presence, returning whose it was.
+fn read_presence(raw: &Json, user_id: Option<u64>) -> Option<u64> {
+   use sunbird::plugin::json::Kind;
+
+   if raw.kind() != Kind::Object {
+      return None;
    }
    let user = raw.get("user");
    let id = user
       .as_ref()
       .and_then(|user| user.get("id"))
-      .and_then(|id| id.text())
-      .and_then(|id| id.parse::<u64>().ok())
-      .or_else(|| {
-         raw.get("user_id")
-            .and_then(|id| id.text())
-            .and_then(|id| id.parse::<u64>().ok())
-      })
-      .or(user_id);
-   let Some(id) = id else {
-      return;
-   };
+      .as_ref()
+      .and_then(presence_id)
+      .or_else(|| raw.get("user_id").as_ref().and_then(presence_id))
+      .or(user_id)?;
+   let status = raw
+      .get("status")
+      .and_then(|status| status.text())
+      .and_then(|status| Status::from_str(&status));
    let mut platforms = HashMap::new();
-   if let Some(client_status) = raw.get("client_status") {
+   if let Some(client_status) = raw
+      .get("client_status")
+      .filter(|value| value.kind() == Kind::Object)
+   {
       for (device, status) in client_status.entries() {
          let Some(platform) = Platform::from_str(&device) else {
             continue;
@@ -530,10 +633,23 @@ fn read_presence(raw: &Json, user_id: Option<u64>) {
          platforms.insert(platform, status);
       }
    }
-   let status = raw
-      .get("status")
-      .and_then(|status| status.text())
-      .and_then(|status| Status::from_str(&status));
+   if platforms.is_empty() {
+      // A member list op or status-only presence carries `status` alone, which
+      // says nothing about devices: keep what the last presence with
+      // `client_status` measured. The icons take their colors from the
+      // devices, so only going offline changes them.
+      match status {
+         Some(status) => {
+            STATE.with_borrow_mut(|state| {
+               if let Some(known) = state.presences.get_mut(&id) {
+                  known.status = Some(status);
+               }
+            });
+         },
+         None => set_presence(id, None),
+      }
+      return Some(id);
+   }
    set_presence(
       id,
       status.map(|status| {
@@ -543,25 +659,32 @@ fn read_presence(raw: &Json, user_id: Option<u64>) {
          }
       }),
    );
+   Some(id)
 }
 
 fn shown(user_id: u64, bot: bool) -> Option<Presence> {
-   let options = Options::load();
-   if (bot && options.ignore_bots)
-      || (STATE.with_borrow(|state| state.self_id) == Some(user_id) && !options.show_self)
-   {
-      return None;
-   }
-   STATE.with_borrow(|state| state.presences.get(&user_id).cloned())
+   STATE.with_borrow(|state| {
+      let options = state.options.as_ref();
+      let ignore_bots = options.is_none_or(|opts| opts.ignore_bots);
+      let show_self = options.is_none_or(|opts| opts.show_self);
+      if (bot && ignore_bots) || (state.self_id == Some(user_id) && !show_self) {
+         return None;
+      }
+      state.presences.get(&user_id).cloned()
+   })
 }
 
 fn render(place: Place) -> impl Fn(u64) -> Option<Rendered> {
    move |user_id| {
       STATE.with_borrow_mut(|state| {
-         if state.drawn.len() > 2_000 {
-            state.drawn.clear();
+         if state.drawn.insert(user_id) {
+            if state.drawn_order.len() >= MAX_DRAWN
+               && let Some(oldest) = state.drawn_order.pop_front()
+            {
+               state.drawn.remove(&oldest);
+            }
+            state.drawn_order.push_back(user_id);
          }
-         state.drawn.insert(user_id);
       });
       let bot = STATE.with_borrow(|state| state.bots.contains(&user_id));
       let presence = shown(user_id, bot)?;
@@ -659,15 +782,19 @@ struct PlatformIndicators;
 #[sunbird_sdk::plugin(
    grants: [gateway, discord_write, http, surfaces],
    description: "Shows which devices people are online from: desktop, mobile, web or console",
-   version: "1.0.5",
+   version: "1.0.6-cc.1",
    author: "yuax",
    tags: Hook,
    settings: Options,
 )]
 impl Plugin for PlatformIndicators {
    async fn init() -> Result<(), String> {
+      let options = Options::load();
+      let member_list = options.member_list;
+      let message_headers = options.message_headers;
       STATE.with_borrow_mut(|state| {
          state.self_id = current_user();
+         state.options = Some(options);
       });
       let all = Filter {
          channel: None,
@@ -678,9 +805,14 @@ impl Plugin for PlatformIndicators {
       let hooks = [
          "PRESENCE_UPDATE",
          "PRESENCES_REPLACE",
+         Event::Ready.name(),
+         "GUILD_CREATE",
+         "INITIAL_GUILD",
          "GUILD_MEMBERS_CHUNK",
          Event::ReadySupplemental.name(),
          "GUILD_MEMBER_LIST_UPDATE",
+         "THREAD_MEMBER_LIST_UPDATE",
+         "PASSIVE_UPDATE_V2",
          "SESSIONS_REPLACE",
          Event::MessageCreate.name(),
       ]
@@ -706,150 +838,16 @@ impl Plugin for PlatformIndicators {
       )
       .ok();
       STATE.with_borrow_mut(|state| state.profile = listener);
-      let options = Options::load();
-      sync(Hook::MemberList, options.member_list);
-      sync(Hook::MessageHeaders, options.message_headers);
+      sync(Hook::MemberList, member_list);
+      sync(Hook::MessageHeaders, message_headers);
       Ok(())
    }
 
    async fn gateway_event(_tag: Hook, payload: &Payload) {
       let raw = payload.json();
-      if raw.kind() == sunbird::plugin::json::Kind::Array {
-         let sessions = raw.items();
-         if sessions
-            .iter()
-            .all(|session| session.get("session_id").is_some())
-         {
-            let self_id = STATE.with_borrow(|state| state.self_id);
-            if let Some(self_id) = self_id {
-               let mut platforms = HashMap::new();
-               let mut status = None;
-               for session in &sessions {
-                  let Some(status_text) = session.get("status").and_then(|status| status.text())
-                  else {
-                     continue;
-                  };
-                  let Some(status_value) = Status::from_str(&status_text) else {
-                     continue;
-                  };
-                  if session
-                     .get("session_id")
-                     .and_then(|id| id.text())
-                     .as_deref()
-                     == Some("all")
-                  {
-                     status = Some(status_value);
-                  } else if let Some(client) = session
-                     .get("client_info")
-                     .and_then(|client_info| client_info.get("client"))
-                     .and_then(|client| client.text())
-                     .and_then(|client| Platform::from_str(&client))
-                  {
-                     platforms.entry(client).or_insert(status_value);
-                  }
-               }
-               if let Some(status) = status {
-                  set_presence(
-                     self_id,
-                     Some(Presence {
-                        status: Some(status),
-                        platforms,
-                     }),
-                  );
-               }
-            }
-            return;
-         }
-         for presence in &sessions {
-            read_presence(presence, None);
-         }
-         return;
-      }
-      if raw.kind() != sunbird::plugin::json::Kind::Object {
-         return;
-      }
-      if let Some(presences) = raw
-         .get("presences")
-         .filter(|presences| presences.kind() == sunbird::plugin::json::Kind::Array)
-      {
-         for presence in presences.items() {
-            read_presence(&presence, None);
-         }
-         return;
-      }
-      if let Some(merged) = raw.get("merged_presences") {
-         if let Some(friends) = merged
-            .get("friends")
-            .filter(|friends| friends.kind() == sunbird::plugin::json::Kind::Array)
-         {
-            for presence in friends.items() {
-               read_presence(&presence, None);
-            }
-         }
-         if let Some(guilds) = merged
-            .get("guilds")
-            .filter(|guilds| guilds.kind() == sunbird::plugin::json::Kind::Array)
-         {
-            for guild in guilds.items() {
-               if guild.kind() != sunbird::plugin::json::Kind::Array {
-                  continue;
-               }
-               for presence in guild.items() {
-                  read_presence(&presence, None);
-               }
-            }
-         }
-         return;
-      }
-      if let Some(ops) = raw
-         .get("ops")
-         .filter(|ops| ops.kind() == sunbird::plugin::json::Kind::Array)
-      {
-         for op in ops.items() {
-            let items = op
-               .get("items")
-               .filter(|items| items.kind() == sunbird::plugin::json::Kind::Array)
-               .map(|items| items.items())
-               .unwrap_or_else(|| op.get("item").into_iter().collect());
-            for item in items {
-               let Some(member) = item.get("member") else {
-                  continue;
-               };
-               let Some(user) = member.get("user") else {
-                  continue;
-               };
-               let Some(id) = user
-                  .get("id")
-                  .and_then(|id| id.text())
-                  .and_then(|id| id.parse::<u64>().ok())
-               else {
-                  continue;
-               };
-               if user.get("bot").and_then(|bot| bot.boolean()) == Some(true) {
-                  STATE.with_borrow_mut(|state| {
-                     state.bots.insert(id);
-                  });
-               }
-               if let Some(presence) = member.get("presence") {
-                  read_presence(&presence, Some(id));
-               }
-            }
-         }
-         return;
-      }
-      if let Some(author) = raw.get("author")
-         && author.get("bot").and_then(|bot| bot.boolean()) == Some(true)
-         && let Some(id) = author
-            .get("id")
-            .and_then(|id| id.text())
-            .and_then(|id| id.parse::<u64>().ok())
-      {
-         STATE.with_borrow_mut(|state| {
-            state.bots.insert(id);
-         });
-         return;
-      }
-      read_presence(&raw, None);
+      begin_batch();
+      handle_gateway_event(&raw);
+      end_batch();
    }
 
    fn surface_filter(tag: Hook, _area: String, kind: String, payload: String) -> Option<String> {
@@ -876,8 +874,16 @@ impl Plugin for PlatformIndicators {
       if !(200..300).contains(&status) {
          return None;
       }
-      let options = Options::load();
-      if !options.profiles || !options.profile_badges {
+      let enabled = STATE.with_borrow(|state| {
+         state.options.as_ref().map_or_else(
+            || {
+               let options = Options::load();
+               options.profiles && options.profile_badges
+            },
+            |options| options.profiles && options.profile_badges,
+         )
+      });
+      if !enabled {
          return None;
       }
       let text = body.text()?;
@@ -942,10 +948,15 @@ impl Plugin for PlatformIndicators {
       })
    }
 
-   async fn setting_changed(key: OptionsKey, _options: Options) {
+   async fn setting_changed(key: OptionsKey, options: Options) {
+      let member_list = options.member_list;
+      let message_headers = options.message_headers;
+      STATE.with_borrow_mut(|state| {
+         state.options = Some(options);
+      });
       match key {
-         OptionsKey::MemberList => sync(Hook::MemberList, Options::load().member_list),
-         OptionsKey::MessageHeaders => sync(Hook::MessageHeaders, Options::load().message_headers),
+         OptionsKey::MemberList => sync(Hook::MemberList, member_list),
+         OptionsKey::MessageHeaders => sync(Hook::MessageHeaders, message_headers),
          OptionsKey::IgnoreBots | OptionsKey::ShowSelf | OptionsKey::ConsoleIcon => {
             update();
             refresh_profile(None);
@@ -961,6 +972,176 @@ struct Badge {
    description:     String,
    icon:            String,
    simple_icon_url: String,
+}
+
+fn read_member_presence(member: &Json) {
+   let user = member.get("user");
+   let id = user
+      .as_ref()
+      .and_then(|u| u.get("id"))
+      .as_ref()
+      .and_then(presence_id)
+      .or_else(|| member.get("user_id").as_ref().and_then(presence_id));
+   let Some(id) = id else {
+      return;
+   };
+   if user
+      .as_ref()
+      .and_then(|u| u.get("bot"))
+      .and_then(|bot| bot.boolean())
+      == Some(true)
+   {
+      STATE.with_borrow_mut(|state| {
+         state.bots.insert(id);
+      });
+   }
+   if let Some(presence) = member.get("presence") {
+      read_presence(&presence, Some(id));
+   } else if member.get("status").is_some() || member.get("client_status").is_some() {
+      read_presence(member, Some(id));
+   }
+}
+
+fn handle_gateway_event(raw: &Json) {
+   if raw.kind() == sunbird::plugin::json::Kind::Array {
+      let sessions = raw.items();
+      if sessions
+         .iter()
+         .all(|session| session.get("session_id").is_some())
+      {
+         read_sessions(&sessions);
+         return;
+      }
+      for presence in &sessions {
+         read_presence(presence, None);
+      }
+      return;
+   }
+   if raw.kind() != sunbird::plugin::json::Kind::Object {
+      return;
+   }
+   if let Some(sessions) = raw
+      .get("sessions")
+      .filter(|sessions| sessions.kind() == sunbird::plugin::json::Kind::Array)
+   {
+      read_sessions(&sessions.items());
+   }
+   if let Some(guilds) = raw
+      .get("guilds")
+      .filter(|guilds| guilds.kind() == sunbird::plugin::json::Kind::Array)
+   {
+      for guild in guilds.items() {
+         if let Some(presences) = guild
+            .get("presences")
+            .filter(|presences| presences.kind() == sunbird::plugin::json::Kind::Array)
+         {
+            for presence in presences.items() {
+               read_presence(&presence, None);
+            }
+         }
+      }
+   }
+   // Everyone READY_SUPPLEMENTAL names as online, so that whoever it leaves
+   // out went offline while the client was away.
+   let mut seen = HashSet::new();
+   if let Some(presences) = raw
+      .get("presences")
+      .filter(|presences| presences.kind() == sunbird::plugin::json::Kind::Array)
+   {
+      seen.extend(
+         presences
+            .items()
+            .iter()
+            .filter_map(|presence| read_presence(presence, None)),
+      );
+      if raw.get("merged_presences").is_none() {
+         return;
+      }
+   }
+   if let Some(merged) = raw.get("merged_presences") {
+      if let Some(friends) = merged
+         .get("friends")
+         .filter(|friends| friends.kind() == sunbird::plugin::json::Kind::Array)
+      {
+         seen.extend(
+            friends
+               .items()
+               .iter()
+               .filter_map(|presence| read_presence(presence, None)),
+         );
+      }
+      if let Some(guilds) = merged
+         .get("guilds")
+         .filter(|guilds| guilds.kind() == sunbird::plugin::json::Kind::Array)
+      {
+         for guild in guilds.items() {
+            if guild.kind() != sunbird::plugin::json::Kind::Array {
+               continue;
+            }
+            seen.extend(
+               guild
+                  .items()
+                  .iter()
+                  .filter_map(|presence| read_presence(presence, None)),
+            );
+         }
+      }
+      if !seen.is_empty() {
+         STATE.with_borrow_mut(|state| {
+            let before = state.presences.len();
+            let self_id = state.self_id;
+            state
+               .presences
+               .retain(|id, _| seen.contains(id) || Some(*id) == self_id);
+            if state.presences.len() != before {
+               state.force_full_redraw = true;
+            }
+         });
+      }
+      return;
+   }
+   if let Some(ops) = raw
+      .get("ops")
+      .filter(|ops| ops.kind() == sunbird::plugin::json::Kind::Array)
+   {
+      for op in ops.items() {
+         let items = op
+            .get("items")
+            .filter(|items| items.kind() == sunbird::plugin::json::Kind::Array)
+            .map(|items| items.items())
+            .unwrap_or_else(|| op.get("item").into_iter().collect());
+         for item in items {
+            if let Some(member) = item.get("member") {
+               read_member_presence(&member);
+            }
+         }
+      }
+      return;
+   }
+   for field in ["updated_members", "members"] {
+      if let Some(members) = raw
+         .get(field)
+         .filter(|members| members.kind() == sunbird::plugin::json::Kind::Array)
+      {
+         for member in members.items() {
+            read_member_presence(&member);
+         }
+         return;
+      }
+   }
+   if let Some(author) = raw.get("author")
+      && author.get("bot").and_then(|bot| bot.boolean()) == Some(true)
+      && let Some(id) = author
+         .get("id")
+         .and_then(|id| id.text())
+         .and_then(|id| id.parse::<u64>().ok())
+   {
+      STATE.with_borrow_mut(|state| {
+         state.bots.insert(id);
+      });
+      return;
+   }
+   read_presence(raw, None);
 }
 
 fn platform_name(platform: Platform) -> &'static str {

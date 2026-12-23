@@ -184,8 +184,8 @@ struct Category {
 const TENOR_KEY: &str = "3Z0688EVWYKH";
 const GIPHY_KEY: &str = "Gc7131jiJuvI7IdN0HZ1D7nh0ow5BU6g";
 const PAGE: usize = 50;
-const SEARCH_LIMIT: usize = 100;
-const TRENDING_LIMIT: usize = 50;
+/// What Discord's own search returns, since the picker never asks for more.
+const LIMIT: usize = 50;
 const SUGGESTIONS: usize = 5;
 /// The storage key of the picker's last pick.
 const PICKED: &str = "picked";
@@ -655,13 +655,10 @@ async fn trending(provider: External, query: &Query) -> Result<String, String> {
 
 async fn replace(provider: External, kind: Kind, query: &Query) -> Result<String, String> {
    Ok(match kind {
-      Kind::Search => {
-         let limit = query.limit.unwrap_or(SEARCH_LIMIT).min(SEARCH_LIMIT);
-         values(&gifs(provider, true, query, limit).await?).to_json()
-      },
-      Kind::TrendingGifs => {
-         let limit = query.limit.unwrap_or(TRENDING_LIMIT).min(SEARCH_LIMIT);
-         values(&gifs(provider, false, query, limit).await?).to_json()
+      Kind::Search | Kind::TrendingGifs => {
+         let limit = query.limit.unwrap_or(LIMIT).min(LIMIT);
+         let search = matches!(kind, Kind::Search);
+         values(&gifs(provider, search, query, limit).await?).to_json()
       },
       Kind::Suggest => {
          match provider {
@@ -680,7 +677,7 @@ struct GifProviderSwitcher;
    settings: Options,
    grants: [discord_write, http],
    description: "Searches GIFs on Tenor, Giphy, or Klipy",
-   version: "0.4.1",
+   version: "0.4.2-cc.1",
    author: "MLB-11, Lunascape, V",
    tags: Hook,
 )]

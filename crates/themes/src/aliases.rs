@@ -9,6 +9,7 @@ use crate::{
       parse_css_color,
    },
    css::{
+      LINKS,
       PAGE_BACKGROUND,
       ThemeMode,
    },
@@ -300,10 +301,10 @@ fn expand_status_and_feedback(vars: &BTreeMap<String, String>, tokens: &mut BTre
 }
 
 /// `ClearVision`'s channel list colours (`--channel-*`), which its `main.css`
-/// paints on channel and DM rows. Only values that resolve to a colour count:
-/// its defaults name Discord's own web variables, which leave the native
-/// colours as they are. The native client has no separate unread channel
-/// colour, so `--channel-unread` and `--channel-unread-hover` are not mapped.
+/// paints on channel and DM rows. Its defaults name Discord's own web
+/// variables, which the native client's rows don't use, so they count too. The
+/// native client has no separate unread channel colour, so `--channel-unread`
+/// and `--channel-unread-hover` are not mapped.
 fn expand_channels(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String, Color>) {
    put(tokens, pick(vars, &["--channel-normal"]), &["channels-default", "channel-icon"]);
    put(tokens, pick(vars, &["--channel-muted"]), &["redesign-channel-name-muted-text"]);
@@ -317,23 +318,6 @@ fn expand_channels(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String
       "redesign-channel-name-text",
    ]);
    put(tokens, pick(vars, &["--channel-selected-bg"]), &["interactive-background-selected"]);
-}
-
-/// Empties the channel colours that only name a variable the theme does not
-/// set, so the rows keep Discord's live colours instead of the web's.
-pub(crate) fn keep_native_channels(raw: &BTreeMap<String, String>, resolved: &mut BTreeMap<String, String>) {
-   for (name, value) in raw.range("--channel-".to_owned()..).take_while(|(name, _)| name.starts_with("--channel-")) {
-      let value = value.trim();
-      let named = value
-         .get(..4)
-         .filter(|function| function.eq_ignore_ascii_case("var("))
-         .and_then(|_| value[4..].strip_suffix(')'))
-         .map(str::trim)
-         .filter(|inner| !inner.contains([',', '(', ')']));
-      if named.is_some_and(|named| !raw.contains_key(&named.to_ascii_lowercase())) {
-         resolved.insert(name.clone(), String::new());
-      }
-   }
 }
 
 /// Discord web variable names `BetterDiscord` and Vencord themes set that the
@@ -372,14 +356,14 @@ fn expand_discord_vars(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<St
 }
 
 /// `ClearVision`'s shading: translucent tints its `main.css` lays over the
-/// wallpaper. The app shading goes on the lowest background, and the panels
-/// above it stay clear so it shows once; cards, popouts, modals and inputs add
-/// their own. With no wallpaper drawing, the host flattens these over
-/// Discord's own lowest background.
+/// wallpaper. The app shading is laid by the element rules read for it, so the
+/// backgrounds, which Discord paints over each other, stay clear; cards,
+/// popouts, modals and inputs add their own. With no wallpaper drawing, the
+/// host flattens these over Discord's own lowest background.
 fn expand_shading(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String, Color>) {
    if let Some(app) = pick(vars, &["--background-shading"]) {
-      tokens.insert("background-base-lowest".to_owned(), app);
       for name in [
+         "background-base-lowest",
          "background-base-lower",
          "background-base-low",
          "background-secondary",
@@ -407,7 +391,7 @@ fn expand_shading(vars: &BTreeMap<String, String>, tokens: &mut BTreeMap<String,
    ]);
 }
 
-fn expand_text_and_borders(
+fn expand_text(
    vars: &BTreeMap<String, String>,
    mode: ThemeMode,
    tokens: &mut BTreeMap<String, Color>,
@@ -423,9 +407,13 @@ fn expand_text_and_borders(
          ThemeMode::Dark => normal.shift_lightness(0.06),
          ThemeMode::Light => normal.shift_lightness(-0.06),
       };
+      put(tokens, Some(normal), &["text-default", "text-normal"]);
+      if is_clearvision(vars) {
+         // Its stylesheet sets these two alone, and the rest stay Discord's.
+         put(tokens, pick(vars, &["--text-muted", "--muted-text"]), &["text-muted"]);
+         return;
+      }
       for (name, color) in [
-         ("text-default", normal),
-         ("text-normal", normal),
          ("text-strong", strong),
          ("header-primary", strong),
          ("interactive-text-default", normal),
@@ -486,7 +474,13 @@ fn expand_text_and_borders(
          tokens.insert(name.to_owned(), color);
       }
    }
+}
 
+fn expand_borders(
+   vars: &BTreeMap<String, String>,
+   mode: ThemeMode,
+   tokens: &mut BTreeMap<String, Color>,
+) {
    if let Some(border) = pick(vars, &[
       "--ui-border-color",
       "--background-modifier-accent",
@@ -509,6 +503,11 @@ fn expand_text_and_borders(
          tokens.insert(name.to_owned(), color);
       }
    }
+}
+
+/// Whether `vars` are the settings of `ClearVision` or a theme made from it.
+fn is_clearvision(vars: &BTreeMap<String, String>) -> bool {
+   vars.contains_key("--normal-text") && vars.contains_key("--muted-text")
 }
 
 /// Whether `vars` follow refact0r's `midnight`/`system24` palette, where
@@ -647,7 +646,8 @@ pub fn build_token_map(
       expand_surfaces(resolved_vars, mode, &mut tokens);
       expand_shading(resolved_vars, &mut tokens);
       expand_accent(resolved_vars, &mut tokens);
-      expand_text_and_borders(resolved_vars, mode, &mut tokens);
+      expand_text(resolved_vars, mode, &mut tokens);
+      expand_borders(resolved_vars, mode, &mut tokens);
    }
    expand_channels(resolved_vars, &mut tokens);
    expand_status_and_feedback(resolved_vars, &mut tokens);
@@ -664,6 +664,8 @@ pub fn build_token_map(
          tokens.insert(token_name.to_owned(), color);
       }
    }
+   tokens.remove(&LINKS[2..]);
+   put(&mut tokens, pick(resolved_vars, &[LINKS]), &["text-link"]);
 
    tokens
 }
@@ -758,13 +760,13 @@ mod tests {
       // The plain `.theme-dark` (Ash) block wins over Dark and Onyx.
       assert_eq!(t["text-default"], hex("#d8d8db"));
       assert_eq!(t["text-muted"], hex("#aeaeb4"));
-      assert_eq!(t["background-base-lowest"], hex("rgba(0, 0, 0, 0.4)"));
+      assert_eq!(t["background-base-lowest"], hex("rgba(0, 0, 0, 0)"));
       assert_eq!(t["background-base-low"].a, 0);
       assert_eq!(t["background-surface-higher"], hex("rgba(0, 0, 0, 0.6)"));
       assert_eq!(t["modal-background"], hex("rgba(0, 0, 0, 0.4)"));
       assert_eq!(t["input-background-default"], hex("rgba(255, 255, 255, 0.05)"));
       // Settings that aren't colors never become tokens.
-      for name in ["main-color", "background-image", "home-icon", "main-font", "channel-normal"] {
+      for name in ["main-color", "background-image", "home-icon", "main-font"] {
          assert!(!t.contains_key(name), "{name}");
       }
 
@@ -772,7 +774,7 @@ mod tests {
       assert_eq!(light.tokens["text-default"], hex("#36363c"));
       assert_eq!(
          light.tokens["background-base-lowest"],
-         hex("rgba(252, 252, 252, 0.3)")
+         hex("rgba(252, 252, 252, 0)")
       );
 
       let wallpaper = dark.wallpaper.as_ref().unwrap();
@@ -790,8 +792,8 @@ mod tests {
       assert!(!solid.has_translucent_surfaces());
       let lowest = solid.tokens["background-base-lowest"];
       assert_eq!(lowest.a, u8::MAX);
-      assert!(lowest.r < 0x12 && lowest.r > 0, "{lowest:?}");
-      // Clear panels take the lowest background, not black.
+      // Clear panels take Discord's lowest background, not black.
+      assert_eq!(lowest, discord_lowest);
       assert_eq!(solid.tokens["background-base-low"], lowest);
       // Overlay tints stay translucent.
       assert!(solid.tokens["mention-background"].a < u8::MAX);
@@ -801,23 +803,27 @@ mod tests {
    fn shipped_clearvision_reads_its_settings() {
       let mut spec = ThemeSpec::parse_css(include_str!("../../../web/themes/clearvision.theme.css"));
       assert_eq!(spec.meta.name, "ClearVision V7");
-      assert_eq!(spec.meta.params.len(), 4);
+      assert_eq!(spec.meta.params.len(), 5);
       let dark = spec.resolve(ThemeMode::Dark);
       assert_eq!(dark.tokens["background-brand"], hex("#2780e6"));
       assert_eq!(dark.tokens["control-primary-background-hover"], hex("#1e63b3"));
-      assert_eq!(dark.tokens["background-base-lowest"], hex("rgba(0, 0, 0, 0.4)"));
+      assert_eq!(
+         dark.tokens["background-base-lowest"],
+         hex("rgba(0, 0, 0, 0)")
+      );
       assert_eq!(
          dark.wallpaper.as_ref().unwrap().url,
          "https://clearvision.github.io/images/sapphire.jpg"
       );
 
+      let before = spec.elements();
       spec.picked.insert("main".to_owned(), serde_json::json!("#ff0000"));
       spec.picked.insert("shading".to_owned(), serde_json::json!(0.8));
       spec.picked.insert("wallpaper".to_owned(), serde_json::json!("none"));
       let picked = spec.resolve(ThemeMode::Dark);
       assert_eq!(picked.tokens["background-brand"], hex("#ff0000"));
       assert_eq!(picked.tokens["border-focus"], hex("#ff0000"));
-      assert_eq!(picked.tokens["background-base-lowest"], hex("rgba(0, 0, 0, 0.8)"));
+      assert_ne!(spec.elements().dark, before.dark);
       assert!(picked.wallpaper.is_none());
    }
 
@@ -843,6 +849,26 @@ mod tests {
    }
 
    #[test]
+   fn a_themes_rule_for_the_links_in_messages_colors_them() {
+      let links = |selector: &str| {
+         let css = format!("{selector} {{ color: #ff8a99 !important; }}");
+         let tokens = ThemeSpec::parse_css(&css).resolve(ThemeMode::Dark).tokens;
+         assert!(!tokens.keys().any(|name| name.contains("sunbird")));
+         tokens.get("text-link").copied()
+      };
+      assert_eq!(
+         links("[class*=\"markup_\"] a[class*=\"anchor_\"]"),
+         Some(hex("#ff8a99"))
+      );
+      assert_eq!(links(".markup_ku1OHH .anchor_ab12"), Some(hex("#ff8a99")));
+      assert_ne!(
+         links("[class*=\"markup_\"] a[class*=\"anchor_\"]:hover"),
+         Some(hex("#ff8a99"))
+      );
+      assert_ne!(links("[class*=\"anchor_\"]"), Some(hex("#ff8a99")));
+   }
+
+   #[test]
    fn channel_list_colours_reach_native_rows() {
       let spec = ThemeSpec::parse_css(
          ":root { --main-color: #2780e6; --channel-normal: #8a8a90; --channel-muted: #55555a; \
@@ -860,14 +886,18 @@ mod tests {
    }
 
    #[test]
-   fn channel_vars_naming_discord_vars_leave_native_colours() {
+   fn channel_vars_naming_discord_vars_take_the_colours_of_the_web() {
       let spec = ThemeSpec::parse_css(
          ":root { --channel-normal: var(--interactive-text-default); \
-          --channel-muted: var(--interactive-muted); --channel-selected-bg: rgba(214, 51, 74, 0.14); }",
+          --channel-selected-bg: rgba(214, 51, 74, 0.14); }",
       );
       let t = spec.resolve(ThemeMode::Dark).tokens;
-      assert!(!t.contains_key("channels-default"));
-      assert!(!t.contains_key("redesign-channel-name-muted-text"));
+      let web = ThemeSpec::parse_css(":root { --channel-normal: var(--neutral-23); }");
+      assert_eq!(
+         t["channels-default"],
+         web.resolve(ThemeMode::Dark).tokens["channels-default"]
+      );
+      assert_eq!(t["channel-icon"], t["channels-default"]);
       assert_eq!(t["interactive-background-selected"], hex("rgba(214, 51, 74, 0.14)"));
    }
 }

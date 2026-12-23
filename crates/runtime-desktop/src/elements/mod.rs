@@ -83,18 +83,17 @@ macro_rules! hook {
 }
 
 pub mod gradient;
+#[cfg(x86_desktop)] mod gray;
 mod layout;
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub mod lens;
-#[cfg(x86_desktop)]
-mod gray;
+mod letters;
 mod look;
 mod paint;
 mod path;
-#[cfg(all(windows, x86_desktop))]
-pub mod sharp;
-#[cfg(all(windows, target_arch = "x86_64"))]
-mod win64;
+mod picture;
+#[cfg(all(windows, x86_desktop))] pub mod sharp;
+#[cfg(all(windows, target_arch = "x86_64"))] mod win64;
 
 use std::{
    cell::RefCell,
@@ -201,6 +200,8 @@ static OFF: Mutex<Option<String>> = Mutex::new(None);
 static RECORDING: AtomicBool = AtomicBool::new(false);
 /// The ID paths recorded, root first.
 static SEEN: Mutex<BTreeMap<Vec<String>, Laid>> = Mutex::new(BTreeMap::new());
+/// The boxes painted while recording, first painted first.
+static BOXES: Mutex<Vec<SeenBox>> = Mutex::new(Vec::new());
 /// How many paths a recording keeps: some IDs carry a number, such as a
 /// message's.
 const MOST_SEEN: usize = 4096;
@@ -257,6 +258,27 @@ pub struct Recorded {
    pub lit:       Option<Vec<String>>,
    /// The ID of each container laid out with one, most often first.
    pub elements:  Vec<SeenId>,
+   /// Each filled or bordered box, icon, image and glyph painted, in the
+   /// order they first were.
+   pub boxes:     Vec<SeenBox>,
+}
+
+/// A box as Discord paints it, which also shows those without an ID.
+#[derive(Clone, PartialEq, serde::Serialize)]
+pub struct SeenBox {
+   /// `box`, `icon`, `image` or `text`, one glyph each.
+   pub kind:     &'static str,
+   /// The IDs around it, root first.
+   pub path:     Vec<String>,
+   /// Left, top, width and height in pixels.
+   pub bounds:   [f32; 4],
+   /// Hue, saturation, lightness and alpha of a solid fill.
+   pub fill:     [f32; 4],
+   /// Whether the fill is no solid color.
+   pub gradient: bool,
+   pub radii:    [f32; 4],
+   pub widths:   [f32; 4],
+   pub border:   [f32; 4],
 }
 
 #[derive(serde::Serialize)]
@@ -276,6 +298,7 @@ pub struct SeenId {
 pub fn record(on: bool, reset: bool) -> Recorded {
    if reset {
       SEEN.lock().unwrap_or_else(PoisonError::into_inner).clear();
+      BOXES.lock().unwrap_or_else(PoisonError::into_inner).clear();
    }
    RECORDING.store(on, Ordering::Release);
    crate::mana_theme::request_apply();
@@ -314,6 +337,7 @@ pub fn recorded() -> Recorded {
       recording: RECORDING.load(Ordering::Acquire),
       lit: LIT.lock().unwrap_or_else(PoisonError::into_inner).clone(),
       elements,
+      boxes: BOXES.lock().unwrap_or_else(PoisonError::into_inner).clone(),
    }
 }
 
@@ -380,6 +404,14 @@ const fn squares() -> bool {
 /// Whether the body's padding wants the layout hook.
 fn padding() -> bool {
    crate::rail_row::held() && supported()
+}
+
+/// Keeps one box Discord paints, while recording.
+fn boxed(seen: SeenBox) {
+   let mut boxes = BOXES.lock().unwrap_or_else(PoisonError::into_inner);
+   if boxes.len() < MOST_SEEN && !boxes.contains(&seen) {
+      boxes.push(seen);
+   }
 }
 
 /// Counts one layout of a container at `path`, its own ID last, and keeps its
@@ -485,27 +517,35 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
    let [glyph, picture, svg, quad] = &paint::HOOKS;
    let lens = lensing();
    let row = padding();
+   let recording = RECORDING.load(Ordering::Acquire) && inspecting();
    [
       (
          &layout::DIV,
          sheet.is_some_and(lays_out) || inspecting() || crate::edits::clicking() || lens || row,
       ),
-      // The request also reads the rem size, which painted `px` follow.
+      // The request also reads the rem size, which painted `px` and the names
+      // of tabs follow.
       (
          &layout::NODE,
          ending(Target::Node)
+            || crate::tab_bar::measures()
             || sheet.is_some_and(|sheet| paints_px(sheet) || (row && lays_out(sheet))),
       ),
       (&layout::SVG, ending(Target::Svg)),
-      (glyph, ending(Target::Text) || gradient::wanted()),
-      (picture, ending(Target::Image) || graying() || lens),
-      (svg, ending(Target::Icon)),
+      (glyph, ending(Target::Text) || gradient::wanted() || recording),
+      (picture, ending(Target::Image) || graying() || lens || recording),
+      (svg, ending(Target::Icon) || recording),
       // The server row turns its markers there, the blocked users' search box
       // loses its corners, and painting tells where the icons in message
       // headers are.
       (
          quad,
-         ending(Target::Box) || lens || row || squares() || header_clicks(),
+         ending(Target::Box)
+            || lens
+            || row
+            || squares()
+            || header_clicks()
+            || recording,
       ),
    ]
 }
@@ -681,7 +721,7 @@ struct Flushed {
    /// Whether the hooks went in for the debug shell.
    recording:  bool,
    /// Extra paints needed outside a theme.
-   paints:     (bool, bool, bool, bool),
+   paints:     [bool; 5],
    /// Whether they went in for the body's padding.
    padding:    bool,
 }
@@ -736,7 +776,14 @@ impl Flushed {
          _ => false,
       };
       let recording = inspecting() || crate::edits::clicking();
-      let paints = (graying(), lensing(), gradient::wanted(), header_clicks());
+      let recorded = RECORDING.load(Ordering::Acquire);
+      let paints = [
+         graying(),
+         lensing(),
+         gradient::wanted(),
+         header_clicks(),
+         recorded,
+      ];
       let paints_changed = std::mem::replace(&mut self.paints, paints) != paints;
       let padding = padding();
       let padded = std::mem::replace(&mut self.padding, padding) != padding;

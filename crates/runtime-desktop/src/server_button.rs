@@ -102,6 +102,10 @@ static BUTTONS: Mutex<[Option<Button>; MAX]> = Mutex::new([const { None }; MAX])
 static TICKING: AtomicBool = AtomicBool::new(false);
 static WATCHING: AtomicBool = AtomicBool::new(false);
 
+#[expect(
+   clippy::struct_excessive_bools,
+   reason = "each is one state the button shows"
+)]
 struct Button {
    plugin:   String,
    id:       String,
@@ -112,6 +116,8 @@ struct Button {
    selected: bool,
    badge:    Option<Badge>,
    hovered:  bool,
+   /// Pressed since the pointer came: its tooltip stays away until it returns.
+   quiet:    bool,
    marker:   Marker,
    /// Where it was last pressed, in the window.
    pressed:  (f32, f32),
@@ -213,6 +219,10 @@ struct MenuArgs {
 }
 
 /// A row of a button's menu.
+#[expect(
+   clippy::struct_excessive_bools,
+   reason = "the fields a plugin's row has"
+)]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Row {
    pub id:       String,
@@ -224,6 +234,15 @@ pub struct Row {
    /// Whether the menu stays open on a press.
    #[serde(default)]
    pub keep:     bool,
+   /// SVG source of the picture at the row's end.
+   #[serde(default)]
+   pub icon:     Option<String>,
+   /// A checkbox at the row's end, and whether it is checked.
+   #[serde(default)]
+   pub checked:  Option<bool>,
+   /// Whether a line parts it from the row above.
+   #[serde(default)]
+   pub line:     bool,
 }
 
 fn buttons() -> MutexGuard<'static, [Option<Button>; MAX]> {
@@ -294,6 +313,7 @@ pub fn set(plugin: &str, args: &str) -> Result<String, SurfaceError> {
       selected: args.selected,
       badge,
       hovered: was.as_ref().is_some_and(|was| was.hovered),
+      quiet: was.as_ref().is_some_and(|was| was.quiet),
       marker: was.as_ref().map_or(
          Marker {
             from: 0.0,
@@ -396,7 +416,7 @@ fn entry(slot: usize, button: &Button, row: bool) -> Option<RawDiv> {
 }
 
 fn tipped(cell: RawDiv, slot: usize, button: &Button, row: bool) -> Option<gpui::RawAnyElement> {
-   if button.label.is_empty() || !crate::hover_bar::has_tooltips() {
+   if button.label.is_empty() || button.quiet || !crate::hover_bar::has_tooltips() {
       return gpui::div_any(cell);
    }
    let place = match (row, crate::rail_row::placement()) {
@@ -411,13 +431,16 @@ fn tipped(cell: RawDiv, slot: usize, button: &Button, row: bool) -> Option<gpui:
 
 /// The white mark at the rail's edge, along the bottom edge in the row.
 fn marker(long: f32, width: f32, row: bool) -> Option<RawDiv> {
+   const PILL: f32 = 16.0;
    let mut mark = gpui::raw_div()?;
    gpui::style_div(&mut mark, |s| {
       s.set(s.at.position, gpui::POSITION_ABSOLUTE);
       let (size, top, left) = if row {
          ([long, MARKER], BOX + 8.0, (width - long) / 2.0)
       } else {
-         ([MARKER, long], (BOX - long) / 2.0, 0.0)
+         // Mostly past the edge, since GPUI rounds a corner to no more than half
+         // the narrow side.
+         ([PILL, long], (BOX - long) / 2.0, MARKER - PILL)
       };
       s.length(s.at.size[0], gpui_px(size[0]));
       s.length(s.at.size[1], gpui_px(size[1]));
@@ -454,13 +477,25 @@ fn tile(slot: usize, button: &Button) -> Option<RawDiv> {
       s.lengths(&s.at.size, gpui_px(BOX));
       s.float(s.at.flex_shrink, 0.0);
    });
-   for (path, color) in [(button.shape, back), (button.icon, front)] {
+   // What a theme names the tile by.
+   let state = match (button.selected, button.hovered) {
+      (true, _) => "server-button-tile-selected",
+      (_, true) => "server-button-tile-hover",
+      _ => "server-button-tile",
+   };
+   for (path, color, id) in [
+      (button.shape, back, Some(state)),
+      (button.icon, front, None),
+   ] {
       let mut layer = gpui::raw_div()?;
       gpui::style_div(&mut layer, |s| {
          s.set(s.at.position, gpui::POSITION_ABSOLUTE);
          s.length(s.at.inset[0], gpui_px(0.0));
          s.length(s.at.inset[3], gpui_px(0.0));
       });
+      if let Some(id) = id {
+         modal::set_div_id(&mut layer, id);
+      }
       let mut svg = gpui::svg_any(path, gpui_px(BOX), color)?;
       gpui::push_any(&mut layer, &mut svg);
       cell = gpui::push_div(cell, layer);
@@ -493,6 +528,7 @@ fn badge_div(badge: &Badge) -> Option<RawDiv> {
       s.set(s.at.align_items, CENTER);
       s.solid_background(gpui::argb_to_hsla(0xFF00_0000 | (badge.color & 0x00FF_FFFF)));
    });
+   modal::set_div_id(&mut pill, "server-button-badge");
    let color = if badge.dark { BLACK } else { WHITE };
    Some(gpui::push_div(
       pill,
@@ -602,6 +638,7 @@ fn hover(slot: usize, on: bool) -> bool {
       return false;
    }
    button.hovered = on;
+   button.quiet &= on;
    let to = button.marker_height();
    let moves = button.marker.aim(to, now);
    drop(held);
@@ -707,8 +744,10 @@ unsafe fn press(
       if let Some(at) = double_click::press_position(event.cast()) {
          button.pressed = at;
       }
+      button.quiet = true;
       let (plugin, id) = (button.plugin.clone(), button.id.clone());
       drop(held);
+      crate::server_list::invalidate();
       tell(plugin, &serde_json::json!({ "id": id, "button": which }));
    }));
 }

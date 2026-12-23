@@ -31,6 +31,8 @@ use phoenix_themes::elements::{
       Block,
       Edges,
       Flex,
+      Gradient,
+      Join,
       Len,
       Overflow,
       Placement,
@@ -55,6 +57,10 @@ use crate::{
       guard,
       inspecting,
       lays_out,
+      letters::{
+         self,
+         Lettering,
+      },
       look::{
          self,
          Look,
@@ -72,7 +78,6 @@ use crate::{
    },
    gpui::{
       self,
-      RawAnyElement,
       SharedString,
       Style,
    },
@@ -92,6 +97,8 @@ thread_local! {
    static ADDING: Cell<u32> = const { Cell::new(0) };
    /// The rem size the layout engine was last handed.
    static REM: Cell<f32> = const { Cell::new(16.0) };
+   /// The scale of the display it was last handed.
+   static SCALE: Cell<f32> = const { Cell::new(1.0) };
 }
 
 /// The ID of the workspace's body, under its title bar.
@@ -103,6 +110,17 @@ const NO_ID: u8 = 0xFF;
 /// was last handed, for what is painted, which takes no rems.
 pub fn at_zoom(px: f32) -> f32 {
    px * REM.try_with(Cell::get).unwrap_or(16.0) / 16.0
+}
+
+/// What a length covers of the display it is laid out for, when it is in
+/// pixels.
+pub fn on_display(len: Len) -> Option<f32> {
+   let px = match len {
+      Len::Px(px) => at_zoom(px),
+      Len::Dpx(px) => px,
+      _ => return None,
+   };
+   Some(px * SCALE.try_with(Cell::get).unwrap_or(1.0))
 }
 
 fn adding() -> bool {
@@ -123,6 +141,10 @@ unsafe fn request_layout(call: Call) -> usize {
    let rem = call.float(0, style + 1);
    if (4.0..=256.0).contains(&rem) {
       let _ = REM.try_with(|cell| cell.set(rem));
+   }
+   let scale = call.float(1, style + 1);
+   if (0.5..=5.0).contains(&scale) {
+      let _ = SCALE.try_with(|cell| cell.set(scale));
    }
    // SAFETY: the style the engine is handed, `&mut Style`, and the number of
    // children.
@@ -178,7 +200,7 @@ unsafe fn style_svg(window: usize, svg: usize) {
    });
    leaf(&sheet, stack, Target::Svg, None, |rule| {
       if let Some(base) = &*base {
-         write(&base.style, base.under, rule.props.iter());
+         write(&base.style, base.under, color(&rule.props), rule.props.iter());
       }
    });
 }
@@ -216,9 +238,9 @@ fn leaf(
       for (name, target) in pushed().map(|name| (name, Target::Div)).chain([(&[][..], target)]) {
          *levels.get_mut(count)? = Level {
             name,
-            place: None,
             target,
             container: false,
+            ..Level::EMPTY
          };
          count += 1;
       }
@@ -540,7 +562,7 @@ unsafe fn paint_over(div: *mut u8) {
    if let Some(style) =
       unsafe { crate::views::interactivity(div).and_then(|id| base_style(id as *mut u8)) }
    {
-      write(&style, style.solid(), PAINT_OVER.iter());
+      write(&style, style.solid(), None, PAINT_OVER.iter());
    }
 }
 
@@ -578,7 +600,14 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
    // SAFETY: the `Div`'s base style, as `interactivity` has it.
    let base = LazyCell::new(|| unsafe { Boxed::open(base, found) });
    let mut hover = None;
-   let styled = container(stack, depth, has_id, |rule| {
+   let mut own = Lettering::default();
+   let mut current = None;
+   let tall = || {
+      base
+         .as_ref()
+         .and_then(|boxed| look::whole_height(&boxed.style))
+   };
+   let styled = container(stack, depth, has_id, tall, |rule| {
       let boxed = match rule.block {
          Block::Set => base.as_ref(),
          Block::Hover if has_id => {
@@ -590,15 +619,29 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
          },
          Block::Hover => None,
       };
+      if rule.block == Block::Set {
+         rule.props.iter().for_each(|prop| own.take(prop));
+         current = color(&rule.props).or(current);
+      }
       if let Some(boxed) = boxed {
-         write(&boxed.style, boxed.under, rule.props.iter());
+         write(&boxed.style, boxed.under, color(&rule.props).or(current), rule.props.iter());
       }
    });
-   let Some((sheet, since)) = styled else {
-      return;
-   };
-   let [before, after] =
-      [Target::Before, Target::After].map(|ending| added(&sheet, stack, since, ending));
+   let [mut before, mut after] = [Target::Before, Target::After].map(|ending| {
+      let (sheet, since) = styled.as_ref()?;
+      added(sheet, stack, depth, *since, ending, current)
+   });
+   let beside = [&mut before, &mut after]
+      .map(|added| Some(added.take_if(|(_, join)| *join == Some(Join::Text))?.0));
+   // SAFETY: the caller's `Div`, whose children are not read yet.
+   unsafe { letters::inherit(depth, interactivity.addr(), own, beside, div) };
+   if let Some((before, _)) = &mut before
+      && let Some((joined, _)) = after.take_if(|(_, join)| join.is_some())
+      && let Some(mut joined) = gpui::div_any(joined)
+   {
+      gpui::push_any(before, &mut joined);
+   }
+   let [before, after] = [before, after].map(|added| added.and_then(|(div, _)| gpui::div_any(div)));
    let added = [before.is_some(), after.is_some()];
    if added == [false; 2] {
       return;
@@ -623,9 +666,11 @@ fn container(
    stack: Stack<'_>,
    depth: usize,
    has_id: bool,
+   tall: impl FnOnce() -> Option<u32>,
    apply: impl FnMut(&Rule),
 ) -> Option<(Rc<InEffect>, usize)> {
    let sheet = sheet(lays_out)?;
+   let height = sheet.index.heights.then(tall).flatten();
    let len = stack.len();
    let own = has_id.then(|| len.checked_sub(1).and_then(|last| stack.name(last))).flatten();
    let (names, since) = FRAMES
@@ -644,6 +689,7 @@ fn container(
          frame.id_len = len;
          frame.named = own.is_some();
          frame.names = names;
+         frame.height = height;
          Some((names, since))
       })
       .ok()
@@ -684,16 +730,27 @@ fn apply_matching(
 /// The `::before` or `::after` (`ending`) of the `Div` laid out first under
 /// the names pushed since the `since` of its parent, the last of them its
 /// own, if a rule that sets `content` matches it: a `Div` styled by each rule
-/// that does, holding the last content. Painted things are found by names
-/// alone, and so is this.
-fn added(sheet: &Sheet, stack: Stack<'_>, since: usize, ending: Target) -> Option<RawAnyElement> {
-   let len = stack.len();
-   if len <= since || stack.name(len - 1).is_none() || !sheet.index.any_ending_in(ending) {
+/// that does, holding the last content, and what it joins. It is
+/// found by names alone, as painted things are, or by the whole path.
+/// `current` is the color rules give the `Div`'s own text.
+fn added(
+   sheet: &Sheet,
+   stack: Stack<'_>,
+   depth: usize,
+   since: usize,
+   ending: Target,
+   current: Option<[f32; 4]>,
+) -> Option<(gpui::RawDiv, Option<Join>)> {
+   if !sheet.index.any_ending_in(ending) {
       return None;
    }
+   let len = stack.len();
+   let has_name = len > since && stack.name(len - 1).is_some();
    let names = || stack.names(0).take(DEEPEST - 1);
    let mut present = NameSet::default();
-   names().for_each(|name| present.insert_name(name));
+   for name in names() {
+      present.insert_name(name);
+   }
    let mut rules = sheet
       .index
       .ending_in(ending)
@@ -709,12 +766,20 @@ fn added(sheet: &Sheet, stack: Stack<'_>, since: usize, ending: Target) -> Optio
          ..Level::EMPTY
       }
    };
+   let ending = level(&[][..], Target::Box);
    let path = names()
       .map(|name| level(name, Target::Div))
-      .chain([level(&[][..], Target::Box)])
+      .chain([ending])
       .collect::<Vec<_>>();
+   let mut levels = [Level::EMPTY; DEEPEST];
+   let read = FRAMES
+      .try_with(|frames| path::read(&frames.try_borrow().ok()?[..=depth], stack, &mut levels));
+   let whole = match read {
+      Ok(Some(count)) => [&levels[..count], &[ending]].concat(),
+      _ => Vec::new(),
+   };
    let props = rules
-      .filter(|rule| rule.selector.matches(&path))
+      .filter(|rule| has_name && rule.selector.matches(&path) || rule.selector.matches(&whole))
       .flat_map(|rule| rule.props.iter())
       .collect::<Vec<_>>();
    let content = props.iter().rev().find_map(|prop| {
@@ -724,12 +789,59 @@ fn added(sheet: &Sheet, stack: Stack<'_>, since: usize, ending: Target) -> Optio
       }
    })?;
    let mut div = gpui::raw_div()?;
-   gpui::style_div(&mut div, |style| write(style, None, props.iter().copied()));
+   let current = props
+      .iter()
+      .rev()
+      .find_map(|prop| text_color(prop))
+      .or(current);
+   gpui::style_div(&mut div, |style| {
+      write(style, None, current, props.iter().copied());
+   });
+   if let Some(mut image) = super::picture::covering(&props) {
+      gpui::push_any(&mut div, &mut image);
+   }
    if !content.is_empty() {
-      let mut text = gpui::str_to_any(content)?;
+      let mut lettering = Lettering::default();
+      for prop in &props {
+         lettering.take(prop);
+      }
+      let mut text = lettering.set(content)?;
       gpui::push_any(&mut div, &mut text);
    }
-   gpui::div_any(div)
+   let join = props.iter().rev().find_map(|prop| {
+      match prop {
+         Prop::Join(join) => Some(*join),
+         _ => None,
+      }
+   });
+   Some((div, join))
+}
+
+/// The color `prop` gives text.
+fn text_color(prop: &Prop) -> Option<[f32; 4]> {
+   match prop {
+      Prop::TextColor(color) => Some(color_to_hsla(*color, None)),
+      _ => None,
+   }
+}
+
+/// The color `props` give text in the end.
+fn color(props: &[Prop]) -> Option<[f32; 4]> {
+   props.iter().rev().find_map(text_color)
+}
+
+/// The colors and shares of a gradient's stops, `current` for `currentcolor`.
+pub fn stops(gradient: &Gradient, current: Option<[f32; 4]>) -> Option<Vec<([f32; 4], f32)>> {
+   gradient
+      .stops
+      .iter()
+      .map(|&(color, share)| {
+         Some((
+            color.map(|color| color_to_hsla(color, None)).or(current)?,
+            share,
+         ))
+      })
+      .collect()
 }
 
 /// A boxed `StyleRefinement`, and the solid color a tint takes, from before
@@ -879,13 +991,20 @@ fn write_box(
       },
       Prop::Position(placement) => byte(at.position, u8::from(*placement == Placement::Absolute)),
       Prop::Hidden => byte(at.display, gpui::DISPLAY_NONE),
+      Prop::FlexBox => byte(at.display, gpui::DISPLAY_FLEX),
       _ => return false,
    }
    true
 }
 
-/// Writes `props` into a `StyleRefinement`, a tint over `under`.
-fn write<'a>(style: &Style, under: Option<[f32; 4]>, props: impl IntoIterator<Item = &'a Prop>) {
+/// Writes `props` into a `StyleRefinement`, a tint over `under`, `current` for
+/// `currentcolor`.
+pub fn write<'a>(
+   style: &Style,
+   under: Option<[f32; 4]>,
+   current: Option<[f32; 4]>,
+   props: impl IntoIterator<Item = &'a Prop>,
+) {
    let at = style.at;
    let boxes = Boxes::from(at);
    for prop in props {
@@ -901,6 +1020,11 @@ fn write<'a>(style: &Style, under: Option<[f32; 4]>, props: impl IntoIterator<It
       }
       match prop {
          Prop::Background(color) => style.solid_background(color_to_hsla(*color, None)),
+         Prop::Gradient(gradient) => {
+            if let Some(&[first, last]) = stops(gradient, current).as_deref() {
+               style.gradient_background(gradient.angle, [first, last]);
+            }
+         },
          Prop::BackgroundTint(color) => {
             if let Some(under) = under {
                style.solid_background(tint(under, *color));
@@ -992,7 +1116,7 @@ unsafe fn write_node(style: *mut u8, at: &NodeStyle, props: &[Prop]) {
 
 /// A length as GPUI's styles encode it: `px` in rems, which follow
 /// Discord's zoom, and `dpx` in pixels, which do not.
-fn length_word(len: Len) -> u64 {
+pub fn length_word(len: Len) -> u64 {
    match len {
       Len::Px(px) => gpui::zoomed(px),
       Len::Dpx(px) => gpui::gpui_px(px),
@@ -1253,7 +1377,7 @@ mod tests {
          props.push(Prop::Edge(Edges::Radius, side, Len::Dpx(6.0)));
       }
       props.push(Prop::Edge(Edges::Margin, 0, Len::Px(2.0)));
-      write(&style, None, &props);
+      write(&style, None, None, &props);
       let look = look::read(&style);
       let look = look.iter().map(|(&name, value)| (name, value.as_str())).collect::<Vec<_>>();
       assert_eq!(look, [
@@ -1282,15 +1406,17 @@ mod tests {
       let style = unsafe { Style::at(bytes.as_mut_ptr(), at) };
       let red = Prop::BackgroundTint(Color::rgba(255, 0, 0, 128));
       let boxed = Boxed::new(style);
-      write(&boxed.style, boxed.under, [&red]);
+      write(&boxed.style, boxed.under, None, [&red]);
       let style = boxed.style;
       assert_eq!(style.solid(), None, "unset stays unset");
       style.solid_background([0.5, 0.5, 0.5, 0.5]);
       let boxed = Boxed::new(style);
       let center = Prop::Flex(Flex::AlignItems, 4);
-      write(&boxed.style, boxed.under, &[red, center]);
+      write(&boxed.style, boxed.under, None, &[red, center]);
       let blue = Color::rgba(0, 0, 255, 64);
-      write(&boxed.style, boxed.under, &[Prop::BackgroundTint(blue)]);
+      write(&boxed.style, boxed.under, None, &[Prop::BackgroundTint(
+         blue,
+      )]);
       let [hue, saturation, lightness, alpha] = color_to_hsla(blue, None);
       assert_eq!(boxed.style.solid(), Some([hue, saturation, lightness, 0.5 * alpha]));
       assert_eq!(bytes[0x78], 4);
@@ -1346,8 +1472,8 @@ mod tests {
       let stack = Stack::new(&bytes);
       let frame = Frame::default();
       FRAMES.set(vec![frame; 2]);
-      container(stack, 0, true, |_| {});
-      container(stack, 1, false, |_| {});
+      container(stack, 0, true, || None, |_| {});
+      container(stack, 1, false, || None, |_| {});
       let sheet = IN_EFFECT.take().expect("sheet");
       let mut applied = Vec::new();
       leaf(&sheet, stack, Target::Node, None, |rule| applied.extend(rule.props.iter().cloned()));

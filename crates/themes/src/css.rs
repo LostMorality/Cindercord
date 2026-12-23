@@ -13,12 +13,14 @@ use crate::{
    params::{
       self,
       Param,
+      ParamKind,
    },
    read::{
       Statement,
       bare,
       comments,
       declarations,
+      list,
       split_once,
       statements,
    },
@@ -66,6 +68,11 @@ pub struct ParsedCss {
    pub meta:       ThemeMeta,
    pub root:       BTreeMap<String, String>,
    pub dark:       BTreeMap<String, String>,
+   /// Dark mode as Discord's own Dark (`.theme-darker`) and Onyx
+   /// (`.theme-midnight`) look it up: plain dark's blocks with that look's,
+   /// in the order they are written.
+   pub darker:     BTreeMap<String, String>,
+   pub midnight:   BTreeMap<String, String>,
    pub light:      BTreeMap<String, String>,
    /// Its `@font-face` rules, nested ones and imported sheets' included.
    pub font_faces: Vec<FontFace>,
@@ -88,6 +95,43 @@ pub struct FontFace {
 /// The most `@font-face` rules kept from one sheet; Google Fonts emits one
 /// per weight, style and script subset.
 const MAX_FONT_FACES: usize = 256;
+
+const DARKER: &str = ".theme-darker";
+const MIDNIGHT: &str = ".theme-midnight";
+
+/// The setting [`look_param`] gives a theme.
+pub(crate) const LOOK_PARAM: &str = "dark_look";
+
+/// Which of Discord's dark looks a theme's dark mode shows, by the names
+/// Discord's settings give them. The native client has the one dark mode, so
+/// it is a setting of the theme here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DarkLook {
+   /// Plain `.theme-dark`, with what only a darker look sets filled in.
+   #[default]
+   Ash,
+   /// `.theme-darker`.
+   Dark,
+   /// `.theme-midnight`.
+   Onyx,
+}
+
+impl DarkLook {
+   const fn name(self) -> &'static str {
+      match self {
+         Self::Ash => "Ash",
+         Self::Dark => "Dark",
+         Self::Onyx => "Onyx",
+      }
+   }
+
+   pub(crate) fn of(name: &str) -> Self {
+      [Self::Dark, Self::Onyx]
+         .into_iter()
+         .find(|look| look.name() == name)
+         .unwrap_or_default()
+   }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
@@ -385,7 +429,39 @@ fn strip_comments_and_meta(css: &str) -> (String, ThemeMeta) {
       }
    }
    clean.push_str(&css[kept..]);
+   if let Some(param) = look_param(&clean) {
+      params::push(&mut meta.params, param);
+   }
    (clean, meta)
+}
+
+/// The setting for which of Discord's dark looks a theme shows, for one that
+/// has a block of variables for more than plain dark.
+fn look_param(clean: &str) -> Option<Param> {
+   let own = |class: &str| {
+      clean.match_indices(class).any(|(at, _)| {
+         let start = clean[..at].rfind(['{', '}', ';']).map_or(0, |at| at + 1);
+         let end = clean[at..].find('{').map_or(clean.len(), |end| at + end);
+         classify_selector(clean[start..end].trim()) == Some(Scope::DarkVariant)
+      })
+   };
+   let looks = [
+      Some(DarkLook::Ash),
+      own(DARKER).then_some(DarkLook::Dark),
+      own(MIDNIGHT).then_some(DarkLook::Onyx),
+   ];
+   let options = looks
+      .into_iter()
+      .flatten()
+      .map(|look| look.name().to_owned())
+      .collect::<Vec<_>>();
+   (options.len() > 1).then(|| {
+      Param {
+         name:  LOOK_PARAM.to_owned(),
+         label: "Dark look".to_owned(),
+         kind:  ParamKind::Select { options },
+      }
+   })
 }
 
 /// Extracts `--name: value` declarations from a single declaration block body.
@@ -621,6 +697,9 @@ fn parse_blocks(
       }
 
       let Some(sel_scope) = classify_selector(selector) else {
+         if list(selector).any(names_links) {
+            read_link_color(body, parsed);
+         }
          continue;
       };
       let effective = match (forced_scope, sel_scope) {
@@ -633,14 +712,64 @@ fn parse_blocks(
       let Some(scope) = effective else {
          continue;
       };
-      read_scoped(body, scope, parsed);
+      read_scoped(selector, body, scope, parsed);
    }
    found_block
 }
 
+/// The variable that stands for the color a theme's own rule gives the links
+/// in messages.
+pub(crate) const LINKS: &str = "--sunbird-message-links";
+
+/// Whether `selector` names the links in messages, in every mode and state:
+/// `[class*="markup_"] a[class*="anchor_"]`.
+fn names_links(selector: &str) -> bool {
+   let mut parts = selector.split_ascii_whitespace();
+   let (Some(front), Some(link), None) = (parts.next(), parts.next(), parts.next()) else {
+      return false;
+   };
+   let holds = |part: &str, word| {
+      let part = part.strip_prefix('a').unwrap_or(part);
+      let name = part.strip_prefix('.').or_else(|| {
+         let name = part
+            .strip_prefix("[class*=")
+            .or_else(|| part.strip_prefix("[class^="))?;
+         Some(name.strip_suffix(']')?.trim_matches(['"', '\'']))
+      });
+      name
+         .and_then(|name| name.strip_prefix(word))
+         .is_some_and(|hash| {
+            hash
+               .bytes()
+               .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+         })
+   };
+   holds(front, "markup_") && holds(link, "anchor_")
+}
+
+fn read_link_color(body: &str, parsed: &mut ParsedCss) {
+   for (name, value) in declarations(body, 0).filter_map(|declaration| declaration.said.ok()) {
+      if name.eq_ignore_ascii_case("color") {
+         parsed
+            .root
+            .insert(LINKS.to_owned(), strip_important(value).to_owned());
+      }
+   }
+}
+
 /// Reads a rule's declarations into the map for `scope`. A darker or
-/// midnight variant only fills what plain `.theme-dark` left unset.
-fn read_scoped(body: &str, scope: Scope, parsed: &mut ParsedCss) {
+/// midnight variant only fills what plain `.theme-dark` left unset, and takes
+/// its place in its own look.
+fn read_scoped(selector: &str, body: &str, scope: Scope, parsed: &mut ParsedCss) {
+   let variant = scope == Scope::DarkVariant;
+   if variant || scope == Scope::Dark {
+      if !variant || selector.contains(DARKER) {
+         parse_declarations(body, &mut parsed.darker);
+      }
+      if !variant || selector.contains(MIDNIGHT) {
+         parse_declarations(body, &mut parsed.midnight);
+      }
+   }
    let target = match scope {
       Scope::Both => &mut parsed.root,
       Scope::Dark => &mut parsed.dark,
@@ -692,6 +821,7 @@ impl Unread {
 pub(crate) struct Vars<'a> {
    raw:  &'a BTreeMap<String, String>,
    mode: ThemeMode,
+   look: DarkLook,
    read: BTreeMap<String, Result<String, String>>,
    /// The least number of variables above it each was too deep under.
    deep: BTreeMap<String, usize>,
@@ -704,10 +834,17 @@ impl<'a> Vars<'a> {
       Self {
          raw,
          mode,
+         look: DarkLook::Ash,
          read: BTreeMap::new(),
          deep: BTreeMap::new(),
          open: Vec::new(),
       }
+   }
+
+   /// These with what Discord itself sets in `look`.
+   pub(crate) const fn in_look(mut self, look: DarkLook) -> Self {
+      self.look = look;
+      self
    }
 
    /// `text` with each `var(--name, fallback)` put in.
@@ -732,7 +869,7 @@ impl<'a> Vars<'a> {
          .raw
          .get(name)
          .cloned()
-         .or_else(|| discord_var(name, self.mode))
+         .or_else(|| discord_var(name, self.mode, self.look))
          .ok_or_else(|| Unread::Why(format!("no :root defines {name}")))?;
       let above = self.open.len();
       if above >= self.deep.get(name).copied().unwrap_or(MAX_VAR_DEPTH) {
@@ -784,8 +921,20 @@ impl<'a> Vars<'a> {
 /// Resolves every custom property in `vars` for `mode`, one without a value as
 /// empty.
 #[must_use]
-pub fn resolve_all_vars(vars: &BTreeMap<String, String>, mode: ThemeMode) -> BTreeMap<String, String> {
-   let mut resolver = Vars::new(vars, mode);
+pub fn resolve_all_vars(
+   vars: &BTreeMap<String, String>,
+   mode: ThemeMode,
+) -> BTreeMap<String, String> {
+   resolve_in_look(vars, mode, DarkLook::Ash)
+}
+
+/// [`resolve_all_vars`], with what Discord itself sets in `look`.
+pub(crate) fn resolve_in_look(
+   vars: &BTreeMap<String, String>,
+   mode: ThemeMode,
+   look: DarkLook,
+) -> BTreeMap<String, String> {
+   let mut resolver = Vars::new(vars, mode).in_look(look);
    vars.keys().map(|key| (key.clone(), resolver.get(key).unwrap_or_default())).collect()
 }
 
@@ -830,6 +979,34 @@ mod tests {
       assert_eq!(first.dark.get("--shade").map(String::as_str), Some("#111"));
       let alone = parse_css(".theme-darker { --shade: #222; }");
       assert_eq!(alone.dark.get("--shade").map(String::as_str), Some("#222"));
+   }
+
+   #[test]
+   fn a_dark_look_is_a_setting_that_reads_its_own_blocks_in_order() {
+      let css = ".theme-midnight { --a: early; } .theme-dark { --a: ash; --b: ash; } \
+                 :is(.theme-darker, .theme-light .theme-darker) { --a: dark; } .theme-midnight { \
+                 --b: onyx; }";
+      let parsed = parse_css(css);
+      let options = |css: &str| {
+         parse_meta(css).params.into_iter().find_map(|param| {
+            match param.kind {
+               ParamKind::Select { options } if param.name == LOOK_PARAM => Some(options),
+               _ => None,
+            }
+         })
+      };
+      assert_eq!(options(css).unwrap(), ["Ash", "Dark", "Onyx"]);
+      assert_eq!(options(".theme-midnight { --a: #fff; }").unwrap(), [
+         "Ash", "Onyx"
+      ]);
+      assert_eq!(
+         options(":is(.theme-dark, .theme-midnight) { --a: #fff; }"),
+         None
+      );
+      let read = |map: &BTreeMap<String, String>| [map["--a"].clone(), map["--b"].clone()];
+      assert_eq!(read(&parsed.dark), ["ash", "ash"]);
+      assert_eq!(read(&parsed.darker), ["dark", "ash"]);
+      assert_eq!(read(&parsed.midnight), ["ash", "onyx"]);
    }
 
    #[test]

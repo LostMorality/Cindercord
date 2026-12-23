@@ -84,6 +84,12 @@ pub fn register(svg: &str) -> Option<&'static str> {
    Some(path)
 }
 
+/// Whether `path` of [`show_picture`] is still kept.
+pub fn shows_picture(path: &str) -> bool {
+   let held = HELD.read().unwrap_or_else(PoisonError::into_inner);
+   held.iter().any(|(known, _)| known == path)
+}
+
 /// Keeps `bytes`, an encoded picture, and returns the path GPUI's `img()`
 /// draws it from, or nothing when Discord's loader is not hooked.
 pub fn show_picture(bytes: Vec<u8>) -> Option<String> {
@@ -136,6 +142,50 @@ pub fn layers(svg: &str) -> Option<[(IconSpec, u32); 2]> {
       (without("fill", fill.0), stroke.1),
       (without("stroke", stroke.0), fill.1),
    ])
+}
+
+/// The shape of an icon that names one of Discord's colors in its `class`,
+/// like `status-danger`, apart from the rest of it, with that color. GPUI
+/// draws an SVG in one color, so a red slash takes a second drawing.
+pub fn marked(icon: &IconSpec) -> Option<(IconSpec, IconSpec, u32)> {
+   let IconSpec::Svg(svg) = icon else {
+      return None;
+   };
+   let (rest, mark, token) = split_mark(svg)?;
+   let color = crate::mana_theme::read_token(token)
+      .map(crate::mana_theme::color_to_argb)
+      .or_else(|| first_color(&mark, "fill").map(|(_, color)| color))?;
+   Some((IconSpec::Svg(rest), IconSpec::Svg(mark), color))
+}
+
+/// `svg` without its first element of a `class`, that element in an SVG of its
+/// own, and the class.
+fn split_mark(svg: &str) -> Option<(String, String, &str)> {
+   let at = svg.find(" class=\"")?;
+   let start = svg[..at].rfind('<')?;
+   let end = at + svg[at..].find("/>")? + 2;
+   let element = &svg[start..end];
+   let token = svg[at + 8..].split_once('"')?.0;
+   let open = &svg[..=svg.find('>')?];
+   (start >= open.len()).then(|| {
+      (
+         format!("{}{}", &svg[..start], &svg[end..]),
+         format!("{open}{element}</svg>"),
+         token,
+      )
+   })
+}
+
+/// The width an icon's `<svg>` asks for, in pixels, when it isn't the size of
+/// Discord's own.
+pub fn width(icon: &IconSpec) -> Option<f32> {
+   let IconSpec::Svg(svg) = icon else {
+      return None;
+   };
+   let open = &svg[..svg.find('>')?];
+   let (_, width) = open.split_once(" width=\"")?;
+   let width = width.split_once('"')?.0.parse::<f32>().ok()?;
+   (8.0..=32.0).contains(&width).then_some(width)
 }
 
 /// The opening tag of the element `svg`'s first `name="#"` is in.
@@ -351,6 +401,33 @@ fn to_host(bytes: &[u8]) -> Option<Loaded> {
 
 #[cfg(test)]
 mod tests {
+   #[test]
+   fn a_shape_with_a_class_is_drawn_apart() {
+      let svg = concat!(
+         r#"<svg width="24" viewBox="0 0 24 24"><path fill="currentColor" d="M1"/>"#,
+         r##"<path class="status-danger" fill="#f23f43" d="M2"/></svg>"##,
+      );
+      assert_eq!(
+         super::split_mark(svg),
+         Some((
+            r#"<svg width="24" viewBox="0 0 24 24"><path fill="currentColor" d="M1"/></svg>"#
+               .to_owned(),
+            concat!(
+               r#"<svg width="24" viewBox="0 0 24 24">"#,
+               r##"<path class="status-danger" fill="#f23f43" d="M2"/></svg>"##,
+            )
+            .to_owned(),
+            "status-danger",
+         ))
+      );
+      assert_eq!(
+         super::split_mark(r#"<svg class="a"><path d="M1"/></svg>"#),
+         None
+      );
+      let icon = phoenix_runtime::IconSpec::Svg(svg.to_owned());
+      assert_eq!(super::width(&icon), Some(24.0));
+   }
+
    #[test]
    fn fill_reads_the_first_hex_fill() {
       assert_eq!(

@@ -1,5 +1,9 @@
-//! Plugin buttons in the channel header toolbar, for
+//! Plugin buttons in the title bar and in the channel header toolbar, for
 //! `phoenix.ui.addHeaderButton`.
+//!
+//! In the title bar, [`title_detour`] pushes them after Discord's Inbox and
+//! Help. A build whose title bar isn't found has all of them in the channel
+//! header.
 //!
 //! The toolbar's member list button is built by Discord's own icon button
 //! builder and added with `append`. Building the member list button hands
@@ -69,25 +73,87 @@ type MembersFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut c_void) -> *mut u8;
 const BOX_PX: f32 = 32.0;
 const ICON_PX: f32 = 20.0;
 
+/// The title bar's, which don't grow with the zoom.
+const TITLE_BOX_PX: f32 = 24.0;
+const TITLE_ICON_PX: f32 = 18.0;
+
+/// Where a header button goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+   TitleBar,
+   Channel,
+}
+
+/// The plugins whose buttons Equicord keeps in the channel's own toolbar are
+/// the ones that say so; these are the ones it puts in the title bar.
+const TITLE_BAR: [(&str, i32); 3] = [
+   ("equicord-toolbox", 1337),
+   ("message-logger", 0),
+   ("muffinshelf", 0),
+];
+
+/// Where the plugin named `plugin` has its header button, and its priority.
+pub fn place_of(plugin: &str) -> (Place, i32) {
+   TITLE_BAR
+      .iter()
+      .find(|(name, _)| *name == plugin)
+      .map_or((Place::Channel, 0), |(_, priority)| {
+         (Place::TitleBar, *priority)
+      })
+}
+
+/// Notes that the button `id` is the plugin named `plugin`'s.
+pub fn belongs(id: u64, plugin: &str) {
+   let (place, priority) = place_of(plugin);
+   let mut places = PLACES.write().unwrap_or_else(PoisonError::into_inner);
+   places.retain(|(held, ..)| *held != id);
+   places.push((id, place, priority));
+}
+
+/// Where the button `id` goes, and its priority there.
+pub fn place(id: u64) -> (Place, i32) {
+   PLACES
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .find(|(held, ..)| *held == id)
+      .map_or((Place::Channel, 0), |&(_, place, priority)| {
+         (place, priority)
+      })
+}
+
 /// A plugin's header button, as drawn.
 #[derive(Clone)]
 pub struct HeaderButton {
    pub id:       u64,
+   pub place:    Place,
+   /// The Mana icon drawn where the button has no `art`, or can't show it.
    pub icon:     u16,
+   /// An SVG path of the button's own.
+   pub art:      Option<&'static str>,
    pub label:    String,
+   /// Higher ones are further right.
    pub priority: i32,
-   /// Element id, `sunbird-header-{id}`.
-   element:      &'static str,
+}
+
+impl HeaderButton {
+   fn element(&self) -> &'static str {
+      gpui::intern_str(&format!("sunbird-header-{}", self.id))
+   }
 }
 
 static BUTTON: OnceLock<ButtonFn> = OnceLock::new();
 static APPEND: OnceLock<AppendFn> = OnceLock::new();
 static MEMBERS: OnceLock<MembersFn> = OnceLock::new();
+static TITLE: OnceLock<MembersFn> = OnceLock::new();
 static MEMBERS_ID: AtomicUsize = AtomicUsize::new(0);
 static ON_CLICK: AtomicUsize = AtomicUsize::new(0);
 static TOOLBAR_SIZE: AtomicUsize = AtomicUsize::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
+static TITLE_READY: AtomicBool = AtomicBool::new(false);
 static BUTTONS: RwLock<Vec<HeaderButton>> = RwLock::new(Vec::new());
+/// Where each plugin's button goes, by its id.
+static PLACES: RwLock<Vec<(u64, Place, i32)>> = RwLock::new(Vec::new());
 static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
 
 thread_local! {
@@ -108,6 +174,13 @@ static CLICK_VTBL: RcFnVtbl = RcFnVtbl {
 /// Hooks the toolbar icon button builder and `append` from
 /// [`crate::prepare`], before Discord's threads run.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   match crate::located::get("channel::title_help", || channel::title_help(ix)) {
+      Ok(help) => {
+         let hooked = hook(image, &TITLE, help, title_detour as *const () as usize);
+         TITLE_READY.store(hooked, Ordering::Release);
+      },
+      Err(err) => log::warn!("header buttons: {err}, all go in the channel header"),
+   }
    let found =
       match crate::located::get("channel::channel_toolbar", || channel::channel_toolbar(ix)) {
          Ok(found) => found,
@@ -171,27 +244,39 @@ fn hook<F: Copy>(image: &Image<'static>, slot: &OnceLock<F>, target: usize, deto
 
 /// Whether header buttons can be drawn on this build.
 pub fn ready() -> bool {
-   READY.load(Ordering::Acquire)
+   READY.load(Ordering::Acquire) || TITLE_READY.load(Ordering::Acquire)
 }
 
-/// Draws `id`'s button with `icon` and `label`, or changes it.
-pub fn set(id: u64, icon: u16, label: String, priority: i32) {
+/// The buttons drawn at `place`, where one that can't be at its own place is
+/// at the other.
+fn drawn_at(place: Place) -> Vec<HeaderButton> {
+   let title = TITLE_READY.load(Ordering::Acquire);
+   let channel = READY.load(Ordering::Acquire);
+   BUTTONS
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .filter(|button| at(button.place, title, channel) == place)
+      .cloned()
+      .collect()
+}
+
+/// Where a button for `place` is drawn, with a title bar or a channel toolbar
+/// or both to draw in.
+const fn at(place: Place, title: bool, channel: bool) -> Place {
+   match place {
+      Place::TitleBar if !title => Place::Channel,
+      Place::Channel if !channel => Place::TitleBar,
+      place => place,
+   }
+}
+
+/// Draws `button`, or changes the one with its id.
+pub fn set(button: HeaderButton) {
    let mut buttons = BUTTONS.write().unwrap_or_else(PoisonError::into_inner);
-   match buttons.iter_mut().find(|button| button.id == id) {
-      Some(button) => {
-         button.icon = icon;
-         button.label = label;
-         button.priority = priority;
-      },
-      None => {
-         buttons.push(HeaderButton {
-            id,
-            icon,
-            label,
-            priority,
-            element: gpui::intern_str(&format!("sunbird-header-{id}")),
-         });
-      },
+   match buttons.iter_mut().find(|held| held.id == button.id) {
+      Some(held) => *held = button,
+      None => buttons.push(button),
    }
    buttons.sort_by_key(|button| button.priority);
    drop(buttons);
@@ -214,6 +299,10 @@ pub fn remove(id: u64) {
       .write()
       .unwrap_or_else(PoisonError::into_inner)
       .retain(|button| button.id != id);
+   PLACES
+      .write()
+      .unwrap_or_else(PoisonError::into_inner)
+      .retain(|(held, ..)| *held != id);
    crate::accessories::invalidate_discord_windows();
 }
 
@@ -240,13 +329,10 @@ unsafe extern "C" fn append_detour(out: *mut u8, toolbar: *mut u8, button: *mut 
    // SAFETY: forwards the append's own arguments.
    let toolbar = unsafe { append(out, toolbar, button) };
    let cx = APP.replace(0);
-   if cx == 0 || toolbar.is_null() || !ready() {
+   if cx == 0 || toolbar.is_null() || !READY.load(Ordering::Acquire) {
       return toolbar;
    }
-   let buttons = BUTTONS
-      .read()
-      .unwrap_or_else(PoisonError::into_inner)
-      .clone();
+   let buttons = drawn_at(Place::Channel);
    if !buttons.is_empty() {
       for button in &buttons {
          let _ = std::panic::catch_unwind(|| add(toolbar, button, cx as *mut c_void));
@@ -264,43 +350,108 @@ unsafe extern "C" fn members_detour(
    let members = *MEMBERS.wait();
    // SAFETY: forwards the builder's own arguments.
    let toolbar = unsafe { members(out, toolbar, captures) };
-   if toolbar.is_null() || !ready() {
-      return toolbar;
-   }
-   let buttons = BUTTONS
-      .read()
-      .unwrap_or_else(PoisonError::into_inner)
-      .clone();
-   if !buttons.is_empty() {
-      for button in &buttons {
-         let _ = std::panic::catch_unwind(|| {
-            if let Some(cell) = drawn(button) {
-               // SAFETY: the builder just returned the toolbar's whole `Div`.
-               unsafe { gpui::push_into(toolbar, cell) };
-            }
-         });
-      }
-      crate::health::slot_drawn(phoenix_runtime::MountSlot::HeaderActions);
+   if !toolbar.is_null() && READY.load(Ordering::Acquire) {
+      // SAFETY: the builder just returned the toolbar's whole `Div`.
+      unsafe { push(toolbar, Place::Channel) };
    }
    toolbar
 }
 
+unsafe extern "C" fn title_detour(out: *mut u8, group: *mut u8, captures: *mut c_void) -> *mut u8 {
+   let help = *TITLE.wait();
+   // SAFETY: forwards the builder's own arguments.
+   let group = unsafe { help(out, group, captures) };
+   if !group.is_null() && TITLE_READY.load(Ordering::Acquire) {
+      // SAFETY: the builder just returned the group's whole `Div`.
+      unsafe { push(group, Place::TitleBar) };
+   }
+   group
+}
+
+/// How far apart the title bar's buttons are.
+const TITLE_STEP_PX: f32 = 36.0;
+
+/// The width of `count` buttons in the title bar.
+fn title_steps(count: usize) -> u64 {
+   gpui::gpui_px(TITLE_STEP_PX * f32::from(u8::try_from(count).unwrap_or(u8::MAX)))
+}
+
+/// Pushes `place`'s buttons into `div`.
+///
+/// # Safety
+///
+/// `div` is a whole `Div` on the thread that draws.
+unsafe fn push(div: *mut u8, place: Place) {
+   let buttons = drawn_at(place);
+   if buttons.is_empty() {
+      return;
+   }
+   if place == Place::TitleBar {
+      // Discord adds its bug report button to the group after this one, and the
+      // web client has plugin buttons after all of Discord's, so they get room
+      // of their own at the group's end.
+      // SAFETY: the caller's.
+      gpui::style_div(unsafe { &mut *div.cast() }, |s| {
+         s.length(s.at.padding[1], title_steps(buttons.len()));
+      });
+   }
+   for (index, button) in buttons.iter().enumerate() {
+      let _ = std::panic::catch_unwind(|| {
+         if let Some(mut cell) = drawn(button, place) {
+            if place == Place::TitleBar {
+               gpui::style_div(&mut cell, |s| {
+                  s.set(s.at.position, gpui::POSITION_ABSOLUTE);
+                  s.length(s.at.inset[1], title_steps(buttons.len() - 1 - index));
+               });
+            }
+            // SAFETY: the caller's.
+            unsafe { gpui::push_into(div, cell) };
+         }
+      });
+   }
+   crate::health::slot_drawn(phoenix_runtime::MountSlot::HeaderActions);
+}
+
 /// `button` as an icon in a box of its own, with its label as the tooltip.
-fn drawn(button: &HeaderButton) -> Option<gpui::RawDiv> {
-   let icon = gpui::intern_str(&format!(
-      "icons/{}.svg",
-      crate::context_menu::icon_name(button.icon)?
-   ));
+fn drawn(button: &HeaderButton, place: Place) -> Option<gpui::RawDiv> {
+   let icon = match button.art {
+      Some(art) => art,
+      None => {
+         gpui::intern_str(&format!(
+            "icons/{}.svg",
+            crate::context_menu::icon_name(button.icon)?
+         ))
+      },
+   };
+   let element = button.element();
+   let (size, icon_size, space, radius) = match place {
+      Place::TitleBar => {
+         (
+            gpui::gpui_px(TITLE_BOX_PX),
+            gpui::gpui_px(TITLE_ICON_PX),
+            gpui::gpui_px((TITLE_BOX_PX - TITLE_ICON_PX) / 2.0),
+            gpui::gpui_px(6.0),
+         )
+      },
+      Place::Channel => {
+         (
+            gpui::zoomed(BOX_PX),
+            gpui::zoomed(ICON_PX),
+            gpui::zoomed((BOX_PX - ICON_PX) / 2.0),
+            gpui::zoomed(8.0),
+         )
+      },
+   };
    let colors = popout::Colors::now();
    let mut cell = gpui::h_row(0.0, false)?;
    gpui::style_div(&mut cell, |s| {
-      s.lengths(&s.at.size, gpui::zoomed(BOX_PX));
-      s.lengths(&s.at.padding, gpui::zoomed((BOX_PX - ICON_PX) / 2.0));
-      s.lengths(&s.at.corner_radii, gpui::zoomed(8.0));
+      s.lengths(&s.at.size, size);
+      s.lengths(&s.at.padding, space);
+      s.lengths(&s.at.corner_radii, radius);
       s.float(s.at.flex_shrink, 0.0);
    });
-   gpui::hover_background(&mut cell, button.element, colors.hover);
-   let mut icon = gpui::svg_any(icon, gpui::zoomed(ICON_PX), colors.icon)?;
+   gpui::hover_background(&mut cell, element, colors.hover);
+   let mut icon = gpui::svg_any(icon, icon_size, colors.icon)?;
    gpui::push_any(&mut cell, &mut icon);
    gpui::pointing(&mut cell);
    // Ids start at 1, so the data pointer is never null.
@@ -309,7 +460,7 @@ fn drawn(button: &HeaderButton) -> Option<gpui::RawDiv> {
       ptr::without_provenance_mut(usize::try_from(button.id).ok()?),
       &PRESS_VTBL,
    );
-   let mut tipped = popout::with_tip(cell, button.element, Some(&button.label))?;
+   let mut tipped = popout::with_tip(cell, element, Some(&button.label))?;
    let mut holder = gpui::raw_div()?;
    gpui::style_div(&mut holder, |s| s.float(s.at.flex_shrink, 0.0));
    gpui::push_any(&mut holder, &mut tipped);
@@ -350,14 +501,15 @@ fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
    let mut raw = Scratch::<{ layout::SCRATCH_CAP }>::zeroed();
    let mut out = Scratch::<{ layout::SCRATCH_CAP }>::zeroed();
    let mut tooltip = SharedString::from_str(&button.label);
+   let element = button.element();
    // SAFETY: Discord's builder with the member list button's argument
    // shapes; it moves `tooltip` into the button and writes at most the
    // decoded button size, which fits `raw`.
    unsafe {
       build(
          raw.as_mut_ptr(),
-         button.element.as_ptr(),
-         button.element.len(),
+         element.as_ptr(),
+         element.len(),
          u32::from(button.icon),
          &raw mut tooltip,
          0,
@@ -425,4 +577,24 @@ fn worker() -> &'static mpsc::Sender<u64> {
          });
       tx
    })
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn equicords_title_bar_buttons_go_in_the_title_bar() {
+      assert_eq!(place_of("message-logger"), (Place::TitleBar, 0));
+      assert_eq!(place_of("equicord-toolbox").0, Place::TitleBar);
+      assert_eq!(place_of("collapse-channels"), (Place::Channel, 0));
+   }
+
+   #[test]
+   fn a_button_whose_place_is_missing_goes_to_the_other() {
+      assert_eq!(at(Place::TitleBar, true, true), Place::TitleBar);
+      assert_eq!(at(Place::TitleBar, false, true), Place::Channel);
+      assert_eq!(at(Place::Channel, true, true), Place::Channel);
+      assert_eq!(at(Place::Channel, true, false), Place::TitleBar);
+   }
 }

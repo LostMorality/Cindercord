@@ -458,7 +458,12 @@ fn kind(data: &NodeData, component: &ui::Component) -> PageKind {
             height: image.height,
          }
       },
-      ui::Component::Icon(icon) => PageKind::Icon(icon.clone().into()),
+      ui::Component::Icon(icon) => {
+         PageKind::Icon {
+            icon:  icon.clone().into(),
+            color: data.color,
+         }
+      },
       ui::Component::Toggle(toggle) => {
          PageKind::Toggle {
             label: toggle.label.clone(),

@@ -29,6 +29,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [call-timer](../plugins/call-timer) | Shows how long you have been in a voice call (Desktop, after a restart) |
 | [cancel-friend-request](../plugins/cancel-friend-request) | Adds a way to cancel outgoing friend requests from profiles |
 | [character-counter](../plugins/character-counter) | Shows how many characters the message box holds against the limit |
+| [channel-tabs](../plugins/channel-tabs) | Puts channels in tabs above the chat, as in a browser, with a bookmark bar under them |
 | [clean-channel-name](../plugins/clean-channel-name) | Removes emoji and decoration from channel names |
 | [clear-urls](../plugins/clear-urls) | Removes tracking parameters from links you send and receive |
 | [clickable-roles](../plugins/clickable-roles) | Click on roles in user profiles and the member list to see which members have them |

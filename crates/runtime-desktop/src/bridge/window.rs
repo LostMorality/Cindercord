@@ -87,12 +87,20 @@ fn discord() -> Hwnd {
       .cast_signed()
 }
 
+/// The main window's title, which names the page that is open.
+pub fn title() -> String {
+   let mut text = [0u16; 256];
+   // SAFETY: writes only into the buffer given with its size. A null window
+   // answers zero.
+   let length = unsafe { GetWindowTextW(discord(), text.as_mut_ptr(), 256) };
+   String::from_utf16_lossy(&text[..usize::try_from(length).unwrap_or(0).min(text.len())])
+}
+
 /// `GET /ui/state`.
 pub fn state() -> Reply {
    let hwnd = discord();
    let here =
       phoenix_runtime::platform().map_or_else(Default::default, phoenix_runtime::Platform::here);
-   let mut title = [0u16; 256];
    let mut rect = Rect::default();
    let size = u32::try_from(size_of::<Memory>()).unwrap_or(0);
    let mut memory = Memory {
@@ -104,7 +112,6 @@ pub fn state() -> Reply {
    // SAFETY: queries on this process and its window, each writing only into
    // the buffer given with its size. A null window answers zeroes.
    let state = unsafe {
-      let length = usize::try_from(GetWindowTextW(hwnd, title.as_mut_ptr(), 256)).unwrap_or(0);
       GetClientRect(hwnd, &raw mut rect);
       let process = GetCurrentProcess();
       K32GetProcessMemoryInfo(process, &raw mut memory, size);
@@ -117,7 +124,7 @@ pub fn state() -> Reply {
          &raw mut user,
       );
       State {
-         title: String::from_utf16_lossy(&title[..length]),
+         title: title(),
          width: rect.right,
          height: rect.bottom,
          dpi: GetDpiForWindow(hwnd),

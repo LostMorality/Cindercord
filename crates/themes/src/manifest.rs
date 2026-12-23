@@ -86,6 +86,8 @@ impl From<ThemeManifest> for ThemeSpec {
             params:      checked,
          },
          root:         normalize_map(manifest.tokens),
+         darker:       BTreeMap::new(),
+         midnight:     BTreeMap::new(),
          dark:         normalize_map(manifest.dark_tokens),
          light:        normalize_map(manifest.light_tokens),
          radius_scale: manifest.radius_scale.filter(|v| (0.0..=2.5).contains(v)),

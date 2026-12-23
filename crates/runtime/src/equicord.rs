@@ -190,6 +190,15 @@ pub fn table_commit() -> Option<&'static str> {
    COMPAT_TABLE.commit.as_deref()
 }
 
+/// The version and day (like `20261217`) of [`table_commit`].
+#[must_use]
+pub fn table_version() -> Option<(&'static str, &'static str)> {
+   COMPAT_TABLE
+      .version
+      .as_deref()
+      .zip(COMPAT_TABLE.date.as_deref())
+}
+
 /// Joins `raw` with the status table, logging entries dropped for a name
 /// another entry has.
 fn merge(raw: Vec<list::RawPlugin>) -> Vec<Entry> {

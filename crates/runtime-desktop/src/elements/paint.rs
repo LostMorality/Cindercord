@@ -8,10 +8,18 @@
 //! The window's ID stack is as valid while painting as during layout, so a
 //! selector is matched against the names on it.
 
-use std::cell::{
-   Cell,
-   LazyCell,
-   RefCell,
+use std::{
+   cell::{
+      Cell,
+      LazyCell,
+      RefCell,
+   },
+   collections::HashSet,
+   hash::{
+      DefaultHasher,
+      Hash as _,
+      Hasher as _,
+   },
 };
 
 use phoenix_sigs::{
@@ -21,9 +29,13 @@ use phoenix_sigs::{
 use phoenix_themes::elements::{
    Sheet,
    props::{
+      Axis,
       Edges,
+      Gradient,
       Len,
       Prop,
+      Shadow,
+      Sizes,
    },
    selector::{
       Level,
@@ -38,7 +50,10 @@ use crate::{
       FOUND,
       Hook,
       guard,
-      layout::at_zoom,
+      layout::{
+         at_zoom,
+         stops,
+      },
       path::{
          DEEPEST,
          Stack,
@@ -74,15 +89,23 @@ thread_local! {
    /// The glyphs of one run of text come one after another under the same
    /// stack.
    static MEMO: RefCell<[Memo; 4]> = RefCell::new(Default::default());
+   /// Those matched for the last server's picture.
+   static TILE: RefCell<Memo> = RefCell::new(Memo::default());
+   static MESSAGES: RefCell<Messages> = RefCell::new(Messages::default());
+   /// The last row painted in a menu, and its name. What is written in it comes
+   /// after it.
+   static ROW: Cell<Option<(Floats, &'static [u8])>> = const { Cell::new(None) };
 }
 
 #[derive(Default)]
 struct Memo {
    /// The generation of the rules in effect the memo is of.
-   sheet: u64,
+   sheet:  u64,
    /// Copied, since a name the stack held may be gone by the next call.
-   names: Vec<Box<[u8]>>,
-   rules: Vec<u32>,
+   names:  Vec<Box<[u8]>>,
+   /// The height of the box, if a rule asks for one.
+   height: Option<u32>,
+   rules:  Vec<u32>,
 }
 
 /// # Safety
@@ -111,6 +134,11 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
          }
          // SAFETY: as above.
          unsafe { tell_header_icons(&call.x) };
+         // SAFETY: as above.
+         unsafe { record_box(&call.x) };
+      } else {
+         // SAFETY: the paint function `KIND`'s own arguments.
+         unsafe { record_part(KIND, &call) };
       }
       if KIND == GLYPH && let Some(found) = FOUND.get() {
          let slot = found.paints.subject[GLYPH];
@@ -129,7 +157,7 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
          }
       }
       // SAFETY: `Window`'s paint function's own arguments, decoded by `paints`.
-      unsafe { repaint(KIND, &mut call.x) };
+      unsafe { repaint(KIND, &mut call) };
    });
    // SAFETY: the caller's call, its subject at most swapped for a copy.
    let out = unsafe { HOOKS[KIND].pass(&call) };
@@ -141,11 +169,44 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
    out
 }
 
+/// Keeps where an icon is painted, for the message parts told by their icon.
+///
+/// # Safety
+/// `call` is of the hooked `paint_svg`.
+unsafe fn note_icon(call: &Call) {
+   if sheet(|sheet| sheet.index.any_ending_in(ENDINGS[QUAD])).is_some() {
+      // SAFETY: the bounds `paint_svg` reads, four floats.
+      let bounds = unsafe { (call.x[1] as *const Floats).read_unaligned() };
+      if MESSAGES
+         .try_with(|seen| seen.borrow_mut().icon(bounds))
+         .unwrap_or(false)
+      {
+         crate::accessories::invalidate_discord_windows();
+      }
+   }
+}
+
+/// What a box is when the IDs around it don't say it.
+fn box_part(quad: &Quad, stack: Stack<'_>) -> Option<&'static [u8]> {
+   rail_part(quad.get(quad.shape.bounds), stack)
+      .or_else(|| frame_part(quad, stack))
+      .or_else(|| menu_part(quad, stack))
+      .or_else(|| message_part(quad, stack))
+      .or_else(|| cover_part(quad, stack))
+      .or_else(|| matches_part(quad, stack))
+}
+
 /// Points the call's argument at a changed copy when rules match.
 ///
 /// # Safety
-/// `x` are the arguments of the hooked paint function `kind`.
-unsafe fn repaint(kind: usize, x: &mut [usize; super::PLACES]) {
+/// `call` is of the hooked paint function `kind`.
+unsafe fn repaint(kind: usize, call: &mut Call) {
+   if kind == SVG {
+      // SAFETY: the caller's call of `paint_svg`.
+      unsafe { note_icon(call) };
+   }
+   let mut plain = *call;
+   let x = &mut call.x;
    let window = x[0];
    #[cfg(x86_desktop)]
    if kind == IMAGE
@@ -164,11 +225,31 @@ unsafe fn repaint(kind: usize, x: &mut [usize; super::PLACES]) {
    let Some(stack) = (unsafe { found.stack(window) }) else {
       return;
    };
+   if kind == QUAD {
+      // SAFETY: the caller's arguments of `paint_quad`.
+      unsafe { light_tile(&plain, &sheet, sheet.generation, stack) };
+   }
    let subject = found.paints.subject[kind];
    let _ = MEMO.try_with(|memo| {
       let mut memo = memo.borrow_mut();
       let memo = &mut memo[kind];
-      matched(memo, &sheet, sheet.generation, kind, stack);
+      // SAFETY: `paint_quad`'s `&PaintQuad`, of the shape `paints` read.
+      let boxed = (kind == QUAD && x[subject] != 0)
+         .then(|| unsafe { Quad::read(x[subject] as *const u8, &found.paints.shape) });
+      let bounds = boxed.map(|quad| quad.get(quad.shape.bounds));
+      let part = boxed
+         .and_then(|quad| box_part(&quad, stack))
+         .or_else(|| match kind {
+            GLYPH => row_part([plain.float(0, 1), plain.float(1, 1)], stack),
+            SVG => {
+               // SAFETY: the bounds `paint_svg` reads, four floats.
+               let bounds = unsafe { (x[1] as *const Floats).read_unaligned() };
+               row_part(center(bounds), stack)
+            },
+            _ => None,
+         });
+      let height = bounds.filter(|_| sheet.index.heights).and_then(whole);
+      matched(memo, &sheet, sheet.generation, kind, stack, part, height);
       let props = memo.rules.iter().flat_map(|&rule| sheet.rules[rule as usize].props.iter());
       if memo.rules.is_empty() || x[subject] == 0 {
          return;
@@ -177,8 +258,36 @@ unsafe fn repaint(kind: usize, x: &mut [usize; super::PLACES]) {
          // SAFETY: `paint_quad`'s `&PaintQuad`, of the shape `paints` read.
          let host = unsafe { Quad::read(x[subject] as *const u8, &found.paints.shape) };
          let mut quad = host;
+         let mut decor = Decor::default();
+         // Discord gives only your own reactions a border.
+         let borders = part == Some(REACTION) && host.filled() && !host.bordered();
+         if borders {
+            quad.set(host.shape.border_color, [0.0; 4]);
+         }
          for prop in props {
-            restyle(&mut quad, &host, prop);
+            match prop {
+               Prop::BorderColor(_) | Prop::Edge(Edges::BorderWidth, ..) if borders => {
+                  put(&mut quad, prop);
+               },
+               _ => restyle(&mut quad, &host, prop),
+            }
+            decor.take(prop);
+         }
+         let after = if host.filled() { decor.around(&mut quad) } else { [vec![], vec![]] };
+         let mut extra = |quads: &[Quad]| {
+            for quad in quads {
+               plain.x[subject] = quad.bytes.as_ptr() as usize;
+               // SAFETY: the caller's call with a quad of the same shape,
+               // which the function only reads.
+               unsafe { HOOKS[QUAD].pass(&plain) };
+            }
+         };
+         if after.iter().any(|quads| !quads.is_empty()) {
+            extra(&after[0]);
+            extra(&[quad]);
+            extra(&after[1]);
+            quad.bytes = Quad::empty(host.shape).bytes;
+            quad.set(host.shape.bounds, host.get(host.shape.bounds));
          }
          x[subject] = QUAD_COPY.with(|cell| {
             cell.set(quad.bytes);
@@ -191,6 +300,11 @@ unsafe fn repaint(kind: usize, x: &mut [usize; super::PLACES]) {
       for prop in props {
          match prop {
             Prop::TextColor(color) => floats = color_to_hsla(*color, None),
+            Prop::BrandColor(color) if blurple(floats) => {
+               floats = [&color_to_hsla(*color, None)[..3], &floats[3..]].concat().try_into().unwrap_or(floats);
+            },
+            // Its texture is the call's own, so it is painted with no size.
+            Prop::Hidden if kind == IMAGE => x[1] = NOWHERE.as_ptr() as usize,
             Prop::Edge(Edges::Radius, corner, len) => set(&mut floats, *corner, px(*len)),
             _ => {},
          }
@@ -202,30 +316,164 @@ unsafe fn repaint(kind: usize, x: &mut [usize; super::PLACES]) {
    });
 }
 
+/// The side of a server's picture, its corners, and how far it is from the
+/// window's edge.
+const TILE_SIDE: f32 = 40.0;
+const TILE_RADIUS: f32 = 12.0;
+const TILE_LEFT: f32 = 16.0;
+
+/// Where the picture of the server is whose marker has `bounds`, whether that
+/// server is open or under the pointer, and how far the marker has grown.
+fn tile_of([x, y, width, height]: Floats) -> Option<(Floats, &'static [u8], f32)> {
+   // The marker of an unread server, of one under the pointer, and of the open
+   // one. It slides in from beyond the window's edge.
+   const UNREAD: f32 = 8.0;
+   const HOVER: f32 = 20.0;
+   const OPEN: f32 = 40.0;
+   let slid = (-width..=0.0).contains(&x);
+   let sized = (4.0..=TILE_LEFT).contains(&width) && height <= OPEN;
+   if !(slid && sized) {
+      return None;
+   }
+   let grown = ((height - UNREAD) / (HOVER - UNREAD)).clamp(0.0, 1.0);
+   let name: &[u8] = if height > HOVER {
+      b"guild-tile-selected"
+   } else {
+      b"guild-tile-hover"
+   };
+   let top = height.mul_add(0.5, y) - TILE_SIDE / 2.0;
+   (grown > 0.0).then_some(([TILE_LEFT, top, TILE_SIDE, TILE_SIDE], name, grown))
+}
+
+/// Paints the shadows rules give the picture of a server, when the call's quad
+/// is its marker: the picture is no box, and nothing on it tells its state.
+///
+/// # Safety
+/// `call` is of `paint_quad`, in the window `stack` is of.
+unsafe fn light_tile(call: &Call, sheet: &Sheet, generation: u64, stack: Stack<'_>) {
+   let Some(found) = FOUND.get() else {
+      return;
+   };
+   let subject = found.paints.subject[QUAD];
+   if call.x[subject] == 0
+      || crate::rail_row::active()
+      || !stack
+         .names(0)
+         .last()
+         .is_some_and(|name| name.ends_with(b"::NativeHalfPill"))
+      || !stack.names(0).any(|name| name == b"guild")
+   {
+      return;
+   }
+   // SAFETY: `paint_quad`'s `&PaintQuad`, of the shape `paints` read.
+   let mut tile = unsafe { Quad::read(call.x[subject] as *const u8, &found.paints.shape) };
+   let shape = tile.shape;
+   let Some((bounds, name, grown)) = tile_of(tile.get(shape.bounds)) else {
+      return;
+   };
+   let _ = TILE.try_with(|memo| {
+      let mut memo = memo.borrow_mut();
+      matched(&mut memo, sheet, generation, QUAD, stack, Some(name), None);
+      let mut decor = Decor::default();
+      let props = memo
+         .rules
+         .iter()
+         .flat_map(|&rule| sheet.rules[rule as usize].props.iter());
+      props.for_each(|prop| decor.take(prop));
+      if decor.shadows.is_empty() {
+         return;
+      }
+      tile.set(shape.bounds, bounds);
+      tile.set(shape.corner_radii, [TILE_RADIUS; 4]);
+      let [ahead, _] = decor.around(&mut tile);
+      // SAFETY: the window being painted.
+      let clip = unsafe { clip_around(call.x[0], bounds) };
+      let mut call = *call;
+      for mut quad in ahead {
+         let mut color = quad.get(shape.border_color);
+         color[3] *= grown;
+         quad.set(shape.border_color, color);
+         call.x[subject] = quad.bytes.as_ptr() as usize;
+         // SAFETY: the caller's call with a quad of the same shape, which the
+         // function only reads.
+         unsafe { HOOKS[QUAD].pass(&call) };
+      }
+      if let Some((at, clip)) = clip {
+         // SAFETY: the window's own clip, which painting a quad neither moves
+         // nor drops.
+         unsafe { at.write_unaligned(clip) };
+      }
+   });
+}
+
+/// Widens the clip of `window` to the innermost one around it that `bounds`
+/// fits across. What it returns puts the clip back.
+///
+/// # Safety
+/// `window` is the live window being painted.
+unsafe fn clip_around(window: usize, bounds: Floats) -> Option<(*mut Floats, Floats)> {
+   // SAFETY: the caller's.
+   let (clips, len) = unsafe { clips(window) }?;
+   // SAFETY: the stack's entries, of 16 bytes each.
+   let entry = |at: usize| unsafe { clips.add(at).read_unaligned() };
+   let [left, _, across, _] = bounds;
+   let wide = (0..len)
+      .rev()
+      .map(entry)
+      .find(|[x, _, width, _]| *x <= left && x + width >= left + across)?;
+   // SAFETY: as above, its last.
+   let at = unsafe { clips.add(len - 1) };
+   let clip = entry(len - 1);
+   // SAFETY: as above.
+   unsafe { at.write_unaligned(wide) };
+   Some((at, clip))
+}
+
+/// The clips of `window`, each within the one before it, of which the last is
+/// in effect.
+///
+/// # Safety
+/// `window` is null or the live window being painted.
+unsafe fn clips(window: usize) -> Option<(*mut Floats, usize)> {
+   let stack = FOUND.get()?.paints.clips?;
+   if window == 0 {
+      return None;
+   }
+   // SAFETY: the decoded field is the pointer in the live window's clip Vec.
+   let (clips, len) =
+      unsafe { crate::folder_column::vec_of(window as *const u8, isize::try_from(stack).ok()?) }?;
+   (2..=DEEPEST)
+      .contains(&len)
+      .then(|| (clips.cast_mut().cast(), len))
+}
+
+/// The bounds of an image that is not to show.
+static NOWHERE: Floats = [0.0; 4];
+
+/// Whether `color` is what Discord paints a thing in that has no color of its
+/// own, `#5865f2`.
+fn blurple(color: Floats) -> bool {
+   const BLURPLE: [f32; 3] = [0.6526, 0.8556, 0.647];
+   color
+      .iter()
+      .zip(BLURPLE)
+      .all(|(is, blurple)| (is - blurple).abs() < 0.004)
+}
+
 /// Points the call's quad at a turned copy when it is the marker of an entry
 /// in the server row, and lets it out of its box, which clips it. What it
 /// returns puts the clip back.
 ///
 /// # Safety
 /// `x` are the arguments of `paint_quad`.
-#[expect(
-   clippy::cast_ptr_alignment,
-   reason = "vec_of requires eight-byte alignment"
-)]
 unsafe fn turn_marker(x: &mut [usize; super::PLACES]) -> Option<(*mut Floats, Floats)> {
    let found = FOUND.get().filter(|_| crate::rail_row::active())?;
    let subject = found.paints.subject[QUAD];
-   let stack = found.paints.clips?;
-   if x[0] == 0 || x[subject] == 0 {
+   if x[subject] == 0 {
       return None;
    }
-   // SAFETY: the decoded field is the pointer in the live window's clip Vec.
-   let (clips, len) =
-      unsafe { crate::folder_column::vec_of(x[0] as *const u8, isize::try_from(stack).ok()?) }?;
-   if !(2..=DEEPEST).contains(&len) {
-      return None;
-   }
-   let clips = clips.cast_mut().cast::<Floats>();
+   // SAFETY: the window being painted.
+   let (clips, len) = unsafe { clips(x[0]) }?;
    // SAFETY: the last two of the stack's entries, of 16 bytes each.
    let (at, clip, outer) = unsafe {
       let at = clips.add(len - 1);
@@ -290,12 +538,24 @@ unsafe fn square(x: &mut [usize; super::PLACES]) {
 
 /// Brings `memo` up to date with the rules of `sheet`, of `generation`,
 /// ending in hook `kind`'s target that match the names on `stack`.
-fn matched(memo: &mut Memo, sheet: &Sheet, generation: u64, kind: usize, stack: Stack<'_>) {
-   let names = || stack.names(0).take(DEEPEST);
-   if memo.sheet == generation && names().eq(memo.names.iter().map(|name| &**name)) {
+fn matched(
+   memo: &mut Memo,
+   sheet: &Sheet,
+   generation: u64,
+   kind: usize,
+   stack: Stack<'_>,
+   part: Option<&[u8]>,
+   height: Option<u32>,
+) {
+   let names = || stack.names(0).take(DEEPEST).chain(part);
+   if memo.sheet == generation
+      && memo.height == height
+      && names().eq(memo.names.iter().map(|name| &**name))
+   {
       return;
    }
    memo.sheet = generation;
+   memo.height = height;
    memo.names = names().map(Box::from).collect();
    memo.rules.clear();
    let mut present = NameSet::default();
@@ -309,10 +569,12 @@ fn matched(memo: &mut Memo, sheet: &Sheet, generation: u64, kind: usize, stack: 
             ..Level::EMPTY
          }
       };
-      names()
-         .map(|name| level(name, Target::Div))
-         .chain([level(&[], ENDINGS[kind])])
-         .collect::<Vec<_>>()
+      let mut path = names().map(|name| level(name, Target::Div)).collect::<Vec<_>>();
+      if let Some(last) = path.last_mut() {
+         last.height = height;
+      }
+      path.push(level(&[], ENDINGS[kind]));
+      path
    });
    memo
       .rules
@@ -360,6 +622,89 @@ unsafe fn tell_header_icons(x: &[usize; super::PLACES]) {
    crate::double_click::quad_painted(color, bounds);
 }
 
+/// Notes this quad for the debug shell while it records.
+///
+/// # Safety
+/// `x` are the arguments of `paint_quad`.
+unsafe fn record_box(x: &[usize; super::PLACES]) {
+   if !super::RECORDING.load(std::sync::atomic::Ordering::Acquire) {
+      return;
+   }
+   let Some(found) = FOUND.get() else {
+      return;
+   };
+   let at = x[found.paints.subject[QUAD]] as *const u8;
+   if at.is_null() {
+      return;
+   }
+   // SAFETY: `paint_quad`'s `&PaintQuad`, of the shape `paints` read.
+   let quad = unsafe { Quad::read(at, &found.paints.shape) };
+   if !quad.filled() && !quad.bordered() {
+      return;
+   }
+   // SAFETY: `paint_quad`'s own window.
+   let Some(stack) = (unsafe { found.stack(x[0]) }) else {
+      return;
+   };
+   let shape = quad.shape;
+   super::boxed(super::SeenBox {
+      kind:     "box",
+      path:     stack
+         .names(0)
+         .map(|name| String::from_utf8_lossy(name).into_owned())
+         .collect(),
+      bounds:   quad.get(shape.bounds),
+      fill:     quad.get(shape.solid()),
+      gradient: quad.bytes[shape.background..shape.background + 4] != [0; 4],
+      radii:    quad.get(shape.corner_radii),
+      widths:   quad.get(shape.border_widths),
+      border:   quad.get(shape.border_color),
+   });
+}
+
+/// Notes this glyph, image or icon for the debug shell while it records.
+///
+/// # Safety
+/// `call` is of the paint function `kind`, not the quad's.
+unsafe fn record_part(kind: usize, call: &Call) {
+   if !super::RECORDING.load(std::sync::atomic::Ordering::Acquire) {
+      return;
+   }
+   let Some(found) = FOUND.get() else {
+      return;
+   };
+   let subject = call.x[found.paints.subject[kind]] as *const Floats;
+   if subject.is_null() || (kind != GLYPH && call.x[1] == 0) {
+      return;
+   }
+   // SAFETY: `Window`'s paint function's own window.
+   let Some(stack) = (unsafe { found.stack(call.x[0]) }) else {
+      return;
+   };
+   // SAFETY: the color or corners it reads, four floats.
+   let floats = unsafe { subject.read_unaligned() };
+   let bounds = if kind == GLYPH {
+      [call.float(0, 1), call.float(1, 1), 0.0, 0.0]
+   } else {
+      // SAFETY: the bounds an image and an icon are painted in.
+      unsafe { (call.x[1] as *const Floats).read_unaligned() }
+   };
+   let image = kind == IMAGE;
+   super::boxed(super::SeenBox {
+      kind: ["text", "image", "icon"][kind],
+      path: stack
+         .names(0)
+         .map(|name| String::from_utf8_lossy(name).into_owned())
+         .collect(),
+      bounds,
+      fill: if image { [0.0; 4] } else { floats },
+      gradient: false,
+      radii: if image { floats } else { [0.0; 4] },
+      widths: [0.0; 4],
+      border: [0.0; 4],
+   });
+}
+
 /// A copy of a `PaintQuad`, its parts where `shape` has them.
 #[derive(Clone, Copy)]
 struct Quad {
@@ -398,6 +743,20 @@ impl Quad {
       }
    }
 
+   /// Fills it with a gradient at `angle`.
+   fn fade(&mut self, angle: f32, stops: [(Floats, f32); 2]) {
+      let at = self.shape.background;
+      let words = crate::gpui::gradient(angle, stops);
+      for (bytes, word) in self.bytes[at..at + layout::BACKGROUND]
+         .as_chunks_mut::<4>()
+         .0
+         .iter_mut()
+         .zip(words)
+      {
+         bytes.copy_from_slice(&word.to_ne_bytes());
+      }
+   }
+
    fn filled(&self) -> bool {
       let background = self.shape.background;
       self.bytes[background..background + 4] != [0; 4] || self.get(self.shape.solid())[3] > 0.0
@@ -406,6 +765,174 @@ impl Quad {
    fn bordered(&self) -> bool {
       self.get(self.shape.border_widths).iter().any(|&width| width > 0.0)
    }
+}
+
+/// What `::box` rules put on a filled quad beside its own parts.
+#[derive(Default)]
+struct Decor<'a> {
+   gradient: Option<&'a Gradient>,
+   shadows:  &'a [Shadow],
+   current:  Option<Floats>,
+   over:     Option<Floats>,
+}
+
+impl<'a> Decor<'a> {
+   fn take(&mut self, prop: &'a Prop) {
+      match prop {
+         Prop::Gradient(gradient) => self.gradient = Some(gradient),
+         // A color set after a gradient takes its place.
+         Prop::Background(_) => self.gradient = None,
+         Prop::Shadow(shadows) => self.shadows = shadows,
+         Prop::TextColor(color) => self.current = Some(color_to_hsla(*color, None)),
+         Prop::BackgroundOver(color) => self.over = Some(color_to_hsla(*color, None)),
+         _ => {},
+      }
+   }
+
+   /// Gives `quad` its gradient. The quads painted ahead of it, and after.
+   fn around(&self, quad: &mut Quad) -> [Vec<Quad>; 2] {
+      let shape = quad.shape;
+      let mut ahead = Vec::new();
+      let mut after = Vec::new();
+      let bounds = quad.get(shape.bounds);
+      let whole = *quad;
+      let stops = self
+         .gradient
+         .and_then(|gradient| stops(gradient, self.current));
+      if let (Some(gradient), Some(stops)) = (self.gradient, stops) {
+         match stops[..] {
+            [first, last] => quad.fade(gradient.angle, [first, last]),
+            [first, middle, last] => {
+               let mut start = *quad;
+               let radii = quad.get(shape.corner_radii);
+               let [near, far] = split(bounds, gradient.angle, middle.1);
+               for (part, [bounds, corners]) in [(&mut start, near), (&mut *quad, far)] {
+                  part.set(shape.bounds, bounds);
+                  part.set(
+                     shape.corner_radii,
+                     std::array::from_fn(|at| radii[at] * corners[at]),
+                  );
+               }
+               start.fade(gradient.angle, [(first.0, 0.0), (middle.0, 1.0)]);
+               ahead.push(start);
+               quad.fade(gradient.angle, [(middle.0, 0.0), (last.0, 1.0)]);
+            },
+            _ => {},
+         }
+      }
+      // Discord parks some boxes past the window's edge, out of sight.
+      let hidden = bounds[0] + bounds[2] <= 0.0;
+      for shadow in self.shadows.iter().rev().filter(|_| !hidden) {
+         let into = if shadow.inset { &mut after } else { &mut ahead };
+         into.extend(shade(shadow).into_iter().map(|(widths, alpha)| {
+            let mut edge = Quad::empty(shape);
+            edge.bytes = quad.bytes;
+            edge.bytes[shape.background..shape.background + layout::BACKGROUND].fill(0);
+            let mut color = color_to_hsla(shadow.color, None);
+            color[3] = alpha;
+            let widths = if shadow.device {
+               widths
+            } else {
+               widths.map(at_zoom)
+            };
+            edge.set(shape.border_color, color);
+            edge.set(shape.border_widths, widths);
+            edge.set(shape.bounds, bounds);
+            if !shadow.inset {
+               let [top, right, bottom, left] = widths;
+               let [x, y, width, height] = bounds;
+               edge.set(shape.bounds, [
+                  x - left,
+                  y - top,
+                  width + left + right,
+                  height + top + bottom,
+               ]);
+               let wide = widths.into_iter().fold(0.0, f32::max);
+               edge.set(
+                  shape.corner_radii,
+                  edge.get(shape.corner_radii).map(|r| r + wide),
+               );
+            }
+            edge
+         }));
+      }
+      if let Some(color) = self.over {
+         let mut over = whole;
+         over.bytes[shape.background..shape.background + layout::BACKGROUND].fill(0);
+         over.set(shape.solid(), color);
+         over.set(shape.border_widths, [0.0; 4]);
+         after.push(over);
+      }
+      [ahead, after]
+   }
+}
+
+/// The two parts of `bounds` before and after `share` of the way along
+/// `angle`, taken to the nearest side, and which corners each keeps.
+fn split(bounds: Floats, angle: f32, share: f32) -> [[Floats; 2]; 2] {
+   let [x, y, width, height] = bounds;
+   let turned = angle.rem_euclid(360.0);
+   let along = (45.0..135.0).contains(&turned) || (225.0..315.0).contains(&turned);
+   let back = !(45.0..225.0).contains(&turned);
+   let at = if back { 1.0 - share } else { share };
+   let (first, second) = if along {
+      ([[x, y, width * at, height], [1.0, 0.0, 0.0, 1.0]], [
+         [width.mul_add(at, x), y, width * (1.0 - at), height],
+         [0.0, 1.0, 1.0, 0.0],
+      ])
+   } else {
+      ([[x, y, width, height * at], [1.0, 1.0, 0.0, 0.0]], [
+         [x, height.mul_add(at, y), width, height * (1.0 - at)],
+         [0.0, 0.0, 1.0, 1.0],
+      ])
+   };
+   if back {
+      [second, first]
+   } else {
+      [first, second]
+   }
+}
+
+/// The borders that make `shadow`, widest first: how far each reaches from the
+/// box's top, right, bottom and left edge, and its alpha. A shadow lies only
+/// outside its box, or inside it when `inset`, as in CSS.
+fn shade(shadow: &Shadow) -> Vec<(Floats, f32)> {
+   let toward: f32 = if shadow.inset { -1.0 } else { 1.0 };
+   let reach = |far: f32| {
+      let far = shadow.spread + far;
+      [
+         toward.mul_add(-shadow.y, far),
+         toward.mul_add(shadow.x, far),
+         toward.mul_add(shadow.y, far),
+         toward.mul_add(-shadow.x, far),
+      ]
+      .map(|width| width.max(0.0))
+   };
+   let full = color_to_hsla(shadow.color, None)[3];
+   if shadow.blur <= 0.0 {
+      return vec![(reach(0.0), full)];
+   }
+   // How dark a blurred edge is `at` blurs out of it, near enough a Gaussian's.
+   let dark = |at: f32| {
+      let up = f32::midpoint(1.0, -at).clamp(0.0, 1.0);
+      full * up * up * 2.0f32.mul_add(-up, 3.0)
+   };
+   let steps = if shadow.blur <= 4.0 { 8_u8 } else { 20 };
+   let mut under = 0.0;
+   let mut layers = Vec::new();
+   for step in 0..steps {
+      let at = 2.0f32.mul_add(-(f32::from(step) + 0.5) / f32::from(steps), 1.0);
+      let want = dark(at);
+      let add = (want - under) / (1.0 - under).max(1.0e-3);
+      under = want;
+      let widths = reach(at * shadow.blur);
+      if widths.iter().any(|&width| width > 0.0) && add > 0.0 {
+         layers.push((widths, add));
+      } else {
+         break;
+      }
+   }
+   layers
 }
 
 /// Sets a part of `quad` whether it has it or not.
@@ -450,12 +977,332 @@ fn restyle(quad: &mut Quad, host: &Quad, prop: &Prop) {
          put(quad, prop);
       },
       Prop::Edge(Edges::Radius, ..) => put(quad, prop),
+      // About its middle, since nothing around it moves.
+      Prop::Size(Sizes::Size, axis, len) => {
+         let at = quad.shape.bounds;
+         let mut bounds = quad.get(at);
+         let (start, side) = match axis {
+            Axis::Width => (0, 2),
+            Axis::Height => (1, 3),
+         };
+         if let Some(length) = px(*len) {
+            bounds[start] += (bounds[side] - length) / 2.0;
+            bounds[side] = length;
+            quad.set(at, bounds);
+         }
+      },
       _ => {},
    }
 }
 
+/// What a quad of `bounds` straight in the server rail is, which has no name
+/// of its own: the line under the first buttons, or a server button's marker.
+fn rail_part([x, _, width, height]: Floats, stack: Stack<'_>) -> Option<&'static [u8]> {
+   if stack.names(0).last() != Some(&b"rail-list"[..]) {
+      return None;
+   }
+   if height <= 1.0 && width > 16.0 {
+      return Some(b"rail-separator");
+   }
+   // The marker is mostly past the window's edge, see `server_button::marker`.
+   (x < 0.0 && width <= 16.0).then_some(b"leyline::half_pill::NativeHalfPill")
+}
+
+/// What a box straight in the body of the window is, which has no name of its
+/// own either: the line around the channel list has a top and a left side, the
+/// one beside the chat a left side alone.
+fn frame_part(quad: &Quad, stack: Stack<'_>) -> Option<&'static [u8]> {
+   if stack.names(0).last() != Some(&b"app-body"[..]) {
+      return None;
+   }
+   let [top, _, _, left] = quad.get(quad.shape.border_widths);
+   (top > 0.0 && left > 0.0).then_some(b"sidebar-frame")
+}
+
+/// What a box straight in the window is that hides all of it: the one Discord
+/// lays under its settings, in the color of the window itself.
+fn cover_part(quad: &Quad, stack: Stack<'_>) -> Option<&'static [u8]> {
+   let [x, y, width, _] = quad.get(quad.shape.bounds);
+   let [.., alpha] = quad.get(quad.shape.solid());
+   (stack.names(0).last() == Some(&b"workspace"[..])
+      && x <= 0.0
+      && y <= 0.0
+      && width >= 400.0
+      && alpha >= 1.0)
+      .then_some(b"layer-cover")
+}
+
+/// What a box in a menu is, which has no name of its own: a row, filled while
+/// it is under the pointer, unlike the lines between them. One that deletes or
+/// bans is filled with red.
+fn menu_part(quad: &Quad, stack: Stack<'_>) -> Option<&'static [u8]> {
+   let mut names = stack.names(0).skip_while(|name| !name.starts_with(TRAP));
+   names.next()?;
+   let list = names.next() == Some(b"el")
+      && names
+         .next()
+         .is_some_and(|name| name == b"el" || name.starts_with(b"mh."));
+   if !list {
+      return None;
+   }
+   let inside = [names.next(), names.next(), names.next()];
+   let bounds @ [_, _, width, height] = quad.get(quad.shape.bounds);
+   let part = match inside {
+      [Some(b"el"), None, None] if height > 1.0 && quad.get(quad.shape.corner_radii)[0] > 0.0 => {
+         let [hue, saturation, ..] = quad.get(quad.shape.solid());
+         let red = saturation > 0.3 && !(0.05..=0.92).contains(&hue);
+         let row = if red {
+            &b"menu-item-danger"[..]
+         } else {
+            b"menu-item"
+         };
+         ROW.set(quad.filled().then_some((bounds, row)));
+         return Some(row);
+      },
+      [Some(b"{}-{}"), Some(b"{}-{}"), None] if width <= 6.0 && quad.filled() => {
+         Some(&b"menu-scrollbar"[..])
+      },
+      _ => None,
+   };
+   // The menu's own box, painted before its rows and after them.
+   if inside[0].is_none() {
+      ROW.set(None);
+   }
+   part
+}
+
+/// What the box over the message box is that lists what fits the text in it:
+/// commands, people, emoji. It has no name, only its corners tell it from the
+/// boxes of the message box itself.
+fn matches_part(quad: &Quad, stack: Stack<'_>) -> Option<&'static [u8]> {
+   const RADIUS: f32 = 5.0;
+   (stack.names(0).last() == Some(&b"composer-area"[..])
+      && quad.filled()
+      && quad
+         .get(quad.shape.corner_radii)
+         .iter()
+         .all(|radius| (radius - RADIUS).abs() < 0.5))
+   .then_some(b"autocomplete")
+}
+
+const TRAP: &[u8] = b"overlay-trap-";
+
+/// The row of a menu what is painted at `at` lies in, which `menu_part` named.
+fn row_part([left, top]: [f32; 2], stack: Stack<'_>) -> Option<&'static [u8]> {
+   let ([x, y, width, height], name) = ROW.get()?;
+   ((x..x + width).contains(&left)
+      && (y..y + height).contains(&top)
+      && stack.names(0).any(|name| name.starts_with(TRAP)))
+   .then_some(name)
+}
+
+fn center([x, y, width, height]: Floats) -> [f32; 2] {
+   [x + width / 2.0, y + height / 2.0]
+}
+
+const REACTION: &[u8] = b"message-reaction";
+
+/// What the messages painted so far tell about the quads and icons to come.
+#[derive(Default)]
+struct Messages {
+   /// The top and the height of the last message that mentions you.
+   row:      Option<[f32; 2]>,
+   /// The last mention, and what it is known by.
+   pill:     Option<(Pill, Floats)>,
+   /// Those that hold an icon, as only a channel's do. The icon comes after
+   /// its box, so the box is known from the next frame on.
+   channels: HashSet<Pill>,
+}
+
+/// The message a mention is in, and its left edge and width there.
+type Pill = (u64, u32, u32);
+
+impl Messages {
+   /// Whether an icon at `bounds` shows that the last mention is a channel's,
+   /// which was not known.
+   fn icon(&mut self, [x, y, width, height]: Floats) -> bool {
+      const MOST: usize = 1024;
+      let Some((pill, [left, top, wide, high])) = self.pill else {
+         return false;
+      };
+      let inside = (left..left + 8.0).contains(&x)
+         && y >= top
+         && y + height <= top + high
+         && x + width <= left + wide;
+      if !inside {
+         return false;
+      }
+      self.pill = None;
+      if self.channels.len() >= MOST {
+         self.channels.clear();
+      }
+      self.channels.insert(pill)
+   }
+
+   /// What a mention at `bounds` in the message `content` is.
+   fn mention(&mut self, content: &[u8], bounds: Floats) -> &'static [u8] {
+      let mut hash = DefaultHasher::new();
+      content.hash(&mut hash);
+      let pill = (hash.finish(), bounds[0].to_bits(), bounds[2].to_bits());
+      if self.channels.contains(&pill) {
+         return b"message-mention-channel";
+      }
+      self.pill = Some((pill, bounds));
+      b"message-mention"
+   }
+
+   /// What a quad straight in a message's row is: the fill under it, or the
+   /// bar at its side.
+   fn row(
+      &mut self,
+      [_, y, width, height]: Floats,
+      fill: Floats,
+      token: impl Fn(&str) -> Option<Floats>,
+   ) -> Option<&'static [u8]> {
+      const BAR: f32 = 6.0;
+      if width <= BAR {
+         return (self.row == Some([y, height])).then_some(b"message-mentioned-bar");
+      }
+      self.row = None;
+      let is = |name| token(name).is_some_and(|color| alike(color, fill));
+      let mentioned: &[u8] = if is("message-mentioned-background-default") {
+         b"message-mentioned"
+      } else if is("message-mentioned-background-hover") {
+         b"message-mentioned-hover"
+      } else {
+         return is("message-background-hover").then_some(b"message-hover");
+      };
+      self.row = Some([y, height]);
+      Some(mentioned)
+   }
+}
+
+/// Whether two colors are one, but for how they were rounded.
+fn alike(one: Floats, other: Floats) -> bool {
+   one.iter()
+      .zip(other)
+      .all(|(one, other)| (one - other).abs() < 0.006)
+}
+
+fn token(name: &str) -> Option<Floats> {
+   crate::mana_theme::read_token(name).map(|color| color_to_hsla(color, None))
+}
+
+/// What a box in a message is, which has no name of its own either.
+fn message_part(quad: &Quad, stack: Stack<'_>) -> Option<&'static [u8]> {
+   const CONTENT: &[u8] = b"message-content-";
+   const PILL: f32 = 3.0;
+   const CODE: f32 = 4.0;
+   let mut last = [&b""[..]; 2];
+   for name in stack.names(0) {
+      last = [last[1], name];
+   }
+   let bounds = quad.get(quad.shape.bounds);
+   let radius = quad.get(quad.shape.corner_radii)[0];
+   let fill = quad.get(quad.shape.solid());
+   match last {
+      [_, name] if name.starts_with(CONTENT) => {
+         if (radius - CODE).abs() < 0.5 {
+            let whole = quad.filled() && quad.bordered();
+            return Some(if whole {
+               &b"message-code-inline"[..]
+            } else {
+               b"message-code-block"
+            });
+         }
+         // A role's mention may have a color of its own.
+         let mention = (radius - PILL).abs() < 0.5
+            && token("mention-background").is_some_and(|color| alike(color, fill));
+         mention
+            .then(|| {
+               MESSAGES
+                  .try_with(|seen| seen.borrow_mut().mention(name, bounds))
+                  .ok()
+            })
+            .flatten()
+      },
+      [name, b"el"] if name.starts_with(CONTENT) => {
+         (bounds[2] <= 6.0 && quad.filled()).then_some(b"message-quote")
+      },
+      [row, b"el"] if row.ends_with(b"/reveal") && quad.filled() => {
+         MESSAGES
+            .try_with(|seen| seen.borrow_mut().row(bounds, fill, token))
+            .ok()
+            .flatten()
+      },
+      [_, name] if name.starts_with(b"reaction-") => {
+         let mine = !quad.filled()
+            || ["default", "hover"].iter().any(|state| {
+               token(&format!("reaction-background-reacted-{state}"))
+                  .is_some_and(|color| alike(color, fill))
+            });
+         Some(if mine {
+            &b"message-reaction-me"[..]
+         } else {
+            REACTION
+         })
+      },
+      _ => None,
+   }
+}
+
+/// The height of `bounds`, if that is a whole number of pixels.
+fn whole([.., height]: Floats) -> Option<u32> {
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_sign_loss,
+      reason = "a whole number from 0 to 4096"
+   )]
+   (height.fract() == 0.0 && (0.0..=4096.0).contains(&height)).then_some(height as u32)
+}
+
 #[cfg(test)]
 mod tests {
+   /// A gradient of three stops is two, and a shadow stays out of its box.
+   #[test]
+   fn a_marker_tells_which_picture_glows_and_how_much() {
+      let tile = [16.0, 100.0, 40.0, 40.0];
+      assert_eq!(
+         tile_of([-12.0, 100.0, 16.0, 40.0]),
+         Some((tile, &b"guild-tile-selected"[..], 1.0)),
+      );
+      assert_eq!(
+         tile_of([-12.0, 110.0, 16.0, 20.0]),
+         Some((tile, &b"guild-tile-hover"[..], 1.0)),
+      );
+      assert_eq!(tile_of([-12.0, 116.0, 16.0, 8.0]), None, "unread");
+      assert_eq!(tile_of([80.0, 100.0, 16.0, 40.0]), None, "elsewhere");
+   }
+
+   #[test]
+   fn halves_and_borders_lie_where_css_puts_them() {
+      let [near, far] = split([10.0, 0.0, 24.0, 2.0], 90.0, 0.5);
+      assert_eq!([near[0], far[0]], [[10.0, 0.0, 12.0, 2.0], [
+         22.0, 0.0, 12.0, 2.0
+      ]]);
+      let [near, _] = split([0.0, 0.0, 10.0, 100.0], 0.0, 0.25);
+      assert_eq!(near[0], [0.0, 75.0, 10.0, 25.0]);
+      let shadow = |inset, x, blur, spread| {
+         Shadow {
+            inset,
+            x,
+            y: 0.0,
+            blur,
+            spread,
+            color: Color::rgb(0xFF, 0, 0),
+            device: false,
+         }
+      };
+      assert_eq!(shade(&shadow(true, 2.0, 0.0, 0.0)), [(
+         [0.0, 0.0, 0.0, 2.0],
+         1.0
+      )]);
+      assert_eq!(shade(&shadow(false, 0.0, 0.0, 1.0)), [([1.0; 4], 1.0)]);
+      let soft = shade(&shadow(false, 0.0, 3.0, 1.0));
+      assert!(soft.is_sorted_by(|(near, _), (far, _)| near[0] > far[0]));
+      assert!(soft[0].0[0] < 4.0 && soft.iter().all(|layer| layer.1 > 0.0));
+   }
+
    use phoenix_themes::{
       Color,
       ThemeSpec,
@@ -470,9 +1317,25 @@ mod tests {
       let elements = ThemeSpec::parse_css("#a::box { background: #ffffff; }").elements();
       let named = stack(&[Some("a")]);
       let mut memo = Memo::default();
-      matched(&mut memo, &elements.dark, 1, QUAD, Stack::new(&named));
+      matched(
+         &mut memo,
+         &elements.dark,
+         1,
+         QUAD,
+         Stack::new(&named),
+         None,
+         None,
+      );
       assert_eq!(memo.rules.len(), 1);
-      matched(&mut memo, &elements.dark, 1, QUAD, Stack::new(&stack(&[Some("b")])));
+      matched(
+         &mut memo,
+         &elements.dark,
+         1,
+         QUAD,
+         Stack::new(&stack(&[Some("b")])),
+         None,
+         None,
+      );
       assert_eq!(memo.rules, Vec::<u32>::new());
    }
 
@@ -491,6 +1354,58 @@ mod tests {
       quad.set(quad.shape.border_widths, widths);
       quad.set(quad.shape.corner_radii, [8.0; 4]);
       quad
+   }
+
+   #[test]
+   fn a_mention_with_an_icon_is_a_channels_from_the_next_frame_on() {
+      let mut seen = Messages::default();
+      let pill = [400.0, 500.0, 90.0, 26.0];
+      let icon = [402.0, 504.0, 20.0, 20.0];
+      assert!(!seen.icon(icon), "no mention yet");
+      assert_eq!(seen.mention(b"message-content-1", pill), b"message-mention");
+      assert!(!seen.icon([402.0, 540.0, 20.0, 20.0]), "an icon under it");
+      assert!(!seen.icon([460.0, 504.0, 20.0, 20.0]), "an icon at its end");
+      assert!(seen.icon(icon));
+      assert!(!seen.icon(icon), "told once");
+      let scrolled = [400.0, 300.0, 90.0, 26.0];
+      assert_eq!(
+         seen.mention(b"message-content-1", scrolled),
+         b"message-mention-channel"
+      );
+      assert_eq!(seen.mention(b"message-content-2", pill), b"message-mention");
+   }
+
+   #[test]
+   fn the_bar_beside_a_message_belongs_to_the_mention_before_it() {
+      let mentioned = [0.1, 1.0, 0.5, 0.1];
+      let hover = [0.0, 0.0, 0.5, 0.1];
+      let token = |name: &str| {
+         match name {
+            "message-mentioned-background-default" => Some(mentioned),
+            "message-background-hover" => Some(hover),
+            _ => None,
+         }
+      };
+      let mut seen = Messages::default();
+      let (row, bar) = ([365.0, 10.0, 1270.0, 40.0], [365.0, 10.0, 2.0, 40.0]);
+      let amber = [0.1, 1.0, 0.4, 1.0];
+      assert_eq!(seen.row(bar, amber, token), None);
+      assert_eq!(
+         seen.row(row, mentioned, token),
+         Some(&b"message-mentioned"[..])
+      );
+      assert_eq!(
+         seen.row(bar, amber, token),
+         Some(&b"message-mentioned-bar"[..])
+      );
+      assert_eq!(
+         seen.row([365.0, 60.0, 2.0, 40.0], amber, token),
+         None,
+         "another message's"
+      );
+      assert_eq!(seen.row(row, hover, token), Some(&b"message-hover"[..]));
+      assert_eq!(seen.row(bar, amber, token), None);
+      assert_eq!(seen.row(row, amber, token), None);
    }
 
    #[test]

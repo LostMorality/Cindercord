@@ -39,6 +39,7 @@
 !crates/platform.rs
 !crates/loader/winres.rs
 !crates/inject/cindercord.ico
+!crates/inject/cindercord.png
 !crates/*/src/
 !crates/*/src/**/
 !crates/*/src/**/*.rs
@@ -50,6 +51,7 @@
 !crates/inject/testdata/*.bin
 !crates/runtime/phoenix.d.ts
 !crates/runtime/assets/
+!crates/runtime/assets/sunbird.txt
 !crates/runtime/assets/equicord/
 !crates/runtime/assets/equicord/builder.js
 !crates/runtime/assets/equicord/compat.json

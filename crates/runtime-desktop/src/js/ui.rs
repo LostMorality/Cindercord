@@ -2721,7 +2721,8 @@ fn spotify_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<
 }
 
 /// `phoenix.ui.addHeaderButton`: a button after the member list toggle in the
-/// channel header toolbar. `update` changes its icon or label.
+/// channel header toolbar, or after the Inbox in the title bar. `update`
+/// changes its icon or label.
 fn add_header_button<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
@@ -2738,7 +2739,14 @@ fn add_header_button<'js>(
    let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
       return noop_handle(ctx);
    };
-   let Some(icon) = context_menu::map_icon(icon.as_deref()).filter(|_| toolbar::ready()) else {
+   let place = match options.get::<_, Option<String>>("place")?.as_deref() {
+      Some("titleBar") => toolbar::Place::TitleBar,
+      _ => toolbar::Place::Channel,
+   };
+   if !toolbar::ready() {
+      return noop_handle(ctx);
+   }
+   let Some((icon, art)) = header_icon(ctx, plugin, icon.as_deref()) else {
       return noop_handle(ctx);
    };
    let id = NEXT_BUTTON.fetch_add(1, Ordering::Relaxed);
@@ -2747,8 +2755,16 @@ fn add_header_button<'js>(
       .borrow_mut()
       .push((id, plugin.to_owned(), on_press));
    drop(registry);
-   toolbar::set(id, icon, label, priority);
+   toolbar::set(toolbar::HeaderButton {
+      id,
+      place,
+      icon,
+      art,
+      label,
+      priority,
+   });
 
+   let owner = plugin.to_owned();
    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
       let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
          return;
@@ -2763,22 +2779,40 @@ fn add_header_button<'js>(
       "update",
       Function::new(
          ctx.clone(),
-         move |patch: Object<'js>| -> rquickjs::Result<()> {
+         move |ctx: Ctx<'js>, patch: Object<'js>| -> rquickjs::Result<()> {
             let Some(mut button) = toolbar::get(id) else {
                return Ok(());
             };
-            if let Some(icon) = patch.get::<_, Option<String>>("icon")? {
-               button.icon = context_menu::map_icon(Some(&icon)).unwrap_or(button.icon);
+            if let Some(icon) = patch.get::<_, Option<String>>("icon")?
+               && let Some((icon, art)) = header_icon(&ctx, &owner, Some(&icon))
+            {
+               button.icon = icon;
+               button.art = art;
             }
             if let Some(label) = patch.get::<_, Option<String>>("label")? {
                button.label = label;
             }
-            toolbar::set(id, button.icon, button.label, button.priority);
+            toolbar::set(button);
             Ok(())
          },
       )?,
    )?;
    Ok(remove)
+}
+
+/// The Mana icon and the SVG path a header button draws for `icon`. One that
+/// is no Mana icon has the plugin glyph where only those can be drawn.
+fn header_icon(
+   ctx: &Ctx<'_>,
+   plugin: &str,
+   icon: Option<&str>,
+) -> Option<(u16, Option<&'static str>)> {
+   let art = icon
+      .and_then(|icon| js_icon(ctx, plugin, icon))
+      .filter(|icon| !matches!(icon, IconSpec::Mana(_)))
+      .and_then(|icon| crate::icons::path(&icon));
+   let named = icon.filter(|_| art.is_none());
+   Some((context_menu::map_icon(named)?, art))
 }
 
 /// An icon string from a JS plugin: inline `<svg`, an `http(s)` image the
@@ -3032,8 +3066,8 @@ fn add_composer_button<'js>(
       id,
       label,
       tint,
-      background: None,
       icon,
+      ..Button::default()
    });
 
    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
@@ -3094,8 +3128,8 @@ fn add_composer_button<'js>(
                   id,
                   label: state.0.clone(),
                   tint: state.1,
-                  background: None,
                   icon: state.2,
+                  ..Button::default()
                }
             });
             Ok(())

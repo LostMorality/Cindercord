@@ -1,4 +1,4 @@
-//! The Account Standing button in the channel header toolbar, for
+//! The Account Standing button in the title bar, for
 //! `Tweak::AccountStandingButton`.
 //!
 //! It is a [`crate::toolbar`] button under an id no plugin hands out, whose
@@ -35,7 +35,14 @@ pub fn enable(on: bool) {
       return;
    }
    match crate::context_menu::map_icon(Some(ICON)) {
-      Some(icon) if ready() => crate::toolbar::set(BUTTON, icon, LABEL.to_owned(), 0),
+      Some(icon) if ready() => crate::toolbar::set(crate::toolbar::HeaderButton {
+         id: BUTTON,
+         place: crate::toolbar::Place::TitleBar,
+         icon,
+         art: None,
+         label: LABEL.to_owned(),
+         priority: 0,
+      }),
       _ => SHOWN.store(false, Ordering::Release),
    }
 }

@@ -59,7 +59,7 @@ struct Options {
    text_only:             bool,
 }
 
-const DOUBLE_CHECK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M16.7 7.3a1 1 0 0 1 0 1.4l-8 8a1 1 0 0 1-1.4 0l-4-4a1 1 0 1 1 1.4-1.4L8 14.58l7.3-7.3a1 1 0 0 1 1.4 0Z"/><path fill="currentColor" d="M21.7 7.3a1 1 0 0 1 0 1.4l-8 8a1 1 0 0 1-1.4 0l-1.5-1.5a1 1 0 1 1 1.4-1.4l.8.8 7.3-7.3a1 1 0 0 1 1.4 0Z"/></svg>"#;
+const DOUBLE_CHECK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-3.6 -3.6 31.2 31.2"><path fill="currentColor" d="M16.7 8.7a1 1 0 0 0-1.4-1.4l-3.26 3.24a1 1 0 0 0 1.42 1.42L16.7 8.7ZM3.7 11.3a1 1 0 0 0-1.4 1.4l4.5 4.5a1 1 0 0 0 1.4-1.4l-4.5-4.5Z"/><path fill="currentColor" d="M21.7 9.7a1 1 0 0 0-1.4-1.4L13 15.58l-3.3-3.3a1 1 0 0 0-1.4 1.42l4 4a1 1 0 0 0 1.4 0l8-8Z"/></svg>"#;
 
 /// Holds the mount too, since dropping it removes the button.
 struct ListButton {
@@ -201,7 +201,7 @@ struct ReadAll;
    grants: [discord_write, gateway],
    settings: Options,
    description: "Adds a button under Home in the server list that marks every server as read (Desktop)",
-   version: "1.3.0",
+   version: "1.3.1-cc.1",
    author: "acasamit, toxin.zero",
 )]
 impl Plugin for ReadAll {

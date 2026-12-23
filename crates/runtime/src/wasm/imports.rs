@@ -3592,12 +3592,17 @@ impl ui::HostNode for Guest {
    ) -> Result<(), ui::UiError> {
       let tree = self.tree(&node)?;
       let mut data = lock(&tree);
-      if !matches!(data.component(), Some(ui::Component::Button(_))) {
+      let icon = matches!(data.component(), Some(ui::Component::Icon(_)));
+      if !icon && !matches!(data.component(), Some(ui::Component::Button(_))) {
          return Err(ui::UiError::WrongKind);
       }
       data.color = color.map(|rgb| 0xFF00_0000 | rgb);
       drop(data);
-      update_mounted(&tree);
+      if icon {
+         pages::redraw(&tree);
+      } else {
+         update_mounted(&tree);
+      }
       Ok(())
    }
 

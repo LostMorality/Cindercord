@@ -1042,6 +1042,11 @@ pub fn mana_name(icon: &str) -> Option<&'static str> {
    ICON_NAMES.get()?.get(usize::from(id)).map(String::as_str)
 }
 
+/// Every icon name of the running build, in order.
+pub fn mana_names() -> &'static [String] {
+   ICON_NAMES.get().map_or(&[], Vec::as_slice)
+}
+
 /// The Mana icon `id` names, as [`map_icon`] numbers them.
 pub fn icon_name(id: u16) -> Option<&'static str> {
    ICON_NAMES.get()?.get(usize::from(id)).map(String::as_str)

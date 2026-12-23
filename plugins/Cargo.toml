@@ -23,6 +23,7 @@ members  = [
   "call-timer",
   "canary",
   "cancel-friend-request",
+  "channel-tabs",
   "character-counter",
   "clean-channel-name",
   "clear-urls",

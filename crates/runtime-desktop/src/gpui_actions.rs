@@ -56,6 +56,8 @@ struct Pending {
 
 static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
 static NEXT: AtomicU64 = AtomicU64::new(0);
+/// What the window has focused right now, 0 for nothing.
+static NOW: AtomicU64 = AtomicU64::new(0);
 
 /// The focus id the main window had first, which is Discord's own view under
 /// everything, then the ones it had last, the newest at the end.
@@ -99,6 +101,13 @@ fn focused() -> MutexGuard<'static, Vec<u64>> {
    FOCUSED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether keys go to something other than the window itself, which is what a
+/// text box takes from it.
+pub fn typing() -> bool {
+   let id = NOW.load(Ordering::Relaxed);
+   id != 0 && focused().first() != Some(&id)
+}
+
 /// Notes what `window` has focused, for [`dispatch`].
 ///
 /// # Safety
@@ -107,6 +116,7 @@ fn focused() -> MutexGuard<'static, Vec<u64>> {
 unsafe fn note_focus(window: *const c_void) {
    // SAFETY: forwarded from the caller.
    let id = unsafe { crate::composer::draft::window_focus(window) };
+   NOW.store(id, Ordering::Relaxed);
    let mut kept = focused();
    if id == 0 || kept.last() == Some(&id) {
       return;

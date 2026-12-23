@@ -330,7 +330,17 @@ function main() {
   plugins.sort((a, b) => a.dir.localeCompare(b.dir));
   snapshot.sort((a, b) => a.filePath.localeCompare(b.filePath));
 
-  const compatText = JSON.stringify({ format: 1, platform: "desktop", equicordCommit: commit, plugins }) + "\n";
+  const compatText = JSON.stringify({
+    format: 1,
+    platform: "desktop",
+    equicordCommit: commit,
+    equicordVersion: JSON.parse(readFileSync(join(opts.src, "package.json"), "utf8")).version,
+    equicordDate: execFileSync("git", ["-C", opts.src, "log", "-1", "--date=format-local:%Y%m%d", "--format=%cd", commit], {
+      encoding: "utf8",
+      env: { ...process.env, TZ: "UTC" },
+    }).trim(),
+    plugins,
+  }) + "\n";
   const snapshotText = JSON.stringify(snapshot) + "\n";
   const outputs = [
     [join(ASSETS, "compat.json"), compatText],

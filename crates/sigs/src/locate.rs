@@ -2883,6 +2883,15 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
    Locator {
+      name:     "title bar help",
+      families: DESKTOP,
+      run:      |ix| {
+         let help = channel::title_help(ix)?;
+         Ok(format!("help {}", hookable(ix, help)?))
+      },
+   },
+   #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
+   Locator {
       name:     "channel toolbar",
       families: DESKTOP,
       run:      |ix| {

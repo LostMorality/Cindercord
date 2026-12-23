@@ -24,6 +24,7 @@ use crate::{
       ThemeImage,
       first_image,
    },
+   layers::Layer,
 };
 
 /// The longest wallpaper URL kept, so a `data:` blob or junk never travels.
@@ -74,6 +75,8 @@ pub struct Wallpaper {
    /// Which point of the picture stays in view when it is cropped, each axis
    /// `0.0` (left/top) to `1.0` (right/bottom).
    pub position: [f32; 2],
+   /// The pictures laid over it, the lowest first.
+   pub layers:   Vec<Layer>,
 }
 
 /// A theme's font families in preference order, generic families and
@@ -232,7 +235,10 @@ pub fn parse_wallpaper(vars: &BTreeMap<String, String>) -> Option<Wallpaper> {
 /// system24's `--background-image: on` switch with its
 /// `--background-image-url`. The page's own `background` comes last.
 #[must_use]
-pub fn parse_wallpaper_with(vars: &BTreeMap<String, String>, images: &ImageTable) -> Option<Wallpaper> {
+pub fn parse_wallpaper_with(
+   vars: &BTreeMap<String, String>,
+   images: &ImageTable,
+) -> Option<Wallpaper> {
    let value = first(vars, &["--background-image", "--app-background-image"]).or_else(|| {
       // A theme may use these for a plain colour.
       ["--app-bg", PAGE_BACKGROUND]
@@ -262,6 +268,7 @@ pub fn parse_wallpaper_with(vars: &BTreeMap<String, String>, images: &ImageTable
       filter,
       size,
       position,
+      layers: Vec::new(),
    })
 }
 

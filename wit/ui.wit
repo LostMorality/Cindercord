@@ -288,7 +288,8 @@ interface ui {
       remove: func(child: borrow<node>);
       set-input: func(text: string);
       /// The color a mounted button's icon takes while it is `active`, or the theme's accent
-      /// with `none`. `wrong-kind` on a node that is no button.
+      /// with `none`. An `icon` always takes it and is then 16 pixels, or with `none` 20 and
+      /// muted; phones keep icons muted. `wrong-kind` on any other node.
       set-active-color: func(color: option<rgb>) -> result<_, ui-error>;
       /// Toggle syntax highlighting on a code text node. Plain code still supports selection.
       set-code-highlight: func(enabled: bool) -> result<_, ui-error>;

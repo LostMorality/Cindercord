@@ -50,6 +50,8 @@ const MENU_WIDTH: f32 = 188.0;
 const MENU_MAX: f32 = 320.0;
 const MENU_PADDING: f32 = 8.0;
 const MENU_ROW: f32 = 34.0;
+/// The room of a line between groups of rows.
+const MENU_LINE: f32 = 17.0;
 /// Between the popout and what it opened from, and the window's edge.
 const GAP: f32 = 8.0;
 /// `WhiteSpace::Nowrap` and `Overflow::Hidden`.
@@ -299,12 +301,7 @@ pub fn open_menu(at: (f32, f32), label: &'static str, value: &str) {
 
 /// Opens the menu of `plugin`'s server list button `button` at `at`, or gives
 /// the one already open these rows.
-pub fn open_rows(
-   at: (f32, f32),
-   plugin: &str,
-   button: &str,
-   rows: Vec<crate::server_button::Row>,
-) {
+pub fn open_rows(at: (f32, f32), plugin: &str, button: &str, rows: Vec<crate::server_button::Row>) {
    let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
    if let Some(Open {
       spec: Spec {
@@ -322,9 +319,20 @@ pub fn open_rows(
       return;
    }
    drop(open);
-   let widest = rows.iter().map(|row| row.label.chars().count()).max();
-   let letters = f32::from(u8::try_from(widest.unwrap_or(0)).unwrap_or(u8::MAX));
-   let width = 7.5f32.mul_add(letters, 2.0f32.mul_add(MENU_PADDING, 24.0));
+   // The menu's and the row's own padding, and the gap before an icon.
+   let around = 2.0f32.mul_add(MENU_PADDING, 28.0);
+   let width = rows
+      .iter()
+      .map(|row| {
+         let mark = if row.icon.is_some() || row.checked.is_some() {
+            18.0
+         } else {
+            0.0
+         };
+         // Medium weight letters are a little wider than the measured ones.
+         crate::tab_bar::wide(&row.label, 14.0).mul_add(1.05, around + mark)
+      })
+      .fold(0.0, f32::max);
    let menu = ButtonMenu {
       plugin: plugin.to_owned(),
       button: button.to_owned(),
@@ -514,7 +522,8 @@ fn height(spec: &Spec) -> f32 {
    match &spec.menu {
       Some(Menu::Copy(_)) => return 2.0f32.mul_add(MENU_PADDING, MENU_ROW),
       Some(Menu::Rows(menu)) => {
-         return 2.0f32.mul_add(MENU_PADDING, count(menu.rows.len()) * MENU_ROW);
+         let lines = menu.rows.iter().skip(1).filter(|row| row.line).count();
+         return 2.0f32.mul_add(MENU_PADDING, count(menu.rows.len()).mul_add(MENU_ROW, count(lines) * MENU_LINE));
       },
       None => {},
    }
@@ -666,6 +675,9 @@ fn card(spec: &Spec, user: u64) -> Option<RawDiv> {
          let room = menu_room();
          let mut list = gpui::v_stack(0.0)?;
          for (index, row) in menu.rows.iter().enumerate() {
+            if row.line && index > 0 {
+               list = gpui::push_div(list, parting(&colors)?);
+            }
             list = gpui::push_div(list, button_row(index, row, &colors)?);
          }
          if height(spec) > room {
@@ -723,12 +735,54 @@ fn menu_line() -> Option<RawDiv> {
    Some(line)
 }
 
+/// The line between two groups of a menu's rows.
+fn parting(colors: &Colors) -> Option<RawDiv> {
+   let mut line = gpui::raw_div()?;
+   gpui::style_div(&mut line, |s| {
+      s.length(s.at.size[1], gpui::gpui_px(1.0));
+      s.lengths(
+         &[s.at.margin[0], s.at.margin[2]],
+         gpui::gpui_px((MENU_LINE - 1.0) / 2.0),
+      );
+      s.lengths(&[s.at.margin[1], s.at.margin[3]], gpui::gpui_px(8.0));
+      s.float(s.at.flex_shrink, 0.0);
+      s.solid_background(colors.border);
+   });
+   Some(line)
+}
+
+/// The box at the end of a menu's row that turns something on or off.
+fn checkbox(checked: bool, colors: &Colors) -> Option<RawDiv> {
+   const TICK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21.7 5.3a1 1 0 0 1 0 1.4l-12 12a1 1 0 0 1-1.4 0l-6-6a1 1 0 1 1 1.4-1.4L9 16.58l11.3-11.3a1 1 0 0 1 1.4 0Z"/></svg>"#;
+   static PATH: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+   let mut cell = gpui::h_row(0.0, false)?;
+   gpui::style_div(&mut cell, |s| {
+      s.lengths(&s.at.size, gpui::gpui_px(18.0));
+      s.lengths(&s.at.corner_radii, gpui::gpui_px(4.0));
+      s.float(s.at.flex_shrink, 0.0);
+      s.set(s.at.justify_content, 4);
+      s.set(s.at.align_items, 4);
+      if checked {
+         s.solid_background(token(
+            "checkbox-background-selected-default",
+            token("background-brand", colors.strong),
+         ));
+      } else {
+         s.lengths(&s.at.border_widths, gpui::gpui_px(1.0));
+         s.hsla(s.at.border_color, colors.icon);
+      }
+   });
+   if checked
+      && let Some(path) = *PATH.get_or_init(|| crate::icons::register(TICK))
+      && let Some(mut tick) = gpui::svg_any(path, gpui::gpui_px(14.0), [0.0, 0.0, 1.0, 1.0])
+   {
+      gpui::push_any(&mut cell, &mut tick);
+   }
+   Some(cell)
+}
+
 /// Row `index` of a server list button's menu.
-fn button_row(
-   index: usize,
-   row: &crate::server_button::Row,
-   colors: &Colors,
-) -> Option<RawDiv> {
+fn button_row(index: usize, row: &crate::server_button::Row, colors: &Colors) -> Option<RawDiv> {
    let mut color = if row.danger {
       let danger = crate::mana_theme::sunbird_palette().danger;
       token(
@@ -753,7 +807,18 @@ fn button_row(
       crate::modal::listen_mouse_down(&mut line, slot, &ROW_VTBL);
    }
    let label = text_in(&row.label, 14.0, MEDIUM, color, true, gpui::gpui_px)?;
-   Some(gpui::push_div(line, label))
+   line = gpui::push_div(line, label);
+   if let Some(checked) = row.checked {
+      line = gpui::push_div(line, checkbox(checked, colors)?);
+   } else if let Some(mut icon) = row
+      .icon
+      .as_deref()
+      .and_then(crate::tab_bar::registered)
+      .and_then(|path| gpui::svg_any(path, gpui::gpui_px(18.0), color))
+   {
+      gpui::push_any(&mut line, &mut icon);
+   }
+   Some(line)
 }
 
 /// A right-click menu's row, drawn like Discord's own.
@@ -1157,7 +1222,9 @@ unsafe fn row_press(
       if !row.keep {
          close();
       }
-      crate::server_button::row_pressed(menu.plugin, &menu.button, &row.id);
+      if !crate::tab_bar::row_pressed(&menu.plugin, &menu.button, &row.id) {
+         crate::server_button::row_pressed(menu.plugin, &menu.button, &row.id);
+      }
    });
 }
 

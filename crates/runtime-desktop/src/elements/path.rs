@@ -143,6 +143,8 @@ pub struct Frame {
    pub names:  NameSet,
    /// Whether a `::before` and an `::after` were added to its children.
    pub added:  [bool; 2],
+   /// The height Discord gave it, as [`Level::height`].
+   pub height: Option<u32>,
 }
 
 /// The deepest path read.
@@ -175,6 +177,7 @@ pub fn read<'a>(
             name,
             place: frame.place,
             container,
+            height: frame.height.filter(|_| container),
             ..Level::EMPTY
          };
          count += 1;

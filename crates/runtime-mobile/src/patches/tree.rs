@@ -358,7 +358,7 @@ pub fn draft(page: u32, node: &PageNode) -> Draft {
             Vec::new(),
          )
       },
-      PageKind::Icon(icon) => glyph(icon),
+      PageKind::Icon { icon, .. } => glyph(icon),
       PageKind::Toggle { label: text, on } => toggle(page, node.key, text, *on),
       PageKind::Divider => {
          view(

@@ -259,6 +259,8 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       },
       crate::server_button::KIND => crate::server_button::set(call.plugin, call.args),
       crate::server_button::MENU => crate::server_button::menu(call.plugin, call.args),
+      crate::tab_bar::KIND => crate::tab_bar::set(call.plugin, call.args),
+      crate::tab_bar::MENU => crate::tab_bar::menu(call.plugin, call.args),
       op => Err(unhooked(Surface::Menus, op)),
    }
 }
@@ -268,7 +270,7 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
 pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
    match listener.kind.as_str() {
       "rows" | "pressed" => {},
-      crate::server_button::KIND => return Ok(()),
+      crate::server_button::KIND | crate::tab_bar::KIND => return Ok(()),
       #[cfg(windows)]
       crate::link_open::KIND => return Ok(()),
       kind => return Err(unhooked(Surface::Menus, kind)),
@@ -289,6 +291,9 @@ pub fn unlistened(listener: &SurfaceListener) {
       && !crate::server_button::heard(&listener.plugin)
    {
       crate::server_button::forget(&listener.plugin);
+   }
+   if listener.kind == crate::tab_bar::KIND && !crate::tab_bar::heard(&listener.plugin) {
+      crate::tab_bar::forget(&listener.plugin);
    }
    if listener.kind == "rows" {
       answers().forget_listener(listener.id);

@@ -554,8 +554,12 @@ names! {
       Targets = "targets",
       /// Args `{id, label, icon, unread?, selected?, badge?: {text, color, dark?}}` or `{id, remove: true}`, answers `null`: a button right under Home that looks like a server's, `icon` SVG source, `label` its tooltip and `color` 0xRRGGBB. Needs a `server-button` listener first; goes when that stops.
       ServerButton = "server-button",
-      /// Args `{id, rows: [{id, label, danger?, disabled?, keep?}]}`, answers `null`: opens a menu where the button `id` was last pressed, or changes the rows of the one open; `keep` leaves it open on a press.
+      /// Args `{id, rows: [{id, label, danger?, disabled?, keep?, icon?, checked?, line?}]}`, answers `null`: opens a menu where the button `id` was last pressed, or changes the rows of the one open; `keep` leaves it open on a press.
       ServerMenu = "server-menu",
+      /// Args `{tabs: [{id, label, icon: {url?, letters?, svg?, color?}, kind?, compact?, number?, badge?: {text, mention?}, typing?, status?}], selected, marks?: [{id, label, icon, folder?, inside?, badge?}], starred?, ...}` or `{remove: true}`, answers `null`: a browser-like bar of tabs over the chat, with a row of bookmarks under them when `marks` is given. Needs a `tab-bar` listener first; goes when that stops.
+      TabBar = "tab-bar",
+      /// Args `{id, rows}` like `server-menu`, answers `null`: opens a menu where the bar was last pressed.
+      TabMenu = "tab-menu",
    }
 }
 
@@ -570,6 +574,8 @@ names! {
       OpenLink = "open-link",
       /// Event: payload `{id, button: "left"|"middle"|"right"}` for a press on the plugin's own server list button, `{id, row}` for one on its menu (options: `null`).
       ServerButton = "server-button",
+      /// Event: payload `{what, id?, button?, to?, folder?, width?, row?}` for what happened on the plugin's own tab bar (options: `null`).
+      TabBar = "tab-bar",
    }
 }
 

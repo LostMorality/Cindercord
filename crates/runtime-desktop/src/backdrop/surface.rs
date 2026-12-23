@@ -156,6 +156,7 @@ fn request(args: &Value) -> Result<Request, SurfaceError> {
       size,
       position,
       opacity,
+      layers: Vec::new(),
    })
 }
 

@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 use phoenix_themes::{
    Color,
    color::Hsla,
-   elements::props::Flex,
+   elements::{
+      props::Flex,
+      selector::WHOLE_HEIGHT,
+   },
 };
 
 use crate::gpui::{
@@ -91,6 +94,22 @@ fn float(style: &Style, field: usize) -> Option<String> {
 fn keyword(style: &Style, field: usize, words: &[&str]) -> Option<String> {
    let word = words.get(usize::from(style.read::<u8>(field)?))?;
    Some((*word).to_owned())
+}
+
+/// Its height, if that is a whole number of pixels or its parent's
+/// ([`WHOLE_HEIGHT`]).
+pub fn whole_height(style: &Style) -> Option<u32> {
+   let height = parts(style, style.at.size[1])?;
+   match height {
+      #[expect(
+         clippy::cast_possible_truncation,
+         clippy::cast_sign_loss,
+         reason = "a whole number from 0 to 4096"
+      )]
+      (0, px) if px.fract() == 0.0 && (0.0..=4096.0).contains(&px) => Some(px as u32),
+      (2, 1.0) => Some(WHOLE_HEIGHT),
+      _ => None,
+   }
 }
 
 /// The tag of an encoded length, and its number.

@@ -598,30 +598,38 @@ function renderButtonEl(render: Fn, props: Props, names: string[]): El | undefin
   }
 }
 
-// Equicord keeps the header bar's and the channel toolbar's buttons apart; Desktop Phoenix has
-// the one channel toolbar, so both land there, under their own keys.
-function addToolbarButton(key: string, id: string, render: Fn, priority: number) {
+// Equicord's header bar is the title bar, apart from the channel toolbar.
+function headerIcon(el: El): string {
+  const svg = firstSvg(el.props.icon ? resolve(el.props.icon) : undefined) ?? iconSvg(el.props.icon);
+  return svg?.svg || "res://ic_mana_puzzle_piece_plus";
+}
+
+function addToolbarButton(place: "titleBar" | "channel", key: string, id: string, render: Fn, priority: number) {
   headerButtons.get(key)?.();
   headerButtons.delete(key);
   const el = renderButtonEl(render, {}, ["HeaderBarButton", "ChannelToolbarButton"]);
   if (!el) return;
   const labelOf = (e: El | null | undefined) => shortLabel(e?.props.tooltip ?? e?.props["aria-label"], id, 21);
   let label = labelOf(el);
-  // The channel toolbar takes only Mana's res:// icons, so the plugin's own icon can't show.
+  let icon = headerIcon(el);
   const r = phoenix.ui.addHeaderButton({
-    icon: "res://ic_mana_puzzle_piece_plus",
+    icon,
+    place,
     label,
     priority,
     onPress: (ctx) => {
       noteContext(ctx);
       const now = renderButtonEl(render, {}, ["HeaderBarButton", "ChannelToolbarButton"]);
       callSafely(id, "header button", now?.props.onClick, fakeEvent());
-      // A toggle's tooltip says what the next press does.
-      const next = labelOf(renderButtonEl(render, {}, ["HeaderBarButton", "ChannelToolbarButton"]));
-      if (next !== label) {
+      // A toggle's tooltip and icon say what the next press does.
+      const after = renderButtonEl(render, {}, ["HeaderBarButton", "ChannelToolbarButton"]);
+      const next = labelOf(after);
+      const drawn = after ? headerIcon(after) : icon;
+      if (next !== label || drawn !== icon) {
         label = next;
+        icon = drawn;
         try {
-          r.update?.({ label });
+          r.update?.({ label, icon });
         } catch { /* removed meanwhile */ }
       }
     },
@@ -630,14 +638,14 @@ function addToolbarButton(key: string, id: string, render: Fn, priority: number)
 }
 
 export function addHeaderBarButton(id: string, render: Fn, priority = 0) {
-  addToolbarButton(`header:${id}`, id, render, priority);
+  addToolbarButton("titleBar", `header:${id}`, id, render, priority);
 }
 export function removeHeaderBarButton(id: string) {
   headerButtons.get(`header:${id}`)?.();
   headerButtons.delete(`header:${id}`);
 }
 export function addChannelToolbarButton(id: string, render: Fn, priority = 0) {
-  addToolbarButton(`toolbar:${id}`, id, render, priority);
+  addToolbarButton("channel", `toolbar:${id}`, id, render, priority);
 }
 export function removeChannelToolbarButton(id: string) {
   headerButtons.get(`toolbar:${id}`)?.();

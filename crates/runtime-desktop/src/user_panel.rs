@@ -377,16 +377,9 @@ pub fn join(stack: *mut RawDiv) {
       if cards.is_empty() {
          return;
       }
-      // SAFETY: `stack` holds the div `Div::id` just returned, and gets back
-      // the div it becomes.
-      let mut div = unsafe { ptr::read(stack) };
-      for px in room {
-         if let Some(spacer) = spacer(px) {
-            div = push_div(div, spacer);
-         }
-      }
-      // SAFETY: as above.
-      unsafe { ptr::write(stack, div) };
+      let spaced = |div| room.into_iter().filter_map(spacer).fold(div, push_div);
+      // SAFETY: `stack` holds the div `Div::id` just returned.
+      unsafe { crate::gpui::remake(stack.cast(), spaced) };
       CARDS.with_borrow_mut(|held| held.extend(cards));
    }));
 }

@@ -823,7 +823,7 @@ struct RelationshipNotifier;
    tags: Hook,
    grants: [gateway, discord_read, discord_write],
    description: "Notifies you when you lose a friend, a friend request, a server or a group",
-   version: "1.1.0",
+   version: "1.1.1-cc.1",
    author: "acasamit",
    min_sunbird: "0.6.3",
 )]

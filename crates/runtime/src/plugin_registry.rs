@@ -60,6 +60,18 @@ pub struct Releases {
    pub names:       BTreeSet<String>,
 }
 
+impl Releases {
+   /// Leaves out the plugins Cindercord's own feed lists. It ships its own
+   /// build of them, which the registry's would replace.
+   #[must_use]
+   pub fn without(mut self, own: impl Fn(&str) -> bool) -> Self {
+      self.available.retain(|name, _| !own(name));
+      self.unconfirmed.retain(|name, _| !own(name));
+      self.names.retain(|name| !own(name));
+      self
+   }
+}
+
 fn parse(bytes: &[u8], origin: &str, loader: &str) -> Option<Releases> {
    if bytes.len() > 1 << 20 {
       return None;
@@ -156,6 +168,10 @@ mod tests {
          releases.available["test"].item.version.as_deref(),
          Some("1.10.0")
       );
+      let own = parse(valid.as_bytes(), ORIGINS[0], loader)
+         .expect("valid index")
+         .without(|name| name == "test");
+      assert!(own.available.is_empty() && own.names.is_empty());
       let prerelease = valid.replace("1.9.0", "1.10.0-rc.1");
       let selected = parse(prerelease.as_bytes(), ORIGINS[0], loader).expect("prerelease");
       assert_eq!(selected.available["test"].version, Version::new(1, 10, 0));
