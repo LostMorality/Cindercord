@@ -785,7 +785,7 @@ struct PlatformIndicators;
 #[sunbird_sdk::plugin(
    grants: [gateway, discord_write, http, surfaces],
    description: "Shows which devices people are online from: desktop, mobile, web or console",
-   version: "1.0.6-cc.1",
+   version: "1.0.6-cc.2",
    author: "yuax",
    tags: Hook,
    settings: Options,

@@ -1271,7 +1271,7 @@ struct ChannelTabs;
    platform: "desktop",
    grants: [discord_write, gateway, surfaces],
    description: "Group your commonly visited channels in tabs, like a browser",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.20.1823",
    author: "Glitxh, based on Equicord's ChannelTabs by TheSun, TheKodeToad, keifufu, Nickyux, DiabeloDEV, justjxke and keircn",
 )]

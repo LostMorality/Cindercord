@@ -68,8 +68,9 @@ struct Read {
    acked:    u64,
    last:     u64,
    mentions: u64,
-   /// Marked unread by hand, which the cache may not have yet.
-   by_hand:  bool,
+   /// Up to where it was read before marked unread by hand, which the cache
+   /// may not have yet.
+   undone:   u64,
 }
 
 #[derive(Default)]
@@ -337,17 +338,21 @@ impl Data {
       let read = self.reads.entry(id.to_owned()).or_default();
       read.acked = read.acked.max(message);
       read.mentions = 0;
-      read.by_hand = false;
+      read.undone = 0;
    }
 
    /// Marked unread by hand from after `message` on.
    pub fn unread_from(&mut self, id: &str, message: u64, mentions: u64) {
       self.counts.remove(id);
+      let newest = self.last(id).unwrap_or_default();
       let read = self.reads.entry(id.to_owned()).or_default();
       read.last = read.last.max(read.acked);
+      // Reading up to any message known by now came before this. With none
+      // known, everything the cache has did.
+      let known = newest.max(read.acked).max(read.undone);
+      read.undone = if known == 0 { u64::MAX } else { known };
       read.acked = message;
       read.mentions = mentions;
-      read.by_hand = true;
    }
 
    /// Takes over what `fresh` found. The cache is written a little late, so
@@ -362,9 +367,9 @@ impl Data {
       self.guilds.extend(fresh.guilds);
       for (id, mut read) in fresh.reads {
          if let Some(held) = self.reads.get(&id)
-            && (held.acked > read.acked || (held.by_hand && held.acked < read.acked))
+            && (held.acked > read.acked || (held.acked < read.acked && read.acked <= held.undone))
          {
-            read.by_hand = held.by_hand;
+            read.undone = held.undone;
             read.acked = held.acked;
             read.mentions = held.mentions;
          }
@@ -485,7 +490,7 @@ pub async fn load(places: Vec<Tab>) -> Data {
          acked:    number(&value, "ack_message_id"),
          last:     number(&value, "last_message_id"),
          mentions: number(&value, "mention_count"),
-         by_hand:  false,
+         undone:   0,
       });
    }
    data

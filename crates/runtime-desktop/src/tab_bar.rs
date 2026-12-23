@@ -488,8 +488,7 @@ fn change(shown: &mut Shown, bar: Bar, now: Instant) -> Option<Duration> {
    };
    // A badge can change before the bookmark moved.
    if let Some(drag) = shown.drag.as_mut()
-      && (order(&shown.bar) != order(&bar)
-         || drag.swapped.is_none_or(|at| now.duration_since(at) > MOVED))
+      && order(&shown.bar) != order(&bar)
    {
       drag.waits = false;
    }
@@ -1723,12 +1722,10 @@ fn drag(
       drag.over = Some(target);
       changed = true;
    }
-   if drag.waits {
-      return (changed, None);
-   }
+   let pause = if drag.waits { MOVED } else { SWAP };
    if drag
       .swapped
-      .is_some_and(|last| now.duration_since(last) < SWAP)
+      .is_some_and(|last| now.duration_since(last) < pause)
    {
       return (changed, None);
    }
@@ -1737,6 +1734,7 @@ fn drag(
       return (changed, None);
    };
    drag.swapped = Some(now);
+   drag.waits = false;
    let told = match what {
       Held::Tab(id) => {
          let into = shown.bar.tabs[to].id;

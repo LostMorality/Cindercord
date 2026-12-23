@@ -1586,7 +1586,7 @@ struct ReviewDb;
 #[sunbird_sdk::plugin(
    grants: [discord_write, http, surfaces],
    description: "Read and write reviews of people and servers with ReviewDB, from their profile or the menu on them",
-   version: "0.3.2-cc.1",
+   version: "0.3.2-cc.2",
    author: "mantikafasi",
    // The SDK this plugin pins is newer than the workspace's: its hover row
    // and markup nodes load only on Sunbird built from that commit on.
