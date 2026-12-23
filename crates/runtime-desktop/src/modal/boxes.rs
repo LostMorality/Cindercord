@@ -139,7 +139,12 @@ pub(super) fn label_div(label: &LabelStyle) -> Option<RawDiv> {
       .unwrap_or_else(|| over_dialog(1.0));
    let size = f32::from(u16::try_from(label.size).unwrap_or(u16::MAX));
    let weight = f32::from(u16::try_from(label.weight).unwrap_or(u16::MAX));
-   let mut line = gpui::text_line(&label.text, color, size, Some(weight))?;
+   let draw = if label.chat {
+      gpui::chat_text_line
+   } else {
+      gpui::text_line
+   };
+   let mut line = draw(&label.text, color, size, Some(weight))?;
    gpui::style_div(&mut line, |s| {
       s.float(s.at.opacity, label.opacity);
       if label.clip {

@@ -2,6 +2,7 @@
 
 use std::{
    env,
+   iter,
    process::Command,
    thread,
    time::{
@@ -62,6 +63,7 @@ use crate::{
       ACCOUNT,
       Host,
       RECORDER,
+      answer,
    },
    session::{
       Paths,
@@ -2115,6 +2117,12 @@ impl App {
       RECORDER.show_settings(false);
    }
 
+   /// The channels the plugin opened the voice message recorder in.
+   #[must_use]
+   pub fn recorders(&self) -> Vec<u64> {
+      RECORDER.recorders()
+   }
+
    /// The links the plugin opened in the browser.
    #[must_use]
    pub fn opened(&self) -> Vec<String> {
@@ -2333,7 +2341,10 @@ impl App {
          "the Discord build has no {event}"
       );
 
-      let Some(taken) = self.session.taken() else {
+      // The messages commands answered with are delivered along with the call.
+      let Some(taken) =
+         iter::from_fn(|| self.session.taken()).find(|taken| answer(taken).is_none())
+      else {
          return false;
       };
       let left = serde_json::from_str::<Call>(&taken).expect("the plugin leaves a call");
@@ -2457,7 +2468,7 @@ impl App {
       RECORDER.raw_requests()
    }
 
-   /// The toasts the plugin showed, in order.
+   /// The toasts and command answers the plugin showed, in order.
    #[must_use]
    pub fn toasts(&self) -> Vec<String> {
       RECORDER.toasts()

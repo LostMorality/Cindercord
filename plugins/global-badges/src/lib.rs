@@ -28,7 +28,14 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   settings::{
+      Kind,
+      Spec,
+      SwitchSpec,
+      define,
+   },
    storage,
+   ui::toast,
 };
 use sunbird_sdk::Api;
 
@@ -49,6 +56,9 @@ struct Options {
    )]
    badge_vault: bool,
 }
+
+/// Pressed by the Toolbox's row of the same name, as Equicord's.
+const REFETCH: &str = "refetch";
 
 const API: &str = "https://badges.equicord.org/users";
 const TTL: u64 = 6 * 60 * 60 * 1000;
@@ -341,7 +351,8 @@ fn read_cache() {
    });
 }
 
-async fn refresh_users() {
+/// Fetches the badges. False when that failed, which leaves the old ones.
+async fn refresh_users() -> bool {
    let response = sunbird::plugin::http::fetch(HttpRequest {
       method:  HttpMethod::Get,
       url:     API.to_owned(),
@@ -351,20 +362,20 @@ async fn refresh_users() {
    .await;
    let Ok(response) = response else {
       STATE.with_borrow_mut(|state| state.refresh_at = now() + RETRY_DELAY);
-      return;
+      return false;
    };
    if response.status != 200 {
       STATE.with_borrow_mut(|state| state.refresh_at = now() + RETRY_DELAY);
-      return;
+      return false;
    }
    let body = String::from_utf8_lossy(&response.body);
    let Some(body) = ApiResponse::parse(&body) else {
       STATE.with_borrow_mut(|state| state.refresh_at = now() + RETRY_DELAY);
-      return;
+      return false;
    };
    if body.users.is_empty() {
       STATE.with_borrow_mut(|state| state.refresh_at = now() + RETRY_DELAY);
-      return;
+      return false;
    }
    let cache = Cache {
       at:    now(),
@@ -381,6 +392,42 @@ async fn refresh_users() {
       state.users = cache.users;
       state.refresh_at = now() + TTL;
    });
+   true
+}
+
+/// The settings with a button after them, which `Options` can't describe.
+fn define_settings() {
+   let switch = |key: &str, title: &str, description: &str, default| {
+      Spec {
+         key:         key.to_owned(),
+         title:       title.to_owned(),
+         description: Some(description.to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default,
+            holds: None,
+         }),
+      }
+   };
+   define(&[
+      switch(
+         "showCustom",
+         "Badge source",
+         "Show where community badges came from in Badge Directory",
+         true,
+      ),
+      switch(
+         "badgeVault",
+         "BadgeVault badges",
+         "Show BadgeVault badges, which any user can make",
+         false,
+      ),
+      Spec {
+         key:         REFETCH.to_owned(),
+         title:       "Refetch Badges".to_owned(),
+         description: Some("Get the badges again now instead of every 6 hours".to_owned()),
+         kind:        Kind::Button(None),
+      },
+   ]);
 }
 
 fn badges_for(user_id: &str) -> Vec<Badge> {
@@ -436,7 +483,19 @@ struct GlobalBadges;
 
 #[sunbird_sdk::plugin(settings: Options, grants: [discord_write, http], description: "Shows user badges from other Discord client mods on profiles", version: "0.5.9", author: "iFlex0x, wolfieeeeeeee", warning: "Fetches badges from Equibadges (badges.equicord.org)")]
 impl Plugin for GlobalBadges {
+   async fn setting_pressed(key: String) {
+      if key == REFETCH {
+         let fetched = refresh_users().await;
+         toast(if fetched {
+            "Successfully refetched badges!"
+         } else {
+            "Couldn't refetch the badges"
+         });
+      }
+   }
+
    async fn init() -> Result<(), String> {
+      define_settings();
       read_cache();
       if now() >= STATE.with_borrow(|state| state.refresh_at) {
          refresh_users().await;

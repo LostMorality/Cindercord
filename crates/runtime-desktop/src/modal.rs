@@ -2181,7 +2181,7 @@ unsafe fn dismiss_modal(_data: *const u8, _window: *mut c_void, _app: *mut c_voi
    // A stale entry lives until the next frame, so this may find none open.
    // An open popout is over the modal, so it goes first.
    let _ = std::panic::catch_unwind(|| {
-      if !crate::popout::close() && !panes::close_menu() {
+      if !crate::plugin_menu::close() && !crate::popout::close() && !panes::close_menu() {
          close_active();
       }
    });
@@ -2529,6 +2529,17 @@ pub fn listen_mouse_move(
    moves: &phoenix_sigs::locate::scroll::MouseMove,
    vtbl: &'static RcFnVtbl,
 ) -> bool {
+   listen_mouse_move_as(div, moves, ptr::dangling_mut::<u8>(), vtbl)
+}
+
+/// [`listen_mouse_move`] whose listener is handed `data`, which is never read
+/// or freed and must not be null.
+pub fn listen_mouse_move_as(
+   div: &mut RawDiv,
+   moves: &phoenix_sigs::locate::scroll::MouseMove,
+   data: *mut u8,
+   vtbl: &'static RcFnVtbl,
+) -> bool {
    let Some(interactivity) = interactivity(div) else {
       return false;
    };
@@ -2545,7 +2556,7 @@ pub fn listen_mouse_move(
       gpui::push_listener(
          moves.push,
          listeners.cast::<c_void>(),
-         ptr::dangling_mut::<u8>(),
+         data,
          ptr::from_ref(vtbl),
       );
    }
@@ -4215,6 +4226,12 @@ unsafe extern "C" fn overlay_render_detour(
                push_overlay(sret, popout);
             }
          });
+         let _ = std::panic::catch_unwind(|| {
+            // SAFETY: as above.
+            if let Some(menu) = unsafe { crate::plugin_menu::build(window, app) } {
+               push_overlay(sret, menu);
+            }
+         });
       }
       // Banners go here even while Settings is open and draws its own copy over
       // itself: this one lies right under it, and is already there the moment
@@ -5778,6 +5795,31 @@ fn select_open(at: (u64, u32)) -> bool {
       .contains(&at)
 }
 
+/// `node` of wasm page `page`, a field or a slider, as a page `width` wide
+/// draws it, for a menu.
+pub fn menu_control(
+   page: u64,
+   node: &PageNode,
+   width: f32,
+   on_event: &Arc<dyn Fn(PageEvent) + Send + Sync>,
+   window: *mut c_void,
+   app: *mut c_void,
+) -> Option<RawDiv> {
+   Tree {
+      msym: MODAL_SYM.get()?,
+      page,
+      section: 0,
+      on_event,
+      width: BodyWidth::Fitted(width),
+      window,
+      app,
+      compact: false,
+      interactive: true,
+      listing: Listing::Off,
+   }
+   .build(node)
+}
+
 /// What drawing a wasm page's tree needs at every node.
 #[derive(Clone, Copy)]
 struct Tree<'a> {
@@ -6042,12 +6084,35 @@ impl Tree<'_> {
             max_height,
             columns,
          } => {
+            // What a dialog as tall as Discord's tallest has between its header
+            // and footer, so neither is pushed out of the window.
+            let room = crate::floating_panels::window_height()
+               .map_or(f32::MAX, |window| (window - SCROLL_CHROME).max(SCROLL_LEAST));
             let mut scroll = gpui::v_stack(8.0)?;
+            // One that takes all of it is the dialog's own, which Discord
+            // draws from edge to edge between two lines.
+            let whole = self.listing == Listing::Off
+               && !self.compact
+               && max_height
+                  .is_some_and(|height| u16::try_from(height).is_ok_and(|height| f32::from(height) >= room));
             gpui::style_div(&mut scroll, |s| {
-               s.length(s.at.size[0], W_FULL);
+               if whole {
+                  let sides = |edges: [usize; 4]| [edges[1], edges[3]];
+                  s.lengths(&sides(s.at.margin), gpui_px(-DIALOG_SIDE));
+                  s.lengths(&sides(s.at.padding), gpui_px(DIALOG_SIDE));
+                  s.length(s.at.margin[0], gpui_px(DIALOG_GAP));
+                  s.lengths(
+                     &[s.at.border_widths[0], s.at.border_widths[2]],
+                     gpui_px(1.0),
+                  );
+                  s.hsla(s.at.border_color, over_dialog(0.1));
+                  s.float(s.at.flex_shrink, 0.0);
+               } else {
+                  s.length(s.at.size[0], W_FULL);
+               }
                if let Some(height) = max_height {
                   let height = f32::from(u16::try_from(*height).unwrap_or(u16::MAX));
-                  s.length(s.at.max_size[1], gpui_px(height));
+                  s.length(s.at.max_size[1], gpui_px(height.min(room)));
                   s.set(s.at.overflow_y, OVERFLOW_SCROLL);
                }
             });
@@ -7564,9 +7629,11 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                ModalAction::Close,
             ));
          }
-         // Mana's `ModalSize`: Choice dialogs are medium and pages large.
+         // Mana's `ModalSize`, 400, 480, 680 and 960 wide: Choice dialogs are
+         // medium and pages large.
          let (subtitle, size) = frame.map_or((None, 3), |(subtitle, size)| {
             let size = match size {
+               DialogSize::Narrow => 0,
                DialogSize::Small => 1,
                DialogSize::Medium => 2,
                DialogSize::Large => 3,
@@ -7913,6 +7980,20 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
 
 /// GPUI's `JustifyContent::SpaceAround`, as `StyleRefinement` stores it.
 const SPACE_AROUND: u8 = 8;
+
+/// The window's height a dialog's scrolling part leaves to its header, its
+/// footer, a field above it and the space around it.
+const SCROLL_CHROME: f32 = 344.0;
+
+/// The space at a dialog's sides.
+const DIALOG_SIDE: f32 = 24.0;
+
+/// What the space between a page's rows lacks of the space Discord leaves over
+/// a dialog's scrolling part.
+const DIALOG_GAP: f32 = 12.0;
+
+/// The least height that cap leaves.
+const SCROLL_LEAST: f32 = 160.0;
 
 /// How far below its own top a dialog draws its title.
 const HEAD_TOP: f32 = 24.0;

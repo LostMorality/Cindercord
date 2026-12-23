@@ -92,7 +92,15 @@ scenario!(lets_everyone_pings_through_when_set_to, |app| {
 });
 
 scenario!(sends_nothing_with_every_setting_off, |app| {
-   for key in ["guild", "everyone", "role", "highlights", "events"] {
+   for key in [
+      "guild",
+      "everyone",
+      "role",
+      "highlights",
+      "events",
+      "showAllChannels",
+      "mobilePush",
+   ] {
       app.setting(key).switch(false);
    }
    app.change(Change::SignedIn);

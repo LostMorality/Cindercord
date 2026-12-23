@@ -91,11 +91,11 @@ scenario!(says_so_when_nothing_is_unread, |app| {
 
 scenario!(drops_the_background_when_told_to, |app| {
    let style = || app.button(MountSlot::ServerList).style();
-   assert_eq!(style(), ButtonStyle::Secondary);
+   assert_eq!(style(), ButtonStyle::Icon);
 
    app.setting("textOnly").switch(true);
    assert_eq!(style(), ButtonStyle::Ghost);
 
    app.setting("textOnly").switch(false);
-   assert_eq!(style(), ButtonStyle::Secondary);
+   assert_eq!(style(), ButtonStyle::Icon);
 });

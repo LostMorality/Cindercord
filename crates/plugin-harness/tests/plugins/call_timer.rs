@@ -13,7 +13,7 @@ scenario!(times_a_call_from_when_i_join, |app| {
    let panel = app.panel().expect("the timer is drawn");
    assert_eq!(panel.title, "In call");
    // A slow run can read it a tick late.
-   assert!(panel.subtitle.starts_with("0:0"), "{}", panel.subtitle);
+   assert!(panel.subtitle.starts_with("00:0"), "{}", panel.subtitle);
 });
 
 scenario!(clears_the_timer_when_i_leave, |app| {

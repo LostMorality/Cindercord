@@ -23,7 +23,10 @@ use std::{
       MutexGuard,
       PoisonError,
    },
-   time::Duration,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -100,7 +103,24 @@ use crate::{
 /// The signed-in user every run sees.
 pub const ACCOUNT: u64 = 1;
 
+/// The flag on a message only this device sees.
+const EPHEMERAL: u64 = 1 << 6;
+
 type Delivery = Box<dyn FnOnce() + Send>;
+
+/// What a command answered, if `message` is one only this device sees.
+pub fn answer(message: &str) -> Option<String> {
+   #[derive(serde::Deserialize)]
+   struct Answer {
+      content: String,
+      flags:   u64,
+   }
+
+   serde_json::from_str::<Answer>(message)
+      .ok()
+      .filter(|answer| answer.flags & EPHEMERAL != 0)
+      .map(|answer| answer.content)
+}
 
 struct State {
    query:    Option<[Delivery; 2]>,
@@ -124,6 +144,8 @@ struct State {
    toasts:   Vec<String>,
    /// The links the plugins opened in the browser.
    opened:   Vec<String>,
+   /// The channels the plugins opened the voice message recorder in.
+   voice:    Vec<u64>,
    copied:   Vec<String>,
    /// Text the plugins typed into the message box, oldest first.
    composed: Vec<String>,
@@ -318,6 +340,7 @@ impl Recorder {
             requests: Vec::new(),
             toasts:   Vec::new(),
             opened:   Vec::new(),
+            voice:    Vec::new(),
             copied:   Vec::new(),
             composed: Vec::new(),
             draft:    String::new(),
@@ -546,6 +569,10 @@ impl Recorder {
 
    pub fn banners(&self) -> Vec<(String, String)> {
       self.with(|state| state.banners.clone())
+   }
+
+   pub fn recorders(&self) -> Vec<u64> {
+      self.with(|state| state.voice.clone())
    }
 
    pub fn opened(&self) -> Vec<String> {
@@ -883,11 +910,20 @@ impl Platform for Recorder {
 
    fn gateway(&self, _store: *mut c_void) {}
 
+   fn deliver(&self, event: &str, data: &str, _expires: Instant) {
+      if event == "MESSAGE_CREATE"
+         && let Some(answer) = answer(data)
+      {
+         self.with(|state| state.toasts.push(answer));
+      }
+   }
+
    fn started(&self, _first_run: bool, _plugins: &[String]) {}
 
    fn here(&self) -> Here {
       Here {
          channel: self.with(|state| state.discord.open().map(|channel| channel.to_string())),
+         guild: self.with(|state| state.discord.open_server().map(|server| server.to_string())),
          ..Here::default()
       }
    }
@@ -1188,6 +1224,16 @@ impl Platform for Recorder {
    fn start_gesture(&self, message: u64, gesture: Gesture) -> Result<(), UiRefusal> {
       record(format!("start_gesture {message} {gesture:?}"));
       Ok(())
+   }
+
+   fn record_voice(&self, channel: u64) -> Result<(), UiRefusal> {
+      self.with(|state| {
+         if !matches!(state.host, Host::Linux | Host::Windows) {
+            return Err(UiRefusal::NotOnThisPlatform);
+         }
+         state.voice.push(channel);
+         Ok(())
+      })
    }
 
    fn command_added(&self, command: &WasmCommand) -> Result<(), CommandRefusal> {

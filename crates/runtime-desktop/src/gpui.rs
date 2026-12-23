@@ -2477,6 +2477,19 @@ pub fn text_line(
    Builder::new(SYMBOLS.get()?).text_line_weighted(text, color_hsla, font_px, weight)
 }
 
+/// [`text_line`] that grows with the user's chat text size, 16px being
+/// Discord's default.
+pub fn chat_text_line(
+   text: &str,
+   color_hsla: [f32; 4],
+   font_px: f32,
+   weight: Option<f32>,
+) -> Option<RawDiv> {
+   Builder::new(SYMBOLS.get()?)
+      .zoomed()
+      .text_line_weighted(text, color_hsla, font_px, weight)
+}
+
 /// `prepared` drawn like a message's text, in Discord's text color.
 pub fn markup_div(prepared: &crate::markup::Prepared) -> Option<RawDiv> {
    let b = Builder::new(SYMBOLS.get()?);
@@ -2491,7 +2504,7 @@ pub fn message_text_div(
    note: Option<&str>,
 ) -> Option<RawDiv> {
    Some(markup::draw_message(
-      &Builder::new(SYMBOLS.get()?),
+      &Builder::new(SYMBOLS.get()?).zoomed(),
       prepared,
       color,
       note,

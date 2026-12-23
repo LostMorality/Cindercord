@@ -139,6 +139,11 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
             crate::plugin_store::open_own(call.plugin);
          } else {
             open(call.plugin, args.page.as_deref(), args.tab.as_deref())?;
+            if args.page.is_none() {
+               // Settings may be closed. A call holds the plugin's engine, and
+               // this waits for them to draw.
+               std::thread::spawn(crate::settings::show_cindercord);
+            }
          }
       },
       other => return Err(unhooked(Surface::SettingsPages, other)),
@@ -245,8 +250,8 @@ pub fn open_tab(tab: &str) -> Result<(), SurfaceError> {
    open("", None, Some(tab))
 }
 
-/// Opens Cindercord's settings, on its tab `tab` when given, or sends
-/// `page-opened` for the plugin's page `page`.
+/// Opens Cindercord's settings, on its tab `tab` when given, or on the plugin's
+/// page `page`, which it is asked for with `page-opened`.
 fn open(plugin: &str, page: Option<&str>, tab: Option<&str>) -> Result<(), SurfaceError> {
    let Some(id) = page else {
       if let Some(tab) = tab {
@@ -274,7 +279,16 @@ fn open(plugin: &str, page: Option<&str>, tab: Option<&str>) -> Result<(), Surfa
       .cloned()
       .ok_or(SurfaceError::Invalid)?;
    // A call holds the plugin's engine, so the event goes from another thread.
-   std::thread::spawn(move || opened(&page));
+   std::thread::spawn(move || {
+      if inside_row().as_deref() == Some(page.row_id().as_str()) {
+         return;
+      }
+      // Without Settings the page opens over the window instead.
+      if crate::settings::show_cindercord() {
+         want(&page);
+      }
+      opened(&page);
+   });
    Ok(())
 }
 
@@ -283,6 +297,11 @@ pub fn shown() -> Vec<Page> {
    let pages = PAGES.lock().unwrap_or_else(PoisonError::into_inner).clone();
    (*SHOWN.lock().unwrap_or_else(PoisonError::into_inner)).clone_from(&pages);
    pages
+}
+
+/// Has the page `page`'s plugin opens next go in the settings pane.
+fn want(page: &Page) {
+   *WANTED.lock().unwrap_or_else(PoisonError::into_inner) = Some((page.clone(), Instant::now()));
 }
 
 /// The click of the row pushed in slot `slot`.
@@ -298,7 +317,7 @@ pub fn clicked(slot: usize) {
    if inside_row().as_deref() == Some(page.row_id().as_str()) {
       return;
    }
-   *WANTED.lock().unwrap_or_else(PoisonError::into_inner) = Some((page.clone(), Instant::now()));
+   want(&page);
    // The click runs on Discord's UI thread, which a JS listener may wait on.
    std::thread::spawn(move || opened(&page));
 }

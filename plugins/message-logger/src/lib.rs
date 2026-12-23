@@ -1277,7 +1277,7 @@ fn show_history(id: u64) {
          &Dialog {
             title:    "Message Edit History".to_owned(),
             subtitle: None,
-            size:     DialogSize::Large,
+            size:     DialogSize::Medium,
          },
          &column,
          Some(&footer),

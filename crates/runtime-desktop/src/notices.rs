@@ -183,6 +183,7 @@ pub fn show(notice: Notice) -> Option<u64> {
    if !READY.load(Ordering::Acquire) {
       return None;
    }
+   crate::notice_log::keep(&notice);
    let id = NEXT.fetch_add(1, Ordering::Relaxed);
    {
       let mut shown = shown();

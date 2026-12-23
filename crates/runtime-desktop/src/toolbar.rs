@@ -472,7 +472,14 @@ fn drawn(button: &HeaderButton, place: Place) -> Option<gpui::RawDiv> {
       s.float(s.at.flex_shrink, 0.0);
    });
    gpui::hover_background(&mut cell, element, colors.hover);
-   let mut icon = gpui::svg_any(icon, icon_size, colors.icon)?;
+   // As Discord's while what they open is, without the tooltip over it.
+   let open = crate::plugin_menu::open_under(button.id);
+   let color = if open {
+      popout::token("interactive-icon-active", colors.strong)
+   } else {
+      colors.icon
+   };
+   let mut icon = gpui::svg_any(icon, icon_size, color)?;
    gpui::push_any(&mut cell, &mut icon);
    gpui::pointing(&mut cell);
    // Ids start at 1, so the data pointer is never null.
@@ -481,7 +488,7 @@ fn drawn(button: &HeaderButton, place: Place) -> Option<gpui::RawDiv> {
       ptr::without_provenance_mut(usize::try_from(button.id).ok()?),
       &PRESS_VTBL,
    );
-   let mut tipped = popout::with_tip(cell, element, Some(&button.label))?;
+   let mut tipped = popout::with_tip(cell, element, (!open).then_some(button.label.as_str()))?;
    let mut holder = gpui::raw_div()?;
    gpui::style_div(&mut holder, |s| s.float(s.at.flex_shrink, 0.0));
    gpui::push_any(&mut holder, &mut tipped);
@@ -496,7 +503,7 @@ fn drawn(button: &HeaderButton, place: Place) -> Option<gpui::RawDiv> {
 /// Keeps the pointer from reaching what is behind `div`, GPUI's `occlude`.
 /// What is inside `div` still takes it. False when the build's field for it
 /// isn't known.
-fn block_behind(div: &mut gpui::RawDiv) -> bool {
+pub fn block_behind(div: &mut gpui::RawDiv) -> bool {
    let behavior = BEHAVIOR.load(Ordering::Acquire);
    let Some(interactivity) = modal::interactivity(div).filter(|_| behavior != 0) else {
       return false;
@@ -526,7 +533,10 @@ unsafe fn pressed(
       }
       // SAFETY: GPUI hands mouse listeners the live `&mut App`.
       unsafe { modal::stop_propagation(app) };
-      let _ = worker().send(data as u64);
+      // SAFETY: this listener's live hitbox.
+      if unsafe { crate::plugin_menu::button_pressed(data as u64, hitbox) } {
+         let _ = worker().send(data as u64);
+      }
    });
 }
 

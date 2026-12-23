@@ -61,6 +61,7 @@ use crate::{
          with_derived,
       },
       selector::{
+         Level,
          Selector,
          Target,
       },
@@ -92,6 +93,37 @@ pub struct Sheet {
 }
 
 impl Sheet {
+   /// The background and the text color the rules give the element `name`,
+   /// wherever it is.
+   #[must_use]
+   pub fn colors_of(&self, name: &str) -> (Option<Color>, Option<Color>) {
+      let level = |name, target| {
+         Level {
+            name,
+            target,
+            container: false,
+            ..Level::EMPTY
+         }
+      };
+      let (mut fill, mut text) = (None, None);
+      for target in [Target::Box, Target::Text] {
+         let path = [level(name.as_bytes(), Target::Div), level(&[], target)];
+         for rule in &self.rules {
+            if rule.block != Block::Set || !rule.selector.matches(&path) {
+               continue;
+            }
+            for prop in rule.props.iter() {
+               match (target, prop) {
+                  (Target::Box, Prop::Background(color)) => fill = Some(*color),
+                  (Target::Text, Prop::TextColor(color)) => text = Some(*color),
+                  _ => {},
+               }
+            }
+         }
+      }
+      (fill, text)
+   }
+
    /// The final radius shared by all four corners of the root box.
    #[must_use]
    pub fn root_radius(&self) -> Option<Len> {
@@ -1023,6 +1055,18 @@ mod tests {
             .iter()
             .all(|rule| { !format!("{:?}", rule.selector).contains("user-settings") })
       );
+   }
+
+   #[test]
+   fn the_colors_of_one_element_are_the_last_rules_that_name_it() {
+      let found = read(
+         "#menu-item::box { background: #111; }\n#menu-item::box { background: #222; \
+          }\n#menu-item::text { color: #fff; }\n#menu-item-danger::text { color: #f00; }",
+      );
+      let (fill, text) = found.dark.colors_of("menu-item");
+      assert_eq!(fill, Some(Color::rgb(0x22, 0x22, 0x22)));
+      assert_eq!(text, Some(Color::rgb(0xFF, 0xFF, 0xFF)));
+      assert_eq!(found.dark.colors_of("nothing"), (None, None));
    }
 
    #[test]

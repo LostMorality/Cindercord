@@ -85,6 +85,7 @@ pub(crate) enum Made {
    },
    Box(Box<ui::BoxStyle>),
    Label(ui::Label),
+   ChatLabel(ui::Label),
    ServerIcon(u64, u32),
    Tabs(ui::Select),
    TabBar(ui::Select),
@@ -301,7 +302,8 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
          }
       },
       Made::Box(style) => PageKind::Box(Box::new(box_style(style))),
-      Made::Label(label) => PageKind::Label(label_style(label)),
+      Made::Label(label) => PageKind::Label(label_style(label, false)),
+      Made::ChatLabel(label) => PageKind::Label(label_style(label, true)),
       &Made::ServerIcon(guild, size) => PageKind::ServerIcon { guild, size },
       Made::Slider(slider) => {
          // The platform keeps the user's drag, so the value is the
@@ -390,8 +392,9 @@ fn box_style(style: &ui::BoxStyle) -> BoxStyle {
    }
 }
 
-fn label_style(label: &ui::Label) -> LabelStyle {
+fn label_style(label: &ui::Label, chat: bool) -> LabelStyle {
    LabelStyle {
+      chat,
       text:    label.text.clone(),
       size:    label.size,
       weight:  label.weight,
@@ -602,9 +605,14 @@ pub(crate) enum How<'a> {
    /// That tab's page on the user's profile.
    Tab(&'a WasmTab, u64),
    Dialog(Dialog),
+   /// A menu under the header button mounted as this. Desktop only.
+   Menu(u64),
    /// A floating panel over Discord's own window, with a header tree drawn
    /// beside its collapse and close controls. Desktop only.
-   Floating(crate::platform::FloatingPanelLook, Option<Arc<Mutex<NodeData>>>),
+   Floating(
+      crate::platform::FloatingPanelLook,
+      Option<Arc<Mutex<NodeData>>>,
+   ),
 }
 
 impl Guest {
@@ -624,11 +632,12 @@ impl Guest {
       dialog: ui::Dialog,
       root: &Resource<Node>,
       footer: Option<&Resource<Node>>,
+      size: DialogSize,
    ) -> Result<Resource<Mounted>, ui::UiError> {
       let footer = footer.map(|footer| self.free_tree(footer)).transpose()?;
       let shown = Dialog {
          subtitle: dialog.subtitle,
-         size: dialog.size.into(),
+         size,
          footer,
       };
       self.show(dialog.title, root, How::Dialog(shown))
@@ -702,6 +711,7 @@ impl Guest {
       let shown = match how {
          How::Tab(tab, user) => platform.show_tab(tab, user, id, &spec),
          How::Page | How::Dialog(_) => platform.open_page(id, &spec),
+         How::Menu(button) => platform.open_button_menu(id, button, &spec),
          How::Floating(look, _) => platform.open_floating_panel(id, &spec, &look),
       };
       if let Err(refused) = shown {

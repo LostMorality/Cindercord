@@ -19,10 +19,7 @@ use crate::{
          local_offset,
          now,
       },
-      json::{
-         Kind,
-         Value,
-      },
+      json::Value,
       types::Icon,
       ui::{
          Align,
@@ -41,6 +38,8 @@ use crate::{
 
 /// Discord's `status-danger`, which the original's red text is.
 const DANGER: &str = "status-danger";
+/// Discord's `red-460`, which the original's red names, titles and links are.
+const DEEP: &str = "#be3535";
 /// The original's overlay, Discord's red-430 at 15%.
 const OVERLAY: &str = "#f0474726";
 const FILE_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M6 1h7v6a2 2 0 0 0 2 2h6v11a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V4a3 3 0 0 1 3-3Zm9 .6L20.4 7H15V1.6Z"/></svg>"##;
@@ -89,9 +88,7 @@ struct Channel {
 
 #[derive(Default)]
 struct Member {
-   nick:  Option<String>,
-   /// `#rrggbb` of the highest role with a color.
-   color: Option<String>,
+   nick: Option<String>,
 }
 
 /// What Discord's cache says about the places and people of the logs.
@@ -108,29 +105,6 @@ fn marks(count: usize) -> String {
 
 fn number(text: Option<String>) -> Option<u64> {
    text?.parse().ok()
-}
-
-/// A role's color and place in its server's list.
-fn role_colors(guild: &Value) -> HashMap<u64, (u64, String)> {
-   // Phoenix keeps a server's roles as a list or by id.
-   let roles = match guild.kind() {
-      Kind::Object => guild.entries().into_iter().map(|(_, role)| role).collect(),
-      _ => guild.items(),
-   };
-   roles
-      .into_iter()
-      .filter_map(|role| {
-         let color = role.get("color")?.unsigned().filter(|color| *color != 0)?;
-         let at = role
-            .get("position")
-            .and_then(|at| at.unsigned())
-            .unwrap_or(0);
-         Some((
-            role.get("id")?.unsigned()?,
-            (at, format!("#{:06x}", color & 0xFF_FFFF)),
-         ))
-      })
-      .collect()
 }
 
 impl Places {
@@ -172,11 +146,9 @@ impl Places {
          })
          .collect();
       let guilds: HashSet<u64> = people.iter().map(|(guild, _)| *guild).collect();
-      let mut colors = HashMap::new();
       for part in guilds.into_iter().collect::<Vec<_>>().chunks(KEYS) {
          let query = format!(
-            "SELECT k, json_extract(CAST(v AS TEXT), '$.properties.name'), json_extract(CAST(v AS \
-             TEXT), '$.roles') FROM guilds WHERE k IN ({})",
+            "SELECT k, json_extract(CAST(v AS TEXT), '$.properties.name') FROM guilds WHERE k IN ({})",
             marks(part.len())
          );
          for row in rows(query, part.iter().map(|id| format!("{id:020}")).collect()).await {
@@ -186,15 +158,11 @@ impl Places {
             if let Some(name) = cell_text(row.get(1)) {
                places.guilds.insert(id, name);
             }
-            if let Some(roles) = cell_text(row.get(2)).as_deref().and_then(Value::parse) {
-               colors.insert(id, role_colors(&roles));
-            }
          }
       }
       for part in people.into_iter().collect::<Vec<_>>().chunks(KEYS) {
          let query = format!(
-            "SELECT k, json_extract(CAST(v AS TEXT), '$.nick'), json_extract(CAST(v AS TEXT), \
-             '$.roles') FROM members WHERE k IN ({})",
+            "SELECT k, json_extract(CAST(v AS TEXT), '$.nick') FROM members WHERE k IN ({})",
             marks(part.len())
          );
          let keys = part
@@ -208,21 +176,8 @@ impl Places {
             }) else {
                continue;
             };
-            let roles = cell_text(row.get(2))
-               .as_deref()
-               .and_then(Value::parse)
-               .map(|roles| roles.items())
-               .unwrap_or_default();
-            let color = colors.get(&guild).and_then(|colors| {
-               roles
-                  .iter()
-                  .filter_map(|role| colors.get(&role.unsigned()?))
-                  .max_by_key(|(at, _)| *at)
-                  .map(|(_, color)| color.clone())
-            });
             places.members.insert((guild, user), Member {
                nick: cell_text(row.get(1)),
-               color,
             });
          }
       }
@@ -381,6 +336,18 @@ pub fn label(text: &str, size: u32, weight: u32, color: Option<&str>) -> Result<
    })
 }
 
+/// [`label`] that grows with the user's chat text size, as messages do.
+fn chat_label(text: &str, size: u32, weight: u32, color: &str) -> Result<Node, UiError> {
+   Node::create_chat_label(Hook::LogsStatic.into(), &Label {
+      text: text.to_owned(),
+      size,
+      weight,
+      color: Some(color.to_owned()),
+      opacity: 1.0,
+      clip: false,
+   })
+}
+
 /// Muted text on the line that larger text beside it stands on.
 fn small(text: &str, size: u32, weight: u32, red: Option<&str>) -> Result<Node, UiError> {
    let raised = put(BoxStyle {
@@ -388,7 +355,7 @@ fn small(text: &str, size: u32, weight: u32, red: Option<&str>) -> Result<Node, 
       ..ROW_BOX
    })?;
    raised.insert(
-      &label(text, size, weight, Some(red.unwrap_or("text-muted")))?,
+      &chat_label(text, size, weight, red.unwrap_or("text-muted"))?,
       None,
    );
    Ok(raised)
@@ -507,7 +474,7 @@ fn file(name: &str, bytes: Option<f64>, red: Option<&str>) -> Result<Node, UiErr
       ..COLUMN_BOX
    })?;
    words.insert(
-      &label(name, 16, 400, Some(red.unwrap_or("text-link")))?,
+      &label(name, 16, 400, Some(red.map_or("text-link", |_| DEEP)))?,
       None,
    );
    if let Some(bytes) = bytes {
@@ -580,7 +547,7 @@ fn embed(value: &Value, red: Option<&str>) -> Result<Option<Node>, UiError> {
    }
    if let Some(title) = text_of(value, "title") {
       let linked = text_of(value, "url").map(|_| "text-link");
-      add(label(&title, 16, 600, red.or(linked))?);
+      add(label(&title, 16, 600, red.map(|_| DEEP).or(linked))?);
    }
    if let Some(description) = text_of(value, "description") {
       add(match red {
@@ -758,10 +725,10 @@ pub fn draw(
    let entry = log.entry;
    let deleted = entry.deleted_at.is_some();
    let red = (deleted && style == DeleteStyle::Text).then_some(DANGER);
+   let named = red.map_or("text-strong", |_| DEEP);
    let guild = places.guild_of(entry);
    let whole = put(BoxStyle {
       fill: true,
-      margin: (if log.starts { 17 } else { 0 }, 0),
       ..COLUMN_BOX
    })?;
    let row = put(BoxStyle {
@@ -795,17 +762,16 @@ pub fn draw(
                .author
                .map_or_else(|| "Unknown User".to_owned(), |id| id.to_string())
          });
-      let color = member.and_then(|member| member.color.as_deref());
       let head = put(BoxStyle {
          gap: 8,
          align: Align::End,
          ..ROW_BOX
       })?;
       head.insert(
-         &label(&name, 16, 500, Some(color.unwrap_or("text-strong")))?,
+         &chat_label(&name, 16, 500, named)?,
          None,
       );
-      head.insert(&small(&time(sent(log.id)), 12, 500, red)?, None);
+      head.insert(&small(&time(sent(log.id)), 12, 500, None)?, None);
       body.insert(&head, None);
    }
    let edits: Vec<&Change> = entry

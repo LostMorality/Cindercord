@@ -736,7 +736,7 @@ fn menu_line() -> Option<RawDiv> {
 }
 
 /// The line between two groups of a menu's rows.
-fn parting(colors: &Colors) -> Option<RawDiv> {
+pub fn parting(colors: &Colors) -> Option<RawDiv> {
    let mut line = gpui::raw_div()?;
    gpui::style_div(&mut line, |s| {
       s.length(s.at.size[1], gpui::gpui_px(1.0));
@@ -752,7 +752,7 @@ fn parting(colors: &Colors) -> Option<RawDiv> {
 }
 
 /// The box at the end of a menu's row that turns something on or off.
-fn checkbox(checked: bool, colors: &Colors) -> Option<RawDiv> {
+pub fn checkbox(checked: bool, colors: &Colors) -> Option<RawDiv> {
    const TICK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21.7 5.3a1 1 0 0 1 0 1.4l-12 12a1 1 0 0 1-1.4 0l-6-6a1 1 0 1 1 1.4-1.4L9 16.58l11.3-11.3a1 1 0 0 1 1.4 0Z"/></svg>"#;
    static PATH: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
    let mut cell = gpui::h_row(0.0, false)?;
@@ -790,7 +790,7 @@ fn button_row(index: usize, row: &crate::server_button::Row, colors: &Colors) ->
          crate::mana_theme::color_to_hsla(danger, None),
       )
    } else {
-      colors.strong
+      token("text-default", colors.strong)
    };
    let mut line = menu_line()?;
    if row.disabled {
@@ -801,7 +801,7 @@ fn button_row(index: usize, row: &crate::server_button::Row, colors: &Colors) ->
       gpui::hover_background(
          &mut line,
          &format!("sunbird-popout-menu-row-{index}"),
-         colors.hover,
+         crate::elements::menu_row(row.danger).0.unwrap_or(colors.hover),
       );
       let slot = std::ptr::without_provenance_mut::<u8>(index + 1);
       crate::modal::listen_mouse_down(&mut line, slot, &ROW_VTBL);
@@ -826,9 +826,20 @@ fn menu_row(row: &CopyRow, colors: &Colors) -> Option<RawDiv> {
    let mut line = menu_line()?;
    gpui::pointing(&mut line);
    #[cfg(all(windows, x86_desktop))]
-   gpui::hover_background(&mut line, "sunbird-popout-menu-row", colors.hover);
+   gpui::hover_background(
+      &mut line,
+      "sunbird-popout-menu-row",
+      crate::elements::menu_row(false).0.unwrap_or(colors.hover),
+   );
    crate::modal::listen_mouse_down(&mut line, std::ptr::dangling_mut::<u8>(), &COPY_VTBL);
-   let label = text_in(row.label, 14.0, MEDIUM, colors.strong, true, gpui::gpui_px)?;
+   let label = text_in(
+      row.label,
+      14.0,
+      MEDIUM,
+      token("text-default", colors.strong),
+      true,
+      gpui::gpui_px,
+   )?;
    line = gpui::push_div(line, label);
    if let Some(mut icon) = crate::icons::path(&crate::profile::icon_spec("Id"))
       .and_then(|path| gpui::svg_any(path, gpui::gpui_px(18.0), colors.icon))

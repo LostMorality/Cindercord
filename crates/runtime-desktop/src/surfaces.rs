@@ -19,6 +19,7 @@
 //! | `plugin-store` | [`crate::plugin_store`] | B11 |
 //! | `audio` | [`crate::audio`] | B12 |
 //! | `settings-pages` | [`crate::settings_pages`] | B15 |
+//! | `reactions` | [`crate::reactors`] | |
 
 #![allow(
    dead_code,
@@ -78,6 +79,7 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       Surface::PluginStore => crate::plugin_store::call(call),
       Surface::Audio => crate::audio::call(call),
       Surface::SettingsPages => crate::settings_pages::call(call),
+      Surface::Reactions => crate::reactors::call(call),
    }
 }
 
@@ -92,6 +94,7 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
       Surface::PluginStore => crate::plugin_store::listened(listener),
       Surface::Audio => crate::audio::listened(listener),
       Surface::SettingsPages => crate::settings_pages::listened(listener),
+      Surface::Reactions => crate::reactors::listened(listener),
    }?;
    listeners().push(listener.clone());
    Ok(())
@@ -116,6 +119,7 @@ pub fn unlistened(listener: &SurfaceListener) {
       Surface::PluginStore => crate::plugin_store::unlistened(listener),
       Surface::Audio => crate::audio::unlistened(listener),
       Surface::SettingsPages => crate::settings_pages::unlistened(listener),
+      Surface::Reactions => crate::reactors::unlistened(listener),
    }
 }
 

@@ -39,6 +39,8 @@
 //! | `apply-updates` | `{}` | `null` |
 //! | `themes` | `{}` | `[{name, title, enabled, description, author, has_settings}]` |
 //! | `set-theme` | `{name, enabled}` | `null` |
+//! | `notice-log` | `{}` | `[{id, at, title, body, icon}]`, the newest first |
+//! | `clear-notice-log` | `{id?}` | `null` |
 //!
 //! Events: `plugin-toggled` `{plugin, enabled}` for each switch that changed
 //! and `plugins-changed` `{}` once per change to the list or any switch.
@@ -199,6 +201,18 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
          "enabled": crate::mana_theme::quick_css_on(),
       })),
       "set-quick-css" => set_quick_css(&args),
+      "notice-log" => Ok(crate::notice_log::list()),
+      "clear-notice-log" => {
+         let id = match args.get("id") {
+            None => None,
+            Some(id) => {
+               let id = id.as_str().and_then(|id| id.parse().ok());
+               Some(id.ok_or(SurfaceError::Invalid)?)
+            },
+         };
+         crate::notice_log::clear(id);
+         Ok(Value::Null)
+      },
       other => return Err(unhooked(Surface::PluginStore, other)),
    }?;
    Ok(answer.to_string())
@@ -291,7 +305,7 @@ fn switch_changes(
 // ---------------------------------------------------------------------------
 
 /// Queues `job` on the worker, starting it if needed. Jobs run in order.
-fn submit(job: Job) {
+pub fn submit(job: Job) {
    let mut worker = lock(&WORKER);
    let job = match worker.as_ref() {
       Some(sender) => {
@@ -689,13 +703,13 @@ fn store_dir() -> Option<PathBuf> {
    phoenix_runtime::state().map(|state| state.home.join("plugin-store"))
 }
 
-fn store_file(name: &str) -> Result<PathBuf, SurfaceError> {
+pub fn store_file(name: &str) -> Result<PathBuf, SurfaceError> {
    store_dir()
       .map(|dir| dir.join(name))
       .ok_or(SurfaceError::Failed)
 }
 
-fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
+pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
    let bytes = std::fs::read(path).ok()?;
    match serde_json::from_slice(&bytes) {
       Ok(value) => Some(value),
@@ -708,7 +722,7 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
 
 /// Writes `value` to `path` through a temporary file, so a crash never
 /// leaves half a file.
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), SurfaceError> {
+pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), SurfaceError> {
    let write = || -> std::io::Result<()> {
       if let Some(dir) = path.parent() {
          std::fs::create_dir_all(dir)?;
@@ -1431,8 +1445,9 @@ fn set_theme(args: &Value) -> Result<Value, SurfaceError> {
 }
 
 /// `plugin`'s settings as a quick menu draws them, in order: each with its
-/// key, title, kind (`switch`, `select`, `multi`, `button`, or `other` for
-/// the ones a menu leaves out), value and, for selects, the options.
+/// key, title, kind (`switch`, `select`, `multi`, `slider`, `button`, or
+/// `other` for the ones a menu leaves out), value and, for selects, the
+/// options, or for sliders `min`, `max` and `step`.
 fn options(caller: &Caller, args: &Value) -> Result<Value, SurfaceError> {
    let name = text_arg(args, "plugin")?;
    let plugins = installed(caller)?;
@@ -1461,6 +1476,17 @@ fn options(caller: &Caller, args: &Value) -> Result<Value, SurfaceError> {
                   ("multi", json!(chosen), Some(choices(options)))
                },
                Control::Button => ("button", Value::Null, None),
+               Control::Slider {
+                  value,
+                  min,
+                  max,
+                  step,
+               } => {
+                  out["min"] = json!(min);
+                  out["max"] = json!(max);
+                  out["step"] = json!(step);
+                  ("slider", json!(value), None)
+               },
                _ => ("other", Value::Null, None),
             };
             out["kind"] = Value::from(kind);

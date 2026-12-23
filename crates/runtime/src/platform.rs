@@ -884,6 +884,7 @@ pub struct DialogSpec {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogSize {
+   Narrow,
    Small,
    Medium,
    Large,
@@ -969,6 +970,8 @@ pub struct BoxStyle {
 /// The text of a [`PageKind::Label`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct LabelStyle {
+   /// Grows with the user's chat text size.
+   pub chat:    bool,
    pub text:    String,
    pub size:    u32,
    pub weight:  u32,
@@ -1371,10 +1374,12 @@ pub enum Surface {
    Audio,
    /// Settings pages, the settings header and channel settings (B15).
    SettingsPages,
+   /// The avatars of who reacted, in a message's reactions.
+   Reactions,
 }
 
 impl Surface {
-   pub const ALL: [Self; 8] = [
+   pub const ALL: [Self; 9] = [
       Self::Composer,
       Self::Profile,
       Self::Menus,
@@ -1383,6 +1388,7 @@ impl Surface {
       Self::PluginStore,
       Self::Audio,
       Self::SettingsPages,
+      Self::Reactions,
    ];
 
    /// The area name plugins pass.
@@ -1397,6 +1403,7 @@ impl Surface {
          Self::PluginStore => "plugin-store",
          Self::Audio => "audio",
          Self::SettingsPages => "settings-pages",
+         Self::Reactions => "reactions",
       }
    }
 
@@ -1411,7 +1418,8 @@ impl Surface {
          | Self::Menus
          | Self::Backdrop
          | Self::Audio
-         | Self::SettingsPages => None,
+         | Self::SettingsPages
+         | Self::Reactions => None,
       }
    }
 
@@ -2004,6 +2012,12 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Draws `page` as a menu under the header button mounted as `button`.
+   /// Desktop only, and `close_page` and `update_page` take it as any page.
+   fn open_button_menu(&self, _id: u64, _button: u64, _page: &PageSpec) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Changes an open floating panel in place. Desktop only.
    fn set_floating_panel(&self, _id: u64, _look: &FloatingPanelLook) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
@@ -2035,6 +2049,11 @@ pub trait Platform: Sync {
 
    /// Starts `gesture` on `message` as a double tap that picked it would.
    fn start_gesture(&self, _message: u64, _gesture: Gesture) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Opens Discord's voice message recorder in `channel`.
+   fn record_voice(&self, _channel: u64) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
 

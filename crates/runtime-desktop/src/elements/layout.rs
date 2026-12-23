@@ -326,7 +326,8 @@ unsafe fn enter(call: &Call) -> Leave {
    let lensing = super::lensing();
    let room = crate::rail_row::placement();
    let marking = crate::edits::clicking();
-   if adding() || !(inspecting || styling || marking || lensing || room.is_some()) {
+   let reacting = crate::reactors::wanted();
+   if adding() || !(inspecting || styling || marking || reacting || lensing || room.is_some()) {
       return leave;
    }
    let [window, _, env, ..] = call.x;
@@ -343,6 +344,13 @@ unsafe fn enter(call: &Call) -> Leave {
    if marking {
       // SAFETY: the window and Div belong to this layout call.
       unsafe { mark_edited(window, div) };
+   }
+   if reacting
+      // SAFETY: as above.
+      && let Some((_, name, _)) = unsafe { own_name(window, div) }
+   {
+      // SAFETY: as above, with the name of the `Div`.
+      unsafe { crate::reactors::lay_out(name, div) };
    }
    if styling {
       // SAFETY: as above.

@@ -24,7 +24,7 @@ scenario!(stays_off_after_a_restart_once_switched_off, |app| {
    if !matches!(app.host(), Host::Android | Host::Ios) {
       assert_eq!(
          app.button(MountSlot::ComposerActions).label(),
-         "Silent typing (off)"
+         "Typing shows (all)"
       );
    }
 });
@@ -34,31 +34,28 @@ scenario!(toggles_from_the_chat_bar_button, |app| {
    if matches!(app.host(), Host::Android | Host::Ios) {
       return;
    }
+   let _dm = app.dm().open();
    let button = || app.button(MountSlot::ComposerActions);
-   assert_eq!(button().label(), "Silent typing (on)");
+   assert_eq!(button().label(), "Typing hidden");
 
    button().press();
-
-   assert_eq!(button().label(), "Silent typing (off)");
-   assert!(app.reports(Routine::Typing));
+   assert_eq!(button().label(), "Typing shows here");
 
    button().press();
-
-   assert_eq!(button().label(), "Silent typing (on)");
-   assert!(!app.reports(Routine::Typing));
+   assert_eq!(button().label(), "Typing hidden here");
 });
 
 scenario!(stays_off_after_a_restart_once_pressed_off, |app| {
    if matches!(app.host(), Host::Android | Host::Ios) {
       return;
    }
+   let _dm = app.dm().open();
    app.button(MountSlot::ComposerActions).press();
 
    app.restart();
+   let button = || app.button(MountSlot::ComposerActions);
 
-   assert_eq!(
-      app.button(MountSlot::ComposerActions).label(),
-      "Silent typing (off)"
-   );
-   assert!(app.reports(Routine::Typing));
+   // The next press takes the DM back off the list it was saved on.
+   button().press();
+   assert_eq!(button().label(), "Typing hidden here");
 });

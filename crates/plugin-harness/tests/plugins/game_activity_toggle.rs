@@ -7,7 +7,7 @@ use plugin_harness::{
 scenario!(shows_whether_game_activity_is_shared, |app| {
    assert_eq!(
       app.button(MountSlot::AccountActions).label(),
-      "Hide game activity"
+      "Disable Game Activity"
    );
 
    app.hide_game_activity();
@@ -15,7 +15,7 @@ scenario!(shows_whether_game_activity_is_shared, |app| {
 
    assert_eq!(
       app.button(MountSlot::AccountActions).label(),
-      "Show game activity"
+      "Enable Game Activity"
    );
 });
 
@@ -24,15 +24,16 @@ scenario!(toggles_game_activity_through_discord_settings, |app| {
    assert!(!app.shows_game_activity());
    assert_eq!(
       app.button(MountSlot::AccountActions).label(),
-      "Show game activity"
+      "Enable Game Activity"
    );
 
    app.button(MountSlot::AccountActions).press();
    assert!(app.shows_game_activity());
    assert_eq!(
       app.button(MountSlot::AccountActions).label(),
-      "Hide game activity"
+      "Disable Game Activity"
    );
-   assert!(app.requests().is_empty());
+   // It reads the linked accounts for its Spotify rows, and writes nothing.
+   assert!(app.raw_requests().iter().all(|sent| sent.method == "GET"));
    assert!(app.toasts().is_empty());
 });

@@ -3236,6 +3236,7 @@ fn show_panel<'js>(registry: &Desktop<'js>, plugin: &str, id: u64, spec: PanelSp
          id:     button,
          label:  spec.label,
          icon:   spec.icon,
+         avatar: None,
          active: spec.active,
       });
    }

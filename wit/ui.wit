@@ -375,7 +375,10 @@ interface ui {
       update-box: func(style: box-style) -> result<_, ui-error>;
       /// Refused like `create-box`.
       create-label: static func(tag: u32, label: label) -> result<node, ui-error>;
-      /// `wrong-kind` on a node not made with `create-label`.
+      /// `create-label` whose size grows with the user's chat text size, 16 being what a message
+      /// is at Discord's default. Phones draw it like `create-label`.
+      create-chat-label: static func(tag: u32, label: label) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-label` or `create-chat-label`.
       update-label: func(label: label) -> result<_, ui-error>;
       /// A desktop row. Insert its content first, then the controls to reveal at the upper
       /// right while the pointer is over the row. Phones refuse with `not-on-this-platform`.
@@ -630,6 +633,15 @@ interface ui {
    /// gets `dismissed` when the user closes the dialog. Phones show it as a page with the footer
    /// under `root`.
    open-dialog: func(dialog: dialog, root: borrow<node>, footer: option<borrow<node>>) -> result<mounted, ui-error>;
+   /// `root`, a column, as Discord's own menu under `button`, a button mounted in `header-actions`
+   /// that was pressed. A `button` is a row, a `checkbox` and a `radio` are rows that leave the menu
+   /// open, `text` is a group's name and a divider a line. A context menu node is a row, its first
+   /// child, that shows the others beside it. An `input` filters the rows it is among by name, and
+   /// a `slider` is drawn as on a page. The root's tag gets `dismissed` when the user closes the
+   /// menu, which a press on a row does after its `press`. Desktop only.
+   open-button-menu: func(button: borrow<mounted>, root: borrow<node>) -> result<mounted, ui-error>;
+   /// `open-dialog` in Discord's narrowest dialog, 400 pixels wide, whatever its `size`.
+   open-narrow-dialog: func(dialog: dialog, root: borrow<node>, footer: option<borrow<node>>) -> result<mounted, ui-error>;
    /// `root` as a floating panel over Discord's own window, drawn like a page and redrawn as
    /// nodes change. Desktop only. The root's tag gets `dismissed` when the user closes it.
    /// `header` is a second tree drawn before the collapse and close controls, redrawn as its
@@ -696,6 +708,11 @@ interface ui {
    /// Discord's window handles, which after a shortcut is its key-up. Desktop only, and `failed`
    /// for a message Discord hasn't drawn.
    start-gesture: func(message: snowflake, gesture: gesture) -> result<_, ui-error>;
+   /// Opens Discord's voice message recorder in `channel`, as Record Voice Message in the menu of
+   /// the message box's `+` button does. It runs on the next input like `start-gesture`. Windows and
+   /// Linux only, since phones have a button for it, and `failed` for a channel with no message
+   /// drawn. Discord records nothing for an account it offers no recorder to.
+   record-voice-message: func(channel: snowflake) -> result<_, ui-error>;
    /// Sends `press` to `tag` when `shortcut` is pressed while Discord is focused, which Discord then
    /// never sees, and `dismissed` once its key or one of its modifiers is let go where the OS can
    /// tell (Windows). Desktop only.

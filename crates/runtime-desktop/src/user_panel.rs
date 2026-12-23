@@ -71,6 +71,8 @@ pub struct Button {
    pub label:  String,
    /// The SVG the plugin passed as its icon, registered for drawing.
    pub icon:   Option<&'static str>,
+   /// A URL drawn round in place of the icon.
+   pub avatar: Option<String>,
    /// Drawn in the theme's accent color, like a toggle that is on.
    pub active: bool,
 }
@@ -143,6 +145,8 @@ const GAP_PX: f32 = 6.0;
 const PROGRESS_PX: f32 = 24.0;
 const BAR_PX: f32 = 4.0;
 const BUTTONS_PX: f32 = 28.0;
+/// A picture among the buttons, as large as Discord's in a row of people.
+const AVATAR_PX: f32 = 24.0;
 /// The image is as tall as the title and subtitle, with a little room and
 /// rounding.
 const IMAGE_GAP_PX: f32 = 8.0;
@@ -170,6 +174,10 @@ fn height(panel: &Panel) -> f32 {
    }
    if !panel.buttons.is_empty() {
       px += GAP_PX + BUTTONS_PX;
+      // The buttons then go right under the title.
+      if panel.subtitle.is_empty() {
+         px -= SUBTITLE_LINE_PX;
+      }
    }
    px
 }
@@ -468,7 +476,9 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
       card = push_div(card, progress_bar(progress, line, accent, muted)?);
    }
    if !panel.buttons.is_empty() {
-      let mut row = h_row(0.0, true)?;
+      // People stand next to each other, where controls spread out.
+      let people = panel.buttons.iter().any(|button| button.avatar.is_some());
+      let mut row = h_row(0.0, !people)?;
       style_div(&mut row, |s| {
          s.length(s.at.size[0], W_FULL);
          s.set(s.at.align_items, ALIGN_CENTER);
@@ -562,9 +572,19 @@ fn button_cell(button: &Button, color: [f32; 4]) -> Option<RawDiv> {
    let mut cell = h_row(0.0, false)?;
    style_div(&mut cell, |s| {
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
-      s.lengths(&s.at.padding, scaled(4.0));
+      s.lengths(
+         &s.at.padding,
+         scaled(if button.avatar.is_some() { 2.0 } else { 4.0 }),
+      );
    });
-   if let Some(mut icon) = button
+   let side = chrome_px(AVATAR_PX);
+   if let Some(mut picture) = button
+      .avatar
+      .as_deref()
+      .and_then(|url| image_any(url, side, side, side / 2.0))
+   {
+      push_any(&mut cell, &mut picture);
+   } else if let Some(mut icon) = button
       .icon
       .and_then(|path| svg_any(path, scaled(ICON_PX), color))
    {

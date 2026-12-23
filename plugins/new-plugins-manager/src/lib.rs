@@ -344,7 +344,7 @@ fn show() -> Result<(), String> {
              to dismiss."
                .to_owned(),
          ),
-         size:     DialogSize::Medium,
+         size:     DialogSize::Small,
       },
       &root,
       Some(&footer),

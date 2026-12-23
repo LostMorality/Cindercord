@@ -385,7 +385,7 @@ fn open(
          subtitle: None,
          size:     DialogSize::Small,
       };
-      let mounted = ui::open_dialog(&dialog, &root, Some(&footer))?;
+      let mounted = ui::open_narrow_dialog(&dialog, &root, Some(&footer))?;
       let mut shown = Shown {
          _mounted: mounted,
          about,
@@ -588,7 +588,7 @@ fn choose_icon() {
             subtitle: None,
             size:     DialogSize::Small,
          };
-         let mounted = ui::open_dialog(&dialog, &root, Some(&footer))?;
+         let mounted = ui::open_narrow_dialog(&dialog, &root, Some(&footer))?;
          Ok::<_, UiError>(Picker {
             _mounted: mounted,
             grid,

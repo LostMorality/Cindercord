@@ -83,6 +83,8 @@ use crate::{
 
 const EXPORT_NAME: &str = "message-logger-logs.json";
 const LIST_HEIGHT: u32 = 520;
+/// The original's list fills its dialog, which the window caps.
+const FILLED: u32 = 2000;
 const DELETED_COLOR: u32 = 0xFFF0_4747;
 /// The action of a log's menu button on phones.
 const MENU: u32 = 15;
@@ -619,7 +621,7 @@ fn draw_list(page: &mut Page, list: &Node) -> Result<(), UiError> {
       // As tall as a full list, so the tabs don't move from under the pointer
       // when the logs arrive.
       let room = put(BoxStyle {
-         height: Some(LIST_HEIGHT.saturating_sub(32)),
+         height: Some(FILLED),
          ..COLUMN_BOX
       })?;
       room.insert(
@@ -689,13 +691,13 @@ fn draw_body(page: &mut Page) -> Result<Node, String> {
    let scroll = node(
       Hook::LogsStatic,
       &Component::Scroll(Scroll {
-         max_height: Some(LIST_HEIGHT),
+         max_height: Some(if desktop() { FILLED } else { LIST_HEIGHT }),
          columns:    1,
       }),
    )?;
    let list = if desktop() {
       put(BoxStyle {
-         padding: (0, 16),
+         padding: (0, 36),
          ..COLUMN_BOX
       })
       .map_err(|err| err.name().to_owned())?
@@ -875,7 +877,7 @@ fn try_open(query: String) -> Result<(), String> {
       &Dialog {
          title:    if desktop() { String::new() } else { "Message Logger".to_owned() },
          subtitle: None,
-         size:     DialogSize::Large,
+         size:     DialogSize::Medium,
       },
       &root,
       Some(&footer),

@@ -3659,7 +3659,19 @@ impl ui::HostNode for Guest {
 
    fn update_label(&mut self, node: Resource<Node>, label: ui::Label) -> Result<(), ui::UiError> {
       check_opacity(label.opacity)?;
-      self.update_made(&node, Made::Label(label))
+      let tree = self.tree(&node)?;
+      let chat = matches!(lock(&tree).made, Made::ChatLabel(_));
+      let made = if chat { Made::ChatLabel } else { Made::Label };
+      self.update_made(&node, made(label))
+   }
+
+   fn create_chat_label(
+      &mut self,
+      tag: u32,
+      label: ui::Label,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      check_opacity(label.opacity)?;
+      self.create_control(tag, PageControl::Label, Made::ChatLabel(label))
    }
 
    fn create_server_icon(
@@ -4028,6 +4040,18 @@ impl ui::Host for Guest {
       self.show_page(title, &root, how)
    }
 
+   fn open_button_menu(
+      &mut self,
+      button: Resource<Mounted>,
+      root: Resource<Node>,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      let Ok(Mounted::Button(id)) = self.table.get(&button) else {
+         return Err(ui::UiError::WrongKind);
+      };
+      let id = *id;
+      self.show_page(String::new(), &root, crate::wasm::pages::How::Menu(id))
+   }
+
    fn set_floating_panel(
       &mut self,
       panel: Resource<Mounted>,
@@ -4056,7 +4080,18 @@ impl ui::Host for Guest {
       root: Resource<Node>,
       footer: Option<Resource<Node>>,
    ) -> Result<Resource<Mounted>, ui::UiError> {
-      self.show_dialog(dialog, &root, footer.as_ref())
+      let size = dialog.size.into();
+      self.show_dialog(dialog, &root, footer.as_ref(), size)
+   }
+
+   fn open_narrow_dialog(
+      &mut self,
+      dialog: ui::Dialog,
+      root: Resource<Node>,
+      footer: Option<Resource<Node>>,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      let size = crate::platform::DialogSize::Narrow;
+      self.show_dialog(dialog, &root, footer.as_ref(), size)
    }
 
    fn decorate(
@@ -4206,6 +4241,13 @@ impl ui::Host for Guest {
       crate::platform()
          .ok_or(ui::UiError::NotOnThisPlatform)?
          .start_gesture(message, gesture)
+         .map_err(refusal)
+   }
+
+   fn record_voice_message(&mut self, channel: u64) -> Result<(), ui::UiError> {
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .record_voice(channel)
          .map_err(refusal)
    }
 

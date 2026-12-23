@@ -58,6 +58,7 @@ use sunbird::plugin::{
       choose,
       copy,
       open_dialog,
+      open_narrow_dialog,
       open_page,
       toast,
    },
@@ -1097,15 +1098,15 @@ fn show_dialog(
    let tag = root_tag();
    let shell = scrollroot(tag)?;
    shell.insert(&root, None);
-   let mounted = open_dialog(
-      &Dialog {
-         title: title.to_owned(),
-         subtitle,
-         size: DialogSize::Medium,
-      },
-      &shell,
-      Some(footer),
-   )?;
+   let dialog = Dialog {
+      title: title.to_owned(),
+      subtitle,
+      size: DialogSize::Small,
+   };
+   let mounted = match open {
+      Open::Rename { .. } => open_narrow_dialog(&dialog, &shell, Some(footer)),
+      _ => open_dialog(&dialog, &shell, Some(footer)),
+   }?;
    STATE.with_borrow_mut(|state| {
       state.dialog = Some((
          Window {

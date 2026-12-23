@@ -29,7 +29,10 @@ fn needs_message() -> bool {
    if crate::role_colors::reads_rows() {
       return true;
    }
-   crate::double_click::active() || crate::accessories::active() || crate::members::HEADERS.active()
+   crate::double_click::active()
+      || crate::accessories::active()
+      || crate::members::HEADERS.active()
+      || crate::reactors::wanted()
 }
 
 /// Notes the message a row is about to render. It is serialized once per
@@ -40,6 +43,11 @@ fn needs_message() -> bool {
 ///
 /// `message` points to the live `Message` the row renders, for the call.
 pub unsafe fn rendering(message: *const u8, id: u64) {
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   // SAFETY: the caller's guarantee.
+   if let Some(channel) = unsafe { crate::context_menu::channel_of(message) } {
+      crate::double_click::pane::note_channel(id, channel);
+   }
    if !needs_message() {
       return;
    }

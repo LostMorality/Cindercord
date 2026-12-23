@@ -3,6 +3,7 @@ use std::{
    collections::HashMap,
 };
 
+use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use sunbird::plugin::{
    gateway::{
       Filter,
@@ -20,27 +21,39 @@ use sunbird::plugin::{
       Cell,
       sql,
    },
+   surfaces::call,
+   types::{
+      Icon,
+      Place,
+   },
    ui::{
       Panel,
+      PanelButton,
       UserPanel,
       add_user_panel,
    },
 };
-use sunbird_sdk::Event;
+use sunbird_sdk::{
+   Event,
+   ProfileOp,
+   Surface,
+};
 
 const STREAM_CREATE: &str = "STREAM_CREATE";
 const STREAM_UPDATE: &str = "STREAM_UPDATE";
 const STREAM_DELETE: &str = "STREAM_DELETE";
-/// Names per subtitle line, since the panel cuts text past its width.
-const PER_LINE: usize = 3;
-const MAX_LINES: usize = 4;
+/// The most avatars, as the original's.
+const MAX_SHOWN: usize = 12;
+/// Avatar `i` of the panel is `VIEWER + i`, and `MORE` how many have none.
+const VIEWER: u32 = 1;
+const MORE: u32 = 100;
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
    #[setting(
       key = "showPanel",
       title = "Show Panel",
-      description = "Show spectators in a panel above your account while you stream",
+      description = "Show spectators under screenshare panel",
       default = true
    )]
    show_panel: bool,
@@ -53,7 +66,16 @@ struct State {
    me:      Option<u64>,
    /// Your live streams by stream key, each with its viewers.
    streams: HashMap<String, Vec<u64>>,
-   names:   HashMap<u64, String>,
+   people:  HashMap<(Option<u64>, u64), Person>,
+   /// Who the panel's avatars are, in order.
+   shown:   Vec<u64>,
+}
+
+/// A viewer in Discord's cache.
+#[derive(Clone)]
+struct Person {
+   name:   String,
+   avatar: String,
 }
 
 thread_local! {
@@ -65,6 +87,21 @@ fn streamer(key: &str) -> Option<u64> {
    key.rsplit(':').next()?.parse().ok()
 }
 
+/// The server in a key like `guild:G:C:U`.
+fn server(key: &str) -> Option<u64> {
+   key.strip_prefix("guild:")?.split(':').next()?.parse().ok()
+}
+
+/// The avatar with `hash` in `folder`, moving when it can.
+fn picture(folder: &str, hash: &str) -> String {
+   let kind = if hash.starts_with("a_") {
+      "gif"
+   } else {
+      "webp"
+   };
+   format!("https://cdn.discordapp.com/{folder}/{hash}.{kind}?size=80")
+}
+
 fn text_of(cell: &Cell) -> Option<String> {
    match cell {
       Cell::Text(text) => Some(text.clone()),
@@ -73,91 +110,126 @@ fn text_of(cell: &Cell) -> Option<String> {
    }
 }
 
-/// Fills in names for viewers the client has cached; users are keyed by
-/// their id zero-padded to 20 digits.
-async fn learn_names(ids: &[u64]) {
+/// Looks up the viewers the client has cached, as `guild` shows them. Users
+/// are keyed by their id zero-padded to 20 digits, members by the server's
+/// before it.
+async fn learn(guild: Option<u64>, ids: &[u64]) {
    let missing = STATE.with_borrow(|state| {
       ids.iter()
          .copied()
-         .filter(|id| !state.names.contains_key(id))
+         .filter(|id| !state.people.contains_key(&(guild, *id)))
          .collect::<Vec<_>>()
    });
    if missing.is_empty() {
       return;
    }
-   let marks = vec!["?"; missing.len()].join(",");
-   let query = format!("SELECT CAST(v AS TEXT) FROM users WHERE k IN ({marks})");
-   let keys = missing.iter().map(|id| format!("{id:020}")).collect();
-   let rows = match sql(query, keys).await {
-      Ok(rows) => rows,
-      Err(err) => {
-         write(Level::Warn, &format!("reading cached users: {err}"));
-         return;
-      },
-   };
-   let found = rows
-      .rows
-      .iter()
-      .filter_map(|row| Value::parse(&text_of(row.first()?)?))
-      .filter_map(|user| {
-         let id = user.get("id")?.unsigned()?;
-         let name = user
-            .get("global_name")
-            .and_then(|name| name.text())
-            .filter(|name| !name.is_empty())
-            .or_else(|| user.get("username").and_then(|name| name.text()))?;
-         Some((id, name))
-      })
-      .collect::<Vec<_>>();
-   STATE.with_borrow_mut(|state| state.names.extend(found));
+   let server = guild.unwrap_or(0);
+   for part in missing.chunks(100) {
+      let marks = vec!["?"; part.len()].join(",");
+      let query = format!(
+         "SELECT CAST(u.v AS TEXT), CAST(m.v AS TEXT) FROM users u LEFT JOIN members m ON m.k = \
+          '{server:020}:' || u.k WHERE u.k IN ({marks})"
+      );
+      let keys = part.iter().map(|id| format!("{id:020}")).collect();
+      let rows = match sql(query, keys).await {
+         Ok(rows) => rows,
+         Err(err) => {
+            write(Level::Warn, &format!("reading cached users: {err}"));
+            return;
+         },
+      };
+      let found = rows
+         .rows
+         .iter()
+         .filter_map(|row| {
+            let user = Value::parse(&text_of(row.first()?)?)?;
+            let member = row
+               .get(1)
+               .and_then(text_of)
+               .as_deref()
+               .and_then(Value::parse);
+            person(guild, &user, member.as_ref())
+         })
+         .collect::<Vec<_>>();
+      STATE.with_borrow_mut(|state| state.people.extend(found));
+   }
 }
 
-fn draw(state: &State) {
+fn person(
+   guild: Option<u64>,
+   user: &Value,
+   member: Option<&Value>,
+) -> Option<((Option<u64>, u64), Person)> {
+   let field = |of: &Value, key: &str| {
+      of.get(key)
+         .and_then(|value| value.text())
+         .filter(|text| !text.is_empty())
+   };
+   let id = user.get("id")?.unsigned()?;
+   let name = field(user, "global_name").or_else(|| field(user, "username"))?;
+   let own = guild
+      .zip(member.and_then(|member| field(member, "avatar")))
+      .map(|(guild, hash)| picture(&format!("guilds/{guild}/users/{id}/avatars"), &hash));
+   let avatar = own
+      .or_else(|| field(user, "avatar").map(|hash| picture(&format!("avatars/{id}"), &hash)))
+      .unwrap_or_else(|| {
+         format!(
+            "https://cdn.discordapp.com/embed/avatars/{}.png",
+            (id >> 22) % 6
+         )
+      });
+   Some(((guild, id), Person { name, avatar }))
+}
+
+fn draw(state: &mut State) {
    let Some(panel) = &state.panel else {
       return;
    };
+   state.shown.clear();
    if state.streams.is_empty() || !Options::load().show_panel {
       panel.update(None);
       return;
    }
    let mut viewers = state
       .streams
-      .values()
-      .flatten()
-      .copied()
-      .filter(|id| Some(*id) != state.me)
-      .collect::<Vec<_>>();
-   viewers.sort_unstable();
-   viewers.dedup();
-   let names = viewers
       .iter()
-      .map(|id| {
-         state
-            .names
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| format!("User {id}"))
-      })
+      .flat_map(|(key, viewers)| viewers.iter().map(|id| (server(key), *id)))
+      .filter(|(_, id)| Some(*id) != state.me)
       .collect::<Vec<_>>();
-   let title = match names.len() {
-      0 => "No spectators".to_owned(),
-      count => format!("Spectators - {count}"),
-   };
-   let mut lines = names
-      .chunks(PER_LINE)
-      .map(|chunk| chunk.join(", "))
-      .collect::<Vec<_>>();
-   if lines.len() > MAX_LINES {
-      let rest = names.len() - PER_LINE * (MAX_LINES - 1);
-      lines.truncate(MAX_LINES - 1);
-      lines.push(format!("+{rest} more"));
+   viewers.sort_unstable_by_key(|(_, id)| *id);
+   viewers.dedup_by_key(|(_, id)| *id);
+   let known = viewers
+      .iter()
+      .filter_map(|viewer| Some((viewer.1, state.people.get(viewer)?)));
+   let mut buttons = Vec::new();
+   for (tag, (id, person)) in (VIEWER..).zip(known.take(MAX_SHOWN)) {
+      buttons.push(PanelButton {
+         tag,
+         label: person.name.clone(),
+         icon: Some(Icon::Url(person.avatar.clone())),
+         active: false,
+      });
+      state.shown.push(id);
+   }
+   let more = viewers.len() - buttons.len();
+   if more > 0 {
+      buttons.push(PanelButton {
+         tag:    MORE,
+         label:  format!("+{more}"),
+         icon:   None,
+         active: false,
+      });
    }
    panel.update(Some(&Panel {
-      image:    None,
-      title,
-      subtitle: lines.join("\n"),
+      image: None,
+      title: format!("SPECTATORS - {}", viewers.len()),
+      subtitle: if viewers.is_empty() {
+         "No spectators".to_owned()
+      } else {
+         String::new()
+      },
       progress: None,
-      buttons:  Vec::new(),
+      buttons,
    }));
 }
 
@@ -166,9 +238,9 @@ struct WhosWatching;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    settings: Options,
-   grants: [gateway],
-   description: "Shows who is watching your stream in a panel above your account (Desktop)",
-   version: "0.1.1",
+   grants: [gateway, surfaces],
+   description: "Hover over the screenshare icon to view what users are watching your stream",
+   version: "0.2.0",
    author: "Cindercord",
 )]
 impl Plugin for WhosWatching {
@@ -194,8 +266,23 @@ impl Plugin for WhosWatching {
       Ok(())
    }
 
+   async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
+      let user = tag
+         .checked_sub(VIEWER)
+         .and_then(|at| STATE.with_borrow(|state| state.shown.get(at as usize).copied()));
+      if let (UiEvent::Press, Some(user)) = (event, user)
+         && let Err(err) = call(
+            Surface::Profile.name(),
+            ProfileOp::Open.name(),
+            &format!("{{\"user\":\"{user}\"}}"),
+         )
+      {
+         write(Level::Warn, &format!("opening a profile: {}", err.name()));
+      }
+   }
+
    async fn setting_changed(_key: OptionsKey, _options: Options) {
-      STATE.with_borrow(draw);
+      STATE.with_borrow_mut(draw);
    }
 
    async fn account_switched(user: u64) {
@@ -244,7 +331,7 @@ impl Plugin for WhosWatching {
                .collect::<Vec<_>>()
          })
          .unwrap_or_default();
-      learn_names(&viewers).await;
+      learn(server(&key), &viewers).await;
       STATE.with_borrow_mut(|state| {
          state.streams.insert(key, viewers);
          draw(state);

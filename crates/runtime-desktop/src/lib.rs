@@ -121,6 +121,7 @@ mod modal;
 mod no_onboarding_delay;
 mod no_push_to_talk;
 mod no_unblock_to_jump;
+mod notice_log;
 mod notices;
 mod observers;
 mod onboarding;
@@ -131,6 +132,7 @@ mod popout;
 #[cfg(windows)] mod quiet;
 mod rail_row;
 mod reactions;
+mod reactors;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod read_state;
 mod ready;
@@ -185,25 +187,15 @@ mod window_track;
 // Round 2 tweaks, registered in `tweak_patches`.
 mod advanced_permissions;
 mod audio;
-mod menus;
-mod plugin_store;
-mod presence;
-#[cfg(windows)] mod presence_refresh;
-mod profile;
-#[cfg(all(windows, x86_desktop))]
-mod profile_tabs;
-#[cfg(all(windows, x86_desktop))]
-mod mutual_rows;
-mod settings_pages;
-mod surfaces;
 mod bypass_pin_prompt;
 mod cancel_friend_request;
+mod force_role_icon;
+mod hide_muted_voice_indicator;
 mod menu_quick_reactions;
+mod menus;
 mod more_user_tags;
 mod muted_servers_activity_badge;
-mod hide_muted_voice_indicator;
-mod force_role_icon;
-mod show_all_badges;
+#[cfg(all(windows, x86_desktop))] mod mutual_rows;
 mod no_adopt_tag_prompt;
 mod no_default_hang_status;
 mod no_forward_nsfw_check;
@@ -214,14 +206,22 @@ mod no_permission_lockout;
 mod no_quests_on_startup;
 mod normalize_message_links;
 mod plain_typing_dots;
+mod plugin_menu;
+mod plugin_store;
+mod presence;
+#[cfg(windows)] mod presence_refresh;
+mod profile;
+#[cfg(all(windows, x86_desktop))] mod profile_tabs;
 mod remove_activity_section;
 mod remove_channel_suggestions;
+mod settings_pages;
+mod show_all_badges;
 mod show_poll_vote_counts;
 mod skip_blocked_profile_prompt;
 mod spotify_premium;
+mod surfaces;
 mod tweak_patches;
-#[cfg(windows)]
-mod window_size;
+#[cfg(windows)] mod window_size;
 
 use std::{
    collections::HashMap,
@@ -1475,6 +1475,11 @@ impl Platform for Desktop {
                   id:     button.id,
                   label:  button.label.clone(),
                   icon:   button.icon.as_ref().and_then(icons::path),
+                  // A URL is a picture, like someone's avatar.
+                  avatar: match &button.icon {
+                     Some(IconSpec::Url(url)) => Some(url.clone()),
+                     _ => None,
+                  },
                   active: button.active,
                }
             })
@@ -1532,6 +1537,14 @@ impl Platform for Desktop {
       Ok(())
    }
 
+   fn open_button_menu(&self, id: u64, button: u64, page: &PageSpec) -> Result<(), UiRefusal> {
+      if plugin_menu::open(id, button, &page.root) {
+         Ok(())
+      } else {
+         Err(UiRefusal::NotFoundInThisBuild)
+      }
+   }
+
    fn set_floating_panel(&self, id: u64, look: &FloatingPanelLook) -> Result<(), UiRefusal> {
       // One change under one lock: the close cross can take the panel away
       // between separate ones.
@@ -1575,6 +1588,8 @@ impl Platform for Desktop {
    fn update_page(&self, id: u64, page: &PageSpec) {
       if crate::settings_pages::update(id, || page_modal(id, page, false)) {
          // The settings pane draws the new page on its next frame.
+      } else if plugin_menu::update(id, &page.root) {
+         // So does the menu.
       } else if floating_panels::holds(id)
          && floating_panels::update(id, page_modal(id, page, false))
       {
@@ -1597,7 +1612,10 @@ impl Platform for Desktop {
    }
 
    fn close_page(&self, id: u64) {
-      if crate::settings_pages::close(id) || floating_panels::close(id) {
+      if crate::settings_pages::close(id)
+         || floating_panels::close(id)
+         || plugin_menu::close_page(id)
+      {
          return;
       }
       let shown = PAGES
@@ -1853,6 +1871,11 @@ impl Platform for Desktop {
    #[cfg(not(any(x86_desktop, target_os = "macos")))]
    fn start_gesture(&self, _message: u64, _gesture: Gesture) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   fn record_voice(&self, channel: u64) -> Result<(), UiRefusal> {
+      double_click::pane::queue_voice(channel)
    }
 
    fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {

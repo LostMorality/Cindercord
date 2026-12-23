@@ -2,9 +2,11 @@
 //! menu. The menu has the same entries in the same order as Equicord's:
 //! Themes (Enable QuickCSS, Edit QuickCSS, Manage Themes and a checkbox per
 //! theme), Plugins (unless turned off: a search, then each plugin that is on
-//! with its on/off and pick-one settings and Open Settings), then the quick
-//! actions other plugins add. Desktop has no popout menus, so submenus open
-//! in place with a Back row.
+//! with its on/off, pick-one and slider settings and Open Settings), then the
+//! quick actions other plugins add. Where the host can't open a menu under the
+//! button, it is a dialog whose submenus open in place with a Back row.
+
+mod log;
 
 use std::cell::RefCell;
 
@@ -35,12 +37,14 @@ use sunbird::plugin::{
       Node,
       Select,
       SelectEntry,
+      Slider,
       Space,
       Stack,
       Text,
       TextStyle,
       UiError,
       mount,
+      open_button_menu,
       open_page,
       toast,
    },
@@ -76,15 +80,26 @@ enum Quick {
    Switch(&'static str),
 }
 
-/// The quick actions Equicord's plugins add to the toolbox, by plugin name
-/// (lowercase, letters and digits only), as `(label, what it does)`.
-const QUICK: [(&[&str], &[(&str, Quick)]); 3] = [
-   (&["messagelogger", "messageloggerenhanced"], &[(
+/// The quick actions Equicord's plugins add to the toolbox: the plugin here
+/// (lowercase, letters and digits only), the one of Equicord's that adds them,
+/// and each as `(label, what it does)`.
+const QUICK: [(&str, &str, &[(&str, Quick)]); 4] = [
+   ("globalbadges", "BadgeAPI", &[(
+      "Refetch Badges",
+      Quick::Press("refetch"),
+   )]),
+   ("messagelogger", "MessageLoggerEnhanced", &[(
       "Message Logger",
       Quick::Press("openLogs"),
    )]),
-   (&["profilesets"], &[("Open Profile Sets", Quick::Press("open"))]),
-   (&["customrpc"], &[("Show Custom RPC", Quick::Switch("enablePresence"))]),
+   ("profilesets", "ProfileSets", &[(
+      "Open Profile Sets",
+      Quick::Press("open"),
+   )]),
+   ("customrpc", "CustomRPC", &[(
+      "Show Custom RPC",
+      Quick::Switch("enablePresence"),
+   )]),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,6 +115,8 @@ enum View {
 #[derive(Clone)]
 enum Action {
    Go(View),
+   NotificationLog,
+   ManagePlugins,
    QuickCssOn,
    SaveQuickCss,
    ManageThemes,
@@ -121,6 +138,11 @@ enum Action {
       entry:  usize,
       option: usize,
    },
+   /// The slider of setting `key` of plugin `plugin`.
+   Slide {
+      plugin: String,
+      key:    String,
+   },
    OpenSettings(String),
    Press {
       plugin: String,
@@ -134,6 +156,12 @@ enum OptionKind {
    Select {
       choices: Vec<(String, String)>,
       chosen:  String,
+   },
+   Slider {
+      min:   f64,
+      max:   f64,
+      step:  f64,
+      value: f64,
    },
 }
 
@@ -165,8 +193,16 @@ struct Page {
    _mounted: Mounted,
 }
 
+/// The menu under the button.
+struct Menu {
+   tag:      u32,
+   _root:    Node,
+   _mounted: Mounted,
+}
+
 #[derive(Default)]
 struct State {
+   menu:    Option<Menu>,
    header:  Option<Node>,
    mounted: Option<Mounted>,
    page:    Option<Page>,
@@ -399,10 +435,7 @@ fn quick_groups() -> Vec<(String, String, Vec<QuickRow>)> {
          continue;
       }
       let squashed = squash(&name);
-      let Some((_, rows)) = QUICK
-         .iter()
-         .find(|(names, _)| names.contains(&squashed.as_str()))
-      else {
+      let Some((_, shown, rows)) = QUICK.iter().find(|(plugin, ..)| *plugin == squashed) else {
          continue;
       };
       let values = rows
@@ -430,7 +463,7 @@ fn quick_groups() -> Vec<(String, String, Vec<QuickRow>)> {
             (*label, *quick, on)
          })
          .collect::<Vec<QuickRow>>();
-      groups.push((shown_name(&item, &name), name, rows));
+      groups.push(((*shown).to_owned(), name, rows));
    }
    groups.sort_by_key(|(shown, ..)| shown.to_lowercase());
    groups
@@ -440,10 +473,16 @@ fn quick_groups() -> Vec<(String, String, Vec<QuickRow>)> {
 }
 
 fn build_root(body: &Node, built: &mut Built) -> Result<(), UiError> {
+   built.row(body, "Open Notification Log", Action::NotificationLog)?;
    built.submenu(body, "Themes", View::Themes)?;
    if show_plugins() {
       built.submenu(body, "Plugins", View::Plugins)?;
    }
+   build_quick(body, built)
+}
+
+/// The other plugins' quick actions, each plugin's under its name.
+fn build_quick(body: &Node, built: &mut Built) -> Result<(), UiError> {
    for (plugin, shown, rows) in quick_groups() {
       body.insert(&divider()?, None);
       body.insert(&text(shown, TextStyle::Muted)?, None);
@@ -489,6 +528,10 @@ fn load_themes() -> Vec<Theme> {
 
 fn build_themes(body: &Node, built: &mut Built) -> Result<Vec<Theme>, UiError> {
    built.back(body, View::Root)?;
+   build_theme_rows(body, built)
+}
+
+fn build_theme_rows(body: &Node, built: &mut Built) -> Result<Vec<Theme>, UiError> {
    let css_on = store(PluginStoreOp::QuickCss, "{}")
       .ok()
       .and_then(|answer| answer.get("enabled")?.boolean())
@@ -560,6 +603,15 @@ fn option_of(item: &Value) -> Option<PluginOption> {
       "select" => OptionKind::Select {
          choices: choices(),
          chosen:  value.and_then(|value| value.text()).unwrap_or_default(),
+      },
+      "slider" => {
+         let side = |key: &str| item.get(key)?.number();
+         OptionKind::Slider {
+            min:   side("min")?,
+            max:   side("max")?,
+            step:  side("step")?,
+            value: value?.number()?,
+         }
       },
       // Equicord's menu has no multi-pick settings, so they stay out.
       _ => return None,
@@ -657,8 +709,25 @@ fn build_plugins(
    Ok(())
 }
 
-fn build_plugin(body: &Node, built: &mut Built, entry: &Entry, index: usize) -> Result<(), UiError> {
+fn build_plugin(
+   body: &Node,
+   built: &mut Built,
+   entry: &Entry,
+   index: usize,
+) -> Result<(), UiError> {
    built.back(body, View::Plugins)?;
+   build_options(body, built, entry, index, false)
+}
+
+/// The settings of `entry`, which is plugin `index`. In a `menu` a pick-one
+/// setting is a row that shows its choices.
+fn build_options(
+   body: &Node,
+   built: &mut Built,
+   entry: &Entry,
+   index: usize,
+   menu: bool,
+) -> Result<(), UiError> {
    body.insert(&text(entry.shown.clone(), TextStyle::Label)?, None);
    for (slot, option) in entry.options.iter().enumerate() {
       match &option.kind {
@@ -669,7 +738,17 @@ fn build_plugin(body: &Node, built: &mut Built, entry: &Entry, index: usize) -> 
             })?;
          },
          OptionKind::Select { choices, chosen } => {
-            body.insert(&text(label(&option.key), TextStyle::Muted)?, None);
+            let held;
+            let body = if menu {
+               held = Node::create_context_menu(TAG_INERT)?;
+               let name = button_component(&label(&option.key), ButtonStyle::Ghost);
+               held.insert(&Node::create(TAG_INERT, &name)?, None);
+               body.insert(&held, None);
+               &held
+            } else {
+               body.insert(&text(label(&option.key), TextStyle::Muted)?, None);
+               body
+            };
             // Equicord's menu draws a pick-one setting as radio rows.
             let (tag, _) = built.tag(Action::Radio {
                entry:  index,
@@ -697,6 +776,29 @@ fn build_plugin(body: &Node, built: &mut Built, entry: &Entry, index: usize) -> 
                   option: slot,
                   choice,
                })?;
+            }
+         },
+         OptionKind::Slider {
+            min,
+            max,
+            step,
+            value,
+         } => {
+            let (tag, _) = built.tag(Action::Slide {
+               plugin: entry.name.clone(),
+               key:    option.key.clone(),
+            });
+            let slider = Node::create_slider(tag, &Slider {
+               min:   *min as f32,
+               max:   *max as f32,
+               step:  *step as f32,
+               value: *value as f32,
+               marks: Vec::new(),
+            });
+            // Refused for a range that has none.
+            if let Ok(slider) = slider {
+               body.insert(&text(label(&option.key), TextStyle::Muted)?, None);
+               body.insert(&slider, None);
             }
          },
       }
@@ -763,11 +865,87 @@ fn show(view: View) -> Result<(), String> {
    Ok(())
 }
 
-fn open() -> Result<(), String> {
-   let tag = STATE.with_borrow_mut(|state| {
+/// A row of the menu that shows others beside it, once they are put in it.
+fn submenu(tag: u32, label: &str) -> Result<Node, UiError> {
+   let menu = Node::create_context_menu(TAG_INERT)?;
+   menu.insert(
+      &Node::create(tag, &button_component(label, ButtonStyle::Ghost))?,
+      None,
+   );
+   Ok(menu)
+}
+
+/// The plugins' part of the menu: a search, then each with its settings.
+fn build_plugin_menus(built: &mut Built, entries: &[Entry]) -> Result<Node, UiError> {
+   let (tag, _) = built.tag(Action::ManagePlugins);
+   let plugins = submenu(tag, "Plugins")?;
+   let search = Component::Input(Input {
+      initial:     String::new(),
+      placeholder: "Search".to_owned(),
+      style:       InputStyle::Search,
+      multiline:   false,
+   });
+   plugins.insert(&Node::create(TAG_INERT, &search)?, None);
+   plugins.insert(&divider()?, None);
+   for (index, entry) in entries.iter().enumerate() {
+      let (tag, _) = built.tag(Action::OpenSettings(entry.name.clone()));
+      let plugin = submenu(tag, &entry.shown)?;
+      build_options(&plugin, built, entry, index, true)?;
+      plugins.insert(&plugin, None);
+   }
+   Ok(plugins)
+}
+
+/// Opens Discord's own menu under the button.
+fn open_menu() -> Result<(), String> {
+   let entries = if show_plugins() {
+      load_entries()?
+   } else {
+      Vec::new()
+   };
+   let tag = next_tag();
+   let root = column(tag, Space::None)?;
+   let mut built = Built::default();
+   built.row(&root, "Open Notification Log", Action::NotificationLog)?;
+   let (themes_tag, _) = built.tag(Action::ManageThemes);
+   let menu = submenu(themes_tag, "Themes")?;
+   let themes = build_theme_rows(&menu, &mut built)?;
+   root.insert(&menu, None);
+   if show_plugins() {
+      root.insert(&build_plugin_menus(&mut built, &entries)?, None);
+   }
+   build_quick(&root, &mut built)?;
+   let mounted = STATE.with_borrow(|state| {
+      let button = state.mounted.as_ref().ok_or(UiError::Failed)?;
+      open_button_menu(button, &root)
+   })?;
+   STATE.with_borrow_mut(|state| {
+      state.menu = Some(Menu {
+         tag,
+         _root: root,
+         _mounted: mounted,
+      });
+      state.actions = built.actions;
+      state.checks = built.checks;
+      state.themes = themes;
+      state.entries = Some(entries);
+      if let Some(header) = &state.header {
+         let _ = header.update(&header_component(true));
+      }
+   });
+   Ok(())
+}
+
+fn next_tag() -> u32 {
+   STATE.with_borrow_mut(|state| {
       state.opened = (state.opened + 1) % PAGE_SPAN;
       TAG_PAGES + state.opened
-   });
+   })
+}
+
+/// Opens the dialog, on `view`.
+fn open_dialog(view: View) -> Result<(), String> {
+   let tag = next_tag();
    let root = column(tag, Space::None)?;
    let body = column(TAG_INERT, Space::Xs)?;
    root.insert(&body, None);
@@ -786,7 +964,12 @@ fn open() -> Result<(), String> {
          let _ = header.update(&header_component(true));
       }
    });
-   show(View::Root)
+   show(view)
+}
+
+fn open() -> Result<(), String> {
+   close();
+   open_menu().or_else(|_| open_dialog(View::Root))
 }
 
 /// Closes the menu, as Equicord's does after a row that leaves it.
@@ -799,7 +982,7 @@ fn close() {
       if let Some(header) = &state.header {
          let _ = header.update(&header_component(false));
       }
-      state.page.take()
+      (state.page.take(), state.menu.take())
    });
    drop(old);
 }
@@ -879,7 +1062,7 @@ fn pick(entry: usize, option: usize, choice: usize) {
       let option = entry.options.get(option)?;
       let value = match &option.kind {
          OptionKind::Select { choices, .. } => json_string(&choices.get(choice)?.0),
-         OptionKind::Switch(_) => return None,
+         OptionKind::Switch(_) | OptionKind::Slider { .. } => return None,
       };
       Some((entry.name.clone(), option.key.clone(), value))
    }) else {
@@ -985,6 +1168,20 @@ fn quick_css_on(index: usize, on: bool) {
    }
 }
 
+fn slide(plugin: &str, key: &str, value: &str) {
+   let Some(value) = value.parse::<f64>().ok().filter(|value| value.is_finite()) else {
+      return;
+   };
+   let args = format!(
+      "{{\"plugin\":{},\"settings\":{{{}:{value}}}}}",
+      json_string(plugin),
+      json_string(key)
+   );
+   if let Err(err) = store(PluginStoreOp::SetSettings, &args) {
+      toast(&format!("Couldn't change {}: {err}", label(key)));
+   }
+}
+
 fn save_quick_css() {
    let css = STATE.with_borrow(|state| state.css.clone());
    match store(
@@ -1001,19 +1198,19 @@ fn save_quick_css() {
    }
 }
 
-/// Opens Cindercord's Themes tab in Discord's settings. The menu closes
-/// first, so the settings aren't left under it.
-fn manage_themes() {
+/// Opens Cindercord's `tab` in Discord's settings. The menu closes first, so
+/// the settings aren't left under it.
+fn manage(tab: &str) {
    close();
    let on_tab = call(
       Surface::SettingsPages.name(),
       SettingsPagesOp::Open.name(),
-      r#"{"tab":"themes"}"#,
+      &format!("{{\"tab\":{}}}", json_string(tab)),
    );
    if on_tab.is_err()
       && let Err(err) = open_settings()
    {
-      toast(&format!("Couldn't open the Themes tab: {err}"));
+      toast(&format!("Couldn't open the {tab} tab: {err}"));
    }
 }
 
@@ -1047,13 +1244,24 @@ fn act(index: usize, on: Option<bool>) {
    };
    match (action, on) {
       (Action::Go(view), None) => {
-         if let Err(err) = show(view) {
+         // The menu's one such row leaves it for a page of its own.
+         let shown = if STATE.with_borrow(|state| state.page.is_none()) {
+            open_dialog(view)
+         } else {
+            show(view)
+         };
+         if let Err(err) = shown {
             toast(&format!("Couldn't open that: {err}"));
          }
       },
       (Action::QuickCssOn, Some(on)) => quick_css_on(index, on),
       (Action::SaveQuickCss, None) => save_quick_css(),
-      (Action::ManageThemes, None) => manage_themes(),
+      (Action::ManageThemes, None) => manage("themes"),
+      (Action::ManagePlugins, None) => manage("plugins"),
+      (Action::NotificationLog, None) => {
+         close();
+         log::open();
+      },
       (Action::Theme(theme), Some(on)) => flip_theme(theme, on),
       (Action::Switch { plugin, key }, Some(on)) => set_switch(index, &plugin, &key, on),
       (
@@ -1088,7 +1296,7 @@ struct EquicordToolbox;
    grants: [surfaces, plugins],
    platform: "desktop",
    description: "Adds a button next to the inbox button in the channel header that houses Equicord quick actions",
-   version: "1.1.0",
+   version: "1.2.0",
    author: "Cindercord",
 )]
 impl Plugin for EquicordToolbox {
@@ -1105,9 +1313,17 @@ impl Plugin for EquicordToolbox {
 
    async fn ui_event(tag: u32, event: Event, _place: Place) {
       match (tag, event) {
+         (log::TAG_LOG, Event::Dismissed) => log::close(),
+         (log::TAG_CLEAR, Event::Press) => log::clear().await,
+         (tag, Event::Press)
+            if (log::TAG_FORGET..log::TAG_FORGET + log::FORGET_SPAN).contains(&tag) =>
+         {
+            log::forget(tag - log::TAG_FORGET);
+         },
          (tag, Event::Dismissed) if (TAG_PAGES..TAG_PAGES + PAGE_SPAN).contains(&tag) => {
             let showing = STATE.with_borrow(|state| {
                state.page.as_ref().is_some_and(|page| page.tag == tag)
+                  || state.menu.as_ref().is_some_and(|menu| menu.tag == tag)
             });
             if showing {
                close();
@@ -1116,7 +1332,7 @@ impl Plugin for EquicordToolbox {
          (TAG_HEADER, Event::Press) => {
             // A second press closes it, as the header button toggles
             // Equicord's popout.
-            if STATE.with_borrow(|state| state.page.is_some()) {
+            if STATE.with_borrow(|state| state.page.is_some() || state.menu.is_some()) {
                close();
             } else if let Err(err) = open() {
                close();
@@ -1131,7 +1347,17 @@ impl Plugin for EquicordToolbox {
          },
          (tag, Event::Press) if tag >= TAG_ACTIONS => act((tag - TAG_ACTIONS) as usize, None),
          (tag, Event::Input(value)) if tag >= TAG_ACTIONS => {
-            radio((tag - TAG_ACTIONS) as usize, &value);
+            let index = (tag - TAG_ACTIONS) as usize;
+            let slid = STATE.with_borrow(|state| {
+               match state.actions.get(index) {
+                  Some(Action::Slide { plugin, key }) => Some((plugin.clone(), key.clone())),
+                  _ => None,
+               }
+            });
+            match slid {
+               Some((plugin, key)) => slide(&plugin, &key, &value),
+               None => radio(index, &value),
+            }
          },
          (tag, Event::Toggled(on)) if tag >= TAG_ACTIONS => {
             act((tag - TAG_ACTIONS) as usize, Some(on));

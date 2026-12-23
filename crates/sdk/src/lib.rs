@@ -432,6 +432,7 @@ names! {
       PluginStore = "plugin-store",
       Audio = "audio",
       SettingsPages = "settings-pages",
+      Reactions = "reactions",
    }
 }
 
@@ -669,7 +670,7 @@ names! {
       /// Args `{name, enabled: bool}`, answers `null`.
       SetTheme = "set-theme",
       /// Args `{plugin}`, answers `[{key, title, kind, value, options?}]`, `kind` one of
-      /// `switch`, `select`, `multi`, `button` or `other`.
+      /// `switch`, `select`, `multi`, `slider` (with `min`, `max` and `step`), `button` or `other`.
       Options = "options",
       /// Args `{plugin, key}`: presses a button setting of a plugin that is on. Answers `null`.
       Press = "press",
@@ -677,6 +678,10 @@ names! {
       QuickCss = "quick-css",
       /// Args `{css?, enabled?: bool}`, answers `null`.
       SetQuickCss = "set-quick-css",
+      /// Args `{}`, answers `[{id, at, title, body, icon}]`, the notifications shown, newest first.
+      NoticeLog = "notice-log",
+      /// Args `{id?}`, answers `null`: forgets that one, or all of them.
+      ClearNoticeLog = "clear-notice-log",
    }
 }
 
@@ -727,6 +732,29 @@ names! {
       PlaybackError = "playback-error",
       /// Event: payload `{id, level: 0-1}`.
       RecordLevel = "record-level",
+   }
+}
+
+names! {
+   /// `reactions` operations for `surfaces::call`.
+   ReactionsOp {
+      /// Args `{message, reactions: [{key, users: [{id, avatar}]}], clickable?: bool}`, answers
+      /// `null`: draws who reacted after the count of each reaction, whose `key` is the one its
+      /// `drawn` event had. `avatar` is a picture's address. A press on an avatar opens the
+      /// profile with `clickable`, and reacts without.
+      Set = "set",
+      /// Args `{message?}`, answers `null`: takes the avatars off one message or all, and sends
+      /// `drawn` again for the reactions on screen.
+      Forget = "forget",
+   }
+}
+
+names! {
+   /// `reactions` event kinds for `surfaces::listen`.
+   ReactionsKind {
+      /// Event: payload `{message, key}`, once for each reaction Discord draws. `key` ends in the
+      /// custom emoji's id, or is the emoji.
+      Drawn = "drawn",
    }
 }
 

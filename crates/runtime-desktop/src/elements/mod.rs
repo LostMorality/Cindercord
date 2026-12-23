@@ -521,7 +521,12 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
    [
       (
          &layout::DIV,
-         sheet.is_some_and(lays_out) || inspecting() || crate::edits::clicking() || lens || row,
+         sheet.is_some_and(lays_out)
+            || inspecting()
+            || crate::edits::clicking()
+            || crate::reactors::wanted()
+            || lens
+            || row,
       ),
       // The request also reads the rem size, which painted `px` and the names
       // of tabs follow.
@@ -775,7 +780,7 @@ impl Flushed {
          (None, None) => true,
          _ => false,
       };
-      let recording = inspecting() || crate::edits::clicking();
+      let recording = inspecting() || crate::edits::clicking() || crate::reactors::wanted();
       let recorded = RECORDING.load(Ordering::Acquire);
       let paints = [
          graying(),
@@ -1040,6 +1045,19 @@ fn lays_out(sheet: &Sheet) -> bool {
       || [Target::Node, Target::Svg, Target::Before, Target::After]
          .into_iter()
          .any(ending)
+}
+
+/// The background and the text color the theme gives a row of Discord's menus
+/// under the pointer, `danger` for one that deletes or bans.
+pub fn menu_row(danger: bool) -> (Option<[f32; 4]>, Option<[f32; 4]>) {
+   let name = if danger {
+      "menu-item-danger"
+   } else {
+      "menu-item"
+   };
+   let colors = sheet(|_| true).map_or((None, None), |sheet| sheet.colors_of(name));
+   let plain = |color: Option<Color>| color.map(|color| color_to_hsla(color, None));
+   (plain(colors.0), plain(colors.1))
 }
 
 /// What `background-tint: by` makes of Discord's solid color `under`.
