@@ -237,9 +237,74 @@ fn system_fonts() -> std::sync::Arc<resvg::usvg::fontdb::Database> {
    static FONTS: LazyLock<Arc<Database>> = LazyLock::new(|| {
       let mut fonts = Database::new();
       fonts.load_system_fonts();
+      name_general_fonts(&mut fonts);
       Arc::new(fonts)
    });
    Arc::clone(&FONTS)
+}
+
+/// Points `sans-serif`, `serif` and `monospace` at installed fonts.
+///
+/// They start out as Arial, Times New Roman and Courier New, which Linux
+/// rarely has, and text whose font isn't found is not drawn at all.
+fn name_general_fonts(fonts: &mut resvg::usvg::fontdb::Database) {
+   const SANS: &[&str] = &[
+      "Arial",
+      "Helvetica",
+      "Noto Sans",
+      "DejaVu Sans",
+      "Liberation Sans",
+      "Ubuntu",
+      "Cantarell",
+   ];
+   const SERIF: &[&str] = &[
+      "Times New Roman",
+      "Times",
+      "Noto Serif",
+      "DejaVu Serif",
+      "Liberation Serif",
+   ];
+   const MONO: &[&str] = &[
+      "Courier New",
+      "Menlo",
+      "Noto Sans Mono",
+      "DejaVu Sans Mono",
+      "Liberation Mono",
+   ];
+
+   let installed = |names: &[&str]| {
+      names
+         .iter()
+         .find(|&&name| {
+            fonts
+               .faces()
+               .any(|face| face.families.iter().any(|(family, _)| family == name))
+         })
+         .map(|&name| name.to_owned())
+   };
+   let sans = installed(SANS).or_else(|| any_text_font(fonts));
+   let serif = installed(SERIF).or_else(|| sans.clone());
+   let mono = installed(MONO).or_else(|| sans.clone());
+   if let Some(name) = sans {
+      fonts.set_sans_serif_family(name);
+   }
+   if let Some(name) = serif {
+      fonts.set_serif_family(name);
+   }
+   if let Some(name) = mono {
+      fonts.set_monospace_family(name);
+   }
+}
+
+/// The first installed font family with plain letters.
+fn any_text_font(fonts: &resvg::usvg::fontdb::Database) -> Option<String> {
+   fonts.faces().find_map(|face| {
+      let letters = fonts.with_face_data(face.id, |data, index| {
+         ttf_parser::Face::parse(data, index).is_ok_and(|font| font.glyph_index('H').is_some())
+      });
+      let (name, _) = face.families.first()?;
+      (letters == Some(true)).then(|| name.clone())
+   })
 }
 
 /// How wide `letter` is in the PC's font `family` at `weight`, as a share of
@@ -847,7 +912,7 @@ mod tests {
 
    #[test]
    fn draws_the_text_of_an_svg() {
-      if super::system_fonts().is_empty() {
+      if super::any_text_font(&super::system_fonts()).is_none() {
          return;
       }
       let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="50">
