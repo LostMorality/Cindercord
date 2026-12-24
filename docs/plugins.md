@@ -1,13 +1,13 @@
 # Plugins you can install
 
-165 plugins to pick from. None are installed until you choose them: open **User Settings**, go to **Plugin Catalog** under **Cindercord** and press **Install** on the ones you want. Equicord's own plugins are on the **Equicord** page next to it.
+167 plugins to pick from. None are installed until you choose them: open **User Settings**, go to **Plugin Catalog** under **Cindercord** and press **Install** on the ones you want. Equicord's own plugins are on the **Equicord** page next to it.
 
 This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 
 | Plugin | What it does |
 | --- | --- |
 | [advanced-permissions](../plugins/advanced-permissions) | Opens channel permissions on the advanced view and hides the simplified card |
-| [all-discord-ringtones](../plugins/all-discord-ringtones) | Brings back every call sound Discord ever released: pick one, shuffle them, or let the season decide (Desktop) |
+| [all-discord-ringtones](../plugins/all-discord-ringtones) | Brings back every call sound Discord ever released: pick one, shuffle them, or let the season decide |
 | [alt-krisp-switch](../plugins/alt-krisp-switch) | Makes the Krisp switch turn noise suppression off instead of switching to Standard |
 | [always-expand-roles](../plugins/always-expand-roles) | Always expands the role list in profile popouts |
 | [always-super](../plugins/always-super) | Sends every reaction you add as a super reaction |
@@ -34,7 +34,8 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [clean-channel-name](../plugins/clean-channel-name) | Removes emoji and decoration from channel names |
 | [clear-urls](../plugins/clear-urls) | Removes tracking parameters from links you send and receive |
 | [clickable-roles](../plugins/clickable-roles) | Click on roles in user profiles and the member list to see which members have them |
-| [clip-upload](../plugins/clip-upload) | Sends an MP4 of up to 25 MiB as a Discord clip with `/clip` (Desktop) |
+| [client-theme](../plugins/client-theme) | Tints all of Discord with a color you pick |
+| [clip-upload](../plugins/clip-upload) | Sends an MP4 of up to 25 MiB as a Discord clip with /clip, opening a file picker when run |
 | [collapse-channels](../plugins/collapse-channels) | Collapses the channel list to the server rail and brings it back, from a header button or a shortcut |
 | [copy-user-urls](../plugins/copy-user-urls) | Adds Copy User URL to user and message menus |
 | [cordmuffin-updater](../plugins/cordmuffin-updater) | Keeps Cindercord and its plugins up to date, shows what's new, and watches a plugin repository for new builds |
@@ -42,7 +43,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [custom-idle](../plugins/custom-idle) | Sets how long Discord waits without input before setting you idle, or never (Windows) |
 | [custom-rpc](../plugins/custom-rpc) | Add a fully customisable Rich Presence (Game status) to your Discord profile |
 | [custom-rpc-share](../plugins/custom-rpc-share) | Share CustomRPC presets as codes or files: built into CustomRPC's profile page |
-| [custom-sounds](../plugins/custom-sounds) | Customizes Discord's sounds: silence one, set its volume, swap it for a seasonal version or your own file. Reads MP3, WAV, OGG, FLAC, M4A, AAC and WebM, but not Opus or WMA |
+| [custom-sounds](../plugins/custom-sounds) | Customize Discord's sounds. |
 | [custom-timestamps](../plugins/custom-timestamps) | Writes message times your own way, with seconds, on messages drawn after a change |
 | [dearrow](../plugins/dearrow) | Replaces YouTube titles and thumbnails in embeds using DeArrow |
 | [desktop-themes](../plugins/desktop-themes) | Live .theme.css themes on Desktop Phoenix |
@@ -59,7 +60,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [fake-profile-themes](../plugins/fake-profile-themes) | Shows custom profile theme colors encoded in invisible 3y3 text in a bio |
 | [fast-delete-channels](../plugins/fast-delete-channels) | Hold the hotkey (Ctrl+Shift+Z) to show a trash icon on channels you can manage; click it to delete the channel |
 | [favorite-anything](../plugins/favorite-anything) | Adds the GIF favorite star to images, image links and videos (Windows, x86-64 Linux, Android and iOS media viewer) |
-| [favorite-emoji-first](../plugins/favorite-emoji-first) | Puts your favorite emojis first in emoji autocomplete, and adds emoji aliases |
+| [favorite-emoji-first](../plugins/favorite-emoji-first) | Puts your favorite emoji first in the emoji autocomplete and also has emoji alias. |
 | [find-reply](../plugins/find-reply) | Jumps to the earliest reply to a message in a channel (lets you follow past conversations more easily). |
 | [fix-codeblock-gap](../plugins/fix-codeblock-gap) | Removes the gap between a code block and the text under it |
 | [fix-embeds](../plugins/fix-embeds) | Rewrites X/Twitter, Instagram, TikTok, and custom links for working embeds |
@@ -84,7 +85,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [image-link](../plugins/image-link) | Keeps a message's link showing when it is only an image or GIF embed |
 | [image-zoom](../plugins/image-zoom) | Hold the left mouse button over an image or GIF in the media viewer. Scroll to zoom, or hold Shift and scroll to resize the lens. |
 | [last-active](../plugins/last-active) | Jump to the last message from yourself or another user in a channel |
-| [markdown-tables](../plugins/markdown-tables) | Shows GitHub-style markdown tables in messages as aligned columns |
+| [markdown-tables](../plugins/markdown-tables) | Render GitHub-style markdown tables in Discord messages. |
 | [member-count](../plugins/member-count) | Shows how many members a server has, and how many are online, in its tooltip in the server list |
 | [message-latency](../plugins/message-latency) | Marks messages that took long to send with a clock in their header |
 | [message-link-embeds](../plugins/message-link-embeds) | Shows a preview line under messages that link to another message |
@@ -132,7 +133,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [quick-mention](../plugins/quick-mention) | Adds Quick Mention to the message menu |
 | [read-all](../plugins/read-all) | Adds a button under Home in the server list that marks every server as read |
 | [relationship-notifier](../plugins/relationship-notifier) | Notifies you when you lose a friend, a friend request, a server or a group |
-| [reply-commands](../plugins/reply-commands) | Keeps bots' slash commands in the / list while you reply to a message, and fills in who you are replying to (Desktop) |
+| [reply-commands](../plugins/reply-commands) | Keeps bots' slash commands in the / list while you reply to a message, and fills in who you are replying to |
 | [reverse-image-search](../plugins/reverse-image-search) | Searches the web for an image in a message, from the message menu |
 | [reviewdb](../plugins/reviewdb) | Read and write reviews of people and servers with ReviewDB, from their profile or the menu on them |
 | [search-fix](../plugins/search-fix) | Fixes the "We dropped the magnifying glass!" error on search pages past Discord's 5000 result offset by reading them from the other end |
@@ -166,8 +167,9 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [view-raw](../plugins/view-raw) | Opens a message's raw text and JSON in a viewer |
 | [voice-download](../plugins/voice-download) | Adds a download to voice messages, which saves the clip to your Downloads folder |
 | [voice-indicator](../plugins/voice-indicator) | Shows a speaker icon next to the name of anyone in a voice channel you can see |
+| [voice-message-button](../plugins/voice-message-button) | Puts Record Voice Message in the chat bar on Windows and Linux, where Discord keeps it in the + menu |
 | [voice-messages](../plugins/voice-messages) | Sends an Ogg Opus audio file as a voice message with /voicemessage, and records, previews and sends voice clips from a channel's menu or /voicemessage without a file |
-| [who-reacted](../plugins/who-reacted) | Lists who added each reaction under a message, from its message menu |
-| [whos-watching](../plugins/whos-watching) | Shows who is watching your stream in a panel above your account |
+| [who-reacted](../plugins/who-reacted) | Renders the avatars of users who reacted to a message |
+| [whos-watching](../plugins/whos-watching) | Hover over the screenshare icon to view what users are watching your stream |
 | [yandex-translate](../plugins/yandex-translate) | Translates messages with Yandex Translate, free and without an API key |
 | [youtube-description](../plugins/youtube-description) | Shows the description of each video embed under the message, shortened until you expand it from the message menu |
