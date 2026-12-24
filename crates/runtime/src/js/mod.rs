@@ -1290,6 +1290,17 @@ fn here_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
    Ok(out)
 }
 
+/// `phoenix.fail` for this load of `plugin`.
+fn fail_function<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
+   let load = ctx
+      .userdata::<Registry<'js>>()
+      .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?
+      .failures
+      .borrow_mut()
+      .begin(plugin);
+   fail::fail_function(ctx, plugin, load)
+}
+
 /// The `phoenix` object one plugin receives, holding only what `permissions`
 /// grants.
 fn api<'js>(
@@ -1325,13 +1336,7 @@ fn api<'js>(
       api.set("native", native)?;
    }
    api.set("platform", PLATFORM)?;
-   let load = ctx
-      .userdata::<Registry<'js>>()
-      .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?
-      .failures
-      .borrow_mut()
-      .begin(plugin);
-   api.set("fail", fail::fail_function(ctx, plugin, load)?)?;
+   api.set("fail", fail_function(ctx, plugin)?)?;
    api.set(
       "here",
       Function::new(ctx.clone(), |ctx: Ctx<'js>| here_object(&ctx))?,

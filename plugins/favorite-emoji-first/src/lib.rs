@@ -1,6 +1,9 @@
 //! Puts your favorite emojis first in the message box's `:` autocomplete, and
 //! adds emoji aliases: short names of your own that find an emoji there.
 //!
+//! An alias is given to an emoji from the menu of a message that has it, and
+//! the settings page lists them.
+//!
 //! Favorites come from Discord's synced frecency settings (the same list the
 //! emoji picker's star edits), read once at start and again whenever another
 //! client changes them. Custom emojis are matched by name through the cached
@@ -11,7 +14,13 @@ use std::{
    collections::BTreeSet,
 };
 
-use exports::sunbird::plugin::messages_handler;
+mod aliases;
+
+use aliases::Alias;
+use exports::sunbird::plugin::{
+   messages_handler,
+   ui_handler::Event as UiEvent,
+};
 use sunbird::plugin::{
    discord::{
       RequestError,
@@ -54,12 +63,17 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    ComposerKind,
    Event,
+   MenusKind,
    Surface,
 };
 
 const AUTOCOMPLETE_TAG: u32 = 0;
 const GATEWAY_TAG: u32 = 1;
 const FETCH_TAG: u32 = 2;
+const MENU_TAG: u32 = 3;
+const PRESSED_TAG: u32 = 4;
+/// The row that opens the dialog.
+const SET_ALIAS: &str = "vc-emoji-alias-set";
 /// How long to wait for Discord's session when the plugin starts before it.
 const SESSION_WAIT_MS: u32 = 2_000;
 const SESSION_TRIES: u32 = 90;
@@ -72,32 +86,21 @@ const EMOJIS_FIELD: u64 = 1;
 /// The most alias rows the host takes from one plugin.
 const MAX_ALIASES: usize = 1024;
 
-#[derive(sunbird_sdk::Settings)]
-struct Options {
-   #[setting(
-      key = "aliases",
-      title = "Emoji aliases",
-      description = "One per line as alias = emoji, like lol = :joy: or gg = <:name:id>. Typing :alias offers the emoji, listed first",
-      default = "",
-      multiline
-   )]
-   aliases: String,
-}
-
 #[derive(Default)]
 struct State {
    /// The favorites as Discord saves them: custom emoji ids and emoji names.
-   saved:     Vec<String>,
-   /// Favorite custom emojis' names, lowercased, as autocomplete rows show them.
-   favorites: BTreeSet<String>,
+   saved:      Vec<String>,
+   /// Favorite custom emojis' names, lowercased, as autocomplete rows show
+   /// them.
+   favorites:  BTreeSet<String>,
    /// Favorite emojis (not custom ones) by name, lowercased.
-   unicode:   BTreeSet<String>,
-   /// Each alias, lowercased, with its emoji, in the order written.
-   aliases:   Vec<(String, String)>,
-   _rows:     Option<Completions>,
-   _send:     Option<SendHook>,
-   _listener: Option<Listener>,
-   _gateway:  Vec<Subscription>,
+   unicode:    BTreeSet<String>,
+   /// By alias.
+   aliases:    Vec<Alias>,
+   _rows:      Option<Completions>,
+   _send:      Option<SendHook>,
+   _listeners: Vec<Listener>,
+   _gateway:   Vec<Subscription>,
 }
 
 thread_local! {
@@ -195,36 +198,21 @@ fn bare(label: &str) -> String {
    name.to_lowercase()
 }
 
-/// `alias = emoji` lines, each alias one word.
-fn parse_aliases(text: &str) -> Vec<(String, String)> {
-   let mut seen = BTreeSet::new();
-   text
-      .lines()
-      .filter_map(|line| {
-         let (alias, emoji) = line.split_once('=')?;
-         let alias = alias.trim().trim_matches(':').to_lowercase();
-         let emoji = emoji.trim();
-         let word = !alias.is_empty()
-            && alias.len() <= 64
-            && alias.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-');
-         (word && !emoji.is_empty() && emoji.len() <= 256 && seen.insert(alias.clone()))
-            .then(|| (alias, emoji.to_owned()))
-      })
-      .take(MAX_ALIASES)
-      .collect()
-}
-
-fn apply_aliases(options: &Options) {
-   let aliases = parse_aliases(&options.aliases);
-   let rows = aliases
-      .iter()
-      .map(|(alias, emoji)| {
-         Completion {
-            name:   alias.clone(),
-            insert: emoji.clone(),
-         }
-      })
-      .collect::<Vec<_>>();
+/// Has autocomplete offer the aliases there are now.
+fn apply_aliases() {
+   let rows = STATE.with_borrow(|state| {
+      state
+         .aliases
+         .iter()
+         .take(MAX_ALIASES)
+         .map(|alias| {
+            Completion {
+               name:   alias.alias.clone(),
+               insert: alias.emoji.typed(),
+            }
+         })
+         .collect::<Vec<_>>()
+   });
    let rows = if rows.is_empty() {
       None
    } else {
@@ -239,8 +227,18 @@ fn apply_aliases(options: &Options) {
    STATE.with_borrow_mut(|state| {
       state._rows = None;
       state._rows = rows;
-      state.aliases = aliases;
    });
+}
+
+/// Saves what `change` makes of the aliases, and shows them everywhere.
+fn change<T>(change: impl FnOnce(&mut Vec<Alias>) -> T) -> Result<T, String> {
+   let mut all = STATE.with_borrow(|state| state.aliases.clone());
+   let done = change(&mut all);
+   aliases::save(&all)?;
+   STATE.with_borrow_mut(|state| state.aliases = all);
+   apply_aliases();
+   aliases::show_page();
+   Ok(done)
 }
 
 /// Turns the saved favorites into the names autocomplete rows show: emoji
@@ -326,13 +324,13 @@ fn emoji_name(name: &str) -> bool {
 
 /// `text` with each `:alias:`, and each custom emoji Discord picked for an
 /// alias's name, swapped for the alias's emoji.
-fn with_aliases(text: &str, aliases: &[(String, String)]) -> String {
+fn with_aliases(text: &str, aliases: &[Alias]) -> String {
    let target = |name: &str| {
       let name = name.to_lowercase();
       aliases
          .iter()
-         .find(|(alias, _)| *alias == name)
-         .map(|(_, emoji)| emoji.as_str())
+         .find(|one| one.alias == name)
+         .map(|one| one.emoji.typed())
    };
    let mut out = String::with_capacity(text.len());
    let mut rest = text;
@@ -350,7 +348,7 @@ fn with_aliases(text: &str, aliases: &[(String, String)]) -> String {
          });
       if let Some((name, len)) = custom {
          match target(name) {
-            Some(emoji) if !emoji.eq_ignore_ascii_case(&tail[..len]) => out.push_str(emoji),
+            Some(emoji) if !emoji.eq_ignore_ascii_case(&tail[..len]) => out.push_str(&emoji),
             _ => out.push_str(&tail[..len]),
          }
          rest = &tail[len..];
@@ -360,7 +358,7 @@ fn with_aliases(text: &str, aliases: &[(String, String)]) -> String {
          && let Some((name, _)) = inner.split_once(':')
          && emoji_name(name)
       {
-         out.push_str(target(name).unwrap_or(&tail[..name.len() + 2]));
+         out.push_str(target(name).as_deref().unwrap_or(&tail[..name.len() + 2]));
          rest = &inner[name.len() + 1..];
          continue;
       }
@@ -389,10 +387,10 @@ fn sorted(query: &str, items: &[Value]) -> Option<Vec<String>> {
          let alias = state
             .aliases
             .iter()
-            .find(|(alias, _)| alias.starts_with(query) && *alias == name);
+            .find(|one| one.alias.starts_with(query) && one.alias == name);
          let favorite = state.favorites.contains(&name) || plain && state.unicode.contains(&name);
          let bucket = match alias {
-            Some((alias, _)) if alias == query => 0,
+            Some(one) if one.alias == query => 0,
             Some(_) => 1,
             None if favorite => 0,
             None => 2,
@@ -413,10 +411,10 @@ struct FavoriteEmojiFirst;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   settings: Options,
    grants: [surfaces, discord_read, gateway, messages],
-   description: "Puts your favorite emojis first in emoji autocomplete, and adds emoji aliases (Desktop)",
-   version: "1.0.1",
+   description: "Puts your favorite emoji first in the emoji autocomplete and also has emoji alias.",
+   version: "1.1.0",
+   min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
 )]
 impl Plugin for FavoriteEmojiFirst {
@@ -428,6 +426,27 @@ impl Plugin for FavoriteEmojiFirst {
          "null",
       )
       .map_err(|err| format!("{}: needs the composer surface", err.name()))?;
+      let mut listeners = vec![listener];
+      for (tag, kind) in [
+         (MENU_TAG, MenusKind::Rows),
+         (PRESSED_TAG, MenusKind::Pressed),
+      ] {
+         match listen(
+            tag,
+            Surface::Menus.name(),
+            kind.name(),
+            r#"{"target":"message"}"#,
+         ) {
+            Ok(listener) => listeners.push(listener),
+            Err(err) => {
+               write(
+                  Level::Warn,
+                  &format!("no row in message menus: {}", err.name()),
+               )
+            },
+         }
+      }
+      let kept = aliases::load();
       let all = Filter {
          channel: None,
          guild:   None,
@@ -438,11 +457,13 @@ impl Plugin for FavoriteEmojiFirst {
          .filter_map(|event| subscribe(GATEWAY_TAG, event.name(), all).ok())
          .collect();
       STATE.with_borrow_mut(|state| {
-         state._listener = Some(listener);
+         state._listeners = listeners;
+         state.aliases = kept;
          state._gateway = hooks;
          state._send = Some(hook_send(0));
       });
-      apply_aliases(&Options::load());
+      apply_aliases();
+      aliases::show_page();
       defer(FETCH_TAG, 0);
       Ok(())
    }
@@ -477,8 +498,21 @@ impl Plugin for FavoriteEmojiFirst {
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
-      apply_aliases(&options);
+   async fn setting_pressed(key: String) {
+      aliases::pressed(&key);
+   }
+
+   async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
+      aliases::dialog_event(tag, event);
+   }
+
+   async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
+      if tag == PRESSED_TAG
+         && let Some(json) = Value::parse(&payload)
+         && json.get("id").and_then(|id| id.text()).as_deref() == Some(SET_ALIAS)
+      {
+         aliases::menu_pressed(&json);
+      }
    }
 
    async fn gateway_event(_tag: u32, payload: &Payload) {
@@ -508,8 +542,11 @@ impl Plugin for FavoriteEmojiFirst {
       }
    }
 
-   fn surface_filter(_tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
+   fn surface_filter(tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
       let request = Value::parse(&payload)?;
+      if tag == MENU_TAG {
+         return aliases::menu_rows(&request);
+      }
       if request.get("prefix")?.text()? != ":" {
          return None;
       }

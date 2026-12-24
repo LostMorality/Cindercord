@@ -369,7 +369,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          },
          Err(err) => log::warn!("desktop settings: no Account Standing page: {err}"),
       }
-      phoenix_runtime::wasm::plugins::set_settings_opener(open_for_plugin);
+      phoenix_runtime::wasm::plugins::set_settings_opener(open_cindercord);
       log::info!(
          "desktop settings: Cindercord has its own entry, page {} stays Phoenix",
          phoenix_page()
@@ -1497,8 +1497,10 @@ pub fn show_cindercord() -> bool {
    shown
 }
 
-/// Opens Cindercord's settings for the `settings-pages` surface's `open`.
+/// Opens Cindercord's settings on the selected tab, in place of a plugin's page
+/// left in the pane.
 pub fn open_cindercord() -> bool {
+   crate::settings_pages::leave();
    open_for_plugin()
 }
 

@@ -44,9 +44,10 @@ const STREAM_UPDATE: &str = "STREAM_UPDATE";
 const STREAM_DELETE: &str = "STREAM_DELETE";
 /// The most avatars, as the original's.
 const MAX_SHOWN: usize = 12;
-/// Avatar `i` of the panel is `VIEWER + i`, and `MORE` how many have none.
-const VIEWER: u32 = 1;
-const MORE: u32 = 100;
+/// Viewers with a button of their own that are remembered.
+const MAX_KEPT: usize = 256;
+/// What tells how many have no avatar in the panel. Viewers' tags follow.
+const MORE: u32 = 0;
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
@@ -67,8 +68,11 @@ struct State {
    /// Your live streams by stream key, each with its viewers.
    streams: HashMap<String, Vec<u64>>,
    people:  HashMap<(Option<u64>, u64), Person>,
-   /// Who the panel's avatars are, in order.
-   shown:   Vec<u64>,
+   /// Who had an avatar in the panel last, each with their button's tag. None
+   /// is given twice, so a press always opens who was pressed.
+   shown:   Vec<(u64, u32)>,
+   /// The last tag given.
+   given:   u32,
 }
 
 /// A viewer in Discord's cache.
@@ -185,7 +189,6 @@ fn draw(state: &mut State) {
    let Some(panel) = &state.panel else {
       return;
    };
-   state.shown.clear();
    if state.streams.is_empty() || !Options::load().show_panel {
       panel.update(None);
       return;
@@ -202,14 +205,34 @@ fn draw(state: &mut State) {
       .iter()
       .filter_map(|viewer| Some((viewer.1, state.people.get(viewer)?)));
    let mut buttons = Vec::new();
-   for (tag, (id, person)) in (VIEWER..).zip(known.take(MAX_SHOWN)) {
+   for (id, person) in known.take(MAX_SHOWN) {
+      let had = state.shown.iter().find(|(one, _)| *one == id);
+      let Some(tag) = had
+         .map(|(_, tag)| *tag)
+         .or_else(|| state.given.checked_add(1))
+      else {
+         write(Level::Warn, "no tag is left for a viewer");
+         break;
+      };
+      if tag > state.given {
+         state.given = tag;
+         state.shown.push((id, tag));
+      }
       buttons.push(PanelButton {
          tag,
          label: person.name.clone(),
          icon: Some(Icon::Url(person.avatar.clone())),
          active: false,
       });
-      state.shown.push(id);
+   }
+   if state.shown.len() > MAX_KEPT {
+      let old = state.shown.len() - MAX_KEPT;
+      let shown = |tag: u32| buttons.iter().any(|button| button.tag == tag);
+      let mut at = 0;
+      state.shown.retain(|(_, tag)| {
+         at += 1;
+         at > old || shown(*tag)
+      });
    }
    let more = viewers.len() - buttons.len();
    if more > 0 {
@@ -241,6 +264,7 @@ struct WhosWatching;
    grants: [gateway, surfaces],
    description: "Hover over the screenshare icon to view what users are watching your stream",
    version: "0.2.0",
+   min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
 )]
 impl Plugin for WhosWatching {
@@ -267,9 +291,10 @@ impl Plugin for WhosWatching {
    }
 
    async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
-      let user = tag
-         .checked_sub(VIEWER)
-         .and_then(|at| STATE.with_borrow(|state| state.shown.get(at as usize).copied()));
+      let user = STATE.with_borrow(|state| {
+         let shown = state.shown.iter().find(|(_, one)| *one == tag);
+         shown.map(|(user, _)| *user)
+      });
       if let (UiEvent::Press, Some(user)) = (event, user)
          && let Err(err) = call(
             Surface::Profile.name(),

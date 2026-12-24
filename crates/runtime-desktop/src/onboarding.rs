@@ -133,6 +133,7 @@ fn choose_plugins() {
    let opened = thread::Builder::new()
       .name("sunbird-catalog".to_owned())
       .spawn(|| {
+         crate::settings_pages::leave();
          crate::gpui::select_tab(crate::gpui::Tab::Catalog);
          if !crate::settings::show_cindercord() {
             phoenix_runtime::toast("Open User Settings -> Plugin Catalog to pick plugins");

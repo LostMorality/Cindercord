@@ -54,7 +54,7 @@ impl Drop for Level {
 /// send hooks, which every send passes. With `in_request` the text replaces
 /// that of a send whose request is still on its way, so the hooks may hold
 /// that request like a send from the message box. The text to send, or
-/// `false` when a hook cancels it.
+/// `false` when a hook cancels it or one that must not be skipped fails.
 pub fn run_send_hooks<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
@@ -75,12 +75,12 @@ pub fn run_send_hooks<'js>(
       .interceptors
       .borrow()
       .iter()
-      .map(|(_, owner, function)| (owner.clone(), function.clone()))
+      .map(|(_, owner, function, required)| (owner.clone(), function.clone(), *required))
       .collect::<Vec<_>>();
    let start = if after_own {
       interceptors
          .iter()
-         .rposition(|(owner, _)| owner == plugin)
+         .rposition(|(owner, ..)| owner == plugin)
          .map_or(0, |at| at + 1)
    } else {
       0
@@ -95,7 +95,7 @@ pub fn run_send_hooks<'js>(
       argument.set("fromPlugin", true)?;
    }
    let mut value = text;
-   for (owner, function) in interceptors.into_iter().skip(start) {
+   for (owner, function, required) in interceptors.into_iter().skip(start) {
       // The hooks share the budget of the plugin call that asked for them: a fresh budget per
       // hook would let a loop around runSendHooks dodge the hang watchdog for good.
       match function
@@ -105,12 +105,22 @@ pub fn run_send_hooks<'js>(
          Ok(result) if result.as_bool() == Some(false) => {
             return Ok(Value::new_bool(ctx.clone(), false));
          },
+         // Nothing waits here, so what the hook means to do is not known.
+         Ok(result) if required && result.is_promise() => {
+            log::error!("[{owner}] onSend: a hook with cancelOnError returned a promise");
+            return Ok(Value::new_bool(ctx.clone(), false));
+         },
          Ok(result) => {
             if let Some(text) = result.as_string().and_then(|text| text.to_string().ok()) {
                value = text;
             }
          },
-         Err(err) => log::error!("[{owner}] onSend: {err}"),
+         Err(err) => {
+            log::error!("[{owner}] onSend: {err}");
+            if required {
+               return Ok(Value::new_bool(ctx.clone(), false));
+            }
+         },
       }
    }
    vetted(value, channel_id, phoenix_runtime::wasm_on_send).map_or_else(

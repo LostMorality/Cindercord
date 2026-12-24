@@ -890,6 +890,12 @@ pub fn wasm_page_event(page: u64, event: PageEvent) {
    wasm::pages::event(page, event);
 }
 
+/// The plugin that opened wasm page `page`.
+#[must_use]
+pub fn wasm_page_plugin(page: u64) -> Option<String> {
+   wasm::pages::plugin(page)
+}
+
 /// Tells the plugin behind wasm profile tab `tab` that `opener` opened it on
 /// `user`. `false` when the plugin is too far behind to take it.
 #[must_use]

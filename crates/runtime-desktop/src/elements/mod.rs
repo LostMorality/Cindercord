@@ -363,6 +363,13 @@ pub fn supported() -> bool {
    FOUND.get().is_some() && OFF.lock().unwrap_or_else(PoisonError::into_inner).is_none()
 }
 
+/// Whether `len` bytes at `ptr` lie in Discord's image, as its vtables do.
+pub fn in_image(ptr: *const u8, len: usize) -> bool {
+   FOUND
+      .get()
+      .is_some_and(|found| found.names.in_image(ptr, len))
+}
+
 /// Whether this build's pictures can be gray.
 #[cfg_attr(
    not(x86_desktop),
@@ -525,6 +532,7 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
             || inspecting()
             || crate::edits::clicking()
             || crate::reactors::wanted()
+            || crate::bodies::wanted()
             || lens
             || row,
       ),
@@ -563,7 +571,10 @@ fn sync(sheet: Option<&Sheet>) {
       return;
    };
    let mut changed = Vec::new();
+   // Whatever still asks for one, none goes in again once they are off.
+   let on = supported();
    for ((hook, wanted), target) in hooks(sheet).into_iter().zip(found.targets()) {
+      let wanted = wanted && on;
       match hook.set(target, wanted) {
          Ok(false) => {},
          Ok(true) => {
@@ -780,7 +791,10 @@ impl Flushed {
          (None, None) => true,
          _ => false,
       };
-      let recording = inspecting() || crate::edits::clicking() || crate::reactors::wanted();
+      let recording = inspecting()
+         || crate::edits::clicking()
+         || crate::reactors::wanted()
+         || crate::bodies::wanted();
       let recorded = RECORDING.load(Ordering::Acquire);
       let paints = [
          graying(),

@@ -632,9 +632,10 @@ fn invite_link(invite: &str) -> Option<String> {
       .then(|| format!("https://discord.gg/{code}"))
 }
 
-const PENCIL_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
-                          d=\"M4 16.5 L15.5 5 L19 8.5 L7.5 20 H4Z M16.9 3.6 L18.3 2.2 A1.4 1.4 0 \
-                          0 1 20.3 2.2 L21.8 3.7 A1.4 1.4 0 0 1 21.8 5.7 L20.4 7.1Z\"/></svg>";
+pub(super) const PENCIL_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 \
+                                     24\"><path d=\"M4 16.5 L15.5 5 L19 8.5 L7.5 20 H4Z M16.9 3.6 \
+                                     L18.3 2.2 A1.4 1.4 0 0 1 20.3 2.2 L21.8 3.7 A1.4 1.4 0 0 1 \
+                                     21.8 5.7 L20.4 7.1Z\"/></svg>";
 
 const TRASH_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
                          d=\"M9 2 H15 V4 H20 V6 H4 V4 H9Z M5.5 7.5 H18.5 L17.4 20.2 A2 2 0 0 1 \

@@ -437,7 +437,7 @@ struct NewPluginsManager;
    platform: "desktop",
    grants: [surfaces, plugins],
    description: "Shows the plugins and settings added since your last visit, so you can turn on any you like",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Cindercord",
 )]
 impl Plugin for NewPluginsManager {

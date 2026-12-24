@@ -32,8 +32,12 @@ thread_local! {
 
 /// Only Discord's backgrounds follow the color, and the rest keeps the shades
 /// of its light or dark mode, so each mode gets one its text reads on.
-fn css(color: &str) -> String {
-   let rgb = u32::from_str_radix(color.trim_start_matches('#'), 16).unwrap_or_default();
+fn css(color: &str) -> Option<String> {
+   let digits = color.trim().trim_start_matches('#');
+   if digits.len() != 6 || !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+      return None;
+   }
+   let rgb = u32::from_str_radix(digits, 16).ok()?;
    let [_, red, green, blue] = rgb.to_be_bytes().map(u32::from);
    let luma = (red * 299 + green * 587 + blue * 114) / 1000;
    let hex = |shade: &dyn Fn(u32) -> u32| {
@@ -43,14 +47,15 @@ fn css(color: &str) -> String {
    let dark = hex(&|channel| channel.saturating_sub(luma.saturating_sub(50)));
    let light = hex(&|channel| (channel + 215_u32.saturating_sub(luma)).min(255));
    // Discord's own code background is a veil of its blue.
-   format!(
+   Some(format!(
       ":root {{ --background-code: #00000026; }} .theme-dark {{ --background-secondary: {dark}; \
        }} .theme-light {{ --background-secondary: {light}; }}"
-   )
+   ))
 }
 
 fn show(color: &str) -> Result<(), String> {
-   let look = theme_css(&css(color)).map_err(|err| {
+   let css = css(color).ok_or_else(|| format!("{color:?} is not a color"))?;
+   let look = theme_css(&css).map_err(|err| {
       match err {
          LookError::Failed(why) => why,
          LookError::NotOnThisPlatform => "this Discord build can't be themed".to_owned(),

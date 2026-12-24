@@ -214,6 +214,11 @@ pub enum ModalSection {
       title:   Option<String>,
       buttons: Vec<ModalButton>,
    },
+   /// Markdown with buttons at the other end of its line.
+   Line {
+      text:    String,
+      buttons: Vec<ModalButton>,
+   },
    Text {
       title: Option<String>,
       text:  String,
@@ -5149,47 +5154,22 @@ fn build_page_body(
             let mut block = titled_block(8.0, None, title.as_deref())?;
             let mut row = gpui::h_row(8.0, frame.align == SectionAlign::Spread)?;
             gpui::style_div(&mut row, |s| s.set(s.at.flex_wrap, FLEX_WRAP));
-            for (btn_idx, b) in buttons.iter().enumerate() {
-               let style = if b.danger {
-                  ButtonStyle::Danger
-               } else if b.primary {
-                  ButtonStyle::Primary
-               } else {
-                  ButtonStyle::Secondary
-               };
-               let size = b.size.unwrap_or(BtnSize::Small);
-               let drawn = b.icon.as_ref().and_then(|icon| {
-                  icon_button(
-                     &b.label,
-                     Some(icon),
-                     style,
-                     Some(size),
-                     false,
-                     false,
-                     Arc::clone(&b.on_press),
-                  )
-               });
-               row = if let Some(btn) = drawn {
-                  gpui::push_div(row, btn)
-               } else {
-                  let variant = b.look.unwrap_or(match style {
-                     ButtonStyle::Danger => BtnVariant::Critical,
-                     ButtonStyle::Primary => BtnVariant::Primary,
-                     _ => BtnVariant::Secondary,
-                  });
-                  push_modal_button(
-                     row,
-                     &format!("sunbird-modal-btn-{sec_idx}-{btn_idx}"),
-                     &b.label,
-                     variant,
-                     size,
-                     ModalAction::PageButton(Arc::clone(&b.on_press)),
-                  )
-               };
-            }
-            crate::floating_panels::leave_press_to_control(&mut row);
-            block = gpui::push_div(block, row);
+            block = gpui::push_div(block, button_row(row, sec_idx, buttons));
             body = push_section(body, block, frame);
+         },
+         ModalSection::Line { text, buttons } => {
+            let mut line = gpui::h_row(12.0, true)?;
+            gpui::style_div(&mut line, |s| {
+               s.length(s.at.size[0], W_FULL);
+               s.lengths(&s.at.padding, gpui_px(8.0));
+            });
+            let mut words = gpui::markup_div(&*crate::markup::prepare_dialog(text)?)?;
+            gpui::style_div(&mut words, |s| s.length(s.at.min_size[0], gpui_px(0.0)));
+            line = gpui::push_div(line, words);
+            let mut row = gpui::h_row(8.0, false)?;
+            gpui::style_div(&mut row, |s| s.float(s.at.flex_shrink, 0.0));
+            line = gpui::push_div(line, button_row(row, sec_idx, buttons));
+            body = push_section(body, line, frame);
          },
          ModalSection::Footer(_) | ModalSection::Dialog { .. } | ModalSection::Head { .. } => {},
          ModalSection::RoleDetails(details) => {
@@ -5414,6 +5394,50 @@ fn build_page_body(
       body = gpui::push_div(around, body);
    }
    Some(body)
+}
+
+/// `row` with `buttons` in it, the row's own presses theirs.
+fn button_row(mut row: RawDiv, sec_idx: usize, buttons: &[ModalButton]) -> RawDiv {
+   for (btn_idx, b) in buttons.iter().enumerate() {
+      let style = if b.danger {
+         ButtonStyle::Danger
+      } else if b.primary {
+         ButtonStyle::Primary
+      } else {
+         ButtonStyle::Secondary
+      };
+      let size = b.size.unwrap_or(BtnSize::Small);
+      let drawn = b.icon.as_ref().and_then(|icon| {
+         icon_button(
+            &b.label,
+            Some(icon),
+            style,
+            Some(size),
+            false,
+            false,
+            Arc::clone(&b.on_press),
+         )
+      });
+      row = if let Some(btn) = drawn {
+         gpui::push_div(row, btn)
+      } else {
+         let variant = b.look.unwrap_or(match style {
+            ButtonStyle::Danger => BtnVariant::Critical,
+            ButtonStyle::Primary => BtnVariant::Primary,
+            _ => BtnVariant::Secondary,
+         });
+         push_modal_button(
+            row,
+            &format!("sunbird-modal-btn-{sec_idx}-{btn_idx}"),
+            &b.label,
+            variant,
+            size,
+            ModalAction::PageButton(Arc::clone(&b.on_press)),
+         )
+      };
+   }
+   crate::floating_panels::leave_press_to_control(&mut row);
+   row
 }
 
 /// Equicord's space between settings, or the smaller one of its lists of
@@ -7286,7 +7310,6 @@ pub fn scrollable(mut div: RawDiv, id: &str, max_px: f32) -> RawDiv {
 }
 
 /// Lets `div` scroll sideways, or `None` when nothing could keep its position.
-#[cfg(all(windows, x86_desktop))]
 pub fn scroll_sideways(mut div: RawDiv, id: &str) -> Option<RawDiv> {
    let symbols = MODAL_SYM.get()?;
    gpui::style_div(&mut div, |s| s.set(s.at.overflow_x, OVERFLOW_SCROLL));

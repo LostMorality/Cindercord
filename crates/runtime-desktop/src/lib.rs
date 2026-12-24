@@ -66,6 +66,7 @@ mod media_actions {
    pub const fn note_row(_message: u64, _event: *const std::ffi::c_void) {}
 }
 #[cfg(x86_desktop)] mod blocked_users;
+mod bodies;
 #[cfg(windows)] mod bridge;
 #[cfg(windows)]
 #[path = "../../inject/src/channel.rs"]
@@ -1559,7 +1560,8 @@ impl Platform for Desktop {
          return Err(UiRefusal::NotFoundInThisBuild);
       }
       // A settings row's page opens in the settings pane, as Equicord's do.
-      if crate::settings_pages::claim(id, || page_modal(id, page, false)) {
+      let plugin = phoenix_runtime::wasm_page_plugin(id).unwrap_or_default();
+      if crate::settings_pages::claim(id, &plugin, || page_modal(id, page, false)) {
          return Ok(());
       }
       let dismissed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {

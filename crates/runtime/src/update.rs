@@ -1376,9 +1376,23 @@ pub fn check_and_apply() {
 /// Checks the site on demand for a user click, updating status and showing a
 /// toast on completion.
 pub fn check_now() {
+   check_for(true);
+}
+
+/// [`check_now`] for a check nobody asked for: only an update is announced.
+pub fn check_quietly() {
+   check_for(false);
+}
+
+fn check_for(asked: bool) {
+   let tell = move |text: &str| {
+      if asked {
+         crate::toast(text);
+      }
+   };
    let Some(slot) = begin("Checking for updates...") else {
       log::info!("update check: already running");
-      crate::toast("Update check already in progress...");
+      tell("Update check already in progress...");
       return;
    };
    thread::spawn(move || {
@@ -1403,12 +1417,12 @@ pub fn check_now() {
                },
             );
             slot.finish(Some(line));
-            crate::toast(toast);
+            tell(toast);
          },
          Err(err) => {
             let msg = format!("Update check failed: {err}");
             slot.finish(Some(msg.clone()));
-            crate::toast(&msg);
+            tell(&msg);
          },
       }
    });

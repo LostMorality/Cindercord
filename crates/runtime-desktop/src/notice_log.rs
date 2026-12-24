@@ -101,6 +101,10 @@ pub fn keep(notice: &Notice) {
 
 /// The log as the `notice-log` operation answers it. IDs are text, since a
 /// script's numbers can't hold all of them.
+#[expect(
+   clippy::significant_drop_tightening,
+   reason = "the log is read while it is held"
+)]
 pub fn list() -> Value {
    let mut log = log();
    let kept = log.get_or_insert_with(read);
@@ -120,14 +124,17 @@ pub fn list() -> Value {
    )
 }
 
-/// Drops the one with `id`, or all of them.
+/// Drops the one with `id`, or all of them. [`list`] leaves them out at once,
+/// before the file is written.
 pub fn clear(id: Option<u64>) {
-   change(move |log| {
-      match id {
-         Some(id) => log.retain(|kept| kept.id != id),
-         None => log.clear(),
-      }
-   });
+   let mut log = log();
+   let kept = log.get_or_insert_with(read);
+   match id {
+      Some(id) => kept.retain(|kept| kept.id != id),
+      None => kept.clear(),
+   }
+   drop(log);
+   change(|_| {});
 }
 
 #[cfg(test)]

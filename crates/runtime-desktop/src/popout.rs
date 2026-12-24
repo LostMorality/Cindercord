@@ -781,6 +781,19 @@ pub fn checkbox(checked: bool, colors: &Colors) -> Option<RawDiv> {
    Some(cell)
 }
 
+/// Has a menu's row take the colors a row of Discord's menus has under the
+/// pointer.
+#[cfg(all(windows, x86_desktop))]
+fn light_up(line: &mut RawDiv, id: &str, danger: bool, colors: &Colors) {
+   let (fill, text) = crate::elements::menu_row(danger);
+   gpui::hover_style(line, id, |s| {
+      s.solid_background(fill.unwrap_or(colors.hover));
+      if let Some(text) = text {
+         s.hsla(s.at.text_color, text);
+      }
+   });
+}
+
 /// Row `index` of a server list button's menu.
 fn button_row(index: usize, row: &crate::server_button::Row, colors: &Colors) -> Option<RawDiv> {
    let mut color = if row.danger {
@@ -798,15 +811,17 @@ fn button_row(index: usize, row: &crate::server_button::Row, colors: &Colors) ->
    } else {
       gpui::pointing(&mut line);
       #[cfg(all(windows, x86_desktop))]
-      gpui::hover_background(
+      light_up(
          &mut line,
          &format!("sunbird-popout-menu-row-{index}"),
-         crate::elements::menu_row(row.danger).0.unwrap_or(colors.hover),
+         row.danger,
+         colors,
       );
       let slot = std::ptr::without_provenance_mut::<u8>(index + 1);
       crate::modal::listen_mouse_down(&mut line, slot, &ROW_VTBL);
    }
-   let label = text_in(&row.label, 14.0, MEDIUM, color, true, gpui::gpui_px)?;
+   gpui::style_div(&mut line, |s| s.hsla(s.at.text_color, color));
+   let label = text_in(&row.label, 14.0, MEDIUM, None, true, gpui::gpui_px)?;
    line = gpui::push_div(line, label);
    if let Some(checked) = row.checked {
       line = gpui::push_div(line, checkbox(checked, colors)?);
@@ -825,18 +840,17 @@ fn button_row(index: usize, row: &crate::server_button::Row, colors: &Colors) ->
 fn menu_row(row: &CopyRow, colors: &Colors) -> Option<RawDiv> {
    let mut line = menu_line()?;
    gpui::pointing(&mut line);
+   gpui::style_div(&mut line, |s| {
+      s.hsla(s.at.text_color, token("text-default", colors.strong));
+   });
    #[cfg(all(windows, x86_desktop))]
-   gpui::hover_background(
-      &mut line,
-      "sunbird-popout-menu-row",
-      crate::elements::menu_row(false).0.unwrap_or(colors.hover),
-   );
+   light_up(&mut line, "sunbird-popout-menu-row", false, colors);
    crate::modal::listen_mouse_down(&mut line, std::ptr::dangling_mut::<u8>(), &COPY_VTBL);
    let label = text_in(
       row.label,
       14.0,
       MEDIUM,
-      token("text-default", colors.strong),
+      None,
       true,
       gpui::gpui_px,
    )?;
@@ -924,10 +938,12 @@ pub fn text_in(
    content: &str,
    px: f32,
    weight: f32,
-   color: [f32; 4],
+   color: impl Into<Option<[f32; 4]>>,
    grows: bool,
    size: fn(f32) -> u64,
 ) -> Option<RawDiv> {
+   // None takes the color of what it is put in.
+   let color = color.into();
    let shown = content
       .chars()
       .map(|letter| if letter.is_control() { ' ' } else { letter })
@@ -937,7 +953,9 @@ pub fn text_in(
    gpui::style_div(&mut line, |s| {
       s.length(s.at.font_size, size(px));
       s.length(s.at.line_height, size(px + 4.0));
-      s.hsla(s.at.text_color, color);
+      if let Some(color) = color {
+         s.hsla(s.at.text_color, color);
+      }
       if let Some(field) = s.at.font_weight {
          s.float(field, weight);
       }

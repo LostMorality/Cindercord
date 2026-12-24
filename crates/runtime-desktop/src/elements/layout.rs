@@ -89,6 +89,11 @@ pub static NODE: Hook = hook!("layout request", request_layout);
 pub static SVG: Hook = hook!("svg layout", lay_out_svg);
 
 thread_local! {
+   /// Whether a message's row is being laid out, while a plugin draws in them.
+   static IN_ROW: Cell<bool> = const { Cell::new(false) };
+   /// Whether what a plugin drew for a message's text is being laid out, with
+   /// the text itself unseen in it.
+   static IN_BODY: Cell<bool> = const { Cell::new(false) };
    /// The window the outermost `Div` on this thread is being laid out in, 0
    /// between layouts.
    static WINDOW: Cell<usize> = const { Cell::new(0) };
@@ -290,11 +295,26 @@ unsafe fn lay_out_div(call: Call) -> usize {
 struct Leave {
    depth:  Option<usize>,
    adding: bool,
+   /// It is a message's row, the outermost.
+   row:    bool,
+   /// A message's text in it was swapped.
+   body:   bool,
 }
 
 impl Drop for Leave {
    fn drop(&mut self) {
-      let Self { depth, adding } = *self;
+      let Self {
+         depth,
+         adding,
+         row,
+         body,
+      } = *self;
+      if row {
+         let _ = IN_ROW.try_with(|cell| cell.set(false));
+      }
+      if body {
+         let _ = IN_BODY.try_with(|cell| cell.set(false));
+      }
       if depth.is_none() && !adding {
          return;
       }
@@ -327,7 +347,10 @@ unsafe fn enter(call: &Call) -> Leave {
    let room = crate::rail_row::placement();
    let marking = crate::edits::clicking();
    let reacting = crate::reactors::wanted();
-   if adding() || !(inspecting || styling || marking || reacting || lensing || room.is_some()) {
+   let bodying = crate::bodies::wanted();
+   if adding()
+      || !(inspecting || styling || marking || reacting || bodying || lensing || room.is_some())
+   {
       return leave;
    }
    let [window, _, env, ..] = call.x;
@@ -351,6 +374,19 @@ unsafe fn enter(call: &Call) -> Leave {
    {
       // SAFETY: as above, with the name of the `Div`.
       unsafe { crate::reactors::lay_out(name, div) };
+   }
+   if bodying && !div.is_null() && !IN_BODY.try_with(Cell::get).unwrap_or(true) {
+      // SAFETY: as above.
+      let name = unsafe { own_name(window, div) }.map(|(_, name, _)| name);
+      if name.is_some_and(|name| name == b"msg" || name.starts_with(b"chat-visit-")) {
+         leave.row = !IN_ROW.try_with(|cell| cell.replace(true)).unwrap_or(true);
+      }
+      let row = IN_ROW.try_with(Cell::get).unwrap_or(false);
+      // SAFETY: as above.
+      leave.body = unsafe { crate::bodies::lay_out(div, row) };
+      if leave.body {
+         let _ = IN_BODY.try_with(|cell| cell.set(true));
+      }
    }
    if styling {
       // SAFETY: as above.

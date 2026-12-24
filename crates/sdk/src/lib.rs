@@ -433,6 +433,7 @@ names! {
       Audio = "audio",
       SettingsPages = "settings-pages",
       Reactions = "reactions",
+      MessageBody = "message-body",
    }
 }
 
@@ -752,8 +753,31 @@ names! {
 names! {
    /// `reactions` event kinds for `surfaces::listen`.
    ReactionsKind {
-      /// Event: payload `{message, key}`, once for each reaction Discord draws. `key` ends in the
-      /// custom emoji's id, or is the emoji.
+      /// Event: payload `{message, key}`, once for each reaction Discord draws. `key` is the
+      /// custom emoji's id or the emoji, then `-n` for a normal reaction or another letter for a
+      /// super one.
+      Drawn = "drawn",
+   }
+}
+
+names! {
+   /// `message-body` operations for `surfaces::call`.
+   MessageBodyOp {
+      /// Args `{message, blocks: [{text} | {table: {header, align, rows, raw}}], toggle?: bool}`,
+      /// answers `null`: draws `blocks` in place of the message's text. A `text` is markdown. A
+      /// table's `align` has `"left"`, `"center"`, `"right"` or `null` for each column, `raw` is
+      /// how it was written, which `toggle` adds buttons to switch to.
+      Set = "set",
+      /// Args `{message?}`, answers `null`: gives one message or all their text back, and sends
+      /// `drawn` again for the messages on screen.
+      Forget = "forget",
+   }
+}
+
+names! {
+   /// `message-body` event kinds for `surfaces::listen`.
+   MessageBodyKind {
+      /// Event: payload `{message, content}`, once for each text a message on screen gets.
       Drawn = "drawn",
    }
 }

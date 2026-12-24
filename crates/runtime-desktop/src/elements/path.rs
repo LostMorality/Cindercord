@@ -43,7 +43,7 @@ impl Names {
    }
 
    /// Whether `len` bytes at `ptr` lie inside one segment of the image.
-   fn in_image(&self, ptr: *const u8, len: usize) -> bool {
+   pub fn in_image(&self, ptr: *const u8, len: usize) -> bool {
       let (start, end) = (ptr.addr(), ptr.addr().saturating_add(len));
       self
          .segments

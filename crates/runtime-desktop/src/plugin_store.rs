@@ -185,7 +185,12 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       "mark-known" => mark_known(&caller),
       "whats-new" => Ok(whats_new()),
       "check-updates" => {
-         submit(Box::new(phoenix_runtime::update::check_now));
+         let quiet = args.get("quiet").and_then(Value::as_bool) == Some(true);
+         submit(Box::new(if quiet {
+            phoenix_runtime::update::check_quietly
+         } else {
+            phoenix_runtime::update::check_now
+         }));
          Ok(Value::Null)
       },
       "apply-updates" => {

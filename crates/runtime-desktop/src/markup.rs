@@ -63,10 +63,23 @@ impl Prepared {
 /// `text` parsed as markup under message `message_id`, with the names its
 /// mentions show in the message's server. `None` for empty text.
 pub fn prepare(text: &str, message_id: u64) -> Option<Arc<Prepared>> {
+   prepare_as(text, message_id, markup::parse)
+}
+
+/// [`prepare`] for text inside a line, such as a table's cell.
+pub fn prepare_inline(text: &str, message_id: u64) -> Option<Arc<Prepared>> {
+   prepare_as(text, message_id, markup::parse_inline)
+}
+
+fn prepare_as(
+   text: &str,
+   message_id: u64,
+   parse: impl FnOnce(&str) -> Markup,
+) -> Option<Arc<Prepared>> {
    if text.trim().is_empty() {
       return None;
    }
-   let markup = markup::parse(text);
+   let markup = parse(text);
    let names = markup::names_for(&markup, message_id, live_guild(message_id));
    Some(Arc::new(Prepared {
       markup,

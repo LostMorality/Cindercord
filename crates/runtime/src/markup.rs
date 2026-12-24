@@ -219,6 +219,31 @@ pub fn parse(text: &str) -> Markup {
    Markup { blocks, jumbo }
 }
 
+/// Parses `text` as markup inside a line, where a heading's or a list's mark
+/// is plain text. It can still have line breaks.
+#[must_use]
+pub fn parse_inline(text: &str) -> Markup {
+   let blocks = text
+      .split('\n')
+      .map(|line| {
+         let mut spans = Vec::new();
+         Inline {
+            text: line,
+            out:  &mut spans,
+         }
+         .run(Style::default());
+         Block::Line(Line {
+            spans: split_emojis(spans),
+            ..Line::default()
+         })
+      })
+      .collect();
+   Markup {
+      blocks,
+      jumbo: false,
+   }
+}
+
 fn is_jumbo(blocks: &[Block]) -> bool {
    let mut emojis = 0;
    for block in blocks {
@@ -1405,6 +1430,18 @@ mod tests {
          Some(Block::Line(line)) => line.spans,
          other => panic!("{other:?}"),
       }
+   }
+
+   #[test]
+   fn marks_of_a_whole_line_are_text_inside_one() {
+      for line in ["# a", "- a", "> a", "-# a"] {
+         assert_eq!(
+            plain(&parse_inline(line), &names(), &Clock::utc(true), NOW),
+            line
+         );
+      }
+      assert!(!parse_inline("\u{1F44D}").jumbo);
+      assert_eq!(parse_inline("a\nb").blocks.len(), 2);
    }
 
    fn text(text: &str, style: Style) -> Span {

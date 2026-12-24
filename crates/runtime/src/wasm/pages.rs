@@ -174,6 +174,8 @@ impl NodeData {
 
 struct Page {
    session: Weak<Session>,
+   /// The name of the plugin that opened it.
+   plugin:  String,
    title:   String,
    root:    Arc<Mutex<NodeData>>,
    /// Set when the plugin opened the page as a dialog.
@@ -687,6 +689,7 @@ impl Guest {
       let id = next_id();
       let page = Page {
          session: self.session.clone(),
+         plugin: self.plugin.name.clone(),
          title,
          root: Arc::clone(&tree),
          dialog,
@@ -741,6 +744,12 @@ pub(crate) fn close(id: u64) {
    if let Some(platform) = crate::platform() {
       platform.close_page(id);
    }
+}
+
+/// The name of the plugin that opened page `id`.
+#[must_use]
+pub fn plugin(id: u64) -> Option<String> {
+   lock(&PAGES).get(&id).map(|page| page.plugin.clone())
 }
 
 /// Sends what the user did on page `id` to the plugin that opened it.

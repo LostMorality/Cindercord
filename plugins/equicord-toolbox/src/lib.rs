@@ -764,7 +764,11 @@ fn build_options(
                      }
                   })
                   .collect(),
-               selected: Some(chosen.clone()),
+               // A saved value the plugin no longer offers chooses none.
+               selected: choices
+                  .iter()
+                  .any(|(value, _)| value == chosen)
+                  .then(|| chosen.clone()),
             });
             if let Ok(radio) = radio {
                body.insert(&radio, None);
@@ -1297,6 +1301,7 @@ struct EquicordToolbox;
    platform: "desktop",
    description: "Adds a button next to the inbox button in the channel header that houses Equicord quick actions",
    version: "1.2.0",
+   min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
 )]
 impl Plugin for EquicordToolbox {

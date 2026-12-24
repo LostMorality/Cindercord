@@ -15,6 +15,7 @@ use std::{
 use phoenix_runtime::{
    Chosen,
    Control,
+   IconSpec,
    PageEvent,
    PageNode,
    SliderMark,
@@ -29,13 +30,16 @@ use super::{
    supports_accessories,
    themes,
 };
-use crate::modal::{
-   ChoiceOption,
-   ModalButton,
-   ModalSection,
-   OnPress,
-   PageModalSpec,
-   SettingField,
+use crate::{
+   gpui,
+   modal::{
+      ChoiceOption,
+      ModalButton,
+      ModalSection,
+      OnPress,
+      PageModalSpec,
+      SettingField,
+   },
 };
 
 /// The plugin and shortcut key waiting for keys on a plugin's page.
@@ -295,8 +299,9 @@ fn page_actions(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalButton> {
    actions
 }
 
-/// Every setting, with the buttons after a `row:` notice in one row and the
-/// numbers of a `marks:` notice over the slider after it.
+/// Every setting, with the buttons after a `row:` notice in one row, those
+/// after a `line:` notice at the end of its text's line, and the numbers of a
+/// `marks:` notice over the slider after it.
 fn setting_sections(
    plugin: &str,
    settings: &[phoenix_runtime::Setting],
@@ -318,7 +323,8 @@ fn setting_sections(
          }
          continue;
       }
-      if !plain || !setting.key.starts_with("row:") {
+      let line = setting.key.starts_with("line:");
+      if !plain || !(line || setting.key.starts_with("row:")) {
          sections.push(setting_section(plugin, setting, tree, index * themes::KEYS));
          continue;
       }
@@ -328,7 +334,12 @@ fn setting_sections(
       {
          buttons.push(row_button(plugin, button));
       }
-      if !buttons.is_empty() {
+      if line {
+         sections.push(ModalSection::Line {
+            text: setting.title.clone(),
+            buttons,
+         });
+      } else if !buttons.is_empty() {
          sections.push(ModalSection::Buttons {
             title: (!setting.title.is_empty()).then(|| setting.title.clone()),
             buttons,
@@ -398,11 +409,15 @@ fn slider_section(
    ))
 }
 
-/// A button in a row, whose description names its look and size.
+/// A button in a row, whose description names its look and size, and
+/// `pencil` a pencil in the place of its label.
 fn row_button(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalButton {
    let words = setting.description.as_deref().unwrap_or_default();
    let has = |word| words.split_whitespace().any(|found| found == word);
+   let pencil = has("pencil") && gpui::supports_push_any();
+   let label = if pencil { "" } else { setting.title.as_str() };
    ModalButton {
+      icon: pencil.then(|| IconSpec::Svg(themes::PENCIL_SVG.to_owned())),
       size: has("medium").then_some(BtnSize::Medium),
       primary: has("primary"),
       look: [
@@ -412,7 +427,7 @@ fn row_button(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalButton {
       ]
       .into_iter()
       .find_map(|(word, look)| has(word).then_some(look)),
-      ..setting_button(&setting.title, has("danger"), plugin, &setting.key)
+      ..setting_button(label, has("danger"), plugin, &setting.key)
    }
 }
 
@@ -823,9 +838,16 @@ mod tests {
          button("after", None),
          row("row:empty"),
          row("marks:nothing"),
+         row("line:**a** b"),
+         button("edit", Some("pencil")),
+         button("remove", Some("danger")),
       ];
       let sections = setting_sections("test", &settings, 7);
-      assert_eq!(sections.len(), 4);
+      assert_eq!(sections.len(), 5);
+      let super::ModalSection::Line { buttons, .. } = &sections[4] else {
+         panic!("the notice makes a line");
+      };
+      assert_eq!(buttons.len(), 2, "both buttons are in its line");
       let super::ModalSection::Buttons { title, buttons } = &sections[1] else {
          panic!("the notice makes a row");
       };

@@ -284,17 +284,22 @@ fn versions(fns: &Fns, edits: &[String], color: u32) -> Option<*mut c_void> {
       .filter(|versions| !versions.is_null())
 }
 
-fn lines(fns: &Fns, edits: &[String], color: u32) -> *mut c_void {
-   // GPUI's `Display::Flex` and `AlignItems::Baseline`.
-   const FLEX: u8 = 1;
-   const BASELINE: u8 = 5;
+/// Discord's "(edited)" in the user's language.
+pub fn edited_label() -> String {
    let edited = crate::settings::translated(
       "MESSAGE_EDITED",
       crate::discord_text::xxh64(b"MESSAGE_EDITED"),
       "edited",
    )
    .unwrap_or_else(|| "edited".to_owned());
-   let marker = format!("({edited})");
+   format!("({edited})")
+}
+
+fn lines(fns: &Fns, edits: &[String], color: u32) -> *mut c_void {
+   // GPUI's `Display::Flex` and `AlignItems::Baseline`.
+   const FLEX: u8 = 1;
+   const BASELINE: u8 = 5;
+   let marker = edited_label();
    let muted = crate::mana_theme::sunbird_palette()
       .text_muted
       .to_rgba_u32();

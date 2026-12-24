@@ -439,7 +439,8 @@ async fn check_updates(asked: bool) -> bool {
 
 async fn run_check(asked: bool) -> bool {
    set_phase(Phase::Checking);
-   if let Err(err) = store("check-updates", "{}") {
+   let how = if asked { "{}" } else { r#"{"quiet":true}"# };
+   if let Err(err) = store("check-updates", how) {
       let unsupported = matches!(
          err,
          UiError::NotFoundInThisBuild | UiError::NotOnThisPlatform
@@ -992,7 +993,7 @@ struct CordmuffinUpdater;
    grants: [http, plugins, surfaces],
    platform: "desktop",
    description: "Keeps Cindercord and its plugins up to date, shows what's new, and watches a plugin repository for new builds",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "Cindercord",
 )]
 impl Plugin for CordmuffinUpdater {

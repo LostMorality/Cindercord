@@ -7,6 +7,8 @@
 //! wraps the element the original wrote: `[before, view, after]` in a column.
 
 use std::{
+   cell::RefCell,
+   collections::HashMap,
    panic::{
       self,
       AssertUnwindSafe,
@@ -474,6 +476,231 @@ impl Swap<'_> {
       unsafe { ptr::write(item, whole) };
       true
    }
+}
+
+/// Swaps the elements in the `Div` at `div` whose ID starts with `prefix` for
+/// what `with` makes of the ID. One that Discord's own components hold counts,
+/// up to the next `Div`. Whether any was. `learning` where one is likely:
+/// elsewhere only components that were seen to hold one are followed.
+///
+/// # Safety
+///
+/// `div` is a live `Div` no one else touches during the call.
+pub unsafe fn swap_named(
+   div: *mut u8,
+   prefix: &[u8],
+   learning: bool,
+   with: &dyn Fn(&[u8]) -> Option<RawAnyElement>,
+) -> bool {
+   let (Some(layout), Some((vtable, _))) = (gpui::layout(), div_shape()) else {
+      return false;
+   };
+   let named = Named {
+      div: vtable,
+      prefix,
+      learning,
+      with,
+   };
+   // SAFETY: the caller's guarantee, at the decoded children offset.
+   let items = unsafe { items(div.add(layout.div.children)) };
+   let mut swapped = false;
+   for item in items {
+      swapped |= named.one(item, 0).swapped;
+   }
+   swapped
+}
+
+/// What [`swap_named`] looks for, and what it does with it.
+struct Named<'a> {
+   div:      usize,
+   prefix:   &'a [u8],
+   learning: bool,
+   with:     &'a dyn Fn(&[u8]) -> Option<RawAnyElement>,
+}
+
+/// What looking through one element found.
+#[derive(Clone, Copy, Default)]
+struct Found {
+   /// It is of a kind that keeps such an ID, or holds one that is.
+   leads:   bool,
+   swapped: bool,
+}
+
+/// Where elements of one kind keep what [`swap_named`] looks for.
+#[derive(Clone, Default)]
+struct Kind {
+   /// A named ID.
+   id:    Option<usize>,
+   /// Elements of their own, and whether one there ever led to an ID.
+   held:  Vec<(usize, bool)>,
+   tries: u16,
+}
+
+thread_local! {
+   /// By vtable.
+   static KINDS: RefCell<HashMap<usize, Kind>> = RefCell::default();
+}
+
+impl Named<'_> {
+   /// Components in components are followed this far.
+   const DEEPEST: usize = 4;
+   /// As much of an element as is looked through.
+   const MOST: usize = 0x4000;
+   /// How many elements of one kind are looked through before only what led to
+   /// an ID is followed.
+   const TRIES: u16 = 4096;
+
+   fn one(&self, item: &mut RawAnyElement, depth: usize) -> Found {
+      let words = words(item);
+      let [arena, data, vtable, _] = words;
+      if vtable == self.div {
+         return Found::default();
+      }
+      let Some(size) = element_size(&words, arena) else {
+         return Found::default();
+      };
+      let Some(mut kind) = KINDS
+         .try_with(|kinds| kinds.borrow().get(&vtable).cloned())
+         .ok()
+      else {
+         return Found::default();
+      };
+      let learning = self.learning
+         && kind
+            .as_ref()
+            .is_none_or(|kind| kind.id.is_none() && kind.tries < Self::TRIES);
+      let known = kind.get_or_insert_default();
+      if !learning && known.id.is_none() && known.held.iter().all(|(_, leads)| !leads) {
+         return Found::default();
+      }
+      // An element a component holds may be what is left of an older one, so
+      // it is copied where it may be gone.
+      let size = size.min(Self::MOST);
+      let Some(seen) = phoenix_hook::x86::read_memory(data, size).filter(|seen| seen.len() == size)
+      else {
+         return Found::default();
+      };
+      if learning {
+         known.tries += 1;
+         self.learn(known, &seen, arena);
+      }
+      let mut found = Found::default();
+      if let Some(name) = known.id.and_then(|at| self.id_at(&seen, at)) {
+         found.swapped = (self.with)(&name).is_some_and(|drawn| put_over(item, drawn));
+      } else if depth < Self::DEEPEST {
+         for (at, leads) in known
+            .held
+            .iter_mut()
+            .filter(|(_, leads)| learning || *leads)
+         {
+            if word_at(&seen, *at).is_none_or(|words| element_size(&words, arena).is_none()) {
+               continue;
+            }
+            let held = ptr::with_exposed_provenance_mut::<RawAnyElement>(data + *at);
+            // SAFETY: inside an element of the frame being laid out, where the
+            // words are one of its arena's own.
+            let inner = self.one(unsafe { &mut *held }, depth + 1);
+            *leads |= inner.leads;
+            found.swapped |= inner.swapped;
+         }
+      }
+      found.leads = known.id.is_some() || known.held.iter().any(|(_, leads)| *leads);
+      if learning || found.leads {
+         let _ = KINDS.try_with(|kinds| {
+            if let Ok(mut kinds) = kinds.try_borrow_mut() {
+               kinds.extend(kind.map(|kind| (vtable, kind)));
+            }
+         });
+      }
+      found
+   }
+
+   /// Notes where the element copied to `seen` keeps an ID, or elements.
+   fn learn(&self, kind: &mut Kind, seen: &[u8], arena: usize) {
+      for at in (0..seen.len()).step_by(8) {
+         if self.id_at(seen, at).is_some() {
+            kind.id = Some(at);
+            return;
+         }
+         if kind.held.iter().all(|(held, _)| *held != at)
+            && word_at(seen, at).is_some_and(|words| element_size(&words, arena).is_some())
+         {
+            kind.held.push((at, false));
+         }
+      }
+   }
+
+   /// The ID at `at` in a copy of an element: an `Arc<str>` that starts with
+   /// the prefix and goes on with a message.
+   fn id_at(&self, seen: &[u8], at: usize) -> Option<Vec<u8>> {
+      let string = seen.get(at..at + size_of::<SharedString>())?;
+      if string[0] != SharedString::ARC {
+         return None;
+      }
+      // SAFETY: a `SharedString`'s bytes, of which only the words are read.
+      let (text, len) = unsafe { SharedString::text_at(string.as_ptr()) }?;
+      let digits = len.checked_sub(self.prefix.len())?;
+      if !(15..=20).contains(&digits) {
+         return None;
+      }
+      // The words may be anything, so the text is read where it may be none.
+      phoenix_hook::x86::read_memory(text.addr(), len)
+         .filter(|text| text.len() == len && text.starts_with(self.prefix))
+   }
+}
+
+/// The four words at `at` in `seen`.
+fn word_at(seen: &[u8], at: usize) -> Option<[usize; 4]> {
+   let bytes = seen.get(at..at + size_of::<RawAnyElement>())?;
+   let (words, _) = bytes.as_chunks::<8>();
+   Some(std::array::from_fn(|word| {
+      usize::from_ne_bytes(words[word])
+   }))
+}
+
+/// The size of the element whose words are `words`, when they are one's of
+/// `arena`: its data, and a vtable of Discord's.
+fn element_size(words: &[usize; 4], arena: usize) -> Option<usize> {
+   const HEAD: usize = size_of::<[usize; 3]>();
+   let &[held, data, vtable, zero] = words;
+   let whole = held == arena
+      && zero == 0
+      && data != 0
+      && data.is_multiple_of(8)
+      && vtable.is_multiple_of(8)
+      && crate::elements::in_image(ptr::with_exposed_provenance(vtable), HEAD);
+   if !whole {
+      return None;
+   }
+   // SAFETY: readable bytes of Discord's image.
+   let [_, size, align] = unsafe { ptr::with_exposed_provenance::<[usize; 3]>(vtable).read() };
+   (size != 0 && size < 1 << 20 && align.is_power_of_two() && align <= 64).then_some(size)
+}
+
+/// Puts `drawn` in the place of `item`, which goes along unseen, for the arena
+/// to drop as ever.
+fn put_over(item: &mut RawAnyElement, mut drawn: RawAnyElement) -> bool {
+   let (Some(layout), Some(mut holder)) = (gpui::layout(), gpui::raw_div()) else {
+      return false;
+   };
+   gpui::style_div(&mut holder, |s| {
+      s.length(s.at.min_size[0], gpui::gpui_px(0.0));
+   });
+   if !gpui::push_any(&mut holder, &mut drawn) {
+      return false;
+   }
+   let Some(mut whole) = gpui::div_any(holder) else {
+      return false;
+   };
+   std::mem::swap(item, &mut whole);
+   let mut old = hide(whole);
+   // SAFETY: the `Div` built above, at the decoded children offset.
+   unsafe {
+      if let Some(root) = root_div(item) {
+         gpui::push_child(root.add(layout.div.children).cast(), &mut old);
+      }
+   }
+   true
 }
 
 /// The one or two elements of `arena` at `at`, when a `SmallVec` of children

@@ -106,16 +106,23 @@ impl Sheet {
          }
       };
       let (mut fill, mut text) = (None, None);
-      for target in [Target::Box, Target::Text] {
+      // What is written for the element itself, then for its painted box and
+      // text, which go over it.
+      for target in [Target::Div, Target::Box, Target::Text] {
          let path = [level(name.as_bytes(), Target::Div), level(&[], target)];
+         let path = if target == Target::Div {
+            &path[..1]
+         } else {
+            &path[..]
+         };
          for rule in &self.rules {
-            if rule.block != Block::Set || !rule.selector.matches(&path) {
+            if rule.block != Block::Set || !rule.selector.matches(path) {
                continue;
             }
             for prop in rule.props.iter() {
                match (target, prop) {
-                  (Target::Box, Prop::Background(color)) => fill = Some(*color),
-                  (Target::Text, Prop::TextColor(color)) => text = Some(*color),
+                  (Target::Div | Target::Box, Prop::Background(color)) => fill = Some(*color),
+                  (Target::Div | Target::Text, Prop::TextColor(color)) => text = Some(*color),
                   _ => {},
                }
             }
@@ -1067,6 +1074,10 @@ mod tests {
       assert_eq!(fill, Some(Color::rgb(0x22, 0x22, 0x22)));
       assert_eq!(text, Some(Color::rgb(0xFF, 0xFF, 0xFF)));
       assert_eq!(found.dark.colors_of("nothing"), (None, None));
+      let found = read("#menu-item { background: #123456; color: #fff; }");
+      let (fill, text) = found.dark.colors_of("menu-item");
+      assert_eq!(fill, Some(Color::rgb(0x12, 0x34, 0x56)));
+      assert_eq!(text, Some(Color::rgb(0xFF, 0xFF, 0xFF)));
    }
 
    #[test]

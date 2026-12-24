@@ -33,6 +33,7 @@ fn needs_message() -> bool {
       || crate::accessories::active()
       || crate::members::HEADERS.active()
       || crate::reactors::wanted()
+      || crate::bodies::wanted()
 }
 
 /// Notes the message a row is about to render. It is serialized once per

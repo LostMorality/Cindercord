@@ -20,6 +20,7 @@
 //! | `audio` | [`crate::audio`] | B12 |
 //! | `settings-pages` | [`crate::settings_pages`] | B15 |
 //! | `reactions` | [`crate::reactors`] | |
+//! | `message-body` | [`crate::bodies`] | |
 
 #![allow(
    dead_code,
@@ -80,6 +81,7 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       Surface::Audio => crate::audio::call(call),
       Surface::SettingsPages => crate::settings_pages::call(call),
       Surface::Reactions => crate::reactors::call(call),
+      Surface::MessageBody => crate::bodies::call(call),
    }
 }
 
@@ -95,6 +97,7 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
       Surface::Audio => crate::audio::listened(listener),
       Surface::SettingsPages => crate::settings_pages::listened(listener),
       Surface::Reactions => crate::reactors::listened(listener),
+      Surface::MessageBody => crate::bodies::listened(listener),
    }?;
    listeners().push(listener.clone());
    Ok(())
@@ -120,6 +123,7 @@ pub fn unlistened(listener: &SurfaceListener) {
       Surface::Audio => crate::audio::unlistened(listener),
       Surface::SettingsPages => crate::settings_pages::unlistened(listener),
       Surface::Reactions => crate::reactors::unlistened(listener),
+      Surface::MessageBody => crate::bodies::unlistened(listener),
    }
 }
 

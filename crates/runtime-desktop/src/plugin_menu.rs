@@ -7,6 +7,10 @@
 
 use std::{
    ffi::c_void,
+   hash::{
+      Hash as _,
+      Hasher as _,
+   },
    sync::{
       Arc,
       Mutex,
@@ -319,13 +323,16 @@ pub fn open(page: u64, button: u64, root: &PageNode) -> bool {
 
 /// Draws page `page` from `root` when it is the open menu. False when it isn't.
 pub fn update(page: u64, root: &PageNode) -> bool {
-   let mut open = open_menu();
-   let Some(open) = open.as_mut().filter(|open| open.page == page) else {
-      return false;
-   };
-   open.rows = root_rows(root);
-   modal::refresh_overlays();
-   true
+   let rows = root_rows(root);
+   let found = open_menu()
+      .as_mut()
+      .filter(|open| open.page == page)
+      .map(|open| open.rows = rows)
+      .is_some();
+   if found {
+      modal::refresh_overlays();
+   }
+   found
 }
 
 /// Closes page `page` for its plugin. False when it isn't the open menu.
@@ -448,12 +455,10 @@ fn levels(open: &Open, window: (f32, f32)) -> Vec<Level> {
 /// # Safety
 /// Called during a view's render with its live `window` and `app` pointers.
 pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
-   let (page, levels) = {
-      let open = open_menu();
-      let open = open.as_ref()?;
-      let room = crate::floating_panels::window_size().unwrap_or((f32::MAX, f32::MAX));
-      (open.page, levels(open, room))
-   };
+   let room = crate::floating_panels::window_size().unwrap_or((f32::MAX, f32::MAX));
+   let (page, levels) = open_menu()
+      .as_ref()
+      .map(|open| (open.page, levels(open, room)))?;
    modal::register_dismiss("sunbird-menu", window, app);
    let mut stack = gpui::raw_div()?;
    gpui::style_div(&mut stack, |s| {
@@ -518,16 +523,15 @@ fn card(
    modal::listen_mouse_down(&mut card, std::ptr::dangling_mut::<u8>(), &CARD_VTBL);
    let mut list = gpui::v_stack(0.0)?;
    for (index, row) in level.shown() {
-      let lit = level.lit == Some(index) && row.lights();
+      let under = level.lit == Some(index) && row.lights();
       if let Some(line) = line(
          page,
          (depth, index),
          row,
-         lit,
+         under,
          level.size.0,
          colors,
-         window,
-         app,
+         (window, app),
       ) {
          list = gpui::push_div(list, line);
       }
@@ -539,14 +543,41 @@ fn card(
    Some(gpui::push_div(card, list))
 }
 
-/// A row's level and place in it as the word its listeners carry.
-fn slot((depth, index): (usize, usize)) -> *mut u8 {
-   std::ptr::without_provenance_mut(index * MAX_DEPTH + depth + 1)
+/// A row's level and place in it, and what it was drawn as, as the word its
+/// listeners carry.
+const fn slot((depth, index): (usize, usize), mark: u32) -> *mut u8 {
+   std::ptr::without_provenance_mut((mark as usize) << 32 | (index * MAX_DEPTH + depth + 1))
 }
 
-fn unslot(data: *const u8) -> Option<(usize, usize)> {
-   let word = data.addr().checked_sub(1)?;
-   Some((word % MAX_DEPTH, word / MAX_DEPTH))
+/// The place and the mark [`slot`] put in a word.
+fn unslot(data: *const u8) -> Option<((usize, usize), u32)> {
+   let word = (data.addr() & 0xFFFF_FFFF).checked_sub(1)?;
+   let mark = u32::try_from(data.addr() >> 32).ok()?;
+   Some(((word % MAX_DEPTH, word / MAX_DEPTH), mark))
+}
+
+/// What tells a row of page `page` from one that takes its place while the
+/// pointer is on it.
+fn mark(page: u64, row: &Row) -> u32 {
+   let mut hash = std::hash::DefaultHasher::new();
+   page.hash(&mut hash);
+   match row {
+      Row::Item { key, label, .. } | Row::Check { key, label, .. } => (key, label).hash(&mut hash),
+      Row::Pick {
+         key, value, label, ..
+      } => (key, value, label).hash(&mut hash),
+      Row::Heading(label) => label.hash(&mut hash),
+      Row::Rule | Row::Search(_) | Row::Slider(_) => {},
+   }
+   (hash.finish() >> 32) as u32
+}
+
+/// The row a listener's word was made for, and its place, while the open menu
+/// still has it there.
+fn row_of(open: &Open, data: *const u8) -> Option<((usize, usize), Row)> {
+   let (place, drawn) = unslot(data)?;
+   let row = row_at(open, place)?;
+   (mark(open.page, &row) == drawn).then_some((place, row))
 }
 
 fn line(
@@ -556,8 +587,7 @@ fn line(
    lit: bool,
    width: f32,
    colors: &Colors,
-   window: *mut c_void,
-   app: *mut c_void,
+   (window, app): (*mut c_void, *mut c_void),
 ) -> Option<RawDiv> {
    let inner = 2.0f32.mul_add(-PADDING, width) - 2.0;
    match row {
@@ -626,12 +656,13 @@ fn line(
    if matches!(row, Row::Item { disabled: true, .. }) {
       color[3] *= 0.5;
    }
+   let slot = slot(place, mark(page, row));
    if let Some(moves) = popout::moves() {
-      modal::listen_mouse_move_as(&mut line, moves, slot(place), &MOVE_VTBL);
+      modal::listen_mouse_move_as(&mut line, moves, slot, &MOVE_VTBL);
    }
    if row.lights() {
       gpui::pointing(&mut line);
-      modal::listen_mouse_down(&mut line, slot(place), &ROW_VTBL);
+      modal::listen_mouse_down(&mut line, slot, &ROW_VTBL);
    }
    line = gpui::push_div(
       line,
@@ -791,19 +822,18 @@ fn row_at(open: &Open, (depth, index): (usize, usize)) -> Option<Row> {
 }
 
 /// Lights up the row the pointer is on, and shows its rows.
-fn point(open: &mut Open, place: (usize, usize), at: [f32; 4]) -> bool {
-   let Some(row) = row_at(open, place) else {
-      return false;
-   };
+fn point(open: &mut Open, place: (usize, usize), row: &Row, at: [f32; 4]) -> bool {
    let (depth, index) = place;
    if open.over == Some(place) && open.path.len() <= depth + 1 {
       return false;
    }
    let step = Step { row: index, at };
-   let shows = matches!(&row, Row::Item { rows, disabled: false, .. } if !rows.is_empty());
+   let shows = matches!(row, Row::Item { rows, disabled: false, .. } if !rows.is_empty());
    let had = (open.over, open.path.clone());
    // Back on the row from its own rows, which stay as they are.
-   if !(shows && open.path.get(depth).is_some_and(|held| held.row == index)) {
+   if shows && open.path.get(depth).is_some_and(|held| held.row == index) {
+      open.path.truncate(depth + 1);
+   } else {
       open.path.truncate(depth);
       for typed in open.typed.iter_mut().skip(depth + 1) {
          typed.clear();
@@ -811,8 +841,6 @@ fn point(open: &mut Open, place: (usize, usize), at: [f32; 4]) -> bool {
       if shows {
          open.path.push(step);
       }
-   } else {
-      open.path.truncate(depth + 1);
    }
    open.over = Some(place);
    had != (open.over, open.path.clone())
@@ -833,13 +861,13 @@ unsafe fn row_move(
          return;
       }
       // SAFETY: this listener's live hitbox.
-      let (Some(place), Some(at)) = (unslot(data), unsafe { popout::bounds(hitbox) }) else {
+      let Some(at) = (unsafe { popout::bounds(hitbox) }) else {
          return;
       };
-      if open_menu()
-         .as_mut()
-         .is_some_and(|open| point(open, place, at))
-      {
+      let moved = open_menu().as_mut().is_some_and(|open| {
+         row_of(open, data).is_some_and(|(place, row)| point(open, place, &row, at))
+      });
+      if moved {
          modal::refresh_overlays();
       }
    });
@@ -867,14 +895,18 @@ unsafe fn row_press(
       // SAFETY: GPUI hands mouse listeners the live `&mut App`.
       unsafe { modal::stop_propagation(app) };
       let found = open_menu().as_ref().and_then(|open| {
-         let row = row_at(open, unslot(data)?)?;
+         let (_, row) = row_of(open, data)?;
          Some((open.page, row))
       });
       let Some((page, row)) = found else {
          return;
       };
       let (event, closes) = match row {
-         Row::Item { key, .. } => (PageEvent::Pressed(key), true),
+         Row::Item {
+            key,
+            disabled: false,
+            ..
+         } => (PageEvent::Pressed(key), true),
          Row::Check { key, on, .. } => (PageEvent::Toggled(key, !on), false),
          Row::Pick { key, value, .. } => (PageEvent::Typed(key, value), false),
          _ => return,
@@ -937,6 +969,10 @@ unsafe fn after_press(
 mod tests {
    use super::*;
 
+   fn over(open: &mut Open, place: (usize, usize), at: [f32; 4]) -> bool {
+      row_at(open, place).is_some_and(|row| point(open, place, &row, at))
+   }
+
    fn item(label: &str, under: Vec<Row>) -> Row {
       Row::Item {
          key:      1,
@@ -980,7 +1016,7 @@ mod tests {
          (912.0 - first[0].size.0 / 2.0).min(992.0 - first[0].size.0)
       );
       let left = first[0].at.0;
-      point(&mut open, (0, 1), [left + 8.0, 70.0, 160.0, 36.0]);
+      over(&mut open, (0, 1), [left + 8.0, 70.0, 160.0, 36.0]);
       let both = levels(&open, WINDOW);
       assert_eq!(both.len(), 2);
       // No room on the right, so on the left, over the edge a little.
@@ -992,16 +1028,16 @@ mod tests {
    #[test]
    fn pointing_at_another_row_swaps_what_is_beside_it() {
       let mut open = menu();
-      assert!(point(&mut open, (0, 1), [0.0; 4]));
-      assert!(point(&mut open, (1, 0), [0.0; 4]));
+      assert!(over(&mut open, (0, 1), [0.0; 4]));
+      assert!(over(&mut open, (1, 0), [0.0; 4]));
       assert_eq!(open.path.len(), 2);
-      assert!(!point(&mut open, (1, 0), [0.0; 4]));
+      assert!(!over(&mut open, (1, 0), [0.0; 4]));
       // Back on the row it came from, the level after it stays.
-      assert!(point(&mut open, (0, 1), [0.0; 4]));
+      assert!(over(&mut open, (0, 1), [0.0; 4]));
       assert_eq!(open.path.len(), 1);
-      assert!(point(&mut open, (0, 0), [0.0; 4]));
+      assert!(over(&mut open, (0, 0), [0.0; 4]));
       assert!(open.path.is_empty());
-      assert!(!point(&mut open, (3, 0), [0.0; 4]));
+      assert!(!over(&mut open, (3, 0), [0.0; 4]));
    }
 
    #[test]
@@ -1016,9 +1052,18 @@ mod tests {
    }
 
    #[test]
+   fn a_press_reaches_only_the_row_it_was_drawn_for() {
+      let mut open = menu();
+      let word = slot((0, 0), mark(open.page, &open.rows[0]));
+      assert!(row_of(&open, word).is_some());
+      open.rows = Arc::new(vec![item("Another", Vec::new())]);
+      assert!(row_of(&open, word).is_none());
+   }
+
+   #[test]
    fn a_row_keeps_its_place_in_a_word() {
       for place in [(0, 0), (7, 0), (3, MAX_ROWS - 1)] {
-         assert_eq!(unslot(slot(place)), Some(place));
+         assert_eq!(unslot(slot(place, u32::MAX)), Some((place, u32::MAX)));
       }
       assert_eq!(unslot(std::ptr::null()), None);
    }

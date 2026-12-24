@@ -209,22 +209,20 @@ pub unsafe fn lay_out(name: &[u8], div: *mut u8) {
    };
    let row = {
       let mut rows = rows();
-      let known = rows.get(&message).and_then(|held| held.get(key));
-      match known {
-         Some(row) => row.clone(),
-         None => {
-            if rows.len() >= MOST {
-               rows.clear();
-            }
-            rows
-               .entry(message)
-               .or_default()
-               .insert(key.to_owned(), None);
-            drop(rows);
-            report(message, key);
-            return;
-         },
-      }
+      let known = rows.get(&message).and_then(|held| held.get(key)).cloned();
+      let Some(row) = known else {
+         if rows.len() >= MOST {
+            rows.clear();
+         }
+         rows
+            .entry(message)
+            .or_default()
+            .insert(key.to_owned(), None);
+         drop(rows);
+         report(message, key);
+         return;
+      };
+      row
    };
    let Some(row) = row.filter(|row| !row.users.is_empty()) else {
       return;
@@ -443,7 +441,7 @@ fn mask(rgba: &mut [u8], side: u32) {
    const NEXT_RADIUS: f32 = 0.541_666_7;
    let across = side as f32;
    let middle = across / 2.0;
-   for (at, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+   for (at, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
       let at = u32::try_from(at).unwrap_or(u32::MAX);
       let (x, y) = ((at % side) as f32 + 0.5, (at / side) as f32 + 0.5);
       let from = |center: f32| (x - center).hypot(y - middle);

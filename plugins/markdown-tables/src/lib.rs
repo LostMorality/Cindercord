@@ -1,63 +1,46 @@
+//! Tables in messages, drawn as tables.
+//!
+//! The host says what each message on screen reads. One with a table in it is
+//! answered with its text cut up around the tables, which the host draws.
+
 use std::cell::RefCell;
 
-use exports::sunbird::plugin::rewrite_handler;
 use sunbird::plugin::{
-   discord::{
-      Interceptor,
-      Method,
-      Request,
-      Response,
-      Route,
-   },
-   discord_write::intercept_responses,
-   entities::{
-      Body,
-      Message,
-   },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-   },
-   host::current_user,
+   json::Value,
    log::{
       Level,
       write,
    },
-   rewrite::{
-      intercept,
-      set_content,
+   surfaces::{
+      Listener,
+      call,
+      listen,
    },
 };
 use sunbird_sdk::{
-   Api,
-   Event,
+   MessageBodyKind,
+   MessageBodyOp,
+   Surface,
 };
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
    #[setting(
-      key = "formatOwn",
-      title = "Format own messages",
-      description = "Also lay out tables in your own messages. Editing one then starts from the \
-                     laid-out code block instead of the table you typed",
-      default = false
+      key = "hideToggle",
+      title = "Hide Toggle",
+      description = "Hide the Table/Raw toggle and always show rendered tables.",
+      default = true
    )]
-   format_own: bool,
+   hide_toggle: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
-enum Hook {
-   Message,
-   Response,
-}
+const DRAWN: u32 = 0;
 
 thread_local! {
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
-   static INTERCEPTORS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+   static LISTENER: RefCell<Option<Listener>> = const { RefCell::new(None) };
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Align {
    None,
    Left,
@@ -337,83 +320,68 @@ fn parse_loose_rows_at(lines: &[&str], start: usize, fenced: &[bool]) -> Option<
    ))
 }
 
-fn pad(text: &str, width: usize, align: Align) -> String {
-   let gap = width.saturating_sub(text.chars().count());
-   match align {
-      Align::Right => format!("{}{text}", " ".repeat(gap)),
-      Align::Center => format!("{}{text}{}", " ".repeat(gap / 2), " ".repeat(gap - gap / 2)),
-      Align::Left | Align::None => format!("{text}{}", " ".repeat(gap)),
+/// `text` as a JSON string.
+fn quoted(text: &str) -> String {
+   let mut out = String::with_capacity(text.len() + 2);
+   out.push('"');
+   for letter in text.chars() {
+      match letter {
+         '"' => out.push_str("\\\""),
+         '\\' => out.push_str("\\\\"),
+         '\n' => out.push_str("\\n"),
+         letter if letter < ' ' => out.push_str(&format!("\\u{:04x}", u32::from(letter))),
+         letter => out.push(letter),
+      }
    }
+   out.push('"');
+   out
 }
 
-/// The table as aligned monospace text in a code block, or none when a cell would close the
-/// block early.
-fn render(table: &Table) -> Option<String> {
-   let flat = |cells: &[String]| -> Vec<String> {
-      cells.iter().map(|cell| cell.replace('\n', " ")).collect()
-   };
-   let header = flat(&table.header);
-   let rows: Vec<Vec<String>> = table.rows.iter().map(|row| flat(row)).collect();
-   if header.iter().chain(rows.iter().flatten()).any(|cell| cell.contains("```")) {
-      return None;
-   }
-   let width = table.alignments.len();
-   let widths: Vec<usize> = (0..width)
-      .map(|col| {
-         header
-            .get(col)
-            .into_iter()
-            .chain(rows.iter().filter_map(|row| row.get(col)))
-            .map(|cell| cell.chars().count())
-            .max()
-            .unwrap_or(0)
-            .max(1)
-      })
-      .collect();
-   let line = |cells: &[String], header: bool| -> String {
-      (0..width)
-         .map(|col| {
-            let align = if header && table.alignments[col] == Align::None {
-               Align::Left
-            } else {
-               table.alignments[col]
-            };
-            pad(cells.get(col).map_or("", String::as_str), widths[col], align)
-         })
-         .collect::<Vec<_>>()
-         .join(" │ ")
-         .trim_end()
-         .to_owned()
-   };
-   let mut out = vec!["```".to_owned()];
-   if !header.is_empty() {
-      out.push(line(&header, true));
-      out.push(
-         widths
-            .iter()
-            .map(|&w| "─".repeat(w))
-            .collect::<Vec<_>>()
-            .join("─┼─"),
-      );
-   }
-   for row in &rows {
-      out.push(line(row, false));
-   }
-   out.push("```".to_owned());
-   Some(out.join("\n"))
+fn listed(items: impl Iterator<Item = String>) -> String {
+   format!("[{}]", items.collect::<Vec<_>>().join(","))
 }
 
-/// `content` with every table laid out, or none when it has no table.
-fn transform(content: &str) -> Option<String> {
+fn row(cells: &[String]) -> String {
+   listed(cells.iter().map(|cell| quoted(cell)))
+}
+
+/// `table`, written as `raw`, as the host takes it.
+fn table_block(table: &Table, raw: &str) -> String {
+   let align = listed(table.alignments.iter().map(|align| {
+      match align {
+         Align::None => "null",
+         Align::Left => "\"left\"",
+         Align::Center => "\"center\"",
+         Align::Right => "\"right\"",
+      }
+      .to_owned()
+   }));
+   format!(
+      "{{\"table\":{{\"header\":{},\"align\":{align},\"rows\":{},\"raw\":{}}}}}",
+      row(&table.header),
+      listed(table.rows.iter().map(|cells| row(cells))),
+      quoted(raw)
+   )
+}
+
+fn text_block(lines: &[&str]) -> Option<String> {
+   let text = lines.join("\n");
+   (!text.trim().is_empty()).then(|| format!("{{\"text\":{}}}", quoted(&text)))
+}
+
+/// `content` cut up around its tables as the host takes it, or none when it
+/// has no table.
+fn blocks(content: &str) -> Option<String> {
    if !content.contains('|') {
       return None;
    }
-   let raw: Vec<&str> = content.split('\n').collect();
-   let lines: Vec<&str> = raw.iter().map(|line| line.trim_end_matches('\r')).collect();
+   let lines: Vec<&str> = content
+      .split('\n')
+      .map(|line| line.trim_end_matches('\r'))
+      .collect();
    let fenced = fence_mask(&lines);
-   let mut out: Vec<String> = Vec::new();
+   let mut out = Vec::new();
    let mut copied = 0;
-   let mut changed = false;
    let mut index = 0;
    while index + 1 < lines.len() {
       let parsed = parse_table_at(&lines, index, &fenced)
@@ -422,96 +390,108 @@ fn transform(content: &str) -> Option<String> {
          index += 1;
          continue;
       };
-      let Some(block) = render(&table) else {
-         index = next;
-         continue;
-      };
-      out.extend(raw[copied..index].iter().map(|line| (*line).to_owned()));
-      out.push(block);
+      out.extend(between(&lines, copied, index));
+      out.push(table_block(&table, &lines[index..next].join("\n")));
       copied = next;
       index = next;
-      changed = true;
    }
-   if !changed {
+   if copied == 0 {
       return None;
    }
-   out.extend(raw[copied..].iter().map(|line| (*line).to_owned()));
-   Some(out.join("\n"))
+   out.extend(between(&lines, copied, lines.len()));
+   Some(listed(out.into_iter()))
 }
 
-fn skip_author(author: Option<u64>) -> bool {
-   !Options::load().format_own && author.is_some() && author == current_user()
-}
-
-fn rewrite_message(message: &Message) {
-   if skip_author(message.author().and_then(|author| author.id())) {
-      return;
+/// The text from line `from` to `to`, which keeps the empty line Discord
+/// leaves between a table and what follows it.
+fn between(lines: &[&str], from: usize, to: usize) -> Option<String> {
+   let mut text = Vec::new();
+   if from > 0 {
+      text.push("");
    }
-   let Some(laid_out) = message.content().as_deref().and_then(transform) else {
-      return;
-   };
-   if let Err(err) = message.set_content(&laid_out) {
-      write(Level::Warn, &format!("rewriting message: {err:?}"));
+   text.extend_from_slice(&lines[from..to]);
+   text_block(&text)
+}
+
+fn ask(op: MessageBodyOp, args: &str) {
+   if let Err(err) = call(Surface::MessageBody.name(), op.name(), args) {
+      write(Level::Warn, &format!("{}: {}", op.name(), err.name()));
    }
 }
 
 struct MarkdownTables;
 
 #[sunbird_sdk::plugin(
-   grants: [rewrite, discord_write],
-   description: "Shows GitHub-style markdown tables in messages as aligned columns",
-   version: "1.0.0",
+   grants: [surfaces],
+   description: "Render GitHub-style markdown tables in Discord messages.",
+   min_sunbird: "2026.12.24.0100",
+   version: "2.0.0",
    author: "Cindercord",
-   tags: Hook,
+   platform: "desktop",
    settings: Options,
 )]
 impl Plugin for MarkdownTables {
    async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      HOOKS.set(vec![
-         intercept(Hook::Message.into(), Event::MessageCreate.name(), all)?,
-         intercept(Hook::Message.into(), Event::MessageUpdate.name(), all)?,
-      ]);
-      let interceptors = [Api::Messages, Api::Message, Api::Search, Api::Pins]
-         .into_iter()
-         .map(|api| {
-            intercept_responses(Hook::Response.into(), &Route {
-               method:   Some(Method::Get),
-               endpoint: api.into(),
-            })
-         })
-         .collect();
-      INTERCEPTORS.set(interceptors);
+      let listener = listen(
+         DRAWN,
+         Surface::MessageBody.name(),
+         MessageBodyKind::Drawn.name(),
+         "null",
+      )
+      .map_err(|err| format!("messages are not followed: {}", err.name()))?;
+      LISTENER.set(Some(listener));
       Ok(())
    }
 
-   fn rewrite(_tag: Hook, payload: &Payload) -> rewrite_handler::Verdict {
-      if skip_author(payload.author()) {
-         return rewrite_handler::Verdict::Keep;
-      }
-      if let Some(laid_out) = payload.content().as_deref().and_then(transform)
-         && let Err(err) = set_content(payload, &laid_out)
+   async fn surface_event(_tag: u32, _area: String, _kind: String, payload: String) {
+      let Some(payload) = Value::parse(&payload) else {
+         return;
+      };
+      let text = |key: &str| payload.get(key).and_then(|value| value.text());
+      if let (Some(message), Some(content)) = (text("message"), text("content"))
+         && let Some(blocks) = blocks(&content)
       {
-         write(Level::Warn, &format!("rewriting message: {err:?}"));
+         let toggle = !Options::load().hide_toggle;
+         ask(
+            MessageBodyOp::Set,
+            &format!(
+               "{{\"message\":{},\"toggle\":{toggle},\"blocks\":{blocks}}}",
+               quoted(&message)
+            ),
+         );
       }
-      rewrite_handler::Verdict::Keep
    }
 
-   async fn discord_rewrite_response(
-      _tag: Hook,
-      _request: Request,
-      status: u16,
-      body: &Body,
-   ) -> Option<Response> {
-      if (200..300).contains(&status) {
-         for message in body.messages() {
-            rewrite_message(&message);
-         }
-      }
-      None
+   async fn setting_changed(_key: OptionsKey, _options: Options) {
+      ask(MessageBodyOp::Forget, "{}");
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn text_is_cut_up_around_a_table() {
+      assert_eq!(
+         blocks("hi\n| a | b |\n|---|---:|\n| 1 | \"2\" |\nbye").as_deref(),
+         Some(
+            r#"[{"text":"hi"},{"table":{"header":["a","b"],"align":[null,"right"],"rows":[["1","\"2\""]],"raw":"| a | b |\n|---|---:|\n| 1 | \"2\" |"}},{"text":"\nbye"}]"#
+         )
+      );
+   }
+
+   #[test]
+   fn text_without_a_table_is_left_alone() {
+      assert_eq!(blocks("a | b"), None);
+      assert_eq!(blocks("```\n| a | b |\n|---|---|\n| 1 | 2 |\n```"), None);
+      assert_eq!(blocks("| a | b |\n|---|---|"), None, "no rows");
+   }
+
+   #[test]
+   fn rows_alone_make_a_table_without_a_heading() {
+      let drawn = blocks("| a | b | c |\n| d | e | f |").expect("a table");
+      assert!(drawn.contains(r#""header":[]"#));
+      assert!(drawn.contains(r#""rows":[["a","b","c"],["d","e","f"]]"#));
    }
 }

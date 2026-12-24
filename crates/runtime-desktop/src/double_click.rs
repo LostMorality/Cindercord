@@ -592,6 +592,8 @@ pub mod pane {
          return;
       };
       let mut shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
+      // A pane that went on to another channel no longer shows the last one.
+      shown.retain(|&held, old| held == channel || *old != pane);
       if shown.len() >= MAX_CHANNELS
          && !shown.contains_key(&channel)
          && let Some(other) = shown.keys().next().copied()

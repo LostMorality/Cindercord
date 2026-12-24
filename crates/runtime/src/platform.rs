@@ -1376,10 +1376,12 @@ pub enum Surface {
    SettingsPages,
    /// The avatars of who reacted, in a message's reactions.
    Reactions,
+   /// What is drawn in place of a message's text.
+   MessageBody,
 }
 
 impl Surface {
-   pub const ALL: [Self; 9] = [
+   pub const ALL: [Self; 10] = [
       Self::Composer,
       Self::Profile,
       Self::Menus,
@@ -1389,6 +1391,7 @@ impl Surface {
       Self::Audio,
       Self::SettingsPages,
       Self::Reactions,
+      Self::MessageBody,
    ];
 
    /// The area name plugins pass.
@@ -1404,6 +1407,7 @@ impl Surface {
          Self::Audio => "audio",
          Self::SettingsPages => "settings-pages",
          Self::Reactions => "reactions",
+         Self::MessageBody => "message-body",
       }
    }
 
@@ -1419,7 +1423,8 @@ impl Surface {
          | Self::Backdrop
          | Self::Audio
          | Self::SettingsPages
-         | Self::Reactions => None,
+         | Self::Reactions
+         | Self::MessageBody => None,
       }
    }
 

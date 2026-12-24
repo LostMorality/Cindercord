@@ -2496,6 +2496,16 @@ pub fn markup_div(prepared: &crate::markup::Prepared) -> Option<RawDiv> {
    Some(markup::draw(&b, prepared, 0, Some(crate::markup::palette().text)))
 }
 
+/// `prepared` in `color`, at the size of a table's text in a message.
+pub fn small_text_div(prepared: &crate::markup::Prepared, color: [f32; 4]) -> Option<RawDiv> {
+   Some(markup::draw(
+      &Builder::new(SYMBOLS.get()?).zoomed(),
+      prepared,
+      0,
+      Some(color),
+   ))
+}
+
 /// `prepared` at the size of a message's own text, all of it in `color` when
 /// there is one.
 pub fn message_text_div(

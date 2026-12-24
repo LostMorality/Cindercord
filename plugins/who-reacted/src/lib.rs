@@ -174,6 +174,15 @@ struct Reaction {
    /// Whether it was looked up, or is about to be.
    asked: bool,
    users: Vec<u64>,
+   /// What was taken back since the lookup under way began, whose answer may
+   /// still have it. None without one.
+   taken: Option<Taken>,
+}
+
+#[derive(Default)]
+struct Taken {
+   all:   bool,
+   users: Vec<u64>,
 }
 
 struct Shown {
@@ -667,11 +676,12 @@ async fn drawn(message: u64, key: String) {
          Some(guild) => read_only(guild, channel).await,
          None => false,
       };
+      if STATE.with_borrow(|state| state.shown.len() >= MOST) {
+         // The host then asks for this one again, with the rest on screen.
+         restart();
+         return;
+      }
       STATE.with_borrow_mut(|state| {
-         if state.shown.len() >= MOST {
-            state.shown.clear();
-            state.jobs.clear();
-         }
          state.shown.entry(message).or_insert(Shown {
             channel,
             guild,
@@ -692,6 +702,7 @@ async fn drawn(message: u64, key: String) {
             emoji,
             asked: false,
             users: Vec::new(),
+            taken: None,
          });
       }
    });
@@ -754,16 +765,25 @@ async fn next() {
       BUSY.set(false);
       return;
    };
+   let (message, key) = (job.message, job.key.clone());
    let wait = look_up(job).await;
+   STATE.with_borrow_mut(|state| {
+      if let Some(shown) = state.shown.get_mut(&message)
+         && let Some(reaction) = shown.reactions.iter_mut().find(|one| one.key == key)
+      {
+         reaction.taken = None;
+      }
+   });
    sleep(wait).await;
    defer(NEXT, 0);
 }
 
 /// Looks up one reaction, and says how long to wait before the next.
 async fn look_up(job: Job) -> u32 {
-   let place = STATE.with_borrow(|state| {
-      let shown = state.shown.get(&job.message)?;
-      let reaction = shown.reactions.iter().find(|one| one.key == job.key)?;
+   let place = STATE.with_borrow_mut(|state| {
+      let shown = state.shown.get_mut(&job.message)?;
+      let reaction = shown.reactions.iter_mut().find(|one| one.key == job.key)?;
+      reaction.taken = Some(Taken::default());
       Some((shown.channel, shown.guild, reaction.emoji.clone()))
    });
    let Some((channel, guild, emoji)) = place else {
@@ -818,7 +838,9 @@ async fn look_up(job: Job) -> u32 {
       if let Some(shown) = state.shown.get_mut(&job.message)
          && let Some(reaction) = shown.reactions.iter_mut().find(|one| one.key == job.key)
       {
-         // Someone may have reacted while Discord answered.
+         // Someone may have reacted, or taken it back, while Discord answered.
+         let taken = reaction.taken.take().unwrap_or_default();
+         ids.retain(|id| !taken.all && !taken.users.contains(id));
          for user in std::mem::take(&mut reaction.users) {
             if !ids.contains(&user) {
                ids.push(user);
@@ -892,16 +914,31 @@ fn apply(shown: &mut Shown, event: &str, emoji: &Emoji, users: &[u64]) {
    let Some(at) = shown.reactions.iter().position(|one| one.emoji.is(emoji)) else {
       return;
    };
+   let Reaction {
+      users: held, taken, ..
+   } = &mut shown.reactions[at];
    if event == "MESSAGE_REACTION_REMOVE_EMOJI" {
-      shown.reactions[at].users.clear();
+      held.clear();
+      if let Some(taken) = taken {
+         taken.all = true;
+      }
       return;
    }
-   let held = &mut shown.reactions[at].users;
    for user in users {
       if event == "MESSAGE_REACTION_REMOVE" {
          held.retain(|one| one != user);
-      } else if !held.contains(user) {
-         held.push(*user);
+         if let Some(taken) = taken
+            && !taken.users.contains(user)
+         {
+            taken.users.push(*user);
+         }
+      } else {
+         if let Some(taken) = taken {
+            taken.users.retain(|one| one != user);
+         }
+         if !held.contains(user) {
+            held.push(*user);
+         }
       }
    }
 }
@@ -913,7 +950,7 @@ struct WhoReacted;
    settings: Options,
    grants: [gateway, discord_read, surfaces, plugins],
    description: "Renders the avatars of users who reacted to a message",
-   min_sunbird: "2026.12.19.2012",
+   min_sunbird: "2026.12.24.0100",
    version: "0.2.0",
    author: "Cindercord",
 )]

@@ -174,8 +174,9 @@ fn height(panel: &Panel) -> f32 {
    }
    if !panel.buttons.is_empty() {
       px += GAP_PX + BUTTONS_PX;
-      // The buttons then go right under the title.
-      if panel.subtitle.is_empty() {
+      // The buttons then go right under the title, but not over an image,
+      // which is as tall as both lines.
+      if panel.subtitle.is_empty() && panel.image.is_none() {
          px -= SUBTITLE_LINE_PX;
       }
    }

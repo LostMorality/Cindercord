@@ -322,10 +322,13 @@ pub fn clicked(slot: usize) {
    std::thread::spawn(move || opened(&page));
 }
 
-/// Takes the page `id` into the settings pane when a row's click asked for
-/// it, `false` to leave it to a modal.
-pub fn claim(id: u64, spec: impl FnOnce() -> PageModalSpec) -> bool {
-   let wanted = WANTED.lock().unwrap_or_else(PoisonError::into_inner).take();
+/// Takes the page `id` that `plugin` opens into the settings pane when a
+/// click on its row asked for it, `false` to leave it to a modal.
+pub fn claim(id: u64, plugin: &str, spec: impl FnOnce() -> PageModalSpec) -> bool {
+   let wanted = WANTED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .take_if(|(page, _)| page.plugin == plugin);
    let Some((page, _)) = wanted.filter(|(_, at)| at.elapsed() <= CLAIM_WINDOW) else {
       return false;
    };
@@ -396,7 +399,8 @@ pub fn close(id: u64) -> bool {
 }
 
 /// The settings pane moved on to another page: the plugin page in it closes
-/// as its modal would.
+/// as its modal would. The event is queued, so a plugin's own call may end
+/// here.
 pub fn leave() {
    let taken = INSIDE.lock().unwrap_or_else(PoisonError::into_inner).take();
    if let Some(inside) = taken {
@@ -538,5 +542,22 @@ mod tests {
    #[test]
    fn row_ids_keep_plugins_apart() {
       assert_ne!(page("a", "x", "T").row_id(), page("b", "x", "T").row_id());
+   }
+
+   #[test]
+   fn a_plugin_page_gives_way_to_an_opened_tab() {
+      let inside = Inside {
+         page: page("a", "x", "T"),
+         id:   u64::MAX,
+         spec: PageModalSpec {
+            title:    String::new(),
+            sections: Vec::new(),
+            frames:   Vec::new(),
+         },
+      };
+      *INSIDE.lock().unwrap_or_else(PoisonError::into_inner) = Some(inside);
+      assert!(inside_row().is_some());
+      leave();
+      assert_eq!(inside_row(), None);
    }
 }
