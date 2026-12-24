@@ -263,7 +263,7 @@ struct WhosWatching;
    settings: Options,
    grants: [gateway, surfaces],
    description: "Hover over the screenshare icon to view what users are watching your stream",
-   version: "0.2.0",
+   version: "0.2.1",
    min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
 )]

@@ -951,7 +951,7 @@ struct WhoReacted;
    grants: [gateway, discord_read, surfaces, plugins],
    description: "Renders the avatars of users who reacted to a message",
    min_sunbird: "2026.12.24.0100",
-   version: "0.2.0",
+   version: "0.2.1",
    author: "Cindercord",
 )]
 impl Plugin for WhoReacted {

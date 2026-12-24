@@ -1300,7 +1300,7 @@ struct EquicordToolbox;
    grants: [surfaces, plugins],
    platform: "desktop",
    description: "Adds a button next to the inbox button in the channel header that houses Equicord quick actions",
-   version: "1.2.0",
+   version: "1.2.1",
    min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
 )]

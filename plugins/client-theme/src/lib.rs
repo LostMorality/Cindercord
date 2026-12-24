@@ -72,7 +72,7 @@ struct ClientTheme;
    settings: Options,
    grants: [],
    description: "Tints all of Discord with a color you pick",
-   version: "0.1.0",
+   version: "0.1.1",
    min_sunbird: "2026.12.19.2012",
    author: "rainyyyz",
 )]
