@@ -64,7 +64,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [disable-call-idle](../plugins/disable-call-idle) | Stops Discord from leaving a DM call after 3 minutes alone and from moving or disconnecting idle members for server AFK |
 | [dont-round-my-timestamps](../plugins/dont-round-my-timestamps) | Rounds relative times down, so 1.6 years ago reads "a year ago" |
 | [double-click-voice-channel](../plugins/double-click-voice-channel) | Requires double-clicking a voice channel to join it instead of a single click |
-| [download-all-attachments](../plugins/download-all-attachments) | Adds Download all to the message menu and hover bar, which saves every attachment of a message to your Downloads folder |
+| [download-all-attachments](../plugins/download-all-attachments) | Adds Download All Attachments to the bar over a message, or to its menu on phones, which saves every attachment of a message to your Downloads folder |
 | [duplicate-category](../plugins/duplicate-category) | Adds an option to duplicate a category with the same permissions. |
 | [edit-users](../plugins/edit-users) | Gives people a name only you see, from the menu on them or /editname |
 | [emoji-spam](../plugins/emoji-spam) | Reacts to a message with a series of emojis, or spells a word in letter emojis |
@@ -144,7 +144,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [normalize-message-links](../plugins/normalize-message-links) | Makes Copy Message Link copy discord.com links, without canary or ptb |
 | [notification-volume](../plugins/notification-volume) | Plays notification, call and other app sounds quieter |
 | [official-custom-typing-indicator](../plugins/official-custom-typing-indicator) | Discord's own Nitro Custom Typing Indicator, now on desktop |
-| [open-in-app](../plugins/open-in-app) | Opens Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat (VRCX) and Telegram links in their apps, from the link's right-click menu, Open in app in the message menu or /openinapp. Clicking a link opens it in its app too |
+| [open-in-app](../plugins/open-in-app) | Opens Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat (VRCX) and Telegram links in their apps when you click them, or with /openinapp. Where clicks can't be caught, Open in app in the message menu does it |
 | [override-forum-defaults](../plugins/override-forum-defaults) | Allows you to override default forum layout/sort order. you can still change it on a per-channel basis |
 | [pause-invites-forever](../plugins/pause-invites-forever) | Brings back the option to pause invites indefinitely that stupit Discord removed. |
 | [permission-free-will](../plugins/permission-free-will) | Skips the permission lockout prevention and onboarding requirements checks |
@@ -159,12 +159,12 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [quest-runner](../plugins/quest-runner) | Finishes quests you accept: videos in real time, and play quests by direct heartbeats if you turn that on |
 | [questify](../plugins/questify) | Enhance your Quest experience with a suite of features, or disable them entirely if they're not your thing |
 | [quick-delete](../plugins/quick-delete) | Deletes messages without asking to confirm |
-| [quick-mention](../plugins/quick-mention) | Adds Quick Mention to the message menu |
+| [quick-mention](../plugins/quick-mention) | Adds a quick mention button to the message actions bar |
 | [read-all](../plugins/read-all) | Adds a button under Home in the server list that marks every server as read |
 | [relationship-notifier](../plugins/relationship-notifier) | Notifies you when you lose a friend, a friend request, a server or a group |
 | [reply-commands](../plugins/reply-commands) | Keeps bots' slash commands in the / list while you reply to a message, and fills in who you are replying to |
 | [reply-ping-control](../plugins/reply-ping-control) | Control whether to always or never get pinged on message replies, with whitelist and blacklist features |
-| [reverse-image-search](../plugins/reverse-image-search) | Searches the web for an image in a message, from the message menu |
+| [reverse-image-search](../plugins/reverse-image-search) | Searches the web for an image, from the menu on it |
 | [reviewdb](../plugins/reviewdb) | Read and write reviews of people and servers with ReviewDB, from their profile or the menu on them |
 | [save-favorite-gifs](../plugins/save-favorite-gifs) | Export favorited GIF urls |
 | [search-fix](../plugins/search-fix) | Fixes the "We dropped the magnifying glass!" error on search pages past Discord's 5000 result offset by reading them from the other end |
@@ -201,7 +201,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [valid-reply](../plugins/valid-reply) | Loads replied-to messages Discord left out, so replies stop showing "could not be loaded" |
 | [valid-user](../plugins/valid-user) | Fixes mentions of people Phoenix hasn't loaded showing up as @unknown-user |
 | [view-icons](../plugins/view-icons) | Makes avatars and banners in user profiles clickable, adds View Icon/Banner/Avatar Decoration entries in the user, server and group channel context menu |
-| [view-raw](../plugins/view-raw) | Opens a message's raw text and JSON in a viewer |
+| [view-raw](../plugins/view-raw) | Copy and view the raw content/data of any message, channel or guild |
 | [voice-chat-utils](../plugins/voice-chat-utils) | This plugin allows you to perform multiple actions on an entire channel (move, mute, disconnect, etc.) (originally by dutake) |
 | [voice-download](../plugins/voice-download) | Adds a download to voice messages, which saves the clip to your Downloads folder |
 | [voice-indicator](../plugins/voice-indicator) | Shows a speaker icon next to the name of anyone in a voice channel you can see |
