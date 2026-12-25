@@ -35,6 +35,39 @@ scenario!(saves_new_edits_and_keeps_unchanged_history, |app| {
    assert!(under(app, 901).iter().any(|text| text.contains("first")));
 });
 
+scenario!(
+   marks_what_an_edit_changed_until_its_row_turns_it_off,
+   |app| {
+      let _ = app.receive(
+         Event::MessageCreate,
+         &Message::new(900).saying("see you soon"),
+      );
+      let edited = Message::new(900).saying("see you later");
+      let _ = app.receive(Event::MessageUpdate, &edited);
+      let (enable, disable) = (
+         app.action_labeled("Enable Diff View"),
+         app.action_labeled("Disable Diff View"),
+      );
+      assert!(!enable.shown_on(&edited) && !disable.shown_on(&edited));
+      assert!(!under(app, 900).join("").contains("later"));
+
+      app.setting("showEditDiffs").switch(true);
+      assert!(!enable.shown_on(&edited) && disable.shown_on(&edited));
+      assert!(
+         under(app, 900)
+            .join("")
+            .contains("see you [-soon-]{+later+}")
+      );
+
+      disable.press(&edited);
+      assert!(enable.shown_on(&edited) && !disable.shown_on(&edited));
+      assert!(!under(app, 900).join("").contains("later"));
+
+      enable.press(&edited);
+      assert!(under(app, 900).join("").contains("{+later+}"));
+   }
+);
+
 scenario!(keeps_a_message_a_placeholder_reuses_the_id_of, |app| {
    assert!(app.receive(Event::MessageCreate, &Message::new(900).saying("secret")).is_some());
 

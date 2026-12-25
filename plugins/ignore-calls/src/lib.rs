@@ -49,6 +49,10 @@ use sunbird::plugin::{
       self,
       sql,
    },
+   surfaces::{
+      Listener,
+      listen,
+   },
    types::Place,
    ui::{
       Action,
@@ -60,11 +64,20 @@ use sunbird::plugin::{
       toast,
    },
 };
-use sunbird_sdk::Event;
+use sunbird_sdk::{
+   Event,
+   MenusKind,
+   Surface,
+};
 
 /// The SDK names no `CALL_UPDATE`, which carries the rings Discord sends again
 /// into a call already going.
 const CALL_UPDATE: &str = "CALL_UPDATE";
+const TEMPORARY: &str = "Temporarily Ignore Calls";
+const PERMANENT: &str = "Permanently Ignore Calls";
+/// The rows' ids on the `menus` surface.
+const TEMPORARY_ROW: &str = "ignore-calls-temp";
+const PERMANENT_ROW: &str = "ignore-calls-perm";
 const IGNORED: &str = "ignored";
 /// Where an `ignored` value this version can't read is moved, so the next
 /// toggle doesn't overwrite it.
@@ -86,7 +99,8 @@ struct Options {
       key = "ids",
       title = "Also ignore these IDs",
       description = "User or channel IDs, separated by commas or spaces. /ignorecalls in a DM, or \
-                     Ignore Calls on a person's menu on Desktop, keeps its own list",
+                     Permanently Ignore Calls on a person or group DM on Desktop, keeps its own \
+                     list",
       default = ""
    )]
    ids:    String,
@@ -106,8 +120,10 @@ enum Hook {
    CallDelete,
    Voice,
    Command,
-   Ignore,
-   Unignore,
+   Temporary,
+   Permanent,
+   Rows,
+   Pressed,
    Notice,
 }
 
@@ -118,20 +134,23 @@ struct Saved {
 
 /// What the plugin holds. Dropping it takes the hooks, command and rows down.
 struct Held {
-   _hooks:   Vec<Subscription>,
-   _command: Option<Command>,
-   _rows:    Vec<Action>,
+   _hooks:     Vec<Subscription>,
+   _command:   Option<Command>,
+   _rows:      Vec<Action>,
+   _listeners: Vec<Listener>,
 }
 
 #[derive(Default)]
 struct State {
    /// Users and channels added from `/ignorecalls` or the menu.
-   ignored: Vec<u64>,
+   ignored:   Vec<u64>,
+   /// The same, but only until Discord restarts.
+   temporary: HashSet<u64>,
    /// Who else is in each ongoing call, from `CALL_CREATE` and later voice
    /// state updates, since `CALL_UPDATE` carries no voice states.
-   callers: HashMap<u64, Vec<u64>>,
+   callers:   HashMap<u64, Vec<u64>>,
    /// Calls already announced, so each repeated ring doesn't toast again.
-   noticed: HashSet<u64>,
+   noticed:   HashSet<u64>,
 }
 
 thread_local! {
@@ -215,6 +234,10 @@ fn unsaved(saved: bool) -> &'static str {
 
 fn ignored(id: u64) -> bool {
    STATE.with_borrow(|state| state.ignored.contains(&id))
+}
+
+fn temporarily(id: u64) -> bool {
+   STATE.with_borrow(|state| state.temporary.contains(&id))
 }
 
 /// Puts `id` on the saved list or takes it off, false when the list couldn't
@@ -347,6 +370,71 @@ fn subscribe(hooks: &mut Vec<Subscription>, tag: Hook, event: &str) -> Result<()
    }
 }
 
+/// Has the `menus` surface ask for rows on `target`, and tell of presses on
+/// them.
+fn listen_rows(target: &str) -> Result<[Listener; 2], UiError> {
+   let menus = Surface::Menus.name();
+   let options = format!(r#"{{"target":"{target}"}}"#);
+   Ok([
+      listen(Hook::Rows.into(), menus, MenusKind::Rows.name(), &options)?,
+      listen(
+         Hook::Pressed.into(),
+         menus,
+         MenusKind::Pressed.name(),
+         &options,
+      )?,
+   ])
+}
+
+/// The person or group DM a `menus` surface payload is about.
+fn menu_id(payload: &Value) -> Option<u64> {
+   let context = payload.get("context")?;
+   ["user_id", "channel_id"]
+      .iter()
+      .find_map(|key| context.get(key)?.unsigned())
+}
+
+fn surface_rows(id: u64) -> String {
+   format!(
+      r#"[{{"id":"{TEMPORARY_ROW}","label":"{TEMPORARY}","checked":{}}},{{"id":"{PERMANENT_ROW}","label":"{PERMANENT}","checked":{}}}]"#,
+      temporarily(id),
+      ignored(id)
+   )
+}
+
+/// Flips one of the two rows for `id` and says so.
+fn toggle(tag: Hook, id: u64) {
+   let (now, text, saved) = match tag {
+      Hook::Temporary => {
+         let now = STATE.with_borrow_mut(|state| {
+            let had = state.temporary.remove(&id);
+            if !had {
+               state.temporary.insert(id);
+            }
+            !had
+         });
+         let text = if now {
+            "Ignoring their calls until Discord restarts"
+         } else {
+            "No longer ignoring their calls temporarily"
+         };
+         (now, text, true)
+      },
+      Hook::Permanent => {
+         let now = !ignored(id);
+         let text = if now {
+            "Added them to the ignore list, so their calls won't ring"
+         } else {
+            "Took them off the ignore list"
+         };
+         (now, text, set_ignored(id, now))
+      },
+      _ => return,
+   };
+   let after = if now { "" } else { still_silenced() };
+   toast(&format!("{text}{}{after}", unsaved(saved)));
+}
+
 fn row(tag: Hook, label: &str) -> Option<Action> {
    let action = MenuAction {
       row:         Choice {
@@ -377,9 +465,9 @@ struct IgnoreCalls;
 #[sunbird_sdk::plugin(
    tags: Hook,
    settings: Options,
-   grants: [rewrite],
+   grants: [rewrite, surfaces],
    description: "Silences incoming calls from people or DMs you pick, or every call",
-   version: "0.1.1",
+   version: "0.1.2",
    author: "Prarambha369, based on Equicord's IgnoreCalls by TheArmagan and thororen",
 )]
 impl Plugin for IgnoreCalls {
@@ -413,17 +501,23 @@ impl Plugin for IgnoreCalls {
       )
       .map_err(|err| write(Level::Warn, &format!("ignore-calls: no command: {err:?}")))
       .ok();
-      let rows = [
-         row(Hook::Ignore, "Ignore Calls"),
-         row(Hook::Unignore, "Stop Ignoring Calls"),
-      ]
-      .into_iter()
-      .flatten()
-      .collect();
+      let surface =
+         listen_rows("user").and_then(|people| listen_rows("gdm").map(|groups| (people, groups)));
+      let (listeners, rows) = match surface {
+         Ok((people, groups)) => (people.into_iter().chain(groups).collect(), Vec::new()),
+         Err(_) => {
+            let rows = [
+               row(Hook::Temporary, TEMPORARY),
+               row(Hook::Permanent, PERMANENT),
+            ];
+            (Vec::new(), rows.into_iter().flatten().collect())
+         },
+      };
       HELD.set(Some(Held {
-         _hooks:   hooks,
-         _command: command,
-         _rows:    rows,
+         _hooks:     hooks,
+         _command:   command,
+         _rows:      rows,
+         _listeners: listeners,
       }));
       Ok(())
    }
@@ -469,7 +563,7 @@ impl Plugin for IgnoreCalls {
       }
       let options = Options::load();
       let typed = typed_ids(&options.ids);
-      let listed = |id: u64| ignored(id) || typed.contains(&id);
+      let listed = |id: u64| ignored(id) || temporarily(id) || typed.contains(&id);
       let silence = options.all
          || listed(channel)
          || STATE.with_borrow(|state| {
@@ -500,7 +594,18 @@ impl Plugin for IgnoreCalls {
    async fn command(_tag: Hook, args: String, place: Place) -> Outcome {
       match args.as_str() {
          "list" => {
-            let ignored_ids = STATE.with_borrow(|state| state.ignored.clone());
+            let ignored_ids = STATE.with_borrow(|state| {
+               let temporary = state
+                  .temporary
+                  .iter()
+                  .filter(|id| !state.ignored.contains(id));
+               state
+                  .ignored
+                  .iter()
+                  .chain(temporary)
+                  .copied()
+                  .collect::<Vec<_>>()
+            });
             if ignored_ids.is_empty() {
                return Outcome::Reply("No calls are ignored from here yet".to_owned());
             }
@@ -512,7 +617,9 @@ impl Plugin for IgnoreCalls {
          },
          "clear" => {
             let (count, saved) = STATE.with_borrow_mut(|state| {
-               let count = std::mem::take(&mut state.ignored).len();
+               let mut cleared = std::mem::take(&mut state.temporary);
+               cleared.extend(std::mem::take(&mut state.ignored));
+               let count = cleared.len();
                (count, save(&state.ignored))
             });
             Outcome::Reply(format!(
@@ -540,27 +647,35 @@ impl Plugin for IgnoreCalls {
       }
    }
 
-   fn menu_action_visible(tag: Hook, _target: MenuTarget, id: u64) -> bool {
-      match tag {
-         Hook::Ignore => !ignored(id),
-         Hook::Unignore => ignored(id),
-         _ => false,
-      }
+   fn menu_action_visible(tag: Hook, _target: MenuTarget, _id: u64) -> bool {
+      matches!(tag, Hook::Temporary | Hook::Permanent)
    }
 
    async fn menu_action(tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
-      let (now, text) = match tag {
-         Hook::Ignore => {
-            (
-               true,
-               "Added them to the ignore list, so their calls won't ring",
-            )
-         },
-         Hook::Unignore => (false, "Took them off the ignore list"),
+      toggle(tag, id);
+   }
+
+   fn surface_filter(tag: Hook, _area: String, _kind: String, payload: String) -> Option<String> {
+      if tag != Hook::Rows {
+         return None;
+      }
+      menu_id(&Value::parse(&payload)?).map(surface_rows)
+   }
+
+   async fn surface_event(tag: Hook, _area: String, _kind: String, payload: String) {
+      if tag != Hook::Pressed {
+         return;
+      }
+      let Some(pressed) = Value::parse(&payload) else {
+         return;
+      };
+      let row = match pressed.get("id").and_then(|id| id.text()).as_deref() {
+         Some(TEMPORARY_ROW) => Hook::Temporary,
+         Some(PERMANENT_ROW) => Hook::Permanent,
          _ => return,
       };
-      let saved = set_ignored(id, now);
-      let after = if now { "" } else { still_silenced() };
-      toast(&format!("{text}{}{after}", unsaved(saved)));
+      if let Some(id) = menu_id(&pressed) {
+         toggle(row, id);
+      }
    }
 }

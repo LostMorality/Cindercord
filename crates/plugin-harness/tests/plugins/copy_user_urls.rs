@@ -4,7 +4,10 @@ use plugin_harness::{
    scenario,
 };
 
-scenario!(copies_the_author_url_from_a_message, |app| {
+scenario!(copies_the_author_url_from_a_message_on_phones, |app| {
+   if !matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
    let user = app.user();
    let row = app.action();
    assert_eq!(row.label(), "Copy author URL");

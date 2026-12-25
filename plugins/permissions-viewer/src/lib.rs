@@ -1258,7 +1258,7 @@ fn menu_rows(tag: Hook) -> Option<String> {
          current_place().guild?;
          r#""group":["roles"],"alone":true"#
       },
-      Hook::ChannelMenu => r#""group":["mute-channel","unmute-channel"]"#,
+      Hook::ChannelMenu => r#""group":["mute-channel","unmute-channel","mute"]"#,
       Hook::GuildMenu => r#""group":["privacy"]"#,
       Hook::HeaderMenu => r#""group":["privacy"],"icon":"Shield""#,
       _ => return None,
@@ -1346,7 +1346,7 @@ struct PermissionsViewer;
    tags: Hook,
    settings: Options,
    description: "Shows someone's roles and permissions on a server and in a channel",
-   version: "1.3.1",
+   version: "1.3.2",
    author: "yuax",
 )]
 impl Plugin for PermissionsViewer {

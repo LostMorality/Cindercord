@@ -98,6 +98,9 @@ pub struct Row {
    pub label:    String,
    #[serde(default)]
    pub danger:   bool,
+   /// Draws a checkbox, ticked or not. Without it the row has none.
+   #[serde(default)]
+   pub checked:  Option<bool>,
    /// A Mana icon name (`ReactionPlus`) or mobile drawable
    /// (`ic_mana_reaction_plus`). Without one the row draws no icon.
    #[serde(default)]
@@ -111,23 +114,32 @@ pub struct Row {
    pub after:    Option<String>,
    /// Ids Discord gives its own rows, to place this row last in the group
    /// between separators that holds the first one the menu has. `after` wins.
+   /// Both also take the names `action.place` does.
    #[serde(default)]
    pub group:    Vec<String>,
    /// Without one of `group`, gives the row a group of its own above the
-   /// menu's last one.
+   /// menu's last one, which the plugin's other such rows share.
    #[serde(default)]
    pub alone:    bool,
+   /// Rows with a lower one go first, then the ones of older listeners.
+   #[serde(default)]
+   pub order:    i32,
 }
 
 /// A row in a [`Row`]'s submenu.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Child {
-   pub id:    String,
-   pub label: String,
+   pub id:      String,
+   pub label:   String,
+   #[serde(default)]
+   pub danger:  bool,
+   /// [`Row::checked`].
+   #[serde(default)]
+   pub checked: Option<bool>,
    /// As [`Row::icon`], but a child without one shows none, like
    /// Discord's own submenu rows.
    #[serde(default)]
-   pub icon:  Option<String>,
+   pub icon:    Option<String>,
 }
 
 /// A menu being built: the targets it is on, most specific last, and the
@@ -147,6 +159,7 @@ pub struct Shown {
    pub token:    u64,
    pub label:    String,
    pub danger:   bool,
+   pub checked:  Option<bool>,
    pub icon:     Option<String>,
    pub children: Vec<ShownChild>,
    /// [`Row::after`].
@@ -155,14 +168,19 @@ pub struct Shown {
    pub group:    Vec<String>,
    /// [`Row::alone`].
    pub alone:    bool,
+   /// The plugin whose row it is.
+   pub plugin:   String,
+   order:        i32,
 }
 
 /// A [`Shown`] row's submenu row.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShownChild {
-   pub token: u64,
-   pub label: String,
-   pub icon:  Option<String>,
+   pub token:   u64,
+   pub label:   String,
+   pub danger:  bool,
+   pub checked: Option<bool>,
+   pub icon:    Option<String>,
 }
 
 /// What a press token stands for.
@@ -545,6 +563,8 @@ pub fn rows(opened: &Opened) -> Vec<Shown> {
                   ShownChild {
                      token,
                      label: child.label.clone(),
+                     danger: child.danger || row.danger,
+                     checked: child.checked,
                      icon: child.icon.clone(),
                   }
                })
@@ -554,15 +574,19 @@ pub fn rows(opened: &Opened) -> Vec<Shown> {
                token: presses.insert(press),
                label: row.label,
                danger: row.danger,
+               checked: row.checked,
                icon: row.icon,
                children,
                after: row.after,
                group: row.group,
                alone: row.alone,
+               plugin: listener.plugin.clone(),
+               order: row.order,
             });
          }
       }
    }
+   shown.sort_by_key(|row| row.order);
    shown
 }
 
@@ -755,6 +779,21 @@ mod tests {
       assert_eq!(rows[0].group, ["roles", "mute"]);
       assert!(rows[0].alone);
       assert!(rows[1].group.is_empty() && !rows[1].alone);
+   }
+
+   #[test]
+   fn rows_and_children_take_a_checkbox_and_red() {
+      let rows = parse_rows(
+         r#"[{"id":"a","label":"A","checked":true,"children":[{"id":"c","label":"C","checked":false,"danger":true},{"id":"d","label":"D"}]},{"id":"b","label":"B"}]"#,
+      )
+      .unwrap();
+      assert_eq!(rows[0].checked, Some(true));
+      assert_eq!(rows[1].checked, None);
+      let [c, d] = rows[0].children.as_slice() else {
+         panic!("two children");
+      };
+      assert_eq!((c.checked, c.danger), (Some(false), true));
+      assert_eq!((d.checked, d.danger), (None, false));
    }
 
    #[test]

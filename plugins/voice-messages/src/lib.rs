@@ -1,3 +1,5 @@
+mod permissions;
+
 use std::cell::{
    Cell,
    RefCell,
@@ -20,7 +22,10 @@ use sunbird::plugin::{
       WriteMethod,
       send,
    },
-   host::now,
+   host::{
+      now,
+      running_on,
+   },
    http::{
       Method as HttpMethod,
       Request as HttpRequest,
@@ -36,7 +41,11 @@ use sunbird::plugin::{
       call,
       listen,
    },
-   types::Place,
+   types::{
+      Icon,
+      Place,
+      Platform,
+   },
    ui::{
       Action,
       Align,
@@ -77,10 +86,18 @@ const TAG_PREVIEW: u32 = 3;
 const TAG_STATIC: u32 = 4;
 const TAG_MENU: u32 = 5;
 const TAG_SEND: u32 = 6;
+/// `deferred`: reads what the account may do in a channel.
+const TAG_ROOM: u32 = 7;
 /// Listener tags for the `audio` surface.
 const LISTEN_LEVEL: u32 = 1;
 const LISTEN_ENDED: u32 = 2;
 const LISTEN_FAILED: u32 = 3;
+
+/// Send Messages and Send Voice Messages.
+const SENDS_VOICE: u64 = 1 << 11 | 1 << 46;
+/// The channel types nothing is sent in: categories, directories, forums and
+/// media channels.
+const UNSENDABLE: [u64; 4] = [4, 14, 15, 16];
 
 const RECORD_LABEL: &str = "Record";
 const PREVIEW_LABEL: &str = "Play preview";
@@ -847,12 +864,21 @@ fn shape() -> CommandShape {
    ])
 }
 
+/// Whether a voice message can be sent in `channel`. Before the first answer
+/// the row stays off on desktop, which asks again while the menu is open.
+fn sends_voice(channel: u64) -> bool {
+   permissions::room(TAG_ROOM, channel).map_or_else(
+      || matches!(running_on(), Platform::Android | Platform::Ios),
+      |room| room.kind.is_none_or(|kind| !UNSENDABLE.contains(&kind)) && room.allows(SENDS_VOICE),
+   )
+}
+
 struct VoiceMessages;
 
 #[sunbird_sdk::plugin(
-   grants: [discord_write, http, surfaces],
+   grants: [discord_write, gateway, http, surfaces],
    description: "Sends an Ogg Opus audio file as a voice message with /voicemessage, and records, previews and sends voice clips from a channel's menu or /voicemessage without a file",
-   version: "0.3.1",
+   version: "0.3.2",
    author: "Cindercord",
 )]
 impl Plugin for VoiceMessages {
@@ -869,17 +895,27 @@ impl Plugin for VoiceMessages {
       match add_menu_action(TAG_MENU, MenuTarget::Channel, &MenuAction {
          row:         Choice {
             label:  "Send Voice Message".to_owned(),
-            icon:   None,
+            icon:   Some(Icon::Mana("Microphone".to_owned())),
             danger: false,
          },
          priority:    0,
-         conditional: false,
+         conditional: true,
          children:    Vec::new(),
       }) {
          Ok(action) => MENU.set(Some(action)),
          Err(err) => write(Level::Info, &format!("no channel menu row: {}", err.name())),
       }
       Ok(())
+   }
+
+   fn menu_action_visible(tag: u32, _target: MenuTarget, id: u64) -> bool {
+      tag == TAG_MENU && sends_voice(id)
+   }
+
+   async fn deferred(tag: u32, id: u64) {
+      if tag == TAG_ROOM {
+         permissions::learn(id).await;
+      }
    }
 
    async fn menu_action(tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {

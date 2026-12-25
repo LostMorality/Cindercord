@@ -38,10 +38,7 @@ use sunbird::plugin::{
       Cell as SqlCell,
       sql,
    },
-   types::{
-      Icon,
-      Place,
-   },
+   types::Place,
    ui::{
       self,
       Action,
@@ -60,6 +57,7 @@ use sunbird::plugin::{
       Input,
       InputStyle,
       MenuAction,
+      MenuSide,
       MenuTarget,
       Mounted,
       Node,
@@ -72,7 +70,10 @@ use sunbird::plugin::{
       UiError,
    },
 };
-use sunbird_sdk::Event as GatewayEvent;
+use sunbird_sdk::{
+   Event as GatewayEvent,
+   MenuRow,
+};
 
 const STATE_KEY: &str = "state";
 const PIN_ORDER_KEY: &str = "pinOrder";
@@ -138,8 +139,8 @@ enum Hook {
    ChannelDelete,
    MenuPin,
    MenuUnpin,
-   MenuMoveUp,
-   MenuMoveDown,
+   MenuUnpinMove,
+   MenuUnpinMoves,
    DialogRoot,
    DialogName,
    DialogColorSelect,
@@ -178,6 +179,29 @@ impl CategoryDialog {
    }
 }
 
+/// A row of the "Pin DMs" submenu.
+#[derive(Clone)]
+enum PinRow {
+   AddCategory,
+   /// The category's id and name.
+   Category(String, String),
+   Unpin,
+   MoveUp,
+   MoveDown,
+}
+
+impl PinRow {
+   fn choice(&self) -> Choice {
+      match self {
+         Self::AddCategory => choice("Add Category", false),
+         Self::Category(_, name) => choice(name, false),
+         Self::Unpin => choice("Unpin DM", true),
+         Self::MoveUp => choice("Move Up", false),
+         Self::MoveDown => choice("Move Down", false),
+      }
+   }
+}
+
 #[derive(Default)]
 struct State {
    saved:                   SavedState,
@@ -191,7 +215,6 @@ struct State {
    user_to_dm:              HashMap<u64, u64>,
    group_dms:               HashSet<u64>,
    dm_list:                 Option<DmList>,
-   _static_actions:         Vec<Action>,
    pin_actions:             Vec<Action>,
    _subs:                   Vec<Subscription>,
    dialog:                  Option<CategoryDialog>,
@@ -463,27 +486,70 @@ impl State {
       result
    }
 
-   fn pin_menu_children(&self) -> Vec<Choice> {
-      std::iter::once(choice("Add Category", false))
-         .chain(self.categories().iter().map(|c| choice(&c.name, false)))
+   /// The submenu's rows for a DM that isn't pinned.
+   fn unpinned_rows(&self) -> Vec<PinRow> {
+      std::iter::once(PinRow::AddCategory)
+         .chain(
+            self
+               .categories()
+               .iter()
+               .map(|c| PinRow::Category(c.id.clone(), c.name.clone())),
+         )
          .collect()
+   }
+
+   /// The submenu's rows for DM `channel`.
+   fn pin_rows(&self, channel: u64) -> Vec<PinRow> {
+      if self.find_channel(channel).is_none() {
+         return self.unpinned_rows();
+      }
+      let mut rows = vec![PinRow::Unpin];
+      if self.custom_order && self.can_move_channel(channel, -1) {
+         rows.push(PinRow::MoveUp);
+      }
+      if self.custom_order && self.can_move_channel(channel, 1) {
+         rows.push(PinRow::MoveDown);
+      }
+      rows
+   }
+
+   /// The menu row DM `channel` shows. The host keeps the number of rows a
+   /// submenu was added with, so each number has a row of its own.
+   fn pin_hook(&self, channel: u64) -> Hook {
+      if self.find_channel(channel).is_none() {
+         return Hook::MenuPin;
+      }
+      match self.pin_rows(channel).len() {
+         1 => Hook::MenuUnpin,
+         2 => Hook::MenuUnpinMove,
+         _ => Hook::MenuUnpinMoves,
+      }
    }
 
    fn rebuild_pin_menus(&mut self) {
       self.pin_actions.clear();
-      let children = self.pin_menu_children();
-      for target in [MenuTarget::User, MenuTarget::Channel] {
-         let pin = MenuAction {
-            row:         Choice {
-               label:  "Pin DMs".to_owned(),
-               icon:   Some(Icon::Mana("Pin".to_owned())),
-               danger: false,
-            },
+      for (tag, rows) in [
+         (Hook::MenuPin, self.unpinned_rows()),
+         (Hook::MenuUnpin, vec![PinRow::Unpin]),
+         (Hook::MenuUnpinMove, vec![PinRow::Unpin, PinRow::MoveUp]),
+         (Hook::MenuUnpinMoves, vec![
+            PinRow::Unpin,
+            PinRow::MoveUp,
+            PinRow::MoveDown,
+         ]),
+      ] {
+         let menu = MenuAction {
+            row:         choice("Pin DMs", false),
             priority:    0,
             conditional: true,
-            children:    children.clone(),
+            children:    rows.iter().map(PinRow::choice).collect(),
          };
-         register_menu(&mut self.pin_actions, Hook::MenuPin, target, &pin);
+         for (target, below) in [
+            (MenuTarget::User, MenuRow::CloseDm),
+            (MenuTarget::Channel, MenuRow::LeaveGroup),
+         ] {
+            register_menu(&mut self.pin_actions, tag, target, below, &menu);
+         }
       }
    }
 
@@ -899,9 +965,19 @@ fn save_dialog_if_valid() {
    });
 }
 
-fn register_menu(actions: &mut Vec<Action>, tag: Hook, target: MenuTarget, menu: &MenuAction) {
+/// Adds `menu` right above Discord's row `below`.
+fn register_menu(
+   actions: &mut Vec<Action>,
+   tag: Hook,
+   target: MenuTarget,
+   below: MenuRow,
+   menu: &MenuAction,
+) {
    match ui::add_menu_action(tag.into(), target, menu) {
-      Ok(action) => actions.push(action),
+      Ok(action) => {
+         let _ = action.place(MenuSide::Before, below.name());
+         actions.push(action);
+      },
       Err(err) => {
          write(
             Level::Warn,
@@ -912,25 +988,6 @@ fn register_menu(actions: &mut Vec<Action>, tag: Hook, target: MenuTarget, menu:
             ),
          )
       },
-   }
-}
-
-fn register_static_menus(actions: &mut Vec<Action>) {
-   let specs = [
-      (Hook::MenuUnpin, "Unpin DM", 0, true),
-      (Hook::MenuMoveUp, "Move Pin Up", 1, false),
-      (Hook::MenuMoveDown, "Move Pin Down", 2, false),
-   ];
-   for target in [MenuTarget::User, MenuTarget::Channel] {
-      for (tag, label, priority, danger) in specs {
-         let menu = MenuAction {
-            row: choice(label, danger),
-            priority,
-            conditional: true,
-            children: Vec::new(),
-         };
-         register_menu(actions, tag, target, &menu);
-      }
    }
 }
 
@@ -947,7 +1004,8 @@ struct PinDms;
    grants: [gateway],
    platform: "desktop",
    description: "Pin private channels and group DMs into collapsible colored categories",
-   version: "0.1.1",
+   version: "0.1.2",
+   min_sunbird: "2026.12.24.0100",
    author: "Based on Vencord's PinDMs by Ven and Aria",
 )]
 impl Plugin for PinDms {
@@ -989,9 +1047,6 @@ impl Plugin for PinDms {
          }
       }
 
-      let mut actions = Vec::new();
-      register_static_menus(&mut actions);
-
       let layout = STATE.with_borrow_mut(|state| {
          state.saved = saved;
          state.storage_corrupt = storage_corrupt;
@@ -1000,7 +1055,6 @@ impl Plugin for PinDms {
          state.custom_order = custom_order;
          state.can_collapse_dm_section = can_collapse;
          state._subs = subs;
-         state._static_actions = actions;
          state.rebuild_pin_menus();
          state.layout()
       });
@@ -1102,66 +1156,52 @@ impl Plugin for PinDms {
 
    fn menu_action_visible(tag: Hook, target: MenuTarget, id: u64) -> bool {
       STATE.with_borrow(|state| {
-         let Some(ch) = state.resolve_target(target, id) else {
-            return false;
-         };
-         match tag {
-            Hook::MenuPin => state.find_channel(ch).is_none(),
-            Hook::MenuUnpin => state.find_channel(ch).is_some(),
-            Hook::MenuMoveUp => state.custom_order && state.can_move_channel(ch, -1),
-            Hook::MenuMoveDown => state.custom_order && state.can_move_channel(ch, 1),
-            _ => false,
-         }
+         state
+            .resolve_target(target, id)
+            .is_some_and(|channel| state.pin_hook(channel) == tag)
       })
    }
 
-   fn menu_children(tag: Hook, _target: MenuTarget, _id: u64) -> Vec<Choice> {
-      if tag == Hook::MenuPin {
-         STATE.with_borrow(State::pin_menu_children)
-      } else {
-         Vec::new()
-      }
+   fn menu_children(tag: Hook, target: MenuTarget, id: u64) -> Vec<Choice> {
+      STATE.with_borrow(|state| {
+         state
+            .resolve_target(target, id)
+            .filter(|&channel| state.pin_hook(channel) == tag)
+            .map(|channel| state.pin_rows(channel).iter().map(PinRow::choice).collect())
+            .unwrap_or_default()
+      })
    }
 
    async fn menu_action(tag: Hook, child: Option<u32>, target: MenuTarget, id: u64) {
-      let Some(ch) = STATE.with_borrow(|s| s.resolve_target(target, id)) else {
+      let Some(child) = child.and_then(|child| usize::try_from(child).ok()) else {
          return;
       };
-      match tag {
-         Hook::MenuPin => {
-            match child {
-               None | Some(0) => open_category_dialog(None, Some(ch)),
-               Some(idx) => {
-                  STATE.with_borrow_mut(|state| {
-                     if let Some(cat_id) = state
-                        .categories()
-                        .get((idx - 1) as usize)
-                        .map(|c| c.id.clone())
-                        && state.add_channel(ch, &cat_id)
-                     {
-                        let _ = state.save_and_sync();
-                     }
-                  })
-               },
-            }
-         },
-         Hook::MenuUnpin => {
-            STATE.with_borrow_mut(|s| {
-               if s.remove_channel(ch) {
-                  let _ = s.save_and_sync();
-               }
-            })
-         },
-         Hook::MenuMoveUp | Hook::MenuMoveDown => {
-            let delta = if tag == Hook::MenuMoveUp { -1 } else { 1 };
-            STATE.with_borrow_mut(|s| {
-               if s.move_channel(ch, delta) {
-                  let _ = s.save_and_sync();
-               }
-            });
-         },
-         _ => {},
+      let picked = STATE.with_borrow(|state| {
+         let channel = state
+            .resolve_target(target, id)
+            .filter(|&channel| state.pin_hook(channel) == tag)?;
+         let row = state.pin_rows(channel).get(child)?.clone();
+         Some((channel, row))
+      });
+      let Some((channel, row)) = picked else {
+         return;
+      };
+      if matches!(row, PinRow::AddCategory) {
+         open_category_dialog(None, Some(channel));
+         return;
       }
+      STATE.with_borrow_mut(|state| {
+         let changed = match &row {
+            PinRow::AddCategory => false,
+            PinRow::Category(category, _) => state.add_channel(channel, category),
+            PinRow::Unpin => state.remove_channel(channel),
+            PinRow::MoveUp => state.move_channel(channel, -1),
+            PinRow::MoveDown => state.move_channel(channel, 1),
+         };
+         if changed {
+            let _ = state.save_and_sync();
+         }
+      });
    }
 
    async fn dm_section(event: DmSectionEvent) {

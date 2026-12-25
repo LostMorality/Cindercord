@@ -1,3 +1,5 @@
+mod permissions;
+
 use std::{
    cell::RefCell,
    collections::HashSet,
@@ -13,17 +15,28 @@ use sunbird::plugin::{
       Message,
       MessageFlags,
    },
+   host::current_user,
+   types::Icon,
    ui::{
       Action,
       Choice,
+      MenuSide,
       MessageAction,
       add_message_action,
       toast,
    },
 };
+use sunbird_sdk::MenuRow;
+
+const SUPPRESS: u32 = 0;
+const UNSUPPRESS: u32 = 1;
+/// `deferred`: reads what the account may do in a channel.
+const ROOM: u32 = 2;
+
+const EMBED_LINKS: u64 = 1 << 14;
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    static PENDING: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
 }
 
@@ -34,6 +47,35 @@ fn can_toggle(message: &Message) -> bool {
          .snapshots()
          .iter()
          .any(|snapshot| !snapshot.embeds().is_empty())
+}
+
+/// Whether the embeds of `message` are the account's to change: on its own
+/// messages that takes Embed Links.
+fn permitted(message: &Message) -> bool {
+   let user = current_user();
+   let own = user.is_some() && message.author().and_then(|author| author.id()) == user;
+   !own
+      || message.channel().is_none_or(|channel| {
+         permissions::room(ROOM, channel).is_none_or(|room| room.allows(EMBED_LINKS))
+      })
+}
+
+fn row(tag: u32) -> MessageAction {
+   let (label, icon, danger) = if tag == SUPPRESS {
+      ("Suppress Embeds", "EyeSlash", true)
+   } else {
+      ("Unsuppress Embeds", "Eye", false)
+   };
+   MessageAction {
+      row:         Choice {
+         label: label.to_owned(),
+         icon: Some(Icon::Mana(icon.to_owned())),
+         danger,
+      },
+      priority:    0,
+      conditional: true,
+      children:    vec![],
+   }
 }
 
 async fn toggle(message: &Message) {
@@ -80,30 +122,36 @@ async fn toggle(message: &Message) {
 struct UnsuppressEmbeds;
 
 #[sunbird_sdk::plugin(
-   grants: [discord_write],
+   grants: [discord_write, gateway],
    description: "Suppresses or unsuppresses embeds on messages from the message menu",
-   version: "1.0.0",
+   version: "1.0.1",
+   min_sunbird: "2026.12.24.0100",
    author: "hakuxyz, amaanq",
 )]
 impl Plugin for UnsuppressEmbeds {
    async fn init() -> Result<(), String> {
-      let action = add_message_action(0, &MessageAction {
-         row:         Choice {
-            label:  "Toggle embed suppression".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-         priority:    0,
-         conditional: true,
-         children:    vec![],
-      })
-      .map_err(|err| err.name())?;
-      ACTION.set(Some(action));
+      let mut actions = Vec::new();
+      for tag in [SUPPRESS, UNSUPPRESS] {
+         let action = add_message_action(tag, &row(tag)).map_err(|err| err.name())?;
+         let _ = action.place(MenuSide::Before, MenuRow::Delete.name());
+         actions.push(action);
+      }
+      ACTIONS.set(actions);
       Ok(())
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
-      message.id().is_some() && can_toggle(message)
+   fn action_visible(tag: u32, message: &Message) -> bool {
+      let suppressed = message.flags().contains(MessageFlags::SUPPRESS_EMBEDS);
+      message.id().is_some()
+         && suppressed == (tag == UNSUPPRESS)
+         && can_toggle(message)
+         && permitted(message)
+   }
+
+   async fn deferred(tag: u32, id: u64) {
+      if tag == ROOM {
+         permissions::learn(id).await;
+      }
    }
 
    async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {

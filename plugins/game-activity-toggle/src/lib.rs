@@ -31,6 +31,10 @@ use sunbird::plugin::{
       Cell,
       sql,
    },
+   surfaces::{
+      Listener,
+      listen,
+   },
    types::{
       Icon,
       Place,
@@ -45,6 +49,7 @@ use sunbird::plugin::{
       MenuTarget,
       Mounted,
       Node,
+      UiError,
       add_menu_action,
       mount,
       toast,
@@ -52,7 +57,9 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    Event,
+   MenusKind,
    Slot,
+   Surface,
    USER_SETTINGS,
    UserSettings,
 };
@@ -66,6 +73,7 @@ const SLASH: &str = "M22.7 2.7a1 1 0 0 0-1.4-1.4l-20 20a1 1 0 1 0 1.4 1.4Z";
 const GAP: &str = "M23.27 4.73 19.27 .73 -.27 20.27 3.73 24.27Z";
 const OLD_SLASH: &str = "M23 2.27 21.73 1 1 21.73 2.27 23 23 2.27Z";
 const OLD_GAP: &str = "M23.27 4.54 19.46.73 .73 19.46 4.54 23.27 23.27 4.54Z";
+const SHARE_SPOTIFY: &str = "Share Spotify Activity";
 /// Discord writes its cache every 2.5 s or so (3.8 s at the 90th
 /// percentile), so a read sooner than this after a setting change can still
 /// hold the old value.
@@ -79,6 +87,8 @@ enum Hook {
    Refresh,
    Connections,
    Spotify,
+   Rows,
+   Pressed,
 }
 
 #[derive(sunbird_sdk::Settings)]
@@ -106,6 +116,7 @@ struct State {
    button:         Option<(Node, Mounted)>,
    hooks:          Vec<Subscription>,
    menu:           Option<Action>,
+   listeners:      Vec<Listener>,
    spotify:        Vec<Spotify>,
    /// Bumped by each connection change, so a list read that started before one
    /// is dropped.
@@ -245,7 +256,16 @@ async fn load_spotify() {
    });
 }
 
-/// The rows under "Share Spotify Activity", one per linked account.
+/// A row's label for `account`, which names it only beside others.
+fn spotify_label(account: &Spotify, single: bool) -> String {
+   if single {
+      SHARE_SPOTIFY.to_owned()
+   } else {
+      format!("{SHARE_SPOTIFY} ({})", account.name)
+   }
+}
+
+/// The plain submenu's rows, one per linked account.
 fn spotify_rows() -> Vec<Choice> {
    STATE.with_borrow(|state| {
       let single = state.spotify.len() == 1;
@@ -253,20 +273,81 @@ fn spotify_rows() -> Vec<Choice> {
          .spotify
          .iter()
          .map(|account| {
-            let state = if account.shown { "On" } else { "Off" };
-            let label = if single {
-               format!("Share Spotify Activity: {state}")
-            } else {
-               format!("{}: {state}", account.name)
-            };
             Choice {
-               label,
-               icon: None,
+               label:  spotify_label(account, single),
+               icon:   None,
                danger: false,
             }
          })
          .collect()
    })
+}
+
+/// The `menus` surface's rows, a checkbox per linked account.
+fn surface_rows() -> String {
+   STATE.with_borrow(|state| {
+      let single = state.spotify.len() == 1;
+      let rows = state
+         .spotify
+         .iter()
+         .map(|account| {
+            format!(
+               r#"{{"id":{},"label":{},"checked":{}}}"#,
+               account.id.to_json(),
+               spotify_label(account, single).to_json(),
+               account.shown
+            )
+         })
+         .collect::<Vec<_>>();
+      format!("[{}]", rows.join(","))
+   })
+}
+
+/// Whether a `menus` surface payload is about the signed-in account.
+fn on_self(payload: &Value) -> bool {
+   let user = payload
+      .get("context")
+      .and_then(|context| context.get("user_id"))
+      .and_then(|id| id.unsigned());
+   user.is_some() && user == current_user()
+}
+
+/// Adds the rows through the `menus` surface, which draws checkboxes.
+fn listen_rows() -> Result<Vec<Listener>, UiError> {
+   let menus = Surface::Menus.name();
+   let options = r#"{"target":"user"}"#;
+   Ok(vec![
+      listen(Hook::Rows.into(), menus, MenusKind::Rows.name(), options)?,
+      listen(
+         Hook::Pressed.into(),
+         menus,
+         MenusKind::Pressed.name(),
+         options,
+      )?,
+   ])
+}
+
+fn add_plain_menu() -> Option<Action> {
+   let share = || {
+      Choice {
+         label:  SHARE_SPOTIFY.to_owned(),
+         icon:   None,
+         danger: false,
+      }
+   };
+   add_menu_action(Hook::Spotify.into(), MenuTarget::User, &MenuAction {
+      row:         share(),
+      priority:    0,
+      conditional: true,
+      children:    vec![share()],
+   })
+   .map_err(|err| {
+      write(
+         Level::Info,
+         &format!("no Spotify row on people: {}", err.name()),
+      )
+   })
+   .ok()
 }
 
 /// Flips whether linked Spotify account `index` shows as activity, as Discord's
@@ -310,9 +391,9 @@ struct GameActivityToggle;
 
 #[sunbird_sdk::plugin(
    settings: Options,
-   grants: [discord_write, gateway],
+   grants: [discord_write, gateway, surfaces],
    description: "Adds a button next to the mic and deafen button to toggle game activity. Right click yourself to toggle Spotify activity (Desktop)",
-   version: "1.2.0",
+   version: "1.2.1",
    author: "yeongaori",
    platform: "desktop",
    // The first loader with the set-game-activity WIT function.
@@ -343,31 +424,21 @@ impl Plugin for GameActivityToggle {
             )
          },
       }
-      let menu = add_menu_action(Hook::Spotify.into(), MenuTarget::User, &MenuAction {
-         row:         Choice {
-            label:  "Share Spotify Activity".to_owned(),
-            icon:   None,
-            danger: false,
+      let (listeners, menu) = match listen_rows() {
+         Ok(listeners) => (listeners, None),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("user menu surface: {}; using a plain row", err.name()),
+            );
+            (Vec::new(), add_plain_menu())
          },
-         priority:    0,
-         conditional: true,
-         children:    vec![Choice {
-            label:  "Share Spotify Activity".to_owned(),
-            icon:   None,
-            danger: false,
-         }],
-      })
-      .map_err(|err| {
-         write(
-            Level::Info,
-            &format!("no Spotify row on people: {}", err.name()),
-         )
-      })
-      .ok();
+      };
       STATE.with_borrow_mut(|state| {
          state.button = Some((node, mounted));
          state.hooks = hooks;
          state.menu = menu;
+         state.listeners = listeners;
       });
       refresh().await;
       load_spotify().await;
@@ -418,6 +489,30 @@ impl Plugin for GameActivityToggle {
          }
       } else if !SETTLING.get() {
          refresh().await;
+      }
+   }
+
+   fn surface_filter(tag: Hook, _area: String, _kind: String, payload: String) -> Option<String> {
+      if tag != Hook::Rows {
+         return None;
+      }
+      on_self(&Value::parse(&payload)?).then(surface_rows)
+   }
+
+   async fn surface_event(tag: Hook, _area: String, _kind: String, payload: String) {
+      if tag != Hook::Pressed {
+         return;
+      }
+      let Some(pressed) = Value::parse(&payload).filter(on_self) else {
+         return;
+      };
+      let Some(account) = pressed.get("id").and_then(|id| id.text()) else {
+         return;
+      };
+      let index =
+         STATE.with_borrow(|state| state.spotify.iter().position(|known| known.id == account));
+      if let Some(index) = index {
+         toggle_spotify(index).await;
       }
    }
 

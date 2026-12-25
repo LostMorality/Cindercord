@@ -1,4 +1,5 @@
 /// Plain text for hosts that cannot draw Discord markup themselves.
+mod diff;
 mod history;
 mod import;
 mod logs;
@@ -67,6 +68,10 @@ use sunbird::plugin::{
       Cell,
       sql,
    },
+   surfaces::{
+      Listener,
+      listen,
+   },
    types::{
       Place,
       Platform,
@@ -112,7 +117,9 @@ use sunbird_sdk::{
    Decoration,
    Event,
    MenuRow,
+   MenusKind,
    Slot,
+   Surface,
 };
 
 #[derive(sunbird_sdk::Settings)]
@@ -160,6 +167,13 @@ struct Options {
       default = true
    )]
    inline_edits:         bool,
+   #[setting(
+      key = "showEditDiffs",
+      title = "Show edit diffs",
+      description = "Mark what changed in earlier versions: [-removed-] and {+added+}",
+      default = false
+   )]
+   show_edit_diffs:      bool,
    #[setting(
       key = "ignoreBots",
       title = "Ignore bots",
@@ -389,12 +403,16 @@ enum Hook {
    LoggerGuild,
    Persist,
    Prune,
+   EnableDiff,
+   DisableDiff,
+   LoggerRows,
+   LoggerPressed,
    /// The nth row of the right-click menu on the nth log drawn.
    LogsRow(u32, u32),
 }
 
 impl Hook {
-   const PLAIN: [Hook; 46] = [
+   const PLAIN: [Hook; 50] = [
       Hook::History,
       Hook::Deleted,
       Hook::Create,
@@ -441,6 +459,10 @@ impl Hook {
       Hook::LoggerGuild,
       Hook::Persist,
       Hook::Prune,
+      Hook::EnableDiff,
+      Hook::DisableDiff,
+      Hook::LoggerRows,
+      Hook::LoggerPressed,
    ];
    /// Where the logs' row tags start, clear of the plain ones.
    const ROWS: u32 = 0x1000;
@@ -559,6 +581,9 @@ thread_local! {
    static MENU: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    /// Deleted messages shown without their highlight.
    static PLAIN: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+   /// Messages whose earlier versions show without what changed marked.
+   static NO_DIFF: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+   static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    /// Each person's DM channel, for the Clear Message Log row on people.
    static DMS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
    static HEADER: RefCell<Option<(Node, Mounted)>> = const { RefCell::new(None) };
@@ -1141,6 +1166,7 @@ fn bind(id: Option<u64>) {
       history::switch_account();
       STATE.set(State::new());
       PLAIN.with_borrow_mut(HashSet::clear);
+      NO_DIFF.with_borrow_mut(HashSet::clear);
       PLACEHOLDERS.with_borrow_mut(HashSet::clear);
       DMS.with_borrow_mut(HashMap::clear);
       MUTED.take();
@@ -1342,36 +1368,78 @@ fn after(text: &str, note: &str) -> String {
    }
 }
 
-/// The edit history as Discord markup, each version with when it changed in
-/// the reader's own time zone.
-fn history_markup(entry: &Entry) -> String {
+/// Whether message `id`'s earlier versions mark what changed.
+fn diffs(options: &Options, id: u64) -> bool {
+   options.show_edit_diffs && !NO_DIFF.with_borrow(|off| off.contains(&id))
+}
+
+/// The version of the message after its change `at`.
+fn following(entry: &Entry, at: usize) -> &str {
    entry
       .changes
       .iter()
-      .map(|change| {
+      .skip(at + 1)
+      .find(|change| !change.removed)
+      .map_or(entry.content.as_str(), |change| change.text.as_str())
+}
+
+/// The edit history as Discord markup, each version with when it changed in
+/// the reader's own time zone.
+fn history_markup(entry: &Entry, diffs: bool) -> String {
+   entry
+      .changes
+      .iter()
+      .enumerate()
+      .map(|(index, change)| {
          let at = change.at / 1000;
          if change.removed {
             format!("Removed {} · <t:{at}:t>", escape(&change.text))
          } else if change.text.trim().is_empty() {
             format!("(empty) · edited <t:{at}:t>")
          } else {
-            after(&change.text, &format!("edited <t:{at}:t>"))
+            let next = following(entry, index);
+            // Marks inside a code block would break it.
+            let marked = (diffs && !change.text.contains("```") && !next.contains("```"))
+               .then(|| diff::marked(&change.text, next))
+               .flatten();
+            after(
+               marked.as_deref().unwrap_or(&change.text),
+               &format!("edited <t:{at}:t>"),
+            )
          }
       })
       .collect::<Vec<_>>()
       .join("\n")
 }
 
-fn history_text(entry: &Entry, names: &impl markup::Names) -> String {
+/// Earlier version `index` in plain text, with what changed marked when `diffs`
+/// is on.
+fn version_text(
+   entry: &Entry,
+   index: usize,
+   names: &impl markup::Names,
+   at: u64,
+   diffs: bool,
+) -> String {
+   let text = markup::plain(&entry.changes[index].text, names, at);
+   if !diffs {
+      return text;
+   }
+   let next = markup::plain(following(entry, index), names, at);
+   diff::marked(&text, &next).unwrap_or(text)
+}
+
+fn history_text(entry: &Entry, names: &impl markup::Names, diffs: bool) -> String {
    let at = now();
    entry
       .changes
       .iter()
-      .map(|change| {
+      .enumerate()
+      .map(|(index, change)| {
          if change.removed {
             format!("Removed {} · {}", change.text, clock(change.at))
          } else {
-            let text = markup::plain(&change.text, names, at);
+            let text = version_text(entry, index, names, at, diffs);
             format!(
                "{} · edited {}",
                if text.trim().is_empty() {
@@ -1758,7 +1826,7 @@ fn clear_history(ids: &[u64]) {
    history::clear_rows(ids);
 }
 
-/// The rows of the "Message Logger" submenu on a message. They are fixed when
+/// The rows of the plain "Message Logger" submenu on a message. They are fixed when
 /// the row is added, so each list row adds the id, or takes it back out when it
 /// is already there. Server, user, channel: the original's order.
 const MESSAGE_LOGGER_ROWS: [&str; 11] = [
@@ -1920,27 +1988,217 @@ fn toggle_listed(list: Listed, kind: IdKind, id: u64) {
    }
 }
 
-/// The submenu rows for a user, channel or server menu, saying what the list
-/// rows will do.
+/// The label of the row that puts `id` on `list` or takes it off, saying which.
+fn list_label(list: Listed, kind: IdKind, id: Option<u64>, options: &Options) -> String {
+   let on = |list: Listed| id.is_some_and(|id| list.has(kind, id, options));
+   if on(list.other()) {
+      format!("Move {} to {}", kind.name(), list.name())
+   } else if on(list) {
+      format!("Remove {} From {}", kind.name(), list.name())
+   } else {
+      format!("{} {}", list.name(), kind.name())
+   }
+}
+
+/// The submenu rows for a user, channel or server menu.
 fn target_rows(target: MenuTarget, id: Option<u64>) -> Vec<String> {
    let kind = IdKind::of(target);
    let options = Options::load();
-   let on = |list: Listed| id.is_some_and(|id| list.has(kind, id, &options));
-   let row = |list: Listed| {
-      if on(list.other()) {
-         format!("Move {} to {}", kind.name(), list.name())
-      } else if on(list) {
-         format!("Remove {} From {}", kind.name(), list.name())
-      } else {
-         format!("{} {}", list.name(), kind.name())
-      }
-   };
    vec![
       "Open Logs".to_owned(),
       format!("Open Logs For {}", kind.name()),
-      row(Listed::Black),
-      row(Listed::White),
+      list_label(Listed::Black, kind, id, &options),
+      list_label(Listed::White, kind, id, &options),
    ]
+}
+
+/// The "Message Logger" row's id on the `menus` surface, and its fixed
+/// children's.
+const LOGGER_ROW: &str = "message-logger";
+const OPEN_LOGS: &str = "open-logs";
+const REMOVE_MESSAGE: &str = "remove-message";
+
+/// What a row of the submenu does to one of the ids the menu is on.
+#[derive(Clone, Copy)]
+enum LoggerPick {
+   Open,
+   List(Listed),
+}
+
+impl LoggerPick {
+   fn row(self, kind: IdKind) -> String {
+      match self {
+         LoggerPick::Open => format!("open-logs-for-{}", kind.name()),
+         LoggerPick::List(list) => format!("{}-{}", list.name(), kind.name()),
+      }
+   }
+}
+
+/// The ids a `menus` surface payload is about, in the original's order: server,
+/// user, channel. Empty on threads, which the original leaves out. The host
+/// sends the `channel` target for group DMs too, whose rows come from their own
+/// target, with the type once anything listens on `gdm`.
+fn logger_ids(payload: &sunbird::plugin::json::Value) -> Vec<(IdKind, u64)> {
+   let id = |value: Option<sunbird::plugin::json::Value>| {
+      value.and_then(|id| id.unsigned()).filter(|&id| id != 0)
+   };
+   let Some(context) = payload.get("context") else {
+      return Vec::new();
+   };
+   let target = payload.get("target").and_then(|target| target.text());
+   let channel = id(context.get("channel_id"));
+   match target.as_deref() {
+      Some("guild") => {
+         id(context.get("guild_id"))
+            .map(|server| (IdKind::Server, server))
+            .into_iter()
+            .collect()
+      },
+      Some("message") => {
+         let message = context.get("message");
+         let message = message.as_ref();
+         let server = id(message.and_then(|message| message.get("guild_id"))).or_else(|| {
+            let place = current_place();
+            place.guild.filter(|_| place.channel == channel)
+         });
+         let author = message.and_then(|message| message.get("author"));
+         let author = id(author.and_then(|author| author.get("id")));
+         [
+            (IdKind::Server, server),
+            (IdKind::User, author),
+            (IdKind::Channel, channel),
+         ]
+         .into_iter()
+         .filter_map(|(kind, id)| Some((kind, id?)))
+         .collect()
+      },
+      target => {
+         let kind = context.get("type").and_then(|kind| kind.unsigned());
+         if matches!(kind, Some(10..=12)) || (kind == Some(3) && target != Some("gdm")) {
+            return Vec::new();
+         }
+         channel
+            .map(|channel| (IdKind::Channel, channel))
+            .into_iter()
+            .collect()
+      },
+   }
+}
+
+/// The message a `menus` surface payload is about, when its menu is a
+/// message's.
+fn logger_message(payload: &sunbird::plugin::json::Value) -> Option<u64> {
+   if payload.get("target")?.text()? != "message" {
+      return None;
+   }
+   payload.get("context")?.get("message_id")?.unsigned()
+}
+
+/// The "Message Logger" row on the `menus` surface.
+fn logger_rows(payload: &sunbird::plugin::json::Value) -> Option<String> {
+   let ids = logger_ids(payload);
+   if ids.is_empty() {
+      return None;
+   }
+   let options = Options::load();
+   let child = |id: &str, label: &str| format!(r#"{{"id":"{id}","label":"{label}"}}"#);
+   let mut children = vec![child(OPEN_LOGS, "Open Logs")];
+   for &(kind, _) in &ids {
+      children.push(child(
+         &LoggerPick::Open.row(kind),
+         &format!("Open Logs For {}", kind.name()),
+      ));
+   }
+   for &(kind, id) in &ids {
+      for list in [Listed::Black, Listed::White] {
+         children.push(child(
+            &LoggerPick::List(list).row(kind),
+            &list_label(list, kind, Some(id), &options),
+         ));
+      }
+   }
+   let remove = logger_message(payload).and_then(|id| {
+      STATE.with_borrow(|state| {
+         let entry = state.seen.get(&id).filter(|entry| has_history(entry))?;
+         Some(if entry.deleted_at.is_some() {
+            "Remove Message (Permanent)"
+         } else {
+            "Remove Message History (Permanent)"
+         })
+      })
+   });
+   if let Some(label) = remove {
+      children.push(format!(
+         r#"{{"id":"{REMOVE_MESSAGE}","label":"{label}","danger":true}}"#
+      ));
+   }
+   Some(format!(
+      r#"[{{"id":"{LOGGER_ROW}","label":"Message Logger","children":[{}]}}]"#,
+      children.join(",")
+   ))
+}
+
+/// Does what the pressed row of the submenu says.
+fn logger_pressed(payload: &sunbird::plugin::json::Value) {
+   if payload.get("id").and_then(|id| id.text()).as_deref() != Some(LOGGER_ROW) {
+      return;
+   }
+   let child = payload.get("child").and_then(|child| child.text());
+   let child = match child.as_deref() {
+      None | Some(OPEN_LOGS) => {
+         logs::open(None);
+         return;
+      },
+      Some(REMOVE_MESSAGE) => {
+         if let Some(id) = logger_message(payload) {
+            remove(id);
+         }
+         return;
+      },
+      Some(child) => child,
+   };
+   for (kind, id) in logger_ids(payload) {
+      if child == LoggerPick::Open.row(kind) {
+         logs::open(Some(kind.query(id)));
+         return;
+      }
+      for list in [Listed::Black, Listed::White] {
+         if child == LoggerPick::List(list).row(kind) {
+            toggle_listed(list, kind, id);
+            return;
+         }
+      }
+   }
+}
+
+/// Has the `menus` surface ask for the submenu on each of `targets`, all or
+/// none.
+fn listen_logger(targets: &[&str]) -> bool {
+   if !desktop() {
+      return false;
+   }
+   let menus = Surface::Menus.name();
+   let mut held = Vec::with_capacity(targets.len() * 2);
+   for target in targets {
+      let options = format!(r#"{{"target":"{target}"}}"#);
+      for (tag, kind) in [
+         (Hook::LoggerRows, MenusKind::Rows),
+         (Hook::LoggerPressed, MenusKind::Pressed),
+      ] {
+         match listen(tag.into(), menus, kind.name(), &options) {
+            Ok(listener) => held.push(listener),
+            Err(err) => {
+               write(
+                  Level::Info,
+                  &format!("{target} menu surface: {}; using a plain row", err.name()),
+               );
+               return false;
+            },
+         }
+      }
+   }
+   LISTENERS.with_borrow_mut(|listeners| listeners.append(&mut held));
+   true
 }
 
 fn plain_rows(labels: Vec<String>) -> Vec<Choice> {
@@ -2007,20 +2265,28 @@ fn add_logger_menus(menu: &mut Vec<Option<Action>>) {
             .collect(),
       }
    };
-   match add_message_action(Hook::LoggerMessage.into(), &logger(&MESSAGE_LOGGER_ROWS)) {
-      Ok(action) => menu.push(Some(action)),
-      Err(err) => {
-         write(
-            Level::Info,
-            &format!("no message logger submenu: {}", err.name()),
-         )
-      },
+   if !listen_logger(&["message"]) {
+      match add_message_action(Hook::LoggerMessage.into(), &logger(&MESSAGE_LOGGER_ROWS)) {
+         Ok(action) => menu.push(Some(action)),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("no message logger submenu: {}", err.name()),
+            )
+         },
+      }
    }
-   for (tag, target) in [
-      (Hook::LoggerUser, MenuTarget::User),
-      (Hook::LoggerChannel, MenuTarget::Channel),
-      (Hook::LoggerGuild, MenuTarget::Guild),
-   ] {
+   let menus: [(Hook, MenuTarget, &[&str]); 3] = [
+      (Hook::LoggerUser, MenuTarget::User, &[]),
+      (Hook::LoggerChannel, MenuTarget::Channel, &[
+         "channel", "gdm",
+      ]),
+      (Hook::LoggerGuild, MenuTarget::Guild, &["guild"]),
+   ];
+   for (tag, target, surface) in menus {
+      if !surface.is_empty() && listen_logger(surface) {
+         continue;
+      }
       let rows = target_rows(target, None);
       let labels: Vec<&str> = rows.iter().map(String::as_str).collect();
       match add_menu_action(tag.into(), target, &logger(&labels)) {
@@ -2165,9 +2431,9 @@ fn newest_first(
 struct MessageLogger;
 
 #[sunbird_sdk::plugin(
-   grants: [rewrite, discord_write, http, files, database],
+   grants: [rewrite, discord_write, http, files, database, surfaces],
    description: "Keeps deleted messages and edit history",
-   version: "0.6.2-cc.2",
+   version: "0.6.3-cc.2",
    min_sunbird: "2026.12.24.0100",
    author: "amaanq",
    tags: Hook,
@@ -2227,6 +2493,8 @@ impl Plugin for MessageLogger {
             Some(Icon::Mana("Eye".to_owned())),
             false,
          ),
+         add_menu_row(Hook::EnableDiff, "Enable Diff View", None, true),
+         add_menu_row(Hook::DisableDiff, "Disable Diff View", None, true),
          // Mana has no history icon, Vencord's mark, so its clock stands in.
          add_menu_row(
             Hook::ClearHistory,
@@ -2556,7 +2824,7 @@ impl Plugin for MessageLogger {
                if HOST_MARKUP.get() {
                   return Some(Rendered {
                      pieces: vec![Piece {
-                        text: history_markup(entry),
+                        text: history_markup(entry, diffs(&options, id)),
                         color,
                         icons: Vec::new(),
                      }],
@@ -2571,7 +2839,10 @@ impl Plugin for MessageLogger {
                   for mention in history_mentions(entry) {
                      missing |= names.asked.insert((guild.unwrap_or(0), mention));
                   }
-                  (history_text(entry, &InGuild { names, guild }), missing)
+                  (
+                     history_text(entry, &InGuild { names, guild }, diffs(&options, id)),
+                     missing,
+                  )
                });
                if missing {
                   defer(Hook::Names.into(), id);
@@ -2648,15 +2919,17 @@ impl Plugin for MessageLogger {
                   }
                   let names = InGuild { names, guild };
                   let at = now();
+                  let diffs = diffs(&options, id);
                   let pieces = entry
                      .changes
                      .iter()
-                     .map(|change| {
+                     .enumerate()
+                     .map(|(index, change)| {
                         Piece {
                            text:  if change.removed {
                               format!("Removed {}", change.text)
                            } else {
-                              markup::plain(&change.text, &names, at)
+                              version_text(entry, index, &names, at, diffs)
                            },
                            color: None,
                            icons: Vec::new(),
@@ -2910,6 +3183,7 @@ impl Plugin for MessageLogger {
          OptionsKey::DeleteStyle
          | OptionsKey::KeepEdits
          | OptionsKey::InlineEdits
+         | OptionsKey::ShowEditDiffs
          | OptionsKey::IgnoreSelf
          | OptionsKey::IgnoreBots
          | OptionsKey::IgnoreUsers
@@ -2937,11 +3211,19 @@ impl Plugin for MessageLogger {
       };
       let shown: fn(&Entry) -> bool = match tag {
          Hook::ToggleHighlight => |entry| entry.deleted_at.is_some(),
-         Hook::ClearHistory => has_history,
+         Hook::ClearHistory | Hook::EnableDiff | Hook::DisableDiff => has_history,
          _ => return false,
       };
       read_account();
       let options = Options::load();
+      let diff_row = match tag {
+         Hook::EnableDiff => Some(false),
+         Hook::DisableDiff => Some(true),
+         _ => None,
+      };
+      if diff_row.is_some_and(|on| !options.show_edit_diffs || diffs(&options, id) != on) {
+         return false;
+      }
       STATE.with_borrow(|state| {
          state
             .seen
@@ -2963,6 +3245,16 @@ impl Plugin for MessageLogger {
                }
             });
             redraw(id);
+         },
+         Hook::EnableDiff | Hook::DisableDiff => {
+            NO_DIFF.with_borrow_mut(|off| {
+               if tag == Hook::EnableDiff {
+                  off.remove(&id);
+               } else {
+                  off.insert(id);
+               }
+            });
+            history_changed(id);
          },
          Hook::LoggerMessage => {
             let author = message.author().and_then(|author| author.id());
@@ -3023,6 +3315,23 @@ impl Plugin for MessageLogger {
          (tag, event) => {
             logs::event(tag, event).await;
          },
+      }
+   }
+
+   fn surface_filter(tag: Hook, _area: String, _kind: String, payload: String) -> Option<String> {
+      if tag != Hook::LoggerRows {
+         return None;
+      }
+      read_account();
+      logger_rows(&sunbird::plugin::json::Value::parse(&payload)?)
+   }
+
+   async fn surface_event(tag: Hook, _area: String, _kind: String, payload: String) {
+      if tag != Hook::LoggerPressed {
+         return;
+      }
+      if let Some(pressed) = sunbird::plugin::json::Value::parse(&payload) {
+         logger_pressed(&pressed);
       }
    }
 
@@ -3133,11 +3442,14 @@ async fn learn_dms() {
 }
 
 fn history_mentions(entry: &Entry) -> HashSet<markup::Mention> {
+   // The newest text too, which the last edit is compared with.
    entry
       .changes
       .iter()
       .filter(|change| !change.removed)
-      .flat_map(|change| markup::mentions(&change.text))
+      .map(|change| change.text.as_str())
+      .chain([entry.content.as_str()])
+      .flat_map(markup::mentions)
       .collect()
 }
 
@@ -3397,6 +3709,17 @@ fn define_settings() {
          ),
          kind:        Kind::Switch(SwitchSpec {
             default: true,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "showEditDiffs".to_owned(),
+         title:       "Show edit diffs".to_owned(),
+         description: Some(
+            "Mark what changed in earlier versions: [-removed-] and {+added+}".to_owned(),
+         ),
+         kind:        Kind::Switch(SwitchSpec {
+            default: false,
             holds:   None,
          }),
       },

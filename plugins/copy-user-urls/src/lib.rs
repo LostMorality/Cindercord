@@ -23,7 +23,7 @@ use sunbird::plugin::{
 fn row(label: &str) -> Choice {
    Choice {
       label:  label.to_owned(),
-      icon:   Some(Icon::Mana("BrowserLink".to_owned())),
+      icon:   Some(Icon::Mana("Link".to_owned())),
       danger: false,
    }
 }
@@ -38,7 +38,7 @@ fn copy_url(id: u64) {
 }
 
 thread_local! {
-   static HELD: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
+   static HELD: RefCell<Option<Action>> = const { RefCell::new(None) };
 }
 
 struct CopyUserUrls;
@@ -46,33 +46,32 @@ struct CopyUserUrls;
 #[sunbird_sdk::plugin(
    grants: [],
    description: "Adds Copy User URL to user and message menus",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "castdrian, Zergiv2",
 )]
 impl Plugin for CopyUserUrls {
    async fn init() -> Result<(), String> {
-      let mut held = vec![
-         add_message_action(0, &MessageAction {
-            row:         row("Copy author URL"),
-            priority:    0,
-            conditional: true,
-            children:    vec![],
-         })
-         .map_err(|err| err.name())?,
-      ];
       let user = MenuAction {
          row:         row("Copy User URL"),
          priority:    0,
          conditional: false,
          children:    vec![],
       };
-      match add_menu_action(0, MenuTarget::User, &user) {
-         Ok(action) => held.push(action),
-         // Phones refuse person menu rows; the message row covers them.
-         Err(UiError::NotOnThisPlatform) => {},
+      let action = match add_menu_action(0, MenuTarget::User, &user) {
+         Ok(action) => action,
+         // Phones refuse person menu rows; a message row covers them.
+         Err(UiError::NotOnThisPlatform) => {
+            add_message_action(0, &MessageAction {
+               row:         row("Copy author URL"),
+               priority:    0,
+               conditional: true,
+               children:    vec![],
+            })
+            .map_err(|err| err.name())?
+         },
          Err(err) => return Err(err.name().into()),
-      }
-      HELD.set(held);
+      };
+      HELD.set(Some(action));
       Ok(())
    }
 

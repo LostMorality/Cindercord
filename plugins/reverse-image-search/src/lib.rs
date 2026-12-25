@@ -3,26 +3,45 @@ use std::cell::RefCell;
 use sunbird::plugin::{
    entities::Message,
    http::open_url,
+   json::Value,
    log::{
       Level,
       write,
    },
+   surfaces::{
+      Listener,
+      listen,
+   },
    types::Icon,
    ui::{
       Choice,
+      MenuSide,
       MessageAction,
       add_message_action,
       choose,
    },
 };
+use sunbird_sdk::{
+   MenuRow,
+   MenusKind,
+   Surface,
+};
 
-const ENGINES: [(&str, &str); 6] = [
-   ("Google Lens", "https://lens.google.com/uploadbyurl?url="),
+const LABEL: &str = "Search Image";
+/// The row's id on the `menus` surface, and what its children's start with.
+const ROW: &str = "search-image";
+const ALL: &str = "All";
+const TAG_ROWS: u32 = 1;
+const TAG_PRESSED: u32 = 2;
+
+static ENGINES: [(&str, &str); 7] = [
+   ("Google", "https://lens.google.com/uploadbyurl?url="),
    ("Yandex", "https://yandex.com/images/search?rpt=imageview&url="),
-   ("Bing", "https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:"),
-   ("TinEye", "https://www.tineye.com/search?url="),
    ("SauceNAO", "https://saucenao.com/search.php?url="),
    ("IQDB", "https://iqdb.org/?url="),
+   ("Bing", "https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:"),
+   ("TinEye", "https://www.tineye.com/search?url="),
+   ("ImgOps", "https://imgops.com/start?url="),
 ];
 
 struct Image {
@@ -93,16 +112,90 @@ async fn pick_image(list: &[Image]) -> Option<u32> {
    choose(Some("Which image?".to_owned()), None, options).await
 }
 
-async fn search(message: &Message, engine: usize) {
-   let list = images(message);
-   let Some(index) = pick_image(&list).await else {
-      return;
+/// Searches for the picture at `url` with the engine at `engine`, or with every
+/// one for the All row after them.
+fn search(url: &str, engine: usize) {
+   let url = encode(url);
+   let engines = ENGINES
+      .get(engine)
+      .map_or(&ENGINES[..], std::slice::from_ref);
+   for (_, base) in engines {
+      open(&format!("{base}{url}"));
+   }
+}
+
+/// The engines and All, as the message action's submenu.
+fn choices() -> Vec<Choice> {
+   ENGINES
+      .iter()
+      .map(|(label, _)| {
+         Choice {
+            label:  (*label).to_owned(),
+            icon:   None,
+            danger: false,
+         }
+      })
+      .chain([Choice {
+         label:  ALL.to_owned(),
+         icon:   Some(Icon::Mana("LinkExternalMedium".to_owned())),
+         danger: false,
+      }])
+      .collect()
+}
+
+/// The picture the menu in `payload` opened on. Where the host doesn't tell
+/// its address, that is the message's file when it has just one.
+fn picture(payload: &Value) -> Option<String> {
+   let context = payload.get("context")?;
+   if let Some(src) = context
+      .get("src")
+      .and_then(|src| src.text())
+      .filter(|src| !src.is_empty())
+   {
+      return Some(src);
+   }
+   let files = context.get("message")?.get("attachments")?.items();
+   let [file] = &files[..] else {
+      return None;
    };
-   let Some(image) = list.get(index as usize) else {
-      return;
-   };
-   let (_, base) = ENGINES[engine];
-   open(&format!("{base}{}", encode(&image.url)));
+   file.get("url")?.text()
+}
+
+/// The row on a picture, with its submenu.
+fn rows() -> String {
+   let children = ENGINES
+      .iter()
+      .map(|(label, _)| format!(r#"{{"id":"{ROW}-{label}","label":"{label}"}}"#))
+      .collect::<Vec<_>>()
+      .join(",");
+   format!(
+      r#"[{{"id":"{ROW}","label":"{LABEL}","icon":"MagnifyingGlass","group":["copy-link","copy-native-link"],"children":[{children},{{"id":"{ROW}-all","label":"{ALL}","icon":"LinkExternalMedium"}}]}}]"#
+   )
+}
+
+/// Listens for the menu on a picture, `None` where the host has no such menu.
+fn listen_menu() -> Option<Vec<Listener>> {
+   [
+      (TAG_ROWS, MenusKind::Rows),
+      (TAG_PRESSED, MenusKind::Pressed),
+   ]
+   .into_iter()
+   .map(|(tag, kind)| {
+      listen(
+         tag,
+         Surface::Menus.name(),
+         kind.name(),
+         r#"{"target":"image"}"#,
+      )
+      .inspect_err(|err| {
+         write(
+            Level::Info,
+            &format!("reverse-image-search: no picture menu: {}", err.name()),
+         );
+      })
+      .ok()
+   })
+   .collect()
 }
 
 fn encode(url: &str) -> String {
@@ -118,38 +211,39 @@ fn encode(url: &str) -> String {
 
 thread_local! {
    static ACTION: RefCell<Option<sunbird::plugin::ui::Action>> = const { RefCell::new(None) };
+   static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
 }
 
 struct ReverseImageSearch;
 
 #[sunbird_sdk::plugin(
-   grants: [http],
-   description: "Searches the web for an image in a message, from the message menu",
-   version: "1.0.0",
+   grants: [http, surfaces],
+   description: "Searches the web for an image, from the menu on it",
+   version: "1.0.1",
+   min_sunbird: "2026.12.24.0100",
    author: "Lil Poop",
 )]
 impl Plugin for ReverseImageSearch {
    async fn init() -> Result<(), String> {
-      let children = ENGINES
-         .iter()
-         .map(|(label, _)| Choice {
-            label:  label.to_string(),
-            icon:   None,
-            danger: false,
-         })
-         .collect::<Vec<_>>();
+      if let Some(listeners) = listen_menu() {
+         LISTENERS.set(listeners);
+         return Ok(());
+      }
       let action = MessageAction {
          row: Choice {
-            label:  "Reverse image search".to_owned(),
+            label:  LABEL.to_owned(),
             icon:   Some(Icon::Mana("MagnifyingGlass".to_owned())),
             danger: false,
          },
          priority:   0,
          conditional: true,
-         children,
+         children: choices(),
       };
       match add_message_action(0, &action) {
-         Ok(handle) => ACTION.set(Some(handle)),
+         Ok(handle) => {
+            let _ = handle.place(MenuSide::With, MenuRow::CopyLink.name());
+            ACTION.set(Some(handle));
+         },
          Err(err) => write(Level::Info, &format!("reverse-image-search: no message action: {}", err.name())),
       }
       Ok(())
@@ -160,30 +254,43 @@ impl Plugin for ReverseImageSearch {
    }
 
    async fn message_action(_tag: u32, child: Option<u32>, message: &Message) {
-      let engine = child.unwrap_or(0) as usize;
-      if child.is_none() {
-         let list = images(message);
-         let Some(index) = pick_image(&list).await else {
-            return;
-         };
-         let options = ENGINES
-            .iter()
-            .map(|(label, _)| Choice {
-               label:  label.to_string(),
-               icon:   None,
-               danger: false,
-            })
-            .collect::<Vec<_>>();
-         let Some(engine) = choose(Some("Search with".to_owned()), None, options).await else {
-            return;
-         };
-         let Some(image) = list.get(index as usize) else {
-            return;
-         };
-         let (_, base) = ENGINES[engine as usize];
-         open(&format!("{base}{}", encode(&image.url)));
+      let list = images(message);
+      let Some(image) = pick_image(&list)
+         .await
+         .and_then(|index| list.get(index as usize))
+      else {
+         return;
+      };
+      // Phones show the row without its submenu.
+      let engine = match child {
+         Some(engine) => Some(engine),
+         None => choose(Some("Search with".to_owned()), None, choices()).await,
+      };
+      if let Some(engine) = engine {
+         search(&image.url, engine as usize);
+      }
+   }
+
+   fn surface_filter(_tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
+      picture(&Value::parse(&payload)?).map(|_| rows())
+   }
+
+   async fn surface_event(_tag: u32, _area: String, _kind: String, payload: String) {
+      let Some(pressed) = Value::parse(&payload) else {
+         return;
+      };
+      if pressed.get("id").and_then(|id| id.text()).as_deref() != Some(ROW) {
          return;
       }
-      search(message, engine).await;
+      let Some(child) = pressed.get("child").and_then(|child| child.text()) else {
+         return;
+      };
+      let engine = ENGINES
+         .iter()
+         .position(|(label, _)| child == format!("{ROW}-{label}"))
+         .unwrap_or(ENGINES.len());
+      if let Some(url) = picture(&pressed) {
+         search(&url, engine);
+      }
    }
 }

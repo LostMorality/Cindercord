@@ -1,38 +1,65 @@
 use plugin_harness::{
    Change,
+   Channel,
    DmChannelMove,
    DmSectionEvent,
    DmSectionMove,
    DmSectionOrder,
    Event,
    Host,
+   User,
    scenario,
 };
 
-fn user_action<'a>(app: &'a plugin_harness::App, label: &str) -> plugin_harness::UserAction<'a> {
-   app.user_actions()
+/// The "Pin DMs" row the menu on `user` shows, which is never more than one.
+fn user_pin(app: &plugin_harness::App, user: User) -> Option<plugin_harness::UserAction<'_>> {
+   let mut shown = app
+      .user_actions()
       .into_iter()
-      .find(|a| a.label() == label)
-      .unwrap_or_else(|| panic!("missing user menu action {label:?}"))
+      .inspect(|row| assert_eq!(row.label(), "Pin DMs"))
+      .filter(|row| row.shown_on(user));
+   let first = shown.next();
+   assert!(shown.next().is_none(), "more than one Pin DMs row");
+   first
 }
 
-fn channel_action<'a>(
-   app: &'a plugin_harness::App,
-   label: &str,
-) -> plugin_harness::ChannelAction<'a> {
-   app.channel_actions()
-      .into_iter()
-      .find(|a| a.label() == label)
-      .unwrap_or_else(|| panic!("missing channel menu action {label:?}"))
+fn user_rows(app: &plugin_harness::App, user: User) -> Vec<String> {
+   user_pin(app, user).map_or_else(Vec::new, |row| row.children(user))
 }
 
-fn create_cat(
+fn press_user(app: &plugin_harness::App, row: u32, user: User) {
+   user_pin(app, user)
+      .expect("a Pin DMs row")
+      .press_row(row, user);
+}
+
+/// The same for the menu on `channel`.
+fn channel_pin(
    app: &plugin_harness::App,
-   user: plugin_harness::User,
-   name: &str,
-   hex: Option<&str>,
-) {
-   user_action(app, "Pin DMs").press_row(0, user);
+   channel: Channel,
+) -> Option<plugin_harness::ChannelAction<'_>> {
+   let mut shown = app
+      .channel_actions()
+      .into_iter()
+      .inspect(|row| assert_eq!(row.label(), "Pin DMs"))
+      .filter(|row| row.shown_on(channel));
+   let first = shown.next();
+   assert!(shown.next().is_none(), "more than one Pin DMs row");
+   first
+}
+
+fn channel_rows(app: &plugin_harness::App, channel: Channel) -> Vec<String> {
+   channel_pin(app, channel).map_or_else(Vec::new, |row| row.children(channel))
+}
+
+fn press_channel(app: &plugin_harness::App, row: u32, channel: Channel) {
+   channel_pin(app, channel)
+      .expect("a Pin DMs row")
+      .press_row(row, channel);
+}
+
+fn create_cat(app: &plugin_harness::App, user: User, name: &str, hex: Option<&str>) {
+   press_user(app, 0, user);
    let dialog = app.page();
    assert_eq!(dialog.title(), "New Category");
    dialog.type_text(0, name);
@@ -84,9 +111,8 @@ scenario!(pins_and_unpins_dms_and_group_dms, |app| {
    let guild_ch = app.server().channel();
    app.change(Change::SignedIn);
 
-   let (pin, unpin) = (user_action(app, "Pin DMs"), user_action(app, "Unpin DM"));
-   assert!(pin.shown_on(alice) && !pin.shown_on(stranger) && !unpin.shown_on(alice));
-   assert_eq!(pin.children(alice), ["Add Category"]);
+   assert!(user_pin(app, stranger).is_none());
+   assert_eq!(user_rows(app, alice), ["Add Category"]);
 
    create_cat(app, alice, "Best Friends", Some("#E74C3C"));
    let layout = app.dm_list().unwrap();
@@ -96,29 +122,25 @@ scenario!(pins_and_unpins_dms_and_group_dms, |app| {
    assert_eq!(layout.sections[0].channels, [dm.id()]);
    assert!(!layout.sections[0].collapsed && layout.sections[0].order == DmSectionOrder::Recent);
 
-   assert!(!user_action(app, "Pin DMs").shown_on(alice) && unpin.shown_on(alice));
-   unpin.press(alice);
+   assert_eq!(user_rows(app, alice), ["Unpin DM"]);
+   press_user(app, 0, alice);
    assert_eq!(app.dm_list().unwrap().sections[0].channels, [0u64; 0]);
 
-   let pin = user_action(app, "Pin DMs");
-   assert!(pin.shown_on(alice) && pin.children(alice) == ["Add Category", "Best Friends"]);
-   pin.press_row(1, alice);
+   assert_eq!(user_rows(app, alice), ["Add Category", "Best Friends"]);
+   press_user(app, 1, alice);
    assert_eq!(app.dm_list().unwrap().sections[0].channels, [dm.id()]);
 
-   let (pin, unpin) = (
-      channel_action(app, "Pin DMs"),
-      channel_action(app, "Unpin DM"),
-   );
-   assert!(pin.shown_on(gdm) && !pin.shown_on(guild_ch) && !unpin.shown_on(gdm));
-   pin.press_row(0, gdm);
+   assert!(channel_pin(app, guild_ch).is_none());
+   assert_eq!(channel_rows(app, gdm), ["Add Category", "Best Friends"]);
+   press_channel(app, 0, gdm);
    let dialog = app.page();
    dialog.type_text(0, "Squad");
    dialog.press(1);
    let layout = app.dm_list().unwrap();
    assert_eq!(layout.sections[1].name, "Squad");
    assert_eq!(layout.sections[1].channels, [gdm.id()]);
-   assert!(unpin.shown_on(gdm));
-   unpin.press(gdm);
+   assert_eq!(channel_rows(app, gdm), ["Unpin DM"]);
+   press_channel(app, 0, gdm);
    assert_eq!(app.dm_list().unwrap().sections[1].channels, [0u64; 0]);
 });
 
@@ -134,10 +156,10 @@ scenario!(pins_uncached_dms_from_both_session_events, |app| {
          alice.id()
       ),
    );
-   assert!(user_action(app, "Pin DMs").shown_on(alice));
-   assert!(!user_action(app, "Pin DMs").shown_on(bob));
+   assert!(user_pin(app, alice).is_some());
+   assert!(user_pin(app, bob).is_none());
    let group = app.group_dm(&[alice, bob]);
-   assert!(!channel_action(app, "Pin DMs").shown_on(group));
+   assert!(channel_pin(app, group).is_none());
 
    app.gateway_json(
       Event::ReadySupplemental,
@@ -148,7 +170,7 @@ scenario!(pins_uncached_dms_from_both_session_events, |app| {
          bob.id()
       ),
    );
-   assert!(channel_action(app, "Pin DMs").shown_on(group));
+   assert!(channel_pin(app, group).is_some());
    create_cat(app, bob, "Best Friends", None);
 
    assert_eq!(app.dm_list().unwrap().sections[0].channels, [22]);
@@ -164,14 +186,14 @@ scenario!(offers_only_cached_dms_beside_another_account, |app| {
       recipient: person.id(),
    };
    app.change(theirs);
-   assert!(user_action(app, "Pin DMs").shown_on(person));
+   assert!(user_pin(app, person).is_some());
    app.gateway_json(Event::Ready, r#"{"user":{"id":"2"}}"#);
-   assert!(!user_action(app, "Pin DMs").shown_on(person));
+   assert!(user_pin(app, person).is_none());
    app.change(theirs);
-   assert!(!user_action(app, "Pin DMs").shown_on(person));
+   assert!(user_pin(app, person).is_none());
    app.change(Change::SignedIn);
    app.change(theirs);
-   assert!(!user_action(app, "Pin DMs").shown_on(person));
+   assert!(user_pin(app, person).is_none());
 
    let mine = app.dm_with(person);
    app.change(theirs);
@@ -180,9 +202,9 @@ scenario!(offers_only_cached_dms_beside_another_account, |app| {
    assert_eq!(app.dm_list().unwrap().sections[0].channels, [mine.id()]);
 
    app.accounts(42, true);
-   assert!(!user_action(app, "Unpin DM").shown_on(person));
+   assert!(user_pin(app, person).is_none());
    app.gateway_json(Event::Ready, r#"{"user":{"id":"42"}}"#);
-   assert!(!user_action(app, "Pin DMs").shown_on(person));
+   assert!(user_pin(app, person).is_none());
 });
 
 scenario!(
@@ -230,7 +252,7 @@ scenario!(
       app.setting("pinOrder").pick("custom");
 
       create_cat(app, u1, "First", None);
-      user_action(app, "Pin DMs").press_row(1, u2);
+      press_user(app, 1, u2);
       create_cat(app, u3, "Second", None);
 
       let layout = app.dm_list().unwrap();
@@ -239,22 +261,15 @@ scenario!(
       assert_eq!(layout.sections[1].channels, [dm3.id()]);
       assert_eq!(layout.sections[0].order, DmSectionOrder::Custom);
 
-      let (move_up, move_down) = (
-         user_action(app, "Move Pin Up"),
-         user_action(app, "Move Pin Down"),
-      );
-      assert!(
-         !move_up.shown_on(u1)
-            && move_down.shown_on(u1)
-            && move_up.shown_on(u2)
-            && !move_down.shown_on(u2)
-      );
-      move_up.press(u2);
+      assert_eq!(user_rows(app, u1), ["Unpin DM", "Move Down"]);
+      assert_eq!(user_rows(app, u2), ["Unpin DM", "Move Up"]);
+      press_user(app, 1, u2);
       assert_eq!(app.dm_list().unwrap().sections[0].channels, [
          dm2.id(),
          dm1.id()
       ]);
-      move_down.press(u2);
+      assert_eq!(user_rows(app, u2), ["Unpin DM", "Move Down"]);
+      press_user(app, 1, u2);
       assert_eq!(app.dm_list().unwrap().sections[0].channels, [
          dm1.id(),
          dm2.id()
@@ -313,7 +328,7 @@ scenario!(
 
       move_section(app, &alpha, &gamma, true);
       assert_eq!(section_names(app), ["Beta", "Gamma", "Alpha"]);
-      assert_eq!(user_action(app, "Pin DMs").children(u4), [
+      assert_eq!(user_rows(app, u4), [
          "Add Category",
          "Beta",
          "Gamma",
@@ -351,7 +366,12 @@ scenario!(
          dm4.id(),
          dm3.id()
       ]);
-      assert!(!user_action(app, "Unpin DM").shown_on(u1));
+      assert_eq!(user_rows(app, u1), [
+         "Add Category",
+         "Gamma",
+         "Beta",
+         "Alpha"
+      ]);
 
       app.restart();
       let reloaded = app.dm_list().unwrap();
@@ -398,7 +418,7 @@ scenario!(
       let (created_dm_id, updated_dm_id) = (9_100_000_001_u64, 9_100_000_002_u64);
       app.change(Change::SignedIn);
       assert!(
-         !user_action(app, "Pin DMs").shown_on(alice) && !user_action(app, "Pin DMs").shown_on(bob)
+         user_pin(app, alice).is_none() && user_pin(app, bob).is_none()
       );
 
       app.change(Change::DmCreated {
@@ -410,11 +430,11 @@ scenario!(
          recipient: bob.id(),
       });
       assert!(
-         user_action(app, "Pin DMs").shown_on(alice) && user_action(app, "Pin DMs").shown_on(bob)
+         user_pin(app, alice).is_some() && user_pin(app, bob).is_some()
       );
 
       create_cat(app, alice, "Live", None);
-      user_action(app, "Pin DMs").press_row(1, bob);
+      press_user(app, 1, bob);
       assert_eq!(app.dm_list().unwrap().sections[0].channels, [
          created_dm_id,
          updated_dm_id
@@ -424,9 +444,6 @@ scenario!(
          channel: created_dm_id,
       });
       assert_eq!(app.dm_list().unwrap().sections[0].channels, [updated_dm_id]);
-      assert!(
-         !user_action(app, "Pin DMs").shown_on(alice)
-            && !user_action(app, "Unpin DM").shown_on(alice)
-      );
+      assert!(user_pin(app, alice).is_none());
    }
 );

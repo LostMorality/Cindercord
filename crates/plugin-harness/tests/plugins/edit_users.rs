@@ -66,6 +66,7 @@ scenario!(renames_from_the_menu_on_someone, |app| {
    let Some(edit) = app.user_actions().pop() else {
       return;
    };
+   assert_eq!(edit.label(), "Edit User");
    assert!(edit.shown_on(user));
 
    edit.press(user);

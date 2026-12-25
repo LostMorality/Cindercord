@@ -42,13 +42,13 @@ use sunbird::plugin::{
       Pattern,
       PatternFlags,
    },
-   settings::{
-      self,
-      Value as SettingValue,
-   },
    rewrite::{
       enqueue,
       intercept,
+   },
+   settings::{
+      self,
+      Value as SettingValue,
    },
    storage,
    stores::{
@@ -59,16 +59,20 @@ use sunbird::plugin::{
       Listener,
       listen,
    },
+   types::Icon,
    ui::{
       Action,
       Choice,
       MenuAction,
+      MenuSide,
       MenuTarget,
       add_menu_action,
    },
 };
 use sunbird_sdk::{
    Event,
+   MenuRow,
+   MenusKind,
    SettingsPagesKind,
    Surface,
 };
@@ -90,13 +94,18 @@ enum Hook {
    Request,
    Response,
    Keep,
-   Clean,
+   Checked,
    Editing,
+   MenuRows,
+   MenuPressed,
+   MenuTyped,
 }
 
 /// Channels an older version kept from its channel menu, as a JSON array of
 /// id strings. They move into the setting, where Equicord's menu puts them.
 const KEPT: &str = "kept";
+/// The channel menu's row.
+const KEEP_LABEL: &str = "Keep Original Name";
 const IGNORED_KEY: &str = "ignoredChannels";
 /// The real names of the channels the plugin cleans, as a JSON object of id
 /// to name. Discord caches channels as the plugin handed them, cleaned, so a
@@ -330,6 +339,7 @@ struct State {
    subscriptions: Vec<Subscription>,
    interceptors:  Vec<Interceptor>,
    actions:       Vec<Action>,
+   menus:         Vec<Listener>,
    editing:       Option<Listener>,
 }
 
@@ -637,17 +647,67 @@ fn path_route(method: Option<Method>, prefix: &str, suffix: Option<&str>) -> Rou
    }
 }
 
-fn menu_row(label: &str) -> MenuAction {
+/// The channel menu's row where the host draws no checkbox, with a checkmark
+/// while the channel keeps its name.
+fn menu_row(checked: bool) -> MenuAction {
    MenuAction {
       row:         Choice {
-         label:  label.to_owned(),
-         icon:   None,
+         label:  KEEP_LABEL.to_owned(),
+         icon:   checked.then(|| Icon::Mana("CheckmarkLarge".to_owned())),
          danger: false,
       },
       priority:    0,
       conditional: true,
       children:    Vec::new(),
    }
+}
+
+/// Listens for the channel menu's rows and presses. `None` where the host has
+/// no such menu.
+fn listen_menu() -> Option<Vec<Listener>> {
+   let on = |hook: Hook, kind: MenusKind, target: &str| {
+      let only = format!(r#"{{"target":"{target}"}}"#);
+      listen(hook.into(), Surface::Menus.name(), kind.name(), &only).ok()
+   };
+   let mut held = vec![
+      on(Hook::MenuRows, MenusKind::Rows, "channel")?,
+      on(Hook::MenuPressed, MenusKind::Pressed, "channel")?,
+   ];
+   // The host tells a channel's type only while something listens on one.
+   held.extend(on(Hook::MenuTyped, MenusKind::Rows, "gdm"));
+   Some(held)
+}
+
+/// The checkbox for the channel a `menus` payload is on, `None` on DMs.
+fn checkbox(payload: &str) -> Option<String> {
+   let context = Value::parse(payload)?.get("context")?;
+   let id = context.get("channel_id")?.unsigned()?;
+   let kind = context.get("type").and_then(|kind| kind.unsigned());
+   if matches!(kind, Some(1 | 3)) {
+      return None;
+   }
+   let checked = STATE.with_borrow(|state| state.ignored(id));
+   Some(format!(
+      r#"[{{"id":"keep","label":"{KEEP_LABEL}","checked":{checked},"group":["mark-read"]}}]"#
+   ))
+}
+
+/// Flips channel `id` in the setting, as Equicord's checkbox does.
+fn toggle_kept(id: u64) {
+   let raw = Options::load().ignored_channels;
+   let ignored = parse_listed(&raw).contains(&id);
+   let list = toggled(&raw, id, ignored);
+   if !settings::set(IGNORED_KEY, &SettingValue::Text(list.clone())) {
+      write(
+         Level::Warn,
+         &format!("saving Ignored channels for {id} failed"),
+      );
+      return;
+   }
+   STATE.with_borrow_mut(|state| {
+      state.listed = parse_listed(&list);
+      state.refresh(id);
+   });
 }
 
 struct CleanChannelName;
@@ -657,7 +717,8 @@ struct CleanChannelName;
    settings: Options,
    grants: [rewrite, discord_write, surfaces],
    description: "Removes emoji and decoration from channel names",
-   version: "1.0.2",
+   version: "1.0.3",
+   min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
 )]
 impl Plugin for CleanChannelName {
@@ -704,13 +765,16 @@ impl Plugin for CleanChannelName {
          ),
       ];
       let mut actions = Vec::new();
-      for (hook, label) in [
-         (Hook::Keep, "Keep Original Name"),
-         (Hook::Clean, "Clean Channel Name"),
-      ] {
-         match add_menu_action(hook.into(), MenuTarget::Channel, &menu_row(label)) {
-            Ok(action) => actions.push(action),
-            Err(err) => write(Level::Info, &format!("no channel menu row: {}", err.name())),
+      let menus = listen_menu().unwrap_or_default();
+      if menus.is_empty() {
+         for (hook, checked) in [(Hook::Keep, false), (Hook::Checked, true)] {
+            match add_menu_action(hook.into(), MenuTarget::Channel, &menu_row(checked)) {
+               Ok(action) => {
+                  let _ = action.place(MenuSide::With, MenuRow::MarkRead.name());
+                  actions.push(action);
+               },
+               Err(err) => write(Level::Info, &format!("no channel menu row: {}", err.name())),
+            }
          }
       }
       // Equicord shows the real name while the channel is being edited.
@@ -739,6 +803,7 @@ impl Plugin for CleanChannelName {
          state.subscriptions = subscriptions;
          state.interceptors = interceptors;
          state.actions = actions;
+         state.menus = menus;
          state.editing = editing;
       });
       seed_from_cache().await;
@@ -746,12 +811,24 @@ impl Plugin for CleanChannelName {
    }
 
    fn surface_filter(tag: Hook, _area: String, kind: String, payload: String) -> Option<String> {
+      if tag == Hook::MenuRows {
+         return checkbox(&payload);
+      }
       if tag != Hook::Editing || kind != SettingsPagesKind::ChannelName.name() {
          return None;
       }
       let id = Value::parse(&payload)?.get("channel")?.unsigned()?;
       let original = STATE.with_borrow(|state| state.original(id))?;
       Some(format!("{{\"name\":{}}}", quote(&original)))
+   }
+
+   async fn surface_event(tag: Hook, _area: String, _kind: String, payload: String) {
+      if tag == Hook::MenuPressed
+         && let Some(id) = Value::parse(&payload)
+            .and_then(|payload| payload.get("context")?.get("channel_id")?.unsigned())
+      {
+         toggle_kept(id);
+      }
    }
 
    fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
@@ -827,31 +904,16 @@ impl Plugin for CleanChannelName {
       STATE.with_borrow(|state| {
          match tag {
             Hook::Keep => !state.ignored(id),
-            Hook::Clean => state.ignored(id),
+            Hook::Checked => state.ignored(id),
             _ => false,
          }
       })
    }
 
    async fn menu_action(tag: Hook, _child: Option<u32>, target: MenuTarget, id: u64) {
-      if target != MenuTarget::Channel {
-         return;
+      if target == MenuTarget::Channel && matches!(tag, Hook::Keep | Hook::Checked) {
+         toggle_kept(id);
       }
-      if !matches!(tag, Hook::Keep | Hook::Clean) {
-         return;
-      }
-      // The row flips the channel in the setting, as Equicord's checkbox does.
-      let raw = Options::load().ignored_channels;
-      let ignored = parse_listed(&raw).contains(&id);
-      let list = toggled(&raw, id, ignored);
-      if !settings::set(IGNORED_KEY, &SettingValue::Text(list.clone())) {
-         write(Level::Warn, &format!("saving Ignored channels for {id} failed"));
-         return;
-      }
-      STATE.with_borrow_mut(|state| {
-         state.listed = parse_listed(&list);
-         state.refresh(id);
-      });
    }
 
    async fn setting_changed(_key: OptionsKey, settings: Options) {

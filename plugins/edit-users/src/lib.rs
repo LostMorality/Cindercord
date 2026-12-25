@@ -564,7 +564,7 @@ struct EditUsers;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Gives people a name only you see, from the menu on them or /editname",
-   version: "0.1.0",
+   version: "0.1.1",
    author: "Bilgi, based on Vencord's EditUsers by V",
    tags: Hook,
 )]
@@ -572,7 +572,7 @@ impl Plugin for EditUsers {
    async fn init() -> Result<(), String> {
       let row = MenuAction {
          row:         Choice {
-            label:  "Edit Name".to_owned(),
+            label:  "Edit User".to_owned(),
             icon:   Some(Icon::Mana("Pencil".to_owned())),
             danger: false,
          },

@@ -40,7 +40,7 @@ scenario!(
       assert!(hidden.files().is_empty());
       assert!(hidden.titles().is_empty());
       assert_eq!(app.decorations(Decoration::MessageContent, 900).len(), 1);
-      app.action_labeled("Show media")
+      app.action_labeled("Show Media")
          .press(&Message::new(900).in_channel(500).saying("look"));
       assert_eq!(app.edited().unwrap().files(), ["photo.png"]);
 
@@ -145,7 +145,7 @@ scenario!(
          assert_eq!(app.decorations(Decoration::MessageContent, id).len(), 1);
       }
 
-      app.action_labeled("Show media")
+      app.action_labeled("Show Media")
          .press(&Message::new(901).in_channel(500));
       assert_eq!(app.edited().unwrap().files(), ["live.png"]);
       app.cache_message(&file(902));
@@ -163,7 +163,7 @@ scenario!(
       let hidden = [900, 901, 903];
       for id in hidden {
          assert_eq!(app.decorations(Decoration::MessageContent, id).len(), 1);
-         assert!(app.action_labeled("Show media").shown_on(&Message::new(id)));
+         assert!(app.action_labeled("Show Media").shown_on(&Message::new(id)));
       }
       app.turn(false);
       let [shown, kept] = app.enable_during_messages(&Message::new(902).file("shown"), &post());
@@ -231,11 +231,11 @@ scenario!(
    |app| {
       let forward = |inner| Message::new(900).in_channel(500).forwarding(inner);
       let bare = forward(Message::new(800)).file("visible");
-      assert!(app.action_labeled("Show media").shown_on(&bare));
+      assert!(app.action_labeled("Show Media").shown_on(&bare));
       app.reply_with(Api::Messages { channel: 500 }, 200, &[forward(
          Message::new(800).file("old"),
       )]);
-      app.action_labeled("Show media").press(&bare);
+      app.action_labeled("Show Media").press(&bare);
       let shown = app.edited().unwrap();
       assert_eq!(shown.files(), ["visible"]);
       assert_eq!(shown.forwarded()[0].files(), ["old"]);
@@ -296,7 +296,7 @@ scenario!(puts_the_media_back_when_asked, |app| {
       .expect("Discord takes the message");
    assert!(hidden.files().is_empty());
 
-   app.action_labeled("Show media")
+   app.action_labeled("Show Media")
       .press(&Message::new(900).in_channel(500).saying("look"));
 
    let restored = app.edited().expect("the media comes back");
@@ -310,7 +310,7 @@ scenario!(puts_the_media_back_when_asked, |app| {
 
    assert_eq!(edited.files(), ["photo.png"]);
 
-   app.action_labeled("Hide media").press(&post());
+   app.action_labeled("Hide Media").press(&post());
 
    let hidden = app.edited().expect("the media goes away");
    assert!(hidden.files().is_empty());
@@ -348,7 +348,7 @@ scenario!(shows_the_media_on_the_message_as_it_is_now, |app| {
       .expect("Discord takes the edit");
 
    // Phoenix's copy, after an edit that left the media alone.
-   app.action_labeled("Show media")
+   app.action_labeled("Show Media")
       .press(&Message::new(900).in_channel(500).saying("edited twice"));
 
    let restored = app.edited().expect("the media comes back");
@@ -364,7 +364,7 @@ scenario!(has_nothing_to_show_once_an_edit_drops_the_media, |app| {
    app.receive(Event::MessageUpdate, &edit)
       .expect("Discord takes the edit");
 
-   assert!(!app.action_labeled("Show media").shown_on(&edit));
+   assert!(!app.action_labeled("Show Media").shown_on(&edit));
    assert!(app.decorations(Decoration::MessageContent, 900).is_empty());
 });
 
@@ -372,11 +372,11 @@ scenario!(offers_show_while_discord_still_holds_no_media, |app| {
    app.receive(Event::MessageCreate, &post())
       .expect("Discord takes the message");
    let hidden = Message::new(900).in_channel(500).saying("look");
-   app.action_labeled("Show media").press(&hidden);
+   app.action_labeled("Show Media").press(&hidden);
 
-   assert!(app.action_labeled("Show media").shown_on(&hidden));
-   assert!(!app.action_labeled("Show media").shown_on(&post()));
-   assert!(app.action_labeled("Hide media").shown_on(&post()));
+   assert!(app.action_labeled("Show Media").shown_on(&hidden));
+   assert!(!app.action_labeled("Show Media").shown_on(&post()));
+   assert!(app.action_labeled("Hide Media").shown_on(&post()));
 });
 
 scenario!(stays_hidden_when_the_media_cannot_come_back, |app| {
@@ -385,12 +385,12 @@ scenario!(stays_hidden_when_the_media_cannot_come_back, |app| {
    let hidden = Message::new(900).in_channel(500).saying("look");
    app.restart();
    assert_eq!(app.decorations(Decoration::MessageContent, 900).len(), 1);
-   assert!(app.action_labeled("Show media").shown_on(&hidden));
+   assert!(app.action_labeled("Show Media").shown_on(&hidden));
 
-   app.action_labeled("Show media").press(&hidden);
+   app.action_labeled("Show Media").press(&hidden);
 
    assert_eq!(app.decorations(Decoration::MessageContent, 900).len(), 1);
-   assert!(app.action_labeled("Show media").shown_on(&hidden));
+   assert!(app.action_labeled("Show Media").shown_on(&hidden));
    let again = app
       .receive(Event::MessageUpdate, &post())
       .expect("Discord takes the message");
@@ -425,7 +425,7 @@ scenario!(shows_the_media_discord_sends_again_after_a_restart, |app| {
    app.restart();
    app.reply_with(Api::Messages { channel: 500 }, 200, &[post()]);
 
-   app.action_labeled("Show media")
+   app.action_labeled("Show Media")
       .press(&Message::new(900).in_channel(500).saying("look again"));
 
    let shown = app.edited().expect("the media comes back");
@@ -442,7 +442,7 @@ scenario!(hides_and_shows_stickers, |app| {
       .expect("Discord takes the message");
    assert_eq!(hidden.stickers(), 0);
 
-   app.action_labeled("Show media")
+   app.action_labeled("Show Media")
       .press(&Message::new(900).in_channel(500));
 
    assert_eq!(app.edited().expect("the sticker comes back").stickers(), 1);
@@ -462,7 +462,7 @@ scenario!(hides_and_shows_the_media_of_a_forwarded_message, |app| {
    let bare = Message::new(900)
       .in_channel(500)
       .forwarding(Message::new(800));
-   app.action_labeled("Show media").press(&bare);
+   app.action_labeled("Show Media").press(&bare);
 
    let shown = app.edited().expect("the media comes back");
    assert_eq!(shown.forwarded()[0].files(), ["cat.png"]);
@@ -484,7 +484,7 @@ scenario!(
          .in_channel(500)
          .file("dog.png")
          .forwarding(Message::new(800));
-      assert!(app.action_labeled("Show media").shown_on(&own_file));
+      assert!(app.action_labeled("Show Media").shown_on(&own_file));
    }
 );
 
@@ -511,7 +511,7 @@ scenario!(
          .in_channel(500)
          .file("dog.png")
          .forwarding(Message::new(800));
-      assert!(app.action_labeled("Show media").shown_on(&bare));
+      assert!(app.action_labeled("Show Media").shown_on(&bare));
    }
 );
 
@@ -535,12 +535,12 @@ scenario!(
       let held = Message::new(900)
          .in_channel(500)
          .forwarding(Message::new(800).embed());
-      app.action_labeled("Hide media").press(&held);
+      app.action_labeled("Hide Media").press(&held);
       let hidden = app.edited().expect("the forward's preview goes away");
       assert_eq!(hidden.forwarded()[0].titles(), [""; 0]);
 
       // No Discord request: both came from what was kept.
-      app.action_labeled("Show media").press(
+      app.action_labeled("Show Media").press(
          &Message::new(900)
             .in_channel(500)
             .forwarding(Message::new(800)),
@@ -562,8 +562,8 @@ scenario!(
       app.setting("previews").switch(true);
 
       let preview_only = Message::new(900).in_channel(500).saying("look").embed();
-      assert!(app.action_labeled("Show media").shown_on(&preview_only));
-      assert!(!app.action_labeled("Show media").shown_on(&post()));
+      assert!(app.action_labeled("Show Media").shown_on(&preview_only));
+      assert!(!app.action_labeled("Show Media").shown_on(&post()));
    }
 );
 
@@ -578,10 +578,10 @@ scenario!(keeps_discords_preview_when_hiding_the_rest, |app| {
       .in_channel(500)
       .saying("look")
       .file("photo.png");
-   app.action_labeled("Hide media").press(&held);
+   app.action_labeled("Hide Media").press(&held);
    assert!(app.edited().expect("the file goes away").files().is_empty());
 
-   app.action_labeled("Show media")
+   app.action_labeled("Show Media")
       .press(&Message::new(900).in_channel(500).saying("look"));
 
    let shown = app.edited().expect("both come back");
@@ -598,7 +598,7 @@ scenario!(says_where_show_is_once_clicks_are_off, |app| {
    let notes = app.decorations(Decoration::MessageContent, 900);
    assert_eq!(
       notes[0].text(),
-      "Media hidden. Show media is in the message menu."
+      "Media hidden. Show Media is in the message menu."
    );
 });
 
@@ -614,7 +614,7 @@ scenario!(
          .unwrap();
       app.receive(Event::MessageUpdate, &with_forward()).unwrap();
 
-      app.action_labeled("Show media").press(
+      app.action_labeled("Show Media").press(
          &Message::new(900)
             .in_channel(500)
             .forwarding(Message::new(800)),
@@ -637,7 +637,7 @@ scenario!(refetch_restores_only_missing_media, |app| {
    let current = Message::new(900)
       .in_channel(500)
       .video("https://example.org", "current");
-   app.action_labeled("Show media").press(&current);
+   app.action_labeled("Show Media").press(&current);
 
    let shown = app.edited().expect("the file comes back");
    assert_eq!(shown.files(), ["photo.png"]);
@@ -652,10 +652,10 @@ scenario!(ignores_a_refetch_for_another_channel, |app| {
       post().in_channel(501)
    ]);
    let hidden = Message::new(900).in_channel(500);
-   app.action_labeled("Show media").press(&hidden);
+   app.action_labeled("Show Media").press(&hidden);
 
    assert!(app.edited().is_none());
-   assert!(app.action_labeled("Show media").shown_on(&hidden));
+   assert!(app.action_labeled("Show Media").shown_on(&hidden));
 });
 
 scenario!(discards_a_refetch_across_a_text_only_edit, |app| {
@@ -666,11 +666,11 @@ scenario!(discards_a_refetch_across_a_text_only_edit, |app| {
    app.cache_message(&hidden);
    app.reply_with(Api::Messages { channel: 500 }, 200, &[post()]);
    app.edit_before_reply(r#"{"id":"900","channel_id":"500","content":"after"}"#);
-   app.action_labeled("Show media").press(&hidden);
+   app.action_labeled("Show Media").press(&hidden);
    assert!(app.edited().is_none());
-   assert!(app.action_labeled("Show media").shown_on(&hidden));
+   assert!(app.action_labeled("Show Media").shown_on(&hidden));
    let edited = hidden.saying("after");
-   app.action_labeled("Show media").press(&edited);
+   app.action_labeled("Show Media").press(&edited);
    let shown = app.edited().unwrap();
    assert_eq!(shown.content(), "after");
    assert_eq!(shown.files(), ["photo.png"]);
@@ -687,7 +687,7 @@ scenario!(
    )),
    |app| {
       let file = |id| Message::new(id).in_channel(500).file("photo.png");
-      let hide = app.action_labeled("Hide media");
+      let hide = app.action_labeled("Hide Media");
       hide.press(&file(9999));
       hide.press(&file(9999));
       let history: Vec<Received> =
@@ -711,14 +711,14 @@ scenario!(links_pass_through_when_click_to_show_is_off, |app| {
       .saying("https://example.org");
    assert!(!app.click(&link, HeldKeys::default()));
    assert!(app.edited().is_none());
-   assert!(app.action_labeled("Show media").shown_on(&link));
+   assert!(app.action_labeled("Show Media").shown_on(&link));
 });
 
 scenario!(duplicate_hides_queue_one_update, |app| {
    app.setting("hideAutomatically").switch(false);
    let kept = app.receive(Event::MessageCreate, &post()).unwrap();
    assert_eq!(kept.files(), ["photo.png"]);
-   let hide = app.action_labeled("Hide media");
+   let hide = app.action_labeled("Hide Media");
    hide.press(&post());
    hide.press(&post());
    assert!(app.decorations(Decoration::MessageContent, 900).is_empty());
@@ -732,13 +732,13 @@ scenario!(
    |app| {
       app.setting("hideAutomatically").switch(false);
       app.receive(Event::MessageCreate, &post()).unwrap();
-      app.action_labeled("Hide media").press(&post());
+      app.action_labeled("Hide Media").press(&post());
       app.other_account_typing();
       assert!(app.decorations(Decoration::MessageContent, 900).is_empty());
       assert!(app.edited().unwrap().files().is_empty());
 
       let hidden = Message::new(900).in_channel(500).saying("look");
-      let show = app.action_labeled("Show media");
+      let show = app.action_labeled("Show Media");
       assert!(show.shown_on(&hidden));
       show.press(&hidden);
       assert_eq!(app.edited().unwrap().files(), ["photo.png"]);
@@ -747,7 +747,7 @@ scenario!(
 
 scenario!(turning_off_cancels_a_hide_before_delivery, |app| {
    app.setting("hideAutomatically").switch(false);
-   let hide = app.action_labeled("Hide media");
+   let hide = app.action_labeled("Hide Media");
    hide.press(&post());
    app.other_account_typing();
    hide.press(&Message::new(901).in_channel(500).file("next.png"));
@@ -756,10 +756,10 @@ scenario!(turning_off_cancels_a_hide_before_delivery, |app| {
    assert!(app.edited().is_none());
    assert!(app.decorations(Decoration::MessageContent, 900).is_empty());
    app.turn(true);
-   assert!(app.action_labeled("Hide media").shown_on(&post()));
+   assert!(app.action_labeled("Hide Media").shown_on(&post()));
    assert!(
       !app
-         .action_labeled("Show media")
+         .action_labeled("Show Media")
          .shown_on(&Message::new(900))
    );
 });
@@ -771,7 +771,7 @@ scenario!(hides_history_without_fetching_it_again, |app| {
    assert_eq!(history[0].stickers(), 0);
    assert!(app.requests().is_empty());
    assert!(
-      app.action_labeled("Show media")
+      app.action_labeled("Show Media")
          .shown_on(&Message::new(900))
    );
 });
@@ -783,7 +783,7 @@ scenario!(
       let original = Message::new(800).saying("before").file("photo.png");
       app.receive(Event::MessageCreate, &forward(original))
          .unwrap();
-      app.action_labeled("Show media")
+      app.action_labeled("Show Media")
          .press(&forward(Message::new(800).saying("after")));
 
       let shown = app.edited().unwrap();
@@ -794,12 +794,12 @@ scenario!(
 
 scenario!(a_pending_hide_does_not_replace_newer_history, |app| {
    app.setting("hideAutomatically").switch(false);
-   app.action_labeled("Hide media").press(&post());
+   app.action_labeled("Hide Media").press(&post());
    let newer = Message::new(900).in_channel(500).file("new.png");
    let history: Vec<Received> = app.reads(Read::Messages { channel: 500 }, &[newer]);
    assert!(history[0].files().is_empty());
    app.edited().expect("the queued hide ran");
-   app.action_labeled("Show media")
+   app.action_labeled("Show Media")
       .press(&Message::new(900).in_channel(500));
 
    let shown = app.edited().unwrap();
@@ -808,14 +808,14 @@ scenario!(a_pending_hide_does_not_replace_newer_history, |app| {
 });
 
 scenario!(the_button_on_the_media_hides_it, |app| {
-   let button = app.media_button("Hide media");
+   let button = app.media_button("Hide Media");
    if matches!(app.host(), Host::Android | Host::Ios) {
       assert!(button.is_none(), "phones draw no media buttons");
       return;
    }
    app.receive(Event::MessageCreate, &post())
       .expect("Discord takes the message");
-   app.action_labeled("Show media")
+   app.action_labeled("Show Media")
       .press(&Message::new(900).in_channel(500).saying("look"));
    assert_eq!(app.edited().expect("the media comes back").files(), [
       "photo.png"

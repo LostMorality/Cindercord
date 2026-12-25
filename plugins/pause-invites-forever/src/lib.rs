@@ -22,29 +22,43 @@ use sunbird::plugin::{
       defer,
       now,
    },
+   json::Value,
    log::{
       Level,
       write,
+   },
+   surfaces::{
+      Listener,
+      listen,
    },
    ui::{
       Action,
       Choice,
       MenuAction,
       MenuTarget,
+      UiError,
       add_menu_action,
    },
 };
-use sunbird_sdk::Event;
+use sunbird_sdk::{
+   Event,
+   MenusKind,
+   Surface,
+};
 
 /// Discord's name for the switch the original adds its link under.
 const PAUSE: &str = "Pause Invites";
 const INDEFINITELY: &str = "Pause Indefinitely.";
+/// The row's id on the `menus` surface.
+const ROW: &str = "pause-invites";
 /// How long a server just read from the cache is left alone.
 const RETRY_MS: u64 = 5_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
    Menu,
+   Rows,
+   Pressed,
    Gateway,
    /// Reads one server from the cache.
    Load,
@@ -54,14 +68,15 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
-   servers:  servers::Servers,
+   servers:    servers::Servers,
    /// The servers being read, and whether events changed them meanwhile.
-   loading:  HashMap<u64, bool>,
-   tried:    HashMap<u64, u64>,
+   loading:    HashMap<u64, bool>,
+   tried:      HashMap<u64, u64>,
    /// Goes up with every account switch, so reads for the last one are dropped.
-   account:  u64,
-   _action:  Option<Action>,
-   _gateway: Vec<Subscription>,
+   account:    u64,
+   _action:    Option<Action>,
+   _listeners: Vec<Listener>,
+   _gateway:   Vec<Subscription>,
 }
 
 impl State {
@@ -134,14 +149,78 @@ fn choice(label: &str) -> Choice {
    }
 }
 
+/// Has the `menus` surface ask for rows on `target`, and tell of presses on
+/// them.
+fn listen_rows(target: &str) -> Result<[Listener; 2], UiError> {
+   let menus = Surface::Menus.name();
+   let options = format!(r#"{{"target":"{target}"}}"#);
+   Ok([
+      listen(Hook::Rows.into(), menus, MenusKind::Rows.name(), &options)?,
+      listen(
+         Hook::Pressed.into(),
+         menus,
+         MenusKind::Pressed.name(),
+         &options,
+      )?,
+   ])
+}
+
+/// Whether `server`'s invites can be paused, reading it first when it isn't
+/// known.
+fn pausable(server: u64) -> bool {
+   let Some(user) = current_user() else {
+      return false;
+   };
+   STATE.with_borrow_mut(|state| {
+      let tried = state.tried.get(&server).copied().unwrap_or(0);
+      if now().saturating_sub(tried) >= RETRY_MS && state.start_loading(server) {
+         defer(Hook::Load.into(), server);
+      }
+      state.servers.can_pause(server, user, now())
+   })
+}
+
+/// The server a `menus` surface payload is about.
+fn server_of(payload: &Value) -> Option<u64> {
+   payload.get("context")?.get("guild_id")?.unsigned()
+}
+
+async fn pause(id: u64) {
+   let Some(features) = STATE.with_borrow(|state| state.servers.paused(id)) else {
+      return;
+   };
+   let features: Vec<String> = features.iter().map(|feature| quote(feature)).collect();
+   let sent = send(Write {
+      method: WriteMethod::Patch,
+      path:   format!("/guilds/{id}"),
+      body:   Some(format!(r#"{{"features":[{}]}}"#, features.join(","))),
+   })
+   .await;
+   match sent {
+      Ok(response) if (200..300).contains(&response.status) => {},
+      Ok(response) => {
+         write(
+            Level::Warn,
+            &format!("pausing the invites of {id}: HTTP {}", response.status),
+         );
+      },
+      Err(err) => {
+         write(
+            Level::Warn,
+            &format!("pausing the invites of {id}: {}", err.name()),
+         );
+      },
+   }
+}
+
 struct PauseInvitesForever;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [gateway, discord_write],
+   grants: [gateway, discord_write, surfaces],
    tags: Hook,
    description: "Brings back the option to pause invites indefinitely that stupit Discord removed.",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Dolfies, amia",
 )]
 impl Plugin for PauseInvitesForever {
@@ -168,16 +247,28 @@ impl Plugin for PauseInvitesForever {
             .ok()
       })
       .collect();
-      let action = add_menu_action(Hook::Menu.into(), MenuTarget::Guild, &MenuAction {
-         row:         choice(PAUSE),
-         priority:    0,
-         conditional: true,
-         children:    vec![choice(INDEFINITELY)],
-      })
-      .map_err(|err| format!("no server menu row: {}", err.name()))?;
+      // A plain row would also show in the menu under the server's name.
+      let (listeners, action) = match listen_rows("guild") {
+         Ok(listeners) => (listeners.into(), None),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("server menu surface: {}; using a plain row", err.name()),
+            );
+            let action = add_menu_action(Hook::Menu.into(), MenuTarget::Guild, &MenuAction {
+               row:         choice(PAUSE),
+               priority:    0,
+               conditional: true,
+               children:    vec![choice(INDEFINITELY)],
+            })
+            .map_err(|err| format!("no server menu row: {}", err.name()))?;
+            (Vec::new(), Some(action))
+         },
+      };
       STATE.with_borrow_mut(|state| {
          state._gateway = gateway;
-         state._action = Some(action);
+         state._action = action;
+         state._listeners = listeners;
       });
       defer(Hook::LoadAll.into(), 0);
       Ok(())
@@ -231,43 +322,37 @@ impl Plugin for PauseInvitesForever {
    }
 
    fn menu_action_visible(_tag: Hook, target: MenuTarget, id: u64) -> bool {
-      let Some(user) = current_user().filter(|_| target == MenuTarget::Guild) else {
-         return false;
-      };
-      STATE.with_borrow_mut(|state| {
-         let tried = state.tried.get(&id).copied().unwrap_or(0);
-         if now().saturating_sub(tried) >= RETRY_MS && state.start_loading(id) {
-            defer(Hook::Load.into(), id);
-         }
-         state.servers.can_pause(id, user, now())
-      })
+      target == MenuTarget::Guild && pausable(id)
    }
 
    async fn menu_action(_tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
-      let Some(features) = STATE.with_borrow(|state| state.servers.paused(id)) else {
+      pause(id).await;
+   }
+
+   fn surface_filter(tag: Hook, _area: String, _kind: String, payload: String) -> Option<String> {
+      if tag != Hook::Rows {
+         return None;
+      }
+      let server = server_of(&Value::parse(&payload)?)?;
+      pausable(server).then(|| {
+         format!(
+            r#"[{{"id":"{ROW}","label":"{PAUSE}","children":[{{"id":"indefinitely","label":"{INDEFINITELY}"}}]}}]"#
+         )
+      })
+   }
+
+   async fn surface_event(tag: Hook, _area: String, _kind: String, payload: String) {
+      if tag != Hook::Pressed {
+         return;
+      }
+      let Some(pressed) = Value::parse(&payload) else {
          return;
       };
-      let features: Vec<String> = features.iter().map(|feature| quote(feature)).collect();
-      let sent = send(Write {
-         method: WriteMethod::Patch,
-         path:   format!("/guilds/{id}"),
-         body:   Some(format!(r#"{{"features":[{}]}}"#, features.join(","))),
-      })
-      .await;
-      match sent {
-         Ok(response) if (200..300).contains(&response.status) => {},
-         Ok(response) => {
-            write(
-               Level::Warn,
-               &format!("pausing the invites of {id}: HTTP {}", response.status),
-            );
-         },
-         Err(err) => {
-            write(
-               Level::Warn,
-               &format!("pausing the invites of {id}: {}", err.name()),
-            );
-         },
+      if pressed.get("id").and_then(|id| id.text()).as_deref() != Some(ROW) {
+         return;
+      }
+      if let Some(server) = server_of(&pressed) {
+         pause(server).await;
       }
    }
 }

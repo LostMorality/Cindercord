@@ -4,6 +4,9 @@ use plugin_harness::{
    scenario,
 };
 
+const SUPPRESS: &str = "Suppress Embeds";
+const UNSUPPRESS: &str = "Unsuppress Embeds";
+
 const fn edit(suppressed: bool) -> Api {
    Api::SuppressEmbeds {
       channel: 500,
@@ -13,15 +16,23 @@ const fn edit(suppressed: bool) -> Api {
 }
 
 scenario!(shows_only_where_embeds_can_change, |app| {
-   let row = app.action();
-   assert!(row.shown_on(&Message::new(900).embed()));
-   assert!(row.shown_on(&Message::new(901).suppressed()));
-   assert!(!row.shown_on(&Message::new(902)));
+   let (hide, show) = (app.action_labeled(SUPPRESS), app.action_labeled(UNSUPPRESS));
+   let (with, hidden, plain) = (
+      Message::new(900).embed(),
+      Message::new(901).suppressed(),
+      Message::new(902),
+   );
+   assert!(hide.shown_on(&with));
+   assert!(!show.shown_on(&with));
+   assert!(show.shown_on(&hidden));
+   assert!(!hide.shown_on(&hidden));
+   assert!(!hide.shown_on(&plain));
+   assert!(!show.shown_on(&plain));
 });
 
 scenario!(suppresses_embeds, |app| {
    app.reply(edit(true), 200);
-   app.action()
+   app.action_labeled(SUPPRESS)
       .press(&Message::new(900).in_channel(500).embed());
    assert_eq!(app.requests(), [edit(true)]);
    assert_eq!(app.toasts(), ["Embeds suppressed"]);
@@ -29,7 +40,7 @@ scenario!(suppresses_embeds, |app| {
 
 scenario!(shows_suppressed_embeds_again, |app| {
    app.reply(edit(false), 200);
-   app.action()
+   app.action_labeled(UNSUPPRESS)
       .press(&Message::new(900).in_channel(500).suppressed());
    assert_eq!(app.requests(), [edit(false)]);
    assert_eq!(app.toasts(), ["Embeds unsuppressed"]);
@@ -37,7 +48,7 @@ scenario!(shows_suppressed_embeds_again, |app| {
 
 scenario!(says_when_permission_is_missing, |app| {
    app.reply(edit(true), 403);
-   app.action()
+   app.action_labeled(SUPPRESS)
       .press(&Message::new(900).in_channel(500).embed());
    assert_eq!(app.toasts(), [
       "Could not update embeds (missing permission)"

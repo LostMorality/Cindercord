@@ -195,8 +195,8 @@ struct Options {
    #[setting(
       key = "guildHeader",
       title = "Guild Header",
-      description = "Server menu: rows for the server's icon and banner",
-      default = true
+      description = "Server menu: a row for the server's icon and banner, which ViewIcons has too",
+      default = false
    )]
    guild:           bool,
    #[setting(
@@ -809,7 +809,7 @@ struct ProfileImages;
    grants: [discord_read, surfaces],
    platform: "desktop",
    description: "View someone's avatar, banner and decoration, or a server's icon and banner, full size from the menu on them",
-   version: "1.4.2",
+   version: "1.4.3",
    author: "Cindercord",
 )]
 impl Plugin for ProfileImages {

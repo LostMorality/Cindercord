@@ -1079,6 +1079,8 @@ pub struct ItemStyle {
    /// The color byte, [`ITEM_DANGER`] for red.
    pub color:     Option<usize>,
    pub submenu:   Option<ItemSubmenu>,
+   /// The bool that draws a checkbox, right before the one that ticks it.
+   pub check:     Option<usize>,
 }
 
 /// How an [`ItemMenu`] row opens a submenu.
@@ -1131,10 +1133,14 @@ pub struct TargetMenus {
 pub struct ServerDropdown {
    /// `fn(out: &mut Vec<Item>, cx, guild: u64, kinds: *const Kind, len) ->
    /// out`.
-   pub items: usize,
+   pub items:   usize,
    /// `fn(&self, id: &Text, cx)`, the `call` of the `Rc<dyn Fn>` every
    /// click goes to.
-   pub click: usize,
+   pub click:   usize,
+   /// `fn(out: &mut Vec<Item>, &self, id: &Text) -> out`, the `call` of the
+   /// `Rc<dyn Fn>` an open submenu asks for its rows, `None` on a build where
+   /// it does not decode.
+   pub submenu: Option<usize>,
 }
 
 /// Finds [`ServerDropdown`], whose items `new` makes, as [`ItemMenu::new`]
@@ -1192,7 +1198,45 @@ pub fn server_dropdown(ix: &Index<'_>, new: usize) -> Found<ServerDropdown> {
       .start;
    crate::locate::hookable(ix, click)?;
    Abi::plain(&[Ptr, Ptr, Ptr]).check(ix, "server dropdown click", click)?;
-   Ok(ServerDropdown { items, click })
+   Ok(ServerDropdown {
+      items,
+      click,
+      submenu: dropdown_submenu(ix, items).ok(),
+   })
+}
+
+/// The builder of an open submenu's rows under a server's name, whose vtable is
+/// loaded where the one of the menu's own rows is: of the handlers there, the
+/// one that reads a row id.
+#[cfg(x86_desktop)]
+fn dropdown_submenu(ix: &Index<'_>, items: usize) -> Found<usize> {
+   let makes_rows = ix
+      .source("channel-list-view/src/server_menu.rs")
+      .filter(|func| func.calls().contains(&items));
+   let builders = makes_rows.iter().map(|func| func.start).collect::<Vec<_>>();
+   let sites = ix
+      .all_loads()
+      .filter(|&(_, table)| {
+         ix.image
+            .read_usize(table + 5 * 8)
+            .is_some_and(|call| builders.contains(&call))
+      })
+      .map(|(site, _)| site)
+      .collect::<Vec<_>>();
+   let mut found = ix
+      .funcs(sites)
+      .iter()
+      .flat_map(|func| fn_vtable_calls(ix, func))
+      .filter(|handler| {
+         reads_row_id(ix, handler, "server dropdown submenu") && !handler.calls().contains(&items)
+      })
+      .map(|handler| handler.start)
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   let submenu = only(found, "the server dropdown's submenu builder")?;
+   crate::locate::hookable(ix, submenu)?;
+   Ok(submenu)
 }
 
 /// The one builder that loads every one of `ids`, the ids Discord gives its
@@ -1707,6 +1751,17 @@ fn item_style(
       })
       .ok();
 
+   let check = item_new(ix, steps, b"hide-muted-channels")
+      .and_then(|checked| {
+         let flags = stored_constants(ix, &ix.func(checked)?, checked, 1, size)
+            .into_iter()
+            .filter(|&(_, value)| value == 1)
+            .map(|(at, _)| at)
+            .collect();
+         only(flags, "the server menu item checkbox")
+      })
+      .ok();
+
    let color = stored_constants(ix, build, new, 1, size)
       .into_iter()
       .filter(|&(_, value)| value == u64::from(ITEM_DANGER))
@@ -1738,6 +1793,11 @@ fn item_style(
          .filter(|_| !color.is_some_and(overlaps) && !submenu.is_some_and(|s| overlaps(s.flag))),
       color: color.filter(|&at| !overlaps(at) && submenu.is_none_or(|s| s.flag != at)),
       submenu: submenu.filter(|s| !overlaps(s.flag) && color != Some(s.flag)),
+      check: check.filter(|&at| at + 1 < size).filter(|&at| {
+         [at, at + 1]
+            .iter()
+            .all(|&at| !overlaps(at) && color != Some(at) && submenu.is_none_or(|s| s.flag != at))
+      }),
    })
 }
 
@@ -1993,21 +2053,7 @@ fn item_submenu(ix: &Index<'_>, build: &Func<'_>, rows: usize) -> Found<usize> {
    let found = item_handlers(ix, build)
       .into_iter()
       .filter(|handler| {
-         if Abi::sret(&[Ptr, Ptr])
-            .check(ix, "server submenu", handler.start)
-            .is_err()
-         {
-            return false;
-         }
-         let Some(id) = ix.isa.slot_arg(1) else {
-            return false;
-         };
-         let mut passed = false;
-         flow::follow(ix.isa, &handler.steps(), id, |step, holds| {
-            passed |=
-               matches!(step.op, Op::Call(_) | Op::Jump(_)) && ix.isa.arg(0).is_some_and(holds);
-         });
-         if !passed {
+         if !reads_row_id(ix, handler, "server submenu") {
             return false;
          }
          let calls = handler.calls();
@@ -2025,13 +2071,42 @@ fn item_submenu(ix: &Index<'_>, build: &Func<'_>, rows: usize) -> Found<usize> {
    only(found, "the server menu's submenu builder")
 }
 
+/// Whether `handler` has the shape of a submenu's builder, `fn(out, &self, id:
+/// &Text) -> out`, and hands the id on.
+#[cfg(desktop_locators)]
+fn reads_row_id(ix: &Index<'_>, handler: &Func<'_>, what: &str) -> bool {
+   let Some(id) = ix.isa.slot_arg(1) else {
+      return false;
+   };
+   if Abi::sret(&[Ptr, Ptr])
+      .check(ix, what, handler.start)
+      .is_err()
+   {
+      return false;
+   }
+   let mut passed = false;
+   flow::follow(ix.isa, &handler.steps(), id, |step, holds| {
+      passed |= matches!(step.op, Op::Call(_) | Op::Jump(_)) && ix.isa.arg(0).is_some_and(holds);
+   });
+   passed
+}
+
 /// The `call` of every `Fn` vtable the callers of `build` load.
 #[cfg(desktop_locators)]
 fn item_handlers<'ix>(ix: &'ix Index<'_>, build: &Func<'ix>) -> Vec<Func<'ix>> {
    build
       .callers()
       .iter()
-      .flat_map(Func::flat_steps)
+      .flat_map(|caller| fn_vtable_calls(ix, caller))
+      .collect()
+}
+
+/// The `call` of every `Fn` vtable `func` loads.
+#[cfg(desktop_locators)]
+fn fn_vtable_calls<'ix>(ix: &'ix Index<'_>, func: &Func<'ix>) -> Vec<Func<'ix>> {
+   func
+      .flat_steps()
+      .into_iter()
       .filter_map(|step| {
          let Op::Addr { target, .. } = step.op else {
             return None;

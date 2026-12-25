@@ -29,30 +29,48 @@ use sunbird::plugin::{
       Rows,
       sql,
    },
-   types::Place,
+   surfaces::{
+      Listener,
+      listen,
+   },
+   types::{
+      Icon,
+      Place,
+   },
    ui::{
       Action,
       Align,
+      BoxHover,
+      BoxStyle,
       Button,
       ButtonStyle,
       Choice,
       Component,
+      Dialog,
+      DialogSize,
       Image,
+      Justify,
+      Label,
       MenuAction,
+      MenuSide,
       MenuTarget,
       Mounted,
       Node,
       Scroll,
-      Select,
-      SelectEntry,
       Space,
       Stack,
-      Text,
-      TextStyle,
+      UiError,
       add_menu_action,
-      open_page,
+      open_dialog,
+      open_image,
+      open_url,
       toast,
    },
+};
+use sunbird_sdk::{
+   MenuRow,
+   MenusKind,
+   Surface,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
@@ -76,27 +94,51 @@ struct Options {
    sorting: Sorting,
 }
 
+const TAG_STATIC: u32 = 0;
 const TAG_MENU: u32 = 1;
 const TAG_ROOT: u32 = 2;
-const TAG_TABS: u32 = 3;
-const TAG_TAB_BUTTON: u32 = 10;
-const TAG_STATIC: u32 = 0;
+const TAG_ICON: u32 = 3;
+const TAG_BANNER: u32 = 4;
+const TAG_OWNER: u32 = 5;
+const TAG_MORE: u32 = 6;
+const TAG_SURFACE_ROWS: u32 = 7;
+const TAG_SURFACE_PRESSED: u32 = 8;
+const TAG_TAB: u32 = 10;
+/// Plus the person's place in the open tab's list.
+const TAG_PERSON: u32 = 1000;
+
+const ROW: &str = "server-info";
+const LABEL: &str = "Server Info";
+const ROW_ICON: &str = "CircleInformation";
 
 const TAB_NAMES: [&str; 5] = [
    "Server Info",
    "Friends",
-   "Mutual Members",
+   "Mutual Users",
    "Blocked Users",
    "Ignored Users",
 ];
+const INFO: usize = 0;
 /// Discord's relationship types for a friend and a blocked user.
 const FRIEND: u64 = 1;
 const BLOCKED: u64 = 2;
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 const USER_CHUNK: usize = 400;
-/// The original's `.vc-gp-scroller` height.
-const BODY_HEIGHT: u32 = 334;
-const AVATAR_SIZE: u32 = 24;
+
+/// The space at the sides of a dialog, which its title's row covers too.
+const DIALOG_SIDE: u32 = 24;
+const ICON_SIZE: u32 = 48;
+/// How far below the title's place the tabs start.
+const TABS_ABOVE: u32 = 41;
+/// About how many letters of a description fit on a line.
+const DESCRIPTION_LINE: usize = 75;
+const COLUMNS: usize = 3;
+const COLUMN_WIDTH: u32 = 184;
+const BANNER_SIZE: (u32, u32) = (612, 334);
+const LIST_HEIGHT: u32 = 480;
+const MUTUAL_ICONS: usize = 3;
+/// How many more people a list draws at a time.
+const LIST_STEP: usize = 200;
 
 #[derive(Clone)]
 struct Person {
@@ -112,13 +154,68 @@ impl Person {
    }
 }
 
-struct Data {
-   info:    Vec<(&'static str, String)>,
+struct Server {
+   name:        String,
+   description: Option<String>,
+   icon:        Option<String>,
+   banner:      Option<String>,
+}
+
+/// What the Server Info tab shows besides the owner. `None` where it is
+/// unknown.
+#[derive(Clone, Default)]
+struct Details {
+   owner:        Option<u64>,
+   joined:       Option<u64>,
+   vanity:       Option<String>,
+   locale:       Option<String>,
+   verification: Option<u64>,
+   boosts:       u64,
+   tier:         u64,
+   channels:     Option<u64>,
+   roles:        Option<u64>,
+}
+
+struct Owner {
+   id:     u64,
+   avatar: String,
+}
+
+struct Mutual {
+   person:  Person,
+   servers: Vec<u64>,
+}
+
+#[derive(Default)]
+struct Lists {
    friends: Vec<Person>,
-   mutual:  Vec<(Person, u64)>,
+   mutual:  Vec<Mutual>,
    blocked: Vec<Person>,
    ignored: Vec<Person>,
-   notes:   Vec<String>,
+   /// Name and icon of each server in `mutual`.
+   servers: HashMap<u64, (String, Option<String>)>,
+}
+
+impl Lists {
+   fn len(&self, tab: usize) -> usize {
+      match tab {
+         1 => self.friends.len(),
+         2 => self.mutual.len(),
+         3 => self.blocked.len(),
+         4 => self.ignored.len(),
+         _ => 0,
+      }
+   }
+
+   fn person(&self, tab: usize, index: usize) -> Option<&Person> {
+      match tab {
+         1 => self.friends.get(index),
+         2 => self.mutual.get(index).map(|mutual| &mutual.person),
+         3 => self.blocked.get(index),
+         4 => self.ignored.get(index),
+         _ => None,
+      }
+   }
 }
 
 /// One of the account's relationships.
@@ -129,25 +226,27 @@ struct Relationship {
    ignored: Option<bool>,
 }
 
-enum Tabs {
-   Segmented(Node),
-   Buttons(Vec<Node>),
-}
-
 struct Page {
    _mounted:   Mounted,
-   guild:      u64,
+   _footer:    Node,
    generation: u64,
-   _root:      Node,
-   frame:      Node,
-   tabs:       Tabs,
+   guild:      u64,
+   root:       Node,
+   header:     Node,
    body:       Option<Node>,
    tab:        usize,
-   data:       Option<Data>,
+   /// A tab shows its count once it has been open.
+   visited:    [bool; TAB_NAMES.len()],
+   shown:      usize,
+   server:     Server,
+   details:    Details,
+   owner:      Option<Owner>,
+   lists:      Option<Lists>,
 }
 
 thread_local! {
    static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
    static GENERATION: StdCell<u64> = const { StdCell::new(0) };
 }
@@ -225,14 +324,48 @@ fn format_time(ms: u64) -> String {
    let seconds = i64::try_from(ms / 1000).unwrap_or(0) + offset;
    let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
    let rest = seconds.rem_euclid(86_400);
-   format!("{year:04}-{month:02}-{day:02} {:02}:{:02}", rest / 3600, rest % 3600 / 60)
+   let hour = rest / 3600;
+   let half = if hour < 12 { "AM" } else { "PM" };
+   let hour = match hour % 12 {
+      0 => 12,
+      hour => hour,
+   };
+   format!("{month}/{day}/{year} {hour}:{:02} {half}", rest % 3600 / 60)
 }
 
-fn avatar_url(person: &Person) -> String {
-   match person.avatar.as_deref().filter(|hash| hash.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
-      Some(hash) => format!("https://cdn.discordapp.com/avatars/{}/{hash}.png?size=64", person.id),
-      None => format!("https://cdn.discordapp.com/embed/avatars/{}.png", (person.id >> 22) % 6),
+/// The picture `hash` at `path` of Discord's CDN, moving where it can.
+fn picture_url(path: &str, hash: &str, size: u32) -> Option<String> {
+   let valid = !hash.is_empty() && hash.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+   let kind = if hash.starts_with("a_") { "gif" } else { "png" };
+   valid.then(|| format!("https://cdn.discordapp.com/{path}/{hash}.{kind}?size={size}"))
+}
+
+fn avatar_url(person: &Person, size: u32) -> String {
+   person
+      .avatar
+      .as_deref()
+      .and_then(|hash| picture_url(&format!("avatars/{}", person.id), hash, size))
+      .unwrap_or_else(|| {
+         format!(
+            "https://cdn.discordapp.com/embed/avatars/{}.png",
+            (person.id >> 22) % 6
+         )
+      })
+}
+
+/// Equicord's acronym of a server without an icon: the first letter of each
+/// word.
+fn acronym(name: &str) -> String {
+   let mut letters = String::new();
+   let mut inside = false;
+   for c in name.replace("'s ", " ").chars() {
+      let word = c.is_ascii_alphanumeric() || c == '_';
+      if !(c.is_whitespace() || word && inside) {
+         letters.push(c);
+      }
+      inside = word;
    }
+   letters
 }
 
 fn sort_people<T>(list: &mut [T], person: impl Fn(&T) -> &Person) {
@@ -307,11 +440,13 @@ async fn cached_members(guild: u64) -> Result<HashSet<u64>, String> {
    Ok(rows.rows.iter().filter_map(|row| cell_u64(row.first())).collect())
 }
 
-/// Cached members of the guild who share at least one other cached server, with their count.
-async fn mutual_counts(guild: u64) -> Result<Vec<(u64, u64)>, String> {
+/// Cached members of the guild who share at least one other cached server, with
+/// all their servers, the ones with the most first.
+async fn mutual_servers(guild: u64) -> Result<Vec<(u64, Vec<u64>)>, String> {
    let rows: Rows = sql(
-      "SELECT substr(k, 22) AS u, COUNT(*) AS c FROM members WHERE substr(k, 22) IN \
-       (SELECT substr(k, 22) FROM members WHERE k LIKE ?) GROUP BY u HAVING c > 1"
+      "SELECT substr(k, 22) AS u, group_concat(substr(k, 1, 20)) FROM members WHERE substr(k, 22) IN \
+       (SELECT substr(k, 22) FROM members WHERE k LIKE ?) GROUP BY u HAVING COUNT(*) > 1 \
+       ORDER BY COUNT(*) DESC"
          .to_owned(),
       vec![format!("{guild:020}:%")],
    )
@@ -319,7 +454,38 @@ async fn mutual_counts(guild: u64) -> Result<Vec<(u64, u64)>, String> {
    Ok(rows
       .rows
       .iter()
-      .filter_map(|row| Some((cell_u64(row.first())?, cell_u64(row.get(1))?)))
+      .filter_map(|row| {
+         let servers = cell_text(row.get(1))?;
+         Some((
+            cell_u64(row.first())?,
+            servers.split(',').filter_map(|server| server.parse().ok()).collect(),
+         ))
+      })
+      .collect())
+}
+
+/// Name and icon of every cached server.
+async fn cached_servers() -> Result<HashMap<u64, (String, Option<String>)>, String> {
+   let rows = sql(
+      "SELECT k, COALESCE(json_extract(CAST(v AS TEXT), '$.properties.name'), json_extract(CAST(v \
+       AS TEXT), '$.name')), COALESCE(json_extract(CAST(v AS TEXT), '$.properties.icon'), \
+       json_extract(CAST(v AS TEXT), '$.icon')) FROM guilds"
+         .to_owned(),
+      Vec::new(),
+   )
+   .await?;
+   Ok(rows
+      .rows
+      .iter()
+      .filter_map(|row| {
+         Some((
+            cell_u64(row.first())?,
+            (
+               cell_text(row.get(1)).unwrap_or_default(),
+               non_empty(cell_text(row.get(2))),
+            ),
+         ))
+      })
       .collect())
 }
 
@@ -380,125 +546,170 @@ async fn joined_at(guild: u64) -> Option<u64> {
    parse_iso(&cell_text(rows.rows.first()?.first())?)
 }
 
-async fn owner_name(owner: u64) -> String {
-   let cached = cached_users(&[owner]).await.ok().and_then(|mut people| people.remove(&owner));
-   let person = match cached {
-      Some(person) => Some(person),
-      // Discord refuses `/users/{id}`.
-      None => fetch_json(&format!("/users/{owner}/profile?with_mutual_guilds=false"))
-         .await
-         .ok()
-         .and_then(|profile| profile.get("user"))
-         .as_ref()
-         .and_then(person_from_json),
-   };
-   match person {
-      Some(person) if person.global.is_some() => format!("{} (@{})", person.display(), person.username),
-      Some(person) => format!("@{}", person.username),
-      None => owner.to_string(),
+/// `key` of a server, which the client's cache keeps under `properties`.
+fn property(server: &Value, key: &str) -> Option<Value> {
+   server
+      .get("properties")
+      .and_then(|properties| properties.get(key))
+      .or_else(|| server.get(key))
+}
+
+fn property_text(server: &Value, key: &str) -> Option<String> {
+   non_empty(property(server, key)?.text())
+}
+
+fn property_number(server: &Value, key: &str) -> Option<u64> {
+   property(server, key)?.unsigned()
+}
+
+fn server_from_json(json: &Value) -> Option<Server> {
+   Some(Server {
+      name:        property_text(json, "name")?,
+      description: property_text(json, "description"),
+      icon:        property_text(json, "icon"),
+      banner:      property_text(json, "banner"),
+   })
+}
+
+fn details_from_json(json: &Value) -> Details {
+   Details {
+      owner: property_number(json, "owner_id"),
+      vanity: property_text(json, "vanity_url_code"),
+      locale: property_text(json, "preferred_locale"),
+      verification: property_number(json, "verification_level"),
+      boosts: property_number(json, "premium_subscription_count").unwrap_or(0),
+      tier: property_number(json, "premium_tier").unwrap_or(0),
+      ..Details::default()
    }
 }
 
-async fn server_fields(guild: u64, notes: &mut Vec<String>) -> Vec<(&'static str, String)> {
-   let mut info = Vec::new();
-   let json = match fetch_json(&format!("/guilds/{guild}?with_counts=true")).await {
-      Ok(json) => Some(json),
+/// The server's row in the client's cache.
+async fn cached_server(guild: u64) -> Option<Value> {
+   let rows = sql(
+      "SELECT CAST(v AS TEXT) FROM guilds WHERE k = ? OR k = ? LIMIT 1".to_owned(),
+      vec![format!("{guild:020}"), guild.to_string()],
+   )
+   .await
+   .map_err(|err| write(Level::Warn, &format!("server cache unreadable: {err}")))
+   .ok()?;
+   Value::parse(&cell_text(rows.rows.first()?.first())?)
+}
+
+/// How many of the server's channels and roles the client has cached.
+async fn cached_counts(guild: u64) -> (Option<u64>, Option<u64>) {
+   let range = [format!("{guild:020}:"), format!("{guild:020};")];
+   let rows = sql(
+      "SELECT (SELECT COUNT(*) FROM channels WHERE k > ? AND k < ?), (SELECT COUNT(*) FROM roles \
+       WHERE k > ? AND k < ?)"
+         .to_owned(),
+      range.iter().chain(&range).cloned().collect(),
+   )
+   .await;
+   match rows {
+      Ok(rows) => {
+         let row = rows.rows.first();
+         let count =
+            |at: usize| cell_u64(row.and_then(|row| row.get(at))).filter(|count| *count > 0);
+         (count(0), count(1))
+      },
       Err(err) => {
-         notes.push(format!("Server details unavailable: {err}"));
-         None
+         write(Level::Debug, &format!("cached channels and roles: {err}"));
+         (None, None)
+      },
+   }
+}
+
+/// What Discord says of the server now, keeping from `known` what it doesn't
+/// answer.
+async fn fetch_details(guild: u64, known: Details) -> (Option<Server>, Details) {
+   let count = |list: &Value| {
+      u64::try_from(list.items().len())
+         .ok()
+         .filter(|count| *count > 0)
+   };
+   let (server, mut details) = match fetch_json(&format!("/guilds/{guild}?with_counts=true")).await
+   {
+      Ok(json) => {
+         let fresh = details_from_json(&json);
+         (server_from_json(&json), Details {
+            owner: fresh.owner.or(known.owner),
+            joined: known.joined,
+            channels: known.channels,
+            roles: json.get("roles").as_ref().and_then(count).or(known.roles),
+            ..fresh
+         })
+      },
+      Err(err) => {
+         write(Level::Warn, &format!("server details unavailable: {err}"));
+         (None, known)
       },
    };
-   let text = |key: &str| {
-      json.as_ref()
-         .and_then(|json| json.get(key))
-         .and_then(|value| value.text())
-         .filter(|text| !text.is_empty())
-   };
-   let number = |key: &str| json.as_ref().and_then(|json| json.get(key)).and_then(|value| value.unsigned());
+   match fetch_json(&format!("/guilds/{guild}/channels")).await {
+      Ok(channels) => details.channels = count(&channels).or(details.channels),
+      Err(err) => write(Level::Warn, &format!("channels unavailable: {err}")),
+   }
+   (server, details)
+}
 
-   if let Some(name) = text("name") {
-      info.push(("Name", name));
+/// The owner's avatar, the one they set for this server first.
+async fn load_owner(guild: u64, owner: u64) -> Owner {
+   let member = sql(
+      "SELECT json_extract(CAST(v AS TEXT), '$.avatar') FROM members WHERE k = ?".to_owned(),
+      vec![format!("{guild:020}:{owner:020}")],
+   )
+   .await
+   .ok()
+   .and_then(|rows| cell_text(rows.rows.first()?.first()))
+   .and_then(|hash| picture_url(&format!("guilds/{guild}/users/{owner}/avatars"), &hash, 512));
+   if let Some(avatar) = member {
+      return Owner { id: owner, avatar };
    }
-   if let Some(owner) = json.as_ref().and_then(|json| json.get("owner_id")).and_then(|value| value.unsigned()) {
-      info.push(("Server Owner", owner_name(owner).await));
-   }
-   info.push(("Created At", format_time((guild >> 22) + DISCORD_EPOCH_MS)));
-   info.push((
-      "Joined At",
-      joined_at(guild).await.map_or_else(|| "-".to_owned(), format_time),
-   ));
-   info.push((
-      "Vanity Link",
-      text("vanity_url_code").map_or_else(|| "-".to_owned(), |code| format!("discord.gg/{code}")),
-   ));
-   info.push(("Preferred Locale", text("preferred_locale").unwrap_or_else(|| "-".to_owned())));
-   if json.is_some() {
-      let level = number("verification_level")
-         .and_then(|level| ["None", "Low", "Medium", "High", "Highest"].get(usize::try_from(level).ok()?).copied())
-         .unwrap_or("?");
-      info.push(("Verification Level", level.to_owned()));
-      info.push((
-         "Server Boosts",
-         format!(
-            "{} (Level {})",
-            number("premium_subscription_count").unwrap_or(0),
-            number("premium_tier").unwrap_or(0)
-         ),
-      ));
-      if let Some(members) = number("approximate_member_count") {
-         let online = number("approximate_presence_count").unwrap_or(0);
-         info.push(("Members", format!("{members} ({online} online)")));
+   let mut people = cached_users(&[owner]).await.unwrap_or_default();
+   if !people.contains_key(&owner) {
+      // Discord refuses `/users/{id}`.
+      let profile = fetch_json(&format!("/users/{owner}/profile?with_mutual_guilds=false")).await;
+      let user = profile.ok().and_then(|profile| profile.get("user"));
+      if let Some(person) = user.as_ref().and_then(person_from_json) {
+         people.insert(owner, person);
       }
    }
-   match fetch_json(&format!("/guilds/{guild}/channels")).await {
-      Ok(channels) => info.push(("Channels", channels.items().len().to_string())),
-      Err(_) => info.push(("Channels", "?".to_owned())),
+   Owner {
+      id:     owner,
+      avatar: avatar_url(&person_or_id(&people, owner), 512),
    }
-   if let Some(roles) = json.as_ref().and_then(|json| json.get("roles")) {
-      // Leaves out @everyone, as Discord's role count does.
-      info.push(("Roles", roles.items().len().saturating_sub(1).to_string()));
-   }
-   info
 }
 
-async fn load(guild: u64) -> Data {
-   let mut notes = Vec::new();
-   let info = server_fields(guild, &mut notes).await;
+async fn load_lists(guild: u64) -> Lists {
    let me = current_user();
+   let failed = |what: &str, err: &str| write(Level::Warn, &format!("{what} unavailable: {err}"));
 
-   let members = match cached_members(guild).await {
-      Ok(members) => members,
-      Err(err) => {
-         notes.push(format!("Member cache unreadable: {err}"));
-         HashSet::new()
-      },
+   let members = cached_members(guild).await.unwrap_or_else(|err| {
+      failed("members", &err);
+      HashSet::new()
+   });
+   let relationships = relationships().await.unwrap_or_else(|err| {
+      failed("relationships", &err);
+      Vec::new()
+   });
+   let pick = |wanted: &dyn Fn(&Relationship) -> bool| -> Vec<u64> {
+      relationships
+         .iter()
+         .filter(|relationship| wanted(relationship) && members.contains(&relationship.id))
+         .map(|relationship| relationship.id)
+         .collect()
    };
-   let (friend_ids, blocked_ids, ignored_ids) = match relationships().await {
-      Ok(list) => {
-         let pick = |wanted: &dyn Fn(&Relationship) -> bool| -> Vec<u64> {
-            list.iter()
-               .filter(|relationship| wanted(relationship) && members.contains(&relationship.id))
-               .map(|relationship| relationship.id)
-               .collect()
-         };
-         (
-            pick(&|relationship| relationship.kind == FRIEND),
-            pick(&|relationship| relationship.kind == BLOCKED),
-            pick(&|relationship| relationship.ignored == Some(true)),
-         )
-      },
-      Err(err) => {
-         notes.push(format!("Relationships unavailable: {err}"));
-         (Vec::new(), Vec::new(), Vec::new())
-      },
-   };
-   let mutual_ids = match mutual_counts(guild).await {
-      Ok(list) => list.into_iter().filter(|(id, _)| Some(*id) != me).collect(),
-      Err(err) => {
-         notes.push(format!("Mutual members unavailable: {err}"));
-         Vec::new()
-      },
-   };
+   let friend_ids = pick(&|relationship| relationship.kind == FRIEND);
+   let blocked_ids = pick(&|relationship| relationship.kind == BLOCKED);
+   let ignored_ids = pick(&|relationship| relationship.ignored == Some(true));
+   let mut mutual_ids = mutual_servers(guild).await.unwrap_or_else(|err| {
+      failed("mutual users", &err);
+      Vec::new()
+   });
+   mutual_ids.retain(|(id, _)| Some(*id) != me);
+   let servers = cached_servers().await.unwrap_or_else(|err| {
+      failed("servers", &err);
+      HashMap::new()
+   });
 
    let mut wanted: Vec<u64> =
       friend_ids.iter().chain(&blocked_ids).chain(&ignored_ids).copied().collect();
@@ -506,367 +717,758 @@ async fn load(guild: u64) -> Data {
    wanted.sort_unstable();
    wanted.dedup();
    let people = cached_users(&wanted).await.unwrap_or_else(|err| {
-      notes.push(format!("User cache unreadable: {err}"));
+      failed("users", &err);
       HashMap::new()
    });
 
-   let mut friends: Vec<Person> = friend_ids.iter().map(|id| person_or_id(&people, *id)).collect();
-   let mut blocked: Vec<Person> = blocked_ids.iter().map(|id| person_or_id(&people, *id)).collect();
-   let mut ignored: Vec<Person> = ignored_ids.iter().map(|id| person_or_id(&people, *id)).collect();
-   let mut mutual: Vec<(Person, u64)> =
-      mutual_ids.iter().map(|(id, count)| (person_or_id(&people, *id), *count)).collect();
-   mutual.sort_by(|a, b| b.1.cmp(&a.1));
-   sort_people(&mut friends, |person| person);
-   sort_people(&mut blocked, |person| person);
-   sort_people(&mut ignored, |person| person);
-   sort_people(&mut mutual, |(person, _)| person);
+   let sorted = |ids: Vec<u64>| {
+      let mut list: Vec<Person> = ids
+         .into_iter()
+         .map(|id| person_or_id(&people, id))
+         .collect();
+      sort_people(&mut list, |person| person);
+      list
+   };
+   let mut mutual: Vec<Mutual> = mutual_ids
+      .into_iter()
+      .map(|(id, servers)| {
+         Mutual {
+            person: person_or_id(&people, id),
+            servers,
+         }
+      })
+      .collect();
+   sort_people(&mut mutual, |mutual| &mutual.person);
 
-   Data {
-      info,
-      friends,
+   Lists {
+      friends: sorted(friend_ids),
       mutual,
-      blocked,
-      ignored,
-      notes,
+      blocked: sorted(blocked_ids),
+      ignored: sorted(ignored_ids),
+      servers,
    }
 }
 
-fn node(component: &Component) -> Result<Node, String> {
-   Node::create(TAG_STATIC, component).map_err(|err| err.name().to_owned())
+fn node(component: &Component) -> Result<Node, UiError> {
+   Node::create(TAG_STATIC, component)
 }
 
-fn text(value: &str, style: TextStyle) -> Result<Node, String> {
-   node(&Component::Text(Text {
-      value: value.to_owned(),
-      style,
-      color: None,
-   }))
-}
-
-fn stack(gap: Space, align: Align) -> Stack {
-   Stack {
+const fn style(row: bool, gap: u32, align: Align) -> BoxStyle {
+   BoxStyle {
+      row,
       gap,
       align,
+      justify: Justify::Start,
       wrap: false,
+      fill: false,
+      width: None,
+      min_width: None,
+      max_width: None,
+      height: None,
+      padding: (0, 0),
+      margin: (0, 0),
+      background: None,
+      border: None,
+      border_width: 0,
+      radius: 0,
+      opacity: 1.0,
+      hover: None,
+      pressable: false,
    }
 }
 
-fn tab_labels(data: Option<&Data>) -> [String; 5] {
-   let count = |n: usize| data.map_or_else(String::new, |_| format!(" ({n})"));
-   [
-      TAB_NAMES[0].to_owned(),
-      format!("{}{}", TAB_NAMES[1], count(data.map_or(0, |data| data.friends.len()))),
-      format!("{}{}", TAB_NAMES[2], count(data.map_or(0, |data| data.mutual.len()))),
-      format!("{}{}", TAB_NAMES[3], count(data.map_or(0, |data| data.blocked.len()))),
-      format!("{}{}", TAB_NAMES[4], count(data.map_or(0, |data| data.ignored.len()))),
-   ]
+fn boxed(style: &BoxStyle) -> Result<Node, UiError> {
+   Node::create_box(TAG_STATIC, style)
 }
 
-fn tab_select(data: Option<&Data>, tab: usize) -> Select {
-   Select {
-      entries:  tab_labels(data)
-         .into_iter()
-         .enumerate()
-         .map(|(index, label)| SelectEntry {
-            value: index.to_string(),
-            label,
-         })
-         .collect(),
-      selected: Some(tab.to_string()),
-   }
+/// `inner` in a box that sends `tag` when pressed.
+fn pressable(tag: u32, inner: &Node) -> Result<Node, UiError> {
+   let press = Node::create_box(tag, &BoxStyle {
+      pressable: true,
+      ..style(true, 0, Align::Center)
+   })?;
+   press.insert(inner, None);
+   Ok(press)
 }
 
-fn tab_button(label: String, active: bool) -> Button {
-   Button {
-      label,
-      icon: None,
-      style: if active { ButtonStyle::Primary } else { ButtonStyle::Secondary },
-      active,
-      disabled: false,
+fn look(text: &str, size: u32, weight: u32, color: &str) -> Label {
+   Label {
+      text: text.to_owned(),
+      size,
+      weight,
+      color: Some(color.to_owned()),
+      opacity: 1.0,
+      clip: false,
    }
 }
 
-fn make_tabs(row: &Node) -> Result<Tabs, String> {
-   if let Ok(segmented) = Node::create_segmented(TAG_TABS, &tab_select(None, 0)) {
-      row.insert(&segmented, None);
-      return Ok(Tabs::Segmented(segmented));
-   }
-   let mut buttons = Vec::new();
-   for (index, label) in tab_labels(None).into_iter().enumerate() {
-      let tag = TAG_TAB_BUTTON + u32::try_from(index).unwrap_or(0);
-      let button = Node::create(tag, &Component::Button(tab_button(label, index == 0)))
-         .map_err(|err| err.name().to_owned())?;
-      row.insert(&button, None);
-      buttons.push(button);
-   }
-   Ok(Tabs::Buttons(buttons))
+fn label(text: &str, size: u32, weight: u32, color: &str) -> Result<Node, UiError> {
+   Node::create_label(TAG_STATIC, &look(text, size, weight, color))
 }
 
-fn refresh_tabs(page: &Page) {
-   let data = page.data.as_ref();
-   let result = match &page.tabs {
-      Tabs::Segmented(segmented) => segmented.update_segmented(&tab_select(data, page.tab)),
-      Tabs::Buttons(buttons) => {
-         let labels = tab_labels(data);
-         buttons
-            .iter()
-            .zip(labels)
-            .enumerate()
-            .try_for_each(|(index, (button, label))| {
-               button.update(&Component::Button(tab_button(label, index == page.tab)))
-            })
-      },
-   };
-   if let Err(err) = result {
-      write(Level::Warn, &format!("updating tabs: {}", err.name()));
-   }
+/// A field's value, which the original leaves at the size of chat text.
+fn value(text: &str, color: &str) -> Result<Node, UiError> {
+   Node::create_chat_label(TAG_STATIC, &look(text, 16, 400, color))
 }
 
-fn person_row(person: &Person, extra: Option<String>) -> Result<Node, String> {
-   let row = node(&Component::Row(stack(Space::Sm, Align::Center)))?;
-   if let Ok(avatar) = node(&Component::Image(Image {
-      url:    avatar_url(person),
-      width:  AVATAR_SIZE,
-      height: AVATAR_SIZE,
-   })) {
-      row.insert(&avatar, None);
+/// A server without an icon: its acronym on a tile.
+fn acronym_tile(
+   name: &str,
+   size: u32,
+   radius: u32,
+   letters: u32,
+   weight: u32,
+) -> Result<Node, UiError> {
+   let tile = boxed(&BoxStyle {
+      justify: Justify::Center,
+      width: Some(size),
+      min_width: Some(size),
+      height: Some(size),
+      radius,
+      background: Some("background-base-low".to_owned()),
+      ..style(true, 0, Align::Center)
+   })?;
+   tile.insert(
+      &label(&acronym(name), letters, weight, "text-default")?,
+      None,
+   );
+   Ok(tile)
+}
+
+fn icon_url(guild: u64, server: &Server) -> Option<String> {
+   picture_url(&format!("icons/{guild}"), server.icon.as_deref()?, 512)
+}
+
+fn banner_url(guild: u64, server: &Server) -> Option<String> {
+   picture_url(&format!("banners/{guild}"), server.banner.as_deref()?, 1024)
+}
+
+/// Icon, name and description, which the dialog draws in its title's place.
+fn build_header(guild: u64, server: &Server) -> Result<Node, UiError> {
+   let header = boxed(&BoxStyle {
+      fill: true,
+      padding: (DIALOG_SIDE + 10, 0),
+      margin: (10, 0),
+      ..style(true, 10, Align::Center)
+   })?;
+   if let Some(url) = icon_url(guild, server) {
+      let icon = node(&Component::Image(Image {
+         url,
+         width: ICON_SIZE,
+         height: ICON_SIZE,
+      }))?;
+      header.insert(&pressable(TAG_ICON, &icon)?, None);
+   } else {
+      header.insert(&acronym_tile(&server.name, ICON_SIZE, 14, 16, 500)?, None);
    }
-   row.insert(&text(person.display(), TextStyle::Body)?, None);
-   if person.global.is_some() {
-      row.insert(&text(&format!("@{}", person.username), TextStyle::Muted)?, None);
+   let words = boxed(&BoxStyle {
+      // Ends short of the dialog's own close button.
+      width: Some(540),
+      ..style(false, 4, Align::Stretch)
+   })?;
+   words.insert(&label(&server.name, 16, 600, "text-strong")?, None);
+   if let Some(description) = &server.description {
+      words.insert(&label(description, 14, 400, "text-default")?, None);
    }
-   if let Some(extra) = extra {
-      row.insert(&text(&extra, TextStyle::Muted)?, None);
+   header.insert(&words, None);
+   Ok(header)
+}
+
+/// How much taller than its icon the header is. It is drawn over the dialog,
+/// which leaves no room for it on its own.
+fn header_overflow(server: &Server) -> u32 {
+   let lines: usize = server.description.as_deref().map_or(0, |text| {
+      text
+         .lines()
+         .map(|line| line.chars().count().div_ceil(DESCRIPTION_LINE).max(1))
+         .sum()
+   });
+   let lines = u32::try_from(lines.min(20)).unwrap_or(0);
+   (24 + lines * 18).saturating_sub(ICON_SIZE)
+}
+
+fn build_tabs(page: &Page) -> Result<Node, UiError> {
+   let bar = boxed(&BoxStyle {
+      fill: true,
+      padding: (12, 0),
+      margin: (TABS_ABOVE + header_overflow(&page.server), 0),
+      ..style(false, 0, Align::Stretch)
+   })?;
+   let row = boxed(&BoxStyle {
+      fill: true,
+      justify: Justify::Center,
+      ..style(true, 24, Align::Stretch)
+   })?;
+   for (index, (name, tag)) in TAB_NAMES.iter().zip(TAG_TAB..).enumerate() {
+      let open = index == page.tab;
+      let color = if open {
+         "interactive-text-active"
+      } else {
+         "interactive-icon-default"
+      };
+      let tab = Node::create_box(tag, &BoxStyle {
+         justify: Justify::Between,
+         pressable: !open,
+         ..style(false, 12, Align::Stretch)
+      })?;
+      let words = boxed(&style(false, 0, Align::Center))?;
+      words.insert(&label(name, 14, 500, color)?, None);
+      if index != INFO
+         && page.visited[index]
+         && let Some(lists) = &page.lists
+      {
+         words.insert(
+            &label(&format!("({})", lists.len(index)), 14, 500, color)?,
+            None,
+         );
+      }
+      tab.insert(&words, None);
+      tab.insert(
+         &boxed(&BoxStyle {
+            height: Some(2),
+            background: open.then(|| "text-brand".to_owned()),
+            ..style(true, 0, Align::Stretch)
+         })?,
+         None,
+      );
+      row.insert(&tab, None);
+   }
+   bar.insert(&row, None);
+   bar.insert(
+      &boxed(&BoxStyle {
+         height: Some(1),
+         background: Some("border-subtle".to_owned()),
+         ..style(true, 0, Align::Stretch)
+      })?,
+      None,
+   );
+   Ok(bar)
+}
+
+fn owner_value(owner: &Owner) -> Result<Node, UiError> {
+   let row = boxed(&style(true, 4, Align::Center))?;
+   let avatar = Node::create_avatar(TAG_STATIC, &owner.avatar, 20)?;
+   row.insert(&pressable(TAG_OWNER, &avatar)?, None);
+   row.insert(
+      &Node::create_message_text(TAG_STATIC, &format!("<@{}>", owner.id), None, None)?,
+      None,
+   );
+   Ok(row)
+}
+
+fn build_info(page: &Page) -> Result<Node, UiError> {
+   let details = &page.details;
+   let dash = || "-".to_owned();
+   let plain = |text: String| value(&text, "text-default");
+   let count = |count: Option<u64>| count.map_or_else(|| "?".to_owned(), |count| count.to_string());
+   let level = details
+      .verification
+      .and_then(|level| usize::try_from(level).ok())
+      .and_then(|level| {
+         ["None", "Low", "Medium", "High", "Highest"]
+            .get(level)
+            .copied()
+      })
+      .unwrap_or("?");
+   let fields = [
+      ("Server Owner", match &page.owner {
+         Some(owner) => owner_value(owner)?,
+         None => plain("Loading...".to_owned())?,
+      }),
+      (
+         "Created At",
+         plain(format_time((page.guild >> 22) + DISCORD_EPOCH_MS))?,
+      ),
+      (
+         "Joined At",
+         plain(details.joined.map_or_else(dash, format_time))?,
+      ),
+      ("Vanity Link", match &details.vanity {
+         Some(code) => value(&format!("discord.gg/{code}"), "text-link")?,
+         None => plain(dash())?,
+      }),
+      (
+         "Preferred Locale",
+         plain(details.locale.clone().unwrap_or_else(dash))?,
+      ),
+      ("Verification Level", plain(level.to_owned())?),
+      (
+         "Server Boosts",
+         plain(format!("{} (Level {})", details.boosts, details.tier))?,
+      ),
+      // One less than there are, which is what the original shows.
+      (
+         "Channels",
+         plain(count(
+            details
+               .channels
+               .and_then(|channels| channels.checked_sub(1))
+               .filter(|channels| *channels > 0),
+         ))?,
+      ),
+      // Without @everyone.
+      (
+         "Roles",
+         plain(count(details.roles.map(|roles| roles.saturating_sub(1))))?,
+      ),
+   ];
+   let grid = boxed(&BoxStyle {
+      fill: true,
+      ..style(false, 18, Align::Stretch)
+   })?;
+   for line in fields.chunks(COLUMNS) {
+      let row = boxed(&BoxStyle {
+         fill: true,
+         ..style(true, 20, Align::Start)
+      })?;
+      for (name, shown) in line {
+         let pair = boxed(&BoxStyle {
+            width: Some(COLUMN_WIDTH),
+            max_width: Some(COLUMN_WIDTH),
+            ..style(false, 8, Align::Start)
+         })?;
+         pair.insert(&label(name, 16, 600, "text-strong")?, None);
+         pair.insert(shown, None);
+         row.insert(&pair, None);
+      }
+      grid.insert(&row, None);
+   }
+   Ok(grid)
+}
+
+fn mutual_icons(mutual: &Mutual, lists: &Lists) -> Result<Node, UiError> {
+   let icons = boxed(&style(true, 4, Align::Center))?;
+   for guild in mutual.servers.iter().take(MUTUAL_ICONS) {
+      let (name, hash) = lists
+         .servers
+         .get(guild)
+         .map_or(("", None), |(name, hash)| (name.as_str(), hash.as_deref()));
+      let icon = match hash.and_then(|hash| picture_url(&format!("icons/{guild}"), hash, 32)) {
+         Some(url) => Node::create_avatar(TAG_STATIC, &url, 20)?,
+         None => acronym_tile(&name.to_uppercase(), 20, 10, 8, 600)?,
+      };
+      icons.insert(&icon, None);
+   }
+   if let Some(more) = mutual
+      .servers
+      .len()
+      .checked_sub(MUTUAL_ICONS)
+      .filter(|more| *more > 0)
+   {
+      icons.insert(&label(&format!("+{more}"), 12, 600, "text-muted")?, None);
+   }
+   Ok(icons)
+}
+
+fn person_row(tag: u32, person: &Person, icons: Option<&Node>) -> Result<Node, UiError> {
+   let row = Node::create_box(tag, &BoxStyle {
+      fill: true,
+      justify: Justify::Between,
+      height: Some(48),
+      padding: (8, 4),
+      margin: (1, 1),
+      radius: 8,
+      hover: Some(BoxHover {
+         background: Some("background-mod-subtle".to_owned()),
+         border:     None,
+         opacity:    1.0,
+      }),
+      pressable: true,
+      ..style(true, 8, Align::Center)
+   })?;
+   let who = boxed(&style(true, 12, Align::Center))?;
+   who.insert(
+      &Node::create_avatar(TAG_STATIC, &avatar_url(person, 64), 32)?,
+      None,
+   );
+   let names = boxed(&style(true, 6, Align::Center))?;
+   names.insert(&label(person.display(), 16, 600, "text-strong")?, None);
+   names.insert(&label(&person.username, 14, 400, "text-muted")?, None);
+   who.insert(&names, None);
+   row.insert(&who, None);
+   if let Some(icons) = icons {
+      row.insert(icons, None);
    }
    Ok(row)
 }
 
-fn people_list<'a>(
-   body: &Node,
-   people: impl ExactSizeIterator<Item = (&'a Person, Option<String>)>,
-   empty: &str,
-) -> Result<(), String> {
-   if people.len() == 0 {
-      body.insert(&text(empty, TextStyle::Muted)?, None);
-      return Ok(());
+fn build_list(page: &Page, lists: &Lists) -> Result<Node, UiError> {
+   let list = boxed(&BoxStyle {
+      fill: true,
+      ..style(false, 0, Align::Stretch)
+   })?;
+   let total = lists.len(page.tab);
+   for (index, tag) in (0..total.min(page.shown)).zip(TAG_PERSON..) {
+      let icons = match lists.mutual.get(index).filter(|_| page.tab == 2) {
+         Some(mutual) => Some(mutual_icons(mutual, lists)?),
+         None => None,
+      };
+      if let Some(person) = lists.person(page.tab, index) {
+         list.insert(&person_row(tag, person, icons.as_ref())?, None);
+      }
    }
-   let scroll = node(&Component::Scroll(Scroll {
-      max_height: None,
-      columns:    1,
-   }))?;
-   let list = node(&Component::Column(stack(Space::Sm, Align::Stretch)))?;
-   for (person, extra) in people {
-      list.insert(&person_row(person, extra)?, None);
+   if total > page.shown {
+      let more = Component::Button(Button {
+         label:    "Show More".to_owned(),
+         icon:     None,
+         style:    ButtonStyle::Secondary,
+         active:   false,
+         disabled: false,
+      });
+      list.insert(&Node::create(TAG_MORE, &more)?, None);
    }
-   scroll.insert(&list, None);
-   body.insert(&scroll, None);
-   Ok(())
+   Ok(list)
 }
 
-fn build_body(data: Option<&Data>, tab: usize) -> Result<Node, String> {
-   let body = node(&Component::Column(stack(Space::Md, Align::Stretch)))?;
-   let Some(data) = data else {
-      body.insert(&text("Loading...", TextStyle::Muted)?, None);
-      return Ok(body);
-   };
-   match tab {
-      0 => {
-         for (name, value) in &data.info {
-            let pair = node(&Component::Column(stack(Space::Xs, Align::Start)))?;
-            pair.insert(&text(name, TextStyle::Label)?, None);
-            pair.insert(&text(value, TextStyle::Body)?, None);
-            body.insert(&pair, None);
-         }
-         for note in &data.notes {
-            body.insert(&text(note, TextStyle::Muted)?, None);
-         }
-      },
-      1 => people_list(
-         &body,
-         data.friends.iter().map(|person| (person, None)),
-         "No friends in this server's cached members.",
-      )?,
-      2 => people_list(
-         &body,
-         data.mutual.iter().map(|(person, count)| (person, Some(format!("{count} servers")))),
-         "No cached members share another server with you.",
-      )?,
-      3 => people_list(
-         &body,
-         data.blocked.iter().map(|person| (person, None)),
-         "No blocked users in this server's cached members.",
-      )?,
-      _ => people_list(
-         &body,
-         data.ignored.iter().map(|person| (person, None)),
-         "No ignored users in this server's cached members.",
-      )?,
+fn build_body(page: &Page) -> Result<Node, UiError> {
+   let body = boxed(&BoxStyle {
+      fill: true,
+      ..style(false, 0, Align::Stretch)
+   })?;
+   body.insert(&build_tabs(page)?, None);
+   let content = boxed(&BoxStyle {
+      fill: true,
+      ..style(false, 0, Align::Stretch)
+   })?;
+   let banner = banner_url(page.guild, &page.server).filter(|_| page.tab == INFO);
+   let scrolls = page.tab != INFO || banner.is_some();
+   if let Some(url) = banner {
+      let picture = node(&Component::Image(Image {
+         url,
+         width: BANNER_SIZE.0,
+         height: BANNER_SIZE.1,
+      }))?;
+      let holder = boxed(&BoxStyle {
+         fill: true,
+         padding: (10, 0),
+         ..style(true, 0, Align::Start)
+      })?;
+      holder.insert(&pressable(TAG_BANNER, &picture)?, None);
+      content.insert(&holder, None);
+   }
+   let inner = boxed(&BoxStyle {
+      fill: true,
+      padding: (20, 0),
+      margin: (31, 20),
+      ..style(false, 0, Align::Stretch)
+   })?;
+   if page.tab == INFO {
+      inner.insert(&build_info(page)?, None);
+   } else if let Some(lists) = &page.lists {
+      inner.insert(&build_list(page, lists)?, None);
+   }
+   content.insert(&inner, None);
+   if scrolls {
+      let scroll = node(&Component::Scroll(Scroll {
+         max_height: Some(LIST_HEIGHT),
+         columns:    1,
+      }))?;
+      scroll.insert(&content, None);
+      body.insert(&scroll, None);
+   } else {
+      body.insert(&content, None);
    }
    Ok(body)
 }
 
-fn show_tab(page: &mut Page, tab: usize) {
-   page.tab = tab;
-   refresh_tabs(page);
-   match build_body(page.data.as_ref(), tab) {
+fn draw(page: &mut Page) {
+   match build_body(page) {
       Ok(body) => {
          if let Some(old) = page.body.take() {
-            page.frame.remove(&old);
+            page.root.remove(&old);
          }
-         page.frame.insert(&body, None);
+         page.root.insert(&body, None);
          page.body = Some(body);
       },
-      Err(err) => write(Level::Warn, &format!("drawing tab {tab}: {err}")),
+      Err(err) => {
+         write(
+            Level::Warn,
+            &format!("drawing tab {}: {}", page.tab, err.name()),
+         )
+      },
    }
 }
 
-fn guild_name_from_cache(rows: &Rows) -> Option<(String, Option<String>)> {
-   let row = rows.rows.first()?;
-   Some((non_empty(cell_text(row.first()))?, non_empty(cell_text(row.get(1)))))
+/// Shows `server` in the header, which was drawn before its name was known.
+fn rename(page: &mut Page, server: Server) {
+   match build_header(page.guild, &server) {
+      Ok(header) => {
+         page.root.remove(&page.header);
+         page.root.insert(&header, page.body.as_ref());
+         page.header = header;
+         page.server = server;
+      },
+      Err(err) => write(Level::Warn, &format!("drawing the header: {}", err.name())),
+   }
+}
+
+/// Runs `change` on the window opened as `generation`, unless it is gone.
+/// Redraws only when the open tab shows what changed (`info` for the first
+/// one), as a redraw scrolls a list back up.
+fn update(generation: u64, info: bool, change: impl FnOnce(&mut Page)) {
+   PAGE.with_borrow_mut(|page| {
+      if let Some(page) = page.as_mut().filter(|page| page.generation == generation) {
+         change(page);
+         if (page.tab == INFO) == info {
+            draw(page);
+         }
+      }
+   });
 }
 
 async fn open(guild: u64) -> Result<(), String> {
-   let cached = sql(
-      "SELECT json_extract(CAST(v AS TEXT), '$.properties.name'), json_extract(CAST(v AS TEXT), \
-       '$.properties.icon') FROM guilds WHERE k = ? OR k = ?"
-         .to_owned(),
-      vec![format!("{guild:020}"), guild.to_string()],
+   let named = |err: UiError| err.name().to_owned();
+   let cached = cached_server(guild).await;
+   let known = cached.as_ref().and_then(server_from_json);
+   let nameless = known.is_none();
+   let server = known.unwrap_or_else(|| {
+      Server {
+         name:        format!("Server {guild}"),
+         description: None,
+         icon:        None,
+         banner:      None,
+      }
+   });
+   let (channels, roles) = cached_counts(guild).await;
+   let known = Details {
+      joined: joined_at(guild).await,
+      channels,
+      roles,
+      ..cached.as_ref().map(details_from_json).unwrap_or_default()
+   };
+   let owner = known.owner;
+
+   let root = Node::create(
+      TAG_ROOT,
+      &Component::Column(Stack {
+         gap:   Space::None,
+         align: Align::Stretch,
+         wrap:  false,
+      }),
    )
-   .await
-   .ok()
-   .as_ref()
-   .and_then(guild_name_from_cache);
-
-   let root = Node::create(TAG_ROOT, &Component::Column(stack(Space::Md, Align::Stretch)))
-      .map_err(|err| err.name().to_owned())?;
-   let header = node(&Component::Row(stack(Space::Md, Align::Center)))?;
-   if let Some(hash) = cached.as_ref().and_then(|(_, icon)| icon.as_deref())
-      && hash.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-      && let Ok(icon) = node(&Component::Image(Image {
-         url:    format!("https://cdn.discordapp.com/icons/{guild}/{hash}.png?size=128"),
-         width:  48,
-         height: 48,
-      }))
-   {
-      header.insert(&icon, None);
-   }
-   let name = cached.as_ref().map_or_else(|| format!("Server {guild}"), |(name, _)| name.clone());
-   header.insert(&text(&name, TextStyle::Heading)?, None);
+   .map_err(named)?;
+   let header = build_header(guild, &server).map_err(named)?;
    root.insert(&header, None);
-
-   let tab_row = node(&Component::Row(Stack {
-      wrap: true,
-      ..stack(Space::Sm, Align::Center)
-   }))?;
-   let tabs = make_tabs(&tab_row)?;
-   root.insert(&tab_row, None);
-
-   // A zero-wide picture as tall as the scroll keeps every tab the same height, like the
-   // original's fixed-height body, so the page doesn't resize and move between tabs.
-   let body_row = node(&Component::Row(stack(Space::None, Align::Start)))?;
-   body_row.insert(
-      &node(&Component::Image(Image {
-         url:    "https://cdn.discordapp.com/embed/avatars/0.png".to_owned(),
-         width:  0,
-         height: BODY_HEIGHT,
-      }))?,
-      None,
-   );
-   let frame = node(&Component::Scroll(Scroll {
-      max_height: Some(BODY_HEIGHT),
-      columns:    1,
-   }))?;
-   body_row.insert(&frame, None);
-   root.insert(&body_row, None);
-
-   let mounted = open_page("Server Info", &root).map_err(|err| err.name().to_owned())?;
+   // Empty, so the dialog has no Close button under it.
+   let footer = boxed(&style(true, 0, Align::Center)).map_err(named)?;
+   let dialog = Dialog {
+      title:    String::new(),
+      subtitle: None,
+      size:     DialogSize::Medium,
+   };
    let generation = GENERATION.get() + 1;
    GENERATION.set(generation);
-   PAGE.set(Some(Page {
-      _mounted: mounted,
-      guild,
+   let mut page = Page {
+      _mounted: open_dialog(&dialog, &root, Some(&footer)).map_err(named)?,
+      _footer: footer,
       generation,
-      _root: root,
-      frame,
-      tabs,
+      guild,
+      root,
+      header,
       body: None,
-      tab: 0,
-      data: None,
-   }));
-   PAGE.with_borrow_mut(|page| {
-      if let Some(page) = page {
-         show_tab(page, 0);
-      }
-   });
+      tab: INFO,
+      visited: [false; TAB_NAMES.len()],
+      shown: LIST_STEP,
+      server,
+      details: known.clone(),
+      owner: None,
+      lists: None,
+   };
+   draw(&mut page);
+   PAGE.set(Some(page));
 
-   let data = load(guild).await;
-   PAGE.with_borrow_mut(|page| {
-      if let Some(page) = page.as_mut().filter(|page| page.generation == generation && page.guild == guild) {
-         page.data = Some(data);
-         let tab = page.tab;
-         show_tab(page, tab);
+   if let Some(owner) = owner {
+      let loaded = load_owner(guild, owner).await;
+      update(generation, true, |page| page.owner = Some(loaded));
+   }
+   let lists = load_lists(guild).await;
+   update(generation, false, |page| page.lists = Some(lists));
+
+   let (server, fresh) = fetch_details(guild, known).await;
+   let now = fresh.owner;
+   update(generation, true, |page| {
+      page.details = fresh;
+      if let Some(server) = server.filter(|_| nameless) {
+         rename(page, server);
       }
    });
+   if let Some(now) = now.filter(|now| Some(*now) != owner) {
+      let loaded = load_owner(guild, now).await;
+      update(generation, true, |page| page.owner = Some(loaded));
+   }
    Ok(())
+}
+
+fn show_picture(url: &str) {
+   if let Err(err) = open_image(url) {
+      write(Level::Warn, &format!("opening {url}: {}", err.name()));
+      toast("Couldn't open the picture");
+   }
+}
+
+fn show_profile(user: u64) {
+   if let Err(err) = open_url(&format!("discord://-/users/{user}")) {
+      write(
+         Level::Warn,
+         &format!("opening the profile of {user}: {}", err.name()),
+      );
+      toast("Couldn't open the profile");
+   } else {
+      // So the dialog doesn't cover the profile.
+      PAGE.set(None);
+   }
+}
+
+fn pressed(tag: u32) {
+   enum Outcome {
+      Picture(String),
+      Profile(u64),
+   }
+
+   let outcome = PAGE.with_borrow_mut(|page| {
+      let page = page.as_mut()?;
+      match tag {
+         TAG_ICON => icon_url(page.guild, &page.server).map(Outcome::Picture),
+         TAG_BANNER => banner_url(page.guild, &page.server).map(Outcome::Picture),
+         TAG_OWNER => {
+            page
+               .owner
+               .as_ref()
+               .map(|owner| Outcome::Picture(owner.avatar.clone()))
+         },
+         TAG_MORE => {
+            page.shown = page.shown.saturating_add(LIST_STEP);
+            draw(page);
+            None
+         },
+         TAG_PERSON.. => {
+            let index = usize::try_from(tag - TAG_PERSON).ok()?;
+            let person = page.lists.as_ref()?.person(page.tab, index)?;
+            Some(Outcome::Profile(person.id))
+         },
+         _ => {
+            let tab = usize::try_from(tag.checked_sub(TAG_TAB)?).ok()?;
+            *page.visited.get_mut(tab)? = true;
+            page.tab = tab;
+            page.shown = LIST_STEP;
+            draw(page);
+            None
+         },
+      }
+   });
+   match outcome {
+      Some(Outcome::Picture(url)) => show_picture(&url),
+      Some(Outcome::Profile(user)) => show_profile(user),
+      None => {},
+   }
+}
+
+/// Listens for the rows and presses of the menu on `target`, `guild` or
+/// `guild-header`.
+fn listen_menu(target: &str) -> Result<[Listener; 2], String> {
+   let only = format!(r#"{{"target":"{target}"}}"#);
+   let on = |tag: u32, kind: MenusKind| {
+      listen(tag, Surface::Menus.name(), kind.name(), &only).map_err(|err| err.name().to_owned())
+   };
+   Ok([
+      on(TAG_SURFACE_ROWS, MenusKind::Rows)?,
+      on(TAG_SURFACE_PRESSED, MenusKind::Pressed)?,
+   ])
+}
+
+/// The row for builds without the `menus` surface, in both server menus.
+fn fixed_row() -> Result<Action, String> {
+   let action = add_menu_action(TAG_MENU, MenuTarget::Guild, &MenuAction {
+      row:         Choice {
+         label:  LABEL.to_owned(),
+         icon:   Some(Icon::Mana(ROW_ICON.to_owned())),
+         danger: false,
+      },
+      priority:    0,
+      conditional: false,
+      children:    Vec::new(),
+   })
+   .map_err(|err| format!("no menu row on servers: {}", err.name()))?;
+   let _ = action.place(MenuSide::With, MenuRow::Privacy.name());
+   Ok(action)
+}
+
+async fn opened(id: u64) {
+   if let Err(err) = open(id).await {
+      write(Level::Warn, &format!("opening server info for {id}: {err}"));
+      toast(&format!("Server Info failed: {err}"));
+   }
 }
 
 struct ServerInfo;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [gateway, discord_read],
+   grants: [gateway, discord_read, surfaces],
    description: "Adds Server Info to the server menu: details, friends, mutual members, blocked and ignored users in the server",
-   version: "1.0.3",
+   version: "1.0.4",
+   min_sunbird: "2026.12.24.1700",
    author: "Cindercord",
    settings: Options,
 )]
 impl Plugin for ServerInfo {
    async fn init() -> Result<(), String> {
-      let row = MenuAction {
-         row:         Choice {
-            label:  "Server Info".to_owned(),
-            icon:   None,
-            danger: false,
+      // The fixed row shows in both server menus, so it stands in unless both
+      // have the surface.
+      match listen_menu("guild").and_then(|menu| Ok([menu, listen_menu("guild-header")?])) {
+         Ok(menus) => LISTENERS.set(menus.into_iter().flatten().collect()),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("server menu surface: {err}; using the fixed row"),
+            );
+            ACTION.set(Some(fixed_row()?));
          },
-         priority:    0,
-         conditional: false,
-         children:    Vec::new(),
-      };
-      let action = add_menu_action(TAG_MENU, MenuTarget::Guild, &row)
-         .map_err(|err| format!("no menu row on servers: {}", err.name()))?;
-      ACTION.set(Some(action));
+      }
       Ok(())
+   }
+
+   fn surface_filter(_tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
+      let target = Value::parse(&payload)?.get("target")?.text()?;
+      // The right-click menu of the original has no icon.
+      let icon = if target == "guild-header" {
+         ROW_ICON
+      } else {
+         ""
+      };
+      Some(format!(
+         r#"[{{"id":"{ROW}","label":"{LABEL}","icon":"{icon}","group":["privacy"]}}]"#
+      ))
+   }
+
+   async fn surface_event(_tag: u32, _area: String, _kind: String, payload: String) {
+      let Some(pressed) = Value::parse(&payload) else {
+         return;
+      };
+      if pressed.get("id").and_then(|id| id.text()).as_deref() != Some(ROW) {
+         return;
+      }
+      let guild = pressed
+         .get("context")
+         .and_then(|context| context.get("guild_id"))
+         .and_then(|id| id.unsigned());
+      if let Some(guild) = guild {
+         opened(guild).await;
+      }
    }
 
    async fn menu_action(tag: u32, _child: Option<u32>, target: MenuTarget, id: u64) {
       if tag != TAG_MENU || target != MenuTarget::Guild {
          return;
       }
-      if let Err(err) = open(id).await {
-         write(Level::Warn, &format!("opening server info for {id}: {err}"));
-         toast(&format!("Server Info failed: {err}"));
-      }
+      opened(id).await;
    }
 
    async fn ui_event(tag: u32, event: Event, _place: Place) {
-      let tab = match (tag, event) {
-         (TAG_ROOT, Event::Dismissed) => {
-            PAGE.set(None);
-            return;
-         },
-         (TAG_TABS, Event::Input(value)) => value.parse::<usize>().ok(),
-         (tag, Event::Press) if (TAG_TAB_BUTTON..TAG_TAB_BUTTON + 5).contains(&tag) => {
-            usize::try_from(tag - TAG_TAB_BUTTON).ok()
-         },
-         _ => None,
-      };
-      let Some(tab) = tab.filter(|tab| *tab < TAB_NAMES.len()) else {
-         return;
-      };
-      PAGE.with_borrow_mut(|page| {
-         if let Some(page) = page {
-            show_tab(page, tab);
-         }
-      });
+      match (tag, event) {
+         (TAG_ROOT, Event::Dismissed) => PAGE.set(None),
+         (tag, Event::Press) => pressed(tag),
+         _ => {},
+      }
    }
 }

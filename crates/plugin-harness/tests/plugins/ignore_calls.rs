@@ -129,23 +129,30 @@ scenario!(ignores_and_forgives_a_person_from_their_menu, |app| {
    app.change(Change::SignedIn);
    let (dm, caller) = (app.dm(), app.user());
    let rows = app.user_actions();
-   let [ignore, stop] = rows.as_slice() else {
+   let [temporary, permanent] = rows.as_slice() else {
       panic!("{} rows on the menu", rows.len());
    };
-   assert_eq!(ignore.label(), "Ignore Calls");
-   assert_eq!(stop.label(), "Stop Ignoring Calls");
-   assert!(ignore.shown_on(caller) && !stop.shown_on(caller));
+   assert_eq!(temporary.label(), "Temporarily Ignore Calls");
+   assert_eq!(permanent.label(), "Permanently Ignore Calls");
+   assert!(temporary.shown_on(caller) && permanent.shown_on(caller));
 
-   ignore.press(caller);
-   assert!(!ignore.shown_on(caller) && stop.shown_on(caller));
+   permanent.press(caller);
    assert!(!app.called(dm, caller));
 
-   stop.press(caller);
+   permanent.press(caller);
+   assert!(app.rung_again(dm));
+
+   temporary.press(caller);
+   assert!(!app.rung_again(dm));
+
+   temporary.press(caller);
    assert!(app.rung_again(dm));
 
    assert_eq!(app.toasts(), [
       "Added them to the ignore list, so their calls won't ring",
       "Silenced an incoming call",
       "Took them off the ignore list",
+      "Ignoring their calls until Discord restarts",
+      "No longer ignoring their calls temporarily",
    ]);
 });

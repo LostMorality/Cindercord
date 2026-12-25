@@ -646,7 +646,7 @@ names! {
 names! {
    /// `menus` event kinds for `surfaces::listen`.
    MenusKind {
-      /// Filter: payload `{target, context}  (options: {target})`, answer `[{id, label, danger?, icon?, after?, group?, alone?, children?: [{id, label, icon?}]}]`; `icon` is a Mana icon name like `ReactionPlus`; `after` places the row below Discord's row of that id (its own, or web's `mute-channel`, `unmute-channel`, `edit-category` and `roles`, which the client gives none), `group` (ids) last in the group holding one of them, `alone` in a group of its own above the last one when none is there.
+      /// Filter: payload `{target, context}  (options: {target})`, answer `[{id, label, danger?, checked?, icon?, after?, group?, alone?, order?, children?: [{id, label, danger?, checked?, icon?}]}]`; `checked` draws a checkbox; `icon` is a Mana icon name like `ReactionPlus`; `after` places the row below Discord's row of that id (its own, or web's `mute-channel`, `unmute-channel`, `edit-category` and `roles`, which the client gives none), `group` (ids) last in the group holding one of them, both also by the names `action.place` takes, or named `above-last` last in the group above the menu's last, `alone` in a new group there, shared by the plugin's such rows, when none is there; rows with a lower `order` (0) go first.
       Rows = "rows",
       /// Event: payload `{target, id, child?, context}`.
       Pressed = "pressed",

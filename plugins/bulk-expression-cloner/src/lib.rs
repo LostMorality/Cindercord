@@ -4,6 +4,9 @@ use std::{
       HashSet,
       VecDeque,
    },
+   future::poll_fn,
+   pin::pin,
+   task::Poll,
 };
 
 use exports::sunbird::plugin::ui_handler::Event;
@@ -36,6 +39,10 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   stores::{
+      Cell as Stored,
+      sql,
+   },
    surfaces::{
       Listener,
       listen,
@@ -52,6 +59,7 @@ use sunbird::plugin::{
       Input,
       InputStyle,
       MenuAction,
+      MenuSide,
       MenuTarget,
       MessageAction,
       Mounted,
@@ -72,6 +80,7 @@ use sunbird::plugin::{
    },
 };
 use sunbird_sdk::{
+   MenuRow,
    MenusKind,
    Surface,
 };
@@ -94,6 +103,9 @@ const TAG_EMOJI_BASE: u32 = 1000;
 const CHILD_PICK: u32 = 0;
 const CHILD_ALL: u32 = 1;
 const CHILD_PROGRESS: u32 = 2;
+
+/// The message row's child that opens the picker with nothing ticked.
+const CHILD_PICK_MORE: u32 = 1;
 
 /// The server menu row's id, and its children's, on the `menus` surface.
 const GUILD_ROW: &str = "clone";
@@ -1219,6 +1231,35 @@ fn job_section(root: &Node) -> Result<JobNodes, String> {
    })
 }
 
+/// Waits for both at once, so two answers from Discord take as long as the
+/// slower one.
+async fn both<A, B>(first: impl Future<Output = A>, second: impl Future<Output = B>) -> (A, B) {
+   let mut first = pin!(first);
+   let mut second = pin!(second);
+   let (mut a, mut b) = (None, None);
+   poll_fn(|cx| {
+      if a.is_none()
+         && let Poll::Ready(done) = first.as_mut().poll(cx)
+      {
+         a = Some(done);
+      }
+      if b.is_none()
+         && let Poll::Ready(done) = second.as_mut().poll(cx)
+      {
+         b = Some(done);
+      }
+      match (a.take(), b.take()) {
+         (Some(first), Some(second)) => Poll::Ready((first, second)),
+         (first, second) => {
+            a = first;
+            b = second;
+            Poll::Pending
+         },
+      }
+   })
+   .await
+}
+
 async fn eligible_destinations() -> Result<Vec<SelectEntry>, String> {
    let guilds = api(Verb::Get, "/users/@me/guilds?limit=200", None, false)
       .await
@@ -1253,12 +1294,16 @@ async fn eligible_destinations() -> Result<Vec<SelectEntry>, String> {
    Ok(entries)
 }
 
-async fn open_picker(title: &str, items: Vec<Item>, preselect: bool) -> Result<(), String> {
+fn open_picker(
+   title: &str,
+   items: Vec<Item>,
+   entries: Vec<SelectEntry>,
+   preselect: bool,
+) -> Result<(), String> {
    if items.is_empty() {
       toast("No custom emojis to clone here");
       return Ok(());
    }
-   let entries = eligible_destinations().await?;
    let options = Options::load();
    let server_name = match options.new_server_name.trim() {
       "" => DEFAULT_SERVER_NAME.to_owned(),
@@ -1397,11 +1442,11 @@ fn guild_rows() -> String {
    }
    if running {
       children.push(format!(
-         r#"{{"id":"{CHILD_ID_CANCEL}","label":"Cancel Running Clone"}}"#
+         r#"{{"id":"{CHILD_ID_CANCEL}","label":"Cancel Running Clone","danger":true}}"#
       ));
    }
    format!(
-      r#"[{{"id":"{GUILD_ROW}","label":"Clone Expressions","children":[{}]}}]"#,
+      r#"[{{"id":"{GUILD_ROW}","label":"Clone Expressions","group":["privacy"],"order":1,"children":[{}]}}]"#,
       children.join(",")
    )
 }
@@ -1417,8 +1462,9 @@ async fn guild_pressed(guild: u64, child: Option<&str>) -> Result<(), String> {
          Ok(())
       },
       None | Some(CHILD_ID_PICK | CHILD_ID_ALL) => {
-         let (name, items) = guild_items(guild).await?;
-         open_picker(&name, items, child == Some(CHILD_ID_ALL)).await
+         let (found, entries) = both(guild_items(guild), eligible_destinations()).await;
+         let (name, items) = found?;
+         open_picker(&name, items, entries?, child == Some(CHILD_ID_ALL))
       },
       Some(_) => Ok(()),
    }
@@ -1444,25 +1490,62 @@ fn open_progress() -> Result<(), String> {
    Ok(())
 }
 
-async fn guild_items(guild_id: u64) -> Result<(String, Vec<Item>), String> {
-   let emojis = api(
-      Verb::Get,
-      &format!("/guilds/{guild_id}/emojis"),
-      None,
-      false,
+/// What the client has saved of a server, its name, emojis and all.
+async fn saved_guild(guild_id: u64) -> Option<Json> {
+   let found = sql(
+      "SELECT CAST(v AS TEXT) FROM guilds WHERE k = ? LIMIT 1".to_owned(),
+      vec![format!("{guild_id:020}")],
    )
    .await
-   .map_err(|err| err.message)?;
+   .ok()?;
+   match found.rows.first()?.first()? {
+      Stored::Text(text) => Json::parse(text),
+      Stored::Blob(bytes) => Json::parse(std::str::from_utf8(bytes).ok()?),
+      _ => None,
+   }
+}
+
+fn saved_name(guild: &Json) -> Option<String> {
+   guild.get("properties")?.get("name")?.text()
+}
+
+/// The server's name, asked for only when the client has not saved it.
+async fn guild_name(guild_id: u64, saved: Option<&Json>) -> String {
+   if let Some(name) = saved.and_then(saved_name) {
+      return name;
+   }
+   let guild = api(Verb::Get, &format!("/guilds/{guild_id}"), None, false).await;
+   guild
+      .ok()
+      .and_then(|guild| guild.get("name")?.text())
+      .unwrap_or_else(|| "Server".to_owned())
+}
+
+async fn guild_items(guild_id: u64) -> Result<(String, Vec<Item>), String> {
+   let saved = saved_guild(guild_id).await;
+   let kept = saved
+      .as_ref()
+      .and_then(|guild| guild.get("emojis"))
+      .filter(|emojis| !emojis.items().is_empty());
+   let emojis = match kept {
+      Some(emojis) => emojis,
+      None => {
+         api(
+            Verb::Get,
+            &format!("/guilds/{guild_id}/emojis"),
+            None,
+            false,
+         )
+         .await
+         .map_err(|err| err.message)?
+      },
+   };
    let items = emojis
       .items()
       .iter()
       .filter_map(emoji_item)
       .collect::<Vec<_>>();
-   let name = match api(Verb::Get, &format!("/guilds/{guild_id}"), None, false).await {
-      Ok(guild) => guild.get("name").and_then(|name| name.text()),
-      Err(_) => None,
-   };
-   Ok((name.unwrap_or_else(|| "Server".to_owned()), items))
+   Ok((guild_name(guild_id, saved.as_ref()).await, items))
 }
 
 fn set_all(on: bool) {
@@ -1514,28 +1597,39 @@ fn with_picker(update: impl FnOnce(&mut Picker)) {
    });
 }
 
+/// Listens for the rows and presses of the menu on `target`, `guild` or
+/// `guild-header`.
+fn listen_menu(target: &str) -> Result<[Listener; 2], String> {
+   let only = format!(r#"{{"target":"{target}"}}"#);
+   let on = |tag: u32, kind: MenusKind| {
+      listen(tag, Surface::Menus.name(), kind.name(), &only).map_err(|err| err.name().to_owned())
+   };
+   Ok([
+      on(TAG_SURFACE_ROWS, MenusKind::Rows)?,
+      on(TAG_SURFACE_PRESSED, MenusKind::Pressed)?,
+   ])
+}
+
+fn choice(label: &str) -> Choice {
+   Choice {
+      label:  label.to_owned(),
+      icon:   None,
+      danger: false,
+   }
+}
+
 /// The server menu row for builds without the `menus` surface: fixed
 /// children, since that menu cannot change them per opening.
 fn fixed_guild_row() -> Result<Action, String> {
    let guild_row = add_menu_action(TAG_GUILD_MENU, MenuTarget::Guild, &MenuAction {
-      row:         Choice {
-         label:  "Clone Expressions".to_owned(),
-         icon:   None,
-         danger: false,
-      },
+      row:         choice("Clone Expressions"),
       priority:    0,
       conditional: false,
-      children:    ["Pick Emojis", "Clone All Emojis", "Clone Progress"]
-         .into_iter()
-         .map(|label| {
-            Choice {
-               label:  label.to_owned(),
-               icon:   None,
-               danger: false,
-            }
-         })
-         .collect(),
+      children:    ["Pick Emojis…", "Clone All Emojis…", "View Clone Progress"]
+         .map(choice)
+         .into(),
    })?;
+   let _ = guild_row.place(MenuSide::With, MenuRow::Privacy.name());
    Ok(guild_row)
 }
 
@@ -1543,47 +1637,47 @@ struct BulkExpressionCloner;
 
 #[sunbird_sdk::plugin(
    settings: Options,
-   grants: [discord_write, http, surfaces],
+   grants: [gateway, discord_write, http, surfaces],
    description: "Clone emojis in bulk from any server or message into servers you manage, making new servers when slots run out",
-   version: "0.2.2",
+   version: "0.2.3",
+   min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
    platform: "desktop",
 )]
 impl Plugin for BulkExpressionCloner {
    async fn init() -> Result<(), String> {
-      let menus = Surface::Menus.name();
-      let options = r#"{"target":"guild"}"#;
-      let surface =
-         listen(TAG_SURFACE_ROWS, menus, MenusKind::Rows.name(), options).and_then(|rows| {
-            listen(
-               TAG_SURFACE_PRESSED,
-               menus,
-               MenusKind::Pressed.name(),
-               options,
-            )
-            .map(|pressed| vec![rows, pressed])
-         });
       let mut actions = Vec::new();
-      match surface {
-         Ok(listeners) => LISTENERS.set(listeners),
+      // The fixed row shows in both server menus, so it stands in only where
+      // the right-click menu has no surface.
+      match listen_menu("guild") {
+         Ok(listeners) => {
+            let mut listeners = Vec::from(listeners);
+            match listen_menu("guild-header") {
+               Ok(header) => listeners.extend(header),
+               Err(err) => {
+                  write(
+                     Level::Info,
+                     &format!("no row under the server's name: {err}"),
+                  )
+               },
+            }
+            LISTENERS.set(listeners);
+         },
          Err(err) => {
             write(
                Level::Info,
-               &format!("server menu surface: {}; using the fixed row", err.name()),
+               &format!("server menu surface: {err}; using the fixed row"),
             );
             actions.push(fixed_guild_row()?);
          },
       }
       let message_row = add_message_action(TAG_MESSAGE, &MessageAction {
-         row:         Choice {
-            label:  "Clone Emojis".to_owned(),
-            icon:   None,
-            danger: false,
-         },
+         row:         choice("Bulk Clone"),
          priority:    0,
          conditional: true,
-         children:    Vec::new(),
+         children:    ["Clone Emoji…", "Pick more expressions…"].map(choice).into(),
       })?;
+      let _ = message_row.place(MenuSide::With, MenuRow::CopyLink.name());
       actions.push(message_row);
       ACTIONS.set(actions);
       Ok(())
@@ -1632,7 +1726,7 @@ impl Plugin for BulkExpressionCloner {
             .is_some_and(|content| !emojis_in(&content).is_empty())
    }
 
-   async fn message_action(tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_action(tag: u32, child: Option<u32>, message: &Message) {
       if tag != TAG_MESSAGE {
          return;
       }
@@ -1640,7 +1734,11 @@ impl Plugin for BulkExpressionCloner {
          .content()
          .map(|content| emojis_in(&content))
          .unwrap_or_default();
-      if let Err(err) = open_picker("Message", items, true).await {
+      let opened = match eligible_destinations().await {
+         Ok(entries) => open_picker("Message", items, entries, child != Some(CHILD_PICK_MORE)),
+         Err(err) => Err(err),
+      };
+      if let Err(err) = opened {
          write(Level::Warn, &format!("open picker failed: {err}"));
          toast(&format!("Couldn't open the cloner: {err}"));
       }
@@ -1650,16 +1748,13 @@ impl Plugin for BulkExpressionCloner {
       if tag != TAG_GUILD_MENU || !matches!(target, MenuTarget::Guild) {
          return;
       }
-      let result = match child {
-         Some(CHILD_PROGRESS) => open_progress(),
-         None | Some(CHILD_PICK | CHILD_ALL) => {
-            match guild_items(id).await {
-               Ok((name, items)) => open_picker(&name, items, child == Some(CHILD_ALL)).await,
-               Err(err) => Err(err),
-            }
-         },
-         Some(_) => Ok(()),
+      let child = match child {
+         Some(CHILD_PROGRESS) => CHILD_ID_PROGRESS,
+         Some(CHILD_ALL) => CHILD_ID_ALL,
+         None | Some(CHILD_PICK) => CHILD_ID_PICK,
+         Some(_) => return,
       };
+      let result = guild_pressed(id, Some(child)).await;
       if let Err(err) = result {
          write(Level::Warn, &format!("clone menu failed: {err}"));
          toast(&format!("Couldn't open the cloner: {err}"));

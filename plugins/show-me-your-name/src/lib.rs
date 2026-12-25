@@ -1,3 +1,5 @@
+mod nicknames;
+
 use std::{
    cell::RefCell,
    collections::{
@@ -6,6 +8,7 @@ use std::{
    },
 };
 
+use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use sunbird::plugin::{
    gateway::{
       Filter,
@@ -27,9 +30,13 @@ use sunbird::plugin::{
       Rows,
       sql,
    },
-   types::Platform,
+   types::{
+      Place,
+      Platform,
+   },
    ui::{
       Decorator,
+      MenuTarget,
       Piece,
       Rendered,
       decorate,
@@ -128,6 +135,18 @@ enum Hook {
    MessageHeaders,
    MemberUpdate,
    UserUpdate,
+   /// The nickname row on people, and presses on it.
+   Rows,
+   Pressed,
+   /// The same as two rows, for hosts without the `menus` surface.
+   Add,
+   Change,
+   /// The nickname dialog.
+   Dialog,
+   Nickname,
+   Reset,
+   Cancel,
+   Save,
 }
 
 struct Known {
@@ -289,9 +308,10 @@ async fn load(user: u64) -> Option<()> {
 struct ShowMeYourName;
 
 #[sunbird_sdk::plugin(
-   grants: [gateway],
+   grants: [gateway, surfaces],
    description: "Shows people's usernames next to their nicknames and display names",
-   version: "0.2.0",
+   version: "0.2.1",
+   min_sunbird: "2026.12.24.0100",
    author: "vimjoyer",
    tags: Hook,
    settings: Options,
@@ -318,6 +338,7 @@ impl Plugin for ShowMeYourName {
             },
          }
       }
+      nicknames::start();
       let options = Options::load();
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
@@ -346,25 +367,33 @@ impl Plugin for ShowMeYourName {
    }
 
    fn render(tag: Hook, id: u64) -> Option<Rendered> {
-      let (text, argb) = STATE.with_borrow_mut(|state| {
-         let Some(known) = state.users.get(&id) else {
-            if state.loading.insert(id) {
-               defer(tag.into(), id);
-            }
-            return None;
+      let (username, argb) = STATE.with_borrow_mut(|state| {
+         let username = match state.users.get(&id) {
+            None => {
+               if state.loading.insert(id) {
+                  defer(tag.into(), id);
+               }
+               None
+            },
+            Some(known) if known.differs || state.always => {
+               let name = &known.username;
+               Some(match state.style {
+                  Style::Plain => name.clone(),
+                  Style::At => format!("@{name}"),
+                  Style::Parens => format!("({name})"),
+                  Style::Dot => format!("· {name}"),
+               })
+            },
+            Some(_) => None,
          };
-         if !known.differs && !state.always {
-            return None;
-         }
-         let name = &known.username;
-         let text = match state.style {
-            Style::Plain => name.clone(),
-            Style::At => format!("@{name}"),
-            Style::Parens => format!("({name})"),
-            Style::Dot => format!("· {name}"),
-         };
-         Some((text, state.argb))
-      })?;
+         (username, state.argb)
+      });
+      // Discord's own name stays as it is, so the nickname goes first after it.
+      let text = match (nicknames::of(id), username) {
+         (Some(nickname), Some(username)) => format!("{nickname} {username}"),
+         (Some(only), None) | (None, Some(only)) => only,
+         (None, None) => return None,
+      };
       Some(Rendered {
          pieces: vec![Piece {
             text,
@@ -378,6 +407,30 @@ impl Plugin for ShowMeYourName {
    async fn deferred(_tag: Hook, id: u64) {
       load(id).await;
       STATE.with_borrow_mut(|state| state.loading.remove(&id));
+   }
+
+   fn menu_action_visible(tag: Hook, _target: MenuTarget, id: u64) -> bool {
+      nicknames::shows(tag, id)
+   }
+
+   async fn menu_action(_tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
+      nicknames::open(id).await;
+   }
+
+   fn surface_filter(_tag: Hook, _area: String, _kind: String, payload: String) -> Option<String> {
+      nicknames::rows(&payload)
+   }
+
+   async fn surface_event(_tag: Hook, _area: String, _kind: String, payload: String) {
+      if let Some(user) = nicknames::pressed(&payload) {
+         nicknames::open(user).await;
+      }
+   }
+
+   async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
+      if let Some(user) = nicknames::dialog_event(tag, event) {
+         STATE.with_borrow(|state| state.invalidate(Some(user)));
+      }
    }
 
    async fn setting_changed(_key: OptionsKey, options: Options) {

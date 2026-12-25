@@ -31,8 +31,7 @@ use sunbird::plugin::{
    },
 };
 
-/// An arrow into a tray, for the hover bar.
-const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path d="M 9 2 L 11 2 L 11 10.6 L 13.3 8.3 L 14.7 9.7 L 10 14.4 L 5.3 9.7 L 6.7 8.3 L 9 10.6 Z M 3 13 L 5 13 L 5 16 L 15 16 L 15 13 L 17 13 L 17 18 L 3 18 Z"/></svg>"#;
+const LABEL: &str = "Download All Attachments";
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
@@ -151,34 +150,36 @@ struct DownloadAllAttachments;
 #[sunbird_sdk::plugin(
    settings: Options,
    grants: [http, files],
-   description: "Adds Download all to the message menu and hover bar, which saves every attachment of a message to your Downloads folder",
-   version: "0.1.2",
+   description: "Adds Download All Attachments to the bar over a message, or to its menu on phones, which saves every attachment of a message to your Downloads folder",
+   version: "0.1.3",
    author: "Cindercord",
 )]
 impl Plugin for DownloadAllAttachments {
    async fn init() -> Result<(), String> {
-      let action = add_message_action(0, &MessageAction {
-         row:         Choice {
-            label:  "Download all".to_owned(),
-            icon:   None,
+      let row = || {
+         Choice {
+            label:  LABEL.to_owned(),
+            icon:   Some(Icon::Mana("CloudDownload".to_owned())),
             danger: false,
-         },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
-      })?;
-      ACTION.set(Some(action));
+         }
+      };
       match add_hover_button(1, &HoverButton {
-         row:         Choice {
-            label:  "Download all".to_owned(),
-            icon:   Some(Icon::Svg(ICON.to_owned())),
-            danger: false,
-         },
+         row:         row(),
          priority:    0,
          conditional: true,
       }) {
          Ok(button) => HOVER.set(Some(button)),
-         Err(err) => write(Level::Info, &format!("no hover bar button: {}", err.name())),
+         // The menu takes over only where the hover bar can't be reached.
+         Err(err) => {
+            write(Level::Info, &format!("no hover bar button: {}", err.name()));
+            let action = add_message_action(0, &MessageAction {
+               row:         row(),
+               priority:    0,
+               conditional: true,
+               children:    Vec::new(),
+            })?;
+            ACTION.set(Some(action));
+         },
       }
       Ok(())
    }

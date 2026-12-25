@@ -1280,7 +1280,8 @@ pub const LOCATORS: &[Locator] = &[
             let Some(items) = menu::target_menus(ix, item)?.guild?.items else {
                return Ok("legacy server menu has no separate dropdown items".to_owned());
             };
-            menu::server_dropdown(ix, items.new).map(|found| format!("{found:x?}"))
+            menu::server_dropdown(ix, items.new)
+               .map(|found| format!("{found:x?} {:x?}", items.style))
          })
       },
    },

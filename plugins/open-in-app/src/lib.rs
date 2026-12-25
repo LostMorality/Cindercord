@@ -309,49 +309,56 @@ fn quote(text: &str) -> String {
    out
 }
 
+/// Adds the rows on messages and links, for hosts that don't tell of clicked
+/// links.
+fn add_rows() -> Result<(), String> {
+   let action = add_message_action(0, &MessageAction {
+      row:         Choice {
+         label:  "Open in app".to_owned(),
+         icon:   None,
+         danger: false,
+      },
+      priority:    0,
+      conditional: true,
+      children:    Vec::new(),
+   })?;
+   ACTION.set(Some(action));
+   let menus = Surface::Menus.name();
+   let options = r#"{"target":"link"}"#;
+   let link_menu = listen(0, menus, MenusKind::Rows.name(), options).and_then(|rows| {
+      listen(1, menus, MenusKind::Pressed.name(), options).map(|pressed| vec![rows, pressed])
+   });
+   match link_menu {
+      Ok(listeners) => LISTENERS.set(listeners),
+      Err(err) => {
+         write(
+            Level::Info,
+            &format!("no row on the link menu: {}", err.name()),
+         )
+      },
+   }
+   Ok(())
+}
+
 struct OpenInApp;
 
 #[sunbird_sdk::plugin(
    settings: Options,
    grants: [apps, surfaces],
-   description: "Opens Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat (VRCX) and Telegram links in their apps, from the link's right-click menu, Open in app in the message menu or /openinapp. Clicking a link opens it in its app too",
-   version: "0.5.0",
+   description: "Opens Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat (VRCX) and Telegram links in their apps when you click them, or with /openinapp. Where clicks can't be caught, Open in app in the message menu does it",
+   version: "0.5.1",
    author: "Cindercord",
 )]
 impl Plugin for OpenInApp {
    async fn init() -> Result<(), String> {
-      let action = add_message_action(0, &MessageAction {
-         row:         Choice {
-            label:  "Open in app".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
-      })?;
-      ACTION.set(Some(action));
-      let menus = Surface::Menus.name();
-      let options = r#"{"target":"link"}"#;
-      let link_menu = listen(0, menus, MenusKind::Rows.name(), options).and_then(|rows| {
-         listen(1, menus, MenusKind::Pressed.name(), options).map(|pressed| vec![rows, pressed])
-      });
-      match link_menu {
-         Ok(listeners) => LISTENERS.with_borrow_mut(|all| all.extend(listeners)),
-         Err(err) => {
-            write(
-               Level::Info,
-               &format!("no row on the link menu: {}", err.name()),
-            )
-         },
-      }
-      match listen(2, menus, MenusKind::OpenLink.name(), "null") {
-         Ok(clicks) => LISTENERS.with_borrow_mut(|all| all.push(clicks)),
+      match listen(2, Surface::Menus.name(), MenusKind::OpenLink.name(), "null") {
+         Ok(clicks) => LISTENERS.set(vec![clicks]),
          Err(err) => {
             write(
                Level::Info,
                &format!("clicked links open in the browser: {}", err.name()),
-            )
+            );
+            add_rows()?;
          },
       }
       let parameters = [Parameter {

@@ -68,16 +68,19 @@ use sunbird::plugin::{
       Action,
       Choice as Row,
       ClickSpot,
-      clicked_on,
       Decorator,
+      HoverAction,
+      HoverButton,
       MediaAction,
       MessageAction,
       Mounted,
       Piece,
       Rendered,
+      add_hover_button,
       add_media_action,
       add_message_action,
       add_message_click,
+      clicked_on,
       decorate,
    },
 };
@@ -92,8 +95,8 @@ struct Options {
    #[setting(
       key = "hideAutomatically",
       title = "Hide automatically",
-      description = "Hide the media of every new message. Off, only messages you hide from their \
-                     menu stay hidden",
+      description = "Hide the media of every new message. Off, only messages you hide with their \
+                     Hide Media button stay hidden",
       default = true
    )]
    automatic:   bool,
@@ -128,8 +131,8 @@ struct Options {
    #[setting(
       key = "clickToShow",
       title = "Click to show",
-      description = "A click on the note under a hidden message shows its media, on phones a \
-                     tap on the message. Off, use Show media in the message menu, and links in \
+      description = "A click on the note under a hidden message shows its media, on phones a tap \
+                     on the message. Off, use the Show Media button on the message, and links in \
                      hidden messages open as usual",
       default = true
    )]
@@ -138,7 +141,7 @@ struct Options {
 
 const SHOW: u32 = 1;
 const HIDE: u32 = 2;
-/// The Hide media button on the media itself.
+/// The Hide Media button on the media itself.
 const MEDIA: u32 = 8;
 /// `deferred` tag: show the media of a clicked message.
 const CLICK: u32 = 3;
@@ -199,6 +202,9 @@ thread_local! {
    static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
    static RESPONSES: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+   /// The buttons in the bar over a hovered message.
+   static BUTTONS: RefCell<Vec<HoverAction>> = const { RefCell::new(Vec::new()) };
+   /// The message menu rows, where the client has no such bar.
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    static MEDIA_BUTTON: RefCell<Option<MediaAction>> = const { RefCell::new(None) };
    static CLICKS: RefCell<Option<Mounted>> = const { RefCell::new(None) };
@@ -1313,6 +1319,41 @@ fn action(label: &str, tag: u32) -> Result<Action, String> {
    .map_err(|err| err.name().to_owned())
 }
 
+/// Adds the button that shows or hides a message's media to the bar over it, or
+/// rows to the message menu where the client has no such bar.
+fn add_buttons() -> Result<(), String> {
+   let button = |label: &str, icon: &str, tag: u32| {
+      add_hover_button(tag, &HoverButton {
+         row:         Row {
+            label:  label.to_owned(),
+            icon:   Some(Icon::Mana(icon.to_owned())),
+            danger: false,
+         },
+         priority:    0,
+         conditional: true,
+      })
+   };
+   let buttons = button("Show Media", "Eye", SHOW)
+      .and_then(|show| button("Hide Media", "EyeSlash", HIDE).map(|hide| vec![show, hide]));
+   match buttons {
+      Ok(buttons) => BUTTONS.set(buttons),
+      Err(err) => {
+         write(
+            Level::Info,
+            &format!(
+               "hide-media: no hover button, using the message menu: {}",
+               err.name()
+            ),
+         );
+         ACTIONS.set(vec![
+            action("Show Media", SHOW)?,
+            action("Hide Media", HIDE)?,
+         ]);
+      },
+   }
+   Ok(())
+}
+
 /// Asks about clicks only while Click to show is on, since Discord waits on
 /// each ask before it handles the click. The notes say what a click does, so
 /// they are drawn again when that changes.
@@ -1339,7 +1380,7 @@ fn sync_clicks(options: &Options) {
    }
 }
 
-/// Draws the Hide media button on media only while at least one kind that
+/// Draws the Hide Media button on media only while at least one kind that
 /// carries Discord's favorite star (attachments or link previews) is enabled.
 fn sync_media_button(options: &Options) {
    MEDIA_BUTTON.with_borrow_mut(|button| {
@@ -1348,7 +1389,7 @@ fn sync_media_button(options: &Options) {
       } else if button.is_none() {
          // Only desktop draws it, so phones go on without.
          match add_media_action(MEDIA, &Row {
-            label:  "Hide media".to_owned(),
+            label:  "Hide Media".to_owned(),
             icon:   Some(Icon::Mana("EyeSlash".to_owned())),
             danger: false,
          }) {
@@ -1372,7 +1413,7 @@ struct HideMedia;
    // from, as Discord sent it.
    grants: [gateway, rewrite, discord_write, http],
    description: "Hides attachments, link previews and stickers until you show them",
-   version: "1.0.6",
+   version: "1.0.7",
    min_sunbird: "2026.12.22.1140",
    author: "DarkPhilosophy",
 )]
@@ -1403,10 +1444,7 @@ impl Plugin for HideMedia {
          }),
       ]);
       DECORATOR.set(Some(decorate(0, Decoration::MessageContent.name(), 0)?));
-      ACTIONS.set(vec![
-         action("Show media", SHOW)?,
-         action("Hide media", HIDE)?,
-      ]);
+      add_buttons()?;
       let options = Options::load();
       sync_media_button(&options);
       sync_clicks(&options);
@@ -1543,8 +1581,10 @@ impl Plugin for HideMedia {
       // What a click does depends on whether Discord let the plugin hear it.
       let text = if CLICKS.with_borrow(Option::is_some) {
          "Media hidden. Click to show."
+      } else if BUTTONS.with_borrow(|buttons| !buttons.is_empty()) {
+         "Media hidden. Hover the message for Show Media."
       } else {
-         "Media hidden. Show media is in the message menu."
+         "Media hidden. Show Media is in the message menu."
       };
       Some(Rendered {
          pieces: vec![Piece {

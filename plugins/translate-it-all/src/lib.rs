@@ -58,6 +58,7 @@ use sunbird::plugin::{
       Decorator,
       HoverAction,
       HoverButton,
+      MenuSide,
       MessageAction,
       Piece,
       Rendered,
@@ -69,6 +70,7 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    Decoration,
    Event,
+   MenuRow,
    MenusKind,
    Surface,
 };
@@ -101,6 +103,7 @@ const SEARCH_ROW: &str = "translate";
 const TRANSLATE_PRIORITY: i32 = -100;
 /// The id Discord gives its Copy Text row, which the original's row follows.
 const COPY_TEXT: &str = "copy-text";
+const ROW_ICON: &str = "Language";
 
 const LANGUAGES: &[(&str, &str)] = &[
    ("auto", "Detect language"),
@@ -1360,10 +1363,10 @@ async fn handle_translate(id: u64, source: String) {
    }
 }
 
-fn row(label: &str) -> Choice {
+fn row(label: &str, icon: Option<&str>) -> Choice {
    Choice {
       label:  label.to_owned(),
-      icon:   None,
+      icon:   icon.map(|icon| Icon::Mana(icon.to_owned())),
       danger: false,
    }
 }
@@ -1373,7 +1376,8 @@ struct TranslateItAll;
 #[sunbird_sdk::plugin(
    grants: [gateway, http, surfaces],
    description: "Translate messages with Google or Yandex Translate, plus Toki Pona, Sitelen Pona and Shavian",
-   version: "1.1.3",
+   version: "1.1.4",
+   min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
    tags: Hook,
 )]
@@ -1389,9 +1393,9 @@ impl Plugin for TranslateItAll {
          Err(_) => decorate(Hook::Notes.into(), Decoration::MessageContent.name(), 0)?,
       };
       DECORATOR.set(Some(decorator));
-      let action = |label: &str, priority| {
+      let action = |label: &str, icon, priority| {
          MessageAction {
-            row:         row(label),
+            row:         row(label, icon),
             priority,
             conditional: true,
             children:    Vec::new(),
@@ -1424,16 +1428,18 @@ impl Plugin for TranslateItAll {
                Level::Info,
                &format!("Translate stays a message action: {}", err.name()),
             );
-            actions.push(add_message_action(
+            let translate = add_message_action(
                Hook::Translate.into(),
-               &action("Translate", TRANSLATE_PRIORITY),
-            )?);
+               &action("Translate", Some(ROW_ICON), TRANSLATE_PRIORITY),
+            )?;
+            let _ = translate.place(MenuSide::After, MenuRow::CopyText.name());
+            actions.push(translate);
             Vec::new()
          },
       };
       actions.push(add_message_action(
          Hook::Hide.into(),
-         &action("Hide translation", TRANSLATE_PRIORITY + 1),
+         &action("Hide translation", None, TRANSLATE_PRIORITY + 1),
       )?);
       ACTIONS.set(actions);
       match add_hover_button(Hook::Hover.into(), &HoverButton {
@@ -1513,13 +1519,13 @@ impl Plugin for TranslateItAll {
       }
    }
 
-   fn surface_filter(tag: Hook, _area: String, _kind: String, payload: String) -> Option<String> {
+   fn surface_filter(_tag: Hook, _area: String, _kind: String, payload: String) -> Option<String> {
       Some(if search_message(&payload).is_none() {
          "[]".to_owned()
-      } else if matches!(tag, Hook::MessageRows) {
-         format!(r#"[{{"id":"{SEARCH_ROW}","label":"Translate","after":"{COPY_TEXT}"}}]"#)
       } else {
-         format!(r#"[{{"id":"{SEARCH_ROW}","label":"Translate"}}]"#)
+         format!(
+            r#"[{{"id":"{SEARCH_ROW}","label":"Translate","icon":"{ROW_ICON}","after":"{COPY_TEXT}"}}]"#
+         )
       })
    }
 

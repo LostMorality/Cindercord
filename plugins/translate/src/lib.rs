@@ -18,17 +18,23 @@ use sunbird::plugin::{
       Request as HttpRequest,
       fetch,
    },
+   json::Value,
    log::{
       Level,
       write,
    },
    settings,
+   surfaces::{
+      Listener,
+      listen,
+   },
    types::Icon,
    ui::{
       Action,
       Choice as UiChoice,
       Decorator,
       MenuAction,
+      MenuSide,
       MenuTarget,
       MessageAction,
       Piece,
@@ -44,6 +50,9 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    Decoration,
    Event,
+   MenuRow,
+   MenusKind,
+   Surface,
 };
 
 #[derive(Clone, Copy, sunbird_sdk::Choice)]
@@ -176,6 +185,7 @@ thread_local! {
    static BUTTON: RefCell<Option<Action>> = const { RefCell::new(None) };
    static UNLISTED: Cell<usize> = const { Cell::new(0) };
    static MENUS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
+   static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The settings listing the servers and channels whose new messages are
@@ -183,6 +193,12 @@ thread_local! {
 const SERVERS: &str = "servers";
 const CHANNELS: &str = "channels";
 
+const TRANSLATE_NEW: &str = "Translate new messages";
+const STOP_NEW: &str = "Stop translating new messages";
+
+/// Listener tags for the rows on servers.
+const SERVER_ROWS: u32 = 20;
+const SERVER_PRESSED: u32 = 21;
 /// The menu rows that add or take off the server or channel they are on.
 const ADD_SERVER: u32 = 10;
 const DROP_SERVER: u32 = 11;
@@ -219,6 +235,82 @@ fn pick(key: &str, id: u64, on: bool) {
       list.push(id);
    }
    keep_chosen(key, &list);
+}
+
+/// Listens for the menu on a server in the server list, whose row there is not
+/// one under the server's name too. `None` where the host has no such menu.
+fn listen_servers() -> Option<Vec<Listener>> {
+   [
+      (SERVER_ROWS, MenusKind::Rows),
+      (SERVER_PRESSED, MenusKind::Pressed),
+   ]
+   .into_iter()
+   .map(|(tag, kind)| {
+      listen(
+         tag,
+         Surface::Menus.name(),
+         kind.name(),
+         r#"{"target":"guild"}"#,
+      )
+      .inspect_err(|err| {
+         write(
+            Level::Info,
+            &format!("no rows on servers alone: {}", err.name()),
+         );
+      })
+      .ok()
+   })
+   .collect()
+}
+
+/// The server the menu in `payload` is on.
+fn menu_server(payload: &Value) -> Option<u64> {
+   payload.get("context")?.get("guild_id")?.unsigned()
+}
+
+/// The message's own text, else the forwarded message's, else the text AutoMod
+/// reports.
+fn message_text(message: &sunbird::plugin::entities::Message) -> String {
+   let filled = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
+   filled(message.content())
+      .or_else(|| {
+         let forwarded = message.snapshots().into_iter().next()?;
+         filled(forwarded.content())
+      })
+      .or_else(|| {
+         let embed = message
+            .json()
+            .get("embeds")?
+            .items()
+            .into_iter()
+            .find(|embed| {
+               embed
+                  .get("type")
+                  .and_then(|kind| kind.text())
+                  .is_some_and(|kind| kind == "auto_moderation_message")
+            })?;
+         filled(embed.get("description")?.text())
+      })
+      .unwrap_or_default()
+}
+
+/// Runs the menu row `tag` on the server or channel `id`.
+fn press_menu(tag: u32, id: u64) {
+   let (key, on, done) = match tag {
+      ADD_SERVER => (SERVERS, true, "New messages in this server are translated"),
+      DROP_SERVER => (SERVERS, false, "Stopped translating this server"),
+      ADD_CHANNEL => {
+         (
+            CHANNELS,
+            true,
+            "New messages in this channel are translated",
+         )
+      },
+      DROP_CHANNEL => (CHANNELS, false, "Stopped translating this channel"),
+      _ => return,
+   };
+   pick(key, id, on);
+   toast(done);
 }
 
 fn menu_row(tag: u32, target: MenuTarget, label: &str) -> Option<Action> {
@@ -522,13 +614,13 @@ struct Translate;
 
 #[sunbird_sdk::plugin(
    settings: Options,
-   grants: [gateway, http],
+   grants: [gateway, http, surfaces],
    description: "Translates messages from the message menu, or every message in selected servers and channels, using Kagi or Google",
-   version: "0.4.0",
+   version: "0.4.1",
    author: "amaanq",
    // The first loader with ui.add_message_button, newer than settings.set, which
    // the menus write through.
-   min_sunbird: "2026.12.20.1653",
+   min_sunbird: "2026.12.24.0100",
 )]
 impl Plugin for Translate {
    async fn init() -> Result<(), String> {
@@ -539,27 +631,27 @@ impl Plugin for Translate {
       })?;
       let decorator = decorate(0, Decoration::MessageContent.name(), 0)?;
       let action = add_message_action(0, &translate_action())?;
+      let _ = action.place(MenuSide::After, MenuRow::CopyText.name());
       DECORATOR.set(Some(decorator));
       HOOKS.set(Some(subscription));
       ACTION.set(Some(action));
+      let servers = listen_servers();
+      let mut rows = vec![
+         (ADD_CHANNEL, MenuTarget::Channel, TRANSLATE_NEW),
+         (DROP_CHANNEL, MenuTarget::Channel, STOP_NEW),
+      ];
+      if servers.is_none() {
+         rows.extend([
+            (ADD_SERVER, MenuTarget::Guild, TRANSLATE_NEW),
+            (DROP_SERVER, MenuTarget::Guild, STOP_NEW),
+         ]);
+      }
+      LISTENERS.set(servers.unwrap_or_default());
       MENUS.set(
-         [
-            (ADD_SERVER, MenuTarget::Guild, "Translate new messages"),
-            (
-               DROP_SERVER,
-               MenuTarget::Guild,
-               "Stop translating new messages",
-            ),
-            (ADD_CHANNEL, MenuTarget::Channel, "Translate new messages"),
-            (
-               DROP_CHANNEL,
-               MenuTarget::Channel,
-               "Stop translating new messages",
-            ),
-         ]
-         .into_iter()
-         .filter_map(|(tag, target, label)| menu_row(tag, target, label))
-         .collect(),
+         rows
+            .into_iter()
+            .filter_map(|(tag, target, label)| menu_row(tag, target, label))
+            .collect(),
       );
       show_button(Options::load().hover_button);
       Ok(())
@@ -580,21 +672,32 @@ impl Plugin for Translate {
    }
 
    async fn menu_action(tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
-      let (key, on, done) = match tag {
-         ADD_SERVER => (SERVERS, true, "New messages in this server are translated"),
-         DROP_SERVER => (SERVERS, false, "Stopped translating this server"),
-         ADD_CHANNEL => {
-            (
-               CHANNELS,
-               true,
-               "New messages in this channel are translated",
-            )
-         },
-         DROP_CHANNEL => (CHANNELS, false, "Stopped translating this channel"),
-         _ => return,
+      press_menu(tag, id);
+   }
+
+   fn surface_filter(_tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
+      let server = menu_server(&Value::parse(&payload)?)?;
+      let (tag, label) = if chosen(SERVERS).contains(&server) {
+         (DROP_SERVER, STOP_NEW)
+      } else {
+         (ADD_SERVER, TRANSLATE_NEW)
       };
-      pick(key, id, on);
-      toast(done);
+      Some(format!(r#"[{{"id":"{tag}","label":"{label}"}}]"#))
+   }
+
+   async fn surface_event(_tag: u32, _area: String, _kind: String, payload: String) {
+      let Some(pressed) = Value::parse(&payload) else {
+         return;
+      };
+      let tag = pressed
+         .get("id")
+         .and_then(|id| id.unsigned())
+         .and_then(|id| u32::try_from(id).ok());
+      if let Some(tag) = tag
+         && let Some(server) = menu_server(&pressed)
+      {
+         press_menu(tag, server);
+      }
    }
 
    async fn gateway_event(_tag: u32, payload: &Payload) {
@@ -633,9 +736,7 @@ impl Plugin for Translate {
    }
 
    fn action_visible(_tag: u32, message: &sunbird::plugin::entities::Message) -> bool {
-      message
-         .content()
-         .is_some_and(|content| !content.trim().is_empty())
+      !message_text(message).is_empty()
    }
 
    async fn message_action(
@@ -646,8 +747,7 @@ impl Plugin for Translate {
       let Some(id) = message.id() else {
          return;
       };
-      let content = message.content().unwrap_or_default();
-      translate_message(id, &content, false).await;
+      translate_message(id, &message_text(message), false).await;
    }
 
    fn render(_tag: u32, id: u64) -> Option<Rendered> {

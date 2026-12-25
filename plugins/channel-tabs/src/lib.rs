@@ -72,7 +72,6 @@ use sunbird::plugin::{
    },
 };
 use sunbird_sdk::{
-   MenuRow,
    MenusKind,
    MenusOp,
    Surface,
@@ -88,6 +87,11 @@ use tabs::{
 const REFRESH: u32 = 1;
 const TYPING: u32 = 2;
 const PEOPLE: u32 = 3;
+/// Listener tags for the rows in Discord's menus.
+const MENU_ROWS: u32 = 1;
+const MENU_PRESSED: u32 = 2;
+const MENU_THREADS: u32 = 3;
+const OPEN_LABEL: &str = "Open in New Tab";
 /// How long a move of ours may take, in milliseconds.
 const MOVE_TIME: u64 = 1000;
 /// How long someone keeps typing after Discord said so, in milliseconds.
@@ -133,6 +137,7 @@ struct State {
    listener:      Option<Listener>,
    subscriptions: Vec<Subscription>,
    actions:       Vec<Action>,
+   menus:         Vec<Listener>,
 }
 
 thread_local! {
@@ -1265,13 +1270,65 @@ fn gateway(payload: &Payload) {
    }
 }
 
+/// Listens for the rows and presses of the menu on `target`. `None` where the
+/// host can't place rows there.
+fn listen_menu(target: MenuTarget) -> Option<Vec<Listener>> {
+   let on = |tag: u32, kind: MenusKind, name: &str| {
+      let only = format!(r#"{{"target":"{name}"}}"#);
+      listen(tag, Surface::Menus.name(), kind.name(), &only).ok()
+   };
+   let name = if target == MenuTarget::User {
+      "user"
+   } else {
+      "channel"
+   };
+   let mut held = vec![
+      on(MENU_ROWS, MenusKind::Rows, name)?,
+      on(MENU_PRESSED, MenusKind::Pressed, name)?,
+   ];
+   if target != MenuTarget::User {
+      // The host tells a channel's type only while something listens on one.
+      held.extend(on(MENU_THREADS, MenusKind::Rows, "thread"));
+   }
+   Some(held)
+}
+
+/// What a `menus` payload's menu is on.
+fn menu_subject(payload: &Value) -> Option<(MenuTarget, u64)> {
+   let context = payload.get("context")?;
+   let id = |key: &str| context.get(key).and_then(|id| id.unsigned());
+   match payload.get("target")?.text()?.as_str() {
+      "user" => Some((MenuTarget::User, id("user_id")?)),
+      "channel" => Some((MenuTarget::Channel, id("channel_id")?)),
+      _ => None,
+   }
+}
+
+/// Whether the menu on `id` gets the row: for people, where there is a DM to
+/// open.
+fn opens(target: MenuTarget, id: u64) -> bool {
+   target != MenuTarget::User || with(|state| state.dms.contains_key(&id))
+}
+
+async fn open_in_tab(target: MenuTarget, id: u64) {
+   let tab = if target == MenuTarget::User {
+      with(|state| state.dms.get(&id).map(|channel| Tab::at(HOME, channel)))
+   } else {
+      let guild = data::guild_of(id).await;
+      Some(Tab::at(guild.as_deref().unwrap_or(HOME), &id.to_string()))
+   };
+   if let Some(tab) = tab {
+      create(tab, page::is(page::SWITCH));
+   }
+}
+
 struct ChannelTabs;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [discord_write, gateway, surfaces],
    description: "Group your commonly visited channels in tabs, like a browser",
-   version: "1.0.3",
+   version: "1.0.4",
    min_sunbird: "2026.12.24.0100",
    author: "Glitxh, based on Equicord's ChannelTabs by TheSun, TheKodeToad, keifufu, Nickyux, DiabeloDEV, justjxke and keircn",
 )]
@@ -1295,7 +1352,7 @@ impl Plugin for ChannelTabs {
       }
       let action = MenuAction {
          row:         Choice {
-            label:  "Open in New Tab".to_owned(),
+            label:  OPEN_LABEL.to_owned(),
             icon:   Some(Icon::Mana("Link".to_owned())),
             danger: false,
          },
@@ -1304,10 +1361,15 @@ impl Plugin for ChannelTabs {
          children:    Vec::new(),
       };
       let mut actions = Vec::new();
+      let mut menus = Vec::new();
       for target in page::MENUS {
+         if let Some(held) = listen_menu(target) {
+            menus.extend(held);
+            continue;
+         }
          match add_menu_action(0, target, &action) {
             Ok(held) => {
-               _ = held.place(MenuSide::With, MenuRow::CopyLink.name());
+               _ = held.place(MenuSide::With, "channel-copy-link");
                actions.push(held);
             },
             Err(err) => write(Level::Info, &format!("no row in a menu: {}", err.name())),
@@ -1317,6 +1379,7 @@ impl Plugin for ChannelTabs {
          state.listener = Some(listener);
          state.subscriptions = subscriptions;
          state.actions = actions;
+         state.menus = menus;
       });
       start(current_user());
       Ok(())
@@ -1368,9 +1431,32 @@ impl Plugin for ChannelTabs {
       start(Some(user));
    }
 
-   async fn surface_event(_tag: u32, _area: String, _kind: String, payload: String) {
-      if let Some(json) = Value::parse(&payload) {
+   fn surface_filter(tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
+      if tag != MENU_ROWS {
+         return None;
+      }
+      let payload = Value::parse(&payload)?;
+      let (target, id) = menu_subject(&payload)?;
+      let kind = payload
+         .get("context")?
+         .get("type")
+         .and_then(|kind| kind.unsigned());
+      let thread = matches!(kind, Some(10..=12));
+      (!thread && opens(target, id)).then(|| {
+         format!(
+            r#"[{{"id":"open","label":"{OPEN_LABEL}","icon":"Link","group":["channel-copy-link"],"alone":true}}]"#
+         )
+      })
+   }
+
+   async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
+      let Some(json) = Value::parse(&payload) else {
+         return;
+      };
+      if tag != MENU_PRESSED {
          used(&json).await;
+      } else if let Some((target, id)) = menu_subject(&json) {
+         open_in_tab(target, id).await;
       }
    }
 
@@ -1411,19 +1497,11 @@ impl Plugin for ChannelTabs {
    }
 
    fn menu_action_visible(_tag: u32, target: MenuTarget, id: u64) -> bool {
-      target != MenuTarget::User || with(|state| state.dms.contains_key(&id))
+      opens(target, id)
    }
 
    async fn menu_action(_tag: u32, _child: Option<u32>, target: MenuTarget, id: u64) {
-      let tab = if target == MenuTarget::User {
-         with(|state| state.dms.get(&id).map(|channel| Tab::at(HOME, channel)))
-      } else {
-         let guild = data::guild_of(id).await;
-         Some(Tab::at(guild.as_deref().unwrap_or(HOME), &id.to_string()))
-      };
-      if let Some(tab) = tab {
-         create(tab, page::is(page::SWITCH));
-      }
+      open_in_tab(target, id).await;
    }
 
    async fn ui_event(tag: u32, event: UiEvent, _place: Place) {

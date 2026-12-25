@@ -87,7 +87,9 @@ fn under(app: &App, message: u64) -> Vec<String> {
 
 scenario!(shows_only_on_a_message_with_text, |app| {
    let row = app.action();
+   assert_eq!(row.label(), "Translate");
    assert!(row.shown_on(&Message::new(900).saying("hola")));
+   assert!(row.shown_on(&Message::new(902).forwarding(Message::new(903).saying("hola"))));
    assert!(!row.shown_on(&Message::new(901)));
 });
 

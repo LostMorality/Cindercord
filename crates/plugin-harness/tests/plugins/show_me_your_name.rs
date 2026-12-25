@@ -1,6 +1,7 @@
 use phoenix_runtime::Decoration;
 use plugin_harness::{
    App,
+   Host,
    User,
    scenario,
 };
@@ -53,4 +54,19 @@ scenario!(leaves_the_member_list_alone_when_switched_off, |app| {
    app.setting("memberList").switch(false);
 
    assert!(after_name(app, user).is_empty());
+});
+
+scenario!(offers_a_nickname_on_other_people, |app| {
+   let rows = app.user_actions();
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      assert!(rows.is_empty());
+      return;
+   }
+   let user = app.user();
+   let shown = rows
+      .iter()
+      .filter(|row| row.shown_on(user))
+      .map(|row| row.label())
+      .collect::<Vec<_>>();
+   assert_eq!(shown, ["Add SMYN Nickname"]);
 });

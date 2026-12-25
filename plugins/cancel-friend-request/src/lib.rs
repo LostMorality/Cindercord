@@ -97,9 +97,9 @@ fn is_outgoing(user: u64) -> bool {
    STATE.with_borrow(|state| state.outgoing.contains(&user))
 }
 
-/// Adds the row to the profile's overflow menu where the host has that menu.
-/// The row on people's menu works either way.
-fn listen_profile() {
+/// Adds the row to the profile's overflow menu, answering whether the host has
+/// that menu.
+fn listen_profile() -> bool {
    let area = Surface::Profile.name();
    let listeners = [
       (Hook::ProfilePressed, ProfileKind::Pressed),
@@ -109,12 +109,16 @@ fn listen_profile() {
    .map(|(hook, kind)| listen(hook.into(), area, kind.name(), "null"))
    .collect::<Result<Vec<_>, _>>();
    match listeners {
-      Ok(held) => LISTENERS.set(held),
+      Ok(held) => {
+         LISTENERS.set(held);
+         true
+      },
       Err(err) => {
          write(
             Level::Info,
             &format!("no row in the profile menu here: {}", err.name()),
-         )
+         );
+         false
       },
    }
 }
@@ -233,14 +237,14 @@ struct CancelFriendRequest;
    tags: Hook,
    grants: [gateway, discord_write, surfaces],
    description: "Adds a way to cancel outgoing friend requests from profiles",
-   version: "0.2.0",
+   version: "0.2.1",
    author: "Cindercord",
    platform: "desktop",
 )]
 impl Plugin for CancelFriendRequest {
    async fn init() -> Result<(), String> {
       // Turns the profile's Pending button into a cancel button where the
-      // build has one to patch; the menu action below works either way.
+      // build has one to patch; the menu row below works either way.
       match take(Tweak::CancelFriendRequest.name()) {
          Ok(held) => HELD.set(Some(held)),
          Err(err) => {
@@ -274,18 +278,21 @@ impl Plugin for CancelFriendRequest {
       )?);
       SUBSCRIPTIONS.set(hooks);
 
-      let action = add_menu_action(Hook::Cancel.into(), MenuTarget::User, &MenuAction {
-         row:         Choice {
-            label:  "Cancel Outgoing Friend Request".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
-      })?;
-      ACTION.set(Some(action));
-      listen_profile();
+      // The menu on people takes over only where the profile's can't be
+      // reached.
+      if !listen_profile() {
+         let action = add_menu_action(Hook::Cancel.into(), MenuTarget::User, &MenuAction {
+            row:         Choice {
+               label:  "Cancel Outgoing Friend Request".to_owned(),
+               icon:   None,
+               danger: false,
+            },
+            priority:    0,
+            conditional: true,
+            children:    Vec::new(),
+         })?;
+         ACTION.set(Some(action));
+      }
 
       load_relationships().await;
       Ok(())

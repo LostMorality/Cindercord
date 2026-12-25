@@ -29,17 +29,24 @@ use sunbird::plugin::{
       Cell,
       sql,
    },
-   types::Platform,
+   types::{
+      Icon,
+      Platform,
+   },
    ui::{
       Action,
       Choice,
       MenuAction,
+      MenuSide,
       MenuTarget,
       add_menu_action,
       toast,
    },
 };
-use sunbird_sdk::Event;
+use sunbird_sdk::{
+   Event,
+   MenuRow,
+};
 
 // Only guilds joined within this window of the local clock count as newly
 // joined.
@@ -506,7 +513,8 @@ struct NewGuildSettings;
    settings: Options,
    grants: [gateway, discord_write],
    description: "Automatically applies mute and notification settings when joining new servers, or to any server from its right-click menu",
-   version: "0.2.1",
+   version: "0.2.2",
+   min_sunbird: "2026.12.24.0100",
    author: "RedBoardDev",
 )]
 impl Plugin for NewGuildSettings {
@@ -547,7 +555,7 @@ impl Plugin for NewGuildSettings {
       let menu = add_menu_action(Hook::Menu.into(), MenuTarget::Guild, &MenuAction {
          row:         Choice {
             label:  "Apply NewGuildSettings".to_owned(),
-            icon:   None,
+            icon:   Some(Icon::Mana("Settings".to_owned())),
             danger: false,
          },
          priority:    0,
@@ -555,7 +563,10 @@ impl Plugin for NewGuildSettings {
          children:    Vec::new(),
       })
       .map_err(|err| write(Level::Info, &format!("no menu row on servers: {}", err.name())))
-      .ok();
+      .ok()
+      .inspect(|row| {
+         let _ = row.place(MenuSide::With, MenuRow::Privacy.name());
+      });
       MENU_ROW.set(menu);
       Ok(())
    }

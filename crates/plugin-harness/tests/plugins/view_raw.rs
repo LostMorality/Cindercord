@@ -4,6 +4,7 @@ use plugin_harness::{
 };
 
 scenario!(opens_a_page_with_the_raw_text, |app| {
+   assert_eq!(app.action().label(), "View Raw");
    app.action().press(&Message::new(900).saying("**hi**"));
 
    let page = app.page();

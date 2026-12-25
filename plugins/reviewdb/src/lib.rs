@@ -30,7 +30,10 @@ use sunbird::plugin::{
       call as surface_call,
       listen,
    },
-   types::Place,
+   types::{
+      Icon,
+      Place,
+   },
    ui::{
       Align,
       Button,
@@ -73,6 +76,8 @@ const USER_MENU_TAG: u32 = 0x1002;
 const GUILD_MENU_TAG: u32 = 0x1003;
 const COUNT_TAG: u32 = 0x1004;
 const PAGE_TAG: u32 = 0x1005;
+/// The id of the row in a profile's More menu.
+const OVERFLOW_ROW: &str = "rdb-reviews";
 const BUTTON: &str = "user-reviews";
 
 #[derive(sunbird_sdk::FromJson, Clone, Debug)]
@@ -1479,13 +1484,30 @@ fn refresh_profile(user: u64) {
    }
 }
 
-/// Listens for the profile's buttons and their presses. Empty where the host
-/// has no profile surface.
+/// Listens for the profile's buttons, the rows of its More menu and presses on
+/// both. Empty where the host has no profile surface.
 fn listen_profile() -> Vec<Listener> {
    let buttons = listen(PROFILE_TAG, Surface::Profile.name(), ProfileKind::Buttons.name(), "null");
    let pressed = listen(PROFILE_TAG, Surface::Profile.name(), ProfileKind::Pressed.name(), "null");
    match (buttons, pressed) {
-      (Ok(buttons), Ok(pressed)) => vec![buttons, pressed],
+      (Ok(buttons), Ok(pressed)) => {
+         let mut listeners = vec![buttons, pressed];
+         match listen(
+            PROFILE_TAG,
+            Surface::Profile.name(),
+            ProfileKind::OverflowRows.name(),
+            "null",
+         ) {
+            Ok(rows) => listeners.push(rows),
+            Err(err) => {
+               write(
+                  Level::Info,
+                  &format!("no row in the profile's More menu: {}", err.name()),
+               );
+            },
+         }
+         listeners
+      },
       _ => Vec::new(),
    }
 }
@@ -1498,7 +1520,7 @@ fn menu_rows() -> Vec<sunbird::plugin::ui::Action> {
          add_menu_action(tag, target, &MenuAction {
             row:         UiChoice {
                label:  "View Reviews".to_owned(),
-               icon:   None,
+               icon:   Some(Icon::Mana("WindowLaunch".to_owned())),
                danger: false,
             },
             priority:    0,
@@ -1589,7 +1611,7 @@ struct ReviewDb;
 #[sunbird_sdk::plugin(
    grants: [discord_write, http, surfaces],
    description: "Read and write reviews of people and servers with ReviewDB, from their profile or the menu on them",
-   version: "0.3.2-cc.3",
+   version: "0.3.3-cc.3",
    author: "mantikafasi",
    // The SDK this plugin pins is newer than the workspace's: its hover row
    // and markup nodes load only on Sunbird built from that commit on.
@@ -1683,7 +1705,15 @@ impl Plugin for ReviewDb {
    }
 
    fn surface_filter(tag: u32, _area: String, kind: String, payload: String) -> Option<String> {
-      (tag == PROFILE_TAG && kind == ProfileKind::Buttons.name()).then(|| profile_buttons(&payload))?
+      if tag != PROFILE_TAG {
+         return None;
+      }
+      if kind == ProfileKind::OverflowRows.name() {
+         return Some(format!(
+            r#"[{{"id":"{OVERFLOW_ROW}","label":"View Reviews"}}]"#
+         ));
+      }
+      (kind == ProfileKind::Buttons.name()).then(|| profile_buttons(&payload))?
    }
 
    async fn surface_event(tag: u32, _area: String, kind: String, payload: String) {
@@ -1693,7 +1723,10 @@ impl Plugin for ReviewDb {
       let Some(payload) = sunbird::plugin::json::Value::parse(&payload) else { return };
       let what = payload.get("what").and_then(|what| what.text());
       let id = payload.get("id").and_then(|id| id.text());
-      if what.as_deref() != Some("button") || id.as_deref() != Some(BUTTON) {
+      if !matches!(
+         (what.as_deref(), id.as_deref()),
+         (Some("button"), Some(BUTTON)) | (Some("overflow"), Some(OVERFLOW_ROW))
+      ) {
          return;
       }
       if let Some(user) = payload.get("user").and_then(|user| user.text()).and_then(|user| user.parse().ok()) {

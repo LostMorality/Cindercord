@@ -25,12 +25,14 @@ use sunbird::plugin::{
       Held,
       take,
    },
+   types::Icon,
    ui::{
       Action,
       Choice,
       MediaItem,
       MediaKind,
       MenuAction,
+      MenuSide,
       MenuTarget,
       UiError,
       add_menu_action,
@@ -63,6 +65,7 @@ const TAG_ICON: u32 = 2;
 const TAG_GUILD_BANNER: u32 = 3;
 const TAG_SERVER_AVATAR: u32 = 4;
 const TAG_DECORATION: u32 = 5;
+const TAG_GDM_ICON: u32 = 6;
 /// `deferred`: fetch a person's profile, `id` the person.
 const TAG_FETCH_USER: u32 = 10;
 /// `deferred`: fetch a server, `id` the server.
@@ -71,10 +74,35 @@ const TAG_FETCH_GUILD: u32 = 11;
 const TAG_GDM_ROWS: u32 = 20;
 const TAG_GDM_PRESSED: u32 = 21;
 const TAG_PROFILE_PRESSED: u32 = 22;
+const TAG_USER_ROWS: u32 = 23;
+const TAG_USER_PRESSED: u32 = 24;
+const TAG_GUILD_ROWS: u32 = 25;
+const TAG_GUILD_PRESSED: u32 = 26;
 
-/// The group DM menu row's id, as the original names it.
-const GDM_ROW: &str = "view-group-channel-icon";
-const GDM_ROWS: &str = r#"[{"id":"view-group-channel-icon","label":"View Icon"}]"#;
+/// The rows of the menus on people, servers and group DMs by tag, with their
+/// ids and labels, in the original's order.
+static USER_ROWS: [(u32, &str, &str); 4] = [
+   (TAG_AVATAR, "view-avatar", "View Avatar"),
+   (TAG_BANNER, "view-banner", "View Banner"),
+   (
+      TAG_SERVER_AVATAR,
+      "view-server-avatar",
+      "View Server Avatar",
+   ),
+   (
+      TAG_DECORATION,
+      "view-avatar-decoration",
+      "View Avatar Decoration",
+   ),
+];
+static GUILD_ROWS: [(u32, &str, &str); 2] = [
+   (TAG_ICON, "view-icon", "View Icon"),
+   (TAG_GUILD_BANNER, "view-banner", "View Banner"),
+];
+static GDM_ROWS: [(u32, &str, &str); 1] = [(TAG_GDM_ICON, "view-group-channel-icon", "View Icon")];
+const ROW_ICON: &str = "Image";
+/// The host's name for a group of the plugins' own above a menu's last one.
+const LAST_GROUP: &str = "last-group";
 
 /// How long a fetched profile or server decides which rows show.
 const FRESH_MS: u64 = 60_000;
@@ -405,7 +433,7 @@ fn row(label: &str, conditional: bool) -> MenuAction {
    MenuAction {
       row: Choice {
          label:  label.to_owned(),
-         icon:   None,
+         icon:   Some(Icon::Mana(ROW_ICON.to_owned())),
          danger: false,
       },
       priority: 0,
@@ -414,45 +442,78 @@ fn row(label: &str, conditional: bool) -> MenuAction {
    }
 }
 
-/// Group DM icons and profile clicks, through the host's `menus` and
-/// `profile` surfaces where it has them.
-fn listen_surfaces() {
-   let gdm = r#"{"target":"gdm"}"#;
-   let wanted = [
-      (TAG_GDM_ROWS, Surface::Menus, MenusKind::Rows.name(), gdm),
-      (
-         TAG_GDM_PRESSED,
-         Surface::Menus,
-         MenusKind::Pressed.name(),
-         gdm,
-      ),
-      (
-         TAG_PROFILE_PRESSED,
-         Surface::Profile,
-         ProfileKind::Pressed.name(),
-         "null",
-      ),
-   ];
-   let mut listeners = Vec::with_capacity(wanted.len());
-   let mut profile_clicks = false;
-   for (tag, area, kind, options) in wanted {
-      match listen(tag, area.name(), kind, options) {
-         Ok(listener) => {
-            profile_clicks |= tag == TAG_PROFILE_PRESSED;
-            listeners.push(listener);
+/// Listens for the rows and presses of the menu on `target`. `false` where the
+/// host has no such menu.
+fn listen_menu(target: &str, rows: u32, pressed: u32) -> bool {
+   let options = format!(r#"{{"target":"{target}"}}"#);
+   let area = Surface::Menus.name();
+   let pair = listen(rows, area, MenusKind::Rows.name(), &options).and_then(|rows| {
+      listen(pressed, area, MenusKind::Pressed.name(), &options).map(|pressed| [rows, pressed])
+   });
+   match pair {
+      Ok(pair) => {
+         STATE.with_borrow_mut(|state| state.listeners.extend(pair));
+         true
+      },
+      Err(err) => {
+         write(
+            Level::Info,
+            &format!("no {target} menu rows here: {}", err.name()),
+         );
+         false
+      },
+   }
+}
+
+/// Profile clicks, where the host has the profile surface.
+fn listen_profile() {
+   match listen(
+      TAG_PROFILE_PRESSED,
+      Surface::Profile.name(),
+      ProfileKind::Pressed.name(),
+      "null",
+   ) {
+      Ok(listener) => {
+         STATE.with_borrow_mut(|state| {
+            state.listeners.push(listener);
+            state.profile_clicks = true;
+         });
+      },
+      Err(err) => {
+         write(
+            Level::Info,
+            &format!("no profile clicks here: {}", err.name()),
+         );
+      },
+   }
+}
+
+/// Rows for a menu the `menus` surface lacks, in a group above its last one
+/// where the host can place them.
+fn add_rows(target: MenuTarget, rows: &[(u32, &str, &str)]) {
+   for &(tag, _, label) in rows {
+      if tag == TAG_BANNER && STATE.with_borrow(|state| state.profile_clicks) {
+         continue;
+      }
+      match add_menu_action(tag, target, &row(label, tag != TAG_AVATAR)) {
+         Ok(action) => {
+            let _ = action.place(MenuSide::Before, LAST_GROUP);
+            STATE.with_borrow_mut(|state| state.rows.push(action));
          },
-         Err(err) => {
-            write(
-               Level::Info,
-               &format!("no {} {kind} here: {}", area.name(), err.name()),
-            );
-         },
+         Err(err) => write(Level::Warn, &format!("no {label} row: {}", err.name())),
       }
    }
-   STATE.with_borrow_mut(|state| {
-      state.listeners = listeners;
-      state.profile_clicks = profile_clicks;
-   });
+}
+
+/// The rows of the menu listener `tag` is for, and the key of the id its
+/// context has.
+fn menu_of(tag: u32) -> Option<(&'static [(u32, &'static str, &'static str)], &'static str)> {
+   match tag {
+      TAG_USER_ROWS | TAG_USER_PRESSED => Some((&USER_ROWS[..], "user_id")),
+      TAG_GUILD_ROWS | TAG_GUILD_PRESSED => Some((&GUILD_ROWS[..], "guild_id")),
+      TAG_GDM_ROWS | TAG_GDM_PRESSED => Some((&GDM_ROWS[..], "channel_id")),
+      _ => None,
+   }
 }
 
 fn json_id(value: &Value, key: &str) -> Option<u64> {
@@ -481,6 +542,99 @@ async fn view_gdm_icon(channel: u64) {
    }
 }
 
+/// Whether row `tag` has a picture to open for the person or server `id`.
+fn shows(tag: u32, id: u64) -> bool {
+   match tag {
+      TAG_AVATAR | TAG_GDM_ICON => true,
+      TAG_SERVER_AVATAR => {
+         current_place().guild.is_some_and(|guild| {
+            cached_profile(id, Some(guild)).is_some_and(|found| found.member_avatar.is_some())
+         })
+      },
+      TAG_DECORATION => {
+         cached_profile(id, current_place().guild).is_some_and(|found| found.decoration.is_some())
+      },
+      // Where a profile's banner can't be clicked, the person menu opens it.
+      TAG_BANNER => {
+         !STATE.with_borrow(|state| state.profile_clicks)
+            && cached_profile(id, current_place().guild)
+               .is_some_and(|found| found.banner.is_some() || found.member_banner.is_some())
+      },
+      TAG_ICON => cached_guild(id).is_some_and(|found| found.icon.is_some()),
+      TAG_GUILD_BANNER => cached_guild(id).is_some_and(|found| found.banner.is_some()),
+      _ => false,
+   }
+}
+
+/// Opens what row `tag` is for on the person, server or group `id`.
+async fn open_row(tag: u32, id: u64) {
+   let guild = current_place().guild;
+   match tag {
+      TAG_AVATAR => {
+         open_from_profile(id, guild, "avatar", |found, options| {
+            Some((avatar_of(id, found, options), false))
+         })
+         .await;
+      },
+      TAG_SERVER_AVATAR => {
+         let Some(guild) = guild else {
+            return;
+         };
+         open_from_profile(id, Some(guild), "server avatar", |found, options| {
+            let hash = found.member_avatar.as_deref()?;
+            Some((
+               url(&format!("guilds/{guild}/users/{id}/avatars"), hash, options),
+               false,
+            ))
+         })
+         .await;
+      },
+      TAG_DECORATION => {
+         open_from_profile(id, guild, "avatar decoration", |found, options| {
+            Some((decoration_url(found.decoration.as_deref()?, options), false))
+         })
+         .await;
+      },
+      TAG_BANNER => {
+         open_from_profile(id, guild, "banner", |found, options| {
+            let member = guild
+               .zip(found.member_banner.as_deref())
+               .map(|(guild, hash)| {
+                  url(&format!("guilds/{guild}/users/{id}/banners"), hash, options)
+               });
+            let main = || {
+               found
+                  .banner
+                  .as_deref()
+                  .map(|hash| url(&format!("banners/{id}"), hash, options))
+            };
+            Some((member.or_else(main)?, true))
+         })
+         .await;
+      },
+      TAG_GDM_ICON => view_gdm_icon(id).await,
+      TAG_ICON | TAG_GUILD_BANNER => {
+         let banner = tag == TAG_GUILD_BANNER;
+         let what = if banner { "banner" } else { "icon" };
+         match guild_pictures(id).await {
+            Ok(found) => {
+               let options = Options::load();
+               let hash = if banner { found.banner } else { found.icon };
+               match hash {
+                  Some(hash) if banner => {
+                     view_banner(url(&format!("banners/{id}"), &hash, &options))
+                  },
+                  Some(hash) => view_avatar(url(&format!("icons/{id}"), &hash, &options)),
+                  None => toast(&format!("No {what} to show")),
+               }
+            },
+            Err(err) => toast(&format!("Couldn't load the {what}: {err}")),
+         }
+      },
+      _ => {},
+   }
+}
+
 struct ViewIcons;
 
 #[sunbird_sdk::plugin(
@@ -488,7 +642,8 @@ struct ViewIcons;
    platform: "desktop",
    grants: [discord_read, surfaces],
    description: "Makes avatars and banners in user profiles clickable, adds View Icon/Banner/Avatar Decoration entries in the user, server and group channel context menu (Desktop)",
-   version: "1.3.1",
+   version: "1.3.2",
+   min_sunbird: "2026.12.24.0100",
    author: "acasamit",
 )]
 impl Plugin for ViewIcons {
@@ -505,58 +660,19 @@ impl Plugin for ViewIcons {
             )
          },
       }
-      listen_surfaces();
-      let banner_row = !STATE.with_borrow(|state| state.profile_clicks);
-      let mut wanted = vec![
-         (TAG_AVATAR, MenuTarget::User, "View Avatar", false),
-         (
-            TAG_SERVER_AVATAR,
-            MenuTarget::User,
-            "View Server Avatar",
-            true,
-         ),
-         (
-            TAG_DECORATION,
-            MenuTarget::User,
-            "View Avatar Decoration",
-            true,
-         ),
-         (TAG_ICON, MenuTarget::Guild, "View Icon", true),
-         (TAG_GUILD_BANNER, MenuTarget::Guild, "View Banner", true),
-      ];
-      // Where a profile's banner can't be clicked, the person menu opens it.
-      if banner_row {
-         wanted.insert(1, (TAG_BANNER, MenuTarget::User, "View Banner", true));
+      listen_profile();
+      if !listen_menu("user", TAG_USER_ROWS, TAG_USER_PRESSED) {
+         add_rows(MenuTarget::User, &USER_ROWS);
       }
-      for (tag, target, label, conditional) in wanted {
-         match add_menu_action(tag, target, &row(label, conditional)) {
-            Ok(action) => STATE.with_borrow_mut(|state| state.rows.push(action)),
-            Err(err) => write(Level::Warn, &format!("no {label} row: {}", err.name())),
-         }
+      if !listen_menu("guild", TAG_GUILD_ROWS, TAG_GUILD_PRESSED) {
+         add_rows(MenuTarget::Guild, &GUILD_ROWS);
       }
+      listen_menu("gdm", TAG_GDM_ROWS, TAG_GDM_PRESSED);
       Ok(())
    }
 
    fn menu_action_visible(tag: u32, _target: MenuTarget, id: u64) -> bool {
-      match tag {
-         TAG_AVATAR => true,
-         TAG_SERVER_AVATAR => {
-            current_place().guild.is_some_and(|guild| {
-               cached_profile(id, Some(guild)).is_some_and(|found| found.member_avatar.is_some())
-            })
-         },
-         TAG_DECORATION => {
-            cached_profile(id, current_place().guild)
-               .is_some_and(|found| found.decoration.is_some())
-         },
-         TAG_BANNER => {
-            cached_profile(id, current_place().guild)
-               .is_some_and(|found| found.banner.is_some() || found.member_banner.is_some())
-         },
-         TAG_ICON => cached_guild(id).is_some_and(|found| found.icon.is_some()),
-         TAG_GUILD_BANNER => cached_guild(id).is_some_and(|found| found.banner.is_some()),
-         _ => false,
-      }
+      shows(tag, id)
    }
 
    async fn deferred(tag: u32, id: u64) {
@@ -600,92 +716,43 @@ impl Plugin for ViewIcons {
    }
 
    async fn menu_action(tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
-      let guild = current_place().guild;
-      match tag {
-         TAG_AVATAR => {
-            open_from_profile(id, guild, "avatar", |found, options| {
-               Some((avatar_of(id, found, options), false))
-            })
-            .await;
-         },
-         TAG_SERVER_AVATAR => {
-            let Some(guild) = guild else {
-               return;
-            };
-            open_from_profile(id, Some(guild), "server avatar", |found, options| {
-               let hash = found.member_avatar.as_deref()?;
-               Some((
-                  url(&format!("guilds/{guild}/users/{id}/avatars"), hash, options),
-                  false,
-               ))
-            })
-            .await;
-         },
-         TAG_DECORATION => {
-            open_from_profile(id, guild, "avatar decoration", |found, options| {
-               Some((decoration_url(found.decoration.as_deref()?, options), false))
-            })
-            .await;
-         },
-         TAG_BANNER => {
-            open_from_profile(id, guild, "banner", |found, options| {
-               let member = guild
-                  .zip(found.member_banner.as_deref())
-                  .map(|(guild, hash)| {
-                     url(&format!("guilds/{guild}/users/{id}/banners"), hash, options)
-                  });
-               let main = || {
-                  found
-                     .banner
-                     .as_deref()
-                     .map(|hash| url(&format!("banners/{id}"), hash, options))
-               };
-               Some((member.or_else(main)?, true))
-            })
-            .await;
-         },
-         TAG_ICON | TAG_GUILD_BANNER => {
-            let banner = tag == TAG_GUILD_BANNER;
-            let what = if banner { "banner" } else { "icon" };
-            match guild_pictures(id).await {
-               Ok(found) => {
-                  let options = Options::load();
-                  let hash = if banner { found.banner } else { found.icon };
-                  match hash {
-                     Some(hash) if banner => {
-                        view_banner(url(&format!("banners/{id}"), &hash, &options))
-                     },
-                     Some(hash) => view_avatar(url(&format!("icons/{id}"), &hash, &options)),
-                     None => toast(&format!("No {what} to show")),
-                  }
-               },
-               Err(err) => toast(&format!("Couldn't load the {what}: {err}")),
-            }
-         },
-         _ => {},
-      }
+      open_row(tag, id).await;
    }
 
-   fn surface_filter(tag: u32, _area: String, _kind: String, _payload: String) -> Option<String> {
-      (tag == TAG_GDM_ROWS).then(|| GDM_ROWS.to_owned())
+   fn surface_filter(tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
+      let (rows, key) = menu_of(tag)?;
+      let id = json_id(&Value::parse(&payload)?.get("context")?, key)?;
+      let rows = rows
+         .iter()
+         .filter(|(row, ..)| shows(*row, id))
+         .map(|(_, id, label)| {
+            format!(r#"{{"id":"{id}","label":"{label}","icon":"{ROW_ICON}","alone":true}}"#)
+         })
+         .collect::<Vec<_>>()
+         .join(",");
+      Some(format!("[{rows}]"))
    }
 
    async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
       let Some(json) = Value::parse(&payload) else {
          return;
       };
+      if let Some((rows, key)) = menu_of(tag) {
+         let pressed = json.get("id").and_then(|id| id.text());
+         let row = rows
+            .iter()
+            .find(|(_, id, _)| pressed.as_deref() == Some(*id));
+         let id = json
+            .get("context")
+            .and_then(|context| json_id(&context, key));
+         if let Some((row, ..)) = row
+            && let Some(id) = id
+         {
+            open_row(*row, id).await;
+         }
+         return;
+      }
       match tag {
-         TAG_GDM_PRESSED => {
-            if json.get("id").and_then(|id| id.text()).as_deref() != Some(GDM_ROW) {
-               return;
-            }
-            if let Some(channel) = json
-               .get("context")
-               .and_then(|context| json_id(&context, "channel_id"))
-            {
-               view_gdm_icon(channel).await;
-            }
-         },
          TAG_PROFILE_PRESSED => {
             let what = json.get("what").and_then(|what| what.text());
             let Some(user) = json_id(&json, "user") else {

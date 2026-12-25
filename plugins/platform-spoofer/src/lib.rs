@@ -52,6 +52,7 @@ use sunbird::plugin::{
    },
 };
 use sunbird_sdk::{
+   MenusKind,
    PresenceKind,
    PresenceOp,
    Slot,
@@ -63,6 +64,11 @@ const TAG_IDENTIFY: u32 = 1;
 const TAG_BUTTON: u32 = 2;
 const TAG_MENU: u32 = 3;
 const TAG_FRAME: u32 = 4;
+const TAG_ROWS: u32 = 5;
+const TAG_PRESSED: u32 = 6;
+const ROW_LABEL: &str = "Show me as";
+/// The row's id on the `menus` surface.
+const ROW: &str = "platform-spoofer";
 const PICK_KEY: &str = "platform";
 const LAST_KEY: &str = "lastSpoof";
 const CONFIRMED_KEY: &str = "requestsConfirmed";
@@ -262,6 +268,7 @@ struct State {
    frames:   Option<SendHook>,
    button:   Option<(Node, Mounted)>,
    menu:     Option<Action>,
+   rows:     Vec<Listener>,
 }
 
 thread_local! {
@@ -415,20 +422,67 @@ async fn confirm_requests() {
 }
 
 fn menu_rows() -> Vec<Choice> {
-   let now = current();
    ALL.iter()
       .map(|platform| {
          Choice {
-            label:  format!(
-               "{} {}",
-               if *platform == now { "●" } else { "○" },
-               platform.label()
-            ),
+            label:  platform.label().to_owned(),
             icon:   None,
             danger: false,
          }
       })
       .collect()
+}
+
+/// The submenu on the `menus` surface, with a check on the current pick.
+fn surface_rows() -> String {
+   let now = current();
+   let children = ALL
+      .iter()
+      .map(|platform| {
+         format!(
+            r#"{{"id":"{}","label":"{}","checked":{}}}"#,
+            platform.id(),
+            platform.label(),
+            *platform == now
+         )
+      })
+      .collect::<Vec<_>>()
+      .join(",");
+   format!(r#"[{{"id":"{ROW}","label":"{ROW_LABEL}","children":[{children}]}}]"#)
+}
+
+/// Whether a `menus` surface payload is about the signed-in account.
+fn on_self(payload: &Value) -> bool {
+   let user = payload
+      .get("context")
+      .and_then(|context| context.get("user_id"))
+      .and_then(|id| id.unsigned());
+   user.is_some() && user == current_user()
+}
+
+/// Adds the rows through the `menus` surface, which draws checks.
+fn listen_rows() -> Result<Vec<Listener>, UiError> {
+   let menus = Surface::Menus.name();
+   let options = r#"{"target":"user"}"#;
+   Ok(vec![
+      listen(TAG_ROWS, menus, MenusKind::Rows.name(), options)?,
+      listen(TAG_PRESSED, menus, MenusKind::Pressed.name(), options)?,
+   ])
+}
+
+fn add_plain_menu() -> Option<Action> {
+   add_menu_action(TAG_MENU, MenuTarget::User, &MenuAction {
+      row:         Choice {
+         label:  ROW_LABEL.to_owned(),
+         icon:   None,
+         danger: false,
+      },
+      priority:    0,
+      conditional: true,
+      children:    menu_rows(),
+   })
+   .map_err(|err| write(Level::Info, &format!("no user menu row: {}", err.name())))
+   .ok()
 }
 
 struct PlatformSpoofer;
@@ -438,7 +492,7 @@ struct PlatformSpoofer;
    settings: Options,
    grants: [gateway_send, surfaces],
    description: "Pick what platform people see you on (phone, web, console and more) (Desktop)",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cindercord",
    warning: "Spoofing your platform can make parts of Discord act differently; restart to apply",
 )]
@@ -455,22 +509,21 @@ impl Plugin for PlatformSpoofer {
          "null",
       )
       .map_err(|err| format!("{}: needs the presence surface's identify filter", err.name()))?;
-      let menu = add_menu_action(TAG_MENU, MenuTarget::User, &MenuAction {
-         row:         Choice {
-            label:  "Show me as".to_owned(),
-            icon:   None,
-            danger: false,
+      let (rows, menu) = match listen_rows() {
+         Ok(rows) => (rows, None),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("user menu surface: {}; using a plain row", err.name()),
+            );
+            (Vec::new(), add_plain_menu())
          },
-         priority:    0,
-         conditional: true,
-         children:    menu_rows(),
-      })
-      .map_err(|err| write(Level::Info, &format!("no user menu row: {}", err.name())))
-      .ok();
+      };
       STATE.with_borrow_mut(|state| {
          state.frames = Some(frames);
          state.identify = Some(identify);
          state.menu = menu;
+         state.rows = rows;
       });
       sync_button();
       apply_requests();
@@ -493,6 +546,9 @@ impl Plugin for PlatformSpoofer {
    }
 
    fn surface_filter(tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
+      if tag == TAG_ROWS {
+         return on_self(&Value::parse(&payload)?).then(surface_rows);
+      }
       if tag != TAG_IDENTIFY {
          return None;
       }
@@ -509,6 +565,22 @@ impl Plugin for PlatformSpoofer {
       }
       platform.spoof(&properties);
       Some(format!("{{\"properties\":{}}}", properties.to_text()))
+   }
+
+   async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
+      if tag != TAG_PRESSED {
+         return;
+      }
+      let Some(pressed) = Value::parse(&payload).filter(on_self) else {
+         return;
+      };
+      if pressed.get("id").and_then(|id| id.text()).as_deref() != Some(ROW) {
+         return;
+      }
+      let child = pressed.get("child").and_then(|child| child.text());
+      if let Some(platform) = child.and_then(|id| Platform::from_id(&id)) {
+         pick(platform);
+      }
    }
 
    fn gateway_send(_tag: u32, _op: u32, _data: String) -> FrameVerdict {
