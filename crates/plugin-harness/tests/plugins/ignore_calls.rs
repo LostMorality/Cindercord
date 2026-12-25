@@ -148,11 +148,6 @@ scenario!(ignores_and_forgives_a_person_from_their_menu, |app| {
    temporary.press(caller);
    assert!(app.rung_again(dm));
 
-   assert_eq!(app.toasts(), [
-      "Added them to the ignore list, so their calls won't ring",
-      "Silenced an incoming call",
-      "Took them off the ignore list",
-      "Ignoring their calls until Discord restarts",
-      "No longer ignoring their calls temporarily",
-   ]);
+   // The rows' checkboxes tell the state, so ticking them says nothing.
+   assert_eq!(app.toasts(), ["Silenced an incoming call"]);
 });

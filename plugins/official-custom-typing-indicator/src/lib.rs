@@ -13,10 +13,7 @@ use std::cell::{
    RefCell,
 };
 
-use exports::sunbird::plugin::{
-   gateway_send_handler::Verdict as FrameVerdict,
-   ui_handler::Event,
-};
+use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
    discord::get,
    discord_write::{
@@ -24,16 +21,13 @@ use sunbird::plugin::{
       WriteMethod,
       send,
    },
-   gateway_send::{
-      SendHook,
-      intercept,
-   },
    host::now,
    json::Value,
    log::{
       Level,
       write,
    },
+   plugins::all,
    settings::{
       Kind,
       Spec,
@@ -73,7 +67,6 @@ use sunbird_sdk::{
    Tweak,
 };
 
-const PRESENCE_OP: u32 = 3;
 const EDIT_KEY: &str = "editor";
 const TAG_PAGE: u32 = 0;
 const TAG_ANIMATION: u32 = 1;
@@ -82,7 +75,6 @@ const TAG_APPLY: u32 = 3;
 const TAG_SURPRISE: u32 = 4;
 const TAG_RESET: u32 = 5;
 const TAG_REMOVE: u32 = 6;
-const TAG_FRAME: u32 = 7;
 const TAG_SLOT: u32 = 10;
 
 const ANIMATIONS: [&str; 4] = ["None", "Pulse", "Ring", "Wave"];
@@ -114,6 +106,8 @@ const NOT_REMOVED: &str =
 const NEEDS_NITRO: &str = "Discord didn't save it. This needs full Nitro (not Nitro Basic).";
 const NOT_SAVED: &str = "Discord didn't save it. Your account may not have this yet, or the \
                          plugin needs a newer app version.";
+/// The Equicord build of this plugin, which edits the same style.
+const TWIN: &str = "eq-officialCustomTypingIndicator";
 const MOBILE_VERSION: &str = "353.11";
 const MOBILE_BUILD: u64 = 353_011;
 
@@ -284,7 +278,6 @@ struct Page {
 
 #[derive(Default)]
 struct State {
-   frames: Option<SendHook>,
    page:   Option<Page>,
    saved:  Option<Style>,
    draft:  Style,
@@ -337,10 +330,10 @@ fn set_headers(properties: &str) -> Result<(), String> {
    match call(
       Surface::Presence.name(),
       PresenceOp::SetSuperProperties.name(),
-      &format!("{{\"properties\":{properties}}}"),
+      &format!("{{\"properties\":{properties},\"replace\":true}}"),
    ) {
       Ok(_) => Ok(()),
-      Err(UiError::NotFoundInThisBuild) => {
+      Err(UiError::NotFoundInThisBuild | UiError::Refused) => {
          Err("This Cindercord build can't send the phone app's headers yet, which Discord needs \
               to save a typing style."
             .to_owned())
@@ -687,19 +680,22 @@ struct OfficialCustomTypingIndicator;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    settings: Options,
-   grants: [discord_write, gateway_send, surfaces],
+   grants: [discord_write, surfaces, plugins],
    description: "Discord's own Nitro Custom Typing Indicator, now on desktop (Desktop)",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "Cindercord",
 )]
 impl Plugin for OfficialCustomTypingIndicator {
    async fn init() -> Result<(), String> {
       define_settings();
-      // The presence surface asks for the frame hook's grant; op 3 frames pass
-      // through untouched.
-      let frames = intercept(TAG_FRAME, PRESENCE_OP)
-         .map_err(|err| format!("can't reach the request headers: {err:?}"))?;
-      STATE.with_borrow_mut(|state| state.frames = Some(frames));
+      // The presence surface takes full access, which the `plugins` import
+      // asks for.
+      if all()
+         .iter()
+         .any(|plugin| plugin.enabled && plugin.name == TWIN)
+      {
+         toast("Two typing indicator plugins are on. Turn one off so they don't mix");
+      }
       sync_plain(Options::load().show_others);
       Ok(())
    }
@@ -714,10 +710,6 @@ impl Plugin for OfficialCustomTypingIndicator {
       {
          toast(&format!("Custom Typing Indicator: {err}"));
       }
-   }
-
-   fn gateway_send(_tag: u32, _op: u32, _data: String) -> FrameVerdict {
-      FrameVerdict::Keep
    }
 
    async fn ui_event(tag: u32, event: Event, _place: Place) {

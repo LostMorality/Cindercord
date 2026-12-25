@@ -198,11 +198,13 @@ fn listen_menu() -> Option<Vec<Listener>> {
    .collect()
 }
 
+/// Percent-encodes `url` as `encodeURIComponent` does.
 fn encode(url: &str) -> String {
    let mut out = String::with_capacity(url.len());
    for byte in url.bytes() {
       match byte {
-         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
+         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'!'
+         | b'*' | b'\'' | b'(' | b')' => out.push(byte as char),
          _ => out.push_str(&format!("%{byte:02X}")),
       }
    }
@@ -218,8 +220,8 @@ struct ReverseImageSearch;
 
 #[sunbird_sdk::plugin(
    grants: [http, surfaces],
-   description: "Searches the web for an image, from the menu on it",
-   version: "1.0.1",
+   description: "Adds ImageSearch to image context menus",
+   version: "1.0.2",
    min_sunbird: "2026.12.24.0100",
    author: "Lil Poop",
 )]

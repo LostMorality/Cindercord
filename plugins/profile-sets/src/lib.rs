@@ -721,8 +721,8 @@ async fn row_event(what: u32, index: usize, event: Event) {
 
 #[sunbird_sdk::plugin(
    grants: [discord_write, http, surfaces, files],
-   description: "Allows you to save and load different profile presets",
-   version: "2.0.2",
+   description: "Allows you to save and load different profile presets.",
+   version: "2.0.3",
    author: "Cindercord",
    min_sunbird: "2026.12.24.1700",
    warning: "Loading a preset changes your profile; Nitro-only parts fail without Nitro",

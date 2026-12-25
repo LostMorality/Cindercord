@@ -11,55 +11,55 @@ use sunbird::plugin::{
 struct Options {
    #[setting(
       key = "sidebar",
-      title = "Folder sidebar",
-      description = "Show open folders in a column beside the server list",
+      title = "Sidebar",
+      description = "Display servers from folder on dedicated sidebar",
       default = true,
       tweak = FolderColumn
    )]
    sidebar:             bool,
    #[setting(
       key = "closeAllFolders",
-      title = "Close all folders when leaving them",
-      description = "Selecting a server outside every folder, Home or a DM closes all folders",
+      title = "Close All Folders",
+      description = "Close all folders when selecting a server not in a folder",
       default = false,
       tweak = FolderCloseOutside
    )]
    close_all_folders:   bool,
    #[setting(
       key = "closeAllHomeButton",
-      title = "Close all folders on Home",
-      description = "Pressing the Home button closes all folders",
+      title = "Close All Home Button",
+      description = "Close all folders when clicking on the home button",
       default = false,
       tweak = FolderCloseHome
    )]
    close_all_home:      bool,
    #[setting(
       key = "closeOthers",
-      title = "Close other folders",
-      description = "Opening a folder closes the ones already open",
+      title = "Close Others",
+      description = "Close other folders when opening a folder",
       default = false,
       tweak = FolderCloseOthers
    )]
    close_others:        bool,
    #[setting(
       key = "closeServerFolder",
-      title = "Close a folder when selecting its server",
-      description = "Selecting a server in an open folder closes that folder",
+      title = "Close Server Folder",
+      description = "Close folder when selecting a server in that folder",
       default = false,
       tweak = FolderCloseSelected
    )]
    close_server_folder: bool,
    #[setting(
       key = "forceOpen",
-      title = "Open a folder when switching to its server",
-      description = "Switching to a server in a closed folder opens that folder",
+      title = "Force Open",
+      description = "Force a folder to open when switching to a server of that folder",
       default = false,
       tweak = FolderForceOpen
    )]
    force_open:          bool,
    #[setting(
       key = "plainFolderIcons",
-      title = "Plain folder icons",
+      title = "Plain Folder Icons",
       description = "Show a plain icon on collapsed folders without a custom picture",
       default = false,
       tweak = PlainFolderIcons
@@ -73,8 +73,8 @@ struct BetterFolders;
    platform: "desktop",
    tags: Hook,
    grants: [gateway, http],
-   description: "Shows open folders in a sidebar, opens or closes them as you switch servers, and offers plain or custom folder icons (Desktop)",
-   version: "0.2.0",
+   description: "Shows server folders on dedicated sidebar and adds folder related improvements",
+   version: "0.2.1",
    author: "bilgi42",
    min_sunbird: "2026.12.13.2208",
    enabled: false,

@@ -25,8 +25,8 @@ struct PermissionFreeWill;
    platform: "desktop",
    settings: Options,
    grants: [],
-   description: "Skips the permission lockout prevention and onboarding requirements checks (Desktop)",
-   version: "0.1.1",
+   description: "Disables the client-side restrictions for channel permission management.",
+   version: "0.1.2",
    author: "Cindercord",
 )]
 impl Plugin for PermissionFreeWill {}

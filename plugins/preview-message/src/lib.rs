@@ -1,16 +1,24 @@
-use std::cell::{
-   Cell,
-   RefCell,
-};
+//! `PreviewMessage`, a port of Vencord's.
+
+use std::cell::RefCell;
 
 use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
    host::current_user,
+   json::Value,
+   log::{
+      Level,
+      write,
+   },
    messages::{
       LocalMessage,
       composer_text,
-      sent_as,
       show_local,
+   },
+   surfaces::{
+      Listener,
+      call,
+      listen,
    },
    types::{
       Icon,
@@ -27,32 +35,68 @@ use sunbird::plugin::{
       toast,
    },
 };
-use sunbird_sdk::Slot;
+use sunbird_sdk::{
+   ComposerKind,
+   ComposerOp,
+   Slot,
+   Surface,
+};
 
-// A speech bubble with an eye cut out of it, filling the chat bar's 20px box.
-const GLYPH: &str = concat!(
-   r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" "##,
-   r##"fill-rule="evenodd" d=""##,
-   "M4 3h16a2.5 2.5 0 0 1 2.5 2.5v10A2.5 2.5 0 0 1 20 18h-7.1l-4.7 3.6A.75.75 0 0 1 7 21v-3H4a2.5 ",
-   "2.5 0 0 1-2.5-2.5v-10A2.5 2.5 0 0 1 4 3Z",
-   "M12 6.25c-3.1 0-5.5 2-6.5 4.25 1 2.25 3.4 4.25 6.5 4.25s5.5-2 6.5-4.25c-1-2.25-3.4-4.25-6.5-4.25Z",
-   "M12 12.75a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5Z",
-   r##""/></svg>"##,
+/// The original's eye, 1.096 times larger.
+const EYE: &str = concat!(
+   r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="1.05 1.05 21.9 21.9">"##,
+   r##"<path fill="currentColor" d="M15.56 11.77c.2-.1.44.02.44.23a4 4 0 1 1-4-4c.21 0 .33.25.2"##,
+   r##"3.44a2.5 2.5 0 0 0 3.32 3.32Z"/><path fill="currentColor" fill-rule="evenodd" d="M22.89 "##,
+   r##"11.7c.07.2.07.4 0 .6C22.27 13.9 19.1 21 12 21c-7.11 0-10.27-7.11-10.89-8.7a.83.83 0 0 1 "##,
+   r##"0-.6C1.73 10.1 4.9 3 12 3c7.11 0 10.27 7.11 10.89 8.7Zm-4.5-3.62A15.11 15.11 0 0 1 20.85"##,
+   r##" 12c-.38.88-1.18 2.47-2.46 3.92C16.87 17.62 14.8 19 12 19c-2.8 0-4.87-1.38-6.39-3.08A15."##,
+   r##"11 15.11 0 0 1 3.15 12c.38-.88 1.18-2.47 2.46-3.92C7.13 6.38 9.2 5 12 5c2.8 0 4.87 1.38 "##,
+   r##"6.39 3.08Z"/></svg>"##,
 );
 
+#[derive(Default)]
+struct State {
+   button:   Option<Node>,
+   /// The button in the chat bar, only while there is something to preview.
+   mounted:  Option<Mounted>,
+   previews: Vec<LocalMessage>,
+   _draft:   Option<Listener>,
+}
+
 thread_local! {
-   static BUTTON: RefCell<Option<(Node, Mounted)>> = const { RefCell::new(None) };
-   static PRESS: Cell<u64> = const { Cell::new(0) };
-   static PREVIEW: RefCell<Option<LocalMessage>> = const { RefCell::new(None) };
+   static STATE: RefCell<State> = RefCell::new(State::default());
+}
+
+/// Puts the button in the chat bar, or takes it out.
+fn show(on: bool) -> Result<(), String> {
+   STATE.with_borrow_mut(|state| {
+      if !on {
+         state.mounted = None;
+      } else if state.mounted.is_none()
+         && let Some(button) = &state.button
+      {
+         let mounted = mount(Slot::ComposerActions.name(), button)
+            .map_err(|err| format!("no composer button: {}", err.name()))?;
+         state.mounted = Some(mounted);
+      }
+      Ok(())
+   })
+}
+
+/// Whether the `draft` a composer event or call has holds any text.
+fn has_text(draft: &str) -> bool {
+   Value::parse(draft)
+      .and_then(|draft| draft.get("text")?.text())
+      .is_some_and(|text| !text.trim().is_empty())
 }
 
 struct PreviewMessage;
 
 #[sunbird_sdk::plugin(
-   grants: [messages],
-   description: "Adds a button that shows how the message you are typing will look, as your other plugins would send it",
-   version: "1.0.0",
-   min_sunbird: "2026.12.21.2048",
+   grants: [messages, surfaces],
+   description: "Lets you preview your message before sending it.",
+   version: "1.1.0",
+   min_sunbird: "2026.12.24.1700",
    author: "DarkPhilosophy",
 )]
 impl Plugin for PreviewMessage {
@@ -60,17 +104,29 @@ impl Plugin for PreviewMessage {
       let button = Node::create(
          0,
          &Component::Button(Button {
-            label:    "Preview message".to_owned(),
-            icon:     Some(Icon::Svg(GLYPH.to_owned())),
+            label:    "Preview Message".to_owned(),
+            icon:     Some(Icon::Svg(EYE.to_owned())),
             style:    ButtonStyle::Icon,
             active:   false,
             disabled: false,
          }),
       )?;
-      let mounted = mount(Slot::ComposerActions.name(), &button)
-         .map_err(|err| format!("no composer button: {}", err.name()))?;
-      BUTTON.set(Some((button, mounted)));
-      Ok(())
+      let composer = Surface::Composer.name();
+      let draft = listen(0, composer, ComposerKind::DraftChanged.name(), "null").ok();
+      // Where the client tells no drafts, the button always shows.
+      let shown = draft.is_none()
+         || call(composer, ComposerOp::GetDraft.name(), "{}").is_ok_and(|draft| has_text(&draft));
+      STATE.with_borrow_mut(|state| {
+         state.button = Some(button);
+         state._draft = draft;
+      });
+      show(shown)
+   }
+
+   async fn surface_event(_tag: u32, _area: String, _kind: String, payload: String) {
+      if let Err(err) = show(has_text(&payload)) {
+         write(Level::Warn, &err);
+      }
    }
 
    async fn ui_event(_tag: u32, event: Event, place: Place) {
@@ -82,9 +138,6 @@ impl Plugin for PreviewMessage {
       if !here() {
          return;
       }
-      let press = PRESS.get().wrapping_add(1);
-      PRESS.set(press);
-      drop(PREVIEW.take());
       let Some(text) = composer_text() else {
          toast("No message box to preview");
          return;
@@ -96,17 +149,9 @@ impl Plugin for PreviewMessage {
       if !here() {
          return;
       }
-      let sent = sent_as(place, text).await;
-      // Slow hooks can finish after a newer press or a channel switch.
-      if PRESS.get() != press || !here() {
-         return;
-      }
-      let Some(sent) = sent else {
-         toast("A plugin would keep this message from being sent");
-         return;
-      };
-      match show_local(place, &sent, "Preview") {
-         Some(message) => PREVIEW.set(Some(message)),
+      match show_local(place, &text, "Preview") {
+         // Kept, as a preview goes once the plugin lets go of it.
+         Some(message) => STATE.with_borrow_mut(|state| state.previews.push(message)),
          None => toast("Could not preview here"),
       }
    }

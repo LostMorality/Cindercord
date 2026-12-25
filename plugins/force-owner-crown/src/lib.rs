@@ -291,8 +291,8 @@ struct ForceOwnerCrown;
 
 #[sunbird_sdk::plugin(
    grants: [gateway],
-   description: "Force the owner crown next to usernames even if the server is large",
-   version: "0.1.1",
+   description: "Force the owner crown next to usernames even if the server is large.",
+   version: "0.1.2",
    author: "Cindercord",
    tags: Hook,
    settings: Options,

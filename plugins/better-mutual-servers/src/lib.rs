@@ -9,6 +9,7 @@ use std::{
 use sunbird::plugin::{
    host::{
       defer,
+      local_offset,
       now,
    },
    json::Value,
@@ -75,15 +76,43 @@ fn quote(text: &str) -> String {
    out
 }
 
-/// `2023-04-01T…` as "Apr 1, 2023".
+/// Days since the Unix epoch of a date, and the date of such days, by Howard
+/// Hinnant's calendar algorithms.
+fn day_of(year: i64, month: i64, day: i64) -> i64 {
+   let year = year - i64::from(month <= 2);
+   let era = year.div_euclid(400);
+   let of_era = year.rem_euclid(400);
+   let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+   era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+
+fn date_of(day: i64) -> (i64, i64, i64) {
+   let days = day + 719_468;
+   let era = days.div_euclid(146_097);
+   let of_era = days.rem_euclid(146_097);
+   let year = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
+   let of_year = of_era - (365 * year + year / 4 - year / 100);
+   let month = (5 * of_year + 2) / 153;
+   let of_month = of_year - (153 * month + 2) / 5 + 1;
+   let month = if month < 10 { month + 3 } else { month - 9 };
+   (year + era * 400 + i64::from(month <= 2), month, of_month)
+}
+
+/// `2023-04-01T12:30:00…` as "Apr 1, 2023", the day it was where the user is.
 fn joined_date(iso: &str) -> Option<String> {
-   let year = iso.get(..4)?;
-   let month = iso.get(5..7)?.parse::<usize>().ok()?;
-   let day = iso.get(8..10)?.parse::<u32>().ok()?;
-   Some(format!(
-      "{} {day}, {year}",
-      MONTHS.get(month.checked_sub(1)?)?
-   ))
+   let part = |from: usize, to: usize| iso.get(from..to)?.parse::<i64>().ok();
+   let clock = |from, to| part(from, to).unwrap_or(0);
+   let at = day_of(part(0, 4)?, part(5, 7)?, part(8, 10)?) * 86_400
+      + clock(11, 13) * 3_600
+      + clock(14, 16) * 60
+      + clock(17, 19);
+   let offset = u64::try_from(at * 1_000)
+      .ok()
+      .and_then(local_offset)
+      .unwrap_or(0);
+   let (year, month, day) = date_of((at + i64::from(offset)).div_euclid(86_400));
+   let month = MONTHS.get(usize::try_from(month - 1).ok()?)?;
+   Some(format!("{month} {day}, {year}"))
 }
 
 /// `names` as English lists them: "a", "a and b", "a, b, and c".
@@ -108,6 +137,7 @@ async fn document(query: &str, key: String) -> Result<Option<Value>, String> {
 }
 
 struct Role {
+   id:       u64,
    name:     String,
    color:    u64,
    position: i64,
@@ -128,6 +158,7 @@ fn roles(guild: &Value, held: &[u64]) -> Vec<Role> {
       })
       .map(|role| {
          Role {
+            id:       role.get("id").and_then(|id| id.unsigned()).unwrap_or(0),
             name:     role
                .get("name")
                .and_then(|name| name.text())
@@ -143,7 +174,7 @@ fn roles(guild: &Value, held: &[u64]) -> Vec<Role> {
          }
       })
       .collect::<Vec<_>>();
-   found.sort_by_key(|role| std::cmp::Reverse(role.position));
+   found.sort_by_key(|role| (std::cmp::Reverse(role.position), role.id));
    found
 }
 
@@ -272,8 +303,8 @@ struct BetterMutualServers;
 #[sunbird_sdk::plugin(
    grants: [gateway, surfaces],
    platform: "desktop",
-   description: "Shows when someone joined and their top roles under each server in a profile's mutual servers",
-   version: "1.0.1",
+   description: "Shows roles and join dates in the Mutual Servers list.",
+   version: "1.0.2",
    author: "Cindercord",
 )]
 impl Plugin for BetterMutualServers {

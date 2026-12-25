@@ -41,12 +41,53 @@ use sunbird_sdk::{
 struct Options {
    #[setting(
       key = "applyToIgnored",
-      title = "Also hide ignored users",
-      description = "Hide messages from users you marked as Ignored (Discord Ignore), not only \
-                     Blocked",
+      title = "Also Hide Ignored Users",
+      description = "Also hide messages from ignored users.",
       default = true
    )]
-   apply_to_ignored: bool,
+   apply_to_ignored:          bool,
+   #[setting(
+      key = "disableNotifications",
+      title = "Disable Notifications",
+      description = "Hide new message notifications for blocked users. Always true if \"Default \
+                     Hide Users\" is enabled below and the user triggering the notification is \
+                     not exempted in \"Override Users\".",
+      default = false
+   )]
+   disable_notifications:     bool,
+   #[setting(
+      key = "allowAutoModMessages",
+      title = "Allow Auto Mod Messages",
+      description = "Allow messages sent by AutoMod to bypass filtering.",
+      default = true
+   )]
+   allow_auto_mod_messages:   bool,
+   #[setting(
+      key = "hideBlockedUserReplies",
+      title = "Hide Blocked User Replies",
+      description = "Hide replies to blocked users.",
+      default = false
+   )]
+   hide_blocked_user_replies: bool,
+   #[setting(
+      key = "defaultHideUsers",
+      title = "Default Hide Users",
+      description = "If enabled, messages from blocked users will be completely hidden and any \
+                     messages from user IDs in the override list will be collapsed (default \
+                     Discord behavior) instead. If disabled, messages from blocked users will be \
+                     collapsed and any messages from user IDs in the override list will be \
+                     completely hidden instead.",
+      default = true
+   )]
+   default_hide_users:        bool,
+   #[setting(
+      key = "overrideUsers",
+      title = "Override Users",
+      description = "Comma separated list of user IDs which will be hidden or collapsed instead \
+                     of the default behavior selected above.",
+      default = ""
+   )]
+   override_users:            String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
@@ -61,6 +102,8 @@ enum Hook {
 }
 
 const REL_BLOCKED: u64 = 2;
+/// The type of the alert AutoMod posts, whose author is who set it off.
+const AUTO_MOD_ACTION: u64 = 24;
 const CACHE_KEY: &str = "relationships";
 const TOP_UP_PAGES: usize = 3;
 const TOP_UP_BUDGET_MS: u64 = 2500;
@@ -71,6 +114,92 @@ thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::new());
    static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
    static INTERCEPTORS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+}
+
+/// What hides whom, as the settings have it.
+struct Rules {
+   options:   Options,
+   overrides: Vec<String>,
+}
+
+/// What becomes of a message.
+struct Fate {
+   visible:    bool,
+   /// Its author, or who it answers, is blocked or ignored.
+   suppressed: bool,
+}
+
+impl Rules {
+   fn load() -> Self {
+      let options = Options::load();
+      let overrides = options
+         .override_users
+         .split(',')
+         .map(str::trim)
+         .filter(|id| !id.is_empty())
+         .map(str::to_owned)
+         .collect();
+      Self { options, overrides }
+   }
+
+   /// Whether `user`'s messages stay when they are blocked, as Discord's own
+   /// collapsed group.
+   fn collapses(&self, user: &str) -> bool {
+      self.overrides.iter().any(|id| id == user) == self.options.default_hide_users
+   }
+
+   fn relates(&self, state: &State, user: &str) -> bool {
+      state.blocked.iter().any(|id| id == user)
+         || (self.options.apply_to_ignored && state.ignored.iter().any(|id| id == user))
+   }
+
+   /// Whether `message` is by, or a bot's answer to, someone blocked or
+   /// ignored, and then whether it is hidden rather than collapsed.
+   fn suppression(&self, state: &State, message: &Value) -> Option<bool> {
+      let author = author_id(message)?;
+      let bot = message
+         .get("author")
+         .and_then(|author| author.get("bot")?.boolean())
+         .unwrap_or(false);
+      let asked_by = ["interaction", "interaction_metadata"]
+         .into_iter()
+         .find_map(|key| snowflake_str(&message.get(key)?.get("user")?.get("id")?));
+      let answered = bot
+         .then(|| author_id(&message.get("referenced_message")?))
+         .flatten();
+      let people = [Some(author), asked_by, answered];
+      let mut people = people.iter().flatten();
+      people
+         .clone()
+         .any(|id| self.relates(state, id))
+         .then(|| people.any(|id| !self.collapses(id)))
+   }
+
+   fn fate(&self, state: &State, message: &Value) -> Fate {
+      let own = self.suppression(state, message);
+      let kind = message.get("type").and_then(|kind| kind.unsigned());
+      if kind == Some(AUTO_MOD_ACTION) && self.options.allow_auto_mod_messages {
+         return Fate {
+            visible:    true,
+            suppressed: own.is_some(),
+         };
+      }
+      let hidden = own.or_else(|| {
+         self
+            .options
+            .hide_blocked_user_replies
+            .then(|| self.suppression(state, &message.get("referenced_message")?))
+            .flatten()
+      });
+      Fate {
+         visible:    hidden != Some(true),
+         suppressed: hidden.is_some(),
+      }
+   }
+
+   fn shows(&self, message: &Value) -> bool {
+      STATE.with_borrow(|state| self.fate(state, message).visible)
+   }
 }
 
 #[derive(sunbird_sdk::ToJson)]
@@ -100,15 +229,7 @@ impl State {
       }
    }
 
-   fn should_hide(&self, user_id: Option<&str>) -> bool {
-      let Some(user_id) = user_id else {
-         return false;
-      };
-      self.blocked.iter().any(|id| id == user_id)
-         || (Options::load().apply_to_ignored && self.ignored.iter().any(|id| id == user_id))
-   }
-
-   /// Every user whose messages are hidden now.
+   /// Everyone blocked or ignored whose messages the settings may hide.
    fn hidden(&self) -> Vec<String> {
       let mut ids = self.blocked.clone();
       if Options::load().apply_to_ignored {
@@ -207,29 +328,15 @@ fn author_id(message: &Value) -> Option<String> {
       .and_then(|id| snowflake_str(&id))
 }
 
-fn text_author_id(text: &str) -> Option<String> {
-   author_id(&Value::parse(text)?)
-}
-
 fn text_id(text: &str) -> Option<String> {
    Value::parse(text).and_then(|v| v.get("id").and_then(|id| snowflake_str(&id)))
 }
 
-fn raw_visible(raw: &[String]) -> Vec<String> {
-   raw.iter()
-      .filter(|text| {
-         !STATE.with(|state| state.borrow().should_hide(text_author_id(text).as_deref()))
-      })
-      .cloned()
-      .collect()
-}
-
 fn visible(list: &[Value]) -> Vec<String> {
+   let rules = Rules::load();
    list
       .iter()
-      .filter(|message| {
-         !STATE.with(|state| state.borrow().should_hide(author_id(message).as_deref()))
-      })
+      .filter(|message| rules.shows(message))
       .map(|message| message.to_text())
       .collect()
 }
@@ -332,18 +439,30 @@ async fn load_relationships() -> Result<(), String> {
    }
 }
 
-/// Drops what Phoenix already holds from `users`, which the hooks never saw:
-/// messages cached or drawn before the user was blocked or ignored, or before
-/// the plugin started. Phoenix keeps each message under `<channel>:<message>`.
+/// Drops what Phoenix already holds by or for `users`, which the hooks never
+/// saw: messages cached or drawn before the user was blocked or ignored, or
+/// before the plugin started. Phoenix keeps each message under
+/// `<channel>:<message>`.
 async fn purge(users: Vec<String>) {
    if users.is_empty() {
       return;
    }
-   let marks = vec!["?"; users.len()].join(",");
-   let query = format!(
-      "SELECT k FROM messages WHERE CAST(json_extract(CAST(v AS TEXT), '$.author.id') AS TEXT) IN \
-       ({marks})"
-   );
+   let marks = (1..=users.len())
+      .map(|index| format!("?{index}"))
+      .collect::<Vec<_>>()
+      .join(",");
+   let people = [
+      "author",
+      "interaction.user",
+      "interaction_metadata.user",
+      "referenced_message.author",
+   ];
+   let matches = people
+      .map(|path| {
+         format!("CAST(json_extract(CAST(v AS TEXT), '$.{path}.id') AS TEXT) IN ({marks})")
+      })
+      .join(" OR ");
+   let query = format!("SELECT k, CAST(v AS TEXT) FROM messages WHERE {matches}");
    let rows = match sql(query, users).await {
       Ok(rows) => rows,
       Err(err) => {
@@ -351,13 +470,22 @@ async fn purge(users: Vec<String>) {
          return;
       },
    };
+   let rules = Rules::load();
    let mut dropped = 0;
    for row in rows.rows {
-      let key = match row.into_iter().next() {
-         Some(Cell::Text(text)) => text,
-         Some(Cell::Blob(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
-         _ => continue,
+      let mut cells = row.into_iter().map(|cell| {
+         match cell {
+            Cell::Text(text) => Some(text),
+            Cell::Blob(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            _ => None,
+         }
+      });
+      let (Some(Some(key)), Some(Some(message))) = (cells.next(), cells.next()) else {
+         continue;
       };
+      if Value::parse(&message).is_none_or(|message| rules.shows(&message)) {
+         continue;
+      }
       let Some((channel, message)) = key.split_once(':') else {
          continue;
       };
@@ -407,9 +535,9 @@ async fn full_page(channel_path: &str, direction: &str, page: &[Value]) -> Optio
       if more.kind() != sunbird::plugin::json::Kind::Array {
          return None;
       }
-      let more: Vec<String> = more.items().iter().map(|item| item.to_text()).collect();
-      raw = more;
-      let more_visible: Vec<String> = raw_visible(&raw);
+      let more = more.items();
+      raw = more.iter().map(|item| item.to_text()).collect();
+      let more_visible = visible(&more);
       if direction == "before" {
          kept.extend(more_visible);
       } else {
@@ -436,9 +564,9 @@ async fn full_page(channel_path: &str, direction: &str, page: &[Value]) -> Optio
 struct NoBlockedMessages;
 
 #[sunbird_sdk::plugin(
-      grants: [rewrite, discord_write],
-   description: "Hides messages from blocked (and optionally ignored) users completely",
-   version: "1.2.0",
+   grants: [rewrite, discord_write],
+   description: "Hide all blocked/ignored messages from chat completely.",
+   version: "1.3.0",
    author: "Nachtasyl",
    restart: true,
    tags: Hook,
@@ -518,15 +646,19 @@ impl Plugin for NoBlockedMessages {
 
    fn rewrite(tag: Hook, payload: &Payload) -> rewrite_handler::Verdict {
       let json = payload.json();
-      match tag {
-         Hook::MessageCreate | Hook::MessageUpdate => {
-            if STATE.with(|state| state.borrow().should_hide(author_id(&json).as_deref())) {
-               rewrite_handler::Verdict::Drop
-            } else {
-               rewrite_handler::Verdict::Keep
-            }
-         },
-         _ => rewrite_handler::Verdict::Keep,
+      if !matches!(tag, Hook::MessageCreate | Hook::MessageUpdate) {
+         return rewrite_handler::Verdict::Keep;
+      }
+      let rules = Rules::load();
+      let fate = STATE.with_borrow(|state| rules.fate(state, &json));
+      // A collapsed message without its notification never reaches the open
+      // chat either, as in Equicord.
+      let muted =
+         tag == Hook::MessageCreate && fate.suppressed && rules.options.disable_notifications;
+      if fate.visible && !muted {
+         rewrite_handler::Verdict::Keep
+      } else {
+         rewrite_handler::Verdict::Drop
       }
    }
 

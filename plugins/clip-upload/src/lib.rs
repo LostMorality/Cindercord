@@ -1,11 +1,16 @@
-//! `/clip` sends an MP4 as a Discord clip: it reserves an upload, puts the file
-//! there, then posts the message that uses it.
+//! Sends an MP4 as a Discord clip: it reserves an upload, puts the file there,
+//! then posts the message that uses it. `/upload-clip-file` opens the
+//! original's dialog, as the `+` menu takes no row here, and `/clip` sends one
+//! right away.
+
+mod dialog;
 
 use std::{
    cell::RefCell,
    collections::VecDeque,
 };
 
+use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use sunbird::plugin::{
    commands::{
       Command,
@@ -55,16 +60,41 @@ const CLIP_UUID: &[u8; 16] = b"\xA1\xC8\x52\x99\x33\x46\x4D\xB8\x88\xF0\x83\xF5\
 /// What the upload is reserved as, which the PUT has to repeat.
 const MP4: &str = "video/mp4";
 
+/// `deferred`: sends the next clip waiting, or opens the dialog for a channel.
+const SEND: u32 = 0;
+const OPEN: u32 = 1;
+/// `invoked`: the command that sends right away and the one with the dialog.
+const CLIP: u32 = 0;
+const DIALOG: u32 = 1;
+
 #[derive(sunbird_sdk::ToJson)]
 struct Reservation<'a> {
-   files: Vec<Reserved<'a>>,
+   #[json(skip_if_none)]
+   content: Option<String>,
+   files:   Vec<Reserved<'a>>,
 }
 
 #[derive(sunbird_sdk::ToJson)]
 struct Reserved<'a> {
    filename:              &'a str,
    file_size:             usize,
+   #[json(skip_if_none)]
+   id:                    Option<String>,
    is_clip:               bool,
+   #[json(skip_if_none)]
+   is_spoiler:            Option<bool>,
+   #[json(skip_if_none)]
+   is_remix:              Option<bool>,
+   #[json(skip_if_none)]
+   is_thumbnail:          Option<bool>,
+   #[json(skip_if_none)]
+   title:                 Option<String>,
+   #[json(skip_if_none)]
+   application_id:        Option<String>,
+   #[json(skip_if_none)]
+   clip_created_at:       Option<String>,
+   #[json(skip_if_none)]
+   clip_participant_ids:  Option<Vec<String>>,
    original_content_type: &'a str,
 }
 
@@ -82,8 +112,17 @@ struct Slot {
 
 #[derive(sunbird_sdk::ToJson)]
 struct Message<'a> {
-   content:     &'a str,
-   attachments: Vec<Clip<'a>>,
+   content:           &'a str,
+   attachments:       Vec<Clip<'a>>,
+   #[json(skip_if_none)]
+   message_reference: Option<Reference>,
+}
+
+/// The message a clip replies to.
+#[derive(sunbird_sdk::ToJson)]
+struct Reference {
+   message_id: String,
+   channel_id: String,
 }
 
 #[derive(sunbird_sdk::ToJson)]
@@ -94,6 +133,14 @@ struct Clip<'a> {
    #[json(skip_if_none)]
    title:                Option<String>,
    is_clip:              bool,
+   #[json(skip_if_none)]
+   is_spoiler:           Option<bool>,
+   #[json(skip_if_none)]
+   is_remix:             Option<bool>,
+   #[json(skip_if_none)]
+   is_thumbnail:         Option<bool>,
+   #[json(skip_if_none)]
+   application_id:       Option<String>,
    clip_created_at:      String,
    clip_participant_ids: Vec<String>,
 }
@@ -110,10 +157,27 @@ struct Picked {
    title:   Option<String>,
    channel: u64,
    me:      u64,
+   /// What was set in the dialog, none from `/clip`.
+   details: Option<Details>,
+}
+
+/// What the dialog says about a clip.
+struct Details {
+   /// The dialog it came from.
+   serial:       u64,
+   message:      String,
+   spoiler:      bool,
+   remix:        bool,
+   thumbnail:    bool,
+   created_at:   String,
+   participants: Vec<String>,
+   application:  Option<String>,
+   /// The message the box was replying to.
+   reply:        Option<u64>,
 }
 
 thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
+   static COMMANDS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
    /// What `deferred` has yet to send.
    static PICKED: RefCell<VecDeque<Picked>> = const { RefCell::new(VecDeque::new()) };
    /// The accounts a clip is uploading for. An upload outlasts a switch to
@@ -212,7 +276,6 @@ fn accepted(response: Response) -> Result<String, String> {
 /// Marks the account in front as uploading and returns it, else says why `file`
 /// can't go out.
 fn start(file: &File) -> Result<u64, String> {
-   let me = current_user().ok_or("Discord has not signed in yet")?;
    if file.bytes.len() > LARGEST_MIB << 20 {
       return Err(format!(
          "{} is over {LARGEST_MIB} MiB, the most /clip takes",
@@ -222,6 +285,12 @@ fn start(file: &File) -> Result<u64, String> {
    if !is_mp4(&file.bytes) {
       return Err(format!("{} is not an MP4", file.filename));
    }
+   claim()
+}
+
+/// Marks the account in front as uploading and returns it.
+fn claim() -> Result<u64, String> {
+   let me = current_user().ok_or("Discord has not signed in yet")?;
    if UPLOADING.with_borrow(|uploading| uploading.contains(&me)) {
       return Err("A clip is still uploading, so this one was not sent".to_owned());
    }
@@ -230,12 +299,26 @@ fn start(file: &File) -> Result<u64, String> {
 }
 
 /// Has Discord reserve an upload for `file`.
-async fn reserve(file: &File, channel: u64) -> Result<Slot, String> {
+async fn reserve(
+   file: &File,
+   title: Option<&String>,
+   channel: u64,
+   details: Option<&Details>,
+) -> Result<Slot, String> {
    let reservation = Reservation {
-      files: vec![Reserved {
+      content: details.map(|details| details.message.clone()),
+      files:   vec![Reserved {
          filename:              &file.filename,
          file_size:             file.bytes.len(),
+         id:                    details.map(|_| "0".to_owned()),
          is_clip:               true,
+         is_spoiler:            details.map(|details| details.spoiler),
+         is_remix:              details.map(|details| details.remix),
+         is_thumbnail:          details.map(|details| details.thumbnail),
+         title:                 details.and(title.cloned()),
+         application_id:        details.and_then(|details| details.application.clone()),
+         clip_created_at:       details.map(|details| details.created_at.clone()),
+         clip_participant_ids:  details.map(|details| details.participants.clone()),
          original_content_type: MP4,
       }],
    };
@@ -249,7 +332,25 @@ async fn reserve(file: &File, channel: u64) -> Result<Slot, String> {
    .and_then(accepted)?;
    Slots::parse(&slots)
       .and_then(|slots| slots.attachments.into_iter().next())
-      .ok_or_else(|| "Discord gave the clip no place to upload to".to_owned())
+      .ok_or_else(|| {
+         if details.is_some() {
+            "Discord did not return an upload slot."
+         } else {
+            "Discord gave the clip no place to upload to"
+         }
+         .to_owned()
+      })
+}
+
+/// What follows Discord's clip UUID in `bytes`, its JSON in a clip saved on
+/// this device.
+fn uuid_box(bytes: &[u8]) -> Option<&[u8]> {
+   let at = bytes
+      .windows(CLIP_UUID.len() + 4)
+      .rposition(|window| window == &MARKER[4..])?;
+   bytes
+      .get(at + CLIP_UUID.len() + 4..)
+      .filter(|rest| !rest.is_empty())
 }
 
 /// Ensures `bytes` contains Discord's top-level clip `uuid` box. Strips any
@@ -324,18 +425,30 @@ async fn send_clip(picked: Picked) {
       title,
       channel,
       me,
+      details,
    } = picked;
+   if details.is_some() {
+      toast("Checking clip file.");
+   }
    stamp_mp4(&mut file.bytes);
-   let (sent, slot) = match reserve(&file, channel).await {
+   let (sent, slot) = match reserve(&file, title.as_ref(), channel, details.as_ref()).await {
       Ok(slot) => {
-         toast(&format!("Uploading {}", file.filename));
-         let sent = deliver(file, title, &slot, channel, me).await;
+         if details.is_none() {
+            toast(&format!("Uploading {}", file.filename));
+         }
+         let sent = deliver(file, title, &slot, channel, me, details.as_ref()).await;
          (sent, Some(slot))
       },
       Err(why) => (Err(why), None),
    };
    UPLOADING.with_borrow_mut(|uploading| uploading.retain(|&account| account != me));
+   if let Some(details) = &details {
+      dialog::finish(details.serial, sent.is_ok());
+   }
    let Err(why) = sent else {
+      if details.is_some() {
+         toast("Clip uploaded.");
+      }
       return;
    };
    // Told before the cleanup, which a dead network can hold for 30 seconds.
@@ -380,7 +493,12 @@ async fn deliver(
    slot: &Slot,
    channel: u64,
    me: u64,
+   details: Option<&Details>,
 ) -> Result<(), String> {
+   let canceled = || details.is_some_and(|details| dialog::closed(details.serial));
+   if canceled() {
+      return Err("Upload canceled.".to_owned());
+   }
    let put = fetch(Request {
       method:  Method::Put,
       url:     slot.upload_url.clone(),
@@ -388,8 +506,12 @@ async fn deliver(
       body:    Some(file.bytes),
    })
    .await;
+   if canceled() {
+      return Err("Upload canceled.".to_owned());
+   }
    match put {
       Ok(response) if (200..300).contains(&response.status) => {},
+      _ if details.is_some() => return Err("Upload failed.".to_owned()),
       Ok(response) => {
          return Err(format!(
             "The upload failed ({}), so nothing was sent",
@@ -400,18 +522,30 @@ async fn deliver(
       Err(_) => return Err("The upload failed, so nothing was sent".to_owned()),
    }
    let message = Message {
-      content:     "",
-      attachments: vec![Clip {
+      content:           details.map_or("", |details| details.message.as_str()),
+      attachments:       vec![Clip {
          id: "0",
          filename: &file.filename,
          uploaded_filename: &slot.upload_filename,
          title,
          is_clip: true,
+         is_spoiler: details.map(|details| details.spoiler),
+         is_remix: details.map(|details| details.remix),
+         is_thumbnail: details.map(|details| details.thumbnail),
+         application_id: details.and_then(|details| details.application.clone()),
          // The picker hands over no date.
-         clip_created_at: timestamp(now()),
+         clip_created_at: details
+            .map_or_else(|| timestamp(now()), |details| details.created_at.clone()),
          // Only who sends it, since the file doesn't say who else is in it.
-         clip_participant_ids: vec![me.to_string()],
+         clip_participant_ids: details
+            .map_or_else(|| vec![me.to_string()], |details| details.participants.clone()),
       }],
+      message_reference: details.and_then(|details| details.reply).map(|message| {
+         Reference {
+            message_id: message.to_string(),
+            channel_id: channel.to_string(),
+         }
+      }),
    };
    let body = message.to_json();
    // Requests go out as whichever account is in front right before dispatch.
@@ -431,22 +565,34 @@ async fn deliver(
    .map(drop)
 }
 
+/// Has `deferred` send a clip from the dialog.
+fn queue(file: File, title: String, channel: u64, me: u64, details: Details) {
+   let picked = Picked {
+      file,
+      title: Some(title),
+      channel,
+      me,
+      details: Some(details),
+   };
+   PICKED.with_borrow_mut(|waiting| waiting.push_back(picked));
+   defer(SEND, 0);
+}
+
 struct ClipUpload;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [discord_write, http],
-   description: "Sends an MP4 of up to 25 MiB as a Discord clip with /clip, opening a file picker \
-                 when run (Desktop)",
-   version: "0.1.0",
-   // The first release whose commands take files.
-   min_sunbird: "2026.12.10.1147",
+   grants: [discord_write, files, gateway, http, surfaces],
+   description: "Adds a button to upload a local video file as a Discord clip. The button is \
+                 /upload-clip-file here.",
+   version: "0.1.1",
+   min_sunbird: "2026.12.24.1700",
    author: "DarkPhilosophy",
 )]
 impl Plugin for ClipUpload {
    async fn init() -> Result<(), String> {
       let command = declare_command(
-         0,
+         CLIP,
          "clip",
          "Opens a file picker to send an MP4 as a clip",
          None,
@@ -468,11 +614,30 @@ impl Plugin for ClipUpload {
          ]),
       )
       .map_err(|err| format!("no /clip: {err:?}"))?;
-      COMMAND.set(Some(command));
+      let mut commands = vec![command];
+      let upload = declare_command(
+         DIALOG,
+         "upload-clip-file",
+         "Upload Clip File",
+         None,
+         &CommandShape::Options(Vec::new()),
+      );
+      match upload {
+         Ok(upload) => commands.push(upload),
+         Err(err) => log_write(Level::Warn, &format!("no /upload-clip-file: {err:?}")),
+      }
+      COMMANDS.set(commands);
       Ok(())
    }
 
-   async fn invoked(_tag: u32, invocation: Invocation, place: Place) -> Outcome {
+   async fn invoked(tag: u32, invocation: Invocation, place: Place) -> Outcome {
+      if tag == DIALOG {
+         let Some(channel) = place.channel else {
+            return Outcome::Reply("Open a channel to send a clip in".to_owned());
+         };
+         defer(OPEN, channel);
+         return Outcome::None;
+      }
       let (mut file, mut title) = (None, None);
       for argument in invocation.arguments {
          match argument.value {
@@ -503,15 +668,24 @@ impl Plugin for ClipUpload {
          title,
          channel,
          me,
+         details: None,
       };
       PICKED.with_borrow_mut(|waiting| waiting.push_back(picked));
       // JavaScript plugins stand still until a command returns, so the upload
       // starts after this one has.
-      defer(0, 0);
+      defer(SEND, 0);
       Outcome::None
    }
 
-   async fn deferred(_tag: u32, _id: u64) {
+   async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
+      dialog::event(tag, event).await;
+   }
+
+   async fn deferred(tag: u32, id: u64) {
+      if tag == OPEN {
+         dialog::show(id).await;
+         return;
+      }
       if let Some(picked) = PICKED.with_borrow_mut(VecDeque::pop_front) {
          send_clip(picked).await;
       }

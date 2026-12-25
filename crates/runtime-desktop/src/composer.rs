@@ -1159,7 +1159,7 @@ pub mod buttons {
       phase: u8,
       hitbox: *const c_void,
       window: *const c_void,
-      _app: *mut u8,
+      app: *mut u8,
    ) {
       /// `MouseDownEvent::button`'s byte, past the two `Navigate` niches
       /// (see `double_click.rs`): `Left` 2, `Right` 3, then `Middle` 4 in
@@ -1180,6 +1180,11 @@ pub mod buttons {
             let channel = bar_channel(window);
             let taken =
                context.is_some_and(|mouse| super::surface::button_context(id, mouse, channel));
+            if taken {
+               // Else Discord's own menu for the text field opens on top.
+               // SAFETY: GPUI hands listeners its live `App`.
+               unsafe { modal::stop_propagation(app) };
+            }
             // A middle click no one takes does nothing, as on Discord's own buttons.
             if !taken && context != Some(super::surface::ContextButton::Middle) {
                // GPUI draws the picker over the toast a press may raise, so it

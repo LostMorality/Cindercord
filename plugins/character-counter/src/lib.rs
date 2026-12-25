@@ -9,7 +9,10 @@ use std::cell::{
 };
 
 use sunbird::plugin::{
-   host::current_user,
+   host::{
+      current_user,
+      sleep,
+   },
    json::Value,
    settings::{
       self,
@@ -39,6 +42,10 @@ const LIMIT: usize = 2000;
 /// The limit with Nitro (`premium_type` 2).
 const NITRO_LIMIT: usize = 4000;
 const COLORS: &str = "colorEffects";
+/// How often and how many times the cache is read for an account that just came
+/// to the front, which it holds a little late.
+const RETRY_MS: u32 = 1000;
+const RETRIES: usize = 5;
 
 thread_local! {
    static LISTENER: RefCell<Option<Listener>> = const { RefCell::new(None) };
@@ -110,13 +117,20 @@ fn show(payload: &str) {
    let _ = call(Surface::Composer.name(), ComposerOp::SetOverlay.name(), &args);
 }
 
+/// Draws the counter for the draft as it is now.
+fn redraw() {
+   if let Ok(draft) = call(Surface::Composer.name(), ComposerOp::GetDraft.name(), "{}") {
+      show(&draft);
+   }
+}
+
 struct CharacterCounter;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [surfaces, gateway],
-   description: "Shows how many characters the message box holds against the limit (Desktop)",
-   version: "0.2.1",
+   description: "Adds a character counter to the chat input",
+   version: "0.2.2",
    author: "Cindercord",
 )]
 impl Plugin for CharacterCounter {
@@ -148,10 +162,26 @@ impl Plugin for CharacterCounter {
    async fn setting_changed(key: String, value: Setting) {
       if key == COLORS {
          COLORED.set(!matches!(value, Setting::Switch(false)));
-         if let Ok(draft) = call(Surface::Composer.name(), ComposerOp::GetDraft.name(), "{}") {
-            show(&draft);
-         }
+         redraw();
       }
+   }
+
+   async fn account_switched(user: u64) {
+      MAX.set(LIMIT);
+      for _ in 0..RETRIES {
+         let max = nitro_limit().await;
+         if current_user() != Some(user) {
+            return;
+         }
+         if let Some(max) = max {
+            MAX.set(max);
+            break;
+         }
+         // Not the limit of the account before while this one's is unknown.
+         redraw();
+         sleep(RETRY_MS).await;
+      }
+      redraw();
    }
 
    async fn surface_event(_tag: u32, _area: String, _kind: String, payload: String) {

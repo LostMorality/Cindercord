@@ -1,156 +1,201 @@
-use std::{
-   cell::RefCell,
-   str::FromStr,
+//! TextReplace: find and replace rules, plain and regex, for what you send and
+//! for what others wrote as you see it.
+//!
+//! A settings page can't hold the original's rule cards, so they open from a
+//! button on it.
+
+mod editor;
+mod rules;
+
+use std::cell::{
+   Cell,
+   RefCell,
 };
 
-use exports::sunbird::plugin::messages_handler::Verdict;
+use exports::sunbird::plugin::{
+   messages_handler::Verdict,
+   ui_handler::Event,
+};
+use rules::Rules;
 use sunbird::plugin::{
+   host::current_user,
+   json::Value,
+   log::{
+      Level,
+      write,
+   },
    messages::{
       SendHook,
       hook_send,
    },
-   regex::{
-      Pattern,
-      PatternFlags,
+   settings::{
+      self,
+      Kind,
+      Spec,
+      define,
+   },
+   stores::find_message,
+   surfaces::{
+      Listener,
+      call,
+      listen,
    },
    types::Place,
-   ui::toast,
+   ui::UiError,
+};
+use sunbird_sdk::{
+   MessageBodyKind,
+   MessageBodyOp,
+   Surface,
 };
 
-#[derive(sunbird_sdk::Settings)]
-struct Options {
-   #[setting(
-      key = "rules",
-      title = "Rules",
-      description = "One per line, find=>replace. A find of /pattern/flags is a regex.",
-      default = "",
-      multiline
-   )]
-   rules: String,
-}
+/// The rules as they were kept before, one `find=>replace` to a line.
+const LINES: &str = "rules";
+const EDIT: &str = "editRules";
 
-/// One `find=>replace` line. A literal find becomes an escaped global regex, so
-/// `$&` works in both forms.
-struct Rule {
-   pattern: Pattern,
-   replace: String,
-}
-
-impl FromStr for Rule {
-   type Err = String;
-
-   fn from_str(line: &str) -> Result<Self, Self::Err> {
-      let at = line.rfind("=>").ok_or("missing '=>'")?;
-      let find = line[..at].trim();
-      let pattern = match find
-         .strip_prefix('/')
-         .and_then(|rest| rest.rsplit_once('/'))
-         .filter(|(source, letters)| {
-            !source.is_empty() && letters.chars().all(|letter| letter.is_ascii_lowercase())
-         }) {
-         Some((source, letters)) => Pattern::parse(source, flags(letters)?)?,
-         None => Pattern::parse(&escape(find), PatternFlags::GLOBAL)?,
-      };
-      Ok(Self {
-         pattern,
-         replace: line[at + 2..].to_owned(),
-      })
-   }
-}
-
-fn flags(letters: &str) -> Result<PatternFlags, String> {
-   letters
-      .chars()
-      .try_fold(PatternFlags::empty(), |flags, letter| {
-         let flag = match letter {
-            'g' => PatternFlags::GLOBAL,
-            'i' => PatternFlags::IGNORE_CASE,
-            'm' => PatternFlags::MULTILINE,
-            's' => PatternFlags::DOT_ALL,
-            'u' => PatternFlags::UNICODE,
-            _ => return Err(format!("unsupported flag '{letter}'")),
-         };
-         Ok(flags | flag)
-      })
-}
-
-fn escape(text: &str) -> String {
-   let mut out = String::with_capacity(text.len());
-   for letter in text.chars() {
-      if "\\^$.*+?()[]{}|".contains(letter) {
-         out.push('\\');
-      }
-      out.push(letter);
-   }
-   out
-}
-
-/// Every line with a `=>`, compiled. Broken rules stay out, and their count is
-/// returned.
-struct Rules(Vec<Rule>);
-
-impl Rules {
-   fn parse(text: &str) -> (Self, usize) {
-      let mut broken = 0;
-      let rules = text
-         .lines()
-         .filter(|line| line.contains("=>"))
-         .filter_map(|line| line.parse().inspect_err(|_| broken += 1).ok())
-         .collect();
-      (Self(rules), broken)
-   }
-
-   fn apply(&self, text: &str) -> Option<String> {
-      let out = self.0.iter().fold(text.to_owned(), |out, rule| {
-         rule.pattern.replace(&out, &rule.replace)
-      });
-      (out != text).then_some(out)
-   }
-}
-
-struct State {
-   rules: Rules,
-   _send: SendHook,
-}
+/// Channels for sharing and asking for rules, where replacing would be messy:
+/// Vencord's rules channel, Equicord's requests channel and both supports.
+const EXEMPT: [u64; 4] = [
+   1_102_784_112_584_040_479,
+   1_419_347_113_745_059_961,
+   1_297_590_739_911_573_585,
+   1_026_515_880_080_842_772,
+];
 
 thread_local! {
-   static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+   static RULES: RefCell<Rules> = RefCell::default();
+   static SEND: RefCell<Option<SendHook>> = const { RefCell::new(None) };
+   /// Hears of the messages drawn, while a rule is for those of others.
+   static BODIES: RefCell<Option<Listener>> = const { RefCell::new(None) };
+   static NO_BODIES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Draws other people's messages anew by the rules as they are now.
+fn redraw_others() {
+   let wanted = RULES.with_borrow(Rules::reads_others);
+   if !wanted && BODIES.with_borrow(Option::is_none) || NO_BODIES.get() {
+      return;
+   }
+   let area = Surface::MessageBody.name();
+   if let Err(err) = call(area, MessageBodyOp::Forget.name(), "{}")
+      && !matches!(err, UiError::NotOnThisPlatform)
+   {
+      write(Level::Warn, &format!("others' messages: {}", err.name()));
+   }
+   if !wanted {
+      BODIES.set(None);
+   } else if BODIES.with_borrow(Option::is_none) {
+      match listen(0, area, MessageBodyKind::Drawn.name(), "null") {
+         Ok(listener) => BODIES.set(Some(listener)),
+         Err(err) => {
+            NO_BODIES.set(true);
+            write(
+               Level::Warn,
+               &format!("others' messages stay as they are: {}", err.name()),
+            );
+         },
+      }
+   }
+}
+
+fn old_lines() -> String {
+   define(&[Spec {
+      key:         LINES.to_owned(),
+      title:       "Rules".to_owned(),
+      description: None,
+      kind:        Kind::Multiline(String::new()),
+   }]);
+   match settings::get(LINES) {
+      settings::Value::Text(lines) => lines,
+      _ => String::new(),
+   }
 }
 
 struct TextReplace;
 
 #[sunbird_sdk::plugin(
-   settings: Options,
-   grants: [messages, http],
-   description: "Rewrites your outgoing messages by find and replace rules",
-   version: "0.3.1",
+   grants: [messages, http, files, gateway, surfaces],
+   description: "Replace text in your messages. You can find pre-made rules in the #textreplace-rules channel in Vencord's Server",
+   version: "1.0.0",
+   min_sunbird: "2026.12.24.0100",
    author: "amaanq",
 )]
 impl Plugin for TextReplace {
    async fn init() -> Result<(), String> {
-      let (rules, _) = Rules::parse(&Options::load().rules);
-      STATE.set(Some(State {
-         rules,
-         _send: hook_send(0),
-      }));
+      RULES.set(Rules::load(old_lines));
+      define(&[Spec {
+         key:         EDIT.to_owned(),
+         title:       "Edit Rules".to_owned(),
+         description: Some(
+            "Simple and regex replacements, a rule tester, and import and export".to_owned(),
+         ),
+         kind:        Kind::Button(None),
+      }]);
+      SEND.set(Some(hook_send(0)));
+      redraw_others();
       Ok(())
    }
 
-   fn send(_tag: u32, text: String, _place: Place) -> Verdict {
-      STATE
-         .with_borrow(|state| state.as_ref()?.rules.apply(&text))
-         .map_or(Verdict::Keep, Verdict::Replace)
+   fn send(_tag: u32, text: String, place: Place) -> Verdict {
+      if place
+         .channel
+         .is_some_and(|channel| EXEMPT.contains(&channel))
+      {
+         return Verdict::Keep;
+      }
+      let out = RULES.with_borrow(|rules| rules.apply(&text, rules::MINE));
+      if out == text {
+         Verdict::Keep
+      } else {
+         Verdict::Replace(out)
+      }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
-      let (rules, broken) = Rules::parse(&options.rules);
-      STATE.with_borrow_mut(|state| {
-         if let Some(state) = state {
-            state.rules = rules;
-         }
-      });
-      if broken > 0 {
-         toast(&format!("{broken} rule(s) have an invalid regex"));
+   async fn surface_event(_tag: u32, _area: String, _kind: String, payload: String) {
+      let Some(payload) = Value::parse(&payload) else {
+         return;
+      };
+      let (Some(message), Some(content)) = (
+         payload.get("message").and_then(|id| id.unsigned()),
+         payload.get("content").and_then(|content| content.text()),
+      ) else {
+         return;
+      };
+      let replaced = || RULES.with_borrow(|rules| rules.apply(&content, rules::OTHERS));
+      if replaced() == content {
+         return;
       }
+      let author = find_message(message)
+         .await
+         .and_then(|message| message.author()?.id());
+      if author.is_none() || author == current_user() {
+         return;
+      }
+      // The rules may have changed while the author was looked up.
+      let out = replaced();
+      if out == content {
+         return;
+      }
+      let args = format!(
+         "{{\"message\":\"{message}\",\"blocks\":[{{\"text\":{}}}]}}",
+         out.to_json()
+      );
+      if let Err(err) = call(
+         Surface::MessageBody.name(),
+         MessageBodyOp::Set.name(),
+         &args,
+      ) {
+         write(Level::Warn, &format!("others' messages: {}", err.name()));
+      }
+   }
+
+   async fn setting_pressed(key: String) {
+      if key == EDIT {
+         editor::open();
+      }
+   }
+
+   async fn ui_event(tag: u32, event: Event, _place: Place) {
+      editor::event(tag, event).await;
    }
 }

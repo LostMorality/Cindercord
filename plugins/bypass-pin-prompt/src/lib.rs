@@ -110,8 +110,8 @@ struct BypassPinPrompt;
 #[sunbird_sdk::plugin(
    tags: Hook,
    grants: [discord_write],
-   description: "Pins and unpins messages without the confirmation prompt",
-   version: "0.1.1",
+   description: "Bypass the pin prompt when using the pin functions",
+   version: "0.1.2",
    author: "Cindercord",
 )]
 impl Plugin for BypassPinPrompt {

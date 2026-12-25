@@ -23,12 +23,13 @@ use sunbird::plugin::{
       write,
    },
    settings::{
+      Field,
+      FieldKind,
       Hold,
       Kind,
-      Spec,
       SwitchSpec,
       Value as SettingValue,
-      define as define_settings,
+      define_page,
       get as get_setting,
    },
    stores::{
@@ -234,63 +235,75 @@ fn key(tag: &TagDef, field: &str) -> String {
    format!("tagSettings.{}.{field}", tag.name)
 }
 
-fn switch_spec(key: String, title: String, description: &str, default: bool) -> Spec {
-   Spec {
+fn switch_field(key: String, title: &str, description: Option<&str>, default: bool) -> Field {
+   Field {
       key,
-      title,
-      description: Some(description.to_owned()),
-      kind: Kind::Switch(SwitchSpec {
+      title: title.to_owned(),
+      description: description.map(str::to_owned),
+      kind: FieldKind::Basic(Kind::Switch(SwitchSpec {
          default,
          holds: None,
-      }),
+      })),
    }
 }
 
-fn specs() -> Vec<Spec> {
-   let mut specs = vec![
-      switch_spec(
+/// The settings page: the original's switches, then a card per tag. `options`
+/// has the texts the examples show, else they show the defaults.
+fn fields(options: Option<&Options>) -> Vec<Field> {
+   let mut fields = vec![
+      switch_field(
          "dontShowForBots".to_owned(),
-         "Dont Show For Bots".to_owned(),
-         "Don't show extra tags for bots (excluding webhooks)",
+         "Dont Show For Bots",
+         Some("Don't show extra tags for bots (excluding webhooks)"),
          false,
       ),
-      switch_spec(
+      switch_field(
          "showWebhookTagFully".to_owned(),
-         "Show Webhook Tag Fully".to_owned(),
-         "Show Webhook tag in followed channels like announcements",
+         "Show Webhook Tag Fully",
+         Some("Show Webhook tag in followed channels like announcements"),
          false,
       ),
-      Spec {
+      Field {
          key:         "noAppsAllowed".to_owned(),
          title:       "No Apps Allowed".to_owned(),
          description: Some("Replaces app for bot".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
+         kind:        FieldKind::Basic(Kind::Switch(SwitchSpec {
             default: false,
             holds:   Some(Hold::Tweak(Tweak::MoreUserTags.name().to_owned())),
-         }),
+         })),
       },
    ];
-   for tag in &TAGS {
-      specs.push(Spec {
-         key:         key(tag, "text"),
-         title:       format!("{} text", tag.display_name),
-         description: Some(format!("{}. Text shown on the tag", tag.description)),
-         kind:        Kind::Text(tag.display_name.to_owned()),
-      });
-      specs.push(switch_spec(
-         key(tag, "showInChat"),
-         format!("{} in chat", tag.display_name),
-         "Show this tag next to names in messages",
-         true,
-      ));
-      specs.push(switch_spec(
-         key(tag, "showInNotChat"),
-         format!("{} in lists", tag.display_name),
-         "Show this tag in the member and DM lists",
-         true,
-      ));
+   for (index, tag) in TAGS.iter().enumerate() {
+      let text = options.map_or(tag.display_name, |options| &options.tags[index].text);
+      fields.extend([
+         Field {
+            key:         format!("card:{}", tag.name),
+            title:       format!("{} Tag", tag.display_name),
+            description: Some(tag.description.to_owned()),
+            kind:        FieldKind::Notice(false),
+         },
+         Field {
+            key:         format!("example:{}", tag.name),
+            title:       format!("Example: {}", text.to_uppercase()),
+            description: None,
+            kind:        FieldKind::Notice(false),
+         },
+         Field {
+            key:         key(tag, "text"),
+            title:       format!("Text on tag (default: {})", tag.display_name),
+            description: None,
+            kind:        FieldKind::Basic(Kind::Text(tag.display_name.to_owned())),
+         },
+         switch_field(key(tag, "showInChat"), "Show in messages", None, true),
+         switch_field(
+            key(tag, "showInNotChat"),
+            "Show in member list and profiles",
+            None,
+            true,
+         ),
+      ]);
    }
-   specs
+   fields
 }
 
 fn switch(key: &str, default: bool) -> bool {
@@ -539,6 +552,48 @@ async fn row_json(table: &str, key: String) -> Result<Option<Value>, String> {
       .and_then(|text| Value::parse(&text)))
 }
 
+/// A server as cached. Newer builds keep its roles in a table of their own, so
+/// they are put back into it here.
+async fn guild_row(guild: u64) -> Result<Option<Value>, String> {
+   let key = format!("{guild:020}");
+   let found = row_json("guilds", key.clone()).await?;
+   let whole = found.as_ref().is_none_or(|guild| {
+      guild
+         .get("roles")
+         .is_some_and(|roles| !roles.items().is_empty() || !roles.entries().is_empty())
+   });
+   if whole {
+      return Ok(found);
+   }
+   let joined = sql(
+      "SELECT json_set(CAST(v AS TEXT), '$.roles', json((SELECT \
+       json_group_array(json(json_set(CAST(r.v AS TEXT), '$.id', CAST(CAST(substr(r.k, 22) AS \
+       INTEGER) AS TEXT)))) FROM roles r WHERE r.k > ? AND r.k < ?))) AS v FROM guilds WHERE k = \
+       ? LIMIT 1"
+         .to_owned(),
+      vec![format!("{key}:"), format!("{key};"), key],
+   )
+   .await;
+   match joined {
+      Ok(rows) => {
+         let text = text_cell(rows.rows.first().and_then(|row| row.first()));
+         Ok(text.and_then(|text| Value::parse(&text)).or(found))
+      },
+      // A build without that table keeps the roles on the row.
+      Err(err) if err.contains("no such table") => Ok(found),
+      Err(err) => Err(err),
+   }
+}
+
+/// The overwrites newer builds keep in a table of their own.
+async fn stored_overwrites(guild: u64, channel: u64) -> Result<Option<Value>, String> {
+   let row = match row_json("channel_overwrites", format!("{guild:020}:{channel:020}")).await {
+      Err(err) if err.contains("no such table") => None,
+      row => row?,
+   };
+   Ok(row.map(|row| row.get("permission_overwrites").unwrap_or(row)))
+}
+
 fn parse_guild(json: &Value) -> Option<Guild> {
    let owner = json.get("properties")?.get("owner_id")?.unsigned()?;
    let roles = json
@@ -553,7 +608,10 @@ fn parse_guild(json: &Value) -> Option<Guild> {
 
 fn parse_overwrites(json: &Value) -> Option<Vec<Overwrite>> {
    let list = json.get("permission_overwrites")?;
-   Some(
+   Some(overwrite_list(&list))
+}
+
+fn overwrite_list(list: &Value) -> Vec<Overwrite> {
       list
          .items()
          .iter()
@@ -564,8 +622,7 @@ fn parse_overwrites(json: &Value) -> Option<Vec<Overwrite>> {
                deny:  bits(overwrite.get("deny")),
             })
          })
-         .collect(),
-   )
+         .collect()
 }
 
 fn role_ids(member: &Value) -> Vec<u64> {
@@ -579,7 +636,7 @@ fn role_ids(member: &Value) -> Vec<u64> {
 }
 
 async fn load_guild(guild: u64) -> Result<(), String> {
-   let parsed = row_json("guilds", format!("{guild:020}"))
+   let parsed = guild_row(guild)
       .await?
       .as_ref()
       .and_then(parse_guild);
@@ -597,6 +654,10 @@ async fn load_channel(guild: u64, channel: u64) -> Result<(), String> {
       };
       if let Some(found) = parse_overwrites(&json) {
          overwrites = found;
+         break;
+      }
+      if let Some(found) = stored_overwrites(guild, id).await? {
+         overwrites = overwrite_list(&found);
          break;
       }
       match json.get("parent_id").and_then(|parent| parent.unsigned()) {
@@ -845,14 +906,18 @@ struct MoreUserTags;
 #[sunbird_sdk::plugin(
    tags: Hook,
    grants: [gateway, surfaces],
-   description: "Adds tags for webhooks and moderator roles (owner, admin, etc.) next to names in chat and the member list",
-   version: "1.0.2",
+   description: "Adds tags for webhooks and moderative roles (owner, admin, etc.)",
+   version: "1.0.3",
+   min_sunbird: "2026.12.19.2012",
    author: "Cindercord",
 )]
 impl Plugin for MoreUserTags {
    async fn init() -> Result<(), String> {
-      define_settings(&specs());
-      OPTIONS.set(Some(load_options()));
+      // Saved values can only be read once their settings are on the page.
+      define_page(&fields(None));
+      let options = load_options();
+      define_page(&fields(Some(&options)));
+      OPTIONS.set(Some(options));
       let author = decorate(Hook::Author.into(), Decoration::AuthorName.name(), TAG_PRIORITY);
       let members = decorate(Hook::Members.into(), Decoration::MemberName.name(), TAG_PRIORITY);
       if author.is_err() && members.is_err() {
@@ -910,8 +975,12 @@ impl Plugin for MoreUserTags {
       }
    }
 
-   async fn setting_changed(_key: String, _value: SettingValue) {
-      OPTIONS.set(Some(load_options()));
+   async fn setting_changed(key: String, _value: SettingValue) {
+      let options = load_options();
+      if key.ends_with(".text") {
+         define_page(&fields(Some(&options)));
+      }
+      OPTIONS.set(Some(options));
       invalidate(None);
    }
 

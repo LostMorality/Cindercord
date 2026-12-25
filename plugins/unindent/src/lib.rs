@@ -4,6 +4,7 @@ use std::{
 };
 
 use exports::sunbird::plugin::{
+   discord_write_handler::RequestVerdict,
    messages_handler::Verdict as SendVerdict,
    rewrite_handler::Verdict as RewriteVerdict,
 };
@@ -38,6 +39,7 @@ struct State {
    _create:   gateway::Subscription,
    _update:   gateway::Subscription,
    _messages: discord::Interceptor,
+   _edit:     discord::Interceptor,
    _send:     messages::SendHook,
 }
 
@@ -49,8 +51,8 @@ struct UnindentCode;
 
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write, messages],
-   description: "Removes shared leading indentation from fenced code blocks",
-   version: "1.0.0",
+   description: "Trims leading indentation from codeblocks",
+   version: "1.0.1",
    author: "luci.78",
 )]
 impl Plugin for UnindentCode {
@@ -66,6 +68,10 @@ impl Plugin for UnindentCode {
          _messages: discord_write::intercept_responses(0, &Route {
             method:   Some(Method::Get),
             endpoint: Api::Messages.into(),
+         }),
+         _edit:     discord_write::intercept_requests(0, &Route {
+            method:   Some(Method::Patch),
+            endpoint: Api::Message.into(),
          }),
          _send:     messages::hook_send(0),
       }));
@@ -90,6 +96,12 @@ impl Plugin for UnindentCode {
       }
       body.messages().iter().for_each(unindent_message);
       None
+   }
+
+   /// An edit on its way out, which the send hook does not see.
+   fn discord_request(_tag: u32, _request: Request, body: &Body) -> RequestVerdict {
+      body.messages().iter().for_each(unindent_message);
+      RequestVerdict::Keep
    }
 
    fn send(_tag: u32, text: String, _place: Place) -> SendVerdict {
@@ -181,60 +193,29 @@ fn unindent_fence(block: &str, close_ticks: usize) -> Cow<'_, str> {
    Cow::Owned(out)
 }
 
-fn leading_width(line: &str) -> usize {
-   let mut width = 0;
-   for byte in line.bytes() {
-      match byte {
-         b' ' => width += 1,
-         b'\t' => width += 2,
-         _ => break,
-      }
-   }
-   width
-}
-
-fn strip_columns(line: &str, mut cols: usize) -> Cow<'_, str> {
-   let bytes = line.as_bytes();
-   let mut at = 0;
-   while cols > 0 && at < bytes.len() {
-      match bytes[at] {
-         b' ' => {
-            cols -= 1;
-            at += 1;
-         },
-         b'\t' if cols >= 2 => {
-            cols -= 2;
-            at += 1;
-         },
-         b'\t' => {
-            let mut out = String::with_capacity(line.len() - at);
-            out.push(' ');
-            out.push_str(&line[at + 1..]);
-            return Cow::Owned(out);
-         },
-         _ => break,
-      }
-   }
-   Cow::Borrowed(&line[at..])
-}
-
+/// `s` without the spaces every line with text starts with. A tab, which only
+/// a bot can send, counts as 4 spaces.
 fn unindent_block(s: &str) -> Cow<'_, str> {
-   let Some(min_indent) = s
+   let spaced = if s.contains('\t') {
+      Cow::Owned(s.replace('\t', "    "))
+   } else {
+      Cow::Borrowed(s)
+   };
+   let Some(min_indent) = spaced
       .split('\n')
-      .filter(|line| !line.trim_matches([' ', '\t', '\r']).is_empty())
-      .map(leading_width)
+      .filter(|line| !line.trim().is_empty())
+      .map(|line| line.len() - line.trim_start_matches(' ').len())
       .min()
       .filter(|&n| n > 0)
    else {
-      return Cow::Borrowed(s);
+      return spaced;
    };
-
-   let mut out = String::with_capacity(s.len());
-   for (index, line) in s.split('\n').enumerate() {
-      if index > 0 {
-         out.push('\n');
-      }
-      out.push_str(&strip_columns(line, min_indent));
-   }
-   Cow::Owned(out)
+   let indent = " ".repeat(min_indent);
+   Cow::Owned(
+      spaced
+         .split('\n')
+         .map(|line| line.strip_prefix(&indent).unwrap_or(line))
+         .collect::<Vec<_>>()
+         .join("\n"),
+   )
 }

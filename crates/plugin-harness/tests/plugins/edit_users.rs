@@ -24,6 +24,17 @@ fn reply(app: &App, name: &str, typed: &str) -> String {
    app.toasts().pop().expect("the command replies")
 }
 
+/// Presses the open dialog's button named `label`.
+fn press(app: &App, label: &str) {
+   let page = app.page();
+   let at = page
+      .buttons()
+      .iter()
+      .position(|button| *button == label)
+      .unwrap_or_else(|| panic!("no {label} button"));
+   page.press(at);
+}
+
 scenario!(renames_someone_until_their_name_is_reset, |app| {
    let (user, other) = (app.user(), app.user());
 
@@ -71,10 +82,14 @@ scenario!(renames_from_the_menu_on_someone, |app| {
 
    edit.press(user);
    app.page().type_text(0, "  Boss  ");
-   app.page().press(1);
+   press(app, "Save");
    assert_eq!(shown(app, user).as_deref(), Some("Boss"));
+   assert_eq!(app.toasts(), ["User edits saved."]);
 
+   // Reset All only clears the form, as a dismissed dialog changes nothing.
    edit.press(user);
-   app.page().press(0);
+   press(app, "Reset All");
+   assert_eq!(shown(app, user).as_deref(), Some("Boss"));
+   press(app, "Save");
    assert_eq!(shown(app, user), None);
 });

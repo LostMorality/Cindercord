@@ -1,9 +1,9 @@
 //! Equicord's FakeDeafen: others see you muted or deafened while you still
 //! hear and speak. The voice state frames (op 4) the client sends are rewritten
 //! on their way out, which `gateway-send` does on every build. Turning a fake
-//! on or off resends the voice state at once through the `presence` surface;
-//! hosts without it apply the change with the next voice state Discord sends
-//! itself (joining, muting, deafening).
+//! on or off asks the `presence` surface to resend the voice state; hosts
+//! that can't apply the change with the next voice state Discord sends itself
+//! (joining, muting, deafening).
 
 use std::cell::{
    Cell,
@@ -264,7 +264,7 @@ fn refresh_voice_state() {
       "{}",
    ) {
       Ok(_) => {},
-      Err(UiError::NotFoundInThisBuild) => {
+      Err(UiError::NotFoundInThisBuild | UiError::Refused) => {
          if !WARNED.replace(true) {
             toast("FakeDeafen: shows to others the next time your voice state changes");
          }
@@ -310,7 +310,7 @@ struct FakeDeafen;
    settings: Options,
    grants: [gateway_send, surfaces],
    description: "Fake deafen or fake mute yourself, independently (Desktop)",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cindercord",
    tags: Hook,
 )]

@@ -231,7 +231,42 @@ fn title(name: &str, color: Option<u64>, count: usize) -> String {
    )
 }
 
-/// The role's name and colour: from the server's role list.
+/// The server `guild` as the client has it stored.
+async fn cached_server(guild: &str) -> Option<Value> {
+   let id = guild.parse::<u64>().ok()?;
+   first_json(
+      "SELECT CAST(v AS TEXT) FROM guilds WHERE k = ? LIMIT 1".to_owned(),
+      vec![format!("{id:020}")],
+   )
+   .await
+}
+
+/// `role` where newer builds keep it, in a table of its own.
+async fn stored_role(guild: &str, role: &str) -> Option<(String, Option<u64>)> {
+   let (guild, role) = (guild.parse::<u64>().ok()?, role.parse::<u64>().ok()?);
+   let role = first_json(
+      "SELECT CAST(v AS TEXT) FROM roles WHERE k = ? LIMIT 1".to_owned(),
+      vec![format!("{guild:020}:{role:020}")],
+   )
+   .await?;
+   Some((
+      field(&role, "name")?,
+      role.get("color").and_then(|color| color.unsigned()),
+   ))
+}
+
+/// The first cell `query` finds, read as JSON.
+async fn first_json(query: String, args: Vec<String>) -> Option<Value> {
+   let rows = sql(query, args).await.ok()?;
+   match rows.rows.first()?.first()? {
+      Cell::Text(text) => Value::parse(text),
+      Cell::Blob(bytes) => Value::parse(std::str::from_utf8(bytes).ok()?),
+      _ => None,
+   }
+}
+
+/// The role's name and colour: from the server the client has stored, else
+/// from the server's role list.
 async fn named(guild: &str, role: &str) -> (String, Option<u64>) {
    let find = |roles: &[Value]| {
       let role = roles
@@ -242,6 +277,16 @@ async fn named(guild: &str, role: &str) -> (String, Option<u64>) {
          role.get("color").and_then(|color| color.unsigned()),
       ))
    };
+   let known = cached_server(guild)
+      .await
+      .and_then(|server| server.get("roles"))
+      .and_then(|roles| find(&roles.items()));
+   if let Some(known) = known {
+      return known;
+   }
+   if let Some(stored) = stored_role(guild, role).await {
+      return stored;
+   }
    let listed = body(format!("/guilds/{guild}/roles")).await.ok();
    listed
       .and_then(|roles| find(&roles.items()))
@@ -299,7 +344,7 @@ struct ClickableRoles;
    platform: "desktop",
    grants: [discord_read, gateway, surfaces],
    description: "Click on roles in user profiles and the member list to see which members have them",
-   version: "0.4.1",
+   version: "0.4.2",
    author: "Cindercord",
 )]
 impl Plugin for ClickableRoles {

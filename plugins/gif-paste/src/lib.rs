@@ -21,8 +21,8 @@ struct GifPaste;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [],
-   description: "Puts a GIF chosen in the picker into the message box instead of sending it (Desktop)",
-   version: "0.1.0",
+   description: "Makes picking a gif in the gif picker insert a link into the chatbox instead of instantly sending it",
+   version: "0.1.1",
    author: "Sunbird",
 )]
 impl Plugin for GifPaste {

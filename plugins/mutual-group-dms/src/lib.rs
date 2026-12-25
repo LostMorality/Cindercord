@@ -332,8 +332,8 @@ struct MutualGroupDms;
 
 #[sunbird_sdk::plugin(
    grants: [gateway, surfaces],
-   description: "Shows the group chats you share with someone in a Mutual Groups tab on their full profile",
-   version: "2.0.1",
+   description: "Shows mutual group dms in profiles",
+   version: "2.0.2",
    author: "Cindercord",
 )]
 impl Plugin for MutualGroupDms {

@@ -74,8 +74,8 @@ struct ILoveSpam;
 
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
-   description: "Do not hide messages from likely spammers",
-   version: "1.0.0",
+   description: "Do not hide messages from 'likely spammers'",
+   version: "1.0.1",
    author: "Cindercord",
    tags: Hook,
 )]

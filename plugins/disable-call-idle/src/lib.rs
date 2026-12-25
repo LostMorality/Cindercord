@@ -25,8 +25,8 @@ struct DisableCallIdle;
    platform: "desktop",
    settings: Options,
    grants: [],
-   description: "Stops Discord from leaving a DM call after 3 minutes alone and from moving or disconnecting idle members for server AFK (Desktop)",
-   version: "0.2.0",
+   description: "Disables automatically getting kicked from a DM voice call after 3 minutes and being moved to an AFK voice channel.",
+   version: "0.2.1",
    author: "catboysense",
 )]
 impl Plugin for DisableCallIdle {}

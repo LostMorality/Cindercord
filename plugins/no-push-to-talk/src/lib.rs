@@ -21,8 +21,8 @@ struct NoPushToTalk;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [],
-   description: "Stops voice channels without the Use Voice Activity permission from forcing push to talk. Others may still not hear you (Desktop)",
-   version: "0.1.0",
+   description: "Bypasses the push-to-talk requirement for voice activity in channels that enforce it.",
+   version: "0.1.1",
    author: "Cindercord",
 )]
 impl Plugin for NoPushToTalk {

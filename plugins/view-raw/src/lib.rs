@@ -32,6 +32,8 @@ use sunbird::plugin::{
       ButtonStyle,
       Choice,
       Component,
+      Dialog,
+      DialogSize,
       HoverAction,
       HoverButton,
       MenuAction,
@@ -50,7 +52,7 @@ use sunbird::plugin::{
       add_message_action,
       copy,
       current_place,
-      open_page,
+      open_dialog,
       toast,
    },
 };
@@ -61,6 +63,8 @@ use sunbird_sdk::{
 };
 
 const LABEL: &str = "View Raw";
+/// Users' fields the original's Strip Sensitive Data takes out.
+const SENSITIVE: [&str; 4] = ["email", "phone", "storeCountry", "personalConnectionId"];
 const ROW_ICON: &str = "AngleBrackets";
 const HOVER_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path d="M12.9297 3.25007C12.7343 3.05261 12.4154 3.05226 12.2196 3.24928L11.5746 3.89824C11.3811 4.09297 11.3808 4.40733 11.5739 4.60245L16.5685 9.64824C16.7614 9.84309 16.7614 10.1569 16.5685 10.3517L11.5739 15.3975C11.3808 15.5927 11.3811 15.907 11.5746 16.1017L12.2196 16.7507C12.4154 16.9477 12.7343 16.9474 12.9297 16.7499L19.2604 10.3517C19.4532 10.1568 19.4532 9.84314 19.2604 9.64832L12.9297 3.25007Z"/><path d="M8.42616 4.60245C8.6193 4.40733 8.61898 4.09297 8.42545 3.89824L7.78047 3.24928C7.58466 3.05226 7.26578 3.05261 7.07041 3.25007L0.739669 9.64832C0.5469 9.84314 0.546901 10.1568 0.739669 10.3517L7.07041 16.7499C7.26578 16.9474 7.58465 16.9477 7.78047 16.7507L8.42545 16.1017C8.61898 15.907 8.6193 15.5927 8.42616 15.3975L3.43155 10.3517C3.23869 10.1569 3.23869 9.84309 3.43155 9.64824L8.42616 4.60245Z"/></svg>"#;
 /// The host's name for whichever Copy ID row a menu has.
@@ -73,7 +77,8 @@ enum Hook {
    Root,
    CopyRaw,
    CopyJson,
-   CopyId,
+   /// The message hover bar's button.
+   Hover,
    /// The rows on people, channels and servers.
    Menu,
    GuildRows,
@@ -82,8 +87,23 @@ enum Hook {
    ProfilePressed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
+enum Click {
+   #[choice(value = "Left", label = "Left Click to view the raw content.")]
+   Left,
+   #[choice(value = "Right", label = "Right click to view the raw content.")]
+   Right,
+}
+
 #[derive(sunbird_sdk::Settings)]
 struct Options {
+   #[setting(
+      key = "clickMethod",
+      title = "Click Method",
+      description = "Change the button to view the raw content/data of any message.",
+      default = Click::Left
+   )]
+   click_method: Click,
    #[setting(
       key = "messageContextMenu",
       title = "Message Context Menu",
@@ -91,14 +111,27 @@ struct Options {
       default = false
    )]
    message_menu: bool,
+   #[setting(
+      key = "sortKeys",
+      title = "Sort Keys",
+      description = "Alphabetically sort the keys of the raw data.",
+      default = true
+   )]
+   sort_keys:    bool,
+   #[setting(
+      key = "stripSensitiveData",
+      title = "Strip Sensitive Data",
+      description = "Remove sensitive data from the raw data, such as your email and phone number.",
+      default = true
+   )]
+   strip:        bool,
 }
 
 struct Page {
    _mounted: Mounted,
    raw:      Option<String>,
    json:     String,
-   id:       String,
-   /// What the page is about, as its texts name it: `Message`, `User`.
+   /// What the dialog is about, as its texts name it: `Message`, `User`.
    what:     &'static str,
 }
 
@@ -123,7 +156,7 @@ fn stack(gap: Space, align: Align) -> Stack {
    }
 }
 
-fn text_node(value: &str, style: TextStyle, tag: u32) -> Result<Node, String> {
+fn text_node(value: &str, style: TextStyle, tag: u32) -> Result<Node, UiError> {
    Node::create(
       tag,
       &Component::Text(Text {
@@ -132,10 +165,9 @@ fn text_node(value: &str, style: TextStyle, tag: u32) -> Result<Node, String> {
          color: None,
       }),
    )
-   .map_err(|err| err.name().to_owned())
 }
 
-fn button(label: &str, tag: Hook) -> Result<Node, String> {
+fn button(label: &str, tag: Hook) -> Result<Node, UiError> {
    Node::create(
       u32::from(tag),
       &Component::Button(Button {
@@ -146,111 +178,181 @@ fn button(label: &str, tag: Hook) -> Result<Node, String> {
          disabled: false,
       }),
    )
-   .map_err(|err| err.name().to_owned())
 }
 
-fn show(message: &sunbird::plugin::json::Value) -> Result<(), String> {
-   let json = message.to_pretty_text();
-   let raw = message
-      .get("content")
-      .and_then(|value| value.text())
-      .unwrap_or_default()
-      .to_owned();
-   let author = message
-      .get("author")
-      .and_then(|author| author.get("global_name"))
-      .and_then(|name| name.text())
-      .filter(|name| !name.is_empty())
-      .or_else(|| {
-         message
-            .get("author")
-            .and_then(|author| author.get("username"))
-            .and_then(|name| name.text())
-            .filter(|name| !name.is_empty())
-      });
-   let title = match author {
-      Some(author) => format!("View Raw · {author}"),
-      None => "View Raw".to_owned(),
+/// Where `key` goes among others: symbols, digits and letters in turn, and a
+/// small letter before its capital.
+fn order(key: &str) -> (Vec<(u8, char)>, Vec<bool>) {
+   let place = |letter: char| {
+      let class = if letter.is_alphabetic() {
+         2
+      } else {
+         u8::from(letter.is_numeric())
+      };
+      (class, letter.to_lowercase().next().unwrap_or(letter))
    };
-   let raw_id = message
-      .get("id")
-      .and_then(|id| id.text())
-      .unwrap_or_default()
-      .to_owned();
-
-   let root = Node::create(
-      u32::from(Hook::Root),
-      &Component::Column(stack(Space::Md, Align::Stretch)),
+   (
+      key.chars().map(place).collect(),
+      key.chars().map(char::is_uppercase).collect(),
    )
-   .map_err(|err| err.name())?;
-
-   let actions = Node::create(
-      100,
-      &Component::Row(Stack {
-         wrap: true,
-         ..stack(Space::Sm, Align::Center)
-      }),
-   )
-   .map_err(|err| err.name())?;
-   if !raw.is_empty() {
-      actions.insert(&button("Copy raw message", Hook::CopyRaw)?, None);
-   }
-   actions.insert(&button("Copy raw JSON", Hook::CopyJson)?, None);
-   actions.insert(&button("Copy message ID", Hook::CopyId)?, None);
-
-   root.insert(&text_node("Actions", TextStyle::Heading, 200)?, None);
-   root.insert(&actions, None);
-
-   if !raw.is_empty() {
-      root.insert(&text_node("Raw message", TextStyle::Heading, 201)?, None);
-      root.insert(&text_node(&raw, TextStyle::Code, 202)?, None);
-   }
-   root.insert(&text_node("Raw JSON", TextStyle::Heading, 203)?, None);
-   let code = text_node(&json, TextStyle::Code, 204)?;
-   code.set_code_highlight(true).map_err(|err| err.name())?;
-   root.insert(&code, None);
-
-   let mounted = open_page(&title, &root).map_err(|err| err.name())?;
-   PAGE.set(Some(Page {
-      _mounted: mounted,
-      raw: if raw.is_empty() { None } else { Some(raw) },
-      json,
-      id: raw_id,
-      what: "Message",
-   }));
-   Ok(())
 }
 
-/// Opens the JSON of something other than a message.
-fn show_data(what: &'static str, data: &Value) -> Result<(), String> {
-   let json = data.to_pretty_text();
+fn new_line(out: &mut String, depth: usize) {
+   out.push('\n');
+   out.push_str(&"    ".repeat(depth));
+}
+
+/// Writes `value` as JSON indented by four spaces, with `sort` its keys in
+/// order.
+fn pretty(value: &Value, sort: bool, depth: usize, out: &mut String) {
+   match value.kind() {
+      Kind::Object => {
+         let mut entries = value.entries();
+         if sort {
+            entries.sort_by_cached_key(|(key, _)| order(key));
+         }
+         out.push('{');
+         for (index, (key, value)) in entries.iter().enumerate() {
+            if index > 0 {
+               out.push(',');
+            }
+            new_line(out, depth + 1);
+            out.push_str(&key.to_json());
+            out.push_str(": ");
+            pretty(value, sort, depth + 1, out);
+         }
+         if !entries.is_empty() {
+            new_line(out, depth);
+         }
+         out.push('}');
+      },
+      Kind::Array => {
+         let items = value.items();
+         out.push('[');
+         for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+               out.push(',');
+            }
+            new_line(out, depth + 1);
+            pretty(item, sort, depth + 1, out);
+         }
+         if !items.is_empty() {
+            new_line(out, depth);
+         }
+         out.push(']');
+      },
+      _ => out.push_str(&value.to_text()),
+   }
+}
+
+/// Opens the JSON of a message, with its text above it, or of anything else.
+fn show_data(what: &'static str, data: &Value, raw: Option<String>) -> Result<(), UiError> {
+   let mut json = String::new();
+   pretty(data, Options::load().sort_keys, 0, &mut json);
+
    let root = Node::create(
       u32::from(Hook::Root),
-      &Component::Column(stack(Space::Md, Align::Stretch)),
-   )
-   .map_err(|err| err.name())?;
-   let actions = Node::create(
+      &Component::Column(stack(Space::Sm, Align::Stretch)),
+   )?;
+   if let Some(raw) = &raw {
+      root.insert(
+         &text_node("Message Content", TextStyle::Heading, 201)?,
+         None,
+      );
+      root.insert(&text_node(raw, TextStyle::Code, 202)?, None);
+      root.insert(&text_node("Message Data", TextStyle::Heading, 203)?, None);
+   }
+   let code = text_node(&json, TextStyle::Code, 204)?;
+   code.set_code_highlight(true)?;
+   root.insert(&code, None);
+
+   let footer = Node::create(
       100,
       &Component::Row(Stack {
          wrap: true,
          ..stack(Space::Sm, Align::Center)
       }),
-   )
-   .map_err(|err| err.name())?;
-   actions.insert(&button(&format!("Copy {what} Data"), Hook::CopyJson)?, None);
-   root.insert(&actions, None);
-   let code = text_node(&json, TextStyle::Code, 204)?;
-   code.set_code_highlight(true).map_err(|err| err.name())?;
-   root.insert(&code, None);
-   let mounted = open_page(&format!("Raw {what} Data"), &root).map_err(|err| err.name())?;
+   )?;
+   footer.insert(&button(&format!("Copy {what} Data"), Hook::CopyJson)?, None);
+   if raw.is_some() {
+      footer.insert(&button("Copy Raw Content", Hook::CopyRaw)?, None);
+   }
+
+   PAGE.set(None);
+   let mounted = open_dialog(
+      &Dialog {
+         title:    format!("Raw {what} Data"),
+         subtitle: None,
+         size:     DialogSize::Large,
+      },
+      &root,
+      Some(&footer),
+   )?;
    PAGE.set(Some(Page {
       _mounted: mounted,
-      raw: None,
+      raw,
       json,
-      id: String::new(),
       what,
    }));
    Ok(())
+}
+
+fn report(shown: Result<(), UiError>) {
+   if let Err(err) = shown {
+      write(
+         Level::Warn,
+         &format!("view-raw: the dialog did not open: {}", err.name()),
+      );
+   }
+}
+
+/// Opens message `found` without what a message logger adds to it.
+fn show_message(found: &Value) {
+   // The host's own copy can't be changed.
+   let Some(message) = Value::parse(&found.to_text()) else {
+      return;
+   };
+   if let Some(author) = message.get("author") {
+      strip(&author);
+      message.set("author", &author.to_text());
+   }
+   for key in ["editHistory", "deleted", "firstEditTimestamp"] {
+      message.remove(key);
+   }
+   if let Some(attachments) = message.get("attachments") {
+      let files = attachments
+         .items()
+         .iter()
+         .map(|file| {
+            file.remove("deleted");
+            file.to_text()
+         })
+         .collect::<Vec<_>>();
+      message.set("attachments", &format!("[{}]", files.join(",")));
+   }
+   report(show_data("Message", &message, content(&message)));
+}
+
+/// The text of message `found`, if it has any.
+fn content(found: &Value) -> Option<String> {
+   found
+      .get("content")
+      .and_then(|content| content.text())
+      .filter(|content| !content.is_empty())
+}
+
+/// Copies the text of message `found`, or of the one it forwards.
+fn copy_message(found: &Value) {
+   let forwarded = found
+      .get("message_snapshots")
+      .and_then(|list| list.items().into_iter().next())
+      .and_then(|snapshot| snapshot.get("message"));
+   let Some(content) = content(forwarded.as_ref().unwrap_or(found)) else {
+      toast("Can't copy empty message.");
+      return;
+   };
+   copy(&content);
+   toast("Copied to clipboard!");
 }
 
 /// The first row `query` finds in Discord's cache.
@@ -271,9 +373,7 @@ fn tell(what: &'static str, data: Option<&Value>) {
       toast(&format!("{what} is not cached, nothing to show"));
       return;
    };
-   if let Err(err) = show_data(what, data) {
-      write(Level::Warn, &format!("view-raw: open page failed: {err}"));
-   }
+   report(show_data(what, data, None));
 }
 
 async fn show_user(user: u64) {
@@ -288,10 +388,12 @@ async fn show_user(user: u64) {
    tell("User", data.as_ref());
 }
 
-/// Takes out what the original's Strip Sensitive Data does.
+/// Takes the sensitive fields out of `user`, unless they are to stay.
 fn strip(user: &Value) {
-   for key in ["email", "phone"] {
-      user.remove(key);
+   if Options::load().strip {
+      for key in SENSITIVE {
+         user.remove(key);
+      }
    }
 }
 
@@ -360,6 +462,34 @@ fn sync_message_row(wanted: bool) -> Result<(), UiError> {
    })
 }
 
+/// Puts up the hover bar's button, named after what a click on it does.
+fn sync_hover(method: Click) {
+   HELD.with_borrow_mut(|held| {
+      held.hover = None;
+      let label = match method {
+         Click::Left => "View Raw (Left Click)",
+         Click::Right => "Copy Raw (Left Click)",
+      };
+      match add_hover_button(Hook::Hover.into(), &HoverButton {
+         row:         Choice {
+            label:  label.to_owned(),
+            icon:   Some(Icon::Svg(HOVER_ICON.to_owned())),
+            danger: false,
+         },
+         priority:    0,
+         conditional: false,
+      }) {
+         Ok(button) => held.hover = Some(button),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("view-raw: no hover bar button: {}", err.name()),
+            )
+         },
+      }
+   });
+}
+
 /// Listens for a surface's rows and presses, `None` where the host lacks them.
 fn listen_pair(area: Surface, options: &str, kinds: [(Hook, &str); 2]) -> Option<Vec<Listener>> {
    kinds
@@ -425,36 +555,25 @@ struct ViewRaw;
    grants: [gateway, discord_read, surfaces],
    tags: Hook,
    description: "Copy and view the raw content/data of any message, channel or guild",
-   version: "1.2.4",
+   version: "1.3.0",
    min_sunbird: "2026.12.24.0100",
    author: "cmdr-chara",
 )]
 impl Plugin for ViewRaw {
    async fn init() -> Result<(), String> {
-      match add_hover_button(Hook::Root.into(), &HoverButton {
-         row:         Choice {
-            icon: Some(Icon::Svg(HOVER_ICON.to_owned())),
-            ..row()
-         },
-         priority:    0,
-         conditional: false,
-      }) {
-         Ok(button) => HELD.with_borrow_mut(|held| held.hover = Some(button)),
-         Err(err) => {
-            write(
-               Level::Info,
-               &format!("view-raw: no hover bar button: {}", err.name()),
-            )
-         },
-      }
-      sync_message_row(Options::load().message_menu).map_err(|err| err.name())?;
+      let options = Options::load();
+      sync_hover(options.click_method);
+      sync_message_row(options.message_menu).map_err(|err| err.name())?;
       if !matches!(running_on(), Platform::Android | Platform::Ios) {
          add_rows();
       }
       Ok(())
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn setting_changed(key: OptionsKey, options: Options) {
+      if matches!(key, OptionsKey::ClickMethod) {
+         sync_hover(options.click_method);
+      }
       if let Err(err) = sync_message_row(options.message_menu) {
          write(
             Level::Warn,
@@ -526,34 +645,26 @@ impl Plugin for ViewRaw {
             Hook::CopyRaw => {
                if let Some(raw) = &page.raw {
                   copy(raw);
-                  toast("Copied raw message");
+                  toast("Content copied to clipboard!");
                }
             },
             Hook::CopyJson => {
                copy(&page.json);
-               if page.what == "Message" {
-                  toast("Copied raw JSON");
-               } else {
-                  toast(&format!("{} data copied to clipboard!", page.what));
-               }
-            },
-            Hook::CopyId => {
-               copy(&page.id);
-               toast("Copied message ID");
+               toast(&format!("{} data copied to clipboard!", page.what));
             },
             _ => {},
          }
       });
    }
 
-   async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
+   async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
       let found = message.json();
-      if found.kind() != sunbird::plugin::json::Kind::Object {
+      if found.kind() != Kind::Object {
          toast("Message is not cached, nothing to show");
-         return;
-      }
-      if let Err(err) = show(&found) {
-         write(Level::Warn, &format!("view-raw: open page failed: {err}"));
+      } else if tag == Hook::Hover && Options::load().click_method == Click::Right {
+         copy_message(&found);
+      } else {
+         show_message(&found);
       }
    }
 }

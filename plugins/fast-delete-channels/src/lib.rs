@@ -53,7 +53,6 @@ use sunbird::plugin::{
       add_shortcut,
       current_place,
       decorate,
-      toast,
    },
 };
 use sunbird_sdk::Decoration;
@@ -81,7 +80,7 @@ struct Options {
    #[setting(
       key = "keyBind",
       title = "Key Bind",
-      description = "The key to toggle trash when pressed, as a key code like KeyZ, Digit1 or F2.",
+      description = "The key to toggle trash when pressed.",
       default = "KeyZ"
    )]
    key_bind:  String,
@@ -294,9 +293,42 @@ fn overwrite_list(list: &Value) -> Option<Vec<Overwrite>> {
    )
 }
 
+/// A server as cached. Newer builds keep its roles in a table of their own, so
+/// they are put back into it here.
+async fn guild_row(guild: u64) -> Result<Option<Value>, String> {
+   let key = format!("{guild:020}");
+   let found = row_json("guilds", key.clone()).await?;
+   let whole = found.as_ref().is_none_or(|guild| {
+      guild
+         .get("roles")
+         .is_some_and(|roles| !roles.items().is_empty() || !roles.entries().is_empty())
+   });
+   if whole {
+      return Ok(found);
+   }
+   let joined = sql(
+      "SELECT json_set(CAST(v AS TEXT), '$.roles', json((SELECT \
+       json_group_array(json(json_set(CAST(r.v AS TEXT), '$.id', CAST(CAST(substr(r.k, 22) AS \
+       INTEGER) AS TEXT)))) FROM roles r WHERE r.k > ? AND r.k < ?))) AS v FROM guilds WHERE k = \
+       ? LIMIT 1"
+         .to_owned(),
+      vec![format!("{key}:"), format!("{key};"), key],
+   )
+   .await;
+   match joined {
+      Ok(rows) => {
+         let text = text_cell(rows.rows.first().and_then(|row| row.first()));
+         Ok(text.and_then(|text| Value::parse(&text)).or(found))
+      },
+      // A build without that table keeps the roles on the row.
+      Err(err) if err.contains("no such table") => Ok(found),
+      Err(err) => Err(err),
+   }
+}
+
 async fn load_guild(guild: u64, user: u64) -> Result<GuildPerms, String> {
    let mut perms = GuildPerms::default();
-   if let Some(json) = row_json("guilds", format!("{guild:020}")).await? {
+   if let Some(json) = guild_row(guild).await? {
       perms.owner = json
          .get("properties")
          .and_then(|properties| properties.get("owner_id"))
@@ -388,6 +420,8 @@ fn can_manage(guild: u64, channel: u64) -> bool {
       let Some(mut row) = perms.channels.get(&channel) else {
          return false;
       };
+      // Discord refuses to delete a thread with Manage Channels alone, which is
+      // all the original asks for.
       let needed = if row.thread { MANAGE_THREADS } else { MANAGE_CHANNELS };
       if row.thread
          && let Some(parent) = row.parent.and_then(|parent| perms.channels.get(&parent))
@@ -460,7 +494,6 @@ async fn delete_channel(id: u64) {
    IN_FLIGHT.with_borrow_mut(|pending| pending.remove(&id));
    if let Err(reason) = result {
       write(Level::Warn, &format!("deleting channel {id}: {reason}"));
-      toast(&format!("Delete failed: {reason}"));
    }
 }
 
@@ -470,8 +503,8 @@ struct FastDeleteChannels;
    platform: "desktop",
    settings: Options,
    grants: [discord_write, gateway],
-   description: "Hold the hotkey (Ctrl+Shift+Z) to show a trash icon on channels you can manage; click it to delete the channel",
-   version: "1.2.1",
+   description: "Adds a trash icon to delete channels",
+   version: "1.2.2",
    author: "Cindercord",
    tags: Hook,
 )]

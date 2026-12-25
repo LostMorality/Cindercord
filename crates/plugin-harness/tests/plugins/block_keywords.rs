@@ -67,13 +67,15 @@ scenario!(hides_an_edit_that_adds_a_blocked_word, |app| {
 
 scenario!(hides_a_message_by_its_preview_title, |app| {
    app.setting("blockedWords").text("spoiler");
-   let previewed =
-      || Message::new(900).video("https://www.youtube.com/watch?v=abc", "Finale spoiler");
+   let shown = |url: &str, title: &str| {
+      app.receive(Event::MessageCreate, &Message::new(900).video(url, title))
+         .is_some()
+   };
 
-   assert!(app.receive(Event::MessageCreate, &previewed()).is_none());
-
-   app.setting("checkEmbeds").switch(false);
-   assert!(app.receive(Event::MessageCreate, &previewed()).is_some());
+   assert!(!shown("https://www.youtube.com/watch?v=abc", "Finale spoiler"));
+   assert!(shown("https://www.youtube.com/watch?v=abc", "Finale"));
+   // Only the title and description count, not where the preview leads.
+   assert!(shown("https://example.com/spoiler", "Finale"));
 });
 
 scenario!(blocks_whole_words_taken_literally, |app| {
@@ -105,18 +107,22 @@ scenario!(splits_words_on_commas_but_not_regexes, |app| {
    assert!(shown("a"));
 });
 
-scenario!(warns_once_about_a_broken_regex, |app| {
+scenario!(passes_over_a_broken_regex, |app| {
    app.setting("useRegex").switch(true);
    app.setting("blockedWords").text("sp(oiler\nleak");
-   app.setting("checkEmbeds").switch(false);
+   let shown = |text: &str| {
+      app.receive(Event::MessageCreate, &Message::new(900).saying(text))
+         .is_some()
+   };
+   assert!(!shown("leak"));
+   assert!(shown("sp(oiler"));
 
-   assert!(
-      app.receive(Event::MessageCreate, &Message::new(900).saying("leak"))
-         .is_none()
-   );
+   app.setting("blockedWords").text("sp(oiler, leak");
+   assert!(!shown("leak"));
 
-   app.setting("notifyInvalidRegex").switch(false);
-   app.setting("blockedWords").text("sp(oiler\nle[ak");
+   app.setting("blockedWords").text("sp(oiler, le[ak");
+   assert!(shown("leak"));
 
-   assert_eq!(app.toasts(), ["1 blocked regex pattern(s) invalid"]);
+   // The log and the Regex Helper tell which ones are broken.
+   assert_eq!(app.toasts(), [""; 0]);
 });

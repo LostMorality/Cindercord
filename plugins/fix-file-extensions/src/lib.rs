@@ -74,9 +74,6 @@ thread_local! {
 /// `.tar.<ext>` keep their double extension, as Equicord's version does.
 fn fixed(filename: &str) -> Option<String> {
    let dot = filename.rfind('.')?;
-   if dot == 0 {
-      return None;
-   }
    let stem = &filename[..dot];
    if stem.len() >= 4 && stem.as_bytes()[stem.len() - 4..].eq_ignore_ascii_case(b".tar") {
       return None;
@@ -106,8 +103,8 @@ struct FixFileExtensions;
 #[sunbird_sdk::plugin(
    tags: Hook,
    grants: [discord_write],
-   description: "Renames uploads with odd file extensions to a supported format so Discord previews them",
-   version: "0.1.0",
+   description: "Fixes file extensions by renaming them to a compatible supported format if possible",
+   version: "0.1.1",
    author: "Cindercord",
 )]
 impl Plugin for FixFileExtensions {

@@ -304,15 +304,12 @@ fn delete(id: &'static str) {
 }
 
 async fn play(id: &'static str) {
-   let set = MODEL.with_borrow(|model| model.get(id));
-   let custom = set.source == CUSTOM && !set.file.is_empty();
-   let (source, volume) = if custom {
-      (SoundSource::File(set.file), set.volume)
-   } else if set.source == DEFAULT || set.source == CUSTOM {
-      (SoundSource::Bundled(id.to_owned()), 100)
-   } else {
-      (SoundSource::Bundled(set.source), 100)
-   };
+   // What Discord plays for it, with the soundpack and the volume.
+   let (source, volume) = MODEL
+      .with_borrow(|model| model.wanted(id))
+      .unwrap_or_else(|| (Source::Bundled(id.to_owned()), 100));
+   let custom = matches!(source, Source::File(_));
+   let source = source_of(&source);
    if let Err(err) = preview(source, volume).await {
       write(Level::Error, &format!("previewing {id}: {}", err.name()));
       toast(if custom {
@@ -370,7 +367,7 @@ struct CustomSounds;
    platform: "desktop",
    grants: [files],
    description: "Customize Discord's sounds. (Desktop)",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.20.1823",
    author: "Bilgi, based on Equicord's CustomSounds by ScattrdBlade and TheKodeToad",
 )]

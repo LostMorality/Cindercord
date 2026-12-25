@@ -106,8 +106,8 @@ struct ValidReply;
 
 #[sunbird_sdk::plugin(
    grants: [discord_write],
-   description: "Loads replied-to messages Discord left out, so replies stop showing \"could not be loaded\"",
-   version: "1.0.0",
+   description: "Fixes \"Message could not be loaded\" upon hovering over the reply",
+   version: "1.0.1",
    author: "Cindercord",
 )]
 impl Plugin for ValidReply {

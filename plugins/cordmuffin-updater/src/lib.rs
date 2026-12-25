@@ -6,12 +6,16 @@
 //! ships new builds of installed plugins or new plugins.
 
 use std::{
-   cell::RefCell,
+   cell::{
+      Cell,
+      RefCell,
+   },
    collections::BTreeMap,
 };
 
 use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
+   appearance::restart,
    host::{
       defer,
       now,
@@ -47,14 +51,19 @@ use sunbird::plugin::{
       Align,
       Button,
       ButtonStyle,
+      Choice as Row,
       Component,
       Mounted,
       Node,
+      Select as Dropdown,
+      SelectEntry,
       Space,
       Stack,
       Text,
       TextStyle,
+      Toggle,
       UiError,
+      choose,
       notify,
       open_page,
       toast,
@@ -76,13 +85,41 @@ const POLL_MS: u32 = 1_000;
 
 const DEFER_UPDATES: u32 = 1;
 const DEFER_SOURCE: u32 = 2;
+const DEFER_RESTART: u32 = 3;
 
 const TAG_INERT: u32 = 0;
 const TAG_CHECK: u32 = 1;
 const TAG_UPDATE: u32 = 2;
 const TAG_OPENED: u32 = 3;
+const TAG_RESTART: u32 = 4;
+const TAG_CHECKS: u32 = 5;
+const TAG_AUTO: u32 = 6;
+const TAG_LOADER: u32 = 7;
+const TAG_EVERY: u32 = 8;
 const TAG_PAGES: u32 = 100;
 const PAGE_SPAN: u32 = 800;
+
+const CHECKS: &str = "checkForUpdates";
+const AUTO: &str = "autoUpdate";
+const LOADER: &str = "updateEquicord";
+const EVERY: &str = "equicordUpdates";
+const CHECKS_TEXT: &str = "Look for new versions when Discord starts and every 6 hours. Turn this \
+                           off to stop all Cordmuffin updates; Check now still works.";
+const AUTO_TEXT: &str = "Install updates by themselves in the background while Discord keeps \
+                         running. When off, you get an Update now button instead. Restart Discord \
+                         to use the new version.";
+const LOADER_TEXT: &str = "Cindercord's own changes wait as long as you pick below. When a plugin \
+                           update comes, the newest Cindercord comes along with it.";
+const EVERY_TEXT: &str = "How often Cindercord's own changes go in. On every change can mean a \
+                          restart several times a day; with plugin updates waits for the next \
+                          plugin update.";
+/// How often Cindercord's own changes go in, the first by default.
+const SCHEDULES: [(&str, &str); 4] = [
+   ("daily", "Once a day"),
+   ("weekly", "Once a week"),
+   ("always", "On every change"),
+   ("withPlugins", "With plugin updates"),
+];
 
 const PAGE_ID: &str = "cordmuffinUpdater";
 const SEEN: &str = "seen:";
@@ -96,7 +133,8 @@ const INDEX_LIMIT: usize = 1 << 20;
 enum Phase {
    Idle,
    Checking,
-   UpToDate,
+   /// With what else there is to say.
+   UpToDate(String),
    Available(String),
    Updating(String),
    Updated(String),
@@ -112,6 +150,8 @@ struct Found {
    plugins:   Vec<String>,
    busy:      bool,
    failure:   Option<String>,
+   /// The line the host's last update ended with, if it left one.
+   status:    Option<String>,
    changelog: Vec<(String, Vec<String>)>,
 }
 
@@ -120,15 +160,33 @@ impl Found {
       self.loader.is_some() || !self.plugins.is_empty()
    }
 
-   fn describe(&self) -> String {
-      let mut parts = Vec::new();
-      if let Some(loader) = &self.loader {
-         parts.push(format!("Cindercord {loader}"));
+   /// What an update may put in now. Cindercord's own only with its switch on,
+   /// and when nobody `asked`, only on its schedule or along with a plugin's.
+   fn due(&self, asked: bool) -> Vec<String> {
+      let loader = self.loader.as_ref().filter(|_| {
+         switch(LOADER, false) && (asked || !self.plugins.is_empty() || now() >= loader_due_at())
+      });
+      loader
+         .map(|version| format!("Cindercord {version}"))
+         .into_iter()
+         .chain(self.plugins.iter().cloned())
+         .collect()
+   }
+
+   /// What waits for its time, as the status says it.
+   fn held_back(&self) -> String {
+      if self.loader.is_none() || !switch(LOADER, false) {
+         return String::new();
       }
-      if !self.plugins.is_empty() {
-         parts.push(names(&self.plugins));
+      if chosen(EVERY, SCHEDULES[0].0) == "withPlugins" {
+         return "Cindercord has newer changes; they're added together with the next plugin \
+                 update."
+            .to_owned();
       }
-      parts.join(" and ")
+      format!(
+         "Cindercord has newer changes; they're added {}.",
+         until(loader_due_at())
+      )
    }
 }
 
@@ -146,6 +204,10 @@ struct State {
    opened:  u32,
    /// Whether the "update ready" notice went out for this find.
    told:    String,
+   /// A finished update waits for a restart; later checks keep saying so.
+   restart: bool,
+   /// Automatic updates that keep failing only say so once.
+   failed:  bool,
 }
 
 impl Default for State {
@@ -156,12 +218,16 @@ impl Default for State {
          page:    None,
          opened:  0,
          told:    String::new(),
+         restart: false,
+         failed:  false,
       }
    }
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
+   /// Goes up whenever the checks are switched, so an older wait ends.
+   static WATCH: Cell<u64> = const { Cell::new(0) };
 }
 
 // ---------------------------------------------------------------------------
@@ -216,42 +282,38 @@ fn define_settings() {
    settings::define(&[
       Spec {
          key:         "openUpdater".to_owned(),
-         title:       "Open Cordmuffin Updater".to_owned(),
+         title:       "Open".to_owned(),
          description: Some(
-            "Status, Check now, Update now, what's new and what's installed".to_owned(),
+            "Cordmuffin Updater\nStatus, Check now, Update now, what's new and what's installed"
+               .to_owned(),
          ),
          kind:        Kind::Button(None),
       },
       switch_spec(
-         "checkForUpdates",
+         CHECKS,
          "Check for updates",
-         "Look for updates when Discord starts and every 6 hours.",
+         CHECKS_TEXT,
          true,
       ),
       switch_spec(
-         "autoUpdate",
-         "Update automatically",
-         "Install updates by themselves in the background.",
+         AUTO,
+         "Automatically update",
+         AUTO_TEXT,
          true,
       ),
       switch_spec(
-         "updateEquicord",
-         "Update Cindercord itself",
-         "Also install new versions of Cindercord itself.",
+         LOADER,
+         "Also update Cindercord",
+         LOADER_TEXT,
          false,
       ),
       Spec {
-         key:         "equicordUpdates".to_owned(),
+         key:         EVERY.to_owned(),
          title:       "Cindercord updates".to_owned(),
-         description: Some("How often Cindercord's own changes are installed.".to_owned()),
+         description: Some(EVERY_TEXT.to_owned()),
          kind:        Kind::Select(Select {
-            options: vec![
-               choice("daily", "Once a day"),
-               choice("weekly", "Once a week"),
-               choice("always", "On every change"),
-               choice("withPlugins", "With plugin updates"),
-            ],
-            default: "daily".to_owned(),
+            options: SCHEDULES.map(|(value, label)| choice(value, label)).to_vec(),
+            default: SCHEDULES[0].0.to_owned(),
          }),
       },
       Spec {
@@ -343,6 +405,7 @@ fn whats_new() -> Result<Found, UiError> {
          .and_then(|busy| busy.boolean())
          .unwrap_or(false),
       failure:   text("failure"),
+      status:    text("status"),
       changelog: answer
          .get("changelog")
          .map(|sections| {
@@ -372,6 +435,7 @@ async fn settle() -> Result<Found, UiError> {
       if now().saturating_sub(started) > JOB_LIMIT_MS {
          return Ok(Found {
             failure: Some("it took more than 10 minutes".to_owned()),
+            status: None,
             ..found
          });
       }
@@ -391,6 +455,26 @@ fn names(list: &[String]) -> String {
       text.push_str(&format!(" and {} more", list.len() - SHOWN));
    }
    text
+}
+
+/// Every name, the last after an "and".
+fn join_names(list: &[String]) -> String {
+   match list {
+      [] => String::new(),
+      [one] => one.clone(),
+      [first @ .., last] => format!("{} and {last}", first.join(", ")),
+   }
+}
+
+/// When a time ahead comes, like `in 5 hours`.
+fn until(time: u64) -> String {
+   let minutes = time.saturating_sub(now()).div_ceil(60_000).max(1);
+   let (count, unit) = match minutes {
+      0..60 => (minutes, "minute"),
+      60..2880 => (minutes.div_ceil(60), "hour"),
+      _ => (minutes.div_ceil(1440), "day"),
+   };
+   format!("in {count} {unit}{}", if count == 1 { "" } else { "s" })
 }
 
 fn ago(time: u64) -> String {
@@ -420,17 +504,61 @@ fn set_phase(phase: Phase) {
    redraw();
 }
 
-/// Whether Cindercord's own update may go in now, per the settings.
-fn loader_due(found: &Found) -> bool {
-   if found.loader.is_none() || !switch("updateEquicord", false) {
-      return false;
+/// When Cindercord's own changes may go in without a plugin's, per the
+/// settings.
+fn loader_due_at() -> u64 {
+   let last = stored_ms(LAST_LOADER);
+   match chosen(EVERY, SCHEDULES[0].0).as_str() {
+      "always" => 0,
+      "weekly" => last + 7 * DAY_MS,
+      "withPlugins" => u64::MAX,
+      _ => last + DAY_MS,
    }
-   let since = now().saturating_sub(stored_ms(LAST_LOADER));
-   match chosen("equicordUpdates", "daily").as_str() {
-      "always" => true,
-      "weekly" => since >= 7 * DAY_MS,
-      "withPlugins" => !found.plugins.is_empty(),
-      _ => since >= DAY_MS,
+}
+
+/// Says that an update failed. One nobody asked for says so once, until an
+/// update works again.
+fn failed(reason: String, asked: bool) {
+   let said = STATE.with_borrow_mut(|state| std::mem::replace(&mut state.failed, true));
+   if asked || !said {
+      notify(
+         "Cordmuffin couldn't update",
+         Some(&format!(
+            "{reason} Discord keeps the version it has. Open Cordmuffin Updater for details."
+         )),
+         false,
+      );
+   }
+   set_phase(Phase::Error(reason));
+}
+
+/// Restarts Discord once the user agrees.
+async fn confirm_restart() {
+   let row = |label: &str| {
+      Row {
+         label:  label.to_owned(),
+         icon:   None,
+         danger: false,
+      }
+   };
+   let picked = choose(
+      Some("Restart Discord?".to_owned()),
+      Some(
+         "The Cordmuffin update is used after a restart. Calls, streams and unsent messages are \
+          dropped."
+            .to_owned(),
+      ),
+      vec![row("Restart now"), row("Later")],
+   )
+   .await;
+   if picked == Some(0) {
+      restart_discord();
+   }
+}
+
+fn restart_discord() {
+   if restart().is_err() {
+      toast("Couldn't restart Discord. Close and open it yourself.");
    }
 }
 
@@ -448,6 +576,7 @@ async fn check_updates(asked: bool) -> bool {
 }
 
 async fn run_check(asked: bool) -> bool {
+   let before = STATE.with_borrow(|state| state.phase.clone());
    set_phase(Phase::Checking);
    let how = if asked { "{}" } else { r#"{"quiet":true}"# };
    if let Err(err) = store("check-updates", how) {
@@ -470,21 +599,27 @@ async fn run_check(asked: bool) -> bool {
       },
    };
    store_ms(LAST_CHECKED, now());
+   if !asked && !switch(CHECKS, true) {
+      // Switched off meanwhile, so nothing may go in by itself.
+      set_phase(before);
+      return true;
+   }
    if let Some(failure) = found.failure.clone().filter(|_| !found.any()) {
       set_phase(Phase::Error(failure));
       return false;
    }
-   if !found.any() {
-      set_phase(Phase::UpToDate);
+   let due = found.due(asked);
+   if due.is_empty() {
+      set_phase(match before {
+         updated @ Phase::Updated(_) => updated,
+         _ => Phase::UpToDate(found.held_back()),
+      });
       return true;
    }
-   let what = found.describe();
-   // Plugin updates go in on their own; Cindercord's own only when its
-   // settings allow, unless the user asks.
-   let auto = switch("autoUpdate", true) && (!found.plugins.is_empty() || loader_due(&found));
-   if auto && !asked {
-      return run_update(&found).await;
+   if switch(AUTO, true) {
+      return run_update(&found, asked).await;
    }
+   let what = join_names(&due);
    set_phase(Phase::Available(what.clone()));
    let fresh = STATE.with_borrow_mut(|state| {
       let fresh = state.told != what;
@@ -495,7 +630,7 @@ async fn run_check(asked: bool) -> bool {
       notify(
          "Cordmuffin update ready",
          Some(&format!(
-            "A Cordmuffin update is ready: {what}. Open Cordmuffin Updater in its plugin settings \
+            "A Cordmuffin update is ready: {what}. Open Cordmuffin Updater in Discord's settings \
              and press Update now."
          )),
          true,
@@ -504,40 +639,92 @@ async fn run_check(asked: bool) -> bool {
    true
 }
 
-async fn run_update(found: &Found) -> bool {
-   let what = found.describe();
+async fn run_update(found: &Found, asked: bool) -> bool {
+   // Cindercord's own update takes the plugins' along and needs a restart;
+   // plugins alone are swapped while Discord runs.
+   let loader = found
+      .loader
+      .as_ref()
+      .map(|version| format!("Cindercord {version}"));
+   let names = loader
+      .iter()
+      .chain(&found.plugins)
+      .cloned()
+      .collect::<Vec<_>>();
+   let what = join_names(&names);
    set_phase(Phase::Updating(what.clone()));
    if let Err(err) = store("apply-updates", "{}") {
-      let reason = surface_error(err);
-      notify("Cordmuffin couldn't update", Some(&reason), false);
-      set_phase(Phase::Error(reason));
+      failed(format!("{}.", surface_error(err)), asked);
       return false;
    }
    match settle().await {
-      Ok(after) if after.failure.is_some() && after.any() => {
-         let reason = after.failure.unwrap_or_default();
-         notify("Cordmuffin couldn't update", Some(&reason), false);
-         set_phase(Phase::Error(reason));
-         false
-      },
-      Ok(_) => {
-         if found.loader.is_some() {
+      Ok(after) => {
+         // The host ends on "Updated ..." once Cindercord's own update is in
+         // place, on what went wrong, or on the plugins whose new permissions
+         // were turned down. Plugins that all went in leave no line.
+         let line = after.status.clone().unwrap_or_default();
+         let restarts = line.starts_with("Updated ");
+         let kept = line.starts_with("Kept the current ");
+         let failure = if restarts || kept {
+            None
+         } else if line.is_empty() {
+            after.failure.clone().filter(|_| after.any())
+         } else {
+            Some(line)
+         };
+         if let Some(failure) = failure {
+            failed(format!("{}.", failure.trim_end_matches('.')), asked);
+            return false;
+         }
+         let what = if kept {
+            let updated = found
+               .plugins
+               .iter()
+               .filter(|name| !after.plugins.contains(name))
+               .cloned()
+               .collect::<Vec<_>>();
+            if updated.is_empty() {
+               set_phase(Phase::Available(join_names(&after.plugins)));
+               return true;
+            }
+            join_names(&updated)
+         } else {
+            what
+         };
+         if restarts {
             store_ms(LAST_LOADER, now());
          }
+         let waiting = STATE.with_borrow_mut(|state| {
+            state.failed = false;
+            state.restart |= restarts;
+            state.restart
+         });
+         let then = if restarts {
+            "Restart Discord to use the new version, or it's used the next time Discord starts."
+         } else if waiting {
+            "An earlier update still needs a restart, or it's used the next time Discord starts."
+         } else {
+            "Nothing else to do."
+         };
          notify(
             "Cordmuffin updated",
-            Some(&format!(
-               "Updated {what}. Restart Discord to use the new version."
-            )),
+            Some(&format!("Updated {what}. {then}")),
             false,
          );
-         set_phase(Phase::Updated(what));
+         set_phase(if waiting {
+            Phase::Updated(what)
+         } else if kept {
+            Phase::Available(join_names(&after.plugins))
+         } else {
+            Phase::UpToDate(String::new())
+         });
+         if restarts && asked {
+            defer(DEFER_RESTART, 0);
+         }
          true
       },
       Err(err) => {
-         let reason = surface_error(err);
-         notify("Cordmuffin couldn't update", Some(&reason), false);
-         set_phase(Phase::Error(reason));
+         failed(format!("{}.", surface_error(err)), asked);
          false
       },
    }
@@ -550,9 +737,9 @@ async fn update_now() {
    STATE.with_borrow_mut(|state| state.running = true);
    match whats_new() {
       Ok(found) if found.any() => {
-         run_update(&found).await;
+         run_update(&found, true).await;
       },
-      Ok(_) => set_phase(Phase::UpToDate),
+      Ok(_) => set_phase(Phase::UpToDate(String::new())),
       Err(err) => set_phase(Phase::Error(surface_error(err))),
    }
    STATE.with_borrow_mut(|state| state.running = false);
@@ -597,42 +784,140 @@ fn button(tag: u32, label: &str, style: ButtonStyle, disabled: bool) -> Result<N
 
 fn status_line(phase: &Phase) -> String {
    match phase {
-      Phase::Idle => "Not checked yet.".to_owned(),
+      Phase::Idle if !switch(CHECKS, true) => {
+         "Automatic checks are off. Check now still looks for updates.".to_owned()
+      },
+      Phase::Idle if stored_ms(LAST_CHECKED) > 0 => {
+         "A new check runs shortly after Discord starts.".to_owned()
+      },
+      Phase::Idle => {
+         "Hasn't checked yet. The first check runs shortly after Discord starts.".to_owned()
+      },
       Phase::Checking => "Checking for updates...".to_owned(),
-      Phase::UpToDate => "Everything is up to date.".to_owned(),
+      Phase::UpToDate(more) if more.is_empty() => "Everything is up to date.".to_owned(),
+      Phase::UpToDate(more) => format!("Everything else is up to date. {more}"),
       Phase::Available(what) => format!("Update ready: {what}."),
-      Phase::Updating(what) => format!("Updating {what}..."),
+      Phase::Updating(what) => {
+         format!(
+            "Updating {what}. This takes a minute or two and Discord keeps working meanwhile."
+         )
+      },
       Phase::Updated(what) => format!("Updated {what}. Restart Discord to use the new version."),
       Phase::Error(why) => format!("The last check or update didn't work: {why}"),
       Phase::Unsupported => "This build can't update itself from here.".to_owned(),
    }
 }
 
+/// A switch of the page, with what it does under it.
+fn preference(tag: u32, label: &str, text_under: &str, on: bool) -> Result<Node, UiError> {
+   let row = Node::create(
+      TAG_INERT,
+      &Component::Column(stack(Space::Xs, Align::Stretch)),
+   )?;
+   let toggle = Node::create(
+      tag,
+      &Component::Toggle(Toggle {
+         label: label.to_owned(),
+         on,
+      }),
+   )?;
+   row.insert(&toggle, None);
+   row.insert(&text(text_under, TextStyle::Muted)?, None);
+   Ok(row)
+}
+
+fn preferences(body: &Node) -> Result<(), UiError> {
+   body.insert(&text("Update Preferences", TextStyle::Heading)?, None);
+   body.insert(
+      &text(
+         "Keeps your plugins up to date. Cindercord itself only comes along when a plugin update \
+          needs it, unless you turn on Cindercord updates below.",
+         TextStyle::Body,
+      )?,
+      None,
+   );
+   body.insert(
+      &preference(
+         TAG_CHECKS,
+         "Check for updates",
+         CHECKS_TEXT,
+         switch(CHECKS, true),
+      )?,
+      None,
+   );
+   body.insert(
+      &preference(
+         TAG_AUTO,
+         "Automatically update",
+         AUTO_TEXT,
+         switch(AUTO, true),
+      )?,
+      None,
+   );
+   body.insert(&text("Cindercord updates", TextStyle::Heading)?, None);
+   body.insert(
+      &preference(
+         TAG_LOADER,
+         "Also update Cindercord",
+         LOADER_TEXT,
+         switch(LOADER, false),
+      )?,
+      None,
+   );
+   body.insert(&text(EVERY_TEXT, TextStyle::Muted)?, None);
+   let select = Node::create_select(TAG_EVERY, &Dropdown {
+      entries:  SCHEDULES
+         .map(|(value, label)| {
+            SelectEntry {
+               value: value.to_owned(),
+               label: label.to_owned(),
+            }
+         })
+         .to_vec(),
+      selected: Some(chosen(EVERY, SCHEDULES[0].0)),
+   })?;
+   body.insert(&select, None);
+   body.insert(&Node::create(TAG_INERT, &Component::Divider)?, None);
+   Ok(())
+}
+
 fn body() -> Result<Node, UiError> {
-   let (phase, running) = STATE.with_borrow(|state| (state.phase.clone(), state.running));
+   let (phase, running, restarts) =
+      STATE.with_borrow(|state| (state.phase.clone(), state.running, state.restart));
    let found = whats_new().ok();
    let body = Node::create(
       TAG_INERT,
       &Component::Column(stack(Space::Md, Align::Stretch)),
    )?;
 
+   preferences(&body)?;
    body.insert(&text("Updates", TextStyle::Heading)?, None);
    body.insert(&text(status_line(&phase), TextStyle::Body)?, None);
    let checked = stored_ms(LAST_CHECKED);
    body.insert(
       &text(
          if checked == 0 {
-            "Never checked".to_owned()
+            "Not checked yet.".to_owned()
          } else {
-            format!("Last checked {}", ago(checked))
+            format!("Last checked {}.", ago(checked))
          },
          TextStyle::Muted,
       )?,
       None,
    );
-   let ready = found.as_ref().is_some_and(Found::any);
+   let ready = matches!(phase, Phase::Available(_));
    let actions = Node::create(TAG_INERT, &Component::Row(stack(Space::Sm, Align::Center)))?;
-   if ready {
+   if restarts {
+      actions.insert(
+         &button(
+            TAG_RESTART,
+            "Restart Discord",
+            ButtonStyle::Primary,
+            running,
+         )?,
+         None,
+      );
+   } else if ready {
       actions.insert(
          &button(TAG_UPDATE, "Update now", ButtonStyle::Primary, running)?,
          None,
@@ -641,13 +926,15 @@ fn body() -> Result<Node, UiError> {
    actions.insert(
       &button(
          TAG_CHECK,
-         if running { "Checking..." } else { "Check now" },
+         if phase == Phase::Checking { "Checking..." } else { "Check now" },
          ButtonStyle::Secondary,
          running,
       )?,
       None,
    );
-   body.insert(&actions, None);
+   if phase != Phase::Unsupported {
+      body.insert(&actions, None);
+   }
 
    if let Some(found) = &found
       && !found.changelog.is_empty()
@@ -655,16 +942,20 @@ fn body() -> Result<Node, UiError> {
       body.insert(&Node::create(TAG_INERT, &Component::Divider)?, None);
       body.insert(
          &text(
-            if ready {
-               "What's new"
-            } else {
-               "Recent changes"
+            match phase {
+               Phase::Updated(_) => "What's new in this update",
+               Phase::Available(_) | Phase::Updating(_) => "What's new",
+               _ => "Recent changes",
             },
             TextStyle::Heading,
          )?,
          None,
       );
-      for (title, items) in &found.changelog {
+      // New plugins go above every other change.
+      let new = |title: &str| title.to_ascii_lowercase().starts_with("new plugin");
+      let (added, rest): (Vec<_>, Vec<_>) =
+         found.changelog.iter().partition(|(title, _)| new(title));
+      for (title, items) in added.into_iter().chain(rest) {
          body.insert(&text(title.clone(), TextStyle::Label)?, None);
          for item in items {
             body.insert(&text(format!("• {item}"), TextStyle::Body)?, None);
@@ -678,7 +969,7 @@ fn body() -> Result<Node, UiError> {
       && !found.version.is_empty()
    {
       body.insert(
-         &text(format!("Cindercord {}", found.version), TextStyle::Body)?,
+         &text(format!("Cindercord {}.", found.version), TextStyle::Body)?,
          None,
       );
    }
@@ -686,7 +977,18 @@ fn body() -> Result<Node, UiError> {
    let on = plugins.iter().filter(|plugin| plugin.enabled).count();
    body.insert(
       &text(
-         format!("{} plugins, {on} on", plugins.len()),
+         format!("{} plugins, {on} on.", plugins.len()),
+         TextStyle::Body,
+      )?,
+      None,
+   );
+   body.insert(
+      &text(
+         if switch(LOADER, false) {
+            "Kept up to date: Cindercord and your plugins."
+         } else {
+            "Kept up to date: your plugins."
+         },
          TextStyle::Body,
       )?,
       None,
@@ -721,8 +1023,8 @@ fn body() -> Result<Node, UiError> {
       "Cindercord's plugins and Cindercord itself are checked against the release site, and \
        plugins from your repositories against their repository. Updates download in the \
        background while Discord keeps running; the new versions are used from the next start.",
-      "With Update automatically on, plugin updates go in by themselves. Cindercord's own updates \
-       go in only with Update Cindercord itself on, as often as Cindercord updates says.",
+      "With Automatically update on, plugin updates go in by themselves. Cindercord's own updates \
+       go in only with Also update Cindercord on, as often as you picked.",
       "Your themes, presets and settings stay as they are.",
    ] {
       body.insert(&text(line, TextStyle::Muted)?, None);
@@ -1049,7 +1351,7 @@ struct CordmuffinUpdater;
    grants: [http, plugins, surfaces],
    platform: "desktop",
    description: "Keeps Cindercord and its plugins up to date, shows what's new, and watches a plugin repository for new builds",
-   version: "1.2.0",
+   version: "1.2.1",
    author: "Cindercord",
    min_sunbird: "2026.12.24.1700",
 )]
@@ -1078,13 +1380,19 @@ impl Plugin for CordmuffinUpdater {
       match tag {
          DEFER_UPDATES => {
             // `id` is the wait before this check: 0 first, 1 normal, 2 retry.
+            let watch = WATCH.get();
             sleep(match id {
                0 => FIRST_CHECK_MS,
                2 => RETRY_MS,
                _ => EVERY_MS,
             })
             .await;
-            let next = if switch("checkForUpdates", true) && !check_updates(false).await {
+            if WATCH.get() != watch {
+               return;
+            }
+            // Nothing more to fetch while an update waits for a restart.
+            let waiting = STATE.with_borrow(|state| state.restart);
+            let next = if switch(CHECKS, true) && !waiting && !check_updates(false).await {
                2
             } else {
                1
@@ -1098,13 +1406,24 @@ impl Plugin for CordmuffinUpdater {
                EVERY_MS
             })
             .await;
-            if switch("checkForUpdates", true) {
+            if switch(CHECKS, true) {
                check_source(false).await;
             }
             defer(DEFER_SOURCE, 1);
          },
+         DEFER_RESTART => confirm_restart().await,
          _ => {},
       }
+   }
+
+   async fn setting_changed(key: String, _value: settings::Value) {
+      if key == CHECKS {
+         WATCH.set(WATCH.get() + 1);
+         if switch(CHECKS, true) {
+            defer(DEFER_UPDATES, 0);
+         }
+      }
+      redraw();
    }
 
    async fn setting_pressed(key: String) {
@@ -1122,6 +1441,18 @@ impl Plugin for CordmuffinUpdater {
             check_updates(true).await;
          },
          (TAG_UPDATE, Event::Press) => update_now().await,
+         (TAG_RESTART, Event::Press) => restart_discord(),
+         (TAG_CHECKS | TAG_AUTO | TAG_LOADER, Event::Toggled(on)) => {
+            let key = match tag {
+               TAG_CHECKS => CHECKS,
+               TAG_AUTO => AUTO,
+               _ => LOADER,
+            };
+            settings::set(key, &settings::Value::Switch(on));
+         },
+         (TAG_EVERY, Event::Input(value)) => {
+            settings::set(EVERY, &settings::Value::Text(value));
+         },
          (tag, Event::Dismissed) => {
             let old = STATE.with_borrow_mut(|state| {
                if state.page.as_ref().is_some_and(|page| page.tag == tag) {

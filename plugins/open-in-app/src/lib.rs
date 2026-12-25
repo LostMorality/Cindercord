@@ -49,14 +49,14 @@ struct Options {
    #[setting(
       key = "steam",
       title = "Steam",
-      description = "Open Steam store and community links in Steam",
+      description = "Open Steam links in the Steam app",
       default = true
    )]
    steam:    bool,
    #[setting(
       key = "epic",
-      title = "Epic Games",
-      description = "Open Epic Games Store links in the Epic Games Launcher",
+      title = "Epic",
+      description = "Open Epic Games links in the Epic Games Launcher",
       default = true
    )]
    epic:     bool,
@@ -76,7 +76,7 @@ struct Options {
    itunes:   bool,
    #[setting(
       key = "vrcx",
-      title = "VRCX",
+      title = "Vrcx",
       description = "Open VRChat links in the VRCX app",
       default = true
    )]
@@ -135,10 +135,10 @@ fn spotify(url: &str) -> Option<String> {
    {
       parts.remove(0);
    }
-   let [kind, id, ..] = parts.as_slice() else {
+   let [kind, id @ ..] = parts.as_slice() else {
       return None;
    };
-   [
+   let known = [
       "track",
       "album",
       "artist",
@@ -147,8 +147,8 @@ fn spotify(url: &str) -> Option<String> {
       "episode",
       "prerelease",
    ]
-   .contains(kind)
-   .then(|| format!("spotify://{kind}/{id}"))
+   .contains(kind);
+   (known && !id.is_empty()).then(|| format!("spotify://{kind}/{}", id.join("/")))
 }
 
 fn steam(url: &str) -> Option<String> {
@@ -309,9 +309,28 @@ fn quote(text: &str) -> String {
    out
 }
 
-/// Adds the rows on messages and links, for hosts that don't tell of clicked
-/// links.
+/// Adds `/openinapp` and the rows on messages and links, for hosts that don't
+/// tell of clicked links.
 fn add_rows() -> Result<(), String> {
+   let parameters = [Parameter {
+      name:        LINK.to_owned(),
+      description: "A Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat or Telegram link"
+         .to_owned(),
+      kind:        ParameterKind::Text,
+      required:    true,
+   }];
+   match declare(
+      1,
+      "openinapp",
+      "Opens a music, game store, VRChat or Telegram link in its app",
+      None,
+      &parameters,
+   ) {
+      Ok(command) => COMMAND.set(Some(command)),
+      Err(DeclareError::NotOnThisPlatform) => {},
+      Err(DeclareError::Taken) => return Err("/openinapp is taken".to_owned()),
+      Err(DeclareError::InvalidParameter(why)) => return Err(why),
+   }
    let action = add_message_action(0, &MessageAction {
       row:         Choice {
          label:  "Open in app".to_owned(),
@@ -345,9 +364,9 @@ struct OpenInApp;
 #[sunbird_sdk::plugin(
    settings: Options,
    grants: [apps, surfaces],
-   description: "Opens Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat (VRCX) and Telegram links in their apps when you click them, or with /openinapp. Where clicks can't be caught, Open in app in the message menu does it",
-   version: "0.5.1",
-   author: "Cindercord",
+   description: "Open links in their respective apps instead of your browser",
+   version: "0.5.2",
+   author: "V, surgedevs",
 )]
 impl Plugin for OpenInApp {
    async fn init() -> Result<(), String> {
@@ -360,25 +379,6 @@ impl Plugin for OpenInApp {
             );
             add_rows()?;
          },
-      }
-      let parameters = [Parameter {
-         name:        LINK.to_owned(),
-         description: "A Spotify, Steam, Epic Games, Tidal, Apple Music, VRChat or Telegram link"
-            .to_owned(),
-         kind:        ParameterKind::Text,
-         required:    true,
-      }];
-      match declare(
-         1,
-         "openinapp",
-         "Opens a music, game store, VRChat or Telegram link in its app",
-         None,
-         &parameters,
-      ) {
-         Ok(command) => COMMAND.set(Some(command)),
-         Err(DeclareError::NotOnThisPlatform) => {},
-         Err(DeclareError::Taken) => return Err("/openinapp is taken".to_owned()),
-         Err(DeclareError::InvalidParameter(why)) => return Err(why),
       }
       Ok(())
    }
@@ -425,6 +425,7 @@ impl Plugin for OpenInApp {
             return Some(r#"{"resolve":true}"#.to_owned());
          }
          let link = convert(url, &options)?;
+         toast("Opened link in native app");
          return Some(format!(r#"{{"url":{}}}"#, quote(&link.link)));
       }
       Some(match menu_link(&payload) {

@@ -170,7 +170,7 @@ fn person(
          .filter(|text| !text.is_empty())
    };
    let id = user.get("id")?.unsigned()?;
-   let name = field(user, "global_name").or_else(|| field(user, "username"))?;
+   let name = field(user, "username")?;
    let own = guild
       .zip(member.and_then(|member| field(member, "avatar")))
       .map(|(guild, hash)| picture(&format!("guilds/{guild}/users/{id}/avatars"), &hash));
@@ -263,7 +263,7 @@ struct WhosWatching;
    settings: Options,
    grants: [gateway, surfaces],
    description: "Hover over the screenshare icon to view what users are watching your stream",
-   version: "0.2.1",
+   version: "0.2.2",
    min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
 )]

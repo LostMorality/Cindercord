@@ -40,7 +40,6 @@ use sunbird::plugin::{
       MenuSide,
       MenuTarget,
       add_menu_action,
-      toast,
    },
 };
 use sunbird_sdk::{
@@ -87,67 +86,60 @@ impl MessageNotifications {
 struct Options {
    #[setting(
       key = "guild",
-      title = "Mute new servers",
-      description = "Automatically mute servers when you join them",
+      title = "Guild",
+      description = "Mute Guild automatically",
       default = true
    )]
-   guild:               bool,
+   guild:             bool,
    #[setting(
       key = "messages",
-      title = "Notification level",
-      description = "Default message notification level for new servers",
+      title = "Messages",
+      description = "Server Notification Settings",
       default = MessageNotifications::ServerDefault
    )]
-   messages:            MessageNotifications,
+   messages:          MessageNotifications,
    #[setting(
       key = "everyone",
-      title = "Suppress @everyone and @here",
-      description = "Suppress @everyone and @here mentions in new servers",
+      title = "Everyone",
+      description = "Suppress @everyone and @here",
       default = true
    )]
-   everyone:            bool,
+   everyone:          bool,
    #[setting(
       key = "role",
-      title = "Suppress role @mentions",
-      description = "Suppress all role mentions in new servers",
+      title = "Role",
+      description = "Suppress All Role @mentions",
       default = true
    )]
-   role:                bool,
+   role:              bool,
    #[setting(
       key = "highlights",
-      title = "Suppress highlights",
-      description = "Disable highlight notifications in new servers",
+      title = "Highlights",
+      description = "Suppress Highlights automatically",
       default = true
    )]
-   highlights:          bool,
+   highlights:        bool,
    #[setting(
       key = "events",
-      title = "Mute new events",
-      description = "Mute scheduled event notifications in new servers",
+      title = "Events",
+      description = "Mute New Events automatically",
       default = true
    )]
-   events:              bool,
+   events:            bool,
    #[setting(
       key = "showAllChannels",
-      title = "Show all channels",
-      description = "Show all channels in new servers that use onboarding, rather than only the ones you picked",
+      title = "Show All Channels",
+      description = "Show all channels automatically",
       default = true
    )]
-   show_all_channels:   bool,
+   show_all_channels: bool,
    #[setting(
       key = "mobilePush",
-      title = "Mute mobile push",
-      description = "Turn off mobile push notifications for new servers",
+      title = "Mobile Push",
+      description = "Mute Mobile Push Notifications automatically",
       default = true
    )]
-   mobile_push:         bool,
-   #[setting(
-      key = "hideMutedChannels",
-      title = "Hide muted channels",
-      description = "Automatically hide muted channels in new servers",
-      default = false
-   )]
-   hide_muted_channels: bool,
+   mobile_push:       bool,
 }
 
 #[expect(
@@ -162,7 +154,6 @@ struct GuildSettingsPatch {
    mute_scheduled_events: bool,
    notify_highlights:     u8,
    mobile_push:           bool,
-   hide_muted_channels:   bool,
    #[json(skip_if_none)]
    message_notifications: Option<u8>,
 }
@@ -461,17 +452,23 @@ async fn show_all_channels(guild_id: u64, settings: Option<&Json>, community: bo
    }
 }
 
-async fn apply_guild_settings(guild_id: u64, expected_account: Option<u64>, community: bool) -> bool {
+async fn apply_guild_settings(
+   guild_id: u64,
+   expected_account: Option<u64>,
+   community: bool,
+   joined: bool,
+) -> bool {
    let options = Options::load();
    let message_notifications = options.messages.api_value();
-   if !options.guild
+   // A server just joined has these off already. One from the menu may not.
+   if joined
+      && !options.guild
       && !options.everyone
       && !options.role
       && !options.highlights
       && !options.events
       && !options.mobile_push
       && !options.show_all_channels
-      && !options.hide_muted_channels
       && message_notifications.is_none()
    {
       return true;
@@ -487,7 +484,6 @@ async fn apply_guild_settings(guild_id: u64, expected_account: Option<u64>, comm
       // Discord highlight levels: 1 = disabled, 0 = default.
       notify_highlights: u8::from(options.highlights),
       mobile_push: !options.mobile_push,
-      hide_muted_channels: options.hide_muted_channels,
       message_notifications,
    }
    .to_json();
@@ -512,8 +508,8 @@ struct NewGuildSettings;
    tags: Hook,
    settings: Options,
    grants: [gateway, discord_write],
-   description: "Automatically applies mute and notification settings when joining new servers, or to any server from its right-click menu",
-   version: "0.2.2",
+   description: "Automatically mute new servers and change various other settings upon joining",
+   version: "0.2.3",
    min_sunbird: "2026.12.24.0100",
    author: "RedBoardDev",
 )]
@@ -578,11 +574,7 @@ impl Plugin for NewGuildSettings {
       sync_account().await;
       let account = STATE.with_borrow(|state| state.self_id);
       let community = cached_community(id).await;
-      if apply_guild_settings(id, account, community).await {
-         toast("Applied NewGuildSettings");
-      } else {
-         toast("Couldn't apply NewGuildSettings");
-      }
+      apply_guild_settings(id, account, community, false).await;
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {
@@ -657,7 +649,7 @@ impl Plugin for NewGuildSettings {
                return;
             };
 
-            let applied = apply_guild_settings(guild_id, expected_account, community).await;
+            let applied = apply_guild_settings(guild_id, expected_account, community, true).await;
             STATE.with_borrow_mut(|state| {
                if state.self_id == expected_account {
                   state.in_flight.remove(&guild_id);

@@ -20,6 +20,7 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   types::Icon,
    ui::{
       Action,
       Choice,
@@ -116,16 +117,16 @@ struct VoiceDownload;
 
 #[sunbird_sdk::plugin(
    grants: [http, files],
-   description: "Adds a download to voice messages, which saves the clip to your Downloads folder",
-   version: "1.1.0",
-   author: "Cindercord",
+   description: "Adds a download to voice messages. (Saves to your Downloads folder)",
+   version: "1.1.1",
+   author: "puv",
 )]
 impl Plugin for VoiceDownload {
    async fn init() -> Result<(), String> {
       let action = add_message_action(0, &MessageAction {
          row:         Choice {
             label:  "Download voice message".to_owned(),
-            icon:   None,
+            icon:   Some(Icon::Mana("Download".to_owned())),
             danger: false,
          },
          priority:    0,

@@ -17,12 +17,27 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   settings::{
+      Field,
+      FieldKind,
+      define_page,
+   },
 };
 use sunbird_sdk::Api;
 
 /// Discord has refused search pages past this offset.
 const MAX_OFFSET: u64 = 5000;
 const DEFAULT_LIMIT: u64 = 25;
+
+const ABOUT_TITLE: &str =
+   "This fix isn't perfect, so you may have to reload the search bar to fix issues.";
+const ABOUT: &str =
+   "Discord only allows a max offset of 5000 (this is what causes the magnifying glass error). \
+    This means that you can only see precisely 5000 messages into the past, and 5000 messages \
+    into the future (when sorting by old). This plugin just jumps to the opposite sorting method \
+    to try get around Discord's restriction, but if there is a large search result, and you try \
+    to view a message that is unobtainable with both methods of sorting, the plugin will simply \
+    show offset 0 (either newest or oldest message depending on the sorting method).";
 
 thread_local! {
    static INTERCEPTOR: RefCell<Option<Interceptor>> = const { RefCell::new(None) };
@@ -147,12 +162,19 @@ struct SearchFix;
 
 #[sunbird_sdk::plugin(
    grants: [discord_write],
-   description: "Fixes the \"We dropped the magnifying glass!\" error on search pages past Discord's 5000 result offset by reading them from the other end",
-   version: "1.0.1",
+   description: "Fixes the annoying \"We dropped the magnifying glass!\" error.",
+   version: "1.0.2",
+   min_sunbird: "2026.12.19.2012",
    author: "Cindercord",
 )]
 impl Plugin for SearchFix {
    async fn init() -> Result<(), String> {
+      define_page(&[Field {
+         key:         "about".to_owned(),
+         title:       ABOUT_TITLE.to_owned(),
+         description: Some(ABOUT.to_owned()),
+         kind:        FieldKind::Notice(false),
+      }]);
       let interceptor = intercept_responses(0, &Route {
          method:   Some(Method::Get),
          endpoint: Api::Search.into(),

@@ -22,40 +22,60 @@ scenario!(removes_shared_indentation_from_a_fenced_block, |app| {
    );
 });
 
-scenario!(leaves_a_block_with_no_shared_indentation_unchanged, |app| {
-   let message = Message::new(900).saying("```make\nall:\n\t@echo ok\n```");
+scenario!(
+   writes_tabs_as_four_spaces_with_no_shared_indentation,
+   |app| {
+      let message = Message::new(900).saying("```make\nall:\n\t@echo ok\n```");
+
+      let shown = app
+         .receive(Event::MessageCreate, &message)
+         .expect("Discord takes the message");
+
+      assert_eq!(shown.content(), "```make\nall:\n    @echo ok\n```");
+   }
+);
+
+scenario!(
+   writes_inner_tabs_as_four_spaces_after_stripping_shared_ones,
+   |app| {
+      let message = Message::new(900).saying("```make\n  all:\n  \t@echo ok\n```");
+
+      let shown = app
+         .receive(Event::MessageCreate, &message)
+         .expect("Discord takes the message");
+
+      assert_eq!(shown.content(), "```make\nall:\n    @echo ok\n```");
+   }
+);
+
+scenario!(leaves_a_block_with_nothing_to_strip_unchanged, |app| {
+   let message = Message::new(900).saying("```make\nall:\n    @echo ok\n```");
 
    let shown = app
       .receive(Event::MessageCreate, &message)
       .expect("Discord takes the message");
 
-   assert_eq!(shown.content(), "```make\nall:\n\t@echo ok\n```");
+   assert_eq!(shown.content(), "```make\nall:\n    @echo ok\n```");
 });
 
-scenario!(preserves_inner_tabs_after_stripping_shared_spaces, |app| {
-   let message = Message::new(900).saying("```make\n  all:\n  \t@echo ok\n```");
-
-   let shown = app
-      .receive(Event::MessageCreate, &message)
-      .expect("Discord takes the message");
-
-   assert_eq!(shown.content(), "```make\nall:\n\t@echo ok\n```");
-});
-
-scenario!(handles_indented_closing_fence_one_liners_and_four_ticks, |app| {
-   assert_eq!(
-      app.send("```rust\n    let x = 1;\n  ```").as_deref(),
-      Some("```rust\nlet x = 1;\n```")
-   );
-   assert_eq!(
-      app.send("```rust\n    x```").as_deref(),
-      Some("```rust\nx```")
-   );
-   assert_eq!(
-      app.send("````md\n    ```\n    code\n    ```\n````").as_deref(),
-      Some("````md\n```\ncode\n```\n````")
-   );
-});
+scenario!(
+   handles_indented_closing_fence_one_liners_and_four_ticks,
+   |app| {
+      assert_eq!(
+         app.send("```rust\n    let x = 1;\n  ```").as_deref(),
+         Some("```rust\nlet x = 1;\n```")
+      );
+      assert_eq!(
+         app.send("```rust\n    x```").as_deref(),
+         Some("```rust\nx```")
+      );
+      assert_eq!(
+         app.send("````md\n    ```\n    code\n    ```\n````")
+            .as_deref(),
+         Some("````md\n```\ncode\n```\n````")
+      );
+   }
+);
 
 scenario!(unindents_edits_and_fetched_message_history, |app| {
    let edit = Message::new(900).saying("```py\n    def f():\n        return 1\n```");
@@ -70,11 +90,15 @@ scenario!(unindents_edits_and_fetched_message_history, |app| {
 
 scenario!(trims_indentation_from_text_you_send, |app| {
    assert_eq!(
-      app.send("```python\n    def f():\n        return 1\n```").as_deref(),
+      app.send("```python\n    def f():\n        return 1\n```")
+         .as_deref(),
       Some("```python\ndef f():\n    return 1\n```")
    );
 });
 
 scenario!(leaves_text_without_fences_unchanged, |app| {
-   assert_eq!(app.send("just some text").as_deref(), Some("just some text"));
+   assert_eq!(
+      app.send("just some text").as_deref(),
+      Some("just some text")
+   );
 });

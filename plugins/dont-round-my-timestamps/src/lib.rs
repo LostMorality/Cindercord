@@ -21,8 +21,8 @@ struct DontRoundMyTimestamps;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [],
-   description: "Rounds relative times down, so 1.6 years ago reads \"a year ago\" (Desktop)",
-   version: "0.1.0",
+   description: "Always rounds relative timestamps down, so 7.6y becomes 7y instead of 8y",
+   version: "0.1.1",
    author: "Cindercord",
 )]
 impl Plugin for DontRoundMyTimestamps {

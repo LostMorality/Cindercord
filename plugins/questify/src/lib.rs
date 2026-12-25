@@ -68,6 +68,10 @@ use sunbird::plugin::{
       call,
       listen,
    },
+   tweaks::{
+      Held,
+      hide,
+   },
    ui::{
       Choice as DialogChoice,
       choose,
@@ -100,6 +104,13 @@ const AGREED: &str = "agreedToDisable";
 /// Discord asks for the quests itself when it starts, so the first look waits for that.
 const FIRST_LOOK_MS: u32 = 30_000;
 const LOOK_MS: u32 = 60_000;
+/// The regular look and the lookup of new excluded quests, as deferred work.
+const TASK_LOOK: u32 = 0;
+const TASK_EXCLUDED: u32 = 1;
+/// How long the original waits between two excluded quests.
+const EXCLUDED_WAIT_MS: u32 = 1_000;
+/// The Quests row in the DM list.
+const QUESTS_ROW: &str = "dm.quests";
 /// Discord's own answer when there is nothing to promote.
 const NO_CREATIVE: &str = r#"{"creative_type":4,"creative_content":{"ad_content_id":"0"},"starts_at":null,"ends_at":null}"#;
 /// The badges for finishing a quest and for having had Orbs.
@@ -138,6 +149,10 @@ thread_local! {
    static QUESTS: RefCell<Vec<Quest>> = const { RefCell::new(Vec::new()) };
    /// When the quests were last asked for, by Discord or by the plugin.
    static LOOKED: Cell<u64> = const { Cell::new(0) };
+   /// New excluded quests that came as an id alone, with the named ones they came with.
+   static UNNAMED: RefCell<Vec<(String, Option<String>)>> = const { RefCell::new(Vec::new()) };
+   /// Hides the Quests row while everything is off.
+   static ROW: RefCell<Option<Held>> = const { RefCell::new(None) };
    /// What the button was last given.
    static BUTTON_NOW: RefCell<Option<String>> = const { RefCell::new(None) };
 }
@@ -311,7 +326,10 @@ fn announce(quests: &[Quest], excluded: Option<&[Excluded]>, me: u64, rules: &Ru
                      !before.contains(&entry.id)
                         && !entry.quest.as_ref().is_some_and(|quest| rules.silences(quest))
                   })
-                  .map(|entry| (entry.id.clone(), entry.name.clone())),
+                  .map(|entry| {
+                     let name = entry.quest.is_some().then(|| entry.name.clone());
+                     (entry.id.clone(), name)
+                  }),
             );
          }
          current.excluded = Some(entries.iter().map(|entry| entry.id.clone()).collect());
@@ -328,10 +346,17 @@ fn announce(quests: &[Quest], excluded: Option<&[Excluded]>, me: u64, rules: &Ru
          notify_new(&new, false);
       }
    }
-   if !new_excluded.is_empty() {
-      Alert::Excluded.play();
-      if Alert::Excluded.notifies() {
-         notify_new(&new_excluded, true);
+   if !new_excluded.is_empty() && (Alert::Excluded.notifies() || Alert::Excluded.sound().is_some())
+   {
+      let named = new_excluded
+         .iter()
+         .map(|(id, name)| Some((id.clone(), name.clone()?)))
+         .collect::<Option<Vec<_>>>();
+      if let Some(named) = named {
+         announce_excluded(&named);
+      } else {
+         UNNAMED.with_borrow_mut(|unnamed| unnamed.append(&mut new_excluded));
+         defer(TASK_EXCLUDED, 0);
       }
    }
    for name in completed {
@@ -340,6 +365,91 @@ fn announce(quests: &[Quest], excluded: Option<&[Excluded]>, me: u64, rules: &Ru
       }
       Alert::Completed.play();
    }
+}
+
+fn announce_excluded(quests: &[(String, String)]) {
+   if quests.is_empty() {
+      return;
+   }
+   Alert::Excluded.play();
+   if Alert::Excluded.notifies() {
+      notify_new(quests, true);
+   }
+}
+
+/// One quest by its id, for those Discord only gives the id of.
+async fn quest_by_id(id: &str) -> Option<Quest> {
+   if !id.bytes().all(|byte| byte.is_ascii_digit()) {
+      return None;
+   }
+   let answer = match get(format!("/quests/{id}")).await {
+      Ok(answer) if (200..300).contains(&answer.status) => answer,
+      Ok(answer) => {
+         write(
+            Level::Warn,
+            &format!("no quest {id}: status {}", answer.status),
+         );
+         return None;
+      },
+      Err(err) => {
+         write(Level::Warn, &format!("no quest {id}: {err:?}"));
+         return None;
+      },
+   };
+   let json = Value::parse(&answer.body)?;
+   if json.get("config").is_some() {
+      return Quest::parse(&json);
+   }
+   // The answer is the quest's config alone.
+   let whole = format!("{{\"id\":{},\"config\":{}}}", json_string(id), answer.body);
+   Quest::parse(&Value::parse(&whole)?)
+}
+
+/// Looks up the new excluded quests that have no name yet and announces those
+/// the filters let through.
+async fn name_excluded() {
+   let mut named = Vec::new();
+   let mut asked = false;
+   for (id, name) in UNNAMED.take() {
+      if let Some(name) = name {
+         named.push((id, name));
+         continue;
+      }
+      if asked {
+         sleep(EXCLUDED_WAIT_MS).await;
+      }
+      asked = true;
+      if let Some(quest) = quest_by_id(&id).await
+         && !Rules::load().silences(&quest)
+      {
+         named.push((id, quest.name));
+      }
+   }
+   if !page::everything_disabled() {
+      announce_excluded(&named);
+   }
+}
+
+/// Takes the Quests row out of the DM list while everything is off.
+fn refresh_row() {
+   let row = if page::everything_disabled() {
+      if ROW.with_borrow(Option::is_some) {
+         return;
+      }
+      match hide(QUESTS_ROW) {
+         Ok(held) => Some(held),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("the Quests row stays: {}", err.name()),
+            );
+            None
+         },
+      }
+   } else {
+      None
+   };
+   ROW.set(row);
 }
 
 /// Takes in a quests response: alerts, the button, and the quests as the page should get them,
@@ -650,8 +760,8 @@ fn path(prefix: &str, suffix: &str) -> Route {
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [discord_write, gateway, surfaces],
-   description: "Enhance your Quest experience with a suite of features, or disable them entirely if they're not your thing",
-   version: "1.0.0",
+   description: "Enhance specific Quest features, disable annoyances, or completely remove Quests.",
+   version: "1.0.1",
    min_sunbird: "2026.12.20.1823",
    author: "Glitxh, based on Equicord's Questify by Etorix",
 )]
@@ -691,11 +801,16 @@ impl Plugin for Questify {
          },
          Err(err) => write(Level::Info, &format!("no quest button here: {}", err.name())),
       }
-      defer(0, 0);
+      refresh_row();
+      defer(TASK_LOOK, 0);
       Ok(())
    }
 
-   async fn deferred(_tag: u32, looks: u64) {
+   async fn deferred(tag: u32, looks: u64) {
+      if tag == TASK_EXCLUDED {
+         name_excluded().await;
+         return;
+      }
       sleep(if looks == 0 { FIRST_LOOK_MS } else { LOOK_MS }).await;
       if current_user().is_some() {
          let due = page::fetch_interval().is_some_and(|seconds| {
@@ -708,11 +823,12 @@ impl Plugin for Questify {
          // A quest may have run out since.
          refresh_button();
       }
-      defer(0, 1);
+      defer(TASK_LOOK, 1);
    }
 
    async fn account_switched(_user: u64) {
       QUESTS.set(Vec::new());
+      UNNAMED.set(Vec::new());
       LOOKED.set(0);
       refresh_button();
    }
@@ -747,6 +863,7 @@ impl Plugin for Questify {
          } else {
             storage::delete(AGREED);
          }
+         refresh_row();
       }
       page::reorder(&key);
       refresh_button();

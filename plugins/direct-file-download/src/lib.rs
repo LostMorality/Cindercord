@@ -333,8 +333,8 @@ struct DirectFileDownload;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [surfaces, http, files],
-   description: "Directly download files from Discord instead of opening them in the browser: Save to Downloads in the image and file link menus, Save file in the message menu",
-   version: "0.3.1",
+   description: "Directly download files from Discord instead of opening them in the browser",
+   version: "0.3.2",
    author: "Cindercord",
 )]
 impl Plugin for DirectFileDownload {

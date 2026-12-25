@@ -121,6 +121,10 @@ pub struct Row {
    /// menu's last one, which the plugin's other such rows share.
    #[serde(default)]
    pub alone:    bool,
+   /// Draws a separator above the row where it goes at the menu's end, for
+   /// want of a place among Discord's own.
+   #[serde(default)]
+   pub apart:    bool,
    /// Rows with a lower one go first, then the ones of older listeners.
    #[serde(default)]
    pub order:    i32,
@@ -168,6 +172,8 @@ pub struct Shown {
    pub group:    Vec<String>,
    /// [`Row::alone`].
    pub alone:    bool,
+   /// [`Row::apart`].
+   pub apart:    bool,
    /// The plugin whose row it is.
    pub plugin:   String,
    order:        i32,
@@ -580,6 +586,7 @@ pub fn rows(opened: &Opened) -> Vec<Shown> {
                after: row.after,
                group: row.group,
                alone: row.alone,
+               apart: row.apart,
                plugin: listener.plugin.clone(),
                order: row.order,
             });
@@ -773,12 +780,13 @@ mod tests {
    #[test]
    fn rows_name_their_group() {
       let rows = parse_rows(
-         r#"[{"id":"a","label":"A","group":["roles","mute"],"alone":true},{"id":"b","label":"B"}]"#,
+         r#"[{"id":"a","label":"A","group":["roles","mute"],"alone":true},{"id":"b","label":"B","apart":true}]"#,
       )
       .unwrap();
       assert_eq!(rows[0].group, ["roles", "mute"]);
       assert!(rows[0].alone);
       assert!(rows[1].group.is_empty() && !rows[1].alone);
+      assert!(rows[1].apart && !rows[0].apart);
    }
 
    #[test]

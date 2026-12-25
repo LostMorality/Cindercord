@@ -1,6 +1,7 @@
 use plugin_harness::{
    App,
    Event,
+   Host,
    Message,
    scenario,
 };
@@ -71,12 +72,21 @@ scenario!(keeps_the_title_when_the_crowd_voted_it_down, |app| {
 
 scenario!(keeps_the_title_when_switched_off, |app| {
    crowd_says(app, "A Song From 1987", 12);
-   app.setting("titles").switch(false);
+   app.setting("replaceElements").pick("thumbnails");
 
    assert_eq!(titles(app), ["YOU WON'T BELIEVE THIS"]);
 });
 
-scenario!(trusts_a_locked_title_the_crowd_voted_down, |app| {
+scenario!(keeps_the_title_until_asked_when_not_the_default, |app| {
+   crowd_says(app, "A Song From 1987", 12);
+   app.setting("dearrowByDefault").switch(false);
+
+   assert_eq!(titles(app), ["YOU WON'T BELIEVE THIS"]);
+});
+
+scenario!(
+   keeps_the_title_when_the_crowd_voted_a_locked_one_down,
+   |app| {
    crowd(app, &[Title {
       title:    "A Song From 1987",
       original: false,
@@ -84,10 +94,11 @@ scenario!(trusts_a_locked_title_the_crowd_voted_down, |app| {
       locked:   true,
    }]);
 
-   assert_eq!(titles(app), ["A Song From 1987"]);
-});
+      assert_eq!(titles(app), ["YOU WON'T BELIEVE THIS"]);
+}
+);
 
-scenario!(passes_over_the_original_title_to_the_next, |app| {
+scenario!(goes_by_the_title_dearrow_lists_first, |app| {
    crowd(app, &[
       Title {
          title:    "YOU WON'T BELIEVE THIS",
@@ -103,7 +114,28 @@ scenario!(passes_over_the_original_title_to_the_next, |app| {
       },
    ]);
 
-   assert_eq!(titles(app), ["A Song From 1987"]);
+   assert_eq!(titles(app), ["YOU WON'T BELIEVE THIS"]);
+
+   // Another video, as the answer for the first is kept.
+   crowd(app, &[
+      Title {
+         title:    "A Song From 1987",
+         original: false,
+         votes:    0,
+         locked:   false,
+      },
+      Title {
+         title:    "Never Gonna Give You Up",
+         original: false,
+         votes:    40,
+         locked:   true,
+      },
+   ]);
+   let message = Message::new(901).video("https://youtu.be/abcdefghijk", "CLICK");
+
+   assert_eq!(titles_after(app, Event::MessageCreate, &message), [
+      "A Song From 1987"
+   ]);
 });
 
 scenario!(drops_the_arrow_dearrow_puts_before_a_word, |app| {

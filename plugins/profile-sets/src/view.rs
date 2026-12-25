@@ -554,16 +554,16 @@ impl View {
             clip:    true,
          })?;
          self.rows.put(&words, name);
+         let time = Node::create_label(PLAIN, &Label {
+            text:    moment(preset.timestamp),
+            size:    12,
+            weight:  500,
+            color:   bar("text-default"),
+            opacity: 0.8,
+            clip:    true,
+         })?;
+         self.rows.put(&words, time);
       }
-      let time = Node::create_label(PLAIN, &Label {
-         text:    moment(preset.timestamp),
-         size:    12,
-         weight:  500,
-         color:   bar("text-default"),
-         opacity: 0.8,
-         clip:    true,
-      })?;
-      self.rows.put(&words, time);
       self.rows.put(&left, words);
       self.rows.put(&row, left);
       self.draw_menu(&row, state, index)?;

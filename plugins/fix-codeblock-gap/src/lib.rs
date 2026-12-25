@@ -21,9 +21,9 @@ struct FixCodeblockGap;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [],
-   description: "Removes the gap between a code block and the text under it (Desktop)",
-   version: "0.1.0",
-   author: "Cindercord",
+   description: "Removes the gap between codeblocks and text below it",
+   version: "0.1.1",
+   author: "Grzesiek11",
 )]
 impl Plugin for FixCodeblockGap {
    async fn init() -> Result<(), String> {

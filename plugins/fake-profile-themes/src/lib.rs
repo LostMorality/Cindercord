@@ -1,6 +1,8 @@
-use std::cell::RefCell;
+use std::cell::{
+   Cell,
+   RefCell,
+};
 
-use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
    discord::{
       Interceptor,
@@ -10,57 +12,46 @@ use sunbird::plugin::{
    },
    discord_write::intercept_responses,
    entities::Body,
+   host::current_user,
    json::{
       Kind as JsonKind,
       Value as Json,
    },
    settings::{
+      Choice,
+      Field,
+      FieldKind,
       Kind,
+      Select,
       Spec,
       SwitchSpec,
       Value,
       define,
+      define_page,
       get,
+      set,
    },
    storage,
-   types::Place,
    ui::{
-      Align,
-      Button,
-      ButtonStyle,
-      Component,
-      Input,
-      InputStyle,
-      Mounted,
-      Node,
-      Space,
-      Stack,
-      Text,
-      TextStyle,
-      UiError,
       copy,
-      open_page,
       toast,
    },
 };
 use sunbird_sdk::Api;
 
-/// The colors the editor starts with.
-const DEFAULT_PRIMARY: u32 = 0x58_65_F2;
-const DEFAULT_ACCENT: u32 = 0xEB_45_9E;
+/// Where earlier versions kept the last copied colors.
 const STORED_PRIMARY: &str = "primary";
 const STORED_ACCENT: &str = "accent";
 
-const TAG_PRIMARY: u32 = 1;
-const TAG_ACCENT: u32 = 2;
-const TAG_COPY: u32 = 3;
+const PRIMARY: &str = "primaryColor";
+const ACCENT: &str = "accentColor";
+const COPY: &str = "copy";
+const NITRO_FIRST: &str = "nitroFirst";
 
 thread_local! {
    static INTERCEPTOR: RefCell<Option<Interceptor>> = const { RefCell::new(None) };
-   /// The colors page, which closes when dropped.
-   static PAGE: RefCell<Option<Mounted>> = const { RefCell::new(None) };
-   /// The colors typed into that page.
-   static DRAFT: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+   /// The colors last read from the user's own bio.
+   static OWN: Cell<Option<[u32; 2]>> = const { Cell::new(None) };
 }
 
 fn colour(text: &str) -> Option<u32> {
@@ -72,10 +63,29 @@ fn colour(text: &str) -> Option<u32> {
    u32::from_str_radix(hex, 16).ok()
 }
 
-fn stored(key: &str, fallback: u32) -> u32 {
+fn stored(key: &str) -> u32 {
    storage::get(key)
       .and_then(|text| colour(text.trim_matches('"')))
-      .unwrap_or(fallback)
+      .unwrap_or(0)
+}
+
+fn picked(key: &str) -> u32 {
+   match get(key) {
+      Value::Text(text) => colour(&text).unwrap_or(0),
+      _ => 0,
+   }
+}
+
+/// Starts the color pickers with the colors of the user's own bio.
+fn start_with(colors: [u32; 2]) {
+   if OWN.replace(Some(colors)) == Some(colors) {
+      return;
+   }
+   for (key, color) in [PRIMARY, ACCENT].into_iter().zip(colors) {
+      if picked(key) != color {
+         set(key, &Value::Text(format!("#{color:06x}")));
+      }
+   }
 }
 
 /// `[#primary,#accent]` as invisible text, which a bio can hold.
@@ -111,82 +121,75 @@ fn decode(bio: &str) -> Option<[u32; 2]> {
 }
 
 fn define_settings() {
-   define(&[
-      Spec {
-         key:         "set".to_owned(),
-         title:       "Set colors".to_owned(),
-         description: Some("Choose the primary and accent colors to put in your bio".to_owned()),
-         kind:        Kind::Button(None),
-      },
-      Spec {
-         key:         "nitroFirst".to_owned(),
-         title:       "Prefer Nitro colors".to_owned(),
-         description: Some("Keep a profile's own theme colors when it has them".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      },
+   // The color source was a switch before.
+   define(&[Spec {
+      key:         NITRO_FIRST.to_owned(),
+      title:       String::new(),
+      description: None,
+      kind:        Kind::Switch(SwitchSpec {
+         default: true,
+         holds:   None,
+      }),
+   }]);
+   let fake_first = matches!(get(NITRO_FIRST), Value::Switch(false));
+
+   let field = |key: &str, title: &str, description: &str, kind: FieldKind| {
+      Field {
+         key: key.to_owned(),
+         title: title.to_owned(),
+         description: (!description.is_empty()).then(|| description.to_owned()),
+         kind,
+      }
+   };
+   let choice = |value: &str, label: &str| {
+      Choice {
+         value: value.to_owned(),
+         label: label.to_owned(),
+      }
+   };
+   let color = |key: &str| FieldKind::Color(format!("#{:06x}", stored(key)));
+   define_page(&[
+      field(
+         "heading:usage",
+         "Usage",
+         "After enabling this plugin, you will see custom colors in the profiles of other people \
+          using compatible plugins.",
+         FieldKind::Notice(false),
+      ),
+      field(
+         "steps",
+         "To set your own profile theme colors:",
+         "\u{2014} Use the color pickers below to choose your colors\n\u{2014} Click the \"Copy \
+          3y3\" button\n\u{2014} Paste the invisible text anywhere in your bio",
+         FieldKind::Notice(false),
+      ),
+      field(
+         "heading:colors",
+         "Color pickers",
+         "",
+         FieldKind::Notice(false),
+      ),
+      field(PRIMARY, "Primary", "", color(STORED_PRIMARY)),
+      field(ACCENT, "Accent", "", color(STORED_ACCENT)),
+      field("row:copy", "", "", FieldKind::Notice(false)),
+      field(COPY, "Copy 3y3", "", FieldKind::Basic(Kind::Button(None))),
+      field("heading:settings", "Settings", "", FieldKind::Notice(false)),
+      field(
+         NITRO_FIRST,
+         "Nitro First",
+         "Default color source if both are present",
+         FieldKind::Basic(Kind::Select(Select {
+            options: vec![
+               choice("true", "Nitro colors"),
+               choice("false", "Fake colors"),
+            ],
+            default: "true".to_owned(),
+         })),
+      ),
    ]);
-}
-
-fn open_editor() -> Result<(), UiError> {
-   let primary = format!("{:06x}", stored(STORED_PRIMARY, DEFAULT_PRIMARY));
-   let accent = format!("{:06x}", stored(STORED_ACCENT, DEFAULT_ACCENT));
-   let root = Node::create(
-      0,
-      &Component::Column(Stack {
-         gap:   Space::Md,
-         align: Align::Stretch,
-         wrap:  false,
-      }),
-   )?;
-   for (tag, title, initial, default) in [
-      (TAG_PRIMARY, "Primary color", &primary, DEFAULT_PRIMARY),
-      (TAG_ACCENT, "Accent color", &accent, DEFAULT_ACCENT),
-   ] {
-      let label = Node::create(
-         0,
-         &Component::Text(Text {
-            value: title.to_owned(),
-            style: TextStyle::Label,
-            color: None,
-         }),
-      )?;
-      let input = Node::create(
-         tag,
-         &Component::Input(Input {
-            initial:     initial.clone(),
-            placeholder: format!("{default:06x}"),
-            style:       InputStyle::Plain,
-            multiline:   false,
-         }),
-      )?;
-      root.insert(&label, None);
-      root.insert(&input, None);
+   if fake_first {
+      set(NITRO_FIRST, &Value::Text("false".to_owned()));
    }
-   let copy = Node::create(
-      TAG_COPY,
-      &Component::Button(Button {
-         label:    "Copy 3y3".to_owned(),
-         icon:     None,
-         style:    ButtonStyle::Primary,
-         active:   false,
-         disabled: false,
-      }),
-   )?;
-   root.insert(&copy, None);
-   let page = open_page("FakeProfileThemes colors", &root)?;
-   DRAFT.set(Some((primary, accent)));
-   PAGE.set(Some(page));
-   Ok(())
-}
-
-fn entered() -> Option<(u32, u32)> {
-   DRAFT.with_borrow(|draft| {
-      let (primary, accent) = draft.as_ref()?;
-      Some((colour(primary)?, colour(accent)?))
-   })
 }
 
 fn theme(profile: &Json) -> Option<[u32; 2]> {
@@ -210,8 +213,9 @@ struct FakeProfileThemes;
 #[sunbird_sdk::plugin(
    grants: [discord_write],
    platform: ["android", "desktop"],
-   description: "Shows custom profile theme colors encoded in invisible 3y3 text in a bio",
-   version: "1.0.0",
+   description: "Allows profile theming by hiding the colors in your bio thanks to invisible 3y3 encoding",
+   version: "1.0.1",
+   min_sunbird: "2026.12.19.2012",
    author: "michei69",
 )]
 impl Plugin for FakeProfileThemes {
@@ -234,7 +238,7 @@ impl Plugin for FakeProfileThemes {
          return None;
       }
       let json = body.json()?;
-      let prefer_nitro = !matches!(get("nitroFirst"), Value::Switch(false));
+      let prefer_nitro = !matches!(get(NITRO_FIRST), Value::Text(first) if first == "false");
       let user = json
          .get("user_profile")
          .filter(|p| p.kind() == JsonKind::Object);
@@ -242,6 +246,12 @@ impl Plugin for FakeProfileThemes {
          .as_ref()
          .and_then(theme)
          .or_else(|| theme(&json.get("user")?));
+      if let Some(colors) = global
+         && let Some(id) = json.get("user").and_then(|user| user.get("id")?.unsigned())
+         && current_user() == Some(id)
+      {
+         start_with(colors);
+      }
       let mut changed = false;
       if let Some(colors) = global {
          if let Some(profile) = &user {
@@ -275,41 +285,9 @@ impl Plugin for FakeProfileThemes {
    }
 
    async fn setting_pressed(key: String) {
-      if key == "set"
-         && let Err(err) = open_editor()
-      {
-         toast(&format!("Could not open the colors page: {}", err.name()));
-      }
-   }
-
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
-      match event {
-         Event::Input(text) => {
-            DRAFT.with_borrow_mut(|draft| {
-               if let Some((primary, accent)) = draft {
-                  match tag {
-                     TAG_PRIMARY => *primary = text,
-                     TAG_ACCENT => *accent = text,
-                     _ => {},
-                  }
-               }
-            })
-         },
-         Event::Press if tag == TAG_COPY => {
-            let Some((primary, accent)) = entered() else {
-               toast("Colors must be six hex digits");
-               return;
-            };
-            let primary_saved = storage::set(STORED_PRIMARY, &format!("\"{primary:06x}\""));
-            let accent_saved = storage::set(STORED_ACCENT, &format!("\"{accent:06x}\""));
-            copy(&encode(primary, accent));
-            if primary_saved.is_err() || accent_saved.is_err() {
-               toast("Copied 3y3 colors, but could not save them");
-            } else {
-               toast("Copied 3y3 colors");
-            }
-         },
-         _ => {},
+      if key == COPY {
+         copy(&encode(picked(PRIMARY), picked(ACCENT)));
+         toast("Copied to clipboard!");
       }
    }
 }

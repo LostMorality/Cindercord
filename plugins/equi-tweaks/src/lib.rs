@@ -17,10 +17,20 @@ use sunbird::plugin::{
       Kind,
       Value,
    },
+   log::{
+      Level,
+      write,
+   },
    messages::{
       SendHook,
       hook_send,
    },
+   sounds::{
+      SoundSource,
+      names,
+      replace,
+   },
+   tweaks::Held,
    types::Place,
 };
 
@@ -32,28 +42,6 @@ use sunbird::plugin::{
    reason = "the host holds the tweak behind each native switch itself"
 )]
 struct Options {
-   #[setting(
-      key = "noBulletPoints",
-      title = "No Bullet Points",
-      description = "Stops you from typing markdown bullet points (stinky)",
-      default = false
-   )]
-   no_bullet_points:             bool,
-   #[setting(
-      key = "noOnboarding",
-      title = "No Onboarding",
-      description = "Skips the server onboarding by gaslighting it",
-      default = false
-   )]
-   no_onboarding:                bool,
-   #[setting(
-      key = "noModalAnimation",
-      title = "No Modal Animation",
-      description = "Remove the 300ms long animation when opening or closing modals",
-      default = false,
-      tweak = NoModalAnimation
-   )]
-   no_modal_animation:           bool,
    #[setting(
       key = "noMirroredCamera",
       title = "No Mirrored Camera",
@@ -71,46 +59,6 @@ struct Options {
    )]
    remove_activity_section:      bool,
    #[setting(
-      key = "showAllBadges",
-      title = "Show All Badges",
-      description = "Shows every profile badge instead of collapsing the rest behind +n",
-      default = false,
-      tweak = ShowAllBadges
-   )]
-   show_all_badges:              bool,
-   #[setting(
-      key = "hideVoiceIndicatorForMutedChannels",
-      title = "Hide Voice Indicator For Muted Channels",
-      description = "Hide voice indicator in server list when only active channels are muted",
-      default = false,
-      tweak = HideMutedVoiceIndicator
-   )]
-   hide_muted_voice_indicator:   bool,
-   #[setting(
-      key = "removeChannelSuggestions",
-      title = "Remove Channel Suggestions",
-      description = "Removes the Suggested channels category from the server sidebar",
-      default = false,
-      tweak = RemoveChannelSuggestions
-   )]
-   remove_channel_suggestions:   bool,
-   #[setting(
-      key = "disableAdoptTagPrompt",
-      title = "Disable Adopt Tag Prompt",
-      description = "Disable the prompt to adopt tags",
-      default = false,
-      tweak = NoAdoptTagPrompt
-   )]
-   no_adopt_tag_prompt:          bool,
-   #[setting(
-      key = "restoreFileDownloadButton",
-      title = "Restore File Download Button",
-      description = "Adds back the Download button at the top right corner of files",
-      default = false,
-      tweak = RestoreFileDownloadButton
-   )]
-   restore_file_download_button: bool,
-   #[setting(
       key = "forceRoleIcon",
       title = "Force Role Icon",
       description = "Forces role icons to display next to messages in compact mode",
@@ -126,6 +74,75 @@ struct Options {
       tweak = AccountStandingButton
    )]
    account_standing_button:      bool,
+   #[setting(
+      key = "restoreFileDownloadButton",
+      title = "Restore File Download Button",
+      description = "Adds back the Download button at the top right corner of files",
+      default = false,
+      tweak = RestoreFileDownloadButton
+   )]
+   restore_file_download_button: bool,
+   #[setting(
+      key = "noBulletPoints",
+      title = "No Bullet Points",
+      description = "Stops you from typing markdown bullet points (stinky)",
+      default = false
+   )]
+   no_bullet_points:             bool,
+   #[setting(
+      key = "noModalAnimation",
+      title = "No Modal Animation",
+      description = "Remove the 300ms long animation when opening or closing modals",
+      default = false,
+      tweak = NoModalAnimation
+   )]
+   no_modal_animation:           bool,
+   #[setting(
+      key = "disableAdoptTagPrompt",
+      title = "Disable Adopt Tag Prompt",
+      description = "Disable the prompt to adopt tags",
+      default = false,
+      tweak = NoAdoptTagPrompt
+   )]
+   no_adopt_tag_prompt:          bool,
+   #[setting(
+      key = "disableHolidayNotifications",
+      title = "Disable Holiday Notifications",
+      description = "Always use Discord's default notification sounds",
+      default = false
+   )]
+   no_holiday_notifications:     bool,
+   #[setting(
+      key = "hideVoiceIndicatorForMutedChannels",
+      title = "Hide Voice Indicator For Muted Channels",
+      description = "Hide voice indicator in server list when only active channels are muted",
+      default = false,
+      tweak = HideMutedVoiceIndicator
+   )]
+   hide_muted_voice_indicator:   bool,
+   #[setting(
+      key = "noOnboarding",
+      title = "No Onboarding",
+      description = "Skips the server onboarding by gaslighting it",
+      default = false
+   )]
+   no_onboarding:                bool,
+   #[setting(
+      key = "removeChannelSuggestions",
+      title = "Remove Channel Suggestions",
+      description = "Removes the Suggested channels category from the server sidebar",
+      default = false,
+      tweak = RemoveChannelSuggestions
+   )]
+   remove_channel_suggestions:   bool,
+   #[setting(
+      key = "showAllBadges",
+      title = "Show All Badges",
+      description = "Shows every profile badge instead of collapsing the rest behind +n",
+      default = false,
+      tweak = ShowAllBadges
+   )]
+   show_all_badges:              bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
@@ -139,8 +156,72 @@ struct Hooks {
    _onboarding: Interceptor,
 }
 
+/// Every sound a soundpack plays, and the usual sound it stands in for.
+const PACK_SOUNDS: [(&str, &str); 25] = [
+   ("bit_message1", "message1"),
+   ("bop_message1", "message1"),
+   ("ducky_message1", "message1"),
+   ("lofi_message1", "message1"),
+   ("asmr_message1", "message1"),
+   ("discodo", "message1"),
+   ("halloween_message1", "message1"),
+   ("halloween_call_calling", "call_calling"),
+   ("halloween_call_ringing", "call_ringing"),
+   ("halloween_deafen", "deafen"),
+   ("halloween_disconnect", "disconnect"),
+   ("halloween_mute", "mute"),
+   ("halloween_undeafen", "undeafen"),
+   ("halloween_unmute", "unmute"),
+   ("halloween_user_join", "user_join"),
+   ("halloween_user_leave", "user_leave"),
+   ("winter_call_calling", "call_calling"),
+   ("winter_call_ringing", "call_ringing"),
+   ("winter_deafen", "deafen"),
+   ("winter_disconnect", "disconnect"),
+   ("winter_mute", "mute"),
+   ("winter_undeafen", "undeafen"),
+   ("winter_unmute", "unmute"),
+   ("winter_user_join", "user_join"),
+   ("winter_user_leave", "user_leave"),
+];
+
 thread_local! {
+   /// The soundpack sounds playing as the usual ones, given back when dropped.
+   static CLASSIC: RefCell<Vec<Held>> = const { RefCell::new(Vec::new()) };
    static HOOKS: RefCell<Option<Hooks>> = const { RefCell::new(None) };
+}
+
+/// Has every soundpack sound this build bundles play as the usual one while
+/// `on`, which is what the classic soundpack does.
+fn sync_soundpack(on: bool) {
+   if !on {
+      CLASSIC.set(Vec::new());
+      return;
+   }
+   if CLASSIC.with_borrow(|held| !held.is_empty()) {
+      return;
+   }
+   let bundled = match names() {
+      Ok(bundled) => bundled,
+      Err(err) => {
+         write(
+            Level::Warn,
+            &format!("Soundpacks still play here: {}", err.name()),
+         );
+         return;
+      },
+   };
+   let has = |name: &str| bundled.iter().any(|sound| sound == name);
+   let held = PACK_SOUNDS
+      .iter()
+      .filter(|(sound, usual)| has(sound) && has(usual))
+      .filter_map(|&(sound, usual)| {
+         replace(sound, &SoundSource::Bundled(usual.to_owned()), 100)
+            .inspect_err(|err| write(Level::Warn, &format!("{sound}: {}", err.name())))
+            .ok()
+      })
+      .collect();
+   CLASSIC.set(held);
 }
 
 /// Escapes a `-`, `*` or `+` that starts a line and is followed by spaces, so
@@ -180,7 +261,8 @@ struct EquiTweaks;
    settings: Options,
    grants: [discord_write, messages],
    description: "A collection of small tweaks and fixes for Discord (Desktop)",
-   version: "1.0.2",
+   version: "1.0.3",
+   min_sunbird: "2026.12.20.1823",
    author: "Cindercord",
    tags: Hook,
 )]
@@ -197,7 +279,14 @@ impl Plugin for EquiTweaks {
          _send:       hook_send(Hook::Send.into()),
          _onboarding: onboarding,
       }));
+      sync_soundpack(Options::load().no_holiday_notifications);
       Ok(())
+   }
+
+   async fn setting_changed(key: OptionsKey, options: Options) {
+      if key == OptionsKey::NoHolidayNotifications {
+         sync_soundpack(options.no_holiday_notifications);
+      }
    }
 
    fn send(_tag: Hook, text: String, _place: Place) -> messages_handler::Verdict {

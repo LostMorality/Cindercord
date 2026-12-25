@@ -2,6 +2,7 @@
 //! what is unread.
 
 use std::collections::{
+   BTreeMap,
    HashMap,
    HashSet,
 };
@@ -81,6 +82,8 @@ pub struct Data {
    /// The messages that came since a channel was last read, which the cache
    /// doesn't count.
    pub counts: HashMap<String, u32>,
+   /// The last count each unread channel had, which outlives a restart.
+   pub known:  BTreeMap<String, u32>,
 }
 
 /// The messages of some channels that are waiting.
@@ -293,7 +296,7 @@ impl Data {
          match self.counts.get(id) {
             Some(held) if *held > 0 => count += u64::from(*held),
             _ if fallback && self.unread(id) => {
-               count += 1;
+               count += u64::from(self.known.get(id).copied().unwrap_or(0).max(1));
                more = true;
             },
             _ => {},
@@ -312,6 +315,24 @@ impl Data {
             more,
          }
       }
+   }
+
+   /// Notes the counts of `channels`, and drops those of channels that were
+   /// read since. Says whether that changed any.
+   pub fn keep<'a>(&mut self, channels: impl Iterator<Item = &'a str>) -> bool {
+      let mut changed = false;
+      for id in channels {
+         match self.counts.get(id).copied() {
+            Some(count) if count > 0 => {
+               changed |= self.known.insert(id.to_owned(), count) != Some(count);
+            },
+            _ if self.channels.contains_key(id) && !self.unread(id) => {
+               changed |= self.known.remove(id).is_some();
+            },
+            _ => {},
+         }
+      }
+      changed
    }
 
    /// The last message known in the channel.

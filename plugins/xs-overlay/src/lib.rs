@@ -84,116 +84,117 @@ struct Options {
       description = "Websocket port",
       default = 42070.0
    )]
-   web_socket_port:         f64,
+   web_socket_port:        f64,
    #[setting(
       key = "preferUDP",
       title = "Prefer UDP",
-      description = "Enable if you use an older build of XSOverlay unable to connect through websockets. This setting is ignored on web.",
+      description = "Enable if you use an older build of XSOverlay unable to connect through \
+                     websockets. This setting is ignored on web.",
       default = false
    )]
-   prefer_udp:              bool,
+   prefer_udp:             bool,
    #[setting(
       key = "botNotifications",
       title = "Bot Notifications",
       description = "Allow bot notifications",
       default = false
    )]
-   bot_notifications:       bool,
+   bot_notifications:      bool,
    #[setting(
       key = "serverNotifications",
       title = "Server Notifications",
       description = "Allow server notifications",
       default = true
    )]
-   server_notifications:    bool,
+   server_notifications:   bool,
    #[setting(
       key = "dmNotifications",
       title = "DM Notifications",
       description = "Allow Direct Message notifications",
       default = true
    )]
-   dm_notifications:        bool,
+   dm_notifications:       bool,
    #[setting(
       key = "groupDmNotifications",
       title = "Group DM Notifications",
       description = "Allow Group DM notifications",
       default = true
    )]
-   group_dm_notifications:  bool,
+   group_dm_notifications: bool,
    #[setting(
       key = "callNotifications",
       title = "Call Notifications",
       description = "Allow call notifications",
       default = true
    )]
-   call_notifications:      bool,
+   call_notifications:     bool,
    #[setting(
       key = "pingColor",
       title = "Ping Color",
       description = "User mention color",
       default = "#7289da"
    )]
-   ping_color:              String,
+   ping_color:             String,
    #[setting(
       key = "channelPingColor",
       title = "Channel Ping Color",
       description = "Channel mention color",
       default = "#8a2be2"
    )]
-   channel_ping_color:      String,
+   channel_ping_color:     String,
    #[setting(
       key = "soundPath",
       title = "Sound Path",
       description = "Notification sound (default/warning/error)",
       default = "default"
    )]
-   sound_path:              String,
+   sound_path:             String,
    #[setting(
       key = "timeout",
       title = "Timeout",
       description = "Notification duration (secs)",
       default = 3.0
    )]
-   timeout:                 f64,
+   timeout:                f64,
    #[setting(
       key = "lengthBasedTimeout",
       title = "Length Based Timeout",
       description = "Extend duration with message length",
       default = true
    )]
-   length_based_timeout:    bool,
+   length_based_timeout:   bool,
    #[setting(
       key = "marks:opacity",
       title = "",
       description = "0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1"
    )]
-   _opacity_marks:          (),
+   _opacity_marks:         (),
    #[setting(
       key = "opacity",
       title = "Opacity",
       description = "Notif opacity",
       min = 0.0,
       max = 1.0,
-      step = 0.01,
+      step = 0.1,
       default = 1.0
    )]
-   opacity:                 f64,
+   opacity:                f64,
    #[setting(
       key = "marks:volume",
       title = "",
       description = "0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1"
    )]
-   _volume_marks:           (),
+   _volume_marks:          (),
    #[setting(
       key = "volume",
       title = "Volume",
       description = "Volume",
       min = 0.0,
       max = 1.0,
-      step = 0.01,
+      step = 0.1,
       default = 0.2
    )]
-   volume:                  f64,
+   volume:                 f64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
@@ -542,18 +543,26 @@ struct XsOverlay;
    grants: [gateway, discord_read, http, local_sockets],
    tags: Hook,
    description: "Forwards discord notifications to XSOverlay, for easy viewing in VR",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.24.1700",
    author: "Nyako",
 )]
 impl Plugin for XsOverlay {
    async fn init() -> Result<(), String> {
-      let mut page = vec![Field {
-         key:         TEST.to_owned(),
-         title:       "Send test notification".to_owned(),
-         description: None,
-         kind:        FieldKind::Basic(Kind::Button(None)),
-      }];
+      let mut page = vec![
+         Field {
+            key:         "row:test".to_owned(),
+            title:       String::new(),
+            description: None,
+            kind:        FieldKind::Notice(false),
+         },
+         Field {
+            key:         TEST.to_owned(),
+            title:       "Send test notification".to_owned(),
+            description: Some("primary".to_owned()),
+            kind:        FieldKind::Basic(Kind::Button(None)),
+         },
+      ];
       page.extend(Options::specs());
       define_page(&page);
 

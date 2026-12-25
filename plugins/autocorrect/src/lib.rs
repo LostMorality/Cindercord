@@ -20,6 +20,11 @@ use engine::{
 };
 use exports::sunbird::plugin::messages_handler::Verdict;
 use sunbird::plugin::{
+   files,
+   host::{
+      Platform,
+      running_on,
+   },
    json::Value as Json,
    log::{
       Level,
@@ -29,6 +34,7 @@ use sunbird::plugin::{
       SendHook,
       hook_send,
    },
+   plugins::open_settings,
    regex::{
       Pattern,
       PatternFlags,
@@ -36,9 +42,10 @@ use sunbird::plugin::{
    settings::{
       self,
       Choice,
+      Field,
+      FieldKind,
       Kind,
       Select,
-      Spec,
       SwitchSpec,
       Value,
    },
@@ -48,10 +55,7 @@ use sunbird::plugin::{
       call,
       listen,
    },
-   types::{
-      Icon,
-      Place,
-   },
+   types::Place,
    ui::{
       Choice as DialogChoice,
       choose,
@@ -61,6 +65,7 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    ComposerKind,
    ComposerOp,
+   PluginStoreOp,
    Surface,
 };
 
@@ -75,8 +80,12 @@ const ADDED_KEY: &str = "added";
 const FIXED_KEY: &str = "fixed";
 /// Learned words go to disk every few messages rather than on each one.
 const SAVE_EVERY: u32 = 5;
-/// Words read from the dictionary setting, as an import of the original.
+/// Words read from the dictionary setting or taken from one file.
 const IMPORT_MAX: usize = 20_000;
+const IMPORT_MAX_BYTES: usize = 5 * 1024 * 1024;
+const LICENSE_NOTE: &str = "Word and word-pair frequencies (including the built-in core list) come from SymSpell by \
+                            Wolf Garbe, https://github.com/wolfgarbe/SymSpell, MIT License, Copyright (c) 2018 Wolf \
+                            Garbe. SymSpell built them from Google Books Ngram counts intersected with SCOWL.";
 
 const MODE: &str = "mode";
 const SENSITIVITY: &str = "sensitivity";
@@ -89,7 +98,8 @@ const POSITION: &str = "position";
 const LEARN: &str = "learnFromMessages";
 const DICTIONARY: &str = "dictionary";
 const NEVER_SUGGEST: &str = "neverSuggest";
-const FORGET_ADDED: &str = "forgetAdded";
+const IMPORT: &str = "import";
+const EXPORT: &str = "export";
 const FORGET: &str = "forget";
 
 const LAUGH: &str = r"^(?:(?:a?ha){2,}h?|(?:he){2,}h?|(?:ja){2,}|(?:ha|he|hi)+|l+o+l+(?:o+l+)*|l+m+a+o+|l+m+f+a+o+|x+d+|h+m+|u+g+h+|a+h+|o+h+|w+o+w+|b+r+u+h+|h+u+h+|m+h?m+|e+h+|a+w+|y+a+y+|o+o+f+|u+h+|e+r+m+|z+)$";
@@ -168,6 +178,7 @@ struct LastFix {
 enum MenuAction {
    Add(String),
    Block(String),
+   Settings,
 }
 
 /// The draft as the composer reports it.
@@ -189,24 +200,23 @@ struct AtCaret {
 }
 
 struct State {
-   engine:       Engine,
-   options:      Options,
-   unsaved:      u32,
-   fixed:        u64,
-   shown_fixed:  u64,
-   /// Words added by undoing a fix or keeping a word twice.
-   added:        Vec<String>,
-   last_fix:     Option<LastFix>,
+   engine:      Engine,
+   options:     Options,
+   mac:         bool,
+   unsaved:     u32,
+   fixed:       u64,
+   shown_fixed: u64,
+   last_fix:    Option<LastFix>,
    /// Where a picked slot's own space ends.
-   auto_space:   Option<usize>,
+   auto_space:  Option<usize>,
    /// Words kept as typed for this message, by view key.
-   kept:         HashSet<String>,
-   dismissed:    Option<String>,
-   strip_on:     bool,
+   kept:        HashSet<String>,
+   dismissed:   Option<String>,
+   strip_on:    bool,
    /// What the open right-click menu's rows do.
-   menu:         Vec<MenuAction>,
-   _hook:        SendHook,
-   _listeners:   Vec<Listener>,
+   menu:        Vec<MenuAction>,
+   _hook:       SendHook,
+   _listeners:  Vec<Listener>,
 }
 
 thread_local! {
@@ -299,56 +309,70 @@ fn list_word(word: &str) -> bool {
          .all(|c| c.is_alphabetic() || mark(c) || matches!(c, '\'' | '\u{2019}' | '-'))
 }
 
-/// One word per line; only the first column counts, so lists with counts,
-/// tabs or commas work, `.dic` flags (`apple/SM`) drop and a bullet is skipped.
-fn list_words(text: &str) -> Vec<String> {
-   let mut words = Vec::new();
-   for line in text.lines() {
-      let mut fields = line
-         .trim()
-         .split(['\t', ',', ';', ' ', '/'])
-         .filter(|field| !field.is_empty());
-      let Some(mut first) = fields.next() else {
-         continue;
-      };
-      if first.chars().all(|c| matches!(c, '-' | '*' | '•')) {
-         let Some(next) = fields.next() else {
-            continue;
-         };
-         first = next;
-      }
-      if list_word(first) && words.len() < IMPORT_MAX {
-         words.push(first.to_owned());
-      }
+/// What a line of a word list holds: only the first column counts, so lists
+/// with counts, tabs or commas work, `.dic` flags (`apple/SM`) drop and a
+/// bullet is skipped.
+fn first_column(line: &str) -> Option<&str> {
+   let mut fields = line
+      .trim()
+      .split(['\t', ',', ';', ' ', '/'])
+      .filter(|field| !field.is_empty());
+   let first = fields.next()?;
+   if first.chars().all(|c| matches!(c, '-' | '*' | '•')) {
+      return fields.next();
    }
-   words
+   Some(first)
+}
+
+/// The words of a list with one word per line.
+fn list_words(text: &str) -> Vec<String> {
+   text
+      .lines()
+      .filter_map(first_column)
+      .filter(|word| list_word(word))
+      .take(IMPORT_MAX)
+      .map(str::to_owned)
+      .collect()
 }
 
 fn define_settings(fixed: u64) {
-   let switch_spec = |key: &str, title: &str, description: &str, default: bool| Spec {
-      key:         key.to_owned(),
-      title:       title.to_owned(),
-      description: Some(description.to_owned()),
-      kind:        Kind::Switch(SwitchSpec {
-         default,
-         holds: None,
-      }),
+   let field = |key: &str, title: &str, description: &str, kind: FieldKind| {
+      Field {
+         key: key.to_owned(),
+         title: title.to_owned(),
+         description: (!description.is_empty()).then(|| description.to_owned()),
+         kind,
+      }
+   };
+   let basic = |key: &str, title: &str, description: &str, kind: Kind| {
+      field(key, title, description, FieldKind::Basic(kind))
+   };
+   let switch_spec = |key: &str, title: &str, description: &str, default: bool| {
+      basic(
+         key,
+         title,
+         description,
+         Kind::Switch(SwitchSpec {
+            default,
+            holds: None,
+         }),
+      )
    };
    let choice = |value: &str, label: &str| Choice {
       value: value.to_owned(),
       label: label.to_owned(),
    };
    let status = match fixed {
-      0 => "Using the built in starter list".to_owned(),
-      1 => "Using the built in starter list. Fixed 1 typo so far".to_owned(),
-      n => format!("Using the built in starter list. Fixed {n} typos so far"),
+      0 => "Using the built in starter list.".to_owned(),
+      1 => "Using the built in starter list. Fixed 1 typo so far.".to_owned(),
+      n => format!("Using the built in starter list. Fixed {n} typos so far."),
    };
-   settings::define(&[
-      Spec {
-         key:         MODE.to_owned(),
-         title:       "Mode".to_owned(),
-         description: Some(status),
-         kind:        Kind::Select(Select {
+   settings::define_page(&[
+      basic(
+         MODE,
+         "Mode",
+         "What happens while you type. It knows English words only.",
+         Kind::Select(Select {
             options: vec![
                choice("auto", "Fix typos when I press space"),
                choice("suggest", "Only show suggestions"),
@@ -356,19 +380,19 @@ fn define_settings(fixed: u64) {
             ],
             default: "auto".to_owned(),
          }),
-      },
-      Spec {
-         key:         SENSITIVITY.to_owned(),
-         title:       "Sensitivity".to_owned(),
-         description: Some("How sure it has to be before fixing a word for you.".to_owned()),
-         kind:        Kind::Select(Select {
+      ),
+      basic(
+         SENSITIVITY,
+         "Sensitivity",
+         "How sure it has to be before fixing a word for you.",
+         Kind::Select(Select {
             options: vec![
                choice("modest", "Very sure (fewer fixes)"),
                choice("aggressive", "Fairly sure (more fixes)"),
             ],
             default: "modest".to_owned(),
          }),
-      },
+      ),
       switch_spec(
          NEXT_WORD,
          "Next Word",
@@ -383,11 +407,11 @@ fn define_settings(fixed: u64) {
       ),
       switch_spec(TAB_ACCEPTS, "Tab Accepts", "Tab picks the highlighted suggestion. The shortcut shown on the strip always works too.", false),
       switch_spec(EDIT_MESSAGES, "Edit Messages", "Also work when editing a message.", true),
-      Spec {
-         key:         POSITION.to_owned(),
-         title:       "Position".to_owned(),
-         description: Some("Where the suggestions sit above the chat box.".to_owned()),
-         kind:        Kind::Select(Select {
+      basic(
+         POSITION,
+         "Position",
+         "Where the suggestions sit above the chat box.",
+         Kind::Select(Select {
             options: vec![
                choice("word", "Above the word you're typing"),
                choice("right", "Right"),
@@ -396,7 +420,7 @@ fn define_settings(fixed: u64) {
             ],
             default: "word".to_owned(),
          }),
-      },
+      ),
       switch_spec(KEY_HINTS, "Key Hints", "Show which key picks the highlighted suggestion.", true),
       switch_spec(
          LEARN,
@@ -404,49 +428,167 @@ fn define_settings(fixed: u64) {
          "Learn which words you use from messages you send. This stays on your PC.",
          true,
       ),
-      Spec {
-         key:         DICTIONARY.to_owned(),
-         title:       "My words".to_owned(),
-         description: Some(
-            "Never fixed and always suggested, one per line, written as you want them. Paste a word list to import it"
-               .to_owned(),
-         ),
-         kind:        Kind::Multiline(String::new()),
-      },
-      Spec {
-         key:         NEVER_SUGGEST.to_owned(),
-         title:       "Never suggest".to_owned(),
-         description: Some("Words never offered or used as a fix, one per line".to_owned()),
-         kind:        Kind::Multiline(String::new()),
-      },
-      Spec {
-         key:         FORGET_ADDED.to_owned(),
-         title:       "Forget words it added".to_owned(),
-         description: Some("Removes the words added because you undid a fix of them twice".to_owned()),
-         kind:        Kind::Button(Some(Icon::Mana("Trash".to_owned()))),
-      },
-      Spec {
-         key:         FORGET.to_owned(),
-         title:       "Forget learned typing".to_owned(),
-         description: Some("Clears what it learned from your messages. Your words stay".to_owned()),
-         kind:        Kind::Button(Some(Icon::Mana("Trash".to_owned()))),
-      },
+      field("status", "", &status, FieldKind::Notice(false)),
+      basic(
+         DICTIONARY,
+         "Your dictionary",
+         "Words here are never changed, and they show up as suggestions. One word per line.",
+         Kind::Multiline(String::new()),
+      ),
+      field("row:dictionary", "", "", FieldKind::Notice(false)),
+      basic(IMPORT, "Import", "", Kind::Button(None)),
+      basic(EXPORT, "Export", "", Kind::Button(None)),
+      basic(FORGET, "Forget learned typing", "danger", Kind::Button(None)),
+      basic(
+         NEVER_SUGGEST,
+         "Never suggested",
+         "Words that are never suggested or used as a fix. One word per line.",
+         Kind::Multiline(String::new()),
+      ),
+      field("credit", "", LICENSE_NOTE, FieldKind::Notice(false)),
    ]);
 }
 
-/// Feeds the dictionary setting, the added words and the blocked list to the engine.
-fn apply_words(state: &mut State) {
-   let mut words = list_words(&text_setting(DICTIONARY));
-   words.extend(state.added.iter().cloned());
-   state.engine.set_user_words(words.iter().map(String::as_str));
-   let added: HashSet<String> = state.added.iter().map(|word| engine::normalize(word)).collect();
+/// Adds `list` to the dictionary setting, and takes those words off the
+/// never suggested ones. How many were new, or `None` when it wasn't saved.
+fn add_to_dictionary(list: &[String]) -> Option<usize> {
+   let mut text = text_setting(DICTIONARY);
+   let mut held: HashSet<String> = list_words(&text).into_iter().collect();
+   let mut added = HashSet::new();
+   for word in list {
+      if !held.insert(word.clone()) {
+         continue;
+      }
+      if !text.is_empty() && !text.ends_with('\n') {
+         text.push('\n');
+      }
+      text.push_str(word);
+      added.insert(engine::normalize(word));
+   }
+   if added.is_empty() {
+      return Some(0);
+   }
+   if !settings::set(DICTIONARY, &Value::Text(text)) {
+      log_write(Level::Warn, "The dictionary could not be saved");
+      return None;
+   }
    let blocked = list_words(&text_setting(NEVER_SUGGEST));
-   state.engine.set_blocked(
-      blocked
-         .iter()
-         .map(String::as_str)
-         .filter(|word| !added.contains(&engine::normalize(word))),
+   let kept: Vec<&str> = blocked
+      .iter()
+      .map(String::as_str)
+      .filter(|word| !added.contains(&engine::normalize(word)))
+      .collect();
+   if kept.len() != blocked.len() && !settings::set(NEVER_SUGGEST, &Value::Text(kept.join("\n"))) {
+      log_write(Level::Warn, "The never suggested words could not be saved");
+   }
+   Some(added.len())
+}
+
+async fn import_words() {
+   let extensions = ["txt", "csv", "tsv", "dic"].map(str::to_owned).to_vec();
+   let file = match files::open("Import".to_owned(), extensions).await {
+      Ok(Some(file)) => file,
+      Ok(None) => return,
+      Err(err) => {
+         log_write(Level::Warn, &format!("Could not read the word list: {err}"));
+         toast("That file couldn't be read.");
+         return;
+      },
+   };
+   if file.bytes.len() > IMPORT_MAX_BYTES {
+      toast("That file is too big. Pick a plain text list with one word per line.");
+      return;
+   }
+   let text = String::from_utf8_lossy(&file.bytes);
+   let (mut list, mut skipped, mut over) = (Vec::new(), 0usize, 0usize);
+   for word in text
+      .trim_start_matches('\u{feff}')
+      .lines()
+      .filter_map(first_column)
+   {
+      if !list_word(word) {
+         skipped += 1;
+      } else if list.len() < IMPORT_MAX {
+         list.push(word.to_owned());
+      } else {
+         over += 1;
+      }
+   }
+   if list.is_empty() || skipped > list.len() * 2 {
+      toast(
+         "That file doesn't look like a word list, so nothing was added. Use a plain text file \
+          with one word per line.",
+      );
+      return;
+   }
+   let Some(added) = add_to_dictionary(&list) else {
+      toast("Couldn't save your dictionary");
+      return;
+   };
+   let mut note = format!(
+      "Added {added} {}",
+      if added == 1 { "word" } else { "words" }
    );
+   if skipped > 0 {
+      let lines = if skipped == 1 { "line" } else { "lines" };
+      note.push_str(&format!(", skipped {skipped} {lines} that weren't words"));
+   }
+   if over > 0 {
+      note.push_str(&format!(
+         ", stopped after the first 20,000 words, so {over} more weren't added"
+      ));
+   }
+   toast(&format!("{note}."));
+}
+
+async fn export_words() {
+   let mut words = list_words(&text_setting(DICTIONARY));
+   if words.is_empty() {
+      toast("No words yet. Right click a suggestion to add one.");
+      return;
+   }
+   words.sort_by_cached_key(|word| word.to_lowercase());
+   words.dedup();
+   match files::save(
+      "autocorrect-dictionary.txt".to_owned(),
+      words.join("\n").into_bytes(),
+   )
+   .await
+   {
+      Ok(path) => toast(&format!("Saved to {path}")),
+      Err(err) => toast(&format!("Couldn't save the file: {err}")),
+   }
+}
+
+fn show_settings() {
+   let opened = call(
+      Surface::PluginStore.name(),
+      PluginStoreOp::OpenSettings.name(),
+      "{\"plugin\":\"autocorrect\"}",
+   );
+   if opened.is_err()
+      && let Err(err) = open_settings()
+   {
+      toast(&format!("Couldn't open the settings: {err}"));
+   }
+}
+
+/// Feeds the dictionary and the never suggested words to the engine.
+fn apply_words(state: &mut State) {
+   let words = list_words(&text_setting(DICTIONARY));
+   state.engine.set_user_words(words.iter().map(String::as_str));
+   let blocked = list_words(&text_setting(NEVER_SUGGEST));
+   state.engine.set_blocked(blocked.iter().map(String::as_str));
+}
+
+/// Words added by undoing a fix were once kept apart from the dictionary.
+fn move_added() {
+   let Some(added) = storage::get(ADDED_KEY).and_then(saved_text) else {
+      return;
+   };
+   if add_to_dictionary(&list_words(&added)).is_some() {
+      storage::delete(ADDED_KEY);
+   }
 }
 
 fn load_learned(engine: &mut Engine) {
@@ -514,10 +656,6 @@ fn save_reverts(engine: &Engine) {
       })
       .collect();
    warn_save("undone fixes", storage::set(REVERTS_KEY, &text.join("\n").to_json()));
-}
-
-fn save_added(added: &[String]) {
-   warn_save("added words", storage::set(ADDED_KEY, &added.join("\n").to_json()));
 }
 
 fn save_fixed(fixed: u64) {
@@ -900,15 +1038,16 @@ impl State {
                _ if i == view.primary => "primary",
                _ => "plain",
             };
-            let hint = if self.options.key_hints && i == view.primary {
-               quote(match slot.kind {
-                  SlotKind::Fix => "Space",
-                  SlotKind::Undo => "Backspace",
-                  _ => "Ctrl Space",
-               })
-            } else {
-               "null".to_owned()
-            };
+            let hint = match slot.kind {
+               _ if !self.options.key_hints || i != view.primary => None,
+               // The word as typed needs no key.
+               SlotKind::Typed => None,
+               SlotKind::Fix => Some("Space"),
+               SlotKind::Undo => Some("Backspace"),
+               _ if self.mac => Some("\u{2303} Enter"),
+               _ => Some("Ctrl Space"),
+            }
+            .map_or_else(|| "null".to_owned(), quote);
             format!("{{\"text\":{},\"kind\":\"{kind}\",\"hint\":{hint}}}", quote(&label))
          })
          .collect();
@@ -971,36 +1110,34 @@ impl State {
          items.push(format!("Never suggest \u{201c}{word}\u{201d}"));
          self.menu.push(MenuAction::Block(word.clone()));
       }
-      if items.is_empty() {
-         return;
-      }
+      items.push("Autocorrect settings".to_owned());
+      self.menu.push(MenuAction::Settings);
       set_menu("Autocorrect", &items);
    }
 
-   /// A row of the right-click menu picked.
-   fn menu_pick(&mut self, index: usize) {
+   /// A row of the right-click menu picked. True for the one that opens the
+   /// settings.
+   fn menu_pick(&mut self, index: usize) -> bool {
       let actions = std::mem::take(&mut self.menu);
       match actions.into_iter().nth(index) {
-         Some(MenuAction::Add(word)) => {
-            self.add_word(word.clone());
-            toast(&format!("Added \u{201c}{word}\u{201d} to your dictionary"));
-         },
+         Some(MenuAction::Add(word)) => self.add_word(word),
          Some(MenuAction::Block(word)) => {
             let mut list = text_setting(NEVER_SUGGEST);
             if !list_words(&list).iter().any(|held| engine::normalize(held) == engine::normalize(&word)) {
                if !list.is_empty() && !list.ends_with('\n') {
                   list.push('\n');
                }
-               list.push_str(&word);
+               list.push_str(&word.to_lowercase());
                if !settings::set(NEVER_SUGGEST, &Value::Text(list)) {
                   warn_save("never-suggest list", Err::<(), _>("the setting was refused"));
                }
                apply_words(self);
             }
-            toast(&format!("Won\u{2019}t suggest \u{201c}{word}\u{201d} again"));
          },
+         Some(MenuAction::Settings) => return true,
          None => {},
       }
+      false
    }
 
    fn count_fix(&mut self) {
@@ -1009,11 +1146,7 @@ impl State {
    }
 
    fn add_word(&mut self, word: String) {
-      if self.added.iter().any(|held| *held == word) {
-         return;
-      }
-      self.added.push(word);
-      save_added(&self.added);
+      add_to_dictionary(&[word]);
       apply_words(self);
    }
 
@@ -1146,7 +1279,10 @@ impl State {
       let space = self.auto_space.take();
 
       let undo = (key.name == "backspace" && !mods && !key.shift)
-         || (key.name.eq_ignore_ascii_case("z") && key.ctrl && !key.meta && !key.alt && !key.shift);
+         || (key.name.eq_ignore_ascii_case("z")
+            && (key.ctrl, key.meta) == (!self.mac, self.mac)
+            && !key.alt
+            && !key.shift);
       if undo && self.last_fix.is_some() {
          if self.undo_last_fix(draft) {
             return true;
@@ -1156,10 +1292,10 @@ impl State {
       }
 
       let only = |ctrl: bool, alt: bool| key.ctrl == ctrl && key.alt == alt && !key.meta && !key.shift;
-      let accept = if key.name == "space" && only(true, false) {
+      let accept = if (key.name == "space" || self.mac && key.name == "enter") && only(true, false) {
          Some(None)
       } else if let Some(digit @ ('1' | '2' | '3')) = key.name.chars().next().filter(|_| key.name.len() == 1)
-         && only(false, true)
+         && only(self.mac, !self.mac)
       {
          Some(Some(digit as usize - '1' as usize))
       } else if key.name == "tab" && only(false, false) && self.options.tab_accepts {
@@ -1276,15 +1412,17 @@ struct Autocorrect;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [surfaces, messages],
-   description: "Fixes typos as you type, suggests words and the next word, and learns how you write (Desktop)",
-   version: "2.1.1",
+   grants: [surfaces, messages, files, plugins],
+   description: "Phone style autocorrect for the chat box. Suggestions show above what you type, typos get fixed when you press space, and Backspace undoes a fix.",
+   version: "2.1.2",
+   min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
 )]
 impl Plugin for Autocorrect {
    async fn init() -> Result<(), String> {
       let fixed = storage::get(FIXED_KEY).and_then(|saved| saved.trim().parse().ok()).unwrap_or(0);
       define_settings(fixed);
+      move_added();
       let composer = Surface::Composer.name();
       let listeners = vec![
          listen(DRAFT_TAG, composer, ComposerKind::DraftChanged.name(), "null"),
@@ -1298,17 +1436,13 @@ impl Plugin for Autocorrect {
       let mut engine = Engine::new(is_laugh);
       load_learned(&mut engine);
       load_reverts(&mut engine);
-      let added = storage::get(ADDED_KEY)
-         .and_then(saved_text)
-         .map(|saved| saved.lines().filter(|word| list_word(word)).map(str::to_owned).collect())
-         .unwrap_or_default();
       let mut state = State {
          engine,
          options: read_options(),
+         mac: running_on() == Platform::Macos,
          unsaved: 0,
          fixed,
          shown_fixed: fixed,
-         added,
          last_fix: None,
          auto_space: None,
          kept: HashSet::new(),
@@ -1341,16 +1475,10 @@ impl Plugin for Autocorrect {
    }
 
    async fn setting_pressed(key: String) {
-      if key == FORGET_ADDED {
-         STATE.with_borrow_mut(|state| {
-            if let Some(state) = state.as_mut() {
-               state.added.clear();
-               apply_words(state);
-            }
-         });
-         storage::delete(ADDED_KEY);
-         toast("Forgot the words it added");
-         return;
+      match key.as_str() {
+         IMPORT => return import_words().await,
+         EXPORT => return export_words().await,
+         _ => {},
       }
       if key != FORGET {
          return;
@@ -1358,7 +1486,8 @@ impl Plugin for Autocorrect {
       let picked = choose(
          Some("Forget learned typing?".to_owned()),
          Some(
-            "Clears the words and word pairs it learned from your messages. Your dictionary stays.".to_owned(),
+            "Autocorrect forgets which words you use most and which words you put together. Your dictionary stays."
+               .to_owned(),
          ),
          vec![
             DialogChoice {
@@ -1384,7 +1513,6 @@ impl Plugin for Autocorrect {
          }
       });
       storage::delete(LEARNED_KEY);
-      toast("Forgot your learned typing");
    }
 
    async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
@@ -1395,12 +1523,12 @@ impl Plugin for Autocorrect {
          let action = event.get("action").and_then(|action| action.text()).unwrap_or_default();
          let index = event.get("index").and_then(|n| n.unsigned()).and_then(|n| usize::try_from(n).ok());
          let draft = current_draft();
-         STATE.with_borrow_mut(|state| {
+         let settings = STATE.with_borrow_mut(|state| {
             let Some(state) = state.as_mut() else {
-               return;
+               return false;
             };
             match (action.as_str(), index) {
-               ("pick", Some(index)) => state.menu_pick(index),
+               ("pick", Some(index)) => return state.menu_pick(index),
                ("dismiss", _) => state.menu.clear(),
                (pressed @ ("chip" | "context"), Some(index)) => {
                   let right = pressed == "context";
@@ -1410,7 +1538,11 @@ impl Plugin for Autocorrect {
                },
                _ => {},
             }
+            false
          });
+         if settings {
+            show_settings();
+         }
          return;
       }
       if tag != DRAFT_TAG {

@@ -2,7 +2,19 @@ use std::cell::RefCell;
 
 use sunbird::plugin::{
    entities::Message,
-   types::Icon,
+   host::running_on,
+   log::{
+      Level,
+      write,
+   },
+   tweaks::{
+      Held,
+      take,
+   },
+   types::{
+      Icon,
+      Platform,
+   },
    ui::{
       Action,
       Choice,
@@ -13,28 +25,10 @@ use sunbird::plugin::{
       toast,
    },
 };
-
-#[derive(sunbird_sdk::Settings)]
-struct Options {
-   #[setting(
-      key = "normalize",
-      title = "Clean Copy Link",
-      description = "Copy Message Link copies discord.com links, without canary or ptb",
-      default = true,
-      tweak = NormalizeMessageLinks
-   )]
-   #[expect(dead_code, reason = "the host holds the tweak itself")]
-   normalize:      bool,
-   #[setting(
-      key = "cleanLinkRow",
-      title = "Copy Clean Link row",
-      description = "Adds a Copy Clean Link row too, for builds where the fix is not found",
-      default = false
-   )]
-   clean_link_row: bool,
-}
+use sunbird_sdk::Tweak;
 
 thread_local! {
+   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
    static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
 }
 
@@ -54,15 +48,9 @@ fn clean_link(message: &Message) -> Option<String> {
    Some(format!("https://discord.com/channels/{guild}/{channel}/{id}"))
 }
 
-/// Adds the Copy Clean Link row when `on`, else takes it down.
-fn sync_row(on: bool) -> Result<(), String> {
-   if !on {
-      ACTION.set(None);
-      return Ok(());
-   }
-   if ACTION.with_borrow(Option::is_some) {
-      return Ok(());
-   }
+/// Adds a Copy Clean Link row, for desktop builds whose own Copy Message Link
+/// can't be cleaned.
+fn add_row() -> Result<(), String> {
    let action = add_message_action(0, &MessageAction {
       row:         Choice {
          label:  "Copy Clean Link".to_owned(),
@@ -81,20 +69,28 @@ fn sync_row(on: bool) -> Result<(), String> {
 struct NormalizeMessageLinks;
 
 #[sunbird_sdk::plugin(
-   settings: Options,
-   description: "Makes Copy Message Link copy discord.com links, without canary or ptb",
-   version: "0.2.0",
-   author: "Cindercord",
+   description: "Strip canary/ptb from message links",
+   version: "0.2.1",
+   author: "bb010g",
 )]
 impl Plugin for NormalizeMessageLinks {
    async fn init() -> Result<(), String> {
-      sync_row(Options::load().clean_link_row)
-   }
-
-   async fn setting_changed(_key: OptionsKey, options: Options) {
-      if let Err(err) = sync_row(options.clean_link_row) {
-         toast(&format!("Copy Clean Link: {err}"));
+      match take(Tweak::NormalizeMessageLinks.name()) {
+         Ok(held) => HELD.set(Some(held)),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("Copy Message Link stays as it is: {}", err.name()),
+            );
+            if matches!(
+               running_on(),
+               Platform::Windows | Platform::Linux | Platform::Macos
+            ) {
+               add_row()?;
+            }
+         },
       }
+      Ok(())
    }
 
    async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {

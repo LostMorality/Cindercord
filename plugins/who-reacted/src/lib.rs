@@ -68,6 +68,12 @@ struct Options {
    )]
    clickable:      bool,
    #[setting(
+      key = "marks:reactionLimit",
+      title = "",
+      description = "1,2,3,4,5,6,7,8,9,10"
+   )]
+   _limit_marks:   (),
+   #[setting(
       key = "reactionLimit",
       title = "Reaction Limit",
       description = "Only show for messages with at most this many reactions",
@@ -951,7 +957,7 @@ struct WhoReacted;
    grants: [gateway, discord_read, surfaces, plugins],
    description: "Renders the avatars of users who reacted to a message",
    min_sunbird: "2026.12.24.0100",
-   version: "0.2.1",
+   version: "0.2.2",
    author: "Cindercord",
 )]
 impl Plugin for WhoReacted {

@@ -33,6 +33,9 @@ const FIRST_REORDER_MS: u32 = 500;
 /// its request went out, so dropping them at once would let one on its way through unfiltered.
 const OVERLAP_MS: u32 = 10_000;
 
+/// Discord's badge window ids for its Nitro and server boost badges.
+const NITRO_BOOST_IDS: [u64; 2] = [1, 12];
+
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
 enum Hook {
    Profile,
@@ -94,7 +97,8 @@ struct Options {
    #[setting(
       key = "hideNitroBoost",
       title = "Hide Nitro Boost",
-      description = "Also hide Discord's own Nitro and server boost badges in profiles.",
+      description = "Also hide Discord's own Nitro and server boost badges, in profiles and in \
+                     other people's badge window.",
       default = false
    )]
    hide_nitro_boost:  bool,
@@ -182,13 +186,20 @@ fn keep_profile_badge(options: &Options, badge: &Value) -> bool {
    !(options.hide_nitro_boost && nitro_or_boost(&text_of(badge, "id")))
 }
 
-fn keep_directory_badge(options: &Options, badge: &Value) -> bool {
+/// `own` is the user's own catalog, which keeps Discord's badges, as it's also
+/// where they are customized.
+fn keep_directory_badge(options: &Options, badge: &Value, own: bool) -> bool {
    let is_mod = ["simple_icon_url", "simple_icon_raster_url", "complex_icon_static_url"]
       .iter()
       .any(|key| text_of(badge, key).contains(MOD_ICON_URL));
-   // Discord's own entries here carry numeric ids with no Nitro or boost name to match, so only
-   // mod badges are filtered in the badge window.
-   !is_mod || keep_mod(options, badge, &text_of(badge, "name"))
+   if is_mod {
+      return keep_mod(options, badge, &text_of(badge, "name"));
+   }
+   let nitro_boost = badge
+      .get("badge_id")
+      .and_then(|id| id.unsigned())
+      .is_some_and(|id| NITRO_BOOST_IDS.contains(&id));
+   !(options.hide_nitro_boost && nitro_boost && !own)
 }
 
 /// `data` with its `badges` array filtered, or none when nothing was dropped.
@@ -219,8 +230,8 @@ struct HideClientBadges;
    tags: Hook,
    settings: Options,
    grants: [discord_write],
-   description: "Hides client mod badges, and optionally Nitro and boost badges, so profiles show only Discord's own",
-   version: "0.1.3",
+   description: "Hides client mod badges (Vencord and Equicord donor, custom and contributor badges, other mods' badges and plugin badges) so profiles only show Discord's own badges.",
+   version: "0.1.4",
    author: "Cindercord",
 )]
 impl Plugin for HideClientBadges {
@@ -255,7 +266,8 @@ impl Plugin for HideClientBadges {
          return None;
       }
       let options = Options::load();
-      if options.keep_own && is_own(&request.path) {
+      let own = is_own(&request.path);
+      if options.keep_own && own {
          return None;
       }
       let mut data = Value::parse(&body.text()?)?;
@@ -264,7 +276,7 @@ impl Plugin for HideClientBadges {
       }
       let text = match tag {
          Hook::Profile => filtered(&mut data, |badge| keep_profile_badge(&options, badge))?,
-         Hook::Badges => filtered(&mut data, |badge| keep_directory_badge(&options, badge))?,
+         Hook::Badges => filtered(&mut data, |badge| keep_directory_badge(&options, badge, own))?,
       };
       Some(Response { status, body: text })
    }

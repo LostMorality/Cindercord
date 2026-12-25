@@ -21,8 +21,8 @@ struct NoOnboardingDelay;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [],
-   description: "Skips the 3 second wait on a server onboarding's welcome screen (Desktop)",
-   version: "0.1.0",
+   description: "Skips the slow and annoying onboarding delay",
+   version: "0.1.1",
    author: "Cindercord",
 )]
 impl Plugin for NoOnboardingDelay {

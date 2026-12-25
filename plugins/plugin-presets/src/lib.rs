@@ -15,7 +15,10 @@ use std::{
 
 use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
-   files::save,
+   files::{
+      self,
+      save,
+   },
    host::now,
    json::{
       Kind as JsonKind,
@@ -35,6 +38,7 @@ use sunbird::plugin::{
       Spec,
       define,
    },
+   storage,
    surfaces::call,
    types::Place,
    ui::{
@@ -70,8 +74,10 @@ const VERSION: f64 = 1.0;
 const CODE_PREFIX: &str = "PP1.";
 const MAX_TEXT: usize = 1_000_000;
 const DEFAULT_NAME: &str = "Shared preset";
-/// The host keeps preset names to this many characters.
-const NAME_LIMIT: usize = 80;
+const NAME_LIMIT: usize = 64;
+/// Where which presets were imported is kept, as the host doesn't.
+const IMPORTED_KEY: &str = "imported";
+const SELF: &str = "plugin-presets";
 
 const TAG_INERT: u32 = 0;
 const TAG_NAME: u32 = 1;
@@ -83,7 +89,7 @@ const TAG_APPLY: u32 = 11;
 const TAG_SAVE_FILE: u32 = 12;
 const TAG_COPY_CODE: u32 = 13;
 const TAG_PASTE: u32 = 14;
-const TAG_PREVIEW: u32 = 15;
+const TAG_CHOOSE: u32 = 15;
 const TAG_SAVE_IMPORT: u32 = 16;
 const TAG_RENAME_TEXT: u32 = 17;
 const TAG_RENAME_SAVE: u32 = 18;
@@ -106,6 +112,15 @@ struct Preset {
    /// Each plugin's values, as JSON text per key.
    settings: BTreeMap<String, Vec<(String, String)>>,
    created:  u64,
+   imported: Option<Imported>,
+}
+
+/// What an imported preset listed that an import never turns on.
+#[derive(Clone, Default, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
+struct Imported {
+   unofficial: Vec<String>,
+   #[json(rename = "betterDiscord", default)]
+   better:     Vec<String>,
 }
 
 /// A setting left out of a share, and why.
@@ -136,6 +151,7 @@ enum Open {
    },
    Import {
       text:   String,
+      input:  Node,
       ready:  Option<Import>,
       report: Node,
       shown:  Option<Node>,
@@ -158,6 +174,9 @@ struct Window {
 struct Manager {
    window:  Window,
    list:    Node,
+   counts:  Node,
+   input:   Node,
+   note:    Node,
    save:    Node,
    name:    String,
    presets: Vec<Preset>,
@@ -264,8 +283,35 @@ fn store(op: &str, args: &str) -> Result<Value, String> {
    Value::parse(&answer).ok_or_else(|| "the plugin store gave an answer that isn't JSON".to_owned())
 }
 
+/// The imported presets, by lowercase name.
+fn load_imported() -> BTreeMap<String, Imported> {
+   storage::get(IMPORTED_KEY)
+      .and_then(|saved| <BTreeMap<String, Imported> as FromJson>::parse(&saved))
+      .unwrap_or_default()
+}
+
+/// Notes what preset `name` was imported with, or that it wasn't.
+fn set_imported(name: &str, imported: Option<Imported>) {
+   let mut all = load_imported();
+   let key = name.to_ascii_lowercase();
+   let changed = match imported {
+      Some(imported) => {
+         all.insert(key, imported);
+         true
+      },
+      None => all.remove(&key).is_some(),
+   };
+   if changed && let Err(err) = storage::set(IMPORTED_KEY, &all.to_json()) {
+      write(
+         Level::Warn,
+         &format!("could not note which presets are imported: {}", err.name()),
+      );
+   }
+}
+
 fn load_presets() -> Result<Vec<Preset>, String> {
    let list = store("presets", "{}")?;
+   let marks = load_imported();
    Ok(list
       .items()
       .into_iter()
@@ -288,9 +334,16 @@ fn load_presets() -> Result<Vec<Preset>, String> {
                   .collect()
             })
             .unwrap_or_default();
+         let imported = marks.get(&name.to_ascii_lowercase()).cloned();
+         let mut plugins = texts(item.get("plugins"));
+         if let Some(imported) = &imported {
+            // Left by an earlier version, or by a failed save in `on_preset`.
+            plugins.retain(|plugin| !imported.unofficial.contains(plugin));
+         }
          Some(Preset {
             name,
-            plugins: texts(item.get("plugins")),
+            plugins,
+            imported,
             settings,
             created: item
                .get("created")
@@ -334,6 +387,32 @@ fn titles() -> BTreeMap<String, String> {
 
 fn title_of(titles: &BTreeMap<String, String>, name: &str) -> String {
    titles.get(name).cloned().unwrap_or_else(|| name.to_owned())
+}
+
+fn plural(n: usize, word: &str) -> String {
+   format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+/// A typed preset name: no control characters, and only so long.
+fn typed_text(value: &str) -> String {
+   value
+      .chars()
+      .filter(|c| !c.is_control())
+      .take(NAME_LIMIT)
+      .collect()
+}
+
+/// `date` the way a US date reads, like `12/24/2026`.
+fn short_date(secs: u64) -> String {
+   let iso = date(secs);
+   let parts = iso
+      .split('-')
+      .map(|part| part.trim_start_matches('0'))
+      .collect::<Vec<_>>();
+   match parts[..] {
+      [year, month, day] => format!("{month}/{day}/{year}"),
+      _ => iso,
+   }
 }
 
 /// `YYYY-MM-DD` for `secs` since 1970.
@@ -742,13 +821,17 @@ fn plugin_name_ok(name: &str) -> bool {
          .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
-/// The share of `preset`: the JSON, and what was left out of it.
-fn build_export(preset: &Preset, official: &BTreeMap<String, bool>) -> (String, Vec<Removed>) {
+/// The share of `preset`: the JSON, what is in it, and what was left out.
+fn build_export(
+   preset: &Preset,
+   official: &BTreeMap<String, bool>,
+) -> (String, String, Vec<Removed>) {
    let mut removed = Vec::new();
    let mut settings = BTreeMap::new();
    let mut scrubbed: BTreeMap<String, Vec<String>> = BTreeMap::new();
    let mut enabled = Vec::new();
-   let mut unofficial = BTreeSet::new();
+   let marks = preset.imported.clone().unwrap_or_default();
+   let mut unofficial = marks.unofficial.into_iter().collect::<BTreeSet<_>>();
    for name in &preset.plugins {
       let values = preset.settings.get(name);
       if !official.get(name).copied().unwrap_or(false) {
@@ -796,14 +879,27 @@ fn build_export(preset: &Preset, official: &BTreeMap<String, bool>) -> (String, 
       .join(",");
    let json = format!(
       "{{\"format\":{},\"version\":1,\"name\":{},\"enabled\":{},\"settings\":{},\"unofficial\":{},\
-       \"betterDiscord\":[],\"scrubbed\":{{{scrubbed}}}}}",
+       \"betterDiscord\":{},\"scrubbed\":{{{scrubbed}}}}}",
       json_string(FORMAT),
       json_string(&name),
       json_list(&enabled),
       json_settings(&settings),
       json_list(&unofficial),
+      json_list(&marks.better),
    );
-   (json, removed)
+   let others = unofficial.len() + marks.better.len();
+   let mut about = format!(
+      "{} with their settings",
+      plural(enabled.len(), "official plugin")
+   );
+   if others > 0 {
+      about.push_str(&format!(
+         ", plus {} by name only",
+         plural(others, "other plugin")
+      ));
+   }
+   about.push('.');
+   (json, about, removed)
 }
 
 fn file_name_for(name: &str) -> String {
@@ -826,7 +922,7 @@ fn file_name_for(name: &str) -> String {
 fn prepare_import(text: &str) -> Result<Import, String> {
    let trimmed = text.trim();
    if trimmed.is_empty() {
-      return Err("Paste a preset code or the text of a preset file first.".to_owned());
+      return Err("Paste a preset code or choose a file first.".to_owned());
    }
    if trimmed.len() > MAX_TEXT {
       return Err("That's far too big to be a preset.".to_owned());
@@ -1148,8 +1244,7 @@ fn fill_list(list: &Node, presets: &[Preset]) -> Result<(), UiError> {
       add(
          list,
          text(
-            "No presets yet. Type a name and press Save Current to keep the plugins you have on \
-             now.",
+            "No presets yet. Name one above and press Save Current.",
             TextStyle::Muted,
          ),
       )?;
@@ -1164,14 +1259,19 @@ fn fill_list(list: &Node, presets: &[Preset]) -> Result<(), UiError> {
          .values()
          .filter(|values| !values.is_empty())
          .count();
-      let mut about = format!(
-         "{} plugin{} on, settings for {tuned}",
-         preset.plugins.len(),
-         if preset.plugins.len() == 1 { "" } else { "s" }
+      let extra = match &preset.imported {
+         Some(imported) => {
+            match imported.unofficial.len() + imported.better.len() {
+               0 => "imported".to_owned(),
+               n => format!("imported, {n} unofficial never turned on"),
+            }
+         },
+         None => format!("saved {}", short_date(preset.created)),
+      };
+      let about = format!(
+         "{} on · {tuned} with settings · {extra}",
+         plural(preset.plugins.len(), "plugin")
       );
-      if preset.created > 0 {
-         about.push_str(&format!(" · saved {}", date(preset.created)));
-      }
       add(&card, text(about, TextStyle::Muted))?;
       let actions = row()?;
       add(
@@ -1190,23 +1290,46 @@ fn fill_list(list: &Node, presets: &[Preset]) -> Result<(), UiError> {
    Ok(())
 }
 
+/// How many plugins are on now, and what saving keeps.
+fn counts() -> String {
+   let managed = all()
+      .into_iter()
+      .filter(|plugin| plugin.supported && plugin.name != SELF)
+      .collect::<Vec<_>>();
+   let on = managed.iter().filter(|plugin| plugin.enabled).count();
+   format!(
+      "{on} of {} plugins are on right now. Saving a preset keeps which plugins are on and all \
+       their settings on this computer, secrets included. Exports leave private settings out.",
+      managed.len()
+   )
+}
+
+fn note(value: &str) -> Component {
+   Component::Text(Text {
+      value: value.to_owned(),
+      style: TextStyle::Muted,
+      color: None,
+   })
+}
+
+/// Said under the name while saving would replace a preset.
+fn replaces(label: &str) -> Component {
+   note(if label == "Replace" {
+      "A preset with this name exists. Saving replaces it with what's on now."
+   } else {
+      ""
+   })
+}
+
 fn open_manager() -> Result<(), String> {
    let presets = load_presets()?;
    let tag = root_tag();
    let root = Node::create(tag, &Component::Column(stack(Space::Md, Align::Stretch)))?;
-   add(
-      &root,
-      text(
-         "Save which plugins are on, with their settings, as named presets. Switch between them, \
-          and share them with private settings left out.",
-         TextStyle::Muted,
-      ),
-   )?;
+   let counts = text(counts(), TextStyle::Muted)?;
+   root.insert(&counts, None);
    let top = row()?;
-   add(
-      &top,
-      input(TAG_NAME, "", "Preset name, e.g. minimal", false),
-   )?;
+   let name = input(TAG_NAME, "", "Preset name, e.g. minimal", false)?;
+   top.insert(&name, None);
    let save = Node::create(
       TAG_SAVE,
       &button_of("Save Current", ButtonStyle::Primary, true),
@@ -1218,6 +1341,8 @@ fn open_manager() -> Result<(), String> {
       button(TAG_BACKUP, "Backup & Restore", ButtonStyle::Secondary),
    )?;
    root.insert(&top, None);
+   let warning = Node::create(TAG_INERT, &replaces(""))?;
+   root.insert(&warning, None);
    add(&root, Node::create(TAG_INERT, &Component::Divider))?;
    let list = column()?;
    fill_list(&list, &presets)?;
@@ -1229,6 +1354,9 @@ fn open_manager() -> Result<(), String> {
       state.manager = Some(Manager {
          window: Window { tag, root, mounted },
          list,
+         counts,
+         input: name,
+         note: warning,
          save,
          name: String::new(),
          presets,
@@ -1261,6 +1389,8 @@ fn refresh_manager() {
       manager.window.root.remove(&manager.list);
       manager.list = list;
       let label = save_label(&manager.name, &presets);
+      let _ = manager.note.update(&replaces(label));
+      let _ = manager.counts.update(&note(&counts()));
       let _ = manager.save.update(&button_of(
          label,
          ButtonStyle::Primary,
@@ -1270,12 +1400,17 @@ fn refresh_manager() {
    });
 }
 
-fn typed_name(name: String) {
+fn typed_name(typed: String) {
+   let name = typed_text(&typed);
    STATE.with_borrow_mut(|state| {
       let Some(manager) = state.manager.as_mut() else {
          return;
       };
+      if name != typed {
+         manager.input.set_input(&name);
+      }
       let label = save_label(&name, &manager.presets);
+      let _ = manager.note.update(&replaces(label));
       let _ = manager.save.update(&button_of(
          label,
          ButtonStyle::Primary,
@@ -1295,11 +1430,6 @@ fn save_current() {
       return;
    };
    if name.is_empty() {
-      toast("Type a name for the preset first");
-      return;
-   }
-   if name.chars().count() > NAME_LIMIT {
-      toast(&format!("Keep the name under {NAME_LIMIT} characters"));
       return;
    }
    match store(
@@ -1307,10 +1437,12 @@ fn save_current() {
       &format!("{{\"name\":{}}}", json_string(&name)),
    ) {
       Ok(_) => {
+         set_imported(&name, None);
          toast(&format!("Saved \"{name}\"."));
          STATE.with_borrow_mut(|state| {
             if let Some(manager) = state.manager.as_mut() {
                manager.name.clear();
+               manager.input.set_input("");
             }
          });
          refresh_manager();
@@ -1327,11 +1459,59 @@ fn preset_at(index: usize) -> Option<Preset> {
 // Apply
 // ---------------------------------------------------------------------------
 
-fn preview(name: &str) -> Result<(), String> {
-   let plan = store(
-      "plan-preset",
-      &format!("{{\"name\":{}}}", json_string(name)),
-   )?;
+fn preset_args(
+   name: &str,
+   plugins: &[String],
+   settings: &BTreeMap<String, Vec<(String, String)>>,
+) -> String {
+   format!(
+      "{{\"name\":{},\"plugins\":{},\"settings\":{}}}",
+      json_string(name),
+      json_list(plugins),
+      json_settings(settings)
+   )
+}
+
+/// Runs the host's `op` on `preset`. Returns its answer and which unofficial
+/// plugins of an import stay on and which stay off.
+///
+/// One the import listed stays on only if it is right now, so the host's preset
+/// names those while `op` runs and none of them after.
+fn on_preset(op: &str, preset: &Preset) -> Result<(Value, Vec<String>, Vec<String>), String> {
+   let args = format!("{{\"name\":{}}}", json_string(&preset.name));
+   let Some(imported) = &preset.imported else {
+      return Ok((store(op, &args)?, Vec::new(), Vec::new()));
+   };
+   let on = all()
+      .into_iter()
+      .filter(|plugin| plugin.enabled)
+      .map(|plugin| plugin.name)
+      .collect::<BTreeSet<_>>();
+   let (kept, blocked) = imported
+      .unofficial
+      .iter()
+      .cloned()
+      .partition::<Vec<_>, _>(|plugin| on.contains(plugin));
+   let save = |plugins: &[String]| {
+      store(
+         "save-preset",
+         &preset_args(&preset.name, plugins, &preset.settings),
+      )
+   };
+   save(&[preset.plugins.as_slice(), kept.as_slice()].concat())?;
+   let answer = store(op, &args);
+   if !kept.is_empty()
+      && let Err(err) = save(&preset.plugins)
+   {
+      write(Level::Warn, &format!("tidying an imported preset: {err}"));
+   }
+   Ok((answer?, kept, blocked))
+}
+
+fn preview(preset: &Preset) -> Result<(), String> {
+   let name = preset.name.as_str();
+   let marks = preset.imported.clone().unwrap_or_default();
+   let (plan, kept, blocked) = on_preset("plan-preset", preset)?;
    let titles = titles();
    let named = |list: Vec<String>| {
       list
@@ -1349,8 +1529,11 @@ fn preview(name: &str) -> Result<(), String> {
             .entries()
             .into_iter()
             .map(|(plugin, keys)| {
-               let keys = texts(Some(keys));
-               format!("{}: {}", title_of(&titles, &plugin), keys.join(", "))
+               format!(
+                  "{} ({})",
+                  title_of(&titles, &plugin),
+                  texts(Some(keys)).len()
+               )
             })
             .collect::<Vec<_>>()
       })
@@ -1367,19 +1550,38 @@ fn preview(name: &str) -> Result<(), String> {
    section(&body, "Turns off", &turn_off)?;
    section(&body, "Changes settings in", &changes)?;
    section(&body, "Not installed, skipped", &missing)?;
-   let cancel = button(
-      TAG_CANCEL,
-      if nothing { "Close" } else { "Cancel" },
-      ButtonStyle::Secondary,
-   )?;
+   if blocked.len() + kept.len() + marks.better.len() > 0 {
+      add(
+         &body,
+         text(
+            "The preset also had plugins on that aren't official plugins. An import never turns \
+             them on. If you already have one of them on, it stays on; install and turn the \
+             others on yourself only if you trust them.",
+            TextStyle::Body,
+         ),
+      )?;
+   }
+   section(&body, "Not official, already on, stays on", &named(kept))?;
+   section(&body, "Not official, stays off", &named(blocked))?;
+   section(&body, "BetterDiscord plugins, stay off", &marks.better)?;
+   let cancel = button(TAG_CANCEL, "Cancel", ButtonStyle::Secondary)?;
    let apply = Node::create(
       TAG_APPLY,
       &button_of("Apply", ButtonStyle::Primary, nothing),
    )?;
    let footer = footer(&[&cancel, &apply])?;
    show_dialog(
-      &format!("Apply \"{name}\""),
-      None,
+      &format!("Apply \"{name}\"?"),
+      Some(
+         if preset.imported.is_some() {
+            "This preset was imported. It turns on the official plugins it lists and turns \
+             everything else off, including plugins from elsewhere. It never turns on a plugin \
+             that isn't official."
+         } else {
+            "Turns on exactly the plugins in this preset and turns the rest off."
+         }
+         .to_owned(),
+      ),
       body,
       &footer,
       Open::Apply(name.to_owned()),
@@ -1389,10 +1591,14 @@ fn preview(name: &str) -> Result<(), String> {
 
 fn apply(name: &str) {
    close_dialog();
-   match store(
-      "apply-preset",
-      &format!("{{\"name\":{}}}", json_string(name)),
-   ) {
+   let applied = load_presets().and_then(|presets| {
+      let preset = presets
+         .iter()
+         .find(|preset| preset.name == name)
+         .ok_or_else(|| "it is gone".to_owned())?;
+      on_preset("apply-preset", preset)
+   });
+   match applied {
       Ok(_) => toast(&format!("Applied \"{name}\".")),
       Err(err) => toast(&format!("Couldn't apply the preset: {err}")),
    }
@@ -1403,18 +1609,10 @@ fn apply(name: &str) {
 // ---------------------------------------------------------------------------
 
 fn export(preset: &Preset) -> Result<(), String> {
-   let (json, removed) = build_export(preset, &installed()?);
+   let (json, about, removed) = build_export(preset, &installed()?);
    let code = format!("{CODE_PREFIX}{}", to_base64(json.as_bytes()));
    let file = Value::parse(&json).map_or_else(|| json.clone(), |value| value.to_pretty_text());
    let body = column()?;
-   add(
-      &body,
-      text(
-         "Share this code or file. Anyone with PluginPresets can import it; it only turns on \
-          official plugins they have.",
-         TextStyle::Muted,
-      ),
-   )?;
    if removed.is_empty() {
       add(
          &body,
@@ -1433,13 +1631,22 @@ fn export(preset: &Preset) -> Result<(), String> {
             )
          })
          .collect::<Vec<_>>();
-      section(
+      add(
          &body,
-         "Left out so the person importing keeps their own",
-         &lines,
+         text(
+            format!(
+               "Left out so nothing private is shared ({}). Whoever imports this keeps their own \
+                values for these.",
+               plural(removed.len(), "item")
+            ),
+            TextStyle::Body,
+         ),
       )?;
+      for line in lines {
+         add(&body, text(format!("• {line}"), TextStyle::Muted))?;
+      }
    }
-   add(&body, text("Code", TextStyle::Label))?;
+   add(&body, text("Preset code", TextStyle::Label))?;
    let shown = if code.len() > 600 {
       format!(
          "{}… ({} characters, use Copy Code)",
@@ -1452,10 +1659,11 @@ fn export(preset: &Preset) -> Result<(), String> {
    add(&body, text(shown, TextStyle::Code))?;
    let save_file = button(TAG_SAVE_FILE, "Save .json File", ButtonStyle::Secondary)?;
    let copy_code = button(TAG_COPY_CODE, "Copy Code", ButtonStyle::Primary)?;
-   let footer = footer(&[&save_file, &copy_code])?;
+   let close = button(TAG_CANCEL, "Close", ButtonStyle::Secondary)?;
+   let footer = footer(&[&close, &save_file, &copy_code])?;
    show_dialog(
       &format!("Export \"{}\"", preset.name),
-      None,
+      Some(about),
       body,
       &footer,
       Open::Export {
@@ -1499,44 +1707,101 @@ fn copy_export() {
 // Import
 // ---------------------------------------------------------------------------
 
+/// The footer's button: it checks the text first, then saves what it read.
+fn import_button(checked: bool, empty: bool) -> Component {
+   button_of(
+      if checked { "Save Preset" } else { "Check" },
+      ButtonStyle::Primary,
+      !checked && empty,
+   )
+}
+
 fn open_import() -> Result<(), UiError> {
    let body = column()?;
+   let paste = input(TAG_PASTE, "", "PP1....", true)?;
+   body.insert(&paste, None);
+   let pick = row()?;
    add(
-      &body,
-      text(
-         "Paste a preset code (it starts with PP1.) or the text of a .preset.json file, then \
-          press Preview.",
-         TextStyle::Muted,
-      ),
+      &pick,
+      button(TAG_CHOOSE, "Choose File", ButtonStyle::Secondary),
    )?;
-   add(&body, input(TAG_PASTE, "", "PP1.…", true))?;
-   add(
-      &body,
-      button(TAG_PREVIEW, "Preview", ButtonStyle::Secondary),
-   )?;
+   body.insert(&pick, None);
    let report = column()?;
    body.insert(&report, None);
    let cancel = button(TAG_CANCEL, "Cancel", ButtonStyle::Secondary)?;
-   let save = Node::create(
-      TAG_SAVE_IMPORT,
-      &button_of("Save Preset", ButtonStyle::Primary, true),
-   )?;
+   let save = Node::create(TAG_SAVE_IMPORT, &import_button(false, true))?;
    let footer = footer(&[&cancel, &save])?;
-   show_dialog("Import a preset", None, body, &footer, Open::Import {
-      text: String::new(),
-      ready: None,
-      report,
-      shown: None,
-      save,
-   })
+   show_dialog(
+      "Import a Preset",
+      Some(
+         "Paste a preset code or choose a .json file. Importing only saves it; you can look it \
+          over before applying."
+            .to_owned(),
+      ),
+      body,
+      &footer,
+      Open::Import {
+         text: String::new(),
+         input: paste,
+         ready: None,
+         report,
+         shown: None,
+         save,
+      },
+   )
 }
 
 fn pasted(value: String) {
    STATE.with_borrow_mut(|state| {
-      if let Some((_, Open::Import { text, .. })) = state.dialog.as_mut() {
+      if let Some((
+         _,
+         Open::Import {
+            text,
+            ready,
+            report,
+            shown,
+            save,
+            ..
+         },
+      )) = state.dialog.as_mut()
+      {
+         if *text == value {
+            return;
+         }
          *text = value;
+         *ready = None;
+         if let Some(old) = shown.take() {
+            report.remove(&old);
+         }
+         let _ = save.update(&import_button(false, text.trim().is_empty()));
       }
    });
+}
+
+async fn choose_file() {
+   let picked = files::open("Import a Preset".to_owned(), vec!["json".to_owned()]).await;
+   let content = match picked {
+      Ok(Some(file)) => String::from_utf8(file.bytes).map_err(|_| "it isn't text".to_owned()),
+      Ok(None) => return,
+      Err(err) => Err(err),
+   };
+   let content = match content {
+      Ok(content) => content.trim_start_matches('\u{feff}').to_owned(),
+      Err(err) => {
+         toast(&format!("Couldn't read that file: {err}"));
+         return;
+      },
+   };
+   STATE.with_borrow(|state| {
+      // A text box is no place for a file far too big to be a preset.
+      if let Some((_, Open::Import { input, .. })) = &state.dialog
+         && content.len() <= MAX_TEXT
+      {
+         input.set_input(&content);
+      }
+   });
+   pasted(content);
+   check_import();
 }
 
 fn report_lines(import: &Import) -> Result<Node, UiError> {
@@ -1551,65 +1816,76 @@ fn report_lines(import: &Import) -> Result<Node, UiError> {
       .iter()
       .map(|name| title_of(&titles, name))
       .collect::<Vec<_>>();
-   if on.is_empty() {
+   section(&report, "Official plugins it has on", &on)?;
+   if import.unofficial.len() + import.better.len() > 0 {
       add(
          &report,
          text(
-            "This preset turns on none of your plugins.",
+            "These aren't official plugins. They will NOT be turned on, even though the preset \
+             has them on (one you already have on stays on). Only install and turn them on \
+             yourself if you trust where they come from.",
+            TextStyle::Body,
+         ),
+      )?;
+   }
+   section(&report, "Not official, never turned on", &import.unofficial)?;
+   section(
+      &report,
+      "BetterDiscord plugins, never turned on",
+      &import.better,
+   )?;
+   if !on.is_empty() {
+      add(
+         &report,
+         text(
+            "Applying it later turns off every other plugin you have on, plugins from elsewhere \
+             included.",
             TextStyle::Muted,
          ),
       )?;
    }
-   section(&report, "Turns on", &on)?;
-   let tuned = import
-      .settings
-      .iter()
-      .map(|(plugin, values)| {
-         format!(
-            "{}: {}",
-            title_of(&titles, plugin),
-            values
-               .iter()
-               .map(|(key, _)| key.clone())
-               .collect::<Vec<_>>()
-               .join(", ")
-         )
-      })
-      .collect::<Vec<_>>();
-   section(&report, "Sets", &tuned)?;
-   section(&report, "Not installed, skipped", &import.missing)?;
-   section(
-      &report,
-      "Not official, listed but never turned on",
-      &import.unofficial,
-   )?;
-   section(
-      &report,
-      "BetterDiscord plugins, not supported here",
-      &import.better,
-   )?;
-   let ignored = import
-      .ignored
-      .iter()
-      .map(|removed| {
-         format!(
-            "{} · {}: {}",
-            removed.plugin, removed.setting, removed.reason
-         )
-      })
-      .collect::<Vec<_>>();
-   section(&report, "Ignored for your safety", &ignored)?;
+   section(&report, "You don't have these, skipped", &import.missing)?;
    let kept = import
       .sharer_kept
       .iter()
       .filter(|(_, keys)| !keys.is_empty())
-      .map(|(plugin, keys)| format!("{}: {}", title_of(&titles, plugin), keys.join(", ")))
+      .map(|(plugin, keys)| format!("{} ({})", title_of(&titles, plugin), keys.len()))
       .collect::<Vec<_>>();
-   section(&report, "Left out by the sharer, you keep your own", &kept)?;
+   section(
+      &report,
+      "Private settings removed by the sharer (you keep yours)",
+      &kept,
+   )?;
+   if !import.ignored.is_empty() {
+      add(
+         &report,
+         text(
+            format!(
+               "Skipped {} that can't be checked as safe. You keep your own values for these.",
+               plural(import.ignored.len(), "setting")
+            ),
+            TextStyle::Body,
+         ),
+      )?;
+      for removed in &import.ignored {
+         add(
+            &report,
+            text(
+               format!(
+                  "• {} · {}: {}",
+                  title_of(&titles, &removed.plugin),
+                  removed.setting,
+                  removed.reason
+               ),
+               TextStyle::Muted,
+            ),
+         )?;
+      }
+   }
    Ok(report)
 }
 
-fn preview_import() {
+fn check_import() {
    let Some(pasted) = STATE.with_borrow(|state| {
       match state.dialog.as_ref() {
          Some((_, Open::Import { text, .. })) => Some(text.clone()),
@@ -1646,11 +1922,7 @@ fn preview_import() {
       else {
          return;
       };
-      let _ = save.update(&button_of(
-         "Save Preset",
-         ButtonStyle::Primary,
-         ready.is_none(),
-      ));
+      let _ = save.update(&import_button(ready.is_some(), false));
       if let Some(old) = shown.take() {
          report.remove(&old);
       }
@@ -1671,7 +1943,7 @@ fn free_name(wanted: &str, presets: &[Preset]) -> String {
       return wanted.to_owned();
    }
    (2..)
-      .map(|n| format!("{wanted} ({n})"))
+      .map(|n| format!("{} ({n})", wanted.chars().take(57).collect::<String>()))
       .find(|name| !taken(name))
       .unwrap_or_else(|| wanted.to_owned())
 }
@@ -1684,24 +1956,33 @@ fn save_import() {
       }
    });
    let Some(import) = import else {
-      toast("Preview the preset first");
+      check_import();
       return;
    };
    let presets = load_presets().unwrap_or_default();
    let name = free_name(&import.name, &presets);
-   let args = format!(
-      "{{\"name\":{},\"plugins\":{},\"settings\":{}}}",
-      json_string(&name),
-      json_list(&import.enable),
-      json_settings(&import.settings)
-   );
+   let args = preset_args(&name, &import.enable, &import.settings);
    match store("save-preset", &args) {
       Ok(_) => {
+         set_imported(
+            &name,
+            Some(Imported {
+               unofficial: import.unofficial,
+               better:     import.better,
+            }),
+         );
          close_dialog();
          toast(&format!("Imported \"{name}\"."));
          refresh_manager();
       },
-      Err(err) => toast(&format!("Couldn't import: {err}")),
+      Err(err) => {
+         toast(&format!("Couldn't import: {err}"));
+         STATE.with_borrow_mut(|state| {
+            if let Some((_, Open::Import { ready, .. })) = state.dialog.as_mut() {
+               *ready = Some(import);
+            }
+         });
+      },
    }
 }
 
@@ -1711,24 +1992,18 @@ fn save_import() {
 
 fn open_rename(from: &str) -> Result<(), UiError> {
    let body = column()?;
-   add(&body, input(TAG_RENAME_TEXT, from, "New name", false))?;
+   add(&body, input(TAG_RENAME_TEXT, from, "Preset name", false))?;
    let note = text("", TextStyle::Muted)?;
    body.insert(&note, None);
    let cancel = button(TAG_CANCEL, "Cancel", ButtonStyle::Secondary)?;
-   let save = button(TAG_RENAME_SAVE, "Rename", ButtonStyle::Primary)?;
+   let save = button(TAG_RENAME_SAVE, "Save", ButtonStyle::Primary)?;
    let footer = footer(&[&cancel, &save])?;
-   show_dialog(
-      &format!("Rename \"{from}\""),
-      None,
-      body,
-      &footer,
-      Open::Rename {
-         from: from.to_owned(),
-         to: from.to_owned(),
-         note,
-         save,
-      },
-   )
+   show_dialog("Rename Preset", None, body, &footer, Open::Rename {
+      from: from.to_owned(),
+      to: from.to_owned(),
+      note,
+      save,
+   })
 }
 
 fn typed_rename(value: String) {
@@ -1771,7 +2046,7 @@ fn typed_rename(value: String) {
          color: None,
       }));
       let _ = save.update(&button_of(
-         "Rename",
+         "Save",
          ButtonStyle::Primary,
          trimmed.is_empty() || !problem.is_empty(),
       ));
@@ -1788,7 +2063,10 @@ fn rename() {
    }) else {
       return;
    };
-   if to.is_empty() || to == from {
+   if to.is_empty() {
+      return;
+   }
+   if to == from {
       close_dialog();
       return;
    }
@@ -1802,7 +2080,11 @@ fn rename() {
    ) {
       Ok(_) => {
          close_dialog();
-         toast(&format!("Renamed to \"{to}\"."));
+         if !to.eq_ignore_ascii_case(&from) {
+            let marks = load_imported().remove(&from.to_ascii_lowercase());
+            set_imported(&from, None);
+            set_imported(&to, marks);
+         }
          refresh_manager();
       },
       Err(err) => toast(&format!("Couldn't rename: {err}")),
@@ -1835,7 +2117,7 @@ async fn delete(name: String) {
       &format!("{{\"name\":{}}}", json_string(&name)),
    ) {
       Ok(_) => {
-         toast(&format!("Deleted \"{name}\"."));
+         set_imported(&name, None);
          refresh_manager();
       },
       Err(err) => toast(&format!("Couldn't delete: {err}")),
@@ -2080,7 +2362,7 @@ async fn row_action(tag: u32) {
       return;
    };
    let result = match (tag - TAG_ROWS) % 4 {
-      0 => preview(&preset.name),
+      0 => preview(&preset),
       1 => export(&preset),
       2 => open_rename(&preset.name).map_err(surface_error),
       _ => {
@@ -2099,7 +2381,7 @@ struct PluginPresets;
    grants: [surfaces, plugins, files],
    platform: "desktop",
    description: "Save which plugins are on, with their settings, as named presets. Switch between them, share them with private settings left out, and back up all your settings",
-   version: "1.0.1",
+   version: "1.0.2",
    min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
 )]
@@ -2154,7 +2436,7 @@ impl Plugin for PluginPresets {
          (TAG_SAVE_FILE, Event::Press) => save_export().await,
          (TAG_COPY_CODE, Event::Press) => copy_export(),
          (TAG_PASTE, Event::Input(value) | Event::Submit(value)) => pasted(value),
-         (TAG_PREVIEW, Event::Press) => preview_import(),
+         (TAG_CHOOSE, Event::Press) => choose_file().await,
          (TAG_SAVE_IMPORT, Event::Press) => save_import(),
          (TAG_RENAME_TEXT, Event::Input(value)) => typed_rename(value),
          (TAG_RENAME_TEXT, Event::Submit(value)) => {

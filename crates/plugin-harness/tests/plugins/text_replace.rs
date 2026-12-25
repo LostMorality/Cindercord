@@ -1,46 +1,133 @@
-use plugin_harness::scenario;
+use phoenix_runtime::Chosen;
+use plugin_harness::{
+   App,
+   scenario,
+};
 
-scenario!(replaces_a_literal, |app| {
-   app.setting("rules").text("brb=>be right back");
+const FAULT: &str = "SyntaxError: Invalid regular expression: /(/: ";
 
+/// Rules as they were kept before the editor, one to a line.
+fn lines(rules: &str) -> Chosen {
+   Chosen::Text(rules.to_owned())
+}
+
+/// Opens the card `at`, which is a button where a box can't be pressed.
+fn press_card(app: &App, title: &str, at: usize) {
+   let page = app.page();
+   match page.buttons().iter().position(|label| *label == title) {
+      Some(button) => page.press(button),
+      None => page.press_box(at),
+   }
+}
+
+fn shows(app: &App, text: &str) -> bool {
+   app.page().texts().contains(&text)
+}
+
+scenario!(
+   replaces_a_literal,
+   storage = None,
+   settings = &[("rules", lines("brb=>be right back"))],
+   |app| {
+      assert_eq!(app.send("brb in 5").as_deref(), Some("be right back in 5"));
+   }
+);
+
+scenario!(
+   a_rehearsed_message_is_replaced_too,
+   storage = None,
+   settings = &[("rules", lines("brb=>be right back"))],
+   |app| {
+      assert_eq!(
+         app.rehearse("brb in 5").as_deref(),
+         Some("be right back in 5")
+      );
+      assert!(app.requests().is_empty());
+   }
+);
+
+scenario!(
+   replaces_by_regex,
+   storage = None,
+   settings = &[("rules", lines("/colou?r/gi=>hue"))],
+   |app| {
+      assert_eq!(app.send("Color and colour").as_deref(), Some("hue and hue"));
+   }
+);
+
+scenario!(
+   rewrites_a_link_to_another_host,
+   storage = None,
+   settings = &[(
+      "rules",
+      lines(r"/https:\/\/example\.com\/([^\s]+)/g=>https://example.org/$1")
+   )],
+   |app| {
+      assert_eq!(
+         app.send("See https://example.com/post/1").as_deref(),
+         Some("See https://example.org/post/1")
+      );
+   }
+);
+
+scenario!(
+   keeps_a_message_no_rule_matches,
+   storage = None,
+   settings = &[("rules", lines("brb=>be right back"))],
+   |app| {
+      assert_eq!(app.send("hello").as_deref(), Some("hello"));
+   }
+);
+
+scenario!(
+   says_which_rule_does_not_compile,
+   storage = None,
+   settings = &[("rules", lines("/(/=>oops\nbrb=>be right back"))],
+   |app| {
+      assert_eq!(app.send("brb").as_deref(), Some("be right back"));
+
+      app.setting("editRules").press();
+      // After the simple rule and the empty one behind it.
+      press_card(app, "Rule 1 - /(/", 2);
+      assert!(
+         app.page()
+            .texts()
+            .iter()
+            .any(|text| text.starts_with(FAULT))
+      );
+   }
+);
+
+scenario!(a_rule_made_in_the_editor_runs_and_is_kept, |app| {
+   assert_eq!(app.send("brb").as_deref(), Some("brb"));
+
+   app.setting("editRules").press();
+   press_card(app, "Empty Rule 1", 0);
+   // The tester and the search come first, then the name.
+   app.page().type_text(3, "brb");
+   app.page().type_text(4, "be right back");
    assert_eq!(app.send("brb in 5").as_deref(), Some("be right back in 5"));
+
+   app.page().type_text(0, "ok brb");
+   assert!(shows(app, "ok be right back"));
+
+   app.page().type_text(6, "in 5");
+   assert_eq!(app.send("brb in 5").as_deref(), Some("brb in 5"));
+   assert_eq!(app.send("brb").as_deref(), Some("be right back"));
+
+   app.restart();
+   assert_eq!(app.send("brb").as_deref(), Some("be right back"));
+   assert_eq!(app.send("brb in 5").as_deref(), Some("brb in 5"));
 });
 
-scenario!(a_rehearsed_message_is_replaced_too, |app| {
-   app.setting("rules").text("brb=>be right back");
+scenario!(a_rule_for_others_leaves_my_messages, |app| {
+   app.setting("editRules").press();
+   press_card(app, "Empty Rule 1", 0);
+   app.page().type_text(3, "brb");
+   app.page().type_text(4, "be right back");
+   app.page().pick(0, "othersMessages");
+   assert_eq!(app.send("brb").as_deref(), Some("brb"));
 
-   assert_eq!(
-      app.rehearse("brb in 5").as_deref(),
-      Some("be right back in 5")
-   );
-   assert!(app.requests().is_empty());
-});
-
-scenario!(replaces_by_regex, |app| {
-   app.setting("rules").text("/colou?r/gi=>hue");
-
-   assert_eq!(app.send("Color and colour").as_deref(), Some("hue and hue"));
-});
-
-scenario!(rewrites_a_link_to_another_host, |app| {
-   app.setting("rules")
-      .text(r"/https:\/\/example\.com\/([^\s]+)/g=>https://example.org/$1");
-
-   assert_eq!(
-      app.send("See https://example.com/post/1").as_deref(),
-      Some("See https://example.org/post/1")
-   );
-});
-
-scenario!(keeps_a_message_no_rule_matches, |app| {
-   app.setting("rules").text("brb=>be right back");
-
-   assert_eq!(app.send("hello").as_deref(), Some("hello"));
-});
-
-scenario!(counts_rules_that_do_not_compile, |app| {
-   app.setting("rules").text("/(/=>oops\nbrb=>be right back");
-
-   assert_eq!(app.toasts(), ["1 rule(s) have an invalid regex"]);
+   app.page().pick(0, "allMessages");
    assert_eq!(app.send("brb").as_deref(), Some("be right back"));
 });

@@ -1,8 +1,5 @@
 use std::{
-   cell::{
-      Cell,
-      RefCell,
-   },
+   cell::RefCell,
    collections::{
       HashMap,
       HashSet,
@@ -44,6 +41,10 @@ use sunbird::plugin::{
       intercept,
       set_raw_json,
    },
+   settings::{
+      self,
+      Value as SettingValue,
+   },
    storage,
    stores::{
       self,
@@ -78,15 +79,22 @@ const PERMANENT: &str = "Permanently Ignore Calls";
 /// The rows' ids on the `menus` surface.
 const TEMPORARY_ROW: &str = "ignore-calls-temp";
 const PERMANENT_ROW: &str = "ignore-calls-perm";
-const IGNORED: &str = "ignored";
-/// Where an `ignored` value this version can't read is moved, so the next
-/// toggle doesn't overwrite it.
-const UNREADABLE: &str = "ignored.unreadable";
-/// Added to a reply when the change couldn't be saved.
-const UNSAVED: &str = " (couldn't save it, so it lasts until Discord restarts)";
+/// The setting that holds who is ignored for good.
+const IDS: &str = "ids";
+/// Where versions before 0.2 kept what the menu and `/ignorecalls` added.
+const OLD_IGNORED: &str = "ignored";
+/// Said when a change couldn't be saved.
+const UNSAVED: &str = "Couldn't save the ignore list";
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
+   #[setting(
+      key = "ids",
+      title = "Permanently Ignored Users",
+      description = "User IDs (comma + space) who should be permanetly ignored",
+      default = ""
+   )]
+   ids:    String,
    #[setting(
       key = "all",
       title = "Ignore every call",
@@ -95,15 +103,6 @@ struct Options {
       default = false
    )]
    all:    bool,
-   #[setting(
-      key = "ids",
-      title = "Also ignore these IDs",
-      description = "User or channel IDs, separated by commas or spaces. /ignorecalls in a DM, or \
-                     Permanently Ignore Calls on a person or group DM on Desktop, keeps its own \
-                     list",
-      default = ""
-   )]
-   ids:    String,
    #[setting(
       key = "notice",
       title = "Show a notice",
@@ -127,7 +126,7 @@ enum Hook {
    Notice,
 }
 
-#[derive(sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
+#[derive(sunbird_sdk::FromJson)]
 struct Saved {
    ids: Vec<String>,
 }
@@ -142,9 +141,7 @@ struct Held {
 
 #[derive(Default)]
 struct State {
-   /// Users and channels added from `/ignorecalls` or the menu.
-   ignored:   Vec<u64>,
-   /// The same, but only until Discord restarts.
+   /// Users and channels ignored until Discord restarts.
    temporary: HashSet<u64>,
    /// Who else is in each ongoing call, from `CALL_CREATE` and later voice
    /// state updates, since `CALL_UPDATE` carries no voice states.
@@ -156,9 +153,6 @@ struct State {
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
-   /// Set when an unreadable saved list couldn't be copied aside, so edits
-   /// stay in memory rather than overwrite the only copy.
-   static FROZEN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The IDs and mentions in `text`, separated by commas or spaces. Anything
@@ -182,58 +176,51 @@ fn typed_ids(text: &str) -> Vec<u64> {
       .collect()
 }
 
-fn load() -> Vec<u64> {
-   let Some(text) = storage::get(IGNORED) else {
-      return Vec::new();
-   };
-   if let Some(saved) = Saved::parse(&text) {
-      return saved.ids.iter().filter_map(|id| id.parse().ok()).collect();
-   }
-   match storage::set(UNREADABLE, &text) {
-      Ok(()) => {
-         write(
-            Level::Warn,
-            &format!("ignore-calls: unreadable {IGNORED}, kept as {UNREADABLE}"),
-         )
-      },
-      Err(err) => {
-         write(
-            Level::Warn,
-            &format!(
-               "ignore-calls: unreadable {IGNORED}, not kept ({}), so edits aren't saved",
-               err.name()
-            ),
-         );
-         FROZEN.set(true);
-      },
-   }
-   Vec::new()
+/// Who is ignored for good.
+fn listed() -> Vec<u64> {
+   typed_ids(&Options::load().ids)
 }
 
-/// False when the list couldn't be saved, so the change lasts until restart.
+/// False when the list couldn't be saved.
 fn save(ignored: &[u64]) -> bool {
-   if FROZEN.get() {
-      return false;
+   let text = ignored
+      .iter()
+      .map(u64::to_string)
+      .collect::<Vec<_>>()
+      .join(", ");
+   let saved = settings::set(IDS, &SettingValue::Text(text));
+   if !saved {
+      write(Level::Warn, "ignore-calls: the ignore list wasn't saved");
    }
-   let saved = Saved {
-      ids: ignored.iter().map(u64::to_string).collect(),
-   };
-   storage::set(IGNORED, &saved.to_json())
-      .map_err(|err| {
-         write(
-            Level::Warn,
-            &format!("ignore-calls: saving: {}", err.name()),
-         )
-      })
-      .is_ok()
+   saved
 }
 
-fn unsaved(saved: bool) -> &'static str {
-   if saved { "" } else { UNSAVED }
+/// Moves the list older versions kept for themselves into the setting.
+fn adopt_old() {
+   let Some(text) = storage::get(OLD_IGNORED) else {
+      return;
+   };
+   let Some(saved) = Saved::parse(&text) else {
+      write(
+         Level::Warn,
+         &format!("ignore-calls: unreadable {OLD_IGNORED}, left as it is"),
+      );
+      return;
+   };
+   let mut ignored = listed();
+   let before = ignored.len();
+   for id in saved.ids.iter().filter_map(|id| id.parse().ok()) {
+      if !ignored.contains(&id) {
+         ignored.push(id);
+      }
+   }
+   if ignored.len() == before || save(&ignored) {
+      storage::delete(OLD_IGNORED);
+   }
 }
 
 fn ignored(id: u64) -> bool {
-   STATE.with_borrow(|state| state.ignored.contains(&id))
+   listed().contains(&id)
 }
 
 fn temporarily(id: u64) -> bool {
@@ -243,17 +230,16 @@ fn temporarily(id: u64) -> bool {
 /// Puts `id` on the saved list or takes it off, false when the list couldn't
 /// be saved. Repeating it changes nothing more.
 fn set_ignored(id: u64, on: bool) -> bool {
-   STATE.with_borrow_mut(|state| {
-      let at = state.ignored.iter().position(|&known| known == id);
-      match (on, at) {
-         (true, None) => state.ignored.push(id),
-         (false, Some(at)) => {
-            state.ignored.remove(at);
-         },
-         _ => return true,
-      }
-      save(&state.ignored)
-   })
+   let mut ignored = listed();
+   if ignored.contains(&id) == on {
+      return true;
+   }
+   if on {
+      ignored.push(id);
+   } else {
+      ignored.retain(|&known| known != id);
+   }
+   save(&ignored)
 }
 
 async fn named(id: u64) -> String {
@@ -396,43 +382,30 @@ fn menu_id(payload: &Value) -> Option<u64> {
 
 fn surface_rows(id: u64) -> String {
    format!(
-      r#"[{{"id":"{TEMPORARY_ROW}","label":"{TEMPORARY}","checked":{}}},{{"id":"{PERMANENT_ROW}","label":"{PERMANENT}","checked":{}}}]"#,
+      r#"[{{"id":"{TEMPORARY_ROW}","label":"{TEMPORARY}","apart":true,"checked":{}}},{{"id":"{PERMANENT_ROW}","label":"{PERMANENT}","checked":{}}}]"#,
       temporarily(id),
       ignored(id)
    )
 }
 
-/// Flips one of the two rows for `id` and says so.
+/// Flips one of the two rows for `id`. The row's checkbox tells the state, so
+/// only a failure says something.
 fn toggle(tag: Hook, id: u64) {
-   let (now, text, saved) = match tag {
+   match tag {
       Hook::Temporary => {
-         let now = STATE.with_borrow_mut(|state| {
-            let had = state.temporary.remove(&id);
-            if !had {
+         STATE.with_borrow_mut(|state| {
+            if !state.temporary.remove(&id) {
                state.temporary.insert(id);
             }
-            !had
          });
-         let text = if now {
-            "Ignoring their calls until Discord restarts"
-         } else {
-            "No longer ignoring their calls temporarily"
-         };
-         (now, text, true)
       },
       Hook::Permanent => {
-         let now = !ignored(id);
-         let text = if now {
-            "Added them to the ignore list, so their calls won't ring"
-         } else {
-            "Took them off the ignore list"
-         };
-         (now, text, set_ignored(id, now))
+         if !set_ignored(id, !ignored(id)) {
+            toast(UNSAVED);
+         }
       },
-      _ => return,
-   };
-   let after = if now { "" } else { still_silenced() };
-   toast(&format!("{text}{}{after}", unsaved(saved)));
+      _ => {},
+   }
 }
 
 fn row(tag: Hook, label: &str) -> Option<Action> {
@@ -466,13 +439,13 @@ struct IgnoreCalls;
    tags: Hook,
    settings: Options,
    grants: [rewrite, surfaces],
-   description: "Silences incoming calls from people or DMs you pick, or every call",
-   version: "0.1.2",
+   description: "Allows you to ignore calls from specific users or dm groups.",
+   version: "0.2.0",
    author: "Prarambha369, based on Equicord's IgnoreCalls by TheArmagan and thororen",
 )]
 impl Plugin for IgnoreCalls {
    async fn init() -> Result<(), String> {
-      STATE.with_borrow_mut(|state| state.ignored = load());
+      adopt_old();
       let mut hooks = Vec::new();
       subscribe(&mut hooks, Hook::CallCreate, Event::CallCreate.name())?;
       subscribe(&mut hooks, Hook::CallUpdate, CALL_UPDATE)?;
@@ -562,8 +535,8 @@ impl Plugin for IgnoreCalls {
          return Verdict::Keep;
       }
       let options = Options::load();
-      let typed = typed_ids(&options.ids);
-      let listed = |id: u64| ignored(id) || temporarily(id) || typed.contains(&id);
+      let permanent = typed_ids(&options.ids);
+      let listed = |id: u64| permanent.contains(&id) || temporarily(id);
       let silence = options.all
          || listed(channel)
          || STATE.with_borrow(|state| {
@@ -594,17 +567,13 @@ impl Plugin for IgnoreCalls {
    async fn command(_tag: Hook, args: String, place: Place) -> Outcome {
       match args.as_str() {
          "list" => {
-            let ignored_ids = STATE.with_borrow(|state| {
-               let temporary = state
-                  .temporary
-                  .iter()
-                  .filter(|id| !state.ignored.contains(id));
-               state
-                  .ignored
-                  .iter()
-                  .chain(temporary)
-                  .copied()
-                  .collect::<Vec<_>>()
+            let mut ignored_ids = listed();
+            STATE.with_borrow(|state| {
+               for &id in &state.temporary {
+                  if !ignored_ids.contains(&id) {
+                     ignored_ids.push(id);
+                  }
+               }
             });
             if ignored_ids.is_empty() {
                return Outcome::Reply("No calls are ignored from here yet".to_owned());
@@ -616,15 +585,19 @@ impl Plugin for IgnoreCalls {
             Outcome::Reply(format!("Ignoring calls from {}", listed.join(", ")))
          },
          "clear" => {
-            let (count, saved) = STATE.with_borrow_mut(|state| {
-               let mut cleared = std::mem::take(&mut state.temporary);
-               cleared.extend(std::mem::take(&mut state.ignored));
-               let count = cleared.len();
-               (count, save(&state.ignored))
-            });
+            let mut ignored = listed();
+            if !ignored.is_empty() && !save(&[]) {
+               return Outcome::Reply(UNSAVED.to_owned());
+            }
+            let temporary = STATE.with_borrow_mut(|state| std::mem::take(&mut state.temporary));
+            for id in temporary {
+               if !ignored.contains(&id) {
+                  ignored.push(id);
+               }
+            }
             Outcome::Reply(format!(
-               "Cleared the ignore list, {count} removed{}{}",
-               unsaved(saved),
+               "Cleared the ignore list, {} removed{}",
+               ignored.len(),
                still_silenced()
             ))
          },
@@ -632,14 +605,16 @@ impl Plugin for IgnoreCalls {
             match (place.guild, place.channel) {
                (None, Some(channel)) => {
                   let now = !ignored(channel);
-                  let saved = set_ignored(channel, now);
+                  if !set_ignored(channel, now) {
+                     return Outcome::Reply(UNSAVED.to_owned());
+                  }
                   let reply = if now {
                      "Added this DM to the ignore list, so its calls won't ring"
                   } else {
                      "Took this DM off the ignore list"
                   };
                   let after = if now { "" } else { still_silenced() };
-                  Outcome::Reply(format!("{reply}{}{after}", unsaved(saved)))
+                  Outcome::Reply(format!("{reply}{after}"))
                },
                _ => Outcome::Reply("Open a DM or group DM to ignore its calls".to_owned()),
             }

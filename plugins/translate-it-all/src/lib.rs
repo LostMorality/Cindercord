@@ -22,7 +22,11 @@ use sunbird::plugin::{
       Subscription,
       subscribe,
    },
-   host::now,
+   host::{
+      defer,
+      now,
+      running_on,
+   },
    http::{
       Method,
       Request,
@@ -39,31 +43,39 @@ use sunbird::plugin::{
    },
    settings::{
       self,
+      Field,
+      FieldKind,
       Kind,
       Select,
-      Spec,
       SwitchSpec,
       Value,
-      define,
+      define_page,
       get,
    },
    surfaces::{
       Listener,
       listen,
    },
-   types::Icon,
+   types::{
+      Icon,
+      Platform,
+   },
    ui::{
       Action,
       Choice,
+      ClickSpot,
       Decorator,
       HoverAction,
       HoverButton,
       MenuSide,
       MessageAction,
+      Mounted,
       Piece,
       Rendered,
       add_hover_button,
       add_message_action,
+      add_message_click,
+      clicked_on,
       decorate,
    },
 };
@@ -91,6 +103,8 @@ enum Hook {
    MessageRows,
    /// Presses on those rows.
    MessagePressed,
+   /// A click on a translation.
+   Dismiss,
 }
 
 /// The original's icon, for the hover bar.
@@ -242,6 +256,101 @@ const LANGUAGES: &[(&str, &str)] = &[
    ("yi", "Yiddish"),
    ("yo", "Yoruba"),
    ("zu", "Zulu"),
+];
+
+/// The English names of languages a translator can detect that aren't listed
+/// above.
+const DETECTED: &[(&str, &str)] = &[
+   ("aa", "Afar"),
+   ("ab", "Abkhazian"),
+   ("ace", "Acehnese"),
+   ("av", "Avaric"),
+   ("awa", "Awadhi"),
+   ("ba", "Bashkir"),
+   ("bal", "Baluchi"),
+   ("ban", "Balinese"),
+   ("bbc", "Batak Toba"),
+   ("bem", "Bemba"),
+   ("bew", "Betawi"),
+   ("bik", "Bikol"),
+   ("bo", "Tibetan"),
+   ("br", "Breton"),
+   ("bua", "Buriat"),
+   ("ce", "Chechen"),
+   ("cgg", "Chiga"),
+   ("ch", "Chamorro"),
+   ("chk", "Chuukese"),
+   ("chm", "Mari"),
+   ("crh", "Crimean Tatar"),
+   ("cv", "Chuvash"),
+   ("din", "Dinka"),
+   ("dyu", "Dyula"),
+   ("dz", "Dzongkha"),
+   ("ff", "Fula"),
+   ("fj", "Fijian"),
+   ("fo", "Faroese"),
+   ("fon", "Fon"),
+   ("fur", "Friulian"),
+   ("gaa", "Ga"),
+   ("he", "Hebrew"),
+   ("hil", "Hiligaynon"),
+   ("iba", "Iban"),
+   ("iu", "Inuktitut"),
+   ("jam", "Jamaican Creole English"),
+   ("jv", "Javanese"),
+   ("kac", "Kachin"),
+   ("kg", "Kongo"),
+   ("kha", "Khasi"),
+   ("kl", "Kalaallisut"),
+   ("kr", "Kanuri"),
+   ("kv", "Komi"),
+   ("li", "Limburgish"),
+   ("lij", "Ligurian"),
+   ("lmo", "Lombard"),
+   ("ltg", "Latgalian"),
+   ("luo", "Luo"),
+   ("mad", "Madurese"),
+   ("mak", "Makasar"),
+   ("mfe", "Morisyen"),
+   ("mh", "Marshallese"),
+   ("mhr", "Mari"),
+   ("mrj", "Western Mari"),
+   ("new", "Newari"),
+   ("nqo", "N’Ko"),
+   ("nr", "South Ndebele"),
+   ("nus", "Nuer"),
+   ("oc", "Occitan"),
+   ("os", "Ossetic"),
+   ("pag", "Pangasinan"),
+   ("pam", "Pampanga"),
+   ("pap", "Papiamento"),
+   ("rn", "Rundi"),
+   ("rom", "Romany"),
+   ("sah", "Yakut"),
+   ("scn", "Sicilian"),
+   ("se", "Northern Sami"),
+   ("sg", "Sango"),
+   ("shn", "Shan"),
+   ("ss", "Swati"),
+   ("sus", "Susu"),
+   ("szl", "Silesian"),
+   ("tcy", "Tulu"),
+   ("tet", "Tetum"),
+   ("tiv", "Tiv"),
+   ("tn", "Tswana"),
+   ("to", "Tongan"),
+   ("tok", "Toki Pona"),
+   ("tum", "Tumbuka"),
+   ("ty", "Tahitian"),
+   ("tyv", "Tuvinian"),
+   ("udm", "Udmurt"),
+   ("ve", "Venda"),
+   ("vec", "Venetian"),
+   ("war", "Waray"),
+   ("wo", "Wolof"),
+   ("yue", "Cantonese"),
+   ("zap", "Zapotec"),
+   ("zh", "Chinese"),
 ];
 
 const YANDEX_API: &str = "https://translate.yandex.net/api/v1/tr.json/translate";
@@ -404,12 +513,15 @@ const TOKI_WORDS: &[&str] = &[
    "yupekosi",
    "li",
    "e",
+   "a",
+   "o",
 ];
 
 /// Words other languages use too ("mi casa en la playa", "open it"), so they
 /// prove nothing alone.
 const SHARED_WORDS: &[&str] = &[
    "la", "en", "mi", "ma", "ni", "pan", "open", "ken", "mama", "sin", "tan", "jan", "len", "e",
+   "a", "o",
 ];
 
 const PUNCTUATION: [(char, &str); 12] = [
@@ -431,11 +543,10 @@ const PUNCTUATION: [(char, &str); 12] = [
 /// in parts.
 const GOOGLE_MAX_ENCODED: usize = 6000;
 const MAX_ENTRIES: usize = 200;
+/// The original's word that takes a translation away. Markup draws a link's
+/// label in the link color and opens nothing.
+const DISMISS: &str = "[Dismiss](https://discord.com)";
 const FAILED: &str = "Translation failed due to an error.";
-const GOOGLE_FAILED: &str =
-   "Google Translate failed. Try again later or turn on Yandex in the plugin settings.";
-const GOOGLE_BUSY: &str = "Google Translate is limiting your connection. Try again later or turn \
-                           on Yandex in the plugin settings.";
 
 #[derive(Clone)]
 struct Translation {
@@ -527,6 +638,11 @@ thread_local! {
    static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    static HOOKS: RefCell<Option<Subscription>> = const { RefCell::new(None) };
+   /// Whether a click on a translation dismisses it. Without it the message
+   /// menu has a row for that.
+   static CLICKS: RefCell<Option<Mounted>> = const { RefCell::new(None) };
+   /// Whether translations draw as Discord markup.
+   static MARKUP: Cell<bool> = const { Cell::new(false) };
    static HOVER: RefCell<Option<HoverAction>> = const { RefCell::new(None) };
    static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
 }
@@ -545,7 +661,28 @@ fn target() -> String {
    }
 }
 
+/// The settings page, with a note under a target Yandex lacks while Yandex is
+/// on.
 fn define_settings() {
+   let field = |key: &str, title: &str, description: &str, kind: FieldKind| {
+      Field {
+         key: key.to_owned(),
+         title: title.to_owned(),
+         description: Some(description.to_owned()),
+         kind,
+      }
+   };
+   let switch_field = |key: &str, title: &str, description: &str, default: bool| {
+      field(
+         key,
+         title,
+         description,
+         FieldKind::Basic(Kind::Switch(SwitchSpec {
+            default,
+            holds: None,
+         })),
+      )
+   };
    let options = LANGUAGES
       .iter()
       .filter(|(code, _)| !matches!(*code, "auto" | "tp" | "sh"))
@@ -556,58 +693,58 @@ fn define_settings() {
          }
       })
       .collect();
-   let switch = |key: &str, title: &str, description: &str, default: bool| {
-      Spec {
-         key:         key.to_owned(),
-         title:       title.to_owned(),
-         description: Some(description.to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default,
-            holds: None,
-         }),
-      }
-   };
-   define(&[
-      Spec {
-         key:         "target".to_owned(),
-         title:       "Target language".to_owned(),
-         description: Some("The language messages get translated into.".to_owned()),
-         kind:        Kind::Select(Select {
+   let mut fields = vec![
+      field(
+         "target",
+         "Target Language",
+         "The language messages get translated into.",
+         FieldKind::Basic(Kind::Select(Select {
             options,
             default: "en".to_owned(),
-         }),
-      },
-      switch(
+         })),
+      ),
+      switch_field(
          "yandex",
          "Use Yandex Translate",
-         "Use Yandex Translate instead of Google Translate. Free, no account or API key needed. \
-          Languages it doesn't have still use Google.",
+         "Use Yandex Translate instead of Google Translate. Free, no account or API key needed.",
          false,
       ),
-      switch(
+      switch_field(
          "toki",
          "Toki Pona",
          "Detect Toki Pona and translate it with a Toki Pona translator.",
          true,
       ),
-      switch(
+      switch_field(
          "sitelen",
          "Sitelen Pona",
          "Read Sitelen Pona glyphs as Toki Pona and translate them.",
          true,
       ),
-      switch(
+      switch_field(
          "shavian",
          "Shavian",
          "Turn Shavian script into English, then translate it if needed.",
          true,
       ),
-   ]);
+   ];
+   // Saved values read only once the page has their settings.
+   define_page(&fields);
+   let target = target();
+   if switch("yandex", false) && !yandex_supports(&target) {
+      let note = format!(
+         "Yandex Translate has no {}, so Google Translate is used for this language.",
+         language_name(&target)
+      );
+      fields.insert(1, field("googleNote", "", &note, FieldKind::Notice(false)));
+      define_page(&fields);
+   }
 }
 
 fn language_name(code: &str) -> String {
    LANGUAGES
       .iter()
+      .chain(DETECTED)
       .find(|(known, _)| *known == code)
       .map_or_else(|| code.to_owned(), |(_, name)| (*name).to_owned())
 }
@@ -901,19 +1038,6 @@ fn split_for_google(text: &str) -> Vec<String> {
    parts
 }
 
-/// Yandex is only worth suggesting when it is off and has the language.
-fn google_error(err: &str, target: &str) -> &'static str {
-   let limited = err.ends_with(" answered 429");
-   if switch("yandex", false) || !yandex_supports(target) {
-      return if limited {
-         "Google Translate is limiting your connection. Try again later."
-      } else {
-         "Google Translate failed. Try again later."
-      };
-   }
-   if limited { GOOGLE_BUSY } else { GOOGLE_FAILED }
-}
-
 async fn google(target: &str, text: &str) -> Translation {
    if text.is_empty() {
       return Translation {
@@ -953,7 +1077,7 @@ async fn google(target: &str, text: &str) -> Translation {
                Level::Warn,
                &format!("Google Translate request failed: {err}"),
             );
-            return Translation::failed(google_error(&err, target));
+            return Translation::failed(FAILED);
          },
       };
       let Some(reply) = reply else {
@@ -961,7 +1085,7 @@ async fn google(target: &str, text: &str) -> Translation {
             Level::Warn,
             "Google Translate answered JSON in an unknown shape",
          );
-         return Translation::failed(google_error("", target));
+         return Translation::failed(FAILED);
       };
       if src.is_empty() {
          src = reply.src.unwrap_or_default();
@@ -1363,6 +1487,58 @@ async fn handle_translate(id: u64, source: String) {
    }
 }
 
+fn dismiss(id: u64) {
+   if ENTRIES.with_borrow_mut(|entries| entries.remove(id)) {
+      invalidate(id);
+   }
+}
+
+/// `text` in italics like the original's, line by line. Lines with markdown an
+/// asterisk could break stay as they are.
+fn italic(text: &str) -> String {
+   if !MARKUP.get() || text.contains("```") {
+      return text.to_owned();
+   }
+   text
+      .split('\n')
+      .map(|line| {
+         let inner = line.trim();
+         if inner.is_empty()
+            || inner.starts_with(['#', '>', '-'])
+            || inner.contains(['*', '`', '\\'])
+            || ["__", "~~", "||"].iter().any(|mark| inner.contains(mark))
+         {
+            line.to_owned()
+         } else {
+            line.replacen(inner, &format!("*{inner}*"), 1)
+         }
+      })
+      .collect::<Vec<_>>()
+      .join("\n")
+}
+
+/// What stands under a message while `translation` is shown, or is on its way.
+fn note(translation: Option<&Translation>) -> String {
+   let Some(translation) = translation else {
+      return italic("Translating...");
+   };
+   let dismiss = CLICKS
+      .with_borrow(Option::is_some)
+      .then_some(if MARKUP.get() { DISMISS } else { "Dismiss" });
+   let end = match (translation.error, dismiss) {
+      (true, None) => return italic(&translation.text),
+      (true, Some(dismiss)) => format!("({dismiss})"),
+      (false, None) => format!("(translated from {})", language_name(&translation.src)),
+      (false, Some(dismiss)) => {
+         format!(
+            "(translated from {} - {dismiss})",
+            language_name(&translation.src)
+         )
+      },
+   };
+   format!("{} {}", italic(&translation.text), italic(&end))
+}
+
 fn row(label: &str, icon: Option<&str>) -> Choice {
    Choice {
       label:  label.to_owned(),
@@ -1375,8 +1551,8 @@ struct TranslateItAll;
 
 #[sunbird_sdk::plugin(
    grants: [gateway, http, surfaces],
-   description: "Translate messages with Google or Yandex Translate, plus Toki Pona, Sitelen Pona and Shavian",
-   version: "1.1.4",
+   description: "Translate messages with Google or Yandex Translate, plus artistic languages like Toki Pona and Shavian.",
+   version: "1.1.5",
    min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
    tags: Hook,
@@ -1389,7 +1565,10 @@ impl Plugin for TranslateItAll {
          Decoration::MessageContentMarkup.name(),
          0,
       ) {
-         Ok(decorator) => decorator,
+         Ok(decorator) => {
+            MARKUP.set(true);
+            decorator
+         },
          Err(_) => decorate(Hook::Notes.into(), Decoration::MessageContent.name(), 0)?,
       };
       DECORATOR.set(Some(decorator));
@@ -1437,10 +1616,24 @@ impl Plugin for TranslateItAll {
             Vec::new()
          },
       };
-      actions.push(add_message_action(
-         Hook::Hide.into(),
-         &action("Hide translation", None, TRANSLATE_PRIORITY + 1),
-      )?);
+      // Phones don't tell a click on the translation from one on its message.
+      if !matches!(running_on(), Platform::Android | Platform::Ios) {
+         match add_message_click(Hook::Dismiss.into()) {
+            Ok(clicks) => CLICKS.set(Some(clicks)),
+            Err(err) => {
+               write(
+                  Level::Info,
+                  &format!("clicks dismiss no translation: {}", err.name()),
+               )
+            },
+         }
+      }
+      if CLICKS.with_borrow(Option::is_none) {
+         actions.push(add_message_action(
+            Hook::Hide.into(),
+            &action("Hide translation", None, TRANSLATE_PRIORITY + 1),
+         )?);
+      }
       ACTIONS.set(actions);
       match add_hover_button(Hook::Hover.into(), &HoverButton {
          row:         Choice {
@@ -1510,12 +1703,37 @@ impl Plugin for TranslateItAll {
       };
       match tag {
          Hook::Translate | Hook::Hover => handle_translate(id, message_text(message)).await,
-         Hook::Hide => {
-            if ENTRIES.with_borrow_mut(|entries| entries.remove(id)) {
-               invalidate(id);
-            }
-         },
+         Hook::Hide => dismiss(id),
          _ => {},
+      }
+   }
+
+   fn message_clicked(_tag: Hook, message: &Message) -> bool {
+      if clicked_on() != ClickSpot::Decoration {
+         return false;
+      }
+      let Some(id) = message.id() else {
+         return false;
+      };
+      let done = ENTRIES.with_borrow(|entries| {
+         entries
+            .map
+            .get(&id)
+            .is_some_and(|entry| entry.translation.is_some())
+      });
+      if done {
+         defer(Hook::Dismiss.into(), id);
+      }
+      done
+   }
+
+   async fn deferred(_tag: Hook, id: u64) {
+      dismiss(id);
+   }
+
+   async fn setting_changed(key: String, _value: Value) {
+      if matches!(key.as_str(), "target" | "yandex") {
+         define_settings();
       }
    }
 
@@ -1570,17 +1788,7 @@ impl Plugin for TranslateItAll {
    fn render(_tag: Hook, id: u64) -> Option<Rendered> {
       let text = ENTRIES.with_borrow(|entries| {
          let entry = entries.map.get(&id)?;
-         Some(match &entry.translation {
-            None => "Translating...".to_owned(),
-            Some(translation) if translation.error => translation.text.clone(),
-            Some(translation) => {
-               format!(
-                  "{} (translated from {})",
-                  translation.text,
-                  language_name(&translation.src)
-               )
-            },
-         })
+         Some(note(entry.translation.as_ref()))
       })?;
       Some(Rendered {
          pieces: vec![Piece {

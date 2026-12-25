@@ -277,7 +277,11 @@ async fn server_parts(me: u64, guild: u64) -> Result<Parts, String> {
    } else {
       profile
    };
-   let banner = pictured(bannered, "banner", &format!("{own}/banners"), 1024).await?;
+   let banner = if inner(bannered, "banner").is_some() {
+      pictured(bannered, "banner", &format!("{own}/banners"), 1024).await?
+   } else {
+      pictured(user, "banner", &format!("banners/{me}"), 1024).await?
+   };
    let mut parts = Parts::default();
    parts.set("avatarDataUrl", avatar);
    parts.set("bannerDataUrl", banner);

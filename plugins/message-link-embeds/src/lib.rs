@@ -27,8 +27,14 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   settings::{
+      Kind,
+      Spec,
+      define,
+   },
    stores::{
       Cell,
+      find_message,
       sql,
    },
    ui::{
@@ -48,8 +54,28 @@ use sunbird_sdk::{
 const MAX_LINKS: usize = 5;
 const MAX_HOSTS: usize = 2000;
 const MAX_LINKED: usize = 2000;
-const PREVIEW_CHARS: usize = 300;
+/// How deep a preview shows the links of the message it previews, as in
+/// Equicord.
+const MAX_DEPTH: usize = 2;
+const PLAIN_CHARS: usize = 300;
 const RETRY_MS: u64 = 10_000;
+const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+const CLEAR_CACHE: &str = "clearMessageCache";
+const DM: u64 = 1;
+const GROUP_DM: u64 = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
+enum Automod {
+   #[choice(value = "always", label = "Always use automod embeds")]
+   Always,
+   #[choice(
+      value = "prefer",
+      label = "Prefer automod embeds, but use rich embeds if some content can't be shown"
+   )]
+   Prefer,
+   #[choice(value = "never", label = "Never use automod embeds")]
+   Never,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
 enum ListMode {
@@ -62,6 +88,13 @@ enum ListMode {
 #[derive(sunbird_sdk::Settings)]
 struct Options {
    #[setting(
+      key = "automodEmbeds",
+      title = "Automod Embeds",
+      description = "Use automod embeds instead of rich embeds (smaller but less info)",
+      default = Automod::Never
+   )]
+   automod:   Automod,
+   #[setting(
       key = "listMode",
       title = "List Mode",
       description = "Whether to use ID list as blacklist or whitelist",
@@ -72,7 +105,8 @@ struct Options {
       key = "idList",
       title = "ID List",
       description = "Guild/channel/user IDs to blacklist or whitelist (separate with comma)",
-      default = ""
+      default = "",
+      multiline
    )]
    id_list:   String,
 }
@@ -80,8 +114,29 @@ struct Options {
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
 enum Hook {
    Preview,
+   Second,
+   Third,
+   Fourth,
+   Fifth,
    MessageCreate,
    MessageUpdate,
+}
+
+/// One place under a message for each link, so every preview has its own bar.
+const PLACES: [Hook; MAX_LINKS] =
+   [Hook::Preview, Hook::Second, Hook::Third, Hook::Fourth, Hook::Fifth];
+
+impl Hook {
+   const fn place(self) -> Option<usize> {
+      match self {
+         Self::Preview => Some(0),
+         Self::Second => Some(1),
+         Self::Third => Some(2),
+         Self::Fourth => Some(3),
+         Self::Fifth => Some(4),
+         Self::MessageCreate | Self::MessageUpdate => None,
+      }
+   }
 }
 
 #[derive(sunbird_sdk::FromJson)]
@@ -101,6 +156,10 @@ struct Message {
    attachments: Vec<Value>,
    #[json(default)]
    embeds:      Vec<Value>,
+   #[json(default)]
+   components:  Vec<Value>,
+   #[json(default)]
+   sticker_items: Vec<Value>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -116,10 +175,39 @@ struct Host {
    links:  Vec<Link>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
+enum Place {
+   Server,
+   /// The person on the other side, when the cache tells.
+   Direct(Option<u64>),
+   Group,
+}
+
+struct Picture {
+   label: &'static str,
+   url:   String,
+}
+
+struct File {
+   name:  String,
+   image: bool,
+}
+
+/// A linked message, as its preview shows it.
 struct Preview {
-   name: String,
-   text: String,
+   place:   Place,
+   author:  Option<u64>,
+   name:    String,
+   content: String,
+   files:   Vec<File>,
+   embeds:  usize,
+   /// Its embeds with text, as markup.
+   cards:   Vec<String>,
+   images:  Vec<Picture>,
+   stickers: Vec<String>,
+   /// Some of it only a rich embed shows.
+   rich:    bool,
+   links:   Vec<Link>,
 }
 
 enum Linked {
@@ -127,7 +215,7 @@ enum Linked {
    /// Rate limited or no session yet; asked again after this time.
    RetryAt(u64),
    Missing,
-   Found(Preview),
+   Found(Box<Preview>),
 }
 
 #[derive(Default)]
@@ -161,11 +249,21 @@ impl State {
       }
    }
 
-   fn hosts_linking(&self, message: u64) -> Vec<u64> {
+   /// Whether `message` shows under one with `links`, itself or nested.
+   fn reaches(&self, links: &[Link], message: u64, depth: usize) -> bool {
+      links.iter().any(|link| {
+         link.message == message
+            || (depth < MAX_DEPTH
+               && matches!(self.linked.get(&link.message), Some(Linked::Found(preview))
+                  if self.reaches(&preview.links, message, depth + 1)))
+      })
+   }
+
+   fn hosts_showing(&self, message: u64) -> Vec<u64> {
       self
          .hosts
          .iter()
-         .filter(|(_, host)| host.links.iter().any(|link| link.message == message))
+         .filter(|(_, host)| self.reaches(&host.links, message, 0))
          .map(|(id, _)| *id)
          .collect()
    }
@@ -173,7 +271,7 @@ impl State {
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
-   static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static DECORATORS: RefCell<Vec<Decorator>> = const { RefCell::new(Vec::new()) };
    static SUBSCRIPTIONS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -281,7 +379,7 @@ fn plural(count: usize, word: &str) -> String {
 
 fn no_content(attachments: usize, embeds: usize) -> String {
    match (attachments, embeds) {
-      (0, 0) => "[no content]".to_owned(),
+      (0, 0) => String::new(),
       (0, embeds) => format!("[no content, {}]", plural(embeds, "embed")),
       (attachments, 0) => format!("[no content, {}]", plural(attachments, "attachment")),
       (attachments, embeds) => format!(
@@ -303,11 +401,59 @@ fn escape_markup(text: &str) -> String {
    out
 }
 
-fn preview_of(message: &Message) -> Preview {
-   let name = message
-      .author
-      .as_ref()
-      .and_then(|author| {
+fn field(value: &Value, path: &[&str]) -> Option<String> {
+   let (last, outer) = path.split_last()?;
+   let mut at = value.get(outer.first().unwrap_or(last))?;
+   if outer.is_empty() {
+      return at.text().filter(|text| !text.trim().is_empty());
+   }
+   for key in &outer[1..] {
+      at = at.get(key)?;
+   }
+   at.get(last)?.text().filter(|text| !text.trim().is_empty())
+}
+
+fn is_tenor(url: &str) -> bool {
+   url.starts_with("https://tenor.com/") || url.starts_with("https://www.tenor.com/")
+}
+
+/// `label` as a link to `url`, or alone where markup can't hold the address.
+fn masked(label: &str, url: &str) -> String {
+   let label = label.replace(['[', ']', '\n'], " ");
+   if url.contains(')') || url.contains(char::is_whitespace) {
+      label
+   } else {
+      format!("[{label}]({url})")
+   }
+}
+
+/// An embed's text: its author, title, description and fields.
+fn card(embed: &Value) -> Option<String> {
+   let mut lines = Vec::new();
+   if let Some(author) = field(embed, &["author", "name"]) {
+      lines.push(escape_markup(&author));
+   }
+   if let Some(title) = field(embed, &["title"]) {
+      lines.push(match field(embed, &["url"]) {
+         Some(url) => format!("**{}**", masked(&title, &url)),
+         None => format!("**{title}**"),
+      });
+   }
+   lines.extend(field(embed, &["description"]));
+   for item in embed.get("fields").map(|list| list.items()).unwrap_or_default() {
+      lines.extend(field(&item, &["name"]).map(|name| format!("**{name}**")));
+      lines.extend(field(&item, &["value"]));
+   }
+   lines.extend(
+      field(embed, &["footer", "text"]).map(|text| format!("-# {}", text.replace('\n', " "))),
+   );
+   (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn preview_of(message: &Message, place: Place, nick: Option<String>) -> Preview {
+   let name = nick
+      .or_else(|| {
+         let author = message.author.as_ref()?;
          author
             .global_name
             .clone()
@@ -315,70 +461,310 @@ fn preview_of(message: &Message) -> Preview {
             .or_else(|| author.username.clone())
       })
       .unwrap_or_else(|| "Unknown user".to_owned());
+   let mut images = Vec::new();
+   let mut files = Vec::new();
+   for attachment in &message.attachments {
+      let image = field(attachment, &["content_type"])
+         .is_some_and(|kind| kind.starts_with("image/"));
+      let url = field(attachment, &["url"]).unwrap_or_default();
+      let name = field(attachment, &["title"])
+         .or_else(|| field(attachment, &["filename"]))
+         .unwrap_or_else(|| "attachment".to_owned());
+      if image {
+         images.push(Picture {
+            label: "Image",
+            url: url.clone(),
+         });
+      }
+      files.push(File {
+         name: masked(&name, &url),
+         image,
+      });
+   }
+   let mut cards = Vec::new();
+   let mut rich = !message.components.is_empty() || files.iter().any(|file| !file.image);
+   for embed in &message.embeds {
+      let kind = field(embed, &["type"]).unwrap_or_default();
+      let url = field(embed, &["url"]);
+      match kind.as_str() {
+         "image" => {
+            images.extend(
+               field(embed, &["image", "url"])
+                  .or_else(|| field(embed, &["thumbnail", "url"]))
+                  .or(url)
+                  .map(|url| {
+                     Picture {
+                        label: "Image",
+                        url,
+                     }
+                  }),
+            );
+         },
+         "gifv" if url.as_deref().is_some_and(|url| !is_tenor(url)) => {
+            images.extend(url.map(|url| {
+               Picture {
+                  label: "GIF",
+                  url,
+               }
+            }));
+         },
+         _ => {
+            rich = true;
+            cards.extend(card(embed));
+         },
+      }
+   }
    Preview {
+      place,
+      author: message.author.as_ref().and_then(|author| author.id),
       name,
-      text: preview_text(&message.content, message.attachments.len(), message.embeds.len()),
+      content: message.content.trim().to_owned(),
+      files,
+      embeds: message.embeds.len(),
+      cards,
+      images,
+      stickers: message
+         .sticker_items
+         .iter()
+         .filter_map(|sticker| field(sticker, &["name"]))
+         .collect(),
+      rich,
+      links: find_links(&message.content),
    }
 }
 
-fn preview_text(content: &str, attachments: usize, embeds: usize) -> String {
-   let flat = content.split_whitespace().collect::<Vec<_>>().join(" ");
-   if flat.is_empty() {
-      no_content(attachments, embeds)
-   } else if flat.chars().count() > PREVIEW_CHARS {
-      let cut = flat.chars().take(PREVIEW_CHARS).collect::<String>();
+/// Where the linked message is, like "Server - #general".
+fn place_label(place: Place, channel: u64) -> String {
+   match place {
+      Place::Server => format!("Server - <#{channel}>"),
+      Place::Direct(Some(user)) => format!("Direct Message - <@{user}>"),
+      Place::Direct(None) => "Direct Message".to_owned(),
+      Place::Group => format!("Group DM - <#{channel}>"),
+   }
+}
+
+fn author_line(link: &Link, preview: &Preview) -> String {
+   let sent = ((link.message >> 22) + DISCORD_EPOCH_MS) / 1000;
+   format!("**{}** <t:{sent}:f>", escape_markup(&preview.name))
+}
+
+/// The message with all its text, files and embeds, and the previews of its
+/// own links.
+fn rich_embed(link: &Link, preview: &Preview, nested: Vec<String>) -> String {
+   let mut lines = vec![
+      format!("-# {}", place_label(preview.place, link.channel)),
+      author_line(link, preview),
+   ];
+   if !preview.content.is_empty() {
+      lines.push(preview.content.clone());
+   }
+   lines.extend(preview.stickers.iter().map(|name| escape_markup(name)));
+   lines.extend(preview.files.iter().map(|file| file.name.clone()));
+   lines.extend(preview.cards.iter().cloned());
+   lines.extend(nested);
+   lines.join("\n")
+}
+
+/// The message with only its text and pictures.
+fn automod_embed(link: &Link, preview: &Preview) -> String {
+   let mut lines = vec![author_line(link, preview)];
+   let text = if !preview.content.is_empty() || preview.files.len() <= preview.images.len() {
+      preview.content.clone()
+   } else {
+      no_content(preview.files.len(), preview.embeds)
+   };
+   if !text.is_empty() {
+      lines.push(text);
+   }
+   // A picture whose address is the text itself is there already.
+   lines.extend(
+      preview
+         .images
+         .iter()
+         .filter(|image| !preview.content.contains(&image.url))
+         .map(|image| masked(image.label, &image.url)),
+   );
+   lines.push(format!("-# {}", place_label(preview.place, link.channel)));
+   lines.join("\n")
+}
+
+/// One line without markup, for hosts that draw none under messages.
+fn plain_line(preview: &Preview) -> String {
+   let flat = preview.content.split_whitespace().collect::<Vec<_>>().join(" ");
+   let text = if flat.is_empty() {
+      no_content(preview.files.len(), preview.embeds)
+   } else if flat.chars().count() > PLAIN_CHARS {
+      let cut = flat.chars().take(PLAIN_CHARS).collect::<String>();
       format!("{}…", cut.trim_end())
    } else {
       flat
+   };
+   format!("↪ {}: {text}", preview.name)
+}
+
+/// The messages a preview is inside of, and the settings it follows.
+struct Walk<'a> {
+   options: &'a Options,
+   ids:     &'a HashSet<u64>,
+   at:      u64,
+   /// Linked messages to ask for before everything can show.
+   wanted:  Vec<Link>,
+}
+
+impl Walk<'_> {
+   /// The previews of `links` in message `id` by `author`, itself inside the
+   /// previews of the messages `inside`.
+   fn previews(
+      &mut self,
+      state: &State,
+      id: u64,
+      author: Option<u64>,
+      links: &[Link],
+      inside: &[u64],
+   ) -> Vec<String> {
+      let mut out = Vec::new();
+      if inside.len() > MAX_DEPTH {
+         return out;
+      }
+      for link in links {
+         if inside.contains(&link.message) || !allowed(self.options, self.ids, link, author) {
+            continue;
+         }
+         let Some(Linked::Found(preview)) = state.linked.get(&link.message) else {
+            if state.needs_fetch(link, self.at) {
+               self.wanted.push(*link);
+            }
+            continue;
+         };
+         let automod = match self.options.automod {
+            Automod::Always => true,
+            Automod::Prefer => !preview.rich,
+            Automod::Never => false,
+         };
+         out.push(if !state.markup {
+            plain_line(preview)
+         } else if automod {
+            automod_embed(link, preview)
+         } else {
+            let mut around = inside.to_vec();
+            around.push(id);
+            let nested =
+               self.previews(state, link.message, preview.author, &preview.links, &around);
+            rich_embed(link, preview, nested)
+         });
+      }
+      out
    }
 }
 
-fn line(link: &Link, preview: &Preview, markup: bool) -> String {
-   if markup {
-      let place = if link.guild.is_some() {
-         format!("<#{}>", link.channel)
-      } else {
-         "a DM".to_owned()
-      };
-      format!("↪ **{}** in {place}: {}", escape_markup(&preview.name), preview.text)
-   } else {
-      format!("↪ {}: {}", preview.name, preview.text)
+/// The previews under message `id`, and the linked messages still to ask for.
+fn previews(state: &State, id: u64) -> (Vec<String>, Vec<Link>) {
+   let Some(host) = state.hosts.get(&id) else {
+      return (Vec::new(), Vec::new());
+   };
+   if host.links.is_empty() {
+      return (Vec::new(), Vec::new());
    }
+   let options = Options::load();
+   let ids = listed_ids(&options.id_list);
+   let mut walk = Walk {
+      options: &options,
+      ids:     &ids,
+      at:      now(),
+      wanted:  Vec::new(),
+   };
+   let out = walk.previews(state, id, host.author, &host.links, &[]);
+   (out, walk.wanted)
 }
 
 fn redraw(id: Option<u64>) {
-   DECORATOR.with_borrow(|decorator| {
-      if let Some(decorator) = decorator {
+   DECORATORS.with_borrow(|decorators| {
+      for decorator in decorators {
          decorator.invalidate(id);
       }
    });
 }
 
+/// Message `id` as Discord drew it last or its cache holds it.
 async fn cached_message(id: u64) -> Option<Message> {
-   let rows = sql(
-      "SELECT CAST(v AS TEXT) FROM messages WHERE k LIKE ? LIMIT 1".to_owned(),
-      vec![format!("%:{id:020}")],
+   find_message(id)
+      .await
+      .and_then(|message| Message::from_json(message.json()))
+}
+
+/// The first row `query` finds, each cell as text.
+async fn row(query: &str, key: String) -> Option<Vec<String>> {
+   let found = sql(query.to_owned(), vec![key])
+      .await
+      .map_err(|err| write(Level::Debug, &format!("reading the cache: {err}")))
+      .ok()?;
+   Some(
+      found
+         .rows
+         .into_iter()
+         .next()?
+         .into_iter()
+         .map(|cell| {
+            match cell {
+               Cell::Text(text) => text,
+               Cell::Blob(bytes) => String::from_utf8(bytes).unwrap_or_default(),
+               _ => String::new(),
+            }
+         })
+         .collect(),
    )
-   .await
-   .map_err(|err| write(Level::Debug, &format!("reading message {id} from the cache: {err}")))
-   .ok()?;
-   let text = match rows.rows.into_iter().next()?.into_iter().next()? {
-      Cell::Text(text) => text,
-      Cell::Blob(bytes) => String::from_utf8(bytes).ok()?,
-      _ => return None,
-   };
-   Message::parse(&text)
+}
+
+/// Where channel `id` is. None for one Discord doesn't know, whose links get
+/// no preview.
+async fn place_of(id: u64) -> Option<Place> {
+   let cells = row(
+      "SELECT CAST(v AS TEXT) FROM channels WHERE k LIKE ? LIMIT 1",
+      format!("%:{id:020}"),
+   )
+   .await?;
+   let channel = Value::parse(cells.first()?)?;
+   Some(match channel.get("type").and_then(|kind| kind.unsigned()) {
+      Some(DM) => {
+         let first = |key: &str| channel.get(key)?.items().into_iter().next();
+         Place::Direct(
+            first("recipient_ids")
+               .and_then(|id| id.unsigned())
+               .or_else(|| first("recipients")?.get("id")?.unsigned()),
+         )
+      },
+      Some(GROUP_DM) => Place::Group,
+      _ => Place::Server,
+   })
+}
+
+/// The author's nickname in the link's server.
+async fn nick_of(link: &Link, message: &Message) -> Option<String> {
+   let guild = link.guild?;
+   let author = message.author.as_ref()?.id?;
+   row(
+      "SELECT json_extract(CAST(v AS TEXT), '$.nick') FROM members WHERE k = ? LIMIT 1",
+      format!("{guild:020}:{author:020}"),
+   )
+   .await?
+   .into_iter()
+   .next()
+   .filter(|nick| !nick.trim().is_empty())
 }
 
 enum Fetched {
-   Found(Message),
+   Found(Box<Preview>),
    Missing,
    Retry,
 }
 
 async fn fetch_message(link: &Link) -> Fetched {
+   let Some(place) = place_of(link.channel).await else {
+      return Fetched::Retry;
+   };
    if let Some(message) = cached_message(link.message).await {
-      return Fetched::Found(message);
+      let nick = nick_of(link, &message).await;
+      return Fetched::Found(Box::new(preview_of(&message, place, nick)));
    }
    let path = format!(
       "/channels/{}/messages?limit=1&around={}",
@@ -403,7 +789,11 @@ async fn fetch_message(link: &Link) -> Fetched {
       .into_iter()
       .filter_map(Message::from_json)
       .find(|message| message.id == Some(link.message));
-   found.map_or(Fetched::Missing, Fetched::Found)
+   let Some(message) = found else {
+      return Fetched::Missing;
+   };
+   let nick = nick_of(link, &message).await;
+   Fetched::Found(Box::new(preview_of(&message, place, nick)))
 }
 
 async fn load_host(id: u64) {
@@ -430,20 +820,15 @@ async fn load_host(id: u64) {
 
 async fn resolve(id: u64) {
    load_host(id).await;
-   let at = now();
    let wanted = STATE.with_borrow_mut(|state| {
-      let links = state
-         .hosts
-         .get(&id)
-         .map(|host| host.links.clone())
-         .unwrap_or_default();
-      let wanted = links
-         .into_iter()
-         .filter(|link| state.needs_fetch(link, at))
-         .collect::<Vec<_>>();
-      for link in &wanted {
-         state.linked.insert(link.message, Linked::Pending);
-      }
+      let (_, mut wanted) = previews(state, id);
+      // A message linked both here and inside a preview is asked for once.
+      wanted.retain(|link| {
+         !matches!(
+            state.linked.insert(link.message, Linked::Pending),
+            Some(Linked::Pending)
+         )
+      });
       wanted
    });
    if wanted.is_empty() {
@@ -452,7 +837,7 @@ async fn resolve(id: u64) {
    }
    for link in wanted {
       let entry = match fetch_message(&link).await {
-         Fetched::Found(message) => Linked::Found(preview_of(&message)),
+         Fetched::Found(preview) => Linked::Found(preview),
          Fetched::Missing => Linked::Missing,
          Fetched::Retry => Linked::RetryAt(now() + RETRY_MS),
       };
@@ -463,7 +848,7 @@ async fn resolve(id: u64) {
                .retain(|_, linked| matches!(linked, Linked::Pending));
          }
          state.linked.insert(link.message, entry);
-         state.hosts_linking(link.message)
+         state.hosts_showing(link.message)
       });
       for host in hosts {
          redraw(Some(host));
@@ -480,14 +865,22 @@ fn note_message(payload: &Payload, created: bool) {
    };
    let links = find_links(&content);
    let author = payload.author();
+   let edited = (!created)
+      .then(|| payload.message())
+      .flatten()
+      .and_then(|message| Message::from_json(message.json()))
+      .filter(|message| message.author.is_some());
    let refresh = STATE.with_borrow_mut(|state| {
-      if !created
-         && !content.trim().is_empty()
-         && let Some(Linked::Found(preview)) = state.linked.get_mut(&id)
-      {
-         preview.text = preview_text(&content, 0, 0);
+      if !created && let Some(Linked::Found(preview)) = state.linked.get_mut(&id) {
+         if let Some(message) = &edited {
+            let name = preview.name.clone();
+            **preview = preview_of(message, preview.place, Some(name));
+         } else if !content.trim().is_empty() {
+            preview.content = content.trim().to_owned();
+            preview.links = links.clone();
+         }
       }
-      let mut refresh = state.hosts_linking(id);
+      let mut refresh = state.hosts_showing(id);
       let previous_author = state.hosts.get(&id).and_then(|host| host.author);
       state.remember_host(id, Host {
          author: author.or(previous_author),
@@ -509,22 +902,36 @@ struct MessageLinkEmbeds;
    settings: Options,
    tags: Hook,
    grants: [gateway, discord_read],
-   description: "Shows a preview line under messages that link to another message",
-   version: "1.0.1",
+   description: "Adds a preview to messages that link another message",
+   version: "1.0.2",
    author: "Cindercord",
 )]
 impl Plugin for MessageLinkEmbeds {
    async fn init() -> Result<(), String> {
-      let (decorator, markup) =
-         match decorate(Hook::Preview.into(), Decoration::MessageContentMarkup.name(), 0) {
-            Ok(decorator) => (decorator, true),
-            Err(UiError::NotFoundInThisBuild) => (
-               decorate(Hook::Preview.into(), Decoration::MessageContent.name(), 0)
-                  .map_err(|err| format!("no line under messages: {}", err.name()))?,
-               false,
-            ),
-            Err(err) => return Err(format!("no line under messages: {}", err.name())),
-         };
+      let mut specs = Options::specs().to_vec();
+      specs.push(Spec {
+         key:         CLEAR_CACHE.to_owned(),
+         title:       "Clear the linked message cache".to_owned(),
+         description: None,
+         kind:        Kind::Button(None),
+      });
+      define(&specs);
+      let place = |decoration: Decoration| {
+         PLACES
+            .into_iter()
+            .zip(0..)
+            .map(|(hook, order)| decorate(hook.into(), decoration.name(), order))
+            .collect::<Result<Vec<_>, _>>()
+      };
+      let (decorators, markup) = match place(Decoration::MessageContentMarkup) {
+         Ok(decorators) => (decorators, true),
+         Err(UiError::NotFoundInThisBuild) => (
+            place(Decoration::MessageContent)
+               .map_err(|err| format!("no line under messages: {}", err.name()))?,
+            false,
+         ),
+         Err(err) => return Err(format!("no line under messages: {}", err.name())),
+      };
       let all = Filter {
          channel: None,
          guild:   None,
@@ -537,7 +944,7 @@ impl Plugin for MessageLinkEmbeds {
             .map_err(|err| format!("MESSAGE_UPDATE: {err:?}"))?,
       ];
       STATE.with_borrow_mut(|state| state.markup = markup);
-      DECORATOR.set(Some(decorator));
+      DECORATORS.set(decorators);
       SUBSCRIPTIONS.set(subscriptions);
       Ok(())
    }
@@ -546,58 +953,43 @@ impl Plugin for MessageLinkEmbeds {
       redraw(None);
    }
 
+   async fn setting_pressed(key: String) {
+      if key == CLEAR_CACHE {
+         STATE.with_borrow_mut(|state| state.linked.clear());
+         redraw(None);
+      }
+   }
+
    async fn gateway_event(tag: Hook, payload: &Payload) {
       match tag {
          Hook::MessageCreate => note_message(payload, true),
          Hook::MessageUpdate => note_message(payload, false),
-         Hook::Preview => {},
+         _ => {},
       }
    }
 
-   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
-      let at = now();
-      let options = Options::load();
-      let ids = listed_ids(&options.id_list);
-      let (lines, ask) = STATE.with_borrow_mut(|state| {
-         let Some(host) = state.hosts.get(&id) else {
-            return (Vec::new(), state.asked.insert(id));
-         };
-         let mut lines = Vec::new();
-         let mut ask = false;
-         for link in &host.links {
-            if !allowed(&options, &ids, link, host.author) {
-               continue;
-            }
-            match state.linked.get(&link.message) {
-               Some(Linked::Found(preview)) => lines.push(line(link, preview, state.markup)),
-               Some(Linked::Pending | Linked::Missing) => {},
-               Some(Linked::RetryAt(when)) => ask |= at >= *when,
-               None => ask = true,
-            }
+   fn render(tag: Hook, id: u64) -> Option<Rendered> {
+      let place = tag.place()?;
+      let (text, ask) = STATE.with_borrow_mut(|state| {
+         if !state.hosts.contains_key(&id) {
+            return (None, place == 0 && state.asked.insert(id));
          }
-         (lines, ask)
+         let (previews, wanted) = previews(state, id);
+         (previews.into_iter().nth(place), place == 0 && !wanted.is_empty())
       });
       if ask {
          defer(Hook::Preview.into(), id);
       }
-      if lines.is_empty() {
-         return None;
-      }
-      let count = lines.len();
-      let pieces = lines
-         .into_iter()
-         .enumerate()
-         .map(|(index, text)| Piece {
-            text:  if index + 1 < count {
-               format!("{text}   ")
-            } else {
-               text
-            },
+      let text = text?;
+      let markup = STATE.with_borrow(|state| state.markup);
+      Some(Rendered {
+         pieces: vec![Piece {
+            text:  if markup { format!(">>> {text}") } else { text },
             color: None,
             icons: Vec::new(),
-         })
-         .collect();
-      Some(Rendered { pieces, tint: None })
+         }],
+         tint:   None,
+      })
    }
 
    async fn deferred(_tag: Hook, id: u64) {

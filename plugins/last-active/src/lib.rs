@@ -14,6 +14,10 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   stores::{
+      Cell,
+      sql,
+   },
    surfaces::{
       Listener,
       listen,
@@ -44,10 +48,11 @@ enum Hook {
    Pressed,
 }
 
-/// The channel row's id on the `menus` surface.
+/// The row's id on the `menus` surface.
 const ROW: &str = "last-active";
 const OWN: &str = "Your Last Message";
 const OWN_ICON: &str = "Clock";
+const USER: &str = "User's Last Message";
 /// Mana has no double chevron pointing up, the original's mark.
 const USER_ICON: &str = "ChevronLargeUp";
 
@@ -96,6 +101,87 @@ fn channel_of(payload: &Value) -> Option<u64> {
       return None;
    }
    context.get("channel_id")?.unsigned()
+}
+
+/// The person a `menus` surface payload is about, `None` on a channel's.
+fn user_of(payload: &Value) -> Option<u64> {
+   if payload.get("target")?.text()? != "user" {
+      return None;
+   }
+   payload.get("context")?.get("user_id")?.unsigned()
+}
+
+/// Whether a user menu's payload says it opened on someone in the DM list or
+/// in a DM, whose channel then is the one the row is about.
+fn on_dm(payload: &Value) -> bool {
+   payload
+      .get("context")
+      .and_then(|context| context.get("location")?.text())
+      .as_deref()
+      == Some("DMUserContextMenu")
+}
+
+/// The DM with `user`, from the channels the client has stored.
+async fn dm_with(user: u64) -> Option<u64> {
+   let rows = sql(
+      "SELECT k, CAST(v AS TEXT) FROM channels WHERE k LIKE ? AND CAST(v AS TEXT) LIKE ?"
+         .to_owned(),
+      vec![format!("{:020}:%", 0), format!("%{user}%")],
+   )
+   .await
+   .ok()?;
+   rows.rows.iter().find_map(|row| {
+      let text = |cell: Option<&Cell>| {
+         match cell? {
+            Cell::Text(text) => Some(text.clone()),
+            Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+            _ => None,
+         }
+      };
+      let channel = Value::parse(&text(row.get(1))?)?;
+      if channel.get("type")?.unsigned() != Some(1) {
+         return None;
+      }
+      let list = |key: &str| {
+         channel
+            .get(key)
+            .map(|list| list.items())
+            .unwrap_or_default()
+      };
+      let with = list("recipient_ids")
+         .iter()
+         .any(|id| id.unsigned() == Some(user))
+         || list("recipients")
+            .iter()
+            .any(|person| person.get("id").and_then(|id| id.unsigned()) == Some(user));
+      if !with {
+         return None;
+      }
+      text(row.first())?.rsplit(':').next()?.parse().ok()
+   })
+}
+
+/// Jumps to the last message of `user` in the channel that is open.
+async fn jump_to_theirs(user: u64) {
+   let place = current_place();
+   let Some(channel) = place.channel else {
+      toast("Channel information not available.");
+      return;
+   };
+   let guild = match place.guild {
+      Some(guild) => Some(guild),
+      None => {
+         match guild_of(channel).await {
+            Ok(guild) => guild,
+            Err(err) => {
+               write(Level::Warn, &format!("looking up channel {channel}: {err}"));
+               toast("Channel information not available.");
+               return;
+            },
+         }
+      },
+   };
+   jump(guild, channel, user).await;
 }
 
 /// Jumps to the reader's own last message in `channel`.
@@ -187,14 +273,14 @@ async fn jump(guild: Option<u64>, channel: u64, user: u64) {
          let guild = guild.map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
          if let Err(err) = open_url(&format!("discord://-/channels/{guild}/{channel}/{id}")) {
             write(Level::Warn, &format!("opening message: {}", err.name()));
-            toast("Failed to jump to message.");
+            toast("Failed to jump to message. Check console for details.");
          }
       },
       Ok(Found::None) => toast("Couldn't find any recent messages from this user."),
       Ok(Found::Indexing) => toast("Discord is still indexing this channel. Try again shortly."),
       Err(err) => {
          write(Level::Warn, &format!("finding last message: {err}"));
-         toast("Failed to find messages.");
+         toast("Failed to find messages. Check console for details.");
       },
    }
 }
@@ -203,9 +289,9 @@ struct LastActive;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [discord_read, surfaces],
-   description: "Jump to the last message from yourself or another user in a channel",
-   version: "1.0.2",
+   grants: [discord_read, gateway, surfaces],
+   description: "A plugin to jump to last active message from yourself or another user in a channel/server.",
+   version: "1.1.0",
    author: "Cindercord",
    tags: Hook,
 )]
@@ -230,13 +316,18 @@ impl Plugin for LastActive {
             actions.push(channel);
          },
       }
-      let user = add_menu_action(
-         Hook::User.into(),
-         MenuTarget::User,
-         &row("User's Last Message", USER_ICON, true),
-      )
-      .map_err(|err| format!("no menu row on people: {}", err.name()))?;
-      actions.push(user);
+      match listen_rows("user") {
+         Ok(user) => LISTENERS.with_borrow_mut(|listeners| listeners.extend(user)),
+         Err(_) => {
+            let user = add_menu_action(
+               Hook::User.into(),
+               MenuTarget::User,
+               &row(USER, USER_ICON, true),
+            )
+            .map_err(|err| format!("no menu row on people: {}", err.name()))?;
+            actions.push(user);
+         },
+      }
       ACTIONS.set(actions);
       Ok(())
    }
@@ -248,25 +339,7 @@ impl Plugin for LastActive {
    async fn menu_action(tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
       match tag {
          Hook::Channel => jump_to_own(id).await,
-         Hook::User => {
-            let place = current_place();
-            let Some(channel) = place.channel else {
-               toast("Channel information not available.");
-               return;
-            };
-            let guild = match place.guild {
-               Some(guild) => Some(guild),
-               None => match guild_of(channel).await {
-                  Ok(guild) => guild,
-                  Err(err) => {
-                     write(Level::Warn, &format!("looking up channel {channel}: {err}"));
-                     toast("Channel information not available.");
-                     return;
-                  },
-               },
-            };
-            jump(guild, channel, id).await;
-         },
+         Hook::User => jump_to_theirs(id).await,
          Hook::Rows | Hook::Pressed => {},
       }
    }
@@ -275,8 +348,19 @@ impl Plugin for LastActive {
       if tag != Hook::Rows {
          return None;
       }
-      channel_of(&Value::parse(&payload)?)
-         .map(|_| format!(r#"[{{"id":"{ROW}","label":"{OWN}","icon":"{OWN_ICON}"}}]"#))
+      let payload = Value::parse(&payload)?;
+      let (label, icon) = if user_of(&payload).is_some() {
+         if !on_dm(&payload) && current_place().channel.is_none() {
+            return None;
+         }
+         (USER, USER_ICON)
+      } else {
+         channel_of(&payload)?;
+         (OWN, OWN_ICON)
+      };
+      Some(format!(
+         r#"[{{"id":"{ROW}","label":"{label}","icon":"{icon}"}}]"#
+      ))
    }
 
    async fn surface_event(tag: Hook, _area: String, _kind: String, payload: String) {
@@ -289,7 +373,17 @@ impl Plugin for LastActive {
       if pressed.get("id").and_then(|id| id.text()).as_deref() != Some(ROW) {
          return;
       }
-      if let Some(channel) = channel_of(&pressed) {
+      if let Some(user) = user_of(&pressed) {
+         let dm = if on_dm(&pressed) {
+            dm_with(user).await
+         } else {
+            None
+         };
+         match dm {
+            Some(channel) => jump(None, channel, user).await,
+            None => jump_to_theirs(user).await,
+         }
+      } else if let Some(channel) = channel_of(&pressed) {
          jump_to_own(channel).await;
       }
    }

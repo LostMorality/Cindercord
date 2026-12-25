@@ -96,8 +96,8 @@ enum SortOrder {
 struct Options {
    #[setting(
       key = "permissionsSortOrder",
-      title = "Sort order",
-      description = "The sort method used for defining which role grants a permission",
+      title = "Permissions Sort Order",
+      description = "The sort method used for defining which role grants an user a certain permission",
       default = SortOrder::Highest
    )]
    sort_order: SortOrder,
@@ -279,6 +279,69 @@ async fn row_value(table: &str, key: &str) -> Result<Option<Value>, String> {
       return Ok(None);
    };
    Ok(Some(Value::parse(&text).ok_or("a store row is not JSON")?))
+}
+
+/// A server as cached. Newer builds keep its roles in a table of their own, so
+/// they are put back into it here.
+async fn guild_row(guild: u64) -> Result<Option<Value>, String> {
+   let key = format!("{guild:020}");
+   let found = row_value("guilds", &key).await?;
+   let whole = found.as_ref().is_none_or(|guild| {
+      guild
+         .get("roles")
+         .is_some_and(|roles| !roles.items().is_empty() || !roles.entries().is_empty())
+   });
+   if whole {
+      return Ok(found);
+   }
+   let joined = sql(
+      "SELECT json_set(CAST(v AS TEXT), '$.roles', json((SELECT \
+       json_group_array(json(json_set(CAST(r.v AS TEXT), '$.id', CAST(CAST(substr(r.k, 22) AS \
+       INTEGER) AS TEXT)))) FROM roles r WHERE r.k > ? AND r.k < ?))) AS v FROM guilds WHERE k = \
+       ? LIMIT 1"
+         .to_owned(),
+      vec![format!("{key}:"), format!("{key};"), key],
+   )
+   .await;
+   match joined {
+      Ok(rows) => {
+         let text = parse_cell_text(&rows, "v");
+         Ok(text.and_then(|text| Value::parse(&text)).or(found))
+      },
+      // A build without that table keeps the roles on the row.
+      Err(err) if err.contains("no such table") => Ok(found),
+      Err(err) => Err(err),
+   }
+}
+
+/// The overwrites newer builds keep in a table of their own.
+async fn stored_overwrites(guild: u64, channel: u64) -> Result<Option<Value>, String> {
+   let row = match row_value(
+      "channel_overwrites",
+      &format!("{}:{}", pad(guild), pad(channel)),
+   )
+   .await
+   {
+      Err(err) if err.contains("no such table") => None,
+      row => row?,
+   };
+   Ok(row.map(|row| row.get("permission_overwrites").unwrap_or(row)))
+}
+
+/// The overwrites on `channel`, `value` being its own row.
+async fn overwrites_of(
+   guild: u64,
+   channel: u64,
+   value: Option<&Value>,
+) -> Result<Vec<Value>, String> {
+   let array = |value: &Value| value.kind() == sunbird::plugin::json::Kind::Array;
+   let mut list = value
+      .and_then(|value| value.get("permission_overwrites"))
+      .filter(array);
+   if list.is_none() {
+      list = stored_overwrites(guild, channel).await?.filter(array);
+   }
+   Ok(list.map(|list| list.items()).unwrap_or_default())
 }
 
 fn big(value: &Value) -> u64 {
@@ -819,7 +882,7 @@ async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, Stri
       ..parsed
    };
 
-   let guild = row_value("guilds", &pad(guild_id))
+   let guild = guild_row(guild_id)
       .await?
       .ok_or("This server is not in Phoenix's cache.")?;
    let member = row_value("members", &format!("{}:{}", pad(guild_id), pad(user_id)))
@@ -839,11 +902,7 @@ async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, Stri
    } else {
       row_value("channels", &format!("{}:{}", pad(guild_id), pad(source))).await?
    };
-   let overwrites = source_value
-      .and_then(|value| value.get("permission_overwrites"))
-      .filter(|value| value.kind() == sunbird::plugin::json::Kind::Array)
-      .map(|value| value.items())
-      .unwrap_or_default();
+   let overwrites = overwrites_of(guild_id, source, source_value.as_ref()).await?;
 
    let permissions = compute(
       guild_id,
@@ -881,7 +940,7 @@ fn bit_lines(value: u64, mark: &str) -> Vec<String> {
 
 /// Every role of the server and what it grants, for the server's menu.
 async fn guild_page(guild_id: u64) -> Result<(String, Vec<Section>), String> {
-   let guild = row_value("guilds", &pad(guild_id))
+   let guild = guild_row(guild_id)
       .await?
       .ok_or("This server is not in Phoenix's cache.")?;
    let mut roles = guild_roles(&guild);
@@ -925,7 +984,7 @@ async fn channel_page(channel_id: u64) -> Result<(String, Vec<Section>), String>
       .get("name")
       .and_then(|name| name.text())
       .unwrap_or_else(|| "channel".to_owned());
-   let roles = match row_value("guilds", &pad(guild_id)).await? {
+   let roles = match guild_row(guild_id).await? {
       Some(guild) => guild_roles(&guild),
       None => Vec::new(),
    };
@@ -941,13 +1000,14 @@ async fn channel_page(channel_id: u64) -> Result<(String, Vec<Section>), String>
       Some(parent) => row_value("channels", &format!("{}:{}", pad(guild_id), pad(parent))).await?,
       None => None,
    };
-   let mut overwrites: Vec<(u64, u32, Value)> = parent
-      .as_ref()
-      .unwrap_or(&channel)
-      .get("permission_overwrites")
-      .filter(|value| value.kind() == sunbird::plugin::json::Kind::Array)
-      .map(|value| value.items())
-      .unwrap_or_default()
+   let source = thread_parent.unwrap_or(channel_id);
+   let row = if thread_parent.is_some() {
+      parent.as_ref()
+   } else {
+      Some(&channel)
+   };
+   let listed = overwrites_of(guild_id, source, row).await?;
+   let mut overwrites: Vec<(u64, u32, Value)> = listed
       .into_iter()
       .filter_map(|overwrite| {
          let id = big_optional(overwrite.get("id"));
@@ -1143,7 +1203,7 @@ fn quote(text: &str) -> String {
 
 /// Shows or updates `user`'s permissions popout under the shield button.
 async fn popout(guild_id: u64, user: u64, open: bool) -> Result<(), String> {
-   let guild = row_value("guilds", &pad(guild_id))
+   let guild = guild_row(guild_id)
       .await?
       .ok_or("This server is not in Phoenix's cache.")?;
    let member = row_value("members", &format!("{}:{}", pad(guild_id), pad(user)))
@@ -1345,8 +1405,8 @@ struct PermissionsViewer;
    grants: [gateway, surfaces],
    tags: Hook,
    settings: Options,
-   description: "Shows someone's roles and permissions on a server and in a channel",
-   version: "1.3.2",
+   description: "View the permissions a user or channel has, and the roles of a server",
+   version: "1.3.3",
    author: "yuax",
 )]
 impl Plugin for PermissionsViewer {

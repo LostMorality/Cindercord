@@ -59,8 +59,8 @@ struct NoMaskedUrlPaste;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [surfaces],
-   description: "Pasting a link over selected text pastes the link instead of a masked link (Desktop)",
-   version: "1.0.0",
+   description: "Pasting a link while having text selected will not paste as masked URL",
+   version: "1.0.1",
    author: "Cindercord",
 )]
 impl Plugin for NoMaskedUrlPaste {
@@ -74,10 +74,9 @@ impl Plugin for NoMaskedUrlPaste {
    fn surface_filter(_tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
       let paste = Value::parse(&payload)?;
       let text = paste.get("text")?.text()?;
-      let link = text.trim();
-      if !is_link(link) || !has_selection() {
+      if !is_link(text.trim()) || !has_selection() {
          return None;
       }
-      Some(format!("{{\"text\":{}}}", link.to_json()))
+      Some(format!("{{\"text\":{}}}", text.to_json()))
    }
 }

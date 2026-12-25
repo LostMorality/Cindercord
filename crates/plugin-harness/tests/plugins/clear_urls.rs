@@ -1,8 +1,36 @@
+use phoenix_runtime::discord::{
+   Observed,
+   observe_request,
+};
 use plugin_harness::{
    Event,
    Message,
    scenario,
 };
+use serde_json::{
+   Value,
+   json,
+};
+
+const RULES: &str = "https://raw.githubusercontent.com/ClearURLs/Rules/master/data.min.json";
+
+/// What `content`, an edit of an own message, goes out as.
+fn edit(content: &str) -> String {
+   let body = json!({ "content": content }).to_string().into_bytes();
+   let Observed::Now(action) = observe_request(
+      "PATCH",
+      "https://discord.com/api/v9/channels/500/messages/900",
+      &[],
+      &body,
+   ) else {
+      panic!("the edit is held back");
+   };
+   let body = action.outgoing(body).expect("the edit is sent");
+   serde_json::from_slice::<Value>(&body).expect("an edit is JSON")["content"]
+      .as_str()
+      .expect("an edit has text")
+      .to_owned()
+}
 
 scenario!(strips_trackers_every_site_uses, |app| {
    assert_eq!(
@@ -31,14 +59,43 @@ scenario!(keeps_a_link_with_nothing_to_strip, |app| {
    );
 });
 
-scenario!(strips_trackers_from_a_message_someone_else_sent, |app| {
+scenario!(leaves_a_message_someone_else_sent, |app| {
    let message = Message::new(900).saying("https://example.com/post?utm_source=mail&id=3");
 
    let shown = app
       .receive(Event::MessageCreate, &message)
       .expect("Discord takes the message");
 
-   assert_eq!(shown.content(), "https://example.com/post?id=3");
+   assert_eq!(
+      shown.content(),
+      "https://example.com/post?utm_source=mail&id=3"
+   );
+});
+
+scenario!(strips_what_the_downloaded_rules_name, |app| {
+   app.web(
+      RULES,
+      200,
+      &json!({ "providers": {
+         "shop": {
+            "urlPattern": "^https?:\\/\\/(?:[a-z0-9-]+\\.)*?shop\\.example",
+            "rules": ["brand_[a-z]+"],
+            "rawRules": ["\\/ref=[^/?]*"],
+            "exceptions": ["^https?:\\/\\/shop\\.example\\/keep"],
+         },
+      } }),
+   );
+   app.restart();
+
+   assert_eq!(
+      app.send("https://shop.example/a/ref=x1?brand_new=1&id=3")
+         .as_deref(),
+      Some("https://shop.example/a?id=3")
+   );
+   let kept = "https://shop.example/keep?brand_new=1";
+   assert_eq!(app.send(kept).as_deref(), Some(kept));
+   let other = "https://example.com/a?brand_new=1";
+   assert_eq!(app.send(other).as_deref(), Some(other));
 });
 
 scenario!(strips_every_parameter_from_a_post_on_x, |app| {
@@ -74,13 +131,18 @@ scenario!(strips_an_escaped_tracker_and_keeps_the_fragment, |app| {
 });
 
 scenario!(strips_trackers_from_an_edited_message, |app| {
+   assert_eq!(
+      edit("https://example.com/post?gclid=3&id=3"),
+      "https://example.com/post?id=3"
+   );
+
+   // Someone else's edit stays as they wrote it.
    let message = Message::new(900).saying("https://example.com/post?gclid=3&id=3");
 
    let shown = app
       .receive(Event::MessageUpdate, &message)
       .expect("Discord takes the message");
-
-   assert_eq!(shown.content(), "https://example.com/post?id=3");
+   assert_eq!(shown.content(), "https://example.com/post?gclid=3&id=3");
 });
 
 scenario!(cuts_the_ref_segment_off_an_amazon_link, |app| {

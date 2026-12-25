@@ -11,8 +11,10 @@ use std::cell::{
 use sunbird::plugin::{
    gateway::{
       Filter,
+      OwnVoice,
       Payload,
       Subscription,
+      own_voice_state,
       subscribe,
    },
    host::current_user,
@@ -68,6 +70,12 @@ thread_local! {
    static SAVED: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+/// Whether the account is in a voice channel already, as when the plugin is
+/// turned on during a call.
+fn in_voice_now() -> bool {
+   matches!(own_voice_state(), OwnVoice::Joined(_))
+}
+
 fn items(json: &Value, key: &str) -> Vec<Value> {
    json.get(key).map(|list| list.items()).unwrap_or_default()
 }
@@ -109,7 +117,7 @@ struct StatusWhileActive;
    settings: Options,
    grants: [gateway, discord_write],
    description: "Automatically updates your online status when in a voice channel.",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.24.1700",
    author: "smuki",
 )]
@@ -136,6 +144,7 @@ impl Plugin for StatusWhileActive {
          }
       }
       HOOKS.set(hooks);
+      IN_VOICE.set(in_voice_now());
       Ok(())
    }
 
@@ -173,7 +182,7 @@ impl Plugin for StatusWhileActive {
 
    async fn account_switched(_user: u64) {
       status::forget();
-      IN_VOICE.set(false);
+      IN_VOICE.set(in_voice_now());
       SAVED.set(None);
    }
 }

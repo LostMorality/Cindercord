@@ -21,8 +21,8 @@ struct MutedServersActivityBadge;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [],
-   description: "Keeps the servers activity badge visible even when server is muted (Desktop)",
-   version: "0.1.1",
+   description: "Keeps the servers activity badge visible even when server is muted.",
+   version: "0.1.2",
    author: "Cindercord",
 )]
 impl Plugin for MutedServersActivityBadge {

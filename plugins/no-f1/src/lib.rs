@@ -21,8 +21,8 @@ struct NoF1;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [],
-   description: "Stops F1 from opening Discord's help page (Desktop)",
-   version: "0.1.0",
+   description: "Disables F1 help bind.",
+   version: "0.1.1",
    author: "Rum1ka",
 )]
 impl Plugin for NoF1 {

@@ -352,7 +352,7 @@ fn show(header: &str, entries: &[Entry]) -> Result<(), String> {
 
 /// A member's roles, and that they own the server.
 pub async fn member(guild_id: u64, user: u64) -> Result<(), String> {
-   let guild = row_value("guilds", &pad(guild_id))
+   let guild = super::guild_row(guild_id)
       .await?
       .ok_or("This server is not in Phoenix's cache.")?;
    let member = row_value("members", &format!("{}:{}", pad(guild_id), pad(user)))
@@ -384,7 +384,7 @@ pub async fn member(guild_id: u64, user: u64) -> Result<(), String> {
 
 /// Every role of the server.
 pub async fn guild(guild_id: u64) -> Result<(), String> {
-   let guild = row_value("guilds", &pad(guild_id))
+   let guild = super::guild_row(guild_id)
       .await?
       .ok_or("This server is not in Phoenix's cache.")?;
    let entries: Vec<Entry> = sorted_roles(guild_id, &guild)
@@ -417,21 +417,22 @@ pub async fn channel(channel_id: u64) -> Result<(), String> {
       .filter(|kind| u32::try_from(*kind).is_ok_and(|kind| THREADS.contains(&kind)))
       .map(|_| big_optional(channel.get("parent_id")))
       .filter(|parent| *parent != 0);
+   let source = parent.unwrap_or(channel_id);
+   let threaded = parent.is_some();
    let parent = match parent {
       Some(parent) => row_value("channels", &format!("{}:{}", pad(guild_id), pad(parent))).await?,
       None => None,
    };
-   let roles = match row_value("guilds", &pad(guild_id)).await? {
+   let roles = match super::guild_row(guild_id).await? {
       Some(guild) => sorted_roles(guild_id, &guild),
       None => Vec::new(),
    };
-   let overwrites = parent
-      .as_ref()
-      .unwrap_or(&channel)
-      .get("permission_overwrites")
-      .filter(|value| value.kind() == super::sunbird::plugin::json::Kind::Array)
-      .map(|value| value.items())
-      .unwrap_or_default();
+   let row = if threaded {
+      parent.as_ref()
+   } else {
+      Some(&channel)
+   };
+   let overwrites = super::overwrites_of(guild_id, source, row).await?;
    let mut ranked = Vec::new();
    let mut members = Vec::new();
    for overwrite in &overwrites {

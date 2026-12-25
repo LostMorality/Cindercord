@@ -3792,9 +3792,15 @@ fn place_surface_rows(
    left
 }
 
-/// Appends `rows` to the menu's last group.
+/// Appends `rows` to the menu's last group, those that go apart after a
+/// separator unless the menu ends with one.
 fn append_surface_rows(menu: MenuRows<'_>, vec: *mut RawMenuVec, rows: &[crate::menus::Shown]) {
    for row in rows {
+      // SAFETY: `vec` is the live `Vec` the builder filled.
+      let len = unsafe { (*vec).len };
+      if row.apart && len > 0 && menu.last_separator(vec) != Some(len - 1) {
+         menu.push_separator(vec);
+      }
       menu.push(vec, row);
    }
 }

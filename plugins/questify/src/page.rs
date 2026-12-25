@@ -53,7 +53,11 @@ const OLD_HIDE: &str = "hide";
 const OLD_NOTIFY: &str = "notify";
 const MOVED: &str = "movedOldSettings";
 
-const TERMS_HELP: &str = "Separate terms with commas. Matching is case-insensitive. Start a term with name: or quest:, game: or title:, pub: or publisher: to match only that field.";
+const TERMS_HELP: &str = "Separate terms with commas. Matching is case-insensitive.\nOptional \
+                          strict prefixes narrow a term to one field:\nname: or quest: matches \
+                          Quest name.\ngame: or title: matches game title.\npub: or publisher: \
+                          matches game publisher.\nTerms without a matching prefix check all \
+                          three fields.";
 
 const REWARDS: [(u64, &str); 5] = [
    (4, "Orbs"),
@@ -206,7 +210,7 @@ fn sounds() -> Vec<Choice> {
          names.push(sound.to_owned());
       }
    }
-   names.sort();
+   names.sort_by_cached_key(|name| sound_label(name));
    names.dedup();
    std::iter::once(Choice {
       value: NO_SOUND.to_owned(),
@@ -250,11 +254,12 @@ fn combinations() -> Vec<Choice> {
 }
 
 fn alert_fields(fields: &mut Vec<Field>, alert: Alert, sounds: &[Choice]) {
-   let (notify, sound, help) = match alert {
+   let (notify, sound, notify_help, sound_help) = match alert {
       Alert::Completed => {
          (
             "Show a notification when a Quest is completed:",
             "Play a sound when a Quest is completed:",
+            "",
             "",
          )
       },
@@ -263,18 +268,31 @@ fn alert_fields(fields: &mut Vec<Field>, alert: Alert, sounds: &[Choice]) {
             "Show a notification when new Quests are detected:",
             "Play a sound when new Quests are detected:",
             "",
+            "",
          )
       },
       Alert::Excluded => {
          (
             "Show a notification when new excluded Quests are detected:",
             "Play a sound when new excluded Quests are detected:",
-            "Some Quests are excluded from your available Quests list due to region or platform restrictions.",
+            "Some Quests are excluded from your available Quests list due to region or platform restrictions.\nWhen enabled, Questify will fetch their Quest configs, apply your Quest Relevancy filters, print the resolved excluded Quest data to console, and show a separate notification for matching excluded Quests.",
+            "Some Quests are excluded from your available Quests list due to region or platform restrictions.\nWhen a sound is selected, Questify will fetch their Quest configs, apply your Quest Relevancy filters, print the resolved excluded Quest data to console, and play this sound for matching excluded Quests.",
          )
       },
    };
-   fields.push(switch(alert.notify_key(), notify, help, alert.default_notify()));
-   fields.push(select(alert.sound_key(), sound, "", sounds.to_vec(), alert.default_sound()));
+   fields.push(switch(
+      alert.notify_key(),
+      notify,
+      notify_help,
+      alert.default_notify(),
+   ));
+   fields.push(select(
+      alert.sound_key(),
+      sound,
+      sound_help,
+      sounds.to_vec(),
+      alert.default_sound(),
+   ));
    fields.push(entry(
       alert.volume_key(),
       "Volume:",
@@ -304,13 +322,13 @@ fn feature_fields(fields: &mut Vec<Field>) {
       switch(
          DISABLE_EVERYTHING,
          "Completely disable Quest functionality:",
-         "",
+         "This will disable all plugin enhancements, hide the Quests page and Quest elements across Discord, and empty the Quest data Discord fetches. This will not affect the shop as Orbs are too intrinsically tied to it as a secondary currency.",
          false,
       ),
       multiselect(
          DISABLE_FEATURES,
          "Disable specific features:",
-         "",
+         "Account Panel Promo is a paid-for Quest promotion that appears above your user account panel.\nQuest & Orbs Badges are badges on user profiles for when someone has completed at least one Quest or bought the Orbs badge respectively.",
          choices(&[
             (ACCOUNT_PANEL_PROMO, "Account Panel Promo"),
             (BADGES, "Quest & Orbs Badges"),
@@ -389,14 +407,14 @@ fn button_fields(fields: &mut Vec<Field>) {
       select(
          DISPLAY,
          "Button Visibility:",
-         "",
+         "Always shows the Quest Button whenever this feature is enabled.\nUnclaimed only shows it while you have relevant unclaimed Quest rewards.\nNever hides the Quest Button.",
          choices(&[("always", "Always"), ("unclaimed", "Unclaimed"), ("never", "Never")]),
          "always",
       ),
       select(
          INDICATOR,
          "Unclaimed Indicator:",
-         "",
+         "Pill shows Discord's unread-style marker beside the Quest Button.\nBadge shows the number of relevant unclaimed Quest rewards.\nBoth shows the pill and badge together.\nNone hides unclaimed indicators.",
          choices(&[("pill", "Pill"), ("badge", "Badge"), ("both", "Both"), ("none", "None")]),
          "both",
       ),
@@ -423,7 +441,7 @@ fn notification_fields(fields: &mut Vec<Field>) {
    fields.push(select(
       FETCH_INTERVAL,
       "Quest Fetch Interval:",
-      "Discord only fetches Quests on load and when you visit the Quests page. This interval periodically fetches Quests for you while the client stays open.",
+      "Discord only fetches Quests on load and when you visit the Quests page.\nThis interval periodically fetches Quests for you while the client stays open, so Quest Button indicators and new Quest alerts can stay up to date throughout the day.\nThis only runs if enabled and if the Quest Button or Quest Notifications settings are configured in a way which makes fetching periodically meaningful.",
       choices(&[
          (DISABLED, "DISABLED"),
          ("1800", "30 Minutes"),
@@ -454,7 +472,7 @@ fn order_fields(fields: &mut Vec<Field>) {
       fields.push(select(
          order_key(status),
          &format!("{}:", status.name()),
-         "",
+         "Selecting an occupied position swaps the two statuses. Hidden statuses are removed from the Quest lists.",
          places.clone(),
          place,
       ));
@@ -486,10 +504,16 @@ fn order_fields(fields: &mut Vec<Field>) {
             ]
          },
       };
+      let help = match status {
+         Status::Unclaimed => "Completed but unclaimed Quests stay below incomplete unclaimed Quests, then this subsort is applied within those groups.",
+         Status::Claimed => "Claimed Quests can be sorted by claim time or by when the Quest was added.",
+         Status::Ignored => "Ignored Quests still keep their ignored group position, then this subsort controls their order inside that group.",
+         Status::Expired => "Expired Quests can be sorted by expiration time or by when the Quest was added.",
+      };
       fields.push(select(
          subsort_key(status),
          &format!("{} Subsort:", status.name()),
-         "",
+         help,
          choices(&options),
          default_subsort(status).value(),
       ));

@@ -14,9 +14,9 @@ use sunbird_sdk::Tweak;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
 enum Card {
-   #[choice(value = "hide", label = "Hide")]
+   #[choice(value = "hide", label = "Hide it")]
    Hide,
-   #[choice(value = "show", label = "Show")]
+   #[choice(value = "show", label = "Leave it visible")]
    Show,
 }
 
@@ -67,8 +67,8 @@ struct AdvancedPermissions;
    platform: "desktop",
    settings: Options,
    grants: [],
-   description: "Opens channel permissions on the advanced view and hides the simplified card (Desktop)",
-   version: "0.1.1",
+   description: "Show advanced permissions card by default (Desktop)",
+   version: "0.1.2",
    author: "Cindercord",
 )]
 impl Plugin for AdvancedPermissions {

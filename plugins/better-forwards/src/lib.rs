@@ -23,9 +23,24 @@ use sunbird::plugin::{
    },
    entities::Body,
    json::Value,
-   ui::toast,
+   log::{
+      Level,
+      write,
+   },
+   settings::define,
+   tweaks::{
+      Held,
+      take,
+   },
+   ui::{
+      keys_held,
+      toast,
+   },
 };
-use sunbird_sdk::Api;
+use sunbird_sdk::{
+   Api,
+   Tweak,
+};
 
 /// Discord's limit on a message's length, in characters.
 const MAX_CHARS: usize = 2000;
@@ -40,9 +55,9 @@ enum Hook {
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
 enum Preface {
-   #[choice(value = ">", label = "> (quote)")]
+   #[choice(value = ">", label = ">")]
    Quote,
-   #[choice(value = "-#", label = "-# (small text)")]
+   #[choice(value = "-#", label = "-#")]
    Subtext,
 }
 
@@ -75,19 +90,29 @@ struct Options {
    #[setting(
       key = "dontFollowForwards",
       title = "Don't Follow Forwards",
-      description = "After forwarding a single message, don't jump to it.",
+      description = "After forwarding a single message, don't jump to it. Hold shift to ignore \
+                     this behavior.",
+      default = false
+   )]
+   dont_follow_forwards: bool,
+   #[setting(
+      key = "selfForward",
+      title = "Self Forward",
+      description = "Show the current channel in the forward list popup.",
       default = false,
-      tweak = StayAfterForward
+      tweak = ForwardToSelf
    )]
    #[expect(dead_code, reason = "the host holds the tweak itself")]
-   dont_follow_forwards: bool,
+   self_forward:         bool,
 }
 
 /// The message a forward points at.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Source {
-   channel: u64,
-   message: u64,
+   channel:     u64,
+   message:     u64,
+   /// The attachments picked for it, or all of them.
+   attachments: Option<Vec<u64>>,
 }
 
 #[derive(Default)]
@@ -95,10 +120,44 @@ struct State {
    _interceptors: Vec<Interceptor>,
    /// Forwards on their way, by destination channel, oldest first.
    pending:       BTreeMap<u64, Vec<Source>>,
+   /// Keeps the open channel after a forward while it is held.
+   stay:          Option<Held>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
+}
+
+/// Puts the settings page up, with the preface only while it does something.
+fn define_page(options: &Options) {
+   let mut specs = Options::specs().to_vec();
+   if !options.resend_on_fail {
+      specs.retain(|spec| spec.key != "forwardPreface");
+   }
+   define(&specs);
+}
+
+/// Stays in the open channel after the next forward, or lets Discord follow it.
+fn set_stay(on: bool) {
+   let held = STATE.with_borrow(|state| state.stay.is_some());
+   if on == held {
+      return;
+   }
+   let stay = if on {
+      match take(Tweak::StayAfterForward.name()) {
+         Ok(held) => Some(held),
+         Err(err) => {
+            write(
+               Level::Warn,
+               &format!("can't stay in the channel after a forward: {}", err.name()),
+            );
+            None
+         },
+      }
+   } else {
+      None
+   };
+   STATE.with_borrow_mut(|state| state.stay = stay);
 }
 
 fn route() -> Route {
@@ -117,7 +176,7 @@ fn snapshot_of(message: &Value) -> Option<Value> {
 }
 
 /// Message `source.message`, read from a page around it.
-async fn fetch(source: Source) -> Result<Value, String> {
+async fn fetch(source: &Source) -> Result<Value, String> {
    let response = get(format!(
       "/channels/{}/messages?around={}&limit=5",
       source.channel, source.message
@@ -170,8 +229,8 @@ fn split(text: &str) -> Vec<String> {
    out
 }
 
-/// The messages that stand in for the forward of `message` from `source_channel`.
-fn messages(message: &Value, source_channel: u64, preface: Preface) -> Vec<String> {
+/// The messages that stand in for the forward of `message` from `source`.
+fn messages(message: &Value, source: &Source, preface: Preface) -> Vec<String> {
    let snapshot = snapshot_of(message);
    let content = snapshot.as_ref().unwrap_or(message);
    let line = format!("\n{} ", preface.mark());
@@ -179,17 +238,26 @@ fn messages(message: &Value, source_channel: u64, preface: Preface) -> Vec<Strin
       .get("content")
       .and_then(|text| text.text())
       .unwrap_or_default();
-   let mut head = format!("{} *Forwarded from <#{source_channel}>*", preface.mark());
-   if !text.trim().is_empty() {
-      head.push_str(&line);
-      head.push_str(&text.trim().replace('\n', &line));
-   }
+   let head = format!(
+      "{} *Forwarded from <#{}>*{line}{}",
+      preface.mark(),
+      source.channel,
+      text.trim().replace('\n', &line)
+   );
    let links = content
       .get("attachments")
       .map(|list| {
          list
             .items()
             .iter()
+            .filter(|attachment| {
+               source.attachments.as_ref().is_none_or(|picked| {
+                  attachment
+                     .get("id")
+                     .and_then(|id| id.unsigned())
+                     .is_some_and(|id| picked.contains(&id))
+               })
+            })
             .filter_map(|attachment| attachment.get("url")?.text())
             .collect::<Vec<_>>()
       })
@@ -210,10 +278,10 @@ fn messages(message: &Value, source_channel: u64, preface: Preface) -> Vec<Strin
    out
 }
 
-async fn resend(destination: u64, source: Source) -> Result<(), String> {
+async fn resend(destination: u64, source: &Source) -> Result<(), String> {
    let message = fetch(source).await?;
    let preface = Options::load().forward_preface;
-   for text in messages(&message, source.channel, preface) {
+   for text in messages(&message, source, preface) {
       let response = send(Write {
          method: WriteMethod::Post,
          path:   format!("/channels/{destination}/messages"),
@@ -238,18 +306,29 @@ struct BetterForwards;
    settings: Options,
    grants: [discord_write],
    description: "Resends forwards Discord refuses as quoted text, and can keep you in the channel after forwarding",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Cindercord",
    tags: Hook,
 )]
 impl Plugin for BetterForwards {
    async fn init() -> Result<(), String> {
+      let options = Options::load();
+      define_page(&options);
+      set_stay(options.dont_follow_forwards);
       let interceptors = vec![
          intercept_requests(Hook::Request.into(), &route()),
          intercept_responses(Hook::Response.into(), &route()),
       ];
       STATE.with_borrow_mut(|state| state._interceptors = interceptors);
       Ok(())
+   }
+
+   async fn setting_changed(key: OptionsKey, options: Options) {
+      match key {
+         OptionsKey::ResendOnFail => define_page(&options),
+         OptionsKey::DontFollowForwards => set_stay(options.dont_follow_forwards),
+         OptionsKey::ForwardPreface | OptionsKey::SelfForward => {},
+      }
    }
 
    fn discord_request(_tag: Hook, request: Request, body: &Body) -> RequestVerdict {
@@ -263,6 +342,13 @@ impl Plugin for BetterForwards {
       if reference.get("type").and_then(|kind| kind.integer()) != Some(1) {
          return RequestVerdict::Keep;
       }
+      // Discord opens the channel only once the forward is through, so shift
+      // counts as it goes out.
+      set_stay(Options::load().dont_follow_forwards && !keys_held().is_some_and(|keys| keys.shift));
+      let attachments = reference
+         .get("forward_only")
+         .and_then(|only| only.get("attachment_ids"))
+         .map(|ids| ids.items().iter().filter_map(Value::unsigned).collect());
       let field = |key: &str| reference.get(key).and_then(|value| value.unsigned());
       if let (Some(channel), Some(message)) = (field("channel_id"), field("message_id")) {
          STATE.with_borrow_mut(|state| {
@@ -270,7 +356,11 @@ impl Plugin for BetterForwards {
                .pending
                .entry(destination)
                .or_default()
-               .push(Source { channel, message });
+               .push(Source {
+                  channel,
+                  message,
+                  attachments,
+               });
          });
       }
       RequestVerdict::Keep
@@ -309,7 +399,7 @@ impl Plugin for BetterForwards {
       if ok || !Options::load().resend_on_fail {
          return None;
       }
-      match resend(destination, source).await {
+      match resend(destination, &source).await {
          Ok(()) => toast("Forward failed, sent it as text instead"),
          Err(err) => toast(&format!("Forward failed, and resending it did too ({err})")),
       }

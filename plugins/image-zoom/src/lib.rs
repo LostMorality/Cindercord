@@ -33,61 +33,71 @@ struct Options {
    #[setting(
       key = "saveZoomValues",
       title = "Save Zoom Values",
-      description = "Remember the zoom and lens size after each press",
+      description = "Whether to save zoom and lens size values",
       default = true
    )]
-   save:     bool,
+   save:         bool,
    #[setting(
       key = "invertScroll",
       title = "Invert Scroll",
-      description = "Scroll up to zoom in or enlarge the lens",
+      description = "Invert scroll",
       default = true
    )]
-   inverted: bool,
+   inverted:     bool,
    #[setting(
       key = "nearestNeighbour",
       title = "Nearest Neighbour",
-      description = "Show pixels without smoothing (Windows only)",
+      description = "Use Nearest Neighbour Interpolation when scaling images (Windows only)",
       default = false
    )]
-   nearest:  bool,
+   nearest:      bool,
    #[setting(
       key = "square",
       title = "Square",
       description = "Make the lens square",
       default = false
    )]
-   square:   bool,
+   square:       bool,
+   #[setting(key = "marks:zoom", title = "", description = "1,5,10,20,30,40,50")]
+   _zoom_marks:  (),
    #[setting(
       key = "zoom",
       title = "Zoom",
-      description = "Magnification",
+      description = "Zoom of the lens",
       min = 1.0,
       max = 50.0,
       step = 0.25,
       default = 2.0
    )]
-   zoom:     f64,
+   zoom:         f64,
+   #[setting(
+      key = "marks:size",
+      title = "",
+      description = "50,100,250,500,750,1000"
+   )]
+   _size_marks:  (),
    #[setting(
       key = "size",
       title = "Size",
-      description = "Lens width in pixels",
+      description = "Radius / Size of the lens",
       min = 50.0,
       max = 1000.0,
       step = 10.0,
       default = 100.0
    )]
-   size:     f64,
+   size:         f64,
+   #[setting(key = "marks:zoomSpeed", title = "", description = "0.1,0.5,1,2,3,4,5")]
+   _speed_marks: (),
    #[setting(
       key = "zoomSpeed",
       title = "Zoom Speed",
-      description = "Change per wheel notch",
+      description = "How fast the zoom / lens size changes",
       min = 0.1,
       max = 5.0,
       step = 0.1,
       default = 0.5
    )]
-   speed:    f64,
+   speed:        f64,
 }
 
 /// A number setting the menu offers, at the steps Equicord's slider marks.
@@ -95,7 +105,8 @@ struct Slider {
    key:     &'static str,
    label:   &'static str,
    markers: &'static [f64],
-   suffix:  &'static str,
+   /// Whether its values read like `2.000x`.
+   times:   bool,
    value:   fn(&Options) -> f64,
 }
 
@@ -104,21 +115,21 @@ const SLIDERS: [Slider; 3] = [
       key:     "zoom",
       label:   "Zoom",
       markers: &[1.0, 5.0, 10.0, 20.0, 30.0, 40.0, 50.0],
-      suffix:  "x",
+      times:   true,
       value:   |options| options.zoom,
    },
    Slider {
       key:     "size",
       label:   "Lens Size",
       markers: &[50.0, 100.0, 250.0, 500.0, 750.0, 1000.0],
-      suffix:  "",
+      times:   false,
       value:   |options| options.size,
    },
    Slider {
       key:     "zoomSpeed",
       label:   "Zoom Speed",
       markers: &[0.1, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0],
-      suffix:  "",
+      times:   true,
       value:   |options| options.speed,
    },
 ];
@@ -156,32 +167,45 @@ fn number_text(value: f64) -> String {
    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
-/// The picture menu's rows. Every text here is plain ASCII of our own, so it
-/// goes into the JSON as it is.
+/// The picture menu's rows: a checkbox for each switch, and for each slider,
+/// which a menu here can't hold, its marks and the value it is at. Every text
+/// here is plain ASCII of our own, so it goes into the JSON as it is.
 fn rows(options: &Options) -> String {
-   let on_off = |on: bool| if on { "On" } else { "Off" };
    let mut rows = vec![
       format!(
-         r#"{{"id":"square","label":"Square Lens: {}"}}"#,
-         on_off(options.square)
+         r#"{{"id":"square","label":"Square Lens","checked":{}}}"#,
+         options.square
       ),
       format!(
-         r#"{{"id":"nearestNeighbour","label":"Nearest Neighbour: {}"}}"#,
-         on_off(options.nearest)
+         r#"{{"id":"nearestNeighbour","label":"Nearest Neighbour","checked":{}}}"#,
+         options.nearest
       ),
    ];
-   for Slider { key, label, markers, suffix, value } in &SLIDERS {
-      let children = markers
-         .iter()
-         .map(|marker| {
-            let text = number_text(*marker);
-            format!(r#"{{"id":"{text}","label":"{text}{suffix}"}}"#)
+   for Slider {
+      key,
+      label,
+      markers,
+      times,
+      value,
+   } in &SLIDERS
+   {
+      let now = number_text(value(options));
+      let mut values = markers.to_vec();
+      if !markers.iter().any(|marker| number_text(*marker) == now) {
+         values.push(value(options));
+         values.sort_by(f64::total_cmp);
+      }
+      let children = values
+         .into_iter()
+         .map(|value| {
+            let id = number_text(value);
+            let label = if *times { format!("{value:.3}x") } else { id.clone() };
+            format!(r#"{{"id":"{id}","label":"{label}","checked":{}}}"#, id == now)
          })
          .collect::<Vec<_>>()
          .join(",");
       rows.push(format!(
-         r#"{{"id":"{key}","label":"{label}: {}{suffix}","children":[{children}]}}"#,
-         number_text(value(options))
+         r#"{{"id":"{key}","label":"{label}","children":[{children}]}}"#
       ));
    }
    format!("[{}]", rows.join(","))
@@ -219,8 +243,8 @@ struct ImageZoom;
    platform: ["windows-x86_64", "linux-x86_64"],
    settings: Options,
    grants: [surfaces],
-   description: "Hold the left mouse button over an image or GIF in the media viewer. Scroll to zoom, or hold Shift and scroll to resize the lens.",
-   version: "1.1.0",
+   description: "Lets you zoom in to images and gifs. Use scroll wheel to zoom in and shift + scroll wheel to increase lens radius / size",
+   version: "1.1.1",
    min_sunbird: "2026.12.19.2012",
    author: "Aria",
 )]

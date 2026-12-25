@@ -95,7 +95,7 @@ enum Hook {
 struct Options {
    #[setting(
       key = "oldIcon",
-      title = "Old icon",
+      title = "Old Icon",
       description = "Use the old icon style before Discord icon redesign",
       default = false
    )]
@@ -393,7 +393,7 @@ struct GameActivityToggle;
    settings: Options,
    grants: [discord_write, gateway, surfaces],
    description: "Adds a button next to the mic and deafen button to toggle game activity. Right click yourself to toggle Spotify activity (Desktop)",
-   version: "1.2.1",
+   version: "1.2.2",
    author: "yeongaori",
    platform: "desktop",
    // The first loader with the set-game-activity WIT function.

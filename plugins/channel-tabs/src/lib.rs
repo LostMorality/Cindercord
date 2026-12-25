@@ -68,7 +68,9 @@ use sunbird::plugin::{
       MenuSide,
       MenuTarget,
       add_menu_action,
+      current_place,
       open_url,
+      toast,
    },
 };
 use sunbird_sdk::{
@@ -256,6 +258,14 @@ fn row(id: &str, label: &str, icon: &str) -> MenuLine {
    }
 }
 
+/// A row without an icon.
+fn plain(id: &str, label: &str) -> MenuLine {
+   MenuLine {
+      icon: None,
+      ..row(id, label, "")
+   }
+}
+
 fn check(id: &str, label: &str, icon: &str, on: bool) -> MenuLine {
    MenuLine {
       checked: Some(on),
@@ -339,6 +349,11 @@ impl State {
             .map(|channel| channel.name.clone())
             .filter(|name| !name.is_empty());
          let name = name.or_else(|| self.titles.get(&tab.channel).cloned());
+         if name.is_none() && self.data.guild(&tab.guild).is_none() {
+            shown.icon = Some(glyph("CircleX"));
+            "Unknown Channel".clone_into(&mut shown.label);
+            return shown;
+         }
          shown.kind = Some(channel.map_or("Text", |channel| channel.glyph).to_owned());
          shown.typing = self.typed(&tab.channel);
          shown.label = name.unwrap_or_else(|| {
@@ -351,12 +366,12 @@ impl State {
          return shown;
       }
       let Some(channel) = channel else {
-         shown.label = self
+         let (label, icon) = self
             .titles
             .get(&tab.channel)
-            .cloned()
-            .unwrap_or_else(|| "Unknown Channel".to_owned());
-         shown.icon = Some(glyph("CircleX"));
+            .map_or(("Friends", "Friends"), |title| (title.as_str(), "CircleX"));
+         label.clone_into(&mut shown.label);
+         shown.icon = Some(glyph(icon));
          return shown;
       };
       shown.icon = Some(BarIcon {
@@ -540,6 +555,20 @@ impl State {
       self.store("bookmarks", &self.marks.to_json());
    }
 
+   /// Remembers how much is unread in the bar for after a restart.
+   fn keep_counts(&mut self) {
+      if !page::is(page::FALLBACK) {
+         return;
+      }
+      let places = self.places();
+      if self
+         .data
+         .keep(places.iter().map(|place| place.channel.as_str()))
+      {
+         self.store("unread", &self.data.known.to_json());
+      }
+   }
+
    fn store(&self, what: &str, json: &str) {
       if let Some(user) = self.user
          && let Err(err) = storage::set(&format!("{what}:{user}"), json)
@@ -574,7 +603,11 @@ fn bar_call(args: &str) -> Option<String> {
 }
 
 fn draw() {
-   let bar = with(|state| state.user.is_some().then(|| state.bar().to_json()));
+   let bar = with(|state| {
+      state.user?;
+      state.keep_counts();
+      Some(state.bar().to_json())
+   });
    bar_call(&bar.unwrap_or_else(|| r#"{"remove":true}"#.to_owned()));
 }
 
@@ -643,8 +676,33 @@ fn load<T: FromJson + Default>(what: &str, user: u64) -> T {
       .unwrap_or_default()
 }
 
+/// The tabs of the last session. Says so when there are none to go back to.
+fn last_session(user: u64) -> SavedTabs {
+   let saved = storage::get(&format!("tabs:{user}")).map(|raw| SavedTabs::parse(&raw));
+   if matches!(saved, Some(None)) {
+      toast("Failed to load saved tabs");
+   }
+   let saved = saved.flatten().unwrap_or_default();
+   if saved.tabs.is_empty() {
+      toast("Failed to restore tabs");
+   }
+   saved
+}
+
+/// The names of the tabs in the startup set of `user`.
+fn preset_names(user: Option<u64>) -> String {
+   let Some(user) = user else {
+      return String::new();
+   };
+   if storage::get(&format!("preset:{user}")).is_none() {
+      return "Friends".to_owned();
+   }
+   load::<Vec<String>>("presetNames", user).join(", ")
+}
+
 /// Sets the bar up for who is signed in.
 fn start(user: Option<u64>) {
+   page::define(&preset_names(user));
    let to = with(|state| {
       state.user = user;
       state.tabs = Tabs::default();
@@ -657,13 +715,19 @@ fn start(user: Option<u64>) {
       state.typing.clear();
       state.dms.clear();
       let user = user?;
+      state.data.known = load("unread", user);
       state.marks = load("bookmarks", user);
       for held in &mut state.marks.list {
          held.open = false;
       }
       let saved: SavedTabs = match page::choice(page::STARTUP).as_deref() {
-         Some("remember") => load("tabs", user),
-         Some("preset") => load("preset", user),
+         Some("remember") => last_session(user),
+         Some("preset") => {
+            SavedTabs {
+               index: 0,
+               ..load("preset", user)
+            }
+         },
          _ => SavedTabs::default(),
       };
       if saved.tabs.is_empty() {
@@ -790,6 +854,14 @@ fn create(tab: Tab, switch: bool) {
    }));
 }
 
+/// Opens a bookmark in a tab behind the one that is picked.
+fn create_behind(entry: &Entry) {
+   let rules = page::rules();
+   go(with(|state| {
+      state.tabs.create(entry.tab(), false, None, false, &rules)
+   }));
+}
+
 fn beside(forward: bool) {
    if let Some(id) = with(|state| state.tabs.beside(forward)) {
       pick(id);
@@ -856,10 +928,13 @@ impl State {
       let at = self.tabs.index(id)?;
       let tab = self.tabs.get(id)?;
       let count = self.tabs.open.len();
-      let mut rows = vec![
-         row("read", "Mark As Read", "BookCheck").off_when(!self.data.unread(&tab.channel)),
-         check("compact", "Compact", "WindowTopOutline", tab.compact),
-      ];
+      let mut rows = Vec::new();
+      if self.data.channel(&tab.channel).is_some() {
+         rows.push(
+            row("read", "Mark As Read", "BookCheck").off_when(!self.data.unread(&tab.channel)),
+         );
+      }
+      rows.push(check("compact", "Compact", "WindowTopOutline", tab.compact));
       if count > 1 {
          rows.push(row("close", "Close Tab", "XLargeBold").apart());
          rows.push(row("others", "Close Other Tabs", "XLargeBold"));
@@ -878,11 +953,11 @@ impl State {
       let dot = page::is(page::BOOKMARK_DOT);
       if let Some(inside) = spot.1 {
          let entry = self.marks.list.get(spot.0)?.inside.get(inside)?;
-         rows.push(row("edit", "Edit Bookmark", "Pencil"));
-         rows.push(row("delete", "Delete Bookmark", "Trash"));
-         rows.push(row("out", "Remove from Folder", "Pencil"));
+         rows.push(plain("edit", "Edit Bookmark"));
+         rows.push(plain("delete", "Delete Bookmark"));
+         rows.push(plain("out", "Remove from Folder"));
          if dot && self.data.unread(&entry.channel) {
-            rows.push(row("read", "Mark as Read", "BookCheck").apart());
+            rows.push(plain("read", "Mark As Read"));
          }
          return Some(rows);
       }
@@ -892,7 +967,7 @@ impl State {
       } else {
          if dot {
             rows.push(
-               row("read", "Mark as Read", "BookCheck").off_when(!self.data.unread(&held.channel)),
+               row("read", "Mark As Read", "BookCheck").off_when(!self.data.unread(&held.channel)),
             );
          }
          rows.push(row("open", "Open in New Tab", "LinkExternalSmall"));
@@ -911,12 +986,11 @@ fn show_menu(menu: Menu) {
          Menu::Tab(id) => state.tab_menu(id)?,
          Menu::Mark(spot) => state.mark_menu(spot)?,
          Menu::Bar => {
-            vec![check(
-               "bar",
-               "Bookmark Bar",
-               "StarOutline",
-               page::is(page::BOOKMARK_BAR),
-            )]
+            vec![MenuLine {
+               icon: None,
+               line: false,
+               ..state.bookmark_bar()
+            }]
          },
       };
       state.menu = Some(menu);
@@ -986,7 +1060,7 @@ async fn mark_row(spot: Spot, row: &str) {
    let entry = with(|state| state.marks.entry(spot));
    match (row, entry) {
       ("read", Some(entry)) => mark_read(&entry.channel).await,
-      ("open", Some(entry)) => create(entry.tab(), page::is(page::SWITCH)),
+      ("open", Some(entry)) => create_behind(&entry),
       ("all", _) => {
          let inside = with(|state| {
             state
@@ -995,7 +1069,7 @@ async fn mark_row(spot: Spot, row: &str) {
                .map(|folder| folder.inside.clone())
          });
          for entry in inside.unwrap_or_default() {
-            create(entry.tab(), page::is(page::SWITCH));
+            create_behind(&entry);
          }
       },
       ("edit", entry) => {
@@ -1293,12 +1367,29 @@ fn listen_menu(target: MenuTarget) -> Option<Vec<Listener>> {
    Some(held)
 }
 
-/// What a `menus` payload's menu is on.
+/// The places of a person's menu that is about the channel it is opened in.
+const IN_CHANNEL: [&str; 3] = [
+   "GuildChannelUserContextMenu",
+   "GroupDMUserContextMenu",
+   "ThreadUserContextMenu",
+];
+
+/// What a `menus` payload's menu is on: the open channel for a person in it.
 fn menu_subject(payload: &Value) -> Option<(MenuTarget, u64)> {
    let context = payload.get("context")?;
    let id = |key: &str| context.get(key).and_then(|id| id.unsigned());
    match payload.get("target")?.text()?.as_str() {
-      "user" => Some((MenuTarget::User, id("user_id")?)),
+      "user" => {
+         let here = context
+            .get("location")
+            .and_then(|location| location.text())
+            .filter(|location| IN_CHANNEL.contains(&location.as_str()))
+            .and_then(|_| current_place().channel);
+         match here {
+            Some(channel) => Some((MenuTarget::Channel, channel)),
+            None => Some((MenuTarget::User, id("user_id")?)),
+         }
+      },
       "channel" => Some((MenuTarget::Channel, id("channel_id")?)),
       _ => None,
    }
@@ -1314,7 +1405,15 @@ async fn open_in_tab(target: MenuTarget, id: u64) {
    let tab = if target == MenuTarget::User {
       with(|state| state.dms.get(&id).map(|channel| Tab::at(HOME, channel)))
    } else {
-      let guild = data::guild_of(id).await;
+      let place = current_place();
+      let here = place
+         .guild
+         .filter(|_| place.channel == Some(id))
+         .map(|guild| guild.to_string());
+      let guild = match here {
+         Some(guild) => Some(guild),
+         None => data::guild_of(id).await,
+      };
       Some(Tab::at(guild.as_deref().unwrap_or(HOME), &id.to_string()))
    };
    if let Some(tab) = tab {
@@ -1328,13 +1427,13 @@ struct ChannelTabs;
    platform: "desktop",
    grants: [discord_write, gateway, surfaces],
    description: "Group your commonly visited channels in tabs, like a browser",
-   version: "1.0.4",
+   version: "1.0.5",
    min_sunbird: "2026.12.24.0100",
    author: "Glitxh, based on Equicord's ChannelTabs by TheSun, TheKodeToad, keifufu, Nickyux, DiabeloDEV, justjxke and keircn",
 )]
 impl Plugin for ChannelTabs {
    async fn init() -> Result<(), String> {
-      page::define();
+      page::define(&preset_names(current_user()));
       page::shortcuts();
       let listener = listen(0, Surface::Menus.name(), MenusKind::TabBar.name(), "null")
          .map_err(|err| format!("no tab bar here: {}", err.name()))?;
@@ -1463,17 +1562,22 @@ impl Plugin for ChannelTabs {
    async fn setting_pressed(key: String) {
       match key.as_str() {
          page::SET_PRESET => {
-            with(|state| {
-               let index = state
+            let user = with(|state| {
+               let names = state
                   .tabs
-                  .index(state.tabs.current)
-                  .and_then(|at| u32::try_from(at).ok());
+                  .open
+                  .iter()
+                  .map(|tab| state.tab(0, tab, false, false, 0).label)
+                  .collect::<Vec<_>>();
                let saved = SavedTabs {
                   tabs:  state.tabs.open.clone(),
-                  index: index.unwrap_or(0),
+                  index: 0,
                };
                state.store("preset", &saved.to_json());
+               state.store("presetNames", &names.to_json());
+               state.user
             });
+            page::define(&preset_names(user));
          },
          page::KEY_CLOSE => {
             if let Some(id) = with(|state| state.by_mark.is_none().then_some(state.tabs.current)) {

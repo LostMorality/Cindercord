@@ -16,13 +16,12 @@ use sunbird::plugin::{
       add_menu_action,
       add_message_action,
       copy,
-      toast,
    },
 };
 
-fn row(label: &str) -> Choice {
+fn row() -> Choice {
    Choice {
-      label:  label.to_owned(),
+      label:  "Copy User URL".to_owned(),
       icon:   Some(Icon::Mana("Link".to_owned())),
       danger: false,
    }
@@ -33,8 +32,9 @@ fn author(message: &Message) -> Option<u64> {
 }
 
 fn copy_url(id: u64) {
-   copy(&format!("https://discord.com/users/{id}"));
-   toast("URL copied");
+   // In angle brackets, as the original copies it: Discord shows no embed for
+   // it.
+   copy(&format!("<https://discord.com/users/{id}>"));
 }
 
 thread_local! {
@@ -45,14 +45,14 @@ struct CopyUserUrls;
 
 #[sunbird_sdk::plugin(
    grants: [],
-   description: "Adds Copy User URL to user and message menus",
-   version: "1.0.1",
+   description: "Adds a 'Copy User URL' option to the user context menu.",
+   version: "1.0.2",
    author: "castdrian, Zergiv2",
 )]
 impl Plugin for CopyUserUrls {
    async fn init() -> Result<(), String> {
       let user = MenuAction {
-         row:         row("Copy User URL"),
+         row:         row(),
          priority:    0,
          conditional: false,
          children:    vec![],
@@ -62,7 +62,7 @@ impl Plugin for CopyUserUrls {
          // Phones refuse person menu rows; a message row covers them.
          Err(UiError::NotOnThisPlatform) => {
             add_message_action(0, &MessageAction {
-               row:         row("Copy author URL"),
+               row:         row(),
                priority:    0,
                conditional: true,
                children:    vec![],

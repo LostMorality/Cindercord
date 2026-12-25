@@ -25,11 +25,14 @@ use sunbird::plugin::{
       Choice,
       Component,
       Image,
+      MediaItem,
+      MediaKind,
       MenuAction,
       MenuTarget,
       Mounted,
       Node,
       add_menu_action,
+      open_media,
       open_page,
       toast,
    },
@@ -119,7 +122,8 @@ fn id(json: &Value, key: &str) -> Option<u64> {
 }
 
 /// Asks Discord for the frame it keeps of a stream, which is what its own
-/// stream tiles show, and opens it in a page sized for it.
+/// stream tiles show, and opens it in the media viewer, or in a page where the
+/// viewer is out of reach. Equicord's says nothing about a stream without one.
 async fn show(user: u64) {
    let Some(stream) = STATE.with_borrow(|state| state.streams.get(&user).copied()) else {
       return;
@@ -143,6 +147,22 @@ async fn show(user: u64) {
       toast(&format!("Stream preview: HTTP {}", response.status));
       return;
    };
+   let viewed = open_media(
+      &[MediaItem {
+         url:    url.clone(),
+         kind:   MediaKind::Image,
+         width:  Some(1280),
+         height: Some(720),
+      }],
+      0,
+   );
+   let Err(refused) = viewed else {
+      return;
+   };
+   write(
+      Level::Info,
+      &format!("no media viewer for the preview: {}", refused.name()),
+   );
    let image = Component::Image(Image {
       url,
       width: 960,
@@ -162,8 +182,8 @@ struct BiggerStreamPreview;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [gateway, discord_read],
-   description: "Opens the preview of someone's stream full size from the menu on them (Desktop)",
-   version: "1.0.0",
+   description: "This plugin allows you to enlarge stream previews",
+   version: "1.0.1",
    author: "amaanq",
    tags: Hook,
 )]

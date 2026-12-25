@@ -33,15 +33,30 @@ use sunbird_sdk::{
    UserSettings,
 };
 
+#[derive(sunbird_sdk::Settings)]
+struct Options {
+   #[setting(
+      key = "toolTip",
+      title = "Tool Tip",
+      description = "Show member count on the server tooltip",
+      default = true
+   )]
+   tooltip: bool,
+}
+
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
 enum Hook {
    Tooltip,
 }
 
-const ONLINE: u32 = 0xFF23A55A;
-const OFFLINE: u32 = 0xFF80848E;
-const DOT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/></svg>"#;
-const RING: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M12 5a7 7 0 1 0 0 14a7 7 0 1 0 0-14zm0 2.6a4.4 4.4 0 1 1 0 8.8a4.4 4.4 0 1 1 0-8.8z"/></svg>"#;
+/// The dot and ring have the colors of Discord's status icons, and the numbers
+/// those of its green and gray text.
+const ONLINE_DOT: u32 = 0xFF43_A25A;
+const OFFLINE_RING: u32 = 0xFF82_838B;
+const ONLINE: u32 = 0xFF23_A55A;
+const OFFLINE: u32 = 0xFF80_848E;
+const DOT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.6"/></svg>"#;
+const RING: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M12 4.1a7.9 7.9 0 1 0 0 15.8a7.9 7.9 0 1 0 0-15.8zm0 3.2a4.7 4.7 0 1 1 0 9.4a4.7 4.7 0 1 1 0-9.4z"/></svg>"#;
 
 const NBSP: char = '\u{a0}';
 
@@ -138,26 +153,25 @@ fn tooltip_row(guild: u64) -> Option<Rendered> {
          }],
       }
    };
-   let number = |n: u64, color: u32| {
+   let number = |n: Option<u64>, color: u32| {
       Piece {
-         text:  grouped(n, separator),
+         text:  n.map_or_else(|| "?".to_owned(), |n| grouped(n, separator)),
          color: Some(color),
          icons: Vec::new(),
       }
    };
-   let mut pieces = Vec::new();
-   if let Some(online) = counts.online {
-      pieces.push(icon(DOT, ONLINE));
-      pieces.push(number(online, ONLINE));
+   let pieces = vec![
+      icon(DOT, ONLINE_DOT),
+      number(counts.online, ONLINE),
       // A wider gap between the two counts than within each.
-      pieces.push(Piece {
+      Piece {
          text:  "  ".to_owned(),
          color: None,
          icons: Vec::new(),
-      });
-   }
-   pieces.push(icon(RING, OFFLINE));
-   pieces.push(number(members, OFFLINE));
+      },
+      icon(RING, OFFLINE_RING),
+      number(Some(members), OFFLINE),
+   ];
    Some(Rendered { pieces, tint: None })
 }
 
@@ -228,21 +242,41 @@ async fn fetch() -> Result<(), String> {
    Ok(())
 }
 
+/// Draws the counts in server tooltips, or stops.
+fn show(enabled: bool) -> Result<(), String> {
+   let tooltip = if enabled {
+      Some(decorate(
+         Hook::Tooltip.into(),
+         Decoration::ServerTooltip.name(),
+         0,
+      )?)
+   } else {
+      None
+   };
+   STATE.with_borrow_mut(|state| state.tooltip = tooltip);
+   Ok(())
+}
+
 struct MemberCount;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [discord_read, gateway],
    description: "Shows how many members a server has, and how many are online, in its tooltip in the server list",
-   version: "1.1.0",
+   version: "1.2.0",
    author: "acasamit",
    tags: Hook,
+   settings: Options,
 )]
 impl Plugin for MemberCount {
    async fn init() -> Result<(), String> {
-      let decorator = decorate(Hook::Tooltip.into(), Decoration::ServerTooltip.name(), 0)?;
-      STATE.with_borrow_mut(|state| state.tooltip = Some(decorator));
-      Ok(())
+      show(Options::load().tooltip)
+   }
+
+   async fn setting_changed(_key: OptionsKey, options: Options) {
+      if let Err(err) = show(options.tooltip) {
+         write(Level::Warn, &format!("member-count: {err}"));
+      }
    }
 
    fn render(_tag: Hook, id: u64) -> Option<Rendered> {

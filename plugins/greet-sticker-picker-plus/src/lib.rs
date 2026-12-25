@@ -81,8 +81,8 @@ enum GreetMode {
 struct Options {
    #[setting(
       key = "greetMode",
-      title = "Send as",
-      description = "Greet is Discord's real greet; Normal message sends a reply. Stickers that aren't welcome stickers always go out as a reply",
+      title = "Greet Mode",
+      description = "How welcome stickers are sent. Greet is Discord's real greet, limited to 3 per message; Normal message sends a reply with no limit. Other stickers always go out as a reply.",
       default = GreetMode::Greet
    )]
    greet_mode: GreetMode,
@@ -354,7 +354,7 @@ struct GreetStickerPickerPlus;
    settings: Options,
    grants: [discord_write, messages],
    description: "Pick which sticker the wave button sends, greet join messages with any sticker, and send greets as normal replies",
-   version: "0.1.0",
+   version: "0.1.1",
    author: "Cindercord",
 )]
 impl Plugin for GreetStickerPickerPlus {
@@ -485,10 +485,10 @@ impl Plugin for GreetStickerPickerPlus {
       let Some(sticker) = default_sticker() else {
          return RequestVerdict::Keep;
       };
-      if sent.contains(&sticker) {
-         return RequestVerdict::Keep;
-      }
       if uses_greet(sticker) {
+         if sent.contains(&sticker) {
+            return RequestVerdict::Keep;
+         }
          if data.set("sticker_ids", &format!("[\"{sticker}\"]")) {
             return RequestVerdict::Replace(data.to_text());
          }

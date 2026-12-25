@@ -235,8 +235,10 @@ fn redraw_names() {
    });
 }
 
-/// The countdown as the original shows it next to the timeout icon.
-fn piece(end: u64, at: u64) -> Option<Rendered> {
+/// The countdown as the original shows it next to the timeout icon. Beside a
+/// name Discord draws that icon itself, and one of ours would take the place of
+/// the text, so only the line on a message has its own.
+fn piece(end: u64, at: u64, icon: bool) -> Option<Rendered> {
    if end <= at {
       return None;
    }
@@ -244,11 +246,16 @@ fn piece(end: u64, at: u64) -> Option<Rendered> {
       pieces: vec![Piece {
          text:  format!("{} timeout remaining", left(end - at)),
          color: Some(RED),
-         icons: vec![Glyph {
-            art:   GlyphArt::Svg(CLOCK.to_owned()),
-            color: Some(RED),
-            uri:   Some(CLOCK_PNG.to_owned()),
-         }],
+         icons: icon
+            .then(|| {
+               Glyph {
+                  art:   GlyphArt::Svg(CLOCK.to_owned()),
+                  color: Some(RED),
+                  uri:   Some(CLOCK_PNG.to_owned()),
+               }
+            })
+            .into_iter()
+            .collect(),
       }],
       tint:   None,
    })
@@ -288,8 +295,8 @@ struct ShowTimeoutDuration;
 #[sunbird_sdk::plugin(
    tags: Hook,
    grants: [gateway],
-   description: "Shows how much longer someone's timeout lasts, next to their name on their messages",
-   version: "0.3.0",
+   description: "Shows how much longer a user's timeout will last, next to the timeout icon",
+   version: "0.3.1",
    author: "hakuxyz, port of Valenced \"Show Timeout Duration\" by Palm",
 )]
 impl Plugin for ShowTimeoutDuration {
@@ -364,7 +371,7 @@ impl Plugin for ShowTimeoutDuration {
          }
          end
       })?;
-      piece(end, at)
+      piece(end, at, !matches!(tag, Hook::Name))
    }
 
    async fn deferred(tag: Hook, id: u64) {

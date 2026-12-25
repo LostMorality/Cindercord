@@ -2054,6 +2054,12 @@ fn logger_ids(payload: &sunbird::plugin::json::Value) -> Vec<(IdKind, u64)> {
             .into_iter()
             .collect()
       },
+      Some("user") => {
+         id(context.get("user_id"))
+            .map(|user| (IdKind::User, user))
+            .into_iter()
+            .collect()
+      },
       Some("message") => {
          let message = context.get("message");
          let message = message.as_ref();
@@ -2133,7 +2139,7 @@ fn logger_rows(payload: &sunbird::plugin::json::Value) -> Option<String> {
       ));
    }
    Some(format!(
-      r#"[{{"id":"{LOGGER_ROW}","label":"Message Logger","children":[{}]}}]"#,
+      r#"[{{"id":"{LOGGER_ROW}","label":"Message Logger","apart":true,"children":[{}]}}]"#,
       children.join(",")
    ))
 }
@@ -2277,14 +2283,14 @@ fn add_logger_menus(menu: &mut Vec<Option<Action>>) {
       }
    }
    let menus: [(Hook, MenuTarget, &[&str]); 3] = [
-      (Hook::LoggerUser, MenuTarget::User, &[]),
+      (Hook::LoggerUser, MenuTarget::User, &["user"]),
       (Hook::LoggerChannel, MenuTarget::Channel, &[
          "channel", "gdm",
       ]),
       (Hook::LoggerGuild, MenuTarget::Guild, &["guild"]),
    ];
    for (tag, target, surface) in menus {
-      if !surface.is_empty() && listen_logger(surface) {
+      if listen_logger(surface) {
          continue;
       }
       let rows = target_rows(target, None);
@@ -2433,7 +2439,7 @@ struct MessageLogger;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write, http, files, database, surfaces],
    description: "Keeps deleted messages and edit history",
-   version: "0.6.3-cc.2",
+   version: "0.6.4-cc.2",
    min_sunbird: "2026.12.24.0100",
    author: "amaanq",
    tags: Hook,

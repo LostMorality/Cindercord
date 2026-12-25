@@ -1,4 +1,13 @@
-use std::cell::RefCell;
+use std::{
+   cell::RefCell,
+   collections::VecDeque,
+   future::{
+      Future,
+      poll_fn,
+   },
+   pin::pin,
+   task::Poll,
+};
 
 use exports::sunbird::plugin::{
    discord_write_handler,
@@ -19,7 +28,10 @@ use sunbird::plugin::{
       intercept_responses,
    },
    entities::Body,
-   host::running_on,
+   host::{
+      defer,
+      running_on,
+   },
    http::{
       Method as HttpMethod,
       Request as HttpRequest,
@@ -29,6 +41,7 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   settings,
    storage,
    tweaks::{
       Held,
@@ -59,7 +72,7 @@ enum Provider {
    Tenor,
    #[choice(value = "giphy", label = "Giphy")]
    Giphy,
-   #[choice(value = "klipy", label = "Klipy (Discord's own)")]
+   #[choice(value = "klipy", label = "Klipy")]
    Klipy,
 }
 
@@ -74,25 +87,28 @@ impl Provider {
       }
    }
 
-   /// The picker's last pick, kept in storage, over the setting.
-   fn current() -> Self {
-      let picked = storage::get(PICKED);
-      Self::ALL
-         .into_iter()
-         .find(|provider| picked.as_deref() == Some(&Self::stored(*provider)))
-         .unwrap_or_else(|| Options::load().provider)
+   /// Every provider the user picked, never none.
+   fn selected() -> Vec<Self> {
+      let picked = Options::load().provider;
+      if picked.is_empty() { vec![Self::Tenor] } else { picked }
    }
 
-   fn stored(self) -> String {
-      format!("\"{}\"", self.name())
+   /// The one that suggests searches and categories, and that the search box
+   /// names.
+   fn primary(picked: &[Self]) -> Self {
+      picked
+         .iter()
+         .copied()
+         .find(|provider| *provider != Self::Klipy)
+         .unwrap_or(Self::Klipy)
    }
 
-   fn pick(self) {
-      if let Err(err) = storage::set(PICKED, &self.stored()) {
-         write(Level::Warn, &format!("gif provider: not saved: {err:?}"));
+   /// Saves `picked`, which then comes back as a changed setting.
+   fn save(picked: &[Self]) {
+      let values = picked.iter().map(|provider| provider.as_str().to_owned()).collect::<Vec<_>>();
+      if !settings::set_list(PROVIDER, &values) {
+         write(Level::Warn, "gif provider: not saved");
       }
-      redraw(self);
-      label(self);
    }
 
    /// The tweak that names this provider in the search box, Klipy's own line
@@ -108,13 +124,8 @@ impl Provider {
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
-   #[setting(
-      key = "provider",
-      title = "GIF provider",
-      description = "Where the GIF picker searches. The picker's own dropdown changes it too",
-      default = Provider::Tenor
-   )]
-   provider: Provider,
+   #[setting(key = "provider", title = "Providers", default = vec![Provider::Tenor])]
+   provider: Vec<Provider>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
@@ -125,6 +136,9 @@ enum Hook {
    Tenor,
    Giphy,
    Klipy,
+   /// The dropdown's row that counts the providers.
+   Count,
+   Share,
 }
 
 impl Hook {
@@ -141,7 +155,7 @@ impl Hook {
          Self::Tenor => Some(Provider::Tenor),
          Self::Giphy => Some(Provider::Giphy),
          Self::Klipy => Some(Provider::Klipy),
-         Self::Gifs | Self::Select | Self::Menu => None,
+         Self::Gifs | Self::Select | Self::Menu | Self::Count | Self::Share => None,
       }
    }
 }
@@ -159,6 +173,14 @@ impl External {
          Provider::Tenor => Some(Self::Tenor),
          Provider::Giphy => Some(Self::Giphy),
          Provider::Klipy => None,
+      }
+   }
+
+   /// What its GIFs' ids start with, so a sent one is told from the others.
+   const fn prefix(self) -> &'static str {
+      match self {
+         Self::Tenor => "tenor:",
+         Self::Giphy => "giphy:",
       }
    }
 }
@@ -187,14 +209,17 @@ const PAGE: usize = 50;
 /// What Discord's own search returns, since the picker never asks for more.
 const LIMIT: usize = 50;
 const SUGGESTIONS: usize = 5;
-/// The storage key of the picker's last pick.
+const PROVIDER: &str = "provider";
+/// Where earlier versions, which had one provider at a time, kept it.
 const PICKED: &str = "picked";
 
-/// The provider dropdown, its rows in `Provider::ALL` order, and the mount
-/// that keeps it drawn.
+/// The provider dropdown, its rows in `Provider::ALL` order, the row that
+/// counts them while several are picked, and the mount that keeps it drawn.
 struct Menu {
-   _node:    Node,
+   node:     Node,
    rows:     Vec<Node>,
+   count:    Node,
+   counted:  bool,
    _mounted: Mounted,
 }
 
@@ -203,6 +228,12 @@ thread_local! {
    static LABEL: RefCell<Option<(Provider, Option<Held>)>> = const { RefCell::new(None) };
    static INTERCEPTORS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
    static MENU: RefCell<Option<Menu>> = const { RefCell::new(None) };
+   /// The providers in use, kept when the last one is unticked.
+   static USED: RefCell<Vec<Provider>> = const { RefCell::new(Vec::new()) };
+   /// The id and search of each sent Tenor GIF still to be reported to Tenor.
+   static SHARES: RefCell<VecDeque<(String, String)>> = const { RefCell::new(VecDeque::new()) };
+   /// Discord's language, from its last GIF request.
+   static LOCALE: RefCell<String> = RefCell::new("en-US".to_owned());
 }
 
 /// The dropdown's button, which the picker draws as Discord's select over the
@@ -217,10 +248,25 @@ fn menu_button() -> Component {
    })
 }
 
-fn toggle(current: Provider, provider: Provider) -> Component {
+/// A provider's row. Discord's select marks one row alone, so with several
+/// picked it marks their count and each of them carries its own tick.
+fn toggle(picked: &[Provider], provider: Provider) -> Component {
+   let on = picked.contains(&provider);
+   let several = picked.len() > 1;
    Component::Toggle(Toggle {
-      label: provider.name().to_owned(),
-      on:    current == provider,
+      label: if on && several {
+         format!("{} \u{2713}", provider.name())
+      } else {
+         provider.name().to_owned()
+      },
+      on:    on && !several,
+   })
+}
+
+fn count_row(picked: &[Provider]) -> Component {
+   Component::Toggle(Toggle {
+      label: format!("{} providers", picked.len()),
+      on:    true,
    })
 }
 
@@ -250,14 +296,88 @@ fn label(provider: Provider) {
    });
 }
 
-fn redraw(current: Provider) {
-   MENU.with_borrow(|menu| {
+fn redraw(picked: &[Provider]) {
+   MENU.with_borrow_mut(|menu| {
       if let Some(menu) = menu {
+         let several = picked.len() > 1;
+         if several != menu.counted {
+            if several {
+               menu.node.insert(&menu.count, None);
+            } else {
+               menu.node.remove(&menu.count);
+            }
+            menu.counted = several;
+         }
          for (row, provider) in menu.rows.iter().zip(Provider::ALL) {
-            let _ = row.update(&toggle(current, provider));
+            let _ = row.update(&toggle(picked, provider));
+         }
+         if several {
+            let _ = menu.count.update(&count_row(picked));
          }
       }
    });
+}
+
+/// Shows `picked` in the picker's dropdown and search box.
+fn apply(picked: Vec<Provider>) {
+   redraw(&picked);
+   label(Provider::primary(&picked));
+   USED.set(picked);
+}
+
+/// Takes over the one provider an earlier version saved.
+fn migrate() {
+   let stored = storage::get(PICKED);
+   settings::define(&[settings::Spec {
+      key:         PROVIDER.to_owned(),
+      title:       String::new(),
+      description: None,
+      kind:        settings::Kind::Select(settings::Select {
+         options: Provider::choices(),
+         default: String::new(),
+      }),
+   }]);
+   let old = match settings::get(PROVIDER) {
+      settings::Value::Text(value) => value.parse::<Provider>().ok(),
+      _ => None,
+   };
+   Options::define();
+   let old = Provider::ALL
+      .into_iter()
+      .find(|provider| stored.as_deref() == Some(&format!("\"{}\"", provider.name())))
+      .or(old);
+   if let Some(old) = old {
+      Provider::save(&[old]);
+   }
+   if stored.is_some() {
+      storage::delete(PICKED);
+   }
+}
+
+/// Runs both at once, so the slower one alone sets the wait.
+async fn both<A, B>(first: impl Future<Output = A>, second: impl Future<Output = B>) -> (A, B) {
+   let (mut first, mut second) = (pin!(first), pin!(second));
+   let (mut one, mut two) = (None, None);
+   poll_fn(|cx| {
+      if one.is_none()
+         && let Poll::Ready(done) = first.as_mut().poll(cx)
+      {
+         one = Some(done);
+      }
+      if two.is_none()
+         && let Poll::Ready(done) = second.as_mut().poll(cx)
+      {
+         two = Some(done);
+      }
+      match (one.take(), two.take()) {
+         (Some(one), Some(two)) => Poll::Ready((one, two)),
+         (left, right) => {
+            (one, two) = (left, right);
+            Poll::Pending
+         },
+      }
+   })
+   .await
 }
 
 /// The parts of Discord's GIF request a provider needs.
@@ -277,11 +397,13 @@ impl Query {
             .find(|(name, _)| name == key)
             .map(|(_, value)| value.clone())
       };
+      let locale = get("locale").unwrap_or_else(|| "en-US".to_owned());
+      LOCALE.set(locale.clone());
       Self {
          q:      get("q").unwrap_or_default(),
          limit:  get("limit").and_then(|limit| limit.parse().ok()),
          format: get("media_format").unwrap_or_else(|| "mp4".to_owned()),
-         locale: get("locale").unwrap_or_else(|| "en-US".to_owned()),
+         locale,
       }
    }
 }
@@ -481,6 +603,12 @@ mod tenor {
          .collect())
    }
 
+   /// Tells Tenor that GIF `id` was sent from a search for `query.q`.
+   pub async fn share(id: &str, query: &Query) -> Result<(), String> {
+      let params = format!("&id={}&q={}", encode(id), encode(&query.q));
+      fetch(url("/registershare", query, &params)).await.map(drop)
+   }
+
    pub async fn categories(query: &Query) -> Result<Vec<Category>, String> {
       let body = fetch(url("/categories", query, "&type=featured")).await?;
       Ok(body
@@ -639,6 +767,53 @@ async fn gifs(
    }
 }
 
+/// A page of `provider`'s GIFs with its name in their ids, empty when it
+/// can't be reached.
+async fn page(
+   provider: Option<External>,
+   search: bool,
+   query: &Query,
+   limit: usize,
+) -> std::vec::IntoIter<Value> {
+   let Some(provider) = provider else {
+      return Vec::new().into_iter();
+   };
+   let mut found = gifs(provider, search, query, limit).await.unwrap_or_else(|err| {
+      write(Level::Warn, &format!("gif provider: {err}"));
+      Vec::new()
+   });
+   for gif in &mut found {
+      gif.id.insert_str(0, provider.prefix());
+   }
+   values(&found).into_iter()
+}
+
+/// The picked providers' GIFs, one of each in turn. Klipy's are in Discord's
+/// own answer.
+async fn mixed(
+   picked: &[Provider],
+   search: bool,
+   query: &Query,
+   klipy: Vec<Value>,
+   limit: usize,
+) -> Vec<Value> {
+   let picks = |provider| picked.contains(&provider).then(|| External::of(provider)).flatten();
+   let (tenor, giphy) = both(
+      page(picks(Provider::Tenor), search, query, limit),
+      page(picks(Provider::Giphy), search, query, limit),
+   )
+   .await;
+   let klipy = if picked.contains(&Provider::Klipy) { klipy } else { Vec::new() };
+   let mut pages = [tenor, giphy, klipy.into_iter()];
+   let mut mixed = Vec::new();
+   for _ in 0..limit {
+      for page in &mut pages {
+         mixed.extend(page.next());
+      }
+   }
+   mixed
+}
+
 async fn trending(provider: External, query: &Query) -> Result<String, String> {
    let categories = match provider {
       External::Tenor => tenor::categories(query).await?,
@@ -653,12 +828,18 @@ async fn trending(provider: External, query: &Query) -> Result<String, String> {
    ))
 }
 
-async fn replace(provider: External, kind: Kind, query: &Query) -> Result<String, String> {
+async fn replace(
+   picked: &[Provider],
+   provider: External,
+   kind: Kind,
+   query: &Query,
+   klipy: Vec<Value>,
+) -> Result<String, String> {
    Ok(match kind {
       Kind::Search | Kind::TrendingGifs => {
          let limit = query.limit.unwrap_or(LIMIT).min(LIMIT);
          let search = matches!(kind, Kind::Search);
-         values(&gifs(provider, search, query, limit).await?).to_json()
+         mixed(picked, search, query, klipy, limit).await.to_json()
       },
       Kind::Suggest => {
          match provider {
@@ -676,8 +857,9 @@ struct GifProviderSwitcher;
 #[sunbird_sdk::plugin(
    settings: Options,
    grants: [discord_write, http],
-   description: "Searches GIFs on Tenor, Giphy, or Klipy",
-   version: "0.4.2-cc.1",
+   description: "Allows you to use Tenor or Giphy GIF search instead of Klipy",
+   version: "0.4.3-cc.1",
+   min_sunbird: "2026.12.19.2012",
    author: "MLB-11, Lunascape, V",
    tags: Hook,
 )]
@@ -698,26 +880,35 @@ impl Plugin for GifProviderSwitcher {
          }),
       });
       INTERCEPTORS.set(vec![gifs, select]);
+      migrate();
+      let picked = Provider::selected();
+      USED.set(picked.clone());
 
       if matches!(
          running_on(),
          Platform::Windows | Platform::Linux | Platform::Macos
       ) {
-         let current = Provider::current();
-         label(current);
+         label(Provider::primary(&picked));
          let node = Node::create(Hook::Menu.into(), &menu_button())?;
          // The picker draws these as the button's dropdown.
          let mut rows = Vec::new();
          for provider in Provider::ALL {
-            let row = Node::create(Hook::row(provider).into(), &toggle(current, provider))?;
+            let row = Node::create(Hook::row(provider).into(), &toggle(&picked, provider))?;
             node.insert(&row, None);
             rows.push(row);
+         }
+         let count = Node::create(Hook::Count.into(), &count_row(&picked))?;
+         let counted = picked.len() > 1;
+         if counted {
+            node.insert(&count, None);
          }
          match mount(Slot::GifPicker.name(), &node) {
             Ok(mounted) => {
                MENU.set(Some(Menu {
-                  _node: node,
+                  node,
                   rows,
+                  count,
+                  counted,
                   _mounted: mounted,
                }));
             },
@@ -730,26 +921,47 @@ impl Plugin for GifProviderSwitcher {
    fn discord_request(
       _tag: Hook,
       _request: Request,
-      _body: &Body,
+      body: &Body,
    ) -> discord_write_handler::RequestVerdict {
-      // Other providers' ids mean nothing to Discord.
-      if Provider::current() == Provider::Klipy {
-         discord_write_handler::RequestVerdict::Keep
-      } else {
-         discord_write_handler::RequestVerdict::Drop
+      let sent = body.json();
+      let field = |key: &str| sent.as_ref()?.get(key)?.text();
+      let id = field("id").unwrap_or_default();
+      let own = [External::Tenor, External::Giphy]
+         .into_iter()
+         .find_map(|provider| Some((provider, id.strip_prefix(provider.prefix())?)));
+      // An id without a name is Klipy's, or one from before this plugin was on.
+      let picked = Provider::selected();
+      let (provider, id) = match (own, External::of(Provider::primary(&picked))) {
+         (Some(own), _) => own,
+         (None, Some(primary)) if !picked.contains(&Provider::Klipy) => (primary, id.as_str()),
+         _ => return discord_write_handler::RequestVerdict::Keep,
+      };
+      // Giphy has nothing to tell of a sent GIF, and Discord doesn't know
+      // other providers' ids.
+      if matches!(provider, External::Tenor) && !id.is_empty() {
+         let share = (id.to_owned(), field("q").unwrap_or_default());
+         SHARES.with_borrow_mut(|shares| shares.push_back(share));
+         defer(Hook::Share.into(), 0);
       }
+      discord_write_handler::RequestVerdict::Drop
    }
 
    async fn discord_rewrite_response(
       _tag: Hook,
       request: Request,
-      _status: u16,
-      _body: &Body,
+      status: u16,
+      body: &Body,
    ) -> Option<Response> {
-      let provider = External::of(Provider::current())?;
+      let picked = Provider::selected();
+      let provider = External::of(Provider::primary(&picked))?;
       let kind = Kind::of(&request.path)?;
       let query = Query::of(&request);
-      match replace(provider, kind, &query).await {
+      let klipy = if (200..300).contains(&status) && picked.contains(&Provider::Klipy) {
+         body.json().map(|gifs| gifs.items()).unwrap_or_default()
+      } else {
+         Vec::new()
+      };
+      match replace(&picked, provider, kind, &query, klipy).await {
          Ok(body) => Some(Response { status: 200, body }),
          Err(err) => {
             write(Level::Warn, &format!("gif provider: {err}"));
@@ -759,12 +971,50 @@ impl Plugin for GifProviderSwitcher {
    }
 
    async fn setting_changed(_key: OptionsKey, options: Options) {
-      options.provider.pick();
+      if options.provider.is_empty() {
+         // The last one stays picked.
+         Provider::save(&USED.with_borrow(Clone::clone));
+         return;
+      }
+      apply(options.provider);
+   }
+
+   async fn deferred(tag: Hook, _id: u64) {
+      if tag != Hook::Share {
+         return;
+      }
+      let Some((id, q)) = SHARES.with_borrow_mut(VecDeque::pop_front) else {
+         return;
+      };
+      let query = Query {
+         q,
+         limit: None,
+         format: String::new(),
+         locale: LOCALE.with_borrow(Clone::clone),
+      };
+      if let Err(err) = tenor::share(&id, &query).await {
+         write(Level::Info, &format!("gif provider: {err}"));
+      }
    }
 
    async fn ui_event(tag: Hook, event: ui_handler::Event, _place: Place) {
-      if let (Some(provider), ui_handler::Event::Toggled(true)) = (tag.provider(), event) {
-         provider.pick();
+      if !matches!(event, ui_handler::Event::Toggled(true)) {
+         return;
+      }
+      let picked = Provider::selected();
+      let Some(provider) = tag.provider() else {
+         redraw(&picked);
+         return;
+      };
+      let next = Provider::ALL
+         .into_iter()
+         .filter(|other| picked.contains(other) != (*other == provider))
+         .collect::<Vec<_>>();
+      if next.is_empty() {
+         redraw(&picked);
+      } else {
+         Provider::save(&next);
+         apply(next);
       }
    }
 }

@@ -1,8 +1,23 @@
-use std::{
-   cell::RefCell,
-   collections::BTreeMap,
-};
+//! Customizes how other people appear, by changing them on their way into
+//! Discord. A picture from the web or a file can't be put in place of an avatar
+//! or banner that way, so the dialog leaves the original's image fields out.
 
+mod dialog;
+mod edits;
+mod shop;
+
+use std::cell::RefCell;
+
+use dialog::{
+   Editor,
+   Person,
+   Then,
+};
+use edits::{
+   Edit,
+   Edits,
+   clean,
+};
 use exports::sunbird::plugin::{
    rewrite_handler::Verdict,
    ui_handler::Event,
@@ -35,10 +50,7 @@ use sunbird::plugin::{
       current_user,
       defer,
    },
-   json::{
-      Kind,
-      Value,
-   },
+   json::Value,
    log::{
       Level,
       write,
@@ -47,10 +59,8 @@ use sunbird::plugin::{
       enqueue_update,
       intercept,
    },
-   storage,
    stores::{
       Cell,
-      Rows,
       find_message,
       sql,
    },
@@ -60,28 +70,22 @@ use sunbird::plugin::{
    },
    ui::{
       Action,
-      Align,
-      Button,
-      ButtonStyle,
       Choice,
-      Component,
-      Dialog,
-      DialogSize,
-      Input,
-      InputStyle,
+      Decorator,
       MenuAction,
       MenuTarget,
-      Mounted,
-      Node,
-      Space,
-      Stack,
-      UiError,
+      Piece,
+      Rendered,
       add_menu_action,
-      open_dialog,
+      current_place,
+      decorate,
+      open_url,
+      toast,
    },
 };
 use sunbird_sdk::{
    Api,
+   Decoration,
    Event as Gateway,
 };
 
@@ -94,44 +98,37 @@ enum Hook {
    Refresh,
    Menu,
    Dialog,
+   Tabs,
    Name,
+   NameColor,
+   ClearNameColor,
+   HideNicks,
+   PreferNicks,
+   DefaultAvatar,
+   HideAvatars,
+   BannerColor,
+   ClearBannerColor,
+   HideBanners,
+   Pronouns,
+   ClearDecoration,
+   ClearEffect,
+   ClearNameplate,
+   ClearFrame,
+   ShopLink,
+   ApplyItem,
+   OpenShop,
+   CopyFrom,
+   CopyCosmetics,
+   PickTag,
+   ResetAll,
    Save,
-   Reset,
+   MessageTag,
    EditCommand,
    ResetCommand,
 }
 
-const STORE_KEY: &str = "edits";
 /// Discord's own limit on display names.
 const NAME_MAX: usize = 32;
-/// Deep enough for a member list update's `ops[].items[].member.user`.
-const DEPTH_MAX: u8 = 8;
-
-/// Read on every object walked: its id, whether it is a user, and the keys
-/// under which Discord nests people in the payloads hooked below.
-const KEYS: [&str; 20] = [
-   "id",
-   "username",
-   "author",
-   "user",
-   "users",
-   "mentions",
-   "referenced_message",
-   "message_snapshots",
-   "message",
-   "messages",
-   "members",
-   "member",
-   "guild_member",
-   "recipients",
-   "relationships",
-   "private_channels",
-   "ops",
-   "items",
-   "item",
-   "added_members",
-];
-
 /// Where people's user objects reach the client, as no-profile-themes found.
 const EVENTS: [(Hook, &str); 15] = [
    (Hook::Message, Gateway::MessageCreate.name()),
@@ -160,144 +157,6 @@ const RESPONSES: [Api; 6] = [
    Api::Relationships,
 ];
 
-#[derive(Clone, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
-struct Edit {
-   name:     String,
-   /// The display name Discord last sent, kept because the client's cache
-   /// holds the edited one from the first rewrite on.
-   original: Option<String>,
-}
-
-#[derive(Default)]
-struct Edits(BTreeMap<u64, Edit>);
-
-impl Edits {
-   fn load() -> Self {
-      let stored = storage::get(STORE_KEY)
-         .and_then(|text| BTreeMap::<String, Edit>::parse(&text))
-         .unwrap_or_default();
-      Self(
-         stored
-            .into_iter()
-            .filter_map(|(id, edit)| {
-               let name = clean(&edit.name)?;
-               Some((id.parse().ok()?, Edit { name, ..edit }))
-            })
-            .collect(),
-      )
-   }
-
-   fn save(&self) {
-      let stored = self
-         .0
-         .iter()
-         .map(|(id, edit)| (id.to_string(), edit))
-         .collect::<BTreeMap<_, _>>();
-      if let Err(err) = storage::set(STORE_KEY, &stored.to_json()) {
-         write(Level::Warn, &format!("saving names: {err:?}"));
-      }
-   }
-
-   /// Notes the display names Discord sent for edited people, so a reset
-   /// restores what they are called now.
-   fn learn(&mut self, seen: Vec<(u64, Option<String>)>) {
-      let mut changed = false;
-      for (id, real) in seen {
-         if let Some(edit) = self.0.get_mut(&id)
-            && edit.original != real
-         {
-            edit.original = real;
-            changed = true;
-         }
-      }
-      if changed {
-         self.save();
-      }
-   }
-}
-
-/// Puts each edited person's name on every user object in `value`, following
-/// only the keys that hold people, and collects the names Discord sent.
-fn walk(
-   edits: &Edits,
-   value: &Value,
-   me: Option<u64>,
-   depth: u8,
-   seen: &mut Vec<(u64, Option<String>)>,
-) {
-   if depth > DEPTH_MAX {
-      return;
-   }
-   match value.kind() {
-      Kind::Array => {
-         for item in value.items() {
-            walk(edits, &item, me, depth + 1, seen);
-         }
-      },
-      Kind::Object => {
-         let mut fields = value.fields(&KEYS.map(str::to_owned)).into_iter();
-         let id = fields.next().flatten();
-         let user = fields.next().flatten().is_some();
-         if user
-            && let Some(id) = id.and_then(|id| id.unsigned())
-            && me != Some(id)
-            && let Some(edit) = edits.0.get(&id)
-         {
-            seen.push((id, value.get("global_name").and_then(|name| name.text())));
-            value.set("global_name", &edit.name.to_json());
-         }
-         for child in fields.flatten() {
-            walk(edits, &child, me, depth + 1, seen);
-         }
-      },
-      _ => {},
-   }
-}
-
-/// Whether a message event names anyone edited as its author, in its mentions
-/// or as the author it replies to, read before walking it.
-fn involves(edits: &Edits, payload: &Payload) -> bool {
-   if payload.author().is_some_and(|id| edits.0.contains_key(&id)) {
-      return true;
-   }
-   let mut fields = payload
-      .json()
-      .fields(&["mentions".to_owned(), "referenced_message".to_owned()])
-      .into_iter();
-   let mentions = fields
-      .next()
-      .flatten()
-      .map(|list| list.items())
-      .unwrap_or_default();
-   let quoted = fields
-      .next()
-      .flatten()
-      .and_then(|message| message.get("author")?.get("id")?.unsigned());
-   mentions
-      .iter()
-      .filter_map(|user| user.get("id")?.unsigned())
-      .chain(quoted)
-      .any(|id| edits.0.contains_key(&id))
-}
-
-/// Trims `text` to a name Discord would take, None when nothing is left.
-fn clean(text: &str) -> Option<String> {
-   let name = text
-      .trim()
-      .chars()
-      .filter(|char| !char.is_control())
-      .take(NAME_MAX)
-      .collect::<String>();
-   let name = name.trim_end();
-   (!name.is_empty()).then(|| name.to_owned())
-}
-
-struct Editing {
-   user:   u64,
-   draft:  String,
-   dialog: Mounted,
-}
-
 #[derive(Default)]
 struct State {
    edits:        Edits,
@@ -305,7 +164,10 @@ struct State {
    interceptors: Vec<Interceptor>,
    _action:      Option<Action>,
    _commands:    Vec<Command>,
-   editing:      Option<Editing>,
+   /// Draws the message tags, while anyone has one.
+   tagged:       Option<Decorator>,
+   editing:      Option<Editor>,
+   opened:       u64,
 }
 
 thread_local! {
@@ -316,6 +178,7 @@ impl State {
    /// Hooks payloads only while someone is edited, so the plugin costs nothing
    /// otherwise.
    fn arm(&mut self) {
+      self.arm_tags();
       if self.edits.0.is_empty() {
          self.hooks.clear();
          self.interceptors.clear();
@@ -351,39 +214,50 @@ impl State {
          .collect();
    }
 
-   fn rewrite(&mut self, value: &Value) {
-      let mut seen = Vec::new();
-      walk(&self.edits, value, current_user(), 0, &mut seen);
-      self.edits.learn(seen);
+   fn arm_tags(&mut self) {
+      if self.edits.0.values().all(|edit| edit.tag.is_empty()) {
+         self.tagged = None;
+         return;
+      }
+      if let Some(tagged) = &self.tagged {
+         tagged.invalidate(None);
+         return;
+      }
+      match decorate(Hook::MessageTag.into(), Decoration::AuthorName.name(), 0) {
+         Ok(tagged) => {
+            let _ = tagged.set_tag(true);
+            self.tagged = Some(tagged);
+         },
+         Err(err) => write(Level::Warn, &format!("no message tags: {}", err.name())),
+      }
    }
 }
 
-fn text(rows: &Rows, column: usize) -> Option<String> {
-   match rows.rows.first()?.get(column)? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      _ => None,
-   }
-}
-
-/// `(username, global_name)` as the cache holds them.
-async fn cached(user: u64) -> Option<(String, Option<String>)> {
+/// The user as the client's cache holds them.
+async fn cached(user: u64) -> Option<Value> {
    let rows = sql(
-      "SELECT json_extract(CAST(v AS TEXT), '$.username'), json_extract(CAST(v AS TEXT), \
-       '$.global_name') FROM users WHERE k = ? LIMIT 1"
-         .to_owned(),
+      "SELECT CAST(v AS TEXT) FROM users WHERE k = ? LIMIT 1".to_owned(),
       vec![format!("{user:020}")],
    )
    .await
    .ok()?;
-   Some((text(&rows, 0)?, text(&rows, 1)))
+   match rows.rows.first()?.first()? {
+      Cell::Text(text) => Value::parse(text),
+      Cell::Blob(bytes) => Value::parse(std::str::from_utf8(bytes).ok()?),
+      _ => None,
+   }
 }
 
-/// Hands the client one of `user`'s newest cached messages again with `name`
-/// on its author, which its stores take the name from, so it redraws them now
-/// instead of on their next event. The host refuses a message holding a link
-/// off Discord, so the next newest is tried.
-async fn refresh(user: u64, name: Option<String>) {
+fn said(user: &Value, key: &str) -> Option<String> {
+   user.get(key)?.text().filter(|text| !text.is_empty())
+}
+
+/// Hands the client one of `user`'s newest cached messages again with its
+/// author as they were, and with `edit` on them while `edited`, which its
+/// stores take the person from, so it redraws them now instead of on their next
+/// event. The host refuses a message holding a link off Discord, so the next
+/// newest is tried.
+async fn refresh(user: u64, edit: &Edit, edited: bool) {
    let rows = sql(
       "SELECT substr(k, -20) FROM messages WHERE json_extract(CAST(v AS TEXT), '$.author.id') = ? \
        ORDER BY substr(k, -20) DESC LIMIT 8"
@@ -411,10 +285,17 @@ async fn refresh(user: u64, name: Option<String>) {
       else {
          continue;
       };
-      let Some(author) = copy.json().get("author") else {
+      let json = copy.json();
+      let Some(author) = json.get("author") else {
          continue;
       };
-      author.set("global_name", &name.to_json());
+      edit.restore_user(&author);
+      if edited {
+         edit.apply_user(&author);
+         if let Some(member) = json.get("member") {
+            edit.apply_member(&member);
+         }
+      }
       if enqueue_update(&copy).is_ok() {
          return;
       }
@@ -427,118 +308,136 @@ async fn refresh_all() {
          .edits
          .0
          .iter()
-         .map(|(id, edit)| (*id, edit.name.clone()))
+         .map(|(id, edit)| (*id, edit.clone()))
          .collect::<Vec<_>>()
    });
-   for (user, name) in edited {
-      refresh(user, Some(name)).await;
+   for (user, edit) in edited {
+      refresh(user, &edit, true).await;
    }
 }
 
-/// Shows `user` as `name` from now on, or as themselves again when `name` is
-/// blank.
-async fn save(user: u64, name: &str) -> Option<String> {
-   let Some(name) = clean(name) else {
-      reset(user).await;
-      return None;
-   };
-   let known =
-      STATE.with_borrow(|state| state.edits.0.get(&user).map(|edit| edit.original.clone()));
-   let original = match known {
-      Some(original) => original,
-      None => cached(user).await.and_then(|(_, global)| global),
-   };
-   STATE.with_borrow_mut(|state| {
-      state.edits.0.insert(user, Edit {
-         name: name.clone(),
-         original,
-      });
-      state.edits.save();
-      state.arm();
+/// Shows `user` as `edit` has them from now on, or as themselves again when it
+/// is blank.
+async fn save(user: u64, mut edit: Edit) {
+   let known = STATE.with_borrow(|state| {
+      let edit = state.edits.0.get(&user)?;
+      Some((edit.original.clone(), edit.real.clone()))
    });
-   refresh(user, Some(name.clone())).await;
-   Some(name)
-}
-
-async fn reset(user: u64) -> bool {
-   let removed = STATE.with_borrow_mut(|state| {
-      let removed = state.edits.0.remove(&user)?;
-      state.edits.save();
-      state.arm();
-      Some(removed)
-   });
-   let Some(removed) = removed else {
-      return false;
-   };
-   refresh(user, removed.original).await;
-   true
-}
-
-fn node(tag: Hook, component: &Component) -> Result<Node, UiError> {
-   Node::create(tag.into(), component)
-}
-
-fn open_editor(user: u64, current: &str, real: &str) -> Result<Editing, UiError> {
-   let stack = |align| {
-      Component::Column(Stack {
-         gap: Space::Sm,
-         align,
-         wrap: false,
-      })
-   };
-   let root = node(Hook::Dialog, &stack(Align::Stretch))?;
-   root.insert(
-      &node(
-         Hook::Name,
-         &Component::Input(Input {
-            initial:     current.to_owned(),
-            placeholder: real.to_owned(),
-            style:       InputStyle::Plain,
-            multiline:   false,
-         }),
-      )?,
-      None,
-   );
-   let footer = node(
-      Hook::Dialog,
-      &Component::Row(Stack {
-         gap:   Space::Sm,
-         align: Align::Center,
-         wrap:  false,
-      }),
-   )?;
-   for (tag, label, style) in [
-      (Hook::Reset, "Reset", ButtonStyle::Secondary),
-      (Hook::Save, "Save", ButtonStyle::Primary),
-   ] {
-      footer.insert(
-         &node(
-            tag,
-            &Component::Button(Button {
-               label: label.to_owned(),
-               icon: None,
-               style,
-               active: false,
-               disabled: false,
-            }),
-         )?,
-         None,
-      );
-   }
-   let dialog = open_dialog(
-      &Dialog {
-         title:    "Edit Name".to_owned(),
-         subtitle: Some("Only you see this name. Leave it empty to show their own.".to_owned()),
-         size:     DialogSize::Small,
+   match known {
+      Some((original, real)) => {
+         edit.original = original;
+         edit.real = real;
       },
-      &root,
-      Some(&footer),
-   )?;
-   Ok(Editing {
-      user,
-      draft: current.to_owned(),
-      dialog,
-   })
+      None if edit.is_blank() => return,
+      None => {
+         if let Some(cached) = cached(user).await {
+            edit.learn(edits::Seen::of(user, &cached));
+         }
+      },
+   }
+   let kept = !edit.is_blank();
+   STATE.with_borrow_mut(|state| {
+      if kept {
+         state.edits.0.insert(user, edit.clone());
+      } else {
+         state.edits.0.remove(&user);
+      }
+      state.edits.save();
+      state.arm();
+   });
+   refresh(user, &edit, kept).await;
+}
+
+/// Gives `user` only a new name, or their own again with a blank one. The name
+/// they had is returned.
+async fn rename(user: u64, name: String) -> Option<String> {
+   let mut edit = STATE
+      .with_borrow(|state| state.edits.0.get(&user).cloned())
+      .unwrap_or_default();
+   let old = std::mem::replace(&mut edit.name, name);
+   save(user, edit).await;
+   (!old.is_empty()).then_some(old)
+}
+
+/// The words of the original's tags, as Discord writes them after a name.
+fn tag_text(tag: &str) -> Option<&'static str> {
+   match tag {
+      "BOT" => Some("APP"),
+      "OFFICIAL" => Some("OFFICIAL"),
+      "SERVER" => Some("SERVER"),
+      "ORIGINAL_POSTER" => Some("OP"),
+      _ => None,
+   }
+}
+
+async fn open_editor(user: u64) {
+   let serial = STATE.with_borrow_mut(|state| {
+      state.opened += 1;
+      state.opened
+   });
+   let edit = STATE.with_borrow(|state| state.edits.0.get(&user).cloned());
+   let cached = cached(user).await;
+   let username = cached.as_ref().and_then(|user| said(user, "username"));
+   let own = match &edit {
+      // The cache holds the edited one.
+      Some(edit) => edit.original.clone(),
+      None => cached.as_ref().and_then(|user| said(user, "global_name")),
+   };
+   let avatar = edit
+      .as_ref()
+      .and_then(|edit| edit.real.get("avatar"))
+      .map(|json| Value::parse(json).and_then(|avatar| avatar.text()))
+      .unwrap_or_else(|| cached.as_ref().and_then(|user| said(user, "avatar")));
+   let person = Person {
+      id: user,
+      shown: own.or_else(|| username.clone()).unwrap_or_default(),
+      username: username.unwrap_or_default(),
+      avatar,
+   };
+   // Someone else's was asked for while the cache was read.
+   if STATE.with_borrow(|state| state.opened != serial) {
+      return;
+   }
+   match Editor::open(serial, person, edit.unwrap_or_default()) {
+      Ok(editor) => {
+         let old = STATE.with_borrow_mut(|state| state.editing.replace(editor));
+         drop(old);
+      },
+      Err(err) => {
+         write(
+            Level::Warn,
+            &format!("the edit dialog did not open: {}", err.name()),
+         )
+      },
+   }
+}
+
+/// Gives the dialog `serial`, if it is still open, what a lookup brought.
+fn deliver(serial: u64, found: Result<shop::Worn, String>, copied: bool) {
+   STATE.with_borrow_mut(|state| {
+      if let Some(editor) = &mut state.editing
+         && editor.serial == serial
+      {
+         editor.finish(found, copied);
+         let _ = editor.draw();
+      }
+   });
+}
+
+fn found(
+   worn: Result<Option<shop::Worn>, String>,
+   none: &str,
+   failed: &str,
+) -> Result<shop::Worn, String> {
+   match worn {
+      Ok(Some(worn)) if worn.iter().any(Option::is_some) => Ok(worn),
+      Ok(Some(_)) => Err(none.to_owned()),
+      Ok(None) => Err(failed.to_owned()),
+      Err(err) => {
+         write(Level::Error, &format!("{failed} {err}"));
+         Err(failed.to_owned())
+      },
+   }
 }
 
 fn user_of(arguments: &[Argument]) -> Option<u64> {
@@ -563,8 +462,8 @@ struct EditUsers;
 
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
-   description: "Gives people a name only you see, from the menu on them or /editname",
-   version: "0.1.1",
+   description: "Customize how users appear in your Discord client.",
+   version: "0.2.0",
    author: "Bilgi, based on Vencord's EditUsers by V",
    tags: Hook,
 )]
@@ -628,8 +527,8 @@ impl Plugin for EditUsers {
 
    fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
       STATE.with_borrow_mut(|state| {
-         if tag != Hook::Message || involves(&state.edits, payload) {
-            state.rewrite(&payload.json());
+         if tag != Hook::Message || state.edits.involves(payload) {
+            state.edits.rewrite(&payload.json(), current_user());
          }
       });
       Verdict::Keep
@@ -661,7 +560,7 @@ impl Plugin for EditUsers {
             .keys()
             .any(|id| text.contains(&format!("\"{id}\"")));
          if named && let Some(json) = body.json() {
-            state.rewrite(&json);
+            state.edits.rewrite(&json, current_user());
          }
       });
       None
@@ -673,68 +572,56 @@ impl Plugin for EditUsers {
    }
 
    async fn menu_action(_tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
-      let edit = STATE.with_borrow(|state| state.edits.0.get(&id).cloned());
-      let (current, real) = match edit {
-         Some(edit) => (edit.name, edit.original),
-         None => {
-            let real = cached(id)
-               .await
-               .map(|(username, global)| global.unwrap_or(username));
-            (String::new(), real)
-         },
-      };
-      let real = real.unwrap_or_else(|| "Their own name".to_owned());
-      match open_editor(id, &current, &real) {
-         Ok(editing) => STATE.with_borrow_mut(|state| state.editing = Some(editing)),
-         Err(err) => {
-            write(
-               Level::Warn,
-               &format!("the name dialog did not open: {}", err.name()),
-            )
-         },
-      }
+      open_editor(id).await;
+   }
+
+   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
+      let text = STATE.with_borrow(|state| tag_text(&state.edits.0.get(&id)?.tag))?;
+      Some(Rendered {
+         pieces: vec![Piece {
+            text:  text.to_owned(),
+            color: None,
+            icons: Vec::new(),
+         }],
+         tint:   None,
+      })
    }
 
    async fn ui_event(tag: Hook, event: Event, _place: Place) {
-      // Some(true) saves, Some(false) resets, None only closes.
-      let closed = STATE.with_borrow_mut(|state| {
-         let editing = state.editing.as_mut()?;
-         let then = match (tag, event) {
-            (Hook::Name, Event::Input(text)) => {
-               editing.draft = text;
-               return None;
-            },
-            (Hook::Name, Event::Submit(text)) => {
-               editing.draft = text;
-               Some(true)
-            },
-            (Hook::Save, Event::Press) => Some(true),
-            (Hook::Reset, Event::Press) => Some(false),
-            (Hook::Dialog, Event::Dismissed) => None,
-            _ => return None,
-         };
-         Some((state.editing.take()?, then))
+      let asked = STATE.with_borrow_mut(|state| {
+         let editor = state.editing.as_mut()?;
+         let then = editor.event(tag, event)?;
+         Some((editor.serial, editor.person.id, editor.result(), then))
       });
-      let Some((
-         Editing {
-            user,
-            draft,
-            dialog,
-         },
-         then,
-      )) = closed
-      else {
+      let Some((serial, user, edit, then)) = asked else {
          return;
       };
-      drop(dialog);
       match then {
-         Some(true) => {
-            save(user, &draft).await;
+         Then::Close => drop(STATE.with_borrow_mut(|state| state.editing.take())),
+         Then::Save { shop } => {
+            drop(STATE.with_borrow_mut(|state| state.editing.take()));
+            save(user, edit).await;
+            toast("User edits saved.");
+            if shop && let Err(err) = open_url("discord://-/shop") {
+               write(Level::Warn, &format!("opening the shop: {}", err.name()));
+            }
          },
-         Some(false) => {
-            reset(user).await;
+         Then::Shop(sku) => {
+            let worn = found(
+               shop::product(&sku).await,
+               "That shop item has no supported cosmetics.",
+               "Could not load that shop item.",
+            );
+            deliver(serial, worn, false);
          },
-         None => {},
+         Then::Copy(id) => {
+            let worn = found(
+               shop::worn_by(&id, current_place().guild).await.map(Some),
+               "That user has no equipped cosmetics to copy.",
+               "Could not load that user's profile.",
+            );
+            deliver(serial, worn, true);
+         },
       }
    }
 
@@ -746,7 +633,7 @@ impl Plugin for EditUsers {
          return Outcome::Reply("Your own name can't be changed here".to_owned());
       }
       if tag == Hook::ResetCommand {
-         let reply = if reset(user).await {
+         let reply = if rename(user, String::new()).await.is_some() {
             "They show under their own name again"
          } else {
             "They had no name of yours"
@@ -762,9 +649,13 @@ impl Plugin for EditUsers {
             }
          })
          .unwrap_or_default();
-      match save(user, name).await {
-         Some(name) => Outcome::Reply(format!("You now see them as {name}")),
-         None => Outcome::Reply("They show under their own name again".to_owned()),
-      }
+      let name = clean(name, NAME_MAX).unwrap_or_default();
+      let reply = if name.is_empty() {
+         "They show under their own name again".to_owned()
+      } else {
+         format!("You now see them as {name}")
+      };
+      rename(user, name).await;
+      Outcome::Reply(reply)
    }
 }

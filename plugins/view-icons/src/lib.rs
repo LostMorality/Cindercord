@@ -641,8 +641,8 @@ struct ViewIcons;
    settings: Options,
    platform: "desktop",
    grants: [discord_read, surfaces],
-   description: "Makes avatars and banners in user profiles clickable, adds View Icon/Banner/Avatar Decoration entries in the user, server and group channel context menu (Desktop)",
-   version: "1.3.2",
+   description: "Makes avatars and banners in user profiles clickable, adds View Icon/Banner/Avatar Decoration entries in the user, server and group channel context menu.",
+   version: "1.3.3",
    min_sunbird: "2026.12.24.0100",
    author: "acasamit",
 )]

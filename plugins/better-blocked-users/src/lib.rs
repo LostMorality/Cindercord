@@ -33,8 +33,8 @@ struct BetterBlockedUsers;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [],
-   description: "Allows you to search in blocked users list, adds profile buttons to it, groups hidden messages and skips the blocked profile prompt",
-   version: "1.1.0",
+   description: "Allows you to search in blocked users list, skips blocked profile prompt, and groups blocked / ignored messages (Desktop)",
+   version: "1.1.1",
    author: "Cindercord",
 )]
 impl Plugin for BetterBlockedUsers {

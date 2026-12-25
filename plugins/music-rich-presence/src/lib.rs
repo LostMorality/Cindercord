@@ -422,7 +422,7 @@ struct MusicRichPresence;
    platform: "desktop",
    grants: [gateway, gateway_send, discord_write, http],
    description: "Rich Presence for Last.FM/Listenbrainz",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "rini, V, angelcube, RuiNtD, blahaj.zip, archer_uwu",
    min_sunbird: "2026.12.19.2012",
 )]

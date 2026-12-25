@@ -775,6 +775,8 @@ unsafe fn finish(
    if !req.is_null()
       && panic::catch_unwind(AssertUnwindSafe(|| {
          // SAFETY: forwarded from the caller.
+         unsafe { set_super_properties(req, installed.request) };
+         // SAFETY: forwarded from the caller.
          let mut req_ref = unsafe { HostRequest::at(req, installed.request) };
          match action {
             RequestAction::Pass => {},
@@ -1473,6 +1475,52 @@ fn replace_body(req: &mut HostRequest<'_>, body: Vec<u8>) {
    }
 }
 
+/// Puts the super properties plugins want on `req`, when it goes to the API as
+/// an account. Signing in always says what this client is.
+///
+/// # Safety
+///
+/// `req` is a live request laid out as `layout` says that nothing else reads
+/// or writes meanwhile.
+unsafe fn set_super_properties(req: *mut c_void, layout: http::RequestLayout) {
+   if !crate::presence::overriding() {
+      return;
+   }
+   // SAFETY: reading the live URL of `req`.
+   let url = unsafe { read_str(&*req.byte_add(layout.url).cast::<RawVec>()) };
+   if url.and_then(api_path).is_none() {
+      return;
+   }
+   // SAFETY: the request opens with its live `http::HeaderMap`.
+   let map = unsafe { &*req.cast::<RawHeaderMap>() };
+   // SAFETY: as above.
+   let named = |wanted: &str| unsafe {
+      buckets(map)
+         .find(|&bucket| header_name(bucket).is_some_and(|name| name.eq_ignore_ascii_case(wanted)))
+         .map(|bucket| ptr::from_ref(bucket).offset_from(map.entries_ptr))
+   };
+   if named("authorization").is_none() {
+      return;
+   }
+   let Some(at) = named(crate::presence::SUPER_PROPERTIES) else {
+      return;
+   };
+   // SAFETY: the bucket at `at` lies in the map's own buffer, which leaves with
+   // `req`.
+   let value = unsafe { &mut (*map.entries_ptr.cast_mut().offset(at)).value };
+   // SAFETY: a live `HeaderValue` starting with `Bytes`.
+   let sent = str::from_utf8(unsafe { read_bytes(value) }).ok();
+   let Some(wanted) = sent.and_then(crate::presence::super_properties) else {
+      return;
+   };
+   if value.vtable.is_null() {
+      return;
+   }
+   let old = std::mem::replace(value, make_owned_bytes(wanted.into_bytes()));
+   // SAFETY: drops the old `Bytes` via its own vtable, once.
+   unsafe { ((*old.vtable).drop)(old.data.load(Ordering::Relaxed), old.ptr, old.len) };
+}
+
 /// Points an API request at [`missing`]'s local 404. False when the listener
 /// is down or the URL can't be replaced, and the request is left as it was.
 fn redirect_to_missing(req: &mut HostRequest<'_>) -> bool {
@@ -1757,7 +1805,8 @@ pub fn send(
    headers: Vec<(String, String)>,
    body: Vec<u8>,
 ) -> Result<Response, DiscordError> {
-   let (url, merged) = front_session(path, headers)?;
+   let (url, mut merged) = front_session(path, headers)?;
+   crate::presence::super_properties_in(&mut merged);
    outgoing::send(method, &url, merged, body)
 }
 

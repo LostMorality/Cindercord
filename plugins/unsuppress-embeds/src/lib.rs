@@ -60,11 +60,13 @@ fn permitted(message: &Message) -> bool {
       })
 }
 
+/// The original draws a picture, slashed on Suppress. Message rows take only
+/// Mana icons, and none is a slashed picture.
 fn row(tag: u32) -> MessageAction {
    let (label, icon, danger) = if tag == SUPPRESS {
       ("Suppress Embeds", "EyeSlash", true)
    } else {
-      ("Unsuppress Embeds", "Eye", false)
+      ("Unsuppress Embeds", "Image", false)
    };
    MessageAction {
       row:         Choice {
@@ -88,7 +90,6 @@ async fn toggle(message: &Message) {
    }
 
    let flags = message.flags();
-   let suppressed = flags.contains(MessageFlags::SUPPRESS_EMBEDS);
    let raw = message.encode_flags(flags ^ MessageFlags::SUPPRESS_EMBEDS);
    let result = send(Write {
       method: WriteMethod::Patch,
@@ -99,13 +100,7 @@ async fn toggle(message: &Message) {
    PENDING.with_borrow_mut(|pending| pending.remove(&id));
 
    match result {
-      Ok(response) if (200..300).contains(&response.status) => {
-         toast(if suppressed {
-            "Embeds unsuppressed"
-         } else {
-            "Embeds suppressed"
-         });
-      },
+      Ok(response) if (200..300).contains(&response.status) => {},
       Ok(response) if response.status == 403 => {
          toast("Could not update embeds (missing permission)")
       },
@@ -123,8 +118,8 @@ struct UnsuppressEmbeds;
 
 #[sunbird_sdk::plugin(
    grants: [discord_write, gateway],
-   description: "Suppresses or unsuppresses embeds on messages from the message menu",
-   version: "1.0.1",
+   description: "Allows you to unsuppress embeds in messages",
+   version: "1.0.2",
    min_sunbird: "2026.12.24.0100",
    author: "hakuxyz, amaanq",
 )]

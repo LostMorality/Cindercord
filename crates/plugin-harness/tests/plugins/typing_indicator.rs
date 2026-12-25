@@ -25,6 +25,17 @@ scenario!(draws_dots_until_the_typist_sends, |app| {
    assert_eq!(dots(app, 500), 0);
 });
 
+scenario!(drops_what_it_read_for_the_account_before, |app| {
+   let user = app.user().id();
+   app.switch_on_read("relationships", app.user().id());
+
+   app.change(Change::Typing { user, channel: 500 });
+   assert_eq!(dots(app, 500), 0);
+
+   app.change(Change::Typing { user, channel: 500 });
+   assert_eq!(dots(app, 500), 1);
+});
+
 scenario!(ignores_my_own_typing, |app| {
    app.change(Change::Typing {
       user:    app.me(),

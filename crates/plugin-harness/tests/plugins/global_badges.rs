@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use phoenix_runtime::Chosen;
 use plugin_harness::{
    App,
    Read,
@@ -53,6 +54,8 @@ struct Listed {
    description:               String,
    #[serde(default, skip_serializing)]
    complex_icon_animated_url: Option<String>,
+   #[serde(default, skip_serializing)]
+   info_label:                Option<String>,
 }
 
 const EQUIBADGES: &str = "https://badges.equicord.org/users";
@@ -90,7 +93,7 @@ fn directory(app: &App, user: User) -> Vec<Listed> {
 scenario!(puts_a_mods_badge_ahead_of_discords_on_a_profile, |app| {
    let user = wearing(app, &[CONTRIBUTOR]);
 
-   assert_eq!(profile(app, user), ["Vencord Contributor", "Nitro"]);
+   assert_eq!(profile(app, user), ["Contributor", "Nitro"]);
    assert_eq!(profile(app, app.user()), ["Nitro"]);
 });
 
@@ -103,34 +106,60 @@ scenario!(leaves_out_art_from_a_host_it_does_not_know, |app| {
    assert_eq!(profile(app, user), ["Nitro"]);
 });
 
-scenario!(shows_badgevault_badges_once_switched_on, |app| {
-   let user = wearing(app, &[Entry {
-      r#mod:   "badgevault",
-      badge:   "https://cdn.discordapp.com/emojis/1.webp",
-      tooltip: "Mine",
-   }]);
-   assert_eq!(profile(app, user), ["Nitro"]);
+const BADGEVAULT: Entry = Entry {
+   r#mod:   "badgevault",
+   badge:   "https://cdn.discordapp.com/emojis/1.webp",
+   tooltip: "Mine",
+};
 
-   app.setting("badgeVault").switch(true);
+const NEKOCORD: Entry = Entry {
+   r#mod:   "nekocord",
+   badge:   "https://cdn.discordapp.com/emojis/2.webp",
+   tooltip: "Cat",
+};
 
-   assert_eq!(profile(app, user), ["Mine", "Nitro"]);
+scenario!(shows_every_mods_badges_from_the_start, |app| {
+   let user = wearing(app, &[BADGEVAULT, NEKOCORD]);
+
+   assert_eq!(profile(app, user), ["Mine", "Cat", "Nitro"]);
 });
+
+scenario!(
+   shows_the_picked_mods_alone,
+   storage = None,
+   settings = &[(
+      "showClientMods",
+      Chosen::List(vec!["showNekocord".to_owned()])
+   )],
+   |app| {
+      let user = wearing(app, &[BADGEVAULT, NEKOCORD]);
+
+      assert_eq!(profile(app, user), ["Cat", "Nitro"]);
+   }
+);
+
+scenario!(
+   keeps_badgevault_off_for_who_had_it_off,
+   storage = None,
+   settings = &[("badgeVault", Chosen::Switch(false))],
+   |app| {
+      let user = wearing(app, &[BADGEVAULT, NEKOCORD]);
+
+      assert_eq!(profile(app, user), ["Cat", "Nitro"]);
+   }
+);
 
 scenario!(names_the_mod_in_the_badge_directory, |app| {
    let user = wearing(app, &[CONTRIBUTOR]);
-   let listed = |app: &App| {
-      directory(app, user)
-         .into_iter()
-         .map(|badge| (badge.name, badge.description))
-         .collect::<Vec<(String, String)>>()
+
+   let badges = directory(app, user);
+
+   let [badge] = &badges[..] else {
+      panic!("{} badges listed", badges.len());
    };
-   let badge = |description: &str| vec![("Vencord Contributor".to_owned(), description.to_owned())];
-
-   assert_eq!(listed(app), badge("Badge from Vencord."));
-
-   app.setting("showCustom").switch(false);
-
-   assert_eq!(listed(app), badge(""));
+   assert_eq!(badge.name, "Contributor");
+   assert_eq!(badge.description, "Contributor");
+   assert_eq!(badge.info_label.as_deref(), Some("Vencord"));
 });
 
 scenario!(keeps_its_badges_when_equibadges_is_down, |app| {
@@ -139,7 +168,7 @@ scenario!(keeps_its_badges_when_equibadges_is_down, |app| {
    app.web(EQUIBADGES, 503, &Directory { badges: Vec::new() });
    app.restart();
 
-   assert_eq!(profile(app, user), ["Vencord Contributor", "Nitro"]);
+   assert_eq!(profile(app, user), ["Contributor", "Nitro"]);
 });
 
 scenario!(shows_art_listed_twice_once, |app| {
@@ -148,7 +177,7 @@ scenario!(shows_art_listed_twice_once, |app| {
       ..CONTRIBUTOR
    }]);
 
-   assert_eq!(profile(app, user), ["Vencord Contributor", "Nitro"]);
+   assert_eq!(profile(app, user), ["Contributor", "Nitro"]);
 });
 
 scenario!(leaves_badges_from_discord_to_discord, |app| {
@@ -161,7 +190,7 @@ scenario!(leaves_badges_from_discord_to_discord, |app| {
    assert_eq!(profile(app, user), ["Nitro"]);
 });
 
-scenario!(names_the_mod_only_for_a_role_it_does_not_name, |app| {
+scenario!(words_a_badge_as_its_mod_does, |app| {
    let user = wearing(app, &[
       Entry {
          badge: "https://badges.vencord.dev/cute.png",

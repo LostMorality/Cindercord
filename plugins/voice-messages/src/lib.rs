@@ -22,9 +22,11 @@ use sunbird::plugin::{
       WriteMethod,
       send,
    },
+   files,
    host::{
       now,
       running_on,
+      sleep,
    },
    http::{
       Method as HttpMethod,
@@ -49,23 +51,24 @@ use sunbird::plugin::{
    ui::{
       Action,
       Align,
+      BoxStyle,
       Button,
       ButtonStyle,
       Choice,
       Component,
+      Dialog,
+      DialogSize,
+      Justify,
+      Label,
       MenuAction,
       MenuTarget,
       Mounted,
       Node,
-      Progress,
       Space,
       Stack,
-      Text,
-      TextStyle,
-      Toggle,
       UiError,
       add_menu_action,
-      open_page,
+      open_dialog,
       toast,
    },
 };
@@ -79,13 +82,41 @@ const WAVEFORM_MAX_VALUE: f64 = 255.0;
 const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 const UPLOAD_NAME: &str = "voice-message.ogg";
 
-/// Node tags on the recorder page.
+/// What Discord is told of audio that could not be read.
+const DEFAULT_WAVEFORM: [u8; 9] = [0; 9];
+const DEFAULT_DURATION: f64 = 1.0;
+const CONVERTER: &str = "https://convertio.co/mp3-opus/";
+/// The most often a file is asked how long it is, ten times a second.
+const MEASURES: u32 = 50;
+const TICK_MS: u32 = 100;
+/// The extensions the file picker offers and what each one's type is.
+const AUDIO: [(&str, &str); 12] = [
+   ("ogg", "audio/ogg"),
+   ("oga", "audio/ogg"),
+   ("opus", "audio/ogg"),
+   ("mp3", "audio/mpeg"),
+   ("wav", "audio/wav"),
+   ("m4a", "audio/x-m4a"),
+   ("aac", "audio/aac"),
+   ("flac", "audio/flac"),
+   ("weba", "audio/webm"),
+   ("webm", "audio/webm"),
+   ("wma", "audio/x-ms-wma"),
+   ("aiff", "audio/aiff"),
+];
+/// The preview's waveform.
+const BARS: usize = 60;
+const BAR_LEAST: u32 = 3;
+const BAR_MOST: u32 = 24;
+
+/// Node tags in the recorder.
 const TAG_ROOT: u32 = 1;
 const TAG_RECORD: u32 = 2;
 const TAG_PREVIEW: u32 = 3;
 const TAG_STATIC: u32 = 4;
 const TAG_MENU: u32 = 5;
 const TAG_SEND: u32 = 6;
+const TAG_UPLOAD: u32 = 8;
 /// `deferred`: reads what the account may do in a channel.
 const TAG_ROOM: u32 = 7;
 /// Listener tags for the `audio` surface.
@@ -99,52 +130,97 @@ const SENDS_VOICE: u64 = 1 << 11 | 1 << 46;
 /// media channels.
 const UNSENDABLE: [u64; 4] = [4, 14, 15, 16];
 
-const RECORD_LABEL: &str = "Record";
-const PREVIEW_LABEL: &str = "Play preview";
-const SEND_LABEL: &str = "Send";
-
 thread_local! {
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
    static MENU: RefCell<Option<Action>> = const { RefCell::new(None) };
    static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
    /// Set while `record-start` or `record-stop` runs, so a second press waits its turn.
    static BUSY: Cell<bool> = const { Cell::new(false) };
-   /// Set while a take uploads, so a second press doesn't send it twice.
-   static SENDING: Cell<bool> = const { Cell::new(false) };
+   /// Counts the recordings and files taken, so a slow answer never lands on a later one.
+   static TAKES: Cell<u64> = const { Cell::new(0) };
+   /// Counts the recorders opened, so a picked file never lands in a later one.
+   static OPENED: Cell<u64> = const { Cell::new(0) };
 }
 
-/// A finished recording: where the host wrote it and what it measured.
+/// A finished recording or an uploaded file.
 struct Take {
-   path:        String,
-   format:      String,
-   duration_ms: u64,
-   waveform:    Vec<u8>,
-   /// The file's bytes, when it is Ogg Opus and so can be sent.
-   bytes:       Option<Vec<u8>>,
+   number: u64,
+   mime:   String,
+   bytes:  Vec<u8>,
+   audio:  Audio,
+   /// Why the file's audio could not be read. It can be sent all the same.
+   error:  Option<String>,
+   /// Set while the file's length is looked up, which sending waits for.
+   timing: bool,
 }
 
-/// The recorder page for one channel.
+impl Take {
+   fn new(mime: String, bytes: Vec<u8>, audio: Audio) -> Self {
+      let number = TAKES.get() + 1;
+      TAKES.set(number);
+      Self {
+         number,
+         mime,
+         bytes,
+         audio,
+         error: None,
+         timing: false,
+      }
+   }
+}
+
+/// What the preview shows of a take.
+struct Player {
+   /// The play or pause sign.
+   sign:   Node,
+   time:   Node,
+   bars:   Vec<(Node, u32)>,
+   /// How many bars are drawn as played.
+   played: usize,
+}
+
+/// The recorder for one channel.
 struct Recorder {
-   _mounted:  Mounted,
-   channel:   u64,
-   record:    Node,
-   preview:   Node,
-   send:      Node,
-   timer:     Node,
-   level:     Node,
-   summary:   Node,
-   waveform:  Node,
+   number:     u64,
+   _mounted:   Mounted,
+   _footer:    Node,
+   channel:    u64,
+   record:     Node,
+   send:       Node,
+   /// Holds the preview, swapped as it changes.
+   preview:    (Node, Option<Node>),
+   /// The running recording's time.
+   timer:      Option<Node>,
+   player:     Option<Player>,
    /// The running recording's audio id and when it started.
-   recording: Option<(u64, u64)>,
+   recording:  Option<(u64, u64)>,
    /// The playing preview's audio id.
-   playing:   Option<u64>,
-   take:      Option<Take>,
+   playing:    Option<u64>,
+   take:       Option<Take>,
    _listeners: Vec<Listener>,
 }
 
+impl Recorder {
+   /// Whether the take can go out. Not during another recording, which sending
+   /// the take before it would throw away.
+   fn can_send(&self) -> bool {
+      self.recording.is_none() && self.take.as_ref().is_some_and(|take| !take.timing)
+   }
+}
+
 struct Audio {
+   /// In seconds.
    duration: f64,
-   waveform: String,
+   waveform: Vec<u8>,
+}
+
+impl Default for Audio {
+   fn default() -> Self {
+      Self {
+         duration: DEFAULT_DURATION,
+         waveform: DEFAULT_WAVEFORM.to_vec(),
+      }
+   }
 }
 
 /// One Opus packet: where it starts on the timeline and how many bytes it
@@ -282,7 +358,7 @@ fn unbase64(text: &str) -> Option<Vec<u8>> {
    clippy::cast_precision_loss,
    reason = "bin counts and byte values are small and clamped"
 )]
-fn waveform(frames: &[Frame], duration: f64) -> String {
+fn waveform(frames: &[Frame], duration: f64) -> Vec<u8> {
    let bins = ((duration * WAVEFORM_BINS_PER_SECOND).floor() as usize)
       .clamp(WAVEFORM_MIN_BINS.min(frames.len().max(1)), WAVEFORM_MAX_BINS);
    let total_ms = (duration * 1000.0).max(1.0);
@@ -323,7 +399,7 @@ fn waveform(frames: &[Frame], duration: f64) -> String {
          *value = (*value * ratio).floor().min(WAVEFORM_MAX_VALUE);
       }
    }
-   base64(&values.iter().map(|value| *value as u8).collect::<Vec<_>>())
+   values.iter().map(|value| *value as u8).collect()
 }
 
 #[expect(clippy::cast_precision_loss, reason = "sample counts fit an f64")]
@@ -400,7 +476,32 @@ async fn discord(method: WriteMethod, path: String, body: String) -> Result<Stri
    Ok(response.body)
 }
 
-async fn send_voice(channel: u64, bytes: Vec<u8>, audio: &Audio, silent: bool) -> Result<(), String> {
+/// The message a reply in `channel` is open to, as the body's
+/// `message_reference`.
+fn reply_in(channel: u64) -> String {
+   let open = || {
+      let draft = Value::parse(&call("composer", "get-draft", "{}").ok()?)?;
+      let here = draft.get("channel")?;
+      let here = here.unsigned().or_else(|| here.text()?.parse().ok())?;
+      let message = draft.get("reply")?.get("message")?.text()?;
+      (here == channel)
+         .then(|| message.parse::<u64>().ok())
+         .flatten()
+   };
+   open().map_or_else(
+      || "null".to_owned(),
+      |message| format!(r#"{{"channel_id":"{channel}","message_id":"{message}"}}"#),
+   )
+}
+
+async fn send_voice(
+   channel: u64,
+   bytes: Vec<u8>,
+   audio: &Audio,
+   silent: bool,
+) -> Result<(), String> {
+   // The reply that is open now, not the one open once the file is up.
+   let reference = reply_in(channel);
    let size = bytes.len();
    let slot = discord(
       WriteMethod::Post,
@@ -437,10 +538,10 @@ async fn send_voice(channel: u64, bytes: Vec<u8>, audio: &Audio, silent: bool) -
    let flags = VOICE_MESSAGE_FLAG | if silent { SUPPRESS_NOTIFICATIONS_FLAG } else { 0 };
    let nonce = now().saturating_sub(DISCORD_EPOCH) << 22;
    let body = format!(
-      r#"{{"flags":{flags},"channel_id":"{channel}","content":"","nonce":"{nonce}","sticker_ids":[],"type":0,"attachments":[{{"id":"0","filename":"{UPLOAD_NAME}","uploaded_filename":{},"duration_secs":{},"waveform":"{}"}}]}}"#,
+      r#"{{"flags":{flags},"channel_id":"{channel}","content":"","nonce":"{nonce}","sticker_ids":[],"type":0,"attachments":[{{"id":"0","filename":"{UPLOAD_NAME}","uploaded_filename":{},"duration_secs":{},"waveform":"{}"}}],"message_reference":{reference}}}"#,
       escape_json(&uploaded),
       audio.duration,
-      audio.waveform,
+      base64(&audio.waveform),
    );
    discord(WriteMethod::Post, format!("/channels/{channel}/messages"), body).await?;
    Ok(())
@@ -450,55 +551,59 @@ fn ui<T>(result: Result<T, UiError>) -> Result<T, String> {
    result.map_err(|err| err.name().to_owned())
 }
 
-const fn stack(gap: Space, align: Align) -> Stack {
-   Stack {
-      gap,
-      align,
-      wrap: false,
+fn plain_box() -> BoxStyle {
+   BoxStyle {
+      row:          false,
+      gap:          0,
+      align:        Align::Stretch,
+      justify:      Justify::Start,
+      wrap:         false,
+      fill:         true,
+      width:        None,
+      min_width:    None,
+      max_width:    None,
+      height:       None,
+      padding:      (0, 0),
+      margin:       (0, 0),
+      background:   None,
+      border:       None,
+      border_width: 0,
+      radius:       0,
+      opacity:      1.0,
+      hover:        None,
+      pressable:    false,
    }
 }
 
-fn text_node(value: &str, style: TextStyle) -> Result<Node, String> {
-   ui(Node::create(
-      TAG_STATIC,
-      &Component::Text(Text {
-         value: value.to_owned(),
-         style,
-         color: None,
-      }),
-   ))
+fn label(text: &str, size: u32, weight: u32, color: &str, opacity: f32) -> Label {
+   Label {
+      text: text.to_owned(),
+      size,
+      weight,
+      color: Some(color.to_owned()),
+      opacity,
+      clip: false,
+   }
 }
 
-fn set_text(node: &Node, value: &str, style: TextStyle) {
-   let _ = node.update(&Component::Text(Text {
-      value: value.to_owned(),
-      style,
-      color: None,
-   }));
+fn text_node(
+   text: &str,
+   size: u32,
+   weight: u32,
+   color: &str,
+   opacity: f32,
+) -> Result<Node, UiError> {
+   Node::create_label(TAG_STATIC, &label(text, size, weight, color, opacity))
 }
 
-fn set_toggle(node: &Node, label: &str, on: bool) {
-   let _ = node.update(&Component::Toggle(Toggle {
+fn button(label: &str, disabled: bool) -> Component {
+   Component::Button(Button {
       label: label.to_owned(),
-      on,
-   }));
-}
-
-fn set_send(node: &Node, enabled: bool) {
-   let _ = node.update(&Component::Button(Button {
-      label:    SEND_LABEL.to_owned(),
-      icon:     None,
-      style:    ButtonStyle::Primary,
-      active:   false,
-      disabled: !enabled,
-   }));
-}
-
-fn set_level(node: &Node, level: f32) {
-   let _ = node.update_progress(&Progress {
-      value: level.clamp(0.0, 1.0),
-      label: "Microphone level".to_owned(),
-   });
+      icon: None,
+      style: ButtonStyle::Primary,
+      active: false,
+      disabled,
+   })
 }
 
 /// `m:ss`, as the original's timer shows.
@@ -507,22 +612,8 @@ fn clock(ms: u64) -> String {
    format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-/// The waveform as a row of block characters, 64 wide at most, standing in for the original's
-/// drawn waveform.
-fn waveform_text(waveform: &[u8]) -> String {
-   const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-   if waveform.is_empty() {
-      return String::new();
-   }
-   let width = waveform.len().min(64);
-   (0..width)
-      .map(|column| {
-         let from = column * waveform.len() / width;
-         let to = ((column + 1) * waveform.len() / width).max(from + 1);
-         let peak = waveform[from..to].iter().copied().max().unwrap_or(0);
-         BLOCKS[usize::from(peak) * (BLOCKS.len() - 1) / 255]
-      })
-      .collect()
+fn time_label(ms: u64) -> Label {
+   label(&clock(ms), 13, 400, "text-default", 0.8)
 }
 
 fn audio_id(answer: &str) -> Option<u64> {
@@ -533,84 +624,335 @@ fn with_recorder<T>(update: impl FnOnce(&mut Recorder) -> T) -> Option<T> {
    RECORDER.with_borrow_mut(|recorder| recorder.as_mut().map(update))
 }
 
-/// Opens the recorder for `channel`: a record toggle with a live timer and level, then a
-/// preview of the take with its length and waveform, like the original's Record Voice Message
+/// The rounded bar a preview is drawn in.
+fn pill(gap: u32) -> Result<Node, UiError> {
+   Node::create_box(TAG_STATIC, &BoxStyle {
+      row: true,
+      gap,
+      align: Align::Center,
+      height: Some(48),
+      padding: (16, 0),
+      background: Some("background-base-lower".to_owned()),
+      radius: 24,
+      ..plain_box()
+   })
+}
+
+/// The preview before a take and while one records, and its time.
+fn idle(recording: bool) -> Result<(Node, Node), UiError> {
+   let bar = pill(8)?;
+   let dot = if recording {
+      "status-danger"
+   } else {
+      "control-secondary-background-default"
+   };
+   bar.insert(
+      &Node::create_box(TAG_STATIC, &BoxStyle {
+         fill: false,
+         width: Some(16),
+         min_width: Some(16),
+         height: Some(16),
+         background: Some(dot.to_owned()),
+         radius: 8,
+         ..plain_box()
+      })?,
+      None,
+   );
+   let time = Node::create_label(TAG_STATIC, &time_label(0))?;
+   bar.insert(&time, None);
+   let middle = Node::create_box(TAG_STATIC, &BoxStyle {
+      row: true,
+      justify: Justify::Center,
+      ..plain_box()
+   })?;
+   let words = if recording { "RECORDING" } else { "----" };
+   middle.insert(&text_node(words, 16, 600, "text-default", 0.5)?, None);
+   bar.insert(&middle, None);
+   Ok((bar, time))
+}
+
+fn bar_style(height: u32, played: bool) -> BoxStyle {
+   BoxStyle {
+      fill: false,
+      width: Some(3),
+      height: Some(height),
+      background: Some(if played { "text-default" } else { "text-muted" }.to_owned()),
+      radius: 1,
+      ..plain_box()
+   }
+}
+
+fn sign(playing: bool) -> Component {
+   Component::Icon(Icon::Mana(
+      if playing { "Pause" } else { "Play" }.to_owned(),
+   ))
+}
+
+/// The heights of the preview's bars for `waveform`.
+fn bar_heights(waveform: &[u8]) -> Vec<u32> {
+   let width = waveform.len().clamp(1, BARS);
+   (0..width)
+      .map(|column| {
+         let from = column * waveform.len() / width;
+         let to = ((column + 1) * waveform.len() / width).max(from + 1);
+         let peak = waveform
+            .get(from..to)
+            .and_then(|bins| bins.iter().max())
+            .map_or(0, |bin| u32::from(*bin));
+         BAR_LEAST + peak * (BAR_MOST - BAR_LEAST) / 255
+      })
+      .collect()
+}
+
+/// A take's preview: play or pause, the waveform and the length.
+fn player(audio: &Audio) -> Result<(Node, Player), UiError> {
+   let bar = pill(12)?;
+   let press = Node::create_box(TAG_PREVIEW, &BoxStyle {
+      row: true,
+      align: Align::Center,
+      justify: Justify::Center,
+      fill: false,
+      width: Some(32),
+      height: Some(32),
+      background: Some("brand-500".to_owned()),
+      radius: 16,
+      pressable: true,
+      ..plain_box()
+   })?;
+   let icon = Node::create(TAG_STATIC, &sign(false))?;
+   icon.set_active_color(Some(0xFF_FFFF))?;
+   press.insert(&icon, None);
+   bar.insert(&press, None);
+   let wave = Node::create_box(TAG_STATIC, &BoxStyle {
+      row: true,
+      gap: 2,
+      align: Align::Center,
+      ..plain_box()
+   })?;
+   let bars = bar_heights(&audio.waveform)
+      .into_iter()
+      .map(|height| {
+         let node = Node::create_box(TAG_STATIC, &bar_style(height, false))?;
+         wave.insert(&node, None);
+         Ok((node, height))
+      })
+      .collect::<Result<Vec<_>, UiError>>()?;
+   bar.insert(&wave, None);
+   let time = Node::create_label(TAG_STATIC, &time_label(millis(audio.duration)))?;
+   bar.insert(&time, None);
+   Ok((bar, Player {
+      sign: icon,
+      time,
+      bars,
+      played: 0,
+   }))
+}
+
+#[expect(
+   clippy::cast_possible_truncation,
+   clippy::cast_sign_loss,
+   reason = "a length in seconds is positive and small"
+)]
+fn millis(seconds: f64) -> u64 {
+   (seconds * 1000.0) as u64
+}
+
+/// What the original warns with for a file that isn't Ogg.
+fn warning(mime: &str) -> Result<Node, UiError> {
+   let card = Node::create_box(TAG_STATIC, &BoxStyle {
+      gap: 8,
+      margin: (16, 0),
+      padding: (16, 16),
+      background: Some("background-feedback-mod-warning".to_owned()),
+      border: Some("background-feedback-warning".to_owned()),
+      border_width: 1,
+      radius: 8,
+      ..plain_box()
+   })?;
+   let color = "text-feedback-warning";
+   let lines = [
+      (
+         format!(
+            "Voice Messages have to be OggOpus to be playable on iOS. This file is `{mime}` so it \
+             will not be playable on iOS."
+         ),
+         format!(
+            "Voice Messages have to be OggOpus to be playable on iOS. This file is {mime} so it \
+             will not be playable on iOS."
+         ),
+      ),
+      (
+         format!(
+            "To fix it, first convert it to OggOpus, for example using the [convertio web \
+             converter]({CONVERTER})"
+         ),
+         format!(
+            "To fix it, first convert it to OggOpus, for example using the convertio web \
+             converter ({CONVERTER})"
+         ),
+      ),
+   ];
+   for (markup, plain) in lines {
+      let line = Node::create_message_text(TAG_STATIC, &markup, Some(color), None)
+         .or_else(|_| text_node(&plain, 14, 400, color, 1.0))?;
+      card.insert(&line, None);
+   }
+   Ok(card)
+}
+
+/// Draws the preview for what the recorder holds now.
+fn show_preview(recorder: &mut Recorder) -> Result<(), UiError> {
+   let body = Node::create_box(TAG_STATIC, &plain_box())?;
+   recorder.timer = None;
+   recorder.player = None;
+   match &recorder.take {
+      Some(Take {
+         error: Some(error), ..
+      }) => {
+         let why = format!("Failed to parse selected audio file: {error}");
+         body.insert(
+            &text_node(&why, 14, 400, "text-feedback-critical", 1.0)?,
+            None,
+         );
+      },
+      Some(take) if recorder.recording.is_none() => {
+         let (bar, shown) = player(&take.audio)?;
+         body.insert(&bar, None);
+         recorder.player = Some(shown);
+      },
+      _ => {
+         let (bar, time) = idle(recorder.recording.is_some())?;
+         body.insert(&bar, None);
+         recorder.timer = Some(time);
+      },
+   }
+   if let Some(take) = recorder
+      .take
+      .as_ref()
+      .filter(|take| take.mime != "audio/ogg")
+   {
+      body.insert(&warning(&take.mime)?, None);
+   }
+   if let Some(old) = recorder.preview.1.take() {
+      recorder.preview.0.remove(&old);
+   }
+   recorder.preview.0.insert(&body, None);
+   recorder.preview.1 = Some(body);
+   Ok(())
+}
+
+/// Draws the recorder again after something in it changed.
+fn refresh(recorder: &mut Recorder) {
+   let record = if recorder.recording.is_some() {
+      "Stop recording"
+   } else {
+      "Start recording"
+   };
+   let drawn = recorder
+      .record
+      .update(&button(record, false))
+      .and_then(|()| {
+         recorder
+            .send
+            .update(&button("Send", !recorder.can_send()))
+      })
+      .and_then(|()| show_preview(recorder));
+   if let Err(err) = drawn {
+      write(
+         Level::Warn,
+         &format!("drawing the recorder: {}", err.name()),
+      );
+   }
+}
+
+/// Opens the recorder for `channel`, like the original's Record Voice Message
 /// modal.
 fn open_recorder(channel: u64) -> Result<(), String> {
    close_recorder();
-   let root = ui(Node::create(TAG_ROOT, &Component::Column(stack(Space::Md, Align::Stretch))))?;
-   let controls = ui(Node::create(TAG_STATIC, &Component::Row(stack(Space::Sm, Align::Center))))?;
-   let record = ui(Node::create(
-      TAG_RECORD,
-      &Component::Toggle(Toggle {
-         label: RECORD_LABEL.to_owned(),
-         on:    false,
-      }),
-   ))?;
-   controls.insert(&record, None);
-   let timer = text_node("0:00 ----", TextStyle::Code)?;
-   controls.insert(&timer, None);
-   root.insert(&controls, None);
-   let level = ui(Node::create_progress(TAG_STATIC, &Progress {
-      value: 0.0,
-      label: "Microphone level".to_owned(),
+   let root = ui(Node::create_box(TAG_ROOT, &plain_box()))?;
+   let controls = ui(Node::create_box(TAG_STATIC, &BoxStyle {
+      row: true,
+      gap: 8,
+      margin: (0, 16),
+      ..plain_box()
    }))?;
-   root.insert(&level, None);
-   root.insert(&ui(Node::create(TAG_STATIC, &Component::Divider))?, None);
-   root.insert(&text_node("Preview", TextStyle::Heading)?, None);
-   let summary = text_node("Nothing recorded yet", TextStyle::Muted)?;
-   root.insert(&summary, None);
-   let waveform = text_node("", TextStyle::Code)?;
-   root.insert(&waveform, None);
-   let preview = ui(Node::create(
-      TAG_PREVIEW,
-      &Component::Toggle(Toggle {
-         label: PREVIEW_LABEL.to_owned(),
-         on:    false,
-      }),
-   ))?;
-   root.insert(&preview, None);
-   let send = ui(Node::create(
-      TAG_SEND,
-      &Component::Button(Button {
-         label:    SEND_LABEL.to_owned(),
-         icon:     None,
-         style:    ButtonStyle::Primary,
-         active:   false,
-         disabled: true,
-      }),
-   ))?;
-   root.insert(&send, None);
-   root.insert(
-      &text_node("To send a file instead, use /voicemessage with an Ogg Opus file.", TextStyle::Muted)?,
+   let record = ui(Node::create(TAG_RECORD, &button("Start recording", false)))?;
+   let upload = ui(Node::create(TAG_UPLOAD, &button("Upload File", false)))?;
+   for button in [&record, &upload] {
+      // A third of the dialog each, the last one left empty.
+      let cell = ui(Node::create_box(TAG_STATIC, &BoxStyle {
+         width: Some(138),
+         fill: false,
+         ..plain_box()
+      }))?;
+      cell.insert(button, None);
+      controls.insert(&cell, None);
+   }
+   root.insert(&controls, None);
+   let heading = ui(Node::create_box(TAG_STATIC, &BoxStyle {
+      margin: (0, 8),
+      ..plain_box()
+   }))?;
+   heading.insert(
+      &ui(text_node("Preview", 16, 500, "text-default", 1.0))?,
       None,
    );
+   root.insert(&heading, None);
+   let preview = ui(Node::create_box(TAG_STATIC, &plain_box()))?;
+   root.insert(&preview, None);
 
-   let mut listeners = Vec::with_capacity(3);
-   for (tag, kind) in [
+   let footer = ui(Node::create(
+      TAG_STATIC,
+      &Component::Row(Stack {
+         gap:   Space::Sm,
+         align: Align::Center,
+         wrap:  false,
+      }),
+   ))?;
+   let send = ui(Node::create(TAG_SEND, &button("Send", true)))?;
+   footer.insert(&send, None);
+
+   // Only Windows records, and a file can be sent without the levels.
+   let listeners = [
       (LISTEN_LEVEL, "record-level"),
       (LISTEN_ENDED, "playback-ended"),
       (LISTEN_FAILED, "playback-error"),
-   ] {
-      let listener = listen(tag, "audio", kind, "null").map_err(|err| format!("{kind}: {}", err.name()))?;
-      listeners.push(listener);
-   }
-   let mounted = ui(open_page("Record Voice Message", &root))?;
-   RECORDER.set(Some(Recorder {
+   ]
+   .into_iter()
+   .filter_map(|(tag, kind)| {
+      listen(tag, "audio", kind, "null")
+         .inspect_err(|err| write(Level::Info, &format!("no {kind}: {}", err.name())))
+         .ok()
+   })
+   .collect();
+   let mounted = ui(open_dialog(
+      &Dialog {
+         title:    "Record Voice Message".to_owned(),
+         subtitle: None,
+         size:     DialogSize::Small,
+      },
+      &root,
+      Some(&footer),
+   ))?;
+   let number = OPENED.get() + 1;
+   OPENED.set(number);
+   let mut recorder = Recorder {
+      number,
       _mounted: mounted,
+      _footer: footer,
       channel,
       record,
-      preview,
       send,
-      timer,
-      level,
-      summary,
-      waveform,
+      preview: (preview, None),
+      timer: None,
+      player: None,
       recording: None,
       playing: None,
       take: None,
       _listeners: listeners,
-   }));
+   };
+   ui(show_preview(&mut recorder))?;
+   RECORDER.set(Some(recorder));
    Ok(())
 }
 
@@ -626,208 +968,292 @@ fn close_recorder() {
       }
    }
    if let Some(id) = recorder.playing {
-      let _ = call("audio", "stop", &format!("{{\"id\":{id}}}"));
+      stop_sound(id);
    }
+}
+
+fn stop_sound(id: u64) {
+   let _ = call("audio", "stop", &format!("{{\"id\":{id}}}"));
+}
+
+/// Shows the first `played` bars as played and `time` beside them.
+fn show_progress(player: &mut Player, played: usize, time: u64) {
+   let (from, to) = (player.played.min(played), player.played.max(played));
+   for (node, height) in player.bars.get(from..to).unwrap_or_default() {
+      let _ = node.update_box(&bar_style(*height, played > player.played));
+   }
+   player.played = played;
+   let _ = player.time.update_label(&time_label(time));
 }
 
 fn stop_preview(recorder: &mut Recorder) {
    if let Some(id) = recorder.playing.take() {
-      let _ = call("audio", "stop", &format!("{{\"id\":{id}}}"));
+      stop_sound(id);
    }
-   set_toggle(&recorder.preview, PREVIEW_LABEL, false);
+   if let (Some(player), Some(take)) = (&mut recorder.player, &recorder.take) {
+      let _ = player.sign.update(&sign(false));
+      show_progress(player, 0, millis(take.audio.duration));
+   }
 }
 
-fn start_recording() {
+fn toggle_recording() {
    if BUSY.replace(true) {
       return;
    }
    with_recorder(|recorder| {
-      stop_preview(recorder);
-      if recorder.recording.is_some() {
-         set_toggle(&recorder.record, RECORD_LABEL, true);
-         return;
+      if let Some((id, _)) = recorder.recording.take() {
+         stop_recording(recorder, id);
+      } else {
+         start_recording(recorder);
       }
-      match call("audio", "record-start", "{\"format\":\"ogg\"}") {
-         Ok(answer) => {
-            match audio_id(&answer) {
-               Some(id) => {
-                  recorder.recording = Some((id, now()));
-                  recorder.take = None;
-                  set_send(&recorder.send, false);
-                  set_toggle(&recorder.record, RECORD_LABEL, true);
-                  set_text(&recorder.timer, "0:00 RECORDING", TextStyle::Code);
-               },
-               None => set_toggle(&recorder.record, RECORD_LABEL, false),
-            }
-         },
-         Err(err) => {
-            write(Level::Warn, &format!("starting a recording: {}", err.name()));
-            toast("Couldn't start recording. Is a microphone connected?");
-            set_toggle(&recorder.record, RECORD_LABEL, false);
-         },
-      }
+      refresh(recorder);
    });
    BUSY.set(false);
 }
 
-fn stop_recording() {
-   if BUSY.replace(true) {
-      return;
-   }
-   with_recorder(|recorder| {
-      let Some((id, _)) = recorder.recording.take() else {
-         return;
-      };
-      set_toggle(&recorder.record, RECORD_LABEL, false);
-      set_level(&recorder.level, 0.0);
-      let take = call("audio", "record-stop", &format!("{{\"id\":{id},\"data\":true}}"))
-         .map_err(|err| err.name().to_owned())
-         .and_then(|answer| {
-            let answer = Value::parse(&answer).ok_or("the recorder answered no JSON")?;
-            let format = answer.get("format").and_then(|format| format.text()).unwrap_or_default();
-            let bytes = (format == "ogg")
-               .then(|| answer.get("data").and_then(|data| data.text()))
-               .flatten()
-               .and_then(|data| unbase64(&data));
-            Ok(Take {
-               path:        answer.get("path").and_then(|path| path.text()).ok_or("no file was written")?,
-               format,
-               duration_ms: answer.get("duration_ms").and_then(|ms| ms.unsigned()).unwrap_or(0),
-               waveform:    answer
-                  .get("waveform")
-                  .map(|bins| {
-                     bins
-                        .items()
-                        .iter()
-                        .filter_map(|bin| bin.unsigned().and_then(|bin| u8::try_from(bin).ok()))
-                        .collect()
-                  })
-                  .unwrap_or_default(),
-               bytes,
-            })
-         });
-      match take {
-         Ok(take) => {
-            set_text(&recorder.timer, &format!("{} ----", clock(take.duration_ms)), TextStyle::Code);
-            let kind = if take.format == "ogg" { "Ogg Opus" } else { "WAV" };
-            set_text(
-               &recorder.summary,
-               &format!("Recorded {} ({kind})", clock(take.duration_ms)),
-               TextStyle::Body,
-            );
-            set_text(&recorder.waveform, &waveform_text(&take.waveform), TextStyle::Code);
-            set_send(&recorder.send, take.bytes.is_some());
-            if take.bytes.is_none() {
-               toast(if take.format == "ogg" {
-                  "This take can't be sent: it's too big"
-               } else {
-                  "This take can't be sent: it isn't Ogg Opus"
-               });
-            }
-            recorder.take = Some(take);
-         },
-         Err(err) => {
-            write(Level::Warn, &format!("stopping a recording: {err}"));
-            toast(&format!("The recording failed: {err}"));
-            set_text(&recorder.timer, "0:00 ----", TextStyle::Code);
-         },
-      }
-   });
-   BUSY.set(false);
-}
-
-fn toggle_preview(on: bool) {
-   with_recorder(|recorder| {
-      stop_preview(recorder);
-      if !on {
-         return;
-      }
-      if recorder.recording.is_some() {
-         toast("Stop recording to preview it");
-         return;
-      }
-      let Some(take) = &recorder.take else {
-         toast("Record something to preview it");
-         return;
-      };
-      let args = format!("{{\"file\":{},\"volume\":100}}", escape_json(&take.path));
-      match call("audio", "play", &args) {
-         Ok(answer) => {
-            recorder.playing = audio_id(&answer);
-            set_toggle(&recorder.preview, PREVIEW_LABEL, recorder.playing.is_some());
-         },
-         Err(err) => {
-            write(Level::Warn, &format!("previewing the recording: {}", err.name()));
-            toast("Couldn't play the recording");
-         },
-      }
-   });
-}
-
-/// Sends the finished take as a voice message and closes the recorder.
-async fn send_take() {
-   let Some(Some((channel, bytes))) = with_recorder(|recorder| {
-      if recorder.recording.is_some() {
-         toast("Stop recording to send it");
-         return None;
-      }
-      let Some(bytes) = recorder.take.as_ref().and_then(|take| take.bytes.clone()) else {
-         toast("Record something to send it");
-         return None;
-      };
-      stop_preview(recorder);
-      Some((recorder.channel, bytes))
-   }) else {
-      return;
-   };
-   if SENDING.replace(true) {
-      return;
-   }
-   with_recorder(|recorder| set_send(&recorder.send, false));
-   let sent = match inspect(&bytes) {
-      Ok(audio) => send_voice(channel, bytes, &audio, false).await,
-      Err(err) => Err(err),
-   };
-   SENDING.set(false);
-   match sent {
-      Ok(()) => {
-         let same = with_recorder(|recorder| recorder.channel == channel && recorder.recording.is_none());
-         if same == Some(true) {
-            close_recorder();
-         }
-      },
+fn start_recording(recorder: &mut Recorder) {
+   stop_preview(recorder);
+   let started = call("audio", "record-start", "{\"format\":\"ogg\"}")
+      .map_err(|err| err.name().to_owned())
+      .and_then(|answer| audio_id(&answer).ok_or_else(|| "no id".to_owned()));
+   match started {
+      Ok(id) => recorder.recording = Some((id, now())),
       Err(err) => {
-         write(Level::Warn, &format!("sending the recording: {err}"));
-         toast(&format!("Failed to send the voice message: {err}"));
-         with_recorder(|recorder| {
-            set_send(&recorder.send, recorder.take.as_ref().is_some_and(|take| take.bytes.is_some()));
-         });
+         write(Level::Warn, &format!("starting a recording: {err}"));
+         toast("Failed to start recording");
       },
    }
 }
 
-/// A level event from the running recording: the bar and the timer follow it.
-fn recording_level(payload: &str) {
-   let Some(payload) = Value::parse(payload) else {
+fn stop_recording(recorder: &mut Recorder, id: u64) {
+   match call(
+      "audio",
+      "record-stop",
+      &format!("{{\"id\":{id},\"data\":true}}"),
+   )
+   .map_err(|err| err.name().to_owned())
+   .and_then(|answer| recorded(&answer))
+   {
+      Ok(take) => recorder.take = Some(take),
+      Err(err) => {
+         write(Level::Warn, &format!("stopping a recording: {err}"));
+         toast("Failed to finish recording");
+      },
+   }
+}
+
+/// The take in a `record-stop` answer.
+fn recorded(answer: &str) -> Result<Take, String> {
+   let answer = Value::parse(answer).ok_or("the recorder answered no JSON")?;
+   let bytes = answer
+      .get("data")
+      .and_then(|data| unbase64(&data.text()?))
+      .ok_or("the recording is too big to send")?;
+   let ogg = answer
+      .get("format")
+      .and_then(|format| format.text())
+      .as_deref()
+      == Some("ogg");
+   let waveform = answer
+      .get("waveform")
+      .map(|bins| {
+         bins
+            .items()
+            .iter()
+            .filter_map(|bin| bin.unsigned().and_then(|bin| u8::try_from(bin).ok()))
+            .collect::<Vec<_>>()
+      })
+      .filter(|bins| !bins.is_empty())
+      .ok_or("nothing was recorded")?;
+   let ms = answer
+      .get("duration_ms")
+      .and_then(|ms| ms.number())
+      .unwrap_or(0.0);
+   let mime = if ogg { "audio/ogg" } else { "audio/wav" };
+   Ok(Take::new(mime.to_owned(), bytes, Audio {
+      duration: ms / 1000.0,
+      waveform,
+   }))
+}
+
+/// The type of the picked file, as a browser tells it from the name.
+fn mime_of(name: &str) -> &'static str {
+   let extension = name
+      .rsplit('.')
+      .next()
+      .unwrap_or_default()
+      .to_ascii_lowercase();
+   AUDIO
+      .iter()
+      .find(|(known, _)| *known == extension)
+      .map_or("audio/mpeg", |(_, mime)| *mime)
+}
+
+fn data_url(take: &Take) -> String {
+   format!("data:{};base64,{}", take.mime, base64(&take.bytes))
+}
+
+/// How long the audio at `url` is in seconds, from starting it silently.
+async fn measure(url: &str) -> Option<f64> {
+   let args = format!("{{\"url\":{},\"volume\":0}}", escape_json(url));
+   let id = audio_id(&call("audio", "play", &args).ok()?)?;
+   let mut found = None;
+   for _ in 0..MEASURES {
+      sleep(TICK_MS).await;
+      let Some(status) = call("audio", "status", &format!("{{\"id\":{id}}}"))
+         .ok()
+         .and_then(|status| Value::parse(&status))
+      else {
+         break;
+      };
+      found = status
+         .get("duration_ms")
+         .and_then(|ms| ms.number())
+         .filter(|ms| *ms > 0.0)
+         .map(|ms| ms / 1000.0);
+      if found.is_some() || status.get("ended").and_then(|ended| ended.boolean()) == Some(true) {
+         break;
+      }
+   }
+   stop_sound(id);
+   found
+}
+
+/// Takes a file from the disk in place of a recording.
+async fn upload() {
+   let Some(opened) = with_recorder(|recorder| recorder.number) else {
       return;
    };
-   let (Some(id), Some(level)) = (
-      payload.get("id").and_then(|id| id.unsigned()),
-      payload.get("level").and_then(|level| level.number()),
-   ) else {
+   let extensions = AUDIO
+      .iter()
+      .map(|(name, _)| (*name).to_owned())
+      .collect::<Vec<_>>();
+   let file = match files::open("Upload File".to_owned(), extensions).await {
+      Ok(Some(file)) => file,
+      Ok(None) => return,
+      Err(err) => {
+         write(Level::Warn, &format!("picking a file: {err}"));
+         return;
+      },
+   };
+   let (audio, known) =
+      inspect(&file.bytes).map_or_else(|_| (Audio::default(), false), |audio| (audio, true));
+   let mut take = Take::new(mime_of(&file.name).to_owned(), file.bytes, audio);
+   take.timing = !known;
+   let (number, url) = (take.number, (!known).then(|| data_url(&take)));
+   let taken = with_recorder(|recorder| {
+      if recorder.number != opened {
+         return false;
+      }
+      stop_preview(recorder);
+      recorder.take = Some(take);
+      refresh(recorder);
+      true
+   });
+   let Some(url) = url.filter(|_| taken == Some(true)) else {
+      return;
+   };
+   let length = measure(&url).await;
+   with_recorder(|recorder| {
+      let Some(take) = recorder.take.as_mut().filter(|take| take.number == number) else {
+         return;
+      };
+      take.timing = false;
+      match length {
+         Some(length) => take.audio.duration = length,
+         None => take.error = Some("Unable to decode audio data".to_owned()),
+      }
+      stop_preview(recorder);
+      refresh(recorder);
+   });
+}
+
+/// Plays the take from its start, or stops it, and draws how far it is.
+async fn toggle_preview() {
+   let started = with_recorder(|recorder| {
+      if recorder.playing.is_some() {
+         stop_preview(recorder);
+         return None;
+      }
+      let take = recorder.take.as_ref()?;
+      let args = format!(
+         "{{\"url\":{},\"volume\":100}}",
+         escape_json(&data_url(take))
+      );
+      let id = call("audio", "play", &args)
+         .inspect_err(|err| write(Level::Warn, &format!("previewing: {}", err.name())))
+         .ok()
+         .and_then(|answer| audio_id(&answer))?;
+      recorder.playing = Some(id);
+      if let Some(player) = &recorder.player {
+         let _ = player.sign.update(&sign(true));
+      }
+      Some(id)
+   });
+   let Some(id) = started.flatten() else {
+      return;
+   };
+   loop {
+      sleep(TICK_MS).await;
+      let going = with_recorder(|recorder| {
+         if recorder.playing != Some(id) {
+            return false;
+         }
+         let status = call("audio", "status", &format!("{{\"id\":{id}}}"))
+            .ok()
+            .and_then(|status| Value::parse(&status))
+            .filter(|status| status.get("ended").and_then(|ended| ended.boolean()) != Some(true));
+         let (Some(status), Some(player), Some(take)) =
+            (status, &mut recorder.player, &recorder.take)
+         else {
+            stop_preview(recorder);
+            return false;
+         };
+         let at = status
+            .get("position_ms")
+            .and_then(|ms| ms.unsigned())
+            .unwrap_or(0);
+         let whole = millis(take.audio.duration).max(1);
+         let bars = player.bars.len();
+         let played = usize::try_from(at.min(whole) * bars as u64 / whole).unwrap_or(bars);
+         show_progress(player, played, at);
+         true
+      });
+      if going != Some(true) {
+         return;
+      }
+   }
+}
+
+/// Closes the recorder and sends its take as a voice message.
+async fn send_take() {
+   let ready = with_recorder(|recorder| {
+      if !recorder.can_send() {
+         return None;
+      }
+      Some((recorder.channel, recorder.take.take()?))
+   });
+   let Some((channel, take)) = ready.flatten() else {
+      return;
+   };
+   close_recorder();
+   toast("Now sending voice message... Please be patient");
+   if let Err(err) = send_voice(channel, take.bytes, &take.audio, false).await {
+      write(Level::Warn, &format!("sending the voice message: {err}"));
+      toast("Failed to upload voice message");
+   }
+}
+
+/// A level event from the running recording, which keeps its time.
+fn recording_level(payload: &str) {
+   let Some(id) = audio_id(payload) else {
       return;
    };
    with_recorder(|recorder| {
-      if let Some((running, started)) = recorder.recording
+      if let (Some((running, started)), Some(timer)) = (recorder.recording, &recorder.timer)
          && running == id
       {
-         #[expect(clippy::cast_possible_truncation, reason = "a level is 0 to 1")]
-         set_level(&recorder.level, level as f32);
-         set_text(
-            &recorder.timer,
-            &format!("{} RECORDING", clock(now().saturating_sub(started))),
-            TextStyle::Code,
-         );
+         let _ = timer.update_label(&time_label(now().saturating_sub(started)));
       }
    });
 }
@@ -839,8 +1265,7 @@ fn preview_over(payload: &str) {
    };
    with_recorder(|recorder| {
       if recorder.playing == Some(id) {
-         recorder.playing = None;
-         set_toggle(&recorder.preview, PREVIEW_LABEL, false);
+         stop_preview(recorder);
       }
    });
 }
@@ -876,10 +1301,10 @@ fn sends_voice(channel: u64) -> bool {
 struct VoiceMessages;
 
 #[sunbird_sdk::plugin(
-   grants: [discord_write, gateway, http, surfaces],
-   description: "Sends an Ogg Opus audio file as a voice message with /voicemessage, and records, previews and sends voice clips from a channel's menu or /voicemessage without a file",
-   version: "0.3.2",
-   author: "Cindercord",
+   grants: [discord_write, files, gateway, http, surfaces],
+   description: "Allows you to send voice messages like on mobile. To do so, right click a channel and click Send Voice Message",
+   version: "0.4.0",
+   author: "Ven, Vap, Nickyux",
 )]
 impl Plugin for VoiceMessages {
    async fn init() -> Result<(), String> {
@@ -930,9 +1355,9 @@ impl Plugin for VoiceMessages {
    async fn ui_event(tag: u32, event: Event, _place: Place) {
       match (tag, event) {
          (TAG_ROOT, Event::Dismissed) => close_recorder(),
-         (TAG_RECORD, Event::Toggled(true)) => start_recording(),
-         (TAG_RECORD, Event::Toggled(false)) => stop_recording(),
-         (TAG_PREVIEW, Event::Toggled(on)) => toggle_preview(on),
+         (TAG_RECORD, Event::Press) => toggle_recording(),
+         (TAG_UPLOAD, Event::Press) => upload().await,
+         (TAG_PREVIEW, Event::Press) => toggle_preview().await,
          (TAG_SEND, Event::Press) => send_take().await,
          _ => {},
       }

@@ -9,7 +9,6 @@ use std::{
    },
    collections::{
       BTreeMap,
-      BTreeSet,
    },
 };
 
@@ -48,8 +47,10 @@ use sunbird::plugin::{
    },
    host::{
       current_user,
+      defer,
       now,
       running_on,
+      sleep,
    },
    json::Value,
    log::{
@@ -59,11 +60,13 @@ use sunbird::plugin::{
    messages::{
       SendHook,
       hook_send,
+      is_preview,
    },
    plugins::open_settings,
    rewrite::intercept,
    settings::{
       Value as SettingValue,
+      get as get_setting,
       set as set_setting,
    },
    storage,
@@ -73,6 +76,7 @@ use sunbird::plugin::{
    },
    surfaces::{
       Listener,
+      call,
       listen,
    },
    types::{
@@ -86,6 +90,7 @@ use sunbird::plugin::{
       Component,
       Mounted,
       Node,
+      current_place,
       mount,
    },
 };
@@ -93,15 +98,23 @@ use sunbird_sdk::{
    Api,
    ComposerKind,
    Event,
+   SettingsPagesOp,
    Slot,
    Surface,
 };
 
-/// Storage: the chat bar's global flip, while it differs from the setting.
-const GLOBAL_KEY: &str = "enabled";
-/// Storage: ids the chat bar flipped against the location setting, per mode.
-const FLIPPED_HIDDEN_KEY: &str = "flipped_hidden";
-const FLIPPED_SHOWN_KEY: &str = "flipped_shown";
+/// Where the chat bar button kept its flips before it changed the settings
+/// themselves: the global one, and the ids flipped against the location list
+/// of each mode, by that list's setting.
+const OLD_GLOBAL: &str = "enabled";
+const OLD_FLIPPED: [(&str, &str); 2] = [
+   ("flipped_hidden", DISABLED_LOCATIONS),
+   ("flipped_shown", ENABLED_LOCATIONS),
+];
+
+const ENABLED: &str = "enabled";
+const DISABLED_LOCATIONS: &str = "disabledLocations";
+const ENABLED_LOCATIONS: &str = "enabledLocations";
 
 const BUTTON_TAG: u32 = 0;
 const TYPING_TAG: u32 = 1;
@@ -110,16 +123,17 @@ const GATEWAY_TAG: u32 = 3;
 const OTHERS_TAG: u32 = 4;
 const CONTEXT_TAG: u32 = 5;
 const COMMAND_TAG: u32 = 6;
+const DRAFT_TAG: u32 = 7;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
 enum Action {
-   #[choice(value = "global", label = "Turn it on or off everywhere")]
+   #[choice(value = "global", label = "Toggle Typing Globally")]
    Global,
-   #[choice(value = "channel", label = "Turn it on or off in this channel")]
+   #[choice(value = "channel", label = "Toggle Typing in Channel")]
    Channel,
-   #[choice(value = "guild", label = "Turn it on or off in this server")]
+   #[choice(value = "guild", label = "Toggle Typing in Guild")]
    Guild,
-   #[choice(value = "settings", label = "Open the settings")]
+   #[choice(value = "settings", label = "Open Plugin Settings")]
    Settings,
 }
 
@@ -127,102 +141,112 @@ enum Action {
 struct Options {
    #[setting(
       key = "enabled",
-      title = "Silent typing",
-      description = "Keep others from seeing that you are typing",
+      title = "Enabled Globally",
+      description = "Toggle functionality of your own typing indicator globally.",
       default = true
    )]
    enabled:            bool,
    #[setting(
-      key = "defaultHidden",
-      title = "Hide everywhere by default",
-      description = "On: typing is hidden except in the places under Show typing in. Off: typing shows except in the places under Hide typing in",
-      default = true
-   )]
-   default_hidden:     bool,
-   #[setting(
-      key = "disabledLocations",
-      title = "Show typing in",
-      description = "Server, channel and DM ids where typing still shows, comma separated. Used while Hide everywhere by default is on",
-      default = ""
-   )]
-   disabled_locations: String,
-   #[setting(
-      key = "enabledLocations",
-      title = "Hide typing in",
-      description = "Server, channel and DM ids where typing is hidden, comma separated. Used while Hide everywhere by default is off",
-      default = ""
-   )]
-   enabled_locations:  String,
-   #[setting(
-      key = "alwaysEnableInActiveVoiceChat",
-      title = "Show in my voice chat",
-      description = "Typing always shows in the chat of the voice channel you are in",
-      default = false
-   )]
-   voice_chat:         bool,
-   #[setting(
-      key = "temporaryEnableThresholdServers",
-      title = "Show after sending (servers)",
-      description = "Seconds typing shows in a server channel after you send a message there. 0 turns it off",
-      default = 0.0
-   )]
-   after_send_servers: f64,
-   #[setting(
-      key = "temporaryEnableThresholdDirectMessages",
-      title = "Show after sending (DMs)",
-      description = "Seconds typing shows in a DM after you send a message there. 0 turns it off",
-      default = 0.0
-   )]
-   after_send_dms:     f64,
-   #[setting(
       key = "hideChatBoxTypingIndicators",
-      title = "Hide others typing",
-      description = "Hides the line above the chat bar that says who is typing",
+      title = "Hide Chat Box Typing Indicators",
+      description = "Hide other users' typing indicators from above the chat bar.",
       default = false
    )]
    hide_chat_bar:      bool,
    #[setting(
       key = "hideMembersListTypingIndicators",
-      title = "Hide in member list",
-      description = "Hides the typing dots next to people in the member list",
+      title = "Hide Members List Typing Indicators",
+      description = "Hide other users' typing indicators from the members list.",
       default = false
    )]
    hide_members:       bool,
    #[setting(
       key = "hideDmListTypingIndicators",
-      title = "Hide in DM list",
-      description = "Hides the typing dots on conversations in the DM list",
+      title = "Hide Dm List Typing Indicators",
+      description = "Hide typing indicators on conversations in the Direct Messages list.",
       default = false
    )]
    hide_dm_list:       bool,
    #[setting(
       key = "chatIcon",
-      title = "Chat bar button",
-      description = "Show the Silent typing button in the chat bar",
+      title = "Chat Icon",
+      description = "Show an icon in the chat bar for modifying the plugin on the go.",
       default = true
    )]
    show_button:        bool,
    #[setting(
       key = "chatIconLeftClickAction",
-      title = "Button click",
-      description = "What clicking the chat bar button does",
+      title = "Chat Icon Left Click Action",
+      description = "What to do when left clicking the chat icon.",
       default = Action::Channel
    )]
    click:              Action,
    #[setting(
+      key = "chatIconMiddleClickAction",
+      title = "Chat Icon Middle Click Action",
+      description = "What to do when middle clicking the chat icon.",
+      default = Action::Settings
+   )]
+   middle_click:       Action,
+   #[setting(
       key = "chatIconRightClickAction",
-      title = "Button right click",
-      description = "What right clicking the chat bar button does",
+      title = "Chat Icon Right Click Action",
+      description = "What to do when right clicking the chat icon.",
       default = Action::Global
    )]
    right_click:        Action,
    #[setting(
-      key = "chatIconMiddleClickAction",
-      title = "Button middle click",
-      description = "What middle clicking the chat bar button does",
-      default = Action::Settings
+      key = "defaultHidden",
+      title = "Default Hidden",
+      description = "If enabled, the plugin will hide your typing from others in any \
+                     DMs/channels/guilds not listed in \"Disabled Locations\" below. If disabled, \
+                     the plugin will show your typing to others for any DMs/channels/guilds not \
+                     listed in \"Enabled Locations\" below.",
+      default = true
    )]
-   middle_click:       Action,
+   default_hidden:     bool,
+   #[setting(
+      key = "alwaysEnableInActiveVoiceChat",
+      title = "Always Enable In Active Voice Chat",
+      description = "Always allow your typing indicator to show when typing in a voice channel \
+                     you are connected to.",
+      default = false
+   )]
+   voice_chat:         bool,
+   #[setting(
+      key = "temporaryEnableThresholdServers",
+      title = "Temporary Enable Threshold Servers",
+      description = "Temporarily allow your typing indicator to show for this many seconds after \
+                     sending a message in a server channel. If the typing indicator is already \
+                     visible in the channel, this setting will have no effect.",
+      default = 0.0
+   )]
+   after_send_servers: f64,
+   #[setting(
+      key = "temporaryEnableThresholdDirectMessages",
+      title = "Temporary Enable Threshold Direct Messages",
+      description = "Temporarily allow your typing indicator to show for this many seconds after \
+                     sending a message in a DM or Group DM. If the typing indicator is already \
+                     visible in the channel, this setting will have no effect.",
+      default = 0.0
+   )]
+   after_send_dms:     f64,
+   #[setting(
+      key = "enabledLocations",
+      title = "Enabled Locations",
+      description = "Enable functionality for these IDs. Accepts a comma separated list of DM \
+                     IDs, channel IDs, and guild IDs. Only used if \"Default Hidden\" is disabled.",
+      default = ""
+   )]
+   enabled_locations:  String,
+   #[setting(
+      key = "disabledLocations",
+      title = "Disabled Locations",
+      description = "Disable functionality for these IDs. Accepts a comma separated list of DM \
+                     IDs, channel IDs, and guild IDs. Only used if \"Default Hidden\" is enabled.",
+      default = ""
+   )]
+   disabled_locations: String,
 }
 
 // The original's keyboard, struck through in red with a gap cut around the line
@@ -275,24 +299,23 @@ const KEYBOARD: &str = concat!(
 /// What the plugin knows beyond its settings.
 #[derive(Default)]
 struct State {
-   options:   Option<Options>,
-   /// The chat bar's global flip, when it differs from the setting.
-   global:    Option<bool>,
-   /// Ids the chat bar flipped against the location setting, per mode.
-   flipped:   [BTreeSet<u64>; 2],
+   options:  Option<Options>,
    /// The server of each channel seen, for channels outside any server `None`.
-   guild_of:  BTreeMap<u64, Option<u64>>,
+   guild_of: BTreeMap<u64, Option<u64>>,
    /// When you last sent a message in each channel, in Unix milliseconds.
-   sent_at:   BTreeMap<u64, u64>,
+   sent_at:  BTreeMap<u64, u64>,
+   /// The channels a [`Plugin::deferred`] waits on to draw the button again.
+   waiting:  BTreeMap<u64, u64>,
    /// The voice channel you are connected to.
-   voice:     Option<u64>,
-   button:    Option<Toggle>,
-   _typing:   Option<Interceptor>,
-   _send:     Option<SendHook>,
-   _gateway:  Vec<Subscription>,
-   _others:   Option<Subscription>,
-   _context:  Option<Listener>,
-   _command:  Option<Command>,
+   voice:    Option<u64>,
+   button:   Option<Toggle>,
+   _typing:  Option<Interceptor>,
+   _send:    Option<SendHook>,
+   _gateway: Vec<Subscription>,
+   _others:  Option<Subscription>,
+   _context: Option<Listener>,
+   _drafts:  Option<Listener>,
+   _command: Option<Command>,
 }
 
 /// The composer button and the mount that keeps it drawn.
@@ -307,27 +330,51 @@ thread_local! {
    static SHOWN_FOR: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
-fn ids(list: &str) -> BTreeSet<u64> {
+fn ids(list: &str) -> Vec<u64> {
    list
       .split(|c: char| c == ',' || c.is_whitespace())
       .filter_map(|id| id.trim().trim_matches('"').parse().ok())
       .collect()
 }
 
-fn load_ids(key: &str) -> BTreeSet<u64> {
-   storage::get(key).map(|text| ids(&text)).unwrap_or_default()
+/// `list` with `id` taken out, or added at its end.
+fn toggled(mut list: Vec<u64>, id: u64) -> Vec<u64> {
+   let before = list.len();
+   list.retain(|listed| *listed != id);
+   if list.len() == before {
+      list.push(id);
+   }
+   list
 }
 
-fn save_ids(key: &str, set: &BTreeSet<u64>) {
-   let text = set.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
-   let saved = if set.is_empty() {
-      storage::delete(key);
-      Ok(())
-   } else {
-      storage::set(key, &text.to_json())
-   };
-   if let Err(err) = saved {
-      write(Level::Warn, &format!("saving {key}: {}", err.name()));
+fn save_list(key: &str, list: &[u64]) {
+   let text = list
+      .iter()
+      .map(u64::to_string)
+      .collect::<Vec<_>>()
+      .join(", ");
+   if !set_setting(key, &SettingValue::Text(text)) {
+      write(Level::Warn, &format!("{key} was not saved"));
+   }
+}
+
+/// Moves the flips the button kept to itself into the settings.
+fn adopt_flips() {
+   if let Some(on) = storage::get(OLD_GLOBAL) {
+      if set_setting(ENABLED, &SettingValue::Switch(on == "true")) {
+         storage::delete(OLD_GLOBAL);
+      }
+   }
+   for (old, key) in OLD_FLIPPED {
+      let Some(flips) = storage::get(old) else {
+         continue;
+      };
+      let listed = match get_setting(key) {
+         SettingValue::Text(list) => ids(&list),
+         _ => Vec::new(),
+      };
+      save_list(key, &ids(&flips).into_iter().fold(listed, toggled));
+      storage::delete(old);
    }
 }
 
@@ -336,86 +383,81 @@ impl State {
       self.options.as_ref().expect("init loads the options first")
    }
 
-   fn enabled(&self) -> bool {
-      self.global.unwrap_or(self.options().enabled)
-   }
-
-   fn mode(&self) -> usize {
-      usize::from(!self.options().default_hidden)
-   }
-
-   /// The ids that go against the default: the setting's list with the chat
-   /// bar's flips applied.
-   fn listed(&self) -> BTreeSet<u64> {
+   /// The ids that go against the default.
+   fn listed(&self) -> Vec<u64> {
       let options = self.options();
-      let setting = if options.default_hidden {
+      ids(if options.default_hidden {
          &options.disabled_locations
       } else {
          &options.enabled_locations
-      };
-      ids(setting)
-         .symmetric_difference(&self.flipped[self.mode()])
-         .copied()
-         .collect()
+      })
    }
 
-   /// Whether the settings and lists hide typing in `channel`, the way the
-   /// button shows it.
-   fn hidden_in(&self, channel: u64) -> bool {
-      if !self.enabled() {
-         return false;
-      }
+   /// What lists `channel`, as the button's tooltip names it.
+   fn location(&self, channel: Option<u64>) -> &'static str {
       let listed = self.listed();
-      let guild = self.guild_of.get(&channel).copied().flatten();
-      let in_list = listed.contains(&channel) || guild.is_some_and(|guild| listed.contains(&guild));
-      self.options().default_hidden != in_list
+      let guild = channel.and_then(|channel| self.guild_of.get(&channel).copied().flatten());
+      if guild.is_some_and(|guild| listed.contains(&guild)) {
+         "Guild"
+      } else if channel.is_some_and(|channel| listed.contains(&channel)) {
+         "Channel"
+      } else {
+         "Global"
+      }
    }
 
-   /// Why typing shows in `channel` despite being hidden there, if it does.
+   /// Whether the settings hide typing in `channel`.
+   fn hidden_in(&self, channel: Option<u64>) -> bool {
+      let options = self.options();
+      options.enabled && options.default_hidden == (self.location(channel) == "Global")
+   }
+
+   /// Why typing shows in `channel` whatever is listed, if it does.
    fn shown_anyway(&self, channel: u64) -> Option<&'static str> {
       let options = self.options();
       if options.voice_chat && self.voice == Some(channel) {
-         return Some("Typing shows: voice chat");
+         return Some("Typing Always Visible In The Connected Voice Channel Chat");
       }
+      let sent = self.sent_at.get(&channel)?;
+      (now() < sent.saturating_add(self.after_send(channel)))
+         .then_some("Typing Temporarily Visible In This Channel Due To A Recent Message")
+   }
+
+   /// For how many milliseconds typing shows in `channel` after a message.
+   fn after_send(&self, channel: u64) -> u64 {
+      let options = self.options();
       let seconds = match self.guild_of.get(&channel) {
          Some(None) => options.after_send_dms,
          _ => options.after_send_servers,
       };
-      if seconds <= 0.0 {
-         return None;
-      }
       #[expect(
          clippy::cast_possible_truncation,
          clippy::cast_sign_loss,
-         reason = "a positive setting in seconds"
+         reason = "a setting in seconds, held to a day"
       )]
-      let window = (seconds.min(86_400.0) * 1000.0) as u64;
-      let sent = self.sent_at.get(&channel)?;
-      (now() < sent.saturating_add(window)).then_some("Typing shows: just sent")
+      let window = (seconds.clamp(0.0, 86_400.0) * 1000.0) as u64;
+      window
    }
 
    fn hides(&self, channel: u64) -> bool {
-      self.hidden_in(channel) && self.shown_anyway(channel).is_none()
+      self.hidden_in(Some(channel)) && self.shown_anyway(channel).is_none()
    }
 
    /// The button's look for `channel`, struck through while typing is hidden.
    fn look(&self, channel: Option<u64>) -> Component {
-      let (label, struck) = match channel {
-         _ if !self.enabled() => ("Typing shows (all)", false),
-         None => ("Typing hidden", true),
-         Some(channel) => {
-            match (self.hidden_in(channel), self.shown_anyway(channel)) {
-               (true, Some(why)) => (why, false),
-               (true, None) => ("Typing hidden here", true),
-               (false, _) => ("Typing shows here", false),
-            }
-         },
+      let hidden = self.hidden_in(channel);
+      let anyway = channel.and_then(|channel| self.shown_anyway(channel));
+      let label = match anyway {
+         _ if !self.options().enabled => "Typing Visible (Global)".to_owned(),
+         Some(why) => why.to_owned(),
+         None if hidden => format!("Typing Hidden ({})", self.location(channel)),
+         None => format!("Typing Visible ({})", self.location(channel)),
       };
       Component::Button(Button {
-         label:    label.to_owned(),
-         icon:     Some(Icon::Svg(glyph(struck))),
-         style:    ButtonStyle::Icon,
-         active:   struck,
+         label,
+         icon: Some(Icon::Svg(glyph(hidden && anyway.is_none()))),
+         style: ButtonStyle::Icon,
+         active: false,
          disabled: false,
       })
    }
@@ -461,23 +503,26 @@ fn mount_button(state: &mut State) {
    }
 }
 
-/// Flips `id` against the current mode's list.
-fn flip(state: &mut State, id: u64) {
-   let mode = state.mode();
-   if !state.flipped[mode].remove(&id) {
-      state.flipped[mode].insert(id);
-   }
-   let key = if mode == 0 {
-      FLIPPED_HIDDEN_KEY
+/// Takes `id` out of the current mode's list, or adds it.
+fn flip(state: &State, id: u64) {
+   let key = if state.options().default_hidden {
+      DISABLED_LOCATIONS
    } else {
-      FLIPPED_SHOWN_KEY
+      ENABLED_LOCATIONS
    };
-   save_ids(key, &state.flipped[mode]);
+   save_list(key, &toggled(state.listed(), id));
 }
 
 fn act(action: Action, place: &Place) {
    if action == Action::Settings {
-      if let Err(err) = open_settings() {
+      let page = call(
+         Surface::SettingsPages.name(),
+         SettingsPagesOp::Open.name(),
+         r#"{"own":true}"#,
+      );
+      if page.is_err()
+         && let Err(err) = open_settings()
+      {
          write(Level::Warn, &format!("opening settings: {err}"));
       }
       return;
@@ -486,18 +531,7 @@ fn act(action: Action, place: &Place) {
       state.learn_channel(place.channel, place.guild);
       match action {
          Action::Global => {
-            let on = !state.enabled();
-            state.global = (on != state.options().enabled).then_some(on);
-            let saved = match state.global {
-               Some(on) => storage::set(GLOBAL_KEY, if on { "true" } else { "false" }),
-               None => {
-                  storage::delete(GLOBAL_KEY);
-                  Ok(())
-               },
-            };
-            if let Err(err) = saved {
-               write(Level::Warn, &format!("saving {GLOBAL_KEY}: {}", err.name()));
-            }
+            set_setting(ENABLED, &SettingValue::Switch(!state.options().enabled));
          },
          Action::Channel => {
             if let Some(channel) = place.channel {
@@ -514,7 +548,7 @@ fn act(action: Action, place: &Place) {
       if place.channel.is_some() {
          SHOWN_FOR.set(place.channel);
       }
-      state.refresh();
+      apply(state, Options::load());
    });
 }
 
@@ -536,23 +570,27 @@ const COMMAND_SWITCHES: [(&str, &str, &str); 5] = [
    (
       "chat-bar-indicators",
       "hideChatBoxTypingIndicators",
-      "Hide other users' typing indicators from above the chat bar",
+      "Hide other users' typing indicators from above the chat bar.",
    ),
    (
       "members-list-indicators",
       "hideMembersListTypingIndicators",
-      "Hide other users' typing indicators from the members list",
+      "Hide other users' typing indicators from the members list.",
    ),
    (
       "dm-list-indicators",
       "hideDmListTypingIndicators",
-      "Hide typing indicators on conversations in the DM list",
+      "Hide typing indicators on conversations in the Direct Messages list.",
    ),
-   ("chat-icon", "chatIcon", "Show the Silent typing button in the chat bar"),
+   (
+      "chat-icon",
+      "chatIcon",
+      "Show an icon in the chat bar for toggling the plugin on the go.",
+   ),
    (
       "default-hidden",
       "defaultHidden",
-      "Whether to hide typing in DMs, channels and servers by default",
+      "Whether to hide typing in DMs/channels/guilds by default or not.",
    ),
 ];
 
@@ -563,7 +601,7 @@ fn command_shape() -> CommandShape {
    };
    let mut options = vec![CommandOption {
       name: "toggle".to_owned(),
-      description: "Toggle it globally, for the channel, or for the server".to_owned(),
+      description: "Toggle functionality globally, for the channel, or for the guild.".to_owned(),
       kind: OptionKind::Text,
       required: false,
       choices: vec![
@@ -689,23 +727,26 @@ struct SilentTyping;
 #[sunbird_sdk::plugin(
    settings: Options,
    grants: [discord_write, gateway, rewrite, messages, plugins, surfaces],
-   description: "Hide that you are typing, everywhere or in the places you pick",
-   version: "2.0.2",
+   description: "Hide that you are typing",
+   version: "2.1.0",
    author: "mantikafasi, TANK-49",
 )]
 impl Plugin for SilentTyping {
    async fn init() -> Result<(), String> {
+      adopt_flips();
       let options = Options::load();
       let all = Filter {
          channel: None,
          guild:   None,
          author:  None,
       };
+      // Turned on with a channel open, which no switch tells of.
+      let place = current_place();
+      SHOWN_FOR.set(place.channel);
       STATE.with_borrow_mut(|state| {
-         state.global = storage::get(GLOBAL_KEY)
-            .map(|text| text == "true")
-            .filter(|on| *on != options.enabled);
-         state.flipped = [load_ids(FLIPPED_HIDDEN_KEY), load_ids(FLIPPED_SHOWN_KEY)];
+         if place.guild.is_some() {
+            state.learn_channel(place.channel, place.guild);
+         }
          let show_button = options.show_button;
          state.options = Some(options);
          if show_button {
@@ -725,10 +766,14 @@ impl Plugin for SilentTyping {
             Ok(listener) => state._context = Some(listener),
             Err(err) => write(Level::Info, &format!("no button right click: {}", err.name())),
          }
+         match listen(DRAFT_TAG, Surface::Composer.name(), ComposerKind::DraftChanged.name(), "null") {
+            Ok(listener) => state._drafts = Some(listener),
+            Err(err) => write(Level::Info, &format!("no channel changes: {}", err.name())),
+         }
          match declare_command(
             COMMAND_TAG,
             "silent-typing",
-            "Hide your typing indicator from chat",
+            "Hide your typing indicator from chat.",
             None,
             &command_shape(),
          ) {
@@ -747,7 +792,7 @@ impl Plugin for SilentTyping {
    ) -> discord_write_handler::RequestVerdict {
       let hide = STATE.with_borrow_mut(|state| {
          let Some(channel) = request.channel else {
-            return state.enabled() && state.options().default_hidden;
+            return state.hidden_in(None);
          };
          state.learn_channel(Some(channel), request.guild);
          state.hides(channel)
@@ -760,16 +805,52 @@ impl Plugin for SilentTyping {
    }
 
    fn send(_tag: u32, _text: String, place: Place) -> Verdict {
+      if is_preview() {
+         return Verdict::Keep;
+      }
       STATE.with_borrow_mut(|state| {
          state.learn_channel(place.channel, place.guild);
          if let Some(channel) = place.channel {
             state.sent_at.insert(channel, now());
-            if SHOWN_FOR.get() == Some(channel) {
+            if state.after_send(channel) > 0 {
                state.refresh();
+               let due = now().saturating_add(state.after_send(channel));
+               // One wait a channel, unless this one ends before it does.
+               if state.waiting.get(&channel).is_none_or(|old| due < *old) {
+                  state.waiting.insert(channel, due);
+                  defer(BUTTON_TAG, channel);
+               }
             }
          }
       });
       Verdict::Keep
+   }
+
+   /// Draws the button again once typing no longer shows after the last message
+   /// in `channel`.
+   async fn deferred(_tag: u32, channel: u64) {
+      let mut mine = STATE.with_borrow(|state| state.waiting.get(&channel).copied());
+      // A wait that ends sooner replaces this one.
+      while STATE.with_borrow(|state| state.waiting.get(&channel).copied()) == mine {
+         let left = STATE.with_borrow_mut(|state| {
+            let sent = state.sent_at.get(&channel).copied().unwrap_or(0);
+            let due = sent.saturating_add(state.after_send(channel));
+            let left = due.saturating_sub(now());
+            if left == 0 {
+               state.waiting.remove(&channel);
+               state.refresh();
+            } else {
+               state.waiting.insert(channel, due);
+               mine = Some(due);
+            }
+            left
+         });
+         if left == 0 {
+            return;
+         }
+         // In steps, since the setting can change meanwhile.
+         sleep(u32::try_from(left.min(60_000)).unwrap_or(60_000) + 25).await;
+      }
    }
 
    async fn gateway_event(_tag: u32, payload: &Payload) {
@@ -812,17 +893,27 @@ impl Plugin for SilentTyping {
       }
    }
 
-   async fn setting_changed(key: OptionsKey, options: Options) {
-      STATE.with_borrow_mut(|state| {
-         if matches!(key, OptionsKey::Enabled) {
-            state.global = None;
-            storage::delete(GLOBAL_KEY);
-         }
-         apply(state, options);
-      });
+   async fn setting_changed(_key: OptionsKey, options: Options) {
+      STATE.with_borrow_mut(|state| apply(state, options));
    }
 
    async fn surface_event(tag: u32, _area: String, kind: String, payload: String) {
+      if tag == DRAFT_TAG {
+         let channel = Value::parse(&payload)
+            .and_then(|draft| draft.get("channel")?.unsigned())
+            .filter(|channel| SHOWN_FOR.get() != Some(*channel));
+         if channel.is_some() {
+            SHOWN_FOR.set(channel);
+            let place = current_place();
+            STATE.with_borrow_mut(|state| {
+               if place.channel == channel {
+                  state.learn_channel(channel, place.guild);
+               }
+               state.refresh();
+            });
+         }
+         return;
+      }
       if tag != CONTEXT_TAG || kind != ComposerKind::ButtonContext.name() {
          return;
       }

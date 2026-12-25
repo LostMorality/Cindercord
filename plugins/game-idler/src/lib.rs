@@ -17,6 +17,7 @@ use exports::sunbird::plugin::{
 };
 use sunbird::plugin::{
    discord::get,
+   discord_write::command,
    gateway_send::{
       SendHook,
       intercept,
@@ -38,7 +39,6 @@ use sunbird::plugin::{
       define,
    },
    storage,
-   surfaces::call,
    types::Place,
    ui::{
       Align,
@@ -58,12 +58,10 @@ use sunbird::plugin::{
       toast,
    },
 };
-use sunbird_sdk::{
-   PresenceOp,
-   Surface,
-};
-
 const PRESENCE_OP: u32 = 3;
+/// The details of the status Cindercord sets for a moment to have Discord send
+/// its presence again, for `publish_presence`.
+const REFRESH: &str = "presence-refresh";
 const BROWSE_KEY: &str = "browse";
 const FAVORITES_KEY: &str = "favorites";
 const CURRENT_KEY: &str = "rotationGame";
@@ -195,6 +193,7 @@ struct State {
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
    static REVISION: Cell<u64> = const { Cell::new(0) };
+   static WARNED: Cell<bool> = const { Cell::new(false) };
    static ROTATION: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -301,6 +300,7 @@ async fn apply() {
       return;
    }
    let at = now();
+   let mut changed = false;
    let missing = STATE.with_borrow_mut(|state| {
       let apps = state.apps.as_deref().unwrap_or_default();
       let mut missing = Vec::new();
@@ -320,19 +320,39 @@ async fn apply() {
          }
       }
       next.truncate(MAX_GAMES);
-      state.activities = next.iter().map(|(app, start)| (activity(app, *start), *start)).collect();
+      let activities =
+         next.iter().map(|(app, start)| (activity(app, *start), *start)).collect::<Vec<_>>();
+      changed = state.activities != activities;
+      state.activities = activities;
       missing
    });
    if !missing.is_empty() {
       toast(&format!("GameIdler: not in Discord's game list: {}", missing.join(", ")));
    }
-   let first = STATE.with_borrow(|state| state.activities.first().map(|(json, _)| json.clone()));
-   let args = format!("{{\"activity\":{}}}", first.as_deref().unwrap_or("null"));
-   match call(Surface::Presence.name(), PresenceOp::SetActivity.name(), &args) {
-      Ok(_) | Err(UiError::NotFoundInThisBuild) => {},
-      Err(err) => write(Level::Warn, &format!("set-activity: {}", err.name())),
-   }
    redraw_status();
+   if changed {
+      publish().await;
+   }
+}
+
+/// Has Discord send its presence now, which `gateway_send` adds the games to.
+async fn publish() {
+   let app = STATE.with_borrow(|state| {
+      state
+         .activities
+         .first()
+         .and_then(|(json, _)| Value::parse(json))
+         .and_then(|value| value.get("application_id"))
+         .and_then(|app| app.text())
+         .unwrap_or_default()
+   });
+   let args = format!("{{\"application_id\":{}}}", app.to_json());
+   if let Err(err) = command("publish_presence".to_owned(), args).await
+      && !WARNED.replace(true)
+   {
+      write(Level::Warn, &format!("publish_presence: {err}"));
+      toast("GameIdler: shows with your next presence update");
+   }
 }
 
 fn apply_soon() {
@@ -346,12 +366,20 @@ fn with_games(data: &str) -> Option<String> {
    let ours = STATE.with_borrow(|state| {
       state.activities.iter().map(|(json, _)| json.clone()).collect::<Vec<_>>()
    });
-   if ours.is_empty() {
+   if ours.is_empty() && !data.contains(REFRESH) {
       return None;
    }
    let value = Value::parse(data)?;
    let mut items = value.get("activities").map(|list| list.items()).unwrap_or_default();
-   let mut changed = false;
+   let all = items.len();
+   items.retain(|item| {
+      item
+         .get("details")
+         .and_then(|details| details.text())
+         .as_deref()
+         != Some(REFRESH)
+   });
+   let mut changed = items.len() != all;
    for json in ours {
       let Some(game) = Value::parse(&json) else {
          continue;
@@ -640,7 +668,7 @@ async fn toggle_game(app: App) {
       if wanted(&options).iter().any(|entry| entry == &app.id || entry.eq_ignore_ascii_case(&app.name)) {
          toast("GameIdler: this game is in the Games setting, remove it there to stop it for good");
       }
-      push_now();
+      push_now().await;
    } else {
       set_rotation_game(Some(&app.id));
       if Options::load().rotation == Rotation::Off {
@@ -648,7 +676,7 @@ async fn toggle_game(app: App) {
             let start = now();
             state.activities = vec![(activity(&app, start), start)];
          });
-         push_now();
+         push_now().await;
       } else {
          REVISION.set(REVISION.get() + 1);
          apply().await;
@@ -658,15 +686,10 @@ async fn toggle_game(app: App) {
 }
 
 /// Sends the activity list as it stands, without re-reading the settings.
-fn push_now() {
+async fn push_now() {
    REVISION.set(REVISION.get() + 1);
-   let first = STATE.with_borrow(|state| state.activities.first().map(|(json, _)| json.clone()));
-   let args = format!("{{\"activity\":{}}}", first.as_deref().unwrap_or("null"));
-   match call(Surface::Presence.name(), PresenceOp::SetActivity.name(), &args) {
-      Ok(_) | Err(UiError::NotFoundInThisBuild) => {},
-      Err(err) => write(Level::Warn, &format!("set-activity: {}", err.name())),
-   }
    redraw_status();
+   publish().await;
 }
 
 fn toggle_star(app: &App) {
@@ -685,9 +708,9 @@ struct GameIdler;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    settings: Options,
-   grants: [discord_read, gateway_send, surfaces],
+   grants: [discord_read, discord_write, gateway_send],
    description: "Shows any detectable PC game as being played, without launching it (Desktop)",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cindercord",
 )]
 impl Plugin for GameIdler {
@@ -696,8 +719,11 @@ impl Plugin for GameIdler {
       let frames = intercept(TAG_FRAME, PRESENCE_OP)
          .map_err(|err| format!("can't add games to presence updates: {err:?}"))?;
       STATE.with_borrow_mut(|state| state.frames = Some(frames));
+      // Discord may not be up yet, and sends its presence itself once it is.
+      WARNED.set(true);
       update_rotation(false).await;
       apply().await;
+      WARNED.set(false);
       Ok(())
    }
 
@@ -779,7 +805,7 @@ impl Plugin for GameIdler {
          (TAG_STOP, Event::Press) => {
             set_rotation_game(None);
             STATE.with_borrow_mut(|state| state.activities.clear());
-            push_now();
+            push_now().await;
             if !Options::load().games.trim().is_empty() || Options::load().rotation != Rotation::Off {
                toast("GameIdler: stopped. Clear Games and turn Rotation off to keep it stopped");
             }

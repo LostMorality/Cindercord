@@ -31,6 +31,8 @@ scenario!(plays_a_built_in_tune_all_year, |app| {
 });
 
 scenario!(gets_an_old_tune_once, |app| {
+   // Shuffle, on from the start, may have picked and asked for this one then.
+   let before = app.fetched().len();
    app.web(YACHTY, 200, &"sound");
    app.setting("incoming.tune").pick("yachty");
    assert_eq!(
@@ -47,6 +49,7 @@ scenario!(gets_an_old_tune_once, |app| {
    let asked = app
       .fetched()
       .into_iter()
+      .skip(before)
       .filter(|url| url == YACHTY)
       .count();
    assert_eq!(asked, 1);

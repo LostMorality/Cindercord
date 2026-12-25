@@ -1,3 +1,4 @@
+use phoenix_runtime::Chosen;
 use plugin_harness::{
    App,
    Read,
@@ -72,13 +73,46 @@ scenario!(keeps_nitro_colors_until_switched_off, |app| {
    let kept = read(app, user, &answer);
    assert_eq!(kept.user_profile.unwrap().theme_colors, Some(vec![1, 2]));
 
-   app.setting("nitroFirst").switch(false);
+   app.setting("nitroFirst").pick("false");
    let replaced = read(app, user, &answer);
    assert_eq!(
       replaced.user_profile.unwrap().theme_colors,
       Some(vec![0x11_22_33, 0x44_55_66])
    );
 });
+
+scenario!(keeps_the_color_source_across_restarts, |app| {
+   let user = app.user();
+   let mut answer = profile(&hidden("[#112233,#445566]"));
+   answer.user_profile.as_mut().unwrap().theme_colors = Some(vec![1, 2]);
+   app.setting("nitroFirst").pick("false");
+
+   for _ in 0..2 {
+      app.restart();
+      let got = read(app, user, &answer);
+      assert_eq!(
+         got.user_profile.unwrap().theme_colors,
+         Some(vec![0x11_22_33, 0x44_55_66])
+      );
+   }
+});
+
+scenario!(
+   keeps_the_choice_of_the_older_switch,
+   storage = None,
+   settings = &[("nitroFirst", Chosen::Switch(false))],
+   |app| {
+      let user = app.user();
+      let mut answer = profile(&hidden("[#112233,#445566]"));
+      answer.user_profile.as_mut().unwrap().theme_colors = Some(vec![1, 2]);
+
+      let got = read(app, user, &answer);
+      assert_eq!(
+         got.user_profile.unwrap().theme_colors,
+         Some(vec![0x11_22_33, 0x44_55_66])
+      );
+   }
+);
 
 scenario!(falls_back_to_the_user_bio, |app| {
    let user = app.user();
@@ -108,17 +142,13 @@ scenario!(leaves_plain_bios_alone, |app| {
 });
 
 scenario!(copies_the_colors_from_its_page, |app| {
-   app.setting("set").press();
-   let page = app.page();
-   assert_eq!(page.title(), "FakeProfileThemes colors");
-   assert_eq!(page.buttons(), ["Copy 3y3"]);
-
-   page.type_text(0, "112233");
-   page.type_text(1, "445566");
-   page.press(0);
+   assert_eq!(app.setting("copy").title(), "Copy 3y3");
+   app.setting("primaryColor").text("#112233");
+   app.setting("accentColor").text("#445566");
+   app.setting("copy").press();
 
    assert_eq!(app.copied(), [hidden("[#112233,#445566]")]);
-   assert_eq!(app.toasts(), ["Copied 3y3 colors"]);
+   assert_eq!(app.toasts(), ["Copied to clipboard!"]);
 });
 
 scenario!(separates_guild_colors_and_keeps_real_ones, |app| {
@@ -170,11 +200,18 @@ scenario!(
 );
 
 scenario!(rejects_invalid_editor_colors_without_copying, |app| {
-   app.setting("set").press();
-   let page = app.page();
+   // The pickers refuse them and keep the last good color.
+   app.setting("primaryColor").text("#112233");
+   app.setting("accentColor").text("#445566");
    for bad in ["abc", "##123456", "+12345", "0000000"] {
-      page.type_text(0, bad);
-      page.press(0);
-      assert!(app.copied().is_empty());
+      app.setting("primaryColor").text(bad);
+      let before = app.copied().len();
+      app.setting("copy").press();
+      let copied = app.copied();
+      assert_eq!(copied.len(), before + 1, "{bad}");
+      assert!(
+         copied.iter().all(|text| *text == hidden("[#112233,#445566]")),
+         "{bad} was copied"
+      );
    }
 });

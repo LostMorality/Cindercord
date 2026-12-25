@@ -690,8 +690,15 @@ names! {
       SendPresence = "send-presence",
       /// Args `{properties: object|null}`, answers `null`.
       SetIdentifyProperties = "set-identify-properties",
-      /// Args `{properties: object|null}`, answers `null`.
+      /// Args `{properties: object|null, replace?: bool}`, answers `null`.
+      /// Changes the `X-Super-Properties` of requests that go out as an
+      /// account: a `null` value takes a property out, and with `replace`
+      /// nothing of Discord's own stays. It lasts while the plugin holds an
+      /// `identify` listener, and a minute without one.
       SetSuperProperties = "set-super-properties",
+      /// Args `{}`, answers whether an identify left since Discord started, as
+      /// a bool.
+      Identified = "identified",
       /// Args `{self_mute?, self_deaf?}`, answers `null`.
       SetVoiceState = "set-voice-state",
       /// Args `{guild, user_ids?: [id], query?, limit?}`, answers `{nonce}`.
@@ -702,7 +709,8 @@ names! {
 names! {
    /// `presence` event kinds for `surfaces::listen`.
    PresenceKind {
-      /// Filter: payload `{properties}`, answer `{properties}`.
+      /// Filter: payload `{properties}`, answer `{properties}`. The gateway's
+      /// next identify, never the token beside it.
       Identify = "identify",
       /// Filter: payload `{d}`, answer `{d}`.
       VoiceState = "voice-state",

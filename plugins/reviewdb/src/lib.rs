@@ -36,6 +36,7 @@ use sunbird::plugin::{
    },
    ui::{
       Align,
+      BoxStyle,
       Button,
       ButtonStyle,
       Choice as UiChoice,
@@ -43,6 +44,8 @@ use sunbird::plugin::{
       Image,
       Input,
       InputStyle,
+      Justify,
+      Label,
       MenuAction,
       MenuTarget,
       Mounted,
@@ -591,6 +594,55 @@ fn text_color(value: &str, style: TextStyle, color: u32, tag: u32) -> Result<Nod
    .map_err(|err| err.name().to_owned())
 }
 
+/// The original's review field for who has yet to log in, which a click does.
+fn login_node(user: u64) -> Result<Node, String> {
+   let tag = register(Action::Login(user));
+   let field = Node::create_box(tag, &BoxStyle {
+      row:          true,
+      gap:          0,
+      align:        Align::Center,
+      justify:      Justify::Start,
+      wrap:         false,
+      fill:         true,
+      width:        None,
+      min_width:    None,
+      max_width:    None,
+      height:       Some(44),
+      padding:      (12, 0),
+      margin:       (0, 0),
+      background:   Some("input-background-default".to_owned()),
+      border:       Some("input-border-default".to_owned()),
+      border_width: 1,
+      radius:       8,
+      opacity:      1.0,
+      hover:        None,
+      pressable:    true,
+   });
+   let label = Node::create_label(next_tag(), &Label {
+      text:    "You need to authorize to review users!".to_owned(),
+      size:    16,
+      weight:  400,
+      color:   Some("text-muted".to_owned()),
+      opacity: 1.0,
+      clip:    true,
+   });
+   match (field, label) {
+      (Ok(field), Ok(label)) => {
+         field.insert(&label, None);
+         Ok(field)
+      },
+      // Phones that can't draw the box.
+      _ => {
+         button_node(
+            "Log in to ReviewDB with Discord",
+            ButtonStyle::Primary,
+            false,
+            tag,
+         )
+      },
+   }
+}
+
 fn button_node(label: &str, style: ButtonStyle, active: bool, tag: u32) -> Result<Node, String> {
    toggle_node(label, style, active, false, tag)
 }
@@ -797,13 +849,7 @@ fn build_nodes(user: u64) -> Result<(), String> {
          let send = button_node("Send", ButtonStyle::Primary, false, input_tag)?;
          push(send);
       } else {
-         let tag = register(Action::Login(user));
-         push(button_node(
-            "Log in to ReviewDB with Discord",
-            ButtonStyle::Primary,
-            false,
-            tag,
-         )?);
+         push(login_node(user)?);
       }
 
       if page.is_some() && reviews.is_empty() {
@@ -1611,11 +1657,11 @@ struct ReviewDb;
 #[sunbird_sdk::plugin(
    grants: [discord_write, http, surfaces],
    description: "Read and write reviews of people and servers with ReviewDB, from their profile or the menu on them",
-   version: "0.3.3-cc.3",
+   version: "0.3.4-cc.3",
    author: "mantikafasi",
-   // The SDK this plugin pins is newer than the workspace's: its hover row
-   // and markup nodes load only on Sunbird built from that commit on.
-   min_sunbird: "2026.12.17.1729",
+// The first loader with the box and label nodes of the login field. A
+// component that imports what the loader lacks doesn't load at all.
+   min_sunbird: "2026.12.20.2205",
 )]
 impl Plugin for ReviewDb {
    async fn init() -> Result<(), String> {
@@ -1762,7 +1808,10 @@ impl Plugin for ReviewDb {
                   let text = DRAFTS.with_borrow(|drafts| drafts.get(&user).cloned());
                   submit_async(user, &text.unwrap_or_default()).await;
                },
-               Some(Action::Login(_user)) => login_and_tell().await,
+               Some(Action::Login(_user)) => {
+                  toast("Opening authorization window...");
+                  login_and_tell().await;
+               },
                _ => {},
             }
          },

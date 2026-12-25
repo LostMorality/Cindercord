@@ -87,6 +87,7 @@ const QUEST_KEY: &str = "quest:";
 struct Options {
    videos:              bool,
    one_video_at_a_time: bool,
+   one_game_at_a_time:  bool,
    direct:              bool,
    auto_enroll:         bool,
 }
@@ -132,12 +133,13 @@ impl Options {
       Self {
          videos:              switch("videos", true),
          one_video_at_a_time: switch("oneVideoAtATime", true),
+         one_game_at_a_time:  switch("oneGameAtATime", false),
          direct:              switch("direct", false),
          auto_enroll:         switch("autoEnroll", false),
       }
    }
 
-   fn fields() -> [Field; 4] {
+   fn fields() -> [Field; 5] {
       let field = |key: &str, title: &str, description: &str, default| {
          entry(
             key.to_owned(),
@@ -162,6 +164,12 @@ impl Options {
             "One Video At A Time",
             "Watch one video quest at a time, like a normal person would.",
             true,
+         ),
+         field(
+            "oneGameAtATime",
+            "One Game At A Time",
+            "Do play quests one at a time instead of all at once. Slower, but looks more like a normal person.",
+            false,
          ),
          field(
             "direct",
@@ -209,6 +217,12 @@ struct Quest {
    live:      bool,
    video:     Option<Task>,
    direct:    Option<Task>,
+}
+
+impl Task {
+   fn plays(&self) -> bool {
+      self.kind == Kind::Direct && self.name.starts_with("PLAY_ON_DESKTOP")
+   }
 }
 
 impl Quest {
@@ -388,7 +402,7 @@ fn read_tasks(quest: &Value) -> Option<(Option<Task>, Option<Task>)> {
    let video = ["WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE"]
       .into_iter()
       .find_map(|name| build(Kind::Video, name));
-   let direct = ["PLAY_ON_DESKTOP", "PLAY_ACTIVITY", "PLAY_ON_XBOX", "PLAY_ON_PLAYSTATION"]
+   let direct = ["PLAY_ON_DESKTOP", "PLAY_ON_DESKTOP_V2", "PLAY_ACTIVITY", "PLAY_ON_XBOX", "PLAY_ON_PLAYSTATION"]
       .into_iter()
       .find_map(|name| build(Kind::Direct, name));
    Some((video, direct))
@@ -471,6 +485,22 @@ fn decide() {
       let mut ids = state.quests.keys().copied().collect::<Vec<_>>();
       ids.sort_unstable();
       let mut videos = state.runs.values().filter(|run| run.kind == Kind::Video).count();
+      // Dropped first, so the setting can come on while several run.
+      let playing = |state: &State, id: &u64| {
+         state.runs.get(id).is_some_and(|run| run.kind == Kind::Direct)
+            && state
+               .quests
+               .get(id)
+               .and_then(|quest| quest.direct.as_ref())
+               .is_some_and(Task::plays)
+      };
+      let mut games = ids.iter().filter(|id| playing(state, id)).copied().collect::<Vec<_>>();
+      if options.one_game_at_a_time {
+         for extra in games.split_off(games.len().min(1)) {
+            state.runs.remove(&extra);
+         }
+      }
+      let mut games = games.len();
       let mut enroll = false;
       for id in ids {
          let quest = state.quests[&id].clone();
@@ -508,8 +538,14 @@ fn decide() {
          if task.kind == Kind::Video && options.one_video_at_a_time && videos > 0 {
             continue;
          }
+         if task.plays() && options.one_game_at_a_time && games > 0 {
+            continue;
+         }
          if task.kind == Kind::Video {
             videos += 1;
+         }
+         if task.plays() {
+            games += 1;
          }
          state.generation += 1;
          state.runs.insert(id, Run {
@@ -621,7 +657,7 @@ fn announce(quest: u64) {
       if state.runs.contains_key(&quest) {
          Some(format!("{}: QuestRunner is watching it in the background.", cached.name))
       } else if options.one_video_at_a_time && state.runs.values().any(|run| run.kind == Kind::Video) {
-         Some(format!("{}: queued. QuestRunner watches one video at a time.", cached.name))
+         Some(format!("{}: queued. QuestRunner watches one video at a time, in the background.", cached.name))
       } else {
          None
       }
@@ -769,13 +805,16 @@ fn page(state: &State, options: &Options) -> Vec<Field> {
    for quest in waiting {
       let (status, stops) = status_of(state, quest, options, at);
       let label = if stops {
-         "Stop"
+         "Stop".to_owned()
       } else if quest.enrolled {
-         "Complete"
+         quest.task(options, true).map_or_else(
+            || "Complete".to_owned(),
+            |task| format!("Complete ({})", clock(task.target - task.progress)),
+         )
       } else {
-         "Accept and finish"
+         "Accept and finish".to_owned()
       };
-      fields.push(button(quest, label, status));
+      fields.push(button(quest, &label, status));
    }
    fields.push(card("Settings", ""));
    fields.extend(Options::fields());
@@ -1213,8 +1252,8 @@ struct QuestRunner;
    platform: "desktop",
    tags: Hook,
    grants: [discord_write, gateway],
-   description: "Finishes quests you accept: videos in real time, and play quests by direct heartbeats if you turn that on",
-   version: "1.2.1",
+   description: "Does your Discord quests for you. Accept a quest and it finishes by itself: videos in real time, and play quests by telling Discord directly if you turn that on. Open settings for the full explanation.",
+   version: "1.3.0",
    author: "Cindercord",
    warning: "Automating quests is against Discord's rules and can get quest access suspended",
    enabled: false,

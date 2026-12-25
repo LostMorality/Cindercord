@@ -78,15 +78,30 @@ enum Quick {
    Press(&'static str),
    /// A checkbox on the plugin's switch setting `key`.
    Switch(&'static str),
+   /// A row that turns the plugin's switch setting `key` over, called this
+   /// instead of its label while that is on.
+   Flip(&'static str, &'static str),
 }
 
 /// The quick actions Equicord's plugins add to the toolbox: the plugin here
 /// (lowercase, letters and digits only), the one of Equicord's that adds them,
 /// and each as `(label, what it does)`.
-const QUICK: [(&str, &str, &[(&str, Quick)]); 4] = [
+const QUICK: [(&str, &str, &[(&str, Quick)]); 7] = [
    ("globalbadges", "BadgeAPI", &[(
       "Refetch Badges",
       Quick::Press("refetch"),
+   )]),
+   ("globalbadges", "GlobalBadges", &[(
+      "Refetch Global Badges",
+      Quick::Press("refetch"),
+   )]),
+   ("idleautorestart", "IdleAutoRestart", &[(
+      "Enable Auto Idle Restart",
+      Quick::Flip("isEnabled", "Disable Auto Idle Restart"),
+   )]),
+   ("savefavoritegifs", "SaveFavoriteGIFs", &[(
+      "Save Favorite GIFs",
+      Quick::Press("save"),
    )]),
    ("messagelogger", "MessageLoggerEnhanced", &[(
       "Message Logger",
@@ -102,6 +117,10 @@ const QUICK: [(&str, &str, &[(&str, Quick)]); 4] = [
    )]),
 ];
 
+/// The most plugins whose quick actions show in the menu itself. More of them
+/// get a submenu each.
+const QUICK_INLINE: usize = 5;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
    Root,
@@ -109,6 +128,8 @@ enum View {
    QuickCss,
    Plugins,
    Plugin(usize),
+   /// The quick actions of the plugin at this place in `QUICK`.
+   Quick(usize),
 }
 
 /// What a row of the view showing does.
@@ -125,6 +146,12 @@ enum Action {
    Switch {
       plugin: String,
       key:    String,
+   },
+   /// Turns switch setting `key` of plugin `plugin` to `on`.
+   Flip {
+      plugin: String,
+      key:    String,
+      on:     bool,
    },
    /// Option `choice` of pick setting `option` of plugin entry `entry`, as
    /// a checkbox where radio rows can't be drawn.
@@ -412,13 +439,17 @@ impl Built {
    }
 }
 
-/// One quick action row: its label, what it does and, for a checkbox,
-/// whether it is ticked.
-type QuickRow = (&'static str, Quick, bool);
+/// The quick actions of a plugin that is on.
+struct QuickGroup {
+   /// Its place in `QUICK`.
+   at:     usize,
+   /// The plugin's name here.
+   plugin: String,
+   shown:  &'static str,
+   rows:   &'static [(&'static str, Quick)],
+}
 
-/// The other plugins' quick actions, for the plugins that are on, by name:
-/// each plugin's id, its shown name and its rows.
-fn quick_groups() -> Vec<(String, String, Vec<QuickRow>)> {
+fn quick_groups() -> Vec<QuickGroup> {
    let Ok(list) = store(PluginStoreOp::List, "{}") else {
       return Vec::new();
    };
@@ -435,41 +466,28 @@ fn quick_groups() -> Vec<(String, String, Vec<QuickRow>)> {
          continue;
       }
       let squashed = squash(&name);
-      let Some((_, shown, rows)) = QUICK.iter().find(|(plugin, ..)| *plugin == squashed) else {
-         continue;
-      };
-      let values = rows
+      for (at, (_, shown, rows)) in QUICK
          .iter()
-         .any(|(_, quick)| matches!(quick, Quick::Switch(_)))
-         .then(|| {
-            store(
-               PluginStoreOp::GetSettings,
-               &format!("{{\"plugin\":{}}}", json_string(&name)),
-            )
-            .ok()
-         })
-         .flatten();
-      let rows = rows
-         .iter()
-         .map(|(label, quick)| {
-            let on = match quick {
-               Quick::Switch(key) => values
-                  .as_ref()
-                  .and_then(|values| values.get(key))
-                  .and_then(|on| on.boolean())
-                  .unwrap_or(false),
-               Quick::Press(_) => false,
-            };
-            (*label, *quick, on)
-         })
-         .collect::<Vec<QuickRow>>();
-      groups.push(((*shown).to_owned(), name, rows));
+         .enumerate()
+         .filter(|(_, (plugin, ..))| *plugin == squashed)
+      {
+         groups.push(QuickGroup {
+            at,
+            plugin: name.clone(),
+            shown: *shown,
+            rows: *rows,
+         });
+      }
    }
-   groups.sort_by_key(|(shown, ..)| shown.to_lowercase());
+   groups.sort_by_key(|group| group.shown.to_lowercase());
    groups
-      .into_iter()
-      .map(|(shown, name, rows)| (name, shown, rows))
-      .collect()
+}
+
+/// Whether switch setting `key` of plugin `name` is on.
+fn switched_on(name: &str, key: &str) -> bool {
+   load_options(name)
+      .iter()
+      .any(|option| option.key == key && matches!(option.kind, OptionKind::Switch(true)))
 }
 
 fn build_root(body: &Node, built: &mut Built) -> Result<(), UiError> {
@@ -478,29 +496,60 @@ fn build_root(body: &Node, built: &mut Built) -> Result<(), UiError> {
    if show_plugins() {
       built.submenu(body, "Plugins", View::Plugins)?;
    }
-   build_quick(body, built)
+   build_quick(body, built, false)
 }
 
-/// The other plugins' quick actions, each plugin's under its name.
-fn build_quick(body: &Node, built: &mut Built) -> Result<(), UiError> {
-   for (plugin, shown, rows) in quick_groups() {
-      body.insert(&divider()?, None);
-      body.insert(&text(shown, TextStyle::Muted)?, None);
-      for (label, quick, on) in rows {
-         match quick {
-            Quick::Press(key) => {
-               built.row(body, label, Action::Press {
-                  plugin: plugin.clone(),
-                  key:    key.to_owned(),
-               })?;
-            },
-            Quick::Switch(key) => {
-               built.check(body, label, on, Action::Switch {
-                  plugin: plugin.clone(),
-                  key:    key.to_owned(),
-               })?;
-            },
-         }
+/// The other plugins' quick actions, each plugin's under its name, or in a
+/// submenu when many have some. The submenus of a `menu` show beside it.
+fn build_quick(body: &Node, built: &mut Built, menu: bool) -> Result<(), UiError> {
+   let groups = quick_groups();
+   if groups.len() <= QUICK_INLINE {
+      for group in &groups {
+         body.insert(&divider()?, None);
+         build_quick_group(body, built, group)?;
+      }
+      return Ok(());
+   }
+   body.insert(&divider()?, None);
+   for group in &groups {
+      if menu {
+         let (tag, _) = built.tag(Action::OpenSettings(group.plugin.clone()));
+         let held = submenu(tag, group.shown)?;
+         build_quick_group(&held, built, group)?;
+         body.insert(&held, None);
+      } else {
+         built.submenu(body, group.shown, View::Quick(group.at))?;
+      }
+   }
+   Ok(())
+}
+
+fn build_quick_group(body: &Node, built: &mut Built, group: &QuickGroup) -> Result<(), UiError> {
+   body.insert(&text(group.shown, TextStyle::Muted)?, None);
+   for (label, quick) in group.rows {
+      let plugin = group.plugin.clone();
+      match *quick {
+         Quick::Press(key) => {
+            built.row(body, label, Action::Press {
+               plugin,
+               key: key.to_owned(),
+            })?;
+         },
+         Quick::Switch(key) => {
+            let on = switched_on(&plugin, key);
+            built.check(body, label, on, Action::Switch {
+               plugin,
+               key: key.to_owned(),
+            })?;
+         },
+         Quick::Flip(key, while_on) => {
+            let on = switched_on(&plugin, key);
+            built.row(body, if on { while_on } else { *label }, Action::Flip {
+               plugin,
+               key: key.to_owned(),
+               on: !on,
+            })?;
+         },
       }
    }
    Ok(())
@@ -693,7 +742,7 @@ fn build_plugins(
          TAG_SEARCH,
          &Component::Input(Input {
             initial:     query.to_owned(),
-            placeholder: "Search plugins".to_owned(),
+            placeholder: "Search".to_owned(),
             style:       InputStyle::Search,
             multiline:   false,
          }),
@@ -840,6 +889,12 @@ fn show(view: View) -> Result<(), String> {
       View::Root => build_root(&body, &mut built)?,
       View::Themes => themes = Some(build_themes(&body, &mut built)?),
       View::QuickCss => css = Some(build_quick_css(&body, &mut built)?),
+      View::Quick(at) => {
+         built.back(&body, View::Root)?;
+         if let Some(group) = quick_groups().iter().find(|group| group.at == at) {
+            build_quick_group(&body, &mut built, group)?;
+         }
+      },
       View::Plugins => build_plugins(&body, &mut built, &entries, &query)?,
       View::Plugin(index) => {
          let Some(entry) = entries.get(index) else {
@@ -918,7 +973,7 @@ fn open_menu() -> Result<(), String> {
    if show_plugins() {
       root.insert(&build_plugin_menus(&mut built, &entries)?, None);
    }
-   build_quick(&root, &mut built)?;
+   build_quick(&root, &mut built, true)?;
    let mounted = STATE.with_borrow(|state| {
       let button = state.mounted.as_ref().ok_or(UiError::Failed)?;
       open_button_menu(button, &root)
@@ -1278,6 +1333,10 @@ fn act(index: usize, on: Option<bool>) {
       ) => pick(entry, option, choice),
       (Action::OpenSettings(name), None) => open_plugin_settings(&name),
       (Action::Press { plugin, key }, None) => press(&plugin, &key),
+      (Action::Flip { plugin, key, on }, None) => {
+         close();
+         set_switch(index, &plugin, &key, on);
+      },
       _ => {},
    }
 }
@@ -1300,7 +1359,7 @@ struct EquicordToolbox;
    grants: [surfaces, plugins],
    platform: "desktop",
    description: "Adds a button next to the inbox button in the channel header that houses Equicord quick actions",
-   version: "1.2.1",
+   version: "1.3.0",
    min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
 )]

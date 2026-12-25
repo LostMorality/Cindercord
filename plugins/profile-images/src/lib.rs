@@ -88,7 +88,7 @@ enum Prefer {
 enum NoBanner {
    #[choice(value = "color", label = "Show banner colour")]
    Color,
-   #[choice(value = "hide", label = "Hide it")]
+   #[choice(value = "hide", label = "Hide the button")]
    Hide,
 }
 
@@ -179,26 +179,19 @@ struct Options {
    )]
    pills_sidebar:   bool,
    #[setting(
+      key = "guildHeader",
+      title = "Guild Header",
+      description = "Server menu: a row for the server's icon and banner",
+      default = true
+   )]
+   guild:           bool,
+   #[setting(
       key = "pillCorner",
       title = "Pill Corner",
       description = "Which corner of the banner the buttons sit in",
       default = Corner::Right
    )]
    pill_corner:     Corner,
-   #[setting(
-      key = "decoration",
-      title = "Decoration",
-      description = "Show the avatar decoration",
-      default = true
-   )]
-   decoration:      bool,
-   #[setting(
-      key = "guildHeader",
-      title = "Guild Header",
-      description = "Server menu: a row for the server's icon and banner, which ViewIcons has too",
-      default = false
-   )]
-   guild:           bool,
    #[setting(
       key = "prefer",
       title = "Prefer",
@@ -245,7 +238,11 @@ struct Picture {
 struct Probe {
    guild:      Option<u64>,
    has_banner: bool,
-   /// The accent colour shown in place of a missing banner, 0xRRGGBB.
+   /// Whether the server profile has its own avatar beside the main one.
+   avatars:    bool,
+   /// Whether it has both a server and a main banner.
+   banners:    bool,
+   /// The colour shown in place of a missing banner, 0xRRGGBB.
    color:      Option<u32>,
 }
 
@@ -309,7 +306,43 @@ fn ordered(server: Option<Picture>, main: Option<Picture>, prefer: Prefer) -> Ve
    list
 }
 
-async fn user_pictures(user: u64, guild: Option<u64>) -> Result<(Vec<Picture>, Option<String>), String> {
+/// The profile's own colour: its theme's first, the server profile's before the
+/// main one's, else its accent.
+fn profile_color(body: &Value) -> Option<u64> {
+   ["guild_member_profile", "user_profile"]
+      .iter()
+      .find_map(|scope| {
+         body
+            .get(scope)?
+            .get("theme_colors")?
+            .items()
+            .first()?
+            .unsigned()
+      })
+      .or_else(|| {
+         ["guild_member_profile", "user_profile", "user"]
+            .iter()
+            .find_map(|scope| body.get(scope)?.get("accent_color")?.unsigned())
+      })
+}
+
+/// What a button's tooltip says, like "View server avatar (arrows: main
+/// avatar)" for two images, the preferred one first.
+fn tooltip(kind: &str, both: bool, prefer: Prefer) -> String {
+   if !both {
+      return format!("View {kind}");
+   }
+   let (first, second) = match prefer {
+      Prefer::Server => ("server", "main"),
+      Prefer::Global => ("main", "server"),
+   };
+   format!("View {first} {kind} (arrows: {second} {kind})")
+}
+
+async fn user_pictures(
+   user: u64,
+   guild: Option<u64>,
+) -> Result<(Vec<Picture>, Option<String>), String> {
    let options = Options::load();
    let path = match guild {
       Some(guild) => format!("/users/{user}/profile?with_mutual_guilds=false&guild_id={guild}"),
@@ -356,19 +389,11 @@ async fn user_pictures(user: u64, guild: Option<u64>) -> Result<(Vec<Picture>, O
       let main = text(&body, &["user_profile", "banner"])
          .or_else(|| text(&body, &["user", "banner"]))
          .map(|hash| sized(&format!("banners/{user}"), &hash, label, true, &options));
-      let none = member.is_none() && main.is_none();
       pictures.extend(ordered(member, main, options.prefer));
-      if none && options.no_banner == NoBanner::Color {
-         color = ["user_profile", "user"]
-            .iter()
-            .find_map(|scope| body.get(scope)?.get("accent_color")?.unsigned())
-            .map(|rgb| format!("#{rgb:06x}"));
-      }
+      color = profile_color(&body).map(|rgb| format!("#{rgb:06x}"));
    }
 
-   if options.decoration
-      && let Some(asset) = text(&body, &["user", "avatar_decoration_data", "asset"])
-   {
+   if let Some(asset) = text(&body, &["user", "avatar_decoration_data", "asset"]) {
       let url = format!("{CDN}/avatar-decoration-presets/{asset}.png?size=1024&passthrough=true");
       pictures.push(Picture {
          label:    "Decoration".to_owned(),
@@ -433,7 +458,7 @@ fn profile_buttons(payload: &str) -> Option<String> {
          },
       }
    });
-   if probe.is_none() && options.banners {
+   if probe.is_none() && (options.avatars || options.banners) {
       defer(TAG_PROBE, user);
    }
    let cards = [
@@ -478,9 +503,11 @@ fn profile_buttons(payload: &str) -> Option<String> {
          return;
       }
       let tooltip = match (id, swatch) {
-         (BUTTON_AVATAR, _) => "View avatar".to_owned(),
+         (BUTTON_AVATAR, _) => {
+            tooltip("avatar", known.is_some_and(|probe| probe.avatars), options.prefer)
+         },
          (_, Some(rgb)) => format!("No banner. Colour #{rgb:06x}, click to copy"),
-         _ => "View banner".to_owned(),
+         _ => tooltip("banner", known.is_some_and(|probe| probe.banners), options.prefer),
       };
       buttons.push(ProfileButton {
          id: id.to_owned(),
@@ -509,23 +536,37 @@ fn profile_buttons(payload: &str) -> Option<String> {
    (!buttons.is_empty()).then(|| buttons.to_json())
 }
 
-/// Looks up whether `user` has a banner where the profile is open, then
+/// Looks up which images `user` has where the profile is open, then
 /// redraws that profile's buttons.
 async fn probe(user: u64) {
    let guild = current_place().guild;
-   let (has_banner, color) = match user_pictures(user, guild).await {
-      Ok((pictures, color)) => (
-         pictures.iter().any(|picture| picture.wide),
-         color.and_then(|hex| u32::from_str_radix(hex.trim_start_matches('#'), 16).ok()),
-      ),
+   let probe = match user_pictures(user, guild).await {
+      Ok((pictures, color)) => {
+         let has = |label: &str| pictures.iter().any(|picture| picture.label == label);
+         Probe {
+            guild,
+            has_banner: pictures.iter().any(|picture| picture.wide),
+            avatars: has("Server Avatar"),
+            banners: has("Server Banner") && has("Main Banner"),
+            color: color.and_then(|hex| u32::from_str_radix(hex.trim_start_matches('#'), 16).ok()),
+         }
+      },
       // A deleted account has no banner, and asking again only gets the same 404.
-      Err(err) if err == "HTTP 404" => (false, None),
+      Err(err) if err == "HTTP 404" => {
+         Probe {
+            guild,
+            has_banner: false,
+            avatars: false,
+            banners: false,
+            color: None,
+         }
+      },
       Err(_) => {
          STATE.with_borrow_mut(|state| state.probes.remove(&user));
          return;
       },
    };
-   STATE.with_borrow_mut(|state| state.probes.insert(user, Some(Probe { guild, has_banner, color })));
+   STATE.with_borrow_mut(|state| state.probes.insert(user, Some(probe)));
    let _ = call(
       Surface::Profile.name(),
       ProfileOp::Refresh.name(),
@@ -573,7 +614,7 @@ async fn pressed(payload: &str) {
       match color.filter(|_| banner) {
          Some(hex) => {
             copy(&hex);
-            toast(&format!("Copied the banner colour {hex}"));
+            toast("Copied banner colour");
          },
          None => toast("Nothing to show"),
       }
@@ -588,7 +629,7 @@ async fn pressed(payload: &str) {
 }
 
 /// The original's right-click menu: View each image, then Copy Link or Open in
-/// Browser for it, and Copy Colour without a banner.
+/// Browser for it, and Copy Colour on the banner's.
 async fn menu(pictures: Vec<Picture>, color: Option<String>) {
    let mut rows = pictures
       .iter()
@@ -617,7 +658,7 @@ async fn menu(pictures: Vec<Picture>, color: Option<String>) {
    let Some(picture) = pictures.get(index) else {
       if let Some(hex) = color {
          copy(&hex);
-         toast(&format!("Copied the banner colour {hex}"));
+         toast("Copied banner colour");
       }
       return;
    };
@@ -645,7 +686,7 @@ async fn menu(pictures: Vec<Picture>, color: Option<String>) {
       },
       Some(1) => {
          copy(&picture.original);
-         toast("Copied the link");
+         toast("Copied link");
       },
       Some(2) => {
          let opened = open_url(&picture.original);
@@ -808,8 +849,8 @@ struct ProfileImages;
    settings: Options,
    grants: [discord_read, surfaces],
    platform: "desktop",
-   description: "View someone's avatar, banner and decoration, or a server's icon and banner, full size from the menu on them",
-   version: "1.4.3",
+   description: "Adds View Avatar and View Banner buttons right on profiles (popout, full profile, DM side panel) and a row for the icon and banner in the server menu. Opens the full-size or animated image in Discord's viewer; right-click a button for server/main versions, the avatar decoration, copy link and open in browser.",
+   version: "1.4.4",
    author: "Cindercord",
 )]
 impl Plugin for ProfileImages {
@@ -863,7 +904,13 @@ impl Plugin for ProfileImages {
       let result = match tag {
          TAG_USER => {
             let guild = current_place().guild;
-            user_pictures(id, guild).await.map(|(pictures, color)| ("Profile Images", pictures, color))
+            user_pictures(id, guild).await.map(|(pictures, color)| {
+               let color = color.filter(|_| {
+                  Options::load().no_banner == NoBanner::Color
+                     && !pictures.iter().any(|picture| picture.wide)
+               });
+               ("Profile Images", pictures, color)
+            })
          },
          TAG_GUILD => guild_pictures(id).await.map(|pictures| ("Server Images", pictures, None)),
          _ => return,
@@ -891,7 +938,7 @@ impl Plugin for ProfileImages {
       if tag == TAG_COLOR {
          if let Some(hex) = STATE.with_borrow(|state| state.color.clone()) {
             copy(&hex);
-            toast("Copied the colour");
+            toast("Copied banner colour");
          }
          return;
       }
@@ -905,7 +952,7 @@ impl Plugin for ProfileImages {
       let Some(picture) = pictures.get(index) else { return };
       if copying {
          copy(&picture.original);
-         toast("Copied the link");
+         toast("Copied link");
       } else if !view(&pictures, index) && open_url(&picture.original).is_err() {
          toast("Couldn't open the browser");
       }

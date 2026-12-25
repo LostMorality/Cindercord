@@ -10,17 +10,27 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   settings::{
+      Field,
+      FieldKind,
+      Kind,
+      Value,
+      define_page,
+      set,
+   },
 };
+
+const COLOR: &str = "color";
+const DEFAULT: &str = "#313338";
+const RESET: &str = "resetColor";
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
    #[setting(
       key = "color",
       title = "Theme Color",
-      description = "The chat's background, which the sidebar and menus take their shades from. A \
-                     light color is darkened in Discord's dark mode, and a dark one lightened in \
-                     its light mode.",
-      default = "#313338",
+      description = "Add a color to your Discord client theme",
+      default = DEFAULT,
       color
    )]
    color: String,
@@ -31,7 +41,9 @@ thread_local! {
 }
 
 /// Only Discord's backgrounds follow the color, and the rest keeps the shades
-/// of its light or dark mode, so each mode gets one its text reads on.
+/// of its light or dark mode, so each mode gets one its text reads on: a light
+/// color is darkened in dark mode, and a dark one lightened in light mode. The
+/// original only warns about such a color.
 fn css(color: &str) -> Option<String> {
    let digits = color.trim().trim_start_matches('#');
    if digits.len() != 6 || !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
@@ -65,25 +77,51 @@ fn show(color: &str) -> Result<(), String> {
    Ok(())
 }
 
+fn define_settings() {
+   let mut page = Options::specs().to_vec();
+   page.extend([
+      Field {
+         key:         "row:reset".to_owned(),
+         title:       String::new(),
+         description: None,
+         kind:        FieldKind::Notice(false),
+      },
+      Field {
+         key:         RESET.to_owned(),
+         title:       "Reset Theme Color".to_owned(),
+         description: Some("primary".to_owned()),
+         kind:        FieldKind::Basic(Kind::Button(None)),
+      },
+   ]);
+   define_page(&page);
+}
+
 struct ClientTheme;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
    settings: Options,
    grants: [],
-   description: "Tints all of Discord with a color you pick",
-   version: "0.1.1",
+   description: "Recreation of the old client theme experiment. Add a color to your Discord client theme",
+   version: "0.1.2",
    min_sunbird: "2026.12.19.2012",
    author: "rainyyyz",
 )]
 impl Plugin for ClientTheme {
    async fn init() -> Result<(), String> {
+      define_settings();
       show(&Options::load().color)
    }
 
    async fn setting_changed(_key: OptionsKey, options: Options) {
       if let Err(err) = show(&options.color) {
          write(Level::Warn, &format!("the old color stays: {err}"));
+      }
+   }
+
+   async fn setting_pressed(key: String) {
+      if key == RESET {
+         set(COLOR, &Value::Text(DEFAULT.to_owned()));
       }
    }
 }

@@ -77,6 +77,8 @@ use sunbird_sdk::{
    Surface,
 };
 
+mod nfkc;
+
 #[derive(sunbird_sdk::Settings)]
 struct Options {
    #[setting(
@@ -151,132 +153,17 @@ const SMALL_CAPS: [(char, char); 25] = [
    ('ᴢ', 'z'),
 ];
 
-const LETTERLIKE: [(char, char); 31] = [
-   ('ℂ', 'C'),
-   ('ℊ', 'g'),
-   ('ℋ', 'H'),
-   ('ℌ', 'H'),
-   ('ℍ', 'H'),
-   ('ℎ', 'h'),
-   ('ℐ', 'I'),
-   ('ℑ', 'I'),
-   ('ℒ', 'L'),
-   ('ℓ', 'l'),
-   ('ℕ', 'N'),
-   ('ℙ', 'P'),
-   ('ℚ', 'Q'),
-   ('ℛ', 'R'),
-   ('ℜ', 'R'),
-   ('ℝ', 'R'),
-   ('ℤ', 'Z'),
-   ('ℨ', 'Z'),
-   ('ℬ', 'B'),
-   ('ℭ', 'C'),
-   ('ℯ', 'e'),
-   ('ℰ', 'E'),
-   ('ℱ', 'F'),
-   ('ℳ', 'M'),
-   ('ℴ', 'o'),
-   ('ℹ', 'i'),
-   ('ⅅ', 'D'),
-   ('ⅆ', 'd'),
-   ('ⅇ', 'e'),
-   ('ⅈ', 'i'),
-   ('ⅉ', 'j'),
-];
-
-const MODIFIER_LETTERS: [(char, char); 25] = [
-   ('ᵃ', 'a'),
-   ('ᵇ', 'b'),
-   ('ᶜ', 'c'),
-   ('ᵈ', 'd'),
-   ('ᵉ', 'e'),
-   ('ᶠ', 'f'),
-   ('ᵍ', 'g'),
-   ('ʰ', 'h'),
-   ('ⁱ', 'i'),
-   ('ʲ', 'j'),
-   ('ᵏ', 'k'),
-   ('ˡ', 'l'),
-   ('ᵐ', 'm'),
-   ('ⁿ', 'n'),
-   ('ᵒ', 'o'),
-   ('ᵖ', 'p'),
-   ('ʳ', 'r'),
-   ('ˢ', 's'),
-   ('ᵗ', 't'),
-   ('ᵘ', 'u'),
-   ('ᵛ', 'v'),
-   ('ʷ', 'w'),
-   ('ˣ', 'x'),
-   ('ʸ', 'y'),
-   ('ᶻ', 'z'),
-];
-
-fn shifted(base: char, offset: u32) -> char {
-   char::from_u32(base as u32 + offset).unwrap_or(base)
-}
-
-/// NFKC's compatibility folding for the decorative forms channel names use
-/// (math alphabets, fullwidth, circled and parenthesized letters and digits,
-/// super/subscripts, letterlike symbols, ligatures), then small caps.
+/// The name with its decorative forms made plain, then its small caps.
 fn fold(name: &str) -> String {
-   let mut out = String::with_capacity(name.len());
-   for c in name.chars() {
-      let code = c as u32;
-      match code {
-         0xA0 | 0x3000 => out.push(' '),
-         0xFF01..=0xFF5E => out.push(shifted('!', code - 0xFF01)),
-         0x1D400..=0x1D6A3 => {
-            let index = (code - 0x1D400) % 52;
-            out.push(if index < 26 {
-               shifted('A', index)
-            } else {
-               shifted('a', index - 26)
-            });
-         },
-         0x1D7CE..=0x1D7FF => out.push(shifted('0', (code - 0x1D7CE) % 10)),
-         0x24B6..=0x24CF => out.push(shifted('A', code - 0x24B6)),
-         0x24D0..=0x24E9 => out.push(shifted('a', code - 0x24D0)),
-         0x24EA => out.push('0'),
-         0x2460..=0x2473 => out.push_str(&(code - 0x2460 + 1).to_string()),
-         0x2474..=0x2487 => out.push_str(&format!("({})", code - 0x2474 + 1)),
-         0x2488..=0x249B => out.push_str(&format!("{}.", code - 0x2488 + 1)),
-         0x249C..=0x24B5 => {
-            out.push('(');
-            out.push(shifted('a', code - 0x249C));
-            out.push(')');
-         },
-         0x1F110..=0x1F129 => {
-            out.push('(');
-            out.push(shifted('A', code - 0x1F110));
-            out.push(')');
-         },
-         0x1F130..=0x1F149 => out.push(shifted('A', code - 0x1F130)),
-         0x2070 => out.push('0'),
-         0xB9 => out.push('1'),
-         0xB2 => out.push('2'),
-         0xB3 => out.push('3'),
-         0x2074..=0x2079 => out.push(shifted('4', code - 0x2074)),
-         0x2080..=0x2089 => out.push(shifted('0', code - 0x2080)),
-         0xFB00 => out.push_str("ff"),
-         0xFB01 => out.push_str("fi"),
-         0xFB02 => out.push_str("fl"),
-         0xFB03 => out.push_str("ffi"),
-         0xFB04 => out.push_str("ffl"),
-         0xFB05 | 0xFB06 => out.push_str("st"),
-         _ => {
-            let mapped = LETTERLIKE
-               .iter()
-               .chain(MODIFIER_LETTERS.iter())
-               .chain(SMALL_CAPS.iter())
-               .find(|(from, _)| *from == c)
-               .map_or(c, |(_, to)| *to);
-            out.push(mapped);
-         },
-      }
-   }
-   out
+   nfkc::plain(name)
+      .chars()
+      .map(|c| {
+         SMALL_CAPS
+            .iter()
+            .find(|(from, _)| *from == c)
+            .map_or(c, |(_, to)| *to)
+      })
+      .collect()
 }
 
 /// The JS expressions Equicord runs, in order, through the host's regex engine.
@@ -432,7 +319,12 @@ impl State {
 
    /// Hands Discord the name `id` should show now, if that changed.
    fn refresh(&mut self, id: u64) {
-      let want = !self.ignored(id);
+      self.show(id, !self.ignored(id));
+   }
+
+   /// Hands Discord the cleaned name of `id`, or its real one without `want`,
+   /// unless it has that already.
+   fn show(&mut self, id: u64, want: bool) {
       let Some(entry) = self.channels.get_mut(&id) else {
          return;
       };
@@ -716,8 +608,8 @@ struct CleanChannelName;
    tags: Hook,
    settings: Options,
    grants: [rewrite, discord_write, surfaces],
-   description: "Removes emoji and decoration from channel names",
-   version: "1.0.3",
+   description: "Remove emoji and decoration from channel names. Reverts to the original while you're editing the channel.",
+   version: "1.0.4",
    min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
 )]
@@ -829,6 +721,18 @@ impl Plugin for CleanChannelName {
       {
          toggle_kept(id);
       }
+   }
+
+   fn stopping() {
+      STATE.with_borrow_mut(|state| {
+         // The hooks would clean the real names again on their way.
+         state.subscriptions.clear();
+         state.interceptors.clear();
+         let ids: Vec<u64> = state.channels.keys().copied().collect();
+         for id in ids {
+            state.show(id, false);
+         }
+      });
    }
 
    fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {

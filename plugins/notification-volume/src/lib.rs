@@ -13,10 +13,12 @@ use sunbird::plugin::{
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
+   #[setting(key = "marks:volume", title = "", description = "0,25,50,75,100")]
+   _marks: (),
    #[setting(
       key = "volume",
-      title = "Volume",
-      description = "How loud notification, call and other app sounds play, from 0 to 100 percent",
+      title = "Notification Volume",
+      description = "Notification volume",
       min = 0.0,
       max = 100.0,
       step = 1.0,
@@ -48,8 +50,8 @@ struct NotificationVolume;
    platform: "desktop",
    settings: Options,
    grants: [],
-   description: "Plays notification, call and other app sounds quieter",
-   version: "0.2.0",
+   description: "Save your ears and set a separate volume for notifications and in-app sounds",
+   version: "0.2.1",
    min_sunbird: "2026.12.19.2012",
    author: "verstummter",
 )]

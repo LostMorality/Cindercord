@@ -11,7 +11,7 @@ scenario!(counts_online_friends, |app| {
 
    app.button(MountSlot::ServerList).press();
 
-   assert_eq!(app.button(MountSlot::ServerList).label(), "2 online");
+   assert_eq!(app.button(MountSlot::ServerList).label(), "2 Friends");
 });
 
 scenario!(counts_servers_when_set_to, |app| {
@@ -23,6 +23,10 @@ scenario!(counts_servers_when_set_to, |app| {
 
    assert_eq!(
       app.button(MountSlot::ServerList).label(),
-      "1 online\n1 server"
+      "1 Friends\n1 Servers"
    );
+
+   app.setting("mode").pick("servers");
+
+   assert_eq!(app.button(MountSlot::ServerList).label(), "1 Servers");
 });

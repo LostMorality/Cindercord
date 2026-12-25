@@ -135,13 +135,13 @@ pub fn show() {
          typed(
             "instanceBaseURL",
             "Instance Base URL",
-            "The base url of your ListenBrainz instance.",
+            "The base url of your ListenBrainz instance. Like https://example.org",
             "",
          ),
          typed(
             "instanceAPIBaseUrl",
             "Instance API Base Url",
-            "The base url of your ListenBrainz API.",
+            "The base url of your ListenBrainz API. Like https://api.example.org",
             "",
          ),
       ]);

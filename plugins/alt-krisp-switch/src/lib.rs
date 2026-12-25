@@ -21,8 +21,8 @@ struct AltKrispSwitch;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [],
-   description: "Makes the Krisp switch turn noise suppression off instead of switching to Standard (Desktop)",
-   version: "0.1.0",
+   description: "Makes the Noise Suppression Popout switch between None and Krisp instead of Krisp and Standard",
+   version: "0.1.1",
    author: "Cindercord",
 )]
 impl Plugin for AltKrispSwitch {

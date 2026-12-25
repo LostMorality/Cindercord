@@ -209,22 +209,23 @@ fn slider(key: &str, description: &str, default: f64, marks: &[u8]) -> [Field; 2
    ]
 }
 
-/// The page, in the original's order.
-pub fn define() {
-   let mut page = general();
+/// The page, in the original's order. `startup` names the tabs of the set that
+/// opens on startup.
+pub fn define(startup: &str) {
+   let mut page = general(startup);
    page.extend(keyboard());
    page.extend(behaviour());
    settings::define_page(&page);
 }
 
-fn general() -> Vec<Field> {
+fn general(startup: &str) -> Vec<Field> {
    let mut page = vec![
       select(STARTUP, "On startup", &[
          ("nothing", "Do nothing (open on the friends tab)"),
          ("remember", "Remember tabs from last session"),
          ("preset", "Open on a specific set of tabs"),
       ]),
-      notice("heading:startup", "Startup tabs", ""),
+      notice("heading:startup", "Startup tabs", startup),
       notice("row:startup", "", ""),
       Field {
          title: "Set to currently open tabs".to_owned(),

@@ -16,6 +16,10 @@ use std::{
       Mutex,
       OnceLock,
       PoisonError,
+      atomic::{
+         AtomicBool,
+         Ordering,
+      },
    },
    task::Waker,
    time::{
@@ -69,6 +73,12 @@ struct Installed {
 }
 
 static INSTALLED: OnceLock<Installed> = OnceLock::new();
+static HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether outgoing frames pass through here.
+pub fn hooked() -> bool {
+   HOOKED.load(Ordering::Acquire)
+}
 
 // out (Poll<Option<WsMessage>>, sret), self, &mut Context
 type PollNextFn = unsafe extern "C" fn(*mut RawWsMessage, *mut c_void, *mut c_void) -> *mut c_void;
@@ -153,10 +163,13 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
       .collect::<Vec<_>>();
    // SAFETY: each slot is a verified .rdata vtable slot holding start_send_fn.
    match unsafe { image.swap_words(&writes) } {
-      Ok(_) => log::info!(
-         "gateway send: hooked {} SocketSink::start_send slots",
-         found.start_send_slots.len(),
-      ),
+      Ok(_) => {
+         HOOKED.store(true, Ordering::Release);
+         log::info!(
+            "gateway send: hooked {} SocketSink::start_send slots",
+            found.start_send_slots.len(),
+         );
+      },
       Err(err) => log::error!("gateway send: failed to swap vtable slots: {err}"),
    }
 
@@ -415,6 +428,12 @@ unsafe extern "C" fn start_send_detour(
          if !text.trim_start().starts_with('{') {
             return;
          }
+         // An identify holds the token, so send hooks never see one.
+         if let Some(identify) = crate::presence::identify(text) {
+            // SAFETY: msg.payload is an owned host String.
+            unsafe { replace_host_string(&mut msg.payload, identify.as_bytes(), installed) };
+            return;
+         }
          match observe_send(text) {
             SendAction::Pass => {},
             SendAction::Drop => {
@@ -485,4 +504,3 @@ unsafe fn replace_host_string(vec: &mut RawVec, new_bytes: &[u8], installed: &In
    vec.ptr = new_ptr;
    vec.len = new_len;
 }
-

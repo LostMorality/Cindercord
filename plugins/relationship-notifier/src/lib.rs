@@ -39,8 +39,9 @@ use sunbird::plugin::{
       Spec,
       SwitchSpec,
       Value as SettingValue,
-      define as define_page,
+      define,
       get as get_setting,
+      set as set_setting,
    },
    storage,
    stores::{
@@ -50,22 +51,83 @@ use sunbird::plugin::{
    },
    ui::{
       PictureShape,
-      copy,
       notify,
       notify_picture,
-      toast,
    },
 };
 use sunbird_sdk::Event;
 
 const FRIEND: u64 = 1;
 const INCOMING_REQUEST: u64 = 3;
+const OUTGOING_REQUEST: u64 = 4;
 const GROUP_DM: u64 = 3;
 // A removal this soon after your own request to remove it is yours, not theirs.
 const SELF_ACTION_MS: u64 = 20 * 1000;
-const HISTORY_MAX: usize = 50;
+const TITLE: &str = "Relationship Notifier";
+/// Settings older versions kept under another key, with their key now.
+const OLD_KEYS: [(&str, &str); 2] = [
+   ("requests", "friendRequestCancels"),
+   ("offline", "offlineRemovals"),
+];
+const MOVED: &str = "moved-settings";
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
+#[derive(sunbird_sdk::Settings)]
+struct Options {
+   /// The host has no bar at the top of the window, so the notification
+   /// itself stays until it is closed.
+   #[setting(
+      key = "notices",
+      title = "Notices",
+      description = "Keep the notification on your screen until you close it (use this if you \
+                     don't want to miss any notifications).",
+      default = false
+   )]
+   notices:                bool,
+   #[setting(
+      key = "offlineRemovals",
+      title = "Offline Removals",
+      description = "Notify you when starting discord if you were removed while offline.",
+      default = true
+   )]
+   offline_removals:       bool,
+   #[setting(
+      key = "friends",
+      title = "Friends",
+      description = "Notify when a friend removes you",
+      default = true
+   )]
+   friends:                bool,
+   #[setting(
+      key = "friendRequestCancels",
+      title = "Friend Request Cancels",
+      description = "Notify when a friend request is cancelled",
+      default = true
+   )]
+   friend_request_cancels: bool,
+   #[setting(
+      key = "servers",
+      title = "Servers",
+      description = "Notify when removed from a server",
+      default = true
+   )]
+   servers:                bool,
+   #[setting(
+      key = "groups",
+      title = "Groups",
+      description = "Notify when removed from a group chat",
+      default = true
+   )]
+   groups:                 bool,
+   #[setting(
+      key = "roles",
+      title = "Roles",
+      description = "Notify when a role is removed from you",
+      default = true
+   )]
+   roles:                  bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
    Friend,
    Request,
@@ -73,55 +135,78 @@ enum Kind {
    Group,
 }
 
-const KINDS: [(Kind, &str, &str, &str); 4] = [
-   (
-      Kind::Friend,
-      "No longer friends",
-      "is no longer your friend. They removed you or blocked you, or you did it from another \
-       device.",
-      "left your friends list while Discord was closed.",
-   ),
-   (
-      Kind::Request,
-      "Friend request cancelled",
-      "cancelled their friend request.",
-      "cancelled their friend request while Discord was closed.",
-   ),
-   (
-      Kind::Server,
-      "Removed from a server",
-      "is no longer in your servers. You were kicked or banned, or left it from another device.",
-      "left your servers while Discord was closed.",
-   ),
-   (
-      Kind::Group,
-      "Removed from a group",
-      "is no longer in your groups. You were removed, or left it from another device.",
-      "left your groups while Discord was closed.",
-   ),
-];
+impl Kind {
+   /// What a removal says when it happens.
+   fn live(self, name: &str) -> String {
+      match self {
+         Self::Friend => format!("{name} removed you as a friend."),
+         Self::Request => format!("A friend request from {name} has been removed."),
+         Self::Server => format!("You were removed from the server {name}."),
+         Self::Group => format!("You were removed from the group {name}."),
+      }
+   }
+
+   /// What one found when Discord starts says.
+   fn offline(self, name: &str) -> String {
+      match self {
+         Self::Friend => format!("You are no longer friends with {name}."),
+         Self::Request => format!("Friend request from {name} has been revoked."),
+         Self::Server => format!("You are no longer in the server {name}."),
+         Self::Group => format!("You are no longer in the group {name}."),
+      }
+   }
+
+   const fn wanted(self, options: &Options) -> bool {
+      match self {
+         Self::Friend => options.friends,
+         Self::Request => options.friend_request_cancels,
+         Self::Server => options.servers,
+         Self::Group => options.groups,
+      }
+   }
+}
 
 #[derive(Clone, Debug, Default, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
 struct Snapshot {
    #[json(default)]
-   friends: BTreeMap<String, String>,
+   friends:  BTreeMap<String, String>,
    #[json(default)]
-   servers: BTreeMap<String, String>,
+   requests: BTreeMap<String, String>,
    #[json(default)]
-   groups:  BTreeMap<String, String>,
+   servers:  BTreeMap<String, String>,
+   #[json(default)]
+   groups:   BTreeMap<String, String>,
 }
 
-#[derive(Clone, Debug, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
-struct Entry {
-   at:      u64,
-   kind:    Kind,
-   name:    String,
-   offline: bool,
+impl Snapshot {
+   fn read(text: &str) -> Option<Self> {
+      let mut saved = Self::parse(text)?;
+      for name in saved.friends.values_mut() {
+         *name = username_in(name).to_owned();
+      }
+      Some(saved)
+   }
+}
+
+/// The username in a friend's saved name, which older versions kept as
+/// `Display (@username)`, `@username` or, for someone unknown, `user 123`.
+fn username_in(name: &str) -> &str {
+   if let Some((_, username)) = name
+      .strip_suffix(')')
+      .and_then(|name| name.rsplit_once(" (@"))
+   {
+      return username;
+   }
+   if name.starts_with("user ") {
+      return "";
+   }
+   name.strip_prefix('@').unwrap_or(name)
 }
 
 #[derive(Clone)]
 struct Person {
    typ:  u64,
+   /// Their username, empty while it isn't known.
    name: String,
 }
 
@@ -141,6 +226,10 @@ struct State {
    /// after a removal so its banner can show the picture.
    pictures:     HashMap<String, String>,
    self_actions: HashMap<String, SelfAction>,
+   /// The user's own roles in each server.
+   roles:        HashMap<String, Vec<String>>,
+   /// `server:role` of the roles the user took off themselves.
+   own_roles:    HashSet<String>,
    me:           Option<String>,
    previous:     HashMap<String, Option<Snapshot>>,
    checked:      HashSet<String>,
@@ -159,6 +248,9 @@ enum Hook {
    RelationshipRemove,
    GuildCreate,
    GuildDelete,
+   GuildMemberUpdate,
+   ChannelCreate,
+   ChannelUpdate,
    ChannelRecipientRemove,
    ChannelDelete,
    ReadySupplemental,
@@ -168,6 +260,7 @@ enum Hook {
    RelationshipDelete,
    RelationshipPut,
    ChannelDeletePath,
+   MemberPatch,
 }
 
 fn plain(id: &str) -> Option<String> {
@@ -194,12 +287,13 @@ fn string_id(json: &Value, key: &str) -> Option<String> {
    snowflake_str(&json.get(key)?)
 }
 
-fn person_name(username: Option<&str>, display: Option<&str>, id: &str) -> String {
-   match (display, username) {
-      (Some(display), Some(username)) if display != username => format!("{display} (@{username})"),
-      (_, Some(username)) => format!("@{username}"),
-      (Some(display), _) => display.to_owned(),
-      (None, None) => format!("user {id}"),
+/// A username as the original shows it, with the four digits of an account that
+/// still has them. Empty without a username.
+fn unique_name(username: Option<&str>, discriminator: Option<&str>) -> String {
+   match (username, discriminator) {
+      (Some(username), None | Some("" | "0" | "0000")) => username.to_owned(),
+      (Some(username), Some(digits)) => format!("{username}#{digits}"),
+      (None, _) => String::new(),
    }
 }
 
@@ -228,10 +322,17 @@ fn picture_url(target: &str, id: &str, hash: Option<&str>) -> Option<String> {
    Some(format!("https://cdn.discordapp.com/{path}"))
 }
 
-fn user_name(user: &Value, id: &str) -> String {
-   let username = user.get("username").and_then(|value| value.text());
-   let display = user.get("global_name").and_then(|value| value.text());
-   person_name(username.as_deref(), display.as_deref(), id)
+fn user_name(user: &Value) -> String {
+   let read = |key: &str| user.get(key).and_then(|value| value.text());
+   unique_name(
+      read("username").as_deref(),
+      read("discriminator").as_deref(),
+   )
+}
+
+fn user_picture(user: &Value, id: &str) -> Option<String> {
+   let hash = user.get("avatar").and_then(|hash| hash.text());
+   picture_url("user", id, hash.as_deref())
 }
 
 fn json_extract(path: &str) -> String {
@@ -252,15 +353,15 @@ fn cell_opt(rows: &Rows, column: &str, row: usize) -> Option<String> {
 async fn load_cache() -> Result<(), String> {
    let users = sql(
       format!(
-         "SELECT k, {} AS username, {} AS global_name, {} AS avatar FROM users",
+         "SELECT k, {} AS username, {} AS discriminator, {} AS avatar FROM users",
          json_extract("username"),
-         json_extract("global_name"),
+         json_extract("discriminator"),
          json_extract("avatar"),
       ),
       Vec::new(),
    )
    .await?;
-   let mut user_names: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+   let mut user_names: HashMap<String, String> = HashMap::new();
    let mut pictures: HashMap<String, String> = HashMap::new();
    for i in 0..users.rows.len() {
       let Some(k) = cell_opt(&users, "k", i) else {
@@ -270,12 +371,12 @@ async fn load_cache() -> Result<(), String> {
          continue;
       };
       let username = cell_opt(&users, "username", i).filter(|text| !text.is_empty());
-      let global = cell_opt(&users, "global_name", i).filter(|text| !text.is_empty());
+      let digits = cell_opt(&users, "discriminator", i);
       let avatar = cell_opt(&users, "avatar", i);
       if let Some(url) = picture_url("user", &id, avatar.as_deref()) {
          pictures.insert(format!("user:{id}"), url);
       }
-      user_names.insert(id, (username, global));
+      user_names.insert(id, unique_name(username.as_deref(), digits.as_deref()));
    }
 
    let people_rows = sql(
@@ -301,8 +402,7 @@ async fn load_cache() -> Result<(), String> {
       let Some(typ) = type_text.parse::<u64>().ok() else {
          continue;
       };
-      let (username, global) = user_names.get(&id).cloned().unwrap_or((None, None));
-      let name = person_name(username.as_deref(), global.as_deref(), &id);
+      let name = user_names.get(&id).cloned().unwrap_or_default();
       people.insert(id, Person { typ, name });
    }
 
@@ -361,25 +461,42 @@ async fn load_cache() -> Result<(), String> {
          name = recipients_text
             .and_then(|text| Value::parse(&text))
             .map(|ids| {
-               let names: Vec<String> = ids
-                  .items()
+               ids.items()
                   .iter()
-                  .take(3)
-                  .map(|id| {
-                     let plain_id = snowflake_str(id).unwrap_or_default();
-                     let (username, global) =
-                        user_names.get(&plain_id).cloned().unwrap_or((None, None));
-                     person_name(username.as_deref(), global.as_deref(), &plain_id)
-                  })
-                  .collect();
-               format!("group with {}", names.join(", "))
+                  .filter_map(|id| user_names.get(&snowflake_str(id)?).cloned())
+                  .collect::<Vec<_>>()
+                  .join(", ")
             })
-            .unwrap_or_else(|| "a group".to_owned());
+            .unwrap_or_default();
       }
       groups.insert(id, name);
    }
 
+   let me = STATE.with_borrow(|state| state.me.clone());
+   let mut roles: HashMap<String, Vec<String>> = HashMap::new();
+   if let Some(me) = me {
+      let own = sql(
+         format!(
+            "SELECT k, {} AS roles FROM members WHERE k LIKE ?",
+            json_extract("roles")
+         ),
+         vec![format!("%:{me:0>20}")],
+      )
+      .await?;
+      for i in 0..own.rows.len() {
+         let guild = cell_opt(&own, "k", i).and_then(|k| plain(k.split(':').next()?));
+         let held = cell_opt(&own, "roles", i).and_then(|text| Value::parse(&text));
+         if let (Some(guild), Some(held)) = (guild, held) {
+            roles.insert(
+               guild,
+               held.items().iter().filter_map(snowflake_str).collect(),
+            );
+         }
+      }
+   }
+
    STATE.with_borrow_mut(|state| {
+      state.roles = roles;
       state.people = people;
       state.servers = servers;
       state.groups = groups;
@@ -390,14 +507,17 @@ async fn load_cache() -> Result<(), String> {
 
 fn snapshot() -> Snapshot {
    STATE.with_borrow(|state| {
-      let friends = state
-         .people
-         .iter()
-         .filter(|(_, person)| person.typ == FRIEND)
-         .map(|(id, person)| (id.clone(), person.name.clone()))
-         .collect();
+      let people = |typ: u64| {
+         state
+            .people
+            .iter()
+            .filter(|(_, person)| person.typ == typ)
+            .map(|(id, person)| (id.clone(), person.name.clone()))
+            .collect()
+      };
       Snapshot {
-         friends,
+         friends: people(FRIEND),
+         requests: people(INCOMING_REQUEST),
          servers: state.servers.clone().into_iter().collect(),
          groups: state.groups.clone().into_iter().collect(),
       }
@@ -414,54 +534,34 @@ fn save_snapshot() {
    });
 }
 
-fn history(me: &str) -> Vec<Entry> {
-   let Some(text) = storage::get(&format!("history:{me}")) else {
-      return Vec::new();
-   };
-   Vec::<Entry>::parse(&text).unwrap_or_default()
-}
-
-fn save_history(me: &str, entries: &Vec<Entry>) {
-   let _ = storage::set(&format!("history:{me}"), &entries.to_json());
-}
-
-fn when(at: u64) -> String {
-   let secs = at / 1000;
-   let days = secs / 86_400;
-   let rem = secs % 86_400;
-   let hour = rem / 3600;
-   let minute = (rem % 3600) / 60;
-   let (year, month, day) = civil_from_days(days);
-   format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
-}
-
-fn civil_from_days(days: u64) -> (u64, u64, u64) {
-   let z = days + 719_468;
-   let era = z / 146_097;
-   let doe = z % 146_097;
-   let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-   let y = yoe + era * 400;
-   let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-   let mp = (5 * doy + 2) / 153;
-   let d = doy - (153 * mp + 2) / 5 + 1;
-   let m = if mp < 10 { mp + 3 } else { mp - 9 };
-   (if m <= 2 { y + 1 } else { y }, m, d)
-}
-
-fn enabled(kind: Kind) -> bool {
-   match get_setting(match kind {
-      Kind::Friend => "friends",
-      Kind::Request => "requests",
-      Kind::Server => "servers",
-      Kind::Group => "groups",
-   }) {
-      SettingValue::Switch(on) => on,
-      _ => true,
+/// Carries over what older versions kept under another key, once.
+fn move_old() {
+   if storage::get(MOVED).is_some() {
+      return;
    }
-}
-
-fn offline_enabled() -> bool {
-   !matches!(get_setting("offline"), SettingValue::Switch(false))
+   // Only settings on the page can be read.
+   let specs = OLD_KEYS.map(|(old, _)| {
+      Spec {
+         key:         old.to_owned(),
+         title:       String::new(),
+         description: None,
+         kind:        SettingsKind::Switch(SwitchSpec {
+            default: true,
+            holds:   None,
+         }),
+      }
+   });
+   define(&specs);
+   let off = OLD_KEYS.map(|(old, _)| matches!(get_setting(old), SettingValue::Switch(false)));
+   Options::define();
+   for ((_, key), off) in OLD_KEYS.into_iter().zip(off) {
+      if off {
+         set_setting(key, &SettingValue::Switch(false));
+      }
+   }
+   if let Err(err) = storage::set(MOVED, "true") {
+      write(Level::Warn, &format!("old settings: {}", err.name()));
+   }
 }
 
 fn saved_name(key: &str, id: &str) -> Option<String> {
@@ -469,53 +569,164 @@ fn saved_name(key: &str, id: &str) -> Option<String> {
       let me = state.me.clone()?;
       let snap = state.previous.get(&me).cloned().flatten()?;
       let map = match key {
-         "friends" => &snap.friends,
+         "friends" => snap.friends.get(id).map_or(&snap.requests, |_| &snap.friends),
          "servers" => &snap.servers,
          "groups" => &snap.groups,
          _ => return None,
       };
-      map.get(id).cloned()
+      map.get(id).filter(|name| !name.is_empty()).cloned()
    })
 }
 
-fn report(kind: Kind, id: &str, name: String, offline: bool) {
-   if !enabled(kind) {
+/// Shows `text` with the picture kept under `key`.
+fn show(key: &str, text: &str) {
+   let sticky = Options::load().notices;
+   match STATE.with_borrow(|state| state.pictures.get(key).cloned()) {
+      Some(url) => notify_picture(TITLE, Some(text), sticky, &url, PictureShape::Square),
+      None => notify(TITLE, Some(text), sticky),
+   }
+}
+
+/// `name`, or for a person whose username isn't known, the one Discord tells.
+/// None where there is none, which goes unsaid as in the original.
+async fn name_of(kind: Kind, id: &str, name: String) -> Option<String> {
+   if !name.is_empty() {
+      return Some(name);
+   }
+   if !matches!(kind, Kind::Friend | Kind::Request) {
+      return None;
+   }
+   let response = sunbird::plugin::discord::get(format!("/users/{id}"))
+      .await
+      .ok()?;
+   if !(200..300).contains(&response.status) {
+      return None;
+   }
+   let user = Value::parse(&response.body)?;
+   if let Some(url) = user_picture(&user, id) {
+      STATE.with_borrow_mut(|state| state.pictures.insert(format!("user:{id}"), url));
+   }
+   Some(user_name(&user)).filter(|name| !name.is_empty())
+}
+
+async fn report(kind: Kind, id: &str, name: String, offline: bool) {
+   if !kind.wanted(&Options::load()) {
       return;
    }
-   let Some((_, title, live, offline_text)) = KINDS.iter().find(|(k, ..)| *k == kind) else {
+   let Some(name) = name_of(kind, id, name).await else {
       return;
    };
-   let body = if offline {
-      format!("{name} {offline_text}")
+   let text = if offline {
+      kind.offline(&name)
    } else {
-      format!("{name} {live}")
+      kind.live(&name)
    };
-   let key = format!("{}:{id}", target(kind));
-   match STATE.with_borrow(|state| state.pictures.get(&key).cloned()) {
-      Some(url) => {
-         let shape = if kind == Kind::Server {
-            PictureShape::Square
-         } else {
-            PictureShape::Circle
-         };
-         notify_picture(title, Some(&body), true, &url, shape);
-      },
-      None => notify(title, Some(&body), true),
+   show(&format!("{}:{id}", target(kind)), &text);
+}
+
+/// Follows the user's own roles in `guild` to `roles`, and tells of the ones
+/// someone else took.
+async fn roles_changed(guild: &str, roles: Vec<String>) {
+   if !Options::load().roles {
+      STATE.with_borrow_mut(|state| state.roles.insert(guild.to_owned(), roles));
+      return;
    }
-   let entry = Entry {
-      at: now(),
-      kind,
-      name,
-      offline,
-   };
-   let Some(me) = STATE.with_borrow(|state| state.me.clone()) else {
+   let lost = STATE.with_borrow_mut(|state| {
+      let name = state.servers.get(guild)?.clone();
+      let before = state.roles.insert(guild.to_owned(), roles.clone())?;
+      let lost = before
+         .into_iter()
+         .filter(|role| {
+            !roles.contains(role) && !state.own_roles.remove(&format!("{guild}:{role}"))
+         })
+         .collect::<Vec<_>>();
+      (!lost.is_empty()).then_some((name, lost))
+   });
+   let Some((server, lost)) = lost else {
       return;
    };
-   let mut past = history(&me);
-   past.insert(0, entry);
-   past.truncate(HISTORY_MAX);
-   save_history(&me, &past);
-   define_settings();
+   let mut names = Vec::new();
+   for role in lost {
+      let found = sql(
+         format!(
+            "SELECT {} AS name FROM roles WHERE k = ? LIMIT 1",
+            json_extract("name")
+         ),
+         vec![format!("{guild:0>20}:{role:0>20}")],
+      )
+      .await
+      .ok()
+      .and_then(|rows| cell_opt(&rows, "name", 0));
+      names.push(format!("\"{}\"", found.unwrap_or(role)));
+   }
+   show(
+      &format!("server:{guild}"),
+      &format!("You lost the role(s) {} in {server}", names.join(", ")),
+   );
+}
+
+/// Notes the roles a request of the user's own takes off themselves: an edit of
+/// their member with the roles left, or the removal of one.
+fn note_own_roles(tag: Hook, path: &str, body: Option<Value>) {
+   let mut parts = path
+      .split('?')
+      .next()
+      .unwrap_or(path)
+      .trim_start_matches('/')
+      .split('/');
+   let (Some("guilds"), Some(guild), Some("members"), Some(user)) =
+      (parts.next(), parts.next(), parts.next(), parts.next())
+   else {
+      return;
+   };
+   STATE.with_borrow_mut(|state| {
+      if user != "@me" && state.me.as_deref() != Some(user) {
+         return;
+      }
+      let gone = match (tag, parts.next(), parts.next()) {
+         (Hook::GuildDeletePath, Some("roles"), Some(role)) => vec![role.to_owned()],
+         (Hook::MemberPatch, None, _) => {
+            let Some(left) = body.and_then(|body| body.get("roles")) else {
+               return;
+            };
+            let left = left
+               .items()
+               .iter()
+               .filter_map(snowflake_str)
+               .collect::<HashSet<_>>();
+            let held = state.roles.get(guild).cloned().unwrap_or_default();
+            held
+               .into_iter()
+               .filter(|role| !left.contains(role))
+               .collect()
+         },
+         _ => return,
+      };
+      state
+         .own_roles
+         .extend(gone.into_iter().map(|role| format!("{guild}:{role}")));
+   });
+}
+
+/// A group DM as Discord sends one: its name, else the usernames in it.
+fn group_name(channel: &Value) -> String {
+   channel
+      .get("name")
+      .and_then(|name| name.text())
+      .filter(|name| !name.is_empty())
+      .unwrap_or_else(|| {
+         channel
+            .get("recipients")
+            .map(|people| {
+               people
+                  .items()
+                  .iter()
+                  .map(user_name)
+                  .collect::<Vec<_>>()
+                  .join(", ")
+            })
+            .unwrap_or_default()
+      })
 }
 
 fn self_target(tag: Hook, path: &str) -> Option<(&'static str, String)> {
@@ -588,9 +799,24 @@ fn restore(kind: Kind, id: String, name: String) {
          Kind::Group => {
             state.groups.insert(id, name);
          },
-         Kind::Request => {},
+         Kind::Request => {
+            state.people.insert(id, Person {
+               typ: INCOMING_REQUEST,
+               name,
+            });
+         },
       }
    });
+}
+
+/// Whether a relationship of this type means a request from them wasn't
+/// revoked: it is still there, or became something else.
+const fn settled(typ: u64) -> bool {
+   matches!(typ, FRIEND..=OUTGOING_REQUEST)
+}
+
+fn relationship_id(row: &Value) -> Option<String> {
+   string_id_value(row, "id").or_else(|| string_id_value(&row.get("user")?, "id"))
 }
 
 struct Current {
@@ -608,14 +834,7 @@ fn current_list(kind: Kind) -> Current {
                   .items()
                   .iter()
                   .filter(|row| row.get("type").and_then(|v| v.unsigned()) == Some(FRIEND))
-                  .filter_map(|row| {
-                     string_id_value(row, "id").or_else(|| {
-                        row.get("user")
-                           .and_then(|user| user.get("id"))
-                           .and_then(|id| id.text())
-                           .and_then(|text| plain(&text))
-                     })
-                  })
+                  .filter_map(relationship_id)
                   .collect()
             },
          }
@@ -648,7 +867,14 @@ fn current_list(kind: Kind) -> Current {
       Kind::Request => {
          Current {
             path: "/users/@me/relationships",
-            ids:  |_| Vec::new(),
+            ids:  |body| {
+               body
+                  .items()
+                  .iter()
+                  .filter(|row| row.get("type").and_then(|v| v.unsigned()).is_some_and(settled))
+                  .filter_map(relationship_id)
+                  .collect()
+            },
          }
       },
    }
@@ -673,12 +899,25 @@ async fn current(kind: Kind) -> Option<HashSet<String>> {
 
 async fn check_offline(previous: &Snapshot) {
    let now_snap = snapshot();
+   let requests = STATE.with_borrow(|state| {
+      state
+         .people
+         .iter()
+         .filter(|(_, person)| settled(person.typ))
+         .map(|(id, person)| (id.clone(), person.name.clone()))
+         .collect::<BTreeMap<_, _>>()
+   });
    let lists = [
-      (Kind::Friend, &previous.friends, &now_snap.friends),
-      (Kind::Server, &previous.servers, &now_snap.servers),
       (Kind::Group, &previous.groups, &now_snap.groups),
+      (Kind::Server, &previous.servers, &now_snap.servers),
+      (Kind::Friend, &previous.friends, &now_snap.friends),
+      (Kind::Request, &previous.requests, &requests),
    ];
+   let options = Options::load();
    for (kind, before, after) in lists {
+      if !kind.wanted(&options) {
+         continue;
+      }
       let gone: Vec<String> = before
          .keys()
          .filter(|id| !after.contains_key(*id))
@@ -689,8 +928,8 @@ async fn check_offline(previous: &Snapshot) {
       }
       let total = before.len();
       // A list that lost most of its entries is a cache not loaded yet, not
-      // real removals.
-      if after.is_empty() || gone.len() > total.max(6) / 2 {
+      // real removals. A few at most are asked about below.
+      if gone.len() > total.max(6) / 2 {
          for id in gone {
             if let Some(name) = before.get(&id) {
                restore(kind, id.clone(), name.clone());
@@ -706,84 +945,10 @@ async fn check_offline(previous: &Snapshot) {
          if still.as_ref().is_none_or(|set| set.contains(&id)) {
             restore(kind, id.clone(), name.clone());
          } else {
-            report(kind, &id, name.clone(), true);
+            report(kind, &id, name.clone(), true).await;
          }
       }
    }
-}
-
-fn define_settings() {
-   let mut specs: Vec<Spec> = Vec::new();
-   let switches = [
-      (
-         "friends",
-         "Friends",
-         "When someone is no longer your friend",
-      ),
-      (
-         "requests",
-         "Friend requests",
-         "When someone cancels a friend request they sent you",
-      ),
-      (
-         "servers",
-         "Servers",
-         "When you are kicked or banned from a server",
-      ),
-      ("groups", "Groups", "When you are removed from a group chat"),
-      (
-         "offline",
-         "While Discord was closed",
-         "Check what changed since last time when Discord starts",
-      ),
-   ];
-   for (key, title, description) in switches {
-      specs.push(Spec {
-         key:         key.to_owned(),
-         title:       title.to_owned(),
-         description: Some(description.to_owned()),
-         kind:        SettingsKind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      });
-   }
-   let me = STATE.with_borrow(|state| state.me.clone());
-   let past: Vec<Entry> = me.as_deref().map(history).unwrap_or_default();
-   specs.push(Spec {
-      key:         "clearHistory".to_owned(),
-      title:       if past.is_empty() {
-         "History".to_owned()
-      } else {
-         format!("History ({})", past.len())
-      },
-      description: Some(if past.is_empty() {
-         "Nothing yet.".to_owned()
-      } else {
-         "Newest first. Press an entry to copy the name. Press here to clear it.".to_owned()
-      }),
-      kind:        SettingsKind::Button(None),
-   });
-   for (index, entry) in past.iter().enumerate() {
-      let Some((_, title, ..)) = KINDS.iter().find(|(k, ..)| *k == entry.kind) else {
-         continue;
-      };
-      specs.push(Spec {
-         key:         format!("entry-{index}"),
-         title:       format!("{title}: {}", entry.name),
-         description: Some(format!(
-            "{}{}",
-            when(entry.at),
-            if entry.offline {
-               ", while Discord was closed"
-            } else {
-               ""
-            },
-         )),
-         kind:        SettingsKind::Button(None),
-      });
-   }
-   define_page(&specs);
 }
 
 async fn refresh(check: bool) -> Result<(), String> {
@@ -793,7 +958,7 @@ async fn refresh(check: bool) -> Result<(), String> {
          state.me = Some(me.clone());
          if !state.previous.contains_key(me) {
             let saved =
-               storage::get(&format!("snapshot:{me}")).and_then(|text| Snapshot::parse(&text));
+               storage::get(&format!("snapshot:{me}")).and_then(|text| Snapshot::read(&text));
             state.previous.insert(me.clone(), saved);
          }
       });
@@ -802,7 +967,7 @@ async fn refresh(check: bool) -> Result<(), String> {
    if check && let Some(me) = me {
       let seen = STATE.with_borrow(|state| state.checked.contains(&me));
       let previous = STATE.with_borrow(|state| state.previous.get(&me).cloned().unwrap_or(None));
-      if offline_enabled()
+      if Options::load().offline_removals
          && !seen
          && let Some(prev) = previous
       {
@@ -813,7 +978,6 @@ async fn refresh(check: bool) -> Result<(), String> {
       }
    }
    save_snapshot();
-   define_settings();
    Ok(())
 }
 
@@ -821,14 +985,16 @@ struct RelationshipNotifier;
 
 #[sunbird_sdk::plugin(
    tags: Hook,
+   settings: Options,
    grants: [gateway, discord_read, discord_write],
-   description: "Notifies you when you lose a friend, a friend request, a server or a group",
-   version: "1.1.1-cc.1",
+   description: "Notifies you when a friend, group chat, or server removes you.",
+   version: "1.2.0-cc.1",
    author: "acasamit",
    min_sunbird: "0.6.3",
 )]
 impl Plugin for RelationshipNotifier {
    async fn init() -> Result<(), String> {
+      move_old();
       let all = Filter {
          channel: None,
          guild:   None,
@@ -840,6 +1006,9 @@ impl Plugin for RelationshipNotifier {
          subscribe(Hook::RelationshipRemove.into(), Event::RelationshipRemove.name(), all)?,
          subscribe(Hook::GuildCreate.into(), Event::GuildCreate.name(), all)?,
          subscribe(Hook::GuildDelete.into(), Event::GuildDelete.name(), all)?,
+         subscribe(Hook::GuildMemberUpdate.into(), Event::GuildMemberUpdate.name(), all)?,
+         subscribe(Hook::ChannelCreate.into(), Event::ChannelCreate.name(), all)?,
+         subscribe(Hook::ChannelUpdate.into(), Event::ChannelUpdate.name(), all)?,
          subscribe(
             Hook::ChannelRecipientRemove.into(),
             "CHANNEL_RECIPIENT_REMOVE",
@@ -858,7 +1027,13 @@ impl Plugin for RelationshipNotifier {
          (Hook::RelationshipPut, Method::Put, "/users/@me/relationships/", None),
          (Hook::ChannelDeletePath, Method::Delete, "/channels/", None),
       ];
-      let mut interceptors = Vec::new();
+      let mut interceptors = vec![intercept_requests(Hook::MemberPatch.into(), &Route {
+         method:   Some(Method::Patch),
+         endpoint: Endpoint::Path(Pattern {
+            prefix: "/guilds/".to_owned(),
+            suffix: None,
+         }),
+      })];
       for (tag, method, prefix, suffix) in routes {
          let route = Route {
             method:   Some(method),
@@ -878,11 +1053,20 @@ impl Plugin for RelationshipNotifier {
       Ok(())
    }
 
+   async fn account_switched(_user: u64) {
+      if let Err(err) = refresh(true).await {
+         write(Level::Warn, &format!("could not read the cache: {err}"));
+      }
+   }
+
    fn discord_request(
       tag: Hook,
       request: Request,
-      _body: &sunbird::plugin::entities::Body,
+      body: &sunbird::plugin::entities::Body,
    ) -> RequestVerdict {
+      if matches!(tag, Hook::MemberPatch | Hook::GuildDeletePath) {
+         note_own_roles(tag, &request.path, body.json());
+      }
       if let Some((target, id)) = self_target(tag, &request.path) {
          STATE.with_borrow_mut(|state| {
             state.self_actions.insert(format!("{target}:{id}"), SelfAction {
@@ -915,7 +1099,7 @@ impl Plugin for RelationshipNotifier {
          state.self_actions.remove(&key)?.held
       });
       if let Some((kind, name)) = held {
-         report(kind, &id, name, false);
+         report(kind, &id, name, false).await;
       }
    }
 
@@ -934,13 +1118,13 @@ impl Plugin for RelationshipNotifier {
                let typ = json.get("type").and_then(|v| v.unsigned()).unwrap_or(0);
                let name = json
                   .get("user")
-                  .map(|user| user_name(&user, &id))
-                  .unwrap_or_else(|| format!("user {id}"));
-               let avatar = json
-                  .get("user")
-                  .and_then(|user| user.get("avatar"))
-                  .and_then(|hash| hash.text());
-               let picture = picture_url("user", &id, avatar.as_deref());
+                  .map(|user| user_name(&user))
+                  .filter(|name| !name.is_empty())
+                  .or_else(|| {
+                     STATE.with_borrow(|state| Some(state.people.get(&id)?.name.clone()))
+                  })
+                  .unwrap_or_default();
+               let picture = json.get("user").and_then(|user| user_picture(&user, &id));
                STATE.with_borrow_mut(|state| {
                   if let Some(url) = picture {
                      state.pictures.insert(format!("user:{id}"), url);
@@ -961,9 +1145,7 @@ impl Plugin for RelationshipNotifier {
                   .and_then(|v| v.unsigned())
                   .or_else(|| known.map(|person| person.typ))
                   .unwrap_or(0);
-               let name = known
-                  .map(|person| person.name.clone())
-                  .unwrap_or_else(|| format!("user {id}"));
+               let name = known.map(|person| person.name.clone()).unwrap_or_default();
                (typ, name)
             });
             STATE.with_borrow_mut(|state| {
@@ -988,15 +1170,16 @@ impl Plugin for RelationshipNotifier {
             let name = known
                .as_ref()
                .map(|person| person.name.clone())
+               .filter(|name| !name.is_empty())
                .or_else(|| saved_name("friends", &id))
-               .unwrap_or_else(|| format!("user {id}"));
+               .unwrap_or_default();
             let kind = match typ {
                FRIEND => Kind::Friend,
                INCOMING_REQUEST => Kind::Request,
                _ => return,
             };
             if !self_removal("user", &id, kind, &name) {
-               report(kind, &id, name, false);
+               report(kind, &id, name, false).await;
             }
          },
          Hook::GuildCreate => {
@@ -1036,14 +1219,48 @@ impl Plugin for RelationshipNotifier {
             let name = STATE
                .with_borrow(|state| state.servers.get(&id).cloned())
                .or_else(|| saved_name("servers", &id))
-               .unwrap_or_else(|| format!("server {id}"));
+               .unwrap_or_default();
             STATE.with_borrow_mut(|state| {
                state.servers.remove(&id);
+               state.roles.remove(&id);
             });
             save_snapshot();
             if !self_removal("server", &id, Kind::Server, &name) {
-               report(Kind::Server, &id, name, false);
+               report(Kind::Server, &id, name, false).await;
             }
+         },
+         Hook::GuildMemberUpdate => {
+            let user = json.get("user").and_then(|user| string_id(&user, "id"));
+            if user.is_none() || user != STATE.with_borrow(|state| state.me.clone()) {
+               return;
+            }
+            if let (Some(guild), Some(roles)) = (string_id(&json, "guild_id"), json.get("roles")) {
+               let roles = roles.items().iter().filter_map(snowflake_str).collect();
+               roles_changed(&guild, roles).await;
+            }
+         },
+         Hook::ChannelCreate | Hook::ChannelUpdate => {
+            if json.get("type").and_then(|kind| kind.unsigned()) != Some(GROUP_DM) {
+               return;
+            }
+            let Some(id) = string_id(&json, "id") else {
+               return;
+            };
+            let name = group_name(&json);
+            let icon = json.get("icon").and_then(|icon| icon.text());
+            let picture = picture_url("group", &id, icon.as_deref());
+            STATE.with_borrow_mut(|state| {
+               let key = format!("group:{id}");
+               match picture {
+                  Some(url) => state.pictures.insert(key, url),
+                  None => state.pictures.remove(&key),
+               };
+               let known = state.groups.entry(id).or_default();
+               if !name.is_empty() {
+                  *known = name;
+               }
+            });
+            save_snapshot();
          },
          Hook::ChannelRecipientRemove => {
             let Some(id) = string_id(&json, "channel_id") else {
@@ -1074,13 +1291,13 @@ impl Plugin for RelationshipNotifier {
             let name = STATE
                .with_borrow(|state| state.groups.get(&id).cloned())
                .or_else(|| saved_name("groups", &id))
-               .unwrap_or_else(|| "a group".to_owned());
+               .unwrap_or_default();
             STATE.with_borrow_mut(|state| {
                state.groups.remove(&id);
             });
             save_snapshot();
             if !self_removal("group", &id, Kind::Group, &name) {
-               report(Kind::Group, &id, name, false);
+               report(Kind::Group, &id, name, false).await;
             }
          },
          Hook::ChannelDelete => {
@@ -1088,8 +1305,11 @@ impl Plugin for RelationshipNotifier {
                return;
             };
             let removed = STATE.with_borrow_mut(|state| state.groups.remove(&id));
-            if removed.is_some() {
+            if let Some(name) = removed {
                save_snapshot();
+               if !self_removal("group", &id, Kind::Group, &name) {
+                  report(Kind::Group, &id, name, false).await;
+               }
             }
          },
          Hook::ReadySupplemental => {
@@ -1102,33 +1322,8 @@ impl Plugin for RelationshipNotifier {
          | Hook::GuildDeletePost
          | Hook::RelationshipDelete
          | Hook::RelationshipPut
-         | Hook::ChannelDeletePath => {},
-      }
-   }
-
-   async fn setting_pressed(key: String) {
-      if key == "clearHistory" {
-         if let Some(me) = STATE.with_borrow(|state| state.me.clone()) {
-            save_history(&me, &Vec::new());
-         }
-         define_settings();
-         toast("History cleared");
-         return;
-      }
-      let Some(index) = key.strip_prefix("entry-") else {
-         return;
-      };
-      let Ok(index) = index.parse::<usize>() else {
-         return;
-      };
-      let name = STATE.with_borrow(|state| {
-         let me = state.me.clone()?;
-         let past = history(&me);
-         past.get(index).map(|entry| entry.name.clone())
-      });
-      if let Some(name) = name {
-         copy(&name);
-         toast("Name copied");
+         | Hook::ChannelDeletePath
+         | Hook::MemberPatch => {},
       }
    }
 }

@@ -3,6 +3,7 @@ use std::time::{
    UNIX_EPOCH,
 };
 
+use phoenix_runtime::MountSlot;
 use plugin_harness::scenario;
 
 scenario!(stamps_the_next_time_of_day, |app| {
@@ -28,4 +29,25 @@ scenario!(leaves_other_code_alone, |app| {
       app.send("run `cargo build`").as_deref(),
       Some("run `cargo build`")
    );
+});
+
+scenario!(shows_every_format_of_the_picked_time, |app| {
+   app.button(MountSlot::ComposerActions).press();
+   app.page().type_text(0, "2/29/2028, 12:05 am");
+
+   let page = app.page();
+   let texts = page.texts();
+   for shown in [
+      "12:05 AM",
+      "12:05:00 AM",
+      "2/29/2028",
+      "2/29/2028, 12:05 AM",
+      "2/29/2028, 12:05:00",
+      "February 29, 2028",
+      "February 29, 2028 at",
+      "Tuesday, February",
+      "29, 2028 at 12:05 AM",
+   ] {
+      assert!(texts.contains(&shown), "no {shown:?} in {texts:?}");
+   }
 });

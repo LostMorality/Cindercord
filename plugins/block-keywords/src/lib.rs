@@ -1,3 +1,5 @@
+mod helper;
+
 use std::{
    cell::RefCell,
    collections::{
@@ -6,7 +8,10 @@ use std::{
    },
 };
 
-use exports::sunbird::plugin::rewrite_handler;
+use exports::sunbird::plugin::{
+   rewrite_handler,
+   ui_handler::Event as UiEvent,
+};
 use sunbird::plugin::{
    discord::{
       Interceptor,
@@ -39,7 +44,16 @@ use sunbird::plugin::{
       PatternFlags,
    },
    rewrite::intercept,
-   ui::toast,
+   settings::{
+      self,
+      Kind as SettingKind,
+      Spec,
+   },
+   types::Place,
+   ui::{
+      MessageFold,
+      add_message_fold,
+   },
 };
 use sunbird_sdk::{
    Api,
@@ -47,6 +61,10 @@ use sunbird_sdk::{
 };
 
 const OWN_MESSAGES_MAX: usize = 512;
+/// How many blocked messages stay folded, the oldest going first.
+const FOLDED_MAX: usize = 16_384;
+const BLOCKED_WORDS: &str = "blockedWords";
+const REGEX_HELPER: &str = "regexHelper";
 const TOP_UP_PAGES: usize = 3;
 const TOP_UP_BUDGET_MS: u64 = 2500;
 
@@ -54,38 +72,116 @@ const TOP_UP_BUDGET_MS: u64 = 2500;
 struct Options {
    #[setting(
       key = "blockedWords",
-      title = "Blocked words",
-      description = "One per line (commas also split entries when regex is off; when regex is on, commas stay part of the pattern)",
-      default = "",
-      multiline
+      title = "Blocked Words",
+      description = "Comma-separated list of words to block",
+      default = ""
    )]
-   blocked_words:        String,
+   blocked_words:           String,
    #[setting(
       key = "useRegex",
-      title = "Treat entries as regular expressions",
-      description = "Match one regex pattern per line (commas stay inside patterns, e.g. a{2,4})",
+      title = "Use Regex",
+      description = "Use each value as a regular expression when checking message content \
+                     (advanced)",
       default = false
    )]
-   use_regex:            bool,
+   use_regex:               bool,
    #[setting(
       key = "caseSensitive",
-      title = "Case sensitive",
+      title = "Case Sensitive",
+      description = "Whether to use a case sensitive search or not",
       default = false
    )]
-   case_sensitive:       bool,
+   case_sensitive:          bool,
    #[setting(
-      key = "checkEmbeds",
-      title = "Also check embeds",
+      key = "ignoreBlockedMessages",
+      title = "Ignore Blocked Messages",
+      description = "Completely ignores (recent) new messages bar",
       default = true
    )]
-   check_embeds:         bool,
-   #[setting(
-      key = "notifyInvalidRegex",
-      title = "Warn on invalid regular expressions",
-      description = "Show a toast when regex mode is enabled and an entry cannot be compiled",
-      default = true
-   )]
-   notify_invalid_regex: bool,
+   ignore_blocked_messages: bool,
+}
+
+/// Puts the settings page up, with the Regex Helper only while the words are
+/// regular expressions.
+fn define_page(options: &Options) {
+   let mut specs = Options::specs().to_vec();
+   if options.use_regex {
+      let after = specs
+         .iter()
+         .position(|spec| spec.key == "useRegex")
+         .map_or(specs.len(), |at| at + 1);
+      specs.insert(after, Spec {
+         key:         REGEX_HELPER.to_owned(),
+         title:       "Regex Helper".to_owned(),
+         description: Some("Test your regular expressions against a sample input".to_owned()),
+         kind:        SettingKind::Button(None),
+      });
+   }
+   settings::define(&specs);
+}
+
+/// The length of the `[..]`, `{n,m}` or `{,m}` that `text` starts with, whose
+/// commas split nothing.
+fn protected(text: &str) -> Option<usize> {
+   if text.starts_with('[') {
+      return text.find(']').map(|end| end + 1);
+   }
+   let inner = text.strip_prefix('{')?;
+   let end = inner.find('}')?;
+   let (low, high) = inner[..end].split_once(',')?;
+   let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+   (digits(low) && digits(high) && !(low.is_empty() && high.is_empty())).then_some(end + 2)
+}
+
+/// The words or patterns in `input`, which commas split.
+fn split_patterns(input: &str) -> Vec<String> {
+   let mut parts = vec![String::new()];
+   let mut at = 0;
+   while let Some(letter) = input[at..].chars().next() {
+      let length = protected(&input[at..]).unwrap_or(letter.len_utf8());
+      if letter == ',' {
+         parts.push(String::new());
+      } else if let Some(part) = parts.last_mut() {
+         part.push_str(&input[at..at + length]);
+      }
+      at += length;
+   }
+   parts
+      .iter()
+      .map(|part| part.trim())
+      .filter(|part| !part.is_empty())
+      .map(str::to_owned)
+      .collect()
+}
+
+/// The words or patterns the user blocks. An older version took one to a line,
+/// a regular expression with all its commas.
+fn entries(options: &Options) -> Vec<String> {
+   let words = &options.blocked_words;
+   if options.use_regex && words.contains('\n') {
+      return words
+         .lines()
+         .map(str::trim)
+         .filter(|line| !line.is_empty())
+         .map(str::to_owned)
+         .collect();
+   }
+   words.lines().flat_map(split_patterns).collect()
+}
+
+/// Writes a list with one word to a line as the commas of today, where that
+/// reads the same.
+fn move_old(options: &mut Options) {
+   if !options.blocked_words.contains('\n') {
+      return;
+   }
+   let known = entries(options);
+   let joined = known.join(", ");
+   if split_patterns(&joined) == known
+      && settings::set(BLOCKED_WORDS, &settings::Value::Text(joined.clone()))
+   {
+      options.blocked_words = joined;
+   }
 }
 
 struct Matcher {
@@ -121,15 +217,25 @@ impl Matcher {
 }
 
 struct State {
-   options:                Options,
-   matchers:               Vec<Matcher>,
-   last_invalid_signature: String,
+   options:               Options,
+   matchers:              Vec<Matcher>,
    /// Every logged-in account seen via `current_user()` or `READY`, so own
    /// messages are never dropped when multiple accounts share one client.
-   known_self_ids:         HashSet<u64>,
-   own_messages:           VecDeque<u64>,
-   _subscriptions:         Vec<Subscription>,
-   _response_interceptor:  Option<Interceptor>,
+   known_self_ids:        HashSet<u64>,
+   own_messages:          VecDeque<u64>,
+   _subscriptions:        Vec<Subscription>,
+   _response_interceptor: Option<Interceptor>,
+   /// Draws the blocked messages as Discord draws those of blocked users, where
+   /// the client can. Elsewhere they never reach it.
+   fold:                  Option<MessageFold>,
+   folded:                VecDeque<u64>,
+}
+
+/// Where a message holds a blocked word.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Found {
+   Content,
+   Embed,
 }
 
 impl State {
@@ -145,13 +251,14 @@ impl State {
       let mut state = Self {
          options,
          matchers: Vec::new(),
-         last_invalid_signature: String::new(),
          known_self_ids,
          own_messages: VecDeque::new(),
          _subscriptions: subscriptions,
          _response_interceptor: Some(response_interceptor),
+         fold: add_message_fold("{count} blocked message", "{count} blocked messages").ok(),
+         folded: VecDeque::new(),
       };
-      state.rebuild_matchers(false);
+      state.rebuild_matchers();
       state
    }
 
@@ -172,68 +279,43 @@ impl State {
       self.own_messages.push_back(id);
    }
 
-   fn rebuild_matchers(&mut self, show_toast: bool) {
-      let use_regex = self.options.use_regex;
-      let case_sensitive = self.options.case_sensitive;
-      let notify_invalid_regex = self.options.notify_invalid_regex;
-      // Regex mode splits only on newlines so quantifiers like `{2,4}` stay intact.
-      let entries: Vec<&str> = if use_regex {
-         self
-            .options
-            .blocked_words
-            .lines()
-            .map(str::trim)
-            .filter(|entry| !entry.is_empty())
-            .collect()
-      } else {
-         self
-            .options
-            .blocked_words
-            .split(['\n', ','])
-            .map(str::trim)
-            .filter(|entry| !entry.is_empty())
-            .collect()
-      };
+   fn rebuild_matchers(&mut self) {
+      let (use_regex, case_sensitive) = (self.options.use_regex, self.options.case_sensitive);
+      self.matchers = entries(&self.options)
+         .iter()
+         .filter_map(|entry| {
+            Matcher::compile(entry, use_regex, case_sensitive)
+               .inspect_err(|err| {
+                  log(Level::Warn, &format!("Invalid pattern \"{entry}\": {err}"));
+               })
+               .ok()
+         })
+         .collect();
+   }
 
-      if entries.is_empty() {
-         self.matchers.clear();
-         self.last_invalid_signature.clear();
+   /// Folds `messages` with those before them.
+   fn fold(&mut self, messages: impl IntoIterator<Item = u64>) {
+      let count = self.folded.len();
+      for id in messages {
+         if !self.folded.contains(&id) {
+            self.folded.push_back(id);
+         }
+      }
+      if self.folded.len() == count {
          return;
       }
-
-      let mut compiled = Vec::with_capacity(entries.len());
-      let mut invalid = Vec::new();
-      for entry in &entries {
-         match Matcher::compile(entry, use_regex, case_sensitive) {
-            Ok(matcher) => compiled.push(matcher),
-            Err(err) => {
-               invalid.push(*entry);
-               log(Level::Warn, &format!("Invalid pattern \"{entry}\": {err}"));
-            },
-         }
+      while self.folded.len() > FOLDED_MAX {
+         self.folded.pop_front();
       }
-      self.matchers = compiled;
-
-      if use_regex && !invalid.is_empty() {
-         let signature = format!("{case_sensitive}|{}", invalid.join("\n"));
-         if signature != self.last_invalid_signature {
-            self.last_invalid_signature = signature;
-            if show_toast && notify_invalid_regex {
-               toast(&format!(
-                  "{} blocked regex pattern(s) invalid",
-                  invalid.len()
-               ));
-            }
-         }
-      } else {
-         self.last_invalid_signature.clear();
+      if let Some(fold) = &self.fold {
+         fold.update(&Vec::from(self.folded.clone()));
       }
    }
 
-   fn should_block(&mut self, message: &Value) -> bool {
+   fn blocked_word(&mut self, message: &Value) -> Option<Found> {
       // Pass messages through until identity is known so own messages are never hidden.
       if !self.refresh_self_ids() {
-         return false;
+         return None;
       }
 
       let msg_id = message_id(message);
@@ -242,27 +324,35 @@ impl State {
             if let Some(id) = msg_id {
                self.remember_own_message(id);
             }
-            return false;
+            return None;
          },
          None => {
             // Embed-only MESSAGE_UPDATE frames omit `author`.
             if msg_id.is_some_and(|id| self.own_messages.contains(&id)) {
-               return false;
+               return None;
             }
          },
          Some(_) => {},
       }
 
       if self.matchers.is_empty() {
-         return false;
+         return None;
       }
 
-      let haystack = collect_searchable_text(message, self.options.check_embeds);
-      if haystack.is_empty() {
-         return false;
+      let hit = |text: Option<Value>| {
+         text
+            .and_then(|text| text.text())
+            .is_some_and(|text| self.matchers.iter().any(|matcher| matcher.is_match(&text)))
+      };
+      if hit(message.get("content")) {
+         return Some(Found::Content);
       }
-
-      self.matchers.iter().any(|matcher| matcher.is_match(&haystack))
+      message
+         .get("embeds")?
+         .items()
+         .iter()
+         .any(|embed| hit(embed.get("description")) || hit(embed.get("title")))
+         .then_some(Found::Embed)
    }
 }
 
@@ -304,64 +394,14 @@ fn message_author_id(message: &Value) -> Option<u64> {
       .and_then(|id| id.unsigned())
 }
 
-fn push_non_empty(parts: &mut Vec<String>, value: Option<Value>) {
-   if let Some(text) = value.and_then(|v| v.text())
-      && !text.is_empty()
-   {
-      parts.push(text);
-   }
-}
-
-fn push_content_and_embeds(message: &Value, check_embeds: bool, parts: &mut Vec<String>) {
-   push_non_empty(parts, message.get("content"));
-
-   if !check_embeds {
-      return;
-   }
-
-   if let Some(embeds) = message.get("embeds") {
-      for embed in embeds.items() {
-         push_non_empty(parts, embed.get("title"));
-         push_non_empty(parts, embed.get("description"));
-         push_non_empty(parts, embed.get("author").and_then(|author| author.get("name")));
-         push_non_empty(parts, embed.get("footer").and_then(|footer| footer.get("text")));
-         if let Some(fields) = embed.get("fields") {
-            for field in fields.items() {
-               push_non_empty(parts, field.get("name"));
-               push_non_empty(parts, field.get("value"));
-            }
-         }
-      }
-   }
-}
-
-fn collect_searchable_text(message: &Value, check_embeds: bool) -> String {
-   let mut parts = Vec::new();
-   push_content_and_embeds(message, check_embeds, &mut parts);
-
-   if let Some(snapshots) = message.get("message_snapshots") {
-      for snapshot in snapshots.items() {
-         if let Some(inner) = snapshot.get("message") {
-            push_content_and_embeds(&inner, check_embeds, &mut parts);
-         }
-      }
-   }
-
-   parts.join("\n")
-}
-
-fn should_block_value(message: &Value) -> bool {
-   STATE.with_borrow_mut(|state| {
-      state
-         .as_mut()
-         .is_some_and(|state| state.should_block(message))
-   })
+fn blocked_word(message: &Value) -> Option<Found> {
+   STATE.with_borrow_mut(|state| state.as_mut()?.blocked_word(message))
 }
 
 fn visible(list: &[Value]) -> Vec<String> {
    list
       .iter()
-      .filter(|message| !should_block_value(message))
+      .filter(|message| blocked_word(message).is_none())
       .map(Value::to_text)
       .collect()
 }
@@ -452,6 +492,8 @@ enum Hook {
    MessageUpdate,
    Ready,
    MessagesGet,
+   Helper,
+   TestInput,
 }
 
 struct BlockKeywords;
@@ -460,14 +502,17 @@ struct BlockKeywords;
    tags: Hook,
    settings: Options,
    grants: [rewrite, discord_write],
-   description: "Hides messages containing words or patterns you choose",
-   version: "1.0.5",
+   description: "Blocks messages containing specific user-defined keywords, as if the user sending them was blocked.",
+   version: "1.1.0",
    author: "Toxin.Zero",
+   min_sunbird: "2026.12.24.1700",
    restart: true,
 )]
 impl Plugin for BlockKeywords {
    async fn init() -> Result<(), String> {
-      let options = Options::load();
+      let mut options = Options::load();
+      move_old(&mut options);
+      define_page(&options);
       let all = Filter {
          channel: None,
          guild:   None,
@@ -499,11 +544,23 @@ impl Plugin for BlockKeywords {
          return rewrite_handler::Verdict::Keep;
       }
 
-      if should_block_value(&payload.json()) {
-         rewrite_handler::Verdict::Drop
-      } else {
+      let message = payload.json();
+      STATE.with_borrow_mut(|state| {
+         let Some(state) = state.as_mut() else {
+            return rewrite_handler::Verdict::Keep;
+         };
+         let Some(found) = state.blocked_word(&message) else {
+            return rewrite_handler::Verdict::Keep;
+         };
+         let ignored = tag == Hook::MessageCreate
+            && found == Found::Content
+            && state.options.ignore_blocked_messages;
+         if ignored || state.fold.is_none() {
+            return rewrite_handler::Verdict::Drop;
+         }
+         state.fold(message_id(&message));
          rewrite_handler::Verdict::Keep
-      }
+      })
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {
@@ -536,6 +593,21 @@ impl Plugin for BlockKeywords {
          return None;
       }
       let list = list.items();
+      let folds = STATE.with_borrow_mut(|state| {
+         let Some(state) = state.as_mut().filter(|state| state.fold.is_some()) else {
+            return false;
+         };
+         let blocked = list
+            .iter()
+            .filter(|message| state.blocked_word(message).is_some())
+            .filter_map(message_id)
+            .collect::<Vec<_>>();
+         state.fold(blocked);
+         true
+      });
+      if folds {
+         return None;
+      }
       let kept = visible(&list);
       if kept.len() == list.len() {
          return None;
@@ -571,12 +643,31 @@ impl Plugin for BlockKeywords {
       })
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn setting_changed(key: OptionsKey, options: Options) {
+      if key == OptionsKey::UseRegex {
+         define_page(&options);
+      }
+      helper::redraw(&options);
       STATE.with_borrow_mut(|state| {
          if let Some(state) = state.as_mut() {
             state.options = options;
-            state.rebuild_matchers(true);
+            state.rebuild_matchers();
          }
       });
+   }
+   async fn setting_pressed(key: String) {
+      if key == REGEX_HELPER
+         && let Err(err) = helper::open(&Options::load())
+      {
+         log(Level::Warn, &format!("no dialog: {}", err.name()));
+      }
+   }
+
+   async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
+      match (tag, event) {
+         (Hook::TestInput, UiEvent::Input(text)) => helper::test(text, &Options::load()),
+         (Hook::Helper, UiEvent::Dismissed) => helper::close(),
+         _ => {},
+      }
    }
 }

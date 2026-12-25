@@ -58,13 +58,13 @@ fn press_channel(app: &plugin_harness::App, row: u32, channel: Channel) {
       .press_row(row, channel);
 }
 
-fn create_cat(app: &plugin_harness::App, user: User, name: &str, hex: Option<&str>) {
+fn create_cat(app: &plugin_harness::App, user: User, name: &str, color: Option<u32>) {
    press_user(app, 0, user);
    let dialog = app.page();
    assert_eq!(dialog.title(), "New Category");
    dialog.type_text(0, name);
-   if let Some(color) = hex {
-      dialog.type_text(1, color);
+   if let Some(color) = color {
+      dialog.pick_color(color);
    }
    dialog.press(1);
 }
@@ -114,7 +114,7 @@ scenario!(pins_and_unpins_dms_and_group_dms, |app| {
    assert!(user_pin(app, stranger).is_none());
    assert_eq!(user_rows(app, alice), ["Add Category"]);
 
-   create_cat(app, alice, "Best Friends", Some("#E74C3C"));
+   create_cat(app, alice, "Best Friends", Some(0x00E7_4C3C));
    let layout = app.dm_list().unwrap();
    assert_eq!(layout.sections.len(), 1);
    assert_eq!(layout.sections[0].name, "Best Friends");
@@ -292,7 +292,7 @@ scenario!(
       let edit = app.page();
       assert_eq!(edit.title(), "Edit Category");
       edit.type_text(0, "VIP");
-      edit.type_text(1, "#2ECC71");
+      edit.pick_color(0x002E_CC71);
       edit.press(1);
       let edited = app.dm_list().unwrap();
       assert_eq!(edited.sections[1].name, "VIP");
@@ -386,7 +386,7 @@ scenario!(
 );
 
 scenario!(
-   settings_new_category_button_color_select_and_hex_validation,
+   settings_new_category_button_color_and_name_validation,
    |app| {
       if matches!(app.host(), Host::Android | Host::Ios) {
          return;
@@ -395,16 +395,23 @@ scenario!(
       app.setting("addCategory").press();
       let dialog = app.page();
       assert_eq!(dialog.title(), "New Category");
-      dialog.type_text(0, "Palette");
-      dialog.type_text(1, "not-a-hex");
+      dialog.type_text(0, "  ");
       dialog.press(1);
       assert!(app.dm_list().unwrap().sections.is_empty());
 
-      dialog.pick(0, "1abc9c");
+      dialog.type_text(0, "Palette");
+      dialog.pick_color(0x001A_BC9C);
       dialog.press(1);
       let layout = app.dm_list().unwrap();
       assert_eq!(layout.sections[0].name, "Palette");
       assert_eq!(layout.sections[0].color, Some(0x001A_BC9C));
+
+      // One left as it opens gets the original's name and color.
+      app.setting("addCategory").press();
+      app.page().press(1);
+      let layout = app.dm_list().unwrap();
+      assert_eq!(layout.sections[1].name, "Pin Category 2");
+      assert_eq!(layout.sections[1].color, Some(0x0099_AAB5));
    }
 );
 

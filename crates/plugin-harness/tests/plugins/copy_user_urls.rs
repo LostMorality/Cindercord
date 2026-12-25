@@ -10,13 +10,13 @@ scenario!(copies_the_author_url_from_a_message_on_phones, |app| {
    }
    let user = app.user();
    let row = app.action();
-   assert_eq!(row.label(), "Copy author URL");
+   assert_eq!(row.label(), "Copy User URL");
    row.press(&Message::new(900).by(user.id()));
    assert_eq!(app.copied(), [format!(
-      "https://discord.com/users/{}",
+      "<https://discord.com/users/{}>",
       user.id()
    )]);
-   assert_eq!(app.toasts(), ["URL copied"]);
+   assert!(app.toasts().is_empty());
 });
 
 scenario!(copies_the_user_url_from_the_person_menu_on_desktop, |app| {
@@ -31,8 +31,8 @@ scenario!(copies_the_user_url_from_the_person_menu_on_desktop, |app| {
    let user = app.user();
    row.press(user);
    assert_eq!(app.copied(), [format!(
-      "https://discord.com/users/{}",
+      "<https://discord.com/users/{}>",
       user.id()
    )]);
-   assert_eq!(app.toasts(), ["URL copied"]);
+   assert!(app.toasts().is_empty());
 });

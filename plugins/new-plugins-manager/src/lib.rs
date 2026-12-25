@@ -1,7 +1,7 @@
-//! After startup, lists the plugins and plugin settings added since the last
-//! visit in one dialog, through the `plugin-store` surface: a switch for each
-//! new plugin, a way to its settings, "Don't show this again" and "Continue".
-//! Shown at most once per run; a fresh install has nothing new.
+//! Port of Equicord's NewPluginsManager by Sqaaakoi: after startup, lists the
+//! plugins and plugin settings added since the last visit in one dialog,
+//! through the `plugin-store` surface. Shown at most once per run; a fresh
+//! install has nothing new.
 
 use std::cell::RefCell;
 
@@ -11,22 +11,26 @@ use sunbird::plugin::{
    json::Value,
    plugins::set_enabled,
    surfaces::call,
-   types::Place,
+   types::{
+      Icon,
+      Place,
+   },
    ui::{
       Align,
       Badge,
+      BoxStyle,
       Button,
       ButtonStyle,
       Component,
       Dialog,
       DialogSize,
+      Justify,
+      Label,
       Mounted,
       Node,
       Scroll,
       Space,
       Stack,
-      Text,
-      TextStyle,
       Toggle,
       UiError,
       open_dialog,
@@ -163,17 +167,6 @@ fn stack(gap: Space, align: Align) -> Stack {
    }
 }
 
-fn text(value: impl Into<String>, style: TextStyle) -> Result<Node, UiError> {
-   Node::create(
-      TAG_INERT,
-      &Component::Text(Text {
-         value: value.into(),
-         style,
-         color: None,
-      }),
-   )
-}
-
 fn button(tag: u32, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
    Node::create(
       tag,
@@ -198,51 +191,115 @@ fn own_name(name: &str) -> bool {
    name.eq_ignore_ascii_case(env!("CARGO_PKG_NAME"))
 }
 
-/// A card for `plugin`: a head row with its switch, name, badge and settings
-/// button, and the description under it, so a long one wraps instead of
-/// pushing the button away. `index` numbers the switch and the button.
-fn card(
-   plugin: &Listed,
-   badge: &str,
-   index: u32,
-   detail: Option<String>,
-) -> Result<(Node, Option<Node>), UiError> {
-   let card = Node::create(
-      TAG_INERT,
-      &Component::Column(stack(Space::Xs, Align::Stretch)),
-   )?;
-   let head = Node::create(TAG_INERT, &Component::Row(stack(Space::Sm, Align::Center)))?;
-   let switch = if plugin.supported && !own_name(&plugin.name) {
+fn plain_box() -> BoxStyle {
+   BoxStyle {
+      row:          false,
+      gap:          0,
+      align:        Align::Stretch,
+      justify:      Justify::Start,
+      wrap:         false,
+      fill:         true,
+      width:        None,
+      min_width:    None,
+      max_width:    None,
+      height:       None,
+      padding:      (0, 0),
+      margin:       (0, 0),
+      background:   None,
+      border:       None,
+      border_width: 0,
+      radius:       0,
+      opacity:      1.0,
+      hover:        None,
+      pressable:    false,
+   }
+}
+
+fn label(text: &str, size: u32, weight: u32, color: &str) -> Result<Node, UiError> {
+   Node::create_label(TAG_INERT, &Label {
+      text: text.to_owned(),
+      size,
+      weight,
+      color: Some(color.to_owned()),
+      opacity: 1.0,
+      clip: false,
+   })
+}
+
+/// Equicord's plugin card for `plugin`: its name with a badge while it is
+/// `new`, the button to its settings and its switch, over the description.
+/// `index` numbers the switch and the button.
+fn card(plugin: &Listed, new: bool, index: u32) -> Result<(Node, Option<Node>), UiError> {
+   let own = own_name(&plugin.name);
+   let card = Node::create_box(TAG_INERT, &BoxStyle {
+      gap: 8,
+      padding: (12, 12),
+      background: Some("card-background-default".to_owned()),
+      border: Some("border-subtle".to_owned()),
+      border_width: 1,
+      radius: 8,
+      opacity: if plugin.supported && !own { 1.0 } else { 0.6 },
+      ..plain_box()
+   })?;
+   let head = Node::create_box(TAG_INERT, &BoxStyle {
+      row: true,
+      gap: 8,
+      align: Align::Center,
+      justify: Justify::Between,
+      ..plain_box()
+   })?;
+   let title = Node::create_box(TAG_INERT, &BoxStyle {
+      row: true,
+      gap: 8,
+      align: Align::Center,
+      ..plain_box()
+   })?;
+   title.insert(
+      &label(&display_name(plugin), 16, 700, "text-default")?,
+      None,
+   );
+   if new {
+      title.insert(
+         &Node::create_badge(TAG_INERT, &Badge {
+            text:  "NEW".to_owned(),
+            color: Some(0x00DA_373C),
+         })?,
+         None,
+      );
+   }
+   head.insert(&title, None);
+   let icon = if plugin.has_settings {
+      "Settings"
+   } else {
+      "CircleInformation"
+   };
+   head.insert(
+      &Node::create(
+         TAG_SETTINGS + index,
+         &Component::Button(Button {
+            label:    String::new(),
+            icon:     Some(Icon::Mana(icon.to_owned())),
+            style:    ButtonStyle::Icon,
+            active:   false,
+            disabled: false,
+         }),
+      )?,
+      None,
+   );
+   let switch = if plugin.supported && !own {
       let switch = Node::create(TAG_TOGGLE + index, &toggle(plugin.enabled))?;
       head.insert(&switch, None);
       Some(switch)
    } else {
       None
    };
-   head.insert(&text(display_name(plugin), TextStyle::Label)?, None);
-   head.insert(
-      &Node::create_badge(TAG_INERT, &Badge {
-         text:  badge.to_owned(),
-         color: None,
-      })?,
-      None,
-   );
-   if plugin.has_settings {
-      head.insert(
-         &button(TAG_SETTINGS + index, "Settings", ButtonStyle::Secondary)?,
-         None,
-      );
-   }
    card.insert(&head, None);
    if !plugin.description.is_empty() {
-      card.insert(&text(plugin.description.clone(), TextStyle::Muted)?, None);
-   }
-   if let Some(detail) = detail {
-      card.insert(&text(detail, TextStyle::Muted)?, None);
+      card.insert(&label(&plugin.description, 13, 400, "text-default")?, None);
    }
    if !plugin.supported {
       card.insert(
-         &text("Not available in this build", TextStyle::Muted)?,
+         &label("Not available in this build", 13, 400, "text-muted")?,
          None,
       );
    }
@@ -276,42 +333,34 @@ fn show() -> Result<(), String> {
    let fresh_settings = store("new-settings", "{}")?
       .entries()
       .into_iter()
-      .map(|(plugin, keys)| (plugin, texts(Some(keys))))
-      .filter(|(_, keys)| !keys.is_empty())
+      .filter(|(_, keys)| !keys.items().is_empty())
+      .map(|(plugin, _)| plugin)
       .collect::<Vec<_>>();
    if fresh.is_empty() && fresh_settings.is_empty() {
       return Ok(());
    }
    let plugins = listed()?;
    let mut entries = Vec::new();
-   for name in &fresh {
-      if let Some(plugin) = plugins.iter().find(|plugin| plugin.name == *name) {
-         entries.push((plugin, "New", None));
-      }
-   }
-   for (name, keys) in &fresh_settings {
-      if fresh.contains(name) {
-         continue;
-      }
-      if let Some(plugin) = plugins.iter().find(|plugin| plugin.name == *name) {
-         entries.push((
-            plugin,
-            "New settings",
-            Some(format!("New: {}", keys.join(", "))),
-         ));
-      }
+   for (names, new) in [(&fresh, true), (&fresh_settings, false)] {
+      let mut group = names
+         .iter()
+         .filter(|name| new || !fresh.contains(name))
+         .filter_map(|name| plugins.iter().find(|plugin| plugin.name == *name))
+         .collect::<Vec<_>>();
+      group.sort_by_key(|plugin| display_name(plugin).to_lowercase());
+      entries.extend(group.into_iter().map(|plugin| (plugin, new)));
    }
    if entries.is_empty() {
       return Ok(());
    }
-   let list = Node::create(
-      TAG_INERT,
-      &Component::Column(stack(Space::Md, Align::Stretch)),
-   )?;
+   let list = Node::create_box(TAG_INERT, &BoxStyle {
+      gap: 16,
+      ..plain_box()
+   })?;
    let mut cards = Vec::with_capacity(entries.len());
-   for (index, (plugin, badge, detail)) in entries.iter().enumerate() {
+   for (index, (plugin, new)) in entries.iter().enumerate() {
       let index = u32::try_from(index).unwrap_or(0);
-      let (node, switch) = card(plugin, badge, index, detail.clone())?;
+      let (node, switch) = card(plugin, *new, index)?;
       list.insert(&node, None);
       cards.push(Card {
          name:   plugin.name.clone(),
@@ -329,7 +378,7 @@ fn show() -> Result<(), String> {
    root.insert(&list, None);
    let footer = Node::create(TAG_INERT, &Component::Row(stack(Space::Sm, Align::Center)))?;
    footer.insert(
-      &button(TAG_DONT_SHOW, "Don't show this again", ButtonStyle::Ghost)?,
+      &button(TAG_DONT_SHOW, "Don't show this again", ButtonStyle::Secondary)?,
       None,
    );
    footer.insert(
@@ -420,7 +469,6 @@ fn mark_known() {
 }
 
 fn dont_show_again() {
-   mark_known();
    close();
    let own = env!("CARGO_PKG_NAME");
    let args = format!("{{\"plugin\":{},\"enabled\":false}}", json_string(own));
@@ -436,9 +484,9 @@ struct NewPluginsManager;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [surfaces, plugins],
-   description: "Shows the plugins and settings added since your last visit, so you can turn on any you like",
-   version: "1.0.2",
-   author: "Cindercord",
+   description: "Utility that notifies you when new plugins are added to Cindercord",
+   version: "1.0.3",
+   author: "Sqaaakoi",
 )]
 impl Plugin for NewPluginsManager {
    async fn init() -> Result<(), String> {

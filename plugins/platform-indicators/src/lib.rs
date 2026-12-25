@@ -8,14 +8,6 @@ use std::{
 };
 
 use sunbird::plugin::{
-   discord::{
-      Endpoint,
-      Method,
-      Request as DiscordRequest,
-      Response,
-      Route,
-   },
-   discord_write::intercept_responses,
    gateway::{
       Filter,
       Payload,
@@ -27,6 +19,8 @@ use sunbird::plugin::{
       running_on,
    },
    json::Value as Json,
+   settings,
+   storage,
    surfaces::{
       Listener,
       call,
@@ -61,39 +55,35 @@ enum Console {
 struct Options {
    #[setting(
       key = "memberList",
-      title = "Show in the member list",
-      description = "Next to each member's name, and in the DM list",
+      title = "List",
+      description = "Show indicators in the member list",
       default = true
    )]
    member_list:     bool,
    #[setting(
-      key = "messageHeaders",
-      title = "Show in message headers",
-      description = "Next to each author's name",
-      default = true
-   )]
-   message_headers: bool,
-   #[setting(
       key = "profiles",
-      title = "Show in user profiles",
-      description = "Next to the name on profiles",
+      title = "Profiles",
+      description = "Show indicators in user profiles",
       default = true
    )]
    profiles:        bool,
    #[setting(
-      key = "profileBadges",
-      title = "Profile badges",
-      description = "Show them as profile badges instead of next to the name",
+      key = "messageHeaders",
+      title = "Messages",
+      description = "Show indicators inside messages",
+      default = true
+   )]
+   message_headers: bool,
+   #[setting(
+      key = "showBots",
+      title = "Show Bots",
+      description = "Whether to show platform indicators on bots",
       default = false
    )]
-   profile_badges:  bool,
-   #[setting(key = "ignoreBots", title = "Ignore bots", default = true)]
-   ignore_bots:     bool,
-   #[setting(key = "showSelf", title = "Show my own", default = true)]
-   show_self:       bool,
+   show_bots:       bool,
    #[setting(
       key = "ConsoleIcon",
-      title = "Console icon",
+      title = "Console Icon",
       description = "What console icon to use",
       default = Console::Equicord
    )]
@@ -104,7 +94,6 @@ struct Options {
 enum Hook {
    MemberList,
    MessageHeaders,
-   ProfileBadges,
    Profile,
 }
 
@@ -113,6 +102,8 @@ enum Status {
    Online,
    Idle,
    DnD,
+   /// Your own while you are invisible, which only your sessions tell.
+   Offline,
 }
 
 impl Status {
@@ -125,19 +116,12 @@ impl Status {
       }
    }
 
-   fn label(self) -> &'static str {
-      match self {
-         Self::Online => "Online",
-         Self::Idle => "Idle",
-         Self::DnD => "Do Not Disturb",
-      }
-   }
-
    fn color(self) -> u32 {
       match self {
          Self::Online => 0xFF23A55A,
          Self::Idle => 0xFFF0B232,
          Self::DnD => 0xFFF23F43,
+         Self::Offline => 0xFF80848E,
       }
    }
 }
@@ -152,14 +136,6 @@ enum Platform {
 }
 
 impl Platform {
-   const ALL: [Self; 5] = [
-      Self::Desktop,
-      Self::Mobile,
-      Self::Web,
-      Self::Embedded,
-      Self::Vr,
-   ];
-
    fn from_str(text: &str) -> Option<Self> {
       match text {
          "desktop" => Some(Self::Desktop),
@@ -168,16 +144,6 @@ impl Platform {
          "embedded" => Some(Self::Embedded),
          "vr" => Some(Self::Vr),
          _ => None,
-      }
-   }
-
-   fn label(self) -> &'static str {
-      match self {
-         Self::Desktop => "Desktop",
-         Self::Mobile => "Mobile",
-         Self::Web => "Web",
-         Self::Embedded => "Console",
-         Self::Vr => "VR",
       }
    }
 
@@ -274,8 +240,11 @@ impl Platform {
    /// The name the original's tooltip gives.
    fn tooltip(self) -> &'static str {
       match self {
+         Self::Desktop => "Desktop",
+         Self::Mobile => "Mobile",
+         Self::Web => "Web",
          Self::Embedded => "Embedded (Console or Game)",
-         other => other.label(),
+         Self::Vr => "VR",
       }
    }
 }
@@ -327,18 +296,16 @@ fn nickname_icons(payload: &str) -> Option<String> {
       state.profiled.insert(user);
    });
    let options = Options::load();
-   // The badges show them already.
-   if !options.profiles || options.profile_badges {
+   if !options.profiles {
       return None;
    }
    let bot = STATE.with_borrow(|state| state.bots.contains(&user));
    let presence = shown(user, bot)?;
    let place = Place { size: 1.0 };
    let icons = presence
-      .devices()
+      .platforms
       .into_iter()
-      .map(|platform| {
-         let status = presence.platforms[&platform];
+      .map(|(platform, status)| {
          let art = svg(platform, place).replacen(
             "<svg ",
             &format!("<svg fill=\"#{:06x}\" ", status.color() & 0x00FF_FFFF),
@@ -373,11 +340,9 @@ fn mobile() -> bool {
    )
 }
 
-/// The icon for `platform` in `status`'s colour. Raster for profile badges,
-/// which Discord fetches and decodes as PNG like its own badge icons, and on
-/// phones.
-fn asset(platform: Platform, status: Status, raster: bool) -> String {
-   let ext = if raster || mobile() { "png" } else { "svg" };
+/// The icon for `platform` in `status`'s colour, raster on phones.
+fn asset(platform: Platform, status: Status) -> String {
+   let ext = if mobile() { "png" } else { "svg" };
    format!(
       "https://assets.sunbird.tools/plugins/platform-indicators/{}-{}.{ext}",
       match platform {
@@ -391,49 +356,16 @@ fn asset(platform: Platform, status: Status, raster: bool) -> String {
          Status::Online => "online",
          Status::Idle => "idle",
          Status::DnD => "dnd",
+         Status::Offline => "offline",
       }
    )
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Presence {
    status:    Option<Status>,
-   platforms: HashMap<Platform, Status>,
-}
-
-impl Presence {
-   fn devices(&self) -> Vec<Platform> {
-      Platform::ALL
-         .into_iter()
-         .filter(|platform| self.platforms.contains_key(platform))
-         .collect()
-   }
-
-   fn key(&self) -> String {
-      self
-         .devices()
-         .into_iter()
-         .map(|platform| {
-            let status = self.platforms[&platform];
-            format!(
-               "{}{}",
-               match platform {
-                  Platform::Desktop => "desktop",
-                  Platform::Mobile => "mobile",
-                  Platform::Web => "web",
-                  Platform::Embedded => "embedded",
-                  Platform::Vr => "vr",
-               },
-               match status {
-                  Status::Online => "online",
-                  Status::Idle => "idle",
-                  Status::DnD => "dnd",
-               }
-            )
-         })
-         .collect::<Vec<_>>()
-         .join(",")
-   }
+   /// In the order Discord lists them, which is the order they draw in.
+   platforms: Vec<(Platform, Status)>,
 }
 
 const MAX_DRAWN: usize = 8_192;
@@ -461,7 +393,6 @@ struct State {
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
    static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
-   static RESPONSES: RefCell<Vec<sunbird::plugin::discord::Interceptor>> = const { RefCell::new(Vec::new()) };
 }
 
 fn invalidate_user(state: &State, user_id: u64) {
@@ -510,13 +441,15 @@ fn end_batch() {
 
 fn set_presence(user_id: u64, presence: Option<Presence>) {
    let changed = STATE.with_borrow_mut(|state| {
-      let before = state
-         .presences
-         .get(&user_id)
-         .map(Presence::key)
-         .unwrap_or_default();
-      let presence = presence.filter(|presence| !presence.devices().is_empty());
-      match presence {
+      let platforms = |state: &State| {
+         state
+            .presences
+            .get(&user_id)
+            .map(|presence| presence.platforms.clone())
+            .unwrap_or_default()
+      };
+      let before = platforms(state);
+      match presence.filter(|presence| !presence.platforms.is_empty()) {
          Some(presence) => {
             if state.presences.len() >= 20_000
                && let Some(key) = state.presences.keys().next().copied()
@@ -529,19 +462,15 @@ fn set_presence(user_id: u64, presence: Option<Presence>) {
             state.presences.remove(&user_id);
          },
       }
-      let after = state
-         .presences
-         .get(&user_id)
-         .map(Presence::key)
-         .unwrap_or_default();
-      if after != before {
+      let changed = platforms(state) != before;
+      if changed {
          if state.batching {
             state.pending_invalidation.push(user_id);
          } else if state.drawn.contains(&user_id) {
             invalidate_user(state, user_id);
          }
       }
-      after != before
+      changed
    });
    if changed {
       refresh_profile(Some(user_id));
@@ -555,45 +484,44 @@ fn presence_id(value: &Json) -> Option<u64> {
       .or_else(|| value.unsigned())
 }
 
+/// Your own devices, which no presence lists: each with the best status any of
+/// its sessions has.
 fn read_sessions(sessions: &[Json]) {
-   let self_id = STATE.with_borrow(|state| state.self_id);
+   let self_id = STATE.with_borrow_mut(|state| {
+      state.self_id = current_user().or(state.self_id);
+      state.self_id
+   });
    let Some(self_id) = self_id else {
       return;
    };
-   let mut platforms = HashMap::new();
-   let mut status = None;
-   for session in sessions {
-      let Some(status_text) = session.get("status").and_then(|status| status.text()) else {
-         continue;
-      };
-      let Some(status_value) = Status::from_str(&status_text) else {
-         continue;
-      };
-      if session
-         .get("session_id")
-         .and_then(|id| id.text())
-         .as_deref()
-         == Some("all")
-      {
-         status = Some(status_value);
-      } else if let Some(client) = session
-         .get("client_info")
-         .and_then(|client_info| client_info.get("client"))
-         .and_then(|client| client.text())
-         .and_then(|client| Platform::from_str(&client))
-      {
-         platforms.entry(client).or_insert(status_value);
+   let rank = |status: Status| {
+      match status {
+         Status::Online => 2,
+         Status::Idle => 1,
+         Status::DnD | Status::Offline => 0,
+      }
+   };
+   let mut found = sessions
+      .iter()
+      .filter_map(|session| {
+         let client = session.get("client_info")?.get("client")?.text()?;
+         let status = session.get("status")?.text()?;
+         Some((
+            Platform::from_str(&client)?,
+            Status::from_str(&status).unwrap_or(Status::Offline),
+         ))
+      })
+      .collect::<Vec<_>>();
+   found.sort_by_key(|(_, status)| rank(*status));
+   let status = found.last().map(|(_, status)| *status);
+   let mut platforms = Vec::<(Platform, Status)>::new();
+   for (platform, status) in found {
+      match platforms.iter_mut().find(|(known, _)| *known == platform) {
+         Some((_, known)) => *known = status,
+         None => platforms.push((platform, status)),
       }
    }
-   if let Some(status) = status {
-      set_presence(
-         self_id,
-         Some(Presence {
-            status: Some(status),
-            platforms,
-         }),
-      );
-   }
+   set_presence(self_id, Some(Presence { status, platforms }));
 }
 
 /// Reads one presence, returning whose it was.
@@ -618,7 +546,7 @@ fn read_presence(raw: &Json, user_id: Option<u64>) -> Option<u64> {
       .get("status")
       .and_then(|status| status.text())
       .and_then(|status| Status::from_str(&status));
-   let mut platforms = HashMap::new();
+   let mut platforms = Vec::new();
    if let Some(client_status) = raw
       .get("client_status")
       .filter(|value| value.kind() == Kind::Object)
@@ -633,7 +561,7 @@ fn read_presence(raw: &Json, user_id: Option<u64>) -> Option<u64> {
          let Some(status) = Status::from_str(&status_text) else {
             continue;
          };
-         platforms.insert(platform, status);
+         platforms.push((platform, status));
       }
    }
    if platforms.is_empty() {
@@ -667,10 +595,8 @@ fn read_presence(raw: &Json, user_id: Option<u64>) -> Option<u64> {
 
 fn shown(user_id: u64, bot: bool) -> Option<Presence> {
    STATE.with_borrow(|state| {
-      let options = state.options.as_ref();
-      let ignore_bots = options.is_none_or(|opts| opts.ignore_bots);
-      let show_self = options.is_none_or(|opts| opts.show_self);
-      if (bot && ignore_bots) || (state.self_id == Some(user_id) && !show_self) {
+      let show_bots = state.options.as_ref().is_some_and(|options| options.show_bots);
+      if bot && !show_bots {
          return None;
       }
       state.presences.get(&user_id).cloned()
@@ -692,20 +618,20 @@ fn render(place: Place) -> impl Fn(u64) -> Option<Rendered> {
       let bot = STATE.with_borrow(|state| state.bots.contains(&user_id));
       let presence = shown(user_id, bot)?;
       let status = presence.status?;
-      let devices = presence.devices();
-      let text = devices
+      let text = presence
+         .platforms
          .iter()
-         .map(|platform| platform.emoji())
+         .map(|(platform, _)| platform.emoji())
          .collect::<Vec<_>>()
          .join(" ");
-      let icons = devices
+      let icons = presence
+         .platforms
          .iter()
-         .map(|platform| {
-            let status = presence.platforms[platform];
+         .map(|&(platform, status)| {
             sunbird::plugin::ui::Glyph {
-               art:   sunbird::plugin::ui::GlyphArt::Svg(svg(*platform, place)),
+               art:   sunbird::plugin::ui::GlyphArt::Svg(svg(platform, place)),
                color: Some(status.color()),
-               uri:   Some(asset(*platform, status, false)),
+               uri:   Some(asset(platform, status)),
             }
          })
          .collect();
@@ -764,34 +690,44 @@ fn update() {
    });
 }
 
-fn badge_id(text: &str) -> u64 {
-   let mut hash: u32 = 2166136261;
-   for ch in text.chars() {
-      hash = (hash ^ ch as u32).wrapping_mul(16777619);
+/// Carries over what bots were set to on the plugin's earlier settings page.
+fn move_old() {
+   const MOVED: &str = "movedSettings";
+   const IGNORE_BOTS: &str = "ignoreBots";
+   if storage::get(MOVED).is_some() {
+      return;
    }
-   1_100_000_000 + u64::from(hash % 900_000_000)
-}
-
-fn to_hex(text: &str) -> String {
-   let mut out = String::with_capacity(text.len() * 2);
-   for ch in text.chars() {
-      out.push_str(&format!("{:02x}", ch as u32));
+   let mut specs = Options::specs().to_vec();
+   specs.push(settings::Spec {
+      key:         IGNORE_BOTS.to_owned(),
+      title:       IGNORE_BOTS.to_owned(),
+      description: None,
+      kind:        settings::Kind::Switch(settings::SwitchSpec {
+         default: true,
+         holds:   None,
+      }),
+   });
+   settings::define(&specs);
+   if matches!(settings::get(IGNORE_BOTS), settings::Value::Switch(false)) {
+      settings::set("showBots", &settings::Value::Switch(true));
    }
-   out
+   Options::define();
+   let _ = storage::set(MOVED, "true");
 }
 
 struct PlatformIndicators;
 
 #[sunbird_sdk::plugin(
-   grants: [gateway, discord_write, http, surfaces],
-   description: "Shows which devices people are online from: desktop, mobile, web or console",
-   version: "1.0.6-cc.2",
+   grants: [gateway, http, surfaces],
+   description: "Adds platform indicators (Desktop, Mobile, Web...) to users",
+   version: "1.0.7-cc.2",
    author: "yuax",
    tags: Hook,
    settings: Options,
 )]
 impl Plugin for PlatformIndicators {
    async fn init() -> Result<(), String> {
+      move_old();
       let options = Options::load();
       let member_list = options.member_list;
       let message_headers = options.message_headers;
@@ -823,16 +759,6 @@ impl Plugin for PlatformIndicators {
       .filter_map(|event| subscribe(Hook::MemberList.into(), event, all).ok())
       .collect();
       HOOKS.set(hooks);
-      let profile = intercept_responses(Hook::ProfileBadges.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Endpoint::Path(sunbird::plugin::discord::Pattern {
-            prefix: "/users/".to_owned(),
-            suffix: Some("/profile".to_owned()),
-         }),
-      });
-      RESPONSES.set(vec![profile]);
-      // Under the profile card while the profile badges, next to the name,
-      // are off.
       let listener = listen(
          Hook::Profile.into(),
          Surface::Profile.name(),
@@ -868,89 +794,6 @@ impl Plugin for PlatformIndicators {
       }
    }
 
-   async fn discord_rewrite_response(
-      _tag: Hook,
-      request: DiscordRequest,
-      status: u16,
-      body: &sunbird::plugin::entities::Body,
-   ) -> Option<Response> {
-      if !(200..300).contains(&status) {
-         return None;
-      }
-      let enabled = STATE.with_borrow(|state| {
-         state.options.as_ref().map_or_else(
-            || {
-               let options = Options::load();
-               options.profiles && options.profile_badges
-            },
-            |options| options.profiles && options.profile_badges,
-         )
-      });
-      if !enabled {
-         return None;
-      }
-      let text = body.text()?;
-      let data = Json::parse(&text)?;
-      if data.kind() != sunbird::plugin::json::Kind::Object {
-         return None;
-      }
-      let path = request.path.as_str();
-      let rest = path.strip_prefix("/users/")?;
-      let (id_text, tail) = rest.split_once('/')?;
-      if !tail.starts_with("profile") {
-         return None;
-      }
-      let user_id = if id_text == "@me" {
-         current_user()?
-      } else {
-         id_text.parse::<u64>().ok()?
-      };
-      let bot = data
-         .get("user")
-         .and_then(|user| user.get("bot"))
-         .and_then(|bot| bot.boolean())
-         == Some(true);
-      let presence = shown(user_id, bot)?;
-      let devices = presence.devices();
-      let badges = devices
-         .iter()
-         .map(|platform| {
-            Badge {
-               id:              badge_id(&format!(
-                  "platform-indicators:{}:{}",
-                  platform_name(*platform),
-                  status_name(presence.platforms[platform])
-               ))
-               .to_string(),
-               description:     format!(
-                  "{} · {}",
-                  platform.label(),
-                  presence.platforms[platform].label()
-               ),
-               icon:            format!(
-                  "phx_u_{}",
-                  to_hex(&asset(*platform, presence.platforms[platform], true))
-               ),
-               simple_icon_url: asset(*platform, presence.platforms[platform], true),
-            }
-         })
-         .collect::<Vec<_>>();
-      let mut items = Vec::new();
-      for badge in &badges {
-         if let Some(value) = Json::parse(&crate::ToJson::to_json(badge)) {
-            items.push(value);
-         }
-      }
-      if let Some(existing) = data.get("badges") {
-         items.extend(existing.items());
-      }
-      data.set("badges", &crate::ToJson::to_json(&items));
-      Some(Response {
-         status,
-         body: data.to_text(),
-      })
-   }
-
    async fn setting_changed(key: OptionsKey, options: Options) {
       let member_list = options.member_list;
       let message_headers = options.message_headers;
@@ -960,21 +803,13 @@ impl Plugin for PlatformIndicators {
       match key {
          OptionsKey::MemberList => sync(Hook::MemberList, member_list),
          OptionsKey::MessageHeaders => sync(Hook::MessageHeaders, message_headers),
-         OptionsKey::IgnoreBots | OptionsKey::ShowSelf | OptionsKey::ConsoleIcon => {
+         OptionsKey::ShowBots | OptionsKey::ConsoleIcon => {
             update();
             refresh_profile(None);
          },
-         OptionsKey::Profiles | OptionsKey::ProfileBadges => refresh_profile(None),
+         OptionsKey::Profiles => refresh_profile(None),
       }
    }
-}
-
-#[derive(sunbird_sdk::ToJson)]
-struct Badge {
-   id:              String,
-   description:     String,
-   icon:            String,
-   simple_icon_url: String,
 }
 
 fn read_member_presence(member: &Json) {
@@ -1145,22 +980,4 @@ fn handle_gateway_event(raw: &Json) {
       return;
    }
    read_presence(raw, None);
-}
-
-fn platform_name(platform: Platform) -> &'static str {
-   match platform {
-      Platform::Desktop => "desktop",
-      Platform::Mobile => "mobile",
-      Platform::Web => "web",
-      Platform::Embedded => "embedded",
-      Platform::Vr => "vr",
-   }
-}
-
-fn status_name(status: Status) -> &'static str {
-   match status {
-      Status::Online => "online",
-      Status::Idle => "idle",
-      Status::DnD => "dnd",
-   }
 }

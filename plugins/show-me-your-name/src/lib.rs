@@ -1,3 +1,10 @@
+//! `ShowMeYourName`: people's other names after the one Discord shows.
+//!
+//! The original writes the whole format in place of the name. A name can't be
+//! replaced here, so Discord's own stays and every other name of the format
+//! goes after it.
+
+mod format;
 mod nicknames;
 
 use std::{
@@ -9,6 +16,12 @@ use std::{
 };
 
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
+use format::{
+   Kind,
+   Template,
+   color,
+   same,
+};
 use sunbird::plugin::{
    gateway::{
       Filter,
@@ -21,13 +34,23 @@ use sunbird::plugin::{
       running_on,
       sleep,
    },
+   json::Value,
    log::{
       Level,
       write,
    },
+   settings::{
+      self,
+      Choice as Entry,
+      Kind as Control,
+      Select,
+      Spec,
+      SwitchSpec,
+      Value as Setting,
+   },
+   storage,
    stores::{
       Cell,
-      Rows,
       sql,
    },
    types::{
@@ -39,6 +62,7 @@ use sunbird::plugin::{
       MenuTarget,
       Piece,
       Rendered,
+      current_place,
       decorate,
    },
 };
@@ -47,94 +71,210 @@ use sunbird_sdk::{
    Event,
 };
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, sunbird_sdk::Choice)]
-enum Style {
-   #[default]
-   #[choice(value = "plain", label = "username")]
-   Plain,
-   #[choice(value = "at", label = "@username")]
-   At,
-   #[choice(value = "parens", label = "(username)")]
-   Parens,
-   #[choice(value = "dot", label = "· username")]
-   Dot,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
-enum Color {
-   #[choice(value = "muted", label = "Muted gray")]
-   Muted,
-   #[choice(value = "light", label = "Light gray")]
-   Light,
-   #[choice(value = "blurple", label = "Blurple")]
-   Blurple,
-   #[choice(value = "custom", label = "Custom")]
-   Custom,
-}
+const FORMAT: &str = "{custom, friend, nick} [{display}] (@{user})";
+const NAME_COLOR: &str = "Role-25";
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
    #[setting(
       key = "messageHeaders",
-      title = "Show in message headers",
-      description = "After each author's name, on Windows and Linux",
+      title = "Messages",
+      description = "Display custom name format in messages.",
       default = true
    )]
-   message_headers: bool,
+   messages:           bool,
    #[setting(
       key = "memberList",
-      title = "Show in the member list",
-      description = "After each member's name, and in the DM list",
+      title = "Member List",
+      description = "Display the first available name listed in your custom name format in the \
+                     members list and DMs list.",
       default = true
    )]
-   member_list:     bool,
-   #[setting(key = "style", title = "Style", default = Style::Plain)]
-   style:           Style,
-   #[setting(key = "color", title = "Color", default = Color::Muted)]
-   color:           Color,
+   member_list:        bool,
    #[setting(
-      key = "customColor",
-      title = "Custom color",
-      description = "A hex color like #f0b232, used when Color is Custom",
-      default = "#f0b232"
+      key = "discriminators",
+      title = "Discriminators",
+      description = "Append discriminators to usernames for bots. Discriminators were deprecated \
+                     for users, but are still used for bots. By default, a bot's username is \
+                     equivalent to a user's global name, therefore multiple bots can have the \
+                     same username. Appending discriminators makes them unique again.",
+      default = true
    )]
-   custom_color:    String,
+   discriminators:     bool,
    #[setting(
-      key = "always",
-      title = "Show matching usernames",
-      description = "Also when the name already is the username",
+      key = "removeDuplicates",
+      title = "Remove Duplicates",
+      description = "If any of the names are equivalent, remove them, leaving only the unique \
+                     names.",
+      default = true
+   )]
+   remove_duplicates:  bool,
+   #[setting(
+      key = "nameSeparator",
+      title = "Name Separator",
+      description = "The separator to use between names. The default is a single space.",
+      default = " "
+   )]
+   separator:          String,
+   #[setting(
+      key = "friendNameOnlyInDirectMessages",
+      title = "Friend Name Only In Direct Messages",
+      description = "Only display friend names when in DMs, and not in servers.",
       default = false
    )]
-   always:          bool,
+   friend_only_in_dms: bool,
+   #[setting(
+      key = "customNameOnlyInDirectMessages",
+      title = "Custom Name Only In Direct Messages",
+      description = "Only display custom names when in DMs, and not in servers.",
+      default = false
+   )]
+   custom_only_in_dms: bool,
+   #[setting(
+      key = "includedNames",
+      title = "Included Names",
+      description = "The order to display usernames, display names, nicknames, friend names, and custom names. Use the following placeholders: {user}, {display}, {nick}, {friend}, {custom}. You can provide multiple name options to use as fallbacks if one is unavailable by separating them with commas as such: {custom, friend, nick}. You can have up to three prefixes and three suffixes per name.",
+      default = FORMAT
+   )]
+   included:           String,
+   #[setting(
+      key = "customNameColor",
+      title = "Custom Name Color",
+      description = "The color to use for the custom name you assigned a user if it's not the first displayed. Accepts a hex color, rgb() or a basic CSS color name. Use \"Role\" to follow the user's top role color. Use \"Role+-#\" to adjust the brightness by that percentage (ex: \"Role+15\")",
+      default = NAME_COLOR
+   )]
+   custom_color:       String,
+   #[setting(
+      key = "friendNameColor",
+      title = "Friend Name Color",
+      description = "The color to use for a friend's nickname if it's not the first displayed. Accepts a hex color, rgb() or a basic CSS color name. Use \"Role\" to follow the user's top role color. Use \"Role+-#\" to adjust the brightness by that percentage (ex: \"Role+15\")",
+      default = NAME_COLOR
+   )]
+   friend_color:       String,
+   #[setting(
+      key = "nicknameColor",
+      title = "Nickname Color",
+      description = "The color to use for the nickname if it's not the first displayed. Accepts a hex color, rgb() or a basic CSS color name. Use \"Role\" to follow the user's top role color. Use \"Role+-#\" to adjust the brightness by that percentage (ex: \"Role+15\")",
+      default = NAME_COLOR
+   )]
+   nick_color:         String,
+   #[setting(
+      key = "displayNameColor",
+      title = "Display Name Color",
+      description = "The color to use for the display name if it's not the first displayed. Accepts a hex color, rgb() or a basic CSS color name. Use \"Role\" to follow the user's top role color. Use \"Role+-#\" to adjust the brightness by that percentage (ex: \"Role+15\")",
+      default = NAME_COLOR
+   )]
+   display_color:      String,
+   #[setting(
+      key = "usernameColor",
+      title = "Username Color",
+      description = "The color to use for the username if it's not the first displayed. Accepts a hex color, rgb() or a basic CSS color name. Use \"Role\" to follow the user's top role color. Use \"Role+-#\" to adjust the brightness by that percentage (ex: \"Role+15\")",
+      default = NAME_COLOR
+   )]
+   user_color:         String,
 }
 
-impl Options {
-   /// 0xAARRGGBB, from Discord's own text colors, which read on dark and light
-   /// themes.
-   fn argb(&self) -> u32 {
-      const MUTED: u32 = 0xFF94_9BA4;
-      match self.color {
-         Color::Muted => MUTED,
-         Color::Light => 0xFFDB_DEE1,
-         Color::Blurple => 0xFF58_65F2,
-         Color::Custom => {
-            let hex = self.custom_color.trim();
-            let hex = hex.strip_prefix('#').unwrap_or(hex);
-            u32::from_str_radix(hex, 16)
-               .ok()
-               .filter(|_| hex.len() == 6)
-               .map_or(MUTED, |rgb| 0xFF00_0000 | rgb)
-         },
-      }
+/// Settings from before the page had the original's.
+const OLD_STYLE: &str = "style";
+const OLD_COLOR: &str = "color";
+const OLD_CUSTOM: &str = "customColor";
+const OLD_ALWAYS: &str = "always";
+const MOVED: &str = "movedOldSettings";
+
+/// Carries over what the page of older versions was set to, once.
+fn move_old() {
+   if storage::get(MOVED).is_some() {
+      return;
    }
+   let select = |values: &[&str], default: &str| {
+      Control::Select(Select {
+         options: values
+            .iter()
+            .map(|value| {
+               Entry {
+                  value: (*value).to_owned(),
+                  label: (*value).to_owned(),
+               }
+            })
+            .collect(),
+         default: default.to_owned(),
+      })
+   };
+   let mut page = Options::specs().to_vec();
+   page.extend(
+      [
+         (
+            OLD_STYLE,
+            select(&["plain", "at", "parens", "dot"], "plain"),
+         ),
+         (
+            OLD_COLOR,
+            select(&["muted", "light", "blurple", "custom"], "muted"),
+         ),
+         (OLD_CUSTOM, Control::Text("#f0b232".to_owned())),
+         (
+            OLD_ALWAYS,
+            Control::Switch(SwitchSpec {
+               default: false,
+               holds:   None,
+            }),
+         ),
+      ]
+      .map(|(key, kind)| {
+         Spec {
+            key: key.to_owned(),
+            title: key.to_owned(),
+            description: None,
+            kind,
+         }
+      }),
+   );
+   settings::define(&page);
+   let text = |key: &str| {
+      match settings::get(key) {
+         Setting::Text(text) => text,
+         _ => String::new(),
+      }
+   };
+   let username = match text(OLD_STYLE).as_str() {
+      "at" => Some("@{user}"),
+      "parens" => Some("({user})"),
+      "dot" => Some("·{user}"),
+      _ => None,
+   };
+   if let Some(username) = username {
+      let format = FORMAT.replace("(@{user})", username);
+      settings::set("includedNames", &Setting::Text(format));
+   }
+   let color = match text(OLD_COLOR).as_str() {
+      "light" => Some("#dbdee1".to_owned()),
+      "blurple" => Some("#5865f2".to_owned()),
+      "custom" => {
+         let color = text(OLD_CUSTOM);
+         Some(format!("#{}", color.trim().trim_start_matches('#')))
+      },
+      _ => None,
+   };
+   if let Some(color) = color {
+      settings::set("usernameColor", &Setting::Text(color));
+   }
+   if matches!(settings::get(OLD_ALWAYS), Setting::Switch(true)) {
+      settings::set("removeDuplicates", &Setting::Switch(false));
+   }
+   let _ = storage::set(MOVED, "true");
+   Options::define();
 }
 
-#[derive(Clone, Copy, sunbird_sdk::Tag)]
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
    MemberList,
    MessageHeaders,
    MemberUpdate,
    UserUpdate,
+   Relationship,
+   Roles,
+   /// Decorations are kept per user, so they are drawn anew in another server.
+   Watch,
    /// The nickname row on people, and presses on it.
    Rows,
    Pressed,
@@ -149,25 +289,32 @@ enum Hook {
    Save,
 }
 
+/// Someone's names in one server, or in private channels.
 struct Known {
-   username: String,
-   /// A display name or a nickname differs from the username.
-   differs:  bool,
+   username:      String,
+   display:       Option<String>,
+   discriminator: Option<String>,
+   nick:          Option<String>,
+   friend:        Option<String>,
+   roles:         Vec<u64>,
 }
+
+/// A server, `None` for private channels, and someone in it.
+type Spot = (Option<u64>, u64);
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Subscription>,
-   members: Option<Decorator>,
-   headers: Option<Decorator>,
-   users:   HashMap<u64, Known>,
-   loading: HashSet<u64>,
-   /// People with a server nickname anywhere, read once, since member keys are
-   /// `guild:user` and a lookup by user would scan the whole table.
-   nicked:  Option<HashSet<u64>>,
-   style:   Style,
-   argb:    u32,
-   always:  bool,
+   hooks:    Vec<Subscription>,
+   members:  Option<Decorator>,
+   headers:  Option<Decorator>,
+   options:  Option<Options>,
+   template: Template,
+   users:    HashMap<Spot, Known>,
+   loading:  HashSet<Spot>,
+   pending:  Vec<Spot>,
+   /// Each role's place and color by server.
+   roles:    HashMap<u64, HashMap<u64, (i64, u32)>>,
+   guild:    Option<u64>,
 }
 
 thread_local! {
@@ -177,6 +324,14 @@ thread_local! {
 /// Phoenix stores people a moment after it first draws them.
 const RETRIES_MS: [u32; 3] = [3000, 10_000, 30_000];
 const MAX_USERS: usize = 20_000;
+/// How often the open server is looked at.
+const WATCH_MS: u32 = 500;
+
+/// Whether message headers draw text, which only Desktop Phoenix on Windows and
+/// Linux does.
+fn headers_draw() -> bool {
+   matches!(running_on(), Platform::Windows | Platform::Linux)
+}
 
 impl State {
    fn invalidate(&self, user: Option<u64>) {
@@ -193,7 +348,7 @@ impl State {
       if !enabled {
          *slot = None;
       } else if slot.is_none() {
-         // Below other decorators' 0, so the username sits right after the name.
+         // Below other decorators' 0, so the names sit right after Discord's.
          match decorate(place.into(), decoration.name(), -1) {
             Ok(decorator) => *slot = Some(decorator),
             Err(err) => {
@@ -206,111 +361,357 @@ impl State {
       }
    }
 
-   fn apply(&mut self, options: &Options) {
-      // Only Desktop Phoenix on Windows and Linux draws text in message
-      // headers.
-      let headers = matches!(running_on(), Platform::Windows | Platform::Linux);
-      self.show(Hook::MessageHeaders, headers && options.message_headers);
+   fn apply(&mut self, options: Options) {
+      self.show(Hook::MessageHeaders, headers_draw() && options.messages);
       self.show(Hook::MemberList, options.member_list);
-      self.style = options.style;
-      self.argb = options.argb();
-      self.always = options.always;
+      // The original doesn't take a wrong format either.
+      self.template = Template::parse(&options.included)
+         .or_else(|| Template::parse(FORMAT))
+         .unwrap_or_default();
+      self.options = Some(options);
       self.invalidate(None);
    }
 
-   /// Looks `user` up again, since a new name or nickname changes what to show.
-   fn forget(&mut self, user: u64) {
-      if self.users.remove(&user).is_some() {
-         self.invalidate(Some(user));
+   /// The color of the highest role of `known` that has one.
+   fn role_color(&self, guild: Option<u64>, known: &Known) -> Option<u32> {
+      let roles = self.roles.get(&guild?)?;
+      known
+         .roles
+         .iter()
+         .filter_map(|role| roles.get(role))
+         .filter(|(_, color)| *color != 0)
+         .max_by_key(|(position, _)| *position)
+         .map(|(_, color)| *color)
+   }
+
+   /// What goes after Discord's own name of `user`: the format's other names,
+   /// or with `first` only the one it starts with.
+   fn pieces(&self, guild: Option<u64>, user: u64, first: bool) -> Option<Vec<Piece>> {
+      let options = self.options.as_ref()?;
+      let known = self.users.get(&(guild, user))?;
+      let in_guild = guild.is_some();
+      let find = |kind: Kind| {
+         match kind {
+            Kind::Custom if in_guild && options.custom_only_in_dms => None,
+            Kind::Custom => nicknames::of(user),
+            Kind::Friend if in_guild && options.friend_only_in_dms => None,
+            Kind::Friend => known.friend.clone(),
+            Kind::Nick => known.nick.clone(),
+            Kind::Display => known.display.clone(),
+            Kind::User => {
+               Some(match &known.discriminator {
+                  Some(number) if options.discriminators => {
+                     format!("{}#{number}", known.username)
+                  },
+                  _ => known.username.clone(),
+               })
+            },
+         }
+      };
+      // The name Discord shows here itself.
+      let shown = if in_guild { &known.nick } else { &known.friend }
+         .as_ref()
+         .or(known.display.as_ref())
+         .unwrap_or(&known.username);
+      let mut names = self
+         .template
+         .names(find, options.remove_duplicates)
+         .into_iter()
+         .enumerate()
+         .collect::<Vec<_>>();
+      if first {
+         names.truncate(1);
       }
+      if let Some(at) = names.iter().position(|(_, part)| same(&part.name, shown)) {
+         names.remove(at);
+      }
+      let role = self.role_color(guild, known);
+      // Pieces already stand a space apart.
+      let separator = options.separator.trim();
+      let pieces = names
+         .into_iter()
+         .map(|(at, part)| {
+            let setting = match part.kind {
+               // The first name has the role's own color and nothing around it.
+               _ if at == 0 => "Role",
+               Kind::Custom => &options.custom_color,
+               Kind::Friend => &options.friend_color,
+               Kind::Nick => &options.nick_color,
+               Kind::Display => &options.display_color,
+               Kind::User => &options.user_color,
+            };
+            let mut text = String::new();
+            if !separator.is_empty() {
+               text.push_str(separator);
+               text.push(' ');
+            }
+            if at == 0 {
+               text.push_str(&part.name);
+            } else {
+               text.extend([part.prefix, part.name, part.suffix]);
+            }
+            Piece {
+               text,
+               color: color(setting, role),
+               icons: Vec::new(),
+            }
+         })
+         .collect::<Vec<_>>();
+      (!pieces.is_empty()).then_some(pieces)
    }
 }
 
-fn text(cell: &Cell) -> Option<String> {
-   match cell {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+fn text(value: &Value, key: &str) -> Option<String> {
+   value.get(key)?.text().filter(|text| !text.is_empty())
+}
+
+fn ids(value: &Value, key: &str) -> Vec<u64> {
+   value
+      .get(key)
+      .map(|ids| ids.items())
+      .unwrap_or_default()
+      .iter()
+      .filter_map(Value::unsigned)
+      .collect()
+}
+
+/// The document `key` of `table`. Right after the first login the store is not
+/// there yet, so a failed read counts as one not stored yet.
+async fn document(table: &str, key: String) -> Option<Value> {
+   let rows = sql(
+      format!("SELECT CAST(v AS TEXT) FROM {table} WHERE k = ? LIMIT 1"),
+      vec![key],
+   )
+   .await
+   .ok()?;
+   match rows.rows.first()?.first()? {
+      Cell::Text(text) => Value::parse(text),
+      Cell::Blob(bytes) => Value::parse(std::str::from_utf8(bytes).ok()?),
       _ => None,
    }
 }
 
-fn column(rows: &Rows, row: usize, name: &str) -> Option<String> {
-   let at = rows.columns.iter().position(|column| column == name)?;
-   text(rows.rows.get(row)?.get(at)?)
-}
-
-/// `(username, global_name)` as the cache holds them. Right after the first
-/// login the store is not there yet, so a failed read counts as a user not
-/// stored yet.
+/// `(username, global_name)` as the cache holds them.
 async fn cached(user: u64) -> Option<(String, Option<String>)> {
-   let rows = sql(
-      "SELECT json_extract(CAST(v AS TEXT), '$.username') AS username, \
-       json_extract(CAST(v AS TEXT), '$.global_name') AS global_name \
-       FROM users WHERE k = ? LIMIT 1"
-         .to_owned(),
-      vec![format!("{user:020}")],
-   )
-   .await
-   .ok()?;
-   Some((
-      column(&rows, 0, "username")?,
-      column(&rows, 0, "global_name"),
-   ))
+   let found = document("users", format!("{user:020}")).await?;
+   Some((text(&found, "username")?, text(&found, "global_name")))
 }
 
-async fn nicknamed(user: u64) -> Option<bool> {
-   if let Some(known) =
-      STATE.with_borrow(|state| state.nicked.as_ref().map(|set| set.contains(&user)))
-   {
-      return Some(known);
+/// A bot's display name is its username, told apart by its number.
+fn account_names(user: &Value) -> Option<(String, Option<String>, Option<String>)> {
+   let username = text(user, "username")?;
+   let bot = user.get("bot").and_then(|bot| bot.boolean()) == Some(true);
+   let number = text(user, "discriminator")
+      .filter(|number| bot && number.parse::<u32>().is_ok_and(|number| number != 0));
+   let display = if number.is_some() {
+      Some(username.clone())
+   } else {
+      text(user, "global_name")
+   };
+   Some((username, display, number))
+}
+
+/// A role's id with its place and color.
+fn role_look(role: &Value) -> Option<(u64, (i64, u32))> {
+   Some((role.get("id")?.unsigned()?, look(role)))
+}
+
+/// A role's place and color.
+fn look(role: &Value) -> (i64, u32) {
+   let color = role
+      .get("color")
+      .and_then(|color| color.unsigned())
+      .unwrap_or(0);
+   let position = role
+      .get("position")
+      .and_then(|position| position.number())
+      .unwrap_or(0.0);
+   #[expect(
+      clippy::cast_possible_truncation,
+      reason = "a server has 250 roles at most"
+   )]
+   let position = position as i64;
+   (position, u32::try_from(color).unwrap_or(0) & 0x00FF_FFFF)
+}
+
+/// The roles of `guild` where newer builds keep them, in a table of their own.
+async fn stored_roles(guild: u64) -> Option<HashMap<u64, (i64, u32)>> {
+   let found = sql(
+      "SELECT k, CAST(v AS TEXT) FROM roles WHERE k > ? AND k < ?".to_owned(),
+      vec![format!("{guild:020}:"), format!("{guild:020};")],
+   )
+   .await
+   .map_err(|err| {
+      if !err.contains("no such table") {
+         write(Level::Warn, &format!("role colors of {guild}: {err}"));
+      }
+   })
+   .ok()?;
+   let roles = found
+      .rows
+      .iter()
+      .filter_map(|row| {
+         let [Cell::Text(key), Cell::Text(role)] = row.as_slice() else {
+            return None;
+         };
+         let id = key.rsplit(':').next()?.parse().ok()?;
+         Some((id, look(&Value::parse(role)?)))
+      })
+      .collect();
+   Some(roles)
+}
+
+async fn load_roles(guild: u64) {
+   if STATE.with_borrow(|state| state.roles.contains_key(&guild)) {
+      return;
    }
-   let rows = sql(
-      "SELECT DISTINCT substr(k, 22) AS user FROM members \
-       WHERE json_extract(CAST(v AS TEXT), '$.nick') IS NOT NULL"
-         .to_owned(),
-      Vec::new(),
-   )
-   .await
-   .inspect_err(|err| write(Level::Warn, &format!("reading nicknames: {err}")))
-   .ok()?;
-   let set = (0..rows.rows.len())
-      .filter_map(|row| column(&rows, row, "user")?.parse().ok())
-      .collect::<HashSet<u64>>();
-   let has = set.contains(&user);
-   STATE.with_borrow_mut(|state| {
-      state.nicked.get_or_insert(set);
-   });
-   Some(has)
+   let Some(server) = document("guilds", format!("{guild:020}")).await else {
+      return;
+   };
+   let mut roles = server
+      .get("roles")
+      .map(|roles| roles.items())
+      .unwrap_or_default()
+      .iter()
+      .filter_map(role_look)
+      .collect::<HashMap<_, _>>();
+   if roles.is_empty() {
+      roles = stored_roles(guild).await.unwrap_or_default();
+   }
+   // Every server has a role, so none means they aren't stored yet.
+   if roles.is_empty() {
+      return;
+   }
+   STATE.with_borrow_mut(|state| state.roles.insert(guild, roles));
 }
 
-async fn load(user: u64) -> Option<()> {
-   let mut found = cached(user).await;
+async fn load((guild, user): Spot) -> Option<()> {
+   let key = || format!("{user:020}");
+   let mut found = document("users", key()).await;
    for wait in RETRIES_MS {
       if found.is_some() {
          break;
       }
       sleep(wait).await;
-      found = cached(user).await;
+      found = document("users", key()).await;
    }
-   let (username, global_name) = found?;
-   let differs = global_name.is_some_and(|name| !name.eq_ignore_ascii_case(&username))
-      || nicknamed(user).await?;
+   let (username, display, discriminator) = account_names(&found?)?;
+   let friend = document("relationships", key())
+      .await
+      .and_then(|relationship| text(&relationship, "nickname"));
+   let member = match guild {
+      Some(guild) => {
+         load_roles(guild).await;
+         document("members", format!("{guild:020}:{user:020}")).await
+      },
+      None => None,
+   };
+   let known = Known {
+      username,
+      display,
+      discriminator,
+      nick: member.as_ref().and_then(|member| text(member, "nick")),
+      friend,
+      roles: member
+         .map(|member| ids(&member, "roles"))
+         .unwrap_or_default(),
+   };
    STATE.with_borrow_mut(|state| {
       if state.users.len() >= MAX_USERS {
          state.users.clear();
       }
-      state.users.insert(user, Known { username, differs });
+      state.users.insert((guild, user), known);
       state.invalidate(Some(user));
    });
    Some(())
+}
+
+/// Reads who was drawn without being known yet.
+async fn read_pending() {
+   let spots = STATE.with_borrow_mut(|state| std::mem::take(&mut state.pending));
+   for spot in spots {
+      load(spot).await;
+      STATE.with_borrow_mut(|state| state.loading.remove(&spot));
+   }
+}
+
+async fn watch() {
+   loop {
+      let guild = current_place().guild;
+      STATE.with_borrow_mut(|state| {
+         if state.guild != guild {
+            state.guild = guild;
+            state.invalidate(None);
+         }
+      });
+      sleep(WATCH_MS).await;
+   }
+}
+
+/// Takes in a role made, changed or deleted. The cache can still hold the old
+/// one, so a server read already is changed here, not read again.
+fn follow_role(guild: Option<u64>, json: &Value) {
+   STATE.with_borrow_mut(|state| {
+      let Some(roles) = guild.and_then(|guild| state.roles.get_mut(&guild)) else {
+         return;
+      };
+      if let Some((id, look)) = json.get("role").and_then(|role| role_look(&role)) {
+         roles.insert(id, look);
+      } else if let Some(id) = json.get("role_id").and_then(|id| id.unsigned()) {
+         roles.remove(&id);
+      }
+      state.invalidate(None);
+   });
+}
+
+/// Takes in new names Discord tells of, which its cache only has later.
+fn follow(tag: Hook, payload: &Payload) {
+   let json = payload.json();
+   let guild = payload
+      .guild()
+      .or_else(|| json.get("guild_id").and_then(|id| id.unsigned()));
+   if tag == Hook::Roles {
+      follow_role(guild, &json);
+      return;
+   }
+   let account = if tag == Hook::MemberUpdate {
+      json.get("user")
+   } else {
+      None
+   };
+   let account = account.as_ref().unwrap_or(&json);
+   let Some(user) = account.get("id").and_then(|id| id.unsigned()) else {
+      return;
+   };
+   let names = (tag != Hook::Relationship)
+      .then(|| account_names(account))
+      .flatten();
+   STATE.with_borrow_mut(|state| {
+      for ((place, _), known) in state.users.iter_mut().filter(|((_, id), _)| *id == user) {
+         if let Some((username, display, discriminator)) = &names {
+            known.username.clone_from(username);
+            known.display.clone_from(display);
+            known.discriminator.clone_from(discriminator);
+         }
+         match tag {
+            Hook::MemberUpdate if *place == guild => {
+               known.nick = text(&json, "nick");
+               known.roles = ids(&json, "roles");
+            },
+            Hook::Relationship => known.friend = text(&json, "nickname"),
+            _ => {},
+         }
+      }
+      state.invalidate(Some(user));
+   });
 }
 
 struct ShowMeYourName;
 
 #[sunbird_sdk::plugin(
    grants: [gateway, surfaces],
-   description: "Shows people's usernames next to their nicknames and display names",
-   version: "0.2.1",
+   description: "Display any permutation of custom nicknames, friend nicknames, server nicknames, display names, and usernames in chat.",
+   version: "0.2.2",
    min_sunbird: "2026.12.24.0100",
    author: "vimjoyer",
    tags: Hook,
@@ -318,6 +719,7 @@ struct ShowMeYourName;
 )]
 impl Plugin for ShowMeYourName {
    async fn init() -> Result<(), String> {
+      move_old();
       let all = Filter {
          channel: None,
          guild:   None,
@@ -325,88 +727,71 @@ impl Plugin for ShowMeYourName {
       };
       let mut hooks = Vec::new();
       for (hook, event) in [
-         (Hook::MemberUpdate, Event::GuildMemberUpdate),
-         (Hook::UserUpdate, Event::UserUpdate),
+         (Hook::MemberUpdate, Event::GuildMemberUpdate.name()),
+         (Hook::UserUpdate, Event::UserUpdate.name()),
+         (Hook::Relationship, "RELATIONSHIP_ADD"),
+         (Hook::Relationship, "RELATIONSHIP_UPDATE"),
+         (Hook::Relationship, "RELATIONSHIP_REMOVE"),
+         (Hook::Roles, "GUILD_ROLE_CREATE"),
+         (Hook::Roles, "GUILD_ROLE_UPDATE"),
+         (Hook::Roles, "GUILD_ROLE_DELETE"),
       ] {
-         match subscribe(hook.into(), event.name(), all) {
+         match subscribe(hook.into(), event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => {
-               write(
-                  Level::Warn,
-                  &format!("{} is not tracked: {err:?}", event.name()),
-               )
-            },
+            Err(err) => write(Level::Warn, &format!("{event} is not tracked: {err:?}")),
          }
       }
       nicknames::start();
       let options = Options::load();
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
-         state.apply(&options);
+         state.guild = current_place().guild;
+         state.apply(options);
       });
+      defer(Hook::Watch.into(), 0);
       Ok(())
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
-      let user = match tag {
-         Hook::MemberUpdate => json.get("user").and_then(|user| user.get("id")),
-         _ => json.get("id"),
-      };
-      let Some(user) = user.and_then(|id| id.unsigned()) else {
-         return;
-      };
-      let nick = matches!(tag, Hook::MemberUpdate)
-         && json.get("nick").and_then(|nick| nick.text()).is_some();
-      STATE.with_borrow_mut(|state| {
-         if nick && let Some(nicked) = &mut state.nicked {
-            nicked.insert(user);
-         }
-         state.forget(user);
-      });
+      follow(tag, payload);
    }
 
    fn render(tag: Hook, id: u64) -> Option<Rendered> {
-      let (username, argb) = STATE.with_borrow_mut(|state| {
-         let username = match state.users.get(&id) {
-            None => {
-               if state.loading.insert(id) {
-                  defer(tag.into(), id);
-               }
-               None
-            },
-            Some(known) if known.differs || state.always => {
-               let name = &known.username;
-               Some(match state.style {
-                  Style::Plain => name.clone(),
-                  Style::At => format!("@{name}"),
-                  Style::Parens => format!("({name})"),
-                  Style::Dot => format!("· {name}"),
-               })
-            },
-            Some(_) => None,
-         };
-         (username, state.argb)
+      let guild = current_place().guild;
+      let (pieces, load) = STATE.with_borrow_mut(|state| {
+         if state.users.contains_key(&(guild, id)) {
+            // Where only this place draws names, it gets the whole format.
+            let first = tag == Hook::MemberList && headers_draw();
+            return (state.pieces(guild, id, first), false);
+         }
+         let load = state.loading.insert((guild, id));
+         if load {
+            state.pending.push((guild, id));
+         }
+         (None, load)
       });
-      // Discord's own name stays as it is, so the nickname goes first after it.
-      let text = match (nicknames::of(id), username) {
-         (Some(nickname), Some(username)) => format!("{nickname} {username}"),
-         (Some(only), None) | (None, Some(only)) => only,
-         (None, None) => return None,
-      };
+      if load {
+         defer(tag.into(), id);
+      }
       Some(Rendered {
-         pieces: vec![Piece {
-            text,
-            color: Some(argb),
-            icons: Vec::new(),
-         }],
+         pieces: pieces?,
          tint:   None,
       })
    }
 
-   async fn deferred(_tag: Hook, id: u64) {
-      load(id).await;
-      STATE.with_borrow_mut(|state| state.loading.remove(&id));
+   async fn deferred(tag: Hook, _id: u64) {
+      if tag == Hook::Watch {
+         watch().await;
+      } else {
+         read_pending().await;
+      }
+   }
+
+   async fn account_switched(_user: u64) {
+      STATE.with_borrow_mut(|state| {
+         state.users.clear();
+         state.invalidate(None);
+      });
    }
 
    fn menu_action_visible(tag: Hook, _target: MenuTarget, id: u64) -> bool {
@@ -434,6 +819,6 @@ impl Plugin for ShowMeYourName {
    }
 
    async fn setting_changed(_key: OptionsKey, options: Options) {
-      STATE.with_borrow_mut(|state| state.apply(&options));
+      STATE.with_borrow_mut(|state| state.apply(options));
    }
 }

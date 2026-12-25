@@ -11,6 +11,7 @@ use sunbird::plugin::{
       self,
       Kind,
       Spec,
+      SwitchSpec,
       Value,
    },
    storage,
@@ -44,11 +45,11 @@ use sunbird_sdk::{
    Tweak,
 };
 
-/// The setting a first version kept the choice in, read once to carry it over.
+/// The switch, which the eye button flips too.
 const SOLID: &str = "solid";
-/// Where the choice is kept, so the eye button and the settings row share it.
+/// Where a version with a button in the switch's place kept the choice, moved
+/// over once.
 const STORED: &str = "solid";
-const TOGGLE: &str = "toggle";
 /// The eye button's id beside the close button of Discord's settings.
 const BUTTON_ID: &str = "solid-toggle";
 
@@ -179,28 +180,35 @@ fn place_eye(solid: bool) -> Option<Eye> {
    }
 }
 
-fn define(solid: bool) {
+/// Puts the switch up, its description naming where the eye button is.
+fn define(eye: &str) {
    settings::define(&[Spec {
-      key:         TOGGLE.to_owned(),
-      title:       format!("Solid backgrounds: {}", if solid { "On" } else { "Off" }),
-      description: Some(
+      key:         SOLID.to_owned(),
+      title:       "Solid".to_owned(),
+      description: Some(format!(
          "Solid backgrounds: no see-through panels, background art or blur. Same as the eye \
-          button."
-            .to_owned(),
-      ),
-      kind:        Kind::Button(None),
+          button {eye}."
+      )),
+      kind:        Kind::Switch(SwitchSpec {
+         default: false,
+         holds:   None,
+      }),
    }]);
 }
 
-/// The saved choice, or the old switch's for a first run after it.
+/// The saved choice. The switch has to be on the page.
 fn saved() -> bool {
    if let Some(json) = storage::get(STORED) {
-      return json.trim() == "true";
+      let solid = json.trim() == "true";
+      if settings::set(SOLID, &Value::Switch(solid)) {
+         storage::delete(STORED);
+      }
+      return solid;
    }
    matches!(settings::get(SOLID), Value::Switch(true))
 }
 
-/// Holds or lets go of the host's solid surfaces and redraws both controls.
+/// Holds or lets go of the host's solid surfaces and redraws the eye.
 fn apply(solid: bool) {
    let held = if solid {
       match take(Tweak::SolidSurfaces.name()) {
@@ -233,15 +241,14 @@ fn apply(solid: bool) {
    if settings_eye && let Err(why) = add_settings_button(solid) {
       write(Level::Warn, &format!("could not redraw the eye: {why}"));
    }
-   define(solid);
 }
 
 fn toggle() {
    let solid = !STATE.with_borrow(|state| state.solid);
-   if let Err(err) = storage::set(STORED, if solid { "true" } else { "false" }) {
-      write(Level::Warn, &format!("could not save the choice: {err:?}"));
-   }
    apply(solid);
+   if !settings::set(SOLID, &Value::Switch(solid)) {
+      write(Level::Warn, "could not save the choice");
+   }
 }
 
 struct SolidToggle;
@@ -250,22 +257,30 @@ struct SolidToggle;
    platform: "desktop",
    grants: [surfaces],
    description: "Adds an eye button next to the X in settings that turns your theme's see-through panels, background art and blur off and back on, for clean screenshots. Remembers the choice (Desktop)",
-   version: "1.1.0",
+   version: "1.1.1",
+   min_sunbird: "2026.12.20.1823",
    author: "Cindercord",
    tags: Hook,
 )]
 impl Plugin for SolidToggle {
    async fn init() -> Result<(), String> {
+      define("next to the X in settings");
       let solid = saved();
       let eye = place_eye(solid);
+      if matches!(eye, Some(Eye::Header { .. })) {
+         define("at the top of the window");
+      }
       STATE.with_borrow_mut(|state| state.eye = eye);
       apply(solid);
       Ok(())
    }
 
-   async fn setting_pressed(key: String) {
-      if key == TOGGLE {
-         toggle();
+   async fn setting_changed(key: String, value: Value) {
+      if key == SOLID
+         && let Value::Switch(solid) = value
+         && solid != STATE.with_borrow(|state| state.solid)
+      {
+         apply(solid);
       }
    }
 

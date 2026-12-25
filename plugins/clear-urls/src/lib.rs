@@ -1,26 +1,52 @@
 use std::cell::RefCell;
 
 use exports::sunbird::plugin::{
-   messages_handler,
-   rewrite_handler,
+   discord_write_handler::RequestVerdict,
+   messages_handler::Verdict,
 };
 use sunbird::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
+   discord::{
+      Interceptor,
+      Method,
+      Request,
+      Route,
+   },
+   discord_write::intercept_requests,
+   entities::Body,
+   host::defer,
+   http::{
+      self,
+      fetch,
+   },
+   json::Value,
+   log::{
+      Level,
+      write,
    },
    messages::{
       SendHook,
       hook_send,
    },
-   rewrite::{
-      intercept,
-      set_content,
+   regex::{
+      Pattern,
+      PatternFlags,
    },
    types::Place,
 };
-use sunbird_sdk::Event;
+use sunbird_sdk::Api;
+
+/// The rules of the ClearURLs browser extension.
+const RULES_URL: &str = "https://raw.githubusercontent.com/ClearURLs/Rules/master/data.min.json";
+
+/// What ClearURLs takes off the links of one site.
+struct RuleSet {
+   url:        Pattern,
+   exceptions: Vec<Pattern>,
+   params:     Vec<Pattern>,
+   raw:        Vec<Pattern>,
+}
+
+// The lists from here to `SITES` stand in while the rules can't be downloaded.
 
 /// Tracking parameters on every host. A trailing `*` matches any suffix.
 const EVERYWHERE: &[&str] = &[
@@ -62,6 +88,17 @@ const TWITTER: &[&str] = &[
    "goyimx.com",
 ];
 const TIKTOK: &[&str] = &["tiktok.com", "tnktok.com", "vxtiktok.com", "tfxktok.com"];
+/// The mirrors among them, which ClearURLs has no rules for.
+const MIRRORS: &[&str] = &[
+   "fixupx.com",
+   "fixvx.com",
+   "fxtwitter.com",
+   "vxtwitter.com",
+   "goyimx.com",
+   "tnktok.com",
+   "vxtiktok.com",
+   "tfxktok.com",
+];
 const AMAZON: &[&str] = &["amazon.*"];
 
 /// Parameters that track only on some hosts. Elsewhere short names like `t`
@@ -266,25 +303,106 @@ fn percent_decoded(text: &str) -> Option<String> {
    String::from_utf8(out).ok()
 }
 
-fn clean(url: &str) -> String {
+/// `url` up to its query, the query and the fragment with its `#`.
+fn parts(url: &str) -> (&str, Option<&str>, &str) {
    let (before, fragment) = url.split_at(url.find('#').unwrap_or(url.len()));
-   let (base, query) = before
+   before
       .split_once('?')
-      .map_or((before, None), |(base, query)| (base, Some(query)));
+      .map_or((before, None, fragment), |(base, query)| (base, Some(query), fragment))
+}
+
+/// `base`'s scheme and authority, then its path, which is empty without one.
+fn split_origin(base: &str) -> (&str, &str) {
    let authority_at = base.find("//").map_or(base.len(), |start| start + 2);
    let path_at = base[authority_at..]
       .find('/')
       .map_or(base.len(), |at| authority_at + at);
-   let (origin, path) = base.split_at(path_at);
-   let host = origin[authority_at..]
+   base.split_at(path_at)
+}
+
+fn host_of(origin: &str) -> String {
+   let authority = origin
+      .split_once("//")
+      .map_or("", |(_, authority)| authority);
+   authority
       .rsplit('@')
       .next()
       .unwrap_or_default()
       .split(':')
       .next()
       .unwrap_or_default()
-      .to_ascii_lowercase();
-   let host = host.trim_end_matches('.');
+      .trim_end_matches('.')
+      .to_ascii_lowercase()
+}
+
+fn hits(pattern: &Pattern, text: &str) -> bool {
+   !pattern.find(text).is_empty()
+}
+
+/// `url` without what the downloaded `rules` name. One without a query is left
+/// alone.
+fn clean_by(rules: &[RuleSet], url: &str) -> String {
+   let (base, query, fragment) = parts(url);
+   let Some(query) = query.filter(|query| query.split('&').any(|pair| !pair.is_empty())) else {
+      return url.to_owned();
+   };
+   // The patterns expect the `/` a parsed URL always has after its host.
+   let slash = if split_origin(base).1.is_empty() {
+      "/"
+   } else {
+      ""
+   };
+   let mut href = format!("{base}{slash}?{query}{fragment}");
+   let mut changed = false;
+   for rule in rules {
+      if !hits(&rule.url, &href) || rule.exceptions.iter().any(|except| hits(except, &href)) {
+         continue;
+      }
+      if let (base, Some(query), fragment) = parts(&href)
+         && !rule.params.is_empty()
+      {
+         let pairs = query.split('&').collect::<Vec<_>>();
+         let kept = pairs
+            .iter()
+            .filter(|pair| {
+               let raw = pair.split('=').next().unwrap_or_default().replace('+', " ");
+               let key = percent_decoded(&raw).unwrap_or(raw);
+               pair.is_empty() || !rule.params.iter().any(|param| hits(param, &key))
+            })
+            .copied()
+            .collect::<Vec<_>>();
+         if kept.len() != pairs.len() {
+            let mark = if kept.is_empty() { "" } else { "?" };
+            href = format!("{base}{mark}{}{fragment}", kept.join("&"));
+            changed = true;
+         }
+      }
+      for raw in &rule.raw {
+         let cut = raw.replace(&href, "");
+         if cut != href {
+            href = cut;
+            changed = true;
+         }
+      }
+   }
+   if changed { href } else { url.to_owned() }
+}
+
+fn clean_url(url: &str) -> String {
+   RULES.with_borrow(|rules| {
+      if rules.is_empty() || on(&host_of(split_origin(parts(url).0).0), MIRRORS) {
+         clean(url)
+      } else {
+         clean_by(rules, url)
+      }
+   })
+}
+
+fn clean(url: &str) -> String {
+   let (base, query, fragment) = parts(url);
+   let (origin, path) = split_origin(base);
+   let host = host_of(origin);
+   let host = host.as_str();
    // Amazon puts a `ref=` segment last in product and search paths.
    let path = if on(host, AMAZON) {
       path.split_once("/ref=").map_or(path, |(kept, _)| kept)
@@ -380,67 +498,138 @@ fn clean_links(text: &str) -> String {
       out.push_str(&rest[..start]);
       let link = &rest[start..start + link_length(&rest[start..])];
       let (url, suffix) = link.split_at(link.len() - trailing(link));
-      out.push_str(&clean(url));
+      out.push_str(&clean_url(url));
       out.push_str(suffix);
       rest = &rest[start + link.len()..];
    }
 }
 
+/// The patterns in `provider`'s list `key`, each wrapped in `around`, without
+/// the ones the host can't read.
+fn patterns(provider: &Value, key: &str, around: (&str, &str)) -> Vec<Pattern> {
+   let (before, after) = around;
+   provider
+      .get(key)
+      .map(|list| list.items())
+      .unwrap_or_default()
+      .iter()
+      .filter_map(|source| {
+         let source = source.text()?;
+         Pattern::parse(
+            &format!("{before}{source}{after}"),
+            PatternFlags::IGNORE_CASE,
+         )
+         .ok()
+      })
+      .collect()
+}
+
+/// The rule sets in ClearURLs' `data.min.json`, in its order.
+fn rule_sets(data: &Value) -> Vec<RuleSet> {
+   data
+      .get("providers")
+      .map(|providers| providers.entries())
+      .unwrap_or_default()
+      .into_iter()
+      .filter_map(|(_, provider)| {
+         let url = provider.get("urlPattern")?.text()?;
+         Some(RuleSet {
+            url:        Pattern::parse(&url, PatternFlags::IGNORE_CASE).ok()?,
+            exceptions: patterns(&provider, "exceptions", ("", "")),
+            params:     patterns(&provider, "rules", ("^(?:", ")$")),
+            raw:        patterns(&provider, "rawRules", ("", "")),
+         })
+      })
+      .collect()
+}
+
+async fn download() -> Result<Vec<RuleSet>, String> {
+   let response = fetch(http::Request {
+      method:  http::Method::Get,
+      url:     RULES_URL.to_owned(),
+      headers: Vec::new(),
+      body:    None,
+   })
+   .await
+   .map_err(|err| format!("{err:?}"))?;
+   if !(200..300).contains(&response.status) {
+      return Err(format!("HTTP {}", response.status));
+   }
+   let rules = Value::parse(&String::from_utf8_lossy(&response.body))
+      .map(|data| rule_sets(&data))
+      .unwrap_or_default();
+   if rules.is_empty() {
+      return Err("no rules in the answer".to_owned());
+   }
+   Ok(rules)
+}
+
 /// The handles that keep the plugin's hooks registered.
 struct Hooks {
-   _rewrites: [Subscription; 2],
-   _send:     SendHook,
+   _send: SendHook,
+   _edit: Interceptor,
 }
 
 thread_local! {
    static HOOKS: RefCell<Option<Hooks>> = const { RefCell::new(None) };
+   static RULES: RefCell<Vec<RuleSet>> = const { RefCell::new(Vec::new()) };
 }
 
 struct ClearUrls;
 
 #[sunbird_sdk::plugin(
-   grants: [rewrite, messages],
-   description: "Removes tracking parameters from links you send and receive",
-   version: "0.4.0",
+   grants: [messages, discord_write, http],
+   description: "Automatically removes tracking elements from URLs you send",
+   version: "0.5.0",
    author: "amaanq",
 )]
 impl Plugin for ClearUrls {
    async fn init() -> Result<(), String> {
-      let all = || {
-         Filter {
-            channel: None,
-            guild:   None,
-            author:  None,
-         }
-      };
-      let create = intercept(0, Event::MessageCreate.name(), all())?;
-      let update = intercept(0, Event::MessageUpdate.name(), all())?;
       HOOKS.set(Some(Hooks {
-         _rewrites: [create, update],
-         _send:     hook_send(0),
+         _send: hook_send(0),
+         _edit: intercept_requests(0, &Route {
+            method:   Some(Method::Patch),
+            endpoint: Api::Message.into(),
+         }),
       }));
+      defer(0, 0);
       Ok(())
    }
 
-   fn rewrite(_tag: u32, payload: &Payload) -> rewrite_handler::Verdict {
-      if let Some(content) = payload.content().filter(|content| may_track(content)) {
-         let cleaned = clean_links(&content);
-         if cleaned != content {
-            let _ = set_content(payload, &cleaned);
-         }
+   async fn deferred(_tag: u32, _id: u64) {
+      match download().await {
+         Ok(rules) => RULES.set(rules),
+         Err(why) => {
+            write(
+               Level::Warn,
+               &format!("ClearURLs' rules didn't download, using the built-in ones: {why}"),
+            )
+         },
       }
-      rewrite_handler::Verdict::Keep
    }
 
-   fn send(_tag: u32, text: String, _place: Place) -> messages_handler::Verdict {
+   fn send(_tag: u32, text: String, _place: Place) -> Verdict {
       if !may_track(&text) {
-         return messages_handler::Verdict::Keep;
+         return Verdict::Keep;
       }
       let cleaned = clean_links(&text);
       if cleaned == text {
-         messages_handler::Verdict::Keep
+         Verdict::Keep
       } else {
-         messages_handler::Verdict::Replace(cleaned)
+         Verdict::Replace(cleaned)
       }
+   }
+
+   fn discord_request(_tag: u32, _request: Request, body: &Body) -> RequestVerdict {
+      // Only an edit of the text has one.
+      for message in body.messages() {
+         if let Some(text) = message.content().filter(|text| may_track(text)) {
+            let cleaned = clean_links(&text);
+            if cleaned != text {
+               let _ = message.set_content(&cleaned);
+            }
+         }
+      }
+      RequestVerdict::Keep
    }
 }

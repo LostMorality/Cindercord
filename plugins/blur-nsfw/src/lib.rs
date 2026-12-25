@@ -1,6 +1,9 @@
 use std::{
    cell::RefCell,
-   collections::HashSet,
+   collections::{
+      HashMap,
+      HashSet,
+   },
 };
 
 use exports::sunbird::plugin::rewrite_handler;
@@ -26,12 +29,16 @@ use sunbird::plugin::{
       subscribe,
    },
    host::current_user,
+   json::Value,
    log::{
       Level,
       write,
    },
    rewrite::intercept,
-   stores::sql,
+   stores::{
+      Cell,
+      sql,
+   },
 };
 use sunbird_sdk::{
    Api,
@@ -40,6 +47,21 @@ use sunbird_sdk::{
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
+   #[setting(
+      key = "blurAllChannels",
+      title = "Blur All Channels",
+      description = "Blur attachments in all channels (not just NSFW)",
+      default = false
+   )]
+   blur_all_channels:   bool,
+   #[setting(
+      key = "ignoredChannels",
+      title = "Ignored Channels",
+      description = "List of channel IDs to not blur attachments in, separated by a space or comma",
+      default = "",
+      multiline
+   )]
+   ignored_channels:    String,
    #[setting(
       key = "blurImages",
       title = "Blur images",
@@ -78,6 +100,7 @@ enum Hook {
    GuildCreate,
    ChannelCreate,
    ChannelUpdate,
+   Thread,
    ChannelMessagesGet,
    ChannelMessagesPost,
    ChannelPinsGet,
@@ -93,6 +116,8 @@ thread_local! {
 
 struct State {
    nsfw:    HashSet<u64>,
+   /// The category of a channel, or the channel of a thread.
+   parents: HashMap<u64, u64>,
    self_id: Option<u64>,
 }
 
@@ -100,19 +125,54 @@ impl State {
    fn new() -> State {
       State {
          nsfw:    HashSet::new(),
+         parents: HashMap::new(),
          self_id: None,
       }
    }
 
-   fn record(&mut self, channel: &sunbird::plugin::entities::Channel) {
-      let Some(id) = channel.id() else {
+   fn record(&mut self, channel: &Value) {
+      let Some(id) = channel.get("id").and_then(|id| id.unsigned()) else {
          return;
       };
-      if channel.nsfw() {
+      if channel.get("nsfw").and_then(|nsfw| nsfw.boolean()) == Some(true) {
          self.nsfw.insert(id);
       } else {
          self.nsfw.remove(&id);
       }
+      match channel
+         .get("parent_id")
+         .and_then(|parent| parent.unsigned())
+      {
+         Some(parent) => self.parents.insert(id, parent),
+         None => self.parents.remove(&id),
+      };
+   }
+
+   /// Records the channels and threads `holder` lists.
+   fn record_each(&mut self, holder: &Value) {
+      for list in ["channels", "threads"] {
+         for channel in holder
+            .get(list)
+            .map(|list| list.items())
+            .unwrap_or_default()
+         {
+            self.record(&channel);
+         }
+      }
+   }
+
+   /// Whether media in `channel` is concealed. A thread is as age-restricted
+   /// as its channel, and is left out with it, as a channel is with its
+   /// category.
+   fn blurs(&self, channel: u64, options: &Options) -> bool {
+      let parent = self.parents.get(&channel);
+      let nsfw = self.nsfw.contains(&channel) || parent.is_some_and(|id| self.nsfw.contains(id));
+      (nsfw || options.blur_all_channels)
+         && !options
+            .ignored_channels
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter_map(|id| id.parse::<u64>().ok())
+            .any(|id| id == channel || parent == Some(&id))
    }
 }
 
@@ -306,7 +366,7 @@ fn apply(message: &Message) -> bool {
    let Some(channel) = message.channel() else {
       return false;
    };
-   if !STATE.with_borrow(|state| state.nsfw.contains(&channel)) {
+   if !STATE.with_borrow(|state| state.blurs(channel, &Options::load())) {
       return false;
    }
    let replied = message
@@ -315,30 +375,16 @@ fn apply(message: &Message) -> bool {
    conceal(message) || replied
 }
 
-fn cache_ids(rows: &sunbird::plugin::stores::Rows) -> Vec<u64> {
-   let Some(column) = rows.columns.iter().position(|name| name == "k") else {
-      return Vec::new();
+/// The channel a cache key or a `parent_id` names. Keys are `guild:channel`,
+/// each id zero-padded to 20 digits.
+fn cell_id(cell: Option<&Cell>) -> Option<u64> {
+   let text = match cell? {
+      Cell::Text(text) => text.clone(),
+      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok()?,
+      Cell::Integer(id) => return u64::try_from(*id).ok(),
+      _ => return None,
    };
-   let mut out = Vec::new();
-   for row in &rows.rows {
-      let Some(cell) = row.get(column) else {
-         continue;
-      };
-      let text = match cell {
-         sunbird::plugin::stores::Cell::Text(text) => Some(text.clone()),
-         sunbird::plugin::stores::Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-         sunbird::plugin::stores::Cell::Integer(id) => Some(id.to_string()),
-         _ => None,
-      };
-      // Store keys are `guild:channel`, each id zero-padded to 20 digits.
-      if let Some(text) = text
-         && let Some(channel) = text.rsplit(':').next()
-         && let Ok(id) = channel.parse::<u64>()
-      {
-         out.push(id);
-      }
-   }
-   out
+   text.rsplit(':').next()?.parse().ok()
 }
 
 struct BlurNsfw;
@@ -346,7 +392,7 @@ struct BlurNsfw;
 #[sunbird_sdk::plugin(
       grants: [rewrite, discord_write],
    description: "Blurs images, videos, and GIFs in NSFW channels until clicked",
-   version: "0.3.1",
+   version: "0.4.0",
    author: "toxin.zero",
    tags: Hook,
    settings: Options,
@@ -372,6 +418,9 @@ impl Plugin for BlurNsfw {
       // Mobile Phoenix never passes READY through the gateway, and the
       // channel cache read below covers it there.
       hooks.extend(subscribe(Hook::Ready.into(), Event::Ready.name(), all).ok());
+      for event in ["THREAD_CREATE", "THREAD_UPDATE", "THREAD_LIST_SYNC"] {
+         hooks.extend(subscribe(Hook::Thread.into(), event, all).ok());
+      }
       HOOKS.set(hooks);
 
       let responses = vec![
@@ -402,17 +451,28 @@ impl Plugin for BlurNsfw {
       // The channel cache is read once at startup; the hooks read the set
       // synchronously.
       match sql(
-         "SELECT k FROM channels WHERE json_extract(CAST(v AS TEXT), '$.nsfw') = 1".to_owned(),
+         "SELECT k, CAST(parent AS TEXT), nsfw FROM (SELECT k, json_extract(CAST(v AS TEXT), \
+          '$.parent_id') AS parent, coalesce(json_extract(CAST(v AS TEXT), '$.nsfw'), 0) AS nsfw \
+          FROM channels) WHERE nsfw = 1 OR parent IS NOT NULL"
+            .to_owned(),
          Vec::new(),
       )
       .await
       {
          Ok(rows) => {
-            for id in cache_ids(&rows) {
-               STATE.with_borrow_mut(|state| {
-                  state.nsfw.insert(id);
-               });
-            }
+            STATE.with_borrow_mut(|state| {
+               for row in &rows.rows {
+                  let Some(id) = cell_id(row.first()) else {
+                     continue;
+                  };
+                  if matches!(row.get(2), Some(Cell::Integer(1))) {
+                     state.nsfw.insert(id);
+                  }
+                  if let Some(parent) = cell_id(row.get(1)) {
+                     state.parents.insert(id, parent);
+                  }
+               }
+            });
          },
          Err(err) => write(Level::Warn, &format!("reading the channel cache: {err}")),
       }
@@ -428,14 +488,26 @@ impl Plugin for BlurNsfw {
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {
-      match tag {
-         Hook::Ready | Hook::GuildCreate | Hook::ChannelCreate | Hook::ChannelUpdate => {
-            for channel in payload.channels() {
-               STATE.with_borrow_mut(|state| state.record(&channel));
-            }
-         },
-         _ => {},
-      }
+      let json = payload.json();
+      STATE.with_borrow_mut(|state| {
+         match tag {
+            Hook::Ready => {
+               for guild in json
+                  .get("guilds")
+                  .map(|list| list.items())
+                  .unwrap_or_default()
+               {
+                  state.record_each(&guild);
+               }
+            },
+            Hook::GuildCreate => state.record_each(&json),
+            Hook::ChannelCreate | Hook::ChannelUpdate => state.record(&json),
+            // A THREAD_LIST_SYNC lists threads, the others are one.
+            Hook::Thread if json.get("threads").is_some() => state.record_each(&json),
+            Hook::Thread => state.record(&json),
+            _ => {},
+         }
+      });
    }
 
    async fn discord_rewrite_response(

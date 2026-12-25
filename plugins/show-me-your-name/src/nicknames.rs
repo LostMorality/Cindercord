@@ -59,7 +59,8 @@ const KEY: &str = "customNicknames";
 const ROW: &str = "smyn-custom-nickname";
 const ADD: &str = "Add SMYN Nickname";
 const CHANGE: &str = "Change SMYN Nickname";
-const HINT: &str = "Set a custom SMYN nickname for this user. It shows after their name.";
+const HINT: &str = "Set a custom SMYN nickname for this user. Make use of it by specifying \
+                    {custom} in the SMYN template settings.";
 /// The most characters a nickname has.
 const NAME_MAX: usize = 32;
 

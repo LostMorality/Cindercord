@@ -35,7 +35,8 @@ scenario!(suppresses_embeds, |app| {
    app.action_labeled(SUPPRESS)
       .press(&Message::new(900).in_channel(500).embed());
    assert_eq!(app.requests(), [edit(true)]);
-   assert_eq!(app.toasts(), ["Embeds suppressed"]);
+   // The message itself shows that it worked.
+   assert_eq!(app.toasts(), [""; 0]);
 });
 
 scenario!(shows_suppressed_embeds_again, |app| {
@@ -43,7 +44,7 @@ scenario!(shows_suppressed_embeds_again, |app| {
    app.action_labeled(UNSUPPRESS)
       .press(&Message::new(900).in_channel(500).suppressed());
    assert_eq!(app.requests(), [edit(false)]);
-   assert_eq!(app.toasts(), ["Embeds unsuppressed"]);
+   assert_eq!(app.toasts(), [""; 0]);
 });
 
 scenario!(says_when_permission_is_missing, |app| {

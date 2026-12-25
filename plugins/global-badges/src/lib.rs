@@ -17,7 +17,8 @@ use sunbird::plugin::{
    entities::Body,
    host::{
       current_user,
-      now,
+      defer,
+      sleep,
    },
    http::{
       Method as HttpMethod,
@@ -29,40 +30,42 @@ use sunbird::plugin::{
       write,
    },
    settings::{
+      self,
+      Choice,
+      Field,
+      FieldKind,
       Kind,
+      Multiselect,
       Spec,
       SwitchSpec,
       define,
+      define_page,
+      get_list,
+      set_list,
    },
    storage,
-   ui::toast,
+   ui::{
+      open_url,
+      toast,
+   },
 };
 use sunbird_sdk::Api;
 
-#[derive(sunbird_sdk::Settings)]
-struct Options {
-   #[setting(
-      key = "showCustom",
-      title = "Badge source",
-      description = "Show where community badges came from in Badge Directory",
-      default = true
-   )]
-   show_custom: bool,
-   #[setting(
-      key = "badgeVault",
-      title = "BadgeVault badges",
-      description = "Show BadgeVault badges, which any user can make",
-      default = false
-   )]
-   badge_vault: bool,
-}
-
-/// Pressed by the Toolbox's row of the same name, as Equicord's.
+const API_URL: &str = "apiUrl";
+/// The client mods whose badges show.
+const MODS: &str = "showClientMods";
+/// Pressed by the Toolbox too, as Equicord's row there.
 const REFETCH: &str = "refetch";
+const JOIN: &str = "join";
+const INVITE: &str = "https://discord.gg/kwHCJPxp8t";
 
-const API: &str = "https://badges.equicord.org/users";
-const TTL: u64 = 6 * 60 * 60 * 1000;
-const RETRY_DELAY: u64 = 30 * 1000;
+/// The switch that hid BadgeVault's badges before there was one list of mods,
+/// and the note that it has been read.
+const OLD_BADGE_VAULT: &str = "badgeVault";
+const OLD_READ: &str = "old-settings-read";
+
+const API: &str = "https://badges.equicord.org/";
+const REFRESH_MS: u32 = 30 * 60 * 1000;
 const BADGE_ID_BASE: u64 = 900_000;
 const CACHE_KEY: &str = "equibadges";
 
@@ -71,33 +74,55 @@ const ART_OVERRIDES: [(&str, &str); 1] = [(
    "https://cdn.discordapp.com/emojis/1562267648857997356.webp?size=128",
 )];
 
-const ART_HOSTS: [&str; 6] = [
+const ART_HOSTS: [&str; 8] = [
    "*.equicord.org",
    "badges.vencord.dev",
    "gb.obamabot.me",
    "nekocord.dev",
    "codeberg.org",
    "paicord.llsc12.me",
+   "raw.githubusercontent.com",
+   "i.imgur.com",
 ];
 
-const PROVIDER_NAMES: [(&str, &str); 17] = [
-   ("aliucord", "Aliucord"),
-   ("equicord", "Equicord"),
-   ("nekocord", "Nekocord"),
-   ("raincord", "Raincord"),
-   ("replugged", "Replugged"),
-   ("reviewdb", "ReviewDB"),
-   ("vencord", "Vencord"),
-   ("enmity", "Enmity"),
-   ("velocity", "Velocity"),
-   ("aero", "Aero"),
-   ("goosemod", "GooseMod"),
-   ("vendroidenhanced", "Vendroid Enhanced"),
-   ("paicord", "Paicord"),
-   ("revenge", "Revenge"),
-   ("betterdiscord", "BetterDiscord"),
-   ("record", "ReCord"),
-   ("bunny", "Bunny"),
+/// Each mod with its name on a badge, and where it can be picked its value and
+/// name in the setting. Vencord's and Equicord's always show: Equicord's own
+/// badge plugin, which can't be turned off, draws those.
+const PROVIDERS: [(&str, &str, Option<(&str, &str)>); 18] = [
+   (
+      "badgevault",
+      "BadgeVault",
+      Some(("showCustom", "BadgeVault")),
+   ),
+   ("nekocord", "Nekocord", Some(("showNekocord", "Nekocord"))),
+   ("reviewdb", "ReviewDB", Some(("showReviewDB", "ReviewDB"))),
+   ("aero", "Aero", Some(("showAero", "Aero"))),
+   ("aliucord", "Aliucord", Some(("showAliucord", "Aliucord"))),
+   ("raincord", "Raincord", Some(("showRaincord", "Raincord"))),
+   ("velocity", "Velocity", Some(("showVelocity", "Velocity"))),
+   ("enmity", "Enmity", Some(("showEnmity", "Enmity"))),
+   ("paicord", "Paicord", Some(("showPaicord", "Paicord"))),
+   ("bunny", "Bunny", Some(("showBunny", "Bunny"))),
+   ("goosemod", "GooseMod", Some(("showGooseMod", "GooseMod"))),
+   (
+      "replugged",
+      "Replugged",
+      Some(("showReplugged", "Replugged")),
+   ),
+   (
+      "betterdiscord",
+      "BetterDiscord",
+      Some(("showBetterDiscord", "BetterDiscord")),
+   ),
+   (
+      "vendroidenhanced",
+      "VendroidEnhanced",
+      Some(("showVendroidEnhanced", "Vendroid Enhanced")),
+   ),
+   ("revenge", "Revenge", Some(("showRevenge", "Revenge"))),
+   ("record", "ReCord", Some(("showReCord", "ReCord"))),
+   ("vencord", "Vencord", None),
+   ("equicord", "Equicord", None),
 ];
 
 #[derive(sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
@@ -108,6 +133,8 @@ struct BadgeEntry {
    badge:    Option<String>,
    #[json(skip_if_none)]
    tooltip:  Option<String>,
+   #[json(skip_if_none)]
+   rarity:   Option<u32>,
 }
 
 #[derive(Clone)]
@@ -115,7 +142,11 @@ struct Badge {
    uri:    String,
    name:   String,
    source: String,
+   rarity: u32,
 }
+
+/// Equicord's rarity for a badge that names none.
+const COMMON: u32 = 1;
 
 impl Badge {
    fn id(&self) -> u64 {
@@ -152,39 +183,28 @@ impl Badge {
          if animated { ".gif" } else { ".png" }
       )
    }
-
-   fn display_name(&self) -> String {
-      if role_badge(&self.name)
-         && !self
-            .name
-            .to_ascii_lowercase()
-            .starts_with(&self.source.to_ascii_lowercase())
-      {
-         format!("{} {}", self.source, self.name)
-      } else {
-         self.name.clone()
-      }
-   }
 }
 
-fn allowed_art(uri: &str) -> bool {
+/// The host of an `https` address, in lowercase.
+fn host_of(uri: &str) -> Option<String> {
    let lower = uri.to_ascii_lowercase();
-   let Some(rest) = lower.strip_prefix("https://") else {
+   let rest = lower.strip_prefix("https://")?;
+   let end = rest.find(['/', ':', '?', '#']).unwrap_or(rest.len());
+   Some(rest[..end].to_owned()).filter(|host| !host.is_empty())
+}
+
+/// Whether art comes from a host known for badges, or from the API's own.
+fn allowed_art(uri: &str, api: Option<&str>) -> bool {
+   let Some(host) = host_of(uri) else {
       return false;
    };
-   let Some(end) = rest.find(['/', ':', '?', '#']) else {
-      return false;
-   };
-   let host = &rest[..end];
-   if host.is_empty() {
-      return false;
-   }
    host == "cdn.discordapp.com"
+      || api == Some(host.as_str())
       || ART_HOSTS.iter().any(|allowed| {
          if allowed.starts_with("*.") {
             host.ends_with(&allowed[1..])
          } else {
-            host == *allowed
+            host == **allowed
          }
       })
 }
@@ -197,15 +217,7 @@ fn to_hex(text: &str) -> String {
    out
 }
 
-fn provider_name(mod_name: &str) -> String {
-   PROVIDER_NAMES
-      .iter()
-      .find(|(key, _)| *key == mod_name)
-      .map(|(_, name)| (*name).to_owned())
-      .unwrap_or_else(|| mod_name.to_owned())
-}
-
-fn parse_badges(entries: &[BadgeEntry], badge_vault: bool) -> Vec<Badge> {
+fn parse_badges(entries: &[BadgeEntry], shown: Option<&[String]>, api: Option<&str>) -> Vec<Badge> {
    let mut badges = Vec::new();
    let mut seen = HashSet::new();
    for entry in entries {
@@ -216,10 +228,12 @@ fn parse_badges(entries: &[BadgeEntry], badge_vault: bool) -> Vec<Badge> {
       if mod_name.is_empty() || mod_name == "discord" {
          continue;
       }
-      if mod_name == "badgevault" && !badge_vault {
+      let provider = PROVIDERS.iter().find(|(key, ..)| *key == mod_name);
+      if let Some((.., Some((value, _)))) = provider
+         && shown.is_some_and(|shown| !shown.iter().any(|picked| picked == value))
+      {
          continue;
       }
-      let source = provider_name(&mod_name);
       let Some(tooltip_raw) = entry.tooltip.as_deref() else {
          continue;
       };
@@ -229,10 +243,16 @@ fn parse_badges(entries: &[BadgeEntry], badge_vault: bool) -> Vec<Badge> {
          .find(|(key, _)| *key == format!("{mod_name}:{}", name.to_ascii_lowercase()))
          .map(|(_, uri)| (*uri).to_owned())
          .unwrap_or_else(|| entry.badge.as_deref().unwrap_or("").trim().to_owned());
-      if name.is_empty() || !allowed_art(&uri) || !seen.insert(uri.clone()) {
+      if name.is_empty() || !allowed_art(&uri, api) || !seen.insert(uri.clone()) {
          continue;
       }
-      badges.push(Badge { uri, name, source });
+      let source = provider.map_or_else(|| mod_name.clone(), |(_, name, _)| (*name).to_owned());
+      badges.push(Badge {
+         uri,
+         name,
+         source,
+         rarity: entry.rarity.unwrap_or(COMMON),
+      });
    }
    badges
 }
@@ -261,8 +281,7 @@ struct BadgesEntry {
    owned:                     bool,
    hidden:                    bool,
    mod_source:                String,
-   #[json(skip_if_none)]
-   info_label:                Option<String>,
+   info_label:                String,
    #[json(skip_if_none)]
    complex_icon_animated_url: Option<String>,
 }
@@ -278,39 +297,8 @@ fn injected_badges(data: &mut Value, injected: Vec<String>) -> String {
    data.to_text()
 }
 
-fn role_badge(name: &str) -> bool {
-   let lower = name.to_ascii_lowercase();
-   for term in [
-      "contributor",
-      "early user",
-      "developer",
-      "dev",
-      "donor",
-      "donator",
-      "staff",
-      "team",
-   ] {
-      let mut start = 0;
-      while let Some(at) = lower[start..].find(term) {
-         let pos = start + at;
-         let before = pos
-            .checked_sub(1)
-            .map(|i| lower.as_bytes()[i])
-            .unwrap_or(b' ');
-         let after = pos + term.len();
-         let after_char = lower.as_bytes().get(after).copied().unwrap_or(b' ');
-         if !before.is_ascii_alphanumeric() && !after_char.is_ascii_alphanumeric() {
-            return true;
-         }
-         start = after;
-      }
-   }
-   false
-}
-
 #[derive(sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
 struct Cache {
-   at:    u64,
    users: BTreeMap<String, Vec<BadgeEntry>>,
 }
 
@@ -320,18 +308,16 @@ struct ApiResponse {
 }
 
 struct State {
-   users:      BTreeMap<String, Vec<BadgeEntry>>,
-   refresh_at: u64,
-   hooks:      Option<(Interceptor, Interceptor)>,
+   users: BTreeMap<String, Vec<BadgeEntry>>,
+   hooks: Option<(Interceptor, Interceptor)>,
 }
 
 type Interceptor = sunbird::plugin::discord::Interceptor;
 
 thread_local! {
    static STATE: RefCell<State> = const { RefCell::new(State {
-      users:      BTreeMap::new(),
-      refresh_at: 0,
-      hooks:      None,
+      users: BTreeMap::new(),
+      hooks: None,
    }) };
 }
 
@@ -345,98 +331,136 @@ fn read_cache() {
    if cached.users.is_empty() {
       return;
    }
-   STATE.with_borrow_mut(|state| {
-      state.users = cached.users;
-      state.refresh_at = cached.at + TTL;
-   });
+   STATE.with_borrow_mut(|state| state.users = cached.users);
+}
+
+/// The address picked, or Equicord's while there is none.
+fn api_url() -> String {
+   match settings::get(API_URL) {
+      settings::Value::Text(url) if !url.trim().is_empty() => url.trim().to_owned(),
+      _ => API.to_owned(),
+   }
 }
 
 /// Fetches the badges. False when that failed, which leaves the old ones.
 async fn refresh_users() -> bool {
+   let url = api_url();
    let response = sunbird::plugin::http::fetch(HttpRequest {
       method:  HttpMethod::Get,
-      url:     API.to_owned(),
+      url:     format!("{}/users", url.strip_suffix('/').unwrap_or(&url)),
       headers: vec![],
       body:    None,
    })
    .await;
    let Ok(response) = response else {
-      STATE.with_borrow_mut(|state| state.refresh_at = now() + RETRY_DELAY);
       return false;
    };
    if response.status != 200 {
-      STATE.with_borrow_mut(|state| state.refresh_at = now() + RETRY_DELAY);
       return false;
    }
    let body = String::from_utf8_lossy(&response.body);
-   let Some(body) = ApiResponse::parse(&body) else {
-      STATE.with_borrow_mut(|state| state.refresh_at = now() + RETRY_DELAY);
+   let Some(body) = ApiResponse::parse(&body).filter(|body| !body.users.is_empty()) else {
       return false;
    };
-   if body.users.is_empty() {
-      STATE.with_borrow_mut(|state| state.refresh_at = now() + RETRY_DELAY);
-      return false;
-   }
-   let cache = Cache {
-      at:    now(),
-      users: body.users,
-   };
-   let saved = cache.to_json();
-   if let Err(err) = storage::set(CACHE_KEY, &saved) {
+   let cache = Cache { users: body.users };
+   if let Err(err) = storage::set(CACHE_KEY, &cache.to_json()) {
       write(
          Level::Warn,
          &format!("saving the badge cache: {}", err.name()),
       );
    }
-   STATE.with_borrow_mut(|state| {
-      state.users = cache.users;
-      state.refresh_at = now() + TTL;
-   });
+   STATE.with_borrow_mut(|state| state.users = cache.users);
    true
 }
 
-/// The settings with a button after them, which `Options` can't describe.
+fn field(key: &str, title: &str, description: &str, kind: FieldKind) -> Field {
+   Field {
+      key: key.to_owned(),
+      title: title.to_owned(),
+      description: (!description.is_empty()).then(|| description.to_owned()),
+      kind,
+   }
+}
+
 fn define_settings() {
-   let switch = |key: &str, title: &str, description: &str, default| {
-      Spec {
-         key:         key.to_owned(),
-         title:       title.to_owned(),
-         description: Some(description.to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default,
-            holds: None,
+   let mods = PROVIDERS
+      .iter()
+      .filter_map(|(.., picked)| *picked)
+      .map(|(value, label)| {
+         Choice {
+            value: value.to_owned(),
+            label: label.to_owned(),
+         }
+      })
+      .collect::<Vec<_>>();
+   define_page(&[
+      field(
+         JOIN,
+         "Join GlobalBadges Server",
+         "",
+         FieldKind::Basic(Kind::Button(None)),
+      ),
+      field(
+         API_URL,
+         "Api Url",
+         "API to use",
+         FieldKind::Basic(Kind::Text(API.to_owned())),
+      ),
+      field(
+         MODS,
+         "Specific Client Mods",
+         "",
+         FieldKind::Multiselect(Multiselect {
+            default: mods.iter().map(|choice| choice.value.clone()).collect(),
+            options: mods,
          }),
-      }
-   };
-   define(&[
-      switch(
-         "showCustom",
-         "Badge source",
-         "Show where community badges came from in Badge Directory",
-         true,
       ),
-      switch(
-         "badgeVault",
-         "BadgeVault badges",
-         "Show BadgeVault badges, which any user can make",
-         false,
+      field(
+         REFETCH,
+         "Refetch Global Badges",
+         "",
+         FieldKind::Basic(Kind::Button(None)),
       ),
-      Spec {
-         key:         REFETCH.to_owned(),
-         title:       "Refetch Badges".to_owned(),
-         description: Some("Get the badges again now instead of every 6 hours".to_owned()),
-         kind:        Kind::Button(None),
-      },
    ]);
 }
 
+/// Defines the settings, taking BadgeVault out of the mods once for someone
+/// who had switched its badges off.
+fn load_settings() {
+   if storage::get(OLD_READ).is_some() {
+      define_settings();
+      return;
+   }
+   // Only a saved choice reads as off here.
+   define(&[Spec {
+      key:         OLD_BADGE_VAULT.to_owned(),
+      title:       "BadgeVault badges".to_owned(),
+      description: None,
+      kind:        Kind::Switch(SwitchSpec {
+         default: true,
+         holds:   None,
+      }),
+   }]);
+   let off = matches!(
+      settings::get(OLD_BADGE_VAULT),
+      settings::Value::Switch(false)
+   );
+   define_settings();
+   if off && let Some(mut shown) = get_list(MODS) {
+      shown.retain(|value| value != "showCustom");
+      set_list(MODS, &shown);
+   }
+   let _ = storage::set(OLD_READ, "true");
+}
+
 fn badges_for(user_id: &str) -> Vec<Badge> {
-   let badge_vault = Options::load().badge_vault;
+   let shown = get_list(MODS);
+   let api = host_of(&api_url());
    STATE.with_borrow(|state| {
       let Some(entries) = state.users.get(user_id) else {
          return vec![];
       };
-      parse_badges(entries, badge_vault)
+      parse_badges(entries, shown.as_deref(), api.as_deref())
    })
 }
 
@@ -475,31 +499,38 @@ impl UserRoute {
    }
 }
 
-fn show_custom() -> bool {
-   Options::load().show_custom
-}
-
 struct GlobalBadges;
 
-#[sunbird_sdk::plugin(settings: Options, grants: [discord_write, http], description: "Shows user badges from other Discord client mods on profiles", version: "0.5.9", author: "iFlex0x, wolfieeeeeeee", warning: "Fetches badges from Equibadges (badges.equicord.org)")]
+#[sunbird_sdk::plugin(
+   grants: [discord_write, http],
+   description: "Adds global badges from other client mods",
+   version: "0.6.0",
+   min_sunbird: "2026.12.19.2012",
+   author: "iFlex0x, wolfieeeeeeee",
+   warning: "Fetches badges from Equibadges (badges.equicord.org)",
+)]
 impl Plugin for GlobalBadges {
    async fn setting_pressed(key: String) {
-      if key == REFETCH {
-         let fetched = refresh_users().await;
-         toast(if fetched {
-            "Successfully refetched badges!"
-         } else {
-            "Couldn't refetch the badges"
-         });
+      match key.as_str() {
+         REFETCH => {
+            toast(if refresh_users().await {
+               "Successfully refetched global badges!"
+            } else {
+               "Couldn't refetch the badges"
+            });
+         },
+         JOIN => {
+            if open_url(INVITE).is_err() {
+               toast("Couldn't open the invite");
+            }
+         },
+         _ => {},
       }
    }
 
    async fn init() -> Result<(), String> {
-      define_settings();
+      load_settings();
       read_cache();
-      if now() >= STATE.with_borrow(|state| state.refresh_at) {
-         refresh_users().await;
-      }
       let profile = intercept_responses(0, &Route {
          method:   Some(Method::Get),
          endpoint: Api::Profile.into(),
@@ -509,7 +540,16 @@ impl Plugin for GlobalBadges {
          endpoint: Api::Badges.into(),
       });
       STATE.with_borrow_mut(|state| state.hooks = Some((profile, badges)));
+      refresh_users().await;
+      defer(0, 0);
       Ok(())
+   }
+
+   async fn deferred(_tag: u32, _id: u64) {
+      loop {
+         sleep(REFRESH_MS).await;
+         refresh_users().await;
+      }
    }
 
    async fn discord_rewrite_response(
@@ -539,7 +579,7 @@ impl Plugin for GlobalBadges {
                .map(|badge| {
                   ProfileBadge {
                      id:              badge.id().to_string(),
-                     description:     badge.display_name(),
+                     description:     badge.name.clone(),
                      icon:            format!("phx_u_{}", to_hex(&badge.uri)),
                      simple_icon_url: badge.uri.clone(),
                      mod_source:      badge.source.clone(),
@@ -570,19 +610,14 @@ impl Plugin for GlobalBadges {
                }
                data
             };
-            let show_custom = show_custom();
             let injected = extra
                .iter()
                .map(|badge| {
                   BadgesEntry {
                      badge_id:                  badge.id(),
-                     name:                      badge.display_name(),
-                     description:               if show_custom {
-                        format!("Badge from {}.", badge.source)
-                     } else {
-                        String::new()
-                     },
-                     rarity:                    5,
+                     name:                      badge.name.clone(),
+                     description:               badge.name.clone(),
+                     rarity:                    badge.rarity,
                      simple_icon_url:           badge.url(false),
                      simple_icon_raster_url:    badge.url(false),
                      complex_icon_static_url:   badge.url(false),
@@ -590,7 +625,7 @@ impl Plugin for GlobalBadges {
                      owned:                     true,
                      hidden:                    false,
                      mod_source:                badge.source.clone(),
-                     info_label:                show_custom.then(|| badge.source.clone()),
+                     info_label:                badge.source.clone(),
                      complex_icon_animated_url: badge.animated().then(|| badge.url(true)),
                   }
                   .to_json()

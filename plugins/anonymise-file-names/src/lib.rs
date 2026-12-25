@@ -1,10 +1,22 @@
-use std::cell::{
-   Cell,
-   RefCell,
+use std::{
+   cell::{
+      Cell,
+      RefCell,
+   },
+   collections::VecDeque,
 };
 
 use exports::sunbird::plugin::discord_write_handler;
 use sunbird::plugin::{
+   commands::{
+      Argument,
+      Command,
+      Outcome,
+      Parameter,
+      ParameterKind,
+      Value as Given,
+      declare,
+   },
    discord::{
       Interceptor,
       Method,
@@ -13,12 +25,28 @@ use sunbird::plugin::{
    },
    discord_write::intercept_requests,
    entities::Body,
-   host::now,
+   host::{
+      local_offset,
+      now,
+   },
+   log::{
+      Level,
+      write,
+   },
+   settings::{
+      self,
+      Value as Setting,
+   },
+   types::Place,
 };
 use sunbird_sdk::Api;
 
-const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+const ALPHABET: &[u8; 27] = b"0123456789bdfhjkmnpqrstvwxz";
 const MAX_PART_LEN: usize = 64;
+const SPOILER: &str = "SPOILER_";
+const SPOILER_MESSAGES: &str = "spoilerMessages";
+/// How many names given to uploads are remembered until their message goes out.
+const GIVEN_MAX: usize = 128;
 
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
 enum Hook {
@@ -29,50 +57,68 @@ enum Hook {
 
 #[derive(Clone, Copy, sunbird_sdk::Choice)]
 enum MethodKind {
-   #[choice(value = "random", label = "Random characters")]
+   #[choice(value = "random", label = "Random Characters")]
    Random,
-   #[choice(value = "consistent", label = "Consistent name")]
+   #[choice(value = "consistent", label = "Consistent")]
    Consistent,
    #[choice(value = "timestamp", label = "Timestamp")]
    Timestamp,
+   #[choice(value = "date", label = "Date")]
+   Date,
 }
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
    #[setting(
+      key = "anonymiseByDefault",
+      title = "Anonymise By Default",
+      description = "Whether to anonymise file names by default",
+      default = true
+   )]
+   by_default:        bool,
+   #[setting(
+      key = "spoilerMessages",
+      title = "Spoiler Messages",
+      description = "Spoiler messages",
+      default = false
+   )]
+   spoiler:           bool,
+   #[setting(
       key = "method",
-      title = "Anonymising method",
-      description = "How uploaded file names are generated",
+      title = "Method",
+      description = "Anonymising method",
       default = MethodKind::Random
    )]
    method:            MethodKind,
    #[setting(
       key = "randomisedLength",
-      title = "Random characters length",
-      description = "Length of the random name when using random characters (1 to 32)",
-      default = 10.0
+      title = "Randomised Length",
+      description = "Random characters length",
+      default = 7.0
    )]
    randomised_length: f64,
    #[setting(
       key = "consistent",
-      title = "Consistent name",
-      description = "File name used when the consistent method is selected",
+      title = "Consistent",
+      description = "Consistent filename",
       default = "image"
    )]
    consistent:        String,
    #[setting(
-      key = "prefix",
-      title = "Prefix",
-      description = "Optional prefix added before the generated name",
-      default = ""
+      key = "dateFormat",
+      title = "Date Format",
+      description = "Date format (YYYY, MM, DD, HH, mm, ss, SSS are supported)",
+      default = "YYYY-MM-DD_HH-mm-ss-SSS"
    )]
-   prefix:            String,
+   date_format:       String,
 }
 
 thread_local! {
    static SEED: Cell<u64> = const { Cell::new(0) };
    static LAST_TIMESTAMP: Cell<u64> = const { Cell::new(0) };
    static HOOKS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
+   static GIVEN: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
 }
 
 struct Rng {
@@ -119,7 +165,7 @@ fn next_timestamp() -> u64 {
 
 const fn random_length(raw: f64) -> usize {
    if !raw.is_finite() {
-      return 10;
+      return 7;
    }
    #[expect(
       clippy::cast_possible_truncation,
@@ -133,7 +179,7 @@ const fn random_length(raw: f64) -> usize {
 fn random_chars(len: usize, rng: &mut Rng) -> String {
    let mut out = String::with_capacity(len);
    for _ in 0..len {
-      let idx = usize::try_from(rng.next() % 36).unwrap_or(0);
+      let idx = usize::try_from(rng.next() % 27).unwrap_or(0);
       out.push(ALPHABET[idx] as char);
    }
    out
@@ -162,11 +208,46 @@ fn extension(filename: &str) -> Option<&str> {
    Some(&filename[start..])
 }
 
+/// The local time `at` milliseconds since 1970 in `format`.
+fn date(format: &str, at: u64) -> String {
+   let local = i64::try_from(at)
+      .unwrap_or_default()
+      .saturating_add(i64::from(local_offset(at).unwrap_or_default()) * 1000);
+   let (days, of_day) = (local.div_euclid(86_400_000), local.rem_euclid(86_400_000));
+   // Days to a civil date, after Howard Hinnant's `civil_from_days`.
+   let days = days + 719_468;
+   let (era, day_of_era) = (days.div_euclid(146_097), days.rem_euclid(146_097));
+   let year_of_era =
+      (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+   let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+   let shifted = (5 * day_of_year + 2) / 153;
+   let day = day_of_year - (153 * shifted + 2) / 5 + 1;
+   let month = if shifted < 10 {
+      shifted + 3
+   } else {
+      shifted - 9
+   };
+   let year = year_of_era + era * 400 + i64::from(month <= 2);
+   format
+      .replace("YYYY", &year.to_string())
+      .replace("MM", &format!("{month:02}"))
+      .replace("DD", &format!("{day:02}"))
+      .replace("HH", &format!("{:02}", of_day / 3_600_000))
+      .replace("mm", &format!("{:02}", of_day / 60_000 % 60))
+      .replace("ss", &format!("{:02}", of_day / 1000 % 60))
+      .replace("SSS", &format!("{:03}", of_day % 1000))
+}
+
 fn anonymise(filename: &str, options: &Options, rng: &mut Rng) -> String {
    let suffix = extension(filename)
       .filter(|suffix| !filename.starts_with(suffix))
       .unwrap_or("");
-   let prefix = sanitize_part(&options.prefix);
+   // A file marked as a spoiler by hand keeps its mark.
+   let prefix = if options.spoiler || filename.starts_with(SPOILER) {
+      SPOILER
+   } else {
+      ""
+   };
    match options.method {
       MethodKind::Random => {
          let len = random_length(options.randomised_length);
@@ -183,6 +264,14 @@ fn anonymise(filename: &str, options: &Options, rng: &mut Rng) -> String {
          format!("{prefix}{base}{suffix}")
       },
       MethodKind::Timestamp => format!("{prefix}{}{suffix}", next_timestamp()),
+      MethodKind::Date => {
+         let date = sanitize_part(&date(&options.date_format, now()));
+         if date.is_empty() {
+            format!("{prefix}{}{suffix}", next_timestamp())
+         } else {
+            format!("{prefix}{date}{suffix}")
+         }
+      },
    }
 }
 
@@ -195,11 +284,24 @@ fn anonymise_attachments(body: &Body, options: &Options, rng: &mut Rng) {
          continue;
       }
       let new = anonymise(&filename, options, rng);
-      let _ = attachment.set_filename(&new);
+      if attachment.set_filename(&new).is_ok() {
+         GIVEN.with_borrow_mut(|given| {
+            if given.len() >= GIVEN_MAX {
+               given.pop_front();
+            }
+            given.push_back(new);
+         });
+      }
    }
 }
 
-fn rename_message_attachments(body: &Body) {
+/// Whether `name` was given to an upload, whose message must not tell the old
+/// one even when the default was switched off since.
+fn given(name: &str) -> bool {
+   GIVEN.with_borrow(|given| given.iter().any(|known| known == name))
+}
+
+fn rename_message_attachments(body: &Body, by_default: bool) {
    for message in body.messages() {
       for attachment in message.attachments() {
          let Some(uploaded) = attachment.uploaded_filename() else {
@@ -215,13 +317,34 @@ fn rename_message_attachments(body: &Body) {
          else {
             continue;
          };
+         if !by_default && !given(name) {
+            continue;
+         }
+         let name = if filename.starts_with(SPOILER) && !name.starts_with(SPOILER) {
+            format!("{SPOILER}{name}")
+         } else {
+            name.to_owned()
+         };
          if filename == name && attachment.title().is_none() {
             continue;
          }
-         if attachment.set_filename(name).is_ok() {
+         if attachment.set_filename(&name).is_ok() {
             let _ = attachment.clear_title();
          }
       }
+   }
+}
+
+fn add_command() {
+   let value = Parameter {
+      name:        "value".to_owned(),
+      description: "Toggle your Spoiler (default is toggle)".to_owned(),
+      kind:        ParameterKind::Boolean,
+      required:    false,
+   };
+   match declare(0, "spoiler", "Toggle your spoiler", None, &[value]) {
+      Ok(command) => COMMAND.set(Some(command)),
+      Err(err) => write(Level::Warn, &format!("no /spoiler: {err:?}")),
    }
 }
 
@@ -231,8 +354,8 @@ struct AnonymiseFileNames;
    tags: Hook,
    settings: Options,
    grants: [discord_write],
-   description: "Anonymises filenames of uploaded attachments while keeping their extensions",
-   version: "1.2.0",
+   description: "Anonymise uploaded file names",
+   version: "1.2.1",
    author: "sh-ayu, amaanq, RedBoardDev",
 )]
 impl Plugin for AnonymiseFileNames {
@@ -250,7 +373,27 @@ impl Plugin for AnonymiseFileNames {
          endpoint: Api::Message.into(),
       });
       HOOKS.set(vec![upload, message, edit]);
+      add_command();
       Ok(())
+   }
+
+   async fn command_with(_tag: Hook, arguments: Vec<Argument>, _place: Place) -> Outcome {
+      let picked = arguments.into_iter().find_map(|argument| {
+         match argument.value {
+            Given::Boolean(on) => Some(on),
+            _ => None,
+         }
+      });
+      let on = picked.unwrap_or_else(|| !Options::load().spoiler);
+      settings::set(SPOILER_MESSAGES, &Setting::Switch(on));
+      Outcome::Reply(
+         if on {
+            "Spoiler enabled!"
+         } else {
+            "Spoiler disabled!"
+         }
+         .to_owned(),
+      )
    }
 
    fn discord_request(
@@ -261,11 +404,13 @@ impl Plugin for AnonymiseFileNames {
       match tag {
          Hook::Upload => {
             let options = Options::load();
-            let mut rng = Rng::new();
-            anonymise_attachments(body, &options, &mut rng);
+            if options.by_default {
+               let mut rng = Rng::new();
+               anonymise_attachments(body, &options, &mut rng);
+            }
          },
          Hook::Message | Hook::Edit => {
-            rename_message_attachments(body);
+            rename_message_attachments(body, Options::load().by_default);
          },
       }
       discord_write_handler::RequestVerdict::Keep

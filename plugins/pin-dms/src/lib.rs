@@ -46,6 +46,7 @@ use sunbird::plugin::{
       Button,
       ButtonStyle,
       Choice,
+      ColorSwatches,
       Component,
       Dialog,
       DialogSize,
@@ -145,6 +146,7 @@ enum Hook {
    DialogName,
    DialogColorSelect,
    DialogColorHex,
+   DialogSwatches,
    DialogSave,
    DialogCancel,
 }
@@ -157,18 +159,35 @@ struct CategoryDialog {
    name:            String,
    color:           u32,
    hex_input:       String,
-   hex_node:        Node,
-   preview_node:    Node,
+   /// The color name list and hex box, where Discord's swatches are missing.
+   typed:           Option<TypedColor>,
+   save_node:       Node,
+   is_edit:         bool,
    error_node:      Node,
+}
+
+struct TypedColor {
+   hex_node:     Node,
+   preview_node: Node,
 }
 
 impl CategoryDialog {
    fn set_preview(&self) {
-      let _ = self.preview_node.update(&text_comp(
+      let Some(typed) = &self.typed else {
+         return;
+      };
+      let _ = typed.preview_node.update(&text_comp(
          preview_text(&self.name, self.color),
          TextStyle::Heading,
          Some(self.color & 0x00FF_FFFF),
       ));
+   }
+
+   /// Nothing to save without a name.
+   fn set_save(&self) {
+      let _ = self
+         .save_node
+         .update(&save_button(self.is_edit, self.name.trim().is_empty()));
    }
 
    fn set_error(&self, msg: &str) {
@@ -177,6 +196,16 @@ impl CategoryDialog {
          .error_node
          .update(&text_comp(msg, TextStyle::Muted, color));
    }
+}
+
+fn save_button(is_edit: bool, disabled: bool) -> Component {
+   Component::Button(Button {
+      label: if is_edit { "Save" } else { "Create" }.to_owned(),
+      icon: None,
+      style: ButtonStyle::Primary,
+      active: false,
+      disabled,
+   })
 }
 
 /// A row of the "Pin DMs" submenu.
@@ -576,7 +605,7 @@ fn define_settings() {
    settings::define(&[
       SettingSpec {
          key:         PIN_ORDER_KEY.to_owned(),
-         title:       "Pin order".to_owned(),
+         title:       "Pin Order".to_owned(),
          description: Some("Which order should pinned DMs be displayed in?".to_owned()),
          kind:        SettingKind::Select(SettingSelect {
             options: vec![
@@ -586,7 +615,7 @@ fn define_settings() {
                },
                SettingChoice {
                   value: "custom".to_owned(),
-                  label: "Custom (drag or right click channels to reorder)".to_owned(),
+                  label: "Custom (right click channels to reorder)".to_owned(),
                },
             ],
             default: "recent".to_owned(),
@@ -596,7 +625,7 @@ fn define_settings() {
          key:         COLLAPSE_DM_KEY.to_owned(),
          title:       "Can Collapse DM Section".to_owned(),
          description: Some(
-            "Allow uncategorized Direct Messages section to be collapsible".to_owned(),
+            "Allow uncategorised DMs section to be collapsable".to_owned(),
          ),
          kind:        SettingKind::Switch(settings::SwitchSpec {
             default: false,
@@ -773,7 +802,13 @@ fn try_open_category_dialog(
          .as_deref()
          .and_then(|id| s.categories().iter().find(|c| c.id == id))
          .map_or_else(
-            || (String::new(), DEFAULT_COLOR, false),
+            || {
+               (
+                  format!("Pin Category {}", s.categories().len() + 1),
+                  DEFAULT_COLOR,
+                  false,
+               )
+            },
             |c| (c.name.clone(), c.color, true),
          )
    });
@@ -797,62 +832,68 @@ fn try_open_category_dialog(
          }),
       )
    };
-   let entries: Vec<SelectEntry> = SWATCHES
-      .iter()
-      .map(|&(rgb, name)| {
-         SelectEntry {
-            value: swatch_value(rgb),
-            label: format!("{name} ({})", format_hex(rgb)),
-         }
-      })
-      .collect();
-   let selected = entries
-      .iter()
-      .find(|e| e.value == swatch_value(initial_color))
-      .map(|e| e.value.clone());
+   let label = |value: &str| {
+      Node::create(
+         Hook::DialogRoot.into(),
+         &text_comp(value, TextStyle::Label, None),
+      )
+   };
+   root.insert(&label("Name")?, None);
+   root.insert(
+      &plain_input(Hook::DialogName, initial_name.clone(), "")?,
+      None,
+   );
+   root.insert(&label("Color")?, None);
 
-   let name_label = Node::create(
-      Hook::DialogRoot.into(),
-      &text_comp("Category Name", TextStyle::Label, None),
-   )?;
-   let name_node = plain_input(
-      Hook::DialogName,
-      initial_name.clone(),
-      "Enter a category name",
-   )?;
-   let color_label = Node::create(
-      Hook::DialogRoot.into(),
-      &text_comp("Category Color", TextStyle::Label, None),
-   )?;
-   let select_node = Node::create_select(Hook::DialogColorSelect.into(), &Select {
-      entries,
-      selected,
-   })?;
    let hex_input = format_hex(initial_color);
-   let hex_node = plain_input(Hook::DialogColorHex, hex_input.clone(), "#99AAB5")?;
-   let preview_node = Node::create(
-      Hook::DialogRoot.into(),
-      &text_comp(
-         preview_text(&initial_name, initial_color),
-         TextStyle::Heading,
-         Some(initial_color & 0x00FF_FFFF),
-      ),
-   )?;
+   let swatches = Node::create_color_swatches(Hook::DialogSwatches.into(), &ColorSwatches {
+      color:   initial_color & 0x00FF_FFFF,
+      default: DEFAULT_COLOR,
+      presets: SWATCHES[1..].iter().map(|&(rgb, _)| rgb).collect(),
+   });
+   let typed = if let Ok(swatches) = swatches {
+      root.insert(&swatches, None);
+      None
+   } else {
+      let entries: Vec<SelectEntry> = SWATCHES
+         .iter()
+         .map(|&(rgb, name)| {
+            SelectEntry {
+               value: swatch_value(rgb),
+               label: format!("{name} ({})", format_hex(rgb)),
+            }
+         })
+         .collect();
+      let selected = entries
+         .iter()
+         .find(|e| e.value == swatch_value(initial_color))
+         .map(|e| e.value.clone());
+      let select_node = Node::create_select(Hook::DialogColorSelect.into(), &Select {
+         entries,
+         selected,
+      })?;
+      let hex_node = plain_input(Hook::DialogColorHex, hex_input.clone(), "#99AAB5")?;
+      let preview_node = Node::create(
+         Hook::DialogRoot.into(),
+         &text_comp(
+            preview_text(&initial_name, initial_color),
+            TextStyle::Heading,
+            Some(initial_color & 0x00FF_FFFF),
+         ),
+      )?;
+      for node in [&select_node, &hex_node, &preview_node] {
+         root.insert(node, None);
+      }
+      Some(TypedColor {
+         hex_node,
+         preview_node,
+      })
+   };
    let error_node = Node::create(
       Hook::DialogRoot.into(),
       &text_comp("", TextStyle::Muted, Some(0x00FF_7B72)),
    )?;
-   for node in [
-      &name_label,
-      &name_node,
-      &color_label,
-      &select_node,
-      &hex_node,
-      &preview_node,
-      &error_node,
-   ] {
-      root.insert(node, None);
-   }
+   root.insert(&error_node, None);
 
    let footer = Node::create(
       Hook::DialogRoot.into(),
@@ -862,30 +903,19 @@ fn try_open_category_dialog(
          wrap:  false,
       }),
    )?;
-   let btn = |tag: Hook, label: &str, style: ButtonStyle| {
-      Node::create(
-         tag.into(),
-         &Component::Button(Button {
-            label: label.to_owned(),
-            icon: None,
-            style,
-            active: false,
-            disabled: false,
-         }),
-      )
-   };
-   footer.insert(
-      &btn(Hook::DialogCancel, "Cancel", ButtonStyle::Secondary)?,
-      None,
-   );
-   footer.insert(
-      &btn(
-         Hook::DialogSave,
-         if is_edit { "Save" } else { "Create" },
-         ButtonStyle::Primary,
-      )?,
-      None,
-   );
+   let cancel = Node::create(
+      Hook::DialogCancel.into(),
+      &Component::Button(Button {
+         label:    "Cancel".to_owned(),
+         icon:     None,
+         style:    ButtonStyle::Secondary,
+         active:   false,
+         disabled: false,
+      }),
+   )?;
+   footer.insert(&cancel, None);
+   let save_node = Node::create(Hook::DialogSave.into(), &save_button(is_edit, false))?;
+   footer.insert(&save_node, None);
 
    let mounted = ui::open_dialog(
       &Dialog {
@@ -912,8 +942,9 @@ fn try_open_category_dialog(
          name: initial_name,
          color: initial_color,
          hex_input,
-         hex_node,
-         preview_node,
+         typed,
+         save_node,
+         is_edit,
          error_node,
       });
    });
@@ -1003,8 +1034,8 @@ struct PinDms;
    tags: Hook,
    grants: [gateway],
    platform: "desktop",
-   description: "Pin private channels and group DMs into collapsible colored categories",
-   version: "0.1.2",
+   description: "Allows you to pin private channels to the top of your DM list. To pin/unpin or re-order pins, right click DMs",
+   version: "0.1.3",
    min_sunbird: "2026.12.24.0100",
    author: "Based on Vencord's PinDMs by Ven and Aria",
 )]
@@ -1308,6 +1339,7 @@ impl Plugin for PinDms {
                if let Some(d) = s.dialog.as_mut() {
                   d.name = text;
                   d.set_preview();
+                  d.set_save();
                }
             })
          },
@@ -1318,9 +1350,21 @@ impl Plugin for PinDms {
                   if let Some(d) = s.dialog.as_mut() {
                      d.color = color;
                      d.hex_input = formatted.clone();
-                     d.hex_node.set_input(&formatted);
+                     if let Some(typed) = &d.typed {
+                        typed.hex_node.set_input(&formatted);
+                     }
                      d.set_preview();
                      d.set_error("");
+                  }
+               });
+            }
+         },
+         (Hook::DialogSwatches, UiEvent::Input(hex)) => {
+            if let Some(color) = parse_hex_color(&hex) {
+               STATE.with_borrow_mut(|s| {
+                  if let Some(d) = s.dialog.as_mut() {
+                     d.color = color;
+                     d.hex_input = format_hex(color);
                   }
                });
             }

@@ -453,8 +453,8 @@ struct ValidUser;
 
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
-   description: "Fixes mentions of people Phoenix hasn't loaded showing up as @unknown-user",
-   version: "1.1.2",
+   description: "Fix mentions for unknown users showing up as '@unknown-user'",
+   version: "1.1.3",
    author: "yuax",
    tags: Hook,
 )]

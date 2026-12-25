@@ -259,22 +259,35 @@ fn preview(row: &Row) -> String {
    let (year, month, day) = civil_from_days(days);
    let month_name = MONTHS[month.clamp(1, 12) - 1];
    let weekday = WEEKDAYS[usize::try_from((days + 4).rem_euclid(7)).unwrap_or(0)];
-   let short_time = format!("{:02}:{:02}", seconds / 3600, seconds / 60 % 60);
-   let long_time = format!("{short_time}:{:02}", seconds % 60);
-   let short_date = if MONTH_FIRST.with_borrow(|cached| cached.is_some_and(|(first, _)| first)) {
-      format!("{month:02}/{day:02}/{year}")
+   let (hour, minute, second) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+   // American English also names the month first and counts hours to twelve.
+   let american = MONTH_FIRST.with_borrow(|cached| cached.is_some_and(|(first, _)| first));
+   let (short_time, long_time, short_date, long_date) = if american {
+      let half = if hour < 12 { "AM" } else { "PM" };
+      let hour = (hour + 11) % 12 + 1;
+      (
+         format!("{hour}:{minute:02} {half}"),
+         format!("{hour}:{minute:02}:{second:02} {half}"),
+         format!("{month:02}/{day:02}/{year}"),
+         format!("{month_name} {day}, {year}"),
+      )
    } else {
-      format!("{day:02}/{month:02}/{year}")
+      (
+         format!("{hour:02}:{minute:02}"),
+         format!("{hour:02}:{minute:02}:{second:02}"),
+         format!("{day:02}/{month:02}/{year}"),
+         format!("{day} {month_name} {year}"),
+      )
    };
    match row.format {
       't' => short_time,
       'T' => long_time,
       'd' => short_date,
-      'D' => format!("{day} {month_name} {year}"),
+      'D' => long_date,
       's' => format!("{short_date}, {short_time}"),
       'S' => format!("{short_date}, {long_time}"),
-      'F' => format!("{weekday}, {day} {month_name} {year} at {short_time}"),
-      _ => format!("{day} {month_name} {year} at {short_time}"),
+      'F' => format!("{weekday}, {long_date} at {short_time}"),
+      _ => format!("{long_date} at {short_time}"),
    }
 }
 
@@ -392,7 +405,12 @@ struct Clock {
 
 /// `15:00`, `1500`, `3pm` or `3:30 am`, then the rest.
 fn parse_clock(text: &str) -> Option<(Clock, &str)> {
-   let (hour, minute, rest) = split_clock(text)?;
+   // A minute still to be typed, as in `15:`, is on the hour.
+   let (hour, minute, rest) = split_clock(text).or_else(|| {
+      let (hour, rest) = text.split_once(':')?;
+      let whole = (1..=2).contains(&hour.len()) && leading_digits(hour) == hour.len();
+      (whole && leading_digits(rest) == 0).then(|| Some((hour.parse().ok()?, None, rest)))?
+   })?;
    let after = rest.trim_start();
    let ends_word = |tail: &str| !tail.starts_with(|char: char| char.is_ascii_alphanumeric());
    let (meridiem, rest) = match after.get(..2) {
@@ -603,7 +621,7 @@ struct BetterTimeMention;
 #[sunbird_sdk::plugin(
    grants: [gateway],
    description: "Adds /time, which turns durations like 24m or 2 hours and zoned times like UTC 02:45, 0300 GMT+2 or Europe/Berlin 15:00 into timestamp mentions",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Cindercord",
    tags: Hook,
 )]

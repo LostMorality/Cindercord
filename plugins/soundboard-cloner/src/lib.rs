@@ -42,6 +42,13 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   settings::{
+      Field,
+      FieldKind,
+      Kind as SettingKind,
+      Value as Setting,
+      define_page,
+   },
    storage,
    stores::{
       Cell as Stored,
@@ -103,6 +110,7 @@ const TAG_RUN: u32 = 10;
 const TAG_SAVE: u32 = 11;
 const TAG_VOLUME: u32 = 12;
 const TAG_DEFAULTS: u32 = 13;
+const TAG_SOURCE: u32 = 14;
 const TAG_STATIC: u32 = 500;
 const TAG_SOUND_BASE: u32 = 1000;
 /// The ▶ button of sound `n` is `TAG_PLAY_BASE + n`.
@@ -119,6 +127,10 @@ const LISTEN_PRESSED: u32 = 4;
 /// Where the picker's volume slider keeps its value, over the setting until the setting changes.
 const PREVIEW_VOLUME_KEY: &str = "previewVolume";
 const DEFAULT_PREVIEW_VOLUME: f64 = 50.0;
+
+/// The settings page's button, and the row it is drawn in.
+const OPEN_KEY: &str = "openCloner";
+const OPEN_ROW_KEY: &str = "row:openCloner";
 
 const CHILD_PICK: u32 = 0;
 const CHILD_ALL: u32 = 1;
@@ -141,6 +153,10 @@ const MAX_RETRIES: u32 = 20;
 const NEW_DESTINATION: &str = "new";
 const DEFAULT_SERVER_NAME: &str = "Sound Vault";
 const DEFAULTS_TITLE: &str = "Discord Defaults";
+/// What the picker's server list calls Discord's own sounds.
+const DEFAULTS_SOURCE: &str = "0";
+/// The folder and zip the picker's sounds are saved under.
+const PICKED_TITLE: &str = "Soundboard Sounds";
 const RUN_LABEL: &str = "Clone selected";
 const SAVE_LABEL: &str = "Save selected";
 
@@ -290,7 +306,50 @@ struct JobNodes {
    run:      Node,
 }
 
+/// The account's servers, as the picker lists them.
+#[derive(Clone)]
+struct Servers {
+   /// Where sounds can go, a new server first.
+   destinations: Vec<SelectEntry>,
+   /// Where sounds can come from, Discord's own last.
+   sources:      Vec<SelectEntry>,
+}
+
+/// What the picker keeps when it goes to another server's sounds.
+struct Carried {
+   picked:      Vec<Item>,
+   destination: Option<String>,
+   server_name: String,
+   skip:        bool,
+   emojis:      bool,
+   overflow:    bool,
+}
+
+impl Carried {
+   /// `picked`, going wherever the settings say.
+   fn new(picked: Vec<Item>) -> Self {
+      let options = Options::load();
+      Self {
+         picked,
+         destination: None,
+         server_name: match options.new_server_name.trim() {
+            "" => DEFAULT_SERVER_NAME.to_owned(),
+            name => name.to_owned(),
+         },
+         skip: options.skip_duplicates,
+         emojis: options.keep_emojis,
+         overflow: options.overflow_servers,
+      }
+   }
+}
+
 struct Picker {
+   /// The value of the server shown, in `servers.sources`.
+   source:      String,
+   source_list: Node,
+   servers:     Servers,
+   /// Sounds picked from the servers shown before.
+   elsewhere:   Vec<Item>,
    items:       Vec<Item>,
    selected:    Vec<bool>,
    toggles:     Vec<Node>,
@@ -300,12 +359,32 @@ struct Picker {
    volume_text: Node,
    summary:     Node,
    save:        Node,
-   title:       String,
    destination: Option<String>,
    server_name: String,
    skip:        bool,
    emojis:      bool,
    overflow:    bool,
+}
+
+impl Picker {
+   /// Every sound picked, from this server and the ones before.
+   fn picked(&self) -> Vec<Item> {
+      let shown = self
+         .items
+         .iter()
+         .zip(&self.selected)
+         .filter(|(_, on)| **on)
+         .map(|(item, _)| item);
+      self.elsewhere.iter().chain(shown).cloned().collect()
+   }
+
+   fn show_summary(&self) {
+      set_text(
+         &self.summary,
+         &summary_text(&self.selected, self.elsewhere.len()),
+         TextStyle::Muted,
+      );
+   }
 }
 
 struct View {
@@ -328,6 +407,10 @@ struct JobPlan {
 thread_local! {
    static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
    static JOB: RefCell<Option<Job>> = const { RefCell::new(None) };
+   /// Set while the settings button loads the picker, so a second press waits.
+   static OPENING: Cell<bool> = const { Cell::new(false) };
+   /// Bumped on every server picked, so sounds that load late know they were overtaken.
+   static SOURCE_TURN: Cell<u64> = const { Cell::new(0) };
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    /// The server menu's `menus` surface listeners.
    static MENU_LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
@@ -830,19 +913,9 @@ async fn save_sounds_inner(items: &[Item], source: &str) {
    }
 }
 
-/// The sounds ticked in the open picker, with the picker's title.
-fn picked_sounds() -> Option<(Vec<Item>, String)> {
-   VIEW.with_borrow(|view| {
-      let picker = view.as_ref()?.picker.as_ref()?;
-      let items = picker
-         .items
-         .iter()
-         .zip(&picker.selected)
-         .filter(|(_, on)| **on)
-         .map(|(item, _)| item.clone())
-         .collect();
-      Some((items, picker.title.clone()))
-   })
+/// The sounds picked in the open picker.
+fn picked_sounds() -> Option<Vec<Item>> {
+   VIEW.with_borrow(|view| Some(view.as_ref()?.picker.as_ref()?.picked()))
 }
 
 fn sanitize_sound_name(raw: &str) -> String {
@@ -962,9 +1035,14 @@ fn set_toggle(node: &Node, label: &str, on: bool) {
    }));
 }
 
-fn summary_text(selected: &[bool]) -> String {
+fn summary_text(selected: &[bool], elsewhere: usize) -> String {
    let count = selected.iter().filter(|on| **on).count();
-   format!("{count} of {} selected", selected.len())
+   let shown = format!("{count} of {} selected", selected.len());
+   if elsewhere == 0 {
+      shown
+   } else {
+      format!("{shown}, and {elsewhere} from other servers")
+   }
 }
 
 fn status_line(job: &Job) -> String {
@@ -1362,15 +1440,8 @@ async fn start_job() {
    let options = Options::load();
    let plan = VIEW.with_borrow(|view| {
       let picker = view.as_ref()?.picker.as_ref()?;
-      let items = picker
-         .items
-         .iter()
-         .zip(&picker.selected)
-         .filter(|(_, on)| **on)
-         .map(|(item, _)| item.clone())
-         .collect::<Vec<_>>();
       Some((
-         items,
+         picker.picked(),
          picker.destination.clone(),
          picker.server_name.clone(),
          picker.skip,
@@ -1479,14 +1550,15 @@ async fn both<A, B>(first: impl Future<Output = A>, second: impl Future<Output =
    .await
 }
 
-async fn eligible_destinations() -> Result<Vec<SelectEntry>, String> {
+async fn servers() -> Result<Servers, String> {
    let guilds = api(Verb::Get, "/users/@me/guilds?limit=200", None, false)
       .await
       .map_err(|err| err.message)?;
-   let mut entries = vec![SelectEntry {
+   let mut destinations = vec![SelectEntry {
       value: NEW_DESTINATION.to_owned(),
       label: "New server".to_owned(),
    }];
+   let mut sources = Vec::new();
    for guild in guilds.items() {
       let Some(id) = guild.get("id").and_then(|id| id.unsigned()) else {
          continue;
@@ -1496,37 +1568,65 @@ async fn eligible_destinations() -> Result<Vec<SelectEntry>, String> {
       let allowed = owner
          || perms & PERM_ADMINISTRATOR != 0
          || perms & PERM_CREATE_GUILD_EXPRESSIONS == PERM_CREATE_GUILD_EXPRESSIONS;
+      let entry = SelectEntry {
+         value: id.to_string(),
+         label: guild.get("name").and_then(|name| name.text()).unwrap_or_else(|| id.to_string()),
+      };
       if allowed {
-         let name = guild.get("name").and_then(|name| name.text()).unwrap_or_else(|| id.to_string());
-         entries.push(SelectEntry {
-            value: id.to_string(),
-            label: name,
-         });
+         destinations.push(entry.clone());
       }
+      sources.push(entry);
    }
-   Ok(entries)
+   sources.push(SelectEntry {
+      value: DEFAULTS_SOURCE.to_owned(),
+      label: DEFAULTS_TITLE.to_owned(),
+   });
+   Ok(Servers {
+      destinations,
+      sources,
+   })
 }
 
+/// Opens the picker on `items`, the sounds of server `source`, with the ones in
+/// `carried` ticked.
 fn open_picker(
+   source: &str,
    title: &str,
    items: Vec<Item>,
-   entries: Vec<SelectEntry>,
-   preselect: bool,
+   servers: Servers,
+   carried: Carried,
 ) -> Result<(), String> {
    if items.is_empty() {
       toast("No soundboard sounds to clone here");
       return Ok(());
    }
-   let options = Options::load();
-   let server_name = match options.new_server_name.trim() {
-      "" => DEFAULT_SERVER_NAME.to_owned(),
-      name => name.to_owned(),
-   };
+   let Carried {
+      picked,
+      destination,
+      server_name,
+      skip,
+      emojis,
+      overflow,
+   } = carried;
+   let wanted = picked.iter().map(|item| item.id).collect::<HashSet<_>>();
+   let here = items.iter().map(|item| item.id).collect::<HashSet<_>>();
+   let selected = items
+      .iter()
+      .map(|item| wanted.contains(&item.id))
+      .collect::<Vec<_>>();
+   let elsewhere = picked
+      .into_iter()
+      .filter(|item| !here.contains(&item.id))
+      .collect::<Vec<_>>();
 
    let root = ui(Node::create(TAG_ROOT, &Component::Column(stack(Space::Md, Align::Stretch, false))))?;
    root.insert(&text("Sounds", TextStyle::Heading)?, None);
-   let selected = vec![preselect; items.len()];
-   let summary = text(&summary_text(&selected), TextStyle::Muted)?;
+   let source_list = ui(Node::create_select(TAG_SOURCE, &Select {
+      entries:  servers.sources.clone(),
+      selected: Some(source.to_owned()),
+   }))?;
+   root.insert(&source_list, None);
+   let summary = text(&summary_text(&selected, elsewhere.len()), TextStyle::Muted)?;
    root.insert(&summary, None);
 
    let bulk = ui(Node::create(TAG_STATIC, &Component::Row(stack(Space::Sm, Align::Center, true))))?;
@@ -1556,7 +1656,7 @@ fn open_picker(
    let mut toggles = Vec::with_capacity(items.len());
    let mut plays = Vec::with_capacity(items.len());
    let mut saves = Vec::with_capacity(items.len());
-   for (index, item) in items.iter().enumerate() {
+   for (index, (item, &picked)) in items.iter().zip(&selected).enumerate() {
       let offset = u32::try_from(index)
          .ok()
          .filter(|offset| *offset < TAG_PLAY_BASE - TAG_SOUND_BASE)
@@ -1575,7 +1675,7 @@ fn open_picker(
       {
          row.insert(&image, None);
       }
-      let switch = toggle(tag, &sound_label(item), preselect)?;
+      let switch = toggle(tag, &sound_label(item), picked)?;
       row.insert(&switch, None);
       let play = ui(Node::create(TAG_PLAY_BASE + offset, &play_button(false)))?;
       row.insert(&play, None);
@@ -1590,10 +1690,14 @@ fn open_picker(
    root.insert(&ui(Node::create(TAG_STATIC, &Component::Divider))?, None);
 
    root.insert(&text("Destination", TextStyle::Heading)?, None);
-   let only_new = entries.len() == 1;
-   let destination = only_new.then(|| NEW_DESTINATION.to_owned());
+   let only_new = servers.destinations.len() == 1;
+   let destination = if only_new {
+      Some(NEW_DESTINATION.to_owned())
+   } else {
+      destination
+   };
    let select = ui(Node::create_select(TAG_DESTINATION, &Select {
-      entries,
+      entries:  servers.destinations.clone(),
       selected: destination.clone(),
    }))?;
    root.insert(&select, None);
@@ -1616,17 +1720,23 @@ fn open_picker(
       ))?,
       None,
    );
-   root.insert(&toggle(TAG_SKIP, "Skip duplicates", options.skip_duplicates)?, None);
-   root.insert(&toggle(TAG_EMOJIS, "Copy emojis", options.keep_emojis)?, None);
-   root.insert(&toggle(TAG_OVERFLOW, "Make extra servers", options.overflow_servers)?, None);
+   root.insert(&toggle(TAG_SKIP, "Skip duplicates", skip)?, None);
+   root.insert(&toggle(TAG_EMOJIS, "Copy emojis", emojis)?, None);
+   root.insert(&toggle(TAG_OVERFLOW, "Make extra servers", overflow)?, None);
    root.insert(&ui(Node::create(TAG_STATIC, &Component::Divider))?, None);
 
    let job = job_section(&root)?;
    let mounted = ui(open_page(&format!("Sound Cloner · {title}"), &root))?;
    stop_preview();
+   // A server picked in the page before this one no longer counts.
+   SOURCE_TURN.set(SOURCE_TURN.get().wrapping_add(1));
    VIEW.set(Some(View {
       _mounted: mounted,
       picker: Some(Picker {
+         source: source.to_owned(),
+         source_list,
+         servers,
+         elsewhere,
          items,
          selected,
          toggles,
@@ -1636,12 +1746,11 @@ fn open_picker(
          volume_text,
          summary,
          save: save_toggle,
-         title: title.to_owned(),
          destination,
          server_name,
-         skip: options.skip_duplicates,
-         emojis: options.keep_emojis,
-         overflow: options.overflow_servers,
+         skip,
+         emojis,
+         overflow,
       }),
       job,
    }));
@@ -1729,7 +1838,7 @@ fn set_all(on: bool) {
          *selected = on;
          set_toggle(node, &sound_label(item), on);
       }
-      set_text(&picker.summary, &summary_text(&picker.selected), TextStyle::Muted);
+      picker.show_summary();
    });
 }
 
@@ -2047,13 +2156,124 @@ async fn guild_row_pressed(payload: &str) {
    guild_menu(guild, Some(child)).await;
 }
 
-/// Opens the picker on Discord's own sounds, in place of the one that is open.
-async fn open_defaults() -> Result<(), String> {
-   let (items, entries) = both(default_items(), eligible_destinations()).await;
-   let (items, entries) = (items?, entries?);
-   stop_preview();
-   VIEW.set(None);
-   open_picker(DEFAULTS_TITLE, items, entries, false)
+/// The name and sounds of server `source`, or of Discord's own.
+async fn source_items(source: &str) -> Result<(String, Vec<Item>), String> {
+   match source.parse::<u64>() {
+      Ok(guild) if source != DEFAULTS_SOURCE => guild_items(guild).await,
+      _ => Ok((DEFAULTS_TITLE.to_owned(), default_items().await?)),
+   }
+}
+
+async fn open_defaults(servers: Servers) -> Result<(), String> {
+   let items = default_items().await?;
+   open_picker(
+      DEFAULTS_SOURCE,
+      DEFAULTS_TITLE,
+      items,
+      servers,
+      Carried::new(Vec::new()),
+   )
+}
+
+/// Opens the picker as the settings page's button does: on the running clone
+/// when there is one, else on the first server, or on Discord's own sounds when
+/// that one has none.
+async fn open_cloner() -> Result<(), String> {
+   if job_running() {
+      return open_progress();
+   }
+   let servers = servers().await?;
+   let first = servers
+      .sources
+      .first()
+      .map_or_else(|| DEFAULTS_SOURCE.to_owned(), |entry| entry.value.clone());
+   match source_items(&first).await {
+      Ok((title, items)) if !items.is_empty() => {
+         open_picker(&first, &title, items, servers, Carried::new(Vec::new()))
+      },
+      Ok(_) => open_defaults(servers).await,
+      Err(err) => {
+         write(
+            Level::Warn,
+            &format!("the first server's sounds failed to load: {err}"),
+         );
+         open_defaults(servers).await
+      },
+   }
+}
+
+/// Goes from the server in the open picker to `source`, keeping every sound
+/// picked so far.
+async fn switch_source(source: String) {
+   let turn = SOURCE_TURN.get().wrapping_add(1);
+   SOURCE_TURN.set(turn);
+   let loaded = source_items(&source).await;
+   if SOURCE_TURN.get() != turn {
+      return;
+   }
+   let result = match loaded {
+      Ok((_, items)) if items.is_empty() => {
+         toast("This server has no soundboard sounds");
+         show_source();
+         return;
+      },
+      Ok((title, items)) => {
+         // Closed while the sounds loaded.
+         let Some(picker) = VIEW.with_borrow_mut(|view| view.as_mut()?.picker.take()) else {
+            return;
+         };
+         let carried = Carried {
+            picked:      picker.picked(),
+            destination: picker.destination,
+            server_name: picker.server_name,
+            skip:        picker.skip,
+            emojis:      picker.emojis,
+            overflow:    picker.overflow,
+         };
+         stop_preview();
+         VIEW.set(None);
+         open_picker(&source, &title, items, picker.servers, carried)
+      },
+      Err(err) => Err(err),
+   };
+   if let Err(err) = result {
+      write(
+         Level::Warn,
+         &format!("a server's sounds failed to load: {err}"),
+      );
+      toast(&format!("Couldn't load the sounds: {err}"));
+      show_source();
+   }
+}
+
+/// Puts the picker's server list back on the server it shows.
+fn show_source() {
+   with_picker(|picker| {
+      let _ = picker.source_list.update_select(&Select {
+         entries:  picker.servers.sources.clone(),
+         selected: Some(picker.source.clone()),
+      });
+   });
+}
+
+/// The settings page: the original's button, then its settings.
+fn define_settings() {
+   let mut fields = vec![
+      Field {
+         key:         OPEN_ROW_KEY.to_owned(),
+         title:       String::new(),
+         description: None,
+         kind:        FieldKind::Notice(false),
+      },
+      Field {
+         key:         OPEN_KEY.to_owned(),
+         title:       "Open Sound Cloner".to_owned(),
+         description: Some("primary".to_owned()),
+         kind:        FieldKind::Basic(SettingKind::Button(None)),
+      },
+   ];
+   fields.extend(Options::specs());
+   define_page(&fields);
 }
 
 /// Opens what server menu entry `child` asks for on `guild`.
@@ -2074,12 +2294,13 @@ async fn guild_menu(guild: u64, child: Option<u32>) {
          }
       },
       None | Some(CHILD_PICK | CHILD_ALL) => {
-         match both(guild_items(guild), eligible_destinations()).await {
-            (Ok((_, items)), _) if items.is_empty() && child != Some(CHILD_ALL) => {
-               open_defaults().await
+         match both(guild_items(guild), servers()).await {
+            (Ok((_, items)), Ok(servers)) if items.is_empty() && child != Some(CHILD_ALL) => {
+               open_defaults(servers).await
             },
-            (Ok((name, items)), Ok(entries)) => {
-               open_picker(&name, items, entries, child == Some(CHILD_ALL))
+            (Ok((name, items)), Ok(servers)) => {
+               let picked = if child == Some(CHILD_ALL) { items.clone() } else { Vec::new() };
+               open_picker(&guild.to_string(), &name, items, servers, Carried::new(picked))
             },
             (Err(err), _) | (_, Err(err)) => Err(err),
          }
@@ -2095,16 +2316,16 @@ async fn guild_menu(guild: u64, child: Option<u32>) {
 struct SoundboardCloner;
 
 #[sunbird_sdk::plugin(
-   settings: Options,
    grants: [gateway, discord_write, http, files, surfaces],
    description: "Copy soundboard sounds from any server you're in, or Discord's defaults, into servers you manage, making new servers when slots run out. Right-click a server and pick Clone Sounds. Sounds can also be saved to your PC.",
-   version: "1.1.3",
+   version: "1.1.4",
    min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
    platform: "desktop",
 )]
 impl Plugin for SoundboardCloner {
    async fn init() -> Result<(), String> {
+      define_settings();
       // The fixed row shows in both server menus, so it stands in only where
       // the right-click menu has no surface.
       match listen_menu("guild") {
@@ -2164,12 +2385,8 @@ impl Plugin for SoundboardCloner {
          (tag, Event::Press) if tag >= TAG_SAVE_ONE_BASE => save_one((tag - TAG_SAVE_ONE_BASE) as usize).await,
          (TAG_SELECT_ALL, Event::Press) => set_all(true),
          (TAG_SELECT_NONE, Event::Press) => set_all(false),
-         (TAG_DEFAULTS, Event::Press) => {
-            if let Err(err) = open_defaults().await {
-               write(Level::Warn, &format!("Discord's sounds failed to load: {err}"));
-               toast(&format!("Couldn't open Discord's sounds: {err}"));
-            }
-         },
+         (TAG_DEFAULTS, Event::Press) => switch_source(DEFAULTS_SOURCE.to_owned()).await,
+         (TAG_SOURCE, Event::Input(source)) => switch_source(source).await,
          (TAG_DESTINATION, Event::Input(value)) => with_picker(|picker| picker.destination = Some(value)),
          (TAG_SERVER_NAME, Event::Input(value) | Event::Submit(value)) => {
             with_picker(|picker| picker.server_name = value);
@@ -2179,8 +2396,8 @@ impl Plugin for SoundboardCloner {
          (TAG_OVERFLOW, Event::Toggled(on)) => with_picker(|picker| picker.overflow = on),
          (TAG_RUN, Event::Toggled(true)) => start_job().await,
          (TAG_SAVE, Event::Toggled(true)) => {
-            if let Some((items, title)) = picked_sounds() {
-               save_sounds(items, &title).await;
+            if let Some(items) = picked_sounds() {
+               save_sounds(items, PICKED_TITLE).await;
             }
          },
          (TAG_SAVE, Event::Toggled(false)) => {
@@ -2197,7 +2414,7 @@ impl Plugin for SoundboardCloner {
             with_picker(|picker| {
                if let Some(selected) = picker.selected.get_mut(index) {
                   *selected = on;
-                  set_text(&picker.summary, &summary_text(&picker.selected), TextStyle::Muted);
+                  picker.show_summary();
                }
             });
          },
@@ -2213,9 +2430,21 @@ impl Plugin for SoundboardCloner {
       }
    }
 
-   async fn setting_changed(key: OptionsKey, _options: Options) {
-      if key == OptionsKey::PreviewVolume {
+   async fn setting_changed(key: String, _value: Setting) {
+      if key == PREVIEW_VOLUME_KEY {
          storage::delete(PREVIEW_VOLUME_KEY);
+      }
+      if key != OPEN_KEY || OPENING.replace(true) {
+         return;
+      }
+      let opened = open_cloner().await;
+      OPENING.set(false);
+      if let Err(err) = opened {
+         write(
+            Level::Warn,
+            &format!("couldn't open the sound cloner: {err}"),
+         );
+         toast("Couldn't open the sound cloner");
       }
    }
 }

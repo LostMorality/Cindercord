@@ -6,7 +6,16 @@ scenario!(opens_its_page_from_its_settings, |app| {
 
    assert_eq!(page.title(), "Cordmuffin Updater");
    assert_eq!(page.buttons(), ["Check now"]);
-   assert_eq!(page.texts()[..3], ["Updates", "Not checked yet.", "Never checked"]);
+   let texts = page.texts();
+   assert_eq!(texts[0], "Update Preferences");
+   let status = texts
+      .iter()
+      .position(|text| *text == "Updates")
+      .expect("the status part");
+   assert_eq!(texts[status + 1..status + 3], [
+      "Hasn't checked yet. The first check runs shortly after Discord starts.",
+      "Not checked yet."
+   ]);
    assert!(app.toasts().is_empty());
 });
 

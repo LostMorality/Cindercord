@@ -8,8 +8,8 @@ struct CustomRpcShare;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [],
-   description: "Share CustomRPC presets as codes or files: built into CustomRPC's profile page",
-   version: "1.0.0",
+   description: "Adds Export and Import buttons to CustomRPC's presets, so you can share them as a code or a .json file.",
+   version: "1.0.1",
    author: "Cindercord",
 )]
 impl Plugin for CustomRpcShare {

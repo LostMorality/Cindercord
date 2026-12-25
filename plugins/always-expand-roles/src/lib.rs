@@ -24,9 +24,9 @@ struct AlwaysExpandRoles;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [],
-   description: "Always expands the role list in profile popouts (Desktop)",
-   version: "1.0.0",
-   author: "michei69",
+   description: "Always expands the role list in profile popouts",
+   version: "1.0.1",
+   author: "surgedevs, michei69",
 )]
 impl Plugin for AlwaysExpandRoles {
    async fn init() -> Result<(), String> {

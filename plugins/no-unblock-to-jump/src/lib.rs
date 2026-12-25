@@ -21,8 +21,8 @@ struct NoUnblockToJump;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [],
-   description: "Jumps to messages from blocked or ignored users without asking you to unblock them (Desktop)",
-   version: "0.1.0",
+   description: "Allows you to jump to messages of blocked or ignored users and likely spammers without unblocking them",
+   version: "0.1.1",
    author: "Cindercord",
 )]
 impl Plugin for NoUnblockToJump {

@@ -340,13 +340,7 @@ fn pager(user: u64, known: &Known) -> Result<Option<Node>, String> {
 /// The review field with its Send beside it, which Enter presses.
 fn composer(user: u64, known: &Known, body: &Node) -> Result<(), String> {
    if token().is_empty() {
-      let login = button_node(
-         "Log in to ReviewDB with Discord",
-         ButtonStyle::Primary,
-         false,
-         register(Action::Login(user)),
-      )?;
-      body.insert(&login, None);
+      body.insert(&login_node(user)?, None);
       return Ok(());
    }
    let me = current_user().map(|id| id.to_string());

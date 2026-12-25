@@ -21,8 +21,8 @@ struct ImageLink;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [],
-   description: "Keeps a message's link showing when it is only an image or GIF embed (Desktop)",
-   version: "0.1.0",
+   description: "Never hide image links in messages, even if it's the only content (Desktop)",
+   version: "0.1.1",
    author: "Cindercord",
 )]
 impl Plugin for ImageLink {

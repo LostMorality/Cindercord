@@ -3,17 +3,16 @@
 struct Options {
    #[setting(
       key = "friendRequests",
-      title = "Hide friend requests count",
-      description = "On the Home button, the Friends row and the inbox's Friends tab",
+      title = "Hide Friend Requests Count",
+      description = "Hide incoming friend requests count",
       default = true,
       tweak = HideFriendRequestCount
    )]
    friend_requests:  bool,
    #[setting(
       key = "messageRequests",
-      title = "Hide message requests count",
-      description = "On the Home button and the Message Requests row, which still shows while \
-                     there are requests",
+      title = "Hide Message Requests Count",
+      description = "Hide message requests count",
       default = true,
       tweak = HideMessageRequestCount
    )]
@@ -26,8 +25,8 @@ struct NoPendingCount;
    platform: "desktop",
    settings: Options,
    grants: [],
-   description: "Hides the badge counts of incoming friend requests and message requests (Desktop)",
-   version: "0.2.0",
+   description: "Removes the ping count of incoming friend requests and message requests.",
+   version: "0.2.1",
    author: "0Allu",
 )]
 impl Plugin for NoPendingCount {}

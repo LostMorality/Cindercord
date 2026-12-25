@@ -3,6 +3,11 @@ use std::cell::RefCell;
 use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
    discord::get,
+   host::{
+      current_user,
+      local_offset,
+      now,
+   },
    json::{
       Kind,
       Value,
@@ -11,15 +16,23 @@ use sunbird::plugin::{
       self,
       Value as SettingValue,
    },
-   types::Place,
+   types::{
+      Icon,
+      Place,
+   },
    ui::{
       Action,
       Align,
+      BoxHover,
+      BoxStyle,
+      Button,
+      ButtonStyle,
       Choice,
       Component,
       Dialog,
       DialogSize,
       Image,
+      Justify,
       MenuAction,
       MenuTarget,
       Mounted,
@@ -29,7 +42,6 @@ use sunbird::plugin::{
       Stack,
       Text,
       TextStyle,
-      Toggle,
       UiError,
       add_menu_action,
       open_dialog,
@@ -40,19 +52,27 @@ use sunbird::plugin::{
 const TAG_MENU: u32 = 0;
 const TAG_DIALOG: u32 = 1;
 const TAG_INERT: u32 = 2;
-const TAG_REVEAL: u32 = 3;
+const TAG_EYE: u32 = 3;
+/// Each badge has `TIER_SPAN` tags from here on, one per tier.
+const TAG_TIERS: u32 = 1000;
+const TIER_SPAN: u32 = 64;
+const DAY_MS: f64 = 86_400_000.0;
 /// Discord's ids for the two badges that only keep counting while you pay for them.
 const SUBSCRIPTION_BADGES: [u64; 2] = [1, 12];
-const ICON: u32 = 48;
-const TIER_ICON: u32 = 20;
+const ICON: u32 = 72;
+const TIER_ICON: u32 = 40;
+const LOCK: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"18\" height=\"18\" \
+                    viewBox=\"0 0 24 24\"><path d=\"M7 10V7a5 5 0 0 1 10 0v3h1a2 2 0 0 1 2 2v8a2 \
+                    2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h1Zm2 0h6V7a3 3 0 0 0-6 \
+                    0v3Z\"/></svg>";
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
    #[setting(
       key = "revealLocked",
       title = "Reveal Locked",
-      description = "Show locked badge tiers the way they look once unlocked (same as the Reveal \
-                     locked tiers switch in the badge window).",
+      description = "Show locked badge tiers the way they look once unlocked (same as the eye \
+                     button in Your Badges).",
       default = false
    )]
    reveal_locked: bool,
@@ -60,8 +80,8 @@ struct Options {
 
 struct Shown {
    _mounted: Mounted,
-   root:     Node,
    column:   Node,
+   blocks:   Vec<Node>,
    badges:   Vec<Badge>,
 }
 
@@ -76,19 +96,22 @@ thread_local! {
 }
 
 struct Tier {
-   name:    String,
-   owned:   bool,
-   need:    Option<String>,
-   icon:    Option<String>,
-   date:    Option<String>,
-   current: bool,
+   name:  String,
+   owned: bool,
+   need:  Option<String>,
+   icon:  Option<String>,
+   date:  Option<String>,
 }
 
 struct Badge {
-   id:    u64,
-   title: String,
-   tiers: Vec<Tier>,
-   icon:  Option<String>,
+   title:  String,
+   tiers:  Vec<Tier>,
+   icon:   Option<String>,
+   owned:  bool,
+   /// The tier it opens on.
+   opens:  usize,
+   /// The tier clicked, until the window closes.
+   picked: Option<usize>,
 }
 
 fn stack(gap: Space, align: Align) -> Stack {
@@ -115,74 +138,183 @@ fn icon(value: &Value) -> Option<String> {
    field(value, "complex_icon_static_url").or_else(|| field(value, "simple_icon_url"))
 }
 
+/// `n` with a comma between thousands.
+fn grouped(n: f64) -> String {
+   let plain = format!("{n}");
+   let (whole, rest) = plain
+      .split_once('.')
+      .map_or((plain.as_str(), None), |(whole, rest)| (whole, Some(rest)));
+   let mut out = String::new();
+   for (i, digit) in whole.chars().enumerate() {
+      if i > 0 && (whole.len() - i) % 3 == 0 && !out.ends_with('-') {
+         out.push(',');
+      }
+      out.push(digit);
+   }
+   if let Some(rest) = rest {
+      out.push('.');
+      out.push_str(rest);
+   }
+   out
+}
+
 /// `n` `unit`, singular for one and in years for whole years of months.
 fn amount(n: f64, unit: &str) -> String {
    if unit == "months" && n >= 12.0 && n % 12.0 == 0.0 {
       return amount(n / 12.0, "years");
    }
    let unit = if n == 1.0 { unit.strip_suffix('s').unwrap_or(unit) } else { unit };
-   format!("{n} {unit}")
+   format!("{} {unit}", grouped(n))
 }
 
-/// What a locked tier takes, and how far off it is when Discord sent the progress.
-fn need_text(badge: &Value, tier: &Value) -> Option<String> {
+/// Days since 1970 of a date, and the date of a day.
+const fn day_of(year: i64, month: i64, day: i64) -> i64 {
+   let year = if month <= 2 { year - 1 } else { year };
+   let era = year.div_euclid(400);
+   let of_era = year.rem_euclid(400);
+   let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+   era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+
+const fn date_of(day: i64) -> (i64, i64, i64) {
+   let day = day + 719_468;
+   let era = day.div_euclid(146_097);
+   let of_era = day.rem_euclid(146_097);
+   let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+   let of_year = of_era - (365 * year + year / 4 - year / 100);
+   let shifted = (5 * of_year + 2) / 153;
+   let month = if shifted < 10 {
+      shifted + 3
+   } else {
+      shifted - 9
+   };
+   let year = year + era * 400 + if month <= 2 { 1 } else { 0 };
+   (year, month, of_year - (153 * shifted + 2) / 5 + 1)
+}
+
+fn shown_date(day: i64) -> String {
+   const MONTHS: [&str; 12] = [
+      "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+   ];
+   let (year, month, day) = date_of(day);
+   let name = usize::try_from(month - 1)
+      .ok()
+      .and_then(|at| MONTHS.get(at))
+      .copied()
+      .unwrap_or_default();
+   format!("{name} {day}, {year}")
+}
+
+/// The day a tier of `months` unlocks, counted from the days Discord reports,
+/// so time a lapsed subscription didn't count is left out. None once past.
+fn unlock_day(days: f64, months: f64) -> Option<i64> {
+   let at = now();
+   let local = at as f64 + f64::from(local_offset(at).unwrap_or(0)) * 1000.0;
+   let start = local - days * DAY_MS;
+   let day = (start / DAY_MS).floor();
+   let (year, month, of_month) = date_of(day as i64);
+   let month = month - 1 + months as i64;
+   let unlocks = day_of(year + month.div_euclid(12), month.rem_euclid(12) + 1, 1) + of_month - 1;
+   (unlocks as f64 * DAY_MS + (start - day * DAY_MS) > local).then_some(unlocks)
+}
+
+/// What a locked tier takes, and on your own badges how far off it is. Only
+/// uses numbers Discord sent for this badge.
+fn need_text(badge: &Value, tier: &Value, own: bool) -> Option<String> {
    let requirement = tier.get("requirements").and_then(|list| list.items().into_iter().next());
    let threshold = requirement.as_ref().and_then(|req| number(req, "threshold"));
    let unit = requirement.as_ref().and_then(|req| field(req, "unit"));
    let (Some(threshold), Some(unit)) = (threshold, unit) else {
       return field(tier, "milestone_text").map(|text| format!("Needs {text}"));
    };
-   let progress = badge.get("progress").and_then(|list| list.items().into_iter().next());
+   let progress = badge
+      .get("progress")
+      .filter(|_| own)
+      .and_then(|list| list.items().into_iter().next());
    let current = progress.as_ref().and_then(|progress| number(progress, "current"));
-   let progress_unit = progress.as_ref().and_then(|progress| field(progress, "unit"));
-   if let (Some(current), Some(progress_unit)) = (current, progress_unit)
-      && progress_unit == unit
-      && threshold > current
-   {
-      return Some(format!("Needs {} ({} to go)", amount(threshold, &unit), threshold - current));
+   let counted = progress
+      .as_ref()
+      .and_then(|progress| field(progress, "unit"));
+   if let (Some(current), Some(counted)) = (current, counted) {
+      // Time tiers are set in months or years but counted in days, so give a
+      // date instead of a mixed-unit gap.
+      if matches!(unit.as_str(), "months" | "years") && counted == "days" && flag(badge, "owned") {
+         let months = threshold * if unit == "years" { 12.0 } else { 1.0 };
+         if let Some(day) = unlock_day(current, months) {
+            let id = badge
+               .get("badge_id")
+               .and_then(|id| id.unsigned())
+               .unwrap_or(0);
+            let paid = if SUBSCRIPTION_BADGES.contains(&id) {
+               " if you stay subscribed"
+            } else {
+               ""
+            };
+            return Some(format!("Unlocks around {}{paid}", shown_date(day)));
+         }
+      } else if counted == unit && threshold > current {
+         return Some(format!(
+            "Needs {} ({} to go)",
+            amount(threshold, &unit),
+            grouped(threshold - current)
+         ));
+      }
    }
-   let id = badge.get("badge_id").and_then(|id| id.unsigned()).unwrap_or(0);
-   let paid = if SUBSCRIPTION_BADGES.contains(&id) { ", while subscribed" } else { "" };
-   Some(format!("Needs {}{paid}", amount(threshold, &unit)))
+   Some(format!("Needs {}", amount(threshold, &unit)))
 }
 
-fn read_badge(badge: &Value) -> Option<Badge> {
+/// `2026-12-24T...` as a date people read.
+fn obtained(date: &str) -> Option<String> {
+   let mut parts = date.get(..10)?.split('-').map(str::parse::<i64>);
+   let (year, month, day) = (
+      parts.next()?.ok()?,
+      parts.next()?.ok()?,
+      parts.next()?.ok()?,
+   );
+   Some(shown_date(day_of(year, month, day)))
+}
+
+fn read_badge(badge: &Value, own: bool) -> Option<Badge> {
    let id = badge.get("badge_id")?.unsigned()?;
    let owned = flag(badge, "owned");
-   let current = if owned { field(badge, "current_tier") } else { field(badge, "next_tier") };
+   let opens = if owned {
+      field(badge, "current_tier")
+   } else {
+      field(badge, "next_tier")
+   };
    let dates = badge.get("tier_obtained_at");
+   let mut keys = Vec::new();
    let tiers = badge
       .get("tiers")
       .map(|tiers| tiers.items())
       .unwrap_or_default()
       .iter()
+      .take(TIER_SPAN as usize)
       .filter_map(|tier| {
          let key = field(tier, "key")?;
-         let owned = flag(tier, "owned");
-         Some(Tier {
-            name: field(tier, "name").unwrap_or_else(|| key.clone()),
-            owned,
-            need: if owned { None } else { need_text(badge, tier) },
-            icon: icon(tier),
-            date: dates
-               .as_ref()
-               .and_then(|dates| field(dates, &key))
-               .map(|date| date.get(..10).unwrap_or(&date).to_owned()),
-            current: current.as_deref() == Some(key.as_str()),
-         })
+         let has = flag(tier, "owned");
+         let date = dates
+            .as_ref()
+            .and_then(|dates| field(dates, &key))
+            .or_else(|| field(badge, "obtained_at").filter(|_| owned && opens.as_ref() == Some(&key)));
+         let read = Tier {
+            name:  field(tier, "name").unwrap_or_else(|| key.clone()),
+            owned: has,
+            need:  if has { None } else { need_text(badge, tier, own) },
+            icon:  icon(tier),
+            date:  date.as_deref().and_then(obtained),
+         };
+         keys.push(key);
+         Some(read)
       })
       .collect::<Vec<_>>();
-   let title = tiers
-      .iter()
-      .find(|tier| tier.current)
-      .map(|tier| tier.name.clone())
-      .or_else(|| field(badge, "name"))
-      .unwrap_or_else(|| format!("Badge {id}"));
    Some(Badge {
-      id,
-      title,
+      title: field(badge, "name").unwrap_or_else(|| format!("Badge {id}")),
       tiers,
       icon: icon(badge),
+      owned,
+      opens: opens.and_then(|opens| keys.iter().position(|key| *key == opens)).unwrap_or(0),
+      picked: None,
    })
 }
 
@@ -192,90 +324,263 @@ async fn badges(user: u64) -> Result<Vec<Badge>, String> {
       return Err(format!("HTTP {}", response.status));
    }
    let body = Value::parse(&response.body).ok_or("bad reply")?;
+   let own = current_user() == Some(user);
    let list = if body.kind() == Kind::Array { body.items() } else { body.get("badges").map(|list| list.items()).unwrap_or_default() };
-   Ok(list.iter().filter_map(read_badge).collect())
+   Ok(list
+      .iter()
+      .filter_map(|badge| read_badge(badge, own))
+      .collect())
 }
 
-fn tier_line(tier: &Tier) -> String {
-   let mut line = tier.name.clone();
-   if tier.current {
-      line.push_str(" (current)");
+fn plain_box() -> BoxStyle {
+   BoxStyle {
+      row:          false,
+      gap:          4,
+      align:        Align::Center,
+      justify:      Justify::Start,
+      wrap:         false,
+      fill:         false,
+      width:        None,
+      min_width:    None,
+      max_width:    None,
+      height:       None,
+      padding:      (0, 0),
+      margin:       (0, 0),
+      background:   None,
+      border:       None,
+      border_width: 0,
+      radius:       0,
+      opacity:      1.0,
+      hover:        None,
+      pressable:    false,
    }
-   match (&tier.need, &tier.date) {
-      (_, Some(date)) if tier.owned => line.push_str(&format!(" · got {date}")),
-      _ if tier.owned => line.push_str(" · unlocked"),
-      (Some(need), _) => line.push_str(&format!(" · {need}")),
-      _ => line.push_str(" · locked"),
-   }
-   line
 }
 
-/// One tier's line, led by its art when it is unlocked or `reveal` is on.
-fn tier_row(tier: &Tier, reveal: bool) -> Result<Node, UiError> {
-   let style = if tier.owned { TextStyle::Body } else { TextStyle::Muted };
-   let line = Node::create(TAG_INERT, &text(tier_line(tier), style))?;
-   let Some(url) = tier.icon.clone().filter(|_| tier.owned || reveal) else {
-      return Ok(line);
+/// A badge's art, dimmed while its tier is locked.
+fn art(url: String, size: u32, opacity: f32) -> Result<Node, UiError> {
+   let frame = Node::create_box(TAG_INERT, &BoxStyle {
+      opacity,
+      ..plain_box()
+   })?;
+   frame.insert(
+      &Node::create(
+         TAG_INERT,
+         &Component::Image(Image {
+            url,
+            width: size,
+            height: size,
+         }),
+      )?,
+      None,
+   );
+   Ok(frame)
+}
+
+/// The big preview: the shown tier's art with a lock and the eye button, its
+/// name and what it takes.
+fn hero(badge: &Badge, reveal: bool) -> Result<Node, UiError> {
+   let row = Node::create(TAG_INERT, &Component::Row(stack(Space::Md, Align::Center)))?;
+   let tier = badge.tiers.get(badge.picked.unwrap_or(badge.opens));
+   let owned = tier.map_or(badge.owned, |tier| tier.owned);
+   let locked = !owned && !reveal;
+   if let Some(url) = tier
+      .and_then(|tier| tier.icon.clone())
+      .or_else(|| badge.icon.clone())
+   {
+      row.insert(&art(url, ICON, if locked { 0.35 } else { 1.0 })?, None);
+   }
+   if locked {
+      row.insert(
+         &Node::create(TAG_INERT, &Component::Icon(Icon::Svg(LOCK.to_owned())))?,
+         None,
+      );
+   }
+   let about = Node::create(
+      TAG_INERT,
+      &Component::Column(stack(Space::Xs, Align::Start)),
+   )?;
+   let title = tier.map_or(&badge.title, |tier| &tier.name);
+   about.insert(
+      &Node::create(TAG_INERT, &text(title.clone(), TextStyle::Label))?,
+      None,
+   );
+   let status = match tier {
+      Some(tier) if tier.owned => tier.date.clone(),
+      Some(tier) if reveal => {
+         Some(format!(
+            "Preview \u{2022} {}",
+            tier.need.as_deref().unwrap_or("Not unlocked yet")
+         ))
+      },
+      Some(tier) => tier.need.clone(),
+      None => None,
    };
-   let row = Node::create(TAG_INERT, &Component::Row(stack(Space::Xs, Align::Center)))?;
-   row.insert(&Node::create(TAG_INERT, &Component::Image(Image { url, width: TIER_ICON, height: TIER_ICON }))?, None);
-   row.insert(&line, None);
+   if let Some(status) = status {
+      about.insert(
+         &Node::create(TAG_INERT, &text(status, TextStyle::Muted))?,
+         None,
+      );
+   }
+   row.insert(&about, None);
+   if badge.tiers.iter().any(|tier| !tier.owned) {
+      let tip = if owned {
+         "Only changes locked tiers"
+      } else if reveal {
+         "Show as locked"
+      } else {
+         "Show unlocked look"
+      };
+      let eye = Node::create(
+         TAG_EYE,
+         &Component::Button(Button {
+            label:    tip.to_owned(),
+            icon:     Some(Icon::Mana(
+               if reveal { "Eye" } else { "EyeSlash" }.to_owned(),
+            )),
+            style:    ButtonStyle::Icon,
+            active:   reveal,
+            disabled: false,
+         }),
+      )?;
+      row.insert(&eye, None);
+   }
    Ok(row)
 }
 
-fn badge_list(list: &[Badge], reveal: bool) -> Result<Node, UiError> {
-   let column = Node::create(TAG_INERT, &Component::Column(stack(Space::Lg, Align::Stretch)))?;
-   column.insert(&Node::create(TAG_REVEAL, &Component::Toggle(Toggle {
-      label: "Reveal locked tiers".to_owned(),
-      on:    reveal,
-   }))?, None);
-   for badge in list {
-      let block = Node::create(TAG_INERT, &Component::Row(stack(Space::Md, Align::Start)))?;
-      if let Some(url) = badge.tiers.iter().find(|tier| tier.current).and_then(|tier| tier.icon.clone()).or_else(|| badge.icon.clone()) {
-         block.insert(&Node::create(TAG_INERT, &Component::Image(Image { url, width: ICON, height: ICON }))?, None);
-      }
-      let about = Node::create(TAG_INERT, &Component::Column(stack(Space::Xs, Align::Start)))?;
-      about.insert(&Node::create(TAG_INERT, &text(badge.title.clone(), TextStyle::Label))?, None);
-      if badge.tiers.is_empty() {
-         about.insert(&Node::create(TAG_INERT, &text(format!("Badge {}, no tiers", badge.id), TextStyle::Muted))?, None);
-      }
-      for tier in &badge.tiers {
-         about.insert(&tier_row(tier, reveal)?, None);
-      }
-      block.insert(&about, None);
-      column.insert(&block, None);
+fn tier_button(tag: u32, tier: &Tier, selected: bool) -> Result<Node, UiError> {
+   let button = Node::create_box(tag, &BoxStyle {
+      width: Some(104),
+      padding: (6, 8),
+      background: selected.then(|| "background-mod-subtle".to_owned()),
+      border: Some(if selected { "text-brand" } else { "#00000000" }.to_owned()),
+      border_width: 2,
+      radius: 8,
+      hover: Some(BoxHover {
+         background: Some("background-mod-subtle".to_owned()),
+         border:     None,
+         opacity:    1.0,
+      }),
+      pressable: true,
+      ..plain_box()
+   })?;
+   if let Some(url) = tier.icon.clone() {
+      button.insert(
+         &art(url, TIER_ICON, if tier.owned { 1.0 } else { 0.4 })?,
+         None,
+      );
    }
-   Ok(column)
+   let style = if tier.owned {
+      TextStyle::Body
+   } else {
+      TextStyle::Muted
+   };
+   button.insert(
+      &Node::create(TAG_INERT, &text(tier.name.clone(), style))?,
+      None,
+   );
+   Ok(button)
 }
 
-/// Redraws the open dialog's list after the reveal switch changed.
-fn redraw(reveal: bool) {
+fn badge_block(index: usize, badge: &Badge, reveal: bool) -> Result<Node, UiError> {
+   let block = Node::create(
+      TAG_INERT,
+      &Component::Column(stack(Space::Sm, Align::Stretch)),
+   )?;
+   block.insert(&hero(badge, reveal)?, None);
+   if badge.tiers.len() < 2 {
+      return Ok(block);
+   }
+   block.insert(
+      &Node::create(
+         TAG_INERT,
+         &text("Click a tier to see it above.".to_owned(), TextStyle::Muted),
+      )?,
+      None,
+   );
+   let grid = Node::create(
+      TAG_INERT,
+      &Component::Row(Stack {
+         gap:   Space::Sm,
+         align: Align::Start,
+         wrap:  true,
+      }),
+   )?;
+   let base = u32::try_from(index).unwrap_or(0) * TIER_SPAN + TAG_TIERS;
+   for (tag, (at, tier)) in (base..).zip(badge.tiers.iter().enumerate()) {
+      grid.insert(
+         &tier_button(tag, tier, at == badge.picked.unwrap_or(badge.opens))?,
+         None,
+      );
+   }
+   block.insert(&grid, None);
+   Ok(block)
+}
+
+/// Redraws badge `only` of the open window, or all of them.
+fn redraw(only: Option<usize>, reveal: bool) {
    STATE.with_borrow_mut(|state| {
       let Some(shown) = state.dialog.as_mut() else {
          return;
       };
-      match badge_list(&shown.badges, reveal) {
-         Ok(column) => {
-            shown.root.remove(&shown.column);
-            shown.root.insert(&column, None);
-            shown.column = column;
-         },
-         Err(err) => toast(&format!("Couldn't redraw the badges: {}", err.name())),
+      for (index, (badge, block)) in shown.badges.iter().zip(&mut shown.blocks).enumerate() {
+         if only.is_some_and(|only| only != index) {
+            continue;
+         }
+         match badge_block(index, badge, reveal) {
+            Ok(fresh) => {
+               shown.column.insert(&fresh, Some(block));
+               shown.column.remove(block);
+               *block = fresh;
+            },
+            Err(err) => {
+               toast(&format!("Couldn't redraw the badges: {}", err.name()));
+               return;
+            },
+         }
       }
    });
 }
 
-fn show(list: Vec<Badge>) -> Result<(), UiError> {
+/// Shows tier `tag` stands for in the big preview of its badge.
+fn pick(tag: u32) {
+   let at = tag - TAG_TIERS;
+   let (index, tier) = ((at / TIER_SPAN) as usize, (at % TIER_SPAN) as usize);
+   let picked = STATE.with_borrow_mut(|state| {
+      let badge = state
+         .dialog
+         .as_mut()
+         .and_then(|shown| shown.badges.get_mut(index))?;
+      (tier < badge.tiers.len()).then(|| badge.picked = Some(tier))
+   });
+   if picked.is_some() {
+      redraw(Some(index), Options::load().reveal_locked);
+   }
+}
+
+fn show(list: Vec<Badge>, own: bool) -> Result<(), UiError> {
    let root = Node::create(TAG_DIALOG, &Component::Scroll(Scroll {
       max_height: Some(600),
       columns:    1,
    }))?;
-   let column = badge_list(&list, Options::load().reveal_locked)?;
+   let column = Node::create(
+      TAG_INERT,
+      &Component::Column(stack(Space::Xl, Align::Stretch)),
+   )?;
+   let reveal = Options::load().reveal_locked;
+   let mut blocks = Vec::with_capacity(list.len());
+   for (index, badge) in list.iter().enumerate() {
+      let block = badge_block(index, badge, reveal)?;
+      column.insert(&block, None);
+      blocks.push(block);
+   }
    root.insert(&column, None);
-   let owned = list.iter().filter(|badge| badge.tiers.iter().any(|tier| tier.owned)).count();
+   let owned = list
+      .iter()
+      .filter(|badge| badge.owned || badge.tiers.iter().any(|tier| tier.owned))
+      .count();
    let mounted = open_dialog(
       &Dialog {
-         title:    "Badge Tiers".to_owned(),
+         title:    if own { "Your Badges" } else { "Badges" }.to_owned(),
          subtitle: Some(format!("{owned} of {} badges unlocked", list.len())),
          size:     DialogSize::Medium,
       },
@@ -285,8 +590,8 @@ fn show(list: Vec<Badge>) -> Result<(), UiError> {
    STATE.with_borrow_mut(|state| {
       state.dialog = Some(Shown {
          _mounted: mounted,
-         root,
          column,
+         blocks,
          badges: list,
       });
    });
@@ -299,8 +604,8 @@ struct BadgeTierViewer;
    grants: [discord_read],
    platform: "desktop",
    settings: Options,
-   description: "Adds Badge tiers to the menu on people, showing every tier of their badges, which are unlocked and what the locked ones take",
-   version: "0.1.2",
+   description: "Adds Badge tiers to the menu on people. Click any tier to preview it in the big badge view. An eye button next to it shows locked tiers either locked or the way they look once unlocked.",
+   version: "0.1.3",
    author: "Cindercord",
 )]
 impl Plugin for BadgeTierViewer {
@@ -327,7 +632,7 @@ impl Plugin for BadgeTierViewer {
       match badges(id).await {
          Ok(list) if list.is_empty() => toast("No tiered badges to show"),
          Ok(list) => {
-            if let Err(err) = show(list) {
+            if let Err(err) = show(list, current_user() == Some(id)) {
                toast(&format!("Couldn't open the badges: {}", err.name()));
             }
          },
@@ -338,17 +643,18 @@ impl Plugin for BadgeTierViewer {
    async fn ui_event(tag: u32, event: Event, _place: Place) {
       match (tag, event) {
          (TAG_DIALOG, Event::Dismissed) => STATE.with_borrow_mut(|state| state.dialog = None),
-         (TAG_REVEAL, Event::Toggled(on)) => {
-            if !settings::set("revealLocked", &SettingValue::Switch(on)) {
+         (TAG_EYE, Event::Press) => {
+            let reveal = !Options::load().reveal_locked;
+            if !settings::set("revealLocked", &SettingValue::Switch(reveal)) {
                toast("Couldn't save the switch");
             }
-            redraw(on);
          },
+         (tag, Event::Press) if tag >= TAG_TIERS => pick(tag),
          _ => {},
       }
    }
 
    async fn setting_changed(_key: OptionsKey, options: Options) {
-      redraw(options.reveal_locked);
+      redraw(None, options.reveal_locked);
    }
 }

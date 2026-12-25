@@ -177,7 +177,7 @@ fn define(model: &Model, all: bool) {
       entry(
          SEARCH,
          "Search Sounds",
-         "",
+         "Search by name or ID",
          FieldKind::Basic(Kind::Text(String::new())),
       ),
    ];
