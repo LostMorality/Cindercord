@@ -108,6 +108,8 @@ thread_local! {
 
 /// The ID of the workspace's body, under its title bar.
 const BODY: &[u8] = b"app-body";
+/// What the type name of Discord's text component ends in.
+const TEXT: &[u8] = b"::components::text::Text";
 /// `Option<ElementId>`'s `None`.
 const NO_ID: u8 = 0xFF;
 
@@ -203,7 +205,7 @@ unsafe fn style_svg(window: usize, svg: usize) {
       // SAFETY: as read there.
       unsafe { Boxed::open(boxed, found) }
    });
-   leaf(&sheet, stack, Target::Svg, None, |rule| {
+   leaf(&sheet, stack, Target::Svg, None, None, |rule| {
       if let Some(base) = &*base {
          write(&base.style, base.under, color(&rule.props), rule.props.iter());
       }
@@ -214,11 +216,13 @@ unsafe fn style_svg(window: usize, svg: usize) {
 /// leaf a `Div` is laying out inside it: its path is the `Div`'s, then any
 /// names pushed since, then the leaf, which has no place. A layout request
 /// with `count` children, as many as the `Div` has, is the `Div`'s own.
+/// `width` is the leaf's as Discord gave it, before any rule wrote it.
 fn leaf(
    sheet: &Sheet,
    stack: Stack<'_>,
    target: Target,
    count: Option<usize>,
+   width: Option<u32>,
    apply: impl FnMut(&Rule),
 ) {
    let _ = FRAMES.try_with(|frames| {
@@ -245,6 +249,7 @@ fn leaf(
             name,
             target,
             container: false,
+            width: width.filter(|_| target == Target::Node),
             ..Level::EMPTY
          };
          count += 1;
@@ -268,10 +273,29 @@ unsafe fn style_node(style: usize, count: usize) {
    else {
       return;
    };
-   leaf(&sheet, stack, Target::Node, Some(count), |rule| {
+   // SAFETY: the caller's `Style`, whose width is eight bytes there.
+   let width = unsafe {
+      (style as *const u8).add(found.nodes.style.size[0]).cast::<[u32; 2]>().read_unaligned()
+   };
+   leaf(&sheet, stack, Target::Node, Some(count), whole_width(width), |rule| {
       // SAFETY: the caller's `Style`, whose fields `nodes.style` holds.
       unsafe { write_node(style as *mut u8, &found.nodes.style, &rule.props) };
    });
+}
+
+/// The width a full `Style` holds as `[tag, number]`, if that is a whole
+/// number of pixels, give or take what a sum of floats is off by.
+#[expect(
+   clippy::cast_possible_truncation,
+   clippy::cast_sign_loss,
+   reason = "a whole number from 0 to 4096"
+)]
+fn whole_width([tag, number]: [u32; 2]) -> Option<u32> {
+   const OFF: f32 = 0.05;
+   let px = f32::from_bits(number);
+   let whole = px.round();
+   (tag == 0 && (0.0..=4096.0).contains(&whole) && (px - whole).abs() <= OFF)
+      .then_some(whole as u32)
 }
 
 /// `(window, inspector_id, closure) -> LayoutId`, the closure's first word the
@@ -671,14 +695,24 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
          write(&boxed.style, boxed.under, color(&rule.props).or(current), rule.props.iter());
       }
    });
+   if let Some((sheet, since)) = &styled {
+      lettered(sheet, stack, *since, |prop| own.take(prop));
+   }
    let [mut before, mut after] = [Target::Before, Target::After].map(|ending| {
       let (sheet, since) = styled.as_ref()?;
       added(sheet, stack, depth, *since, ending, current)
    });
+   // The first `Div` under the name of Discord's text component.
+   let component = styled.as_ref().is_some_and(|(_, since)| {
+      stack.len() > *since
+         && stack
+            .name(stack.len() - 1)
+            .is_some_and(|name| name.ends_with(TEXT))
+   });
    let beside = [&mut before, &mut after]
       .map(|added| Some(added.take_if(|(_, join)| *join == Some(Join::Text))?.0));
    // SAFETY: the caller's `Div`, whose children are not read yet.
-   unsafe { letters::inherit(depth, interactivity.addr(), own, beside, div) };
+   let around = unsafe { letters::inherit(depth, interactivity.addr(), own, beside, component, div) };
    if let Some((before, _)) = &mut before
       && let Some((joined, _)) = after.take_if(|(_, join)| join.is_some())
       && let Some(mut joined) = gpui::div_any(joined)
@@ -686,13 +720,18 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
       gpui::push_any(before, &mut joined);
    }
    let [before, after] = [before, after].map(|added| added.and_then(|(div, _)| gpui::div_any(div)));
-   let added = [before.is_some(), after.is_some()];
+   let added = [
+      around[0] || before.is_some(),
+      around[1] || after.is_some(),
+   ];
    if added == [false; 2] {
       return;
    }
-   let (before, after) = (before.into_iter().collect(), after.into_iter().collect());
-   // SAFETY: the caller's `Div`, whose children are not read yet.
-   unsafe { crate::views::fill(div, before, after, false) };
+   if before.is_some() || after.is_some() {
+      let (before, after) = (before.into_iter().collect(), after.into_iter().collect());
+      // SAFETY: the caller's `Div`, whose children are not read yet.
+      unsafe { crate::views::fill(div, before, after, false) };
+   }
    let _ = FRAMES.try_with(|frames| {
       if let Ok(mut frames) = frames.try_borrow_mut()
          && let Some(frame) = frames.get_mut(depth)
@@ -771,6 +810,46 @@ fn apply_matching(
    }
 }
 
+/// Gives `take` what `::text` rules say of the letters in the `Div` laid out
+/// first under the names pushed since the `since` of its parent: they are found
+/// by names alone, and a text paints its letters where they were laid out.
+fn lettered(sheet: &Sheet, stack: Stack<'_>, since: usize, take: impl FnMut(&Prop)) {
+   let len = stack.len();
+   if len <= since || stack.name(len - 1).is_none() || !sheet.index.letters {
+      return;
+   }
+   let names = || stack.names(0).take(DEEPEST - 1);
+   let mut present = NameSet::default();
+   for name in names() {
+      present.insert_name(name);
+   }
+   let mut rules = sheet
+      .index
+      .ending_in(Target::Text)
+      .map(|number| &sheet.rules[number as usize])
+      .filter(|rule| present.contains(&rule.required))
+      .peekable();
+   if rules.peek().is_none() {
+      return;
+   }
+   let level = |name, target| {
+      Level {
+         name,
+         target,
+         container: false,
+         ..Level::EMPTY
+      }
+   };
+   let path = names()
+      .map(|name| level(name, Target::Div))
+      .chain([level(&[][..], Target::Text)])
+      .collect::<Vec<_>>();
+   rules
+      .filter(|rule| rule.selector.matches(&path))
+      .flat_map(|rule| rule.props.iter())
+      .for_each(take);
+}
+
 /// The `::before` or `::after` (`ending`) of the `Div` laid out first under
 /// the names pushed since the `since` of its parent, the last of them its
 /// own, if a rule that sets `content` matches it: a `Div` styled by each rule
@@ -840,8 +919,12 @@ fn added(
       .or(current);
    gpui::style_div(&mut div, |style| {
       write(style, None, current, props.iter().copied());
+      if super::picture::unmeasured(&props) {
+         write(style, None, current, std::iter::once(&super::picture::FAINT));
+      }
    });
-   if let Some(mut image) = super::picture::covering(&props) {
+   let name = has_name.then(|| stack.name(len - 1)).flatten();
+   if let Some(mut image) = super::picture::covering(&props, name) {
       gpui::push_any(&mut div, &mut image);
    }
    if !content.is_empty() {
@@ -1230,10 +1313,11 @@ fn is_block_of(ptr: *const u8, bytes: usize) -> bool {
 }
 
 /// Discord's Rust heap on Windows is the process heap, whose blocks from
-/// std's allocator are the request's size, as `HeapSize` answers. `ptr` may be
-/// no box at all, over which `HeapSize` ends the process as heap corruption,
-/// so `HeapValidate`, which only answers, vouches for it first: about 15 ns
-/// for a block among 200,000 on Windows 11.
+/// std's allocator are the request's size. `ptr` may be no box at all, over
+/// which `HeapSize` ends the process as heap corruption, so `HeapValidate`,
+/// which only answers, vouches for it first. It also vouches for some pointers
+/// into a block, by the bytes that happen to lie before them, and `HeapSize`
+/// then faults. `LocalSize` asks the same heap and answers 0 instead.
 #[cfg(windows)]
 fn is_block_of(ptr: *const u8, bytes: usize) -> bool {
    use std::ffi::c_void;
@@ -1241,14 +1325,13 @@ fn is_block_of(ptr: *const u8, bytes: usize) -> bool {
    unsafe extern "system" {
       fn GetProcessHeap() -> *mut c_void;
       fn HeapValidate(heap: *mut c_void, flags: u32, block: *const c_void) -> i32;
-      fn HeapSize(heap: *mut c_void, flags: u32, block: *const c_void) -> usize;
+      fn LocalSize(block: *const c_void) -> usize;
    }
-   // SAFETY: `HeapValidate` reads only the heap's own records, and `HeapSize`
-   // runs on a block it vouched for.
-   unsafe {
-      let heap = GetProcessHeap();
-      HeapValidate(heap, 0, ptr.cast()) != 0 && HeapSize(heap, 0, ptr.cast()) == bytes
-   }
+   // SAFETY: both only look `ptr` up in the process heap and catch the faults
+   // that takes.
+   crate::crash_note::guarded(|| unsafe {
+      HeapValidate(GetProcessHeap(), 0, ptr.cast()) != 0 && LocalSize(ptr.cast()) == bytes
+   })
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -1347,6 +1430,27 @@ mod tests {
          std::alloc::dealloc(block, layout);
       }
       assert!(!is_block_of(0x10 as *const u8, BYTES));
+   }
+
+   /// Whatever bytes lie before a pointer into a block, asking about it does not
+   /// end the process. About one in 100,000 still passes for a box.
+   #[cfg(windows)]
+   #[test]
+   fn asking_about_a_pointer_into_a_block_never_faults() {
+      const BYTES: usize = 0x280;
+      let mut block = vec![0_u64; BYTES / 8];
+      let mut passed = 0;
+      let mut word = 0x9E37_79B9_7F4A_7C15_u64;
+      for _ in 0..4096 {
+         for slot in &mut block[..2] {
+            word ^= word << 13;
+            word ^= word >> 7;
+            word ^= word << 17;
+            *slot = word;
+         }
+         passed += usize::from(is_block_of(block[2..].as_ptr().cast(), BYTES));
+      }
+      assert!(passed < 16, "{passed} of 4096");
    }
 
    /// A refinement of 256 bytes, the fields no test writes at its end.
@@ -1520,9 +1624,28 @@ mod tests {
       container(stack, 1, false, || None, |_| {});
       let sheet = IN_EFFECT.take().expect("sheet");
       let mut applied = Vec::new();
-      leaf(&sheet, stack, Target::Node, None, |rule| applied.extend(rule.props.iter().cloned()));
+      leaf(&sheet, stack, Target::Node, None, None, |rule| applied.extend(rule.props.iter().cloned()));
       FRAMES.take();
       assert_eq!(applied, [Prop::Gap(Len::Px(2.0))]);
+   }
+
+   /// Only the `Div` laid out first under the names takes the letters of their
+   /// text, not one further in or one without a name.
+   #[test]
+   fn a_rule_for_text_sets_the_letters_of_the_div_around_it() {
+      let css = "#list > #title::text { letter-spacing: 2px; }";
+      let sheet = ThemeSpec::parse_css(css).elements().dark;
+      let said = |names: &[Option<&'static str>], since| {
+         let bytes = stack(names);
+         let mut said = Vec::new();
+         lettered(&sheet, Stack::new(&bytes), since, |prop| said.push(prop.clone()));
+         said
+      };
+      let spaced = [Prop::LetterSpacing(Len::Px(2.0))];
+      assert_eq!(said(&[Some("list"), Some("title")], 1), spaced);
+      assert_eq!(said(&[Some("list"), Some("title")], 2), []);
+      assert_eq!(said(&[Some("list"), Some("other")], 1), []);
+      assert_eq!(said(&[Some("list")], 0), []);
    }
 
    /// A leaf's path is read only once a rule's names are all on it.
@@ -1544,12 +1667,40 @@ mod tests {
          FRAMES.set(vec![frame]);
          READS.set(0);
          let mut applied = 0;
-         leaf(&sheet, stack, Target::Node, None, |_| applied += 1);
+         leaf(&sheet, stack, Target::Node, None, None, |_| applied += 1);
          FRAMES.take();
          (READS.get(), applied)
       };
       assert_eq!(applied("other"), (0, 0));
       assert_eq!(applied("list"), (1, 1));
+   }
+
+   /// Every rule sees the width Discord gave the box, not one a rule before it
+   /// wrote.
+   #[test]
+   fn a_rule_finds_a_node_by_the_width_discord_gave_it() {
+      let css = "#body > node:width(72dpx) { width: 0; }\n#body > node:width(72dpx) { gap: 1px; }";
+      let sheet = ThemeSpec::parse_css(css).elements().dark;
+      let applied = |given: f32| {
+         let bytes = stack(&[Some("body")]);
+         let stack = Stack::new(&bytes);
+         let mut names = NameSet::default();
+         stack.names(0).for_each(|name| names.insert_name(name));
+         FRAMES.set(vec![Frame {
+            id_len: 1,
+            named: true,
+            names,
+            ..Frame::default()
+         }]);
+         let mut applied = 0;
+         let width = whole_width([0, given.to_bits()]);
+         leaf(&sheet, stack, Target::Node, None, width, |_| applied += 1);
+         FRAMES.take();
+         applied
+      };
+      assert_eq!([72.0, 72.01, 71.99].map(applied), [2; 3]);
+      assert_eq!([0.0, 71.5, 73.0, 1200.0, f32::NAN].map(applied), [0; 5]);
+      assert_eq!(whole_width([1, 72.0_f32.to_bits()]), None, "rems");
    }
 
    /// A `node` rule writes only what a full `Style` holds: no `auto` gap or

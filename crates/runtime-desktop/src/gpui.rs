@@ -362,6 +362,12 @@ pub struct RcInner {
    action_id: u64,
 }
 
+impl RcInner {
+   /// Where an `Rc`'s value starts, up to sixteen bytes' alignment.
+   #[cfg(x86_desktop)]
+   pub const VALUE: usize = std::mem::offset_of!(Self, action_id);
+}
+
 /// An `Rc<u64>` whose counts never reach zero, so Discord never frees it:
 /// for when Discord's allocator isn't located (macOS, whose Rust heap may be
 /// its own malloc zone). Leaks 24 bytes.
@@ -2420,7 +2426,11 @@ fn new_button(
    rc_ptr: *mut RcInner,
 ) -> RawButton {
    let at = &sym.layout.button;
-   let id_static = intern(id);
+   // Themes round the filled buttons alone, so their ids tell them apart.
+   let id_static = match variant {
+      BtnVariant::Primary => intern(&format!("{id}-primary")),
+      _ => intern(id),
+   };
    let label_ss = SharedString::from_str(label);
    let mut btn = RawButton::zeroed();
    // SAFETY: constructs a native Mana `Button` in a buffer that fits it.

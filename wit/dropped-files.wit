@@ -1,0 +1,67 @@
+package sunbird:plugin@0.1.0;
+
+/// Files and folders the user drops on or pastes into a chat, before Discord takes them. Needs the
+/// `dropped-files` grant, and reaches nothing on disk but what the user dropped or pasted. Desktop
+/// only, so far on Windows.
+interface dropped-files {
+   use ui.{ui-error};
+
+   enum origin { drop, paste }
+
+   record offered-file {
+      name: string,
+      folder: bool,
+      /// In bytes, 0 for a folder.
+      size: u64,
+   }
+
+   /// A file inside an offered folder.
+   record folder-file {
+      /// From the folder, without its own name, split by `/`.
+      path: string,
+      size: u64,
+   }
+
+   variant staged-file {
+      /// One of `offered`, by its index, as the user gave it.
+      original(u32),
+      /// A file `create` made.
+      created(u32),
+   }
+
+   /// What one drop or paste held. Dropped after `offered` answered true and before `stage`, as
+   /// when the plugin stops, Discord gets the files as the user gave them.
+   resource batch {
+      origin: func() -> origin;
+      channel: func() -> u64;
+      /// In the order the user gave them.
+      offered: func() -> list<offered-file>;
+      /// Every file in folder `index` and the folders in it, links left out. Fails past 65535.
+      folder-files: async func(index: u32) -> result<list<folder-file>, string>;
+      /// Up to `length` bytes, at most 4 MiB, of file `index` from `offset`, nothing at its end.
+      /// `path` is one `folder-files` answered, empty when `index` is a file.
+      read: async func(index: u32, path: string, offset: u64, length: u32) -> result<list<u8>, string>;
+      /// A new empty file called `name`, kept until Discord next starts. Its number for `write`.
+      create: async func(name: string) -> result<u32, string>;
+      /// Adds `chunk` to the end of file `created`.
+      write: async func(created: u32, chunk: list<u8>) -> result<_, string>;
+      /// Adds `files` to the upload prompt of the channel they were dropped in, once: at once while
+      /// its chat is open, else when the user next opens it. An empty list adds none.
+      stage: func(files: list<staged-file>) -> result<_, string>;
+   }
+
+   /// Dropping it stops the offers.
+   resource drop-hook;
+
+   /// Has `dropped-files-handler` asked about every drop and paste of files in a chat. The upload
+   /// button is not one, and neither is a pasted picture that is no file.
+   hook-drops: func() -> result<drop-hook, ui-error>;
+}
+
+interface dropped-files-handler {
+   use dropped-files.{batch};
+
+   /// True keeps `files` from Discord, for the plugin to `stage` itself. Runs on Discord's UI
+   /// thread within the blocking budget, so it must return at once.
+   offered: func(files: batch) -> bool;
+}

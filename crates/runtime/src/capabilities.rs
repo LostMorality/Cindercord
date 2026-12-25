@@ -5,7 +5,10 @@ use crate::{
    PageControl,
    Tweak,
    UiRefusal,
-   codecs::Preferences,
+   codecs::{
+      Disabled,
+      Preferences,
+   },
 };
 
 pub enum MobileSlot {
@@ -76,6 +79,7 @@ impl PageControl {
 
 pub enum MobileTweak {
    StreamCodecs(Preferences),
+   StreamCodecsOff(Disabled),
    NoHaptics,
    OpenUnloadedUsers,
    NoDeleteConfirm,
@@ -88,6 +92,7 @@ impl TryFrom<Tweak> for MobileTweak {
    fn try_from(tweak: Tweak) -> Result<Self, UiRefusal> {
       match tweak {
          Tweak::StreamCodecs(options) => Ok(Self::StreamCodecs(options)),
+         Tweak::StreamCodecsOff(disabled) => Ok(Self::StreamCodecsOff(disabled)),
          Tweak::NoHaptics => Ok(Self::NoHaptics),
          Tweak::OpenUnloadedUsers => Ok(Self::OpenUnloadedUsers),
          Tweak::NoDeleteConfirm => Ok(Self::NoDeleteConfirm),
@@ -99,12 +104,15 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::SaveAvatars
          | Tweak::CollapseChannels
          | Tweak::ExpandProfileRoles
+         | Tweak::AlwaysExpandProfiles
          | Tweak::StayAfterForward
          | Tweak::NoF1
          | Tweak::SuperReactions
          | Tweak::NativeTitlebar
          | Tweak::QuickReactions(_)
          | Tweak::SoundVolume(_)
+         | Tweak::VolumeBoost(_)
+         | Tweak::MicLoopback
          | Tweak::IdleTimeout(_)
          | Tweak::SpotifyKeepPlayingInVoice
          | Tweak::SpotifyKeepActivityWhenIdle
@@ -116,6 +124,7 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::RoleColors(_)
          | Tweak::CtrlEnterSend
          | Tweak::GifPaste
+         | Tweak::GifPickerFavorites
          | Tweak::FolderColumn
          | Tweak::HorizontalServers(_)
          | Tweak::PlainFolderIcons
@@ -128,6 +137,8 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::FloorRelativeTime
          | Tweak::ForwardToSelf
          | Tweak::AltKrisp
+         | Tweak::NoRpc
+         | Tweak::BlockKrisp
          | Tweak::GifSearchTenor
          | Tweak::GifSearchGiphy
          | Tweak::CommandsWhileReplying
@@ -155,6 +166,9 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::ShowAllBadges
          | Tweak::HideMutedVoiceIndicator
          | Tweak::RemoveChannelSuggestions
+         | Tweak::NeverPausePreviews
+         | Tweak::HideCollapsedChannels
+         | Tweak::ShowResourceChannels
          | Tweak::NoAdoptTagPrompt
          | Tweak::RestoreFileDownloadButton
          | Tweak::ForceRoleIcon
@@ -163,8 +177,12 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::NoMaskedUrlPaste
          | Tweak::NoQuestsOnStartup
          | Tweak::PlainTypingDots
+         | Tweak::StillTypingDots
+         | Tweak::PlainStatusIcons
          | Tweak::NoSettingsAnimation
-         | Tweak::MenuQuickReactions(_) => Err(UiRefusal::NotOnThisPlatform),
+         | Tweak::MenuQuickReactions(_)
+         | Tweak::AvatarZoom(_)
+         | Tweak::MaxAccounts(_) => Err(UiRefusal::NotOnThisPlatform),
       }
    }
 }
@@ -174,9 +192,16 @@ impl Tweak {
    /// before the take.
    pub const MAX_QUICK_REACTIONS: u8 = 20;
 
+   /// The crop tool's highest zoom a plugin may set, from Discord's own up.
+   pub const AVATAR_ZOOM: std::ops::RangeInclusive<u8> = 2..=16;
+
    /// Discord goes idle after this many minutes on its own, and a plugin can
    /// only put that off.
    pub const DISCORD_IDLE_MINUTES: u16 = 10;
+
+   /// Where a plugin may end the volume sliders: Discord's own 200% to five
+   /// times that, by the hundred, which one arm64 `movz` can hold.
+   pub const VOLUME_BOOSTS: std::ops::RangeInclusive<u16> = 200..=1000;
 
    pub fn check_desktop(self, (os, arch): (&str, &str)) -> Result<(), UiRefusal> {
       match self {
@@ -188,14 +213,27 @@ impl Tweak {
             Err(UiRefusal::NotOnThisPlatform)
          },
          Self::NoAnimationMessageFade if arch != "x86_64" => Err(UiRefusal::NotOnThisPlatform),
-         Self::MiddleClickAutoscroll | Self::CtrlEnterSend if arch != "x86_64" && os != "macos" => {
+         Self::MiddleClickAutoscroll | Self::CtrlEnterSend | Self::MicLoopback
+            if arch != "x86_64" && os != "macos" =>
+         {
+            Err(UiRefusal::NotOnThisPlatform)
+         },
+         Self::NeverPausePreviews | Self::HideCollapsedChannels | Self::ShowResourceChannels
+            if os != "windows" || arch != "x86_64" =>
+         {
             Err(UiRefusal::NotOnThisPlatform)
          },
          Self::NoHaptics | Self::NoMaskedUrlPaste => Err(UiRefusal::NotOnThisPlatform),
          Self::QuickReactions(count) if !(1..=Self::MAX_QUICK_REACTIONS).contains(&count) => {
             Err(UiRefusal::Failed)
          },
+         Self::AvatarZoom(zoom) if !Self::AVATAR_ZOOM.contains(&zoom) => Err(UiRefusal::Failed),
          Self::SoundVolume(percent) if percent > 100 => Err(UiRefusal::Failed),
+         Self::VolumeBoost(percent)
+            if !Self::VOLUME_BOOSTS.contains(&percent) || !percent.is_multiple_of(100) =>
+         {
+            Err(UiRefusal::Failed)
+         },
          Self::IdleTimeout(_) if os != "windows" => Err(UiRefusal::NotOnThisPlatform),
          Self::IdleTimeout(minutes) if (1..Self::DISCORD_IDLE_MINUTES).contains(&minutes) => {
             Err(UiRefusal::Failed)
@@ -230,6 +268,59 @@ mod tests {
          assert!(tweak.check_desktop(("macos", "x86_64")).is_err());
          assert!(MobileTweak::try_from(tweak).is_err());
       }
+   }
+
+   #[test]
+   fn volumes_go_from_discords_own_ceiling_to_five_times_it() {
+      let check = |percent| Tweak::VolumeBoost(percent).check_desktop(("linux", "aarch64"));
+      for percent in [200, 300, 1000] {
+         assert!(check(percent).is_ok());
+      }
+      for percent in [0, 100, 333, 1100] {
+         assert!(matches!(check(percent), Err(UiRefusal::Failed)));
+      }
+      assert!(matches!("volume-boost-400".parse(), Ok(Tweak::VolumeBoost(400))));
+      assert!("volume-boost-".parse::<Tweak>().is_err());
+   }
+
+   #[test]
+   fn mic_loopback_needs_the_ui_thread() {
+      for host in [("windows", "x86_64"), ("linux", "x86_64"), ("macos", "aarch64")] {
+         assert!(Tweak::MicLoopback.check_desktop(host).is_ok());
+      }
+      for host in [("windows", "aarch64"), ("linux", "aarch64")] {
+         assert!(Tweak::MicLoopback.check_desktop(host).is_err());
+      }
+   }
+
+   #[test]
+   fn avatar_zoom_stays_in_its_range() {
+      for os in ["windows", "macos", "linux"] {
+         for zoom in [2, 16] {
+            let tweak = format!("avatar-zoom-{zoom}").parse::<Tweak>().unwrap();
+            assert_eq!(tweak, Tweak::AvatarZoom(zoom));
+            assert!(tweak.check_desktop((os, "x86_64")).is_ok());
+         }
+         for zoom in [0, 1, 17] {
+            assert!(matches!(
+               Tweak::AvatarZoom(zoom).check_desktop((os, "x86_64")),
+               Err(UiRefusal::Failed)
+            ));
+         }
+      }
+      assert!("avatar-zoom-".parse::<Tweak>().is_err());
+      assert!(MobileTweak::try_from(Tweak::AvatarZoom(4)).is_err());
+   }
+
+   #[test]
+   fn max_accounts_takes_any_count() {
+      for (name, count) in [("max-accounts-0", 0), ("max-accounts-500", 500)] {
+         let tweak = name.parse::<Tweak>().unwrap();
+         assert_eq!(tweak, Tweak::MaxAccounts(count));
+         assert!(tweak.check_desktop(("windows", "x86_64")).is_ok());
+         assert!(MobileTweak::try_from(tweak).is_err());
+      }
+      assert!("max-accounts--1".parse::<Tweak>().is_err());
    }
 
    #[test]

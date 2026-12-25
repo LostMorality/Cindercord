@@ -13,6 +13,8 @@
 //! menu is built from items of another type, whose rows get their click
 //! handlers by string id ([`ItemMenu`]).
 
+pub mod profile;
+
 use std::{
    collections::{
       HashMap,
@@ -1064,18 +1066,22 @@ pub fn icon_name(id: u16) -> Option<&'static str> {
    ICON_NAMES.get()?.get(usize::from(id)).map(String::as_str)
 }
 
+/// The id of the Mana icon `name`, as Discord writes it (`UserCircle`).
+pub fn icon_id(name: &str) -> Option<u16> {
+   let at = ICON_NAMES
+      .get()?
+      .binary_search_by(|probe| probe.as_str().cmp(name))
+      .ok()?;
+   u16::try_from(at).ok()
+}
+
 /// A plugin's icon as a Mana icon id: `res://ic_mana_angle_brackets` is
 /// `AngleBrackets`. Without an icon, the puzzle piece mobile shows too.
 pub fn map_icon(icon: Option<&str>) -> Option<u16> {
-   let Some(names) = ICON_NAMES.get() else {
+   if ICON_NAMES.get().is_none() {
       return legacy_icon(icon?);
-   };
-   let id = |name: &str| {
-      names
-         .binary_search_by(|probe| probe.as_str().cmp(name))
-         .ok()
-         .and_then(|at| u16::try_from(at).ok())
-   };
+   }
+   let id = icon_id;
    let Some(icon) = icon else {
       return id("PuzzlePiecePlus");
    };
@@ -1947,6 +1953,42 @@ fn install_dropdown(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) 
    }
 }
 
+/// The server a server's name menu is for, given the third argument of the
+/// function that makes its items. 2.0.101652 inlines that function's callers
+/// into one that takes no such argument: its second has a reference to the ID
+/// among its first words, a local beside itself.
+///
+/// # Safety
+/// `cx` is the second argument, four words at least.
+#[cfg(x86_desktop)]
+unsafe fn dropdown_server(guild: u64, cx: *const usize) -> Option<u64> {
+   /// Addresses and lengths are less than the ID of any server.
+   const LEAST: u64 = 1 << 52;
+   const NEAR: usize = 0x1000;
+   if guild >= LEAST {
+      return Some(guild);
+   }
+   if cx.is_null() || !cx.is_aligned() {
+      return None;
+   }
+   (0..4).find_map(|word| {
+      // SAFETY: one of the caller's four words.
+      let at = unsafe { cx.add(word).read() };
+      if at.abs_diff(cx.addr()) > NEAR || !at.is_multiple_of(size_of::<u64>()) {
+         return None;
+      }
+      // SAFETY: aligned, and in the stack frame that `cx` is in.
+      let id = unsafe { cx.with_addr(at).cast::<u64>().read() };
+      (id >= LEAST).then_some(id)
+   })
+}
+
+/// The server on screen.
+#[cfg(x86_desktop)]
+fn open_server() -> Option<u64> {
+   phoenix_runtime::platform()?.here().guild?.parse().ok()
+}
+
 #[cfg(x86_desktop)]
 unsafe extern "C" fn dropdown_items_detour(
    out: *mut RawMenuVec,
@@ -1958,9 +2000,14 @@ unsafe extern "C" fn dropdown_items_detour(
    let (Some(&items), Some(rows)) = (DROPDOWN_ITEMS_ORIG.get(), DROPDOWN_ROWS.get()) else {
       return out;
    };
+   // SAFETY: what Discord passes, or its caller's locals.
+   let server = unsafe { dropdown_server(guild, cx.cast()) };
    // SAFETY: forwards all arguments verbatim to Discord's function.
    let out = unsafe { items(out, cx, guild, kinds, len) };
    let surface = crate::menus::wanted_on("guild-header");
+   let Some(guild) = server.or_else(open_server) else {
+      return out;
+   };
    if (surface || active(MenuTarget::Guild) > 0) && holds_menu(out, rows.menu.size) {
       let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
          let opened = surface.then(|| crate::menus::Opened {
@@ -2984,6 +3031,9 @@ const fn label(key: &'static str, hash: u64, english: &'static str) -> Label {
    Label { key, hash, english }
 }
 
+/// The category menu's row web calls `edit-category`.
+const EDIT_CATEGORY: Label = label("EDIT_CATEGORY", 0x7AE8_87D8_B3C5_D3CD, "Edit Category");
+
 /// Discord's rows by the names `action.place` takes. Few have an id, so they
 /// are told apart by label.
 const ROWS: &[(&str, &[Label])] = &[
@@ -3350,6 +3400,12 @@ impl MenuRows<'_> {
          "mute-channel" => labelled_row(items, size, separator, mute_label(0)?),
          "unmute-channel" => labelled_row(items, size, separator, mute_label(1)?),
          "roles" => roles_row(&tags, separator),
+         "edit-category" => {
+            let Self::Native(syms) = self else {
+               return None;
+            };
+            named_row(syms, items, &EDIT_CATEGORY.text())
+         },
          _ => None,
       }
    }
@@ -3452,6 +3508,13 @@ fn labelled_row(
       !item.starts_with(&separator.to_ne_bytes())
          && item.as_chunks().0.windows(2).any(|words| *words == label)
    })
+}
+
+/// The index of the row `menu` labels `name`.
+fn named_row(menu: &impl Rows, items: &[u8], name: &str) -> Option<usize> {
+   items
+      .chunks_exact(menu.size())
+      .position(|item| menu.label(item).is_some_and(|label| label == name))
 }
 
 /// The index of a member's "Role" submenu, the one submenu alone in the group
@@ -4367,6 +4430,37 @@ mod tests {
 
    use super::*;
 
+   #[cfg(x86_desktop)]
+   #[test]
+   fn the_server_of_a_name_menu_is_an_id_and_no_address() {
+      const SERVER: u64 = 1_546_985_447_098_425_475;
+      struct Frame {
+         id:    u64,
+         words: [usize; 4],
+      }
+      let heap = Box::new(SERVER);
+      let mut frame = Frame {
+         id:    SERVER,
+         words: [0, 8, (&raw const *heap).addr(), 0],
+      };
+      let read = |frame: &Frame, guild| {
+         // SAFETY: four words, in a frame with what they point to.
+         unsafe { dropdown_server(guild, frame.words.as_ptr()) }
+      };
+      assert_eq!(
+         read(&frame, 42 << 56),
+         Some(42 << 56),
+         "the argument is one"
+      );
+      assert_eq!(read(&frame, 487_226_977_336), None);
+      frame.words[3] = (&raw const frame.id).addr();
+      assert_eq!(read(&frame, 487_226_977_336), Some(SERVER));
+      frame.id = 7;
+      assert_eq!(read(&frame, 0), None);
+      // SAFETY: a null pointer is not read.
+      assert_eq!(unsafe { dropdown_server(0, std::ptr::null()) }, None);
+   }
+
    #[test]
    fn a_press_from_another_account_does_not_run() {
       let made_by = |user| {
@@ -4429,6 +4523,69 @@ mod tests {
       let items = [row(4, 0x1000, 12), row(2, 0x1000, 11), row(0, 0x1000, 12)].concat();
       assert_eq!(labelled_row(&items, 32, 4, (0x1000, 12)), Some(2));
       assert_eq!(labelled_row(&items, 32, 4, (0x2000, 12)), None);
+   }
+
+   /// A wrong hash finds no translation, so the row would only be known in
+   /// English.
+   #[test]
+   fn labels_are_looked_up_by_their_own_key() {
+      for label in ROWS.iter().flat_map(|(_, labels)| *labels).chain([&EDIT_CATEGORY]) {
+         assert_eq!(label.hash, crate::discord_text::xxh64(label.key.as_bytes()), "{}", label.key);
+      }
+   }
+
+   #[test]
+   fn a_row_is_found_by_its_name() {
+      const SEPARATOR: u64 = 4;
+      const SIZE: usize = 32;
+
+      struct Menu;
+
+      impl Rows for Menu {
+         fn size(&self) -> usize {
+            SIZE
+         }
+
+         fn pusher(&self) -> VecPusher {
+            unreachable!("nothing is added")
+         }
+
+         fn separator(&self) -> Option<u64> {
+            Some(SEPARATOR)
+         }
+
+         fn label_at(&self, _item: &[u8]) -> Option<usize> {
+            Some(8)
+         }
+
+         fn item(&self, _: &ActionMeta, _: Target, _: Option<&MessageCopy>) -> Option<RawMenuItem> {
+            None
+         }
+
+         fn submenu(
+            &self,
+            _: &ActionMeta,
+            _: Target,
+            _: Option<&MessageCopy>,
+         ) -> Option<RawMenuItem> {
+            None
+         }
+      }
+
+      let row = |tag: u64, name: &'static str| {
+         [tag, SharedString::STATIC.into(), name.as_ptr().addr() as u64, name.len() as u64]
+            .map(u64::to_ne_bytes)
+            .concat()
+      };
+      let items = [
+         row(2, "Mute Category"),
+         row(SEPARATOR, "Edit Category"),
+         row(2, "Edit Category"),
+         row(2, "Delete Category"),
+      ]
+      .concat();
+      assert_eq!(named_row(&Menu, &items, EDIT_CATEGORY.english), Some(2));
+      assert_eq!(named_row(&Menu, &items, "Edit"), None);
    }
 
    #[test]

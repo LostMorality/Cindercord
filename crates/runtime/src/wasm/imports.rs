@@ -90,6 +90,10 @@ use crate::{
       web_url,
    },
    plugin_platform::host as plugin_host,
+   voice::{
+      OwnVoice,
+      VoiceState,
+   },
    wasm::{
       Guest,
       OWNED,
@@ -747,6 +751,15 @@ impl Guest {
    }
 }
 
+const fn voice_state(state: VoiceState) -> gateway::VoiceState {
+   gateway::VoiceState {
+      user:        state.user,
+      channel:     state.channel,
+      guild:       state.guild,
+      this_client: state.this_client,
+   }
+}
+
 impl gateway::Host for Guest {
    fn subscribe(
       &mut self,
@@ -759,6 +772,21 @@ impl gateway::Host for Guest {
 
    fn online_friends(&mut self) -> Option<u32> {
       crate::presence::online_friends()
+   }
+
+   fn voice_states(&mut self, channel: Option<u64>) -> Vec<gateway::VoiceState> {
+      crate::voice::states(channel)
+         .into_iter()
+         .map(voice_state)
+         .collect()
+   }
+
+   fn own_voice_state(&mut self) -> gateway::OwnVoice {
+      match crate::voice::own() {
+         OwnVoice::Unknown => gateway::OwnVoice::Unknown,
+         OwnVoice::Outside => gateway::OwnVoice::Outside,
+         OwnVoice::Joined(state) => gateway::OwnVoice::Joined(voice_state(state)),
+      }
    }
 }
 
@@ -2046,6 +2074,26 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
          crate::platform()
             .ok_or(crate::discord::DiscordError::NotStarted)
             .and_then(|platform| platform.set_account_switch(&key, on))
+            .map_err(|err| err.to_string())
+      })
+      .await
+      .ok_or("no thread")?
+   }
+
+   async fn set_account_status(
+      accessor: &Accessor<T, Self>,
+      status: discord_write::AccountStatus,
+   ) -> Result<(), String> {
+      let status = match status {
+         discord_write::AccountStatus::Online => crate::AccountStatus::Online,
+         discord_write::AccountStatus::Idle => crate::AccountStatus::Idle,
+         discord_write::AccountStatus::DoNotDisturb => crate::AccountStatus::DoNotDisturb,
+         discord_write::AccountStatus::Invisible => crate::AccountStatus::Invisible,
+      };
+      off_thread(&owner(accessor), move || {
+         crate::platform()
+            .ok_or(crate::discord::DiscordError::NotStarted)
+            .and_then(|platform| platform.set_account_status(status))
             .map_err(|err| err.to_string())
       })
       .await
@@ -4017,6 +4065,10 @@ impl ui::Host for Guest {
          ctrl:      held.ctrl,
          alt:       held.alt,
       })
+   }
+
+   fn window_focused(&mut self) -> Option<bool> {
+      crate::platform()?.window_focused()
    }
 
    fn open_page(

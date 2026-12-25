@@ -1,0 +1,30 @@
+package sunbird:plugin@0.1.0;
+
+/// Talks to programs on this computer. Needs the `local-sockets` grant. Every address is
+/// 127.0.0.1, only the port is the plugin's to pick. Desktop only.
+interface local-sockets {
+   variant socket-error {
+      not-on-this-platform,
+      /// A port of 0, or a path that is no `/path?query`.
+      invalid,
+      timeout,
+      /// The other side is gone.
+      closed,
+      /// Over 1 MiB of text, or 65507 bytes in a datagram.
+      too-large,
+      failed(string),
+   }
+
+   /// Dropping it closes the connection.
+   resource web-socket {
+      /// Opens `ws://127.0.0.1:<port><path>`, within 3 seconds.
+      connect: static async func(port: u16, path: string) -> result<web-socket, socket-error>;
+      send: async func(text: string) -> result<_, socket-error>;
+      /// The next text message, or `closed` once there is none to come. Past 64 unread ones, new
+      /// messages are left out.
+      receive: async func() -> result<string, socket-error>;
+   }
+
+   /// Sends one UDP datagram to `port`. Nothing tells whether a program took it.
+   send-datagram: async func(port: u16, bytes: list<u8>) -> result<_, socket-error>;
+}

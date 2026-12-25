@@ -31,7 +31,8 @@ use crate::banner;
 pub enum PermissionError {
    #[error(
       "@permissions: {0} is not one of gateway, rewrite, gateway-send, discord, discord-read, \
-       discord-write, http, database, files, messages, global-shortcuts, hooks, native"
+       discord-write, http, database, files, dropped-files, local-sockets, messages, \
+       global-shortcuts, hooks, native"
    )]
    Unknown(String),
 }
@@ -57,6 +58,11 @@ pub enum Permission {
    Database,
    /// Create files in a new export folder, without read access.
    Files,
+   /// Reading the files the user drops on or pastes into a chat, and putting
+   /// others in their place.
+   DroppedFiles,
+   /// Web sockets and datagrams to programs on this computer.
+   LocalSockets,
    /// Reading and rewriting message and composer text.
    Messages,
    /// Shortcuts pressed in any app, and recording one, which takes the next key
@@ -81,6 +87,8 @@ impl Permission {
          Self::Http => "Web requests",
          Self::Database => "Plugin database",
          Self::Files => "Save files",
+         Self::DroppedFiles => "Dropped files",
+         Self::LocalSockets => "Local connections",
          Self::Messages => "Messages",
          Self::GlobalShortcuts => "Global shortcuts",
          Self::Hooks => "Hooks",
@@ -99,6 +107,8 @@ impl Permission {
          Self::Http => "any host",
          Self::Database => "read and write its own SQLite database",
          Self::Files => "write new files in Cindercord's exports folder",
+         Self::DroppedFiles => "read and replace files you drop or paste into a chat",
+         Self::LocalSockets => "talk to other programs on this computer",
          Self::Messages => "read and rewrite",
          Self::GlobalShortcuts => "keys pressed in any app",
          Self::Hooks => "full access",
@@ -118,6 +128,8 @@ impl fmt::Display for Permission {
          Self::Http => "http",
          Self::Database => "database",
          Self::Files => "files",
+         Self::DroppedFiles => "dropped-files",
+         Self::LocalSockets => "local-sockets",
          Self::Messages => "messages",
          Self::GlobalShortcuts => "global-shortcuts",
          Self::Hooks => "hooks",
@@ -139,6 +151,8 @@ impl FromStr for Permission {
          "http" => Ok(Self::Http),
          "database" => Ok(Self::Database),
          "files" => Ok(Self::Files),
+         "dropped-files" => Ok(Self::DroppedFiles),
+         "local-sockets" => Ok(Self::LocalSockets),
          "messages" => Ok(Self::Messages),
          "global-shortcuts" => Ok(Self::GlobalShortcuts),
          "hooks" => Ok(Self::Hooks),
@@ -485,6 +499,8 @@ impl Permissions {
                   Permission::Native
                      | Permission::GlobalShortcuts
                      | Permission::Files
+                     | Permission::DroppedFiles
+                     | Permission::LocalSockets
                      | Permission::Database
                ) && declared.contains(&Permission::Hooks))
          },
@@ -650,6 +666,8 @@ mod tests {
       assert!(hooks.allows(Permission::Http));
       for grant in [
          Permission::Files,
+         Permission::DroppedFiles,
+         Permission::LocalSockets,
          Permission::Database,
          Permission::GlobalShortcuts,
          Permission::Native,

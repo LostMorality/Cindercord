@@ -83,8 +83,12 @@ fn show_dialog(user: u64) -> Result<(), String> {
          let known = profiles.get(&user)?;
          let name = known.name.as_deref().unwrap_or("User");
          let total = count(known);
-         let noun = if total == 1 { "Review" } else { "Reviews" };
-         Some((format!("{name}'s Reviews ({total} {noun})"), total))
+         let shown = if total == 0 {
+            String::new()
+         } else {
+            format!(" ({total} Reviews)")
+         };
+         Some((format!("{name}'s Reviews{shown}"), total))
       })
       .ok_or("profile closed")?;
    let tag = next_tag();
@@ -345,10 +349,15 @@ fn composer(user: u64, known: &Known, body: &Node) -> Result<(), String> {
       body.insert(&login, None);
       return Ok(());
    }
-   let placeholder = known.name.as_ref().map_or_else(
-      || "Write a review".to_owned(),
-      |name| format!("Review @{name}"),
-   );
+   let me = current_user().map(|id| id.to_string());
+   let reviewed = known.page.iter().flat_map(|page| &page.reviews).any(|review| {
+      Some(&review.sender.discord_id) == me.as_ref()
+   });
+   let placeholder = match known.name.as_ref() {
+      Some(name) if reviewed => format!("Update review for @{name}"),
+      Some(name) => format!("Review @{name}"),
+      None => "Write a review".to_owned(),
+   };
    let tag = register(Action::Send(user));
    let input = Node::create(
       tag,
@@ -424,10 +433,11 @@ pub(super) fn draw(user: u64) -> Result<(), String> {
          }))?;
          let mut rows = reviews.iter().filter(|r| can_vote(r)).peekable();
          if known.page.is_some() && rows.peek().is_none() {
-            list.insert(
-               &text_node("No reviews yet.", TextStyle::Muted, next_tag())?,
-               None,
+            let what = if known.server { "server" } else { "user" };
+            let nobody = format!(
+               "Looks like nobody reviewed this {what} yet. You could be the first!"
             );
+            list.insert(&text_node(&nobody, TextStyle::Muted, next_tag())?, None);
          }
          for review in rows {
             list.insert(&review_row(user, review, known)?, None);

@@ -1063,6 +1063,7 @@ fn trace(name: &str, data: Option<&str>) {
    }
 }
 
+#[expect(clippy::too_many_lines, reason = "one event's way through, in order")]
 unsafe fn run_detour(
    store: *mut c_void,
    event: *const GatewayEvent,
@@ -1102,13 +1103,28 @@ unsafe fn run_detour(
       log::error!("gateway event without a registry entry, dropped");
       return HandlerResult::ok(gateway.ok);
    };
+   // Dispatch observers know the event by the text Discord gave it.
+   let source = event;
+   let raised = data().and_then(|json| crate::volume_sync::raise_event(name, json));
+   let swapped = raised.as_deref().map(|json| {
+      GatewayEvent {
+         data: RawStr {
+            ptr: json.as_ptr(),
+            len: json.len(),
+         },
+         ..*source
+      }
+   });
+   let event = swapped.as_ref().unwrap_or(source);
+   // SAFETY: as above, or `raised`, which outlives this call.
+   let data = || unsafe { text(event.data) };
    let original = fallback.unwrap_or_else(|| gateway.original(id));
    // SAFETY: forwarded to the hooked handler unchanged or with replaced data.
    let call = |event: &GatewayEvent| unsafe { original(store, event, ctx) };
    let replace = |json: &str, notify: bool| {
       if notify {
          #[cfg(not(any(target_os = "android", target_os = "ios")))]
-         record_rewrite(name, event, ObserverAction::Replace(json.into()));
+         record_rewrite(name, source, ObserverAction::Replace(json.into()));
       }
       call(&GatewayEvent {
          data: RawStr {
@@ -1126,16 +1142,23 @@ unsafe fn run_detour(
       },
       Arrival::Spent => {
          #[cfg(not(any(target_os = "android", target_os = "ios")))]
-         record_rewrite(name, event, ObserverAction::Drop);
+         record_rewrite(name, source, ObserverAction::Drop);
          return HandlerResult::ok(gateway.ok);
       },
       Arrival::Other => {},
    }
    trace(name, data());
+   #[cfg(not(any(target_os = "android", target_os = "ios")))]
+   if let Some(json) = &raised {
+      record_rewrite(name, source, ObserverAction::Replace(json.as_str().into()));
+   }
    match (name, data()) {
       ("READY_SUPPLEMENTAL", Some(json)) => crate::presence::ready_supplemental(json),
       ("PRESENCE_UPDATE", Some(json)) => crate::presence::presence_update(json),
       _ => {},
+   }
+   if let Some(json) = data() {
+      crate::voice::follow(name, json);
    }
 
    if gateway.ahead[id.index()].swap(false, Ordering::AcqRel) {
@@ -1158,7 +1181,7 @@ unsafe fn run_detour(
    let (result, data) = match &before {
       Before::Drop => {
          #[cfg(not(any(target_os = "android", target_os = "ios")))]
-         record_rewrite(name, event, ObserverAction::Drop);
+         record_rewrite(name, source, ObserverAction::Drop);
          HANDLING.set(None);
          return HandlerResult::ok(gateway.ok);
       },

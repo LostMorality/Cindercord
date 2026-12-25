@@ -33,7 +33,6 @@ use crate::{
 /// Discord's gateway JSON is compact, so `READY` and `READY_SUPPLEMENTAL` hold
 /// this prefix and other frames are skipped with one scan.
 const READY_PREFIX: &[u8] = br#""t":"READY"#;
-const SUPPLEMENTAL_TAG: &[u8] = br#""t":"READY_SUPPLEMENTAL""#;
 
 #[derive(Deserialize)]
 struct Message<'a> {
@@ -89,7 +88,7 @@ impl Sink for Socket {
       let staff = cfg!(target_os = "ios") && phoenix_runtime::staff_enabled();
       let want_ready = staff || ready.is_some_and(gateway::listened);
       let want_supplemental = supplemental.is_some_and(gateway::listened);
-      if !(want_ready || want_supplemental) || memmem::find(frame, READY_PREFIX).is_none() {
+      if memmem::find(frame, READY_PREFIX).is_none() {
          return Action::Pass;
       }
       let Ok(items) = decode_dispatch(frame) else {
@@ -106,23 +105,19 @@ impl Sink for Socket {
             if ws.is_some_and(|number| event != number) {
                return None;
             }
-            // Either one runs to megabytes, so only the one wanted is parsed.
-            let is_supplemental = memmem::find(body, SUPPLEMENTAL_TAG).is_some();
-            let wanted = if is_supplemental {
-               want_supplemental
-            } else {
-               want_ready
-            };
-            if !wanted {
-               return None;
-            }
             let message = serde_json::from_slice::<Message<'_>>(body).ok()?;
-            let (event, is_ready) = match message.t {
-               Some("READY") => (ready?, true),
-               Some("READY_SUPPLEMENTAL") => (supplemental?, false),
+            let name = message.t?;
+            let (event, is_ready, wanted) = match name {
+               "READY" => (ready, true, want_ready),
+               "READY_SUPPLEMENTAL" => (supplemental, false, want_supplemental),
                _ => return None,
             };
             let data = message.d?.get();
+            phoenix_runtime::voice::follow(name, data);
+            if !wanted {
+               return None;
+            }
+            let event = event?;
             let intercepted = gateway::intercept_ahead(event, data);
             let marked = (is_ready && staff)
                .then(|| with_staff(intercepted.as_deref().unwrap_or(data)))

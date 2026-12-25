@@ -42,7 +42,7 @@ use crate::permissions::Permissions;
 
 pub mod account;
 pub mod arguments;
-mod atomic_file;
+pub mod atomic_file;
 pub mod capabilities;
 pub mod codecs;
 pub mod console;
@@ -76,6 +76,8 @@ pub mod timestamps;
 pub mod traffic;
 pub mod uistate;
 pub mod update;
+pub mod voice;
+pub mod volume_sync;
 pub mod wasm;
 
 /// The one line that names what Cindercord is built on, shown on the settings
@@ -93,6 +95,7 @@ pub const WARRANTY: &str = "Cindercord comes with ABSOLUTELY NO WARRANTY, to the
                             the terms of its licence.";
 
 pub use platform::{
+   AccountStatus,
    Align,
    BannerPicture,
    BoxHover,
@@ -987,6 +990,35 @@ pub fn next_surface_id() -> u64 {
 #[must_use]
 pub fn wasm_surface_filter(listener: u64, payload: &str) -> Option<String> {
    wasm::surfaces::filter(listener, payload)
+}
+
+/// Whether a plugin wants the files dropped on or pasted into a chat.
+#[must_use]
+pub fn wants_dropped_files() -> bool {
+   wasm::dropped::wanted()
+}
+
+/// Offers `paths`, dropped on or, when `pasted`, pasted into `channel`, to the
+/// plugins that want them. Whether one took them, so the client must not stage
+/// them itself. Blocks.
+#[must_use]
+pub fn offer_dropped_files(channel: u64, pasted: bool, paths: &[std::path::PathBuf]) -> bool {
+   wasm::dropped::offer(channel, pasted, paths)
+}
+
+/// What a server answers a WebSocket client that sent `key`, for the servers
+/// plugin tests stand in with.
+#[must_use]
+pub fn web_socket_answer(key: &str) -> String {
+   wasm::sockets::accept(key)
+}
+
+/// Tells the wasm plugins that Discord closes and waits for their last storage
+/// writes, `limit` at most.
+pub fn closing(limit: std::time::Duration) {
+   if let Some(host) = wasm::host() {
+      host.closing(limit);
+   }
 }
 
 /// Queues an event with JSON `payload` for the wasm plugin behind surface

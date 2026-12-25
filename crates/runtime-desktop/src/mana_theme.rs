@@ -49,9 +49,13 @@ use phoenix_themes::{
    Picked,
    ResolvedPalette,
    ThemeConfig,
+   ThemeMeta,
    ThemeMode,
    ThemeSpec,
-   elements::Elements,
+   elements::{
+      Elements,
+      rules::Rule,
+   },
    load_active_spec,
    load_config,
    read_contained_theme,
@@ -221,6 +225,8 @@ struct CachedSpec {
    /// resolves them again.
    params:   bool,
    elements: Arc<Elements>,
+   /// What it was resolved from, for rules added over it to read its variables.
+   spec:     Arc<ThemeSpec>,
 }
 
 impl CachedSpec {
@@ -236,6 +242,7 @@ impl CachedSpec {
             shader: spec.has_shader,
             params: spec.reads_params(),
             elements: Arc::new(elements),
+            spec: Arc::new(spec.clone()),
          }
       })
    }
@@ -294,6 +301,9 @@ struct ThemeState {
    /// Element rules went into effect outside the theme flush, which still has
    /// to repaint for them.
    repaint:             bool,
+   /// Element rules plugins added over whatever theme shows, by the id of the
+   /// look that holds them, so in the order they came.
+   added:               BTreeMap<u64, ThemeSpec>,
 }
 
 impl Default for ThemeState {
@@ -312,6 +322,7 @@ impl Default for ThemeState {
          ring_next:           0,
          flushed_radius_bits: f32::NAN.to_bits(),
          repaint:             false,
+         added:               BTreeMap::new(),
       }
    }
 }
@@ -605,7 +616,8 @@ fn publish_watch(gen_id: u64, next: Option<WatchedTheme>) {
    if gen_id < slot.generation {
       return;
    }
-   let should_spawn = next.is_some();
+   // Tests poll by themselves, and the watcher would race them.
+   let should_spawn = next.is_some() && !cfg!(test);
    slot.generation = gen_id;
    slot.watched = next;
    cvar.notify_one();
@@ -1207,7 +1219,81 @@ fn publish_for_state(state: &ThemeState, cached: Option<&CachedSpec>) {
       Some(file) => file,
       None => "quick CSS",
    };
-   crate::elements::apply(cached.map(|c| &c.elements), source, state.home.as_deref());
+   let theme = cached.map(|c| &c.elements);
+   let shown = with_added(cached.map(|c| &*c.spec), &state.added);
+   crate::elements::apply(theme, shown.as_ref().or(theme), source, state.home.as_deref());
+}
+
+/// The rules of `theme` with those plugins `added` after them, `None` without
+/// any.
+fn with_added(
+   theme: Option<&ThemeSpec>,
+   added: &BTreeMap<u64, ThemeSpec>,
+) -> Option<Arc<Elements>> {
+   (!added.is_empty()).then(|| {
+      let theme = theme.cloned().unwrap_or_default();
+      let all = added.values().fold(theme, |all, rules| all.merge(rules));
+      Arc::new(all.elements())
+   })
+}
+
+/// Adds the element rules of `css` after those of the theme and of quick CSS
+/// until [`drop_rules`] takes `id`'s back. The theme and its tokens stay.
+pub fn add_rules(id: u64, css: &str) -> Result<(), String> {
+   let rules = ThemeSpec {
+      // A mode or name it declares is the theme's to say.
+      meta: ThemeMeta::default(),
+      ..ThemeSpec::parse_css(css)
+   };
+   let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+   let theme = state.active_spec.as_ref().map(|cached| &*cached.spec);
+   let theme = theme.cloned().unwrap_or_default();
+   // Its own rules alone, with the variables of the theme showing.
+   let read = ThemeSpec {
+      source: rules.source.clone(),
+      ..theme.merge(&rules)
+   }
+   .elements();
+   // Some variables make rules by themselves, the theme's here too.
+   let given = ThemeSpec {
+      source: Vec::new(),
+      ..theme
+   }
+   .elements();
+   for problem in &read.problems {
+      log::warn!("element rules: added by a plugin: {problem}");
+   }
+   // A rule none of whose declarations can be read is one that sets nothing.
+   let sets_nothing = |rules: &[Rule], given: &[Rule]| {
+      rules
+         .iter()
+         .all(|rule| rule.props.is_empty() || given.contains(rule))
+   };
+   if read.faces.is_empty()
+      && sets_nothing(&read.dark.rules, &given.dark.rules)
+      && sets_nothing(&read.light.rules, &given.light.rules)
+   {
+      return Err(read.problems.first().map_or_else(
+         || "the CSS has no element rules".to_owned(),
+         ToString::to_string,
+      ));
+   }
+   state.added.insert(id, rules);
+   publish_for_state(&state, state.active_spec.as_ref());
+   drop(state);
+   request_apply();
+   Ok(())
+}
+
+/// Takes back the rules `id` added, if it did.
+pub fn drop_rules(id: u64) {
+   let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+   if state.added.remove(&id).is_none() {
+      return;
+   }
+   publish_for_state(&state, state.active_spec.as_ref());
+   drop(state);
+   request_apply();
 }
 
 /// Lock-free active `--radius-scale` multiplier, or `None` when unset.
@@ -1593,7 +1679,6 @@ pub fn debug_tokens(requested: Option<&[String]>) -> DebugTokens {
 
 /// Draws every view again, the ones Discord keeps from their last layout too,
 /// which a redraw request leaves as they are.
-#[cfg(x86_desktop)]
 pub fn repaint() {
    STATE.lock().unwrap_or_else(PoisonError::into_inner).repaint = true;
    request_apply();
@@ -2314,8 +2399,10 @@ pub(crate) mod tests {
       STATE,
       ThemeMode,
       WATCH_STATE,
+      add_rules,
       apply_file,
       commit_generation,
+      drop_rules,
       flush_pending_inner,
       handle_set_global,
       layout_within_bounds,
@@ -2346,6 +2433,7 @@ pub(crate) mod tests {
          state.config = ThemeConfig::default();
          state.active_spec = None;
          state.ephemeral_active = false;
+         state.added.clear();
          drop(state);
          show_saved(true);
          sync_radius_scale(None);
@@ -2653,6 +2741,49 @@ pub(crate) mod tests {
 
       reset_for_test();
       let _ = std::fs::remove_dir_all(&tmp);
+   }
+
+   /// Added rules come after the theme's, read its variables, stay through a
+   /// change of theme and leave with what added them.
+   #[test]
+   fn added_rules_go_over_any_theme_and_leave_it_alone() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let in_effect = || {
+         crate::elements::flush(ThemeMode::Dark);
+         crate::elements::rules_in_effect()
+      };
+      add_rules(7, "#rail-nav { display: none; }").expect("a rule");
+      assert_eq!(in_effect(), 1, "without a theme");
+
+      let theme = ":root { --background-base-low: #102030; --gap: 3px; }\n#nav { gap: 1px; }";
+      assert!(set_css(theme));
+      assert_eq!(in_effect(), 2, "after the theme's own");
+      add_rules(9, ":root { --background-base-low: #ffffff; }\n#a { gap: var(--gap); }")
+         .expect("the theme's variable");
+      assert_eq!(in_effect(), 3);
+      let low = phoenix_themes::Color::rgb(0x10, 0x20, 0x30);
+      assert_eq!(shown("background-base-low"), Some(low), "no color of Discord's changes");
+
+      drop_rules(7);
+      drop_rules(7);
+      assert_eq!(in_effect(), 2);
+      restore_persisted();
+      assert_eq!(in_effect(), 1, "the theme went, the rule stays");
+      drop_rules(9);
+      assert_eq!(in_effect(), 0);
+
+      assert!(add_rules(11, ":root { --background-base-low: #ffffff; }").is_err());
+      assert!(add_rules(11, "#a { nonsense: 1; }").is_err());
+      // What the theme's own variables and faces make is not the plugin's.
+      assert!(set_css(
+         ":root { --background-shading: rgba(2, 1, 3, 0.6); }\n\
+          @font-face { font-family: \"Mine\"; src: url(\"mine.ttf\"); }",
+      ));
+      assert!(add_rules(11, ":root { --background-base-low: #ffffff; }").is_err());
+      restore_persisted();
+      assert_eq!(in_effect(), 0);
+      reset_for_test();
    }
 
    #[test]

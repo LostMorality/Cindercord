@@ -1930,52 +1930,59 @@ pub fn mute_labels(ix: &Index<'_>) -> Found<MuteLabels> {
 /// word of its return slot and stores a vtable two words on.
 #[cfg(desktop_locators)]
 fn item_select(ix: &Index<'_>, build: &Func<'_>) -> Found<(usize, u64)> {
-   let out = ix.isa.slot().ok_or("ISA has no return slot")?;
    let mut found = Vec::new();
    for handler in item_handlers(ix, build) {
-      let mut tag = None;
-      let mut vtable = false;
-      let flat = handler.flat_steps();
-      let head = &flat[..flat.len().min(MENU_HEAD)];
-      flow::follow(ix.isa, head, out, |step, holds| {
-         if let Some((base, 0, 8)) = clears(ix, step)
-            && holds(base)
-         {
-            tag = Some(0);
-         }
-         match step.op {
-            Op::Store {
-               value: Value::Imm(value),
-               base,
-               offset: 0,
-               size: 8,
-            } if holds(base) => tag = Some(value),
-            Op::Store {
-               value,
-               base,
-               offset: 0,
-               size: 8,
-            } if holds(base) && ix.isa.is_zero(value) => tag = Some(0),
-            Op::Store {
-               base,
-               offset: 16,
-               size: 8,
-               ..
-            } if holds(base) => vtable = true,
-            Op::StorePair {
-               base,
-               offset: 8 | 16,
-               size: 8,
-               ..
-            } if holds(base) => vtable = true,
-            _ => {},
-         }
-      });
-      if let Some(tag) = tag.filter(|_| vtable) {
+      if let Some(tag) = item_answer(ix, &handler, MENU_HEAD)? {
          found.push((handler.start, tag));
       }
    }
    only(found, "the server menu's click handler")
+}
+
+/// The tag `handler` writes into its return slot before an `Rc<dyn Fn>` in its
+/// first `steps`, `None` when it writes no such answer.
+#[cfg(desktop_locators)]
+pub(crate) fn item_answer(ix: &Index<'_>, handler: &Func<'_>, steps: usize) -> Found<Option<u64>> {
+   let out = ix.isa.slot().ok_or("ISA has no return slot")?;
+   let mut tag = None;
+   let mut vtable = false;
+   let flat = handler.flat_steps();
+   let head = &flat[..flat.len().min(steps)];
+   flow::follow(ix.isa, head, out, |step, holds| {
+      if let Some((base, 0, 8)) = clears(ix, step)
+         && holds(base)
+      {
+         tag = Some(0);
+      }
+      match step.op {
+         Op::Store {
+            value: Value::Imm(value),
+            base,
+            offset: 0,
+            size: 8,
+         } if holds(base) => tag = Some(value),
+         Op::Store {
+            value,
+            base,
+            offset: 0,
+            size: 8,
+         } if holds(base) && ix.isa.is_zero(value) => tag = Some(0),
+         Op::Store {
+            base,
+            offset: 16,
+            size: 8,
+            ..
+         } if holds(base) => vtable = true,
+         Op::StorePair {
+            base,
+            offset: 8 | 16,
+            size: 8,
+            ..
+         } if holds(base) => vtable = true,
+         _ => {},
+      }
+   });
+   Ok(tag.filter(|_| vtable))
 }
 
 /// The builder of an open submenu's rows, handed to the menu beside
@@ -3445,6 +3452,17 @@ fn stack_reads(ix: &Index<'_>, func: &Func<'_>, depth: u8) -> Option<usize> {
 /// whatever gets the address can read it.
 #[cfg(desktop_locators)]
 pub(super) fn stack_reads_in_place(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+   stack_reads_where(ix, func, |_| false)
+}
+
+/// [`stack_reads_in_place`] where an indexed read off a slot `local` answers
+/// for stays in the function's own frame. Slots count from `sp` at entry.
+#[cfg(desktop_locators)]
+pub(super) fn stack_reads_where(
+   ix: &Index<'_>,
+   func: &Func<'_>,
+   local: impl Fn(isize) -> bool,
+) -> Option<usize> {
    use iced_x86::{
       InstructionInfoFactory,
       OpAccess,
@@ -3490,8 +3508,12 @@ pub(super) fn stack_reads_in_place(ix: &Index<'_>, func: &Func<'_>) -> Option<us
             }
             continue;
          }
-         if matches!(at, Some(Val::Stack(_))) && insn.memory_index() != iced_x86::Register::None {
-            if !matches!(access, OpAccess::Write | OpAccess::CondWrite) {
+         if let Some(Val::Stack(at)) = at
+            && insn.memory_index() != iced_x86::Register::None
+         {
+            let inside = isize::try_from(insn.memory_displacement64().cast_signed())
+               .is_ok_and(|disp| local(at + disp));
+            if !inside && !matches!(access, OpAccess::Write | OpAccess::CondWrite) {
                reads = None;
             }
             continue;

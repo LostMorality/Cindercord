@@ -185,6 +185,11 @@ unsafe fn composer_key(
 unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool, bool) {
    let original = *ORIGINAL.wait();
    let layout = KEY_DOWN.wait();
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   // SAFETY: the event this call owns, for the host's live window.
+   unsafe {
+      crate::window_clicks::see(window.addr(), event);
+   }
    // SAFETY: forwards the host's live window, owned event, and app.
    if let Some(result) =
       unsafe { crate::autoscroll::input(window, event, app, layout.tag, *DROP_EVENT.wait()) }
@@ -232,7 +237,7 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
       copy = ctrl && no_others && named(b"c");
       if bare
          && ((enter && crate::modal::submit_on_enter(app))
-            || (escape && crate::modal::escape_over_profile()))
+            || (escape && crate::modal::escape_over_windows()))
       {
          // SAFETY: this call takes the input the original would drop.
          unsafe { (DROP_EVENT.wait())(event) };

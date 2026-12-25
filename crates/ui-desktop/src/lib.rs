@@ -505,6 +505,21 @@ pub fn set_pointer_source(source: fn() -> Option<Pointer>) {
    let _ = SOURCE.set(source);
 }
 
+/// What answers [`focused`] on Linux, handed in as [`SOURCE`] is and from the
+/// same events.
+static FOCUS: OnceLock<fn() -> Option<bool>> = OnceLock::new();
+
+/// Sets what [`focused`] answers on Linux. Only the first source counts, and
+/// every other OS asks its own API and ignores it.
+pub fn set_focus_source(source: fn() -> Option<bool>) {
+   let _ = FOCUS.set(source);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn focus_source() -> Option<bool> {
+   FOCUS.get().and_then(|source| source())
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn pointer_source() -> Option<Pointer> {
    SOURCE.get().and_then(|source| source())
@@ -541,11 +556,12 @@ pub fn open_url(url: &str) -> Result<(), Error> {
    Os::open(url)
 }
 
-/// Whether `url` is a link Equicord's `OpenInApp` hands an app: Spotify, a Steam
-/// store or community page, the Epic store, Tidal, Apple Music, VRCX or a
-/// Telegram name.
+/// Whether `url` is a link Equicord's `OpenInApp` or `SteamStatusSync` hands an
+/// app.
 ///
-/// The runtime's `apps.open-app-url` checks the same list.
+/// Those are Spotify, a Steam store or community page, one of four Steam
+/// friends statuses, the Epic store, Tidal, Apple Music, VRCX or a Telegram
+/// name. The runtime's `apps.open-app-url` checks the same list.
 #[must_use]
 pub fn app_link(url: &str) -> bool {
    fn path_only(rest: &str) -> bool {
@@ -562,11 +578,15 @@ pub fn app_link(url: &str) -> bool {
          "steamcommunity.com" | "store.steampowered.com" | "help.steampowered.com"
       ) && path_only(rest)
    }
+   fn steam_status(rest: &str) -> bool {
+      matches!(rest, "online" | "away" | "invisible" | "offline")
+   }
    /// A link prefix and the test for what follows it.
    type Link = (&'static str, fn(&str) -> bool);
-   const LINKS: [Link; 7] = [
+   const LINKS: [Link; 8] = [
       ("spotify:", path_only),
       ("steam://openurl/https://", steam_page),
+      ("steam://friends/status/", steam_status),
       ("com.epicgames.launcher://store/", path_only),
       ("tidal://", path_only),
       ("itunes://music.apple.com/", path_only),

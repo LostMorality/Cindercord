@@ -1161,8 +1161,10 @@ declare namespace Phoenix {
   }
 
   /// An area of host operations and events: `composer`, `profile`, `menus`, `backdrop`,
-  /// `presence`, `plugin-store`, `audio` or `settings-pages`. `presence` and `plugin-store`
-  /// need `hooks`. Arguments, answers and payloads are plain JSON values.
+  /// `presence`, `plugin-store`, `audio`, `settings-pages`, `games` or `window`. `presence` and
+  /// `plugin-store` need `hooks`. Arguments, answers and payloads are plain JSON values. `games`
+  /// sends `changed` with `{ running }`, how many running games Discord detects, each time that
+  /// number changes.
   type SurfaceArea =
     | "composer"
     | "profile"
@@ -1171,7 +1173,9 @@ declare namespace Phoenix {
     | "presence"
     | "plugin-store"
     | "audio"
-    | "settings-pages";
+    | "settings-pages"
+    | "games"
+    | "window";
 
   interface Surfaces {
     /// Runs `op` of `area`. Throws `"<area> <op>: <reason>"` when refused, the reason one of
@@ -2212,7 +2216,8 @@ declare namespace Phoenix {
     /// found. Desktop Phoenix only.
     floorRelativeTime?(): Remover;
     /// Whether one of Discord's windows is in front with the keyboard focus: false while it is
-    /// minimized or another app is in front. Desktop Phoenix on Windows only.
+    /// minimized or another app is in front. Desktop Phoenix only, and left out where the OS
+    /// can't tell as the plugin starts.
     isFocused?(): boolean;
     /// Runs `run` and consumes the key while Discord is focused. `ctrl` or `alt` is required.
     /// Desktop supports letters and digits. Where the GPUI shortcut hook is available, use

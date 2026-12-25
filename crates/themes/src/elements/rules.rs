@@ -100,6 +100,9 @@ pub struct Index {
    others:      Vec<(Target, u32)>,
    /// Whether a rule asks for the height of a container.
    pub heights: bool,
+   /// Whether a rule for painted text sets its letters too, which is done as
+   /// it is laid out.
+   pub letters: bool,
 }
 
 impl Index {
@@ -107,6 +110,18 @@ impl Index {
    pub(crate) fn new(rules: &[Rule]) -> Self {
       let mut index = Self {
          heights: rules.iter().any(|rule| rule.selector.asks_height()),
+         letters: rules.iter().any(|rule| {
+            rule.target() == Target::Text
+               && rule
+                  .props
+                  .iter()
+                  .any(|prop| {
+                     matches!(
+                        prop,
+                        Prop::LetterSpacing(_) | Prop::Uppercase(_) | Prop::FontWeight(_)
+                     )
+                  })
+         }),
          ..Self::default()
       };
       for (number, rule) in (0u32..).zip(rules) {

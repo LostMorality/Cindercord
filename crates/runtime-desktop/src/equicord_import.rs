@@ -1,8 +1,18 @@
 //! Brings settings over from the Equicord client's `settings.json`, once
 //! each, before the plugins load: those a ported plugin keeps in its own
 //! storage, its settings page's switches, which `plugins.json` keeps, and
-//! those of each installed `eq-` shim into `plugins.json`.
-//! Equicord's file is only read.
+//! those of each installed `eq-` shim into `plugins.json`. What the plugins
+//! keep in the browser's database instead comes over in [`data`].
+//! Equicord's files are only read.
+
+mod bytes;
+mod data;
+#[cfg(test)]
+mod fixture;
+mod indexed_db;
+mod leveldb;
+mod snappy;
+mod structured_clone;
 
 use std::{
    collections::{
@@ -90,6 +100,7 @@ const IMPORTS: [Import; 13] = [
 
 /// The file under phoenix's home listing the imports done, as
 /// `<plugin>/<key>`, so a setting cleared later is never brought back.
+/// Deleting it offers everything again.
 const DONE_FILE: &str = "equicord-imports.json";
 
 /// A Discord id, as a string of digits.
@@ -108,24 +119,40 @@ fn switch(value: &Value) -> Option<Value> {
    value.as_bool().map(Value::Bool)
 }
 
-/// Runs every import not done yet, from Equicord's settings if it has any.
+/// Equicord's `settings.json`, if it has one.
+fn equicord_settings() -> Option<Value> {
+   let root = phoenix_themes::equicord::equicord_dir()?;
+   let bytes = fs::read(root.join("settings").join("settings.json")).ok()?;
+   serde_json::from_slice(&bytes)
+      .inspect_err(|_| log::warn!("equicord import: Equicord's settings.json is not JSON"))
+      .ok()
+}
+
+/// Runs every import not done yet, from Equicord's settings and the database
+/// of each Electron client, if there are any.
 pub fn run(home: &Path) {
-   let Some(root) = phoenix_themes::equicord::equicord_dir() else {
-      return;
-   };
-   let Ok(bytes) = fs::read(root.join("settings").join("settings.json")) else {
-      return;
-   };
-   let Ok(settings) = serde_json::from_slice::<Value>(&bytes) else {
-      log::warn!("equicord import: Equicord's settings.json is not JSON");
-      return;
-   };
    let done_path = home.join(DONE_FILE);
    let mut done = fs::read(&done_path)
       .ok()
       .and_then(|bytes| serde_json::from_slice::<BTreeSet<String>>(&bytes).ok())
       .unwrap_or_default();
-   let before = done.len();
+   let before = done.clone();
+   let settings = equicord_settings();
+   if let Some(settings) = &settings {
+      plugin_settings(home, settings, &mut done);
+      shim_settings(home, settings, &mut done);
+   }
+   data::run(home, settings.as_ref(), &mut done);
+   if done != before
+      && let Ok(json) = serde_json::to_vec(&done)
+      && let Err(err) = write(&done_path, &json)
+   {
+      log::warn!("equicord import: {}: {err}", done_path.display());
+   }
+}
+
+/// Runs the [`IMPORTS`] not in `done` from Equicord's `settings`.
+fn plugin_settings(home: &Path, settings: &Value, done: &mut BTreeSet<String>) {
    for import in &IMPORTS {
       let name = format!("{}/{}", import.plugin, import.key);
       if done.contains(&name) {
@@ -149,13 +176,6 @@ pub fn run(home: &Path) {
          },
          Err(err) => log::warn!("equicord import: {name}: {err}"),
       }
-   }
-   shim_settings(home, &settings, &mut done);
-   if done.len() != before
-      && let Ok(json) = serde_json::to_vec(&done)
-      && let Err(err) = write(&done_path, &json)
-   {
-      log::warn!("equicord import: {}: {err}", done_path.display());
    }
 }
 

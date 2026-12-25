@@ -1,6 +1,6 @@
-//! Stream codec preferences, applied to the codec list a voice connection
-//! advertises. They only reorder, reprioritize and stop encoding codecs the
-//! client already offers.
+//! Stream codec preferences and the codecs switched off, applied to the codec
+//! list a voice connection advertises. They only reorder, reprioritize and stop
+//! encoding codecs the client already offers.
 
 use std::{
    collections::BTreeMap,
@@ -34,7 +34,7 @@ impl FromStr for Preferences {
    fn from_str(value: &str) -> Result<Self, ()> {
       let mut parts = value.split(':');
       let video = |s: &str| {
-         ["AV1", "H265", "H264", "VP9", "VP8"]
+         VIDEO
             .into_iter()
             .find(|&name| name == s)
             .ok_or(())
@@ -66,8 +66,54 @@ impl FromStr for Preferences {
    }
 }
 
-/// Held preferences by hold id. The newest one applies.
-static HELD: Mutex<BTreeMap<u64, Preferences>> = Mutex::new(BTreeMap::new());
+/// The video codecs a preference or a switch-off names.
+const VIDEO: [&str; 5] = ["AV1", "H265", "H264", "VP9", "VP8"];
+
+/// Video codecs to stop encoding, by their place in [`VIDEO`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Disabled([bool; VIDEO.len()]);
+
+/// One to five codec names, like `AV1,H264`.
+impl FromStr for Disabled {
+   type Err = ();
+
+   fn from_str(value: &str) -> Result<Self, ()> {
+      let mut disabled = Self::default();
+      for name in value.split(',') {
+         let at = VIDEO.iter().position(|&known| known == name).ok_or(())?;
+         if std::mem::replace(&mut disabled.0[at], true) {
+            return Err(());
+         }
+      }
+      Ok(disabled)
+   }
+}
+
+impl Disabled {
+   fn add(&mut self, other: Self) {
+      for (mine, other) in self.0.iter_mut().zip(other.0) {
+         *mine |= other;
+      }
+   }
+
+   fn has(self, codec: &Codec<'_>) -> bool {
+      codec.kind == "video"
+         && VIDEO
+            .iter()
+            .zip(self.0)
+            .any(|(name, off)| off && codec.name.eq_ignore_ascii_case(name))
+   }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+   Prefer(Preferences),
+   Disable(Disabled),
+}
+
+/// What is held, by hold id. The newest preferences apply to what every
+/// switch-off together leaves on.
+static HELD: Mutex<BTreeMap<u64, Hold>> = Mutex::new(BTreeMap::new());
 /// Set once the platform hooked the codec list.
 static READY: AtomicBool = AtomicBool::new(false);
 
@@ -79,6 +125,16 @@ pub fn ready() {
 /// # Errors
 /// Returns `NotFoundInThisBuild` until the platform hooked the codec list.
 pub fn take(preferences: Preferences) -> Result<Holding, UiRefusal> {
+   keep(Hold::Prefer(preferences))
+}
+
+/// # Errors
+/// Returns `NotFoundInThisBuild` until the platform hooked the codec list.
+pub fn disable(disabled: Disabled) -> Result<Holding, UiRefusal> {
+   keep(Hold::Disable(disabled))
+}
+
+fn keep(taken: Hold) -> Result<Holding, UiRefusal> {
    if !READY.load(Ordering::Acquire) {
       return Err(UiRefusal::NotFoundInThisBuild);
    }
@@ -88,7 +144,7 @@ pub fn take(preferences: Preferences) -> Result<Holding, UiRefusal> {
       .map_or(0, |(&id, _)| id)
       .checked_add(1)
       .ok_or(UiRefusal::Failed)?;
-   held.insert(id, preferences);
+   held.insert(id, taken);
    drop(held);
    Ok(Holding::StreamCodecs(id))
 }
@@ -100,16 +156,22 @@ pub fn release(id: u64) {
       .remove(&id);
 }
 
-/// The codecs to advertise in place of `advertised` under the newest held
-/// preferences, or `None` to leave the list as it is.
+/// The codecs to advertise in place of `advertised` under what is held, or
+/// `None` to leave the list as it is.
 #[must_use]
 pub fn select(advertised: &[Codec<'_>]) -> Option<Vec<Pick>> {
-   let preferences = HELD
+   let (mut preferences, mut disabled) = (None, Disabled::default());
+   for hold in HELD
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .last_key_value()
-      .map(|(_, preferences)| *preferences)?;
-   preferences.select(advertised)
+      .values()
+   {
+      match *hold {
+         Hold::Prefer(newer) => preferences = Some(newer),
+         Hold::Disable(more) => disabled.add(more),
+      }
+   }
+   pick(preferences, disabled, advertised)
 }
 
 /// One codec of the client's own list.
@@ -158,7 +220,7 @@ fn prefer(
    primary: &str,
    fallback: Option<&str>,
    force: bool,
-) -> bool {
+) {
    let rank = |entry: &Codec<'_>| {
       if entry.name.eq_ignore_ascii_case(primary) {
          0
@@ -172,7 +234,7 @@ fn prefer(
       .iter()
       .any(|(_, entry)| entry.sends(kind) && rank(entry) < 2)
    {
-      return false;
+      return;
    }
    // Disabling an encoder must not remove the matching decoder or its RTX mapping.
    if force {
@@ -198,40 +260,48 @@ fn prefer(
       entry.1.priority = priority.saturating_mul(1000);
       *slot = entry;
    }
-   true
 }
 
-impl Preferences {
-   #[must_use]
-   pub fn select(self, advertised: &[Codec<'_>]) -> Option<Vec<Pick>> {
-      if advertised.len() > 256 || (self.video.is_none() && self.audio.is_none()) {
-         return None;
-      }
-      let mut entries = advertised.iter().copied().enumerate().collect::<Vec<_>>();
-      let video = self
-         .video
-         .is_some_and(|name| prefer(&mut entries, "video", name, self.fallback, self.force));
-      let audio = self
-         .audio
-         .is_some_and(|name| prefer(&mut entries, "audio", name, None, self.force));
-      let unchanged = entries.len() == advertised.len()
-         && entries
-            .iter()
-            .enumerate()
-            .all(|(at, &(index, entry))| index == at && entry == advertised[at]);
-      ((video || audio) && !unchanged).then(|| {
-         entries
-            .into_iter()
-            .map(|(index, entry)| {
-               Pick {
-                  index,
-                  priority: entry.priority,
-                  encode: entry.encode,
-               }
-            })
-            .collect()
-      })
+/// `advertised` with every codec in `disabled` kept but not encoded, then as
+/// `preferences` order it, or `None` where that changes nothing.
+#[must_use]
+fn pick(
+   preferences: Option<Preferences>,
+   disabled: Disabled,
+   advertised: &[Codec<'_>],
+) -> Option<Vec<Pick>> {
+   if advertised.len() > 256 {
+      return None;
    }
+   let mut entries = advertised.iter().copied().enumerate().collect::<Vec<_>>();
+   for (_, entry) in entries.iter_mut().filter(|(_, entry)| disabled.has(entry)) {
+      entry.encode = Some(false);
+   }
+   if let Some(wanted) = preferences {
+      if let Some(name) = wanted.video {
+         prefer(&mut entries, "video", name, wanted.fallback, wanted.force);
+      }
+      if let Some(name) = wanted.audio {
+         prefer(&mut entries, "audio", name, None, wanted.force);
+      }
+   }
+   let unchanged = entries.len() == advertised.len()
+      && entries
+         .iter()
+         .enumerate()
+         .all(|(at, &(index, entry))| index == at && entry == advertised[at]);
+   (!unchanged).then(|| {
+      entries
+         .into_iter()
+         .map(|(index, entry)| {
+            Pick {
+               index,
+               priority: entry.priority,
+               encode: entry.encode,
+            }
+         })
+         .collect()
+   })
 }
 
 #[cfg(test)]
@@ -264,7 +334,15 @@ mod tests {
    ];
 
    fn apply(options: &str, offer: &[Codec<'static>]) -> Option<Vec<Codec<'static>>> {
-      let picks = options.parse::<Preferences>().unwrap().select(offer)?;
+      picked(Some(options.parse().unwrap()), Disabled::default(), offer)
+   }
+
+   fn picked(
+      preferences: Option<Preferences>,
+      disabled: Disabled,
+      offer: &[Codec<'static>],
+   ) -> Option<Vec<Codec<'static>>> {
+      let picks = pick(preferences, disabled, offer)?;
       Some(
          picks
             .into_iter()
@@ -277,6 +355,47 @@ mod tests {
             })
             .collect(),
       )
+   }
+
+   #[test]
+   fn switching_off_changes_nothing_but_encoding() {
+      let entries = picked(None, "H264,VP9,AV1".parse().unwrap(), &OFFER).unwrap();
+      for (entry, mut offered) in entries.iter().zip(OFFER) {
+         if ["H264", "VP9", "av1"].contains(&offered.name) {
+            offered.encode = Some(false);
+         }
+         assert_eq!(*entry, offered);
+      }
+      assert_eq!(entries.len(), OFFER.len());
+      // Never encoded here, or not offered.
+      assert!(picked(None, "VP8,H265".parse().unwrap(), &OFFER).is_none());
+      assert!(picked(None, Disabled::default(), &OFFER).is_none());
+   }
+
+   #[test]
+   fn preferences_pick_from_what_is_left_on() {
+      let off = "AV1".parse().unwrap();
+      let entries = picked(Some("AV1:H264:auto:true".parse().unwrap()), off, &OFFER).unwrap();
+      let sends = |entries: &[Codec<'static>]| {
+         entries
+            .iter()
+            .filter(|entry| entry.sends("video"))
+            .map(|entry| entry.name)
+            .collect::<Vec<_>>()
+      };
+      assert_eq!(sends(&entries), ["H264"]);
+      // Its only codec is off, so the preference has nothing to apply to.
+      let entries = picked(Some("AV1:none:auto:true".parse().unwrap()), off, &OFFER).unwrap();
+      assert_eq!(sends(&entries), ["H264", "VP9"]);
+   }
+
+   #[test]
+   fn parses_the_codecs_to_switch_off() {
+      assert_eq!("AV1".parse(), Ok(Disabled([true, false, false, false, false])));
+      assert_eq!("VP8,VP9,H264,H265,AV1".parse(), Ok(Disabled([true; 5])));
+      for bad in ["", "av1", "AV1,", "AV1,AV1", "AV1:H264", "opus"] {
+         assert!(bad.parse::<Disabled>().is_err(), "{bad}");
+      }
    }
 
    #[test]
@@ -295,6 +414,21 @@ mod tests {
       assert!(select(&OFFER).is_none());
       release(second);
       assert_eq!(select(&OFFER).unwrap()[1].index, 3);
+      let off = |value: &str| {
+         let Holding::StreamCodecs(id) = disable(value.parse().unwrap()).unwrap() else {
+            panic!()
+         };
+         id
+      };
+      // The preference for AV1 still holds, and every switch-off counts.
+      let (one, other) = (off("H264"), off("VP9"));
+      let picks = select(&OFFER).unwrap();
+      let shown = |index| picks.iter().find(|pick| pick.index == index).unwrap();
+      assert_eq!(shown(1).encode, Some(false));
+      assert_eq!(shown(5).encode, Some(false));
+      assert_eq!((shown(3).encode, shown(3).priority), (None, 1000));
+      release(one);
+      release(other);
       release(first);
       assert!(select(&OFFER).is_none());
    }

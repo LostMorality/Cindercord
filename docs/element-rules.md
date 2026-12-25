@@ -10,7 +10,7 @@ A `.theme.css` can style Discord's elements as well as set its color tokens. Rul
 #user-panels > div:nth-child(1) { display: none; }
 ```
 
-The token reader takes `:root`, `.theme-dark`, `.theme-light` and `@media (prefers-color-scheme)` as before; everything else is an element rule. Element rules inside those blocks apply in their mode as the tokens do (`.theme-light { #sidebar-nav { background: #f2f3f5; } }`), and `var()` reads that mode's variables, with CSS's fallback. A variable the theme leaves unset has the value Discord's own stylesheet gives it, so `var(--background-base-low)` works as it does on the web. A window picture may be `--background-image`, `--app-bg` or the `background` of `body` or `:root`. Quick CSS is read after the theme as if it were the theme's last lines: its variables reach the theme's rules, the theme's reach its own, and its rules come last. `@shader background` is left to shader-background. A variable whose name is no Mana token (`--panel`) is the theme's own; a palette alias such as `--bg-4` expands into tokens, so a theme keeps its own names apart from those.
+The token reader takes `:root`, `.theme-dark`, `.theme-light` and `@media (prefers-color-scheme)` as before; everything else is an element rule. Element rules inside those blocks apply in their mode as the tokens do (`.theme-light { #sidebar-nav { background: #f2f3f5; } }`), and `var()` reads that mode's variables, with CSS's fallback. A variable the theme leaves unset has the value Discord's own stylesheet gives it, so `var(--background-base-low)` works as it does on the web. A window picture may be `--background-image`, `--app-bg` or the `background` of `body` or `:root`. Quick CSS is read after the theme as if it were the theme's last lines: its variables reach the theme's rules, the theme's reach its own, and its rules come last. A plugin can add element rules of its own with `appearance.element-rules`: they come after all of these, whatever theme shows, read its variables, color no tokens and leave with the plugin. `@shader background` is left to shader-background. A variable whose name is no Mana token (`--panel`) is the theme's own; a palette alias such as `--bg-4` expands into tokens, so a theme keeps its own names apart from those.
 
 Phoenix has no DOM. While Discord lays out an element, its window holds the stack of element IDs from the root down to it; that stack, with a level for each container without an ID, is the element's path, and selectors match it as CSS matches a DOM path. IDs (`#dm-list`) are strings Discord's engineers wrote and work like classes; component type names (`Avatar`) work like tag names. A rule is written into the element's style each frame, before Discord lays it out. Rules apply in file order and a later one wins; there is no specificity.
 
@@ -38,6 +38,7 @@ A container without an ID is a level too and the recording leaves it out, so whe
 | `#x:nth-child(2)`, `#x:first-child`, `#x:nth-last-child(2)`, `#x:nth-child(odd)` | yes | every child counts but an added `::before` or `::after`; each row of a scrolling list is a first child; only a container that is itself one of the children has a place, not an `svg`, a `node` or a container a component renders |
 | `#x:not(:first-child)` | yes | one part inside |
 | `#a > div:height(24dpx)`, `#x:height(100%)` | yes | a container Discord gave this height, for telling containers without an ID apart: whole `dpx`, or `100%` |
+| `#a > node:width(72dpx)`, `#a > node:not(:width(72dpx))` | yes | a layout box Discord gave this width, before any rule changed it, for telling boxes under one container apart: whole `dpx`, on a `node` alone |
 | `#x:hover` | yes | at the very end, on a container with an ID |
 | `#x svg`, `#x > node` | yes | an icon, a layout box that is no container |
 | `#x::text`, `#x::icon`, `#x::image`, `#x::box`, `#x::after`, `#x::before` | yes | what `#x` paints, and elements added first and last among its children |
@@ -84,10 +85,18 @@ Some words name a part of a surface that the web gives its own element and Phoen
 | `leading_`, `wrapper_`, `scrollableContainer_`, `blobContainer_` | the title bar, the server list, the message box and a server's icon |
 | `name_`, `icon_`, `addButtonIcon_` in a category, `membersGroup_` | the headings of the channel and member lists |
 | `link_`, `item_`, `guildSeparator_` | a channel, a server's pill and the line between the servers |
+| `link_TNyK-N` in a hovered `wrapper_`, or in one with `modeSelected_`, and its `::before` | the fill of a channel under the pointer, and of the open one |
+| `interactive_zln_tS`, with `:hover` or `interactiveSelected_`, and its `::before` | the same in the list of direct messages, with Friends and the rows below it |
+| `privateChannelsHeaderContainer_`, `headerText_Bce46W` or a `headerText_` in the first, and its `::before` and `::after` | the heading over the direct messages and the lines beside it |
 | `layout_`, `childContainer_` in a hovered `member_` | the fill of a member under the pointer |
 | `menu_`, `item_:hover`, `colorDanger_`, `autocomplete_`, `tooltip_`, `dialog_`, `userProfileOuter_`, `[role="menu"]`, `[role="tooltip"]` | what opens over the window |
-| `modal_` with `navScroller_` in it, and `nav_`, `contentHeader_`, `sectionLabel_` and `settingsItem_` in that | the settings window, its list, header, headings and rows |
+| `modal_` with `navScroller_` in it, and `nav_`, `contentHeader_`, `sectionLabel_` and `item_` of a `sectionList_` in that; `sectionLabel_cR4ic2`, `label_cR4ic2` and `item_xyJHva` anywhere | the settings window, its list, header, headings with the lines beside them, and rows |
+| `root__KoJTP`, `container_dvN-MP` | the outline of the settings window and of any dialog |
+| `button_F7qvhY`, `vc-btn-primary` | the corners of Discord's buttons, and of the filled ones on Cindercord's pages |
+| `primary_F7qvhY`, `secondary_F7qvhY`, `critical-primary_F7qvhY`, with `:hover` | the fill, the corners and the border color of one kind of Discord's buttons |
 | `mentioned_`, `mentioned_::before`, `message_:hover`, `mention`, `wrapper_NDaLCQ`, `code`, `pre code`, `code.inline`, `blockquoteDivider_`, `reaction_`, `reactionMe_` | what a message holds: background, border and shadow |
+| `user-profile-modal::before`, `user-profile-modal-v2::before`, `user-profile-popout::before`, `outer_P1YEjQ` and `outer_rmCN9_` in it | the picture behind a profile, in its own window or beside a name, the color over it, and the card at the left of the window |
+| `--selected-tab-item-color` on `.top_ .item_.selected_` | the line under an open tab |
 | `markup_` with `anchor_` in it | the color of links in messages |
 | `::-webkit-scrollbar-thumb` | the scrollbars of the server list and the chat |
 | `vc-channeltabs-tab`, `vc-channeltabs-tab-selected` | the tabs of ChannelTabs |
@@ -102,7 +111,7 @@ Such a rule brings its background color, borders and corners. The rest of it is 
 |---|---|---|
 | `background: #16181d`, `background: rgb(22 24 29 / 50%)` | yes | any color the token reader reads |
 | `background: linear-gradient(90deg, #111, #222)` | yes | two colors, on `::box` up to three, in order |
-| `background-over: #ffffff10` | yes | on `::box`, a color laid over the background Discord set |
+| `background-over: #ffffff10` | yes | on `::box`, a color laid over the background Discord set; on `::before` and `::after`, one laid over their picture |
 | `background-tint: #ffffff20` | yes | the color of a solid background Discord set itself, its alpha times the tint's, whatever rules set before: the hover and selection fills Discord's components draw keep their states and fades. On a container or `::box` |
 | `color: #fff` | yes | on a container, also the text painted inside it, unless its `:hover` sets a color; on `svg`, the icon |
 | `brand-color: #d6334a` | yes | on `::icon`, for an icon Discord paints in its brand color only |
@@ -129,11 +138,12 @@ Such a rule brings its background color, borders and corners. The rest of it is 
 | `overflow-x: hidden`, `overflow-y: clip`, `overflow: hidden visible` | yes | `overflow`'s two values are x, then y |
 | `overflow: scroll` | no | |
 | `text-shadow: 0 0 8px #fff`, `filter: drop-shadow(0 0 3px red)` | yes | on `::before` and `::after`, around their text or picture; its lengths are `dpx` |
-| `letter-spacing: 0.5px`, `letter-spacing: normal`, `text-transform: uppercase` | yes | on a container, for the text in it, and on `::before` and `::after` |
+| `background-position: 77% 42%`, `filter: brightness(0.5) blur(8px)` | yes | on `::before` and `::after`, where their picture lies in its box, in keywords or shares as after the `url()` of a `background` too, and what it is drawn through: `brightness()`, `saturate()` and `blur()`; a picture on the web is drawn as it is |
+| `letter-spacing: 0.5px`, `letter-spacing: normal`, `text-transform: uppercase` | yes | on a container, for the text in it, on `::text`, and on `::before` and `::after` |
 | `join: before`, `join: text` | yes | on `::after`, goes inside the `::before`, after its text; on either, goes beside the element's own text and fills the room its other children leave |
 | `join: after` | no | |
 | `content: "chat"`, `content: ""` | yes | on `::before` and `::after`, which are added only with one: up to 200 bytes, in `#x`'s font and color unless they set their own |
-| `font-family: "DM Mono"`, `font-family: Figtree, sans-serif`, `font-size: 16px`, `font-size: 20dpx`, `font-weight: 500`, `line-height: 16px` | yes | on `::before` and `::after`, their text; on a container `font-weight` reaches the text in it and the others don't, as Discord's text brings its own font, so change a family everywhere with `@font-face` |
+| `font-family: "DM Mono"`, `font-family: Figtree, sans-serif`, `font-size: 16px`, `font-size: 20dpx`, `font-weight: 500`, `line-height: 16px` | yes | on `::before` and `::after`, their text; on a container or `::text` `font-weight` reaches the text in it and the others don't, as Discord's text brings its own font, so change a family everywhere with `@font-face` |
 | `line-height: 1.5` | no | write px |
 | `color: #fff !important` | yes | applies after every rule without it; a `:hover` rule still shows while hovered |
 | `width: calc(100% / 3)`, `padding: calc((4px + 2px) * 2)` | yes | when it comes down to one unit |
@@ -158,6 +168,8 @@ A theme written for the web client finds some of the web's own look in place, un
 
 IDs the host adds for its own drawing can be styled too: `#rail-separator`, `#sidebar-frame`, `#menu-item`, `#menu-item-danger` (their `::text` and `::icon` too), `#menu-scrollbar`, `#autocomplete` (the list over the message box), `#guild-tile-hover`, `#guild-tile-selected`, and for the tabs `#channel-tabs`, `#channel-tab`, `#channel-tab-hover`, `#channel-tab-selected`, `#channel-tab-close`, `#channel-tab-handle`, `#channel-tab-number`, `#channel-tab-mention`, `#channel-tab-unread`, `#channel-tabs-separator`, `#channel-tabs-scroller`, `#channel-tabs-new`, `#channel-tabs-new-hover`, `#channel-tabs-search`, `#channel-tabs-star`, `#channel-bookmark` and `#channel-tabs-edge`. `#layer-cover` is the plain fill Discord lays over the window behind its settings. What a message holds: `#message-mentioned`, `#message-mentioned-hover`, `#message-mentioned-bar`, `#message-hover`, `#message-mention`, `#message-mention-channel`, `#message-code-inline`, `#message-code-block`, `#message-quote`, `#message-reaction` and `#message-reaction-me`.
 
+Some IDs tell the state of a box that has an ID of its own, whose rules still apply. They stand after it, with `::box`: `#dm-list-box #list-row-selected::box` is the open row of the direct messages and `#list-row-hover` the one under the pointer, both in `#channel-list-box` too; `#button-primary`, `#button-secondary` and `#button-critical-primary`, each also with `-hover`, are Discord's buttons. A state is known by the color of its token (`interactive-background-selected`, `interactive-background-hover`, `control-secondary-background-default` and so on), so give two states different colors there, or they are one.
+
 A `box-shadow` on the header or the member list that is a hard line along one side (`0 1px 0 #333`) is drawn as that line, and `border: none` on the member list also takes the line beside it away.
 
 ## At-rules
@@ -180,7 +192,7 @@ A `box-shadow` on the header or the member list that is a hard line along one si
 | a container (`#id`, `div`) | as the container is laid out, into its style or its hover style; `background-tint` only where Discord set a solid background | `Div`'s layout |
 | `svg` | as an `Svg` is laid out, into its style; with no position in the selector, also its color as any icon is painted | `Svg`'s layout |
 | `node` | into the style the box hands the layout engine | the layout request, which also reads the rem size painted `px` lengths follow |
-| `::text`, `::icon`, `::image`, `::box` | as GPUI paints it, on a copy of the color, corners or quad; so `::text` takes a color, not a font | `Window::paint_glyph`, `paint_svg`, `paint_image`, `paint_quad` |
+| `::text`, `::icon`, `::image`, `::box` | as GPUI paints it, on a copy of the color, corners or quad; so `::text` takes a color, not a font; its letters are set apart as the container around them is laid out | `Window::paint_glyph`, `paint_svg`, `paint_image`, `paint_quad` |
 | `::before`, `::after` | as the container is laid out: a container of their own put first and last among its children and styled as containers are, which GPUI lays out, paints and drops with it; `position: absolute` places one against the container, and `#x::text` and `#x::box` reach what it paints as they reach `#x`'s own | `Div`'s layout |
 | `@font-face` | its file is read when the theme is applied and handed to GPUI's text system on Discord's UI thread; Discord's family is mapped as fonts are looked up | `TextSystem::add_fonts`, the font lookup |
 

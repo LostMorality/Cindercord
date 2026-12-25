@@ -710,6 +710,18 @@ mod macos {
       true
    }
 
+   /// Discord ends with `_exit`, which runs no `atexit` callback.
+   #[used]
+   #[unsafe(link_section = "__DATA,__interpose")]
+   static EXIT: [unsafe extern "C" fn(libc::c_int) -> !; 2] = [exit, libc::_exit];
+
+   unsafe extern "C" fn exit(status: libc::c_int) -> ! {
+      phoenix_runtime_desktop::closing::now();
+      // SAFETY: dyld leaves the calls of the image that declares the pair
+      // alone, so this is the system's own.
+      unsafe { libc::_exit(status) }
+   }
+
    fn uninsert(ours: &Path) {
       let Some(inserted) = env::var_os("DYLD_INSERT_LIBRARIES") else {
          return;

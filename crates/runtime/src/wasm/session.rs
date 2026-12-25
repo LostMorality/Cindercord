@@ -73,6 +73,8 @@ use crate::wasm::{
 /// plugin. Steps on the Fold ran 3 to 6 ms with storage writes and up to
 /// 50 ms in fakenitro's reload, and a skipped hook loses its rewrite.
 const LOCK_WAIT: Duration = Duration::from_millis(20);
+/// How long a plugin about to stop is waited for, which has no later chance.
+const STOP_WAIT: Duration = Duration::from_millis(100);
 /// Thread CPU time a blocking call may use. Hooks measured at most 0.87 ms on
 /// the Fold.
 const BLOCKING_BUDGET: Duration = Duration::from_millis(100);
@@ -112,6 +114,8 @@ pub struct Session {
    jobs:              Mutex<VecDeque<Job>>,
    in_flight:         AtomicUsize,
    scheduled:         AtomicBool,
+   /// Whether the plugin has a `stopping` still to be called.
+   stops:             AtomicBool,
 }
 
 impl Session {
@@ -125,6 +129,7 @@ impl Session {
          jobs: Mutex::new(VecDeque::new()),
          in_flight: AtomicUsize::new(0),
          scheduled: AtomicBool::new(false),
+         stops: AtomicBool::new(false),
       }
    }
 
@@ -132,14 +137,36 @@ impl Session {
       *lock(&self.live) = Some(live);
    }
 
+   /// Has [`Self::stopping`] call the plugin, whose `init` runs next.
+   pub(crate) fn wants_stop(&self) {
+      self.stops.store(true, Ordering::Release);
+   }
+
+   /// Tells the plugin it is about to go, once per session.
+   pub(crate) fn stopping(self: &Arc<Self>) {
+      if !self.stops.swap(false, Ordering::AcqRel) {
+         return;
+      }
+      if let Some(live) = self.hold(Some(STOP_WAIT)) {
+         self.run_held(live, "stopping", async |accessor, exports| {
+            match exports.stop.as_ref() {
+               Some(handler) => handler.call_stopping(accessor).await,
+               None => Ok(()),
+            }
+         });
+      }
+   }
+
    /// Drops the store, which drops every resource and so every registration.
    pub(crate) fn close(&self) {
       lock(&self.jobs).clear();
       let dead = lock(&self.live).take();
       drop(dead);
-      // A recording the plugin started still takes the next key otherwise.
+      // A recording the plugin started still takes the next key otherwise,
+      // and its sounds play on.
       if let Some(platform) = crate::platform() {
          platform.cancel_shortcut_recording(&self.shared.name);
+         platform.silence(&self.shared.name);
       }
    }
 

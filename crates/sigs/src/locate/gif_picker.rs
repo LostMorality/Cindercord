@@ -511,3 +511,127 @@ pub fn gif_search(ix: &Index<'_>) -> Found<GifSearch> {
       }
    })
 }
+
+/// A new picker, for the `gif-picker-favorites` tweak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NewGifPicker {
+   /// `GifPicker::new(out, .., cx) -> out`.
+   pub new:  usize,
+   /// The byte of a picker that says what it shows, 0 its categories and
+   /// [`FAVORITES`] the favorites. The byte after it says how the results
+   /// were come by.
+   pub mode: usize,
+}
+
+/// The mode of a picker showing favorites.
+pub const FAVORITES: u8 = 4;
+/// The most arguments the constructor's detour hands on.
+pub const NEW_ARGS: usize = 6;
+
+/// The picker's constructor and mode.
+///
+/// The constructor is what both reads the front page's cache and runs the
+/// search field's handler, for a picker opened with a search in it. The
+/// handler asks for the favorites' mode, since its text then filters them.
+pub fn new_gif_picker(ix: &Index<'_>) -> Found<NewGifPicker> {
+   let front = gif_front_page(ix)?;
+   let search = gif_search(ix)?;
+   let new = ix
+      .func(front)?
+      .flat_callers()
+      .filter(|func| func.calls().contains(&search.query_changed))
+      .one("GIF picker constructor")?;
+   crate::locate::passes_on_beside_locals(ix, &new, NEW_ARGS)
+      .map_err(|err| format!("GIF picker constructor: {err}"))?;
+   let steps = ix.func(search.query_changed)?.flat_steps();
+   let modes = asked_modes(ix.isa, &steps).into_iter().collect::<Vec<_>>();
+   let mode = crate::one("GIF picker mode", &modes)?;
+   Ok(NewGifPicker {
+      new: new.start,
+      mode,
+   })
+}
+
+/// The byte fields `steps` compare with [`FAVORITES`] and store to as well,
+/// in one word with the byte after it. A local of theirs is no field.
+fn asked_modes(isa: Isa, steps: &[crate::index::Step]) -> BTreeSet<usize> {
+   let favorites = u64::from(FAVORITES);
+   let mut loaded = [None::<isize>; 32];
+   let mut asked = BTreeSet::new();
+   let mut stored = BTreeSet::new();
+   flow::walk(isa, steps, |_, step, regs| {
+      let field = |base: u8| !matches!(regs[usize::from(base)], Val::Stack(_));
+      match step.op {
+         Op::CmpMem {
+            base,
+            offset,
+            size: 1,
+            value,
+         } if value == favorites && field(base) => {
+            asked.insert(offset);
+         },
+         Op::Cmp { reg, value } if value == favorites => {
+            asked.extend(loaded.get(usize::from(reg)).copied().flatten());
+         },
+         Op::Store {
+            base,
+            offset,
+            size: 2,
+            ..
+         } if field(base) => {
+            stored.insert(offset);
+         },
+         _ => {},
+      }
+      for (reg, field) in loaded.iter_mut().enumerate() {
+         if step.writes & 1 << reg != 0 {
+            *field = None;
+         }
+      }
+      if let Op::Load {
+         reg,
+         base,
+         offset,
+         size: 1,
+         ..
+      } = step.op
+         && field(base)
+         && let Some(loaded) = loaded.get_mut(usize::from(reg))
+      {
+         *loaded = Some(offset);
+      }
+   });
+   asked
+      .intersection(&stored)
+      .filter_map(|&offset| usize::try_from(offset).ok())
+      .collect()
+}
+
+#[cfg(test)]
+mod tests {
+   use phoenix_hook::image::Format;
+
+   use super::*;
+   use crate::index::test_image::{
+      BASE,
+      image,
+   };
+
+   #[test]
+   fn a_mode_is_no_local() {
+      let modes = |bytes: &[&[u8]]| {
+         let code = bytes.concat();
+         let end = BASE + code.len();
+         let isa = Isa::X86_64 { win64: true };
+         asked_modes(isa, &op::decode(&image(Format::Pe, code), isa, BASE, end))
+      };
+      // cmp byte [rcx+30h], 4
+      let asks: &[u8] = &[0x80, 0x79, 0x30, 4];
+      // mov word [rcx+30h], 401h
+      let stores: &[u8] = &[0x66, 0xC7, 0x41, 0x30, 1, 4];
+      // mov word [rsp+30h], 0
+      let local: &[u8] = &[0x66, 0xC7, 0x44, 0x24, 0x30, 0, 0];
+      assert_eq!(modes(&[asks, stores]), BTreeSet::from([0x30]));
+      assert_eq!(modes(&[asks, local]), BTreeSet::new());
+   }
+}

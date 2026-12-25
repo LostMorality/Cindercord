@@ -144,8 +144,8 @@ async fn cached_people(ids: &[String]) -> HashMap<String, Person> {
 }
 
 /// The people the user cache lacks, read from the server's member list, as the
-/// original's `requestMembersById` loads them into the user store. Ids that
-/// fail stay out.
+/// original's `requestMembersById` loads them into the user store, or from
+/// their profile, since Discord refuses `/users/{id}`. Ids that fail stay out.
 async fn fetched_people(guild: &str, ids: &[String]) -> HashMap<String, Person> {
    let mut people = HashMap::new();
    for id in ids {
@@ -156,9 +156,10 @@ async fn fetched_people(guild: &str, ids: &[String]) -> HashMap<String, Person> 
          .as_ref()
          .and_then(person);
       if found.is_none() {
-         found = body(format!("/users/{id}"))
+         found = body(format!("/users/{id}/profile?with_mutual_guilds=false"))
             .await
             .ok()
+            .and_then(|profile| profile.get("user"))
             .as_ref()
             .and_then(person);
       }
@@ -298,7 +299,7 @@ struct ClickableRoles;
    platform: "desktop",
    grants: [discord_read, gateway, surfaces],
    description: "Click on roles in user profiles and the member list to see which members have them",
-   version: "0.4.0",
+   version: "0.4.1",
    author: "Cindercord",
 )]
 impl Plugin for ClickableRoles {

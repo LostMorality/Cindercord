@@ -136,11 +136,30 @@ pub fn theme() -> (&'static str, &'static str) {
 /// language, is about 20 MB.
 const LARGEST: u64 = 64 << 20;
 
-/// The font files read this run, by path, with the families each holds.
-static LOADED: Mutex<Vec<(PathBuf, Vec<String>)>> = Mutex::new(Vec::new());
+/// A font file by its path, with the families it holds.
+type Loaded = (PathBuf, &'static [u8], Vec<String>);
+
+/// The font files read this run.
+static LOADED: Mutex<Vec<Loaded>> = Mutex::new(Vec::new());
 /// Font files read and not yet handed to the text system. GPUI keeps the
 /// bytes without copying them, so they live for the process.
 static PENDING: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
+/// Font files the text system refused, one of them at least. Each is handed
+/// over again when it is next asked for.
+static REFUSED: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
+
+/// Has `font`, read before, handed over again if it was refused.
+fn retry(font: &'static [u8]) {
+   let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(at) = refused.iter().position(|known| std::ptr::eq(*known, font)) {
+      refused.swap_remove(at);
+      drop(refused);
+      PENDING
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .push(font);
+   }
+}
 
 /// Reads a font file for the text system, once per path: the families it
 /// holds. [`add_loaded`] hands it over.
@@ -149,10 +168,11 @@ pub fn load(path: &Path) -> Result<Vec<String>, String> {
       let loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
       loaded
          .iter()
-         .find(|(known, _)| known == path)
-         .map(|(_, families)| families.clone())
+         .find(|(known, ..)| known == path)
+         .map(|(_, bytes, families)| (*bytes, families.clone()))
    };
-   if let Some(families) = known() {
+   if let Some((bytes, families)) = known() {
+      retry(bytes);
       return Ok(families);
    }
    let failed = |err: &dyn std::fmt::Display| format!("{}: {err}", path.display());
@@ -166,15 +186,58 @@ pub fn load(path: &Path) -> Result<Vec<String>, String> {
       return Err(failed(&"not a font file"));
    }
    let mut loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some((_, read)) = loaded.iter().find(|(known, _)| known == path) {
+   if let Some((.., read)) = loaded.iter().find(|(known, ..)| known == path) {
       return Ok(read.clone());
    }
-   loaded.push((path.to_owned(), families.clone()));
+   let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+   loaded.push((path.to_owned(), bytes, families.clone()));
    drop(loaded);
    PENDING
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .push(Box::leak(bytes.into_boxed_slice()));
+      .push(bytes);
+   Ok(families)
+}
+
+/// The largest font file a plugin hands over, and all of them together,
+/// since none is ever let go. Google's largest single face is about 10 MB.
+const LARGEST_GIVEN: usize = 16 << 20;
+const MOST_GIVEN: usize = 128 << 20;
+
+/// The font files plugins handed over, with the families each holds.
+static GIVEN: Mutex<Vec<(&'static [u8], Vec<String>)>> = Mutex::new(Vec::new());
+
+/// As [`load`], for the TTF or OTF file `bytes`, once per file.
+pub fn load_bytes(bytes: Vec<u8>) -> Result<Vec<String>, String> {
+   if bytes.len() > LARGEST_GIVEN {
+      return Err(format!("larger than {} MiB", LARGEST_GIVEN >> 20));
+   }
+   if ![&[0, 1, 0, 0], b"OTTO", b"true"].iter().any(|kind| bytes.starts_with(*kind)) {
+      return Err("not a TTF or OTF file".to_owned());
+   }
+   let families = families_in(&bytes);
+   if families.is_empty() {
+      return Err("the font names no family".to_owned());
+   }
+   let mut given = GIVEN.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(&(known, _)) = given.iter().find(|(known, _)| *known == bytes) {
+      retry(known);
+      return Ok(families);
+   }
+   let held = given.iter().map(|(known, _)| known.len()).sum::<usize>();
+   if held + bytes.len() > MOST_GIVEN {
+      return Err(format!(
+         "plugins loaded {} MiB of fonts already",
+         MOST_GIVEN >> 20
+      ));
+   }
+   let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+   given.push((bytes, families.clone()));
+   drop(given);
+   PENDING
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .push(bytes);
    Ok(families)
 }
 
@@ -191,7 +254,16 @@ pub enum Handed {
 /// Hands the font files [`load`] read since to Discord's text system. On the
 /// UI thread, which owns it.
 pub fn add_loaded() -> Handed {
-   hook::add(&mut PENDING.lock().unwrap_or_else(PoisonError::into_inner))
+   let mut refused = Vec::new();
+   let handed = hook::add(
+      &mut PENDING.lock().unwrap_or_else(PoisonError::into_inner),
+      &mut refused,
+   );
+   REFUSED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .append(&mut refused);
+   handed
 }
 
 /// The family each face of a font file is known by, its typographic family
@@ -267,6 +339,11 @@ fn families_in(file: &[u8]) -> Vec<String> {
 
 pub fn is_supported() -> bool {
    hook::installed()
+}
+
+/// Whether Discord's text system also takes font files.
+pub fn takes_files() -> bool {
+   hook::adds()
 }
 
 pub fn install(image: &phoenix_hook::image::Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -769,6 +846,10 @@ mod hook {
       ORIGINAL.get().is_some()
    }
 
+   pub(super) fn adds() -> bool {
+      installed() && ADD.get().is_some()
+   }
+
    pub(super) fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       let func = match crate::located::get("locate::resolve_font", || {
          locate::resolve_font(ix).map(|func| func.start)
@@ -803,7 +884,8 @@ mod hook {
 
    /// Hands `fonts` to the text system as borrowed `Cow`s, in a `Vec` from
    /// Discord's allocator, which frees it. Kept while no font was looked up.
-   pub(super) fn add(fonts: &mut Vec<&'static [u8]>) -> Handed {
+   /// Those it does not take go to `refused`.
+   pub(super) fn add(fonts: &mut Vec<&'static [u8]>, refused: &mut Vec<&'static [u8]>) -> Handed {
       /// `Cow::Borrowed`, in the capacity word of `Cow::Owned`'s `Vec`.
       const BORROWED: usize = 1 << 63;
       if fonts.is_empty() {
@@ -820,7 +902,7 @@ mod hook {
          return Handed::Nothing;
       };
       let count = fonts.len();
-      for (index, font) in fonts.drain(..).enumerate() {
+      for (index, font) in fonts.iter().enumerate() {
          // SAFETY: `buffer` holds `count` entries of three words.
          unsafe {
             let entry = [BORROWED, font.as_ptr() as usize, font.len()];
@@ -837,8 +919,10 @@ mod hook {
       if !error.is_null() {
          // The `anyhow::Error` is left alone: its vtable is Discord's.
          log::warn!("desktop fonts: Discord's text system refused a theme's font files");
+         refused.append(fonts);
          return Handed::Nothing;
       }
+      fonts.clear();
       log::info!("desktop fonts: handed {count} font files to the text system");
       Handed::Taken
    }
@@ -897,8 +981,12 @@ mod hook {
 mod tests {
    use super::{
       LARGEST,
+      LARGEST_GIVEN,
+      PENDING,
+      REFUSED,
       families_in,
       load,
+      load_bytes,
    };
 
    #[test]
@@ -952,5 +1040,33 @@ mod tests {
       file.extend(strings);
       assert_eq!(families_in(&file), ["Typo"]);
       assert_eq!(families_in(&file[..40]), Vec::<String>::new());
+
+      assert_eq!(load_bytes(file.clone()), Ok(vec!["Typo".to_owned()]));
+      assert_eq!(load_bytes(file.clone()), Ok(vec!["Typo".to_owned()]));
+      let waiting = || {
+         let pending = PENDING.lock().expect("pending");
+         pending.iter().filter(|font| ***font == file[..]).count()
+      };
+      assert_eq!(waiting(), 1);
+      // One the text system refused is handed over again, once.
+      let refused = {
+         let mut pending = PENDING.lock().expect("pending");
+         let at = pending.iter().position(|font| **font == file[..]).expect("waiting");
+         pending.swap_remove(at)
+      };
+      REFUSED.lock().expect("refused").push(refused);
+      assert_eq!(load_bytes(file.clone()), Ok(vec!["Typo".to_owned()]));
+      assert_eq!(load_bytes(file.clone()), Ok(vec!["Typo".to_owned()]));
+      assert_eq!(waiting(), 1);
+      assert_eq!(
+         load_bytes(file[..40].to_vec()),
+         Err("the font names no family".to_owned())
+      );
+      assert_eq!(
+         load_bytes(b"wOF2 and more".to_vec()),
+         Err("not a TTF or OTF file".to_owned())
+      );
+      file.resize(LARGEST_GIVEN + 1, 0);
+      assert_eq!(load_bytes(file), Err("larger than 16 MiB".to_owned()));
    }
 }

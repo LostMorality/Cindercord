@@ -231,7 +231,7 @@ fn avatar_size() -> u32 {
 
 /// Adds the page to the sidebar of Discord's settings, where the original has it.
 fn add_page() -> Result<Listener, String> {
-   let args = format!("{{\"id\":\"{PAGE_ID}\",\"title\":\"Profile Sets\"}}");
+   let args = format!("{{\"id\":\"{PAGE_ID}\",\"title\":\"Profile Sets\",\"icon\":\"User\"}}");
    let listener = listen(
       view::OPENED,
       Surface::SettingsPages.name(),
@@ -576,15 +576,15 @@ async fn import() {
              or merge with imported profiles?"
          )),
          vec![
+            choice("Override", false),
             choice("Merge", false),
-            choice("Override", true),
             choice("Cancel", false),
          ],
       )
       .await;
       match picked {
-         Some(0) => {},
-         Some(1) => replace = true,
+         Some(0) => replace = true,
+         Some(1) => {},
          _ => return,
       }
    }
@@ -722,9 +722,9 @@ async fn row_event(what: u32, index: usize, event: Event) {
 #[sunbird_sdk::plugin(
    grants: [discord_write, http, surfaces, files],
    description: "Allows you to save and load different profile presets",
-   version: "2.0.1",
+   version: "2.0.2",
    author: "Cindercord",
-   min_sunbird: "2026.12.19.2012",
+   min_sunbird: "2026.12.24.1700",
    warning: "Loading a preset changes your profile; Nitro-only parts fail without Nitro",
 )]
 impl Plugin for ProfileSets {

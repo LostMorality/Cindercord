@@ -59,6 +59,8 @@ enum Grant {
    GatewaySend,
    Surfaces,
    GlobalShortcuts,
+   DroppedFiles,
+   LocalSockets,
 }
 
 impl Grant {
@@ -78,11 +80,14 @@ impl Grant {
          "gateway_send" => Ok(Self::GatewaySend),
          "surfaces" => Ok(Self::Surfaces),
          "global_shortcuts" => Ok(Self::GlobalShortcuts),
+         "dropped_files" => Ok(Self::DroppedFiles),
+         "local_sockets" => Ok(Self::LocalSockets),
          _ => {
             Err(syn::Error::new(
                ident.span(),
                "not a grant: gateway, rewrite, discord_read, discord_write, http, database, files, \
-                messages, native, apps, plugins, gateway_send, surfaces, global_shortcuts",
+                messages, native, apps, plugins, gateway_send, surfaces, global_shortcuts, \
+                dropped_files, local_sockets",
             ))
          },
       }
@@ -104,6 +109,8 @@ impl Grant {
          Self::GatewaySend => "with-gateway-send",
          Self::Surfaces => "with-surfaces",
          Self::GlobalShortcuts => "with-global-shortcuts",
+         Self::DroppedFiles => "with-dropped-files",
+         Self::LocalSockets => "with-local-sockets",
       }
    }
 }
@@ -298,6 +305,7 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
    let messages = has(|grant| matches!(grant, Grant::Messages));
    let gateway_send = has(|grant| matches!(grant, Grant::GatewaySend));
    let surfaces = has(|grant| matches!(grant, Grant::Surfaces));
+   let dropped_files = has(|grant| matches!(grant, Grant::DroppedFiles));
 
    let handlers = quote!(exports::sunbird::plugin);
    let imports = quote!(sunbird::plugin);
@@ -334,6 +342,24 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
    );
 
    let all = [
+      Handler {
+         export:  "stop-handler",
+         grant:   None,
+         methods: &["stopping"],
+         items:   quote! {
+            /// Right before the plugin is turned off, reloaded, updated or
+            /// removed, or Discord closes. Has 100 ms and can't wait on the
+            /// host, but storage writes and events queued here still go out.
+            fn stopping() {}
+         },
+         forward: quote! {
+            impl #handlers::stop_handler::Guest for SunbirdExports {
+               fn stopping() {
+                  <#ty as Plugin>::stopping();
+               }
+            }
+         },
+      },
       Handler {
          export:  "settings-handler",
          grant:   None,
@@ -1062,6 +1088,26 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
             }
          },
       },
+      Handler {
+         export:  "dropped-files-handler",
+         grant:   Some(("dropped_files", dropped_files)),
+         methods: &["files_dropped"],
+         items:   quote! {
+            /// Files or folders dropped on or pasted into a chat, for a
+            /// `dropped_files::hook_drops` hook. True keeps them from Discord,
+            /// for the plugin to `stage`.
+            fn files_dropped(_files: #imports::dropped_files::Batch) -> bool {
+               false
+            }
+         },
+         forward: quote! {
+            impl #handlers::dropped_files_handler::Guest for SunbirdExports {
+               fn offered(files: #imports::dropped_files::Batch) -> bool {
+                  <#ty as Plugin>::files_dropped(files)
+               }
+            }
+         },
+      },
    ];
    let known = ["init", "deferred"]
       .into_iter()
@@ -1140,6 +1186,23 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
    if has(|grant| matches!(grant, Grant::Files)) {
       errors.push(quote!(#imports::files::FileError));
    }
+   let socket_error = has(|grant| matches!(grant, Grant::LocalSockets)).then(|| {
+      quote! {
+         impl From<#imports::local_sockets::SocketError> for String {
+            fn from(err: #imports::local_sockets::SocketError) -> Self {
+               use #imports::local_sockets::SocketError;
+               match err {
+                  SocketError::NotOnThisPlatform => "not-on-this-platform".to_owned(),
+                  SocketError::Invalid => "invalid".to_owned(),
+                  SocketError::Timeout => "timeout".to_owned(),
+                  SocketError::Closed => "closed".to_owned(),
+                  SocketError::TooLarge => "too-large".to_owned(),
+                  SocketError::Failed(reason) => reason,
+               }
+            }
+         }
+      }
+   });
    let require_http = has(|grant| matches!(grant, Grant::Http)).then(|| {
       quote!(#imports::http::require_grant();)
    });
@@ -1195,6 +1258,7 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          }
       )*
       #fetch_error
+      #socket_error
 
       #json_traits
       #named_endpoints

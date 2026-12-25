@@ -37,7 +37,11 @@ use sunbird::plugin::{
       SwitchSpec,
    },
    storage,
-   surfaces::call,
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    types::Place,
    ui::{
       Align,
@@ -56,7 +60,11 @@ use sunbird::plugin::{
       toast,
    },
 };
-use sunbird_sdk::Surface;
+use sunbird_sdk::{
+   SettingsPagesKind,
+   SettingsPagesOp,
+   Surface,
+};
 
 const FIRST_CHECK_MS: u32 = 20_000;
 const EVERY_MS: u32 = 6 * 60 * 60 * 1000;
@@ -72,9 +80,11 @@ const DEFER_SOURCE: u32 = 2;
 const TAG_INERT: u32 = 0;
 const TAG_CHECK: u32 = 1;
 const TAG_UPDATE: u32 = 2;
+const TAG_OPENED: u32 = 3;
 const TAG_PAGES: u32 = 100;
 const PAGE_SPAN: u32 = 800;
 
+const PAGE_ID: &str = "cordmuffinUpdater";
 const SEEN: &str = "seen:";
 const LAST_CHECKED: &str = "lastChecked";
 const LAST_LOADER: &str = "lastLoaderUpdate";
@@ -720,6 +730,52 @@ fn body() -> Result<Node, UiError> {
    Ok(body)
 }
 
+thread_local! {
+   /// Hears the sidebar page being opened for as long as it is kept.
+   static OPENED: RefCell<Option<Listener>> = const { RefCell::new(None) };
+}
+
+/// Adds the page to the sidebar of Discord's settings, where the original has it.
+fn add_page() -> Result<Listener, UiError> {
+   let area = Surface::SettingsPages.name();
+   let listener = listen(
+      TAG_OPENED,
+      area,
+      SettingsPagesKind::PageOpened.name(),
+      "null",
+   )?;
+   let args = format!(
+      "{{\"id\":\"{PAGE_ID}\",\"title\":\"Cordmuffin Updater\",\"icon\":\"Download\",\"last\":true}}"
+   );
+   call(area, SettingsPagesOp::AddPage.name(), &args)?;
+   Ok(listener)
+}
+
+/// Opens the settings at the page, or only the page where they can't take it.
+fn show() {
+   if OPENED.with_borrow(Option::is_some) {
+      let args = format!("{{\"page\":\"{PAGE_ID}\"}}");
+      match call(
+         Surface::SettingsPages.name(),
+         SettingsPagesOp::Open.name(),
+         &args,
+      ) {
+         Ok(_) => return,
+         Err(err) => write(Level::Info, &format!("settings not opened: {}", err.name())),
+      }
+   }
+   open_or_say();
+}
+
+fn open_or_say() {
+   if let Err(err) = open_updater() {
+      toast(&format!(
+         "Couldn't open the updater: {}",
+         surface_error(err)
+      ));
+   }
+}
+
 fn open_updater() -> Result<(), UiError> {
    let tag = STATE.with_borrow_mut(|state| {
       state.opened = (state.opened + 1) % PAGE_SPAN;
@@ -993,15 +1049,29 @@ struct CordmuffinUpdater;
    grants: [http, plugins, surfaces],
    platform: "desktop",
    description: "Keeps Cindercord and its plugins up to date, shows what's new, and watches a plugin repository for new builds",
-   version: "1.1.1",
+   version: "1.2.0",
    author: "Cindercord",
+   min_sunbird: "2026.12.24.1700",
 )]
 impl Plugin for CordmuffinUpdater {
    async fn init() -> Result<(), String> {
       define_settings();
       defer(DEFER_UPDATES, 0);
       defer(DEFER_SOURCE, 0);
+      match add_page() {
+         Ok(listener) => OPENED.with_borrow_mut(|slot| *slot = Some(listener)),
+         Err(err) => write(Level::Info, &format!("no settings page ({})", err.name())),
+      }
       Ok(())
+   }
+
+   async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
+      let page = Value::parse(&payload)
+         .and_then(|json| json.get("id"))
+         .and_then(|id| id.text());
+      if tag == TAG_OPENED && page.as_deref() == Some(PAGE_ID) {
+         open_or_say();
+      }
    }
 
    async fn deferred(tag: u32, id: u64) {
@@ -1039,14 +1109,7 @@ impl Plugin for CordmuffinUpdater {
 
    async fn setting_pressed(key: String) {
       match key.as_str() {
-         "openUpdater" => {
-            if let Err(err) = open_updater() {
-               toast(&format!(
-                  "Couldn't open the updater: {}",
-                  surface_error(err)
-               ));
-            }
-         },
+         "openUpdater" => show(),
          "checkNow" => check_source(true).await,
          "addRepository" => add_repository(),
          _ => {},

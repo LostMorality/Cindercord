@@ -89,6 +89,48 @@ scenario!(
    }
 );
 
+// What the import from Equicord's database puts there: everything the
+// original keeps, under its own names.
+scenario!(
+   reads_the_presets_the_original_saved,
+   storage = Some(
+      r#"{"ProfilePresets_v2_Main:1":[{"name":"one","timestamp":1735000000000,"globalName":null,
+         "avatarDataUrl":"data:image/png;base64,AAAA","avatarRaw":null,"bannerDataUrl":null,
+         "bio":"hi","themeColors":[1,2],"avatarDecoration":{"asset":"a","skuId":"5"}},
+         {"name":"two","timestamp":2,"displayNameStyles":null}],
+         "ProfilePresets_v2_Server:1":[{"name":"three","timestamp":3}]}"#
+   ),
+   |app| {
+      app.setting("open").press();
+      assert_eq!(shown(app, &NAMES), ["one", "two"]);
+      press(app, "Server Profiles", 0);
+      assert_eq!(shown(app, &NAMES), ["three"]);
+   }
+);
+
+scenario!(
+   offers_the_search_once_something_is_saved,
+   storage = Some(SEVEN),
+   |app| {
+      app.setting("open").press();
+      let page = app.page();
+      let buttons = page.buttons();
+      assert_eq!(buttons[..6], [
+         "Main Profile",
+         "Server Profiles",
+         "Save Profile",
+         "Search",
+         "Random",
+         "Import",
+      ]);
+      assert_eq!(buttons[6], "Export All");
+
+      // The section without presets has none.
+      press(app, "Server Profiles", 0);
+      assert!(!app.page().buttons().contains(&"Search"));
+   }
+);
+
 scenario!(
    searches_by_name,
    storage = Some(SEVEN),

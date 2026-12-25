@@ -191,8 +191,9 @@ fn unload_server_tooltips(registry: &Desktop<'_>, name: &str) {
 /// menu actions, open page callbacks, banners, emoji pick handlers, hidden
 /// counts, call idle holds, avatar viewer unlocks, sidebar collapses, forward
 /// stays, header, composer and server list buttons and shortcuts `name`
-/// registered and redraws Discord without them.
+/// registered, stops its sounds and redraws Discord without them.
 pub fn unload(ctx: &Ctx<'_>, name: &str) {
+   crate::audio::unload(name);
    let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
       return;
    };

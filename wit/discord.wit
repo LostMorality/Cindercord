@@ -178,6 +178,10 @@ interface discord-write {
    /// with it, else as it was. A request no one lets go of within 60 seconds goes out
    /// as the hooks before the holding one left it.
    release-request: func(token: u64, body: option<string>);
+   enum account-status { online, idle, do-not-disturb, invisible }
+   /// Sets the account's status through Discord's own user settings update, as picking it in
+   /// Discord does, so it holds until it is changed again. Desktop only.
+   set-account-status: async func(status: account-status) -> result<_, string>;
 }
 
 interface discord-write-handler {

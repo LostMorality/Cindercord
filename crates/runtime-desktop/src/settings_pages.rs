@@ -5,7 +5,8 @@
 //! `add-page` rows join the Cindercord category of Discord's settings sidebar
 //! ([`crate::settings`] pushes them after its own tabs). A row's click sends
 //! `page-opened` to the plugin that added it, which shows the page with
-//! `ui.open-page`. `open` opens Cindercord's settings, on one of its tabs
+//! `ui.open-page`. `icon` names the Mana icon of the row, the puzzle piece
+//! without one. `open` opens Cindercord's settings, on one of its tabs
 //! with `tab`, or a plugin page by id.
 //! The settings header button and the channel settings hooks are not located
 //! in this build, so their operations and events answer
@@ -55,6 +56,10 @@ pub struct Page {
    pub plugin: String,
    pub id:     String,
    pub title:  String,
+   /// The Mana icon of its row, by name.
+   pub icon:   Option<String>,
+   /// Whether it goes below the pages that don't ask for it.
+   pub last:   bool,
 }
 
 impl Page {
@@ -74,8 +79,12 @@ static SHOWN: Mutex<Vec<Page>> = Mutex::new(Vec::new());
 /// ties the page it opens to the click but the time.
 const CLAIM_WINDOW: Duration = Duration::from_secs(5);
 
-/// As wide as Cindercord's own pages grow.
-const INSIDE_WIDTH: f32 = 920.0;
+/// Equicord's settings tab: its width, and what it has above its first line
+/// over the padding Discord's own pane has here.
+const INSIDE_WIDTH: f32 = 696.0;
+const INSIDE_TOP: f32 = 8.0;
+/// The name of a Mana icon is shorter.
+const MAX_ICON: usize = 64;
 
 const ALIGN_CENTER: u8 = 4;
 
@@ -99,6 +108,11 @@ struct AddPage {
    #[serde(default)]
    #[allow(dead_code, reason = "every page joins the Cindercord category")]
    section: Option<String>,
+   /// The Mana icon of the row by its name in the running build, like `User`.
+   #[serde(default)]
+   icon:    Option<String>,
+   #[serde(default)]
+   last:    bool,
 }
 
 #[derive(Deserialize)]
@@ -124,7 +138,7 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
    match call.op {
       "add-page" => {
          let args: AddPage = parse(call.args)?;
-         add_page(call.plugin, &args.id, &args.title)?;
+         add_page(call.plugin, &args)?;
       },
       "remove-page" => {
          let args: RemovePage = parse(call.args)?;
@@ -200,22 +214,33 @@ fn checked(text: &str, max: usize) -> Result<&str, SurfaceError> {
    Ok(text)
 }
 
-fn add_page(plugin: &str, id: &str, title: &str) -> Result<(), SurfaceError> {
+fn add_page(plugin: &str, new: &AddPage) -> Result<(), SurfaceError> {
    if !crate::settings::has_sidebar_pages() {
       return Err(SurfaceError::NotFoundInThisBuild);
    }
    let page = Page {
       plugin: plugin.to_owned(),
-      id:     checked(id, MAX_ID)?.to_owned(),
-      title:  checked(title, MAX_TITLE)?.to_owned(),
+      id:     checked(&new.id, MAX_ID)?.to_owned(),
+      title:  checked(&new.title, MAX_TITLE)?.to_owned(),
+      icon:   new
+         .icon
+         .as_deref()
+         .map(|icon| checked(icon, MAX_ICON).map(str::to_owned))
+         .transpose()?,
+      last:   new.last,
    };
+   if let Some(icon) = page.icon.as_deref()
+      && crate::context_menu::icon_id(icon).is_none()
+   {
+      log::warn!("settings pages: {plugin} asks for an icon this build has not, {icon}");
+   }
    upsert(&mut PAGES.lock().unwrap_or_else(PoisonError::into_inner), page)?;
    crate::settings::refresh();
    Ok(())
 }
 
-/// Replaces the plugin's page with the same id in place, or appends it while
-/// there is room.
+/// Replaces the plugin's page with the same id in place, or adds it at its end
+/// of the list while there is room.
 fn upsert(pages: &mut Vec<Page>, page: Page) -> Result<(), SurfaceError> {
    if let Some(old) = pages
       .iter_mut()
@@ -228,7 +253,12 @@ fn upsert(pages: &mut Vec<Page>, page: Page) -> Result<(), SurfaceError> {
       log::warn!("settings pages: {} already has {MAX_PAGES} pages", page.plugin);
       return Err(SurfaceError::Failed);
    }
-   pages.push(page);
+   let at = if page.last {
+      pages.len()
+   } else {
+      pages.partition_point(|other| !other.last)
+   };
+   pages.insert(at, page);
    Ok(())
 }
 
@@ -466,7 +496,11 @@ pub unsafe fn draw(sret: *mut RawAnyElement, window: *mut c_void, app: *mut c_vo
    crate::gpui::style_div(&mut column, |s| {
       s.length(s.at.size[0], crate::gpui::W_FULL);
       s.length(s.at.max_size[0], crate::gpui::gpui_px(INSIDE_WIDTH));
+      s.length(s.at.padding[0], crate::gpui::gpui_px(INSIDE_TOP));
    });
+   if let Some(title) = crate::modal::page_title(&spec.title) {
+      column = crate::gpui::push_div(column, title);
+   }
    column = crate::gpui::push_div(column, body);
    outer = crate::gpui::push_div(outer, column);
    crate::gpui::write_any(outer, sret);
@@ -512,7 +546,30 @@ mod tests {
          plugin: plugin.to_owned(),
          id:     id.to_owned(),
          title:  title.to_owned(),
+         icon:   None,
+         last:   false,
       }
+   }
+
+   #[test]
+   fn a_last_page_stays_below_the_others() {
+      let last = Page {
+         last: true,
+         ..page("a", "x", "Updater")
+      };
+      let mut pages = Vec::new();
+      upsert(&mut pages, last.clone()).unwrap();
+      upsert(&mut pages, page("b", "x", "One")).unwrap();
+      upsert(&mut pages, page("c", "x", "Two")).unwrap();
+      assert_eq!(pages, [page("b", "x", "One"), page("c", "x", "Two"), last]);
+   }
+
+   #[test]
+   fn a_page_names_its_icon_or_none() {
+      let old: AddPage = parse(r#"{"id":"a","title":"A"}"#).unwrap();
+      assert_eq!(old.icon, None);
+      let new: AddPage = parse(r#"{"id":"a","title":"A","icon":"User"}"#).unwrap();
+      assert_eq!(new.icon.as_deref(), Some("User"));
    }
 
    #[test]

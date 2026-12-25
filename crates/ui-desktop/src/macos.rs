@@ -114,6 +114,21 @@ impl DesktopHost for Host {
       input::window_size()
    }
 
+   /// `NSRunningApplication` answers on any thread, where `NSApplication`'s
+   /// key window would have to be asked for on the main one. Discord counts as
+   /// focused while it is the active app with all its windows minimized.
+   fn focused() -> Option<bool> {
+      // SAFETY: plain getters of a class that is safe on every thread, in a
+      // pool of their own, as a plugin's thread has none to free the answer.
+      unsafe {
+         let pool = objc_autoreleasePoolPush();
+         let app = send(class(c"NSRunningApplication"), sel(c"currentApplication"));
+         let active = (!app.is_null()).then(|| send_get_bool(app, sel(c"isActive")));
+         objc_autoreleasePoolPop(pool);
+         active
+      }
+   }
+
    fn alert(title: &str, body: &str) {
       let _ = osascript(
          "display alert (item 1 of argv) message (item 2 of argv) as warning",
@@ -405,6 +420,8 @@ unsafe extern "C" {
    fn objc_msgSend_stret();
    fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra: usize) -> Id;
    fn objc_registerClassPair(class: Id);
+   fn objc_autoreleasePoolPush() -> *mut c_void;
+   fn objc_autoreleasePoolPop(pool: *mut c_void);
    fn class_addMethod(class: Id, name: Sel, imp: *const c_void, types: *const c_char) -> bool;
 }
 

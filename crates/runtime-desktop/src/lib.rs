@@ -8,12 +8,15 @@ mod accessories;
 mod account_standing;
 mod file_download;
 mod alt_krisp;
+mod always_expand_profiles;
 #[cfg(x86_desktop)] mod autocomplete_floor;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod autoscroll;
 mod avatar_viewer;
+mod avatar_zoom;
 mod backdrop;
 mod badges;
+mod block_krisp;
 mod builtins;
 mod cache;
 mod call_buttons;
@@ -22,6 +25,7 @@ mod channel_gate;
 mod channels;
 #[cfg(x86_desktop)] mod char_count;
 mod clients;
+pub mod closing;
 mod codecs;
 mod commands;
 mod completions;
@@ -30,10 +34,12 @@ mod composer;
 mod config;
 mod context_menu;
 mod counts;
+mod crash_note;
 mod cred_watch;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod ctrl_enter;
 mod custom_sounds;
+mod deferred;
 mod delete_confirm;
 mod discord;
 mod discord_pins;
@@ -45,6 +51,7 @@ mod dm_list;
 #[cfg(any(windows, target_os = "linux"))]
 #[path = "../../inject/src/distro.rs"]
 mod distro;
+mod early_holds;
 mod edge_scroll;
 mod elements;
 mod double_click;
@@ -71,6 +78,7 @@ mod bodies;
 #[cfg(windows)]
 #[path = "../../inject/src/channel.rs"]
 mod channel;
+#[cfg(all(x86_desktop, windows))] mod chat_files;
 #[cfg(all(x86_desktop, windows))] mod clipboard_paste;
 mod fetch;
 mod floating_panels;
@@ -83,9 +91,11 @@ mod forward;
 mod forward_to_self;
 mod frames;
 #[cfg(x86_desktop)] mod friend_requests;
+mod games;
 mod gateway_send;
 mod gif_menu;
 #[cfg(any(x86_desktop, arm64_desktop))] mod gif_paste;
+mod gif_favorites;
 mod gif_picker;
 mod gif_search_label;
 mod gpui;
@@ -118,9 +128,11 @@ mod members;
 mod message;
 #[cfg(x86_desktop)] mod message_fade;
 #[cfg(x86_desktop)] mod message_toolbar;
+#[cfg(any(x86_desktop, target_os = "macos"))] mod mic_test;
 mod modal;
 mod no_onboarding_delay;
 mod no_push_to_talk;
+mod no_rpc;
 mod no_unblock_to_jump;
 mod notice_log;
 mod notices;
@@ -162,6 +174,7 @@ mod sound_clip;
 mod sound_files;
 mod sound_volume;
 mod spotify;
+mod stacking;
 mod staff;
 mod sticker;
 mod stream;
@@ -181,7 +194,9 @@ mod version_info;
 mod views;
 #[cfg(any(x86_desktop, target_os = "macos"))] mod voice;
 #[cfg(any(x86_desktop, arm64_desktop))] mod voice_join;
+mod volume_boost;
 #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
+mod window_clicks;
 #[cfg(all(target_os = "linux", x86_desktop))]
 mod window_track;
 
@@ -191,12 +206,15 @@ mod audio;
 mod bypass_pin_prompt;
 mod cancel_friend_request;
 mod force_role_icon;
+mod hide_collapsed_channels;
 mod hide_muted_voice_indicator;
+mod max_accounts;
 mod menu_quick_reactions;
 mod menus;
 mod more_user_tags;
 mod muted_servers_activity_badge;
 #[cfg(all(windows, x86_desktop))] mod mutual_rows;
+mod never_pause_previews;
 mod no_adopt_tag_prompt;
 mod no_default_hang_status;
 mod no_forward_nsfw_check;
@@ -206,20 +224,24 @@ mod no_onboarding_requirements;
 mod no_permission_lockout;
 mod no_quests_on_startup;
 mod normalize_message_links;
+mod plain_status_icons;
 mod plain_typing_dots;
 mod plugin_menu;
 mod plugin_store;
 mod presence;
 #[cfg(windows)] mod presence_refresh;
 mod profile;
+#[cfg(x86_desktop)] mod profile_badges;
 #[cfg(all(windows, x86_desktop))] mod profile_tabs;
 mod remove_activity_section;
 mod remove_channel_suggestions;
 mod settings_pages;
 mod show_all_badges;
 mod show_poll_vote_counts;
+mod show_resource_channels;
 mod skip_blocked_profile_prompt;
 mod spotify_premium;
+mod still_typing_dots;
 mod surfaces;
 mod tweak_patches;
 #[cfg(windows)] mod window_size;
@@ -249,6 +271,7 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
+   AccountStatus,
    ButtonSpec,
    ButtonStyle,
    ChoiceSpec,
@@ -674,9 +697,12 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("gpui_shortcuts", || gpui_shortcuts::install(&image, &ix));
    #[cfg(any(x86_desktop, target_os = "macos"))]
    feature("autoscroll", || autoscroll::install(&image, &ix));
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   feature("window_clicks", || window_clicks::install(&ix));
    #[cfg(any(x86_desktop, target_os = "macos"))]
    feature("ctrl_enter", || ctrl_enter::install(&image, &ix));
    feature("modal_dismiss", || modal::install_dismiss(&ix));
+   feature("windows_over_chat", || deferred::install(&image, &ix));
    if X86_CODE {
       selectable::install(&ix);
       scrolling::install(&ix);
@@ -699,8 +725,12 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("double_click", || double_click::pane::install(&ix));
    feature("clients", || clients::install(&image, &ix));
    feature("user_settings", || user_settings::install(&ix));
+   feature("account_status", || user_settings::install_status(&ix));
+   feature("running_games", || games::install(&image, &ix));
    #[cfg(any(x86_desktop, target_os = "macos"))]
    feature("voice", || voice::install(&ix));
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   feature("mic_test", || mic_test::install(&ix));
    #[cfg(all(windows, x86_desktop))]
    feature("go_live_controls", || stream_source::install(&ix));
    #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -741,6 +771,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("icons", || icons::install(&image, &ix));
    feature("composer", || composer::install(&image, &ix));
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
+   // Reads the handlers `gif_picker` hooks.
+   feature("gif_favorites", || gif_favorites::install(&image, &ix));
    feature("gif_picker", || gif_picker::install(&image, &ix));
    feature("gif_search_label", || gif_search_label::install(&image, &ix));
    feature("user_panel", || user_panel::install(&image, &ix));
@@ -758,7 +790,13 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("keep_image_links", || keep_image_links::install(&ix));
    feature("floor_relative_time", || floor_relative_time::install(&ix));
    feature("alt_krisp", || alt_krisp::install(&image, &ix));
-   tweak_patches::install(&ix);
+   feature("no_rpc", || no_rpc::install(&image, &ix));
+   feature("block_krisp", || block_krisp::install(&image, &ix));
+   early_holds::load(home);
+   tweak_patches::install(&image, &ix);
+   feature("avatar_zoom", || avatar_zoom::install(&image, &ix));
+   feature("max_accounts", || max_accounts::install(&image, &ix, home));
+   feature("always_expand_profiles", || always_expand_profiles::install(&image, &ix));
    feature("hover_bar", || hover_bar::install(&ix));
    feature("delete_confirm", || delete_confirm::install(&image, &ix));
    feature("user_link", || user_link::install(&ix));
@@ -769,12 +807,17 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("toolbar", || toolbar::install(&image, &ix));
    feature("badges", || badges::install(&image, &ix));
    feature("profile", || profile::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("profile_badges", || profile_badges::install(&image, &ix));
+   feature("profile_menu", || context_menu::profile::install(&image, &ix));
    feature("emoji", || emoji::install(&image, &ix));
    feature("sticker", || sticker::install(&image, &ix));
    #[cfg(any(x86_desktop, arm64_desktop))]
    feature("gif_paste", || gif_paste::install(&image, &ix));
    #[cfg(all(x86_desktop, windows))]
    feature("clipboard_paste", || clipboard_paste::install(&image, &ix));
+   #[cfg(all(x86_desktop, windows))]
+   feature("chat_files", || chat_files::install(&image, &ix));
    #[cfg(any(x86_desktop, arm64_desktop))]
    feature("voice_join", || voice_join::install(&image, &ix));
    feature("stream", || stream::install(&image, &ix));
@@ -801,6 +844,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
    feature("sound_volume", || sound_volume::install(&image, &ix));
+   feature("volume_boost", || volume_boost::install(&image, &ix));
    feature("custom_sounds", || custom_sounds::install(&image, &ix));
    #[cfg(windows)]
    feature("idle_timeout", idle_timeout::windows::install);
@@ -819,6 +863,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       // track is offered only once one of them landed.
       if shortcuts::linux::install() {
          phoenix_ui_desktop::set_pointer_source(shortcuts::linux::pointer_now);
+         phoenix_ui_desktop::set_focus_source(shortcuts::linux::focused);
       }
    });
    let walked = located::get("registry::gateway", || {
@@ -895,6 +940,7 @@ pub fn open_gate_only(home: &Path) -> Result<(), Error> {
          "launcher.conf exists but cannot be read, leaving build expiry as shipped"
       ),
    }
+   max_accounts::keep_logins(&image, &ix, home);
    #[cfg(windows)]
    restart::install(&image);
    Ok(())
@@ -902,7 +948,9 @@ pub fn open_gate_only(home: &Path) -> Result<(), Error> {
 
 /// Starts phoenix inside Desktop Phoenix, on what [`prepare`] hooked.
 pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
+   crash_note::install(&home);
    cred_watch::install(&home);
+   closing::install();
    #[cfg(windows)]
    link_open::install();
    safe_mode::begin(&home);
@@ -1224,6 +1272,10 @@ impl Platform for Desktop {
       user_settings::set_switch(key, on)
    }
 
+   fn set_account_status(&self, status: AccountStatus) -> Result<(), DiscordError> {
+      user_settings::set_status(status)
+   }
+
    #[cfg(any(x86_desktop, target_os = "macos"))]
    fn voice(&self, action: phoenix_runtime::VoiceAction) -> Result<(), DiscordError> {
       voice::run(action)
@@ -1443,6 +1495,10 @@ impl Platform for Desktop {
       shortcuts::global::cancel(owner);
    }
 
+   fn silence(&self, owner: &str) {
+      audio::unload(owner);
+   }
+
    fn user_panels(&self) -> Result<(), UiRefusal> {
       if user_panel::hooked() {
          Ok(())
@@ -1630,6 +1686,7 @@ impl Platform for Desktop {
       }
    }
 
+   #[expect(clippy::too_many_lines, reason = "one arm for each tweak")]
    fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
       tweak.check_desktop(self.host())?;
 
@@ -1644,6 +1701,7 @@ impl Platform for Desktop {
          Tweak::FolderColumn => Hold::FolderColumn,
          Tweak::HorizontalServers(look) => Hold::HorizontalServers(look),
          Tweak::ExpandProfileRoles => Hold::ExpandRoles,
+         Tweak::AlwaysExpandProfiles => Hold::Patch(Patch::AlwaysExpandProfiles),
          Tweak::StayAfterForward => Hold::StayAfterForward,
          Tweak::NoDeleteConfirm => Hold::NoDeleteConfirm,
          Tweak::OpenUnloadedUsers => Hold::OpenUnloadedUsers,
@@ -1659,11 +1717,15 @@ impl Platform for Desktop {
          Tweak::RoleColors(place) => Hold::RoleColors(place),
          Tweak::CtrlEnterSend => Hold::CtrlEnterSend,
          Tweak::GifPaste => Hold::GifPaste,
+         Tweak::GifPickerFavorites => Hold::Patch(Patch::GifFavorites),
          Tweak::PlainFolderIcons => Hold::PlainFolders,
          Tweak::Folders(act) => Hold::Folders(act),
          Tweak::QuickReactions(count) => Hold::QuickReactions(count),
          Tweak::StreamCodecs(options) => return phoenix_runtime::codecs::take(options),
+         Tweak::StreamCodecsOff(disabled) => return phoenix_runtime::codecs::disable(disabled),
          Tweak::SoundVolume(percent) => Hold::SoundVolume(percent),
+         Tweak::VolumeBoost(percent) => Hold::VolumeBoost(percent),
+         Tweak::MicLoopback => Hold::MicLoopback,
          Tweak::IdleTimeout(minutes) => Hold::IdleTimeout(minutes),
          // The native client has no masked-paste switch to patch; the no-masked-url-paste plugin
          // swaps the pasted text through the composer `paste` filter instead. The owner's crown
@@ -1681,6 +1743,8 @@ impl Platform for Desktop {
          Tweak::FloorRelativeTime => Hold::FloorRelativeTime,
          Tweak::ForwardToSelf => Hold::ForwardToSelf,
          Tweak::AltKrisp => Hold::AltKrisp,
+         Tweak::NoRpc => Hold::NoRpc,
+         Tweak::BlockKrisp => Hold::BlockKrisp,
          Tweak::AccountStandingButton => Hold::AccountStanding,
          Tweak::GifSearchTenor => Hold::GifSearchLabel(gif_search_label::Label::Tenor),
          Tweak::GifSearchGiphy => Hold::GifSearchLabel(gif_search_label::Label::Giphy),
@@ -1702,8 +1766,13 @@ impl Platform for Desktop {
          Tweak::NoAdoptTagPrompt => Hold::Patch(Patch::NoAdoptTagPrompt),
          Tweak::NoQuestsOnStartup => Hold::Patch(Patch::NoQuestsOnStartup),
          Tweak::PlainTypingDots => Hold::Patch(Patch::PlainTypingDots),
+         Tweak::StillTypingDots => Hold::Patch(Patch::StillTypingDots),
+         Tweak::PlainStatusIcons => Hold::Patch(Patch::PlainStatusIcons),
          Tweak::RemoveActivitySection => Hold::Patch(Patch::RemoveActivitySection),
          Tweak::RemoveChannelSuggestions => Hold::Patch(Patch::RemoveChannelSuggestions),
+         Tweak::NeverPausePreviews => Hold::Patch(Patch::NeverPausePreviews),
+         Tweak::HideCollapsedChannels => Hold::Patch(Patch::HideCollapsedChannels),
+         Tweak::ShowResourceChannels => Hold::Patch(Patch::ShowResourceChannels),
          Tweak::NoSettingsAnimation => Hold::Patch(Patch::NoSettingsAnimation),
          Tweak::ShowAllBadges => Hold::Patch(Patch::ShowAllBadges),
          Tweak::HideMutedVoiceIndicator => Hold::Patch(Patch::HideMutedVoiceIndicator),
@@ -1717,6 +1786,8 @@ impl Platform for Desktop {
          Tweak::MenuQuickReactions(count) if (1..=menu_quick_reactions::MOST).contains(&count) => {
             Hold::Patch(Patch::MenuQuickReactions(count))
          },
+         Tweak::AvatarZoom(zoom) => Hold::Patch(Patch::AvatarZoom(zoom)),
+         Tweak::MaxAccounts(count) => Hold::Patch(Patch::MaxAccounts(count)),
          Tweak::MenuQuickReactions(_) => {
             return Err(UiRefusal::Failed);
          },
@@ -1931,6 +2002,10 @@ impl Platform for Desktop {
       Os::keys_held()
    }
 
+   fn window_focused(&self) -> Option<bool> {
+      phoenix_ui_desktop::focused()
+   }
+
    fn themes(&self) -> Result<Vec<ThemeInfo>, LookError> {
       if !gpui_theme::is_supported() {
          return Err(LookError::NotOnThisPlatform);
@@ -1960,6 +2035,12 @@ impl Platform for Desktop {
                .then_some(())
                .ok_or_else(|| LookError::Failed("the CSS sets no supported tokens".to_owned()))
          },
+         Look::ElementRules(css) => {
+            if !gpui_theme::is_supported() || !elements::supported() {
+               return Err(LookError::NotOnThisPlatform);
+            }
+            mana_theme::add_rules(id, css).map_err(LookError::Failed)
+         },
          Look::Fonts { main, mono } => {
             if !gpui_font::is_supported() {
                return Err(LookError::NotOnThisPlatform);
@@ -1977,6 +2058,7 @@ impl Platform for Desktop {
 
    fn drop_look(&self, id: u64) {
       looks::release(&looks::Owner::Wasm(id));
+      mana_theme::drop_rules(id);
       timestamps::release(id);
    }
 
@@ -1999,6 +2081,16 @@ impl Platform for Desktop {
          return Err(LookError::NotOnThisPlatform);
       }
       Ok(gpui_font::families())
+   }
+
+   fn load_font(&self, bytes: Vec<u8>) -> Result<Vec<String>, LookError> {
+      if !gpui_font::takes_files() {
+         return Err(LookError::NotOnThisPlatform);
+      }
+      let families = gpui_font::load_bytes(bytes).map_err(LookError::Failed)?;
+      // The flush on the UI thread hands it over and lays text out again.
+      mana_theme::request_apply();
+      Ok(families)
    }
 
    fn restart(&self) -> Result<(), LookError> {
@@ -2108,7 +2200,8 @@ impl Platform for Desktop {
       gateway_send::inject_raw(event, data, expires);
    }
 
-   fn started(&self, _first_run: bool, _plugins: &[String]) {
+   fn started(&self, _first_run: bool, plugins: &[String]) {
+      early_holds::settle(plugins);
       // The start thread usually gets here before Discord's first frame, so a
       // hidden saved theme doesn't flash.
       looks::follow_theme_plugins();
@@ -2195,6 +2288,7 @@ impl Platform for Desktop {
    }
 
    fn plugins_changed(&self) {
+      early_holds::plugins_changed();
       looks::follow_theme_plugins();
       backdrop::check_soon();
       plugin_store::plugins_changed();
@@ -2585,6 +2679,18 @@ impl Platform for Desktop {
 
    fn hover_button_removed(&self, id: u64) {
       hover_bar::removed(id);
+   }
+
+   #[cfg(all(x86_desktop, windows))]
+   fn takes_dropped_files(&self) -> Result<(), UiRefusal> {
+      chat_files::ready()
+         .then_some(())
+         .ok_or(UiRefusal::NotFoundInThisBuild)
+   }
+
+   #[cfg(all(x86_desktop, windows))]
+   fn stage_files(&self, channel: u64, pasted: bool, paths: Vec<PathBuf>) -> Result<(), UiRefusal> {
+      chat_files::stage(channel, pasted, paths)
    }
 
    fn surface_call(&self, call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {

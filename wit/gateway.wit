@@ -47,6 +47,30 @@ interface gateway {
    /// How many friends are online, idle or busy, from READY_SUPPLEMENTAL and the friend presence
    /// updates since. `none` before READY_SUPPLEMENTAL.
    online-friends: func() -> option<u32>;
+
+   /// Someone in a voice channel, or in a DM's call.
+   record voice-state {
+      user: snowflake,
+      channel: snowflake,
+      /// `none` for a call in a DM or a group DM.
+      guild: option<snowflake>,
+      /// Whether `user` is an account signed in here, in the call from this client and not from
+      /// another device.
+      this-client: bool,
+   }
+
+   variant own-voice {
+      /// Discord hasn't told yet.
+      unknown,
+      outside,
+      joined(voice-state),
+   }
+
+   /// Who is in voice channel `channel`, or in any this client is told about, in the order they
+   /// joined. It follows the gateway from the start, so a plugin turned on during a call has it.
+   voice-states: func(channel: option<snowflake>) -> list<voice-state>;
+   /// Where the account in front is.
+   own-voice-state: func() -> own-voice;
 }
 
 /// Needs the `gateway` grant. Read-only SQL over the client's own cache, at most 10000 rows.

@@ -48,6 +48,8 @@ fn query(this: &Object, iid: &Guid, what: &str) -> Result<Object, String> {
    })
 }
 
+pub use com::MfSession as Session;
+
 /// A Source Reader that hands out interleaved `f32` frames.
 pub struct Reader {
    source:       Object,
@@ -61,7 +63,8 @@ impl Reader {
    /// Opens `source` for float output. Media Foundation must be started on
    /// this thread.
    #[allow(clippy::too_many_lines)]
-   pub fn open(mf: &com::Mf, source: &Source<'_>) -> Result<Self, String> {
+   pub fn open(session: &Session, source: &Source<'_>) -> Result<Self, String> {
+      let mf = session.mf();
       let reader = match *source {
          Source::Memory(bytes, mime) => {
             let len =

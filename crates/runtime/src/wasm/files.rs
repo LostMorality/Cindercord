@@ -81,7 +81,7 @@ fn desktop() -> Result<&'static dyn crate::Platform, Error> {
       .ok_or(Error::NotOnThisPlatform)
 }
 
-fn filename(suggested: &str) -> Result<String, Error> {
+pub(super) fn filename(suggested: &str) -> Result<String, Error> {
    let mut name = suggested
       .trim_matches([' ', '.'])
       .replace(|c: char| c.is_control() || r#"<>:"/\|?*"#.contains(c), "_");
@@ -534,9 +534,10 @@ pub fn downloads() -> Option<PathBuf> {
 type AppLink = (&'static str, fn(&str) -> bool);
 
 /// The link starts the apps take, each with what may follow it.
-const APP_LINKS: [AppLink; 7] = [
+const APP_LINKS: [AppLink; 8] = [
    ("spotify:", path_only),
    ("steam://openurl/https://", steam_page),
+   ("steam://friends/status/", steam_status),
    ("com.epicgames.launcher://store/", path_only),
    ("tidal://", path_only),
    ("itunes://music.apple.com/", path_only),
@@ -559,6 +560,11 @@ fn steam_page(rest: &str) -> bool {
       host.to_ascii_lowercase().as_str(),
       "steamcommunity.com" | "store.steampowered.com" | "help.steampowered.com"
    ) && path_only(rest)
+}
+
+/// A Steam friends status, one of the four `SteamStatusSync` sets.
+fn steam_status(rest: &str) -> bool {
+   matches!(rest, "online" | "away" | "invisible" | "offline")
 }
 
 /// Whether `url` is one of the app links `apps.open-app-url` opens.
@@ -634,6 +640,13 @@ mod tests {
       assert!(app_link("tidal://track/12345"));
       assert!(app_link("itunes://music.apple.com/us/album/name/123"));
       assert!(app_link("tg://resolve?domain=durov"));
+      for status in ["online", "away", "invisible", "offline"] {
+         assert!(app_link(&format!("steam://friends/status/{status}")));
+      }
+      for rest in ["", "busy", "Online", "online/", "online?a=1", "undefined"] {
+         assert!(!app_link(&format!("steam://friends/status/{rest}")));
+      }
+      assert!(!app_link("steam://friends/add/1"));
       assert!(!app_link("steam://run/730"));
       assert!(!app_link("steam://openurl/https://evil.example/"));
       assert!(!app_link("file:///C:/Windows/System32/calc.exe"));

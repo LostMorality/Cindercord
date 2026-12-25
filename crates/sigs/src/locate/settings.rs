@@ -23,6 +23,7 @@ use crate::{
          self,
          Val,
       },
+      op::LogicOp,
    },
    locate::{
       CodePatch,
@@ -453,11 +454,14 @@ pub struct SidebarRows {
    pub gear:          u16,
 }
 
-/// Native category constructor, Experience descriptor, and separator tag.
+/// Native category constructor, the descriptor Cindercord's category follows,
+/// and separator tag.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SidebarGroup {
    pub heading:   usize,
+   /// The category right before Billing, where Equicord's settings go.
    pub after:     usize,
+   /// The kind of a category whose label shows.
    pub kind:      usize,
    pub separator: u32,
    pub icons:     [u16; 5],
@@ -477,12 +481,18 @@ pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<Sideb
    if last.checked_sub(first).is_none_or(|span| span > 4096) {
       return Err("sidebar category table bounds not found".into());
    }
-   let (after, kind) = (first..last)
-      .step_by(8)
-      .find_map(|addr| {
-         category_kind(ix, addr, b"USER_SETTINGS_EXPERIENCE_SECTION").map(|kind| (addr, kind))
-      })
-      .ok_or("sidebar Experience category not found")?;
+   let find = |key: &[u8]| {
+      (first..last)
+         .step_by(8)
+         .find_map(|addr| category_kind(ix, addr, key).map(|kind| (addr, kind)))
+   };
+   let experience =
+      find(b"USER_SETTINGS_EXPERIENCE_SECTION").ok_or("sidebar Experience category not found")?;
+   let (billing, _) = find(b"BILLING").ok_or("sidebar Billing category not found")?;
+   let games = find(b"USER_SETTINGS_GAMES_AND_APPS_SECTION").map(|(addr, _)| addr);
+   let after = last_before(billing, [Some(first), Some(experience.0), games])
+      .ok_or("sidebar Billing category comes first")?;
+   let kind = experience.1;
    let heading = steps[at + 1..]
       .iter()
       .take(8)
@@ -545,15 +555,29 @@ pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<Sideb
       kind,
       separator,
       icons: [
-         "Settings",
-         "PuzzlePiece",
-         "PaintPalette",
-         "Globe",
-         "Download",
+         &["Settings"][..],
+         &["PuzzlePiece"],
+         &["PaintbrushThick", "PaintPalette"],
+         &["GlobeEarth", "Globe"],
+         &["Download"],
       ]
-      .map(|name| mana_icon(ix, name).unwrap_or(rows.gear)),
+      .map(|names| {
+         names
+            .iter()
+            .find_map(|name| mana_icon(ix, name).ok())
+            .unwrap_or(rows.gear)
+      }),
       list: offset,
    })
+}
+
+/// The nearest of `slots` in front of `end`.
+fn last_before(end: usize, slots: [Option<usize>; 3]) -> Option<usize> {
+   slots
+      .into_iter()
+      .flatten()
+      .filter(|&slot| slot < end)
+      .max()
 }
 
 /// `(entry, list)`, the frame slots of the entry every category constructor
@@ -1736,7 +1760,8 @@ pub fn optimistic_delete_of<'ix>(ix: &'ix Index<'ix>) -> Found<OptimisticDelete>
 ///
 /// Phoenix split edits out of `ops/settings.rs`. In either file, the setter has
 /// several callers and calls one helper dozens of times: each dotted-key branch
-/// validates its value and calls the same apply helper.
+/// validates its value and calls the same apply helper. Linux arm64 has other
+/// functions that drop as often, so there the one comparing a key wins.
 pub fn user_settings_set(ix: &Index<'_>) -> Found<usize> {
    const CALLERS: usize = 4;
    const REPEATS: usize = 30;
@@ -1755,10 +1780,91 @@ pub fn user_settings_set(ix: &Index<'_>) -> Found<usize> {
          found.push(func.start);
       }
    }
+   if found.len() > 1 {
+      found.retain(|&start| {
+         ix.func(start)
+            .is_ok_and(|func| func.steps().iter().any(|step| is_imm(step.op, STATUS_HEAD)))
+      });
+   }
    let setter = only(found, "user settings setter")?;
    Abi::sret(&[Arg::Ptr, Arg::Ptr, Arg::Scalar, Arg::Ptr])
       .check(ix, "user settings setter", setter)?;
    Ok(setter)
+}
+
+/// The first eight bytes of the `status.status` key.
+const STATUS_HEAD: u64 = u64::from_le_bytes(*b"status.s");
+
+/// The word a text setting value opens with in [`user_settings_set`]'s value
+/// argument, followed by the text's capacity, pointer and length.
+pub const SETTING_TEXT: u64 = 0x8000_0000_0000_0003;
+
+/// Where [`user_settings_set`]'s function `setter` takes `status.status`.
+///
+/// The branch compares the key as two overlapping words, wants a value opening
+/// with [`SETTING_TEXT`], then parses the text whose pointer and length sit at
+/// 0x10 and 0x18, which is how the runtime passes it. macOS x64 keeps what
+/// follows the compare out of line.
+pub fn user_settings_status(ix: &Index<'_>, setter: usize) -> Found<usize> {
+   const TAIL: u64 = u64::from_le_bytes(*b"s.status");
+   /// Longer than the branch on every build checked.
+   const BRANCH: usize = 24;
+
+   let steps = ix.func(setter)?.steps();
+   let near = |at: usize| &steps[at..steps.len().min(at + BRANCH)];
+   let takes = |at: usize| wants_text(&steps, near(at)) && reads_text(near(at));
+   let found = (0..steps.len())
+      .filter(|&at| is_imm(steps[at].op, STATUS_HEAD))
+      .filter(|&at| {
+         let around = &steps[at.saturating_sub(BRANCH)..steps.len().min(at + BRANCH)];
+         let equal = near(at).iter().find_map(|step| match step.op {
+            Op::Branch(target) => steps.iter().position(|step| step.at == target),
+            _ => None,
+         });
+         around.iter().any(|step| is_imm(step.op, TAIL)) && (takes(at) || equal.is_some_and(takes))
+      })
+      .map(|at| steps[at].at)
+      .collect();
+   only(found, "status.status branch")
+}
+
+const fn is_imm(op: Op, want: u64) -> bool {
+   matches!(op, Op::Imm { value, .. } if value == want)
+}
+
+/// Whether `branch`, a part of `steps`, makes [`SETTING_TEXT`]: as it is, with
+/// an arm64 `orr` off the zero register, or off a tag `steps` keep at hand.
+fn wants_text(steps: &[Step], branch: &[Step]) -> bool {
+   branch.iter().any(|step| match step.op {
+      Op::Logic {
+         op: LogicOp::Or,
+         lhs: 31,
+         src: Value::Imm(value),
+         size: 8,
+         ..
+      } => value == SETTING_TEXT,
+      Op::Offset { base, offset, .. } => {
+         SETTING_TEXT.checked_add_signed(-(offset as i64)).is_some_and(|tag| {
+            tag >> 63 == 1
+               && steps
+                  .iter()
+                  .any(|step| matches!(step.op, Op::Imm { reg, value } if (reg, value) == (base, tag)))
+         })
+      },
+      op => is_imm(op, SETTING_TEXT),
+   })
+}
+
+/// Whether `steps` load a setting value's text, its pointer at 0x10 and its
+/// length at 0x18.
+fn reads_text(steps: &[Step]) -> bool {
+   steps.iter().any(|step| match step.op {
+      Op::LoadPair { offset, size, .. } => (offset, size) == (0x10, 8),
+      Op::Load { base, offset: 0x10, size: 8, .. } => steps.iter().any(|step| {
+         matches!(step.op, Op::Load { base: with, offset: 0x18, size: 8, .. } if with == base)
+      }),
+      _ => false,
+   })
 }
 
 /// The Settings layer's render, `fn(sret: *mut AnyElement, layer, window, cx)`.
@@ -1806,6 +1912,26 @@ mod tests {
          Isa,
       },
    };
+
+   #[test]
+   fn a_category_goes_after_the_one_before_billing() {
+      let after = |billing| super::last_before(billing, [Some(0x40), Some(0xC0), None]);
+      assert_eq!(after(0x80), Some(0x40));
+      assert_eq!(after(0x100), Some(0xC0));
+      assert_eq!(after(0x40), None);
+   }
+
+   /// `ldp x0, x1, [x19, #0x10]`, and the same one word further on.
+   #[test]
+   fn a_setting_text_is_a_pointer_and_length_at_0x10() {
+      let reads = |word| {
+         crate::index::test_image::arm64(&[word, 0xD65F_03C0], |ix| {
+            super::reads_text(&ix.func(crate::index::test_image::BASE).unwrap().steps())
+         })
+      };
+      assert!(reads(0xA941_0660));
+      assert!(!reads(0xA941_8660));
+   }
 
    /// Finds Account Standing on the build `SUNBIRD_DISCORD_EXE` names, page 6
    /// on 2.0.101321, and no page for a title no page has.

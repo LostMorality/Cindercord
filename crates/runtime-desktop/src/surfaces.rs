@@ -21,6 +21,8 @@
 //! | `settings-pages` | [`crate::settings_pages`] | B15 |
 //! | `reactions` | [`crate::reactors`] | |
 //! | `message-body` | [`crate::bodies`] | |
+//! | `games` | [`crate::games`] | |
+//! | `window` | [`crate::window_clicks`] | |
 
 #![allow(
    dead_code,
@@ -82,6 +84,8 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       Surface::SettingsPages => crate::settings_pages::call(call),
       Surface::Reactions => crate::reactors::call(call),
       Surface::MessageBody => crate::bodies::call(call),
+      Surface::Games => crate::games::call(call),
+      Surface::Window => crate::window_clicks::call(call),
    }
 }
 
@@ -98,6 +102,8 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
       Surface::SettingsPages => crate::settings_pages::listened(listener),
       Surface::Reactions => crate::reactors::listened(listener),
       Surface::MessageBody => crate::bodies::listened(listener),
+      Surface::Games => crate::games::listened(listener),
+      Surface::Window => crate::window_clicks::listened(listener),
    }?;
    listeners().push(listener.clone());
    Ok(())
@@ -124,6 +130,8 @@ pub fn unlistened(listener: &SurfaceListener) {
       Surface::SettingsPages => crate::settings_pages::unlistened(listener),
       Surface::Reactions => crate::reactors::unlistened(listener),
       Surface::MessageBody => crate::bodies::unlistened(listener),
+      Surface::Games => crate::games::unlistened(listener),
+      Surface::Window => crate::window_clicks::unlistened(listener),
    }
 }
 

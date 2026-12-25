@@ -94,6 +94,28 @@ pub enum VoiceAction {
    Leave,
 }
 
+/// The status an account shows others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountStatus {
+   Online,
+   Idle,
+   DoNotDisturb,
+   Invisible,
+}
+
+impl AccountStatus {
+   /// The name Discord's settings keep.
+   #[must_use]
+   pub const fn name(self) -> &'static str {
+      match self {
+         Self::Online => "online",
+         Self::Idle => "idle",
+         Self::DoNotDisturb => "dnd",
+         Self::Invisible => "invisible",
+      }
+   }
+}
+
 /// Where a wasm plugin's button goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -197,6 +219,8 @@ pub enum Tweak {
    HorizontalServers(RowLook),
    /// Keeps the profile popout's role list drawn whole.
    ExpandProfileRoles,
+   /// Opens the full profile wherever Discord would show the profile popout.
+   AlwaysExpandProfiles,
    StayAfterForward,
    /// Discord's own Delete on a message deletes it without asking.
    NoDeleteConfirm,
@@ -230,6 +254,8 @@ pub enum Tweak {
    /// A GIF chosen in the picker goes into the message box instead of being
    /// sent.
    GifPaste,
+   /// A newly opened GIF picker shows the favorites, one step back from the categories.
+   GifPickerFavorites,
    /// A collapsed server folder shows the glyph of an open one, not its
    /// servers' icons.
    PlainFolderIcons,
@@ -239,6 +265,10 @@ pub enum Tweak {
    QuickReactions(u8),
    /// Discord's own sounds play at this percentage of their volume.
    SoundVolume(u8),
+   /// The user and stream volume sliders go up to this percentage.
+   VolumeBoost(u16),
+   /// Discord's own microphone test plays your voice back to you.
+   MicLoopback,
    /// The theme's translucent surfaces show opaque, laid over Discord's own
    /// background, even with a backdrop drawing under them.
    SolidSurfaces,
@@ -260,6 +290,12 @@ pub enum Tweak {
    /// The noise suppression popout's Krisp switch turns noise suppression off
    /// in place of falling back to Standard.
    AltKrisp,
+   /// Discord's local RPC server never starts, so games and apps can't reach
+   /// it. Kept for the next start, since Discord starts it early.
+   NoRpc,
+   /// Krisp never starts and noise cancellation reads as unsupported. Kept
+   /// for the next start, since Discord starts it early.
+   BlockKrisp,
    /// The GIF picker's "Search Klipy" line names Tenor.
    GifSearchTenor,
    /// The GIF picker's "Search Klipy" line names Giphy.
@@ -318,6 +354,12 @@ pub enum Tweak {
    HideMutedVoiceIndicator,
    /// The server sidebar leaves out the Suggested channels category.
    RemoveChannelSuggestions,
+   /// Streams and videos of a call keep playing while Discord is unfocused, hidden or minimized.
+   NeverPausePreviews,
+   /// A collapsed category shows none of its channels and threads, unread and mentioned ones too.
+   HideCollapsedChannels,
+   /// The channel list keeps the channels a server moved into its Server Guide.
+   ShowResourceChannels,
    /// The prompt to adopt a server tag no longer shows.
    NoAdoptTagPrompt,
    /// File attachments show a Download button at their top right.
@@ -335,11 +377,22 @@ pub enum Tweak {
    NoQuestsOnStartup,
    /// The typing bar shows the plain dots, not the typer's custom typing style.
    PlainTypingDots,
+   /// Typing dots stay still, as while the window isn't focused.
+   StillTypingDots,
+   /// Every status is drawn as the filled circle of the online one, in its own color.
+   PlainStatusIcons,
    /// Settings opens without its slide-in animation and delay.
    NoSettingsAnimation,
    /// The message context menu quick reaction row shows this many reactions, 1 to 42.
    MenuQuickReactions(u8),
+   /// The image crop tool zooms in this many times, 2 to 16, for avatars, banners and icons.
+   AvatarZoom(u8),
+   /// This many accounts can be saved for switching, 0 for any number. No saved login is dropped,
+   /// also not once the tweak is let go.
+   MaxAccounts(u32),
    StreamCodecs(crate::codecs::Preferences),
+   /// Video codecs never encoded, on top of any [`Self::StreamCodecs`].
+   StreamCodecsOff(crate::codecs::Disabled),
    /// Away this many minutes without input, Discord goes idle; 0 never.
    IdleTimeout(u16),
 }
@@ -422,8 +475,13 @@ pub enum RoleColorPlace {
 /// `quick-reactions-5`.
 const QUICK_REACTIONS: &str = "quick-reactions-";
 const SOUND_VOLUME: &str = "sound-volume-";
+const VOLUME_BOOST: &str = "volume-boost-";
 /// The name of [`Tweak::MenuQuickReactions`] before its count.
 const MENU_QUICK_REACTIONS: &str = "menu-quick-reactions-";
+/// The name of [`Tweak::AvatarZoom`] before its number.
+const AVATAR_ZOOM: &str = "avatar-zoom-";
+/// The name of [`Tweak::MaxAccounts`] before its count.
+const MAX_ACCOUNTS: &str = "max-accounts-";
 const IDLE_TIMEOUT: &str = "idle-timeout-";
 
 /// The names wasm plugins take tweaks by, in `tweaks.take`.
@@ -442,6 +500,7 @@ impl FromStr for Tweak {
          "collapse-channels" => Self::CollapseChannels,
          "folder-column" => Self::FolderColumn,
          "expand-profile-roles" => Self::ExpandProfileRoles,
+         "always-expand-profiles" => Self::AlwaysExpandProfiles,
          "stay-after-forward" => Self::StayAfterForward,
          "no-delete-confirm" => Self::NoDeleteConfirm,
          "no-f1" => Self::NoF1,
@@ -461,8 +520,10 @@ impl FromStr for Tweak {
          "role-color-voice-users" => Self::RoleColors(RoleColorPlace::VoiceUsers),
          "role-color-reactors" => Self::RoleColors(RoleColorPlace::Reactors),
          "role-color-poll-voters" => Self::RoleColors(RoleColorPlace::PollVoters),
+         "mic-loopback" => Self::MicLoopback,
          "ctrl-enter-send" => Self::CtrlEnterSend,
          "gif-paste" => Self::GifPaste,
+         "gif-picker-favorites" => Self::GifPickerFavorites,
          "solid-surfaces" => Self::SolidSurfaces,
          "no-onboarding-delay" => Self::NoOnboardingDelay,
          "no-push-to-talk" => Self::NoPushToTalk,
@@ -471,6 +532,8 @@ impl FromStr for Tweak {
          "floor-relative-time" => Self::FloorRelativeTime,
          "forward-to-self" => Self::ForwardToSelf,
          "alt-krisp" => Self::AltKrisp,
+         "no-rpc" => Self::NoRpc,
+         "block-krisp" => Self::BlockKrisp,
          "gif-search-tenor" => Self::GifSearchTenor,
          "gif-search-giphy" => Self::GifSearchGiphy,
          "commands-while-replying" => Self::CommandsWhileReplying,
@@ -498,6 +561,9 @@ impl FromStr for Tweak {
          "show-all-badges" => Self::ShowAllBadges,
          "hide-muted-voice-indicator" => Self::HideMutedVoiceIndicator,
          "remove-channel-suggestions" => Self::RemoveChannelSuggestions,
+         "never-pause-previews" => Self::NeverPausePreviews,
+         "hide-collapsed-channels" => Self::HideCollapsedChannels,
+         "show-resource-channels" => Self::ShowResourceChannels,
          "no-adopt-tag-prompt" => Self::NoAdoptTagPrompt,
          "restore-file-download-button" => Self::RestoreFileDownloadButton,
          "force-role-icon" => Self::ForceRoleIcon,
@@ -506,6 +572,8 @@ impl FromStr for Tweak {
          "no-masked-url-paste" => Self::NoMaskedUrlPaste,
          "no-quests-on-startup" => Self::NoQuestsOnStartup,
          "plain-typing-dots" => Self::PlainTypingDots,
+         "still-typing-dots" => Self::StillTypingDots,
+         "plain-status-icons" => Self::PlainStatusIcons,
          "no-settings-animation" => Self::NoSettingsAnimation,
          "plain-folder-icons" => Self::PlainFolderIcons,
          "folder-close-outside" => Self::Folders(FolderAct::CloseOutside),
@@ -517,14 +585,26 @@ impl FromStr for Tweak {
             if let Some(look) = name.strip_prefix(HORIZONTAL_SERVERS) {
                return look.parse().map(Self::HorizontalServers);
             }
+            if let Some(names) = name.strip_prefix("stream-codecs-off:") {
+               return names.parse().map(Self::StreamCodecsOff);
+            }
             if let Some(options) = name.strip_prefix("stream-codecs:") {
                return options.parse().map(Self::StreamCodecs);
             }
             if let Some(percent) = name.strip_prefix(SOUND_VOLUME) {
                return percent.parse().map(Self::SoundVolume).map_err(drop);
             }
+            if let Some(percent) = name.strip_prefix(VOLUME_BOOST) {
+               return percent.parse().map(Self::VolumeBoost).map_err(drop);
+            }
             if let Some(count) = name.strip_prefix(MENU_QUICK_REACTIONS) {
                return count.parse().map(Self::MenuQuickReactions).map_err(drop);
+            }
+            if let Some(zoom) = name.strip_prefix(AVATAR_ZOOM) {
+               return zoom.parse().map(Self::AvatarZoom).map_err(drop);
+            }
+            if let Some(count) = name.strip_prefix(MAX_ACCOUNTS) {
+               return count.parse().map(Self::MaxAccounts).map_err(drop);
             }
             if let Some(minutes) = name.strip_prefix(IDLE_TIMEOUT) {
                return minutes.parse().map(Self::IdleTimeout).map_err(drop);
@@ -1378,10 +1458,14 @@ pub enum Surface {
    Reactions,
    /// What is drawn in place of a message's text.
    MessageBody,
+   /// The running games Discord detects.
+   Games,
+   /// Input anywhere in the client's windows.
+   Window,
 }
 
 impl Surface {
-   pub const ALL: [Self; 10] = [
+   pub const ALL: [Self; 12] = [
       Self::Composer,
       Self::Profile,
       Self::Menus,
@@ -1392,6 +1476,8 @@ impl Surface {
       Self::SettingsPages,
       Self::Reactions,
       Self::MessageBody,
+      Self::Games,
+      Self::Window,
    ];
 
    /// The area name plugins pass.
@@ -1408,6 +1494,8 @@ impl Surface {
          Self::SettingsPages => "settings-pages",
          Self::Reactions => "reactions",
          Self::MessageBody => "message-body",
+         Self::Games => "games",
+         Self::Window => "window",
       }
    }
 
@@ -1424,7 +1512,9 @@ impl Surface {
          | Self::Audio
          | Self::SettingsPages
          | Self::Reactions
-         | Self::MessageBody => None,
+         | Self::MessageBody
+         | Self::Games
+         | Self::Window => None,
       }
    }
 
@@ -1598,6 +1688,8 @@ pub struct ThemeInfo {
 pub enum Look {
    ThemeFile(String),
    ThemeCss(String),
+   /// Element rules over whatever theme shows, which stays.
+   ElementRules(String),
    Fonts { main: String, mono: String },
    Timestamps(crate::timestamps::Timestamps),
 }
@@ -1763,6 +1855,12 @@ pub trait Platform: Sync {
    /// `status.show_current_game`, on or off through Discord's own user
    /// settings update. Desktop only.
    fn set_account_switch(&self, _key: &str, _on: bool) -> Result<(), DiscordError> {
+      Err(DiscordError::NotOnThisPlatform)
+   }
+
+   /// Sets the account's status through Discord's own user settings update.
+   /// Desktop only.
+   fn set_account_status(&self, _status: AccountStatus) -> Result<(), DiscordError> {
       Err(DiscordError::NotOnThisPlatform)
    }
 
@@ -2213,6 +2311,12 @@ pub trait Platform: Sync {
       None
    }
 
+   /// Whether one of Discord's windows is in front with the keyboard focus,
+   /// `None` where the OS can't tell.
+   fn window_focused(&self) -> Option<bool> {
+      None
+   }
+
    /// Whether wasm plugins take `picker`'s presses, through
    /// [`crate::wasm_emoji_pick`] and [`crate::wasm_sticker_pick`].
    fn pickers(&self, _picker: Picker, _on: bool) {}
@@ -2243,6 +2347,12 @@ pub trait Platform: Sync {
    }
 
    fn font_families(&self) -> Result<Vec<String>, LookError> {
+      Err(LookError::NotOnThisPlatform)
+   }
+
+   /// Hands the client the font file `bytes` for this run and answers the
+   /// families in it. May take a moment.
+   fn load_font(&self, _bytes: Vec<u8>) -> Result<Vec<String>, LookError> {
       Err(LookError::NotOnThisPlatform)
    }
 
@@ -2339,6 +2449,18 @@ pub trait Platform: Sync {
 
    fn hover_button_removed(&self, _id: u64) {}
 
+   /// Whether files dropped on or pasted into a chat pass through
+   /// [`crate::offer_dropped_files`].
+   fn takes_dropped_files(&self) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Adds the files at `paths` to `channel`'s upload prompt when its chat
+   /// next draws, as dropped or, when `pasted`, pasted ones. Never blocks.
+   fn stage_files(&self, _channel: u64, _pasted: bool, _paths: Vec<PathBuf>) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Runs a wave 2 surface operation and returns its JSON answer.
    fn surface_call(&self, _call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       Err(SurfaceError::NotOnThisPlatform)
@@ -2348,6 +2470,10 @@ pub trait Platform: Sync {
    fn surface_listened(&self, _listener: &SurfaceListener) -> Result<(), SurfaceError> {
       Err(SurfaceError::NotOnThisPlatform)
    }
+
+   /// Stops what plugin `owner` still plays or records through the audio
+   /// surface, once it is turned off.
+   fn silence(&self, _owner: &str) {}
 
    /// Stops what [`Platform::surface_listened`] started.
    fn surface_unlistened(&self, _listener: &SurfaceListener) {}

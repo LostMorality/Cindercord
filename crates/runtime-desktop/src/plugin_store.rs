@@ -771,6 +771,14 @@ fn load_presets() -> Vec<Preset> {
       .unwrap_or_default()
 }
 
+/// How many presets `file` holds, or `None` when it can't be read as them.
+#[cfg(test)]
+pub fn presets_in(file: &Value) -> Option<usize> {
+   serde_json::from_value::<Vec<Preset>>(file.clone())
+      .ok()
+      .map(|presets| presets.len())
+}
+
 fn store_presets(presets: &[Preset]) -> Result<(), SurfaceError> {
    write_json(&store_file(PRESETS_FILE)?, &presets)
 }

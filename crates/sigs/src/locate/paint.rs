@@ -48,6 +48,9 @@ pub struct Paints {
    /// above. System V passes the seventh on, `paint_svg`'s color among
    /// them, on the stack.
    pub subject: [usize; 4],
+   /// Which integer argument points to the path `paint_svg` takes, the 24
+   /// bytes of a `SharedString`.
+   pub path:    Option<usize>,
    pub shape:   QuadShape,
    /// Where `Window` keeps the pointer of its stack of content masks, the
    /// bounds in pixels that clip what is painted. Its length comes after it.
@@ -189,12 +192,16 @@ pub fn paints(ix: &Index<'_>) -> Found<Paints> {
       subject(ix, &svg.steps(), "paint_svg's color")?,
       quad_arg,
    ];
+   // The function moves the whole string out of its argument, so it reads past
+   // the first 16 bytes too.
+   let path = (reads(ix, &svg.steps(), PATH) == (u16::MAX, true)).then_some(PATH);
    Ok(Paints {
       glyph: glyph.start,
       image: image.start,
       svg: svg.start,
       quad: quad.start,
       subject,
+      path,
       shape,
       clips: only(clips(ix, &quad), "window content masks").ok(),
    })
@@ -374,6 +381,9 @@ fn subject(ix: &Index<'_>, steps: &[Step], what: &str) -> Found<usize> {
       .collect::<Vec<_>>();
    crate::one(what, &found)
 }
+
+/// The argument `paint_svg` takes its path in.
+const PATH: usize = 2;
 
 /// How many calls down an argument is followed: `paint_image` hands its corners
 /// to a shape builder, which hands them to the clamp that reads them.

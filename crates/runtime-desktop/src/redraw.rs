@@ -34,6 +34,13 @@ pub struct EntityId {
    idx:        u32,
 }
 
+#[cfg(test)]
+impl EntityId {
+   pub const fn new(generation: u32, idx: u32) -> Self {
+      Self { generation, idx }
+   }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
    Messages,

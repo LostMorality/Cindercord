@@ -125,6 +125,10 @@ use phoenix_sigs::{
          TargetAligns,
          TargetMenus,
       },
+      profile_menu::{
+         self,
+         ProfileMenu,
+      },
       message::{
          self,
          MessageRow,
@@ -269,6 +273,11 @@ pub static GPUI: Locator<Gpui> = Locator::new("locate::gpui::gpui", |ix| gpui::g
 #[cfg(any(x86_desktop, arm64_desktop))]
 pub static COMPOSER_INPUT: Locator<gpui::composer_input::ComposerInput> =
    Locator::new("gpui::composer_input", |ix| gpui::composer_input::locate(ix));
+#[cfg(all(x86_desktop, windows))]
+pub static CHAT_FILES: Locator<locate::chat_files::ChatFiles> =
+   Locator::new("chat_files::chat_files", |ix| {
+      locate::chat_files::chat_files(ix, COMPOSER_INPUT.get(ix)?.editor)
+   });
 #[cfg(x86_desktop)]
 pub static COMPOSER_DRAFT: Locator<phoenix_sigs::locate::composer::ComposerDraft> =
    Locator::new("composer::composer_draft", |ix| {
@@ -318,6 +327,19 @@ pub static TARGET_MENUS: Locator<TargetMenus> = Locator::new("menu::target_menus
 });
 pub static STATUS_MENU: Locator<usize> =
    Locator::new("menu::status_menu", |ix| menu::status_menu(ix));
+pub static PROFILE_MENU: Locator<ProfileMenu> = Locator::new("profile_menu::profile_menu", |ix| {
+   let items = TARGET_MENUS
+      .get(ix)?
+      .guild?
+      .items
+      .ok_or("the server menu is made of message menu items")?;
+   profile_menu::profile_menu(ix, items.new)
+});
+#[cfg(x86_desktop)]
+pub static PROFILE_BADGES: Locator<phoenix_sigs::locate::profile_badges::ProfileBadges> =
+   Locator::new("profile_badges::profile_badges", |ix| {
+      phoenix_sigs::locate::profile_badges::profile_badges(ix)
+   });
 #[cfg(x86_desktop)]
 pub static SERVER_DROPDOWN: Locator<menu::ServerDropdown> =
    Locator::new("menu::server_dropdown", |ix| {
@@ -423,6 +445,13 @@ pub static USER_SETTINGS_SET: Locator<usize> =
    Locator::new("settings::user_settings_set", |ix| {
       phoenix_sigs::locate::settings::user_settings_set(ix)
    });
+/// Where that setter takes `status.status`, the account's status.
+pub static USER_SETTINGS_STATUS: Locator<usize> =
+   Locator::new("settings::user_settings_status", |ix| {
+      phoenix_sigs::locate::settings::user_settings_status(ix, USER_SETTINGS_SET.get(ix)?)
+   });
+pub static RUNNING_GAMES: Locator<locate::games::RunningGames> =
+   Locator::new("games::running_games", |ix| locate::games::running_games(ix));
 pub static BUILTIN_TABLE: Locator<BuiltinTable> =
    Locator::new("commands::builtin_table", |ix| commands::builtin_table(ix));
 pub static BUILTIN_CODE: Locator<BuiltinCode> = Locator::new("commands::builtin_code", |ix| {
@@ -559,6 +588,8 @@ pub static NAME_STYLE: Locator<locate::header::NameStyle> =
    });
 pub static MESSAGE_ROW: Locator<MessageRow> =
    Locator::new("message::message_row", |ix| message::message_row(ix));
+pub static DEFERRED: Locator<locate::deferred::Deferred> =
+   Locator::new("deferred::deferred", |ix| locate::deferred::deferred(ix));
 pub static SCALE_FADE: Locator<ScaleFade> =
    Locator::new("scale_fade::scale_fade", |ix| scale_fade::scale_fade(ix));
 pub static FOLDER_GRID: Locator<locate::folder_icon::FolderGrid> =
@@ -609,6 +640,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &ACCESS_GATE,
       #[cfg(any(x86_desktop, arm64_desktop))]
       &COMPOSER_INPUT,
+      #[cfg(all(x86_desktop, windows))]
+      &CHAT_FILES,
       // Decodes the chat bar's render and the caret's focus code, which other
       // features hook before the composer installs.
       #[cfg(x86_desktop)]
@@ -645,6 +678,9 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &STATUS_MENU,
       #[cfg(x86_desktop)]
       &SERVER_DROPDOWN,
+      &PROFILE_MENU,
+      #[cfg(x86_desktop)]
+      &PROFILE_BADGES,
       &TARGET_ALIGNS,
       &SEARCH_RESULT_MENU,
       &DM_ROW,
@@ -700,6 +736,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &RAIL_ITEM,
       &RAIL_FOLDERS,
       &DISMISS_STACK,
+      &DEFERRED,
       &CHANNEL_SIDEBAR,
       &STREAM_QUALITY,
       &SERVER_TOOLTIP,

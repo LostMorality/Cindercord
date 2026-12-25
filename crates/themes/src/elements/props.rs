@@ -4,6 +4,7 @@ use crate::{
    color::{
       Color,
       parse_css_color,
+      parse_number,
    },
    elements::{
       calc,
@@ -13,6 +14,12 @@ use crate::{
    read::{
       list,
       words,
+   },
+   wallpaper::{
+      WallpaperFilter,
+      axis,
+      parse_filter,
+      parse_position,
    },
 };
 
@@ -29,6 +36,11 @@ pub enum Prop {
    BackgroundOver(Color),
    /// A picture that covers an added `::before` or `::after`.
    Picture(ThemeImage),
+   /// `filter` on that picture.
+   PictureFilter(WallpaperFilter),
+   /// `background-position`, the shares of the picture's overflow that are left
+   /// out before it.
+   PicturePosition([f32; 2]),
    TextColor(Color),
    /// The color of an icon Discord paints in its own blurple.
    BrandColor(Color),
@@ -452,6 +464,13 @@ pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
       "border-color" => Prop::BorderColor(color(one()?)?),
       "box-shadow" => Prop::Shadow(Shadow::all(name, text)?),
       "text-shadow" => Prop::TextShadow(Shadow::all(name, text)?),
+      "filter" if !text.is_empty() && words(text).iter().all(|word| is_picture_filter(word)) => Prop::PictureFilter(parse_filter(text)),
+      "background-position" if is_position(text) => {
+         Prop::PicturePosition(parse_position(text))
+      },
+      "background-position" => {
+         return Err("background-position is one or two of its keywords or %".to_owned());
+      },
       "filter" => {
          let mut shadows = Vec::new();
          for word in words(text) {
@@ -459,7 +478,9 @@ pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
                .strip_prefix("drop-shadow(")
                .and_then(|rest| rest.strip_suffix(')'))
                .filter(|inside| list(inside).count() == 1 && !inside.contains("inset"))
-               .ok_or("filter is drop-shadow()s")?;
+               .ok_or(
+                  "filter is drop-shadow()s, or blur() in px, brightness() and saturate()",
+               )?;
             let shadow = Shadow::read(name, inside)?;
             // Its blur is a Gaussian's deviation, which is half that of the
             // other shadows.
@@ -541,6 +562,53 @@ pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
       _ => return Err(format!("unknown property {name:?}")),
    };
    Ok(vec![prop])
+}
+
+/// Whether `word` is a filter a picture is drawn with.
+fn is_picture_filter(word: &str) -> bool {
+   let Some((name, arg)) = word.strip_suffix(')').and_then(|word| word.split_once('(')) else {
+      return false;
+   };
+   let units: &[&str] = match name.to_ascii_lowercase().as_str() {
+      "blur" => &["px"],
+      "brightness" | "saturate" => &["", "%"],
+      _ => return false,
+   };
+   let arg = arg.trim().to_ascii_lowercase();
+   arg.is_empty()
+      || parse_number(&arg).is_some_and(|(value, unit)| {
+         value >= 0.0 && (units.contains(&unit.trim()) || value == 0.0 && unit.trim().is_empty())
+      })
+}
+
+/// Whether `text` is one word of a `background-position`, or one for each
+/// axis. Only keywords can come in either order.
+fn is_position(text: &str) -> bool {
+   let text = text.to_ascii_lowercase();
+   let said = text
+      .split_ascii_whitespace()
+      .map(|word| Some((axis(word)?.0, word.ends_with('%'))))
+      .collect::<Option<Vec<_>>>();
+   match said.as_deref() {
+      Some([_]) => true,
+      Some(&[(first, share), (second, other)]) => {
+         let in_order = first != Some(false) && second != Some(true);
+         in_order || !share && !other && first != Some(true) && second != Some(false)
+      },
+      _ => false,
+   }
+}
+
+/// Where a `background` with a picture puts it, unless that is its middle.
+pub(super) fn picture_position(background: &str) -> Option<Prop> {
+   let said = words(background)
+      .into_iter()
+      .flat_map(|word| word.split_once('/').map_or(word, |(before, _)| before).split_whitespace())
+      .filter(|word| axis(word).is_some())
+      .take(2)
+      .collect::<Vec<_>>()
+      .join(" ");
+   (!said.is_empty()).then(|| Prop::PicturePosition(parse_position(&said)))
 }
 
 /// A family written without quotes, which is not one of CSS's own words for a
@@ -764,6 +832,8 @@ pub(crate) const fn accepts(target: Target, block: Block, prop: &Prop) -> bool {
       LetterSpacing,
       LineHeight,
       Picture,
+      PictureFilter,
+      PicturePosition,
       Position,
       Shadow,
       Size,
@@ -795,6 +865,8 @@ pub(crate) const fn accepts(target: Target, block: Block, prop: &Prop) -> bool {
                         | BackgroundOver(_)
                         | BrandColor(_)
                         | Picture(_)
+                        | PictureFilter(_)
+                        | PicturePosition(_)
                         | Prop::Join(_)
                   )
             },
@@ -814,7 +886,9 @@ pub(crate) const fn accepts(target: Target, block: Block, prop: &Prop) -> bool {
                | Hidden
          )
       },
-      (Target::Text, Block::Set) => matches!(prop, TextColor(_)),
+      (Target::Text, Block::Set) => {
+         matches!(prop, TextColor(_) | LetterSpacing(_) | Uppercase(_) | FontWeight(_))
+      },
       (Target::Icon, Block::Set) => matches!(prop, TextColor(_) | BrandColor(_)),
       (Target::Image, Block::Set) => matches!(prop, Edge(Edges::Radius, ..) | Hidden),
       (Target::Box, Block::Set) => {
@@ -837,9 +911,13 @@ pub(crate) const fn accepts(target: Target, block: Block, prop: &Prop) -> bool {
                   | LetterSpacing(_)
                   | TextShadow(_)
                   | Uppercase(_)
-                  | Size(Sizes::Size, ..)
+                  | Size(Sizes::Size | Sizes::Max, ..)
+                  | Prop::Overflow(_)
                   | Content(_)
                   | Picture(_)
+                  | PictureFilter(_)
+                  | PicturePosition(_)
+                  | BackgroundOver(_)
                   | TextColor(_)
                   | Prop::Opacity(_)
                   | Position(_)
@@ -1014,7 +1092,16 @@ mod tests {
          ("background", "linear-gradient(red 6px, blue)", "at a share"),
          ("box-shadow", "1px red", "two to four"),
          ("box-shadow", "0 0 3px", "names its color"),
-         ("filter", "blur(3px)", "drop-shadow()s"),
+         ("filter", "hue-rotate(3deg)", "drop-shadow()s"),
+         ("filter", "blur(bogus)", "blur() in px"),
+         ("filter", "brightness(0.5) blur(3em)", "blur() in px"),
+         ("filter", "saturate(-1)", "saturate()"),
+         ("background-position", "3px 4px", "keywords or %"),
+         ("background-position", "left right", "keywords or %"),
+         ("background-position", "top bottom", "keywords or %"),
+         ("background-position", "50% left", "keywords or %"),
+         ("background-position", "top 50%", "keywords or %"),
+         ("background-position", "left top 3%", "keywords or %"),
          ("letter-spacing", "1em", "px"),
          ("text-transform", "capitalize", "uppercase or none"),
          ("display", "grid", "flex or none"),
@@ -1060,19 +1147,22 @@ mod tests {
          ('h', "text-shadow", "0 0 3px red"),
          ('l', "letter-spacing", "2px"),
          ('u', "text-transform", "uppercase"),
+         ('f', "font-weight", "700"),
          ('F', "display", "flex"),
          ('B', "brand-color", "red"),
+         ('L', "filter", "brightness(0.5) blur(3px)"),
+         ('P', "background-position", "77% 42%"),
       ];
       for (target, set, hover) in [
-         (Target::Div, "bTckwrpmigsnoaxvdGWRX2luF", "bTckwrpmigsnoaxvdGWRX2F"),
+         (Target::Div, "bTckwrpmigsnoaxvdGWRX2lufF", "bTckwrpmigsnoaxvdGWRX2F"),
          (Target::Svg, "csod", ""),
          (Target::Node, "pmigsnadR", ""),
-         (Target::Text, "c", ""),
+         (Target::Text, "cluf", ""),
          (Target::Icon, "cB", ""),
          (Target::Image, "rd", ""),
          (Target::Box, "bTOkwrs23S", ""),
-         (Target::Before, "bckwrpmisoaftG2hluF", ""),
-         (Target::After, "bckwrpmisoaftG2hluF", ""),
+         (Target::Before, "bOckwrpmisoavftG2hlufFLP", ""),
+         (Target::After, "bOckwrpmisoavftG2hlufFLP", ""),
       ] {
          for (block, want) in [(Block::Set, set), (Block::Hover, hover)] {
             let taken = said

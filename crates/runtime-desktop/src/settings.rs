@@ -7,7 +7,7 @@
 //!    is lowered by one, so the last page (`Other -> Phoenix`) falls through to
 //!    `return true` and shows with Discord's own label and content.
 //! 2. The sidebar's entry push gets a **Cindercord Settings** category with native
-//!    rows built by Log Out's constructor, inserted after Experience, and
+//!    rows built by Log Out's constructor, inserted before Billing, and
 //!    `host::section` (the one loader of the Privacy and Notifications pages'
 //!    loading ids) draws [`gpui::render_sunbird_page`] instead of the active
 //!    page while Cindercord is open.
@@ -262,8 +262,9 @@ type HeadingFn = unsafe extern "C" fn(*mut u8, *const Heading) -> *mut u8;
 static ORIG_HEADING: OnceLock<HeadingFn> = OnceLock::new();
 
 thread_local! {
-   // Category constructors run just before their entries are pushed.
-   static AFTER_EXPERIENCE: Cell<bool> = const { Cell::new(false) };
+   // Category constructors run just before their entries are pushed, and after
+   // the separator in front. Set once the category before Billing was made.
+   static BEFORE_BILLING: Cell<bool> = const { Cell::new(false) };
    static NEXT_CATEGORY: Cell<*mut u8> = const { Cell::new(ptr::null_mut()) };
    // Set while Cindercord runs the page setter, whose page change keeps it open.
    static SELECTING: Cell<bool> = const { Cell::new(false) };
@@ -1076,7 +1077,7 @@ unsafe extern "C" fn sidebar_detour(
    let Some(orig) = ORIG_SIDEBAR.get().copied() else {
       return sret;
    };
-   AFTER_EXPERIENCE.set(false);
+   BEFORE_BILLING.set(false);
    NEXT_CATEGORY.set(ptr::null_mut());
    if PENDING.swap(false, Ordering::AcqRel) {
       if !RETAKE.swap(false, Ordering::AcqRel) {
@@ -1252,8 +1253,8 @@ unsafe extern "C" fn heading_detour(out: *mut u8, heading: *const Heading) -> *m
       && let Some(group) = &rows.group
    {
       if heading as usize == group.after {
-         AFTER_EXPERIENCE.set(true);
-      } else if AFTER_EXPERIENCE.replace(false) {
+         BEFORE_BILLING.set(true);
+      } else if BEFORE_BILLING.replace(false) {
          match group.inline {
             Some((push, list)) => {
                let list = out.wrapping_offset(list).cast::<c_void>();
@@ -1266,7 +1267,7 @@ unsafe extern "C" fn heading_detour(out: *mut u8, heading: *const Heading) -> *m
    result
 }
 
-/// Inserts Cindercord after Experience. Without category support,
+/// Inserts Cindercord before Billing. Without category support,
 /// the single-row fallback remains before Log Out.
 unsafe extern "C" fn push_detour(list: *mut c_void, entry: *mut u8) {
    let Some(orig) = ORIG_PUSH.get().copied() else {
@@ -1329,7 +1330,12 @@ fn push_sunbird(push: VecPusher, list: *mut c_void, rows: &Rows) {
          let open = inside.as_deref() == Some(row.as_str());
          let id = gpui::intern_str(&row);
          let title = gpui::intern_str(&page.title);
-         push_row(push, list, rows, id, title, puzzle, open, click);
+         let icon = page
+            .icon
+            .as_deref()
+            .and_then(crate::context_menu::icon_id)
+            .unwrap_or(puzzle);
+         push_row(push, list, rows, id, title, icon, open, click);
       }
       // The decoded separator variant has only its tag.
       let mut separator = Scratch::<MAX_ENTRY>::zeroed();
@@ -1384,16 +1390,16 @@ fn push_row(
    }
 }
 
-/// The decoded icons (`Settings`, `PuzzlePiece`, `PaintPalette`, `Globe`,
-/// `Download`) laid out on [`Tab::ALL`]: the Equicord page reuses the plugins'
-/// puzzle piece.
+/// The decoded icons (the gear, the puzzle piece, the brush, the globe and the
+/// download arrow) laid out on [`Tab::ALL`] as Equicord has them. Its plug is
+/// no icon of Discord's, so the plugins keep the puzzle piece.
 fn page_icons(found: [u16; 5]) -> [u16; Tab::ALL.len()] {
-   let [settings, puzzle, palette, globe, download] = found;
+   let [settings, puzzle, brush, globe, download] = found;
    Tab::ALL.map(|tab| {
       match tab {
-         Tab::General => settings,
-         Tab::Plugins | Tab::Equicord => puzzle,
-         Tab::Themes => palette,
+         Tab::General | Tab::Equicord => settings,
+         Tab::Plugins => puzzle,
+         Tab::Themes => brush,
          Tab::Catalog => globe,
          Tab::Updater => download,
       }

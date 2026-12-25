@@ -230,7 +230,7 @@ struct Laid {
 
 /// The newest rules `apply` was given, and the font files they bring.
 struct Published {
-   /// As read, problems and all, though it holds no rule.
+   /// The theme's as read, problems and all, though it holds no rule.
    read:     Option<Arc<Elements>>,
    elements: Option<Arc<Elements>>,
    /// Empty until the files are read.
@@ -547,7 +547,10 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
       (&layout::SVG, ending(Target::Svg)),
       (glyph, ending(Target::Text) || gradient::wanted() || recording),
       (picture, ending(Target::Image) || graying() || lens || recording),
-      (svg, ending(Target::Icon) || recording),
+      (
+         svg,
+         ending(Target::Icon) || crate::plain_status_icons::held() || recording,
+      ),
       // The server row turns its markers there, the blocked users' search box
       // loses its corners, and painting tells where the icons in message
       // headers are.
@@ -632,19 +635,24 @@ fn guard(what: &str, work: impl FnOnce()) {
    }
 }
 
-/// Publishes `elements`, the rules of the active theme `file`, for the next
-/// flush, and reports what reading them left out, rules or none. Their font
-/// files are read on a thread of their own, since `apply` runs under the
-/// theme's lock, and published when they are.
-pub fn apply(elements: Option<&Arc<Elements>>, file: &str, home: Option<&Path>) {
+/// Publishes `elements`, those of the active theme `file` with what plugins
+/// add, for the next flush, and reports what reading `theme`, the theme's
+/// alone, left out, rules or none. Their font files are read on a thread of
+/// their own, since `apply` runs under the theme's lock, and published when
+/// they are.
+pub fn apply(
+   theme: Option<&Arc<Elements>>,
+   elements: Option<&Arc<Elements>>,
+   file: &str,
+   home: Option<&Path>,
+) {
    let mut published = PUBLISHED.lock().unwrap_or_else(PoisonError::into_inner);
-   if published.read.as_ref() == elements {
-      return;
-   }
-   published.read = elements.cloned();
-   for problem in elements.iter().flat_map(|elements| &elements.problems) {
-      let from = if problem.text == 0 { file } else { "quick CSS" };
-      log::warn!("element rules: {from}: {problem}");
+   if published.read.as_ref() != theme {
+      published.read = theme.cloned();
+      for problem in theme.iter().flat_map(|theme| &theme.problems) {
+         let from = if problem.text == 0 { file } else { "quick CSS" };
+         log::warn!("element rules: {from}: {problem}");
+      }
    }
    let elements = elements.filter(|elements| !elements.is_empty());
    if published.elements.as_ref() == elements {
@@ -654,6 +662,9 @@ pub fn apply(elements: Option<&Arc<Elements>>, file: &str, home: Option<&Path>) 
    published.fonts = Vec::new();
    published.new = true;
    drop(published);
+   if let Some(elements) = elements {
+      picture::prepare(elements);
+   }
    let Some(elements) = elements.filter(|elements| {
       elements
          .faces
@@ -737,7 +748,7 @@ struct Flushed {
    /// Whether the hooks went in for the debug shell.
    recording:  bool,
    /// Extra paints needed outside a theme.
-   paints:     [bool; 6],
+   paints:     [bool; 7],
    /// Whether they went in for the body's padding.
    padding:    bool,
 }
@@ -803,6 +814,7 @@ impl Flushed {
          header_clicks(),
          recorded,
          crate::tab_bar::measures(),
+         crate::plain_status_icons::held(),
       ];
       let paints_changed = std::mem::replace(&mut self.paints, paints) != paints;
       let padding = padding();
@@ -1052,10 +1064,11 @@ impl Deref for InEffect {
 
 /// Whether `sheet` has rules applied as an element is laid out, which the
 /// layout hooks need to follow the path: `::before` and `::after` are
-/// elements added to a container as it is.
+/// elements added to a container as it is, and letters are set apart then.
 fn lays_out(sheet: &Sheet) -> bool {
    let ending = |target| sheet.index.any_ending_in(target);
    sheet.index.has_containers()
+      || sheet.index.letters
       || [Target::Node, Target::Svg, Target::Before, Target::After]
          .into_iter()
          .any(ending)
@@ -1087,6 +1100,12 @@ fn sheet(wanted: impl FnOnce(&Sheet) -> bool) -> Option<Rc<InEffect>> {
       .try_with(|now| now.borrow().as_ref().filter(|sheet| wanted(sheet)).cloned())
       .ok()
       .flatten()
+}
+
+/// How many rules are in effect.
+#[cfg(test)]
+pub fn rules_in_effect() -> usize {
+   sheet(|_| true).map_or(0, |sheet| sheet.rules.len())
 }
 
 #[cfg(test)]
@@ -1176,7 +1195,7 @@ mod tests {
       reset();
       let css = "#a { gap: 1px; }\n.theme-light { #b { gap: 2px; } }";
       let elements = Arc::new(ThemeSpec::parse_css(css).elements());
-      std::thread::scope(|scope| scope.spawn(|| apply(Some(&elements), "t", None)).join())
+      std::thread::scope(|scope| scope.spawn(|| apply(Some(&elements), Some(&elements), "t", None)).join())
          .expect("apply");
       assert!(sheet(|_| true).is_none(), "nothing in effect before the flush");
       for (mode, rules) in [(ThemeMode::Dark, 1), (ThemeMode::Light, 2)] {
@@ -1184,7 +1203,7 @@ mod tests {
          assert_eq!(sheet(|_| true).map(|sheet| sheet.rules.len()), Some(rules), "{mode:?}");
          assert!(!flush(mode), "{mode:?} again draws nothing");
       }
-      apply(None, "t", None);
+      apply(None, None, "t", None);
       assert!(flush(ThemeMode::Light));
       assert!(sheet(|_| true).is_none());
       assert!(!flush(ThemeMode::Dark), "a mode switch without rules draws nothing");
@@ -1261,7 +1280,7 @@ mod tests {
          .expect("a font file");
       let css = "@font-face { font-family: \"gg sans\"; src: url(\"fonts/g.ttf\"); }";
       let elements = Arc::new(ThemeSpec::parse_css(css).elements());
-      apply(Some(&elements), "t", Some(&home));
+      apply(Some(&elements), Some(&elements), "t", Some(&home));
       flush(ThemeMode::Dark);
       assert_eq!(crate::gpui_font::theme().0, "Geneva");
       reset();
@@ -1282,7 +1301,7 @@ mod tests {
                  @font-face { font-family: \"gg sans\"; src: local(\"sunbird missing\"); }
                  @font-face { font-family: \"gg sans mono\"; src: local(\"Menlo\"); }";
       let elements = Arc::new(ThemeSpec::parse_css(css).elements());
-      apply(Some(&elements), "t", Some(&home));
+      apply(Some(&elements), Some(&elements), "t", Some(&home));
       flush(ThemeMode::Dark);
       assert_eq!(crate::gpui_font::theme(), ("", "Menlo"));
       reset();

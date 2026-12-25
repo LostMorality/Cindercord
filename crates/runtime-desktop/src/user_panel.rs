@@ -48,6 +48,7 @@ use crate::{
       push_any,
       push_div,
       raw_div,
+      restyle,
       str_to_any,
       style_div,
       svg_any,
@@ -294,11 +295,7 @@ unsafe extern "C" fn wrap_detour(slot: usize, stack: *mut u8, rc: usize, ret: us
       // row out narrower than the 264 px the resize handle allows, so at the
       // rail's width the mic, headset and gear spill over the message box.
       // SAFETY: as below, `stack` is the render's finished stack `Div`.
-      unsafe {
-         let mut div = stack.cast::<RawDiv>().read_unaligned();
-         style_div(&mut div, |s| s.set(s.at.display, DISPLAY_NONE));
-         stack.cast::<RawDiv>().write_unaligned(div);
-      }
+      unsafe { restyle(stack, |s| s.set(s.at.display, DISPLAY_NONE)) };
    }
    let cards = if ours { CARDS.take() } else { Vec::new() };
    if !cards.is_empty() && !stack.is_null() {
@@ -306,13 +303,7 @@ unsafe extern "C" fn wrap_detour(slot: usize, stack: *mut u8, rc: usize, ret: us
       // checked the wrap call takes, and gets back the div it becomes. Appended
       // after Discord's children, the panels paint over the account area's
       // background.
-      // Discord's local need not be as aligned as `RawDiv`'s scratch buffer.
-      unsafe {
-         let div = cards
-            .into_iter()
-            .fold(stack.cast::<RawDiv>().read_unaligned(), push_div);
-         stack.cast::<RawDiv>().write_unaligned(div);
-      }
+      unsafe { crate::gpui::remake(stack, |div| cards.into_iter().fold(div, push_div)) };
    }
    // SAFETY: forwards the wrap call's own arguments.
    unsafe { wrap(slot, stack, rc) }

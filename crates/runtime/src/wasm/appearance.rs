@@ -89,6 +89,10 @@ impl appearance::Host for Guest {
       self.look(&crate::Look::ThemeCss(css))
    }
 
+   fn element_rules(&mut self, css: String) -> Result<Resource<Look>, appearance::LookError> {
+      self.look(&crate::Look::ElementRules(css))
+   }
+
    fn open_themes_folder(&mut self) -> Result<(), appearance::LookError> {
       Ok(platform()?.open_themes_folder()?)
    }
@@ -142,6 +146,15 @@ impl<T: Send> appearance::HostWithStore<T> for HasSelf<Guest> {
       let plugin = owner(accessor);
       let name = plugin.name.clone();
       off_thread(&plugin, move || Ok(platform()?.import_font(&name)?))
+         .await
+         .ok_or_else(|| appearance::LookError::Failed("no thread".to_owned()))?
+   }
+
+   async fn load_font(
+      accessor: &Accessor<T, Self>,
+      bytes: Vec<u8>,
+   ) -> Result<Vec<String>, appearance::LookError> {
+      off_thread(&owner(accessor), move || Ok(platform()?.load_font(bytes)?))
          .await
          .ok_or_else(|| appearance::LookError::Failed("no thread".to_owned()))?
    }

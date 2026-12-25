@@ -56,6 +56,14 @@ fn read() -> Vec<Kept> {
       .unwrap_or_default()
 }
 
+/// How many notices `file` holds, or `None` when it can't be read as a log.
+#[cfg(test)]
+pub fn notices_in(file: &Value) -> Option<usize> {
+   serde_json::from_value::<Vec<Kept>>(file.clone())
+      .ok()
+      .map(|kept| kept.len())
+}
+
 /// Changes the log and saves it, off the caller's thread.
 fn change(with: impl FnOnce(&mut Vec<Kept>) + Send + 'static) {
    plugin_store::submit(Box::new(move || {

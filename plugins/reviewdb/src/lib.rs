@@ -211,6 +211,7 @@ struct Known {
    notice:     Option<Notice>,
    load_error: Option<String>,
    name:       Option<String>,
+   server:     bool,
    loaded:     bool,
    ui:         Option<ProfileUi>,
    tags:       Range<u32>,
@@ -988,6 +989,7 @@ async fn refresh(user: u64) {
 
 /// Learns the name of the server `guild`, whose reviews are titled with it.
 async fn name_server(guild: u64) {
+   PROFILES.with_borrow_mut(|profiles| profiles.entry(guild).or_default().server = true);
    if PROFILES.with_borrow(|profiles| {
       profiles
          .get(&guild)
@@ -1004,24 +1006,25 @@ async fn name_server(guild: u64) {
    PROFILES.with_borrow_mut(|profiles| profiles.entry(guild).or_default().name = Some(name));
 }
 
+/// The name on the profile of `user`, since Discord refuses `/users/{id}`.
+async fn profile_name(user: u64) -> Option<String> {
+   let path = format!("/users/{user}/profile?with_mutual_guilds=false");
+   let response = discord_get(path).await.ok()?;
+   let name = sunbird::plugin::json::Value::parse(&response.body)
+      .and_then(|profile| profile.get("user")?.get("username")?.text());
+   if name.is_none() {
+      write(Level::Warn, &format!("name of a user: HTTP {}", response.status));
+   }
+   name
+}
+
 async fn username(user: u64) -> Option<String> {
    let known =
       PROFILES.with_borrow(|profiles| profiles.get(&user).and_then(|known| known.name.clone()));
    if let Some(name) = known {
       return Some(name);
    }
-   let response = discord_get(format!("/users/{user}")).await.ok()?;
-   let value = sunbird::plugin::json::Value::parse(&response.body)?;
-   let name = value
-      .get("global_name")
-      .and_then(|name| name.text())
-      .filter(|name| !name.is_empty())
-      .or_else(|| {
-         value
-            .get("username")
-            .and_then(|name| name.text())
-            .filter(|name| !name.is_empty())
-      });
+   let name = profile_name(user).await.filter(|name| !name.is_empty());
    PROFILES.with_borrow_mut(|profiles| {
       let known = profiles.entry(user).or_default();
       known.name = name.clone();
@@ -1586,7 +1589,7 @@ struct ReviewDb;
 #[sunbird_sdk::plugin(
    grants: [discord_write, http, surfaces],
    description: "Read and write reviews of people and servers with ReviewDB, from their profile or the menu on them",
-   version: "0.3.2-cc.2",
+   version: "0.3.2-cc.3",
    author: "mantikafasi",
    // The SDK this plugin pins is newer than the workspace's: its hover row
    // and markup nodes load only on Sunbird built from that commit on.

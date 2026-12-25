@@ -150,6 +150,9 @@ names! {
       HorizontalServers = "horizontal-servers",
       /// Profile popouts draw every role in their list, not just the ones that fit.
       ExpandProfileRoles = "expand-profile-roles",
+      /// The full profile opens wherever Discord would show the profile popout, for the same
+      /// person and server. Desktop.
+      AlwaysExpandProfiles = "always-expand-profiles",
       /// Forwarding to one destination keeps the current channel open.
       StayAfterForward = "stay-after-forward",
       /// Discord's own Delete on a message deletes it without asking, as it does on Desktop
@@ -203,6 +206,13 @@ names! {
       /// A GIF chosen in the picker goes into the message box as its link instead of being
       /// sent. Desktop.
       GifPaste = "gif-paste",
+      /// Discord's own microphone test plays your voice back to you, deafening you to a call
+      /// while it runs. Nothing is held before Discord has drawn a chat bar. x86-64 desktop and
+      /// macOS.
+      MicLoopback = "mic-loopback",
+      /// A newly opened GIF picker shows your favorites. Its back button goes to the categories.
+      /// Desktop.
+      GifPickerFavorites = "gif-picker-favorites",
       /// The theme's see-through surfaces show opaque over Discord's own background. Desktop.
       SolidSurfaces = "solid-surfaces",
       /// A server's onboarding leaves its welcome cover at once instead of after 3 seconds.
@@ -223,6 +233,14 @@ names! {
       /// The noise suppression popout's Krisp switch turns noise suppression off in place of
       /// falling back to Standard. x86-64 desktop.
       AltKrisp = "alt-krisp",
+      /// Discord's local RPC server never starts, so no `discord-ipc` pipe or socket and no RPC
+      /// port opens. Discord starts it early, so the host keeps the hold for the next start.
+      /// Declare `restart`. Desktop, from loader 2026.12.24.1700.
+      NoRpc = "no-rpc",
+      /// Krisp never starts and noise cancellation reads as unsupported, so the voice settings
+      /// leave Krisp out. Kept for the next start like `NoRpc`. Desktop, from loader
+      /// 2026.12.24.1700.
+      BlockKrisp = "block-krisp",
       /// The GIF picker's "Search Klipy" line names Tenor, in the user's language. The newest
       /// hold of the two wins. x86-64 desktop.
       GifSearchTenor = "gif-search-tenor",
@@ -303,6 +321,16 @@ names! {
       /// The server sidebar leaves out the Suggested channels category. Desktop; not found in this
       /// build until its patch lands.
       RemoveChannelSuggestions = "remove-channel-suggestions",
+      /// The streams and videos of a call, picture in picture too, keep playing while Discord is
+      /// unfocused, hidden or minimized. Discord then never treats itself as hidden, so it uses
+      /// more resources. x86-64 Windows.
+      NeverPausePreviews = "never-pause-previews",
+      /// A collapsed category shows none of its channels and threads, unread and mentioned ones
+      /// too. x86-64 Windows.
+      HideCollapsedChannels = "hide-collapsed-channels",
+      /// The channel list keeps the channels a server moved into its Server Guide's resources.
+      /// x86-64 Windows.
+      ShowResourceChannels = "show-resource-channels",
       /// The prompt to adopt a server tag no longer shows. Desktop; not found in this build until
       /// its patch lands.
       NoAdoptTagPrompt = "no-adopt-tag-prompt",
@@ -327,6 +355,12 @@ names! {
       /// The typing bar shows the plain dots, not the typer's custom typing style. Desktop; not
       /// found in this build until its patch lands.
       PlainTypingDots = "plain-typing-dots",
+      /// Typing dots stay still everywhere, as Discord draws them while its window isn't focused.
+      /// Desktop.
+      StillTypingDots = "still-typing-dots",
+      /// Idle, do not disturb, streaming and offline are drawn as the filled circle of online, each
+      /// in its own color. The phone of a status from a phone stays, which only online has. Desktop.
+      PlainStatusIcons = "plain-status-icons",
       /// Settings opens without its slide-in animation and delay. Desktop; not found in this
       /// build until its patch lands.
       NoSettingsAnimation = "no-settings-animation",
@@ -393,6 +427,21 @@ pub fn menu_quick_reactions(count: u8) -> String {
    format!("menu-quick-reactions-{count}")
 }
 
+/// The `tweaks.take` name that lets the image crop tool for avatars, banners
+/// and icons zoom in `zoom` times, 2 (Discord's own) to 16. Desktop.
+#[must_use]
+pub fn avatar_zoom(zoom: u8) -> String {
+   format!("avatar-zoom-{zoom}")
+}
+
+/// The `tweaks.take` name that lets Discord save `count` accounts to switch
+/// between, 0 for any number. A login saved this way stays when the tweak is
+/// let go. Desktop.
+#[must_use]
+pub fn max_accounts(count: u32) -> String {
+   format!("max-accounts-{count}")
+}
+
 /// The `tweaks.take` name that plays Discord's own sounds (notifications,
 /// calls, mutes, not voice or video) at `percent` (0 to 100) of their volume
 /// on Desktop. The lowest any plugin holds wins.
@@ -401,10 +450,31 @@ pub fn sound_volume(percent: u8) -> String {
    format!("sound-volume-{percent}")
 }
 
+/// The `tweaks.take` name that ends the user and stream volume sliders at
+/// `percent` (200 to 1000, by the hundred) on Desktop, where Discord's own end at
+/// 200.
+///
+/// What Discord syncs stays at 200, and the highest any plugin holds wins.
+#[must_use]
+pub fn volume_boost(percent: u16) -> String {
+   format!("volume-boost-{percent}")
+}
+
 /// Preferences for the next stream. The host validates the codec names.
 #[must_use]
 pub fn stream_codecs(video: &str, fallback: &str, audio: &str, force: bool) -> String {
    format!("stream-codecs:{video}:{fallback}:{audio}:{force}")
+}
+
+/// The `tweaks.take` name that stops Discord from encoding the video codecs in
+/// `names` (`AV1`, `H265`, `H264`, `VP8`, `VP9`) for streams and cameras.
+///
+/// Everything else in Discord's list stays as it is. Every hold counts, and a
+/// [`stream_codecs`] hold picks from what is left on. From loader
+/// 2026.12.24.1700.
+#[must_use]
+pub fn stream_codecs_off(names: &[&str]) -> String {
+   format!("stream-codecs-off:{}", names.join(","))
 }
 
 /// The `tweaks.take` name that sets Discord's go-idle timeout on Windows.
@@ -434,6 +504,8 @@ names! {
       SettingsPages = "settings-pages",
       Reactions = "reactions",
       MessageBody = "message-body",
+      Games = "games",
+      Window = "window",
    }
 }
 
@@ -548,7 +620,9 @@ names! {
       /// Filter: payload `{user, badge, tooltip}`, answer `{tooltip}`.
       BadgeTooltip = "badge-tooltip",
       /// Event: payload `{what: "button"|"tab-item"|"overflow"|"badge"|"role"|"avatar"|"banner"|"popout", id, user, guild?, mouse?}`,
-      /// `mouse` `"left"` or `"right"` for buttons.
+      /// `mouse` `"left"` or `"right"` for buttons. Options `{badges: [id]}` take the presses
+      /// of the badges with those ids over: only the event comes, and what Discord opens stays
+      /// closed. `not-found-in-this-build` where badge presses aren't hooked.
       Pressed = "pressed",
    }
 }
@@ -572,7 +646,7 @@ names! {
 names! {
    /// `menus` event kinds for `surfaces::listen`.
    MenusKind {
-      /// Filter: payload `{target, context}  (options: {target})`, answer `[{id, label, danger?, icon?, after?, group?, alone?, children?: [{id, label, icon?}]}]`; `icon` is a Mana icon name like `ReactionPlus`; `after` places the row below Discord's row of that id, `group` (ids) last in the group holding one of them, `alone` in a group of its own above the last one when none is there.
+      /// Filter: payload `{target, context}  (options: {target})`, answer `[{id, label, danger?, icon?, after?, group?, alone?, children?: [{id, label, icon?}]}]`; `icon` is a Mana icon name like `ReactionPlus`; `after` places the row below Discord's row of that id (its own, or web's `mute-channel`, `unmute-channel`, `edit-category` and `roles`, which the client gives none), `group` (ids) last in the group holding one of them, `alone` in a group of its own above the last one when none is there.
       Rows = "rows",
       /// Event: payload `{target, id, child?, context}`.
       Pressed = "pressed",
@@ -697,7 +771,8 @@ names! {
 }
 
 names! {
-   /// `audio` operations for `surfaces::call`.
+   /// `audio` operations for `surfaces::call`. Sounds play over each other, and a plugin's stop when
+   /// it is turned off.
    AudioOp {
       /// Args `{sound?: name, file?: path, url?, volume?: 0-100}`, answers `{id}`.
       Play = "play",
@@ -715,7 +790,7 @@ names! {
       Status = "status",
       /// Args `{}`, answers `[name]`.
       Sounds = "sounds",
-      /// Args `{}`, answers `[{id, name, kind: "input"|"output"}]`.
+      /// Args `{}`, answers `[{id, name, kind: "input"|"output"}]`. Like recording, Windows only.
       Devices = "devices",
       /// Args `{device?}`, answers `{id}`.
       RecordStart = "record-start",
@@ -783,9 +858,30 @@ names! {
 }
 
 names! {
+   /// `games` event kinds for `surfaces::listen`.
+   GamesKind {
+      /// Event: payload `{running}`, how many running games Discord's own game detection has, each
+      /// time that number changes.
+      Changed = "changed",
+   }
+}
+
+names! {
+   /// `window` event kinds for `surfaces::listen`.
+   WindowKind {
+      /// Event: payload `{x, y}`, in the window's pixels. A left click anywhere in one of
+      /// Discord's windows, on the release, each click of a fast run on its own. Discord gets
+      /// the click as always. Desktop, so far on x86-64 Windows and Linux.
+      Click = "click",
+   }
+}
+
+names! {
    /// `settings-pages` operations for `surfaces::call`.
    SettingsPagesOp {
-      /// Args `{id, title, section?}`, answers `null`.
+      /// Args `{id, title, section?, icon?, last?}`, answers `null`. `icon` is the row's Mana icon
+      /// by its name in the running build, like `User`: the puzzle piece without one. `last` puts
+      /// the row below the pages of other plugins.
       AddPage = "add-page",
       /// Args `{id}`, answers `null`.
       RemovePage = "remove-page",
@@ -1013,10 +1109,44 @@ impl<'a> UserSettings<'a> {
       Self(proto)
    }
 
+   /// The bytes of `settings.proto` in a `USER_SETTINGS_PROTO_UPDATE`, which
+   /// is base64, for [`UserSettings::new`]. The settings a partial update
+   /// leaves alone are not in it.
+   #[must_use]
+   pub fn decode(proto: &str) -> Option<Vec<u8>> {
+      let mut out = Vec::with_capacity(proto.len() / 4 * 3);
+      let (mut bits, mut count) = (0_u32, 0_u32);
+      for byte in proto.trim_end_matches('=').bytes() {
+         let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+         };
+         bits = bits << 6 | u32::from(value);
+         count += 6;
+         if count >= 8 {
+            count -= 8;
+            let [.., low] = (bits >> count).to_be_bytes();
+            out.push(low);
+         }
+      }
+      Some(out)
+   }
+
    /// `localization.locale`, like `en-US`.
    #[must_use]
    pub fn locale(&self) -> Option<&'a str> {
       let value = message(self.0, 12).and_then(|localization| message(localization, 1))?;
+      str::from_utf8(message(value, 1)?).ok()
+   }
+
+   /// `status.status`: `online`, `idle`, `dnd` or `invisible`.
+   #[must_use]
+   pub fn status(&self) -> Option<&'a str> {
+      let value = message(self.0, 11).and_then(|status| message(status, 1))?;
       str::from_utf8(message(value, 1)?).ok()
    }
 
@@ -1096,4 +1226,25 @@ fn varint(proto: &mut &[u8]) -> Option<u64> {
       }
    }
    None
+}
+
+#[cfg(test)]
+mod tests {
+   use super::UserSettings;
+
+   #[test]
+   fn reads_the_status_out_of_a_settings_update() {
+      // `status { status { value: "dnd" } show_current_game { value: true } }`.
+      let proto = UserSettings::decode("WgsKBQoDZG5kGgIIAQ==").unwrap();
+      let settings = UserSettings::new(&proto);
+      assert_eq!(settings.status(), Some("dnd"));
+      assert_eq!(settings.shows_current_game(), Some(true));
+   }
+
+   #[test]
+   fn a_settings_update_may_leave_the_status_out() {
+      let proto = UserSettings::decode("WgQaAggB").unwrap();
+      assert_eq!(UserSettings::new(&proto).status(), None);
+      assert_eq!(UserSettings::decode("W~"), None);
+   }
 }

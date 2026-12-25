@@ -8,6 +8,15 @@ interface lifecycle {
    deferred: async func(tag: u32, id: snowflake);
 }
 
+/// Exported by a plugin that has something to put back or save before it goes.
+interface stop-handler {
+   /// Right before the plugin is turned off, reloaded, updated or removed, or Discord closes.
+   /// Everything it holds is dropped after this returns. It can't wait on the host, and past
+   /// 100 ms of its own time, or 1 s for every plugin together as Discord closes, the host goes
+   /// on without it. Not called after a crash of the plugin or of Discord.
+   stopping: func();
+}
+
 /// Every plugin. A plugin adds a grant by including its world, so its imports are its grants.
 world base {
    import host;
@@ -87,6 +96,14 @@ world with-global-shortcuts {
    import global-shortcuts;
 }
 
+world with-dropped-files {
+   import dropped-files;
+}
+
+world with-local-sockets {
+   import local-sockets;
+}
+
 /// Everything a plugin can import or export. A plugin's own world exports only the handlers it
 /// implements; the host takes each one but `lifecycle` as optional.
 world plugin {
@@ -103,6 +120,9 @@ world plugin {
    include with-gateway-send;
    include with-surfaces;
    include with-global-shortcuts;
+   include with-dropped-files;
+   include with-local-sockets;
+   export stop-handler;
    export settings-handler;
    export ui-handler;
    export menu-handler;
@@ -124,5 +144,6 @@ world plugin {
    export account-handler;
    export gateway-send-handler;
    export surfaces-handler;
+   export dropped-files-handler;
    export dm-list-handler;
 }

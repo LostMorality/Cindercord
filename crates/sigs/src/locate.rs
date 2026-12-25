@@ -48,6 +48,8 @@ pub mod serde_layout;
 #[cfg(desktop_locators)]
 pub mod debug_layout;
 #[cfg(desktop_locators)]
+pub mod deferred;
+#[cfg(desktop_locators)]
 pub mod floor_relative_time;
 #[cfg(desktop_locators)]
 pub mod folds;
@@ -67,6 +69,8 @@ pub mod forward;
 pub mod forward_to_self;
 #[cfg(desktop_locators)]
 pub mod frames;
+#[cfg(desktop_locators)]
+pub mod games;
 #[cfg(desktop_locators)]
 pub mod gateway;
 #[cfg(desktop_locators)]
@@ -101,6 +105,10 @@ pub mod menu;
 pub mod pending;
 #[cfg(x86_desktop)]
 pub mod picture_draw;
+#[cfg(x86_desktop)]
+pub mod profile_badges;
+#[cfg(desktop_locators)]
+pub mod profile_menu;
 #[cfg(desktop_locators)]
 pub mod profile_roles;
 #[cfg(x86_desktop)]
@@ -153,6 +161,8 @@ pub mod voice_controls;
 #[cfg(desktop_locators)]
 pub mod voice_join;
 #[cfg(desktop_locators)]
+pub mod volume_boost;
+#[cfg(desktop_locators)]
 pub mod titlebar;
 #[cfg(desktop_locators)]
 pub mod tokio;
@@ -182,6 +192,10 @@ pub mod no_onboarding_delay;
 #[cfg(desktop_locators)]
 pub mod alt_krisp;
 #[cfg(desktop_locators)]
+pub mod block_krisp;
+#[cfg(desktop_locators)]
+pub mod rpc_server;
+#[cfg(desktop_locators)]
 pub mod no_unblock_to_jump;
 #[cfg(desktop_locators)]
 pub mod hover_bar;
@@ -210,7 +224,11 @@ pub mod spotify_premium;
 #[cfg(desktop_locators)]
 pub mod normalize_message_links;
 #[cfg(desktop_locators)]
+pub mod mic_test;
+#[cfg(desktop_locators)]
 pub mod more_user_tags;
+#[cfg(desktop_locators)]
+pub mod chat_files;
 #[cfg(desktop_locators)]
 pub mod clipboard;
 #[cfg(desktop_locators)]
@@ -232,17 +250,31 @@ pub mod no_adopt_tag_prompt;
 #[cfg(desktop_locators)]
 pub mod no_quests_on_startup;
 #[cfg(desktop_locators)]
+pub mod plain_status_icons;
+#[cfg(desktop_locators)]
 pub mod plain_typing_dots;
+#[cfg(desktop_locators)]
+pub mod still_typing_dots;
 #[cfg(desktop_locators)]
 pub mod remove_activity_section;
 #[cfg(desktop_locators)]
 pub mod remove_channel_suggestions;
 #[cfg(desktop_locators)]
+pub mod channel_rows;
+#[cfg(desktop_locators)]
+pub mod pause_previews;
+#[cfg(desktop_locators)]
 pub mod fix_codeblock_gap;
 #[cfg(desktop_locators)]
 pub mod menu_quick_reactions;
 #[cfg(desktop_locators)]
+pub mod avatar_zoom;
+#[cfg(desktop_locators)]
+pub mod max_accounts;
+#[cfg(desktop_locators)]
 pub mod profile;
+#[cfg(desktop_locators)]
+pub mod profile_openers;
 #[cfg(desktop_locators)]
 pub mod audio;
 #[cfg(desktop_locators)]
@@ -989,6 +1021,15 @@ pub const LOCATORS: &[Locator] = &[
             "render {render}, search {:#x}, query changed {changed}, spawn {spawn}",
             found.search
          ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "new gif picker",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = gif_picker::new_gif_picker(ix)?;
+         Ok(format!("{}, mode +{:#x}", hookable(ix, found.new)?, found.mode))
       },
    },
    #[cfg(desktop_locators)]
@@ -1983,6 +2024,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "deferred element",
+      families: DESKTOP,
+      run:      |ix| deferred::deferred(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "profile layer",
       families: DESKTOP,
       run:      |ix| modal::profile_layer(ix).map(|func| format!("{func:#x}")),
@@ -1992,6 +2039,21 @@ pub const LOCATORS: &[Locator] = &[
       name:     "user settings set",
       families: DESKTOP,
       run:      |ix| settings::user_settings_set(ix).map(|func| format!("{func:#x}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "user settings status",
+      families: DESKTOP,
+      run:      |ix| {
+         settings::user_settings_status(ix, settings::user_settings_set(ix)?)
+            .map(|at| format!("{at:#x}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "running games",
+      families: DESKTOP,
+      run:      |ix| games::running_games(ix).map(|found| format!("{found:x?}")),
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -2152,7 +2214,7 @@ pub const LOCATORS: &[Locator] = &[
                hookable(ix, found.image)?,
                hookable(ix, found.svg)?,
                hookable(ix, found.quad)?,
-               (found.subject, found.shape, found.clips)
+               (found.subject, found.path, found.shape, found.clips)
             ))
          })
       },
@@ -3030,6 +3092,48 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "block krisp",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = block_krisp::block_krisp(ix)?;
+         let init = match found.init {
+            block_krisp::Init::Linked(init) => format!("init {}", hookable(ix, init)?),
+            block_krisp::Init::Library(load) => format!("library loader {}", hookable(ix, load)?),
+         };
+         Ok(format!(
+            "supported {}, notice {}, path option {}, {init}",
+            hookable(ix, found.supported)?,
+            hookable(ix, found.notice)?,
+            hookable(ix, found.path_option)?
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "volume boost",
+      families: DESKTOP,
+      run:      |ix| volume_boost::volume_boost(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "mic test",
+      families: DESKTOP,
+      run:      |ix| {
+         if redraw_desktop(ix) {
+            mic_test::set_mic_test(ix).map(|func| format!("{func:#x}"))
+         } else {
+            Ok("unsupported desktop target".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "local rpc server",
+      families: DESKTOP,
+      run:      |ix| hookable(ix, rpc_server::server_poll(ix)?),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "no unblock to jump",
       families: DESKTOP,
       run:      |ix| no_unblock_to_jump::jump_gates(ix).map(|patches| format!("{patches:x?}")),
@@ -3127,6 +3231,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "chat files",
+      families: DESKTOP,
+      run:      chat_files::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "default hang status",
       families: DESKTOP,
       run:      no_default_hang_status::probe,
@@ -3181,6 +3291,18 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "typing dots loop",
+      families: DESKTOP,
+      run:      still_typing_dots::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "avatar status shapes",
+      families: DESKTOP,
+      run:      plain_status_icons::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "member list activity section",
       families: DESKTOP,
       run:      remove_activity_section::probe,
@@ -3211,6 +3333,24 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "collapsed categories",
+      families: DESKTOP,
+      run:      channel_rows::probe_filter,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "resource channels",
+      families: DESKTOP,
+      run:      channel_rows::probe_resources,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "preview pause",
+      families: DESKTOP,
+      run:      pause_previews::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "code block gap",
       families: DESKTOP,
       run:      fix_codeblock_gap::probe,
@@ -3229,6 +3369,24 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "avatar zoom",
+      families: DESKTOP,
+      run:      avatar_zoom::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "account limit",
+      families: DESKTOP,
+      run:      max_accounts::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "profile openers",
+      families: DESKTOP,
+      run:      profile_openers::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "hover bar",
       families: DESKTOP,
       run:      hover_bar::probe,
@@ -3244,6 +3402,18 @@ pub const LOCATORS: &[Locator] = &[
       name:     "profile actions",
       families: DESKTOP,
       run:      profile::probe_actions,
+   },
+   #[cfg(x86_desktop)]
+   Locator {
+      name:     "profile badges",
+      families: DESKTOP,
+      run:      profile_badges::probe,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "profile menu",
+      families: DESKTOP,
+      run:      profile_menu::probe,
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -4704,8 +4874,36 @@ pub(crate) const fn element_places(isa: crate::index::Isa) -> usize {
 /// every slot any x86 memory operand spans counts too.
 #[cfg(desktop_locators)]
 pub(crate) fn passes_on(ix: &Index<'_>, func: &Func<'_>, most: usize) -> Found<()> {
-   let in_place = menu::stack_reads_in_place(ix, func)
-      .ok_or_else(|| format!("{func:?} reads its stack through an index"))?;
+   takes_at_most(ix, func, most, menu::stack_reads_in_place(ix, func))
+}
+
+/// [`passes_on`] for a function that walks an array of its own: an indexed
+/// read that starts under the registers it saved counts as one of its locals.
+#[cfg(desktop_locators)]
+pub(crate) fn passes_on_beside_locals(
+   ix: &Index<'_>,
+   func: &Func<'_>,
+   most: usize,
+) -> Found<()> {
+   /// Eight saved registers, the most an x86 function pushes.
+   const SAVED: isize = -0x40;
+   takes_at_most(
+      ix,
+      func,
+      most,
+      menu::stack_reads_where(ix, func, |at| at < SAVED),
+   )
+}
+
+#[cfg(desktop_locators)]
+fn takes_at_most(
+   ix: &Index<'_>,
+   func: &Func<'_>,
+   most: usize,
+   in_place: Option<usize>,
+) -> Found<()> {
+   let in_place =
+      in_place.ok_or_else(|| format!("{func:?} reads its stack through an index"))?;
    match stack_arity(ix, func).max(Some(in_place)) {
       Some(arity) if arity > most => {
          Err(format!(

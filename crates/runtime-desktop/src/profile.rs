@@ -9,7 +9,7 @@
 //! row, and a row of buttons, the plugins' `buttons` and one per `tabs` entry.
 //! A button with `place: "banner"` draws as a small pill over the banner's
 //! corner instead, and one with `place: "actions"` as a square icon button in
-//! the profile's action row, after Discord's More button. Both also draw on
+//! the profile's action row, before Discord's More button. Both also draw on
 //! the signed-in user's own profile, which gets no row of buttons. One with
 //! `place: "roles"` is a small icon button after the role pills, see
 //! [`crate::role_rows`], and the `popout` operation opens
@@ -20,9 +20,12 @@
 //! `server-rows` is `mutual_rows`'. Plugins answer on a worker thread and what
 //! they return is kept per user, so the profile never waits on them.
 //!
+//! `overflow-rows` go in the More menu, see [`crate::context_menu::profile`],
+//! and a press on one arrives as `pressed` with `what: "overflow"`. A press on
+//! a badge does as `"badge"`, see `profile_badges`.
+//!
 //! Not hooked on this build, so refused as unhooked: the `open` operation,
-//! `overflow-rows`, `badge-tooltip`, and the profile's own avatar, banner,
-//! and badge presses.
+//! `badge-tooltip`, and the profile's own avatar and banner presses.
 
 use std::{
    cell::Cell,
@@ -89,11 +92,18 @@ type RenderFn = unsafe extern "C" fn(
    *mut c_void,
 ) -> *mut RawAnyElement;
 
-/// `fn(out, parent, child) -> out`: the action row's `child` call, moving the
-/// parent out with the More button added.
-type ChildFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
-/// `fn(parent, &mut AnyElement)`, pushing an element onto that parent.
-type PushFn = unsafe extern "C" fn(*mut u8, *mut RawAnyElement);
+/// The builder of the More button: it fills its first argument with the button,
+/// or with none.
+type MoreFn = unsafe extern "C" fn(
+   *mut RawAnyElement,
+   *mut u8,
+   *mut u8,
+   *mut u8,
+   *mut u8,
+   *mut u8,
+   *mut u8,
+   *mut u8,
+) -> *mut RawAnyElement;
 /// The banner builder, `fn(out: &mut Div, &ProfileView, ..) -> out`; the
 /// trailing stack arguments are forwarded whether it reads them or not.
 type BannerFn = unsafe extern "C" fn(
@@ -144,6 +154,8 @@ const SWATCH: f32 = 10.0;
 const SQUARE: f32 = 32.0;
 const SQUARE_ICON: f32 = 16.0;
 const SQUARE_RADIUS: f32 = 8.0;
+/// Between two buttons of the row.
+const SQUARE_GAP: f32 = 8.0;
 /// `MouseDownEvent::button`'s byte and its values.
 const MOUSE_BUTTON: usize = 0x10;
 const MOUSE_LEFT: u8 = 2;
@@ -154,11 +166,13 @@ const SECTIONS: &str = "sections";
 const TABS: &str = "tabs";
 const BUTTONS: &str = "buttons";
 const NICKNAME_ICONS: &str = "nickname-icons";
-const PRESSED: &str = "pressed";
-/// Kinds of the contract this build has not hooked.
+pub const PRESSED: &str = "pressed";
+/// Rows of the More menu.
+const OVERFLOW_ROWS: &str = "overflow-rows";
 /// A line under each mutual server, see `mutual_rows`.
 pub const SERVER_ROWS: &str = "server-rows";
-const UNHOOKED_KINDS: [&str; 2] = ["overflow-rows", "badge-tooltip"];
+/// Kinds of the contract this build has not hooked.
+const UNHOOKED_KINDS: [&str; 1] = ["badge-tooltip"];
 
 static ORIGINAL: OnceLock<RenderFn> = OnceLock::new();
 /// Which argument after `out` is `&ProfileView`, from 0.
@@ -187,10 +201,8 @@ static PRESSES: LazyLock<Mutex<Presses>> = LazyLock::new(|| Mutex::new(Presses::
 static PRESS_VTBL: RcFnVtbl = RcFnVtbl::for_u64(press_callback as *const c_void);
 static CHIP_VTBL: RcFnVtbl = RcFnVtbl::zst(chip_press as *const c_void);
 static ROLE_CHIP_VTBL: RcFnVtbl = RcFnVtbl::zst(role_chip_press as *const c_void);
-/// `parent.child(more)` in the action row, and Discord's push onto that
-/// parent.
-static CHILD: OnceLock<ChildFn> = OnceLock::new();
-static PUSH: OnceLock<PushFn> = OnceLock::new();
+/// The builder of the action row's More button, when its calls are hooked.
+static MORE: OnceLock<MoreFn> = OnceLock::new();
 /// The banner builder's call, when hooked.
 static BANNER: OnceLock<BannerFn> = OnceLock::new();
 /// Where `ProfileView` keeps which card it is, or -1 when not located.
@@ -214,6 +226,13 @@ enum Entry {
    Ready(Additions),
 }
 
+impl Entry {
+   /// Whether it puts rows in the More menu.
+   const fn in_menu(&self) -> bool {
+      matches!(self, Self::Ready(additions) if !additions.overflow.is_empty())
+   }
+}
+
 /// What every plugin adds to one user's profile.
 #[derive(Clone, Default)]
 struct Additions {
@@ -230,6 +249,17 @@ struct Additions {
    roles:   Vec<Chip>,
    /// The full profile's own tab, see `profile_tabs`.
    tab:     Option<Arc<ListTab>>,
+   /// Rows of the More menu.
+   overflow: Vec<OverflowRow>,
+}
+
+/// A row in the More menu.
+#[derive(Clone, Debug)]
+pub struct OverflowRow {
+   pub label:  String,
+   pub danger: bool,
+   /// The press table slot id the row's id carries.
+   pub press:  u64,
 }
 
 /// A tab of rows in the full profile.
@@ -243,7 +273,8 @@ pub struct ListTab {
 
 impl Additions {
    /// Whether nothing goes on the card itself. The icons beside the name are
-   /// drawn apart from it, by [`name_icons`], and so is the full profile's tab.
+   /// drawn apart from it, by [`name_icons`], and so are the full profile's tab
+   /// and the More menu's rows.
    const fn is_empty(&self) -> bool {
       self.rows.is_empty() && self.buttons.is_empty() && self.pills.is_empty() && self.actions.is_empty()
          && self.roles.is_empty()
@@ -271,6 +302,12 @@ impl Additions {
          && Chip::same_list(&self.actions, &other.actions)
          && Chip::same_list(&self.roles, &other.roles)
          && self.tab == other.tab
+         && self.overflow.len() == other.overflow.len()
+         && self
+            .overflow
+            .iter()
+            .zip(&other.overflow)
+            .all(|(a, b)| a.label == b.label && a.danger == b.danger)
    }
 }
 
@@ -352,6 +389,8 @@ struct Button {
 enum Press {
    /// Fires `pressed` with `what: "button"`.
    Button { id: String, user: u64 },
+   /// Fires `pressed` with `what: "overflow"`.
+   Overflow { id: String, user: u64 },
    /// Opens a tab's lines in a page.
    Tab { title: String, lines: Vec<String> },
 }
@@ -460,14 +499,14 @@ fn install_banner(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
-/// Hooks the action row's `child` calls that take the More button, so
-/// `place: "actions"` buttons follow it.
+/// Hooks the action row's calls that build its More button, so `place:
+/// "actions"` buttons go in front of it.
 fn install_actions(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    if !crate::modal::can_listen() {
       log::warn!("profile: no mouse listeners, action row buttons draw as pills");
       return;
    }
-   let found = match crate::located::get("profile::actions", || {
+   let found = match crate::located::get("profile::more", || {
       phoenix_sigs::locate::profile::actions(ix)
    }) {
       Ok(found) => found,
@@ -476,24 +515,19 @@ fn install_actions(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
-   // SAFETY: `push` is Discord's push onto the row's parent type, taking the
-   // parent and an `AnyElement` to move in.
-   let push = unsafe { std::mem::transmute::<usize, PushFn>(found.push) };
-   let _ = PUSH.set(push);
    for &site in &found.sites {
-      // SAFETY: runs before Discord's threads, and the detour has the child
-      // call's ABI.
+      // SAFETY: runs before Discord's threads, and the detour has the
+      // builder's ABI.
       if let Some(original) = unsafe {
-         crate::hook_call::<ChildFn>(image, site, more_child as *const () as usize, "profile actions")
+         crate::hook_call::<MoreFn>(image, site, more_button as *const () as usize, "profile actions")
       } {
-         let _ = CHILD.set(original);
+         let _ = MORE.set(original);
       }
    }
    log::info!(
-      "profile: action row child {:#x} hooked at {:#x?}, push {:#x}",
-      found.child,
-      found.sites,
-      found.push
+      "profile: action row's More button {:#x} hooked at {:#x?}",
+      found.more,
+      found.sites
    );
 }
 
@@ -502,7 +536,7 @@ fn install_actions(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
    match call.op {
       "refresh" => {
-         if !HOOKED.load(Ordering::Acquire) {
+         if !draws() {
             return Err(unhooked(Surface::Profile, call.op));
          }
          let args = parse_refresh(call.args)?;
@@ -534,15 +568,25 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
       }
       return Err(unhooked(Surface::Profile, kind));
    }
-   if ![SECTIONS, TABS, BUTTONS, NICKNAME_ICONS, PRESSED].contains(&kind) {
+   if ![SECTIONS, TABS, BUTTONS, NICKNAME_ICONS, OVERFLOW_ROWS, PRESSED].contains(&kind) {
       return Err(SurfaceError::Invalid);
    }
-   if !HOOKED.load(Ordering::Acquire) {
+   let card = HOOKED.load(Ordering::Acquire);
+   let menu = crate::context_menu::profile::hooked();
+   let hooked = match kind {
+      OVERFLOW_ROWS => menu,
+      PRESSED => card || menu || badges_reported(),
+      _ => card,
+   };
+   if !hooked || (kind == PRESSED && !badges_reported() && names_badges(&listener.options)) {
       return Err(unhooked(Surface::Profile, kind));
    }
    if kind != PRESSED {
       let _ = worker();
       clear_cache();
+   } else if badges_reported() {
+      // Badges drawn while nobody listened are not watched.
+      invalidate();
    }
    Ok(())
 }
@@ -554,14 +598,14 @@ pub fn unlistened(listener: &SurfaceListener) {
       invalidate();
       return;
    }
-   if listener.kind != PRESSED && HOOKED.load(Ordering::Acquire) {
+   if listener.kind != PRESSED && draws() {
       clear_cache();
    }
 }
 
 /// Asks the plugins again for `user`, or for every user.
 pub fn redecorate(user: Option<u64>) {
-   if !HOOKED.load(Ordering::Acquire) {
+   if !draws() {
       return;
    }
    #[cfg(all(windows, x86_desktop))]
@@ -587,20 +631,57 @@ pub fn redecorate(user: Option<u64>) {
    }
 }
 
+/// Whether presses on badges are reported on this build.
+#[cfg(x86_desktop)]
+fn badges_reported() -> bool {
+   crate::profile_badges::hooked()
+}
+
+#[cfg(not(x86_desktop))]
+const fn badges_reported() -> bool {
+   false
+}
+
+/// Whether `options` names badges to take the presses of.
+fn names_badges(options: &str) -> bool {
+   serde_json::from_str::<serde_json::Value>(options).is_ok_and(|options| {
+      options["badges"]
+         .as_array()
+         .is_some_and(|badges| !badges.is_empty())
+   })
+}
+
+/// Whether this build draws anything of the plugins' on a profile.
+fn draws() -> bool {
+   HOOKED.load(Ordering::Acquire) || crate::context_menu::profile::hooked()
+}
+
+/// Whether a profile of `user` may be on screen, which only the card's own
+/// render tells.
+fn maybe_shown(user: Option<u64>) -> bool {
+   if !HOOKED.load(Ordering::Acquire) {
+      return true;
+   }
+   shown().is_some_and(|shown| user.is_none_or(|user| user == shown))
+}
+
 /// Whether a plugin adds anything to profiles.
 fn active() -> bool {
-   [SECTIONS, TABS, BUTTONS, NICKNAME_ICONS]
+   [SECTIONS, TABS, BUTTONS, NICKNAME_ICONS, OVERFLOW_ROWS]
       .iter()
       .any(|kind| surfaces::any(Surface::Profile, kind))
       || phoenix_runtime::wasm_decorates(Decoration::ProfileSection)
 }
 
 fn clear_cache() {
+   // As in `store`, the More menu may be open without the card.
+   let mut menu = false;
    if let Ok(mut cache) = CACHE.write() {
       GENERATION.fetch_add(1, Ordering::AcqRel);
+      menu = cache.values().any(Entry::in_menu);
       cache.clear();
    }
-   if shown().is_some() {
+   if menu || maybe_shown(None) {
       invalidate();
    }
 }
@@ -702,6 +783,14 @@ pub struct TabItem {
    /// An image's URL, drawn round.
    #[serde(default)]
    pub icon:     Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OverflowAnswer {
+   id:     String,
+   label:  String,
+   #[serde(default)]
+   danger: bool,
 }
 
 #[derive(Deserialize)]
@@ -955,7 +1044,9 @@ fn gather(user: u64) -> Additions {
    // under the popout, across the window. Their own profile gets no row of
    // buttons; banner pills and action squares float inside the card.
    let own = phoenix_runtime::account::current_user() == Some(user);
+   let overflow = answers(OVERFLOW_ROWS, &payload);
    let mut presses = PRESSES.lock().unwrap_or_else(PoisonError::into_inner);
+   additions.overflow = overflow_list(&overflow, user, &mut presses);
    for button in answers(BUTTONS, &payload)
       .iter()
       .filter_map(|answer| parse_list::<ButtonAnswer>(answer))
@@ -1042,6 +1133,62 @@ fn gather(user: u64) -> Additions {
    additions
 }
 
+/// The More menu's rows in `answers`, those without a label left out.
+fn overflow_list(answers: &[String], user: u64, presses: &mut Presses) -> Vec<OverflowRow> {
+   answers
+      .iter()
+      .filter_map(|answer| parse_list::<OverflowAnswer>(answer))
+      .flatten()
+      .filter(|row| !row.label.trim().is_empty())
+      .take(MAX_ITEMS)
+      .map(|row| {
+         OverflowRow {
+            label:  clip(&row.label).to_owned(),
+            danger: row.danger,
+            press:  presses.add(Press::Overflow { id: row.id, user }),
+         }
+      })
+      .collect()
+}
+
+/// What the plugins add to the More menu of `user`'s profile, asking them when
+/// unknown. On GPUI's UI thread.
+pub fn overflow_rows(user: u64) -> Vec<OverflowRow> {
+   if !surfaces::any(Surface::Profile, OVERFLOW_ROWS) {
+      return Vec::new();
+   }
+   follow_place();
+   if CACHE.read().is_ok_and(|cache| cache.contains_key(user)) {
+      return cached(user).map_or_else(Vec::new, |additions| additions.overflow);
+   }
+   ask(user);
+   Vec::new()
+}
+
+/// Whether `press` is a More menu row's.
+pub fn holds_overflow(press: u64) -> bool {
+   let presses = PRESSES.lock().unwrap_or_else(PoisonError::into_inner);
+   matches!(presses.get(press), Some(Press::Overflow { .. }))
+}
+
+/// Runs the More menu row `press`, when it is one's.
+pub fn press(press: u64) -> bool {
+   let held = PRESSES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .get(press);
+   let Some(Press::Overflow { id, user }) = held else {
+      return false;
+   };
+   emit_pressed("overflow", &id, user);
+   true
+}
+
+/// The `dyn Fn` vtable of a click handler whose value is a press.
+pub const fn press_vtable() -> *const RcFnVtbl {
+   &raw const PRESS_VTBL
+}
+
 /// The press that opens `tab`'s lines in a window titled `label`.
 fn line_tab(tab: Tab, label: &str) -> Press {
    Press::Tab {
@@ -1123,6 +1270,8 @@ fn render_requests(rx: &mpsc::Receiver<u64>) {
 /// the entry changed since it was asked for, and repaints when it changed the
 /// profile on screen.
 fn store(user: u64, additions: Additions, generation: u64, seen: u64) {
+   // The More menu may be open on a profile the card's render never drew.
+   let menu = !additions.overflow.is_empty();
    let changed = CACHE.write().is_ok_and(|mut cache| {
       if GENERATION.load(Ordering::Acquire) != generation || cache.revision(user) != Some(seen) {
          return false;
@@ -1136,7 +1285,7 @@ fn store(user: u64, additions: Additions, generation: u64, seen: u64) {
    if changed {
       #[cfg(any(x86_desktop, target_os = "macos"))]
       let _ = crate::redraw::invalidate(&[crate::redraw::Target::Profiles]);
-      if shown() == Some(user) {
+      if menu || maybe_shown(Some(user)) {
          invalidate();
       }
    }
@@ -1333,29 +1482,60 @@ fn cached(user: u64) -> Option<Additions> {
    }
 }
 
-/// The action row's `parent.child(more)`, then the shown user's action
-/// squares pushed after the More button.
-unsafe extern "C" fn more_child(out: *mut u8, parent: *mut u8, child: *mut u8) -> *mut u8 {
-   // The call is hooked just before `CHILD` is set, all before Discord runs.
-   let original = *CHILD.wait();
+/// The action row's More button, with the shown user's action squares in front
+/// of it.
+#[expect(clippy::many_single_char_names, reason = "the builder's register arguments, passed on untouched")]
+unsafe extern "C" fn more_button(
+   out: *mut RawAnyElement,
+   a: *mut u8,
+   b: *mut u8,
+   c: *mut u8,
+   d: *mut u8,
+   e: *mut u8,
+   f: *mut u8,
+   g: *mut u8,
+) -> *mut RawAnyElement {
+   // The call is hooked just before `MORE` is set, all before Discord runs.
+   let original = *MORE.wait();
    // SAFETY: the original with Discord's own arguments.
-   let returned = unsafe { original(out, parent, child) };
+   let returned = unsafe { original(out, a, b, c, d, e, f, g) };
    let _ = std::panic::catch_unwind(|| {
       let user = RENDERING.with(Cell::get);
-      if user == 0 || out.is_null() {
+      // An element's first word is a pointer, so 0 is no button.
+      // SAFETY: the original filled what `out` points to.
+      if user == 0 || out.is_null() || unsafe { out.cast::<usize>().read_unaligned() } == 0 {
          return;
       }
       ACTION_ROW.with(|cell| cell.set(true));
-      let (Some(push), Some(additions)) = (PUSH.get(), cached(user)) else {
+      let card = CARD.with(Cell::get);
+      let Some(additions) = cached(user).filter(|_| active()) else {
          return;
       };
-      for (index, chip) in additions.actions.iter().enumerate() {
-         let id = format!("sunbird-action-{user}-{index}");
-         if let Some(mut any) = square(user, index, chip).and_then(|cell| chip_element(cell, &id, chip)) {
-            // SAFETY: `out` holds the row's parent the original moved out,
-            // and `push` moves the element into it.
-            unsafe { push(out, &raw mut any) };
-         }
+      let squares = additions
+         .actions
+         .iter()
+         .filter(|chip| chip.shows_on(card))
+         .enumerate()
+         .filter_map(|(index, chip)| {
+            let id = format!("sunbird-action-{user}-{index}");
+            chip_element(square(user, index, chip)?, &id, chip)
+         })
+         .collect::<Vec<_>>();
+      let Some(mut row) = gpui::h_row(SQUARE_GAP, false).filter(|_| !squares.is_empty()) else {
+         return;
+      };
+      gpui::style_div(&mut row, |s| s.float(s.at.flex_shrink, 0.0));
+      for mut square in squares {
+         gpui::push_any(&mut row, &mut square);
+      }
+      // SAFETY: takes the button out of `out`; it or the row holding it goes
+      // back before returning.
+      let mut more = unsafe { std::ptr::read(out) };
+      if gpui::push_any(&mut row, &mut more) {
+         gpui::write_any(row, out);
+      } else {
+         // SAFETY: puts the button back where it was taken from.
+         unsafe { std::ptr::write(out, more) };
       }
    });
    returned
@@ -1397,7 +1577,7 @@ fn decorate(
    } else {
       additions.pills.into_iter().filter(|chip| chip.shows_on(card)).collect()
    };
-   if !action_row || CHILD.get().is_none() {
+   if !action_row {
       pills.extend(additions.actions.into_iter().filter(|chip| chip.shows_on(card)));
    }
    if !pills.is_empty() && drawn {
@@ -1729,7 +1909,6 @@ fn pill(user: u64, index: usize, chip: &Chip) -> Option<gpui::RawDiv> {
 fn square(user: u64, index: usize, chip: &Chip) -> Option<gpui::RawDiv> {
    let palette = crate::mana_theme::sunbird_palette();
    let text = crate::mana_theme::color_to_hsla(palette.text, None);
-   let icon_color = crate::mana_theme::color_to_hsla(palette.icon, None);
    let [h, s_, l, _] = text;
    let pad = (SQUARE - SQUARE_ICON) / 2.0 - 1.0;
    let mut cell = gpui::h_row(0.0, false)?;
@@ -1743,11 +1922,13 @@ fn square(user: u64, index: usize, chip: &Chip) -> Option<gpui::RawDiv> {
       s.solid_background([h, s_, l, 0.08]);
    });
    if let Some(rgb) = chip.swatch {
-      if let Some(dot) = swatch(rgb, SQUARE_ICON) {
+      if let Some(mut dot) = swatch(rgb, SQUARE_ICON) {
+         // Named, so a theme's rule for the square leaves it its color.
+         crate::modal::set_div_id(&mut dot, &format!("sunbird-swatch-{user}-{index}"));
          cell = gpui::push_div(cell, dot);
       }
    } else if let Some(path) = chip.icon
-      && let Some(mut icon) = gpui::svg_any(path, gpui::zoomed(SQUARE_ICON), icon_color)
+      && let Some(mut icon) = gpui::svg_any(path, gpui::zoomed(SQUARE_ICON), text)
    {
       gpui::push_any(&mut cell, &mut icon);
    } else if let Some(first) = chip.label.chars().next()
@@ -1960,6 +2141,7 @@ unsafe extern "C" fn press_callback(
             let payload = pressed_payload("button", &id, user);
             std::thread::spawn(move || surfaces::emit(Surface::Profile, PRESSED, &payload));
          },
+         Some(Press::Overflow { id, user }) => emit_pressed("overflow", &id, user),
          Some(Press::Tab { title, lines }) => {
             std::thread::spawn(move || {
                crate::modal::open_page(crate::modal::PageModalSpec {
@@ -2140,5 +2322,43 @@ mod tests {
       }
       assert!(presses.get(first).is_none());
       assert!(presses.get(0).is_none());
+   }
+
+   #[test]
+   fn only_options_with_badges_need_their_presses() {
+      assert!(names_badges(r#"{"badges":["1"]}"#));
+      for none in ["null", "{}", r#"{"badges":[]}"#, r#"{"badges":null}"#, "["] {
+         assert!(!names_badges(none), "{none}");
+      }
+   }
+
+   #[test]
+   fn overflow_rows_are_read_and_kept_apart_from_the_card() {
+      let mut presses = Presses::default();
+      let rows = overflow_list(
+         &[
+            r#"[{"id":"a","label":"Copy Profile Colors"},{"id":"b","label":" "}]"#.to_owned(),
+            "not a list".to_owned(),
+            r#"[{"id":"c","label":"Remove","danger":true}]"#.to_owned(),
+         ],
+         MIN_SNOWFLAKE,
+         &mut presses,
+      );
+      let shown: Vec<_> = rows.iter().map(|row| (row.label.as_str(), row.danger)).collect();
+      assert_eq!(shown, [("Copy Profile Colors", false), ("Remove", true)]);
+      assert!(matches!(
+         presses.get(rows[1].press),
+         Some(Press::Overflow { id, user: MIN_SNOWFLAKE }) if id == "c"
+      ));
+      let with = Additions {
+         overflow: rows,
+         ..Additions::default()
+      };
+      assert!(with.is_empty());
+      assert!(!with.same(&Additions::default()));
+      // Dropping the cache redraws an open menu for these alone.
+      assert!(Entry::Ready(with).in_menu());
+      assert!(!Entry::Ready(Additions::default()).in_menu());
+      assert!(!Entry::Pending.in_menu());
    }
 }

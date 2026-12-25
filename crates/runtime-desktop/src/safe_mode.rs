@@ -46,15 +46,24 @@ pub enum Reason {
 static HOME: OnceLock<PathBuf> = OnceLock::new();
 static REASON: OnceLock<Reason> = OnceLock::new();
 
+/// Whether [`begin`] is about to keep plugins off.
+pub fn expected(home: &Path) -> bool {
+   home.join(ASKED_FILE).exists() || streak(home) >= LIMIT
+}
+
+fn streak(home: &Path) -> u32 {
+   std::fs::read_to_string(home.join(STREAK_FILE))
+      .ok()
+      .and_then(|text| text.trim().parse::<u32>().ok())
+      .unwrap_or(0)
+}
+
 /// Counts this start as a bad session until it proves healthy, and turns safe
 /// mode on for the runtime when it should be. Runs before plugins load.
 pub fn begin(home: &Path) {
    let _ = HOME.set(home.to_path_buf());
    let asked = std::fs::remove_file(home.join(ASKED_FILE)).is_ok();
-   let streak = std::fs::read_to_string(home.join(STREAK_FILE))
-      .ok()
-      .and_then(|text| text.trim().parse::<u32>().ok())
-      .unwrap_or(0);
+   let streak = streak(home);
    let reason = if asked {
       Some(Reason::Asked)
    } else if streak >= LIMIT {

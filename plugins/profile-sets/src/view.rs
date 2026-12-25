@@ -257,12 +257,14 @@ const fn name_hint(searching: bool) -> &'static str {
    }
 }
 
+/// The room of the original's dividing line. Like the frame of the list, the
+/// rows and the pictures, the line has a color Discord no longer defines, so
+/// nothing is drawn there.
 fn rule() -> Result<Node, UiError> {
    Node::create_box(PLAIN, &BoxStyle {
       fill: true,
       height: Some(1),
       margin: (16, 16),
-      background: bar("background-modifier-accent"),
       ..ROW_BOX
    })
 }
@@ -337,8 +339,7 @@ impl View {
       put(&section, heading);
       let field = Node::create_box(PLAIN, &BoxStyle {
          fill: true,
-         max_width: Some(500),
-         margin: (0, 12),
+         margin: (0, 8),
          ..COLUMN_BOX
       })?;
       let name = Node::create(NAME, &input(&state.name, name_hint(state.searching)))?;
@@ -494,10 +495,6 @@ impl View {
          max_width: Some(SECTION_WIDTH),
          padding: (12, 12),
          margin: (0, 12),
-         background: bar("background-secondary"),
-         border: bar("background-modifier-accent"),
-         border_width: 2,
-         radius: 8,
          ..COLUMN_BOX
       })?;
       let found = state.found();
@@ -513,7 +510,6 @@ impl View {
       let preset = &state.presets[index];
       let tag = |what: u32| what * ROW + index as u32;
       let renaming = state.renaming.as_ref().filter(|(at, _)| *at == index);
-      let selected = renaming.is_none() && state.selected == Some(index);
       let size = state.avatar_size;
       let row = Node::create_box(tag(LOAD), &BoxStyle {
          gap: 8,
@@ -521,39 +517,28 @@ impl View {
          fill: true,
          max_width: Some(300),
          padding: (12, 10),
-         background: bar(if selected {
-            "background-modifier-selected"
-         } else {
-            "background-primary"
-         }),
          border_width: 2,
          radius: 6,
          hover: Some(BoxHover {
-            background: bar("background-modifier-hover"),
-            border:     bar("background-modifier-accent"),
+            background: None,
+            // What a border without a color of its own takes.
+            border:     bar("text-default"),
             opacity:    1.0,
          }),
          pressable: renaming.is_none(),
          ..ROW_BOX
       })?;
       let left = Node::create_box(PLAIN, &BoxStyle { gap: 12, ..ROW_BOX })?;
-      let ring = Node::create_box(PLAIN, &BoxStyle {
-         border: bar("background-tertiary"),
-         border_width: 2,
-         radius: size / 2 + 2,
-         ..ROW_BOX
-      })?;
       let link = state
          .pictures
          .link(preset.parts.text("avatarDataUrl"), state.me);
       let avatar = Node::create_avatar(PLAIN, &link, size)?;
-      self.rows.put(&ring, avatar);
-      self.rows.put(&left, ring);
+      self.rows.put(&left, avatar);
 
       // What the row's width leaves beside its padding, borders, picture and dots.
       let words = Node::create_box(PLAIN, &BoxStyle {
          gap: 2,
-         width: Some(300 - 28 - (size + 4) - 12 - 8 - 20),
+         width: Some(300 - 28 - size - 12 - 8 - 20),
          ..COLUMN_BOX
       })?;
       if let Some((_, text)) = renaming {

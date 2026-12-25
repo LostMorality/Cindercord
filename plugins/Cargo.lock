@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "advanced-permissions"
 version = "0.1.0"
 dependencies = [
@@ -30,6 +36,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "always-expand-profiles"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "always-expand-roles"
 version = "1.0.0"
 dependencies = [
@@ -39,6 +52,13 @@ dependencies = [
 [[package]]
 name = "always-super"
 version = "1.0.1"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "animalese"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -57,6 +77,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
+name = "auto-dnd-while-playing"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "auto-jump-to-message"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "auto-zipper"
+version = "1.0.0"
+dependencies = [
+ "miniz_oxide",
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "autocorrect"
 version = "0.1.0"
 dependencies = [
@@ -66,6 +108,13 @@ dependencies = [
 [[package]]
 name = "badge-tier-viewer"
 version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "base-decoder"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -93,6 +142,13 @@ dependencies = [
 [[package]]
 name = "better-forwards"
 version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "better-gif-picker"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -148,6 +204,13 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 [[package]]
 name = "block-keywords"
 version = "1.0.5"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "block-krisp"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -216,6 +279,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cleaner-channel-groups"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "clear-urls"
 version = "0.4.0"
 dependencies = [
@@ -246,6 +316,34 @@ dependencies = [
 [[package]]
 name = "collapse-channels"
 version = "0.2.1"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "collapsible-ui"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "color-sighted"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "copy-profile-colors"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "copy-user-mention"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -356,6 +454,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "duplicate-category"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "edit-users"
 version = "0.1.0"
 dependencies = [
@@ -378,6 +483,13 @@ dependencies = [
 
 [[package]]
 name = "equicord-toolbox"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "equissant"
 version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
@@ -473,8 +585,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "font-loader"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "force-owner-crown"
 version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "friendship-ranks"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -599,6 +725,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d3067d79b975e8844ca9eb072e16b31c3c1c36928edf9c6789548c524d0d954"
 
 [[package]]
+name = "idle-auto-restart"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "ignore-calls"
 version = "0.1.1"
 dependencies = [
@@ -636,6 +769,20 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "jump-to"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "keyboard-sounds"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
 
 [[package]]
 name = "last-active"
@@ -725,10 +872,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "mic-loopback-tester"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "middle-click-autoscroll"
 version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
+]
+
+[[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
 ]
 
 [[package]]
@@ -746,7 +909,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "moyai"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "muffinshelf"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "music-rich-presence"
 version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
@@ -769,6 +946,13 @@ dependencies = [
 [[package]]
 name = "native-titlebar"
 version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "never-pause-previews"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -844,6 +1028,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "no-nitro-upsell"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "no-onboarding-delay"
 version = "0.1.0"
 dependencies = [
@@ -886,8 +1077,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "no-rpc"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "no-telemetry"
 version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "no-typing-animation"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -923,6 +1128,20 @@ dependencies = [
 [[package]]
 name = "open-in-app"
 version = "0.3.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "override-forum-defaults"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "pause-invites-forever"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -1068,6 +1287,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "reply-ping-control"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "reverse-image-search"
 version = "1.0.0"
 dependencies = [
@@ -1077,6 +1303,13 @@ dependencies = [
 [[package]]
 name = "reviewdb"
 version = "0.2.2"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "save-favorite-gifs"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -1207,6 +1440,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "show-resource-channels"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "show-timeout-duration"
 version = "0.2.0"
 dependencies = [
@@ -1263,8 +1503,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "status-while-active"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "steam-status-sync"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "stream-codec-selector"
 version = "1.1.1"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "streaming-codec-disabler"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -1359,6 +1620,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "unlimited-accounts"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "unlocked-avatar-zoom"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "unsuppress-embeds"
 version = "1.0.0"
 dependencies = [
@@ -1394,6 +1669,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "voice-chat-utils"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "voice-download"
 version = "0.1.0"
 dependencies = [
@@ -1418,6 +1700,20 @@ dependencies = [
 [[package]]
 name = "voice-messages"
 version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "voice-stats"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "volume-booster"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -1559,6 +1855,14 @@ dependencies = [
  "serde_json",
  "unicode-ident",
  "wasmparser",
+]
+
+[[package]]
+name = "xs-overlay"
+version = "1.0.0"
+dependencies = [
+ "base64",
+ "sunbird-sdk",
 ]
 
 [[package]]

@@ -31,6 +31,10 @@ use crate::{
       self,
       Count,
    },
+   early_holds::{
+      self,
+      Early,
+   },
    floor_relative_time,
    folder_icons,
    forward,
@@ -84,6 +88,8 @@ pub enum Hold {
    SuperReactions,
    QuickReactions(u8),
    SoundVolume(u8),
+   VolumeBoost(u16),
+   MicLoopback,
    Sound(u16, Clip),
    IdleTimeout(u16),
    HiddenGift,
@@ -107,6 +113,8 @@ pub enum Hold {
    FloorRelativeTime,
    ForwardToSelf,
    AltKrisp,
+   NoRpc,
+   BlockKrisp,
    AccountStanding,
    /// The hover bar's Download button on messages with files.
    FileDownload,
@@ -146,6 +154,8 @@ impl Hold {
          Self::SuperReactions => "super reactions",
          Self::QuickReactions(_) => "quick reactions",
          Self::SoundVolume(_) => "sound volume",
+         Self::VolumeBoost(_) => "volume sliders",
+         Self::MicLoopback => "microphone test",
          Self::Sound(..) => "sounds",
          Self::IdleTimeout(_) => "idle timeout",
          Self::HiddenGift => "gift button",
@@ -175,6 +185,8 @@ impl Hold {
          Self::AccountStanding => "account standing button",
          Self::FileDownload => "file download button",
          Self::AltKrisp => "Krisp switch",
+         Self::NoRpc => "local RPC server",
+         Self::BlockKrisp => "Krisp start-up",
          Self::GifSearchLabel(_) => "GIF search line",
          Self::Patch(patch) => patch.what(),
          Self::PlainFolders => "server folders",
@@ -238,6 +250,7 @@ fn note(owner: &str, hold: &Hold, taken: bool) {
 }
 
 /// Takes `hold` for plugin `owner`, or `None` where this build lacks it.
+#[expect(clippy::too_many_lines, reason = "one arm per hold")]
 pub fn take(owner: &str, hold: Hold) -> Option<u64> {
    let taken = match hold {
       Hold::CollapsedChannels => sidebar::collapse(true),
@@ -279,6 +292,11 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::Folders(_) => crate::folder_toggle::ready(),
       Hold::QuickReactions(_) => reactions::ready(),
       Hold::SoundVolume(_) => sound_volume::ready(),
+      Hold::VolumeBoost(_) => crate::volume_boost::ready(),
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      Hold::MicLoopback => crate::mic_test::ready(),
+      #[cfg(not(any(x86_desktop, target_os = "macos")))]
+      Hold::MicLoopback => false,
       Hold::Sound(..) => crate::custom_sounds::ready(),
       Hold::IdleTimeout(_) => idle_timeout::ready(),
       Hold::HiddenGift => composer::hide_gift(true),
@@ -312,6 +330,8 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::FloorRelativeTime => floor_relative_time::acquire(),
       Hold::ForwardToSelf => forward_to_self::acquire(),
       Hold::AltKrisp => alt_krisp::ready(),
+      Hold::NoRpc => crate::no_rpc::ready(),
+      Hold::BlockKrisp => crate::block_krisp::ready(),
       Hold::AccountStanding => crate::account_standing::ready(),
       Hold::FileDownload => crate::file_download::ready(),
       Hold::GifSearchLabel(_) => gif_search_label::ready(),
@@ -408,10 +428,14 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::NoF1
          | Hold::SolidSurfaces
          | Hold::AltKrisp
+         | Hold::NoRpc
+         | Hold::BlockKrisp
          | Hold::AccountStanding
          | Hold::FileDownload
          | Hold::GifSearchLabel(_)
          | Hold::SoundVolume(_)
+         | Hold::VolumeBoost(_)
+         | Hold::MicLoopback
          | Hold::Sound(..)
          | Hold::IdleTimeout(_)
          | Hold::HiddenCount(_)
@@ -443,6 +467,11 @@ fn apply(held: &[Held]) {
    sound_volume::set(held.iter().filter_map(|entry| {
       if let Hold::SoundVolume(percent) = entry.hold { Some(percent) } else { None }
    }));
+   crate::volume_boost::set(held.iter().filter_map(|entry| {
+      if let Hold::VolumeBoost(percent) = entry.hold { Some(percent) } else { None }
+   }));
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::mic_test::enable(held.iter().any(|entry| entry.hold == Hold::MicLoopback));
    crate::custom_sounds::set(held.iter().filter_map(|entry| {
       match entry.hold {
          Hold::Sound(index, ref clip) => Some((index, clip)),
@@ -505,6 +534,14 @@ fn apply(held: &[Held]) {
    }));
    phoenix_ui_desktop::take_f1(held.iter().any(|entry| entry.hold == Hold::NoF1));
    alt_krisp::enable(held.iter().any(|entry| entry.hold == Hold::AltKrisp));
+   early_holds::set(held.iter().filter_map(|entry| {
+      let early = match entry.hold {
+         Hold::NoRpc => Early::NoRpc,
+         Hold::BlockKrisp => Early::BlockKrisp,
+         _ => return None,
+      };
+      Some((entry.owner.clone(), early))
+   }));
    crate::account_standing::enable(held.iter().any(|entry| entry.hold == Hold::AccountStanding));
    crate::file_download::enable(held.iter().any(|entry| entry.hold == Hold::FileDownload));
    // The newest hold wins, like the quick reaction count.

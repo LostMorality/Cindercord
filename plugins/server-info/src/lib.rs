@@ -384,7 +384,13 @@ async fn owner_name(owner: u64) -> String {
    let cached = cached_users(&[owner]).await.ok().and_then(|mut people| people.remove(&owner));
    let person = match cached {
       Some(person) => Some(person),
-      None => fetch_json(&format!("/users/{owner}")).await.ok().as_ref().and_then(person_from_json),
+      // Discord refuses `/users/{id}`.
+      None => fetch_json(&format!("/users/{owner}/profile?with_mutual_guilds=false"))
+         .await
+         .ok()
+         .and_then(|profile| profile.get("user"))
+         .as_ref()
+         .and_then(person_from_json),
    };
    match person {
       Some(person) if person.global.is_some() => format!("{} (@{})", person.display(), person.username),
@@ -810,7 +816,7 @@ struct ServerInfo;
    platform: "desktop",
    grants: [gateway, discord_read],
    description: "Adds Server Info to the server menu: details, friends, mutual members, blocked and ignored users in the server",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Cindercord",
    settings: Options,
 )]

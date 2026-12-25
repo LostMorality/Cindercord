@@ -3,6 +3,7 @@
 use std::{
    env,
    iter,
+   path::PathBuf,
    process::Command,
    thread,
    time::{
@@ -13,6 +14,10 @@ use std::{
    },
 };
 
+use base64::{
+   Engine as _,
+   engine::general_purpose::STANDARD,
+};
 use phoenix_runtime::{
    ButtonSpec,
    ButtonStyle,
@@ -35,6 +40,7 @@ use phoenix_runtime::{
    Rendered,
    ShortcutSpec,
    SoundSource,
+   Surface,
    Tweak,
    arguments::{
       Argument,
@@ -50,6 +56,7 @@ use serde::{
    Serialize,
    de::DeserializeOwned,
 };
+use serde_json::Value;
 
 use crate::{
    RawRequest,
@@ -440,7 +447,7 @@ struct QuestUpdate {
 struct SettingsProto {
    #[serde(rename = "type")]
    kind:  u8,
-   proto: &'static str,
+   proto: String,
 }
 
 #[derive(Serialize)]
@@ -683,11 +690,10 @@ impl Change {
             ("READY_SUPPLEMENTAL", serde_json::to_string(&supplemental))
          },
          Self::Settings => {
-            // The plugins read the settings from the cache, not the frame.
             let update = SettingsUpdate {
                settings: SettingsProto {
                   kind:  1,
-                  proto: "",
+                  proto: STANDARD.encode(RECORDER.discord(|discord| discord.preloaded())),
                },
                partial:  false,
             };
@@ -740,9 +746,11 @@ pub struct Panel {
 pub enum Event {
    Ready,
    ReadySupplemental,
+   VoiceStateUpdate,
    MessageCreate,
    MessageUpdate,
    MessageDelete,
+   UserGuildSettingsUpdate,
 }
 
 impl Event {
@@ -750,9 +758,11 @@ impl Event {
       match self {
          Self::Ready => "READY",
          Self::ReadySupplemental => "READY_SUPPLEMENTAL",
+         Self::VoiceStateUpdate => "VOICE_STATE_UPDATE",
          Self::MessageCreate => "MESSAGE_CREATE",
          Self::MessageUpdate => "MESSAGE_UPDATE",
          Self::MessageDelete => "MESSAGE_DELETE",
+         Self::UserGuildSettingsUpdate => "USER_GUILD_SETTINGS_UPDATE",
       }
    }
 }
@@ -1372,6 +1382,19 @@ impl App {
       RECORDER.before_answer(self.session.delivery(frame(Event::MessageUpdate, json)));
    }
 
+   /// Runs `deliver` while Discord answers the next request.
+   pub fn before_reply(&self, deliver: impl FnOnce() + Send + 'static) {
+      RECORDER.before_answer(Box::new(deliver));
+   }
+
+   /// How often the plugin asked Discord to send its presence again, which the
+   /// fake Discord refuses.
+   #[must_use]
+   pub fn presence_asks(&self) -> usize {
+      let trace = RECORDER.trace();
+      trace.iter().filter(|line| line.starts_with("publish_presence")).count()
+   }
+
    /// The row the plugin added to the message menu.
    ///
    /// # Panics
@@ -1606,6 +1629,51 @@ impl App {
       RECORDER.discord(|discord| discord.set_language(language));
    }
 
+   /// The status the account picked, as its settings have it.
+   #[must_use]
+   pub fn status(&self) -> String {
+      RECORDER.discord(|discord| discord.status())
+   }
+
+   /// Picks `status`, like `idle`, in Discord's own menu, and tells the
+   /// plugins.
+   pub fn pick_status(&self, status: &str) {
+      RECORDER.discord(|discord| discord.set_status(status));
+      self.change(Change::Settings);
+   }
+
+   /// Has Discord refuse the next `times` status changes of the plugin.
+   pub fn refuse_status(&self, times: usize) {
+      RECORDER.refuse_status(times);
+   }
+
+   /// Has reads of these cache `tables` fail, and of all others work.
+   pub fn unread(&self, tables: &[&str]) {
+      RECORDER.unread(tables);
+   }
+
+   /// Tells the plugins that `user` came to the front during the next read of
+   /// cache `table`, before its rows reach the plugin.
+   pub fn switch_on_read(&self, table: &str, user: u64) {
+      RECORDER.on_read(
+         table,
+         Box::new(move || {
+            phoenix_runtime::wasm::host().expect("the host runs").account_switched(user);
+            // The plugin takes it on a thread of its own.
+            thread::sleep(ANSWER);
+         }),
+      );
+   }
+
+   /// Has Discord's game detection find `running` games.
+   pub fn running_games(&self, running: usize) {
+      let payload = format!(r#"{{"running":{running}}}"#);
+      for listener in RECORDER.games() {
+         phoenix_runtime::wasm_surface_event(listener, &payload);
+      }
+      self.settle();
+   }
+
    /// Whether others see what the account plays, as its settings have it.
    #[must_use]
    pub fn shows_game_activity(&self) -> bool {
@@ -1819,6 +1887,11 @@ impl App {
       RECORDER.web(url, status, body, None);
    }
 
+   /// [`Self::web`] with `body` as it is, for a file or a style sheet.
+   pub fn web_bytes(&self, url: &str, status: u16, body: &[u8]) {
+      RECORDER.web(url, status, body.to_vec(), None);
+   }
+
    /// The URLs the plugin asked of sites other than Discord, oldest first.
    #[must_use]
    pub fn fetched(&self) -> Vec<String> {
@@ -1903,6 +1976,105 @@ impl App {
    #[must_use]
    pub fn sound_volume(&self, name: &str) -> Option<u8> {
       RECORDER.sound_volume(name)
+   }
+
+   /// Has the client offer `area` from here on, which it lacks at first like one
+   /// before it was hooked. Only [`Surface::Audio`] starts out missing.
+   pub fn offers(&self, area: Surface) {
+      RECORDER.offer(area);
+   }
+
+   /// What the plugin plays over Discord's own sounds, oldest first.
+   ///
+   /// # Panics
+   ///
+   /// When a sound is neither a `data:` address nor has a volume.
+   #[must_use]
+   pub fn playing(&self) -> Vec<Playing> {
+      RECORDER
+         .playing()
+         .into_iter()
+         .map(|(id, args)| {
+            Playing {
+               id,
+               file: args["url"]
+                  .as_str()
+                  .and_then(|url| url.strip_prefix("data:")?.split_once(";base64,"))
+                  .and_then(|(_, data)| unbase64(data))
+                  .expect("a sound with its file"),
+               volume: args["volume"].as_f64().expect("a sound with its volume"),
+            }
+         })
+         .collect()
+   }
+
+   /// Has `sound` play to its end and waits for the plugin to hear of it.
+   pub fn finish(&self, sound: &Playing) {
+      if RECORDER.finish(sound.id) {
+         self.surface_event(
+            Surface::Audio,
+            "playback-ended",
+            &format!("{{\"id\":{}}}", sound.id),
+         );
+      }
+   }
+
+   /// The ids and labels of the rows the plugin adds to the More menu of
+   /// `user`'s profile.
+   ///
+   /// # Panics
+   ///
+   /// When the plugin answers something else than rows.
+   #[must_use]
+   pub fn profile_rows(&self, user: User) -> Vec<(String, String)> {
+      let payload = serde_json::json!({ "user": user.0.to_string() }).to_string();
+      RECORDER
+         .listeners(Surface::Profile, "overflow-rows")
+         .iter()
+         .filter_map(|listener| phoenix_runtime::wasm_surface_filter(listener.id, &payload))
+         .flat_map(|answer| {
+            serde_json::from_str::<Vec<serde_json::Value>>(&answer).expect("the plugin answers rows")
+         })
+         .map(|row| {
+            let text = |key: &str| row[key].as_str().expect("a row with its texts").to_owned();
+            (text("id"), text("label"))
+         })
+         .collect()
+   }
+
+   /// Presses row `id` in the More menu of `user`'s profile and waits for the
+   /// plugin.
+   pub fn press_profile_row(&self, id: &str, user: User) {
+      self.profile_pressed("overflow", id, user);
+   }
+
+   /// Presses badge `id` on `user`'s profile and waits for the plugin. Answers
+   /// whether the plugin takes the press over from Discord.
+   #[must_use]
+   pub fn press_badge(&self, id: &str, user: User) -> bool {
+      self.profile_pressed("badge", id, user);
+      RECORDER
+         .listeners(Surface::Profile, "pressed")
+         .iter()
+         .filter_map(|listener| serde_json::from_str::<serde_json::Value>(&listener.options).ok())
+         .any(|options| {
+            options["badges"]
+               .as_array()
+               .is_some_and(|badges| badges.iter().any(|badge| badge == id))
+         })
+   }
+
+   fn profile_pressed(&self, what: &str, id: &str, user: User) {
+      let payload =
+         serde_json::json!({ "what": what, "id": id, "user": user.0.to_string(), "mouse": "left" });
+      self.surface_event(Surface::Profile, "pressed", &payload.to_string());
+   }
+
+   fn surface_event(&self, area: Surface, kind: &str, payload: &str) {
+      for listener in RECORDER.listeners(area, kind) {
+         phoenix_runtime::wasm_surface_event(listener.id, payload);
+      }
+      self.settle();
    }
 
    /// Has the next file picker a plugin opens answer with the file at `path`.
@@ -1997,6 +2169,57 @@ impl App {
       RECORDER.hold(HeldKeys::default());
       self.session.wait().expect("the plugin settles");
       taken
+   }
+
+   /// Clicks the left button somewhere in Discord's window that is no
+   /// message. Whether a plugin hears of it.
+   #[must_use]
+   pub fn click_window(&self) -> bool {
+      let heard = RECORDER.listeners(Surface::Window, "click");
+      for listener in &heard {
+         phoenix_runtime::wasm_surface_event(listener.id, r#"{"x":10.0,"y":20.0}"#);
+      }
+      self.session.wait().expect("the plugin settles");
+      !heard.is_empty()
+   }
+
+   /// Drops the files and folders at `paths` on the chat of `channel` or, when
+   /// `pasted`, pastes them into it. The names and contents of what then waits
+   /// in the upload prompt, in order; `None` when Discord takes them itself.
+   ///
+   /// # Panics
+   ///
+   /// When a file a plugin staged can't be read, or is for another chat.
+   #[must_use]
+   pub fn drop_files(
+      &self,
+      channel: u64,
+      pasted: bool,
+      paths: &[PathBuf],
+   ) -> Option<Vec<(String, Vec<u8>)>> {
+      RECORDER.staged();
+      let taken = phoenix_runtime::offer_dropped_files(channel, pasted, paths);
+      self.session.wait().expect("the plugin settles");
+      let staged = RECORDER.staged();
+      if !taken {
+         assert!(staged.is_empty(), "Discord stages the files itself");
+         return None;
+      }
+      let files = staged.into_iter().flat_map(|(at, as_pasted, paths)| {
+         assert_eq!((at, as_pasted), (channel, pasted));
+         paths
+      });
+      Some(
+         files
+            .map(|path| {
+               let name = path.file_name().expect("a staged file has a name");
+               (
+                  name.to_string_lossy().into_owned(),
+                  std::fs::read(&path).expect("a staged file can be read"),
+               )
+            })
+            .collect(),
+      )
    }
 
    /// The lens plugins put over the media viewer's picture, as the next press
@@ -2341,6 +2564,27 @@ impl App {
       self.rings("CALL_UPDATE", dm, Vec::new())
    }
 
+   /// Has the call in `channel` tell that it rings `ringing`.
+   ///
+   /// # Panics
+   ///
+   /// When the Discord build has no `CALL_UPDATE`.
+   pub fn call_update(&self, channel: u64, ringing: &[u64]) {
+      let call = Call {
+         channel:      channel.to_string(),
+         ringing:      ringing.iter().map(u64::to_string).collect(),
+         voice_states: Vec::new(),
+      };
+      let data = serde_json::to_string(&call).expect("a call's fields are strings");
+      assert!(
+         self
+            .session
+            .receive(&format!(r#"{{"t":"CALL_UPDATE","d":{data}}}"#))
+            .expect("the plugin settles"),
+         "the Discord build has no CALL_UPDATE"
+      );
+   }
+
    fn rings(&self, event: &str, dm: Channel, voice_states: Vec<Caller>) -> bool {
       let call = Call {
          channel: dm.0.to_string(),
@@ -2438,6 +2682,24 @@ impl App {
       let first = self.session.taken()?;
       self.session.taken()?;
       Some(serde_json::from_str(&first).expect("the plugin leaves a message"))
+   }
+
+   /// The payloads the plugin handed Discord since `act` began, oldest first.
+   /// Discord takes them like a change [`Self::edited`] reads.
+   pub fn enqueued(&self, act: impl FnOnce(&Self)) -> Vec<Value> {
+      while self.session.taken().is_some() {}
+      act(self);
+      self.change(Change::Typing {
+         user:    ACCOUNT + 1,
+         channel: 1,
+      });
+      let mut payloads = iter::from_fn(|| self.session.taken())
+         .map(|payload| serde_json::from_str(&payload).expect("a payload is JSON"))
+         .collect::<Vec<Value>>();
+      // Unless the plugin keeps that typing from Discord.
+      let typist = (ACCOUNT + 1).to_string();
+      payloads.pop_if(|last| last["user_id"] == typist.as_str() && last.get("id").is_none());
+      payloads
    }
 
    /// The message the plugin added on this device only, `None` when it added
@@ -2720,6 +2982,44 @@ impl Page<'_> {
             }
          })
          .collect()
+   }
+
+   /// Its checkboxes, top to bottom: the label and whether it is ticked.
+   #[must_use]
+   pub fn checkboxes(&self) -> Vec<(&str, bool)> {
+      self
+         .nodes()
+         .into_iter()
+         .filter_map(|node| {
+            match &node.kind {
+               PageKind::Checkbox { label, checked } => Some((label.as_str(), *checked)),
+               _ => None,
+            }
+         })
+         .collect()
+   }
+
+   /// Clicks the checkbox `label`.
+   ///
+   /// # Panics
+   ///
+   /// When it has no such checkbox, or the plugin is still running ten
+   /// seconds later.
+   pub fn click_checkbox(&self, label: &str) {
+      let (key, checked) = self
+         .nodes()
+         .into_iter()
+         .find_map(|node| {
+            match &node.kind {
+               PageKind::Checkbox { label: found, checked } if found == label => {
+                  Some((node.key, *checked))
+               },
+               _ => None,
+            }
+         })
+         .unwrap_or_else(|| panic!("no checkbox {label:?} among {:?}", self.checkboxes()));
+      phoenix_runtime::wasm_page_event(self.id, PageEvent::Toggled(key, !checked));
+      self.app.settle();
    }
 
    fn buttons_with_keys(&self) -> Vec<(u32, &str)> {
@@ -3033,6 +3333,38 @@ pub struct UserAction<'app> {
    app:   &'app App,
    id:    u64,
    label: String,
+}
+
+/// A sound a plugin plays, see [`App::playing`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Playing {
+   id:         u64,
+   pub file:   Vec<u8>,
+   /// 0 to 100.
+   pub volume: f64,
+}
+
+/// Standard base64 with its padding.
+fn unbase64(text: &str) -> Option<Vec<u8>> {
+   let mut out = Vec::with_capacity(text.len() / 4 * 3);
+   let (mut bits, mut held) = (0u32, 0);
+   for byte in text.trim_end_matches('=').bytes() {
+      let value = match byte {
+         b'A'..=b'Z' => byte - b'A',
+         b'a'..=b'z' => byte - b'a' + 26,
+         b'0'..=b'9' => byte - b'0' + 52,
+         b'+' => 62,
+         b'/' => 63,
+         _ => return None,
+      };
+      bits = bits << 6 | u32::from(value);
+      held += 6;
+      if held >= 8 {
+         held -= 8;
+         out.push((bits >> held & 0xFF) as u8);
+      }
+   }
+   Some(out)
 }
 
 impl UserAction<'_> {

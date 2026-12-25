@@ -450,17 +450,9 @@ impl Swap<'_> {
       swapped
    }
 
-   fn swap(&self, item: &mut RawAnyElement, data: usize) -> bool {
-      let string = ptr::with_exposed_provenance::<u8>(data).wrapping_add(self.offset);
-      // SAFETY: a live element of the vtable the probe has, which keeps its
-      // string at the same place, valid until the element goes.
-      let text = unsafe {
-         SharedString::text_at(string).map(|(at, len)| std::slice::from_raw_parts(at, len))
-      };
-      let set = text
-         .and_then(|text| std::str::from_utf8(text).ok())
-         .and_then(self.with);
-      let (Some(mut set), Some(mut holder)) = (set, gpui::raw_div()) else {
+   /// Swaps `item`, whatever holds `text` in it.
+   fn replace(&self, item: &mut RawAnyElement, text: &str) -> bool {
+      let (Some(mut set), Some(mut holder)) = ((self.with)(text), gpui::raw_div()) else {
          return false;
       };
       (self.made)(&mut holder);
@@ -476,6 +468,106 @@ impl Swap<'_> {
       unsafe { ptr::write(item, whole) };
       true
    }
+
+   fn swap(&self, item: &mut RawAnyElement, data: usize) -> bool {
+      let string = ptr::with_exposed_provenance::<u8>(data).wrapping_add(self.offset);
+      // SAFETY: a live element of the vtable the probe has, which keeps its
+      // string at the same place, valid until the element goes.
+      let text = unsafe {
+         SharedString::text_at(string).map(|(at, len)| std::slice::from_raw_parts(at, len))
+      };
+      text
+         .and_then(|text| std::str::from_utf8(text).ok())
+         .is_some_and(|text| self.replace(item, text))
+   }
+}
+
+/// As [`swap_text`], for the `Div` of one of Discord's own texts, whose only
+/// child is an element that keeps its string in itself. Nothing is swapped
+/// unless that holds one string alone, which then is what it shows.
+///
+/// # Safety
+///
+/// `div` is a live `Div` no one else touches during the call.
+pub unsafe fn swap_styled_text(
+   div: *mut u8,
+   with: &dyn Fn(&str) -> Option<RawAnyElement>,
+   made: &dyn Fn(&mut gpui::RawDiv),
+) -> bool {
+   const MOST: usize = 0x1000;
+   let (Some(layout), Some((text, offset)), Some((div_vtable, _))) =
+      (gpui::layout(), text_shape(), div_shape())
+   else {
+      return false;
+   };
+   // SAFETY: the caller's guarantee, at the decoded children offset.
+   let [item] = (unsafe { items(div.add(layout.div.children)) }) else {
+      return false;
+   };
+   let words = words(item);
+   let [arena, data, vtable, _] = words;
+   if vtable == div_vtable || vtable == text {
+      return false;
+   }
+   let read = |at: usize, len: usize| {
+      phoenix_hook::x86::read_memory(at, len).filter(|seen| seen.len() == len)
+   };
+   let Some(said) = element_size(&words, arena)
+      .filter(|&size| size <= MOST)
+      .and_then(|size| read(data, size))
+      .and_then(|seen| only_string(&seen, read))
+   else {
+      return false;
+   };
+   let swap = Swap {
+      text,
+      offset,
+      div: div_vtable,
+      with,
+      made,
+   };
+   swap.replace(item, &said)
+}
+
+/// The one string among the words of the element copied to `seen`, but for the
+/// names of fonts and components, which a text keeps beside its own. `None` for several.
+/// `read` copies what a pointer leads to, which may be anything.
+fn only_string(seen: &[u8], read: impl Fn(usize, usize) -> Option<Vec<u8>>) -> Option<String> {
+   const LONGEST: usize = 200;
+   const WHOLE: usize = size_of::<SharedString>();
+   /// What the names of Discord's fonts and those behind them start with, and
+   /// the IDs of its components.
+   const NAMES: [&str; 5] = ["gg sans", "ABC Ginto", "Noto ", ".", "mana-"];
+   let mut found: Option<String> = None;
+   let mut at = 0;
+   while let Some(string) = seen.get(at..at + WHOLE) {
+      let said = match string[0] {
+         len @ 2..SharedString::STATIC => string.get(1..=usize::from(len)).map(<[u8]>::to_vec),
+         SharedString::STATIC | SharedString::ARC => {
+            // SAFETY: a `SharedString`'s bytes, of which only the words are read.
+            unsafe { SharedString::text_at(string.as_ptr()) }
+               .filter(|(_, len)| (1..=LONGEST).contains(len))
+               .and_then(|(text, len)| read(text.addr(), len))
+         },
+         _ => None,
+      };
+      let said = said
+         .and_then(|said| String::from_utf8(said).ok())
+         .filter(|said| !said.contains(char::is_control));
+      let Some(said) = said else {
+         at += 8;
+         continue;
+      };
+      at += WHOLE;
+      if NAMES.iter().any(|name| said.starts_with(name)) {
+         continue;
+      }
+      if found.as_ref().is_some_and(|found| *found != said) {
+         return None;
+      }
+      found = Some(said);
+   }
+   found
 }
 
 /// Swaps the elements in the `Div` at `div` whose ID starts with `prefix` for
@@ -720,7 +812,7 @@ fn holds_children<'a>(at: *mut usize, arena: usize) -> Option<&'a mut [RawAnyEle
 }
 
 /// An `AnyElement`'s words: arena, data, element vtable, and a zero.
-const fn words(element: &RawAnyElement) -> [usize; 4] {
+pub const fn words(element: &RawAnyElement) -> [usize; 4] {
    // SAFETY: an `AnyElement` is four words.
    unsafe { ptr::from_ref(element).cast::<[usize; 4]>().read_unaligned() }
 }
@@ -883,4 +975,54 @@ pub unsafe fn fill(
    }
    // `[view.., before.., after..]` to `[before.., view.., after..]`.
    items()[..existing + lead].rotate_right(lead);
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   /// The bytes of an inline `SharedString`.
+   fn inline(text: &str) -> [u8; 24] {
+      let mut bytes = [0; 24];
+      bytes[0] = u8::try_from(text.len()).expect("short");
+      bytes[1..=text.len()].copy_from_slice(text.as_bytes());
+      bytes
+   }
+
+   /// The words of a `SharedString` that holds a pointer.
+   fn pointing(tag: u8, at: usize, len: usize) -> [u8; 24] {
+      let words = [usize::from(tag), at, len].map(usize::to_ne_bytes);
+      words.concat().try_into().expect("three words")
+   }
+
+   #[test]
+   fn a_text_is_found_when_it_is_the_only_one() {
+      let read = |at: usize, len: usize| {
+         let said: &[u8] = match at {
+            0x1000 => b"gg sans",
+            0x2010 => b"A heading longer than an inline string",
+            0x3000 => &[0xFF; 64],
+            _ => return None,
+         };
+         said.get(..len).map(<[u8]>::to_vec)
+      };
+      let find = |parts: &[&[u8]]| only_string(&parts.concat(), read);
+      let font = pointing(SharedString::STATIC, 0x1000, 7);
+      let long = pointing(SharedString::ARC, 0x2000, 38);
+      let noise = [7_u64.to_ne_bytes(), u64::MAX.to_ne_bytes()].concat();
+      let title = inline("Billing");
+      assert_eq!(find(&[&noise, &title, &font]).as_deref(), Some("Billing"));
+      assert_eq!(
+         find(&[&font, &noise, &long]).as_deref(),
+         Some("A heading longer than an inline string")
+      );
+      assert_eq!(find(&[&title, &font, &title]).as_deref(), Some("Billing"), "said twice");
+      assert_eq!(find(&[&title, &long]), None, "either could be it");
+      assert_eq!(find(&[&font, &noise]), None);
+      assert_eq!(
+         find(&[&pointing(SharedString::STATIC, 0x3000, 8), &pointing(SharedString::ARC, 0x9000, 8)]),
+         None,
+         "no text, and nothing there"
+      );
+   }
 }

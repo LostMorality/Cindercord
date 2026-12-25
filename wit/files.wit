@@ -55,7 +55,9 @@ interface apps {
 
    /// Opens `url` in the app its scheme belongs to. Only the links Equicord's OpenInApp makes
    /// pass: `spotify:`, `steam://openurl/https://`, `com.epicgames.launcher://store/`,
-   /// `tidal://`, `itunes://music.apple.com/`, `vrcx://` and `tg://resolve?`. Anything else is
+   /// `tidal://`, `itunes://music.apple.com/`, `vrcx://` and `tg://resolve?`, and the ones its
+   /// SteamStatusSync makes, `steam://friends/status/` with `online`, `away`, `invisible` or
+   /// `offline`, from loader 2026.12.24.1700. Anything else is
    /// `refused`, and web links go through `http.open-url`.
    open-app-url: func(url: string) -> result<_, ui-error>;
 }

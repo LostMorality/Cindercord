@@ -451,23 +451,21 @@ const MAX_CHILD_GAP: usize = 24;
 const CHILD_CALLS: usize = 3;
 const MAX_CHILD: usize = 0x100;
 
-/// Where the profile's action row (Message, Add Friend, More) takes its More
-/// button as a child.
+/// Where the profile's action row (Message, Add Friend, More) builds its More
+/// button.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProfileActions {
-   /// Each `parent.child(more)` call, hooked to push more children after it.
+   /// The calls of `more`, hooked to put more buttons in front of it.
    pub sites: Vec<usize>,
-   /// `fn(out, parent, child) -> out`, moving the parent with `child` added.
-   pub child: usize,
-   /// `fn(parent, &mut AnyElement)`, pushing an element onto the parent.
-   pub push:  usize,
+   /// The builder of the button, `fn(out: &mut AnyElement, ..) -> out`.
+   pub more:  usize,
 }
 
 pub fn probe_actions(ix: &Index<'_>) -> Found<String> {
    let found = actions(ix)?;
    Ok(format!(
-      "child {:#x} at {:#x?}, push {:#x}",
-      found.child, found.sites, found.push
+      "More button {:#x} at {:#x?}",
+      found.more, found.sites
    ))
 }
 
@@ -516,12 +514,13 @@ fn action_row(ix: &Index<'_>, row: &Func<'_>, more: usize) -> Found<ProfileActio
       ix.isa.arg(2).ok_or("no third argument register")?,
    );
    let steps = row.steps();
-   let mut candidates = Vec::new();
+   let mut sites = Vec::new();
    let mut child = None;
    for (index, step) in steps.iter().enumerate() {
       if step.op != Op::Call(more) {
          continue;
       }
+      sites.push(step.at);
       let Some(slot) = steps[..index].iter().rev().take(8).find_map(|step| {
          match step.op {
             Op::Offset { reg, base, offset } if reg == out => Some((base, offset)),
@@ -541,15 +540,11 @@ fn action_row(ix: &Index<'_>, row: &Func<'_>, more: usize) -> Found<ProfileActio
       let Op::Call(target) = after[next].op else {
          continue;
       };
-      // The element goes in straight from the builder's slot, or copied to
-      // another slot of the same frame when the builder returns an option.
-      // Only the straight hand-offs name the child call; the copied ones
-      // count when they go to the same call.
+      // The element goes in straight from the builder's slot where the builder
+      // always makes one. That names the child call, whose shape says that it
+      // is an element.
       let exact = after[..next].iter().any(|step| {
          matches!(step.op, Op::Offset { reg, base, offset } if reg == third && (base, offset) == slot)
-      });
-      let copied = after[..next].iter().any(|step| {
-         matches!(step.op, Op::Offset { reg, base, .. } if reg == third && base == slot.0)
       });
       if exact {
          if child.is_some_and(|known| known != target) {
@@ -560,15 +555,7 @@ fn action_row(ix: &Index<'_>, row: &Func<'_>, more: usize) -> Found<ProfileActio
          }
          child = Some(target);
       }
-      if exact || copied {
-         candidates.push((target, after[next].at));
-      }
    }
-   let sites = candidates
-      .into_iter()
-      .filter(|&(target, _)| Some(target) == child)
-      .map(|(_, at)| at)
-      .collect::<Vec<_>>();
    let child = child.ok_or_else(|| format!("{:#x} takes no More button as a child", row.start))?;
    let body = ix.func(child)?;
    if body.size() > MAX_CHILD {
@@ -578,11 +565,7 @@ fn action_row(ix: &Index<'_>, row: &Func<'_>, more: usize) -> Found<ProfileActio
    if calls.len() != CHILD_CALLS {
       return Err(format!("{child:#x} makes {} calls, not {CHILD_CALLS}", calls.len()));
    }
-   Ok(ProfileActions {
-      sites,
-      child,
-      push: calls[1],
-   })
+   Ok(ProfileActions { sites, more })
 }
 
 #[cfg(all(test, feature = "file"))]

@@ -116,6 +116,7 @@ use crate::{
       Os,
    },
    sret_wrap,
+   stacking::Place,
 };
 
 const MAX_HIGHLIGHT_LINES: usize = 600;
@@ -406,6 +407,7 @@ pub struct ChoiceOption {
 
 #[derive(Clone)]
 struct CodeEditorModal {
+   id:           u64,
    plugin:       String,
    pending_init: Option<String>,
    status:       FieldStatus,
@@ -507,6 +509,7 @@ enum FieldTarget {
 /// The one-line field modal: a plugin URL to install, or a prompt.
 #[derive(Clone)]
 struct InstallUrlModal {
+   id:           u64,
    target:       FieldTarget,
    pending_init: Option<String>,
    status:       FieldStatus,
@@ -772,6 +775,17 @@ type ProfileLayerFn = unsafe extern "C" fn(
    *mut c_void,
 ) -> *mut RawAnyElement;
 static ORIG_PROFILE_LAYER: OnceLock<ProfileLayerFn> = OnceLock::new();
+/// Where the open modal goes among Discord's windows.
+static PLACE: Place = Place::new();
+/// How many times a modal was opened or replaced, for [`PLACE`].
+static OPENINGS: AtomicU64 = AtomicU64::new(0);
+/// The priority the workspace draws the open modal at over a dialog of
+/// Discord's, 0 when it opened over none. Neither Settings nor the profile
+/// popout draws it then.
+static RAISED: AtomicUsize = AtomicUsize::new(0);
+/// The one of [`OPENINGS`] the profile popout last drew over itself, which is
+/// never raised.
+static PROFILE_DREW: AtomicU64 = AtomicU64::new(0);
 /// Whether the open modal is drawn over the profile popout, which Discord draws
 /// above the workspace's overlays. Set by the popout's render while both are
 /// open, cleared when it renders without a popout or the modal closes.
@@ -965,6 +979,7 @@ impl ModalState {
       }
       self.closing = None;
       self.active = Some(modal);
+      PLACE.open(OPENINGS.fetch_add(1, Ordering::AcqRel) + 1);
    }
 
    /// Opens `modal` over the page on screen, which comes back once `modal`
@@ -1004,6 +1019,17 @@ impl ModalState {
          self.transition = Some(Transition::close_from(pos, vel, now));
       }
       true
+   }
+
+   /// Closes the install, prompt or editor dialog `id` if it is still open.
+   fn close_field(&mut self, id: u64, now: Instant) -> bool {
+      matches!(
+         &self.active,
+         Some(
+            ActiveModal::CodeEditor(CodeEditorModal { id: cur, .. })
+            | ActiveModal::InstallUrl(InstallUrlModal { id: cur, .. }),
+         ) if *cur == id
+      ) && self.close(now)
    }
 
    fn render_frame(&mut self, now: Instant) -> Option<RenderFrame> {
@@ -1061,6 +1087,7 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
       ActiveModal::Choice { spec, .. } => Snapshot::Choice(spec.clone()),
       ActiveModal::CodeEditor(ed) => {
          Snapshot::CodeEditor(CodeEditorModal {
+            id:           ed.id,
             plugin:       ed.plugin.clone(),
             pending_init: if take_init {
                ed.pending_init.take()
@@ -1075,6 +1102,7 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
       },
       ActiveModal::InstallUrl(inst) => {
          Snapshot::InstallUrl(InstallUrlModal {
+            id:           inst.id,
             target:       inst.target.clone(),
             pending_init: if take_init {
                inst.pending_init.take()
@@ -1944,7 +1972,7 @@ enum ModalAction {
    Switch(Arc<dyn Fn(bool) + Send + Sync>),
    /// A native `Select`'s options, picked by index.
    Select(Vec<OnPress>),
-   SaveCode(String),
+   SaveCode(u64, String),
    CopyCode,
    TogglePreview,
    SubmitInstallUrl,
@@ -2573,17 +2601,26 @@ pub fn over_profile() -> bool {
    MODAL_OPEN.load(Ordering::Acquire) && IN_PROFILE.load(Ordering::Acquire)
 }
 
-/// Closes what is drawn over Discord's profile popout, on Escape: Discord's
-/// own handler would close the profile first. False when nothing is.
-pub fn escape_over_profile() -> bool {
-   if over_profile() {
+/// Whether the open modal is drawn over a dialog of Discord's, and nothing of
+/// Discord's over it.
+fn over_theirs() -> bool {
+   MODAL_OPEN.load(Ordering::Acquire) && raised().is_some_and(crate::stacking::topmost)
+}
+
+/// Closes what is drawn over a window of Discord's, on Escape: Discord's own
+/// handler would close that one first, which draws later. False when nothing
+/// is.
+pub fn escape_over_windows() -> bool {
+   if over_profile() || over_theirs() {
       // A menu open in the modal goes first.
-      if !crate::popout::close() {
+      if !crate::plugin_menu::close() && !crate::popout::close() && !panes::close_menu() {
          close_active();
       }
       return true;
    }
    crate::popout::close_over_profile()
+      || (crate::stacking::top().is_some()
+         && (crate::plugin_menu::close() || crate::popout::close()))
 }
 
 /// `Modal::on_close` invokes `Fn::call(&self, window, cx)` — 3 arguments, no
@@ -2818,59 +2855,65 @@ fn run_action(action: ModalAction, app: *mut c_void) {
             }
          }
       },
-      ModalAction::SaveCode(plugin) => {
+      ModalAction::SaveCode(id, plugin) => {
          let Some(code) = read_field(app, FieldSlot::Code) else {
             set_editor_status(FieldStatus::Failed("Could not read text field".to_owned()));
             return;
          };
-         save_code(&plugin, &code);
+         save_code(id, &plugin, &code);
       },
       ModalAction::TogglePreview => toggle_preview(app),
       ModalAction::SubmitInstallUrl => {
-         let target = match active_modal().active.as_ref() {
-            Some(ActiveModal::InstallUrl(inst)) => inst.target.clone(),
+         let (id, target) = match active_modal().active.as_ref() {
+            Some(ActiveModal::InstallUrl(inst)) => (inst.id, inst.target.clone()),
             _ => return,
          };
          match target {
             FieldTarget::Install => {},
             FieldTarget::Prompt(prompt) => {
                let Some(raw) = read_field(app, FieldSlot::Url) else {
-                  set_install_status(FieldStatus::Failed(
-                     "Could not read the text field".to_owned(),
-                  ));
+                  set_install_status(
+                     id,
+                     FieldStatus::Failed("Could not read the text field".to_owned()),
+                  );
                   return;
                };
                let text = raw.trim().to_owned();
                if text.is_empty() {
                   return;
                }
-               close_active();
+               close_field(id);
                std::thread::spawn(move || (prompt.on_submit)(text));
                return;
             },
          }
          let Some(raw) = read_field(app, FieldSlot::Url) else {
-            set_install_status(FieldStatus::Failed("Could not read URL field".to_owned()));
+            set_install_status(
+               id,
+               FieldStatus::Failed("Could not read URL field".to_owned()),
+            );
             return;
          };
          let url = raw.trim().to_owned();
          if url.is_empty() {
-            set_install_status(FieldStatus::Failed(
-               "Enter an https:// link to a plugin .js file".to_owned(),
-            ));
+            set_install_status(
+               id,
+               FieldStatus::Failed("Enter an https:// link to a plugin .js file".to_owned()),
+            );
             return;
          }
-         set_install_status(FieldStatus::Working(
-            "Downloading and installing plugin...".to_owned(),
-         ));
+         set_install_status(
+            id,
+            FieldStatus::Working("Downloading and installing plugin...".to_owned()),
+         );
          std::thread::spawn(move || {
             match phoenix_runtime::install(&url) {
                Ok(installed) => {
-                  close_active();
+                  close_field(id);
                   phoenix_ui_desktop::toast(&installed.to_string());
                },
                Err(err) => {
-                  set_install_status(FieldStatus::Failed(err.to_string()));
+                  set_install_status(id, FieldStatus::Failed(err.to_string()));
                },
             }
          });
@@ -3216,6 +3259,7 @@ pub fn open_code_editor(plugin: String, initial_source: String) {
    resolve_pending_choice();
    let under = page_shown();
    set_active(ActiveModal::CodeEditor(CodeEditorModal {
+      id: NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed),
       plugin,
       pending_init: Some(initial_source),
       status: FieldStatus::Idle,
@@ -3229,6 +3273,7 @@ pub fn open_code_editor(plugin: String, initial_source: String) {
 pub fn open_install_url() {
    resolve_pending_choice();
    set_active(ActiveModal::InstallUrl(InstallUrlModal {
+      id:           NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed),
       target:       FieldTarget::Install,
       pending_init: Some(String::new()),
       status:       FieldStatus::Idle,
@@ -3249,6 +3294,7 @@ fn page_shown() -> Option<(u64, PageModalSpec)> {
 pub fn open_prompt(prompt: Prompt) {
    resolve_pending_choice();
    set_active(ActiveModal::InstallUrl(InstallUrlModal {
+      id:           NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed),
       target:       FieldTarget::Prompt(prompt),
       pending_init: Some(String::new()),
       status:       FieldStatus::Idle,
@@ -3357,6 +3403,16 @@ fn close_active() {
    }
 }
 
+/// Closes field dialog `id` once its work is done. A plugin it started can
+/// have opened a dialog of its own by then, which stays.
+fn close_field(id: u64) {
+   let changed = active_modal().close_field(id, Instant::now());
+   if changed {
+      clear_modal_selects();
+      refresh_overlays();
+   }
+}
+
 fn set_editor_status(status: FieldStatus) {
    set_editor_failure(status, None);
 }
@@ -3397,12 +3453,12 @@ fn toggle_preview(app: *mut c_void) {
 
 /// Parses `code` before it replaces `plugin`'s, so a typo shows where it is
 /// without reloading anything, then saves and reloads it.
-fn save_code(plugin: &str, code: &str) {
+fn save_code(id: u64, plugin: &str, code: &str) {
    let saved = phoenix_runtime::installer::check(plugin, code)
       .and_then(|()| phoenix_runtime::save_source(plugin, code.to_owned()));
    let err = match saved {
       Ok(()) => {
-         close_active();
+         close_field(id);
          phoenix_ui_desktop::toast(&format!("Saved & reloaded {plugin}"));
          return;
       },
@@ -3423,9 +3479,11 @@ fn save_code(plugin: &str, code: &str) {
    set_editor_failure(FieldStatus::Failed(message), excerpt);
 }
 
-fn set_install_status(status: FieldStatus) {
+fn set_install_status(id: u64, status: FieldStatus) {
    let mut guard = active_modal();
-   if let Some(ActiveModal::InstallUrl(inst)) = guard.active.as_mut() {
+   if let Some(ActiveModal::InstallUrl(inst)) = guard.active.as_mut()
+      && inst.id == id
+   {
       inst.status = status;
    }
    drop(guard);
@@ -4208,6 +4266,11 @@ unsafe extern "C" fn overlay_render_detour(
       return out;
    }
    gpui::with_app(app, || {
+      // SAFETY: the `Vec` Discord's render just filled, checked above.
+      let mut windows = unsafe { crate::deferred::start(drawn(sret)) };
+      windows.extend(crate::deferred::take_windows());
+      // SAFETY: the live App of this UI-thread render, or null.
+      unsafe { crate::stacking::windows_drew(windows, app) };
       if !IN_SETTINGS.load(Ordering::Acquire) || !MODAL_OPEN.load(Ordering::Acquire) {
          start_frame();
       }
@@ -4222,19 +4285,19 @@ unsafe extern "C" fn overlay_render_detour(
          let _ = std::panic::catch_unwind(|| {
             // SAFETY: Discord's live window and app during the workspace render.
             if let Some(panels) = unsafe { crate::floating_panels::build(window, app) } {
-               push_overlay(sret, panels);
+               push_overlay(sret, panels, None);
             }
          });
          let _ = std::panic::catch_unwind(|| {
             // SAFETY: as above.
             if let Some(popout) = unsafe { crate::popout::build(window, app) } {
-               push_overlay(sret, popout);
+               push_overlay(sret, popout, over_all());
             }
          });
          let _ = std::panic::catch_unwind(|| {
             // SAFETY: as above.
             if let Some(menu) = unsafe { crate::plugin_menu::build(window, app) } {
-               push_overlay(sret, menu);
+               push_overlay(sret, menu, over_all());
             }
          });
       }
@@ -4245,7 +4308,7 @@ unsafe extern "C" fn overlay_render_detour(
          let _ = std::panic::catch_unwind(|| {
             // SAFETY: Discord's live window and app during the workspace render.
             if let Some(notices) = unsafe { crate::notices::build(window, app) } {
-               push_overlay(sret, notices);
+               push_overlay(sret, notices, raised());
             }
          });
       }
@@ -4267,21 +4330,53 @@ const fn holds_vec(sret: *const RawVecAny) -> bool {
    vec.len <= vec.cap && vec.cap <= 1 << 16 && (vec.cap == 0 || !vec.ptr.is_null())
 }
 
-/// Appends `div` to the overlays Discord rendered into `sret`.
-fn push_overlay(sret: *mut RawVecAny, div: RawDiv) {
-   let Some(msym) = MODAL_SYM.get() else {
+/// The elements in the `Vec` at `sret`.
+///
+/// # Safety
+///
+/// `sret` passed [`holds_vec`] and nothing changes it while the slice lives.
+const unsafe fn drawn<'a>(sret: *const RawVecAny) -> &'a [RawAnyElement] {
+   // SAFETY: the caller's guarantee.
+   unsafe {
+      let vec = ptr::read(sret);
+      if vec.len == 0 {
+         &[]
+      } else {
+         std::slice::from_raw_parts(vec.ptr.cast_const().cast(), vec.len)
+      }
+   }
+}
+
+/// The priority the open modal is drawn at over a dialog of Discord's.
+fn raised() -> Option<usize> {
+   Some(RAISED.load(Ordering::Acquire)).filter(|priority| *priority != 0)
+}
+
+/// The priority over the open modal and every window of Discord's, `None` when
+/// both are where they are without one.
+fn over_all() -> Option<usize> {
+   raised().max(crate::stacking::top())
+}
+
+/// Appends `div` to the overlays Discord rendered into `sret`, over the bars
+/// of the chat, or at `priority`. They keep the order they are pushed in.
+fn push_overlay(sret: *mut RawVecAny, div: RawDiv, priority: Option<usize>) {
+   let (Some(msym), Some(any)) = (MODAL_SYM.get(), gpui::div_any(div)) else {
       return;
    };
-   let mut any = MaybeUninit::<RawAnyElement>::uninit();
-   gpui::write_any(div, any.as_mut_ptr());
-   // SAFETY: `any` was initialized by `div_into_any` and `vec_push_any`
-   // appends to Discord's `Vec<AnyElement>` the way its own builders do.
+   let mut any = crate::deferred::overlay(any, priority);
+   // SAFETY: `vec_push_any` appends to Discord's `Vec<AnyElement>` the way its
+   // own builders do, and takes `any` over.
    unsafe {
-      let mut any = any.assume_init();
       msym
          .vec_push_any
          .push(sret.cast(), (&raw mut any).cast());
    }
+}
+
+/// Whether the render of what covers the page, Settings among it, is hooked.
+pub fn sees_layers() -> bool {
+   ORIG_SETTINGS_LAYER.get().is_some()
 }
 
 /// Whether Settings drew within [`SETTINGS_RECENT_MS`], drawing the overlays
@@ -4336,12 +4431,17 @@ fn push_modal(sret: *mut RawVecAny, window: *mut c_void, cx: *mut c_void) {
    if !MODAL_OPEN.load(Ordering::Acquire) {
       IN_SETTINGS.store(false, Ordering::Release);
       IN_PROFILE.store(false, Ordering::Release);
+      RAISED.store(0, Ordering::Release);
       clear_modal_selects();
       // Nothing draws a queued page's keys in this state, and no modal
       // frame comes to free them, so the GPUI thread hands them back here.
       flush_recycles();
       return;
    }
+   let opening = OPENINGS.load(Ordering::Acquire);
+   let place = PLACE
+      .of(opening)
+      .filter(|_| PROFILE_DREW.load(Ordering::Acquire) != opening);
    if IN_PROFILE.load(Ordering::Acquire) {
       if PROFILE_MISSED.fetch_add(1, Ordering::AcqRel) + 1 < PROFILE_MISSES {
          return;
@@ -4350,10 +4450,25 @@ fn push_modal(sret: *mut RawVecAny, window: *mut c_void, cx: *mut c_void) {
       // workspace renders gets the modal drawn in both places.
       IN_PROFILE.store(false, Ordering::Release);
    }
+   if sret.is_null() || cx.is_null() {
+      return;
+   }
+   // Opened over a dialog of Discord's, which is over Settings too. A profile
+   // popout draws the modal over itself, and the press that opened the modal
+   // from it rendered it first.
+   if let Some(place) = place
+      && !drawn_recently(&PROFILE_AT)
+   {
+      RAISED.store(place, Ordering::Release);
+      IN_SETTINGS.store(false, Ordering::Release);
+      draw_modal(sret, window, cx, Some(place));
+      return;
+   }
+   RAISED.store(0, Ordering::Release);
    // ponytail: closing Settings under an open modal hides the modal until
    // Settings opens again or the modal is replaced; nothing tells this render
    // apart from one where Settings only replays its last frame.
-   if IN_SETTINGS.load(Ordering::Acquire) || sret.is_null() || cx.is_null() {
+   if IN_SETTINGS.load(Ordering::Acquire) {
       return;
    }
    // Settings rendering after this in the same frame would build the modal a
@@ -4369,13 +4484,26 @@ fn push_modal(sret: *mut RawVecAny, window: *mut c_void, cx: *mut c_void) {
    if drawn_recently(&PROFILE_AT) {
       return;
    }
+   draw_modal(sret, window, cx, None);
+}
 
+/// Draws the open modal among the page's overlays, at `place` over a dialog of
+/// Discord's.
+fn draw_modal(
+   sret: *mut RawVecAny,
+   window: *mut c_void,
+   cx: *mut c_void,
+   place: Option<usize>,
+) {
    let _ = std::panic::catch_unwind(|| {
-      // SAFETY: `[cx]` is `*mut App` inside `Context<Workspace>`.
+      // SAFETY: `[cx]` is `*mut App` inside `Context<Workspace>`, not null.
       let app = unsafe { *(cx.cast::<*mut c_void>()) };
       if let Some(scrim) = build_overlay(window, app) {
-         push_overlay(sret, scrim);
-         register_dismiss("sunbird-modal", window, app);
+         push_overlay(sret, scrim, place);
+         // Escape is for a dialog that opened over it later.
+         if place.is_none_or(crate::stacking::topmost) {
+            register_dismiss("sunbird-modal", window, app);
+         }
          MODAL_RENDERED.store(true, Ordering::Release);
       }
    });
@@ -4462,6 +4590,7 @@ unsafe fn draw_over_profile(sret: *mut RawAnyElement, cx: *mut c_void, captures:
    if !modal {
       IN_PROFILE.store(false, Ordering::Release);
    }
+   let opening = OPENINGS.load(Ordering::Acquire);
    let (card, scrim) = gpui::with_app(app, || {
       // SAFETY: as above.
       let card = unsafe { crate::popout::build_over_profile(window, app) };
@@ -4508,9 +4637,38 @@ unsafe fn draw_over_profile(sret: *mut RawAnyElement, cx: *mut c_void, captures:
    gpui::write_any(over, sret);
    if drew_modal {
       PROFILE_MISSED.store(0, Ordering::Release);
+      RAISED.store(0, Ordering::Release);
+      PROFILE_DREW.store(opening, Ordering::Release);
       IN_PROFILE.store(true, Ordering::Release);
       MODAL_RENDERED.store(true, Ordering::Release);
    }
+}
+
+/// The theme's floor `color` over the whole window, for under Settings.
+fn floor_div(color: [f32; 4]) -> Option<RawDiv> {
+   let mut floor = gpui::raw_div()?;
+   gpui::style_div(&mut floor, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.lengths(&s.at.inset, gpui_px(0.0));
+      s.lengths(&s.at.size, W_FULL);
+      s.solid_background(color);
+   });
+   Some(floor)
+}
+
+/// Tells what places our windows that a layer like Settings rendered.
+///
+/// # Safety
+///
+/// `out` holds the live element the layer's render just wrote, and `window` is
+/// that render's live Window, on the UI thread.
+unsafe fn layer_drew(out: *const RawAnyElement, window: *mut c_void) {
+   // SAFETY: the caller's guarantee. With nothing open it is a bare `Div`.
+   let empty = unsafe { crate::views::root_div(out).and_then(|div| crate::views::children(div)) }
+      .is_some_and(<[_]>::is_empty);
+   crate::deferred::layer_drew(!empty);
+   // SAFETY: as above.
+   unsafe { crate::stacking::layer_drew(window, !empty) };
 }
 
 unsafe extern "C" fn settings_layer_detour(
@@ -4537,6 +4695,10 @@ unsafe extern "C" fn settings_layer_detour(
    // SAFETY: Discord's own render first, with its own arguments.
    let out = unsafe { orig(sret, layer, window, cx) };
    SETTINGS_AT.store(gpui::now_ms().max(1), Ordering::Release);
+   if LAST_WINDOW.load(Ordering::Acquire) == window.expose_provenance() && !sret.is_null() {
+      // SAFETY: the element Discord's render just wrote, and its live Window.
+      unsafe { layer_drew(sret, window) };
+   }
    #[cfg(any(x86_desktop, target_os = "macos"))]
    // SAFETY: the Settings layer's live Window and App, on GPUI's UI thread.
    unsafe {
@@ -4544,7 +4706,9 @@ unsafe extern "C" fn settings_layer_detour(
       crate::avatar_viewer::deliver(window, app);
    }
    crate::discord_text::deliver();
-   let modal = MODAL_OPEN.load(Ordering::Acquire) && !IN_PROFILE.load(Ordering::Acquire);
+   let open = MODAL_OPEN.load(Ordering::Acquire);
+   let raised = open && raised().is_some();
+   let modal = open && !raised && !IN_PROFILE.load(Ordering::Acquire);
    if !modal {
       IN_SETTINGS.store(false, Ordering::Release);
    }
@@ -4556,7 +4720,11 @@ unsafe extern "C" fn settings_layer_detour(
    }
    let _ = std::panic::catch_unwind(|| {
       let (scrim, notices, menu) = gpui::with_app(app, || {
-         start_frame();
+         // The workspace draws a raised modal, whose buttons a frame of this
+         // layer's alone would drop.
+         if !raised {
+            start_frame();
+         }
          let scrim = if modal {
             build_overlay(window, app)
          } else {
@@ -4584,16 +4752,7 @@ unsafe extern "C" fn settings_layer_detour(
          }
          (scrim, notices, menu)
       });
-      let floor = crate::mana_theme::floor_color().and_then(|color| {
-         let mut floor = gpui::raw_div()?;
-         gpui::style_div(&mut floor, |s| {
-            s.set(s.at.position, POSITION_ABSOLUTE);
-            s.lengths(&s.at.inset, gpui_px(0.0));
-            s.lengths(&s.at.size, W_FULL);
-            s.solid_background(color);
-         });
-         Some(floor)
-      });
+      let floor = crate::mana_theme::floor_color().and_then(floor_div);
       if scrim.is_none() && notices.is_none() && menu.is_none() && floor.is_none() {
          return;
       }
@@ -5054,7 +5213,9 @@ pub unsafe fn draw_page_body(
    app: *mut c_void,
 ) -> Option<RawDiv> {
    let _scope = scope_actions(page);
-   build_page_body(MODAL_SYM.get()?, spec, page, width, window, app, true)
+   gpui::with_app(app, || {
+      build_page_body(MODAL_SYM.get()?, spec, page, width, window, app, true)
+   })
 }
 
 /// `root`'s nodes drawn outside a body, in a floating panel's header,
@@ -5072,7 +5233,7 @@ pub unsafe fn draw_page_nodes(
    app: *mut c_void,
 ) -> Option<RawDiv> {
    let _scope = scope_actions(page);
-   Tree {
+   let tree = Tree {
       msym: MODAL_SYM.get()?,
       page,
       section: HEADER_SECTION,
@@ -5083,8 +5244,8 @@ pub unsafe fn draw_page_nodes(
       compact: true,
       interactive: true,
       listing: Listing::Off,
-   }
-   .build(root)
+   };
+   gpui::with_app(app, || tree.build(root))
 }
 
 /// The header's tree, told apart from the body's: both are drawn for the one
@@ -5481,6 +5642,22 @@ fn card() -> Option<RawDiv> {
       s.hsla(s.at.border_color, bar);
    });
    Some(card)
+}
+
+/// A page's title over what it holds, as Equicord's settings tabs draw theirs.
+pub fn page_title(title: &str) -> Option<RawDiv> {
+   if title.trim().is_empty() {
+      return None;
+   }
+   let mut heading = plain_text_div(title, None, 20.0)?;
+   gpui::style_div(&mut heading, |s| {
+      if let Some(weight) = s.at.font_weight {
+         s.float(weight, 700.0);
+      }
+      s.length(s.at.line_height, gpui_px(26.0));
+      s.length(s.at.margin[2], gpui_px(16.0));
+   });
+   Some(heading)
 }
 
 /// A card's or heading's title over what it is for.
@@ -7803,7 +7980,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                "sunbird-edit-save",
                "Save & Reload",
                BtnVariant::Primary,
-               ModalAction::SaveCode(ed.plugin.clone()),
+               ModalAction::SaveCode(ed.id, ed.plugin.clone()),
             ),
          ];
          (
@@ -8092,6 +8269,81 @@ mod tests {
       assert!(state.close(now));
       assert_eq!(shown(&state), None);
       assert!(state.closing.is_some(), "the last one fades out");
+   }
+
+   #[test]
+   fn finished_work_closes_only_the_dialog_it_started_in() {
+      use std::{
+         sync::Arc,
+         time::Instant,
+      };
+
+      use super::{
+         ActiveModal,
+         Choice,
+         CodeEditorModal,
+         FieldStatus,
+         FieldTarget,
+         InstallUrlModal,
+         ModalState,
+         PageModalSpec,
+      };
+
+      let page = || {
+         PageModalSpec {
+            title:    String::new(),
+            sections: Vec::new(),
+            frames:   Vec::new(),
+         }
+      };
+      let install = |id| {
+         ActiveModal::InstallUrl(InstallUrlModal {
+            id,
+            target: FieldTarget::Install,
+            pending_init: None,
+            status: FieldStatus::Idle,
+            under: None,
+         })
+      };
+      let editor = |id| {
+         ActiveModal::CodeEditor(CodeEditorModal {
+            id,
+            plugin: String::new(),
+            pending_init: None,
+            status: FieldStatus::Idle,
+            excerpt: None,
+            preview: None,
+            under: Some((9, page())),
+         })
+      };
+      let now = Instant::now();
+
+      for dialog in [install(1), editor(1)] {
+         let mut state = ModalState::empty();
+         state.open(dialog, now);
+         state.open(
+            ActiveModal::Choice {
+               spec:   page(),
+               choice: Arc::new(Choice::new()),
+               under:  None,
+            },
+            now,
+         );
+         assert!(!state.close_field(1, now));
+         assert!(matches!(state.active, Some(ActiveModal::Choice { .. })));
+      }
+
+      let mut state = ModalState::empty();
+      state.open(install(1), now);
+      state.open(install(2), now);
+      assert!(!state.close_field(1, now));
+      assert!(state.close_field(2, now));
+      assert!(state.active.is_none());
+
+      state.open(editor(3), now);
+      assert!(state.close_field(3, now));
+      assert!(matches!(state.active, Some(ActiveModal::Page { id: 9, .. })));
+      assert!(!state.close_field(3, now));
    }
 
    #[test]

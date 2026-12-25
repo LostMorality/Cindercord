@@ -31,6 +31,10 @@ impl<V> BoundedCache<V> {
       self.entries.get(&key).map(|(_, value)| value)
    }
 
+   pub fn values(&self) -> impl Iterator<Item = &V> {
+      self.entries.values().map(|(_, value)| value)
+   }
+
    pub fn contains_key(&self, key: u64) -> bool {
       self.entries.contains_key(&key)
    }

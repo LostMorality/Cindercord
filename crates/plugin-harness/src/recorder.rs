@@ -31,6 +31,7 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
+   AccountStatus,
    BannerPicture,
    ButtonSpec,
    ChoiceSpec,
@@ -58,6 +59,10 @@ use phoenix_runtime::{
    ShortcutWait,
    SoundFile,
    SoundSource,
+   Surface,
+   SurfaceCall,
+   SurfaceError,
+   SurfaceListener,
    ThemeInfo,
    Tweak,
    UiRefusal,
@@ -169,6 +174,12 @@ struct State {
    web:      Vec<(String, Response)>,
    front:    u64,
    switch:   Option<u64>,
+   /// What comes during the next read of a cache table.
+   reading:  Option<(String, Delivery)>,
+   /// The cache tables that can't be read.
+   unread:   Vec<String>,
+   /// How many more status changes Discord refuses.
+   refusals: usize,
    parallel: bool,
    /// The URLs the plugins asked of them, oldest first.
    fetched:  Vec<String>,
@@ -193,8 +204,21 @@ struct State {
    global:   Vec<(u64, ShortcutSpec)>,
    /// The keys the user presses at the recordings still to come.
    pressing: VecDeque<ShortcutSpec>,
+   /// What the plugins listen to on the surfaces, oldest first.
+   surfaces: Vec<SurfaceListener>,
+   /// The surfaces this client lacks beyond what its system does. Sounds play
+   /// one at a time until a scenario offers the audio one.
+   lacking:  Vec<Surface>,
+   /// What the audio surface plays: the sound's id, its plugin, and what it
+   /// was started with.
+   playing:  Vec<(u64, String, serde_json::Value)>,
+   /// The files added to a chat's upload prompt: its channel, whether they
+   /// count as pasted, and where they are.
+   staged:   Vec<(u64, bool, Vec<PathBuf>)>,
    /// The plugin's own settings page is on screen, which a recording needs.
    settings: bool,
+   /// Who listens for the running games.
+   games:    Vec<u64>,
    discord:  Discord,
 }
 
@@ -356,6 +380,9 @@ impl Recorder {
             web:      Vec::new(),
             front:    ACCOUNT,
             switch:   None,
+            reading:  None,
+            unread:   Vec::new(),
+            refusals: 0,
             parallel: false,
             fetched:  Vec::new(),
             raw:      Vec::new(),
@@ -369,7 +396,12 @@ impl Recorder {
             held:     HeldKeys::default(),
             global:   Vec::new(),
             pressing: VecDeque::new(),
+            surfaces: Vec::new(),
+            lacking:  vec![Surface::Audio],
+            playing:  Vec::new(),
+            staged:   Vec::new(),
             settings: false,
+            games:    Vec::new(),
             discord:  Discord::default(),
          }
       }))
@@ -463,6 +495,10 @@ impl Recorder {
       self.with(|state| run(&mut state.discord))
    }
 
+   pub fn games(&self) -> Vec<u64> {
+      self.with(|state| state.games.clone())
+   }
+
    pub fn requests(&self) -> Vec<Api> {
       self.with(|state| state.requests.clone())
    }
@@ -497,6 +533,20 @@ impl Recorder {
 
    pub fn switch_on_fetch(&self, user: u64) {
       self.with(|state| state.switch = Some(user));
+   }
+
+   pub fn on_read(&self, table: &str, deliver: Delivery) {
+      self.with(|state| state.reading = Some((format!("FROM {table} "), deliver)));
+   }
+
+   pub fn unread(&self, tables: &[&str]) {
+      self.with(|state| {
+         state.unread = tables.iter().map(|table| format!("FROM {table} ")).collect();
+      });
+   }
+
+   pub fn refuse_status(&self, times: usize) {
+      self.with(|state| state.refusals = times);
    }
 
    pub fn accounts(&self, front: u64, parallel: bool) {
@@ -542,6 +592,58 @@ impl Recorder {
             .find(|sound| sound.name == name)
             .map(|sound| sound.volume)
       })
+   }
+
+   /// The listeners for `kind` on `area`, oldest first.
+   pub fn listeners(&self, area: Surface, kind: &str) -> Vec<SurfaceListener> {
+      self.with(|state| {
+         state
+            .surfaces
+            .iter()
+            .filter(|listener| listener.area == area && listener.kind == kind)
+            .cloned()
+            .collect()
+      })
+   }
+
+   pub fn offer(&self, area: Surface) {
+      self.with(|state| state.lacking.retain(|&lacking| lacking != area));
+   }
+
+   pub fn playing(&self) -> Vec<(u64, serde_json::Value)> {
+      self.with(|state| {
+         state
+            .playing
+            .iter()
+            .map(|(id, _, args)| (*id, args.clone()))
+            .collect()
+      })
+   }
+
+   /// Takes sound `id` out of what plays, answering whether it was there.
+   pub fn finish(&self, id: u64) -> bool {
+      self.with(|state| {
+         let before = state.playing.len();
+         state.playing.retain(|(playing, ..)| *playing != id);
+         state.playing.len() < before
+      })
+   }
+
+   fn has_surface(&self, line: String, area: Surface) -> Result<(), SurfaceError> {
+      let lacking = self.with(|state| state.lacking.contains(&area));
+      self.asked(line, |host| {
+         match (area, host) {
+            _ if lacking => Err(SurfaceError::NotOnThisPlatform),
+            (Surface::Audio | Surface::Games | Surface::Profile, Host::Linux | Host::Macos | Host::Windows)
+            | (Surface::Window, Host::Linux | Host::Windows) => Ok(()),
+            _ => Err(SurfaceError::NotOnThisPlatform),
+         }
+      })
+   }
+
+   /// What was staged since the last call.
+   pub fn staged(&self) -> Vec<(u64, bool, Vec<PathBuf>)> {
+      self.with(|state| std::mem::take(&mut state.staged))
    }
 
    pub fn tweaks(&self) -> Vec<Tweak> {
@@ -669,6 +771,11 @@ impl Recorder {
 }
 
 impl Platform for Recorder {
+   fn publish_presence(&self, application: &str) -> Result<(), DiscordError> {
+      record(format!("publish_presence {application}"));
+      Err(DiscordError::NotOnThisPlatform)
+   }
+
    fn send(&self, request: &Request) -> Result<Response, FetchError> {
       record(format!("http {} {}", request.method, request.url));
       self.with(|state| {
@@ -727,6 +834,16 @@ impl Platform for Recorder {
       } else {
          None
       };
+      if let Some((_, deliver)) =
+         self.with(|state| state.reading.take_if(|(from, _)| sql.contains(from.as_str())))
+      {
+         deliver();
+      }
+      if self.with(|state| state.unread.iter().any(|from| sql.contains(from))) {
+         return Err(StoreError::Sql {
+            message: "database is locked".to_owned(),
+         });
+      }
       // A concurrent plugin query must not rebuild the fixture under this read.
       let result = self.with(|state| {
          if database.ends_with(format!("{ACCOUNT}/cache.sqlite")) {
@@ -835,6 +952,21 @@ impl Platform for Recorder {
       })?;
 
       self.with(|state| state.discord.set_switch(key, on))
+   }
+
+   fn set_account_status(&self, status: AccountStatus) -> Result<(), DiscordError> {
+      self.asked(format!("set_account_status {}", status.name()), |host| {
+         host.desktop().then_some(()).ok_or(DiscordError::NotOnThisPlatform)
+      })?;
+
+      self.with(|state| {
+         if let Some(left) = state.refusals.checked_sub(1) {
+            state.refusals = left;
+            return Err(DiscordError::NoSession);
+         }
+         state.discord.set_status(status.name());
+         Ok(())
+      })
    }
 
    fn share_screen(&self, source: &str, sound: Option<bool>) -> Result<(), DiscordError> {
@@ -1285,6 +1417,15 @@ impl Platform for Recorder {
       self.with(|state| matches!(state.host, Host::Linux | Host::Windows).then_some(state.held))
    }
 
+   fn window_focused(&self) -> Option<bool> {
+      self.with(|state| {
+         state
+            .host
+            .desktop()
+            .then(|| state.discord.go_live().sources.front_window.is_none())
+      })
+   }
+
    fn voice_joins(&self, on: bool) -> Result<(), UiRefusal> {
       self.asked(format!("voice_joins {on:?}"), Host::desktop_ui)?;
       self.set("voice joins".to_owned(), on);
@@ -1298,6 +1439,16 @@ impl Platform for Recorder {
 
    fn set_look(&self, id: u64, look: &Look) -> Result<(), LookError> {
       self.asked(format!("set_look {id:?} {look:?}"), Host::desktop_look)?;
+      if let Look::ElementRules(css) = look {
+         // The host logs what it can't read, which a plugin's own never is.
+         let read = phoenix_themes::ThemeSpec::parse_css(css).elements();
+         if let Some(problem) = read.problems.first() {
+            return Err(LookError::Failed(problem.to_string()));
+         }
+         if read.is_empty() {
+            return Err(LookError::Failed("the CSS has no element rules".to_owned()));
+         }
+      }
       self.keep(format!("look {id}"));
       self.with(|state| state.looks.push((id, look.clone())));
       Ok(())
@@ -1319,6 +1470,16 @@ impl Platform for Recorder {
    fn font_families(&self) -> Result<Vec<String>, LookError> {
       self.asked("font_families".to_owned(), Host::desktop_look)?;
       Ok(FONTS.map(str::to_owned).into())
+   }
+
+   /// A file `font:<family>` stands for a font of that family.
+   fn load_font(&self, bytes: Vec<u8>) -> Result<Vec<String>, LookError> {
+      self.asked("load_font".to_owned(), Host::desktop_look)?;
+      let family = std::str::from_utf8(&bytes)
+         .ok()
+         .and_then(|text| text.strip_prefix("font:"))
+         .ok_or_else(|| LookError::Failed("not a TTF or OTF file".to_owned()))?;
+      Ok(vec![family.to_owned()])
    }
 
    fn import_font(&self, plugin: &str) -> Result<bool, LookError> {
@@ -1535,6 +1696,73 @@ impl Platform for Recorder {
       )
    }
 
+   fn surface_call(&self, call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
+      self.has_surface(format!("surface_call {:?} {}", call.area, call.op), call.area)?;
+      let args: serde_json::Value = serde_json::from_str(call.args).map_err(|_| SurfaceError::Invalid)?;
+      match (call.area, call.op) {
+         (Surface::Audio, "play") => {
+            Ok(self.with(|state| {
+               let id = state.next();
+               state.playing.push((id, call.plugin.to_owned(), args));
+               format!("{{\"id\":{id}}}")
+            }))
+         },
+         (Surface::Audio, "stop") => {
+            let id = args["id"].as_u64().ok_or(SurfaceError::Invalid)?;
+            self.with(|state| {
+               let held = state
+                  .playing
+                  .iter()
+                  .position(|(playing, plugin, _)| *playing == id && plugin == call.plugin)
+                  .ok_or(SurfaceError::Invalid)?;
+               state.playing.remove(held);
+               Ok("null".to_owned())
+            })
+         },
+         (Surface::Profile, "refresh") => Ok("null".to_owned()),
+         _ => Err(SurfaceError::NotFoundInThisBuild),
+      }
+   }
+
+   fn takes_dropped_files(&self) -> Result<(), UiRefusal> {
+      self.asked("takes_dropped_files".to_owned(), Host::windows_ui)
+   }
+
+   fn stage_files(&self, channel: u64, pasted: bool, paths: Vec<PathBuf>) -> Result<(), UiRefusal> {
+      self.with(|state| state.staged.push((channel, pasted, paths)));
+      Ok(())
+   }
+
+   fn surface_listened(&self, listener: &SurfaceListener) -> Result<(), SurfaceError> {
+      let SurfaceListener { area, kind, .. } = listener;
+      self.has_surface(format!("surface_listened {area:?} {kind}"), *area)?;
+      match (area, kind.as_str()) {
+         (Surface::Audio, "playback-ended" | "playback-error")
+         | (Surface::Profile, "overflow-rows" | "pressed")
+         | (Surface::Window, "click") => {
+            self.with(|state| state.surfaces.push(listener.clone()));
+            Ok(())
+         },
+         // Its events come from [`crate::App::running_games`].
+         (Surface::Games, "changed") => {
+            self.with(|state| state.games.push(listener.id));
+            Ok(())
+         },
+         _ => Err(SurfaceError::NotFoundInThisBuild),
+      }
+   }
+
+   fn surface_unlistened(&self, listener: &SurfaceListener) {
+      self.with(|state| {
+         state.surfaces.retain(|held| held.id != listener.id);
+         state.games.retain(|&id| id != listener.id);
+      });
+   }
+
+   fn silence(&self, owner: &str) {
+      self.with(|state| state.playing.retain(|(_, plugin, _)| plugin != owner));
+   }
+
    fn stop_sound_preview(&self) {
       record("stop_sound_preview".to_owned());
    }
@@ -1548,9 +1776,18 @@ impl Platform for Recorder {
          MobileTweak::try_from(tweak).map(drop)
       })?;
 
-      if let Tweak::StreamCodecs(options) = tweak {
-         phoenix_runtime::codecs::ready();
-         let holding = phoenix_runtime::codecs::take(options)?;
+      let codecs = match tweak {
+         Tweak::StreamCodecs(options) => {
+            phoenix_runtime::codecs::ready();
+            Some(phoenix_runtime::codecs::take(options)?)
+         },
+         Tweak::StreamCodecsOff(disabled) => {
+            phoenix_runtime::codecs::ready();
+            Some(phoenix_runtime::codecs::disable(disabled)?)
+         },
+         _ => None,
+      };
+      if let Some(holding) = codecs {
          self.keep(format!("{holding:?}"));
          return Ok(holding);
       }

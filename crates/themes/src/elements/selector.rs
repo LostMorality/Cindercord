@@ -146,6 +146,8 @@ pub(crate) struct Tests {
    pub(crate) id:       bool,
    /// `:height(24dpx)`: a container Discord gave this height.
    pub(crate) height:   Option<u32>,
+   /// `node:width(72dpx)`: a layout box Discord gave this width.
+   pub(crate) width:    Option<u32>,
 }
 
 impl Tests {
@@ -155,6 +157,7 @@ impl Tests {
          position: None,
          id: false,
          height: None,
+         width: None,
       }
    }
 
@@ -163,14 +166,15 @@ impl Tests {
          && (!self.id || level.container && !level.name.is_empty())
          && self.position.is_none_or(|position| position.holds(level.place))
          && (self.height.is_none() || self.height == level.height)
+         && (self.width.is_none() || self.width == level.width)
    }
 
    /// Whether it asks for more than a name, which only a whole path tells.
    const fn by_name(&self) -> bool {
-      self.position.is_none() && !self.id && self.height.is_none()
+      self.position.is_none() && !self.id && self.height.is_none() && self.width.is_none()
    }
 
-   /// One position, height or `[id]` from the front of `rest`, and what follows
+   /// One position, height, width or `[id]` from the front of `rest`, and what follows
    /// it.
    fn take<'a>(&mut self, rest: &'a str, token: &str) -> Result<&'a str, String> {
       if let Some(inside) = rest.strip_prefix('[') {
@@ -220,6 +224,18 @@ impl Tests {
          }
          return Ok(after);
       }
+      if let (":width", Some(width)) = (word, argument) {
+         let width = width
+            .strip_suffix("dpx")
+            .and_then(|width| width.parse().ok())
+            .ok_or_else(|| {
+               format!("{token:?}: a width is a whole number of dpx, `node:width(72dpx)`")
+            })?;
+         if self.width.replace(width).is_some() {
+            return Err(format!("{token:?}: one width to a part"));
+         }
+         return Ok(after);
+      }
       let position = match (word, argument) {
          (":first-child", None) => Position::Nth(1),
          (":last-child", None) => Position::NthLast(1),
@@ -231,7 +247,8 @@ impl Tests {
          _ => {
             return Err(format!(
                "{token:?}: the words after a colon are :first-child, :last-child, \
-                :nth-child(n), :nth-last-child(n), :height(n) and :not(…), and :hover at the end"
+                :nth-child(n), :nth-last-child(n), :height(n), :width(n) and :not(…), and :hover at \
+                the end"
             ));
          },
       };
@@ -464,6 +481,10 @@ fn part(token: &str, child: bool) -> Result<Part, String> {
    if target != Target::Div && std::iter::once(&part.tests).chain(&part.not).any(|t| t.id) {
       return Err(format!("{token:?}: `[id]` asks whether a container has an ID"));
    }
+   let wide = |tests: &Tests| tests.width.is_some();
+   if target != Target::Node && (wide(&part.tests) || part.not.iter().any(wide)) {
+      return Err(format!("{token:?}: `:width()` asks for the width of a `node`"));
+   }
    Ok(part)
 }
 
@@ -608,6 +629,9 @@ pub struct Level<'a> {
    /// The height Discord gave a container, if that is a whole number of
    /// pixels and some rule asks.
    pub height:    Option<u32>,
+   /// The width Discord gave a layout box, if that is a whole number of
+   /// pixels.
+   pub width:     Option<u32>,
 }
 
 impl Level<'_> {
@@ -617,6 +641,7 @@ impl Level<'_> {
       target:    Target::Div,
       container: true,
       height:    None,
+      width:     None,
    };
 }
 
@@ -781,6 +806,11 @@ mod tests {
          ("#a[id]é", "after a colon"),
          ("#a:nth-child(2)é", "after a colon"),
          ("#a:height(24px)", "24dpx"),
+         ("#a > node:width(72px)", "72dpx"),
+         ("#a > node:width(100%)", "72dpx"),
+         ("#a > node:width(1dpx):width(2dpx)", "one width"),
+         ("#a > div:width(72dpx)", "of a `node`"),
+         ("#a:not(:width(72dpx)) > node", "of a `node`"),
          ("#a > div::text", "names alone"),
          ("#a:height(24dpx)::text", "names alone"),
          ("#a:height(24dpx) #b::box", "names alone"),
@@ -788,6 +818,32 @@ mod tests {
       ] {
          let err = Selector::parse(select).expect_err(select);
          assert!(err.contains(why), "{select}: {err}");
+      }
+   }
+
+   #[test]
+   fn a_layout_box_is_told_by_its_width() {
+      let holds = |select: &str, width| {
+         let path = [
+            Level {
+               name: b"app",
+               ..Level::EMPTY
+            },
+            Level {
+               target: Target::Node,
+               container: false,
+               width,
+               ..Level::EMPTY
+            },
+         ];
+         Selector::parse(select).expect(select).matches(&path)
+      };
+      for (select, want) in [
+         ("#app > node", [true, true, true]),
+         ("#app > node:width(72dpx)", [true, false, false]),
+         ("#app > node:not(:width(72dpx))", [false, true, true]),
+      ] {
+         assert_eq!([Some(72), Some(240), None].map(|width| holds(select, width)), want, "{select}");
       }
    }
 

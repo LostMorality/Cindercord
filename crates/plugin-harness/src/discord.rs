@@ -106,6 +106,8 @@ pub struct Discord {
    online:    Vec<u64>,
    /// Others do not see what the account plays.
    hidden:    bool,
+   /// The status the account picked, unset as on a new account when empty.
+   status:    String,
    /// The language Discord is set to, American English when empty.
    language:  String,
    /// Messages Phoenix has flushed to SQLite, independent of gateway delivery.
@@ -243,6 +245,14 @@ impl Discord {
 
    pub const fn shows_game(&self) -> bool {
       !self.hidden
+   }
+
+   pub fn status(&self) -> String {
+      self.status.clone()
+   }
+
+   pub fn set_status(&mut self, status: &str) {
+      status.clone_into(&mut self.status);
    }
 
    pub const fn hide_game(&mut self) {
@@ -582,13 +592,16 @@ impl Discord {
 
    /// The account's `PreloadedUserSettings`: `status.show_current_game` and
    /// `localization.locale`.
-   fn preloaded(&self) -> Vec<u8> {
+   pub fn preloaded(&self) -> Vec<u8> {
       let locale = if self.language.is_empty() {
          "en-US"
       } else {
          &self.language
       };
-      let shown = field(3, &[1 << 3, u8::from(!self.hidden)]);
+      let mut shown = field(3, &[1 << 3, u8::from(!self.hidden)]);
+      if !self.status.is_empty() {
+         shown.extend(field(1, &field(1, self.status.as_bytes())));
+      }
       let previews_off = field(10, &[1 << 3, u8::from(self.go_live.previews_off)]);
       [
          field(5, &previews_off),

@@ -855,6 +855,10 @@ interface ui {
    /// key Discord has no text for, on phones, and when Discord's UI thread is busy for half a
    /// second, which it always is while it waits on the plugin: ask from an async handler.
    discord-texts: func(asked: list<tuple<string, string>>) -> list<string>;
+   /// Whether one of Discord's windows is in front with the keyboard focus: false while another
+   /// app is in front, or on Windows and Linux while Discord is minimized. None where the OS can't
+   /// tell, on phones, and on Linux until a window of Discord's first gets or loses the focus.
+   window-focused: func() -> option<bool>;
 }
 
 /// Keys pressed in any app, not only while Discord is focused. Needs the `global-shortcuts` grant.

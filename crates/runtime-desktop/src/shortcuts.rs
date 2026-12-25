@@ -876,6 +876,12 @@ pub mod linux {
       })
    }
 
+   /// Whether a Discord window has the keyboard, `None` until the display
+   /// server first says.
+   pub fn focused() -> Option<bool> {
+      input::any_focused()
+   }
+
    /// Tracks pointer, focus and buffer scale across Discord's Linux windows
    /// from the Wayland and XCB hooks above.
    mod input {
@@ -984,6 +990,12 @@ pub mod linux {
          let over = state.over?;
          let at = state.places.iter().find(|(known, _)| *known == over)?.1;
          Some((at, state.down))
+      }
+
+      /// Whether any window has the keyboard, once a focus event told.
+      pub fn any_focused() -> Option<bool> {
+         let state = state();
+         state.focus_seen.then(|| state.focus.is_some())
       }
 
       pub fn keyboard_focus(surface: Option<usize>) {
@@ -1197,6 +1209,29 @@ pub mod linux {
             _ => {},
          }
       }
+   }
+
+   #[test]
+   fn focus_events_tell_whether_a_window_has_the_keyboard() {
+      const FOCUS_IN: u8 = 9;
+      const FOCUS_OUT: u8 = 10;
+
+      let send = |kind: u8, detail: u8, window: u32| {
+         let mut event = [0_u8; 32];
+         event[0] = kind;
+         event[1] = detail;
+         event[4..8].copy_from_slice(&window.to_ne_bytes());
+         // SAFETY: a core X event is 32 bytes.
+         unsafe { input::x11_event(event.as_ptr()) };
+         focused()
+      };
+      assert_eq!(focused(), None);
+      assert_eq!(send(FOCUS_IN, 0, 7), Some(true));
+      // From a popup back to the main window.
+      assert_eq!(send(FOCUS_IN, 0, 8), Some(true));
+      assert_eq!(send(FOCUS_OUT, 0, 7), Some(true));
+      assert_eq!(send(FOCUS_OUT, 5, 8), Some(true));
+      assert_eq!(send(FOCUS_OUT, 0, 8), Some(false));
    }
 
    #[test]

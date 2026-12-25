@@ -1686,7 +1686,9 @@ fn observe(
       crate::js::ui::intercept_send_body(engine.as_deref(), channel, body)
    });
    let sent = match sent {
-      RequestAction::Pass => None,
+      RequestAction::Pass => {
+         path.and_then(|path| phoenix_runtime::volume_sync::cap_request(method, path, body))
+      },
       RequestAction::Drop => return (Observed::Now(RequestAction::Drop), None),
       answered @ (RequestAction::Respond { .. } | RequestAction::Rewrite { .. }) => {
          return (Observed::Now(answered), None);
@@ -1699,7 +1701,8 @@ fn observe(
    )
 }
 
-/// The request hooks' `action` on top of `onSend`'s body.
+/// The request hooks' `action` on top of `onSend`'s body, or the settings with
+/// their volumes capped.
 fn with_sent(action: RequestAction, sent: Option<Vec<u8>>) -> RequestAction {
    match action {
       RequestAction::Pass => sent.map_or(RequestAction::Pass, RequestAction::Replace),

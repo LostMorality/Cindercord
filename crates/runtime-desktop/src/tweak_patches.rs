@@ -3,18 +3,26 @@
 //! [`crate::no_unblock_to_jump`]. [`crate::holds`] holds them as
 //! [`crate::holds::Hold::Patch`].
 
+use phoenix_hook::image::Image;
+
 use crate::{
    health::feature,
    located::LazyIndex,
    advanced_permissions,
+   always_expand_profiles,
+   avatar_zoom,
    bypass_pin_prompt,
    cancel_friend_request,
    force_role_icon,
+   hide_collapsed_channels,
+   gif_favorites,
    hide_muted_voice_indicator,
    fix_codeblock_gap,
+   max_accounts,
    menu_quick_reactions,
    more_user_tags,
    muted_servers_activity_badge,
+   never_pause_previews,
    no_adopt_tag_prompt,
    no_default_hang_status,
    no_forward_nsfw_check,
@@ -24,15 +32,18 @@ use crate::{
    no_permission_lockout,
    no_quests_on_startup,
    normalize_message_links,
+   plain_status_icons,
    plain_typing_dots,
    remove_activity_section,
    remove_channel_suggestions,
    reply_commands,
    show_poll_vote_counts,
+   show_resource_channels,
    settings_pages,
    show_all_badges,
    skip_blocked_profile_prompt,
    spotify_premium,
+   still_typing_dots,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,8 +67,13 @@ pub enum Patch {
    NoAdoptTagPrompt,
    NoQuestsOnStartup,
    PlainTypingDots,
+   StillTypingDots,
+   PlainStatusIcons,
    RemoveActivitySection,
    RemoveChannelSuggestions,
+   NeverPausePreviews,
+   HideCollapsedChannels,
+   ShowResourceChannels,
    NoSettingsAnimation,
    ShowAllBadges,
    HideMutedVoiceIndicator,
@@ -65,6 +81,12 @@ pub enum Patch {
    FixCodeblockGap,
    /// The count shown.
    MenuQuickReactions(u8),
+   /// The highest zoom.
+   AvatarZoom(u8),
+   /// The accounts saved, 0 for any number.
+   MaxAccounts(u32),
+   AlwaysExpandProfiles,
+   GifFavorites,
 }
 
 impl Patch {
@@ -90,14 +112,23 @@ impl Patch {
          Self::NoAdoptTagPrompt => "adopt tag prompt",
          Self::NoQuestsOnStartup => "quests on startup",
          Self::PlainTypingDots => "typing styles",
+         Self::StillTypingDots => "typing dots",
+         Self::PlainStatusIcons => "status shapes",
          Self::RemoveActivitySection => "member list activity section",
          Self::RemoveChannelSuggestions => "channel list suggested section",
+         Self::NeverPausePreviews => "preview pause",
+         Self::HideCollapsedChannels => "collapsed categories",
+         Self::ShowResourceChannels => "resource channels",
          Self::NoSettingsAnimation => "settings animation",
          Self::ShowAllBadges => "badge cap",
          Self::HideMutedVoiceIndicator => "muted voice indicator",
          Self::ForceRoleIcon => "compact role icon",
          Self::FixCodeblockGap => "code block gap",
          Self::MenuQuickReactions(_) => "menu quick reactions",
+         Self::AvatarZoom(_) => "avatar zoom",
+         Self::MaxAccounts(_) => "saved accounts",
+         Self::AlwaysExpandProfiles => "profile popouts",
+         Self::GifFavorites => "GIF picker favorites",
       }
    }
 
@@ -123,14 +154,23 @@ impl Patch {
          Self::NoAdoptTagPrompt => no_adopt_tag_prompt::acquire(),
          Self::NoQuestsOnStartup => no_quests_on_startup::acquire(),
          Self::PlainTypingDots => plain_typing_dots::acquire(),
+         Self::StillTypingDots => still_typing_dots::acquire(),
+         Self::PlainStatusIcons => plain_status_icons::acquire(),
          Self::RemoveActivitySection => remove_activity_section::acquire(),
          Self::RemoveChannelSuggestions => remove_channel_suggestions::acquire(),
+         Self::NeverPausePreviews => never_pause_previews::acquire(),
+         Self::HideCollapsedChannels => hide_collapsed_channels::acquire(),
+         Self::ShowResourceChannels => show_resource_channels::acquire(),
          Self::NoSettingsAnimation => settings_pages::acquire(),
          Self::ShowAllBadges => show_all_badges::acquire(),
          Self::HideMutedVoiceIndicator => hide_muted_voice_indicator::acquire(),
          Self::ForceRoleIcon => force_role_icon::acquire(),
          Self::FixCodeblockGap => fix_codeblock_gap::acquire(),
          Self::MenuQuickReactions(count) => menu_quick_reactions::acquire(count),
+         Self::AvatarZoom(zoom) => avatar_zoom::acquire(zoom),
+         Self::MaxAccounts(count) => max_accounts::acquire(count),
+         Self::AlwaysExpandProfiles => always_expand_profiles::acquire(),
+         Self::GifFavorites => gif_favorites::acquire(),
       }
    }
 
@@ -156,20 +196,29 @@ impl Patch {
          Self::NoAdoptTagPrompt => no_adopt_tag_prompt::release(),
          Self::NoQuestsOnStartup => no_quests_on_startup::release(),
          Self::PlainTypingDots => plain_typing_dots::release(),
+         Self::StillTypingDots => still_typing_dots::release(),
+         Self::PlainStatusIcons => plain_status_icons::release(),
          Self::RemoveActivitySection => remove_activity_section::release(),
          Self::RemoveChannelSuggestions => remove_channel_suggestions::release(),
+         Self::NeverPausePreviews => never_pause_previews::release(),
+         Self::HideCollapsedChannels => hide_collapsed_channels::release(),
+         Self::ShowResourceChannels => show_resource_channels::release(),
          Self::NoSettingsAnimation => settings_pages::release(),
          Self::ShowAllBadges => show_all_badges::release(),
          Self::HideMutedVoiceIndicator => hide_muted_voice_indicator::release(),
          Self::ForceRoleIcon => force_role_icon::release(),
          Self::FixCodeblockGap => fix_codeblock_gap::release(),
          Self::MenuQuickReactions(count) => menu_quick_reactions::release(count),
+         Self::AvatarZoom(zoom) => avatar_zoom::release(zoom),
+         Self::MaxAccounts(count) => max_accounts::release(count),
+         Self::AlwaysExpandProfiles => always_expand_profiles::release(),
+         Self::GifFavorites => gif_favorites::release(),
       }
    }
 }
 
 /// Finds every round 2 patch's sites, from [`crate::prepare`].
-pub fn install(ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    feature("bypass_pin_prompt", || bypass_pin_prompt::install(ix));
    feature("skip_blocked_profile_prompt", || skip_blocked_profile_prompt::install(ix));
    feature("cancel_friend_request", || cancel_friend_request::install(ix));
@@ -188,8 +237,16 @@ pub fn install(ix: &LazyIndex<'_>) {
    feature("no_adopt_tag_prompt", || no_adopt_tag_prompt::install(ix));
    feature("no_quests_on_startup", || no_quests_on_startup::install(ix));
    feature("plain_typing_dots", || plain_typing_dots::install(ix));
+   feature("still_typing_dots", || still_typing_dots::install(ix));
+   feature("plain_status_icons", || plain_status_icons::install(image, ix));
    feature("remove_activity_section", || remove_activity_section::install(ix));
    feature("remove_channel_suggestions", || remove_channel_suggestions::install(ix));
+   // Only mapped there, so elsewhere they are no failed patches.
+   if cfg!(all(windows, target_arch = "x86_64")) {
+      feature("never_pause_previews", || never_pause_previews::install(ix));
+      feature("hide_collapsed_channels", || hide_collapsed_channels::install(ix));
+      feature("show_resource_channels", || show_resource_channels::install(ix));
+   }
    feature("menu_quick_reactions", || menu_quick_reactions::install(ix));
    feature("settings_pages", || settings_pages::install(ix));
    feature("show_all_badges", || show_all_badges::install(ix));

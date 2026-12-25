@@ -222,6 +222,8 @@ static ASKED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// Plugins whose native code the user didn't allow when asked this run, or
 /// that couldn't be asked.
 static DECLINED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// How often each plugin was installed by hand or removed this run.
+static COPIES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 /// Plugins the user accepted this run, whose libraries are accepted as they
 /// load until the plugin updates.
 static PINNING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -335,9 +337,26 @@ fn store(consent: &Consent) {
    }
 }
 
+/// Which copy of `plugin` installed by hand this is, so that an answer about
+/// one is not taken for the next.
+fn copy_of(plugin: &str) -> u64 {
+   COPIES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .get(plugin)
+      .copied()
+      .unwrap_or(0)
+}
+
 /// Forgets that the user let `plugin` run native code, for an uninstall or a
 /// new copy installed by hand.
 pub fn forget(plugin: &str) {
+   *COPIES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .entry(plugin.to_owned())
+      .or_default() += 1;
+   let libraries = format!("{plugin}/");
    let mut consent = accepted();
    if consent.remove(plugin).is_some() {
       store(&consent);
@@ -345,7 +364,7 @@ pub fn forget(plugin: &str) {
    ASKED
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .remove(plugin);
+      .retain(|asked| asked != plugin && !asked.starts_with(&libraries));
    pin(plugin);
 }
 
@@ -439,6 +458,7 @@ fn ask(plugin: &str, library: Option<&str>) {
    {
       return;
    }
+   let asker = copy_of(plugin);
    let plugin = plugin.to_owned();
    let library = library.map(str::to_owned);
    std::thread::spawn(move || {
@@ -466,6 +486,10 @@ fn ask(plugin: &str, library: Option<&str>) {
          ChoiceSpec::new("Not Now", false),
       ]);
       log::info!("{plugin} asks to run native code {library:?}: {picked:?}");
+      // Replaced while the question was open: the new copy asks for itself.
+      if copy_of(&plugin) != asker {
+         return;
+      }
       if !matches!(picked, Ok(Some(0))) {
          if library.is_none() {
             DECLINED
@@ -1515,7 +1539,26 @@ pub fn add_api<'js>(ctx: &Ctx<'js>, plugin: &str, native: &Object<'js>) -> rquic
 
 #[cfg(test)]
 mod tests {
-   use super::read_consent;
+   use super::{
+      ASKED,
+      copy_of,
+      forget,
+      read_consent,
+   };
+
+   #[test]
+   fn an_answer_about_one_copy_is_not_for_the_next() {
+      let asker = copy_of("replaced-while-asking");
+      let other = copy_of("left-alone");
+      let both = ["replaced-while-asking", "replaced-while-asking/ab", "left-alone/ab"];
+      ASKED.lock().unwrap().extend(both.map(str::to_owned));
+      forget("replaced-while-asking");
+      assert_ne!(copy_of("replaced-while-asking"), asker);
+      assert_eq!(copy_of("left-alone"), other);
+      let left = |key: &str| ASKED.lock().unwrap().contains(key);
+      assert!(left("left-alone/ab"));
+      assert!(both[..2].iter().all(|key| !left(key)));
+   }
 
    #[test]
    fn reads_consent_from_before_per_library_consent() {

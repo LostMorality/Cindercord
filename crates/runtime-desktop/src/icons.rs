@@ -291,8 +291,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
-/// Draws a pack icon in place of a Mana icon: `Svg::path` gets the pack's asset
-/// path, which [`load_detour`] serves.
+/// Draws another icon in place of a Mana one. `Svg::path` gets a pack icon's
+/// asset path, which [`load_detour`] serves, or that of the online status
+/// ([`crate::plain_status_icons`]).
 unsafe extern "C" fn svg_path_detour(
    sret: *mut u8,
    svg: *mut u8,
@@ -303,13 +304,13 @@ unsafe extern "C" fn svg_path_detour(
       // SAFETY: `Svg::path` gets `len` bytes of UTF-8.
       let text = unsafe { std::slice::from_raw_parts(path, len) };
       if let Ok(text) = std::str::from_utf8(text)
-         && let Some(name) = mana_icon(text)
-         && let Some(packed) = icon_packs::path(&name)
+         && let Some(packed) = crate::plain_status_icons::shown(text)
+            .or_else(|| icon_packs::path(&mana_icon(text)?))
       {
          let Some(orig) = ORIG_SVG_PATH.get().copied() else {
             return sret;
          };
-         // SAFETY: forwards the builder's arguments with the pack's path.
+         // SAFETY: forwards the builder's arguments with the other icon's path.
          return unsafe { orig(sret, svg, packed.as_ptr(), packed.len()) };
       }
    }

@@ -115,7 +115,11 @@ fn check_label(ix: &Index<'_>, entry: usize) -> Found<()> {
 
 /// Walks up from the op's task while each function has exactly one caller,
 /// stopping below a caller `stop` picks.
-fn walk<'ix>(ix: &'ix Index<'ix>, op: &[u8], stop: impl Fn(&Func<'_>) -> bool) -> Found<Func<'ix>> {
+pub(super) fn walk<'ix>(
+   ix: &'ix Index<'ix>,
+   op: &[u8],
+   stop: impl Fn(&Func<'_>) -> bool,
+) -> Found<Func<'ix>> {
    let mut func = ix.literal(op).one("a voice op")?;
    for _ in 0..6 {
       match func.callers().one("") {

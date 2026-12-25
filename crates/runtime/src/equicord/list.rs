@@ -232,6 +232,8 @@ pub const fn right_words(right: Permission) -> &'static str {
       Permission::Http => "reach other websites",
       Permission::Database => "keep its own database",
       Permission::Files => "save new files where you choose",
+      Permission::DroppedFiles => "read files you drop or paste into a chat",
+      Permission::LocalSockets => "talk to other programs on this computer",
       Permission::Messages => "read and change what you send",
       Permission::GatewaySend => "change what Discord sends, like your status",
       Permission::GlobalShortcuts => "see keys you press in any app",

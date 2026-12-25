@@ -31,6 +31,7 @@ pub use app::{
    Message,
    Method,
    Panel,
+   Playing,
    Posted,
    Preview,
    Read,
@@ -50,7 +51,10 @@ pub use live::{
    Live,
    Microcord,
 };
-pub use phoenix_runtime::HeldKeys;
+pub use phoenix_runtime::{
+   HeldKeys,
+   Surface,
+};
 pub use probe::{
    Report,
    buttons,

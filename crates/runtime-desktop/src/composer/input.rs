@@ -430,6 +430,12 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
    UI_THREAD.get_or_init(|| thread::current().id());
    if channel != 0 {
       record_window(window, channel as u64);
+      #[cfg(all(x86_desktop, windows))]
+      // SAFETY: forwarded from the caller. A drop from another app can leave
+      // this window in the background, so it need not be active.
+      unsafe {
+         crate::chat_files::drawn(pane, channel as u64, window, cx);
+      }
    }
    let window = ptr::with_exposed_provenance::<*const usize>(window);
    // SAFETY: the located Rc is owned by the live Window. Its two reference

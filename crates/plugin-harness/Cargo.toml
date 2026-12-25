@@ -12,12 +12,16 @@ misstep         = { workspace = true }
 phoenix-hook    = { workspace = true }
 phoenix-runtime = { features = [ "sqlite" ], workspace = true }
 phoenix-sigs    = { workspace = true }
+phoenix-themes  = { workspace = true }
 rquickjs        = { workspace = true }
 rusqlite        = { workspace = true }
 base64          = { workspace = true }
 serde           = { workspace = true }
 serde_ignored   = { workspace = true }
 serde_json      = { workspace = true }
+
+[dev-dependencies]
+miniz_oxide = "0.9"
 
 # Run with `cargo test -p plugin-harness --test plugins`, since it needs built plugins and a Discord
 # build's events.

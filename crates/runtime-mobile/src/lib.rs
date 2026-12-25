@@ -302,6 +302,7 @@ impl Platform for Mobile {
    fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
       match MobileTweak::try_from(tweak)? {
          MobileTweak::StreamCodecs(options) => phoenix_runtime::codecs::take(options),
+         MobileTweak::StreamCodecsOff(disabled) => phoenix_runtime::codecs::disable(disabled),
          MobileTweak::NoHaptics => Ok(Holding::Tweak(bridge::disable_haptics(plugin.to_owned()))),
          MobileTweak::OpenUnloadedUsers => Ok(Holding::Tweak(patches::mentions::HOLDS.take())),
          MobileTweak::NoDeleteConfirm => Ok(Holding::Tweak(patches::delete_confirm::HOLDS.take())),
@@ -372,7 +373,9 @@ impl Platform for Mobile {
                .then_some(())
                .ok_or_else(|| LookError::Failed("the CSS sets no supported tokens".to_owned()))
          },
-         Look::Fonts { .. } | Look::Timestamps(_) => Err(LookError::NotOnThisPlatform),
+         Look::ElementRules(_) | Look::Fonts { .. } | Look::Timestamps(_) => {
+            Err(LookError::NotOnThisPlatform)
+         },
       }
    }
 

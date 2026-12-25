@@ -185,7 +185,9 @@ pub fn parse_filter(value: &str) -> WallpaperFilter {
    filter
 }
 
-fn axis(word: &str) -> Option<(Option<bool>, f32)> {
+/// Which side of an axis a word of a `background-position` names, if it is one,
+/// and how far along it that is.
+pub(crate) fn axis(word: &str) -> Option<(Option<bool>, f32)> {
    // `Some(true)` for a horizontal keyword, `Some(false)` for a vertical one.
    Some(match word {
       "left" => (Some(true), 0.0),

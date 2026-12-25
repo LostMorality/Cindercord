@@ -10,7 +10,8 @@
 //! gateway into a reconnect loop.
 //!
 //! `READY_SUPPLEMENTAL` passes the registry by too, so its parse is hooked to
-//! read the friend presences in it and run plugin `after` hooks on it.
+//! read the friend presences and voice states in it and run plugin `after`
+//! hooks on it.
 
 use std::{
    cell::Cell,
@@ -151,11 +152,12 @@ fn swapped(ptr: *const u8, len: usize) -> Option<(*const u8, usize)> {
       .map(|rewrite| (rewrite.json.as_ptr(), rewrite.json.len()))
 }
 
-/// Runs plugin hooks on READY's text at `ptr` once, and keeps their JSON for
-/// every later read of its frame.
+/// Runs plugin hooks on READY's text at `ptr` once, with the volumes a plugin
+/// boosted put back in it, and keeps their JSON for every later read of its
+/// frame.
 fn rewrite(ptr: *const u8, len: usize) -> Option<(*const u8, usize)> {
    let event = gateway::event("READY")?;
-   if ptr.is_null() || !gateway::listened(event) {
+   if ptr.is_null() {
       return None;
    }
    // SAFETY: Phoenix's accessor just returned this text from a live frame.
@@ -169,12 +171,21 @@ fn rewrite(ptr: *const u8, len: usize) -> Option<(*const u8, usize)> {
       *seen = Some(Text::of(bytes));
    }
    let original = std::str::from_utf8(bytes).ok()?;
+   phoenix_runtime::voice::follow("READY", original);
+   let raised = phoenix_runtime::volume_sync::raise_event("READY", original);
+   let listened = gateway::listened(event);
+   if raised.is_none() && !listened {
+      return None;
+   }
    if len > TEXT_MAX {
       log::warn!("ready: READY of {} KB passes unrewritten", len / 1024);
       gateway::observe(event, original);
       return None;
    }
-   let json = gateway::intercept(event, original)?;
+   let hooked = listened
+      .then(|| gateway::intercept(event, raised.as_deref().unwrap_or(original)))
+      .flatten();
+   let json = hooked.or(raised)?;
    log::info!("ready: READY rewritten ({} KB)", len / 1024);
    let at = (json.as_ptr(), json.len());
    let mut kept = REWRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -219,7 +230,7 @@ fn install_supplemental(image: &Image<'static>, ix: &crate::located::LazyIndex<'
    let parse = match found {
       Ok(parse) => parse,
       Err(err) => {
-         log::warn!("ready: {err}, friend presences stay unknown");
+         log::warn!("ready: {err}, friend presences and calls stay unknown");
          return;
       },
    };
@@ -247,6 +258,7 @@ extern "C" fn supplemental_parse(out: *mut u8, ptr: *const u8, len: usize) -> *m
       let text = unsafe { std::slice::from_raw_parts(ptr, len) };
       if let Ok(json) = std::str::from_utf8(text) {
          phoenix_runtime::presence::ready_supplemental(json);
+         phoenix_runtime::voice::follow("READY_SUPPLEMENTAL", json);
          if let Some(event) = gateway::event("READY_SUPPLEMENTAL") {
             gateway::observe(event, json);
          }

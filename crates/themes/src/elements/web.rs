@@ -21,9 +21,12 @@ use crate::{
          Part,
          SETTINGS,
          SETTINGS_FILL,
+         SETTINGS_ROW,
          Side,
          WHOLE,
          around,
+         kind_of_button,
+         pill_tab,
          of_the_web,
       },
       props::{
@@ -171,18 +174,10 @@ impl Surface {
    /// Reads `text` if it ends in one of the [`Part`]s, or what is drawn before
    /// or after one.
    fn part(text: &str) -> Option<Self> {
-      const SIDES: [(&str, Side); 4] = [
-         ("::before", Side::Before),
-         (":before", Side::Before),
-         ("::after", Side::After),
-         (":after", Side::After),
-      ];
-      let mut compounds = parts(text);
-      let last = compounds.pop()?;
-      let (last, side) = SIDES
-         .iter()
-         .find_map(|&(end, side)| Some((last.strip_suffix(end)?, side)))
-         .unwrap_or((last, Side::Itself));
+      // A profile in its own colors has a fill of them over all of this here.
+      let text = text.replace(":not(.custom-user-profile-theme)", "");
+      let mut compounds = parts(&text);
+      let (last, side) = side_of(compounds.pop()?);
       let mut when = When::Always;
       let mut front = Vec::new();
       let last = last.strip_suffix(HOVERED).map_or(last, |last| {
@@ -213,9 +208,13 @@ impl Surface {
       let (word, hash) = match last {
          "svg" => (last, ""),
          "::-webkit-scrollbar-thumb" => ("scrollbar-thumb", ""),
+         _ if let Some((word, states)) = pill(last, &front) => {
+            front.extend(states);
+            (word, "")
+         },
          _ => {
             let (mut word, hash, mut rest) = known(last)?;
-            if word == "item" && front.contains(&"sectionList") {
+            if word == "item" && (front.contains(&"sectionList") || hash.starts_with(SETTINGS_ROW)) {
                word = "settingsItem";
                match rest {
                   r#"[aria-current="page"]"# => {
@@ -223,6 +222,13 @@ impl Surface {
                      rest = "";
                   },
                   r#":not([aria-current="page"])"# => rest = "",
+                  _ if class(rest).is_some_and(|(name, after)| {
+                     after.is_empty() && name.starts_with("active_")
+                  }) =>
+                  {
+                     front.push(CURRENT);
+                     rest = "";
+                  },
                   _ => {},
                }
             }
@@ -233,6 +239,8 @@ impl Surface {
                   "selected" => front.push("selected"),
                   "colorDanger" if word == "menuitem" => word = "colorDanger",
                   "reactionMe" if word == "reaction" => word = "reactionMe",
+                  "interactiveSelected" if word == "interactive" => word = "interactiveSelected",
+                  kind if word == "button" && kind_of_button(kind) => word = kind,
                   "navScroller" if word == "modal" => {
                      front.push("modal");
                      word = "navScroller";
@@ -354,10 +362,13 @@ impl Surface {
 
    /// The rules, each with what it holds, for what `prop` says of the lines
    /// around this surface that are not on the element itself here: a shadow
-   /// that is a line along one side, and the border of the member list.
+   /// that is a line along one side, the border of the member list, and what a
+   /// heading keeps free of its lines.
    pub(super) fn lines(self, prop: &Prop) -> Vec<(String, String)> {
-      if self.part.is_some()
-         || !self.hover.is_empty()
+      if let Some(part) = self.part {
+         return part.beside(prop);
+      }
+      if !self.hover.is_empty()
          || !matches!(self.select, MEMBER_LIST | CHAT_HEADER)
       {
          return Vec::new();
@@ -529,6 +540,61 @@ fn known(compound: &str) -> Option<(&str, &str, &str)> {
    Some((word, hash, rest))
 }
 
+/// Whether `text` is the open tab of a row of them with a line under it.
+pub(super) fn is_open_tab(text: &str) -> bool {
+   let [row, tab] = parts(text)[..] else {
+      return false;
+   };
+   let tab = words_of(tab).unwrap_or_default();
+   words_of(row).is_some_and(|row| row == ["top"]) && tab.contains(&"item") && tab.contains(&"selected")
+}
+
+/// `compound` without the pseudo-element it ends in, and which that is.
+fn side_of(compound: &str) -> (&str, Side) {
+   const SIDES: [(&str, Side); 4] = [
+      ("::before", Side::Before),
+      (":before", Side::Before),
+      ("::after", Side::After),
+      (":after", Side::After),
+   ];
+   SIDES
+      .iter()
+      .find_map(|&(end, side)| Some((compound.strip_suffix(end)?, side)))
+      .unwrap_or((compound, Side::Itself))
+}
+
+/// The pill tab `compound` names, and its states. A theme repeats a class to
+/// outdo Discord's own rules, and leaves out the tabs that are disabled.
+fn pill(compound: &str, front: &[&str]) -> Option<(&'static str, Vec<&'static str>)> {
+   const STATES: [(&str, &str); 3] = [
+      ("[aria-selected=true]", "selected"),
+      ("[aria-selected=\"true\"]", "selected"),
+      (HOVERED, HOVERED),
+   ];
+   let mut rest = compound;
+   let mut words = Vec::new();
+   let mut states = Vec::new();
+   while !rest.is_empty() {
+      let said = STATES
+         .iter()
+         .find_map(|&(text, state)| Some((state, rest.strip_prefix(text)?)));
+      if let Some((now, after)) = said {
+         states.push(now);
+         rest = after;
+      } else if let Some(after) = rest.strip_prefix(":not(.disabled_") {
+         rest = split_once(after, b')')?.1;
+      } else {
+         let (name, after) = class(rest)?;
+         match name.split_once('_')?.0 {
+            "selected" => states.push("selected"),
+            word => words.push(word),
+         }
+         rest = after;
+      }
+   }
+   Some((pill_tab(&words, front)?, states))
+}
+
 /// Whether `rest` of a compound only leaves out another element a theme knows
 /// by a word its own holds: `:not([class*="tooltipPointer"])`.
 fn excludes_another(rest: &str) -> bool {
@@ -626,6 +692,13 @@ mod tests {
    }
 
    #[test]
+   fn an_open_tab_under_the_pointer_is_no_hovered_one() {
+      let open = ".topPill_6zZYhF .item_6zZYhF.selected_6zZYhF:hover:not(.disabled_6zZYhF)";
+      assert_eq!(select(open), None);
+      assert_eq!(select(".side_6zZYhF .item_6zZYhF.selected_6zZYhF"), None);
+   }
+
+   #[test]
    fn a_class_of_one_surface_is_read_however_it_is_written() {
       for text in [
          ".sidebar_5e434",
@@ -657,6 +730,82 @@ mod tests {
          ".blobContainer_a.hidden_b",
          ".listItem_a:hover .item__o8_Xq",
          ".containerDefault_a:hover .modeSelected_b .link_c",
+      ] {
+         assert_eq!(select(text), None, "{text}");
+      }
+   }
+
+   #[test]
+   fn a_row_and_a_button_are_read_in_each_state() {
+      for (text, want) in [
+         (".interactive_zln_tS", "#dm-list-box #list-row-*::box"),
+         (".interactive_zln_tS::before", "#dm-list-box #list-row-*::box"),
+         (".interactive_zln_tS:hover", "#dm-list-box #list-row-hover::box"),
+         (
+            ".interactive_a.interactiveSelected_a::before",
+            "#dm-list-box #list-row-selected::box",
+         ),
+         (
+            "[class*=\"interactiveSelected_\"]",
+            "#dm-list-box #list-row-selected::box",
+         ),
+         (
+            ".wrapper_TNyK-N:hover .link_TNyK-N",
+            "#channel-list-box #list-row-hover::box",
+         ),
+         (
+            ".wrapper_TNyK-N.modeSelected_TNyK-N .link_TNyK-N::before",
+            "#channel-list-box #list-row-selected::box",
+         ),
+         (
+            ".topPill_6zZYhF .themed_6zZYhF.item_6zZYhF.selected_6zZYhF",
+            "#pill-tab-selected::box",
+         ),
+         (
+            ".topPill_6zZYhF .themed_6zZYhF.item_6zZYhF:hover:not(.disabled_6zZYhF)",
+            "#pill-tab-hover::box",
+         ),
+         (".topPill_6zZYhF .item_6zZYhF", "#pill-tab-*::box"),
+         (
+            ".tabBar_zrUwGA .addFriend_zrUwGA.addFriend_zrUwGA",
+            "#pill-tab-add*::box",
+         ),
+         (
+            ".tabBar_zrUwGA .addFriend_zrUwGA:hover",
+            "#pill-tab-add-hover::box",
+         ),
+         (
+            ".tabBar_zrUwGA .addFriend_zrUwGA[aria-selected=true]",
+            "#pill-tab-add-open::box",
+         ),
+         (".outer_ERB-Vv", "#friends-active-now-list #active > ::box"),
+         (
+            ".secondary_F7qvhY",
+            "Button #button-secondary*::box, #dm-header #button-secondary*::box, #sunbird-action-* > ::box",
+         ),
+         (
+            ".button_F7qvhY.secondary_F7qvhY:hover",
+            "Button #button-secondary-hover::box, #dm-header #button-secondary-hover::box",
+         ),
+         (
+            ".critical-primary_F7qvhY",
+            "Button #button-critical-primary*::box",
+         ),
+         (
+            "[class*=\"privateChannelsHeaderContainer_\"] [class*=\"headerText_\"]",
+            "#dm-header Text::text",
+         ),
+      ] {
+         assert_eq!(select(text), Some(want), "{text}");
+      }
+      for text in [
+         ".interactive_a",
+         ".interactive_a:hover",
+         ".interactive_zln_tS.interactiveSelected_zln_tS:hover",
+         ".interactive_zln_tS.interactiveSelected_zln_tS .name_yOdhm",
+         ".secondary_a",
+         ".headerText_a",
+         ".privateChannelsHeaderContainer_a:hover",
       ] {
          assert_eq!(select(text), None, "{text}");
       }

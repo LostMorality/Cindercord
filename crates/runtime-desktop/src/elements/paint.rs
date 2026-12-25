@@ -62,6 +62,7 @@ use crate::{
       tint,
    },
    mana_theme::color_to_hsla,
+   plain_status_icons::Text,
 };
 
 /// The four hooks, in the order of `Paints::subject`.
@@ -83,6 +84,7 @@ type Floats = [f32; 4];
 thread_local! {
    /// What a hooked call reads in place of Discord's own argument.
    static FLOATS: Cell<Floats> = const { Cell::new([0.0; 4]) };
+   static PATH: Cell<Text> = const { Cell::new(Text::EMPTY) };
    static QUAD_COPY: Cell<[u8; layout::PAINT_QUAD_CAP]> =
       const { Cell::new([0; layout::PAINT_QUAD_CAP]) };
    /// The rules each hook matched for the names on the last ID stack it saw.
@@ -95,6 +97,12 @@ thread_local! {
    /// The last row painted in a menu, and its name. What is written in it comes
    /// after it.
    static ROW: Cell<Option<(Floats, &'static [u8])>> = const { Cell::new(None) };
+   /// The last button filled, and its name. Its border is a box of its own,
+   /// painted after what is written in it.
+   static BUTTON: Cell<Option<(Floats, &'static [u8])>> = const { Cell::new(None) };
+   /// The last tab filled like a button, and its name, for what is written in
+   /// it.
+   static ADD: Cell<Option<(Floats, &'static [u8])>> = const { Cell::new(None) };
 }
 
 #[derive(Default)]
@@ -158,6 +166,17 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
       }
       // SAFETY: `Window`'s paint function's own arguments, decoded by `paints`.
       unsafe { repaint(KIND, &mut call) };
+      if KIND == SVG
+         && let Some(slot) = FOUND.get().and_then(|found| found.paints.path)
+         // SAFETY: the path `paint_svg` takes, which the call below is handed
+         // the copy of instead.
+         && let Some(path) = unsafe { crate::plain_status_icons::painted(call.x[slot] as *mut _) }
+      {
+         call.x[slot] = PATH.with(|cell| {
+            cell.set(path);
+            cell.as_ptr() as usize
+         });
+      }
    });
    // SAFETY: the caller's call, its subject at most swapped for a copy.
    let out = unsafe { HOOKS[KIND].pass(&call) };
@@ -188,12 +207,42 @@ unsafe fn note_icon(call: &Call) {
 
 /// What a box is when the IDs around it don't say it.
 fn box_part(quad: &Quad, stack: Stack<'_>) -> Option<&'static [u8]> {
+   let own = stack.len().checked_sub(1).and_then(|last| stack.name(last));
+   if own.is_some_and(|name| super::picture::measured(name, quad.get(quad.shape.bounds))) {
+      crate::accessories::invalidate_discord_windows();
+   }
    rail_part(quad.get(quad.shape.bounds), stack)
       .or_else(|| frame_part(quad, stack))
       .or_else(|| menu_part(quad, stack))
       .or_else(|| message_part(quad, stack))
       .or_else(|| cover_part(quad, stack))
       .or_else(|| matches_part(quad, stack))
+      .or_else(|| list_part(quad, stack, token))
+      .or_else(|| button_part(quad, stack, token))
+      .or_else(|| pill_part(quad, stack, token))
+}
+
+/// What the names of [`list_part`] and [`button_part`] start with. They tell
+/// the state of a box that has a name, and rules for that name keep theirs.
+const STATES: [&[u8]; 2] = [b"list-row-", b"button-"];
+
+/// The part of Discord a glyph or an icon is drawn in.
+///
+/// # Safety
+/// `call` is of the hooked paint function `kind`.
+unsafe fn drawn_part(kind: usize, call: &Call, stack: Stack<'_>) -> Option<&'static [u8]> {
+   match kind {
+      GLYPH => {
+         let at = [call.float(0, 1), call.float(1, 1)];
+         row_part(at, stack).or_else(|| pill_text(at, stack))
+      },
+      SVG => {
+         // SAFETY: the bounds `paint_svg` reads, four floats.
+         let bounds = unsafe { (call.x[1] as *const Floats).read_unaligned() };
+         row_part(center(bounds), stack)
+      },
+      _ => None,
+   }
 }
 
 /// Points the call's argument at a changed copy when rules match.
@@ -237,17 +286,11 @@ unsafe fn repaint(kind: usize, call: &mut Call) {
       let boxed = (kind == QUAD && x[subject] != 0)
          .then(|| unsafe { Quad::read(x[subject] as *const u8, &found.paints.shape) });
       let bounds = boxed.map(|quad| quad.get(quad.shape.bounds));
-      let part = boxed
-         .and_then(|quad| box_part(&quad, stack))
-         .or_else(|| match kind {
-            GLYPH => row_part([plain.float(0, 1), plain.float(1, 1)], stack),
-            SVG => {
-               // SAFETY: the bounds `paint_svg` reads, four floats.
-               let bounds = unsafe { (x[1] as *const Floats).read_unaligned() };
-               row_part(center(bounds), stack)
-            },
-            _ => None,
-         });
+      let part = boxed.map_or_else(
+         // SAFETY: the caller's call of `kind`.
+         || unsafe { drawn_part(kind, &plain, stack) },
+         |quad| box_part(&quad, stack),
+      );
       let height = bounds.filter(|_| sheet.index.heights).and_then(whole);
       matched(memo, &sheet, sheet.generation, kind, stack, part, height);
       let props = memo.rules.iter().flat_map(|&rule| sheet.rules[rule as usize].props.iter());
@@ -576,11 +619,22 @@ fn matched(
       path.push(level(&[], ENDINGS[kind]));
       path
    });
+   let state = part.is_some_and(|part| STATES.iter().any(|start| part.starts_with(start)));
+   // The path of the box by the name it has itself.
+   let bare = LazyCell::new(|| {
+      let mut path = path.clone();
+      path.remove(path.len() - 2);
+      if let [.., last, _] = &mut path[..] {
+         last.height = height;
+      }
+      path
+   });
    memo
       .rules
       .extend(sheet.index.ending_in(ENDINGS[kind]).filter(|&number| {
          let rule = &sheet.rules[number as usize];
-         present.contains(&rule.required) && rule.selector.matches(&path)
+         present.contains(&rule.required)
+            && (rule.selector.matches(&path) || state && rule.selector.matches(&bare))
       }));
 }
 
@@ -961,7 +1015,7 @@ fn put(quad: &mut Quad, prop: &Prop) {
 /// that part. A tint takes Discord's color, whatever rules wrote before it.
 fn restyle(quad: &mut Quad, host: &Quad, prop: &Prop) {
    match prop {
-      Prop::Background(_) if quad.filled() => {
+      Prop::Background(_) if host.filled() => {
          let background = quad.shape.background;
          quad.bytes[background..background + layout::BACKGROUND].fill(0);
          put(quad, prop);
@@ -1085,15 +1139,148 @@ fn matches_part(quad: &Quad, stack: Stack<'_>) -> Option<&'static [u8]> {
    .then_some(b"autocomplete")
 }
 
+/// What the fill of a row in the channel or the message list says of it, that
+/// it is open or under the pointer. Discord names neither state.
+fn list_part(
+   quad: &Quad,
+   stack: Stack<'_>,
+   token: impl Fn(&str) -> Option<Floats>,
+) -> Option<&'static [u8]> {
+   const LISTS: [&[u8]; 2] = [b"dm-list-box", b"channel-list-box"];
+   let [_, _, width, height] = quad.get(quad.shape.bounds);
+   // A row, and not a badge or a button at its end.
+   if !quad.filled()
+      || height < 20.0
+      || width < 2.0 * height
+      || !stack.names(0).any(|name| LISTS.contains(&name))
+   {
+      return None;
+   }
+   let fill = quad.get(quad.shape.solid());
+   let is = |name| token(name).is_some_and(|color| alike(color, fill));
+   if is("interactive-background-selected") {
+      return Some(b"list-row-selected");
+   }
+   ["interactive-background-hover", "background-mod-subtle"]
+      .into_iter()
+      .any(is)
+      .then_some(b"list-row-hover")
+}
+
+/// What kind of button the fill of one of Discord's says it is.
+fn button_part(
+   quad: &Quad,
+   stack: Stack<'_>,
+   token: impl Fn(&str) -> Option<Floats>,
+) -> Option<&'static [u8]> {
+   const KINDS: [(&str, [&[u8]; 2]); 3] = [
+      ("control-secondary-background", [
+         b"button-secondary",
+         b"button-secondary-hover",
+      ]),
+      ("control-primary-background", [
+         b"button-primary",
+         b"button-primary-hover",
+      ]),
+      ("control-critical-primary-background", [
+         b"button-critical-primary",
+         b"button-critical-primary-hover",
+      ]),
+   ];
+   let mut last = [&b""[..]; 2];
+   for name in stack.names(0) {
+      last = [last[1], name];
+   }
+   let [button, id] = last;
+   // The one over the list of chats is made of boxes without a name.
+   let search = last == [b"el"; 2] && stack.names(0).any(|name| name == b"dm-header");
+   let button = button.ends_with(b"::button::Button") && !id.starts_with(b"sunbird-");
+   if !button && !search {
+      return None;
+   }
+   let bounds = quad.get(quad.shape.bounds);
+   if !quad.filled() {
+      let filled = BUTTON
+         .get()
+         .filter(|&(of, _)| quad.bordered() && alike(of, bounds));
+      if filled.is_some() {
+         BUTTON.set(None);
+      }
+      return filled.map(|(_, name)| name);
+   }
+   let fill = quad.get(quad.shape.solid());
+   let kind = KINDS.into_iter().find_map(|(name, [still, hovered])| {
+      let is = |state| {
+         token(&format!("{name}-{state}")).is_some_and(|color| alike(color, fill))
+      };
+      if is("default") {
+         Some(still)
+      } else {
+         (is("hover") || is("active")).then_some(hovered)
+      }
+   });
+   BUTTON.set(kind.map(|name| (bounds, name)));
+   kind
+}
+
+/// What the fill of a tab that is a pill says of it: that it is open, under the
+/// pointer, or the one Discord fills like a button.
+fn pill_part(
+   quad: &Quad,
+   stack: Stack<'_>,
+   token: impl Fn(&str) -> Option<Floats>,
+) -> Option<&'static [u8]> {
+   const FILLS: [(&str, &[u8]); 5] = [
+      ("background-mod-strong", b"pill-tab-selected"),
+      ("background-mod-subtle", b"pill-tab-hover"),
+      ("control-primary-background-default", b"pill-tab-add"),
+      ("control-primary-background-hover", b"pill-tab-add-hover"),
+      ("control-primary-background-active", b"pill-tab-add-hover"),
+   ];
+   if !quad.filled() || !in_tabs(stack) {
+      return None;
+   }
+   let fill = quad.get(quad.shape.solid());
+   let known = FILLS
+      .into_iter()
+      .find(|(name, _)| token(name).is_some_and(|color| alike(color, fill)));
+   // The last tab keeps some of its color while it is open. The others have
+   // none.
+   let open = fill[1] > 0.3 && fill[3] < 0.5;
+   let name = known
+      .map(|(_, name)| name)
+      .or_else(|| open.then_some(b"pill-tab-add-open"));
+   let bounds = quad.get(quad.shape.bounds);
+   if let Some(name) = name.filter(|name| name.starts_with(b"pill-tab-add")) {
+      ADD.set(Some((bounds, name)));
+   } else if ADD.get().is_some_and(|(of, _)| alike(of, bounds)) {
+      ADD.set(None);
+   }
+   name
+}
+
+/// The tab filled like a button that what is written at `at` is in.
+fn pill_text(at: [f32; 2], stack: Stack<'_>) -> Option<&'static [u8]> {
+   let (bounds, name) = ADD.get()?;
+   (within(bounds, at) && in_tabs(stack)).then_some(name)
+}
+
+/// Whether what is painted is a tab of Discord's, which has no name.
+fn in_tabs(stack: Stack<'_>) -> bool {
+   stack.names(0).last() == Some(&b"el"[..])
+      && stack.names(0).any(|name| name.ends_with(b"::tabs::TabBar"))
+}
+
+fn within([x, y, width, height]: Floats, [left, top]: [f32; 2]) -> bool {
+   (x..x + width).contains(&left) && (y..y + height).contains(&top)
+}
+
 const TRAP: &[u8] = b"overlay-trap-";
 
 /// The row of a menu what is painted at `at` lies in, which `menu_part` named.
-fn row_part([left, top]: [f32; 2], stack: Stack<'_>) -> Option<&'static [u8]> {
-   let ([x, y, width, height], name) = ROW.get()?;
-   ((x..x + width).contains(&left)
-      && (y..y + height).contains(&top)
-      && stack.names(0).any(|name| name.starts_with(TRAP)))
-   .then_some(name)
+fn row_part(at: [f32; 2], stack: Stack<'_>) -> Option<&'static [u8]> {
+   let (bounds, name) = ROW.get()?;
+   (within(bounds, at) && stack.names(0).any(|name| name.starts_with(TRAP))).then_some(name)
 }
 
 fn center([x, y, width, height]: Floats) -> [f32; 2] {
@@ -1406,6 +1593,117 @@ mod tests {
       assert_eq!(seen.row(row, hover, token), Some(&b"message-hover"[..]));
       assert_eq!(seen.row(bar, amber, token), None);
       assert_eq!(seen.row(row, amber, token), None);
+   }
+
+   #[test]
+   fn a_row_and_a_button_are_told_by_their_fill() {
+      let [open, hover, still, pressed] =
+         [0.2, 0.12, 0.5, 0.7].map(|alpha| [0.0, 0.0, 0.5, alpha]);
+      let token = |name: &str| {
+         match name {
+            "interactive-background-selected" => Some(open),
+            "interactive-background-hover" => Some(hover),
+            "control-secondary-background-default" => Some(still),
+            "control-secondary-background-active" => Some(pressed),
+            _ => None,
+         }
+      };
+      let filled = |fill, bounds| {
+         let mut quad = quad(fill, [0.0; 4]);
+         quad.set(quad.shape.bounds, bounds);
+         quad
+      };
+      let (row, badge) = ([80.0, 0.0, 280.0, 42.0], [80.0, 0.0, 30.0, 20.0]);
+      let list = stack(&[Some("dm-list-box"), Some("dm-item")]);
+      let part = |fill, bounds| list_part(&filled(fill, bounds), Stack::new(&list), token);
+      assert_eq!(part(open, row), Some(&b"list-row-selected"[..]));
+      assert_eq!(part(hover, row), Some(&b"list-row-hover"[..]));
+      assert_eq!(part(open, badge), None);
+      assert_eq!(part(still, row), None);
+      assert_eq!(part([0.0; 4], row), None);
+      let elsewhere = stack(&[Some("member-list")]);
+      assert_eq!(list_part(&filled(open, row), Stack::new(&elsewhere), token), None);
+
+      let button = |id, fill| {
+         let names = stack(&[Some("mana_gpui::components::button::Button"), Some(id)]);
+         button_part(&filled(fill, row), Stack::new(&names), token)
+      };
+      assert_eq!(button("find-conversation", still), Some(&b"button-secondary"[..]));
+      assert_eq!(
+         button("find-conversation", pressed),
+         Some(&b"button-secondary-hover"[..])
+      );
+      assert_eq!(button("find-conversation", open), None);
+      assert_eq!(button("sunbird-save", still), None);
+
+      let search = stack(&[Some("dm-header"), Some("el"), Some("el")]);
+      let part = |quad: &Quad| button_part(quad, Stack::new(&search), token);
+      let mut line = quad([0.0; 4], [1.0; 4]);
+      line.set(line.shape.bounds, row);
+      assert_eq!(part(&filled(hover, row)), None);
+      assert_eq!(part(&line), None, "of a button that is none of the kinds");
+      assert_eq!(part(&filled(still, row)), Some(&b"button-secondary"[..]));
+      assert_eq!(part(&line), Some(&b"button-secondary"[..]), "its border");
+      assert_eq!(part(&line), None, "the border of another at its place");
+      line.set(line.shape.bounds, badge);
+      assert_eq!(part(&line), None, "another box");
+   }
+
+   #[test]
+   fn a_pill_tab_is_told_by_its_fill() {
+      let [open, hover, add, other] =
+         [0.2, 0.1, 0.9, 0.5].map(|alpha| [0.0, 0.0, 0.5, alpha]);
+      let token = |name: &str| {
+         match name {
+            "background-mod-strong" => Some(open),
+            "background-mod-subtle" => Some(hover),
+            "control-primary-background-default" => Some(add),
+            _ => None,
+         }
+      };
+      let tabs = stack(&[
+         Some("leyline::hosted::tabs::TabBar"),
+         Some("el"),
+         Some("el"),
+      ]);
+      let bounds = [636.0, 140.0, 100.0, 32.0];
+      let part = |fill, names: &[u8]| {
+         let mut quad = quad(fill, [0.0; 4]);
+         quad.set(quad.shape.bounds, bounds);
+         pill_part(&quad, Stack::new(names), token)
+      };
+      let text = |at| pill_text(at, Stack::new(&tabs));
+      assert_eq!(part(add, &tabs), Some(&b"pill-tab-add"[..]));
+      assert_eq!(text([648.0, 161.0]), Some(&b"pill-tab-add"[..]));
+      assert_eq!(text([600.0, 161.0]), None, "in the tab beside it");
+      assert_eq!(part(hover, &tabs), Some(&b"pill-tab-hover"[..]));
+      assert_eq!(part(open, &tabs), Some(&b"pill-tab-selected"[..]));
+      assert_eq!(text([648.0, 161.0]), None, "it is open now");
+      assert_eq!(part(add, &tabs), Some(&b"pill-tab-add"[..]));
+      assert_eq!(part(other, &tabs), None);
+      assert_eq!(text([648.0, 161.0]), None, "of a fill that says nothing");
+      assert_eq!(
+         part([0.65, 0.86, 0.65, 0.16], &tabs),
+         Some(&b"pill-tab-add-open"[..])
+      );
+      assert_eq!(part(open, &stack(&[Some("el")])), None);
+   }
+
+   /// The state of a box adds to its name, where any other part replaces it.
+   #[test]
+   fn a_box_in_a_state_keeps_the_rules_for_its_name() {
+      let css = "#dm::box { background: #fff; } #dm:height(42dpx)::box { background: #fff; } \
+                 #dm #list-row-selected::box { background: #fff; }";
+      let elements = ThemeSpec::parse_css(css).elements();
+      let named = stack(&[Some("dm")]);
+      let rules = |part: &[u8]| {
+         let mut memo = Memo::default();
+         let stack = Stack::new(&named);
+         matched(&mut memo, &elements.dark, 1, QUAD, stack, Some(part), Some(42));
+         memo.rules
+      };
+      assert_eq!(rules(b"list-row-selected"), [0, 1, 2]);
+      assert_eq!(rules(b"message-hover"), [0_u32], "as anything under it");
    }
 
    #[test]

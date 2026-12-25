@@ -22,6 +22,7 @@ pub mod decorations;
 pub mod endpoint;
 pub mod entities;
 mod database;
+pub mod dropped;
 pub mod files;
 pub mod imports;
 pub mod json;
@@ -30,6 +31,7 @@ pub mod picks;
 pub mod plugins;
 pub mod regex;
 pub mod session;
+pub mod sockets;
 pub mod surfaces;
 pub mod tabs;
 
@@ -168,7 +170,7 @@ impl Manifest {
 }
 
 /// One interface a plugin may import, and the grant that allows it.
-const GRANTED: [(&str, Option<Permission>); 30] = [
+const GRANTED: [(&str, Option<Permission>); 32] = [
    ("types", None),
    ("entities", None),
    ("host", None),
@@ -198,6 +200,8 @@ const GRANTED: [(&str, Option<Permission>); 30] = [
    // Areas that need a permission check it per call (`surfaces::Host::call`).
    ("surfaces", None),
    ("global-shortcuts", Some(Permission::GlobalShortcuts)),
+   ("dropped-files", Some(Permission::DroppedFiles)),
+   ("local-sockets", Some(Permission::LocalSockets)),
    ("lifecycle", None),
    ("settings-handler", None),
 ];
@@ -240,6 +244,8 @@ pub struct Shared {
    chosen:      Mutex<BTreeMap<String, Chosen>>,
    storage:     PathBuf,
    io:          Mutex<Io>,
+   /// How many local sockets it has open.
+   sockets:     Arc<AtomicUsize>,
    stored:      Arc<Mutex<imports::Stored>>,
    database:    Mutex<Option<rusqlite::Connection>>,
 }
@@ -283,6 +289,7 @@ impl Shared {
 /// the rest come with the grants whose worlds export them.
 pub struct Exports {
    lifecycle:     handlers::lifecycle::Guest,
+   stop:          Option<handlers::stop_handler::Guest>,
    settings:      Option<handlers::settings_handler::Guest>,
    ui:            Option<handlers::ui_handler::Guest>,
    menu:          Option<handlers::menu_handler::Guest>,
@@ -304,6 +311,7 @@ pub struct Exports {
    account:       Option<handlers::account_handler::Guest>,
    gateway_send:  Option<handlers::gateway_send_handler::Guest>,
    surfaces:      Option<handlers::surfaces_handler::Guest>,
+   dropped_files: Option<handlers::dropped_files_handler::Guest>,
    dm_list:       Option<handlers::dm_list_handler::Guest>,
 }
 
@@ -325,6 +333,7 @@ impl Exports {
       }
       Ok(Self {
          lifecycle:     handlers::lifecycle::GuestIndices::new(pre)?.load(&mut *store, instance)?,
+         stop:          optional!(stop_handler),
          settings:      optional!(settings_handler),
          ui:            optional!(ui_handler),
          menu:          optional!(menu_handler),
@@ -346,6 +355,7 @@ impl Exports {
          account:       optional!(account_handler),
          gateway_send:  optional!(gateway_send_handler),
          surfaces:      optional!(surfaces_handler),
+         dropped_files: optional!(dropped_files_handler),
          dm_list:       optional!(dm_list_handler),
       })
    }
@@ -550,6 +560,7 @@ pub fn start(home: &Path) -> Result<&'static Host, WasmError> {
    };
    let clock = Clock::start(engine.clone()).map_err(threads)?;
    session::start_exec().map_err(threads)?;
+   dropped::clean(home);
    Ok(HOST.get_or_init(|| {
       Host {
          engine,
@@ -886,6 +897,7 @@ impl Host {
             stored:      imports::stored(&storage),
             storage,
             io:          Mutex::default(),
+            sockets:     Arc::default(),
          }),
          source,
          crc,
@@ -957,6 +969,13 @@ impl Host {
       }
       session.run(Box::new(move |accessor, instance| {
          Box::pin(async move {
+            if instance.stop.is_some() {
+               accessor.with(|mut access| {
+                  if let Some(session) = access.get().session.upgrade() {
+                     session.wants_stop();
+                  }
+               });
+            }
             let started = instance.lifecycle.call_init(accessor).await?;
             match started {
                Ok(()) => {
@@ -1195,6 +1214,7 @@ impl Host {
          std::mem::replace(&mut *state, Lifecycle::Starting { token, traps: 0 })
       };
       if let Lifecycle::Running { session, .. } = old {
+         session.stopping();
          session.close();
       }
       // The new session loads its native libraries again, whose `init` runs
@@ -1222,6 +1242,36 @@ impl Host {
       if let Some(plugin) = plugin {
          plugin.stop(Lifecycle::Off);
          crate::console::redact(crate::console::Owner::Wasm(name.to_owned()), []);
+      }
+   }
+
+   /// Tells every running plugin that Discord closes and waits for what they
+   /// store, `limit` at most. On a thread of its own, since the closing one may
+   /// hold a lock a plugin's call needs.
+   pub fn closing(&'static self, limit: Duration) {
+      let (done, waiting) = std::sync::mpsc::channel::<()>();
+      let spawned = thread::Builder::new()
+         .name("sunbird-wasm-closing".to_owned())
+         .spawn(move || {
+            // Here, since the thread that closes may have stopped while it
+            // held the lock.
+            let sessions = lock(&self.plugins)
+               .values()
+               .filter_map(|plugin| plugin.session())
+               .collect::<Vec<_>>();
+            for session in sessions {
+               session.stopping();
+            }
+            imports::flush(limit);
+            drop(done);
+         });
+      match spawned {
+         Ok(_) => {
+            if waiting.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+               log::warn!("wasm: plugins took longer than {limit:?} to stop, closing without them");
+            }
+         },
+         Err(err) => log::warn!("wasm: plugins not told that Discord closes: {err}"),
       }
    }
 
@@ -1318,6 +1368,7 @@ impl Plugin {
    fn stop(&self, next: Lifecycle) {
       let old = std::mem::replace(&mut *lock(&self.state), next);
       if let Lifecycle::Running { session, .. } = old {
+         session.stopping();
          session.close();
       }
       crate::native::unload(&self.shared.name);

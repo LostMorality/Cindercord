@@ -209,11 +209,20 @@ thread_local! {
 /// Sets the plain text among the children of the `Div` at `div` as its `own`
 /// rules and those of the containers around it say, the first of it with
 /// `beside` around it. Its frame is `depth` and its `Interactivity` is at
-/// `id`.
+/// `id`. `component` if it is the one of Discord's own texts, which hold no
+/// plain text. Whether `beside` went around all its children, for want of a
+/// text to be set with it.
 ///
 /// # Safety
 /// `div` is a live `Div` whose children are not laid out yet.
-pub unsafe fn inherit(depth: usize, id: usize, own: Lettering, beside: Beside, div: *mut u8) {
+pub unsafe fn inherit(
+   depth: usize,
+   id: usize,
+   own: Lettering,
+   beside: Beside,
+   component: bool,
+   div: *mut u8,
+) -> [bool; 2] {
    if depth == 0 {
       let _ = MADE.try_with(|made| made.try_borrow_mut().map(|mut made| made.clear()));
    }
@@ -243,7 +252,7 @@ pub unsafe fn inherit(depth: usize, id: usize, own: Lettering, beside: Beside, d
    });
    let letters = letters.ok().flatten().unwrap_or_default();
    if letters.is_plain() && beside.iter().all(Option::is_none) {
-      return;
+      return [false; 2];
    }
    let beside = Cell::new(Some(beside).filter(|beside| beside.iter().any(Option::is_some)));
    let with = |text: &str| {
@@ -266,7 +275,40 @@ pub unsafe fn inherit(depth: usize, id: usize, own: Lettering, beside: Beside, d
       made(holder);
    };
    // SAFETY: the caller's `Div`.
-   unsafe { views::swap_text(div, &with, &made) };
+   let swapped = unsafe {
+      views::swap_text(div, &with, &made) > 0
+         || component && views::swap_styled_text(div, &with, &made)
+   };
+   if swapped || !component {
+      return [false; 2];
+   }
+   // SAFETY: the caller's live `Div`, at its own `Interactivity`.
+   let style = unsafe { super::layout::base_style(id as *mut u8) };
+   if let Some(style) = &style {
+      let weight = letters.weight.map(Prop::FontWeight);
+      write(style, None, None, weight.as_ref());
+   }
+   let Some(beside) = beside.take() else {
+      return [false; 2];
+   };
+   if let Some(style) = &style {
+      write(style, None, None, &[
+         Prop::FlexBox,
+         Prop::Flex(Flex::AlignItems, CENTER),
+      ]);
+   }
+   let [before, after] = beside.map(|side| side.and_then(gpui::div_any));
+   let added = [before.is_some(), after.is_some()];
+   // SAFETY: the caller's `Div`, whose children are not read yet.
+   unsafe {
+      views::fill(
+         div,
+         before.into_iter().collect(),
+         after.into_iter().collect(),
+         false,
+      );
+   }
+   added
 }
 
 /// Whether there is something to lay out beside a text yet.

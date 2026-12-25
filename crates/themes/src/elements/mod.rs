@@ -53,6 +53,7 @@ use crate::{
          Prop,
          accepts,
          declaration,
+         picture_position,
          quoted,
       },
       rules::{
@@ -233,6 +234,7 @@ impl Elements {
             lines: Lines::default(),
             rules: Vec::new(),
             important: Vec::new(),
+            passed_on: [Vec::new(), Vec::new()],
             within_dark: false,
             darkened: Vec::new(),
             based: Vec::new(),
@@ -251,14 +253,20 @@ impl Elements {
             reader.text = number;
             reader.read_text(text);
          }
-         if !reader.based.is_empty()
+         // Where the theme's own rules start.
+         let own = if !reader.based.is_empty()
             && let Some(quiet) = like_the_web(&mut reader.vars)
          {
             let written = reader.rules.len();
             reader.read_text(&quiet);
             // Ahead of the theme's own, so those win.
             reader.rules.rotate_left(written);
-         }
+            reader.rules.len() - written
+         } else {
+            0
+         };
+         let passed_on = reader.passed_on.into_iter().flatten();
+         reader.rules.splice(own..own, passed_on);
          reader.rules.append(&mut reader.important);
          let rules = with_derived(reader.rules);
          let sheet = Sheet {
@@ -311,6 +319,9 @@ struct Reader<'a> {
    rules:       Vec<Rule>,
    /// The rules of what is `!important`, which apply after all the others.
    important:   Vec<Rule>,
+   /// The rules of what an element only passes on to those in it, the
+   /// `!important` ones last: they apply ahead of all the others.
+   passed_on:   [Vec<Rule>; 2],
    /// Whether the block being read is for dark mode only.
    within_dark: bool,
    /// The web surfaces the rules for dark mode have styled.
@@ -580,6 +591,10 @@ impl Reader<'_> {
    fn rules(&mut self, list: &Statement<'_>, body: &str, base: usize) -> Result<(), String> {
       let mut found = Vec::new();
       for text in crate::read::list(list.head) {
+         if web::is_open_tab(text) {
+            self.tab_line(body)?;
+            continue;
+         }
          let before = found.len();
          if let Some(surface) = Surface::read(text) {
             found.push((text, Some(surface)));
@@ -591,6 +606,9 @@ impl Reader<'_> {
          if found.len() == before {
             found.push((text, None));
          }
+      }
+      if found.is_empty() {
+         return Ok(());
       }
       if found.iter().all(|(_, surface)| surface.is_none()) {
          return self.rule(list.head, body, base, None);
@@ -619,6 +637,7 @@ impl Reader<'_> {
          }
          let select = format!("{}{}", surface.select, surface.hover);
          let (before, first) = (self.props, self.rules.len());
+         let urgent = self.important.len();
          if let Some(frame) = surface.frame() {
             // What it can't read is told of the surface itself, below.
             let problems = self.problems.len();
@@ -633,11 +652,38 @@ impl Reader<'_> {
             self.styled(surface);
             self.laid_out(surface, first)?;
          }
+         if surface.part.is_some_and(Part::passes_on) {
+            let [plain, important] = &mut self.passed_on;
+            plain.extend(self.rules.drain(first..));
+            important.extend(self.important.drain(urgent..));
+         }
       }
       if others.is_empty() {
          return Ok(());
       }
       self.rule(&others.join(", "), body, base, None)
+   }
+
+   /// The color that `body` gives the line under an open tab by its variable.
+   /// The line fades in, so it keeps the alpha it has.
+   fn tab_line(&mut self, body: &str) -> Result<(), String> {
+      let colors = declarations(body, 0)
+         .filter_map(|said| said.said.ok())
+         .filter(|&(name, _)| name == "--selected-tab-item-color")
+         .map(|(_, color)| color)
+         .collect::<Vec<_>>();
+      let important = colors
+         .iter()
+         .rfind(|color| strip_important(color) != color.trim());
+      let Some(color) = important.or_else(|| colors.last()) else {
+         return Ok(());
+      };
+      self.rule(
+         "TabBar #el > #el > #el::box",
+         &format!("background-tint: {color}"),
+         0,
+         None,
+      )
    }
 
    /// The fills that `body` gives the parts of the settings by its variables.
@@ -669,13 +715,17 @@ impl Reader<'_> {
    /// What `body` says of the lines around `surface`, for the elements that
    /// draw them here.
    fn lines(&mut self, surface: Surface, body: &str) -> Result<(), String> {
+      let em = surface.part.map(|part| self.ems(part, body)[1]);
       for Said { said, .. } in declarations(body, 0) {
          let Some((name, value)) = said.ok().filter(|(name, _)| {
-            name.eq_ignore_ascii_case("box-shadow") || name.starts_with("border")
+            name.eq_ignore_ascii_case("box-shadow")
+               || name.starts_with("border")
+               || name.starts_with("margin")
+               || name.eq_ignore_ascii_case("color")
          }) else {
             continue;
          };
-         let Ok((important, props)) = self.declaration(name, value, None) else {
+         let Ok((important, props)) = self.declaration(name, value, em) else {
             continue;
          };
          let end = if important { " !important" } else { "" };
@@ -925,7 +975,12 @@ impl Reader<'_> {
          .then(|| first_image(bare, self.images))
          .flatten();
       let props = match picture {
-         Some(picture) => vec![Prop::Picture(picture)],
+         Some(picture) => {
+            let position = (name == "background")
+               .then(|| picture_position(bare))
+               .flatten();
+            std::iter::once(Prop::Picture(picture)).chain(position).collect()
+         },
          None => declaration(&name, bare)?,
       };
       Ok((bare != value.trim(), props))
@@ -948,6 +1003,8 @@ mod tests {
          },
          selector::Level,
       },
+      images::ThemeImage,
+      wallpaper::WallpaperFilter,
    };
 
    fn read(css: &str) -> Elements {
@@ -1034,22 +1091,386 @@ mod tests {
       let rules = &found.dark.rules[LIKE_THE_WEB.len()..];
       ends(&found.dark, &[
          WEB,
+         "#user-settings-sidebar-scroller > Text::text",
+         // Its lines are its color where they say `currentColor`.
+         "#user-settings-sidebar-scroller > Text::before",
+         "#user-settings-sidebar-scroller > Text::after",
          r"#layer-trap-user-settings #\{\}-scrim #\{\} > ::box",
          r"#layer-trap-user-settings #\{\}-scrim #\{\}",
          "#user-settings-sidebar-landmark",
          "ActiveFill::box",
          "#us-* > ::box",
-         "#user-settings-sidebar-scroller > Text::text",
+         "#user-settings-sidebar-scroller > #sunbird-* > ::box",
          r"#layer-trap-user-settings #\{\} > #el > #el > #el > ::box",
          "#user-settings-sidebar-landmark > ::box",
       ]);
       // Without the blur, 35% of what showed through still does.
-      assert!(rules[0].props.iter().any(|prop| {
+      assert!(rules[3].props.iter().any(|prop| {
          matches!(prop, Prop::Gradient(gradient)
             if gradient.stops[0].0.is_some_and(|color| color.a == 220))
       }));
       let red = parse_css_color("#d6334a").expect("a color");
-      assert_eq!(*rules[7].props, [Prop::BorderColor(red)]);
+      assert_eq!(*rules[10].props, [Prop::BorderColor(red)]);
+   }
+
+   /// The rules a theme written for the web has for a heading of the settings,
+   /// its lines, the open page's row and the buttons.
+   #[test]
+   fn a_heading_of_the_settings_has_the_lines_and_letters_of_the_web() {
+      let found = read(
+         ".sectionLabel_cR4ic2 { justify-content: center } .sectionLabel_cR4ic2::before { \
+          content: \"\"; height: 2px; flex-grow: 1; background: linear-gradient(to left, #d6334a \
+          50%, transparent) } .sectionLabel_cR4ic2::after { content: \"\"; height: 2px; \
+          flex-grow: 1; background: linear-gradient(to right, #d6334a 50%, transparent) } \
+          .label_cR4ic2 { color: #d6334a !important; margin: 0 5px } [class*=\"modal_\"] \
+          [class*=\"sectionLabel_\"] { letter-spacing: 0.14em; color: #fff !important; }",
+      );
+      assert_eq!(found.problems, []);
+      let red = parse_css_color("#d6334a").expect("a color");
+      let text = Selector::parse("#user-settings-sidebar-scroller > Text::text").expect("text");
+      let said = found
+         .dark
+         .rules
+         .iter()
+         .filter(|rule| rule.selector == text)
+         .flat_map(|rule| rule.props.iter().cloned())
+         .collect::<Vec<_>>();
+      assert!(said.contains(&Prop::LetterSpacing(Len::Dpx(2.8))), "{said:?}");
+      // The label's own color wins over the one the row passes on.
+      assert_eq!(
+         said
+            .iter()
+            .rfind(|prop| matches!(prop, Prop::TextColor(_))),
+         Some(&Prop::TextColor(red))
+      );
+      assert!(found.dark.index.letters);
+      for (side, corner) in [("before", 1), ("after", 3)] {
+         let line = Selector::parse(&format!("#user-settings-sidebar-scroller > Text::{side}")).expect(side);
+         let props = found
+            .dark
+            .rules
+            .iter()
+            .filter(|rule| rule.selector == line)
+            .flat_map(|rule| rule.props.iter())
+            .collect::<Vec<_>>();
+         for want in [
+            Prop::Join(crate::elements::props::Join::Text),
+            Prop::Content(String::new()),
+            Prop::FlexGrow(1.0),
+            Prop::Size(Sizes::Size, Axis::Height, Len::Dpx(2.0)),
+            Prop::Edge(Edges::Margin, corner, Len::Dpx(5.0)),
+         ] {
+            assert!(props.contains(&&want), "{side}: {want:?} in {props:?}");
+         }
+         assert!(props.iter().any(|prop| {
+            matches!(prop, Prop::Gradient(gradient) if gradient.stops[0].0 == Some(red))
+         }));
+      }
+   }
+
+   /// Its heading is as wide as the list however many unnamed boxes lie
+   /// between, and what a row of the list holds is not.
+   #[test]
+   fn a_heading_of_the_settings_is_as_wide_as_their_list_at_any_depth() {
+      let found = read(".sectionLabel_cR4ic2::before { content: \"\"; flex-grow: 1 }");
+      let named = |name: &'static [u8], container| {
+         Level {
+            name,
+            container,
+            ..Level::EMPTY
+         }
+      };
+      let widened = |between: &[Level<'static>]| {
+         let path = [
+            &[named(b"user-settings-sidebar-scroller", true)],
+            between,
+            &[named(b"mana_gpui::components::text::Text", false), Level::EMPTY],
+         ]
+         .concat();
+         found.dark.rules.iter().any(|rule| {
+            rule.props.contains(&Prop::Size(Sizes::Size, Axis::Width, Len::Fraction(1.0)))
+               && rule.selector.matches(&path)
+         })
+      };
+      for depth in 0..5 {
+         assert!(widened(&vec![Level::EMPTY; depth]), "{depth} between");
+      }
+      assert!(!widened(&[named(b"us-account", true)]));
+      assert!(!widened(&[Level::EMPTY, named(b"us-account", true), Level::EMPTY]));
+   }
+
+   #[test]
+   fn a_row_of_the_settings_and_a_button_are_known_by_their_hash() {
+      let found = read(
+         ".item_xyJHva.active_xyJHva { background: #d6334a; border-radius: 4px } \
+          .item_xyJHva:hover { background: #111 } .button_F7qvhY { border-radius: 4px; \
+          background: #111 } .vc-btn-primary { background: #111; border-radius: 4px }",
+      );
+      assert_eq!(found.problems, []);
+      let rounds = |select: &str| {
+         let select = Selector::parse(select).expect(select);
+         let props = found
+            .dark
+            .rules
+            .iter()
+            .filter(|rule| rule.selector == select)
+            .flat_map(|rule| rule.props.iter())
+            .collect::<Vec<_>>();
+         let filled = props.iter().any(|prop| matches!(prop, Prop::Background(_)));
+         let round = Prop::Edge(Edges::Radius, 0, Len::Dpx(4.0));
+         (filled, props.contains(&&round))
+      };
+      assert_eq!(rounds("ActiveFill::box"), (true, true));
+      assert_eq!(rounds("#us-* > ::box"), (true, false));
+      assert_eq!(
+         rounds("#user-settings-sidebar-scroller > #sunbird-* > ::box"),
+         (true, false)
+      );
+      assert_eq!(rounds("Button > *:not(#sunbird-*)::box"), (false, true));
+      assert_eq!(rounds("#sunbird-*-primary::box"), (false, true));
+   }
+
+   /// All the properties of the rules for `select`.
+   fn props_of(sheet: &Sheet, select: &str) -> Vec<Prop> {
+      let select = Selector::parse(select).expect(select);
+      sheet
+         .rules
+         .iter()
+         .filter(|rule| rule.selector == select)
+         .flat_map(|rule| rule.props.iter().cloned())
+         .collect()
+   }
+
+   #[test]
+   fn a_profile_has_the_picture_of_the_theme_behind_it() {
+      let found = read(
+         ":is(.user-profile-modal,.user-profile-modal-v2,.user-profile-popout):not(.custom-user-profile-theme)::before { \
+          content: \"\"; position: absolute; width: 100%; height: 100%; background: \
+          url(https://a.b/c.png) 77% 42%/cover no-repeat; background-attachment: scroll; filter: \
+          brightness(0.5) blur(8px); border-radius: inherit; z-index: -1 }\n\
+          .outer_P1YEjQ:not(.custom-user-profile-theme) { background: rgba(2, 1, 3, 0.6) }\n\
+          .outer_P1YEjQ:not(.custom-user-profile-theme) .outer_rmCN9_ { background: rgba(3, 1, 4, \
+          0.8) }",
+      );
+      assert_eq!(found.problems, []);
+      let popout = props_of(&found.dark, "#profile-popout::before");
+      assert_eq!(popout.iter().filter(|prop| matches!(prop, Prop::Picture(_))).count(), 1);
+      assert!(popout.contains(&Prop::BackgroundOver(Color {
+         r: 2,
+         g: 1,
+         b: 3,
+         a: 153,
+      })));
+      let props = props_of(&found.dark, "#profile-modal::before");
+      let last = |wanted: &dyn Fn(&Prop) -> bool| props.iter().rev().find(|prop| wanted(prop)).cloned();
+      assert_eq!(
+         last(&|prop| matches!(prop, Prop::Size(Sizes::Size, Axis::Width, _))),
+         Some(Prop::Size(Sizes::Size, Axis::Width, Len::Dpx(960.0))),
+         "a picture is cut to a size that is known"
+      );
+      assert!(matches!(
+         last(&|prop| matches!(prop, Prop::Picture(_))),
+         Some(Prop::Picture(ThemeImage::Url(url))) if url == "https://a.b/c.png"
+      ));
+      assert_eq!(
+         last(&|prop| matches!(prop, Prop::PicturePosition(_))),
+         Some(Prop::PicturePosition([0.77, 0.42]))
+      );
+      assert_eq!(
+         last(&|prop| matches!(prop, Prop::PictureFilter(_))),
+         Some(Prop::PictureFilter(WallpaperFilter {
+            blur:       8.0,
+            brightness: 0.5,
+            saturate:   1.0,
+         }))
+      );
+      assert_eq!(
+         last(&|prop| matches!(prop, Prop::BackgroundOver(_))),
+         Some(Prop::BackgroundOver(Color {
+            r: 2,
+            g: 1,
+            b: 3,
+            a: 153,
+         }))
+      );
+      assert_eq!(props_of(&found.dark, "#profile-modal #profile"), [
+         Prop::Background(Color {
+            r: 3,
+            g: 1,
+            b: 4,
+            a: 204,
+         })
+      ]);
+   }
+
+   #[test]
+   fn an_important_color_of_an_open_tab_wins() {
+      let found = read(
+         ".top_6zZYhF .item_6zZYhF.selected_6zZYhF { --selected-tab-item-color: #f00 !important; \
+          --selected-tab-item-color: #00f }",
+      );
+      let line = props_of(&found.dark, "TabBar #el > #el > #el::box");
+      assert_eq!(line, [Prop::BackgroundTint(Color {
+         r: 255,
+         g: 0,
+         b: 0,
+         a: 255,
+      })]);
+   }
+
+   #[test]
+   fn the_line_under_an_open_tab_has_the_color_of_the_web() {
+      let found = read(
+         ".top_6zZYhF .item_6zZYhF.selected_6zZYhF { --selected-tab-item-color: var(--accent); \
+          color: #fff }\n.custom-user-profile-theme .top_6zZYhF .item_6zZYhF.selected_6zZYhF { \
+          --selected-tab-item-color: #000 }",
+      );
+      let line = props_of(&found.dark, "TabBar #el > #el > #el::box");
+      assert_eq!(line, [Prop::BackgroundTint(Color {
+         r: 0x46,
+         g: 0xAE,
+         b: 0xC5,
+         a: 255,
+      })]);
+   }
+
+   #[test]
+   fn the_heading_of_the_messages_has_the_lines_and_letters_of_the_web() {
+      let found = read(
+         ".privateChannelsHeaderContainer_a { color: #d6334a } .headerText_Bce46W { display: flex; text-transform: uppercase; font-size: \
+          14px; font-weight: 700; align-items: center } .headerText_Bce46W::before { content: \
+          \"\"; height: 2px; flex-grow: 1; background: linear-gradient(to left, currentColor \
+          50%, transparent); margin-right: 5px } .headerText_Bce46W::after { content: \"\"; \
+          height: 2px; flex-grow: 1; background: linear-gradient(to right, currentColor 50%, \
+          transparent); margin-left: 5px }",
+      );
+      assert_eq!(found.problems, []);
+      assert!(found.dark.index.letters);
+      let red = Prop::TextColor(parse_css_color("#d6334a").expect("a color"));
+      let text = props_of(&found.dark, "#dm-header Text::text");
+      for want in [&red, &Prop::Uppercase(true), &Prop::FontWeight(700.0)] {
+         assert!(text.contains(want), "{want:?} in {text:?}");
+      }
+      for (side, corner) in [("before", 1), ("after", 3)] {
+         let line = props_of(&found.dark, &format!("#dm-header Text::{side}"));
+         for want in [
+            // What `currentColor` stands for in its gradient.
+            &red,
+            &Prop::Join(crate::elements::props::Join::Text),
+            &Prop::Content(String::new()),
+            &Prop::FlexGrow(1.0),
+            &Prop::Size(Sizes::Size, Axis::Height, Len::Dpx(2.0)),
+            &Prop::Edge(Edges::Margin, corner, Len::Dpx(5.0)),
+         ] {
+            assert!(line.contains(want), "{side}: {want:?} in {line:?}");
+         }
+      }
+   }
+
+   #[test]
+   fn a_dialog_without_a_border_loses_its_outline_alone() {
+      let found = read(
+         ":is(.root__KoJTP, .container_dvN-MP) { background: #111; border: none; box-shadow: \
+          none }",
+      );
+      assert_eq!(found.problems, []);
+      let props = props_of(
+         &found.dark,
+         r"#layer-trap-user-settings #\{\}-scrim #\{\} > ::box",
+      );
+      assert!(
+         props.len() > 1
+            && props.iter().all(|prop| matches!(prop, Prop::Edge(Edges::BorderWidth, ..))),
+         "{props:?}"
+      );
+      assert_eq!(read(".root_a { border: none }").dark.rules.len(), 0);
+   }
+
+   #[test]
+   fn the_open_row_is_filled_by_what_the_web_lays_over_it() {
+      let found = read(
+         ".interactive_zln_tS { transition: all .15s; border-radius: 4px } \
+          .interactive_zln_tS::before { content: \"\"; right: 100%; border-radius: 4px } \
+          .interactive_zln_tS:hover { background: #111 } \
+          .interactive_zln_tS.interactiveSelected_zln_tS { background-color: rgba(0, 0, 0, 0); \
+          color: #fff } .interactive_zln_tS.interactiveSelected_zln_tS::before { right: 0; \
+          background: #d6334a; animation: slide .3s }",
+      );
+      assert_eq!(found.problems, []);
+      let color = |text| parse_css_color(text).expect("a color");
+      let round = Prop::Edge(Edges::Radius, 0, Len::Dpx(4.0));
+      assert!(props_of(&found.dark, "#dm-list-box #list-row-*::box").contains(&round));
+      assert_eq!(
+         props_of(&found.dark, "#dm-list-box #list-row-hover::box"),
+         [Prop::Background(color("#111"))]
+      );
+      assert_eq!(
+         props_of(&found.dark, "#dm-list-box #list-row-selected::box"),
+         [
+            Prop::Background(color("rgba(0, 0, 0, 0)")),
+            Prop::BackgroundOver(color("#d6334a")),
+         ]
+      );
+   }
+
+   #[test]
+   fn a_line_beside_a_heading_is_as_far_off_in_ems_as_in_pixels() {
+      for (own, far) in [("", 7.0), ("font-size: 28px; ", 14.0)] {
+         let found = read(&format!(".label_cR4ic2 {{ {own}margin: 0 0.5em }}"));
+         for (select, side) in [("before", 1), ("after", 3)] {
+            let select = format!("#user-settings-sidebar-scroller > Text::{select}");
+            assert_eq!(
+               props_of(&found.dark, &select).last(),
+               Some(&Prop::Edge(Edges::Margin, side, Len::Dpx(far)))
+            );
+         }
+      }
+   }
+
+   #[test]
+   fn a_kind_of_button_has_its_fill_and_the_color_of_its_border() {
+      let found = read(
+         ".secondary_F7qvhY { background: rgba(0, 0, 0, 0); border-color: #d6334a } \
+          .secondary_F7qvhY:hover { border-color: #b0263b }",
+      );
+      assert_eq!(found.problems, []);
+      let color = |text| parse_css_color(text).expect("a color");
+      assert_eq!(
+         props_of(&found.dark, "Button #button-secondary*::box"),
+         [
+            Prop::Background(color("rgba(0, 0, 0, 0)")),
+            Prop::BorderColor(color("#d6334a")),
+         ]
+      );
+      assert_eq!(
+         props_of(&found.dark, "Button #button-secondary-hover::box"),
+         [Prop::BorderColor(color("#b0263b"))]
+      );
+   }
+
+   #[test]
+   fn a_button_of_ours_keeps_the_corners_of_discords_own() {
+      let discords = Selector::parse("Button > *:not(#sunbird-*)::box").expect("a selector");
+      let level = |name: &'static [u8], target| {
+         Level {
+            name,
+            target,
+            container: false,
+            ..Level::EMPTY
+         }
+      };
+      let path = |id: &'static [u8]| {
+         [
+            level(b"mana_gpui::components::button::Button", Target::Div),
+            level(id, Target::Div),
+            level(b"", Target::Box),
+         ]
+      };
+      assert!(discords.matches(&path(b"us-save")));
+      assert!(!discords.matches(&path(b"sunbird-tree-1-2")));
+      let ours = Selector::parse("#sunbird-*-primary::box").expect("a selector");
+      assert!(ours.matches(&path(b"sunbird-tree-1-2-primary")));
+      assert!(!ours.matches(&path(b"sunbird-tree-1-2")));
    }
 
    #[test]

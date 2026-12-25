@@ -46,11 +46,20 @@ interface appearance {
    /// Saved, so it comes back when Discord starts.
    apply-theme: func(file: string) -> result<look, look-error>;
    theme-css: func(css: string) -> result<look, look-error>;
+   /// Element rules (`docs/element-rules.md`) after those of the theme and of Quick CSS, which stay
+   /// as they are. Several add up, the newest last. `:root` variables in it are for element rules
+   /// alone and color nothing of Discord's. Fails when no rule in it can be read. Desktop only,
+   /// where element rules run.
+   element-rules: func(css: string) -> result<look, look-error>;
    open-themes-folder: func() -> result<_, look-error>;
    /// Installed font families.
    fonts: func() -> result<list<string>, look-error>;
    /// An empty name keeps Discord's font for that slot.
    set-fonts: func(main: string, mono: string) -> result<look, look-error>;
+   /// Hands Discord the TTF or OTF file `bytes`, like one a plugin downloaded, until it closes, and
+   /// answers the families in it as `set-fonts` takes them. Nothing is installed or saved. `failed`
+   /// for any other file, one over 16 MiB, or once plugins handed it 128 MiB. Desktop only.
+   load-font: async func(bytes: list<u8>) -> result<list<string>, look-error>;
    /// Desktop only. A format over 128 characters or with an unclosed `[` fails. Messages on
    /// screen change when Discord next builds their rows. `<t:..>` timestamps in message text
    /// stay as they are.

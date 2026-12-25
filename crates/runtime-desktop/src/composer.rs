@@ -73,6 +73,12 @@ struct InstalledDmRows {
 
 static GIFT: OnceLock<CodePatch> = OnceLock::new();
 static DM_ROWS: OnceLock<InstalledDmRows> = OnceLock::new();
+/// Has every message box draw again, from any thread.
+#[cfg(all(x86_desktop, windows))]
+pub fn redraw() {
+   buttons::invalidate_composers();
+}
+
 /// Plugins holding the gift button hidden.
 static HIDERS: Mutex<usize> = Mutex::new(0);
 
