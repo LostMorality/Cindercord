@@ -1298,7 +1298,7 @@ pub(super) fn render_tab(
          })
          .collect(),
    };
-   let (root, query) = super::page::toolbar(b, root, search, &dropdown, import_buttons(b));
+   let (root, query) = super::page::toolbar(b, root, search, &dropdown, None, import_buttons(b));
    let empty = if themes.is_empty() {
       "Import a theme file, ZIP or link, or copy a theme folder into Themes."
    } else {
@@ -1434,7 +1434,7 @@ fn card(b: &Builder, listed: Listed, supported: bool) -> RawDiv {
       }
       desc.push_str(&part);
    }
-   let mut text = card_text(b, &theme.name, &desc, None);
+   let mut text = card_text(b, &theme.name, None, &desc, None);
    text = b.push_div(text, footer(b, &theme, pinned.is_some()));
    let links = links(&theme);
    if !links.is_empty() {
@@ -1560,7 +1560,7 @@ fn pack_card(b: &Builder, pack: &phoenix_themes::icon_packs::Pack, active: Optio
       }
       desc.push_str(&part);
    }
-   let text = card_text(b, &pack.name, &desc, None);
+   let text = card_text(b, &pack.name, None, &desc, None);
    let info = if let Some(preview) = pack.preview.as_deref()
       && let Some(path) = crate::icons::register(preview)
       && let Some(mut icon) = svg_any(path, gpui_px(22.0), b.theme.text)

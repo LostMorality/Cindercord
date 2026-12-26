@@ -64,7 +64,7 @@ pub(super) fn render(
    column = match ui.tab {
       Tab::Plugins => {
          let search = crate::modal::search_field(app, window);
-         plugins::render_tab(b, column, all, ui, search)
+         plugins::render_tab(b, column, all, ui, search, window, app)
       },
       Tab::Catalog => {
          let search = crate::modal::search_field(app, window);
@@ -203,13 +203,15 @@ pub(super) struct Dropdown {
    pub(super) options: Vec<(&'static str, bool, Action)>,
 }
 
-/// The toolbar: search, then the filter picker with `actions` beside it.
+/// The toolbar: search, then the filter picker with `actions` beside it, and
+/// between them any `more` filter, which may be taller than the row.
 /// Returns what the search box holds.
 pub(super) fn toolbar(
    b: &Builder,
    root: RawDiv,
    search: Option<PageField>,
    dropdown: &Dropdown,
+   more: Option<RawDiv>,
    actions: RawDiv,
 ) -> (RawDiv, String) {
    let mut bar = b.card(10.0, 12.0, 10.0, 0.22);
@@ -224,6 +226,10 @@ pub(super) fn toolbar(
    }
 
    let mut row = b.h_row(10.0, true);
+   if more.is_some() {
+      const ALIGN_START: u8 = 2;
+      b.style_div(&mut row, |s| s.set(s.at.align_items, ALIGN_START));
+   }
    // Discord's own select, where this build has one.
    let mut native = false;
    let names: Vec<&str> = dropdown.options.iter().map(|&(label, ..)| label).collect();
@@ -271,6 +277,9 @@ pub(super) fn toolbar(
       row = b.push_div(row, picker);
       picker_menu
    };
+   if let Some(more) = more {
+      row = b.push_div(row, more);
+   }
    row = b.push_div(row, actions);
    bar = b.push_div(bar, row);
 

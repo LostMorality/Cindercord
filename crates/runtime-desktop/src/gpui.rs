@@ -35,6 +35,7 @@ use phoenix_runtime::{
       LICENSES,
    },
    plugin_list::matches_query,
+   plugin_shelf::Show,
    update::{
       self,
       Listed,
@@ -50,12 +51,12 @@ use phoenix_sigs::{
          StyleOffsets,
          TextLine,
       },
+      modal::ListenerPush,
       select,
       svg::{
          SvgBuilders,
          svg_builders,
       },
-      modal::ListenerPush,
       vec_push::VecPush,
    },
 };
@@ -656,13 +657,6 @@ pub fn select_tab(tab: Tab) {
    UI_STATE.lock().unwrap_or_else(PoisonError::into_inner).tab = tab;
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PluginFilter {
-   All,
-   Enabled,
-   Disabled,
-}
-
 /// Which themes the Themes tab lists, as Equicord's filter offers.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ThemeFilter {
@@ -704,17 +698,17 @@ impl ThemeFilter {
 }
 
 #[derive(Clone)]
-#[cfg_attr(
-   x86_desktop,
-   expect(
-      clippy::struct_excessive_bools,
-      reason = "each bool is one independent dropdown's open state"
-   )
+#[expect(
+   clippy::struct_excessive_bools,
+   reason = "each bool is one independent dropdown's open state"
 )]
 struct UiState {
    tab:                 Tab,
-   filter:              PluginFilter,
+   filter:              Show,
    filter_open:         bool,
+   /// The tags a plugin must all have to be listed.
+   tags:                Vec<&'static str>,
+   tags_open:           bool,
    theme_filter:        ThemeFilter,
    theme_filter_open:   bool,
    catalog_filter:      Option<CatalogGroup>,
@@ -744,8 +738,10 @@ impl Default for UiState {
    fn default() -> Self {
       Self {
          tab:                 Tab::General,
-         filter:              PluginFilter::All,
+         filter:              Show::All,
          filter_open:         false,
+         tags:                Vec::new(),
+         tags_open:           false,
          catalog_filter:      None,
          catalog_filter_open: false,
          catalog_installed:   Installed::Shown,
@@ -772,8 +768,11 @@ fn set_all_plugins(on: bool) {
 #[derive(Clone)]
 enum Action {
    SetTab(Tab),
-   SetFilter(PluginFilter),
+   SetFilter(Show),
    ToggleFilterMenu,
+   /// Ticks or unticks a tag the Plugins tab filters by.
+   ToggleTag(&'static str),
+   ToggleTagMenu,
    SetCatalogFilter(Option<CatalogGroup>),
    ToggleCatalogFilterMenu,
    /// The catalog's Hide Installed tick box, with what a press sets.
@@ -1037,6 +1036,19 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::ToggleFilterMenu => {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.filter_open = !ui.filter_open;
+         },
+         Action::ToggleTag(tag) => {
+            let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(at) = ui.tags.iter().position(|&held| held == tag) {
+               ui.tags.remove(at);
+            } else {
+               ui.tags.push(tag);
+               ui.tags.sort_unstable();
+            }
+         },
+         Action::ToggleTagMenu => {
+            let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            ui.tags_open = !ui.tags_open;
          },
          Action::SetThemeFilter(filter) => {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -4035,24 +4047,6 @@ pub fn render_sunbird_page(
    true
 }
 
-impl PluginFilter {
-   const fn label(self) -> &'static str {
-      match self {
-         Self::All => "Show All",
-         Self::Enabled => "Show Enabled",
-         Self::Disabled => "Show Disabled",
-      }
-   }
-
-   const fn keeps(self, plugin: &phoenix_runtime::PluginInfo) -> bool {
-      match self {
-         Self::All => true,
-         Self::Enabled => plugin.state.is_on(),
-         Self::Disabled => !plugin.state.is_on(),
-      }
-   }
-}
-
 impl CatalogGroup {
    const fn label(group: Option<Self>) -> &'static str {
       match group {
@@ -4093,7 +4087,7 @@ fn render_filters(
    dropdown: &Dropdown,
    actions: RawDiv,
 ) -> (RawDiv, String) {
-   page::toolbar(b, root, search, dropdown, actions)
+   page::toolbar(b, root, search, dropdown, None, actions)
 }
 
 /// `cards` two to a row under a "`title` (count)" label, or `empty` when there
@@ -4111,7 +4105,7 @@ fn grid_card(
    badge: Option<RawDiv>,
    controls: RawDiv,
 ) -> RawDiv {
-   plugins::frame(b, plugins::card_text(b, title, desc, badge), controls)
+   plugins::frame(b, plugins::card_text(b, title, None, desc, badge), controls)
 }
 
 /// What Cindercord is built on, its licence and the way to read every

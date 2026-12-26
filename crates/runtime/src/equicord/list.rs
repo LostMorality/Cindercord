@@ -310,6 +310,16 @@ pub struct RawPlugin {
 }
 
 impl RawPlugin {
+   /// Where it is in Equicord's sources and what a search or filter goes by.
+   pub(crate) fn listed(self) -> crate::plugin_shelf::Listed {
+      crate::plugin_shelf::Listed {
+         name:  self.name,
+         path:  self.file_path,
+         tags:  self.tags,
+         terms: self.search_terms,
+      }
+   }
+
    fn from_raw(raw: RawEntry) -> Option<Self> {
       let name = one_line(&raw.name, MAX_NAME);
       if name.is_empty() || !path_ok(&raw.file_path) {

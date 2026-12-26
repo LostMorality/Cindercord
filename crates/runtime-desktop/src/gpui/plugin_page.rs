@@ -262,6 +262,18 @@ fn about(plugin: &phoenix_runtime::PluginInfo) -> String {
 
 fn page_actions(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalButton> {
    let mut actions = Vec::new();
+   let owned = plugin.name.clone();
+   let label = if phoenix_runtime::plugin_shelf::is_favorite(&owned) {
+      "Unfavorite"
+   } else {
+      "Favorite"
+   };
+   actions.push(page_button(label, false, move || {
+      if !phoenix_runtime::plugin_shelf::toggle_favorite(&owned) {
+         phoenix_ui_desktop::toast("Your favorites could not be saved");
+      }
+      refresh(&owned);
+   }));
    // A wasm plugin has no JS source to edit.
    if !phoenix_runtime::runs_wasm(&plugin.name) {
       let owned = plugin.name.clone();

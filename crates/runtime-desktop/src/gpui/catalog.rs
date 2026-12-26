@@ -84,7 +84,7 @@ pub(super) fn render_tab(
    let mut actions = b.h_row(12.0, false);
    actions = hide_installed(b, actions, ui.catalog_installed);
    actions = b.push_div(actions, buttons);
-   let (mut root, query) = super::page::toolbar(b, root, search, &dropdown, actions);
+   let (mut root, query) = super::page::toolbar(b, root, search, &dropdown, None, actions);
 
    repos::fetch_all(false);
    let added = repos::list();
@@ -296,7 +296,7 @@ fn item_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
       },
       (compat, chip) => chip.or(compat),
    };
-   let text = super::plugins::card_text(b, &item.name, &desc, badge);
+   let text = super::plugins::card_text(b, &item.name, None, &desc, badge);
 
    let variant = if installed {
       BtnVariant::Secondary

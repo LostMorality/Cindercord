@@ -1,20 +1,34 @@
 //! The Plugins tab: one toolbar for search, install and bulk actions, then an
 //! equal-height card grid.
 
-use phoenix_runtime::PluginInfo;
+use std::{
+   ffi::c_void,
+   sync::{
+      Arc,
+      Mutex,
+      PoisonError,
+   },
+};
+
+use phoenix_runtime::{
+   PluginInfo,
+   plugin_shelf::{
+      self,
+      Show,
+      TAGS,
+   },
+};
 
 use super::{
    Action,
    Builder,
    DesktopCompat,
-   PluginFilter,
    RawDiv,
    UiState,
    chain,
    chrome::Theme,
    fraction,
    gpui_px,
-   matches_query,
 };
 
 /// Settings' gear, for a card whose plugin or theme has settings.
@@ -32,6 +46,15 @@ const INFO_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 
                         3.8 A8.2 8.2 0 1 1 12 20.2 A8.2 8.2 0 1 1 12 3.8Z M10.9 10.5 H13.1 V17 \
                         H10.9Z M12 6.4 A1.35 1.35 0 1 0 12 9.1 A1.35 1.35 0 1 0 12 6.4Z\"/></svg>";
 
+/// The tag box's search field.
+const TAG_FIELD: &str = "sunbird-plugin-tags-search";
+/// How tall the tags grow before they scroll.
+const TAG_MENU_HEIGHT: f32 = 260.0;
+
+/// What is typed over the open tag list, and how many times it was closed: a
+/// late change from before a close must not reach the next opening.
+static TAG_QUERY: Mutex<(u64, String)> = Mutex::new((0, String::new()));
+
 /// The filters, the install buttons and the bulk controls, then the plugin
 /// grid.
 pub(super) fn render_tab(
@@ -40,17 +63,14 @@ pub(super) fn render_tab(
    plugins: &[PluginInfo],
    ui: &UiState,
    search: Option<crate::modal::PageField>,
+   window: *mut c_void,
+   app: *mut c_void,
 ) -> RawDiv {
-   const FILTERS: [PluginFilter; 3] = [
-      PluginFilter::All,
-      PluginFilter::Enabled,
-      PluginFilter::Disabled,
-   ];
    let dropdown = super::page::Dropdown {
       label:   ui.filter.label(),
       open:    ui.filter_open,
       toggle:  Action::ToggleFilterMenu,
-      options: FILTERS
+      options: Show::ALL
          .into_iter()
          .map(|filter| {
             (
@@ -61,22 +81,77 @@ pub(super) fn render_tab(
          })
          .collect(),
    };
-   let (root, query) = super::page::toolbar(b, root, search, &dropdown, toolbar_actions(b));
+   let tags = tag_picker(b, ui, window, app);
+   let (root, query) =
+      super::page::toolbar(b, root, search, &dropdown, Some(tags), toolbar_actions(b));
 
-   let cards = plugins
+   let listing = plugin_shelf::list(plugins, ui.filter, &ui.tags, &query);
+   let cards = listing
+      .plugins
       .iter()
-      .filter(|plugin| {
-         ui.filter.keeps(plugin)
-            && matches_query(&plugin.name, plugin.header.description.as_deref(), &query)
-      })
-      .map(|plugin| card(b, plugin))
+      .map(|plugin| card(b, plugin, listing.new.contains(&plugin.name)))
       .collect();
    let empty = if plugins.is_empty() {
       "Open Plugin Catalog to install plugins."
+   } else if ui.filter == Show::ApiPlugins {
+      "Equicord's API plugins are built into Cindercord, so there is nothing to switch."
    } else {
-      "No plugins match the current filters."
+      "No plugins meet the search criteria."
    };
    b.push_div(root, grid(b, "Plugins", cards, empty, Some(bulk_links(b))))
+}
+
+/// Equicord's "Filter by Tags": a box naming the ticked tags and, while open,
+/// every tag under a search field.
+fn tag_picker(b: &Builder, ui: &UiState, window: *mut c_void, app: *mut c_void) -> RawDiv {
+   let shown = match ui.tags.as_slice() {
+      [] => "Filter by Tags".to_owned(),
+      [one] => (*one).to_owned(),
+      [first, rest @ ..] => format!("{first} and {} more", rest.len()),
+   };
+   let mut typed = TAG_QUERY.lock().unwrap_or_else(PoisonError::into_inner);
+   if !ui.tags_open {
+      typed.0 += 1;
+      typed.1.clear();
+   }
+   let opening = typed.0;
+   let found = crate::modal::search_select::closest_labels(&typed.1, TAGS.into_iter());
+   drop(typed);
+   let labels = found
+      .iter()
+      .map(|&at| (TAGS[at], ui.tags.contains(&TAGS[at])))
+      .collect::<Vec<_>>();
+   let (mut picker, menu) = b.dropdown(&shown, ui.tags_open, &labels, true, |div, at| {
+      let action = at.map_or(Action::ToggleTagMenu, |at| {
+         Action::ToggleTag(TAGS[found[at]])
+      });
+      b.clickable(div, action)
+   });
+   let full = |div: &mut RawDiv| b.style_div(div, |s| s.length(s.at.size[0], fraction(1.0)));
+   full(&mut picker);
+   let mut column = b.v_stack(6.0);
+   b.style_div(&mut column, |s| s.length(s.at.size[0], gpui_px(240.0)));
+   column = b.push_div(column, picker);
+   let Some(mut menu) = menu else {
+      crate::modal::forget_text_box(TAG_FIELD);
+      return column;
+   };
+   let on_change: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |text| {
+      let mut typed = TAG_QUERY.lock().unwrap_or_else(PoisonError::into_inner);
+      if typed.0 != opening {
+         return;
+      }
+      typed.1 = text;
+      drop(typed);
+      crate::settings::refresh();
+   });
+   if let Some(mut field) = crate::modal::text_box(TAG_FIELD, "Search", &on_change, window, app) {
+      full(&mut field);
+      column = b.push_div(column, field);
+   }
+   full(&mut menu);
+   let menu = crate::modal::scrollable(menu, "sunbird-plugin-tags-menu", TAG_MENU_HEIGHT);
+   b.push_div(column, menu)
 }
 
 /// Enable All and Disable All as small green and red chips beside the plugin
@@ -176,8 +251,9 @@ fn toolbar_actions(b: &Builder) -> RawDiv {
 const BROKEN: [f32; 4] = [0.0, 0.85, 0.68, 1.0];
 
 /// A plugin's card: its name, description and desktop support on the left,
-/// the gear or info icon and its switch on the right.
-fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
+/// the gear or info icon and its switch on the right. A `new` one says so
+/// beside its name.
+fn card(b: &Builder, plugin: &PluginInfo, new: bool) -> RawDiv {
    let mut desc = plugin.header.description.clone().unwrap_or_default();
    // The modal shows the whole error; a stack trace would stretch the card.
    if let Some(err) = plugin.state.error().and_then(|err| err.lines().next()) {
@@ -193,7 +269,8 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
    } else {
       b.compat_badge(DesktopCompat::of(&plugin.name, &plugin.header.platform))
    };
-   let text = card_text(b, &plugin.name, &desc, badge);
+   let mark = new.then(|| b.chip("NEW", b.theme.danger, 0.16)).flatten();
+   let text = card_text(b, &plugin.name, mark, &desc, badge);
 
    let mut controls = b.h_row(8.0, false);
    let (svg, fallback, label) = if plugin.settings.is_empty() {
@@ -226,8 +303,15 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
    frame(b, text, controls)
 }
 
-/// A card's name over its description, with `badge` under them.
-pub(super) fn card_text(b: &Builder, name: &str, desc: &str, badge: Option<RawDiv>) -> RawDiv {
+/// A card's name, with any `mark` beside it, over its description, with
+/// `badge` under them.
+pub(super) fn card_text(
+   b: &Builder,
+   name: &str,
+   mark: Option<RawDiv>,
+   desc: &str,
+   badge: Option<RawDiv>,
+) -> RawDiv {
    let mut text = b.v_stack(6.0);
    // The styled lines need optional symbols; a build without them still names
    // the plugin and shows its description through the required text block.
@@ -236,6 +320,10 @@ pub(super) fn card_text(b: &Builder, name: &str, desc: &str, badge: Option<RawDi
       b.text_line(desc, b.theme.muted, 13.0),
    ) {
       (Some(title), Some(line)) => {
+         let title = match mark {
+            Some(mark) => b.push_div(b.push_div(b.h_row(8.0, false), title), mark),
+            None => title,
+         };
          text = b.push_div(text, title);
          text = b.push_div(text, line);
       },

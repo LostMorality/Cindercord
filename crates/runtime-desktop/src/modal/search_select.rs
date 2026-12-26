@@ -42,7 +42,7 @@ pub struct Search<'a> {
 
 /// The places in `labels` of those `query` fits, the ones that start with it
 /// first, then those a word of which does.
-fn matches<'a>(query: &str, labels: impl Iterator<Item = &'a str>) -> Vec<usize> {
+pub fn closest_labels<'a>(query: &str, labels: impl Iterator<Item = &'a str>) -> Vec<usize> {
    let query = query.trim().to_lowercase();
    let mut found = labels
       .enumerate()
@@ -93,7 +93,10 @@ impl Select<'_> {
          .entry(self.id.to_owned())
          .or_default()
          .clone();
-      let found = matches(&query, self.options.iter().map(|(label, ..)| label.as_str()));
+      let found = closest_labels(
+         &query,
+         self.options.iter().map(|(label, ..)| label.as_str()),
+      );
       let labels = found
          .iter()
          .map(|&at| {
@@ -138,12 +141,12 @@ fn wide(mut div: RawDiv) -> RawDiv {
 
 #[cfg(test)]
 mod tests {
-   use super::matches;
+   use super::closest_labels;
 
    #[test]
    fn the_closest_labels_come_first() {
       let labels = ["Old English", "English", "Bengali", "Chinese (Simplified)"];
-      let found = |query| matches(query, labels.into_iter());
+      let found = |query| closest_labels(query, labels.into_iter());
       assert_eq!(found(""), [0, 1, 2, 3]);
       assert_eq!(found("eng"), [1, 0, 2]);
       assert_eq!(found(" SIMPL"), [3]);

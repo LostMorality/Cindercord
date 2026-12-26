@@ -9,7 +9,7 @@
 
 mod boxes;
 mod panes;
-mod search_select;
+pub mod search_select;
 
 use std::{
    cell::Cell,
@@ -7852,6 +7852,32 @@ fn field_block(
       }
    }
    Some(block)
+}
+
+/// A text box on a page outside the modals, with the cursor in it when it
+/// first draws.
+pub fn text_box(
+   id: &str,
+   placeholder: &'static str,
+   on_change: &Arc<dyn Fn(String) + Send + Sync>,
+   window: *mut c_void,
+   app: *mut c_void,
+) -> Option<RawDiv> {
+   field_block(window, app, gpui::raw_div()?, &PageFieldSpec {
+      id,
+      initial: "",
+      placeholder,
+      multiline: false,
+      set: 0,
+      focus: 1,
+      on_change,
+   })
+}
+
+/// Empties [`text_box`] `id` for the next time it draws.
+pub fn forget_text_box(id: &str) {
+   refill_page_fields(id);
+   forget_page_focus(id);
 }
 
 /// Section `id`'s text box: made and filled with `initial` the first time,
