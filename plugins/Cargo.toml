@@ -1,5 +1,6 @@
 [workspace]
 members  = [
+  "active-account-badge",
   "advanced-permissions",
   "all-discord-ringtones",
   "alt-krisp-switch",

@@ -21,6 +21,8 @@ use serde::{
 pub enum Table {
    Meta,
    Guilds,
+   GuildEmojis,
+   GuildStickers,
    Channels,
    Users,
    Members,
@@ -32,9 +34,11 @@ pub enum Table {
 }
 
 impl Table {
-   pub const ALL: [Self; 10] = [
+   pub const ALL: [Self; 12] = [
       Self::Meta,
       Self::Guilds,
+      Self::GuildEmojis,
+      Self::GuildStickers,
       Self::Channels,
       Self::Users,
       Self::Members,
@@ -49,6 +53,8 @@ impl Table {
       match self {
          Self::Meta => "meta",
          Self::Guilds => "guilds",
+         Self::GuildEmojis => "guild_emojis",
+         Self::GuildStickers => "guild_stickers",
          Self::Channels => "channels",
          Self::Users => "users",
          Self::Members => "members",
@@ -115,7 +121,11 @@ impl Table {
          Self::ReadStates => parse::<ReadState>(row, &mut seen)?,
          Self::GuildSettings => parse::<GuildSettings>(row, &mut seen)?,
          Self::Relationships => parse::<Relationship>(row, &mut seen)?,
-         Self::Meta | Self::Messages | Self::Settings => {},
+         Self::Meta
+         | Self::Messages
+         | Self::Settings
+         | Self::GuildEmojis
+         | Self::GuildStickers => {},
       }
       Ok(extra)
    }
@@ -142,7 +152,11 @@ pub struct Me {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct Properties {}
+pub struct Properties {
+   /// Only a server whose emojis are kept has one here.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub name: Option<String>,
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Guild {

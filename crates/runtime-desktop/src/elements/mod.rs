@@ -571,6 +571,10 @@ pub fn header_clicks() -> bool {
    crate::double_click::wasm_clicks() && supported()
 }
 
+fn measure_icons() -> bool {
+   (crate::double_click::wasm_clicks() || crate::context_menu::toolbar_secondary()) && supported()
+}
+
 fn measure_composer() -> bool {
    crate::composer::room::active() && supported()
 }
@@ -623,7 +627,7 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
             || lens
             || row
             || squares()
-            || header_clicks()
+            || measure_icons()
             || measure_composer()
             || recording,
       ),
@@ -887,7 +891,7 @@ impl Flushed {
          graying(),
          lensing(),
          gradient::wanted(),
-         header_clicks(),
+         measure_icons(),
          recorded,
          crate::tab_bar::measures(),
          crate::plain_status_icons::held(),

@@ -254,8 +254,15 @@ async fn resolve() {
    let mut names = BTreeSet::new();
    if !ids.is_empty() {
       let query = "SELECT json_extract(e.value, '$.id'), json_extract(e.value, '$.name') \
-                   FROM guilds, json_each(json_extract(CAST(guilds.v AS TEXT), '$.emojis')) AS e";
-      match sql(query.to_owned(), Vec::new()).await {
+                   FROM guild_emojis, json_each(CAST(guild_emojis.v AS TEXT)) AS e";
+      // Older builds keep a server's emojis in its own row.
+      let old = "SELECT json_extract(e.value, '$.id'), json_extract(e.value, '$.name') \
+                 FROM guilds, json_each(json_extract(CAST(guilds.v AS TEXT), '$.emojis')) AS e";
+      let found = match sql(query.to_owned(), Vec::new()).await {
+         Ok(found) => Ok(found),
+         Err(_) => sql(old.to_owned(), Vec::new()).await,
+      };
+      match found {
          Ok(rows) => {
             for row in rows.rows {
                let mut cells = row.into_iter();
@@ -413,7 +420,7 @@ struct FavoriteEmojiFirst;
    platform: "desktop",
    grants: [surfaces, discord_read, gateway, messages],
    description: "Puts your favorite emoji first in the emoji autocomplete and also has emoji alias.",
-   version: "1.1.0",
+   version: "1.1.1",
    min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
 )]

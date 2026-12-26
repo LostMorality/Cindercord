@@ -5012,6 +5012,7 @@ const CARD_FLOOR_RADIUS: f32 = 12.0;
 const DISABLED_OPACITY: f32 = 0.5;
 const DISPLAY_FLEX: u8 = 1;
 const ALIGN_CENTER: u8 = 4;
+const JUSTIFY_CENTER: u8 = 4;
 const ALIGN_START: u8 = 2;
 
 /// Lines the plugin code editor shows; it scrolls past them.
@@ -5114,6 +5115,8 @@ fn mono_div(mut any: RawAnyElement, argb: u32) -> Option<RawDiv> {
 }
 
 /// A plugin's image from `url`, `width` by `height` pixels.
+/// The picture at `url`, all of it inside `width` by `height`. GPUI makes a
+/// tall one taller than it is told to unless it is out of the flow.
 fn image_div(url: &str, width: u32, height: u32) -> Option<RawDiv> {
    let px = |len: u32| f32::from(u16::try_from(len).unwrap_or(u16::MAX));
    let radius = match url.strip_prefix("https://cdn.discordapp.com/") {
@@ -5121,9 +5124,36 @@ fn image_div(url: &str, width: u32, height: u32) -> Option<RawDiv> {
       Some(path) if width == height && path.contains("avatars/") => px(width) * 0.5,
       _ => 0.0,
    };
-   let mut image = gpui::image_any(url, px(width), px(height), radius)?;
+   let mut image = gpui::image_fitted(url, px(width), px(height), radius)?;
    let mut wrap = gpui::raw_div()?;
+   gpui::style_div(&mut wrap, |s| {
+      s.length(s.at.size[0], gpui_px(px(width)));
+      s.length(s.at.size[1], gpui_px(px(height)));
+      s.float(s.at.flex_shrink, 0.0);
+   });
    gpui::push_any(&mut wrap, &mut image).then_some(wrap)
+}
+
+/// `image` with a white tick on the theme's color in its corner.
+fn with_tick(image: RawDiv) -> Option<RawDiv> {
+   let mut circle = gpui::h_row(0.0, false)?;
+   gpui::style_div(&mut circle, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.set(s.at.align_items, ALIGN_CENTER);
+      s.set(s.at.justify_content, JUSTIFY_CENTER);
+      s.lengths(&[s.at.inset[0], s.at.inset[1]], gpui_px(-4.0));
+      s.lengths(&s.at.size, gpui_px(16.0));
+      s.lengths(&s.at.corner_radii, gpui_px(8.0));
+      if let Some(brand) = boxes::variable("background-brand") {
+         s.solid_background(brand);
+      }
+   });
+   if let Some(path) = crate::icons::path(&IconSpec::Svg(TICK.to_owned()))
+      && let Some(mut tick) = gpui::svg_any(path, gpui_px(12.0), argb_to_hsla(0xFFFF_FFFF))
+   {
+      gpui::push_any(&mut circle, &mut tick);
+   }
+   Some(gpui::push_div(image, circle))
 }
 
 /// The picture at `url`, round and `size` pixels wide.
@@ -6401,7 +6431,6 @@ fn icon_button(
    };
    gpui::style_div(&mut row, |s| {
       if size.is_some() && style == ButtonStyle::Pill && path.is_none() {
-         const JUSTIFY_CENTER: u8 = 4;
          s.pad_xy(8.0, 0.0);
          s.length(s.at.min_size[0], gpui_px(30.0));
          s.length(s.at.size[1], gpui_px(30.0));
@@ -6770,6 +6799,9 @@ impl Tree<'_> {
          PageKind::ContextMenu => self.with_menu(node, false),
          PageKind::ClickMenu => self.with_menu(node, true),
          PageKind::Avatar { url, size } => avatar_div(url, *size),
+         PageKind::PickedImage { url, width, height } => {
+            with_tick(image_div(url, *width, *height)?)
+         },
          PageKind::Box(style) => self.styled_box(node, style),
          PageKind::Label(label) => boxes::label_div(label),
          // Segmented controls, progress bars, radios, checkboxes and badges.
@@ -7598,7 +7630,6 @@ fn push_section(body: RawDiv, mut section: RawDiv, frame: SectionFrame) -> RawDi
    // Taffy's `JustifyContent`, as the align constants in `gpui.rs` are.
    const JUSTIFY_START: u8 = 0;
    const JUSTIFY_END: u8 = 1;
-   const JUSTIFY_CENTER: u8 = 4;
 
    if frame == SectionFrame::default() {
       return gpui::push_div(body, section);
@@ -8582,6 +8613,8 @@ const DIALOG_GAP: f32 = 12.0;
 
 /// The least height that cap leaves.
 const SCROLL_LEAST: f32 = 160.0;
+/// What marks a picked picture.
+const TICK: &str = r##"<svg width="12" height="12" viewBox="0 0 24 24"><path fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" d="M5 13l5 5L20 7"/></svg>"##;
 
 /// How far below its own top a dialog draws its title.
 const HEAD_TOP: f32 = 24.0;

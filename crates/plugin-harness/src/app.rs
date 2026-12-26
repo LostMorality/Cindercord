@@ -64,6 +64,7 @@ use crate::{
    discord::{
       Device,
       Discord,
+      Expressions,
       username,
    },
    go_live::Stream,
@@ -2987,6 +2988,20 @@ impl App {
       RECORDER.discord(|discord| discord.late_message = Some(entry));
    }
 
+   /// Has the client keep `emojis` and `stickers`, JSON lists, for `guild`.
+   pub fn keeps_expressions(
+      &self,
+      guild: u64,
+      emojis: &serde_json::Value,
+      stickers: &serde_json::Value,
+   ) {
+      let kept = Expressions {
+         emojis:   emojis.to_string().into(),
+         stickers: stickers.to_string().into(),
+      };
+      RECORDER.discord(|discord| discord.expressions.insert(guild, kept));
+   }
+
    /// How often the plugin queried the messages table.
    #[must_use]
    pub fn message_queries(&self) -> usize {
@@ -3591,7 +3606,24 @@ impl Page<'_> {
          .into_iter()
          .filter_map(|node| {
             match &node.kind {
-               PageKind::Image { url, .. } | PageKind::Avatar { url, .. } => Some(url.as_str()),
+               PageKind::Image { url, .. }
+               | PageKind::PickedImage { url, .. }
+               | PageKind::Avatar { url, .. } => Some(url.as_str()),
+               _ => None,
+            }
+         })
+         .collect()
+   }
+
+   /// The links of its images with a tick in the corner, top to bottom.
+   #[must_use]
+   pub fn picked_images(&self) -> Vec<&str> {
+      self
+         .nodes()
+         .into_iter()
+         .filter_map(|node| {
+            match &node.kind {
+               PageKind::PickedImage { url, .. } => Some(url.as_str()),
                _ => None,
             }
          })
@@ -3998,6 +4030,19 @@ impl Action<'_> {
       let taken = phoenix_runtime::wasm_action_press(self.id, None, &message.json(), me);
       assert!(taken, "the plugin is too far behind to take the press");
       self.app.settle();
+   }
+
+   /// Right-clicks a toolbar button that registered a secondary action.
+   ///
+   /// # Panics
+   ///
+   /// When there is no secondary action or the plugin does not settle.
+   pub fn right_click(&self, message: &Message) {
+      RECORDER
+         .action_children(self.id)
+         .first()
+         .expect("a secondary action");
+      self.press_row(0, message);
    }
 
    /// Presses row `row` of the row's submenu, counted from 0.

@@ -67,11 +67,18 @@ thread_local! {
 
 /// The id of the last emoji named `name` in server `guild`.
 async fn server_emoji(guild: u64, name: &str) -> Option<String> {
-   let query = "SELECT json_extract(e.value, '$.id') FROM guilds, \
-                json_each(json_extract(CAST(guilds.v AS TEXT), '$.emojis')) AS e WHERE guilds.k = \
-                ? AND json_extract(e.value, '$.name') = ?";
+   let query = "SELECT json_extract(e.value, '$.id') FROM guild_emojis AS g, json_each(CAST(g.v \
+                AS TEXT)) AS e WHERE g.k = ? AND json_extract(e.value, '$.name') = ?";
+   // Older builds keep a server's emojis in its own row.
+   let old = "SELECT json_extract(e.value, '$.id') FROM guilds, \
+              json_each(json_extract(CAST(guilds.v AS TEXT), '$.emojis')) AS e WHERE guilds.k = ? \
+              AND json_extract(e.value, '$.name') = ?";
    let args = vec![format!("{guild:020}"), name.to_owned()];
-   match sql(query.to_owned(), args).await {
+   let found = match sql(query.to_owned(), args.clone()).await {
+      Ok(found) => Ok(found),
+      Err(_) => sql(old.to_owned(), args).await,
+   };
+   match found {
       Ok(found) => {
          match found.rows.last()?.first()? {
             Cell::Text(id) => Some(id.clone()),
@@ -107,7 +114,7 @@ struct Husk;
    settings: Options,
    grants: [gateway, discord_write],
    description: "Adds Husk button (check settings to change used emoji)",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.24.1700",
    author: "nin0dev",
 )]

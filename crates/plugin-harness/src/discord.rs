@@ -89,33 +89,41 @@ pub fn username(user: u64) -> String {
 /// user and draws no member decorations for it.
 const FIRST: u64 = 1 << 50;
 
+/// What the client keeps of a server's own emojis and stickers, JSON lists.
+pub struct Expressions {
+   pub emojis:   Vec<u8>,
+   pub stickers: Vec<u8>,
+}
+
 #[derive(Default)]
 pub struct Discord {
-   servers:   Vec<(u64, Server)>,
-   channels:  Vec<(u64, Channel)>,
-   users:     Vec<u64>,
+   servers:                 Vec<(u64, Server)>,
+   channels:                Vec<(u64, Channel)>,
+   users:                   Vec<u64>,
    /// The display names of the users who set one.
-   shown_as:  Vec<(u64, String)>,
+   shown_as:                Vec<(u64, String)>,
    /// The channel on screen.
-   open:      Option<u64>,
+   open:                    Option<u64>,
    /// The other devices the account is signed in on.
-   devices:   Vec<Device>,
+   devices:                 Vec<Device>,
    /// The URLs of the account's favorite GIFs, in the picker's order.
-   favorites: Vec<String>,
+   favorites:               Vec<String>,
    /// The friends who are online.
-   online:    Vec<u64>,
+   online:                  Vec<u64>,
    /// Others do not see what the account plays.
-   hidden:    bool,
+   hidden:                  bool,
    /// The status the account picked, unset as on a new account when empty.
-   status:    String,
+   status:                  String,
    /// The language Discord is set to, American English when empty.
-   language:  String,
+   language:                String,
    /// Messages Phoenix has flushed to SQLite, independent of gateway delivery.
-   pub(crate) cached: BTreeMap<String, Vec<u8>>,
+   pub(crate) cached:       BTreeMap<String, Vec<u8>>,
+   /// Each server's emojis and stickers, in tables of their own.
+   pub(crate) expressions:  BTreeMap<u64, Expressions>,
    /// A message to save just after the next snapshot for a message query.
    pub(crate) late_message: Option<(String, Vec<u8>)>,
-   last_said: u64,
-   go_live:   GoLive,
+   last_said:               u64,
+   go_live:                 GoLive,
 
    /// Server folders in the account's settings, in sidebar order.
    pub folders: Vec<u64>,
@@ -475,7 +483,9 @@ impl Discord {
       }
       for (id, server) in &self.servers {
          rows.push(Row::new(Table::Guilds, cache::key(*id), &cache::Guild {
-            properties:   cache::Properties {},
+            properties:   cache::Properties {
+               name: self.expressions.contains_key(id).then(|| "Kept".to_owned()),
+            },
             member_count: u32::try_from(server.members.len()).unwrap_or(u32::MAX),
             joined_at_ms: 0,
          })?);
@@ -600,6 +610,11 @@ impl Discord {
          cache::PRELOADED.to_owned(),
          self.preloaded(),
       ));
+      for (&guild, kept) in &self.expressions {
+         let key = cache::key(guild);
+         rows.push(Row(Table::GuildEmojis, key.clone(), kept.emojis.clone()));
+         rows.push(Row(Table::GuildStickers, key, kept.stickers.clone()));
+      }
       Ok(rows)
    }
 

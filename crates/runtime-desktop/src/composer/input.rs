@@ -515,6 +515,31 @@ unsafe fn insert_text(insert: Insert, entity: *const u8, app: *mut c_void, text:
    }
 }
 
+/// Sends the text of the message box to everything waiting to read it.
+///
+/// # Safety
+///
+/// `editor` is the live, unleased editor entity of `pane`, and `app` the App
+/// that owns it, on GPUI's thread.
+unsafe fn answer_reads(pane: *const u8, editor: *const u8, channel: u64, app: *mut c_void) {
+   let reads: Vec<_> = READS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .extract_if(.., |read| {
+         read.channel == channel && crate::clients::reads_as(pane.addr(), read.front)
+      })
+      .collect();
+   if reads.is_empty() {
+      return;
+   }
+   // SAFETY: forwarded from the caller.
+   if let Some(text) = unsafe { crate::modal::editor_text(app, editor) } {
+      for read in reads {
+         let _ = read.done.send(text.clone());
+      }
+   }
+}
+
 /// # Safety
 ///
 /// Called after the message box was drawn, with this render's pane, channel,
@@ -557,6 +582,10 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
    unsafe {
       super::draft::drawn(pane, channel as u64, cx);
    }
+   #[cfg(all(x86_desktop, windows))]
+   if PANE.load(Ordering::Relaxed) != pane {
+      crate::unread_badge::active::pane_drawn(pane);
+   }
    PANE.store(pane, Ordering::Relaxed);
    let pane = ptr::with_exposed_provenance::<u8>(pane);
    #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -566,23 +595,9 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       LIST_DRAWN.get(),
    );
    let cx = ptr::with_exposed_provenance::<*mut c_void>(cx);
-   let reads: Vec<_> = READS
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .extract_if(.., |read| {
-         read.channel == channel as u64 && crate::clients::reads_as(pane.addr(), read.front)
-      })
-      .collect();
-   if !reads.is_empty() {
-      // SAFETY: the pane owns this editor entity, unleased now that its
-      // render has returned, and the Context still borrows the App.
-      let text = unsafe { crate::modal::editor_text(cx.read(), pane.add(input.editor)) };
-      if let Some(text) = text {
-         for read in reads {
-            let _ = read.done.send(text.clone());
-         }
-      }
-   }
+   // SAFETY: the pane owns this editor entity, unleased now that its render
+   // has returned, and the Context still borrows the App.
+   unsafe { answer_reads(pane, pane.add(input.editor), channel as u64, cx.read()) };
    let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
    if !pending.iter().any(|edit| edit.channel == channel as u64) {
       return;

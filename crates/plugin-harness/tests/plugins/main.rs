@@ -5,6 +5,7 @@
 //! [`plugin_harness::Paths::from_env`] reads them, which
 //! `scripts/test-plugins.nu` sets up.
 
+mod active_account_badge;
 mod all_discord_ringtones;
 mod always_expand_profiles;
 mod always_expand_roles;
@@ -19,11 +20,13 @@ mod better_folders;
 mod better_gif_picker;
 mod better_invites;
 mod better_mutual_servers;
+mod better_plus_reacts;
 mod better_time_mention;
 mod bigger_stream_preview;
 mod block_keywords;
 mod block_krisp;
 mod blur_nsfw;
+mod bulk_expression_cloner;
 mod bypass_status;
 mod call_timer;
 mod canary;

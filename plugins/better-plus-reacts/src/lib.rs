@@ -131,17 +131,18 @@ fn read_emojis(list: &Value) -> Vec<CustomEmoji> {
       .collect()
 }
 
-/// Remembers the custom emojis of the server object `guild`, when it lists them.
-fn learn_guild(guild: &Value, id: Option<u64>) {
-   let Some(id) = id.or_else(|| guild.get("id").and_then(|id| id.unsigned())) else {
-      return;
-   };
-   let Some(list) = guild.get("emojis") else {
-      return;
-   };
-   let emojis = read_emojis(&list);
+/// Remembers the custom emojis of the server object `guild`, when it lists
+/// them.
+fn learn_guild(guild: &Value) {
+   let id = guild.get("id").and_then(|id| id.unsigned());
+   if let (Some(id), Some(list)) = (id, guild.get("emojis")) {
+      learn(id, read_emojis(&list));
+   }
+}
+
+fn learn(guild: u64, emojis: Vec<CustomEmoji>) {
    STATE.with_borrow_mut(|state| {
-      state.emojis.insert(id, emojis);
+      state.emojis.insert(guild, emojis);
    });
 }
 
@@ -163,7 +164,16 @@ fn lookup(name: &str, guild: Option<u64>) -> Option<String> {
 
 /// Reads the servers Discord already cached, so emojis resolve before any gateway event.
 async fn seed() {
-   let Ok(rows) = sql("SELECT k, CAST(v AS TEXT) FROM guilds".to_owned(), Vec::new()).await else {
+   // Older builds keep a server's emojis in its own row.
+   let queries = [
+      "SELECT k, CAST(v AS TEXT) FROM guild_emojis",
+      "SELECT k, json_extract(CAST(v AS TEXT), '$.emojis') FROM guilds",
+   ];
+   let mut found = sql(queries[0].to_owned(), Vec::new()).await;
+   if found.is_err() {
+      found = sql(queries[1].to_owned(), Vec::new()).await;
+   }
+   let Ok(rows) = found else {
       return;
    };
    for row in rows.rows {
@@ -177,8 +187,14 @@ async fn seed() {
          Some(stores::Cell::Text(text)) => Value::parse(&text),
          _ => None,
       };
-      if let Some(json) = json {
-         learn_guild(&json, id);
+      if let (Some(id), Some(list)) = (id, json) {
+         // What an event said meanwhile is newer.
+         STATE.with_borrow_mut(|state| {
+            state
+               .emojis
+               .entry(id)
+               .or_insert_with(|| read_emojis(&list));
+         });
       }
    }
 }
@@ -241,9 +257,7 @@ async fn fetch_named(name: &str, guild: u64) -> Option<String> {
       .iter()
       .find(|emoji| emoji.name == name)
       .map(|emoji| format!("{}:{}", emoji.name, emoji.id));
-   STATE.with_borrow_mut(|state| {
-      state.emojis.insert(guild, emojis);
-   });
+   learn(guild, emojis);
    found
 }
 
@@ -320,7 +334,7 @@ struct BetterPlusReacts;
 #[sunbird_sdk::plugin(
    grants: [messages, discord_write, gateway],
    description: "The amount of plus before :emoji: is the message to add it to",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Cindercord",
    tags: Hook,
 )]
@@ -381,14 +395,16 @@ impl Plugin for BetterPlusReacts {
          "READY" => {
             if let Some(guilds) = json.get("guilds") {
                for guild in guilds.items() {
-                  learn_guild(&guild, None);
+                  learn_guild(&guild);
                }
             }
          },
-         "GUILD_CREATE" => learn_guild(&json, None),
+         "GUILD_CREATE" => learn_guild(&json),
          "GUILD_EMOJIS_UPDATE" => {
             let id = json.get("guild_id").and_then(|id| id.unsigned());
-            learn_guild(&json, id);
+            if let (Some(id), Some(list)) = (id, json.get("emojis")) {
+               learn(id, read_emojis(&list));
+            }
          },
          _ => {},
       }

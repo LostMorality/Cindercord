@@ -46,3 +46,18 @@ scenario!(a_refused_reaction_is_tried_once_and_says_nothing, |app| {
    assert_eq!(app.requests(), [request]);
    assert!(app.toasts().is_empty());
 });
+
+scenario!(finds_the_servers_own_emoji, |app| {
+   let server = app.server();
+   let channel = server.channel();
+   app.keeps_expressions(
+      server.id(),
+      &serde_json::json!([{ "id": "77", "name": "husk", "animated": false }]),
+      &serde_json::json!([]),
+   );
+   let request = husk(500, channel.id(), "husk:77");
+   app.reply(request.clone(), 204);
+   app.action_labeled("Husk")
+      .press(&Message::new(500).in_server(server).in_channel(channel.id()));
+   assert_eq!(app.requests(), [request]);
+});

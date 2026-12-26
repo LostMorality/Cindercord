@@ -268,6 +268,8 @@ pub enum Tweak {
    GifPickerFavorites,
    /// Build the expanded Shift toolbar on message hover. Windows x64 only.
    ExpandedMessageToolbar,
+   /// Only include the foreground account in the Windows taskbar badge.
+   ActiveAccountBadge,
    /// A collapsed server folder shows the glyph of an open one, not its
    /// servers' icons.
    PlainFolderIcons,
@@ -592,6 +594,7 @@ impl FromStr for Tweak {
          "color-mobile-status" => Self::ColorMobileStatus,
          "no-settings-animation" => Self::NoSettingsAnimation,
          "expanded-message-toolbar" => Self::ExpandedMessageToolbar,
+         "active-account-badge" => Self::ActiveAccountBadge,
          "plain-folder-icons" => Self::PlainFolderIcons,
          "folder-close-outside" => Self::Folders(FolderAct::CloseOutside),
          "folder-close-home" => Self::Folders(FolderAct::CloseOnHome),
@@ -1404,6 +1407,12 @@ pub enum PageKind {
       url:  String,
       size: u32,
    },
+   /// [`PageKind::Image`] with a tick in its corner.
+   PickedImage {
+      url:    String,
+      width:  u32,
+      height: u32,
+   },
    /// A styled container around the children.
    Box(Box<BoxStyle>),
    Label(LabelStyle),
@@ -2068,6 +2077,9 @@ pub trait Platform: Sync {
    fn front_account(&self) -> FrontAccount {
       FrontAccount::Untracked
    }
+
+   /// The desktop account switcher settled on another account.
+   fn account_switched(&self) {}
 
    /// Whether a client signed in as `user` runs now, which tells the account
    /// Discord's switcher names from one it no longer runs. False where the

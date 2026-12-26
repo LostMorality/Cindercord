@@ -79,6 +79,7 @@ pub(crate) enum Made {
    },
    ContextMenu,
    ClickMenu,
+   PickedImage(ui::Image),
    Avatar {
       url:  String,
       size: u32,
@@ -280,6 +281,7 @@ fn picks(data: &NodeData, select: &ui::Select) -> (Vec<SelectEntry>, Option<Stri
 }
 
 /// `node`'s subtree as the platforms draw it, numbering nodes into `keys`.
+#[expect(clippy::too_many_lines, reason = "one arm per kind of node")]
 fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeData>>>) -> PageNode {
    let data = lock(node);
    let key = data.key;
@@ -352,6 +354,13 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
          PageKind::Avatar {
             url:  url.clone(),
             size: *size,
+         }
+      },
+      Made::PickedImage(image) => {
+         PageKind::PickedImage {
+            url:    image.url.clone(),
+            width:  image.width,
+            height: image.height,
          }
       },
       Made::Box(style) => PageKind::Box(Box::new(box_style(style))),

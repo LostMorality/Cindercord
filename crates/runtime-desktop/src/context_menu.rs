@@ -448,6 +448,11 @@ pub enum Owner {
 }
 
 static ACTIVE_COUNT: [AtomicUsize; KINDS] = [const { AtomicUsize::new(0) }; KINDS];
+static TOOLBAR_SECONDARY: AtomicBool = AtomicBool::new(false);
+
+pub fn toolbar_secondary() -> bool {
+   TOOLBAR_SECONDARY.load(Ordering::Acquire)
+}
 
 /// How many rows a menu of this kind would draw.
 pub fn active(kind: MenuTarget) -> usize {
@@ -727,8 +732,10 @@ fn merge() {
       .collect::<Vec<_>>();
    items.sort_by_key(|item| (item.priority, item.id));
    let mut counts = [0_usize; KINDS];
+   let mut secondary = false;
    for item in &items {
       counts[slot(item.kind)] += 1;
+      secondary |= item.kind == MenuTarget::MessageToolbar && item.parent.is_some();
    }
    let len = items.len();
    if let Ok(mut guard) = ACTIONS.write() {
@@ -736,6 +743,9 @@ fn merge() {
    }
    for (count, held) in counts.into_iter().zip(&ACTIVE_COUNT) {
       held.store(count, Ordering::Release);
+   }
+   if TOOLBAR_SECONDARY.swap(secondary, Ordering::AcqRel) != secondary {
+      crate::mana_theme::request_apply();
    }
    // A row that just came or went is answered for again rather than from the
    // list it was registered with.
@@ -1048,11 +1058,36 @@ pub fn toolbar_context(token: u64, mouse: ContextButton) -> bool {
 /// A plugin's button in the toolbar over a message.
 #[cfg(x86_desktop)]
 pub struct ToolbarButton {
-   pub action: u64,
-   pub label:  String,
-   pub icon:   u16,
+   pub action:    u64,
+   pub label:     String,
+   pub icon:      u16,
    /// What [`press`] takes.
-   pub token:  u64,
+   pub token:     u64,
+   pub secondary: Option<u64>,
+}
+
+#[cfg(x86_desktop)]
+fn toolbar_target(message: u64) -> Target {
+   Target::Message {
+      id:      message,
+      channel: crate::rows::channel(message).unwrap_or_default(),
+   }
+}
+
+/// Both clicks belong to the same rendered message, even when another
+/// toolbar is built before the user presses the button.
+#[cfg(x86_desktop)]
+fn secondary_click(parent: u64, target: Target, actions: &[ActionMeta]) -> Option<PendingClick> {
+   let item = actions.iter().find(|item| {
+      item.kind == MenuTarget::MessageToolbar
+         && item.parent == Some(parent)
+         && matches!(item.owner, Owner::Wasm { child: Some(0), .. })
+   })?;
+   Some(PendingClick {
+      action: item.id,
+      target,
+      message: None,
+   })
 }
 
 /// The buttons plugins show in the toolbar over `message`.
@@ -1066,10 +1101,7 @@ pub fn toolbar_buttons(message: u64) -> Vec<ToolbarButton> {
       .read()
       .unwrap_or_else(PoisonError::into_inner)
       .clone();
-   let target = Target::Message {
-      id:      message,
-      channel: crate::rows::channel(message).unwrap_or_default(),
-   };
+   let target = toolbar_target(message);
    begin_rows(Building::Part);
    actions
       .iter()
@@ -1077,16 +1109,17 @@ pub fn toolbar_buttons(message: u64) -> Vec<ToolbarButton> {
       .filter(|action| is_action_visible(action, target, None))
       .filter_map(|action| {
          Some(ToolbarButton {
-            action: action.id,
-            label:  action.label.clone(),
+            action:    action.id,
+            secondary: secondary_click(action.id, target, &actions).map(register_click),
+            label:     action.label.clone(),
             // The toolbar draws numbers, but no pictures by address.
-            icon:   action
+            icon:      action
                .icon
                .as_deref()
                .filter(|icon| !crate::mana_icons::is_picture(icon))
                .and_then(|icon| map_icon(Some(icon)))
                .or_else(|| map_icon(None))?,
-            token:  register_click(PendingClick {
+            token:     register_click(PendingClick {
                action: action.id,
                target,
                message: None,
@@ -5280,6 +5313,35 @@ mod tests {
       assert_eq!(kept(&table, &other), rows);
       assert_eq!(table.order.len(), table.map.len());
       assert_eq!(table.order.len(), table.seen.len());
+   }
+
+   #[cfg(x86_desktop)]
+   #[test]
+   fn only_the_hovered_buttons_first_child_gets_the_right_click() {
+      let mut child = ActionMeta {
+         id:          77,
+         label:       "Copy raw message".into(),
+         icon:        None,
+         color:       None,
+         danger:      false,
+         priority:    0,
+         has_visible: false,
+         parent:      Some(42),
+         place:       None,
+         owner:       Owner::Wasm {
+            action: 9,
+            child:  Some(0),
+         },
+         kind:        MenuTarget::MessageToolbar,
+      };
+      let target = toolbar_target(900);
+      let actions = std::slice::from_ref(&child);
+      let click = secondary_click(42, target, actions).unwrap();
+      assert_eq!((click.action, click.target), (77, target));
+      assert!(secondary_click(41, target, actions).is_none());
+      assert!(secondary_click(42, target, &[]).is_none());
+      child.kind = MenuTarget::Message;
+      assert!(secondary_click(42, target, &[child]).is_none());
    }
 
    #[test]

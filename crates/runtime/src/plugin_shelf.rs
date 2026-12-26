@@ -64,7 +64,8 @@ pub const TAGS: [&str; 21] = [
 ];
 
 /// The tags of plugins Equicord does not have, or left without any.
-const OWN_TAGS: [(&str, &[&str]); 62] = [
+const OWN_TAGS: [(&str, &[&str]); 63] = [
+   ("active-account-badge", &["Appearance", "Notifications"]),
    ("all-discord-ringtones", &["Customisation", "Fun", "Voice"]),
    ("always-super", &["Reactions"]),
    ("autocorrect", &["Accessibility", "Chat", "Utility"]),

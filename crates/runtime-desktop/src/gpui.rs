@@ -3427,8 +3427,30 @@ pub fn image_any(source: &str, width: f32, height: f32, radius: f32) -> Option<R
    image_sized(source, gpui_px(width), gpui_px(height), gpui_px(radius))
 }
 
+/// [`image_any`] at the start of its parent and out of the flow, where GPUI
+/// keeps a tall picture to `height`.
+pub fn image_fitted(source: &str, width: f32, height: f32, radius: f32) -> Option<RawAnyElement> {
+   image_styled(source, |s| {
+      s.length(s.at.size[0], gpui_px(width));
+      s.length(s.at.size[1], gpui_px(height));
+      s.lengths(&s.at.corner_radii, gpui_px(radius));
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.length(s.at.inset[0], gpui_px(0.0));
+      s.length(s.at.inset[3], gpui_px(0.0));
+   })
+}
+
 /// [`image_any`] taking encoded [`gpui_px`] or [`gpui_rems`] lengths.
 pub fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option<RawAnyElement> {
+   image_styled(source, |s| {
+      s.length(s.at.size[0], width);
+      s.length(s.at.size[1], height);
+      s.lengths(&s.at.corner_radii, radius);
+      s.float(s.at.flex_shrink, 0.0);
+   })
+}
+
+fn image_styled(source: &str, look: impl FnOnce(&Style)) -> Option<RawAnyElement> {
    let sym = SYMBOLS.get()?;
    let img = IMG.get()?;
    let mut built = RawImg::zeroed();
@@ -3460,10 +3482,7 @@ pub fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option
          ptr: style,
          at:  &sym.layout.style,
       };
-      s.length(s.at.size[0], width);
-      s.length(s.at.size[1], height);
-      s.lengths(&s.at.corner_radii, radius);
-      s.float(s.at.flex_shrink, 0.0);
+      look(&s);
    }
    let mut any = MaybeUninit::<RawAnyElement>::uninit();
    // SAFETY: moves the `Img` into a 32-byte `AnyElement`.

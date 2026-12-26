@@ -189,6 +189,7 @@ const REPLY: u8 = 1;
 const PLUGIN: u64 = 1 << 63;
 
 struct Calls {
+   style:      Option<gpui::NodeStyleFn>,
    found:      MessageToolbar,
    button:     Button,
    child_node: ChildNodeFn,
@@ -254,6 +255,13 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    // SAFETY: decoded from Discord's own calls of these shapes.
    let calls = CALLS.get_or_init(|| unsafe {
       Calls {
+         style: crate::located::NODE_STYLE
+            .get(ix)
+            .inspect_err(|err| log::warn!("message toolbar: {err}, no right clicks on its buttons"))
+            .ok()
+            .map(|at| {
+            std::mem::transmute::<usize, gpui::NodeStyleFn>(at)
+         }),
          button: if found.inlined {
             Button::Direct(std::mem::transmute::<usize, DirectFn>(found.button))
          } else {
@@ -382,6 +390,14 @@ unsafe extern "C" fn react_detour(node: Node, shown: usize, cx: Context) -> Node
                )
             },
          };
+         // The tooltip and the button have different hitboxes. Measure the
+         // button itself just like a clickable header icon.
+         if let (Some(token), Some(get)) = (button.secondary, calls.style)
+            && !built.is_null()
+            && let Some(style) = gpui::Style::of_node(get, built)
+         {
+            style.mark_icon(crate::double_click::toolbar_fill(message, token));
+         }
          let built = if hears { over(built, &button) } else { built };
          row = (calls.child_node)(row, built);
       }

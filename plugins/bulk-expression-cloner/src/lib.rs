@@ -1,12 +1,12 @@
+mod window;
+
 use std::{
    cell::RefCell,
    collections::{
       HashSet,
       VecDeque,
    },
-   future::poll_fn,
-   pin::pin,
-   task::Poll,
+   rc::Rc,
 };
 
 use exports::sunbird::plugin::ui_handler::Event;
@@ -16,11 +16,16 @@ use sunbird::plugin::{
       get,
    },
    discord_write::{
+      StickerUpload,
       Write,
       WriteMethod,
+      create_guild_sticker,
       send,
    },
-   entities::Message,
+   entities::{
+      Message,
+      StickerFormat,
+   },
    host::{
       now,
       sleep,
@@ -39,69 +44,39 @@ use sunbird::plugin::{
       Level,
       write,
    },
-   stores::{
-      Cell as Stored,
-      sql,
-   },
    surfaces::{
       Listener,
+      call,
       listen,
    },
    types::Place,
    ui::{
       Action,
-      Align,
-      BoxStyle,
-      Button,
-      ButtonStyle,
-      Checkbox,
       Choice,
-      Component,
-      Image,
-      Input,
-      InputStyle,
-      Justify,
       MenuAction,
       MenuSide,
       MenuTarget,
       MessageAction,
-      Mounted,
-      Node,
-      Progress,
-      Scroll,
-      Select,
-      SelectEntry,
-      Space,
-      Stack,
-      Text,
-      TextStyle,
-      Toggle,
       add_menu_action,
       add_message_action,
-      open_page,
       toast,
    },
 };
 use sunbird_sdk::{
    MenuRow,
    MenusKind,
+   NoticesOp,
    Surface,
+   ToastKind,
+   toast_args,
 };
 
 const TAG_GUILD_MENU: u32 = 1;
 const TAG_MESSAGE: u32 = 2;
-const TAG_ROOT: u32 = 3;
-const TAG_SELECT_ALL: u32 = 4;
-const TAG_SELECT_NONE: u32 = 5;
-const TAG_DESTINATION: u32 = 6;
-const TAG_SERVER_NAME: u32 = 7;
-const TAG_SKIP: u32 = 8;
-const TAG_OVERFLOW: u32 = 9;
-const TAG_RUN: u32 = 10;
-const TAG_SURFACE_ROWS: u32 = 11;
-const TAG_SURFACE_PRESSED: u32 = 12;
-const TAG_STATIC: u32 = 500;
-const TAG_EMOJI_BASE: u32 = 1000;
+const TAG_SURFACE_ROWS: u32 = 3;
+const TAG_SURFACE_PRESSED: u32 = 4;
+const TAG_MESSAGE_ROWS: u32 = 5;
+const TAG_MESSAGE_PRESSED: u32 = 6;
 
 const CHILD_PICK: u32 = 0;
 const CHILD_ALL: u32 = 1;
@@ -109,6 +84,12 @@ const CHILD_PROGRESS: u32 = 2;
 
 /// The message row's child that opens the picker with nothing ticked.
 const CHILD_PICK_MORE: u32 = 1;
+
+/// The message menu row's id, and its children's, on the `menus` surface.
+const MESSAGE_ROW: &str = "bulk";
+const CHILD_ID_CLONE: &str = "clone";
+const CHILD_ID_STICKER: &str = "sticker";
+const CHILD_ID_MORE: &str = "more";
 
 /// The server menu row's id, and its children's, on the `menus` surface.
 const GUILD_ROW: &str = "clone";
@@ -118,22 +99,36 @@ const CHILD_ID_PROGRESS: &str = "progress";
 const CHILD_ID_CANCEL: &str = "cancel";
 
 const MAX_EMOJI_BYTES: usize = 256 * 1024;
-const NEW_GUILD_EMOJI_SLOTS: u32 = 50;
-const MAX_LOG_ENTRIES: usize = 200;
-const SHOWN_LOG_LINES: usize = 12;
+const MAX_STICKER_BYTES: usize = 512 * 1024;
+/// Static, animated and sticker slots of a new server.
+const NEW_GUILD_SLOTS: [u32; 3] = [50, 50, 5];
+const SLOT_KINDS: [&str; 3] = ["static", "animated", "sticker"];
+const MAX_LOG_ENTRIES: usize = 500;
 const MAX_RETRIES: u32 = 20;
-const NEW_DESTINATION: &str = "new";
 const DEFAULT_SERVER_NAME: &str = "Expression Vault";
-const RUN_LABEL: &str = "Clone selected";
 
 const ERR_MAX_GUILDS: i64 = 30001;
 const ERR_MAX_EMOJIS: i64 = 30008;
 const ERR_MAX_ANIMATED_EMOJIS: i64 = 30018;
+const ERR_MAX_STICKERS: i64 = 30039;
 const ERR_MISSING_ACCESS: i64 = 50001;
 const ERR_MISSING_PERMISSIONS: i64 = 50013;
 
+const STICKERS: &str = "https://media.discordapp.net/stickers/";
+const EMOJI_LINK: &str = "https://cdn.discordapp.com/emojis/";
+
 const PERM_ADMINISTRATOR: u64 = 1 << 3;
 const PERM_CREATE_GUILD_EXPRESSIONS: u64 = 1 << 43;
+
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
+enum GlassMode {
+   #[choice(value = "auto", label = "Auto (detect from your theme)")]
+   Auto,
+   #[choice(value = "on", label = "Always translucent")]
+   On,
+   #[choice(value = "off", label = "Always solid")]
+   Off,
+}
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
@@ -148,7 +143,7 @@ struct Options {
    #[setting(
       key = "skipDuplicates",
       title = "Skip Duplicates",
-      description = "Skip emojis whose name already exists in the destination",
+      description = "Skip emojis/stickers whose name already exists in the destination",
       default = true
    )]
    skip_duplicates:         bool,
@@ -167,6 +162,13 @@ struct Options {
    )]
    max_overflow_servers:    f64,
    #[setting(
+      key = "glassMode",
+      title = "Glass Mode",
+      description = "Translucent cloner window for glass/transparent themes",
+      default = GlassMode::Auto
+   )]
+   glass_mode:              GlassMode,
+   #[setting(
       key = "newServerName",
       title = "New Server Name",
       description = "Default name for servers created by the cloner",
@@ -175,43 +177,104 @@ struct Options {
    new_server_name:         String,
 }
 
+/// What a sticker's picture is, `None` for an emoji.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sticker {
+   Png,
+   Lottie,
+   Gif,
+}
+
+impl Sticker {
+   const fn extension(self) -> &'static str {
+      match self {
+         Self::Png => "png",
+         Self::Lottie => "json",
+         Self::Gif => "gif",
+      }
+   }
+}
+
+/// What only stickers have.
+struct About {
+   description: String,
+   /// The emoji it stands for.
+   tags:        String,
+}
+
 #[derive(Clone)]
 struct Item {
    id:       u64,
    name:     String,
    animated: bool,
+   sticker:  Option<Sticker>,
+   about:    Option<Rc<About>>,
+   /// The server it is from, unknown for one only seen in a message.
+   guild:    Option<u64>,
+}
+
+impl Item {
+   const fn emoji(id: u64, name: String, animated: bool, guild: Option<u64>) -> Self {
+      Self {
+         id,
+         name,
+         animated,
+         sticker: None,
+         about: None,
+         guild,
+      }
+   }
+
+   /// Which of [`SLOT_KINDS`] it takes up.
+   const fn slot(&self) -> usize {
+      if self.sticker.is_some() {
+         2
+      } else if self.animated {
+         1
+      } else {
+         0
+      }
+   }
+
+   fn upload_name(&self) -> String {
+      if self.sticker.is_some() {
+         sanitize_sticker_name(&self.name)
+      } else {
+         sanitize_emoji_name(&self.name)
+      }
+   }
+}
+
+/// Where a clone starts to put its items.
+enum Target {
+   New(String),
+   Existing(u64),
 }
 
 struct Destination {
    id:            u64,
    name:          String,
-   free_static:   u32,
-   free_animated: u32,
-   names:         HashSet<String>,
+   /// Free slots, in the order of [`SLOT_KINDS`].
+   free:          [u32; 3],
+   emoji_names:   HashSet<String>,
+   sticker_names: HashSet<String>,
+   icon:          Option<String>,
 }
 
 impl Destination {
-   const fn free(&self, animated: bool) -> u32 {
-      if animated {
-         self.free_animated
+   const fn names(&mut self, sticker: bool) -> &mut HashSet<String> {
+      if sticker {
+         &mut self.sticker_names
       } else {
-         self.free_static
+         &mut self.emoji_names
       }
    }
 
-   const fn take_slot(&mut self, animated: bool) {
-      if animated {
-         self.free_animated = self.free_animated.saturating_sub(1);
+   fn has_name(&self, sticker: bool, name: &str) -> bool {
+      if sticker {
+         self.sticker_names.contains(name)
       } else {
-         self.free_static = self.free_static.saturating_sub(1);
-      }
-   }
-
-   const fn close_slots(&mut self, animated: bool) {
-      if animated {
-         self.free_animated = 0;
-      } else {
-         self.free_static = 0;
+         self.emoji_names.contains(name)
       }
    }
 }
@@ -224,6 +287,20 @@ enum Status {
    Failed(String),
 }
 
+struct LogEntry {
+   outcome: Outcome,
+   message: String,
+   item:    Option<Item>,
+}
+
+/// A server a job fills.
+struct Filled {
+   id:      u64,
+   name:    String,
+   icon:    Option<String>,
+   created: bool,
+}
+
 struct Job {
    status:        Status,
    total:         usize,
@@ -231,14 +308,19 @@ struct Job {
    succeeded:     usize,
    skipped:       usize,
    failed:        usize,
-   current:       Option<String>,
+   current:       Option<Item>,
    waiting_until: Option<u64>,
-   log:           VecDeque<String>,
+   filled:        Vec<Filled>,
+   log:           VecDeque<LogEntry>,
+   /// How many lines were ever logged, those `log` let go of included.
+   logged:        usize,
+   started_at:    u64,
+   finished_at:   Option<u64>,
    cancel:        bool,
 }
 
 impl Job {
-   const fn new(total: usize) -> Self {
+   fn new(total: usize) -> Self {
       Self {
          status: Status::Running,
          total,
@@ -248,7 +330,11 @@ impl Job {
          failed: 0,
          current: None,
          waiting_until: None,
+         filled: Vec::new(),
          log: VecDeque::new(),
+         logged: 0,
+         started_at: now(),
+         finished_at: None,
          cancel: false,
       }
    }
@@ -266,36 +352,11 @@ enum Outcome {
    Failed,
 }
 
-struct JobNodes {
-   progress: Option<Node>,
-   status:   Node,
-   log:      Node,
-   run:      Node,
-}
-
-struct Picker {
-   items:       Vec<Item>,
-   selected:    Vec<bool>,
-   toggles:     Vec<Node>,
-   summary:     Node,
-   destination: Option<String>,
-   server_name: String,
-   skip:        bool,
-   overflow:    bool,
-   skip_toggle: Node,
-   overflow_toggle: Node,
-}
-
-struct View {
-   _mounted: Mounted,
-   picker:   Option<Picker>,
-   job:      JobNodes,
-}
-
 struct JobPlan {
    items:        Vec<Item>,
-   destination:  String,
-   server_name:  String,
+   target:       Target,
+   /// What servers made once the destination is full are named.
+   base_name:    String,
    skip:         bool,
    overflow:     bool,
    max_overflow: u32,
@@ -303,7 +364,6 @@ struct JobPlan {
 }
 
 thread_local! {
-   static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
    static JOB: RefCell<Option<Job>> = const { RefCell::new(None) };
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
@@ -392,14 +452,31 @@ fn request_error_text(err: &RequestError) -> &'static str {
    }
 }
 
+/// Why a sticker didn't go out, where the host names a [`RequestError`].
+fn refused_sticker(why: String) -> String {
+   [
+      ("NoSessionYet", RequestError::NoSessionYet),
+      ("BadPath", RequestError::BadPath),
+      ("Network", RequestError::Network),
+   ]
+   .into_iter()
+   .find(|(name, _)| why.ends_with(name))
+   .map_or(why, |(_, err)| request_error_text(&err).to_owned())
+}
+
 fn job_cancelled() -> bool {
    JOB.with_borrow(|job| job.as_ref().is_some_and(|job| job.cancel))
+}
+
+fn waiting() -> bool {
+   JOB.with_borrow(|job| job.as_ref().is_some_and(|job| job.waiting_until.is_some()))
 }
 
 /// Waits `ms`, waking early when `cancellable` and the job is cancelled. False
 /// when cancelled.
 async fn pause(ms: u64, cancellable: bool) -> bool {
    let until = now().saturating_add(ms);
+   let mut shown = None;
    loop {
       if cancellable && job_cancelled() {
          return false;
@@ -408,40 +485,50 @@ async fn pause(ms: u64, cancellable: bool) -> bool {
       if left == 0 {
          return true;
       }
+      // The window counts a rate limit down.
+      let second = left.div_ceil(1000);
+      if shown.replace(second) != Some(second) && waiting() {
+         window::job_changed();
+      }
       sleep(u32::try_from(left.min(250)).unwrap_or(250)).await;
    }
 }
 
 #[derive(Clone, Copy)]
-enum Verb {
-   Get,
-   Post,
+enum Call<'a> {
+   Get(&'a str),
+   /// JSON to a path.
+   Post(&'a str, &'a str),
+   /// A sticker to a server.
+   Sticker(u64, &'a StickerUpload),
 }
 
 /// One Discord API call, retried through rate limits. A 2xx body comes back
 /// parsed.
-async fn api(
-   verb: Verb,
-   path: &str,
-   body: Option<&str>,
-   cancellable: bool,
-) -> Result<Json, ApiError> {
+async fn api(request: Call<'_>, cancellable: bool) -> Result<Json, ApiError> {
    for attempt in 0.. {
       if cancellable && job_cancelled() {
          return Err(ApiError::cancelled());
       }
-      let result = match verb {
-         Verb::Get => get(path.to_owned()).await,
-         Verb::Post => {
+      let unsent = |err| ApiError::plain(request_error_text(&err));
+      let result = match request {
+         Call::Get(path) => get(path.to_owned()).await.map_err(unsent),
+         Call::Post(path, body) => {
             send(Write {
                method: WriteMethod::Post,
                path:   path.to_owned(),
-               body:   body.map(str::to_owned),
+               body:   Some(body.to_owned()),
             })
             .await
+            .map_err(unsent)
+         },
+         Call::Sticker(guild, sticker) => {
+            create_guild_sticker(guild, sticker.clone())
+               .await
+               .map_err(|err| ApiError::plain(refused_sticker(err)))
          },
       };
-      let response = result.map_err(|err| ApiError::plain(request_error_text(&err)))?;
+      let response = result?;
       if (200..300).contains(&response.status) {
          return Ok(Json::parse(&response.body).unwrap_or_else(|| {
             Json::parse("null").unwrap_or_else(|| unreachable!("null parses"))
@@ -452,9 +539,14 @@ async fn api(
          return Err(error);
       }
       let wait_ms = (error.retry_after.unwrap_or(5.0).max(0.0) * 1000.0).ceil() as u64 + 250;
-      set_waiting(Some(now().saturating_add(wait_ms)));
+      // Only the job's own calls can be cancelled, and only they hold it up.
+      if cancellable {
+         set_waiting(Some(now().saturating_add(wait_ms)));
+      }
       let finished = pause(wait_ms, cancellable).await;
-      set_waiting(None);
+      if cancellable {
+         set_waiting(None);
+      }
       if !finished {
          return Err(ApiError::cancelled());
       }
@@ -507,21 +599,36 @@ fn json_string(text: &str) -> String {
    out
 }
 
-fn emoji_url(item: &Item, size: u32) -> String {
-   let ext = if item.animated { "gif" } else { "png" };
+fn source_url(item: &Item, size: u32) -> String {
+   if let Some(sticker) = item.sticker {
+      return format!(
+         "{STICKERS}{}.{}?size={size}&lossless=true&animated=true",
+         item.id,
+         sticker.extension()
+      );
+   }
    format!(
-      "https://cdn.discordapp.com/emojis/{}.{ext}?size={size}&quality=lossless",
-      item.id
+      "https://cdn.discordapp.com/emojis/{}.webp?size={size}&lossless=true&animated={}",
+      item.id, item.animated
    )
 }
 
-/// The emoji as a data URI, at the largest CDN size under Discord's upload
-/// limit.
-async fn download(item: &Item) -> Result<String, String> {
-   let mime = if item.animated {
+fn picture_kind(bytes: &[u8]) -> &'static str {
+   if bytes.starts_with(b"\x89PNG") {
+      "image/png"
+   } else if bytes.starts_with(b"GIF8") {
       "image/gif"
    } else {
-      "image/png"
+      "image/webp"
+   }
+}
+
+/// The item's picture, at the largest CDN size under Discord's upload limit.
+async fn download(item: &Item) -> Result<Vec<u8>, String> {
+   let most = if item.sticker.is_some() {
+      MAX_STICKER_BYTES
+   } else {
+      MAX_EMOJI_BYTES
    };
    let mut size = 4096;
    while size >= 16 {
@@ -530,15 +637,15 @@ async fn download(item: &Item) -> Result<String, String> {
       }
       let response = fetch(HttpRequest {
          method:  HttpMethod::Get,
-         url:     emoji_url(item, size),
+         url:     source_url(item, size),
          headers: vec![],
          body:    None,
       })
       .await;
       match response {
          Ok(response) if response.status == 200 => {
-            if response.body.len() <= MAX_EMOJI_BYTES {
-               return Ok(format!("data:{mime};base64,{}", base64(&response.body)));
+            if response.body.len() <= most {
+               return Ok(response.body);
             }
          },
          Ok(response) => return Err(format!("Download failed (HTTP {})", response.status)),
@@ -549,8 +656,50 @@ async fn download(item: &Item) -> Result<String, String> {
    }
    Err(format!(
       "Too large to fit in {} KB at any size",
-      MAX_EMOJI_BYTES / 1024
+      most / 1024
    ))
+}
+
+/// What an item is uploaded as.
+enum Payload {
+   /// The JSON that makes an emoji.
+   Emoji(String),
+   Sticker(StickerUpload),
+}
+
+impl Payload {
+   fn new(item: &Item, name: &str, bytes: Vec<u8>) -> Self {
+      let Some(kind) = item.sticker else {
+         let image = format!("data:{};base64,{}", picture_kind(&bytes), base64(&bytes));
+         return Self::Emoji(format!(
+            "{{\"name\":{},\"image\":{},\"roles\":[]}}",
+            json_string(name),
+            json_string(&image)
+         ));
+      };
+      let (description, tags) = item
+         .about
+         .as_deref()
+         .map_or(("", ""), |about| (&about.description, &about.tags));
+      Self::Sticker(StickerUpload {
+         name: name.to_owned(),
+         description: sanitize_sticker_description(description),
+         tags: sanitize_sticker_tags(tags, name),
+         format: match kind {
+            Sticker::Png => StickerFormat::Png,
+            Sticker::Lottie => StickerFormat::Lottie,
+            Sticker::Gif => StickerFormat::Gif,
+         },
+         bytes,
+      })
+   }
+
+   async fn send(&self, guild: u64) -> Result<Json, ApiError> {
+      match self {
+         Self::Emoji(body) => api(Call::Post(&format!("/guilds/{guild}/emojis"), body), true).await,
+         Self::Sticker(sticker) => api(Call::Sticker(guild, sticker), true).await,
+      }
+   }
 }
 
 fn sanitize_emoji_name(raw: &str) -> String {
@@ -575,21 +724,41 @@ fn sanitize_emoji_name(raw: &str) -> String {
    name
 }
 
+/// The first `most` characters without the space around them.
+fn cut(raw: &str, most: usize) -> String {
+   raw.trim().chars().take(most).collect()
+}
+
+fn sanitize_sticker_name(raw: &str) -> String {
+   let mut name = cut(raw, 30);
+   while name.chars().count() < 2 {
+      name.push('_');
+   }
+   name
+}
+
+/// Discord takes no description of one character.
+fn sanitize_sticker_description(raw: &str) -> String {
+   let text = cut(raw, 100);
+   if text.chars().count() < 2 {
+      String::new()
+   } else {
+      text
+   }
+}
+
+fn sanitize_sticker_tags(raw: &str, name: &str) -> String {
+   match cut(raw, 200) {
+      empty if empty.is_empty() => name.to_owned(),
+      tags => tags,
+   }
+}
+
 fn sanitize_server_name(raw: &str) -> String {
    raw.trim().chars().take(100).collect()
 }
 
-fn short_label(text: &str) -> String {
-   if text.chars().count() <= 21 {
-      text.to_owned()
-   } else {
-      let mut cut = text.chars().take(20).collect::<String>();
-      cut.push('…');
-      cut
-   }
-}
-
-fn emoji_item(value: &Json) -> Option<Item> {
+fn emoji_item(value: &Json, guild: Option<u64>) -> Option<Item> {
    let id = value
       .get("id")
       .and_then(|id| id.unsigned())
@@ -602,11 +771,39 @@ fn emoji_item(value: &Json) -> Option<Item> {
       .get("animated")
       .and_then(|flag| flag.boolean())
       .unwrap_or(false);
-   Some(Item { id, name, animated })
+   Some(Item::emoji(id, name, animated, guild))
 }
 
-/// Custom emojis written in message text, `<:name:id>` and `<a:name:id>`, once
-/// each.
+fn sticker_item(value: &Json, guild: Option<u64>) -> Option<Item> {
+   let format = value.get("format_type").and_then(|format| format.integer());
+   let words = |key: &str| {
+      value
+         .get(key)
+         .and_then(|words| words.text())
+         .unwrap_or_default()
+   };
+   Some(Item {
+      id: value
+         .get("id")
+         .and_then(|id| id.unsigned())
+         .filter(|&id| id != 0)?,
+      name: value.get("name")?.text()?,
+      animated: false,
+      sticker: Some(match format {
+         Some(3) => Sticker::Lottie,
+         Some(4) => Sticker::Gif,
+         _ => Sticker::Png,
+      }),
+      about: Some(Rc::new(About {
+         description: words("description"),
+         tags:        words("tags"),
+      })),
+      guild: guild.or_else(|| value.get("guild_id")?.unsigned()),
+   })
+}
+
+/// Custom emojis in message text, `<:name:id>`, `<a:name:id>` and links to an
+/// emoji's picture, once each.
 fn emojis_in(content: &str) -> Vec<Item> {
    let mut items = Vec::new();
    let mut seen = HashSet::new();
@@ -637,136 +834,44 @@ fn emojis_in(content: &str) -> Vec<Item> {
          continue;
       };
       if name_ok && id != 0 && seen.insert(id) {
-         items.push(Item {
-            id,
-            name: name.to_owned(),
-            animated,
-         });
+         items.push(Item::emoji(id, name.to_owned(), animated, None));
       }
       rest = &rest[end + 1..];
+   }
+   for link in content.split(EMOJI_LINK).skip(1) {
+      let link = link
+         .split(|ch: char| ch.is_whitespace() || matches!(ch, '>' | ')' | '<'))
+         .next()
+         .unwrap_or_default();
+      let digits = link
+         .find(|ch: char| !ch.is_ascii_digit())
+         .unwrap_or(link.len());
+      let (id, tail) = link.split_at(digits);
+      let Some(id) = id.parse::<u64>().ok().filter(|&id| id != 0) else {
+         continue;
+      };
+      if !tail.starts_with('.') || !seen.insert(id) {
+         continue;
+      }
+      let (ext, query) = tail.split_once('?').unwrap_or((tail, ""));
+      let param = |key: &str| {
+         query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value)
+      };
+      let name = param("name")
+         .filter(|name| !name.is_empty())
+         .unwrap_or("cloned_emoji");
+      let animated = ext == ".gif" || param("animated") == Some("true");
+      items.push(Item::emoji(id, name.to_owned(), animated, None));
    }
    items
 }
 
-fn ui<T>(result: Result<T, sunbird::plugin::ui::UiError>) -> Result<T, String> {
-   result.map_err(|err| err.name().to_owned())
-}
-
-const fn stack(gap: Space, align: Align, wrap: bool) -> Stack {
-   Stack { gap, align, wrap }
-}
-
-fn text(value: &str, style: TextStyle) -> Result<Node, String> {
-   ui(Node::create(
-      TAG_STATIC,
-      &Component::Text(Text {
-         value: value.to_owned(),
-         style,
-         color: None,
-      }),
-   ))
-}
-
-fn set_text(node: &Node, value: &str, style: TextStyle) {
-   let _ = node.update(&Component::Text(Text {
-      value: value.to_owned(),
-      style,
-      color: None,
-   }));
-}
-
-fn button(tag: u32, label: &str) -> Result<Node, String> {
-   ui(Node::create(
-      tag,
-      &Component::Button(Button {
-         label:    label.to_owned(),
-         icon:     None,
-         style:    ButtonStyle::Secondary,
-         active:   false,
-         disabled: false,
-      }),
-   ))
-}
-
-fn toggle(tag: u32, label: &str, on: bool) -> Result<Node, String> {
-   ui(Node::create(
-      tag,
-      &Component::Toggle(Toggle {
-         label: short_label(label),
-         on,
-      }),
-   ))
-}
-
-fn set_toggle(node: &Node, label: &str, on: bool) {
-   let _ = node.update(&Component::Toggle(Toggle {
-      label: short_label(label),
-      on,
-   }));
-}
-
-/// One entry of a list, as wide as the others so the columns line up.
-fn cell(width: u32) -> Result<Node, String> {
-   ui(Node::create_box(TAG_STATIC, &BoxStyle {
-      row:          true,
-      gap:          8,
-      align:        Align::Center,
-      justify:      Justify::Start,
-      wrap:         false,
-      fill:         false,
-      width:        Some(width),
-      min_width:    None,
-      max_width:    None,
-      height:       None,
-      padding:      (0, 0),
-      margin:       (0, 0),
-      background:   None,
-      border:       None,
-      border_width: 0,
-      radius:       0,
-      opacity:      1.0,
-      hover:        None,
-      pressable:    false,
-   }))
-}
-
-/// A box to tick for one entry of a list, a toggle where Discord has none.
-fn tick(tag: u32, label: &str, on: bool) -> Result<Node, String> {
-   let checkbox = Checkbox {
-      label:   short_label(label),
-      checked: on,
-   };
-   Node::create_checkbox(tag, &checkbox).or_else(|_| toggle(tag, label, on))
-}
-
-fn set_tick(node: &Node, label: &str, on: bool) {
-   let checkbox = Checkbox {
-      label:   short_label(label),
-      checked: on,
-   };
-   if node.update_checkbox(&checkbox).is_err() {
-      set_toggle(node, label, on);
-   }
-}
-
-fn summary_text(items: &[Item], selected: &[bool]) -> String {
-   let (mut still, mut animated) = (0, 0);
-   for (item, &on) in items.iter().zip(selected) {
-      if on {
-         if item.animated {
-            animated += 1;
-         } else {
-            still += 1;
-         }
-      }
-   }
-   format!(
-      "{} selected: {still} static, {animated} animated",
-      still + animated
-   )
-}
-
-fn status_line(job: &Job) -> String {
+/// `2/3 cloned (1 failed)`.
+fn summary(job: &Job) -> String {
    let tail = [
       (job.failed > 0).then(|| format!("{} failed", job.failed)),
       (job.skipped > 0).then(|| format!("{} skipped", job.skipped)),
@@ -775,80 +880,26 @@ fn status_line(job: &Job) -> String {
    .flatten()
    .collect::<Vec<_>>()
    .join(", ");
-   let counts = if tail.is_empty() {
+   if tail.is_empty() {
       format!("{}/{} cloned", job.succeeded, job.total)
    } else {
       format!("{}/{} cloned ({tail})", job.succeeded, job.total)
-   };
-   let state = match &job.status {
-      Status::Running => {
-         if let Some(until) = job.waiting_until {
-            format!(
-               "Rate limited, waiting {}s",
-               until.saturating_sub(now()).div_ceil(1000)
-            )
-         } else if let Some(current) = &job.current {
-            format!("Cloning :{current}:")
-         } else {
-            "Working".to_owned()
-         }
-      },
-      Status::Done => "Finished".to_owned(),
-      Status::Cancelled => "Cancelled".to_owned(),
-      Status::Failed(reason) => format!("Stopped: {reason}"),
-   };
-   format!(
-      "{state} · {}/{} processed · {counts}",
-      job.processed, job.total
+   }
+}
+
+fn show_toast(text: &str, kind: ToastKind) {
+   if call(
+      Surface::Notices.name(),
+      NoticesOp::Toast.name(),
+      &toast_args(text, kind),
    )
+   .is_err()
+   {
+      toast(text);
+   }
 }
 
-fn refresh() {
-   JOB.with_borrow(|job| {
-      VIEW.with_borrow(|view| {
-         let Some(view) = view.as_ref() else {
-            return;
-         };
-         let nodes = &view.job;
-         let Some(job) = job.as_ref() else {
-            set_text(&nodes.status, "No clone has run yet", TextStyle::Muted);
-            set_text(&nodes.log, "", TextStyle::Code);
-            if let Some(bar) = &nodes.progress {
-               let _ = bar.update_progress(&Progress {
-                  value: 0.0,
-                  label: "Clone progress".to_owned(),
-               });
-            }
-            set_toggle(&nodes.run, RUN_LABEL, false);
-            return;
-         };
-         if let Some(bar) = &nodes.progress {
-            #[expect(clippy::cast_precision_loss, reason = "counts stay far below 2^24")]
-            let value = if job.total == 0 {
-               1.0
-            } else {
-               job.processed as f32 / job.total as f32
-            };
-            let _ = bar.update_progress(&Progress {
-               value,
-               label: "Clone progress".to_owned(),
-            });
-         }
-         set_text(&nodes.status, &status_line(job), TextStyle::Body);
-         let shown = job
-            .log
-            .iter()
-            .skip(job.log.len().saturating_sub(SHOWN_LOG_LINES))
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
-         set_text(&nodes.log, &shown, TextStyle::Code);
-         set_toggle(&nodes.run, RUN_LABEL, job.running());
-      });
-   });
-}
-
-fn log(outcome: Outcome, message: &str) {
+fn log(outcome: Outcome, message: &str, item: Option<&Item>) {
    JOB.with_borrow_mut(|job| {
       let Some(job) = job.as_mut() else {
          return;
@@ -859,18 +910,17 @@ fn log(outcome: Outcome, message: &str) {
          Outcome::Failed => job.failed += 1,
          Outcome::Info => {},
       }
-      let mark = match outcome {
-         Outcome::Info => "·",
-         Outcome::Success => "✓",
-         Outcome::Skipped => "→",
-         Outcome::Failed => "✗",
-      };
       if job.log.len() >= MAX_LOG_ENTRIES {
          job.log.pop_front();
       }
-      job.log.push_back(format!("{mark} {message}"));
+      job.logged += 1;
+      job.log.push_back(LogEntry {
+         outcome,
+         message: message.to_owned(),
+         item: item.cloned(),
+      });
    });
-   refresh();
+   window::job_changed();
 }
 
 fn set_waiting(until: Option<u64>) {
@@ -879,41 +929,74 @@ fn set_waiting(until: Option<u64>) {
          job.waiting_until = until;
       }
    });
-   refresh();
+   window::job_changed();
 }
 
-fn slots_for(guild: &Json) -> u32 {
-   let tier = guild
-      .get("premium_tier")
-      .and_then(|tier| tier.integer())
-      .unwrap_or(0);
+/// How many emojis of each kind a server holds. Discord counts bought and
+/// boosted slots in `additional`, which not every answer has, so the boost
+/// tier counts too.
+fn emoji_slots(tier: i64, more_emoji: bool, additional: u32) -> u32 {
    let by_tier = match tier {
       1 => 100,
       2 => 150,
       3 => 250,
       _ => 50,
    };
-   let more_emoji = guild.get("features").is_some_and(|features| {
+   by_tier
+      .max(if more_emoji { 200 } else { 50 })
+      .max(50 + additional)
+}
+
+fn has_feature(features: Option<&Json>, name: &str) -> bool {
+   features.is_some_and(|features| {
       features
          .items()
          .iter()
-         .any(|feature| feature.text().as_deref() == Some("MORE_EMOJI"))
-   });
-   by_tier.max(if more_emoji { 200 } else { 50 })
+         .any(|feature| feature.text().as_deref() == Some(name))
+   })
 }
 
-async fn existing_destination(guild_id: u64) -> Result<Destination, ApiError> {
-   let guild = api(Verb::Get, &format!("/guilds/{guild_id}"), None, true).await?;
+fn additional_emoji(premium: Option<&Json>) -> u32 {
+   premium
+      .and_then(|premium| premium.get("additional_emoji_slots")?.unsigned())
+      .and_then(|slots| u32::try_from(slots).ok())
+      .unwrap_or(0)
+}
+
+fn slots_for(guild: &Json) -> u32 {
+   emoji_slots(
+      guild
+         .get("premium_tier")
+         .and_then(|tier| tier.integer())
+         .unwrap_or(0),
+      has_feature(guild.get("features").as_ref(), "MORE_EMOJI"),
+      additional_emoji(guild.get("premium_features").as_ref()),
+   )
+}
+
+/// How many stickers a server holds.
+fn sticker_slots(tier: i64, more_stickers: bool) -> u32 {
+   match tier {
+      3 if more_stickers => 120,
+      1 => 15,
+      2 => 30,
+      3 => 60,
+      _ => 5,
+   }
+}
+
+async fn existing_destination(guild_id: u64, stickers: bool) -> Result<Destination, ApiError> {
+   let guild = api(Call::Get(&format!("/guilds/{guild_id}")), true).await?;
    let max = slots_for(&guild);
    let emojis = match guild.get("emojis") {
       Some(list) if list.kind() == Kind::Array => list,
-      _ => api(Verb::Get, &format!("/guilds/{guild_id}/emojis"), None, true).await?,
+      _ => api(Call::Get(&format!("/guilds/{guild_id}/emojis")), true).await?,
    };
    let (mut still, mut animated) = (0u32, 0u32);
-   let mut names = HashSet::new();
+   let mut emoji_names = HashSet::new();
    for emoji in emojis.items() {
       if let Some(name) = emoji.get("name").and_then(|name| name.text()) {
-         names.insert(name.to_lowercase());
+         emoji_names.insert(name.to_lowercase());
       }
       if emoji.get("managed").and_then(|flag| flag.boolean()) == Some(true) {
          continue;
@@ -924,15 +1007,37 @@ async fn existing_destination(guild_id: u64) -> Result<Destination, ApiError> {
          still += 1;
       }
    }
+   let kept = match guild.get("stickers") {
+      Some(list) if list.kind() == Kind::Array => list.items(),
+      _ if stickers => {
+         api(Call::Get(&format!("/guilds/{guild_id}/stickers")), true)
+            .await?
+            .items()
+      },
+      _ => Vec::new(),
+   };
+   let tier = guild
+      .get("premium_tier")
+      .and_then(|tier| tier.integer())
+      .unwrap_or(0);
+   let most = sticker_slots(tier, has_feature(guild.get("features").as_ref(), "MORE_STICKERS"));
    Ok(Destination {
       id: guild_id,
       name: guild
          .get("name")
          .and_then(|name| name.text())
          .unwrap_or_else(|| guild_id.to_string()),
-      free_static: max.saturating_sub(still),
-      free_animated: max.saturating_sub(animated),
-      names,
+      free: [
+         max.saturating_sub(still),
+         max.saturating_sub(animated),
+         most.saturating_sub(u32::try_from(kept.len()).unwrap_or(u32::MAX)),
+      ],
+      emoji_names,
+      sticker_names: kept
+         .iter()
+         .filter_map(|sticker| Some(sticker.get("name")?.text()?.to_lowercase()))
+         .collect(),
+      icon: guild.get("icon").and_then(|icon| icon.text()),
    })
 }
 
@@ -941,12 +1046,16 @@ async fn create_destination(name: &str) -> Result<Destination, ApiError> {
       empty if empty.is_empty() => DEFAULT_SERVER_NAME.to_owned(),
       clean => clean,
    };
-   log(Outcome::Info, &format!("Creating server \"{clean}\""));
+   log(
+      Outcome::Info,
+      &format!("Creating server \"{clean}\"\u{2026}"),
+      None,
+   );
    let body = format!(
       "{{\"name\":{},\"icon\":null,\"channels\":[],\"system_channel_id\":null}}",
       json_string(&clean)
    );
-   let guild = api(Verb::Post, "/guilds", Some(&body), true).await?;
+   let guild = api(Call::Post("/guilds", &body), true).await?;
    let id = guild
       .get("id")
       .and_then(|id| id.unsigned())
@@ -955,13 +1064,28 @@ async fn create_destination(name: &str) -> Result<Destination, ApiError> {
       .get("name")
       .and_then(|name| name.text())
       .unwrap_or(clean);
-   log(Outcome::Info, &format!("Created server \"{created}\""));
+   log(
+      Outcome::Info,
+      &format!("Created server \"{created}\""),
+      None,
+   );
+   JOB.with_borrow_mut(|job| {
+      if let Some(job) = job.as_mut() {
+         job.filled.push(Filled {
+            id,
+            name: created.clone(),
+            icon: None,
+            created: true,
+         });
+      }
+   });
    Ok(Destination {
       id,
       name: created,
-      free_static: NEW_GUILD_EMOJI_SLOTS,
-      free_animated: NEW_GUILD_EMOJI_SLOTS,
-      names: HashSet::new(),
+      free: NEW_GUILD_SLOTS,
+      emoji_names: HashSet::new(),
+      sticker_names: HashSet::new(),
+      icon: None,
    })
 }
 
@@ -984,11 +1108,11 @@ struct Runner {
 }
 
 impl Runner {
-   async fn destination_for(&mut self, animated: bool) -> Result<Option<usize>, ApiError> {
+   async fn destination_for(&mut self, slot: usize) -> Result<Option<usize>, ApiError> {
       if let Some(index) = self
          .destinations
          .iter()
-         .position(|dest| dest.free(animated) > 0)
+         .position(|dest| dest.free[slot] > 0)
       {
          return Ok(Some(index));
       }
@@ -996,95 +1120,99 @@ impl Runner {
          return Ok(None);
       }
       self.created += 1;
-      let first_was_created = self.plan.destination == NEW_DESTINATION;
+      let first_was_created = matches!(self.plan.target, Target::New(_));
       let index = self.created + u32::from(first_was_created);
-      let dest = create_destination(&overflow_name(&self.plan.server_name, index)).await?;
+      let dest = create_destination(&overflow_name(&self.plan.base_name, index)).await?;
       self.destinations.push(dest);
       Ok(Some(self.destinations.len() - 1))
    }
 
    /// `Err` only for errors that end the whole job.
    async fn clone_one(&mut self, item: &Item) -> Result<(), ApiError> {
-      let name = sanitize_emoji_name(&item.name);
+      let name = item.upload_name();
       let lower = name.to_lowercase();
+      let sticker = item.sticker.is_some();
+      let slot = item.slot();
+      let kind = SLOT_KINDS[slot];
       if self.plan.skip
          && let Some(dest) = self
             .destinations
             .iter()
-            .find(|dest| dest.names.contains(&lower))
+            .find(|dest| dest.has_name(sticker, &lower))
       {
          log(
             Outcome::Skipped,
             &format!("\"{name}\" already exists in {}", dest.name),
+            Some(item),
          );
          return Ok(());
       }
 
-      let image = match download(item).await {
-         Ok(image) => image,
+      let payload = match download(item).await {
+         Ok(bytes) => Payload::new(item, &name, bytes),
          Err(_) if job_cancelled() => return Err(ApiError::cancelled()),
          Err(err) => {
-            log(Outcome::Failed, &format!(":{name}: {err}"));
+            log(Outcome::Failed, &err, Some(item));
             return Ok(());
          },
       };
-      let body = format!(
-         "{{\"name\":{},\"image\":{},\"roles\":[]}}",
-         json_string(&name),
-         json_string(&image)
-      );
 
       loop {
-         let Some(index) = self.destination_for(item.animated).await? else {
-            let kind = if item.animated { "animated" } else { "static" };
+         let found = match self.destination_for(slot).await {
+            Ok(found) => found,
+            Err(err) if job_cancelled() || err.captcha || err.code == Some(ERR_MAX_GUILDS) => {
+               return Err(err);
+            },
+            Err(err) => {
+               write(
+                  Level::Warn,
+                  &format!("clone failed: {:?} {}", err.status, err.message),
+               );
+               log(Outcome::Failed, &err.message, Some(item));
+               return Ok(());
+            },
+         };
+         let Some(index) = found else {
             log(
                Outcome::Skipped,
-               &format!(":{name}: no free {kind} slots left"),
+               &format!("No free {kind} slots left"),
+               Some(item),
             );
             return Ok(());
          };
          let dest_id = self.destinations[index].id;
-         match api(
-            Verb::Post,
-            &format!("/guilds/{dest_id}/emojis"),
-            Some(&body),
-            true,
-         )
-         .await
-         {
+         match payload.send(dest_id).await {
             Ok(_) => {
                let dest = &mut self.destinations[index];
-               dest.take_slot(item.animated);
-               dest.names.insert(lower);
+               dest.free[slot] = dest.free[slot].saturating_sub(1);
+               dest.names(sticker).insert(lower);
                log(
                   Outcome::Success,
-                  &format!(":{name}: cloned to {}", dest.name),
+                  &format!("Cloned to {}", dest.name),
+                  Some(item),
                );
                return Ok(());
             },
             Err(err) if job_cancelled() => return Err(err),
-            Err(err) if err.captcha || err.code == Some(ERR_MAX_GUILDS) => return Err(err),
             Err(err) => {
                let dest = &mut self.destinations[index];
                match err.code {
-                  Some(ERR_MAX_EMOJIS | ERR_MAX_ANIMATED_EMOJIS) => {
-                     dest.close_slots(item.animated);
-                     let kind = if item.animated { "animated" } else { "static" };
+                  Some(ERR_MAX_EMOJIS | ERR_MAX_ANIMATED_EMOJIS | ERR_MAX_STICKERS) => {
+                     dest.free[slot] = 0;
                      let line = format!("{} is out of {kind} slots", dest.name);
-                     log(Outcome::Info, &line);
+                     log(Outcome::Info, &line, None);
                   },
                   Some(ERR_MISSING_ACCESS | ERR_MISSING_PERMISSIONS) => {
-                     dest.free_static = 0;
-                     dest.free_animated = 0;
-                     let line = format!("Missing permission to add emojis in {}", dest.name);
-                     log(Outcome::Info, &line);
+                     dest.free = [0; 3];
+                     let line = format!("Missing permission to add expressions in {}", dest.name);
+                     log(Outcome::Info, &line, None);
                   },
                   _ => {
                      write(
                         Level::Warn,
-                        &format!("emoji upload failed: {:?} {}", err.status, err.message),
+                        &format!("upload failed: {:?} {}", err.status, err.message),
                      );
-                     log(Outcome::Failed, &format!(":{name}: {}", err.message));
+                     log(Outcome::Failed, &err.message, Some(item));
                      return Ok(());
                   },
                }
@@ -1094,19 +1222,27 @@ impl Runner {
    }
 
    async fn run(mut self) -> Status {
-      if self.plan.destination == NEW_DESTINATION {
-         match create_destination(&self.plan.server_name).await {
-            Ok(dest) => self.destinations.push(dest),
-            Err(err) => return self.stopped(err),
-         }
-      } else {
-         let Ok(guild_id) = self.plan.destination.parse::<u64>() else {
-            return Status::Failed("Destination server not found".to_owned());
-         };
-         match existing_destination(guild_id).await {
-            Ok(dest) => self.destinations.push(dest),
-            Err(err) => return self.stopped(err),
-         }
+      let first = match &self.plan.target {
+         Target::New(name) => create_destination(name).await,
+         Target::Existing(guild_id) => {
+            let stickers = self.plan.items.iter().any(|item| item.sticker.is_some());
+            existing_destination(*guild_id, stickers).await.inspect(|dest| {
+               JOB.with_borrow_mut(|job| {
+                  if let Some(job) = job.as_mut() {
+                     job.filled.push(Filled {
+                        id:      dest.id,
+                        name:    dest.name.clone(),
+                        icon:    dest.icon.clone(),
+                        created: false,
+                     });
+                  }
+               });
+            })
+         },
+      };
+      match first {
+         Ok(dest) => self.destinations.push(dest),
+         Err(err) => return self.stopped(err),
       }
 
       let items = std::mem::take(&mut self.plan.items);
@@ -1117,10 +1253,10 @@ impl Runner {
          }
          JOB.with_borrow_mut(|job| {
             if let Some(job) = job.as_mut() {
-               job.current = Some(item.name.clone());
+               job.current = Some(item.clone());
             }
          });
-         refresh();
+         window::job_changed();
          if let Err(err) = self.clone_one(item).await {
             return self.stopped(err);
          }
@@ -1129,7 +1265,7 @@ impl Runner {
                job.processed += 1;
             }
          });
-         refresh();
+         window::job_changed();
          if self.plan.delay_ms > 0
             && index + 1 < count
             && !pause(u64::from(self.plan.delay_ms), true).await
@@ -1137,46 +1273,58 @@ impl Runner {
             return Status::Cancelled;
          }
       }
-      Status::Done
+      if job_cancelled() {
+         Status::Cancelled
+      } else {
+         Status::Done
+      }
    }
 
    fn stopped(&self, err: ApiError) -> Status {
       if job_cancelled() {
          return Status::Cancelled;
       }
-      log(Outcome::Failed, &err.message);
+      log(Outcome::Failed, &err.message, None);
       Status::Failed(err.message)
    }
 }
 
 fn finish(status: Status) {
-   let summary = JOB.with_borrow_mut(|job| {
+   let done = JOB.with_borrow_mut(|job| {
       let job = job.as_mut()?;
       job.status = status.clone();
       job.current = None;
       job.waiting_until = None;
-      let tail = [
-         (job.failed > 0).then(|| format!("{} failed", job.failed)),
-         (job.skipped > 0).then(|| format!("{} skipped", job.skipped)),
-      ]
-      .into_iter()
-      .flatten()
-      .collect::<Vec<_>>()
-      .join(", ");
-      Some(if tail.is_empty() {
-         format!("{}/{} cloned", job.succeeded, job.total)
-      } else {
-         format!("{}/{} cloned ({tail})", job.succeeded, job.total)
-      })
+      job.finished_at = Some(now());
+      Some((summary(job), job.failed))
    });
-   refresh();
-   let Some(summary) = summary else {
+   window::job_changed();
+   let Some((summary, failed)) = done else {
       return;
    };
    match status {
-      Status::Failed(reason) => toast(&format!("Expression clone stopped: {reason}")),
-      Status::Cancelled => toast(&format!("Expression clone cancelled: {summary}")),
-      Status::Done | Status::Running => toast(&format!("Expression clone finished: {summary}")),
+      Status::Failed(reason) => {
+         show_toast(
+            &format!("Expression clone stopped: {reason}"),
+            ToastKind::Critical,
+         )
+      },
+      Status::Cancelled => {
+         show_toast(
+            &format!("Expression clone cancelled: {summary}"),
+            ToastKind::Message,
+         )
+      },
+      Status::Done | Status::Running => {
+         show_toast(
+            &format!("Expression clone finished: {summary}"),
+            if failed > 0 {
+               ToastKind::Critical
+            } else {
+               ToastKind::Success
+            },
+         )
+      },
    }
 }
 
@@ -1184,61 +1332,13 @@ fn job_running() -> bool {
    JOB.with_borrow(|job| job.as_ref().is_some_and(Job::running))
 }
 
-async fn start_job() {
-   if job_running() {
-      toast("A clone is already running");
-      refresh();
-      return;
-   }
-   let options = Options::load();
-   let plan = VIEW.with_borrow(|view| {
-      let picker = view.as_ref()?.picker.as_ref()?;
-      let items = picker
-         .items
-         .iter()
-         .zip(&picker.selected)
-         .filter(|(_, on)| **on)
-         .map(|(item, _)| item.clone())
-         .collect::<Vec<_>>();
-      Some((
-         items,
-         picker.destination.clone(),
-         picker.server_name.clone(),
-         picker.skip,
-         picker.overflow,
-      ))
-   });
-   let Some((items, destination, server_name, skip, overflow)) = plan else {
-      toast("Open the emoji picker to start a clone");
-      refresh();
-      return;
-   };
-   if items.is_empty() {
-      toast("Select at least one emoji");
-      refresh();
-      return;
-   }
-   let Some(destination) = destination else {
-      toast("Pick a destination server");
-      refresh();
-      return;
-   };
-   let total = items.len();
-   JOB.set(Some(Job::new(total)));
-   refresh();
-
+async fn start_job(plan: JobPlan) {
+   JOB.set(Some(Job::new(plan.items.len())));
+   window::show_progress();
    let runner = Runner {
-      plan:         JobPlan {
-         items,
-         destination,
-         server_name,
-         skip,
-         overflow,
-         max_overflow: options.max_overflow_servers.max(0.0).floor().min(100.0) as u32,
-         delay_ms: options.upload_delay.max(0.0).floor().min(600_000.0) as u32,
-      },
+      plan,
       destinations: Vec::new(),
-      created:      0,
+      created: 0,
    };
    let status = runner.run().await;
    finish(status);
@@ -1254,227 +1354,14 @@ fn cancel_job() {
    });
 }
 
-fn job_section(root: &Node) -> Result<JobNodes, String> {
-   root.insert(&text("Progress", TextStyle::Heading)?, None);
-   let progress = Node::create_progress(TAG_STATIC, &Progress {
-      value: 0.0,
-      label: "Clone progress".to_owned(),
-   })
-   .ok();
-   if let Some(bar) = &progress {
-      root.insert(bar, None);
-   }
-   let status = text("No clone has run yet", TextStyle::Muted)?;
-   root.insert(&status, None);
-   let run = toggle(TAG_RUN, RUN_LABEL, false)?;
-   root.insert(&run, None);
-   let log = text("", TextStyle::Code)?;
-   root.insert(&log, None);
-   Ok(JobNodes {
-      progress,
-      status,
-      log,
-      run,
-   })
-}
-
-/// Waits for both at once, so two answers from Discord take as long as the
-/// slower one.
-async fn both<A, B>(first: impl Future<Output = A>, second: impl Future<Output = B>) -> (A, B) {
-   let mut first = pin!(first);
-   let mut second = pin!(second);
-   let (mut a, mut b) = (None, None);
-   poll_fn(|cx| {
-      if a.is_none()
-         && let Poll::Ready(done) = first.as_mut().poll(cx)
-      {
-         a = Some(done);
-      }
-      if b.is_none()
-         && let Poll::Ready(done) = second.as_mut().poll(cx)
-      {
-         b = Some(done);
-      }
-      match (a.take(), b.take()) {
-         (Some(first), Some(second)) => Poll::Ready((first, second)),
-         (first, second) => {
-            a = first;
-            b = second;
-            Poll::Pending
-         },
-      }
-   })
-   .await
-}
-
-async fn eligible_destinations() -> Result<Vec<SelectEntry>, String> {
-   let guilds = api(Verb::Get, "/users/@me/guilds?limit=200", None, false)
-      .await
-      .map_err(|err| err.message)?;
-   let mut entries = vec![SelectEntry {
-      value: NEW_DESTINATION.to_owned(),
-      label: "New server".to_owned(),
-   }];
-   for guild in guilds.items() {
-      let Some(id) = guild.get("id").and_then(|id| id.unsigned()) else {
-         continue;
-      };
-      let owner = guild.get("owner").and_then(|owner| owner.boolean()) == Some(true);
-      let perms = guild
-         .get("permissions")
-         .and_then(|perms| perms.unsigned())
-         .unwrap_or(0);
-      let allowed = owner
-         || perms & PERM_ADMINISTRATOR != 0
-         || perms & PERM_CREATE_GUILD_EXPRESSIONS == PERM_CREATE_GUILD_EXPRESSIONS;
-      if allowed {
-         let name = guild
-            .get("name")
-            .and_then(|name| name.text())
-            .unwrap_or_else(|| id.to_string());
-         entries.push(SelectEntry {
-            value: id.to_string(),
-            label: name,
-         });
-      }
-   }
-   Ok(entries)
-}
-
-fn open_picker(
-   title: &str,
-   items: Vec<Item>,
-   entries: Vec<SelectEntry>,
-   preselect: bool,
-) -> Result<(), String> {
-   if items.is_empty() {
-      toast("No custom emojis to clone here");
-      return Ok(());
-   }
-   let options = Options::load();
-   let server_name = match options.new_server_name.trim() {
-      "" => DEFAULT_SERVER_NAME.to_owned(),
-      name => name.to_owned(),
-   };
-
-   let root = ui(Node::create(
-      TAG_ROOT,
-      &Component::Column(stack(Space::Md, Align::Stretch, false)),
-   ))?;
-   root.insert(&text("Emojis", TextStyle::Heading)?, None);
-   let selected = vec![preselect; items.len()];
-   let summary = text(&summary_text(&items, &selected), TextStyle::Muted)?;
-   root.insert(&summary, None);
-
-   let bulk = ui(Node::create(
-      TAG_STATIC,
-      &Component::Row(stack(Space::Sm, Align::Center, true)),
-   ))?;
-   bulk.insert(&button(TAG_SELECT_ALL, "Select all")?, None);
-   bulk.insert(&button(TAG_SELECT_NONE, "Select none")?, None);
-   root.insert(&bulk, None);
-
-   let grid = ui(Node::create(
-      TAG_STATIC,
-      &Component::Scroll(Scroll {
-         max_height: Some(420),
-         columns:    3,
-      }),
-   ))?;
-   let mut toggles = Vec::with_capacity(items.len());
-   for (index, item) in items.iter().enumerate() {
-      let tag = TAG_EMOJI_BASE + u32::try_from(index).map_err(|_| "too many emojis".to_owned())?;
-      let row = cell(290)?;
-      if let Ok(image) = Node::create(
-         TAG_STATIC,
-         &Component::Image(Image {
-            url:    emoji_url(item, 48),
-            width:  24,
-            height: 24,
-         }),
-      ) {
-         row.insert(&image, None);
-      }
-      let switch = tick(tag, &format!(":{}:", item.name), preselect)?;
-      let slot = cell(250)?;
-      slot.insert(&switch, None);
-      row.insert(&slot, None);
-      grid.insert(&row, None);
-      toggles.push(switch);
-   }
-   root.insert(&grid, None);
-   root.insert(&ui(Node::create(TAG_STATIC, &Component::Divider))?, None);
-
-   root.insert(&text("Destination", TextStyle::Heading)?, None);
-   let only_new = entries.len() == 1;
-   let destination = only_new.then(|| NEW_DESTINATION.to_owned());
-   let select = ui(Node::create_select(TAG_DESTINATION, &Select {
-      entries,
-      selected: destination.clone(),
-   }))?;
-   root.insert(&select, None);
-   if only_new {
-      root.insert(
-         &text(
-            "You can't add emojis to any of your servers, so a new one is made",
-            TextStyle::Muted,
-         )?,
-         None,
-      );
-   }
-   root.insert(&text("New server name", TextStyle::Label)?, None);
-   root.insert(
-      &ui(Node::create(
-         TAG_SERVER_NAME,
-         &Component::Input(Input {
-            initial:     server_name.clone(),
-            placeholder: DEFAULT_SERVER_NAME.to_owned(),
-            style:       InputStyle::Plain,
-            multiline:   false,
-         }),
-      ))?,
-      None,
-   );
-   let skip_toggle = toggle(TAG_SKIP, SKIP_LABEL, options.skip_duplicates)?;
-   root.insert(&skip_toggle, None);
-   let overflow_toggle = toggle(
-      TAG_OVERFLOW,
-      OVERFLOW_LABEL,
-      options.create_overflow_servers,
-   )?;
-   root.insert(&overflow_toggle, None);
-   root.insert(&ui(Node::create(TAG_STATIC, &Component::Divider))?, None);
-
-   let job = job_section(&root)?;
-   let mounted = ui(open_page(&format!("Bulk Clone · {title}"), &root))?;
-   VIEW.set(Some(View {
-      _mounted: mounted,
-      picker: Some(Picker {
-         items,
-         selected,
-         toggles,
-         summary,
-         destination,
-         server_name,
-         skip: options.skip_duplicates,
-         overflow: options.create_overflow_servers,
-         skip_toggle,
-         overflow_toggle,
-      }),
-      job,
-   }));
-   refresh();
-   Ok(())
-}
-
 /// The server menu's row with the original's children: the progress entry
 /// only once a clone has run, the cancel entry only while one runs.
 fn guild_rows() -> String {
    let running = job_running();
    let ran = JOB.with_borrow(Option::is_some);
    let mut children = vec![
-      format!(r#"{{"id":"{CHILD_ID_PICK}","label":"Pick Emojis…"}}"#),
-      format!(r#"{{"id":"{CHILD_ID_ALL}","label":"Clone All Emojis…"}}"#),
+      format!(r#"{{"id":"{CHILD_ID_PICK}","label":"Pick Emojis & Stickers…"}}"#),
+      format!(r#"{{"id":"{CHILD_ID_ALL}","label":"Clone Everything…"}}"#),
    ];
    if ran {
       let label = if running {
@@ -1497,163 +1384,90 @@ fn guild_rows() -> String {
    )
 }
 
+/// The emojis and the stickers of the message a menu is on. A sticker that is
+/// no picture can't be uploaded and is left out.
+fn menu_items(payload: &str) -> [Vec<Item>; 2] {
+   let message = Json::parse(payload)
+      .and_then(|payload| payload.get("context")?.get("message"))
+      .filter(|message| message.kind() == Kind::Object);
+   let Some(message) = message else {
+      return [Vec::new(), Vec::new()];
+   };
+   let emojis = message
+      .get("content")
+      .and_then(|content| content.text())
+      .map_or_else(Vec::new, |content| emojis_in(&content));
+   let stickers = message.get("sticker_items").map_or_else(Vec::new, |list| {
+      list
+         .items()
+         .iter()
+         .filter_map(|sticker| sticker_item(sticker, None))
+         .filter(|sticker| sticker.sticker != Some(Sticker::Lottie))
+         .collect()
+   });
+   [emojis, stickers]
+}
+
+/// The message menu's row, on messages with an emoji or sticker to clone.
+fn message_rows(payload: &str) -> String {
+   let [emojis, stickers] = menu_items(payload);
+   let Some(first) = emojis.first().or_else(|| stickers.first()) else {
+      return "[]".to_owned();
+   };
+   let clones = [
+      (CHILD_ID_CLONE, "Emoji", !emojis.is_empty()),
+      (CHILD_ID_STICKER, "Sticker", !stickers.is_empty()),
+   ]
+   .into_iter()
+   .filter(|&(.., there)| there)
+   .map(|(id, noun, _)| format!(r#"{{"id":"{id}","label":"Clone {noun}…"}},"#))
+   .collect::<String>();
+   let more = window::source_name(first.id).map_or_else(
+      || "Pick more expressions…".to_owned(),
+      |server| format!("Pick more from {server}…"),
+   );
+   format!(
+      r#"[{{"id":"{MESSAGE_ROW}","label":"Bulk Clone","group":["copy-link"],"children":[{clones}{{"id":"{CHILD_ID_MORE}","label":{}}}]}}]"#,
+      json_string(&more)
+   )
+}
+
+/// Opens the window on what a message has.
+async fn message_pressed(items: Vec<Item>, pick: bool) {
+   if let Err(err) = window::open(window::Start::Message { items, pick }).await {
+      write(Level::Warn, &format!("open picker failed: {err}"));
+      toast(&format!("Couldn't open the cloner: {err}"));
+   }
+}
+
 /// Opens what a server menu entry asks for.
 async fn guild_pressed(guild: u64, child: Option<&str>) -> Result<(), String> {
    match child {
-      Some(CHILD_ID_PROGRESS) => open_progress(),
+      Some(CHILD_ID_PROGRESS) => {
+         if JOB.with_borrow(Option::is_none) {
+            toast("No clone has run yet");
+            return Ok(());
+         }
+         window::open(window::Start::Progress).await
+      },
       Some(CHILD_ID_CANCEL) => {
          cancel_job();
-         refresh();
-         toast("Cancelling the clone");
          Ok(())
       },
-      None | Some(CHILD_ID_PICK | CHILD_ID_ALL) => {
-         let (found, entries) = both(guild_items(guild), eligible_destinations()).await;
-         let (name, items) = found?;
-         open_picker(&name, items, entries?, child == Some(CHILD_ID_ALL))
-      },
+      None | Some(CHILD_ID_PICK) => window::open(window::Start::Pick(guild)).await,
+      Some(CHILD_ID_ALL) => window::open(window::Start::Everything(guild)).await,
       Some(_) => Ok(()),
    }
 }
 
-fn open_progress() -> Result<(), String> {
-   if JOB.with_borrow(Option::is_none) {
-      toast("No clone has run yet");
-      return Ok(());
-   }
-   let root = ui(Node::create(
-      TAG_ROOT,
-      &Component::Column(stack(Space::Md, Align::Stretch, false)),
-   ))?;
-   let job = job_section(&root)?;
-   let mounted = ui(open_page("Bulk Clone · Progress", &root))?;
-   VIEW.set(Some(View {
-      _mounted: mounted,
-      picker: None,
-      job,
-   }));
-   refresh();
-   Ok(())
-}
-
-/// What the client has saved of a server, its name, emojis and all.
-async fn saved_guild(guild_id: u64) -> Option<Json> {
-   let found = sql(
-      "SELECT CAST(v AS TEXT) FROM guilds WHERE k = ? LIMIT 1".to_owned(),
-      vec![format!("{guild_id:020}")],
-   )
-   .await
-   .ok()?;
-   match found.rows.first()?.first()? {
-      Stored::Text(text) => Json::parse(text),
-      Stored::Blob(bytes) => Json::parse(std::str::from_utf8(bytes).ok()?),
-      _ => None,
-   }
-}
-
-fn saved_name(guild: &Json) -> Option<String> {
-   guild.get("properties")?.get("name")?.text()
-}
-
-/// The server's name, asked for only when the client has not saved it.
-async fn guild_name(guild_id: u64, saved: Option<&Json>) -> String {
-   if let Some(name) = saved.and_then(saved_name) {
-      return name;
-   }
-   let guild = api(Verb::Get, &format!("/guilds/{guild_id}"), None, false).await;
-   guild
-      .ok()
-      .and_then(|guild| guild.get("name")?.text())
-      .unwrap_or_else(|| "Server".to_owned())
-}
-
-async fn guild_items(guild_id: u64) -> Result<(String, Vec<Item>), String> {
-   let saved = saved_guild(guild_id).await;
-   let kept = saved
-      .as_ref()
-      .and_then(|guild| guild.get("emojis"))
-      .filter(|emojis| !emojis.items().is_empty());
-   let emojis = match kept {
-      Some(emojis) => emojis,
-      None => {
-         api(
-            Verb::Get,
-            &format!("/guilds/{guild_id}/emojis"),
-            None,
-            false,
-         )
-         .await
-         .map_err(|err| err.message)?
-      },
-   };
-   let items = emojis
-      .items()
-      .iter()
-      .filter_map(emoji_item)
-      .collect::<Vec<_>>();
-   Ok((guild_name(guild_id, saved.as_ref()).await, items))
-}
-
-fn set_all(on: bool) {
-   VIEW.with_borrow_mut(|view| {
-      let Some(picker) = view.as_mut().and_then(|view| view.picker.as_mut()) else {
-         return;
-      };
-      for ((item, selected), node) in picker
-         .items
-         .iter()
-         .zip(&mut picker.selected)
-         .zip(&picker.toggles)
-      {
-         *selected = on;
-         set_tick(node, &format!(":{}:", item.name), on);
-      }
-      set_text(
-         &picker.summary,
-         &summary_text(&picker.items, &picker.selected),
-         TextStyle::Muted,
-      );
-   });
-}
-
-const SKIP_LABEL: &str = "Skip duplicates";
-const OVERFLOW_LABEL: &str = "Overflow servers";
-
-/// Moves an open picker's switch to a setting changed on the settings page.
-fn follow_setting(key: OptionsKey, options: &Options) {
-   with_picker(|picker| match key {
-      OptionsKey::SkipDuplicates => {
-         picker.skip = options.skip_duplicates;
-         set_toggle(&picker.skip_toggle, SKIP_LABEL, picker.skip);
-      },
-      OptionsKey::CreateOverflowServers => {
-         picker.overflow = options.create_overflow_servers;
-         set_toggle(&picker.overflow_toggle, OVERFLOW_LABEL, picker.overflow);
-      },
-      _ => {},
-   });
-   refresh();
-}
-
-fn with_picker(update: impl FnOnce(&mut Picker)) {
-   VIEW.with_borrow_mut(|view| {
-      if let Some(picker) = view.as_mut().and_then(|view| view.picker.as_mut()) {
-         update(picker);
-      }
-   });
-}
-
-/// Listens for the rows and presses of the menu on `target`, `guild` or
-/// `guild-header`.
-fn listen_menu(target: &str) -> Result<[Listener; 2], String> {
+/// Listens for the rows and presses of the menu on `target`, `guild`,
+/// `guild-header` or `message`.
+fn listen_menu(target: &str, rows: u32, pressed: u32) -> Result<[Listener; 2], String> {
    let only = format!(r#"{{"target":"{target}"}}"#);
    let on = |tag: u32, kind: MenusKind| {
       listen(tag, Surface::Menus.name(), kind.name(), &only).map_err(|err| err.name().to_owned())
    };
-   Ok([
-      on(TAG_SURFACE_ROWS, MenusKind::Rows)?,
-      on(TAG_SURFACE_PRESSED, MenusKind::Pressed)?,
-   ])
+   Ok([on(rows, MenusKind::Rows)?, on(pressed, MenusKind::Pressed)?])
 }
 
 fn choice(label: &str) -> Choice {
@@ -1671,12 +1485,31 @@ fn fixed_guild_row() -> Result<Action, String> {
       row:         choice("Clone Expressions"),
       priority:    0,
       conditional: false,
-      children:    ["Pick Emojis…", "Clone All Emojis…", "View Clone Progress"]
-         .map(choice)
-         .into(),
+      children:    [
+         "Pick Emojis & Stickers…",
+         "Clone Everything…",
+         "View Clone Progress",
+      ]
+      .map(choice)
+      .into(),
    })?;
    let _ = guild_row.place(MenuSide::With, MenuRow::Privacy.name());
    Ok(guild_row)
+}
+
+/// The message menu row for builds without the `menus` surface, whose second
+/// entry can't name the emoji's server.
+fn fixed_message_row() -> Result<Action, String> {
+   let message_row = add_message_action(TAG_MESSAGE, &MessageAction {
+      row:         choice("Bulk Clone"),
+      priority:    0,
+      conditional: true,
+      children:    ["Clone Emoji…", "Pick more expressions…"]
+         .map(choice)
+         .into(),
+   })?;
+   let _ = message_row.place(MenuSide::With, MenuRow::CopyLink.name());
+   Ok(message_row)
 }
 
 struct BulkExpressionCloner;
@@ -1684,22 +1517,23 @@ struct BulkExpressionCloner;
 #[sunbird_sdk::plugin(
    settings: Options,
    grants: [gateway, discord_write, http, surfaces],
-   description: "Clone emojis in bulk from any server or message into servers you manage, making new servers when slots run out",
-   version: "0.2.4",
-   min_sunbird: "2026.12.24.0100",
+   description: "Clone emojis & stickers in bulk with a picker-style menu. Send them to any server you manage, or let it create servers for you.",
+   version: "0.3.0",
+   min_sunbird: "2026.12.26.2130",
    author: "Cindercord",
    platform: "desktop",
 )]
 impl Plugin for BulkExpressionCloner {
    async fn init() -> Result<(), String> {
       let mut actions = Vec::new();
+      let mut held = Vec::new();
       // The fixed row shows in both server menus, so it stands in only where
       // the right-click menu has no surface.
-      match listen_menu("guild") {
+      match listen_menu("guild", TAG_SURFACE_ROWS, TAG_SURFACE_PRESSED) {
          Ok(listeners) => {
-            let mut listeners = Vec::from(listeners);
-            match listen_menu("guild-header") {
-               Ok(header) => listeners.extend(header),
+            held.extend(listeners);
+            match listen_menu("guild-header", TAG_SURFACE_ROWS, TAG_SURFACE_PRESSED) {
+               Ok(header) => held.extend(header),
                Err(err) => {
                   write(
                      Level::Info,
@@ -1707,7 +1541,6 @@ impl Plugin for BulkExpressionCloner {
                   )
                },
             }
-            LISTENERS.set(listeners);
          },
          Err(err) => {
             write(
@@ -1717,27 +1550,53 @@ impl Plugin for BulkExpressionCloner {
             actions.push(fixed_guild_row()?);
          },
       }
-      let message_row = add_message_action(TAG_MESSAGE, &MessageAction {
-         row:         choice("Bulk Clone"),
-         priority:    0,
-         conditional: true,
-         children:    ["Clone Emoji…", "Pick more expressions…"].map(choice).into(),
-      })?;
-      let _ = message_row.place(MenuSide::With, MenuRow::CopyLink.name());
-      actions.push(message_row);
+      match listen_menu("message", TAG_MESSAGE_ROWS, TAG_MESSAGE_PRESSED) {
+         Ok(listeners) => held.extend(listeners),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("message menu surface: {err}; using the fixed row"),
+            );
+            actions.push(fixed_message_row()?);
+         },
+      }
+      LISTENERS.set(held);
       ACTIONS.set(actions);
+      window::learn_sources().await;
       Ok(())
    }
 
-   fn surface_filter(_tag: u32, _area: String, _kind: String, _payload: String) -> Option<String> {
-      Some(guild_rows())
+   fn surface_filter(tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
+      Some(if tag == TAG_MESSAGE_ROWS {
+         message_rows(&payload)
+      } else {
+         guild_rows()
+      })
    }
 
-   async fn surface_event(_tag: u32, _area: String, _kind: String, payload: String) {
+   async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
       let Some(pressed) = Json::parse(&payload) else {
          return;
       };
-      if pressed.get("id").and_then(|id| id.text()).as_deref() != Some(GUILD_ROW) {
+      let id = pressed.get("id").and_then(|id| id.text());
+      let child = pressed.get("child").and_then(|child| child.text());
+      if tag == TAG_MESSAGE_PRESSED {
+         if id.as_deref() == Some(MESSAGE_ROW) {
+            let [mut emojis, mut stickers] = menu_items(&payload);
+            let pick = child.as_deref() == Some(CHILD_ID_MORE);
+            let items = match child.as_deref() {
+               Some(CHILD_ID_STICKER) => stickers,
+               Some(CHILD_ID_MORE) => {
+                  emojis.append(&mut stickers);
+                  emojis
+               },
+               _ => emojis,
+            };
+            message_pressed(items, pick).await;
+         }
+         return;
+      }
+      if id.as_deref() != Some(GUILD_ROW) {
          return;
       }
       let Some(guild) = pressed
@@ -1747,7 +1606,6 @@ impl Plugin for BulkExpressionCloner {
       else {
          return;
       };
-      let child = pressed.get("child").and_then(|child| child.text());
       if let Err(err) = guild_pressed(guild, child.as_deref()).await {
          write(Level::Warn, &format!("clone menu failed: {err}"));
          toast(&format!("Couldn't open the cloner: {err}"));
@@ -1755,7 +1613,7 @@ impl Plugin for BulkExpressionCloner {
    }
 
    async fn setting_changed(key: OptionsKey, settings: Options) {
-      follow_setting(key, &settings);
+      window::follow_setting(key, &settings);
    }
 
    async fn account_switched(_user: u64) {
@@ -1763,6 +1621,7 @@ impl Plugin for BulkExpressionCloner {
          cancel_job();
          toast("Account switched, stopping the clone");
       }
+      window::learn_sources().await;
    }
 
    fn action_visible(tag: u32, message: &Message) -> bool {
@@ -1778,16 +1637,8 @@ impl Plugin for BulkExpressionCloner {
       }
       let items = message
          .content()
-         .map(|content| emojis_in(&content))
-         .unwrap_or_default();
-      let opened = match eligible_destinations().await {
-         Ok(entries) => open_picker("Message", items, entries, child != Some(CHILD_PICK_MORE)),
-         Err(err) => Err(err),
-      };
-      if let Err(err) = opened {
-         write(Level::Warn, &format!("open picker failed: {err}"));
-         toast(&format!("Couldn't open the cloner: {err}"));
-      }
+         .map_or_else(Vec::new, |content| emojis_in(&content));
+      message_pressed(items, child == Some(CHILD_PICK_MORE)).await;
    }
 
    async fn menu_action(tag: u32, child: Option<u32>, target: MenuTarget, id: u64) {
@@ -1808,37 +1659,6 @@ impl Plugin for BulkExpressionCloner {
    }
 
    async fn ui_event(tag: u32, event: Event, _place: Place) {
-      match (tag, event) {
-         (TAG_ROOT, Event::Dismissed) => VIEW.set(None),
-         (TAG_SELECT_ALL, Event::Press) => set_all(true),
-         (TAG_SELECT_NONE, Event::Press) => set_all(false),
-         (TAG_DESTINATION, Event::Input(value)) => {
-            with_picker(|picker| picker.destination = Some(value))
-         },
-         (TAG_SERVER_NAME, Event::Input(value) | Event::Submit(value)) => {
-            with_picker(|picker| picker.server_name = value);
-         },
-         (TAG_SKIP, Event::Toggled(on)) => with_picker(|picker| picker.skip = on),
-         (TAG_OVERFLOW, Event::Toggled(on)) => with_picker(|picker| picker.overflow = on),
-         (TAG_RUN, Event::Toggled(true)) => start_job().await,
-         (TAG_RUN, Event::Toggled(false)) => {
-            cancel_job();
-            refresh();
-         },
-         (tag, Event::Toggled(on)) if tag >= TAG_EMOJI_BASE => {
-            let index = (tag - TAG_EMOJI_BASE) as usize;
-            with_picker(|picker| {
-               if let Some(selected) = picker.selected.get_mut(index) {
-                  *selected = on;
-                  set_text(
-                     &picker.summary,
-                     &summary_text(&picker.items, &picker.selected),
-                     TextStyle::Muted,
-                  );
-               }
-            });
-         },
-         _ => {},
-      }
+      window::event(tag, event).await;
    }
 }

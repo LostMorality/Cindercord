@@ -1,3 +1,7 @@
+mod fold;
+mod library;
+mod window;
+
 use std::{
    cell::{
       Cell,
@@ -8,7 +12,10 @@ use std::{
       VecDeque,
    },
    future::poll_fn,
-   pin::pin,
+   pin::{
+      Pin,
+      pin,
+   },
    task::Poll,
 };
 
@@ -23,7 +30,12 @@ use sunbird::plugin::{
       WriteMethod,
       send,
    },
-   files::save,
+   files::{
+      FileError,
+      save,
+      save_as,
+   },
+   gateway::Payload,
    host::{
       local_offset,
       now,
@@ -48,12 +60,9 @@ use sunbird::plugin::{
       Kind as SettingKind,
       Value as Setting,
       define_page,
+      set as set_setting,
    },
    storage,
-   stores::{
-      Cell as Stored,
-      sql,
-   },
    surfaces::{
       Listener,
       call,
@@ -62,35 +71,12 @@ use sunbird::plugin::{
    types::Place,
    ui::{
       Action,
-      Align,
-      BoxStyle,
-      Button,
-      ButtonStyle,
-      Checkbox,
       Choice,
-      Component,
-      Image,
-      Input,
-      InputStyle,
-      Justify,
       MenuAction,
       MenuSide,
       MenuTarget,
-      Mounted,
-      Node,
-      Progress,
-      Scroll,
-      Select,
-      SelectEntry,
-      Slider,
-      SliderMark,
-      Space,
-      Stack,
-      Text,
-      TextStyle,
-      Toggle,
       add_menu_action,
-      open_page,
+      notify,
       toast,
    },
 };
@@ -99,27 +85,12 @@ use sunbird_sdk::{
    MenusKind,
    Surface,
 };
+use window::{
+   Init,
+   Step,
+};
 
 const TAG_GUILD_MENU: u32 = 1;
-const TAG_EMOJIS: u32 = 2;
-const TAG_ROOT: u32 = 3;
-const TAG_SELECT_ALL: u32 = 4;
-const TAG_SELECT_NONE: u32 = 5;
-const TAG_DESTINATION: u32 = 6;
-const TAG_SERVER_NAME: u32 = 7;
-const TAG_SKIP: u32 = 8;
-const TAG_OVERFLOW: u32 = 9;
-const TAG_RUN: u32 = 10;
-const TAG_SAVE: u32 = 11;
-const TAG_VOLUME: u32 = 12;
-const TAG_DEFAULTS: u32 = 13;
-const TAG_SOURCE: u32 = 14;
-const TAG_STATIC: u32 = 500;
-const TAG_SOUND_BASE: u32 = 1000;
-/// The ▶ button of sound `n` is `TAG_PLAY_BASE + n`.
-const TAG_PLAY_BASE: u32 = 100_000;
-/// The save button of sound `n` is `TAG_SAVE_ONE_BASE + n`.
-const TAG_SAVE_ONE_BASE: u32 = 200_000;
 
 /// Listener tags for the `audio` surface.
 const LISTEN_ENDED: u32 = 1;
@@ -127,7 +98,10 @@ const LISTEN_FAILED: u32 = 2;
 /// Listener tags for the server menu rows on the `menus` surface.
 const LISTEN_ROWS: u32 = 3;
 const LISTEN_PRESSED: u32 = 4;
-/// Where the picker's volume slider keeps its value, over the setting until the setting changes.
+/// Gateway tags: a server's sounds changed, and a new session began.
+const LISTEN_SOUNDS: u32 = 1;
+const LISTEN_READY: u32 = 2;
+/// The volume setting, and where versions before it kept the picker's slider.
 const PREVIEW_VOLUME_KEY: &str = "previewVolume";
 const DEFAULT_PREVIEW_VOLUME: f64 = 50.0;
 
@@ -148,20 +122,27 @@ const CHILD_ID_SAVE: &str = "save";
 const CHILD_ID_PROGRESS: &str = "progress";
 const CHILD_ID_CANCEL: &str = "cancel";
 
+const PLUGIN_TITLE: &str = "SoundboardCloner";
+/// Discord's toasts cut text off after about two lines.
+const TOAST_FITS: usize = 50;
+
 const MAX_SOUND_BYTES: usize = 512 * 1024;
 const NEW_GUILD_SOUND_SLOTS: u32 = 8;
-const MAX_LOG_ENTRIES: usize = 200;
-const SHOWN_LOG_LINES: usize = 12;
+const MAX_LOG_ENTRIES: usize = 500;
 const MAX_RETRIES: u32 = 20;
-const NEW_DESTINATION: &str = "new";
 const DEFAULT_SERVER_NAME: &str = "Sound Vault";
 const DEFAULTS_TITLE: &str = "Discord Defaults";
-/// What the picker's server list calls Discord's own sounds.
-const DEFAULTS_SOURCE: &str = "0";
-/// The folder and zip the picker's sounds are saved under.
+/// The server Discord's own sounds are filed under.
+const DEFAULTS_SOURCE: u64 = 0;
+/// The zip the picker's sounds are saved in.
 const PICKED_TITLE: &str = "Soundboard Sounds";
-const RUN_LABEL: &str = "Clone selected";
-const SAVE_LABEL: &str = "Save selected";
+/// How long opening the cloner waits for the sounds, in milliseconds.
+const LOAD_WAIT: u32 = 15_000;
+/// Sounds downloaded at once for a zip.
+const DOWNLOADS_AT_ONCE: usize = 4;
+/// How often a request that can be cancelled looks whether it was, in milliseconds.
+const CANCEL_CHECK: u32 = 100;
+const WRITE_CHUNK: usize = 1 << 20;
 
 const ERR_MAX_GUILDS: i64 = 30001;
 const ERR_MISSING_ACCESS: i64 = 50001;
@@ -243,6 +224,15 @@ struct Item {
    volume:     f64,
    emoji_id:   Option<u64>,
    emoji_name: Option<String>,
+   /// The server it is from.
+   source:     u64,
+}
+
+/// Where a clone goes.
+#[derive(Clone, PartialEq, Eq)]
+enum Target {
+   Existing(u64),
+   Create(String),
 }
 
 struct Destination {
@@ -260,6 +250,20 @@ enum Status {
    Failed(String),
 }
 
+struct LogEntry {
+   outcome: Outcome,
+   /// The sound it is about.
+   name:    Option<String>,
+   message: String,
+}
+
+/// A server a clone copies to.
+struct Reached {
+   id:      u64,
+   name:    String,
+   created: bool,
+}
+
 struct Job {
    status:        Status,
    total:         usize,
@@ -269,12 +273,15 @@ struct Job {
    failed:        usize,
    current:       Option<String>,
    waiting_until: Option<u64>,
-   log:           VecDeque<String>,
+   destinations:  Vec<Reached>,
+   log:           VecDeque<LogEntry>,
+   started:       u64,
+   finished:      Option<u64>,
    cancel:        bool,
 }
 
 impl Job {
-   const fn new(total: usize) -> Self {
+   fn new(total: usize) -> Self {
       Self {
          status: Status::Running,
          total,
@@ -284,7 +291,10 @@ impl Job {
          failed: 0,
          current: None,
          waiting_until: None,
+         destinations: Vec::new(),
          log: VecDeque::new(),
+         started: now(),
+         finished: None,
          cancel: false,
       }
    }
@@ -302,134 +312,118 @@ enum Outcome {
    Failed,
 }
 
-struct JobNodes {
-   progress: Option<Node>,
-   status:   Node,
-   log:      Node,
-   run:      Node,
-}
-
-/// The account's servers, as the picker lists them.
+/// What the destination step asks about besides the server.
 #[derive(Clone)]
-struct Servers {
-   /// Where sounds can go, a new server first.
-   destinations: Vec<SelectEntry>,
-   /// Where sounds can come from, Discord's own last.
-   sources:      Vec<SelectEntry>,
+struct CloneOptions {
+   skip:          bool,
+   emojis:        bool,
+   overflow:      bool,
+   overflow_name: String,
+   max_overflow:  u32,
+   delay_ms:      u32,
 }
 
-/// What the picker keeps when it goes to another server's sounds.
-struct Carried {
-   picked:      Vec<Item>,
-   destination: Option<String>,
-   server_name: String,
-   skip:        bool,
-   emojis:      bool,
-   overflow:    bool,
-}
-
-impl Carried {
-   /// `picked`, going wherever the settings say.
-   fn new(picked: Vec<Item>) -> Self {
+impl CloneOptions {
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_sign_loss,
+      reason = "both are clamped to what fits"
+   )]
+   fn load() -> Self {
       let options = Options::load();
       Self {
-         picked,
-         destination: None,
-         server_name: match options.new_server_name.trim() {
-            "" => DEFAULT_SERVER_NAME.to_owned(),
-            name => name.to_owned(),
-         },
-         skip: options.skip_duplicates,
-         emojis: options.keep_emojis,
-         overflow: options.overflow_servers,
+         skip:          options.skip_duplicates,
+         emojis:        options.keep_emojis,
+         overflow:      options.overflow_servers,
+         overflow_name: options.new_server_name,
+         max_overflow:  options.max_overflow_servers.floor().clamp(0.0, 20.0) as u32,
+         delay_ms:      options.upload_delay.floor().clamp(0.0, 600_000.0) as u32,
       }
    }
-}
 
-struct Picker {
-   /// The value of the server shown, in `servers.sources`.
-   source:      String,
-   source_list: Node,
-   servers:     Servers,
-   /// Sounds picked from the servers shown before.
-   elsewhere:   Vec<Item>,
-   items:       Vec<Item>,
-   selected:    Vec<bool>,
-   toggles:     Vec<Node>,
-   plays:       Vec<Node>,
-   saves:       Vec<Node>,
-   volume:      Node,
-   volume_text: Node,
-   summary:     Node,
-   save:        Node,
-   destination: Option<String>,
-   server_name: String,
-   skip:        bool,
-   emojis:      bool,
-   overflow:    bool,
-}
-
-impl Picker {
-   /// Every sound picked, from this server and the ones before.
-   fn picked(&self) -> Vec<Item> {
-      let shown = self
-         .items
-         .iter()
-         .zip(&self.selected)
-         .filter(|(_, on)| **on)
-         .map(|(item, _)| item);
-      self.elsewhere.iter().chain(shown).cloned().collect()
-   }
-
-   fn show_summary(&self) {
-      set_text(
-         &self.summary,
-         &summary_text(&self.selected, self.elsewhere.len()),
-         TextStyle::Muted,
-      );
+   /// Keeps them as the settings, for the next clone.
+   fn remember(&self) {
+      set_setting("skipDuplicates", &Setting::Switch(self.skip));
+      set_setting("keepEmojis", &Setting::Switch(self.emojis));
+      set_setting("overflowServers", &Setting::Switch(self.overflow));
+      set_setting("newServerName", &Setting::Text(self.overflow_name.clone()));
    }
 }
 
-struct View {
-   _mounted: Mounted,
-   picker:   Option<Picker>,
-   job:      JobNodes,
-}
-
-struct JobPlan {
-   items:        Vec<Item>,
-   destination:  String,
-   server_name:  String,
-   skip:         bool,
-   emojis:       bool,
-   overflow:     bool,
-   max_overflow: u32,
-   delay_ms:     u32,
+/// A sound being previewed.
+#[derive(Clone, Copy)]
+struct Preview {
+   /// The `audio` surface's id for it.
+   playing: u64,
+   sound:   u64,
+   /// The sound's own volume, 0 to 1.
+   volume:  f64,
 }
 
 thread_local! {
-   static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
+   /// The running clone, or the last one.
    static JOB: RefCell<Option<Job>> = const { RefCell::new(None) };
-   /// Set while the settings button loads the picker, so a second press waits.
+   /// Set while the cloner loads what it opens with, so a second press waits.
    static OPENING: Cell<bool> = const { Cell::new(false) };
-   /// Bumped on every server picked, so sounds that load late know they were overtaken.
-   static SOURCE_TURN: Cell<u64> = const { Cell::new(0) };
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    /// The server menu's `menus` surface listeners.
    static MENU_LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
-   /// Servers whose sounds came back empty when last loaded.
-   static SOUNDLESS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
    /// Set while sounds are being saved to the PC, so a second save doesn't start.
    static SAVING: Cell<bool> = const { Cell::new(false) };
-   /// Set when the picker's save toggle is switched off mid-save.
-   static SAVE_CANCEL: Cell<bool> = const { Cell::new(false) };
-   /// The playing preview: the audio surface's id and the sound's index in the picker.
-   static PREVIEW: Cell<Option<(u64, usize)>> = const { Cell::new(None) };
+   static PREVIEW: Cell<Option<Preview>> = const { Cell::new(None) };
    /// The sound a preview is being downloaded for, so a second press while it loads wins.
-   static PREVIEW_PENDING: Cell<Option<usize>> = const { Cell::new(None) };
+   static PREVIEW_PENDING: Cell<Option<u64>> = const { Cell::new(None) };
    /// Bumped on every press, so a download that finishes late knows it was overtaken.
    static PREVIEW_TURN: Cell<u64> = const { Cell::new(0) };
    static AUDIO_LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Says `text`, as a notification where a toast would cut it off.
+fn say(text: &str) {
+   if text.encode_utf16().count() <= TOAST_FITS {
+      toast(text);
+   } else {
+      notify(PLUGIN_TITLE, Some(text), false);
+   }
+}
+
+/// `n` of `word`, like `3 sounds`.
+fn plural(n: usize, word: &str) -> String {
+   format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Runs `jobs`, `limit` of them at once.
+async fn all_of<F: Future>(limit: usize, jobs: impl IntoIterator<Item = F>) -> Vec<F::Output> {
+   let mut waiting = jobs.into_iter();
+   let mut running = Vec::<Pin<Box<F>>>::new();
+   let mut done = Vec::new();
+   poll_fn(|cx| {
+      loop {
+         while running.len() < limit
+            && let Some(job) = waiting.next()
+         {
+            running.push(Box::pin(job));
+         }
+         if running.is_empty() {
+            return Poll::Ready(());
+         }
+         let before = done.len();
+         running.retain_mut(|job| {
+            match job.as_mut().poll(cx) {
+               Poll::Ready(output) => {
+                  done.push(output);
+                  false
+               },
+               Poll::Pending => true,
+            }
+         });
+         if done.len() == before {
+            return Poll::Pending;
+         }
+      }
+   })
+   .await;
+   done
 }
 
 struct ApiError {
@@ -439,6 +433,8 @@ struct ApiError {
    message:     String,
    captcha:     bool,
    emoji_field: bool,
+   /// The user cancelled, and nothing went wrong.
+   cancelled:   bool,
 }
 
 impl ApiError {
@@ -450,11 +446,15 @@ impl ApiError {
          message:     message.into(),
          captcha:     false,
          emoji_field: false,
+         cancelled:   false,
       }
    }
 
    fn cancelled() -> Self {
-      Self::plain("Cancelled")
+      Self {
+         cancelled: true,
+         ..Self::plain("Cancelled")
+      }
    }
 
    /// Discord's "too many of this" codes, other than the server cap.
@@ -508,7 +508,7 @@ fn parse_error(status: u16, body: &str) -> ApiError {
          .as_ref()
          .and_then(|errors| first_field_error(errors, &mut Vec::new()))
          .or_else(|| field("message").and_then(|message| message.text()))
-         .unwrap_or_else(|| format!("HTTP {status}"))
+         .unwrap_or_else(|| "Unknown error".to_owned())
    };
    ApiError {
       status: Some(status),
@@ -517,6 +517,7 @@ fn parse_error(status: u16, body: &str) -> ApiError {
       message,
       captcha,
       emoji_field,
+      cancelled: false,
    }
 }
 
@@ -540,11 +541,34 @@ async fn pause(ms: u64, cancellable: bool) -> bool {
          return false;
       }
       let left = until.saturating_sub(now());
+      if cancellable {
+         window::tick();
+      }
       if left == 0 {
          return true;
       }
       sleep(u32::try_from(left.min(250)).unwrap_or(250)).await;
    }
+}
+
+/// What `work` comes to, or None as soon as the job is cancelled.
+async fn unless_cancelled<T>(work: impl Future<Output = T>) -> Option<T> {
+   if job_cancelled() {
+      return None;
+   }
+   let mut work = pin!(work);
+   let mut cancelled = pin!(async {
+      while !job_cancelled() {
+         sleep(CANCEL_CHECK).await;
+      }
+   });
+   poll_fn(|cx| {
+      if let Poll::Ready(done) = work.as_mut().poll(cx) {
+         return Poll::Ready(Some(done));
+      }
+      cancelled.as_mut().poll(cx).map(|()| None)
+   })
+   .await
 }
 
 #[derive(Clone, Copy)]
@@ -560,6 +584,11 @@ async fn api(verb: Verb, path: &str, body: Option<&str>, cancellable: bool) -> R
          return Err(ApiError::cancelled());
       }
       let result = match verb {
+         Verb::Get if cancellable => {
+            unless_cancelled(get(path.to_owned()))
+               .await
+               .ok_or_else(ApiError::cancelled)?
+         },
          Verb::Get => get(path.to_owned()).await,
          Verb::Post => {
             send(Write {
@@ -581,8 +610,12 @@ async fn api(verb: Verb, path: &str, body: Option<&str>, cancellable: bool) -> R
          return Err(error);
       }
       let wait_ms = (error.retry_after.unwrap_or(5.0).max(0.0) * 1000.0).ceil() as u64 + 250;
+      if !cancellable {
+         pause(wait_ms, false).await;
+         continue;
+      }
       set_waiting(Some(now().saturating_add(wait_ms)));
-      let finished = pause(wait_ms, cancellable).await;
+      let finished = pause(wait_ms, true).await;
       set_waiting(None);
       if !finished {
          return Err(ApiError::cancelled());
@@ -664,17 +697,17 @@ async fn fetch_sound(id: u64) -> Result<(Vec<u8>, &'static str), String> {
 }
 
 /// The sound file as a data URI, refused over Discord's 512 KB upload limit.
-async fn download(item: &Item) -> Result<String, String> {
-   if job_cancelled() {
-      return Err("Cancelled".to_owned());
-   }
-   let (bytes, mime) = fetch_sound(item.id).await?;
+async fn download(item: &Item) -> Result<String, ApiError> {
+   let (bytes, mime) = unless_cancelled(fetch_sound(item.id))
+      .await
+      .ok_or_else(ApiError::cancelled)?
+      .map_err(ApiError::plain)?;
    if bytes.len() > MAX_SOUND_BYTES {
-      return Err(format!(
+      return Err(ApiError::plain(format!(
          "File is {} KB, Discord allows {} KB",
          bytes.len().div_ceil(1024),
          MAX_SOUND_BYTES / 1024
-      ));
+      )));
    }
    Ok(format!("data:{mime};base64,{}", base64(&bytes)))
 }
@@ -705,14 +738,28 @@ fn zip_part_name(raw: &str, fallback: &str) -> String {
    name
 }
 
-/// The name a saved file gets: letters, digits, `_` and `-` only, so it is safe everywhere.
+/// The name a saved file gets: letters without their accents, digits, `_` and `-` only, so it is
+/// safe everywhere.
 fn saved_file_name(stem: &str, ext: &str, fallback: &str) -> String {
    let mut clean = String::new();
+   // One `_` stands for a run of anything else.
+   let mut other = false;
    for ch in stem.chars() {
-      if ch.is_ascii_alphanumeric() || ch == '-' {
+      if ch == '_' {
          clean.push(ch);
-      } else if !clean.ends_with('_') {
-         clean.push('_');
+         other = false;
+         continue;
+      }
+      let mut ascii = [0; 4];
+      let letters = if ch.is_ascii() { &*ch.encode_utf8(&mut ascii) } else { fold::fold(ch).unwrap_or("_") };
+      for ch in letters.chars() {
+         if ch.is_ascii_alphanumeric() || ch == '-' {
+            clean.push(ch);
+            other = false;
+         } else if !other {
+            clean.push('_');
+            other = true;
+         }
       }
    }
    let clean = clean.trim_matches('_').chars().take(80).collect::<String>();
@@ -810,115 +857,108 @@ fn zip(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
    Ok(out)
 }
 
-/// Turns the picker's save toggle on or off, when the picker is open.
-fn show_saving(on: bool) {
-   VIEW.with_borrow(|view| {
-      if let Some(picker) = view.as_ref().and_then(|view| view.picker.as_ref()) {
-         set_toggle(&picker.save, SAVE_LABEL, on);
-         for node in &picker.saves {
-            let _ = node.update(&save_one_button(on));
-         }
-      }
-   });
-}
-
-/// Saves sounds to the Downloads folder: one sound as its own file, several as one zip with a
-/// folder named after `source`, as the original's Save to PC does.
-async fn save_sounds(items: Vec<Item>, source: &str) {
-   if items.is_empty() {
-      toast("Pick at least one sound to save");
-      show_saving(false);
-      return;
-   }
-   if SAVING.replace(true) {
-      toast("Already saving sounds");
-      return;
-   }
-   SAVE_CANCEL.set(false);
-   show_saving(true);
-   save_sounds_inner(&items, source).await;
-   SAVING.set(false);
-   show_saving(false);
-}
-
-async fn save_sounds_inner(items: &[Item], source: &str) {
-   if let [item] = items {
-      let result = match fetch_sound(item.id).await {
-         Ok((bytes, mime)) => {
-            let name = saved_file_name(&item.name, extension(mime), &format!("sound_{}", item.id));
-            save(name, bytes).await
-         },
-         Err(err) => Err(err),
-      };
-      match result {
-         Ok(path) => toast(&format!("Saved to {path}")),
-         Err(err) => {
-            write(Level::Warn, &format!("saving a sound failed: {err}"));
-            toast(&format!("Couldn't save: {err}"));
-         },
-      }
-      return;
-   }
-
-   toast(&format!("Downloading {} sounds", items.len()));
-   let folder = zip_part_name(source, "Server");
-   let mut used = HashSet::new();
-   let mut files = Vec::with_capacity(items.len());
-   let mut failed = 0usize;
-   for item in items {
-      if SAVE_CANCEL.get() {
-         toast("Save cancelled");
-         return;
-      }
-      match fetch_sound(item.id).await {
-         Ok((bytes, mime)) => {
-            let ext = extension(mime);
-            let base = format!("{folder}/{}", zip_part_name(&item.name, "sound"));
-            let mut path = format!("{base}.{ext}");
-            let mut n = 2;
-            while !used.insert(path.to_lowercase()) {
-               path = format!("{base} ({n}).{ext}");
-               n += 1;
-            }
-            files.push((path, bytes));
-         },
-         Err(err) => {
-            failed += 1;
-            write(Level::Warn, &format!("couldn't download sound {}: {err}", item.id));
-         },
-      }
-   }
-   if SAVE_CANCEL.get() {
-      toast("Save cancelled");
-      return;
-   }
-   if files.is_empty() {
-      toast("Couldn't save: none of the sounds could be downloaded");
-      return;
-   }
-   let saved = files.len();
-   let result = match zip(&files) {
-      Ok(bytes) => save(saved_file_name(source, "zip", "Soundboard_Sounds"), bytes).await,
-      Err(err) => Err(err),
+/// Asks where to save `bytes` as `name` and says so once they are there.
+/// False when the user cancelled.
+async fn save_bytes(name: String, bytes: Vec<u8>) -> Result<bool, String> {
+   let file = match save_as(name.clone()).await {
+      Ok(Some(file)) => file,
+      Ok(None) => return Ok(false),
+      Err(FileError::NotOnThisPlatform) => {
+         save(name.clone(), bytes).await?;
+         say(&format!("Saved {name}"));
+         return Ok(true);
+      },
+      Err(FileError::AlreadyExists) => return Err("that file already exists".to_owned()),
+      Err(err) => return Err(err.name().to_owned()),
    };
-   match result {
-      Ok(path) if failed > 0 => {
-         toast(&format!(
-            "Zipped {saved} of {} sounds to {path}. {failed} couldn't be downloaded.",
-            items.len()
-         ));
-      },
-      Ok(path) => toast(&format!("Saved to {path}")),
-      Err(err) => {
-         write(Level::Warn, &format!("saving sounds failed: {err}"));
-         toast(&format!("Couldn't save: {err}"));
-      },
+   for chunk in bytes.chunks(WRITE_CHUNK) {
+      file
+         .write(chunk.to_vec())
+         .await
+         .map_err(|err| err.name().to_owned())?;
+   }
+   say(&format!("Saved {}", file.name()));
+   Ok(true)
+}
+
+/// Saves sounds to the PC: one as its own file, several as the zip
+/// `zip_name` with a folder for each server.
+async fn save_sounds(items: Vec<Item>, zip_name: &str) {
+   if items.is_empty() || SAVING.replace(true) {
+      return;
+   }
+   window::show_saving();
+   let saved = save_all(&items, zip_name).await;
+   SAVING.set(false);
+   window::show_saving();
+   if let Err(err) = saved {
+      write(Level::Warn, &format!("saving sounds failed: {err}"));
+      say(&format!("Couldn't save: {err}"));
    }
 }
 
-/// The sounds picked in the open picker.
-fn picked_sounds() -> Option<Vec<Item>> {
-   VIEW.with_borrow(|view| Some(view.as_ref()?.picker.as_ref()?.picked()))
+async fn save_all(items: &[Item], zip_name: &str) -> Result<(), String> {
+   if let [item] = items {
+      let (bytes, mime) = fetch_sound(item.id).await?;
+      let name = saved_file_name(&item.name, extension(mime), &format!("sound_{}", item.id));
+      return save_bytes(name, bytes).await.map(drop);
+   }
+
+   say(&format!("Downloading {}…", plural(items.len(), "sound")));
+   let files = RefCell::new((HashSet::new(), Vec::with_capacity(items.len())));
+   all_of(
+      DOWNLOADS_AT_ONCE,
+      items.iter().map(|item| keep_for_zip(item, &files)),
+   )
+   .await;
+   let (_, files) = files.into_inner();
+   let saved = files.len();
+   if saved == 0 {
+      return Err("None of the sounds could be downloaded".to_owned());
+   }
+   let name = saved_file_name(zip_name, "zip", "Soundboard_Sounds");
+   let failed = items.len() - saved;
+   if save_bytes(name, zip(&files)?).await? && failed > 0 {
+      say(&format!(
+         "Zipped {saved} of {} sounds. {failed} couldn't be downloaded.",
+         items.len()
+      ));
+   }
+   Ok(())
+}
+
+/// The paths a zip has already, in lower case, and its files.
+type ZipFiles = (HashSet<String>, Vec<(String, Vec<u8>)>);
+
+async fn keep_for_zip(item: &Item, files: &RefCell<ZipFiles>) {
+   let (bytes, mime) = match fetch_sound(item.id).await {
+      Ok(sound) => sound,
+      Err(err) => {
+         write(
+            Level::Warn,
+            &format!("couldn't download sound {}: {err}", item.id),
+         );
+         return;
+      },
+   };
+   let (used, files) = &mut *files.borrow_mut();
+   let ext = extension(mime);
+   let folder = zip_part_name(&source_name(item.source), "Server");
+   let base = format!("{folder}/{}", zip_part_name(&item.name, "sound"));
+   let mut path = format!("{base}.{ext}");
+   let mut n = 2;
+   while !used.insert(path.to_lowercase()) {
+      path = format!("{base} ({n}).{ext}");
+      n += 1;
+   }
+   files.push((path, bytes));
+}
+
+fn source_name(source: u64) -> String {
+   if source == DEFAULTS_SOURCE {
+      return DEFAULTS_TITLE.to_owned();
+   }
+   library::find(source).map_or_else(|| source.to_string(), |guild| guild.name)
 }
 
 fn sanitize_sound_name(raw: &str) -> String {
@@ -933,17 +973,7 @@ fn sanitize_server_name(raw: &str) -> String {
    raw.trim().chars().take(100).collect()
 }
 
-fn short_label(text: &str) -> String {
-   if text.chars().count() <= 21 {
-      text.to_owned()
-   } else {
-      let mut cut = text.chars().take(20).collect::<String>();
-      cut.push('…');
-      cut
-   }
-}
-
-fn sound_item(value: &Json) -> Option<Item> {
+fn sound_item(value: &Json, source: u64) -> Option<Item> {
    let id = value
       .get("sound_id")
       .or_else(|| value.get("id"))
@@ -962,209 +992,20 @@ fn sound_item(value: &Json) -> Option<Item> {
       volume,
       emoji_id,
       emoji_name,
+      source,
    })
 }
 
 /// A sound list as Discord returns it: a bare array, or `{ "items": [...] }`.
-fn sound_list(json: &Json) -> Vec<Item> {
+fn sound_list(json: &Json, source: u64) -> Vec<Item> {
    let list = match json.kind() {
       Kind::Array => json.items(),
       _ => json.get("items").map(|items| items.items()).unwrap_or_default(),
    };
-   list.iter().filter_map(sound_item).collect()
+   list.iter().filter_map(|sound| sound_item(sound, source)).collect()
 }
 
-fn sound_label(item: &Item) -> String {
-   match (&item.emoji_id, &item.emoji_name) {
-      (None, Some(emoji)) => short_label(&format!("{emoji} {}", item.name)),
-      _ => short_label(&item.name),
-   }
-}
-
-fn ui<T>(result: Result<T, sunbird::plugin::ui::UiError>) -> Result<T, String> {
-   result.map_err(|err| err.name().to_owned())
-}
-
-const fn stack(gap: Space, align: Align, wrap: bool) -> Stack {
-   Stack { gap, align, wrap }
-}
-
-fn text(value: &str, style: TextStyle) -> Result<Node, String> {
-   ui(Node::create(
-      TAG_STATIC,
-      &Component::Text(Text {
-         value: value.to_owned(),
-         style,
-         color: None,
-      }),
-   ))
-}
-
-fn set_text(node: &Node, value: &str, style: TextStyle) {
-   let _ = node.update(&Component::Text(Text {
-      value: value.to_owned(),
-      style,
-      color: None,
-   }));
-}
-
-fn button(tag: u32, label: &str) -> Result<Node, String> {
-   ui(Node::create(
-      tag,
-      &Component::Button(Button {
-         label:    label.to_owned(),
-         icon:     None,
-         style:    ButtonStyle::Secondary,
-         active:   false,
-         disabled: false,
-      }),
-   ))
-}
-
-fn toggle(tag: u32, label: &str, on: bool) -> Result<Node, String> {
-   ui(Node::create(
-      tag,
-      &Component::Toggle(Toggle {
-         label: short_label(label),
-         on,
-      }),
-   ))
-}
-
-fn set_toggle(node: &Node, label: &str, on: bool) {
-   let _ = node.update(&Component::Toggle(Toggle {
-      label: short_label(label),
-      on,
-   }));
-}
-
-/// One entry of a list, as wide as the others so the columns line up.
-fn cell(width: u32) -> Result<Node, String> {
-   ui(Node::create_box(TAG_STATIC, &BoxStyle {
-      row:          true,
-      gap:          8,
-      align:        Align::Center,
-      justify:      Justify::Start,
-      wrap:         false,
-      fill:         false,
-      width:        Some(width),
-      min_width:    None,
-      max_width:    None,
-      height:       None,
-      padding:      (0, 0),
-      margin:       (0, 0),
-      background:   None,
-      border:       None,
-      border_width: 0,
-      radius:       0,
-      opacity:      1.0,
-      hover:        None,
-      pressable:    false,
-   }))
-}
-
-/// A box to tick for one entry of a list, a toggle where Discord has none.
-fn tick(tag: u32, label: &str, on: bool) -> Result<Node, String> {
-   let checkbox = Checkbox {
-      label:   short_label(label),
-      checked: on,
-   };
-   Node::create_checkbox(tag, &checkbox).or_else(|_| toggle(tag, label, on))
-}
-
-fn set_tick(node: &Node, label: &str, on: bool) {
-   let checkbox = Checkbox {
-      label:   short_label(label),
-      checked: on,
-   };
-   if node.update_checkbox(&checkbox).is_err() {
-      set_toggle(node, label, on);
-   }
-}
-
-fn summary_text(selected: &[bool], elsewhere: usize) -> String {
-   let count = selected.iter().filter(|on| **on).count();
-   let shown = format!("{count} of {} selected", selected.len());
-   if elsewhere == 0 {
-      shown
-   } else {
-      format!("{shown}, and {elsewhere} from other servers")
-   }
-}
-
-fn status_line(job: &Job) -> String {
-   let tail = [
-      (job.failed > 0).then(|| format!("{} failed", job.failed)),
-      (job.skipped > 0).then(|| format!("{} skipped", job.skipped)),
-   ]
-   .into_iter()
-   .flatten()
-   .collect::<Vec<_>>()
-   .join(", ");
-   let counts = if tail.is_empty() {
-      format!("{}/{} cloned", job.succeeded, job.total)
-   } else {
-      format!("{}/{} cloned ({tail})", job.succeeded, job.total)
-   };
-   let state = match &job.status {
-      Status::Running => {
-         if let Some(until) = job.waiting_until {
-            format!("Rate limited, waiting {}s", until.saturating_sub(now()).div_ceil(1000))
-         } else if let Some(current) = &job.current {
-            format!("Cloning \"{current}\"")
-         } else {
-            "Working".to_owned()
-         }
-      },
-      Status::Done => "Finished".to_owned(),
-      Status::Cancelled => "Cancelled".to_owned(),
-      Status::Failed(reason) => format!("Stopped: {reason}"),
-   };
-   format!("{state} · {}/{} processed · {counts}", job.processed, job.total)
-}
-
-fn refresh() {
-   JOB.with_borrow(|job| {
-      VIEW.with_borrow(|view| {
-         let Some(view) = view.as_ref() else {
-            return;
-         };
-         let nodes = &view.job;
-         let Some(job) = job.as_ref() else {
-            set_text(&nodes.status, "No clone has run yet", TextStyle::Muted);
-            set_text(&nodes.log, "", TextStyle::Code);
-            if let Some(bar) = &nodes.progress {
-               let _ = bar.update_progress(&Progress {
-                  value: 0.0,
-                  label: "Clone progress".to_owned(),
-               });
-            }
-            set_toggle(&nodes.run, RUN_LABEL, false);
-            return;
-         };
-         if let Some(bar) = &nodes.progress {
-            #[expect(clippy::cast_precision_loss, reason = "counts stay far below 2^24")]
-            let value = if job.total == 0 { 1.0 } else { job.processed as f32 / job.total as f32 };
-            let _ = bar.update_progress(&Progress {
-               value,
-               label: "Clone progress".to_owned(),
-            });
-         }
-         set_text(&nodes.status, &status_line(job), TextStyle::Body);
-         let shown = job
-            .log
-            .iter()
-            .skip(job.log.len().saturating_sub(SHOWN_LOG_LINES))
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
-         set_text(&nodes.log, &shown, TextStyle::Code);
-         set_toggle(&nodes.run, RUN_LABEL, job.running());
-      });
-   });
-}
-
-fn log(outcome: Outcome, message: &str) {
+fn log(outcome: Outcome, message: String, item: Option<&Item>) {
    JOB.with_borrow_mut(|job| {
       let Some(job) = job.as_mut() else {
          return;
@@ -1175,18 +1016,16 @@ fn log(outcome: Outcome, message: &str) {
          Outcome::Failed => job.failed += 1,
          Outcome::Info => {},
       }
-      let mark = match outcome {
-         Outcome::Info => "·",
-         Outcome::Success => "✓",
-         Outcome::Skipped => "→",
-         Outcome::Failed => "✗",
-      };
       if job.log.len() >= MAX_LOG_ENTRIES {
          job.log.pop_front();
       }
-      job.log.push_back(format!("{mark} {message}"));
+      job.log.push_back(LogEntry {
+         outcome,
+         name: item.map(|item| item.name.clone()),
+         message,
+      });
    });
-   refresh();
+   window::show_logged();
 }
 
 fn set_waiting(until: Option<u64>) {
@@ -1195,32 +1034,33 @@ fn set_waiting(until: Option<u64>) {
          job.waiting_until = until;
       }
    });
-   refresh();
+   window::show_job();
 }
 
-/// Sound slots: 8, more with boosts, 200 with Discord's raised limit.
-fn slots_for(guild: &Json) -> u32 {
-   let tier = guild.get("premium_tier").and_then(|tier| tier.integer()).unwrap_or(0);
-   let by_tier = match tier {
-      1 => 24,
-      2 => 36,
-      3 => 48,
-      _ => NEW_GUILD_SOUND_SLOTS,
-   };
-   let more_sounds = guild.get("features").is_some_and(|features| {
-      features
-         .items()
-         .iter()
-         .any(|feature| feature.text().as_deref() == Some("MORE_SOUNDBOARD"))
+/// Has the job's window list `dest`.
+fn reached(dest: &Destination, created: bool) {
+   JOB.with_borrow_mut(|job| {
+      if let Some(job) = job.as_mut() {
+         job.destinations.push(Reached {
+            id: dest.id,
+            name: dest.name.clone(),
+            created,
+         });
+      }
    });
-   if more_sounds { by_tier.max(200) } else { by_tier }
+   window::show_destinations();
 }
 
 async fn existing_destination(guild_id: u64) -> Result<Destination, ApiError> {
-   let guild = api(Verb::Get, &format!("/guilds/{guild_id}"), None, true).await?;
-   let max = slots_for(&guild);
+   let guild = match api(Verb::Get, &format!("/guilds/{guild_id}"), None, true).await {
+      Err(err) if matches!(err.status, Some(403 | 404)) => {
+         return Err(ApiError::plain("That server isn't available anymore"));
+      },
+      guild => guild?,
+   };
+   let max = library::slots_for(&guild);
    let sounds = api(Verb::Get, &format!("/guilds/{guild_id}/soundboard-sounds"), None, true).await?;
-   let sounds = sound_list(&sounds);
+   let sounds = sound_list(&sounds, guild_id);
    let names = sounds.iter().map(|sound| sound.name.to_lowercase()).collect::<HashSet<_>>();
    Ok(Destination {
       id: guild_id,
@@ -1235,10 +1075,10 @@ async fn existing_destination(guild_id: u64) -> Result<Destination, ApiError> {
 
 async fn create_destination(name: &str) -> Result<Destination, ApiError> {
    let clean = match sanitize_server_name(name) {
-      short if short.chars().count() < 2 => DEFAULT_SERVER_NAME.to_owned(),
+      empty if empty.is_empty() => DEFAULT_SERVER_NAME.to_owned(),
       clean => clean,
    };
-   log(Outcome::Info, &format!("Creating server \"{clean}\""));
+   log(Outcome::Info, format!("Creating server \"{clean}\"…"), None);
    let body = format!(
       "{{\"name\":{},\"icon\":null,\"channels\":[],\"system_channel_id\":null}}",
       json_string(&clean)
@@ -1249,33 +1089,44 @@ async fn create_destination(name: &str) -> Result<Destination, ApiError> {
       .and_then(|id| id.unsigned())
       .ok_or_else(|| ApiError::plain("Discord didn't return the new server"))?;
    let created = guild.get("name").and_then(|name| name.text()).unwrap_or(clean);
-   log(Outcome::Info, &format!("Created server \"{created}\""));
-   Ok(Destination {
+   library::created(id, &created);
+   let dest = Destination {
       id,
       name: created,
       free: NEW_GUILD_SOUND_SLOTS,
       names: HashSet::new(),
-   })
+   };
+   reached(&dest, true);
+   log(
+      Outcome::Info,
+      format!("Created server \"{}\"", dest.name),
+      None,
+   );
+   Ok(dest)
 }
 
 fn overflow_name(base: &str, index: u32) -> String {
-   let base = match sanitize_server_name(base) {
-      empty if empty.is_empty() => DEFAULT_SERVER_NAME.to_owned(),
+   let base = match sanitize_server_name(base).chars().take(95).collect::<String>() {
+      short if short.chars().count() < 2 => DEFAULT_SERVER_NAME.to_owned(),
       base => base,
    };
    if index <= 1 { base } else { format!("{base} {index}") }
 }
 
 struct Runner {
-   plan:         JobPlan,
+   items:        Vec<Item>,
+   target:       Target,
+   options:      CloneOptions,
    destinations: Vec<Destination>,
    created:      u32,
    blocked:      bool,
+   /// Whether anything was sent to Discord for the sound at hand.
+   sent:         bool,
 }
 
 impl Runner {
    fn can_make_more(&self) -> bool {
-      self.plan.overflow && !self.blocked && self.created < self.plan.max_overflow
+      self.options.overflow && !self.blocked && self.created < self.options.max_overflow
    }
 
    fn has_room(&self) -> bool {
@@ -1289,19 +1140,24 @@ impl Runner {
       if !self.can_make_more() {
          return Ok(None);
       }
-      let first_was_created = self.plan.destination == NEW_DESTINATION;
+      let first_was_created = matches!(self.target, Target::Create(_));
       let index = self.created + 1 + u32::from(first_was_created);
-      match create_destination(&overflow_name(&self.plan.server_name, index)).await {
+      self.sent = true;
+      match create_destination(&overflow_name(&self.options.overflow_name, index)).await {
          Ok(dest) => {
             self.created += 1;
             self.destinations.push(dest);
             Ok(Some(self.destinations.len() - 1))
          },
-         Err(err) if job_cancelled() || err.captcha || err.code == Some(ERR_MAX_GUILDS) => Err(err),
+         Err(err) if err.cancelled || err.captcha || err.code == Some(ERR_MAX_GUILDS) => Err(err),
          Err(err) => {
             self.blocked = true;
             write(Level::Warn, &format!("extra server failed: {:?} {}", err.status, err.message));
-            log(Outcome::Info, &format!("Couldn't create an extra server: {}", err.message));
+            log(
+               Outcome::Info,
+               format!("Couldn't create an extra server: {}", err.message),
+               None,
+            );
             Ok(None)
          },
       }
@@ -1311,27 +1167,35 @@ impl Runner {
    async fn clone_one(&mut self, item: &Item) -> Result<(), ApiError> {
       let name = sanitize_sound_name(&item.name);
       let lower = name.to_lowercase();
-      if self.plan.skip
+      if self.options.skip
          && let Some(dest) = self.destinations.iter().find(|dest| dest.names.contains(&lower))
       {
-         log(Outcome::Skipped, &format!("\"{name}\" is already in {}", dest.name));
+         log(
+            Outcome::Skipped,
+            format!("\"{name}\" is already in {}", dest.name),
+            Some(item),
+         );
          return Ok(());
       }
       if !self.has_room() {
-         log(Outcome::Skipped, &format!("\"{name}\": no free sound slots left"));
+         log(
+               Outcome::Skipped,
+               "No free sound slots left".to_owned(),
+               Some(item),
+            );
          return Ok(());
       }
 
       let sound = match download(item).await {
          Ok(sound) => sound,
-         Err(_) if job_cancelled() => return Err(ApiError::cancelled()),
+         Err(err) if err.cancelled => return Err(err),
          Err(err) => {
-            log(Outcome::Failed, &format!("\"{name}\": {err}"));
+            log(Outcome::Failed, err.message, Some(item));
             return Ok(());
          },
       };
-      let mut emoji_id = if self.plan.emojis { item.emoji_id } else { None };
-      let mut emoji_name = if self.plan.emojis && item.emoji_id.is_none() {
+      let mut emoji_id = if self.options.emojis { item.emoji_id } else { None };
+      let mut emoji_name = if self.options.emojis && item.emoji_id.is_none() {
          item.emoji_name.clone()
       } else {
          None
@@ -1340,7 +1204,11 @@ impl Runner {
 
       loop {
          let Some(index) = self.destination_for().await? else {
-            log(Outcome::Skipped, &format!("\"{name}\": no free sound slots left"));
+            log(
+               Outcome::Skipped,
+               "No free sound slots left".to_owned(),
+               Some(item),
+            );
             return Ok(());
          };
          let body = format!(
@@ -1351,36 +1219,51 @@ impl Runner {
             emoji_name.as_deref().map_or_else(|| "null".to_owned(), json_string),
          );
          let dest_id = self.destinations[index].id;
+         self.sent = true;
          match api(Verb::Post, &format!("/guilds/{dest_id}/soundboard-sounds"), Some(&body), true).await {
-            Ok(_) => {
+            Ok(sound) => {
+               library::copied(sound_item(&sound, dest_id).unwrap_or_else(|| {
+                  Item {
+                     name: name.clone(),
+                     source: dest_id,
+                     ..item.clone()
+                  }
+               }));
                let dest = &mut self.destinations[index];
                dest.free = dest.free.saturating_sub(1);
                dest.names.insert(lower);
-               log(Outcome::Success, &format!("\"{name}\" copied to {}", dest.name));
+               log(
+                  Outcome::Success,
+                  format!("Copied to {}", dest.name),
+                  Some(item),
+               );
                return Ok(());
             },
-            Err(err) if job_cancelled() => return Err(err),
-            Err(err) if err.captcha || err.code == Some(ERR_MAX_GUILDS) => return Err(err),
+            Err(err) if err.cancelled || err.captcha || err.code == Some(ERR_MAX_GUILDS) => return Err(err),
             Err(err) if err.is_limit() => {
                let dest = &mut self.destinations[index];
                dest.free = 0;
                let line = format!("{} is out of sound slots", dest.name);
-               log(Outcome::Info, &line);
+               log(Outcome::Info, line, None);
             },
             Err(err) if matches!(err.code, Some(ERR_MISSING_ACCESS | ERR_MISSING_PERMISSIONS)) => {
                let dest = &mut self.destinations[index];
                dest.free = 0;
                let line = format!("No permission to add sounds in {}", dest.name);
-               log(Outcome::Info, &line);
+               log(Outcome::Info, line, None);
             },
             Err(err) if (emoji_id.is_some() || emoji_name.is_some()) && err.is_emoji() => {
                emoji_id = None;
                emoji_name = None;
-               log(Outcome::Info, &format!("Discord didn't take the emoji for \"{name}\", copying it without one"));
+               log(
+                  Outcome::Info,
+                  format!("Discord didn't accept the emoji for \"{name}\", copying it without one"),
+                  Some(item),
+               );
             },
             Err(err) => {
                write(Level::Warn, &format!("sound upload failed: {:?} {}", err.status, err.message));
-               log(Outcome::Failed, &format!("\"{name}\": {}", err.message));
+               log(Outcome::Failed, err.message, Some(item));
                return Ok(());
             },
          }
@@ -1388,22 +1271,22 @@ impl Runner {
    }
 
    async fn run(mut self) -> Status {
-      if self.plan.destination == NEW_DESTINATION {
-         match create_destination(&self.plan.server_name).await {
-            Ok(dest) => self.destinations.push(dest),
-            Err(err) => return self.stopped(err),
-         }
-      } else {
-         let Ok(guild_id) = self.plan.destination.parse::<u64>() else {
-            return Status::Failed("Destination server not found".to_owned());
-         };
-         match existing_destination(guild_id).await {
-            Ok(dest) => self.destinations.push(dest),
-            Err(err) => return self.stopped(err),
-         }
+      let first = match &self.target {
+         Target::Create(name) => create_destination(name).await,
+         Target::Existing(id) => {
+            let dest = existing_destination(*id).await;
+            if let Ok(dest) = &dest {
+               reached(dest, false);
+            }
+            dest
+         },
+      };
+      match first {
+         Ok(dest) => self.destinations.push(dest),
+         Err(err) => return stopped(err),
       }
 
-      let items = std::mem::take(&mut self.plan.items);
+      let items = std::mem::take(&mut self.items);
       let count = items.len();
       for (index, item) in items.iter().enumerate() {
          if job_cancelled() {
@@ -1414,33 +1297,51 @@ impl Runner {
                job.current = Some(item.name.clone());
             }
          });
-         refresh();
+         self.sent = false;
          if let Err(err) = self.clone_one(item).await {
-            return self.stopped(err);
+            return stopped(err);
          }
          JOB.with_borrow_mut(|job| {
             if let Some(job) = job.as_mut() {
                job.processed += 1;
             }
          });
-         refresh();
-         if self.plan.delay_ms > 0
+         window::show_job();
+         if self.sent
+            && self.options.delay_ms > 0
             && index + 1 < count
-            && !pause(u64::from(self.plan.delay_ms), true).await
+            && !pause(u64::from(self.options.delay_ms), true).await
          {
             return Status::Cancelled;
          }
       }
-      Status::Done
+      if job_cancelled() { Status::Cancelled } else { Status::Done }
    }
+}
 
-   fn stopped(&self, err: ApiError) -> Status {
-      if job_cancelled() {
-         return Status::Cancelled;
-      }
-      log(Outcome::Failed, &err.message);
-      Status::Failed(err.message)
+fn stopped(err: ApiError) -> Status {
+   if job_cancelled() {
+      return Status::Cancelled;
    }
+   write(
+      Level::Warn,
+      &format!("the clone stopped: {:?} {}", err.status, err.message),
+   );
+   JOB.with_borrow_mut(|job| {
+      if let Some(job) = job.as_mut() {
+         let name = job.current.clone();
+         if job.log.len() >= MAX_LOG_ENTRIES {
+            job.log.pop_front();
+         }
+         job.log.push_back(LogEntry {
+            outcome: Outcome::Info,
+            name,
+            message: format!("Stopped: {}", err.message),
+         });
+      }
+   });
+   window::show_logged();
+   Status::Failed(err.message)
 }
 
 fn finish(status: Status) {
@@ -1449,86 +1350,41 @@ fn finish(status: Status) {
       job.status = status.clone();
       job.current = None;
       job.waiting_until = None;
-      let tail = [
-         (job.failed > 0).then(|| format!("{} failed", job.failed)),
-         (job.skipped > 0).then(|| format!("{} skipped", job.skipped)),
-      ]
-      .into_iter()
-      .flatten()
-      .collect::<Vec<_>>()
-      .join(", ");
-      Some(if tail.is_empty() {
-         format!("{}/{} cloned", job.succeeded, job.total)
-      } else {
-         format!("{}/{} cloned ({tail})", job.succeeded, job.total)
-      })
+      job.finished = Some(now());
+      let tail = [(job.failed, "failed"), (job.skipped, "skipped")]
+         .into_iter()
+         .filter(|(count, _)| *count > 0)
+         .map(|(count, what)| format!("{count} {what}"))
+         .collect::<Vec<_>>()
+         .join(", ");
+      let copied = format!("{}/{} copied", job.succeeded, job.total);
+      Some(if tail.is_empty() { copied } else { format!("{copied} ({tail})") })
    });
-   refresh();
+   window::show_finished();
    let Some(summary) = summary else {
       return;
    };
-   match status {
-      Status::Failed(reason) => toast(&format!("Sound clone stopped: {reason}")),
-      Status::Cancelled => toast(&format!("Sound clone cancelled: {summary}")),
-      Status::Done | Status::Running => toast(&format!("Sound clone finished: {summary}")),
-   }
+   say(&match status {
+      Status::Failed(reason) => format!("Sound clone stopped: {reason}"),
+      Status::Cancelled => format!("Sound clone cancelled: {summary}"),
+      Status::Done | Status::Running => format!("Sound clone finished: {summary}"),
+   });
 }
 
 fn job_running() -> bool {
    JOB.with_borrow(|job| job.as_ref().is_some_and(Job::running))
 }
 
-async fn start_job() {
-   if job_running() {
-      toast("A sound clone is already running");
-      refresh();
-      return;
-   }
-   let options = Options::load();
-   let plan = VIEW.with_borrow(|view| {
-      let picker = view.as_ref()?.picker.as_ref()?;
-      Some((
-         picker.picked(),
-         picker.destination.clone(),
-         picker.server_name.clone(),
-         picker.skip,
-         picker.emojis,
-         picker.overflow,
-      ))
-   });
-   let Some((items, destination, server_name, skip, emojis, overflow)) = plan else {
-      toast("Open the sound picker to start a clone");
-      refresh();
-      return;
-   };
-   if items.is_empty() {
-      toast("Select at least one sound");
-      refresh();
-      return;
-   }
-   let Some(destination) = destination else {
-      toast("Pick a destination server");
-      refresh();
-      return;
-   };
-   let total = items.len();
-   JOB.set(Some(Job::new(total)));
-   refresh();
-
+/// Copies `items` to `target`. The caller has made sure no other clone runs.
+async fn run_job(items: Vec<Item>, target: Target, options: CloneOptions) {
    let runner = Runner {
-      plan:         JobPlan {
-         items,
-         destination,
-         server_name,
-         skip,
-         emojis,
-         overflow,
-         max_overflow: options.max_overflow_servers.max(0.0).floor().min(20.0) as u32,
-         delay_ms: options.upload_delay.max(0.0).floor().min(600_000.0) as u32,
-      },
+      items,
+      target,
+      options,
       destinations: Vec::new(),
-      created:      0,
-      blocked:      false,
+      created: 0,
+      blocked: false,
+      sent: false,
    };
    let status = runner.run().await;
    finish(status);
@@ -1542,30 +1398,6 @@ fn cancel_job() {
          job.cancel = true;
       }
    });
-}
-
-fn job_section(root: &Node) -> Result<JobNodes, String> {
-   root.insert(&text("Progress", TextStyle::Heading)?, None);
-   let progress = Node::create_progress(TAG_STATIC, &Progress {
-      value: 0.0,
-      label: "Clone progress".to_owned(),
-   })
-   .ok();
-   if let Some(bar) = &progress {
-      root.insert(bar, None);
-   }
-   let status = text("No clone has run yet", TextStyle::Muted)?;
-   root.insert(&status, None);
-   let run = toggle(TAG_RUN, RUN_LABEL, false)?;
-   root.insert(&run, None);
-   let log = text("", TextStyle::Code)?;
-   root.insert(&log, None);
-   Ok(JobNodes {
-      progress,
-      status,
-      log,
-      run,
-   })
 }
 
 /// Waits for both at once, so two answers from Discord take as long as the
@@ -1597,381 +1429,62 @@ async fn both<A, B>(first: impl Future<Output = A>, second: impl Future<Output =
    .await
 }
 
-async fn servers() -> Result<Servers, String> {
-   let guilds = api(Verb::Get, "/users/@me/guilds?limit=200", None, false)
-      .await
-      .map_err(|err| err.message)?;
-   let mut destinations = vec![SelectEntry {
-      value: NEW_DESTINATION.to_owned(),
-      label: "New server".to_owned(),
-   }];
-   let mut sources = Vec::new();
-   for guild in guilds.items() {
-      let Some(id) = guild.get("id").and_then(|id| id.unsigned()) else {
-         continue;
-      };
-      let owner = guild.get("owner").and_then(|owner| owner.boolean()) == Some(true);
-      let perms = guild.get("permissions").and_then(|perms| perms.unsigned()).unwrap_or(0);
-      let allowed = owner
-         || perms & PERM_ADMINISTRATOR != 0
-         || perms & PERM_CREATE_GUILD_EXPRESSIONS == PERM_CREATE_GUILD_EXPRESSIONS;
-      let entry = SelectEntry {
-         value: id.to_string(),
-         label: guild.get("name").and_then(|name| name.text()).unwrap_or_else(|| id.to_string()),
-      };
-      if allowed {
-         destinations.push(entry.clone());
+/// The cloner as `init` asks for it, once the sounds are there. It opens with
+/// what has loaded after [`LOAD_WAIT`], and takes in the rest later.
+async fn open_cloner(init: Init) {
+   if OPENING.replace(true) {
+      return;
+   }
+   let progress = init.step == Step::Progress;
+   let focus = init.focus.or(init.all_from);
+   let show = |init| {
+      if let Err(err) = window::open(init) {
+         write(
+            Level::Warn,
+            &format!("couldn't open the sound cloner: {}", err.name()),
+         );
+         say("Couldn't open the sound cloner");
       }
-      sources.push(entry);
-   }
-   sources.push(SelectEntry {
-      value: DEFAULTS_SOURCE.to_owned(),
-      label: DEFAULTS_TITLE.to_owned(),
-   });
-   Ok(Servers {
-      destinations,
-      sources,
-   })
-}
-
-/// Opens the picker on `items`, the sounds of server `source`, with the ones in
-/// `carried` ticked.
-fn open_picker(
-   source: &str,
-   title: &str,
-   items: Vec<Item>,
-   servers: Servers,
-   carried: Carried,
-) -> Result<(), String> {
-   if items.is_empty() {
-      toast("No soundboard sounds to clone here");
-      return Ok(());
-   }
-   let Carried {
-      picked,
-      destination,
-      server_name,
-      skip,
-      emojis,
-      overflow,
-   } = carried;
-   let wanted = picked.iter().map(|item| item.id).collect::<HashSet<_>>();
-   let here = items.iter().map(|item| item.id).collect::<HashSet<_>>();
-   let selected = items
-      .iter()
-      .map(|item| wanted.contains(&item.id))
-      .collect::<Vec<_>>();
-   let elsewhere = picked
-      .into_iter()
-      .filter(|item| !here.contains(&item.id))
-      .collect::<Vec<_>>();
-
-   let root = ui(Node::create(TAG_ROOT, &Component::Column(stack(Space::Md, Align::Stretch, false))))?;
-   root.insert(&text("Sounds", TextStyle::Heading)?, None);
-   let source_list = ui(Node::create_select(TAG_SOURCE, &Select {
-      entries:  servers.sources.clone(),
-      selected: Some(source.to_owned()),
-   }))?;
-   root.insert(&source_list, None);
-   let summary = text(&summary_text(&selected, elsewhere.len()), TextStyle::Muted)?;
-   root.insert(&summary, None);
-
-   let bulk = ui(Node::create(TAG_STATIC, &Component::Row(stack(Space::Sm, Align::Center, true))))?;
-   bulk.insert(&button(TAG_SELECT_ALL, "Select all")?, None);
-   bulk.insert(&button(TAG_SELECT_NONE, "Select none")?, None);
-   bulk.insert(&button(TAG_DEFAULTS, DEFAULTS_TITLE)?, None);
-   let save_toggle = toggle(TAG_SAVE, SAVE_LABEL, SAVING.get())?;
-   bulk.insert(&save_toggle, None);
-   root.insert(&bulk, None);
-
-   let volume_now = preview_volume();
-   let volume_row = ui(Node::create(TAG_STATIC, &Component::Row(stack(Space::Sm, Align::Center, false))))?;
-   volume_row.insert(&text("Preview volume", TextStyle::Label)?, None);
-   let volume = ui(Node::create_slider(TAG_VOLUME, &volume_slider(volume_now)))?;
-   volume_row.insert(&volume, None);
-   let volume_text = text(&volume_label(volume_now), TextStyle::Muted)?;
-   volume_row.insert(&volume_text, None);
-   root.insert(&volume_row, None);
-
-   let grid = ui(Node::create(
-      TAG_STATIC,
-      &Component::Scroll(Scroll {
-         max_height: Some(420),
-         columns:    2,
-      }),
-   ))?;
-   let mut toggles = Vec::with_capacity(items.len());
-   let mut plays = Vec::with_capacity(items.len());
-   let mut saves = Vec::with_capacity(items.len());
-   for (index, (item, &picked)) in items.iter().zip(&selected).enumerate() {
-      let offset = u32::try_from(index)
-         .ok()
-         .filter(|offset| *offset < TAG_PLAY_BASE - TAG_SOUND_BASE)
-         .ok_or_else(|| "too many sounds".to_owned())?;
-      let tag = TAG_SOUND_BASE + offset;
-      let row = cell(440)?;
-      let play = ui(Node::create(TAG_PLAY_BASE + offset, &play_button(false)))?;
-      let slot = cell(32)?;
-      slot.insert(&play, None);
-      row.insert(&slot, None);
-      let save_one = ui(Node::create(TAG_SAVE_ONE_BASE + offset, &save_one_button(SAVING.get())))?;
-      let slot = cell(64)?;
-      slot.insert(&save_one, None);
-      row.insert(&slot, None);
-      let switch = tick(tag, &sound_label(item), picked)?;
-      let slot = cell(260)?;
-      slot.insert(&switch, None);
-      row.insert(&slot, None);
-      if let Some(emoji) = item.emoji_id
-         && let Ok(image) = Node::create(
-            TAG_STATIC,
-            &Component::Image(Image {
-               url:    emoji_url(emoji),
-               width:  20,
-               height: 20,
-            }),
-         )
-      {
-         row.insert(&image, None);
-      }
-      grid.insert(&row, None);
-      toggles.push(switch);
-      plays.push(play);
-      saves.push(save_one);
-   }
-   root.insert(&grid, None);
-   root.insert(&ui(Node::create(TAG_STATIC, &Component::Divider))?, None);
-
-   root.insert(&text("Destination", TextStyle::Heading)?, None);
-   let only_new = servers.destinations.len() == 1;
-   let destination = if only_new {
-      Some(NEW_DESTINATION.to_owned())
-   } else {
-      destination
    };
-   let select = ui(Node::create_select(TAG_DESTINATION, &Select {
-      entries:  servers.destinations.clone(),
-      selected: destination.clone(),
-   }))?;
-   root.insert(&select, None);
-   if only_new {
-      root.insert(
-         &text("You can't add sounds to any of your servers, so a new one is made", TextStyle::Muted)?,
-         None,
-      );
+   if progress {
+      show(init);
+      OPENING.set(false);
+      return;
    }
-   root.insert(&text("New server name", TextStyle::Label)?, None);
-   root.insert(
-      &ui(Node::create(
-         TAG_SERVER_NAME,
-         &Component::Input(Input {
-            initial:     server_name.clone(),
-            placeholder: DEFAULT_SERVER_NAME.to_owned(),
-            style:       InputStyle::Plain,
-            multiline:   false,
-         }),
-      ))?,
-      None,
-   );
-   root.insert(&toggle(TAG_SKIP, "Skip duplicates", skip)?, None);
-   root.insert(&toggle(TAG_EMOJIS, "Copy emojis", emojis)?, None);
-   root.insert(&toggle(TAG_OVERFLOW, "Make extra servers", overflow)?, None);
-   root.insert(&ui(Node::create(TAG_STATIC, &Component::Divider))?, None);
-
-   let job = job_section(&root)?;
-   let mounted = ui(open_page(&format!("Sound Cloner · {title}"), &root))?;
-   stop_preview();
-   // A server picked in the page before this one no longer counts.
-   SOURCE_TURN.set(SOURCE_TURN.get().wrapping_add(1));
-   VIEW.set(Some(View {
-      _mounted: mounted,
-      picker: Some(Picker {
-         source: source.to_owned(),
-         source_list,
-         servers,
-         elsewhere,
-         items,
-         selected,
-         toggles,
-         plays,
-         saves,
-         volume,
-         volume_text,
-         summary,
-         save: save_toggle,
-         destination,
-         server_name,
-         skip,
-         emojis,
-         overflow,
-      }),
-      job,
-   }));
-   refresh();
-   Ok(())
-}
-
-fn open_progress() -> Result<(), String> {
-   if JOB.with_borrow(Option::is_none) {
-      toast("No clone has run yet");
-      return Ok(());
-   }
-   let root = ui(Node::create(TAG_ROOT, &Component::Column(stack(Space::Md, Align::Stretch, false))))?;
-   let job = job_section(&root)?;
-   let mounted = ui(open_page("Sound Cloner · Progress", &root))?;
-   VIEW.set(Some(View {
-      _mounted: mounted,
-      picker: None,
-      job,
-   }));
-   refresh();
-   Ok(())
-}
-
-/// What the client has saved of a server, its name, emojis and all.
-async fn saved_guild(guild_id: u64) -> Option<Json> {
-   let found = sql(
-      "SELECT CAST(v AS TEXT) FROM guilds WHERE k = ? LIMIT 1".to_owned(),
-      vec![format!("{guild_id:020}")],
-   )
-   .await
-   .ok()?;
-   match found.rows.first()?.first()? {
-      Stored::Text(text) => Json::parse(text),
-      Stored::Blob(bytes) => Json::parse(std::str::from_utf8(bytes).ok()?),
-      _ => None,
-   }
-}
-
-fn saved_name(guild: &Json) -> Option<String> {
-   guild.get("properties")?.get("name")?.text()
-}
-
-/// The server's name, asked for only when the client has not saved it.
-async fn guild_name(guild_id: u64, saved: Option<&Json>) -> String {
-   if let Some(name) = saved.and_then(saved_name) {
-      return name;
-   }
-   let guild = api(Verb::Get, &format!("/guilds/{guild_id}"), None, false).await;
-   guild
-      .ok()
-      .and_then(|guild| guild.get("name")?.text())
-      .unwrap_or_else(|| "Server".to_owned())
-}
-
-async fn guild_items(guild_id: u64) -> Result<(String, Vec<Item>), String> {
-   let sounds = api(Verb::Get, &format!("/guilds/{guild_id}/soundboard-sounds"), None, false)
-      .await
-      .map_err(|err| err.message)?;
-   let items = sound_list(&sounds);
-   SOUNDLESS.with_borrow_mut(|soundless| {
-      if items.is_empty() {
-         soundless.insert(guild_id);
-      } else {
-         soundless.remove(&guild_id);
+   let mut loading = pin!(library::load(focus));
+   let mut wait = pin!(sleep(LOAD_WAIT));
+   let loaded = poll_fn(|cx| {
+      if loading.as_mut().poll(cx).is_ready() {
+         return Poll::Ready(true);
       }
-   });
-   let saved = saved_guild(guild_id).await;
-   Ok((guild_name(guild_id, saved.as_ref()).await, items))
+      wait.as_mut().poll(cx).map(|()| false)
+   })
+   .await;
+   show(init);
+   OPENING.set(false);
+   if !loaded {
+      loading.await;
+      window::show_groups();
+      window::draw_rest().await;
+   }
+   window::load_room().await;
 }
 
-async fn default_items() -> Result<Vec<Item>, String> {
-   let sounds = api(Verb::Get, "/soundboard-default-sounds", None, false)
-      .await
-      .map_err(|err| err.message)?;
-   Ok(sound_list(&sounds))
+/// Moves the volume an earlier version kept to itself into the setting.
+fn adopt_volume() {
+   let Some(json) = storage::get(PREVIEW_VOLUME_KEY) else {
+      return;
+   };
+   let volume = Json::parse(&json).and_then(|value| value.number());
+   if volume.is_none_or(|volume| set_setting(PREVIEW_VOLUME_KEY, &Setting::Number(volume))) {
+      storage::delete(PREVIEW_VOLUME_KEY);
+   }
 }
 
-fn set_all(on: bool) {
-   VIEW.with_borrow_mut(|view| {
-      let Some(picker) = view.as_mut().and_then(|view| view.picker.as_mut()) else {
-         return;
-      };
-      for ((item, selected), node) in picker.items.iter().zip(&mut picker.selected).zip(&picker.toggles) {
-         *selected = on;
-         set_tick(node, &sound_label(item), on);
-      }
-      picker.show_summary();
-   });
-}
-
-fn with_picker(update: impl FnOnce(&mut Picker)) {
-   VIEW.with_borrow_mut(|view| {
-      if let Some(picker) = view.as_mut().and_then(|view| view.picker.as_mut()) {
-         update(picker);
-      }
-   });
-}
-
-/// The preview volume, 0 to 100: the picker slider's last value, else the setting.
+/// The preview volume, 0 to 100.
 fn preview_volume() -> f64 {
-   let stored = storage::get(PREVIEW_VOLUME_KEY)
-      .and_then(|json| Json::parse(&json))
-      .and_then(|value| value.number());
-   let volume = stored.unwrap_or_else(|| Options::load().preview_volume);
+   let volume = Options::load().preview_volume;
    if volume.is_finite() { volume.clamp(0.0, 100.0) } else { DEFAULT_PREVIEW_VOLUME }
-}
-
-fn volume_label(volume: f64) -> String {
-   let icon = match volume {
-      v if v <= 0.0 => "🔇",
-      v if v < 50.0 => "🔉",
-      _ => "🔊",
-   };
-   format!("{icon} {}%", volume.round())
-}
-
-#[expect(clippy::cast_possible_truncation, reason = "the volume is clamped to 0-100")]
-fn volume_slider(volume: f64) -> Slider {
-   Slider {
-      min:   0.0,
-      max:   100.0,
-      step:  1.0,
-      value: volume as f32,
-      marks: [0.0, 25.0, 50.0, 75.0, 100.0]
-         .into_iter()
-         .map(|value: f32| {
-            SliderMark {
-               value,
-               label: Some(format!("{value}")),
-            }
-         })
-         .collect(),
-   }
-}
-
-/// A sound row's save button, greyed out while a save runs, as the original's is.
-fn save_one_button(saving: bool) -> Component {
-   Component::Button(Button {
-      label:    "Save".to_owned(),
-      icon:     None,
-      style:    ButtonStyle::Ghost,
-      active:   false,
-      disabled: saving,
-   })
-}
-
-fn play_button(playing: bool) -> Component {
-   Component::Button(Button {
-      label:    if playing { "■" } else { "▶" }.to_owned(),
-      icon:     None,
-      style:    ButtonStyle::Ghost,
-      active:   playing,
-      disabled: false,
-   })
-}
-
-/// Redraws sound `index`'s ▶ button, when the picker is open.
-fn show_playing(index: usize, playing: bool) {
-   VIEW.with_borrow(|view| {
-      if let Some(node) = view
-         .as_ref()
-         .and_then(|view| view.picker.as_ref())
-         .and_then(|picker| picker.plays.get(index))
-      {
-         let _ = node.update(&play_button(playing));
-      }
-   });
 }
 
 /// Listens for previews ending, once, so the ■ turns back into ▶.
@@ -1992,112 +1505,96 @@ fn listen_for_previews() {
 /// Stops the preview, if one plays or loads.
 fn stop_preview() {
    PREVIEW_TURN.set(PREVIEW_TURN.get().wrapping_add(1));
-   if let Some(index) = PREVIEW_PENDING.take() {
-      show_playing(index, false);
+   if let Some(sound) = PREVIEW_PENDING.take() {
+      window::show_playing(sound, false);
    }
-   if let Some((id, index)) = PREVIEW.take() {
-      let _ = call("audio", "stop", &format!("{{\"id\":{id}}}"));
-      show_playing(index, false);
+   if let Some(preview) = PREVIEW.take() {
+      let _ = call("audio", "stop", &format!("{{\"id\":{}}}", preview.playing));
+      window::show_playing(preview.sound, false);
    }
 }
 
-/// ▶ on sound `index`: plays it at its own volume times the preview volume, or stops it when it
-/// is the one playing, as the original's button does.
-async fn toggle_preview(index: usize) {
-   let current = PREVIEW.get().map(|(_, at)| at).or(PREVIEW_PENDING.get());
+/// The sound that plays or is about to.
+fn previewed() -> Option<u64> {
+   PREVIEW.get().map(|preview| preview.sound).or(PREVIEW_PENDING.get())
+}
+
+/// Plays `item` at its own volume times the preview volume, or stops it when it is the one playing.
+async fn toggle_preview(item: Item) {
+   let current = previewed();
    stop_preview();
-   if current == Some(index) {
+   if current == Some(item.id) {
       return;
    }
-   let Some(item) = VIEW.with_borrow(|view| {
-      view.as_ref()?.picker.as_ref()?.items.get(index).cloned()
-   }) else {
-      return;
-   };
    listen_for_previews();
    let turn = PREVIEW_TURN.get();
-   PREVIEW_PENDING.set(Some(index));
-   show_playing(index, true);
+   PREVIEW_PENDING.set(Some(item.id));
+   window::show_playing(item.id, true);
    let fetched = fetch_sound(item.id).await;
    if PREVIEW_TURN.get() != turn {
       return;
    }
    PREVIEW_PENDING.set(None);
-   let (bytes, mime) = match fetched {
-      Ok(sound) => sound,
-      Err(err) => {
-         write(Level::Warn, &format!("preview of {} failed: {err}", item.name));
-         show_playing(index, false);
-         return;
+   let own = if item.volume.is_finite() { item.volume.clamp(0.0, 1.0) } else { 1.0 };
+   let played = fetched.and_then(|(bytes, mime)| {
+      let args = format!(
+         "{{\"url\":{},\"volume\":{}}}",
+         json_string(&format!("data:{mime};base64,{}", base64(&bytes))),
+         own * preview_volume(),
+      );
+      let answer = call("audio", "play", &args).map_err(|err| err.name().to_owned())?;
+      Json::parse(&answer)
+         .and_then(|answer| answer.get("id")?.unsigned())
+         .ok_or_else(|| "no id for it".to_owned())
+   });
+   match played {
+      Ok(playing) => {
+         PREVIEW.set(Some(Preview {
+            playing,
+            sound: item.id,
+            volume: own,
+         }));
       },
-   };
-   let volume = (item.volume.clamp(0.0, 1.0) * preview_volume()).clamp(0.0, 100.0);
-   let args = format!(
-      "{{\"url\":{},\"volume\":{volume}}}",
-      json_string(&format!("data:{mime};base64,{}", base64(&bytes)))
-   );
-   match call("audio", "play", &args) {
-      Ok(answer) => {
-         match Json::parse(&answer).and_then(|answer| answer.get("id")?.unsigned()) {
-            Some(id) => PREVIEW.set(Some((id, index))),
-            None => show_playing(index, false),
-         }
-      },
       Err(err) => {
-         write(Level::Warn, &format!("preview of {} failed: {}", item.name, err.name()));
-         show_playing(index, false);
-         toast(&format!("Couldn't play {}", short_label(&item.name)));
+         write(
+            Level::Warn,
+            &format!("preview of {} failed: {err}", item.name),
+         );
+         window::show_playing(item.id, false);
       },
    }
 }
 
 /// A preview finished or failed on its own.
 fn preview_over(payload: &str) {
-   let Some(id) = Json::parse(payload).and_then(|payload| payload.get("id")?.unsigned()) else {
-      return;
-   };
-   if let Some((playing, index)) = PREVIEW.get()
-      && playing == id
+   let ended = Json::parse(payload).and_then(|payload| payload.get("id")?.unsigned());
+   if let Some(preview) = PREVIEW.get()
+      && ended == Some(preview.playing)
    {
       PREVIEW.set(None);
-      show_playing(index, false);
+      window::show_playing(preview.sound, false);
    }
 }
 
 /// The picker's slider moved: the preview volume follows, the playing preview included.
 fn set_preview_volume(value: &str) {
-   let Ok(volume) = value.trim().parse::<f64>() else {
+   let Some(volume) = value.trim().parse::<f64>().ok().filter(|volume| volume.is_finite()) else {
       return;
    };
-   if !volume.is_finite() {
-      return;
-   }
    let volume = volume.clamp(0.0, 100.0).round();
-   let _ = storage::set(PREVIEW_VOLUME_KEY, &format!("{volume}"));
-   VIEW.with_borrow(|view| {
-      if let Some(picker) = view.as_ref().and_then(|view| view.picker.as_ref()) {
-         let _ = picker.volume.update_slider(&volume_slider(volume));
-         set_text(&picker.volume_text, &volume_label(volume), TextStyle::Muted);
-      }
-   });
-   if let Some((id, index)) = PREVIEW.get() {
-      let own = VIEW.with_borrow(|view| {
-         view.as_ref()?.picker.as_ref()?.items.get(index).map(|item| item.volume)
-      });
-      let gain = (own.unwrap_or(1.0).clamp(0.0, 1.0) * volume).clamp(0.0, 100.0);
-      let _ = call("audio", "set", &format!("{{\"id\":{id},\"volume\":{gain}}}"));
+   set_setting(PREVIEW_VOLUME_KEY, &Setting::Number(volume));
+   window::show_volume(volume);
+   if let Some(preview) = PREVIEW.get() {
+      let _ = call(
+         "audio",
+         "set",
+         &format!(
+            "{{\"id\":{},\"volume\":{}}}",
+            preview.playing,
+            preview.volume * volume
+         ),
+      );
    }
-}
-
-/// Saves one sound from its row's button.
-async fn save_one(index: usize) {
-   let Some(item) = VIEW.with_borrow(|view| {
-      view.as_ref()?.picker.as_ref()?.items.get(index).cloned()
-   }) else {
-      return;
-   };
-   let name = item.name.clone();
-   save_sounds(vec![item], &name).await;
 }
 
 /// Listens for the rows and presses of the menu on `target`, `guild` or
@@ -2115,7 +1612,7 @@ fn listen_menu(target: &str) -> Result<[Listener; 2], String> {
 
 /// The fixed server menu row, for a client without the `menus` surface.
 fn fixed_guild_row() -> Result<Action, String> {
-   let row = ui(add_menu_action(TAG_GUILD_MENU, MenuTarget::Guild, &MenuAction {
+   let row = add_menu_action(TAG_GUILD_MENU, MenuTarget::Guild, &MenuAction {
       row:         Choice {
          label:  "Clone Sounds".to_owned(),
          icon:   None,
@@ -2138,7 +1635,8 @@ fn fixed_guild_row() -> Result<Action, String> {
          }
       })
       .collect(),
-   }))?;
+   })
+   .map_err(|err| err.name().to_owned())?;
    let _ = row.place(MenuSide::With, MenuRow::Privacy.name());
    Ok(row)
 }
@@ -2149,7 +1647,7 @@ fn fixed_guild_row() -> Result<Action, String> {
 fn guild_rows(payload: &str) -> String {
    let soundless = Json::parse(payload)
       .and_then(|payload| payload.get("context")?.get("guild_id")?.unsigned())
-      .is_some_and(|guild| SOUNDLESS.with_borrow(|soundless| soundless.contains(&guild)));
+      .is_some_and(library::soundless);
    let running = job_running();
    let ran = JOB.with_borrow(Option::is_some);
    let mut children = vec![format!(
@@ -2197,116 +1695,12 @@ async fn guild_row_pressed(payload: &str) {
       Some(CHILD_ID_SAVE) => CHILD_SAVE,
       Some(CHILD_ID_PROGRESS) => CHILD_PROGRESS,
       Some(CHILD_ID_CANCEL) => {
-         if job_running() {
-            cancel_job();
-            refresh();
-            toast("Cancelling the sound clone");
-         }
+         cancel_job();
          return;
       },
       Some(_) => return,
    };
    guild_menu(guild, Some(child)).await;
-}
-
-/// The name and sounds of server `source`, or of Discord's own.
-async fn source_items(source: &str) -> Result<(String, Vec<Item>), String> {
-   match source.parse::<u64>() {
-      Ok(guild) if source != DEFAULTS_SOURCE => guild_items(guild).await,
-      _ => Ok((DEFAULTS_TITLE.to_owned(), default_items().await?)),
-   }
-}
-
-async fn open_defaults(servers: Servers) -> Result<(), String> {
-   let items = default_items().await?;
-   open_picker(
-      DEFAULTS_SOURCE,
-      DEFAULTS_TITLE,
-      items,
-      servers,
-      Carried::new(Vec::new()),
-   )
-}
-
-/// Opens the picker as the settings page's button does: on the running clone
-/// when there is one, else on the first server, or on Discord's own sounds when
-/// that one has none.
-async fn open_cloner() -> Result<(), String> {
-   if job_running() {
-      return open_progress();
-   }
-   let servers = servers().await?;
-   let first = servers
-      .sources
-      .first()
-      .map_or_else(|| DEFAULTS_SOURCE.to_owned(), |entry| entry.value.clone());
-   match source_items(&first).await {
-      Ok((title, items)) if !items.is_empty() => {
-         open_picker(&first, &title, items, servers, Carried::new(Vec::new()))
-      },
-      Ok(_) => open_defaults(servers).await,
-      Err(err) => {
-         write(
-            Level::Warn,
-            &format!("the first server's sounds failed to load: {err}"),
-         );
-         open_defaults(servers).await
-      },
-   }
-}
-
-/// Goes from the server in the open picker to `source`, keeping every sound
-/// picked so far.
-async fn switch_source(source: String) {
-   let turn = SOURCE_TURN.get().wrapping_add(1);
-   SOURCE_TURN.set(turn);
-   let loaded = source_items(&source).await;
-   if SOURCE_TURN.get() != turn {
-      return;
-   }
-   let result = match loaded {
-      Ok((_, items)) if items.is_empty() => {
-         toast("This server has no soundboard sounds");
-         show_source();
-         return;
-      },
-      Ok((title, items)) => {
-         // Closed while the sounds loaded.
-         let Some(picker) = VIEW.with_borrow_mut(|view| view.as_mut()?.picker.take()) else {
-            return;
-         };
-         let carried = Carried {
-            picked:      picker.picked(),
-            destination: picker.destination,
-            server_name: picker.server_name,
-            skip:        picker.skip,
-            emojis:      picker.emojis,
-            overflow:    picker.overflow,
-         };
-         stop_preview();
-         VIEW.set(None);
-         open_picker(&source, &title, items, picker.servers, carried)
-      },
-      Err(err) => Err(err),
-   };
-   if let Err(err) = result {
-      write(
-         Level::Warn,
-         &format!("a server's sounds failed to load: {err}"),
-      );
-      toast(&format!("Couldn't load the sounds: {err}"));
-      show_source();
-   }
-}
-
-/// Puts the picker's server list back on the server it shows.
-fn show_source() {
-   with_picker(|picker| {
-      let _ = picker.source_list.update_select(&Select {
-         entries:  picker.servers.sources.clone(),
-         selected: Some(picker.source.clone()),
-      });
-   });
 }
 
 /// The settings page: the original's button, then its settings.
@@ -2329,41 +1723,57 @@ fn define_settings() {
    define_page(&fields);
 }
 
+/// Saves every sound of server `id`.
+async fn save_guild_sounds(id: u64) {
+   if SAVING.get() {
+      return;
+   }
+   // What loads here is kept, so its changes have to arrive from now on.
+   library::follow();
+   if library::find(id).is_none() {
+      library::list().await;
+   }
+   match library::load_sounds(id).await {
+      Ok(items) if items.is_empty() => {
+         say(&format!("{} has no soundboard sounds", source_name(id)));
+      },
+      Ok(items) => save_sounds(items, &source_name(id)).await,
+      Err(err) => {
+         write(
+            Level::Warn,
+            &format!("couldn't load the sounds of {id}: {err}"),
+         );
+         say(&format!("Couldn't save: {err}"));
+      },
+   }
+}
+
 /// Opens what server menu entry `child` asks for on `guild`.
 async fn guild_menu(guild: u64, child: Option<u32>) {
-   let result = match child {
-      Some(CHILD_PROGRESS) => open_progress(),
-      Some(CHILD_SAVE) => {
-         match guild_items(guild).await {
-            Ok((_, items)) if items.is_empty() => {
-               toast("This server has no soundboard sounds");
-               Ok(())
-            },
-            Ok((name, items)) => {
-               save_sounds(items, &name).await;
-               Ok(())
-            },
-            Err(err) => Err(err),
+   let init = match child {
+      None | Some(CHILD_PICK) => {
+         Init {
+            focus: Some(guild),
+            ..Init::default()
          }
       },
-      None | Some(CHILD_PICK | CHILD_ALL) => {
-         match both(guild_items(guild), servers()).await {
-            (Ok((_, items)), Ok(servers)) if items.is_empty() && child != Some(CHILD_ALL) => {
-               open_defaults(servers).await
-            },
-            (Ok((name, items)), Ok(servers)) => {
-               let picked = if child == Some(CHILD_ALL) { items.clone() } else { Vec::new() };
-               open_picker(&guild.to_string(), &name, items, servers, Carried::new(picked))
-            },
-            (Err(err), _) | (_, Err(err)) => Err(err),
+      Some(CHILD_ALL) => {
+         Init {
+            all_from: Some(guild),
+            step: Step::Destination,
+            ..Init::default()
          }
       },
-      Some(_) => Ok(()),
+      Some(CHILD_PROGRESS) if JOB.with_borrow(Option::is_some) => {
+         Init {
+            step: Step::Progress,
+            ..Init::default()
+         }
+      },
+      Some(CHILD_SAVE) => return save_guild_sounds(guild).await,
+      Some(_) => return,
    };
-   if let Err(err) = result {
-      write(Level::Warn, &format!("sound cloner menu failed: {err}"));
-      toast(&format!("Couldn't open the sound cloner: {err}"));
-   }
+   open_cloner(init).await;
 }
 
 struct SoundboardCloner;
@@ -2371,7 +1781,7 @@ struct SoundboardCloner;
 #[sunbird_sdk::plugin(
    grants: [gateway, discord_write, http, files, surfaces],
    description: "Copy soundboard sounds from any server you're in, or Discord's defaults, into servers you manage, making new servers when slots run out. Right-click a server and pick Clone Sounds. Sounds can also be saved to your PC.",
-   version: "1.1.5",
+   version: "1.1.6",
    min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
    platform: "desktop",
@@ -2379,6 +1789,7 @@ struct SoundboardCloner;
 impl Plugin for SoundboardCloner {
    async fn init() -> Result<(), String> {
       define_settings();
+      adopt_volume();
       // The fixed row shows in both server menus, so it stands in only where
       // the right-click menu has no surface.
       match listen_menu("guild") {
@@ -2410,7 +1821,12 @@ impl Plugin for SoundboardCloner {
       (tag == LISTEN_ROWS).then(|| guild_rows(&payload))
    }
 
+   async fn gateway_event(tag: u32, payload: &Payload) {
+      library::changed(tag, payload);
+   }
+
    async fn account_switched(_user: u64) {
+      library::forget();
       if job_running() {
          cancel_job();
          toast("Account switched, stopping the sound clone");
@@ -2425,54 +1841,7 @@ impl Plugin for SoundboardCloner {
    }
 
    async fn ui_event(tag: u32, event: Event, _place: Place) {
-      match (tag, event) {
-         (TAG_ROOT, Event::Dismissed) => {
-            stop_preview();
-            VIEW.set(None);
-            AUDIO_LISTENERS.set(Vec::new());
-         },
-         (TAG_VOLUME, Event::Input(value)) => set_preview_volume(&value),
-         (tag, Event::Press) if (TAG_PLAY_BASE..TAG_SAVE_ONE_BASE).contains(&tag) => {
-            toggle_preview((tag - TAG_PLAY_BASE) as usize).await;
-         },
-         (tag, Event::Press) if tag >= TAG_SAVE_ONE_BASE => save_one((tag - TAG_SAVE_ONE_BASE) as usize).await,
-         (TAG_SELECT_ALL, Event::Press) => set_all(true),
-         (TAG_SELECT_NONE, Event::Press) => set_all(false),
-         (TAG_DEFAULTS, Event::Press) => switch_source(DEFAULTS_SOURCE.to_owned()).await,
-         (TAG_SOURCE, Event::Input(source)) => switch_source(source).await,
-         (TAG_DESTINATION, Event::Input(value)) => with_picker(|picker| picker.destination = Some(value)),
-         (TAG_SERVER_NAME, Event::Input(value) | Event::Submit(value)) => {
-            with_picker(|picker| picker.server_name = value);
-         },
-         (TAG_SKIP, Event::Toggled(on)) => with_picker(|picker| picker.skip = on),
-         (TAG_EMOJIS, Event::Toggled(on)) => with_picker(|picker| picker.emojis = on),
-         (TAG_OVERFLOW, Event::Toggled(on)) => with_picker(|picker| picker.overflow = on),
-         (TAG_RUN, Event::Toggled(true)) => start_job().await,
-         (TAG_SAVE, Event::Toggled(true)) => {
-            if let Some(items) = picked_sounds() {
-               save_sounds(items, PICKED_TITLE).await;
-            }
-         },
-         (TAG_SAVE, Event::Toggled(false)) => {
-            if SAVING.get() {
-               SAVE_CANCEL.set(true);
-            }
-         },
-         (TAG_RUN, Event::Toggled(false)) => {
-            cancel_job();
-            refresh();
-         },
-         (tag, Event::Toggled(on)) if (TAG_SOUND_BASE..TAG_PLAY_BASE).contains(&tag) => {
-            let index = (tag - TAG_SOUND_BASE) as usize;
-            with_picker(|picker| {
-               if let Some(selected) = picker.selected.get_mut(index) {
-                  *selected = on;
-                  picker.show_summary();
-               }
-            });
-         },
-         _ => {},
-      }
+      window::event(tag, event).await;
    }
 
    async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
@@ -2485,22 +1854,13 @@ impl Plugin for SoundboardCloner {
 
    async fn setting_changed(key: String, _value: Setting) {
       if key == PREVIEW_VOLUME_KEY {
-         storage::delete(PREVIEW_VOLUME_KEY);
+         window::show_volume(preview_volume());
       }
    }
 
    async fn setting_pressed(key: String) {
-      if key != OPEN_KEY || OPENING.replace(true) {
-         return;
-      }
-      let opened = open_cloner().await;
-      OPENING.set(false);
-      if let Err(err) = opened {
-         write(
-            Level::Warn,
-            &format!("couldn't open the sound cloner: {err}"),
-         );
-         toast("Couldn't open the sound cloner");
+      if key == OPEN_KEY {
+         open_cloner(Init::default()).await;
       }
    }
 }
