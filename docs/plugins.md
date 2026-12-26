@@ -1,6 +1,6 @@
 # Plugins you can install
 
-243 plugins to pick from. None are installed until you choose them: open **User Settings**, go to **Plugin Catalog** under **Cindercord** and press **Install** on the ones you want. Equicord's own plugins are on the **Equicord** page next to it.
+257 plugins to pick from. None are installed until you choose them: open **User Settings**, go to **Plugin Catalog** under **Cindercord** and press **Install** on the ones you want. Equicord's own plugins are on the **Equicord** page next to it.
 
 This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 
@@ -24,6 +24,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [better-folders](../plugins/better-folders) | Shows server folders on dedicated sidebar and adds folder related improvements |
 | [better-forwards](../plugins/better-forwards) | Resends forwards Discord refuses as quoted text, and can keep you in the channel after forwarding |
 | [better-gif-picker](../plugins/better-gif-picker) | Makes the gif picker open the favorite category by default |
+| [better-invites](../plugins/better-invites) | See invites expiration date, view inviter profile and preview servers before joining by clicking the name |
 | [better-mutual-servers](../plugins/better-mutual-servers) | Shows roles and join dates in the Mutual Servers list. |
 | [better-plus-reacts](../plugins/better-plus-reacts) | The amount of plus before :emoji: is the message to add it to |
 | [better-poll-details](../plugins/better-poll-details) | Shows poll percentages and vote counts before voting or expiration without disabling the ability to vote |
@@ -35,6 +36,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [blur-nsfw](../plugins/blur-nsfw) | Blur attachments in NSFW channels until hovered |
 | [bulk-expression-cloner](../plugins/bulk-expression-cloner) | Clone emojis in bulk from any server or message into servers you manage, making new servers when slots run out |
 | [bypass-pin-prompt](../plugins/bypass-pin-prompt) | Bypass the pin prompt when using the pin functions |
+| [bypass-status](../plugins/bypass-status) | Still get notifications from specific sources when in do not disturb mode. Right-click on users/channels/guilds to set them to bypass do not disturb mode. |
 | [call-timer](../plugins/call-timer) | Add call timers for all users in voice channels and in the connection status. |
 | [cancel-friend-request](../plugins/cancel-friend-request) | Adds a way to cancel outgoing friend requests from profiles |
 | [channel-tabs](../plugins/channel-tabs) | Group your commonly visited channels in tabs, like a browser |
@@ -48,6 +50,9 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [collapse-channels](../plugins/collapse-channels) | Collapses the channel list to the server rail and brings it back, from a header button or a shortcut |
 | [collapsible-ui](../plugins/collapsible-ui) | Native collapsible channel, member, chat button, and user area surfaces. |
 | [color-sighted](../plugins/color-sighted) | Removes the colorblind-friendly icons from statuses, just like 2015-2017 Discord |
+| [command-palette](../plugins/command-palette) | Raycast style command palette for running actions anywhere in Discord |
+| [content-warning](../plugins/content-warning) | Allows you to specify certain trigger words that will be blurred by default. Hovering/Clicking on the blurred content will reveal it. |
+| [copy-file-contents](../plugins/copy-file-contents) | Adds a button to text file attachments to copy their contents |
 | [copy-profile-colors](../plugins/copy-profile-colors) | A plugin to copy people's profile gradient colors to clipboard. |
 | [copy-user-mention](../plugins/copy-user-mention) | Adds a button to copy user's mention on the user context menu, works best with ValidUser. |
 | [copy-user-urls](../plugins/copy-user-urls) | Adds a 'Copy User URL' option to the user context menu. |
@@ -62,12 +67,14 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [custom-status-timeouts](../plugins/custom-status-timeouts) | Adds configurable timeout presets to the status (presence) menu. |
 | [custom-timestamps](../plugins/custom-timestamps) | Custom timestamps on messages and tooltips |
 | [dearrow](../plugins/dearrow) | Makes YouTube embed titles and thumbnails less sensationalist, powered by Dearrow |
+| [declutter](../plugins/declutter) | Cleans up Discord by removing non-essential UI elements like profile effects, shop tabs, boosts, and more. |
 | [desktop-themes](../plugins/desktop-themes) | Live .theme.css themes on Desktop Phoenix |
 | [direct-file-download](../plugins/direct-file-download) | Directly download files from Discord instead of opening them in the browser |
 | [disable-call-idle](../plugins/disable-call-idle) | Disables automatically getting kicked from a DM voice call after 3 minutes and being moved to an AFK voice channel. |
 | [dont-round-my-timestamps](../plugins/dont-round-my-timestamps) | Always rounds relative timestamps down, so 7.6y becomes 7y instead of 8y |
 | [double-click-voice-channel](../plugins/double-click-voice-channel) | Requires double-clicking a voice channel to join it instead of a single click |
 | [download-all-attachments](../plugins/download-all-attachments) | Adds a popover button to download all attachments in a message at once. |
+| [draft-navigator](../plugins/draft-navigator) | Search unsent drafts, preview their text, and jump to the channel. |
 | [duplicate-category](../plugins/duplicate-category) | Adds an option to duplicate a category with the same permissions. |
 | [edit-users](../plugins/edit-users) | Customize how users appear in your Discord client. |
 | [emoji-spam](../plugins/emoji-spam) | Reacts to a message with a series of emojis, or spells a word in letter emojis |
@@ -110,6 +117,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [ignore-calls](../plugins/ignore-calls) | Allows you to ignore calls from specific users or dm groups. |
 | [image-link](../plugins/image-link) | Never hide image links in messages, even if it's the only content |
 | [image-zoom](../plugins/image-zoom) | Lets you zoom in to images and gifs. Use scroll wheel to zoom in and shift + scroll wheel to increase lens radius / size |
+| [in-role](../plugins/in-role) | Know who is in a role with the role context menu or /inrole command (read plugin info!) |
 | [ingtoninator](../plugins/ingtoninator) | Suffixes 'ington' to a random word in your message |
 | [jump-to](../plugins/jump-to) | Adds context menu options to jump to the start or bottom of a channel/DM. |
 | [jump-to-top](../plugins/jump-to-top) | Adds a button to jump to the first message in a channel |
@@ -125,6 +133,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [message-latency](../plugins/message-latency) | Displays an indicator for messages that took ≥n seconds to send |
 | [message-link-embeds](../plugins/message-link-embeds) | Adds a preview to messages that link another message |
 | [message-logger](../plugins/message-logger) | Keeps deleted messages and edit history |
+| [message-notifier](../plugins/message-notifier) | Get toasts for when chosen users send a message |
 | [message-tags](../plugins/message-tags) | Saves text as tags that /name sends or a shortcut types, managed with /tags |
 | [message-translate](../plugins/message-translate) | Auto translate messages to your language with caching, per-channel toggles, and more options. |
 | [mic-loopback-tester](../plugins/mic-loopback-tester) | Adds mic loopback test icon to the user panel |
@@ -170,6 +179,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [permissions-viewer](../plugins/permissions-viewer) | View the permissions a user or channel has, and the roles of a server |
 | [petpet](../plugins/petpet) | Adds a /petpet slash command to create headpet gifs from any image |
 | [pin-dms](../plugins/pin-dms) | Allows you to pin private channels to the top of your DM list. To pin/unpin or re-order pins, right click DMs |
+| [pin-icon](../plugins/pin-icon) | Adds a pin icon to pinned messages |
 | [platform-indicators](../plugins/platform-indicators) | Adds platform indicators (Desktop, Mobile, Web...) to users |
 | [platform-spoofer](../plugins/platform-spoofer) | Pick what platform people see you on (phone, web, console and more) |
 | [plugin-presets](../plugins/plugin-presets) | Save which plugins are on, with their settings, as named presets. Switch between them, share them with private settings left out, and back up all your settings |
@@ -192,6 +202,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [reverse-image-search](../plugins/reverse-image-search) | Adds ImageSearch to image context menus |
 | [reviewdb](../plugins/reviewdb) | Read and write reviews of people and servers with ReviewDB, from their profile or the menu on them |
 | [save-favorite-gifs](../plugins/save-favorite-gifs) | Export favorited GIF urls |
+| [scheduled-messages](../plugins/scheduled-messages) | Schedule messages to be sent at a specific time or after a delay. |
 | [search-fix](../plugins/search-fix) | Fixes the annoying "We dropped the magnifying glass!" error. |
 | [sed-enhanced](../plugins/sed-enhanced) | Expands on Discord's rudimentary `sed` support. |
 | [self-forward](../plugins/self-forward) | Lets you forward a message to the channel it is in |
@@ -204,6 +215,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [show-connections](../plugins/show-connections) | Show connected accounts in user popouts and the DM sidebar |
 | [show-me-your-name](../plugins/show-me-your-name) | Display any permutation of custom nicknames, friend nicknames, server nicknames, display names, and usernames in chat. |
 | [show-resource-channels](../plugins/show-resource-channels) | shows the channels hidden behind the server resources in the channel list |
+| [show-roles-in-chat](../plugins/show-roles-in-chat) | Shows a user's highest role next to their name in chat messages. Hide/show specific roles in their context menu (right-click). |
 | [show-timeout-duration](../plugins/show-timeout-duration) | Shows how much longer a user's timeout will last, either in the timeout icon tooltip or next to it |
 | [signature](../plugins/signature) | Automated fingerprint/end text |
 | [silent-message-toggle](../plugins/silent-message-toggle) | Adds a button to the chat bar to toggle sending a silent message. |
@@ -232,6 +244,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [unread-badge-count](../plugins/unread-badge-count) | Shows unread message count badges on channels in the channel list |
 | [unsuppress-embeds](../plugins/unsuppress-embeds) | Allows you to unsuppress embeds in messages |
 | [user-messages-pronouns](../plugins/user-messages-pronouns) | Adds pronouns to chat user messages |
+| [user-voice-show](../plugins/user-voice-show) | Shows an indicator when a user is in a Voice Channel |
 | [valid-reply](../plugins/valid-reply) | Fixes "Message could not be loaded" upon hovering over the reply |
 | [valid-user](../plugins/valid-user) | Fix mentions for unknown users showing up as '@unknown-user' |
 | [view-icons](../plugins/view-icons) | Makes avatars and banners in user profiles clickable, adds View Icon/Banner/Avatar Decoration entries in the user, server and group channel context menu. |
@@ -249,3 +262,4 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [xs-overlay](../plugins/xs-overlay) | Forwards discord notifications to XSOverlay, for easy viewing in VR |
 | [yandex-translate](../plugins/yandex-translate) | Translates messages with Yandex Translate, free and without an API key |
 | [youtube-description](../plugins/youtube-description) | Shows the description of each video embed under the message, shortened until you expand it from the message menu |
+| [zip-preview](../plugins/zip-preview) | Previews ZIP contents inside file attachments. |
