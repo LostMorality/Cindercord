@@ -1,6 +1,6 @@
 # Plugins you can install
 
-242 plugins to pick from. None are installed until you choose them: open **User Settings**, go to **Plugin Catalog** under **Cindercord** and press **Install** on the ones you want. Equicord's own plugins are on the **Equicord** page next to it.
+243 plugins to pick from. None are installed until you choose them: open **User Settings**, go to **Plugin Catalog** under **Cindercord** and press **Install** on the ones you want. Equicord's own plugins are on the **Equicord** page next to it.
 
 This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 
@@ -53,6 +53,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [copy-user-urls](../plugins/copy-user-urls) | Adds a 'Copy User URL' option to the user context menu. |
 | [cordmuffin-updater](../plugins/cordmuffin-updater) | Keeps Cindercord and its plugins up to date, shows what's new, and watches a plugin repository for new builds |
 | [ctrl-enter-send](../plugins/ctrl-enter-send) | Enter starts a new line and Ctrl+Enter sends |
+| [cursor-screenshare](../plugins/cursor-screenshare) | Switches a running screen share to the display under your cursor (Windows x86-64) |
 | [custom-commands](../plugins/custom-commands) | Allows you to create custom slash commands / tags |
 | [custom-idle](../plugins/custom-idle) | Allows you to set the time before Discord goes idle (or disable auto-idle) (Windows) |
 | [custom-rpc](../plugins/custom-rpc) | Add a fully customisable Rich Presence (Game status) to your Discord profile |
