@@ -739,11 +739,14 @@ unsafe fn overlay(panel: &Drawn, window: *mut c_void, app: *mut c_void) -> Optio
    const DIM: f32 = 0.7;
    let page = crate::modal::page_outside_modal(panel.id);
    // SAFETY: the render's live window and app, as supplied by the caller.
-   let mut body = unsafe {
+   let body = unsafe {
       crate::modal::draw_page_body(&panel.spec, page, body_width(panel), window, app)?
    };
-   gpui::style_div(&mut body, |s| s.float(s.at.flex_shrink, 0.0));
-   crate::modal::swallow_presses(&mut body);
+   // A body is as wide as what it is in, so it goes in a box as wide as its
+   // content: what is beside that is the backdrop, to press as well.
+   let mut fitted = gpui::push_div(gpui::raw_div()?, body);
+   gpui::style_div(&mut fitted, |s| s.float(s.at.flex_shrink, 0.0));
+   crate::modal::swallow_presses(&mut fitted);
    let mut backdrop = gpui::raw_div()?;
    gpui::style_div(&mut backdrop, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);
@@ -754,7 +757,7 @@ unsafe fn overlay(panel: &Drawn, window: *mut c_void, app: *mut c_void) -> Optio
       s.solid_background([0.0, 0.0, 0.0, DIM]);
    });
    crate::modal::listen_mouse_down(&mut backdrop, panel.id as *mut u8, &OUTSIDE_VTBL);
-   Some(gpui::push_div(backdrop, body))
+   Some(gpui::push_div(backdrop, fitted))
 }
 
 /// One panel: a header that drags, a minimize and a close control, and the

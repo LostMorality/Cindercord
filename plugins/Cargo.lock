@@ -166,6 +166,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "better-invites"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "better-mutual-servers"
 version = "0.1.0"
 dependencies = [
@@ -244,6 +251,13 @@ dependencies = [
 [[package]]
 name = "bypass-pin-prompt"
 version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "bypass-status"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -371,6 +385,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
 
 [[package]]
+name = "command-palette"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "content-warning"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "copy-file-contents"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "copy-profile-colors"
 version = "1.0.0"
 dependencies = [
@@ -487,6 +522,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "declutter"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "desktop-themes"
 version = "0.3.0"
 dependencies = [
@@ -524,6 +566,13 @@ dependencies = [
 [[package]]
 name = "download-all-attachments"
 version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "draft-navigator"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -921,6 +970,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "in-role"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1083,6 +1139,13 @@ dependencies = [
 [[package]]
 name = "message-logger"
 version = "0.4.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "message-notifier"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -1458,6 +1521,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pin-icon"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "platform-indicators"
 version = "1.0.1"
 dependencies = [
@@ -1687,6 +1757,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "scheduled-messages"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1827,6 +1904,13 @@ dependencies = [
 
 [[package]]
 name = "show-resource-channels"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "show-roles-in-chat"
 version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
@@ -2121,6 +2205,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "user-voice-show"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "valid-reply"
 version = "0.1.0"
 dependencies = [
@@ -2368,6 +2459,13 @@ dependencies = [
 [[package]]
 name = "youtube-description"
 version = "0.2.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "zip-preview"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]

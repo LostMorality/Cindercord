@@ -806,6 +806,19 @@ pub(crate) fn close(id: u64) {
    }
 }
 
+/// Page `id`'s tree as it is now. What the user types or drags is only kept
+/// in the nodes, so the tree drawn last still has the values from before.
+#[must_use]
+pub fn tree(id: u64) -> Option<crate::platform::PageNode> {
+   let mut pages = lock(&PAGES);
+   let page = pages.get_mut(&id)?;
+   let mut keys = BTreeMap::new();
+   let spec = page.spec(&mut keys);
+   page.keys = keys;
+   drop(pages);
+   Some(spec.root)
+}
+
 /// The name of the plugin that opened page `id`.
 #[must_use]
 pub fn plugin(id: u64) -> Option<String> {

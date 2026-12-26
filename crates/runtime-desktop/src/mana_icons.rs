@@ -15,6 +15,7 @@
 
 use std::{
    collections::HashMap,
+   ffi::c_void,
    sync::{
       Mutex,
       OnceLock,
@@ -45,8 +46,8 @@ use crate::{
       SharedString,
    },
    os::{
-      Os,
       DesktopOs as _,
+      Os,
    },
 };
 
@@ -109,6 +110,10 @@ static FIXED: AtomicBool = AtomicBool::new(false);
 static ON_ROW: RwLock<Vec<(u16, Look)>> = RwLock::new(Vec::new());
 static ROW: OnceLock<(MenuRow, DrawRowFn)> = OnceLock::new();
 
+/// `fn(&mut Formatter, names, len, start) -> bool`, one register each.
+type PrintNameFn = unsafe extern "C" fn(*mut c_void, *const u8, usize, usize) -> bool;
+static PRINT_NAME: OnceLock<PrintNameFn> = OnceLock::new();
+
 /// Finds the icon table, which only grows once a plugin has an icon, and has
 /// the one lookup past its slice read the slice too.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -119,6 +124,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
+   if let Err(err) = guard_names(image, ix) {
+      log::warn!("menu icons: {err}, plugins' own icons are left out of menus");
+      return;
+   }
    // SAFETY: runs from `prepare` before Discord threads execute, and the slice
    // still holds the address the instructions had in them.
    if let Err(err) = unsafe { image.write_code(table.direct.at, &table.direct.code) } {
@@ -126,6 +135,50 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    }
    let _ = TABLE.set(table);
+}
+
+/// Hooks what prints an icon's name, which a menu does with every row's and
+/// which panics on most numbers past Discord's own.
+fn guard_names(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) -> Result<(), String> {
+   let Some(printer) = crate::located::ICON_NAME_PRINTER.get(ix)? else {
+      return Ok(());
+   };
+   // SAFETY: runs from `prepare` before Discord threads execute, and the
+   // detour forwards the function's four arguments.
+   let orig = unsafe {
+      crate::hook::<PrintNameFn>(
+         image,
+         printer,
+         print_name_detour as *const () as usize,
+         "menu icons: hook failed",
+      )
+   }
+   .ok_or("the printing of icon names is not hooked")?;
+   let _ = PRINT_NAME.set(orig);
+   Ok(())
+}
+
+/// Prints the name at `start` of `names`, the first for a number that has
+/// none.
+unsafe extern "C" fn print_name_detour(
+   formatter: *mut c_void,
+   names: *const u8,
+   len: usize,
+   start: usize,
+) -> bool {
+   let Some(orig) = PRINT_NAME.get() else {
+      return false;
+   };
+   if start >= len {
+      static TOLD: std::sync::Once = std::sync::Once::new();
+      TOLD.call_once(|| log::debug!("menu icons: a plugin's icon has no name to print"));
+   }
+   // SAFETY: forwards the caller's arguments, with a start inside its text.
+   unsafe { orig(formatter, names, len, start_in(len, start)) }
+}
+
+const fn start_in(len: usize, start: usize) -> usize {
+   if start < len { start } else { 0 }
 }
 
 /// Hooks the drawing of menu rows, for their colors and pictures.
@@ -583,6 +636,15 @@ impl Drop for Dressed {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn a_name_starts_inside_the_names() {
+      assert_eq!([0, 5, 9].map(|start| super::start_in(10, start)), [0, 5, 9]);
+      assert_eq!(
+         [10, 11, usize::MAX].map(|start| super::start_in(10, start)),
+         [0; 3]
+      );
+   }
 
    #[test]
    fn a_tint_colors_the_main_layers() {

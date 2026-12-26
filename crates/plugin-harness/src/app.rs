@@ -3674,6 +3674,27 @@ impl Page<'_> {
          .collect()
    }
 
+   /// What its text boxes start with when it opens again, top to bottom.
+   ///
+   /// # Panics
+   ///
+   /// When the plugin closed it.
+   #[must_use]
+   pub fn reopened_inputs(&self) -> Vec<String> {
+      fn read(node: &PageNode, texts: &mut Vec<String>) {
+         if let PageKind::Input { text, .. } = &node.kind {
+            texts.push(text.clone());
+         }
+         for child in &node.children {
+            read(child, texts);
+         }
+      }
+      let mut texts = Vec::new();
+      let root = phoenix_runtime::wasm_page_tree(self.id).expect("the page is open");
+      read(&root, &mut texts);
+      texts
+   }
+
    /// Types `text` into its text box `input`, counted from 0 from the top.
    ///
    /// # Panics

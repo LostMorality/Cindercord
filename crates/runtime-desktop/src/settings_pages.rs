@@ -222,6 +222,18 @@ pub fn nodes_of(plugin: &str) -> Vec<Nodes> {
       .collect()
 }
 
+/// Has `plugin`'s trees show what was typed and dragged on them when its
+/// settings page was last open.
+pub fn catch_up(plugin: &str) {
+   // Held over the read, so an update that lands meanwhile is not undone.
+   let mut held = NODES.lock().unwrap_or_else(PoisonError::into_inner);
+   for nodes in held.iter_mut().filter(|nodes| nodes.plugin == plugin) {
+      if let Some(root) = phoenix_runtime::wasm_page_tree(nodes.id) {
+         nodes.root = root;
+      }
+   }
+}
+
 /// Draws `nodes` on their plugin's settings page from here on.
 pub fn mount_nodes(nodes: Nodes) {
    let plugin = nodes.plugin.clone();

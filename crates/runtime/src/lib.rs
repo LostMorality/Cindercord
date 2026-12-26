@@ -915,6 +915,12 @@ pub fn wasm_page_plugin(page: u64) -> Option<String> {
    wasm::pages::plugin(page)
 }
 
+/// The tree page `page` has now, with what the user typed and dragged on it.
+#[must_use]
+pub fn wasm_page_tree(page: u64) -> Option<PageNode> {
+   wasm::pages::tree(page)
+}
+
 /// Tells the plugin behind wasm profile tab `tab` that `opener` opened it on
 /// `user`. `false` when the plugin is too far behind to take it.
 #[must_use]

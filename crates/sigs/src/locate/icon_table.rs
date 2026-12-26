@@ -29,8 +29,12 @@ use crate::{
       Index,
       Isa,
       Op,
+      op::decode_head,
    },
-   locate::menu::icon_names,
+   locate::{
+      hookable,
+      menu::icon_names,
+   },
    one,
 };
 
@@ -169,19 +173,6 @@ pub fn icon_table(ix: &Index<'_>, names: &[String]) -> Found<IconTable> {
 /// Where code has `table` itself, outside the search for a name, which stops at
 /// `len` on its own.
 fn direct(ix: &Index<'_>, table: usize, slice: usize, len: usize) -> Found<Direct> {
-   let sites = if matches!(ix.isa, Isa::X86_64 { .. }) {
-      ix.image
-         .segments
-         .iter()
-         .filter(|segment| segment.executable)
-         .flat_map(|segment| leas(&segment.bytes, segment.addr, table))
-         .collect::<Vec<_>>()
-   } else {
-      code_refs(ix.image, std::slice::from_ref(&(table..table + 8)))
-         .into_iter()
-         .map(|(site, _)| site)
-         .collect()
-   };
    let searches = |site: usize| {
       ix.function(site).is_some_and(|func| {
          func
@@ -190,7 +181,7 @@ fn direct(ix: &Index<'_>, table: usize, slice: usize, len: usize) -> Found<Direc
             .any(|step| matches!(step.op, Op::Imm { value, .. } if value == len as u64))
       })
    };
-   let mut found = sites
+   let mut found = sites(ix, table)
       .into_iter()
       .filter(|&site| !searches(site))
       .collect::<Vec<_>>();
@@ -202,6 +193,24 @@ fn direct(ix: &Index<'_>, table: usize, slice: usize, len: usize) -> Found<Direc
       through_slice_arm64(ix.image, site, slice)
    }
    .ok_or_else(|| format!("{site:#x} loads the icon table another way"))
+}
+
+/// Where code has `address`, functions too small for an entry of their own
+/// included.
+fn sites(ix: &Index<'_>, address: usize) -> Vec<usize> {
+   if matches!(ix.isa, Isa::X86_64 { .. }) {
+      ix.image
+         .segments
+         .iter()
+         .filter(|segment| segment.executable)
+         .flat_map(|segment| leas(&segment.bytes, segment.addr, address))
+         .collect()
+   } else {
+      code_refs(ix.image, std::slice::from_ref(&(address..address + 8)))
+         .into_iter()
+         .map(|(site, _)| site)
+         .collect()
+   }
 }
 
 /// Bytes of `lea reg, [rip + d]`.
@@ -313,10 +322,78 @@ fn color_tag(tints: &[(u32, u32)]) -> Option<u32> {
    .then_some(tag)
 }
 
+/// What prints an icon by name, as the menus do with every row's: `None` in a
+/// build that has no names to print.
+///
+/// `derive(Debug)` keeps an enum's names in one text and looks up where a
+/// number's starts, checking nothing, then has one function, the same for
+/// every enum, print the word there:
+///
+/// ```text
+/// fn(&mut Formatter, names: *const u8, len: usize, start: usize) -> bool
+/// ```
+///
+/// A start past the text's end panics, and a number past the last icon reads
+/// its start from whatever follows the list.
+pub fn name_printer(ix: &Index<'_>, names: &[String]) -> Found<Option<usize>> {
+   /// Names enough to tell the icons' text from another.
+   const HEAD: usize = 4;
+   /// Instructions from the text's address to the call.
+   const NEAR: usize = 8;
+   let text = |from: usize| {
+      names
+         .get(from..from + HEAD)
+         .map(|names| format!("{} ", names.join(" ")))
+         .ok_or("too few icon names")
+   };
+   let texts = ix
+      .image
+      .find_bytes_iter(text(0)?.as_bytes())
+      .collect::<Vec<_>>();
+   if texts.is_empty() {
+      return if ix
+         .image
+         .find_bytes_iter(text(names.len() / 2)?.as_bytes())
+         .next()
+         .is_none()
+      {
+         Ok(None)
+      } else {
+         Err("the icon names start with another".to_owned())
+      };
+   }
+   let mut printers = texts
+      .into_iter()
+      .flat_map(|text| sites(ix, text))
+      .filter_map(|site| {
+         decode_head(ix.image, ix.isa, site, site + NEAR * 16, NEAR)
+            .into_iter()
+            .find_map(|step| {
+               match step.op {
+                  Op::Call(target) | Op::Jump(target) => Some(target),
+                  _ => None,
+               }
+            })
+      })
+      .collect::<Vec<_>>();
+   printers.sort_unstable();
+   printers.dedup();
+   let printer = one("what prints an icon's name", &printers)?;
+   hookable(ix, printer)?;
+   Ok(Some(printer))
+}
+
 /// The table as the locator report prints it.
 pub fn probe(ix: &Index<'_>) -> Found<String> {
    let names = icon_names(ix.image)?;
    icon_table(ix, &names).map(|table| format!("{table:x?}"))
+}
+
+/// [`name_printer`] as the locator report prints it.
+pub fn probe_names(ix: &Index<'_>) -> Found<String> {
+   let names = icon_names(ix.image)?;
+   name_printer(ix, &names)
+      .map(|at| at.map_or_else(|| "no names".to_owned(), |at| format!("{at:#x}")))
 }
 
 #[cfg(test)]

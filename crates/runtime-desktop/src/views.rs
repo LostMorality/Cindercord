@@ -769,6 +769,14 @@ fn element_size(words: &[usize; 4], arena: usize) -> Option<usize> {
    (size != 0 && size < 1 << 20 && align.is_power_of_two() && align <= 64).then_some(size)
 }
 
+/// Whether the first and the last of the `size` bytes at `at` can be read.
+fn is_there(at: usize, size: usize) -> bool {
+   [Some(at), at.checked_add(size - 1)].into_iter().all(|at| {
+      at.and_then(|at| phoenix_hook::x86::read_memory(at, 1))
+         .is_some_and(|seen| seen.len() == 1)
+   })
+}
+
 /// Puts `drawn` in the place of `item`, which goes along unseen, for the arena
 /// to drop as ever.
 fn put_over(item: &mut RawAnyElement, mut drawn: RawAnyElement) -> bool {
@@ -796,7 +804,9 @@ fn put_over(item: &mut RawAnyElement, mut drawn: RawAnyElement) -> bool {
 }
 
 /// The one or two elements of `arena` at `at`, when a `SmallVec` of children
-/// is there with them inline: every word of theirs and its length say so.
+/// is there with them inline: every word of theirs and its length say so. A
+/// component also has bytes no one cleared, where old words may be half
+/// written over, so the data has to be there as well.
 fn holds_children<'a>(at: *mut usize, arena: usize) -> Option<&'a mut [RawAnyElement]> {
    // SAFETY: the caller has nine words at `at`.
    let seen = unsafe { &*at.cast::<[usize; 9]>() };
@@ -806,7 +816,7 @@ fn holds_children<'a>(at: *mut usize, arena: usize) -> Option<&'a mut [RawAnyEle
          .as_chunks::<4>()
          .0
          .iter()
-         .all(|item| item[0] == arena && item[1] != 0 && item[2] != 0 && item[3] == 0);
+         .all(|item| element_size(item, arena).is_some_and(|size| is_there(item[1], size)));
    // SAFETY: `count` live elements of the arena the component is in.
    whole.then(|| unsafe { std::slice::from_raw_parts_mut(at.cast::<RawAnyElement>(), count) })
 }
@@ -1024,5 +1034,13 @@ mod tests {
          None,
          "no text, and nothing there"
       );
+   }
+
+   #[test]
+   fn bytes_are_there_only_where_all_can_be_read() {
+      let held = [7_u8; 16];
+      assert!(is_there(held.as_ptr().addr(), held.len()));
+      assert!(!is_there(0x28, 16));
+      assert!(!is_there(usize::MAX - 3, 16));
    }
 }

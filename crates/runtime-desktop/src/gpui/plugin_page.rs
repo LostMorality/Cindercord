@@ -78,6 +78,7 @@ pub(super) fn open(name: &str, window: *mut c_void, app: *mut c_void) {
       return;
    }
    crate::modal::refill_page_fields(&format!("sunbird-set-{name}-"));
+   settings_pages::catch_up(name);
    stop_recording();
    {
       let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);

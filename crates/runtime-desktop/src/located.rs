@@ -369,6 +369,11 @@ pub static ICON_TABLE: Locator<IconTable> = Locator::new("icon_table::icon_table
    let names = get("menu::icon_names", || menu::icon_names(ix.image))?;
    icon_table::icon_table(ix, &names)
 });
+pub static ICON_NAME_PRINTER: Locator<Option<usize>> =
+   Locator::new("icon_table::name_printer", |ix| {
+      let names = get("menu::icon_names", || menu::icon_names(ix.image))?;
+      icon_table::name_printer(ix, &names)
+   });
 pub static STATUS_MENU: Locator<usize> =
    Locator::new("menu::status_menu", |ix| menu::status_menu(ix));
 pub static PROFILE_MENU: Locator<ProfileMenu> = Locator::new("profile_menu::profile_menu", |ix| {
@@ -835,6 +840,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       #[cfg(x86_desktop)]
       &VIEWER_MENU,
       &ICON_TABLE,
+      &ICON_NAME_PRINTER,
       #[cfg(x86_desktop)]
       &SERVER_DROPDOWN,
       &PROFILE_MENU,

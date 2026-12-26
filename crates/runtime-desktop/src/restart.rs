@@ -62,6 +62,9 @@ type CreateProcessW = unsafe extern "system" fn(
    info: *mut c_void,
 ) -> i32;
 
+/// What Discord starts itself with to show that its UI thread panicked.
+const CRASH_FLAG: &[u8] = b" --ui-crashed";
+
 static CREATE_PROCESS: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 #[link(name = "kernel32")]
@@ -144,7 +147,11 @@ unsafe extern "system" fn create_process_detour(
       std::mem::transmute::<*mut c_void, CreateProcessW>(CREATE_PROCESS.load(Ordering::Acquire))
    };
    // SAFETY: CreateProcessW takes a NUL-terminated command line or null.
-   let mut relaunch = unsafe { is_relaunch(command) }
+   if unsafe { mentions(command, CRASH_FLAG) } {
+      let _ = std::panic::catch_unwind(crate::crash_note::on_crash_screen);
+   }
+   // SAFETY: as above.
+   let mut relaunch = unsafe { mentions(command, RELAUNCH_FLAG) }
       .then(relaunch_command)
       .flatten();
    let (app, command) = match &mut relaunch {
@@ -172,7 +179,7 @@ unsafe extern "system" fn create_process_detour(
 /// # Safety
 ///
 /// `command` is null or NUL-terminated.
-unsafe fn is_relaunch(command: *const u16) -> bool {
+unsafe fn mentions(command: *const u16, flag: &[u8]) -> bool {
    if command.is_null() {
       return false;
    }
@@ -183,10 +190,10 @@ unsafe fn is_relaunch(command: *const u16) -> bool {
    }
    // SAFETY: `len` units were just read.
    let units = unsafe { std::slice::from_raw_parts(command, len) };
-   units.windows(RELAUNCH_FLAG.len()).any(|window| {
+   units.windows(flag.len()).any(|window| {
       window
          .iter()
-         .zip(RELAUNCH_FLAG)
+         .zip(flag)
          .all(|(&unit, &byte)| unit == u16::from(byte))
    })
 }

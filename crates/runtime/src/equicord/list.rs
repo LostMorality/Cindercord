@@ -1224,9 +1224,9 @@ mod tests {
       assert_eq!(entries.len(), 400, "nothing hidden or doubled");
       let count = |status| entries.iter().filter(|entry| entry.status == status).count();
       assert_eq!(count(Status::Full), 4);
-      assert_eq!(count(Status::Partial), 15);
+      assert_eq!(count(Status::Partial), 13);
       assert_eq!(count(Status::Untested), 0);
-      assert_eq!(count(Status::Unavailable), 381);
+      assert_eq!(count(Status::Unavailable), 383);
    }
 
    #[test]

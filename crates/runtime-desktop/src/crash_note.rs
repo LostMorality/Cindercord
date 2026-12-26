@@ -17,6 +17,8 @@ pub fn install(_home: &std::path::Path) {}
 pub use imp::{
    guarded,
    install,
+   on_crash_screen,
+   on_main_thread,
 };
 
 #[cfg(windows)]
@@ -52,7 +54,9 @@ mod imp {
    /// Faults noted in one run. Something may still catch one, so the first is
    /// not always the last.
    const MOST: u32 = 8;
-   const FRAMES: u32 = 24;
+   const FRAMES: u32 = 40;
+   /// Of the UI thread at a panic, whose own frames come first.
+   const UI_FRAMES: usize = 80;
    const CONTINUE_SEARCH: i32 = 0;
 
    const ACCESS_VIOLATION: u32 = 0xC000_0005;
@@ -100,13 +104,21 @@ mod imp {
          first: u32,
          handler: unsafe extern "system" fn(*const Pointers) -> i32,
       ) -> *mut c_void;
-      fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *mut *mut c_void, hash: *mut u32) -> u16;
+      fn RtlCaptureStackBackTrace(
+         skip: u32,
+         count: u32,
+         frames: *mut *mut c_void,
+         hash: *mut u32,
+      ) -> u16;
       fn RtlPcToFileHeader(address: *const c_void, base: *mut *mut c_void) -> *mut c_void;
       fn GlobalMemoryStatusEx(memory: *mut Memory) -> i32;
-   }
+      fn GetCurrentThreadId() -> u32;
+      }
 
    static LOG: OnceLock<File> = OnceLock::new();
    static NOTED: AtomicU32 = AtomicU32::new(0);
+   /// The thread Discord started on, its UI thread. 0 until it is known.
+   static MAIN: AtomicU32 = AtomicU32::new(0);
 
    thread_local! {
       static GUARDED: Cell<bool> = const { Cell::new(false) };
@@ -118,6 +130,160 @@ mod imp {
       let answer = ask();
       GUARDED.set(before);
       answer
+   }
+
+   /// Says this is Discord's UI thread, whose panics are noted.
+   pub fn on_main_thread() {
+      // SAFETY: takes nothing.
+      MAIN.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+   }
+
+   /// Notes where the UI thread is. Discord starts its crash screen from
+   /// another thread while a panic holds that one, and raises no exception.
+   pub fn on_crash_screen() {
+      let mut frames = [0; UI_FRAMES];
+      let count = ui::walk(MAIN.load(Ordering::Relaxed), &mut frames);
+      let mut line = Line::new();
+      let _ = write!(
+         line,
+         "{} pid={} panic on the UI thread",
+         now(),
+         std::process::id()
+      );
+      for &frame in &frames[..count] {
+         let _ = line.write_str(" < ");
+         place(&mut line, frame as *const c_void);
+      }
+      if let Some(mut log) = LOG.get() {
+         let _ = log.write_all(line.bytes());
+      }
+   }
+
+   #[cfg(target_arch = "x86_64")]
+   mod ui {
+      use super::{
+         c_void,
+         null_mut,
+      };
+
+      /// `CONTEXT`, of which only the parts below are used.
+      #[repr(C, align(16))]
+      struct Context([u64; WORDS]);
+
+      const WORDS: usize = 1232 / 8;
+      const FLAGS: usize = 0x30 / 8;
+      const RSP: usize = 0x98 / 8;
+      const RIP: usize = 0xF8 / 8;
+      /// `CONTEXT_FULL`, in the low half of its word.
+      const FULL: u64 = 0x10_000B;
+      /// `THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT`.
+      const ACCESS: u32 = 0xA;
+
+      #[link(name = "kernel32")]
+      unsafe extern "system" {
+         fn OpenThread(access: u32, inherit: i32, id: u32) -> *mut c_void;
+         fn SuspendThread(thread: *mut c_void) -> u32;
+         fn ResumeThread(thread: *mut c_void) -> u32;
+         fn GetThreadContext(thread: *mut c_void, context: *mut Context) -> i32;
+         fn CloseHandle(handle: *mut c_void) -> i32;
+         fn RtlLookupFunctionEntry(at: u64, base: *mut u64, history: *mut c_void) -> *mut c_void;
+         fn RtlVirtualUnwind(
+            kind: u32,
+            base: u64,
+            at: u64,
+            function: *mut c_void,
+            context: *mut Context,
+            data: *mut *mut c_void,
+            frame: *mut u64,
+            pointers: *mut c_void,
+         ) -> *mut c_void;
+      }
+
+      /// Fills `frames` with where `thread`, not the calling one, is and who
+      /// called it, and gives how many there are.
+      pub(super) fn walk(thread: u32, frames: &mut [u64]) -> usize {
+         let mut context = Context([0; WORDS]);
+         context.0[FLAGS] = FULL;
+         // SAFETY: the handle is checked and closed once, and `context` has
+         // its real size and alignment. The thread only stops for the read:
+         // what follows may take a lock it holds.
+         let read = unsafe {
+            let handle = OpenThread(ACCESS, 0, thread);
+            if handle.is_null() {
+               return 0;
+            }
+            let read = SuspendThread(handle) != u32::MAX && {
+               let read = GetThreadContext(handle, &raw mut context) != 0;
+               ResumeThread(handle);
+               read
+            };
+            CloseHandle(handle);
+            read
+         };
+         if !read {
+            return 0;
+         }
+         for (count, slot) in frames.iter_mut().enumerate() {
+            let (at, stack) = (context.0[RIP], context.0[RSP]);
+            if at == 0 {
+               return count;
+            }
+            *slot = at;
+            let mut base = 0;
+            // SAFETY: only looks the address up.
+            let function = unsafe { RtlLookupFunctionEntry(at, &raw mut base, null_mut()) };
+            if function.is_null() {
+               // A function without an entry keeps its return address on top.
+               let Some(back) = word(stack) else {
+                  return count + 1;
+               };
+               context.0[RIP] = back;
+               context.0[RSP] = stack + 8;
+               continue;
+            }
+            // The unwinding reads the stack up from here.
+            if word(stack).is_none() {
+               return count + 1;
+            }
+            let (mut data, mut frame) = (null_mut(), 0);
+            // SAFETY: the thread waits for the crash screen, so its stack is
+            // as `context` has it, and `function` is the entry of `at`.
+            unsafe {
+               RtlVirtualUnwind(
+                  0,
+                  base,
+                  at,
+                  function,
+                  &raw mut context,
+                  &raw mut data,
+                  &raw mut frame,
+                  null_mut(),
+               );
+            }
+            if context.0[RSP] <= stack {
+               return count + 1;
+            }
+         }
+         frames.len()
+      }
+
+      fn word(at: u64) -> Option<u64> {
+         let bytes = phoenix_hook::x86::read_memory(usize::try_from(at).ok()?, 8)?;
+         bytes.try_into().ok().map(u64::from_le_bytes)
+      }
+   }
+
+   #[cfg(not(target_arch = "x86_64"))]
+   mod ui {
+      pub(super) const fn walk(_thread: u32, _frames: &mut [u64]) -> usize {
+         0
+      }
+   }
+
+   fn now() -> u64 {
+      SystemTime::now()
+         .duration_since(UNIX_EPOCH)
+         .map_or(0, |time| time.as_secs())
    }
 
    pub fn install(home: &Path) {
@@ -170,10 +336,13 @@ mod imp {
    }
 
    fn describe(line: &mut Line, record: &Record) {
-      let at = SystemTime::now()
-         .duration_since(UNIX_EPOCH)
-         .map_or(0, |time| time.as_secs());
-      let _ = write!(line, "{at} pid={} {:#x} at ", std::process::id(), record.code);
+      let _ = write!(
+         line,
+         "{} pid={} {:#x} at ",
+         now(),
+         std::process::id(),
+         record.code
+      );
       place(line, record.address);
       if matches!(record.code, ACCESS_VIOLATION | IN_PAGE_ERROR) && record.count >= 2 {
          let what = match record.information[0] {
@@ -340,6 +509,36 @@ mod imp {
       fn a_guarded_call_is_not_noted_and_the_guard_ends_with_it() {
          assert!(guarded(|| guarded(|| GUARDED.get()) && GUARDED.get()));
          assert!(!GUARDED.get());
+      }
+
+      #[cfg(target_arch = "x86_64")]
+      #[test]
+      fn another_threads_callers_are_found() {
+         let (told, tid) = std::sync::mpsc::channel();
+         let (done, wait) = std::sync::mpsc::channel::<()>();
+         let held = std::thread::spawn(move || {
+            // SAFETY: takes nothing.
+            told.send(unsafe { GetCurrentThreadId() }).unwrap();
+            let _ = wait.recv();
+         });
+         let tid = tid.recv().unwrap();
+         let mut frames = [0; UI_FRAMES];
+         let count = ui::walk(tid, &mut frames);
+         drop(done);
+         held.join().unwrap();
+         let mut line = Line::new();
+         for &frame in &frames[..count] {
+            place(&mut line, frame as *const c_void);
+            line.write_str(" ").unwrap();
+         }
+         let text = String::from_utf8(line.bytes().to_vec())
+            .unwrap()
+            .to_ascii_lowercase();
+         assert!(
+            text.contains("discord+") && text.contains(" kernel32.dll+"),
+            "{text}"
+         );
+         assert_eq!(ui::walk(0, &mut frames), 0);
       }
 
       #[test]

@@ -3697,6 +3697,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "icon names",
+      families: DESKTOP,
+      run:      icon_table::probe_names,
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "menu row drawing",
       families: DESKTOP,
       run:      menu_row::probe,

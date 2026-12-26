@@ -866,6 +866,11 @@ pub mod buttons {
    const BAR_ICON_PX: f32 = 20.0;
    const STEP_PX: f32 = 40.0;
    const LINE_PX: f32 = 56.0;
+   /// The text beside an icon and the gap before it, at 100% zoom, and a label
+   /// where there is no icon.
+   const BESIDE_PX: f32 = 12.0;
+   const BESIDE_GAP_PX: f32 = 4.0;
+   const LABEL_PX: f32 = 13.0;
    /// `CursorStyle::PointingHand`.
    const CURSOR_POINTING_HAND: u8 = 5;
 
@@ -971,6 +976,7 @@ pub mod buttons {
          return;
       };
       let count = f32::from(u8::try_from(buttons.len()).unwrap_or(u8::MAX));
+      let room = STEP_PX.mul_add(count, buttons.iter().map(over_step).sum::<f32>());
       style_div(&mut ours, |s| {
          s.lengths(&s.at.gap, gpui_px(STEP_PX - BOX_PX));
          s.set(s.at.position, gpui::POSITION_ABSOLUTE);
@@ -987,7 +993,7 @@ pub mod buttons {
       drop(buttons);
       let joined = |mut div: RawDiv| {
          style_div(&mut div, |s| {
-            s.length(s.at.padding[1], gpui_px(STEP_PX * count));
+            s.length(s.at.padding[1], gpui_px(room));
          });
          push_div(div, ours)
       };
@@ -1068,13 +1074,54 @@ pub mod buttons {
          return false;
       };
       let mut texts = TEXTS.lock().unwrap_or_else(PoisonError::into_inner);
-      texts.retain(|(held, ..)| *held != id);
+      let before = texts
+         .iter()
+         .position(|(held, ..)| *held == id)
+         .map_or_else(String::new, |at| texts.swap_remove(at).1);
       if !text.is_empty() {
          texts.push((id, text.to_owned(), color));
       }
       drop(texts);
+      if ems(&before).to_bits() != ems(text).to_bits() {
+         super::room::refresh();
+      }
       invalidate_composers();
       true
+   }
+
+   /// How far `button` reaches past the step each one gets in the message box:
+   /// its text beside the icon, or its label in place of one. The typing area
+   /// takes the presses of what is not left free for them.
+   fn over_step(button: &Button) -> f32 {
+      if button.icon.is_none() {
+         let label = ems(&button.label).mul_add(LABEL_PX, BOX_PX - BAR_ICON_PX);
+         return (label - BOX_PX).max(0.0);
+      }
+      TEXTS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .iter()
+         .find(|(held, ..)| *held == button.id)
+         .map_or(0.0, |(_, text, _)| {
+            crate::headers::chrome_px(ems(text).mul_add(BESIDE_PX, BESIDE_GAP_PX))
+         })
+   }
+
+   /// About how wide Discord's font draws `text`, in font sizes, sooner too
+   /// wide than too narrow.
+   fn ems(text: &str) -> f32 {
+      text
+         .chars()
+         .map(|letter| {
+            match letter {
+               ' ' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' | 'i' | 'j' | 'l' | 'I' => 0.35,
+               'm' | 'w' | 'M' | 'W' | '@' | '%' => 1.1,
+               'A'..='Z' => 0.85,
+               ' '..='~' => 0.7,
+               _ => 1.1,
+            }
+         })
+         .sum()
    }
 
    /// The text beside button `id`'s icon, drawn `color` where it has none of
@@ -1090,9 +1137,9 @@ pub mod buttons {
          .map(|(_, text, own)| (text.clone(), *own))?;
       let mut label = raw_div()?;
       style_div(&mut label, |s| {
-         s.length(s.at.font_size, gpui::zoomed(12.0));
+         s.length(s.at.font_size, gpui::zoomed(BESIDE_PX));
          s.length(s.at.line_height, gpui::zoomed(16.0));
-         s.length(s.at.margin[3], gpui::zoomed(4.0));
+         s.length(s.at.margin[3], gpui::zoomed(BESIDE_GAP_PX));
          s.set(s.at.white_space, NOWRAP);
          s.float(s.at.flex_shrink, 0.0);
          if let Some(weight) = s.at.font_weight {
@@ -1387,7 +1434,7 @@ pub mod buttons {
       } else {
          let mut label = raw_div()?;
          style_div(&mut label, |s| {
-            s.length(s.at.font_size, gpui_px(13.0));
+            s.length(s.at.font_size, gpui_px(LABEL_PX));
             s.length(s.at.line_height, gpui_px(18.0));
             s.hsla(s.at.text_color, color);
          });
@@ -1685,6 +1732,36 @@ pub mod buttons {
             });
          tx
       })
+   }
+
+   #[cfg(test)]
+   mod tests {
+      use super::*;
+
+      #[test]
+      fn what_stands_beside_an_icon_or_for_one_gets_room() {
+         let mut button = Button {
+            picker:     None,
+            id:         u64::MAX - 7,
+            label:      "Latency".to_owned(),
+            tint:       None,
+            background: None,
+            icon:       Some("icon.svg"),
+            mark:       None,
+            width:      None,
+         };
+         assert_eq!(over_step(&button).to_bits(), 0.0_f32.to_bits());
+         TEXTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((button.id, "202ms".to_owned(), None));
+         let room = over_step(&button);
+         assert!((48.0..60.0).contains(&room), "drawn 48 wide, got {room}");
+         button.icon = None;
+         assert!(over_step(&button) > 25.0, "a label is wider than an icon");
+         button.label = "A".to_owned();
+         assert_eq!(over_step(&button).to_bits(), 0.0_f32.to_bits());
+      }
    }
 }
 

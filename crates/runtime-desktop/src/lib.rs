@@ -677,6 +677,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       require,
    };
 
+   #[cfg(windows)]
+   crash_note::on_main_thread();
    phoenix_runtime::set_platform(&Desktop);
    icon_packs::load(home);
    let image = phoenix_runtime::target()?;

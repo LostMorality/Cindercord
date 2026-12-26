@@ -2,8 +2,8 @@
 
 Cindercord adds plugins and themes to Discord Phoenix, Discord's new native desktop client.
 
-- **You pick your plugins.** Nothing is installed or turned on for you. There are over 240 to choose from, each with its own switch and settings: message logger, translate, profile sets, better folders, hidden client badges, quest runner and more. See the [full list](docs/plugins.md).
-- **Equicord's plugins too**: 26 more install from Equicord's own source, unchanged, with each one's limits listed before you install it. That makes more than 260 plugins you can use today, and none of them are empty placeholders.
+- **You pick your plugins.** Nothing is installed or turned on for you. There are over 250 to choose from, each with its own switch and settings: message logger, translate, profile sets, better folders, hidden client badges, quest runner and more. See the [full list](docs/plugins.md).
+- **Equicord's plugins too**: 26 more install from Equicord's own source, unchanged, with each one's limits listed before you install it. That makes more than 280 plugins you can use today, and none of them are empty placeholders.
 - **Themes and Quick CSS**, copied over from your old setup.
 - **Updates itself**, both Cindercord and its plugins.
 
