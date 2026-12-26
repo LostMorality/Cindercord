@@ -48,6 +48,7 @@ members  = [
   "copy-user-urls",
   "cordmuffin-updater",
   "ctrl-enter-send",
+  "cursor-screenshare",
   "custom-commands",
   "custom-idle",
   "custom-rpc",

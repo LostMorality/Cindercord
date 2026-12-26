@@ -1,5 +1,24 @@
 # Element rules
 
+## Theme folders and ZIPs
+
+In **Themes**, open the themes folder and put a folder such as `Dawn` inside it.
+Use `Dawn/theme.css` or `Dawn/theme.json`. The picker also lists `main.css`,
+`index.css`, `*.theme.css` and `*.theme.json` in that folder. Standalone
+`*.theme.css` and `*.theme.json` files still work at the top level.
+On desktop, `url("fonts/Display.ttf")` in `Dawn/theme.css` loads
+`Dawn/fonts/Display.ttf`. `@import "parts/palette.css";` at the top of
+`Dawn/theme.css` adds `Dawn/parts/palette.css`, up to 4 MiB.
+
+On desktop and mobile, import a ZIP from a file or link. Put the theme files
+together at the archive root or inside one folder. Sunbird copies them and
+their CSS files, TTF, OTF and TTC fonts and PNG and JPEG images into a new folder.
+Importing again keeps both copies. ZIP imports receive no automatic updates.
+The limits
+are 256 entries, 32 MiB compressed, 64 MiB extracted and 16 MiB per theme file.
+
+## Styling elements
+
 A `.theme.css` can style Discord's elements as well as set its color tokens. Rules whose selectors name elements sit in the same file as the `:root` tokens:
 
 ```css
@@ -150,6 +169,8 @@ Such a rule brings its background color, borders and corners. The rest of it is 
 | `width: calc(100% - 12px)` | no | the layout engine takes one length, not a sum of two units |
 | `width: 12` | no | a length has a unit; `0` alone does not need one |
 | `border-width: 1dpx` | yes | a pixel at any zoom, for hairlines |
+| `app-region: drag`, `-webkit-app-region: no-drag` | yes | on a container: a press on it moves Discord's window and a double click maximizes or restores it, as on a title bar, unless the press is on a container inside it that is `no-drag`. Discord's buttons are not `no-drag` by themselves: `#channel-header Clickable > div { app-region: no-drag; }`. Windows only; read and without effect elsewhere |
+| `app-region: none` | no | |
 | `colour: #fff` | no | unknown property |
 
 A `url()` of a picture works in two places. `content: url("star.png")`, or `background` or `background-image` with one, on a `::before` or `::after` draws the picture in it, as large as its `width` and `height`; and `display: none` on `::image` hides a picture Discord paints, which leaves room for one of the theme's own. On `::box`, `width` and `height` change the painted box alone and move nothing around it.
@@ -180,7 +201,7 @@ A `box-shadow` on the header or the member list that is a hard line along one si
 | `@font-face { font-family: "gg sans"; src: url("fonts/Figtree.ttf"); }` | yes | one of Discord's families named for a file of one family stands for it |
 | `@font-face { font-family: "X"; src: local("Y"); font-weight: 700; }` | no | that descriptor is left out and the face kept: the font's own weights and styles are used |
 | `@font-face { font-family: "gg sans"; src: local("Figtree"); }` | yes | Discord's main or code family (`gg sans`, `ABC Ginto…`, `gg sans mono`) stands for another; a plugin's fonts win; left out when the family is one the theme brings in files, none read, and is not installed |
-| `@import "palette.css";` | no | a theme is one file: `@import` is not read |
+| `@import "palette.css";` | no | in a theme file by itself; a theme folder's file reads that folder's sheets, as [above](#theme-folders-and-zips) |
 | `.theme-light { #x { gap: 4px; } }`, `@media (prefers-color-scheme: dark) { #x { gap: 4px; } }` | yes | in that mode only |
 | `@media (min-width: 800px) { #x { gap: 4px; } }`, `@media (prefers-color-scheme: dark) and (min-width: 800px) { }` | no | `@media` is read for `prefers-color-scheme` only |
 | `@layer base { }` | no | |

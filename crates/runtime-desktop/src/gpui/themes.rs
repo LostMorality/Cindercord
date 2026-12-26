@@ -50,14 +50,12 @@ use phoenix_themes::{
    ParamKind,
    Picked,
    ThemeSpec,
+   archive,
    equicord::{
       self,
       Activation,
    },
-   import::{
-      self,
-      MAX_THEME_BYTES,
-   },
+   import,
    imports,
    params::{
       parse_hex,
@@ -213,6 +211,9 @@ fn delete(file: String) {
 /// Checks `bytes` imported as `name`, from `url` if they came from a link,
 /// and saves them into the themes folder.
 fn save(name: &str, bytes: &[u8], url: Option<&str>) -> Result<String, String> {
+   if archive::is_zip(name, bytes) {
+      return archive::install(&looks::themes_dir(), name, bytes);
+   }
    let theme = import::prepare(name, bytes).map_err(|err| format!("Not imported: {err}"))?;
    let dir = looks::themes_dir();
    let replaced = theme_links::save(&dir, &theme, url).map_err(|err| err.to_string())?;
@@ -231,9 +232,9 @@ fn save(name: &str, bytes: &[u8], url: Option<&str>) -> Result<String, String> {
 /// Fetches the theme files `file` pulls in with `@import` that aren't cached
 /// yet, so the theme shows whole when it's turned on.
 fn fetch_missing_imports(file: &str) {
-   let dir = looks::themes_dir();
-   if let Ok(text) = phoenix_themes::read_contained_raw(&dir, file) {
-      imports::fetch_imports(&text, None, &dir.join(imports::CACHE_DIR), false, &fetch_bytes);
+   let report = imports::fetch_missing(&looks::themes_dir(), file, &fetch_bytes);
+   for (import, why) in report.failed {
+      log::warn!("sunbird themes: {file} is shown without {import}: {why}");
    }
 }
 
@@ -389,16 +390,18 @@ pub(super) fn import_file() {
       let name = path
          .file_name()
          .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-      // One byte past the cap is enough to refuse it without reading it all.
+      // One byte past the largest cap is enough to refuse it without reading
+      // it all.
       let mut bytes = Vec::new();
       let read = std::fs::File::open(&path).and_then(|file| {
          file
-            .take(MAX_THEME_BYTES as u64 + 1)
+            .take(archive::MAX_ZIP_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
       });
+      let limit = archive::limit(&name, &bytes);
       let result = match read {
-         Ok(_) if bytes.len() > MAX_THEME_BYTES => {
-            Err(format!("{name} is larger than {MAX_THEME_BYTES} bytes"))
+         Ok(_) if bytes.len() > limit => {
+            Err(format!("{name} is larger than {limit} bytes"))
          },
          Ok(_) => import_local(&name, &bytes, path.parent()),
          Err(err) => Err(format!("Reading {name}: {err}")),
@@ -508,11 +511,10 @@ pub(super) fn toggle_pin(file: String) {
 pub(super) fn reveal(file: String) {
    let dir = looks::themes_dir();
    std::thread::spawn(move || {
-      let path = dir.join(&file);
-      if !path.is_file() {
+      let Some(path) = phoenix_themes::theme_path(&dir, &file) else {
          gpui_theme::open_dir(&dir);
          return;
-      }
+      };
       #[cfg(windows)]
       {
          use std::os::windows::process::CommandExt as _;
@@ -528,7 +530,7 @@ pub(super) fn reveal(file: String) {
             .status();
       }
       #[cfg(not(any(windows, target_os = "macos")))]
-      gpui_theme::open_dir(&dir);
+      gpui_theme::open_dir(path.parent().unwrap_or(&dir));
    });
 }
 
@@ -630,11 +632,10 @@ pub(super) fn confirm_delete(file: &str) {
 }
 
 /// The theme watcher applies what the editor saves to the theme in effect.
-pub(super) fn edit(file: String) {
-   if !phoenix_themes::valid_theme_file(&file) {
+pub(super) fn edit(file: &str) {
+   let Some(path) = phoenix_themes::theme_path(&looks::themes_dir(), file) else {
       return;
-   }
-   let path = looks::themes_dir().join(file);
+   };
    std::thread::spawn(move || gpui_theme::edit_file(&path));
 }
 
@@ -1299,7 +1300,7 @@ pub(super) fn render_tab(
    };
    let (root, query) = super::page::toolbar(b, root, search, &dropdown, import_buttons(b));
    let empty = if themes.is_empty() {
-      "Import a .theme.css file or link, or put one in the themes folder."
+      "Import a theme file, ZIP or link, or copy a theme folder into Themes."
    } else {
       "No themes match your search or filter."
    };
@@ -1345,7 +1346,7 @@ fn import_buttons(b: &Builder) -> RawDiv {
       (
          "sunbird-theme-import-file",
          "FileUp",
-         "Install from File",
+         "Install from File or ZIP",
          Action::ImportThemeFile,
       ),
       (

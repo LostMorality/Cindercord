@@ -1,6 +1,9 @@
 use std::{
    cell::RefCell,
-   collections::HashMap,
+   collections::{
+      HashMap,
+      HashSet,
+   },
    ops::Range,
 };
 
@@ -11,6 +14,7 @@ use sunbird::plugin::{
    host::{
       current_user,
       defer,
+      now,
    },
    log::{
       Level,
@@ -82,6 +86,10 @@ const PAGE_TAG: u32 = 0x1005;
 /// The id of the row in a profile's More menu.
 const OVERFLOW_ROW: &str = "rdb-reviews";
 const BUTTON: &str = "user-reviews";
+/// `Relationship::type` of a blocked user.
+const BLOCKED: u64 = 2;
+/// How long the list of blocked users is used again.
+const BLOCKS_KEPT_MS: u64 = 60_000;
 
 #[derive(sunbird_sdk::FromJson, Clone, Debug)]
 struct Sender {
@@ -244,6 +252,7 @@ enum Action {
 }
 
 thread_local! {
+   static BLOCKS: RefCell<Option<(Option<u64>, u64, HashSet<String>)>> = const { RefCell::new(None) };
    static PROFILES: RefCell<HashMap<u64, Known>> = RefCell::new(HashMap::new());
    static TAGS: RefCell<HashMap<u32, Action>> = RefCell::new(HashMap::new());
    static TAB: RefCell<Option<sunbird::plugin::ui::ProfileTab>> = const { RefCell::new(None) };
@@ -453,6 +462,45 @@ async fn load(user: u64) -> Result<(), String> {
    Err("the ReviewDB login changed while loading".to_owned())
 }
 
+/// The ids of everyone blocked on Discord.
+async fn blocked_users() -> HashSet<String> {
+   let me = current_user();
+   let known = BLOCKS.with_borrow(|known| {
+      known
+         .as_ref()
+         .filter(|(of, at, _)| *of == me && now().saturating_sub(*at) < BLOCKS_KEPT_MS)
+         .map(|(.., blocked)| blocked.clone())
+   });
+   if let Some(blocked) = known {
+      return blocked;
+   }
+   let list = match discord_get("/users/@me/relationships".to_owned()).await {
+      Ok(response) if response.status == 200 => sunbird::plugin::json::Value::parse(&response.body),
+      Ok(response) => {
+         write(
+            Level::Warn,
+            &format!("blocked users: HTTP {}", response.status),
+         );
+         None
+      },
+      Err(err) => {
+         write(Level::Warn, &format!("blocked users: {err}"));
+         None
+      },
+   };
+   let Some(list) = list else {
+      return HashSet::new();
+   };
+   let blocked = list
+      .items()
+      .iter()
+      .filter(|one| one.get("type").and_then(|kind| kind.unsigned()) == Some(BLOCKED))
+      .filter_map(|one| Some(one.get("id")?.unsigned()?.to_string()))
+      .collect::<HashSet<_>>();
+   BLOCKS.set(Some((me, now(), blocked.clone())));
+   blocked
+}
+
 async fn fetch(
    user: u64,
 ) -> Result<(ReviewsPage, Option<f64>, Option<HashMap<u64, bool>>), String> {
@@ -465,12 +513,18 @@ async fn fetch(
    if settings_flag("disableWarnings") {
       flags |= 2;
    }
-   let page: ReviewsPage = call(
+   let mut page: ReviewsPage = call(
       &format!("/users/{user}/reviews?flags={flags}&offset={offset}"),
       sunbird::plugin::http::Method::Get,
       None,
    )
    .await?;
+   if settings_flag("hideBlockedUsers") && current_user() != Some(user) {
+      let blocked = blocked_users().await;
+      page
+         .reviews
+         .retain(|review| !blocked.contains(&review.sender.discord_id));
+   }
    let rating: RatingReply = call(
       &format!("/users/{user}/rating"),
       sunbird::plugin::http::Method::Get,
@@ -1635,6 +1689,17 @@ fn update_settings() {
          }),
       },
       Spec {
+         key:         "hideBlockedUsers".to_owned(),
+         title:       "Hide blocked users".to_owned(),
+         description: Some(
+            "Hide reviews from blocked users. Your own profile always shows every review.".to_owned(),
+         ),
+         kind:        Kind::Switch(SwitchSpec {
+            default: true,
+            holds:   None,
+         }),
+      },
+      Spec {
          key:         "mine".to_owned(),
          title:       "View my reviews".to_owned(),
          description: Some("Reviews people left on your profile".to_owned()),
@@ -1657,7 +1722,7 @@ struct ReviewDb;
 #[sunbird_sdk::plugin(
    grants: [discord_write, http, surfaces],
    description: "Read and write reviews of people and servers with ReviewDB, from their profile or the menu on them",
-   version: "0.3.4-cc.3",
+   version: "0.3.4-cc.4",
    author: "mantikafasi",
 // The first loader with the box and label nodes of the login field. A
 // component that imports what the loader lacks doesn't load at all.
@@ -1688,7 +1753,10 @@ impl Plugin for ReviewDb {
    }
 
    async fn setting_changed(key: String, value: SettingValue) {
-      if key == "disableAds" || key == "disableWarnings" {
+      if matches!(
+         key.as_str(),
+         "disableAds" | "disableWarnings" | "hideBlockedUsers"
+      ) {
          let shown = PROFILES.with_borrow_mut(|profiles| {
             profiles
                .iter_mut()

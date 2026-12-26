@@ -188,7 +188,7 @@ pub struct Face {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Src {
-   /// `url("fonts/x.ttf")`, relative to the themes folder.
+   /// `url("fonts/x.ttf")`, relative to the theme file.
    Url(String),
    /// `local("Figtree")`: a family already there.
    Local(String),

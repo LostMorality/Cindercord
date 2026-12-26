@@ -2014,6 +2014,17 @@ declare namespace Phoenix {
     /// source, drawn in the bar's icon color, or in `tint` while it is set; a `res://` icon shows
     /// `label` instead.
     addComposerButton(options: ButtonOptions): ButtonRemover;
+    /// Drawn on Desktop Phoenix for Windows x64 with the composer and shortcut hooks, and doing
+    /// nothing elsewhere. Absent on runtimes from before it. Only a physical left
+    /// press asks Discord to open the picker, using its default shortcut.
+    /// A right press only calls onPress. Plugins never receive the chosen file.
+    addComposerPickerButton?(options: {
+      label: string;
+      icon: Icon;
+      tint?: number;
+      picker: "upload" | "emoji" | "gif";
+      onPress(ctx: UiContext, button: "left" | "right"): void;
+    }): ButtonRemover;
     /// In the account row at the foot of the channel list, left of Mute, drawn like its buttons:
     /// `icon` as SVG source in the row's icon color, or in `tint` while it is set, with `label` as
     /// its tooltip. A `res://` icon shows `label` instead. Only Desktop Phoenix draws it;

@@ -395,6 +395,29 @@ fn shortcut_fallbacks<'js>(ctx: &Ctx<'js>, ui: &Object<'js>) -> rquickjs::Result
    })?)
 }
 
+/// The account row's buttons and the composer's picker buttons, which are drawn
+/// on Desktop Phoenix only: a plugin gets a handle that does nothing.
+fn desktop_buttons<'js>(ctx: &Ctx<'js>, ui: &Object<'js>, plugin: &str) -> rquickjs::Result<()> {
+   for name in ["addAccountButton", "addComposerPickerButton"] {
+      let plugin = plugin.to_owned();
+      ui.set(
+         name,
+         Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>| -> rquickjs::Result<Function<'js>> {
+               log::warn!(
+                  "plugin {plugin}: ui.{name} shows nothing here, only Desktop Phoenix has it"
+               );
+               let handle = remover(&ctx, |_| {}, None)?;
+               handle.set("update", Function::new(ctx.clone(), || {})?)?;
+               Ok(handle)
+            },
+         )?,
+      )?;
+   }
+   Ok(())
+}
+
 /// `phoenix.ui`, with the raw view tree only when `tree` grants it.
 pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Result<Object<'js>> {
    let ui = Object::new(ctx.clone())?;
@@ -451,15 +474,7 @@ pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Res
       "unlockStreamQuality",
       Function::new(ctx.clone(), |ctx: Ctx<'js>| remover(&ctx, |_| {}, None))?,
    )?;
-   // The account row's buttons are drawn on Desktop Phoenix only.
-   ui.set(
-      "addAccountButton",
-      Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Function<'js>> {
-         let handle = remover(&ctx, |_| {}, None)?;
-         handle.set("update", Function::new(ctx.clone(), || {})?)?;
-         Ok(handle)
-      })?,
-   )?;
+   desktop_buttons(ctx, &ui, plugin)?;
    // Floating panels are drawn on Desktop Phoenix only, where a phone has no
    // window to float them over. The handle answers as a closed panel's.
    ui.set(

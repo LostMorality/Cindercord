@@ -7,7 +7,10 @@ use std::{
       self,
       ErrorKind,
    },
-   path::Path,
+   path::{
+      Path,
+      PathBuf,
+   },
 };
 
 use serde::{
@@ -95,19 +98,24 @@ pub struct InstalledTheme {
    pub meta: ThemeMeta,
 }
 
-#[expect(clippy::case_sensitive_file_extension_comparisons, reason = "`lower` is already lowercased")]
 fn strip_theme_ext(file: &str) -> Option<&str> {
    let lower = file.to_ascii_lowercase();
    if lower.ends_with(".theme.css") {
       Some(&file[..file.len() - ".theme.css".len()])
    } else if lower.ends_with(".theme.json") {
       Some(&file[..file.len() - ".theme.json".len()])
-   } else if lower.ends_with(".css") {
-      // Plain `.css` themes, as Equicord and Vencord keep them.
-      Some(&file[..file.len() - ".css".len()])
    } else {
       None
    }
+}
+
+/// As [`strip_theme_ext`], and of the plain `.css` themes Equicord and Vencord
+/// keep. Only a file by itself is one: in a theme's folder it is a part.
+fn strip_file_ext(file: &str) -> Option<&str> {
+   strip_theme_ext(file).or_else(|| {
+      let at = file.len().checked_sub(".css".len())?;
+      file.get(at..)?.eq_ignore_ascii_case(".css").then(|| &file[..at])
+   })
 }
 
 /// Returns whether `file` is a safe single-segment theme filename.
@@ -120,69 +128,115 @@ pub fn valid_theme_file(file: &str) -> bool {
    {
       return false;
    }
-   strip_theme_ext(file).is_some_and(|stem| !stem.is_empty())
+   strip_file_ext(file).is_some_and(|stem| !stem.is_empty())
 }
 
-/// Reads a validated theme file inside `dir`, canonicalizing both `dir` and
-/// the target path so symlinks cannot escape the themes directory.
+pub(crate) fn folder_entry(name: &str) -> bool {
+   (valid_theme_file(name) && strip_theme_ext(name).is_some())
+      || matches!(
+         name.to_ascii_lowercase().as_str(),
+         "theme.css" | "main.css" | "index.css" | "theme.json"
+      )
+}
+
+pub(crate) fn safe_part(part: &str) -> bool {
+   !part.is_empty()
+      && !part.starts_with('.')
+      && !part.ends_with([' ', '.'])
+      && !part.contains(['/', '\\', ':', '\0'])
+}
+
+/// Nested IDs always use '/', even on Windows. Never follow a link when
+/// opening a theme for editing or removing it. The path is under `dir` as
+/// given, since Explorer opens no canonical Windows path.
+#[must_use]
+pub fn theme_path(dir: &Path, file: &str) -> Option<PathBuf> {
+   let root = dir.canonicalize().ok()?;
+   let mut path = dir.to_path_buf();
+   if let Some((folder, name)) = file.split_once('/') {
+      if !safe_part(folder) || !folder_entry(name) {
+         return None;
+      }
+      path.push(folder);
+      if !path.symlink_metadata().ok()?.is_dir() {
+         return None;
+      }
+      path.push(name);
+   } else if valid_theme_file(file) {
+      path.push(file);
+   } else {
+      return None;
+   }
+   (path.symlink_metadata().ok()?.is_file() && path.canonicalize().ok()?.starts_with(root))
+      .then_some(path)
+}
+
+/// Reads the same files the Themes page lists, with the cached copies of
+/// their `@import`s in place.
 pub fn read_contained_theme(dir: &Path, file: &str) -> Result<String, String> {
    let raw = read_contained_raw(dir, file)?;
    if file.to_ascii_lowercase().ends_with(".json") || !raw.contains("@import") {
       return Ok(raw);
    }
-   let cache = fs::canonicalize(dir)
-      .map_err(|err| format!("reading themes dir: {err}"))?
-      .join(crate::imports::CACHE_DIR);
-   Ok(crate::imports::inline_cached(&raw, None, &cache))
+   Ok(crate::imports::inline_cached(&raw, dir, file))
 }
 
-/// Reads `file` inside `dir` as [`read_contained_theme`] does, with its
-/// `@import`s left as written.
+/// Reads `file` as [`read_contained_theme`] does, with its `@import`s left as
+/// written.
 pub fn read_contained_raw(dir: &Path, file: &str) -> Result<String, String> {
-   if !valid_theme_file(file) {
-      return Err(format!("invalid theme file {file}"));
-   }
-   let canonical_dir =
-      fs::canonicalize(dir).map_err(|err| format!("reading themes dir: {err}"))?;
-   let canonical_file =
-      fs::canonicalize(dir.join(file)).map_err(|_| format!("no theme {file}"))?;
-   if !canonical_file.starts_with(&canonical_dir) || !canonical_file.is_file() {
-      return Err(format!("no theme {file}"));
-   }
-   fs::read_to_string(&canonical_file).map_err(|err| format!("reading {file}: {err}"))
+   let path = theme_path(dir, file).ok_or_else(|| format!("no theme {file}"))?;
+   fs::read_to_string(path).map_err(|err| format!("reading {file}: {err}"))
 }
 
-/// Lists all valid `*.theme.css` and `*.theme.json` files in `dir`, sorted by
+/// Lists standalone themes and the entry files in each theme folder, sorted by
 /// filename.
 #[must_use]
 pub fn list_themes(dir: &Path) -> Vec<InstalledTheme> {
    let Ok(canonical_dir) = fs::canonicalize(dir) else {
       return Vec::new();
    };
-   let mut out: Vec<InstalledTheme> = fs::read_dir(&canonical_dir)
-      .into_iter()
-      .flatten()
-      .flatten()
-      .filter_map(|entry| {
-         let file = entry.file_name().into_string().ok()?;
-         if !valid_theme_file(&file) {
-            return None;
+   let mut out = Vec::new();
+   let mut add = |file: String, stem: &str| {
+      let Some(path) = theme_path(&canonical_dir, &file) else {
+         return;
+      };
+      let mut meta = fs::read_to_string(path)
+         .ok()
+         .and_then(|raw| ThemeSpec::parse_meta(&file, &raw))
+         .unwrap_or_default();
+      if meta.name.is_empty() {
+         stem.clone_into(&mut meta.name);
+      }
+      out.push(InstalledTheme { file, meta });
+   };
+   for entry in fs::read_dir(&canonical_dir).into_iter().flatten().flatten() {
+      let Ok(name) = entry.file_name().into_string() else {
+         continue;
+      };
+      if !safe_part(&name) {
+         continue;
+      }
+      if entry.file_type().is_ok_and(|ty| ty.is_dir())
+         && entry
+            .path()
+            .canonicalize()
+            .is_ok_and(|path| path.starts_with(&canonical_dir))
+      {
+         for child in fs::read_dir(entry.path()).into_iter().flatten().flatten() {
+            let Ok(leaf) = child.file_name().into_string() else {
+               continue;
+            };
+            if folder_entry(&leaf) {
+               add(
+                  format!("{name}/{leaf}"),
+                  strip_theme_ext(&leaf).unwrap_or(&name),
+               );
+            }
          }
-         let canonical_file = fs::canonicalize(entry.path()).ok()?;
-         if !canonical_file.starts_with(&canonical_dir) || !canonical_file.is_file() {
-            return None;
-         }
-         let stem = strip_theme_ext(&file)?.to_owned();
-         let mut meta = fs::read_to_string(&canonical_file)
-            .ok()
-            .and_then(|raw| ThemeSpec::parse_meta(&file, &raw))
-            .unwrap_or_default();
-         if meta.name.is_empty() {
-            meta.name = stem;
-         }
-         Some(InstalledTheme { file, meta })
-      })
-      .collect();
+      } else if let Some(stem) = strip_file_ext(&name) {
+         add(name.clone(), stem);
+      }
+   }
    out.sort_by(|a, b| a.file.cmp(&b.file));
    out
 }
@@ -462,6 +516,43 @@ mod tests {
          resolved.tokens.get("text-brand"),
          Some(&Color::rgb(0xff, 0x79, 0xc6))
       );
+   }
+
+   #[test]
+   fn theme_folders_keep_their_own_files_and_settings() {
+      let dir = temp_dir("folders");
+      let pack = dir.join("Dawn");
+      fs::create_dir_all(pack.join("assets")).unwrap();
+      let css = ":root { --bg-primary: #123456; }";
+      fs::write(pack.join("theme.css"), css).unwrap();
+      fs::write(pack.join("assets/hidden.theme.css"), css).unwrap();
+      fs::write(pack.join("Night.theme.css"), css).unwrap();
+      fs::write(dir.join("theme.css"), css).unwrap();
+      fs::write(pack.join("part.css"), css).unwrap();
+      let listed = list_themes(&dir);
+      assert_eq!(listed.len(), 3);
+      assert_eq!(listed[1].meta.name, "Dawn");
+      let file = "Dawn/theme.css";
+      let cfg = ThemeConfig {
+         active: Some(file.into()),
+         ..ThemeConfig::default()
+      };
+      save_config(&dir.join("themes.json"), &cfg).unwrap();
+      assert!(load_active_spec(&dir, &load_config(&dir.join("themes.json"))).is_some());
+      for unsafe_id in [
+         "../theme.css",
+         "Dawn/../theme.css",
+         "Dawn/assets/hidden.theme.css",
+         "Dawn\\theme.css",
+         "/theme.css",
+      ] {
+         assert!(read_contained_theme(&dir, unsafe_id).is_err());
+         assert!(crate::import::delete(&dir, unsafe_id).is_err());
+      }
+      crate::import::delete(&dir, file).unwrap();
+      assert_eq!(list_themes(&dir)[0].file, "Dawn/Night.theme.css");
+      assert!(pack.join("assets/hidden.theme.css").exists());
+      fs::remove_dir_all(dir).unwrap();
    }
 
    #[test]

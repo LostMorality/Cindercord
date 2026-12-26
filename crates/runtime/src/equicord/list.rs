@@ -402,6 +402,18 @@ struct CompatRow {
    reason: Option<String>,
 }
 
+/// Whether `name` and `other` name one plugin, whatever case and dashes either
+/// has: `no-rpc` is `NoRPC`.
+#[must_use]
+pub fn same_name(name: &str, other: &str) -> bool {
+   let letters = |name| {
+      str::bytes(name)
+         .filter(|&c| c != b'-')
+         .map(|c| c.to_ascii_lowercase())
+   };
+   letters(name).eq(letters(other))
+}
+
 impl Compat {
    /// Reads `compat.json`. A table of another format or platform is ignored,
    /// which makes every plugin Untested (or Unavailable, by its target).
@@ -437,6 +449,16 @@ impl Compat {
          }
       }
       compat
+   }
+
+   /// The table's name for the plugin a bundled one is called `name` after.
+   #[must_use]
+   pub fn name_of(&self, name: &str) -> Option<&str> {
+      self
+         .by_name
+         .keys()
+         .find(|held| same_name(held, name))
+         .map(String::as_str)
    }
 
    /// How many plugins the table rates.

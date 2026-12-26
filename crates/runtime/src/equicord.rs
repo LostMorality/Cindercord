@@ -190,6 +190,13 @@ pub fn table_commit() -> Option<&'static str> {
    COMPAT_TABLE.commit.as_deref()
 }
 
+/// Equicord's name for its plugin called `name` here, like `PinDMs` for
+/// `pin-dms`.
+#[must_use]
+pub fn name_of(name: &str) -> Option<&'static str> {
+   COMPAT_TABLE.name_of(name)
+}
+
 /// The version and day (like `20261217`) of [`table_commit`].
 #[must_use]
 pub fn table_version() -> Option<(&'static str, &'static str)> {

@@ -1,19 +1,67 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{
+   Cell,
+   RefCell,
+};
 
 use exports::sunbird::plugin::ui_handler;
 use sunbird::plugin::{
-   discord::{Share, ShareSource, last_share, share_sources},
-   discord_write::{set_account_switch, share_screen, stop_stream},
-   gateway::{Filter, Payload, Subscription, subscribe},
-   global_shortcuts::{add_shortcut, record_shortcut},
-   host::{current_user, now, sleep},
+   discord::{
+      Share,
+      ShareSource,
+      last_share,
+      share_sources,
+   },
+   discord_write::{
+      set_account_switch,
+      share_screen,
+      stop_stream,
+   },
+   gateway::{
+      Filter,
+      OwnVoice,
+      Payload,
+      Subscription,
+      own_stream,
+      own_voice_state,
+      subscribe,
+   },
+   global_shortcuts::{
+      add_shortcut,
+      record_shortcut,
+   },
+   host::{
+      current_user,
+      now,
+      sleep,
+   },
    json,
-   settings::{self, Choice, Kind, Select, Spec, SwitchSpec, Value, define},
-   storage, stores,
+   settings::{
+      self,
+      Choice,
+      Kind,
+      Select,
+      Spec,
+      SwitchSpec,
+      Value,
+      define,
+   },
+   storage,
+   stores,
    types::Place,
-   ui::{Mounted, Shortcut, toast},
+   ui::{
+      Mounted,
+      Shortcut,
+      toast,
+   },
 };
-use sunbird_sdk::{AccountSwitch, Event, FromJson, ToJson, USER_SETTINGS, UserSettings};
+use sunbird_sdk::{
+   AccountSwitch,
+   Event,
+   FromJson,
+   ToJson,
+   USER_SETTINGS,
+   UserSettings,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
@@ -651,13 +699,27 @@ fn follow(payload: &Payload) {
    });
 }
 
+/// The call this client is in already, which no event tells of again.
+fn voice_now() -> Voice {
+   match own_voice_state() {
+      OwnVoice::Joined(state) if state.this_client => {
+         Voice {
+            guild:     state.guild.map(|id| id.to_string()),
+            channel:   Some(state.channel.to_string()),
+            streaming: own_stream().is_some(),
+         }
+      },
+      _ => Voice::default(),
+   }
+}
+
 struct ShortcutScreenshare;
 
 #[sunbird_sdk::plugin(
    grants: [discord_write, gateway, global_shortcuts],
    description: "Starts, stops and switches a screen share from global shortcuts: a screen, a camera or the window in front (Windows x86-64)",
-   version: "1.0.0",
-   min_sunbird: "2026.12.20.1856",
+   version: "1.0.1",
+   min_sunbird: "2026.12.26.0600",
    author: "andruhan123YT, port of ShortcutScreenshareScreen by nicola02nb",
    platform: "windows-x86_64",
    tags: Hook,
@@ -674,7 +736,10 @@ impl Plugin for ShortcutScreenshare {
          .map(|event| subscribe(Hook::Voice.into(), event.name(), all))
          .collect::<Result<Vec<_>, _>>()?;
       HOOKS.set(hooks);
-      ACCOUNT.with_borrow_mut(|account| account.me = current_user().map(|id| id.to_string()));
+      ACCOUNT.with_borrow_mut(|account| {
+         account.me = current_user().map(|id| id.to_string());
+         account.voice = voice_now();
+      });
       hold_binds();
       define_page().await;
       Ok(())

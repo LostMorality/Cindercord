@@ -40,6 +40,33 @@ fn restart_with(app: &App, preview: &Keys) {
    app.wait_until("the stream's restart", |app| app.toasts().len() > toasts);
 }
 
+scenario!(turned_on_during_a_call_it_shares, |app| {
+   let [main, _] = in_call(app);
+   let keys = bind(app, SCREEN, Keys::new("f9"));
+   app.turn(false);
+   app.turn(true);
+
+   app.press(&keys);
+
+   app.wait_until("a share in the call it did not see start", |app| {
+      app.stream().is_some_and(|stream| stream.source == main)
+   });
+});
+
+scenario!(turned_on_during_a_share_it_stops_it, |app| {
+   in_call(app);
+   let keys = bind(app, STOP, Keys::new("f9"));
+   app.turn(false);
+   app.share_from_picker(0);
+   app.turn(true);
+
+   app.press(&keys);
+
+   app.wait_until("the end of a share it did not see start", |app| {
+      app.stream().is_none()
+   });
+});
+
 scenario!(holds_and_shows_a_recorded_shortcut, |app| {
    assert_eq!(app.setting(SCREEN).title(), "Set shortcut");
 

@@ -788,6 +788,10 @@ impl gateway::Host for Guest {
          OwnVoice::Joined(state) => gateway::OwnVoice::Joined(voice_state(state)),
       }
    }
+
+   fn own_stream(&mut self) -> Option<String> {
+      crate::voice::own_stream()
+   }
 }
 
 impl gateway::HostSubscription for Guest {
@@ -1735,6 +1739,10 @@ impl discord::Host for Guest {
       route: discord::Route,
    ) -> wasmtime::Result<Resource<Interceptor>> {
       self.watch(tag, route, false, false)
+   }
+
+   fn cursor_screen(&mut self) -> Option<String> {
+      crate::platform()?.cursor_screen()
    }
 
    fn last_share(&mut self) -> Option<discord::Share> {

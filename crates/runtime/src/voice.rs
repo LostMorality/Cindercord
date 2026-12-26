@@ -47,10 +47,12 @@ pub enum OwnVoice {
 }
 
 struct Entry {
-   state: VoiceState,
+   state:     VoiceState,
+   /// Whether they share through Go Live.
+   streaming: bool,
    /// Grows with each join, so a channel's callers list in the order they
    /// came.
-   order: u64,
+   order:     u64,
 }
 
 #[derive(Default)]
@@ -102,6 +104,13 @@ pub fn own() -> OwnVoice {
       .map_or(OwnVoice::Unknown, |calls| calls.own(front))
 }
 
+/// The key of the Go Live stream the account in front runs from this client.
+#[must_use]
+pub fn own_stream() -> Option<String> {
+   let front = crate::account::current_user()?;
+   calls().as_ref()?.stream(front)
+}
+
 /// A snowflake, which Discord sends as text.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Id(u64);
@@ -122,12 +131,12 @@ impl<'de> Deserialize<'de> for Id {
 }
 
 #[derive(Deserialize)]
-#[expect(clippy::struct_field_names, reason = "the gateway's names")]
 struct State {
-   user_id:    Id,
-   channel_id: Option<Id>,
-   guild_id:   Option<Id>,
-   session_id: Option<String>,
+   user_id:     Id,
+   channel_id:  Option<Id>,
+   guild_id:    Option<Id>,
+   session_id:  Option<String>,
+   self_stream: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -332,6 +341,7 @@ impl Calls {
             guild,
             this_client,
          },
+         streaming: state.self_stream == Some(true),
          order,
       });
    }
@@ -379,6 +389,22 @@ impl Calls {
          },
          None => OwnVoice::Unknown,
       }
+   }
+
+   fn stream(&self, user: u64) -> Option<String> {
+      let entry = self.users.get(&user).filter(|entry| entry.streaming)?;
+      let VoiceState {
+         channel,
+         guild,
+         this_client,
+         ..
+      } = self.seen(Some(user), entry.state);
+      this_client.then(|| {
+         guild.map_or_else(
+            || format!("call:{channel}:{user}"),
+            |guild| format!("guild:{guild}:{channel}:{user}"),
+         )
+      })
    }
 }
 
@@ -447,6 +473,31 @@ mod tests {
       let left = r#"{"user_id":"1","channel_id":null}"#;
       let calls = after(&[("VOICE_STATE_UPDATE", joined), ("VOICE_STATE_UPDATE", left)]);
       assert_eq!(calls.own(ME), OwnVoice::Outside);
+   }
+
+   #[test]
+   fn knows_the_stream_this_client_runs() {
+      let shares = |event: &str| after(&[READY, ("VOICE_STATE_UPDATE", event)]).stream(ME);
+      assert_eq!(
+         shares(
+            r#"{"user_id":"1","channel_id":"70","guild_id":"7","session_id":"this","self_stream":true}"#
+         )
+         .as_deref(),
+         Some("guild:7:70:1")
+      );
+      assert_eq!(
+         shares(r#"{"user_id":"1","channel_id":"90","session_id":"this","self_stream":true}"#)
+            .as_deref(),
+         Some("call:90:1")
+      );
+      for none in [
+         r#"{"user_id":"1","channel_id":"90","session_id":"phone","self_stream":true}"#,
+         r#"{"user_id":"1","channel_id":"90","session_id":"this","self_stream":false}"#,
+         r#"{"user_id":"1","channel_id":"90","session_id":"this"}"#,
+         r#"{"user_id":"1","channel_id":null,"self_stream":true}"#,
+      ] {
+         assert_eq!(shares(none), None);
+      }
    }
 
    #[test]

@@ -1499,6 +1499,7 @@ dependencies = [
  "serde",
  "serde_json",
  "ttf-parser",
+ "zip",
  "zune-jpeg",
 ]
 
@@ -3266,6 +3267,7 @@ checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
 dependencies = [
  "constant_time_eq",
  "crc32fast",
+ "flate2",
  "getrandom",
  "indexmap",
  "libc",

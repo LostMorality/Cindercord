@@ -786,6 +786,20 @@ fn dispatch(req: &Request) -> Reply {
             _ => err("500 Internal Server Error", "the link did not open"),
          }
       },
+      ("POST", "/debug/show") => {
+         let text = String::from_utf8_lossy(body);
+         let (name, channel) = text.trim().split_once(' ').unwrap_or_default();
+         if channel.parse::<u64>().is_err() {
+            return err(
+               "400 Bad Request",
+               "show takes a private built-in command and a channel id",
+            );
+         }
+         match crate::debug::show(name, channel) {
+            Ok(()) => ok_json(&Done::Started),
+            Err(why) => err("400 Bad Request", why),
+         }
+      },
       ("GET", "/events") => EVENTS.recent(query, 50),
       ("GET", "/http") => crate::traffic::list(),
       _ if method == "GET" && path.starts_with("/http/") => {
@@ -823,7 +837,7 @@ fn dispatch(req: &Request) -> Reply {
             "endpoints: GET /status, GET /plugins, POST /plugins/reload-all, GET|PUT|DELETE \
              /plugins/<name>, POST /plugins/<name>/{{reload,enable,disable,setting,press}}, GET \
              /catalog, POST /catalog/{{refresh,install}}, GET /update, POST \
-             /update/{{check,apply}}, POST /eval, POST /open, POST /complete, GET \
+             /update/{{check,apply}}, POST /eval, POST /open, POST /complete, POST /debug/show, GET \
              /logs[?match=&level=&limit=], GET /events[?match=&limit=], GET /http[/<id>[?unredact=1]], POST \
              /clear{routes}"
          );

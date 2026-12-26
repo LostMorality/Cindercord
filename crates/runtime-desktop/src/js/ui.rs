@@ -3022,6 +3022,20 @@ pub fn press_header_button(engine: &Engine, id: u64) {
    });
 }
 
+#[cfg(any(x86_desktop, target_os = "macos"))]
+use crate::gpui_shortcuts::ready as picker_shortcuts_ready;
+
+#[cfg(not(any(x86_desktop, target_os = "macos")))]
+const fn picker_shortcuts_ready() -> bool {
+   false
+}
+
+enum ButtonTint {
+   Keep,
+   Clear,
+   Set(u32),
+}
+
 /// `phoenix.ui.addComposerButton`: a button ahead of the chat bar's own, or
 /// `phoenix.ui.addAccountButton`, ahead of Mute in the account row, by
 /// `place`. `update` changes its label, tint or icon until it is removed.
@@ -3032,17 +3046,12 @@ fn add_composer_button<'js>(
    plugin: &str,
    options: &Object<'js>,
    place: composer::buttons::Place,
+   picker: Option<composer::buttons::Picker>,
 ) -> rquickjs::Result<Function<'js>> {
    use composer::buttons::{
       self,
       Button,
    };
-
-   enum Tint {
-      Keep,
-      Clear,
-      Set(u32),
-   }
 
    static NEXT_BUTTON: AtomicU64 = AtomicU64::new(1);
 
@@ -3069,6 +3078,7 @@ fn add_composer_button<'js>(
    drop(registry);
    let state = Rc::new(RefCell::new((label.clone(), tint, icon)));
    buttons::set(place, Button {
+      picker,
       id,
       label,
       tint,
@@ -3098,9 +3108,9 @@ fn add_composer_button<'js>(
             let tint = if patch.contains_key("tint")? {
                patch
                   .get::<_, Option<u32>>("tint")?
-                  .map_or(Tint::Clear, Tint::Set)
+                  .map_or(ButtonTint::Clear, ButtonTint::Set)
             } else {
-               Tint::Keep
+               ButtonTint::Keep
             };
             let icon = patch.get::<_, Option<String>>("icon")?;
             // A removed button stays removed, so an update can't draw it back
@@ -3123,14 +3133,15 @@ fn add_composer_button<'js>(
                   state.0 = label;
                }
                match tint {
-                  Tint::Keep => {},
-                  Tint::Clear => state.1 = None,
-                  Tint::Set(tint) => state.1 = Some(tint),
+                  ButtonTint::Keep => {},
+                  ButtonTint::Clear => state.1 = None,
+                  ButtonTint::Set(tint) => state.1 = Some(tint),
                }
                if let Some(icon) = icon {
                   state.2 = composer_icon(Some(icon));
                }
                Button {
+                  picker,
                   id,
                   label: state.0.clone(),
                   tint: state.1,
@@ -3414,7 +3425,7 @@ pub fn unload_composer_buttons(registry: &Desktop<'_>, plugin: &str) {
 }
 
 /// Runs the `onPress` of composer or account button `id`.
-pub fn press_composer_button(engine: &Engine, id: u64) {
+pub fn press_composer_button(engine: &Engine, id: u64, side: Option<&str>) {
    engine.with(|ctx| {
       let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
          return;
@@ -3432,7 +3443,11 @@ pub fn press_composer_button(engine: &Engine, id: u64) {
       let Ok(arg) = build_message_context(&ctx, 0, 0, false, MessageAt::Pressed(None)) else {
          return;
       };
-      if let Err(err) = press.call::<_, Value<'_>>((arg,)).catch(&ctx) {
+      let result = match side {
+         Some(side) => press.call::<_, Value<'_>>((arg, side)),
+         None => press.call::<_, Value<'_>>((arg,)),
+      };
+      if let Err(err) = result.catch(&ctx) {
          log::error!("[{plugin}] button onPress: {err}");
       }
    });
@@ -4365,7 +4380,31 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
             &composer_owner,
             &options,
             composer::buttons::Place::Composer,
+            None,
          )
+      })?,
+   )?;
+   let picker_owner = plugin.to_owned();
+   ui.set(
+      "addComposerPickerButton",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         use composer::buttons::{
+            Picker,
+            Place,
+         };
+         let name = options.get::<_, String>("picker")?;
+         let picker = Picker::named(&name)
+            .ok_or_else(|| Exception::throw_type(&ctx, "unknown composer picker"))?;
+         // No button is drawn where its press could not open the picker.
+         if !cfg!(all(windows, x86_desktop))
+            || !composer::buttons::hooked()
+            || !composer::buttons::ids_hooked()
+            || !picker_shortcuts_ready()
+         {
+            log::warn!("[{picker_owner}] addComposerPickerButton: not on this build of Discord");
+            return noop_handle(&ctx);
+         }
+         add_composer_button(&ctx, &picker_owner, &options, Place::Composer, Some(picker))
       })?,
    )?;
    let account_owner = plugin.to_owned();
@@ -4377,6 +4416,7 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
             &account_owner,
             &options,
             composer::buttons::Place::Account,
+            None,
          )
       })?,
    )?;

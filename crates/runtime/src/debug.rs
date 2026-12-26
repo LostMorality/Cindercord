@@ -72,6 +72,29 @@ impl Builtin {
    }
 }
 
+/// Shows what the private command `name` answers in `channel`, for the debug
+/// bridge. Commands that post for others to see aren't run from there.
+pub fn show(name: &str, channel: &str) -> Result<(), &'static str> {
+   match builtin(name) {
+      Some(Builtin::DebugPrivate) => show_debug(channel),
+      Some(Builtin::PluginsPrivate) => show_plugins(channel),
+      Some(_) => Err("that command posts for others to see"),
+      None => Err("no built-in command has that name"),
+   }
+}
+
+fn show_debug(channel: &str) -> Result<(), &'static str> {
+   show_local(channel, &summary())
+      .then_some(())
+      .ok_or("Could not show the debug summary")
+}
+
+fn show_plugins(channel: &str) -> Result<(), &'static str> {
+   show_local(channel, &plugin_text(&listed(&crate::plugins())))
+      .then_some(())
+      .ok_or("Could not show the plugin list")
+}
+
 /// Runs `builtin` in `channel`.
 ///
 /// `post` sends a public text message, through the platform's own send path
@@ -82,15 +105,15 @@ pub fn run(builtin: Builtin, channel: &str, post: impl FnOnce(&str, String)) {
       Builtin::Report => send(channel),
       Builtin::DebugPublic => post(PUBLIC, summary()),
       Builtin::DebugPrivate => {
-         if !show_local(channel, &summary()) {
-            crate::toast("Could not show the debug summary");
+         if let Err(why) = show_debug(channel) {
+            crate::toast(why);
          }
       },
       Builtin::PluginsPublic => {
          match plugin_list(&listed(&crate::plugins())) {
             PluginList::Text(text) => post(PLUGINS_PUBLIC, text),
             PluginList::File(file) => {
-               if let Err(err) = upload(channel, "", &file, PLUGINS_FILE) {
+               if let Err(err) = upload(channel, &footer(), &file, PLUGINS_FILE) {
                   log::error!("/{PLUGINS_PUBLIC}: {err}");
                   crate::toast("Could not send the plugin list");
                }
@@ -98,9 +121,8 @@ pub fn run(builtin: Builtin, channel: &str, post: impl FnOnce(&str, String)) {
          }
       },
       Builtin::PluginsPrivate => {
-         let text = plugin_text(&listed(&crate::plugins()));
-         if !show_local(channel, &text) {
-            crate::toast("Could not show the plugin list");
+         if let Err(why) = show_plugins(channel) {
+            crate::toast(why);
          }
       },
    }
@@ -148,9 +170,8 @@ const NOTABLE: &[&str] = &[
 
 const FILE: &str = "cindercord-debug.txt";
 const PLUGINS_FILE: &str = "cindercord-plugins.txt";
-/// Past this many plugins the list goes out as a file, as Equicord's does.
-const MOST_LISTED: usize = 100;
-/// The longest message Discord takes.
+/// The longest message Discord takes, counted in UTF-16 units so a name with
+/// an emoji never makes one it refuses.
 const MOST_CHARS: usize = 2000;
 const BOUNDARY: &str = "cindercord-debug-report-boundary";
 
@@ -258,6 +279,35 @@ struct Listed {
    stock: bool,
 }
 
+/// A bundled plugin's name as Equicord writes names: its own name for a plugin
+/// it has too, else `quest-runner` as `QuestRunner`.
+fn shown_name(name: &str) -> String {
+   if let Some(name) = crate::equicord::name_of(name) {
+      return name.to_owned();
+   }
+   let (words, end) = name
+      .strip_suffix("-plus")
+      .map_or((name, ""), |words| (words, "+"));
+   let mut shown = words
+      .split('-')
+      .map(|word| {
+         match word {
+            "rpc" => "RPC".to_owned(),
+            "youtube" => "YouTube".to_owned(),
+            "cordmuffin" => "CordMuffin".to_owned(),
+            word => {
+               let mut letters = word.chars();
+               letters.next().map_or_else(String::new, |first| {
+                  first.to_uppercase().chain(letters).collect()
+               })
+            },
+         }
+      })
+      .collect::<String>();
+   shown.push_str(end);
+   shown
+}
+
 /// The plugins that are on, without the API plugins Equicord leaves out.
 fn listed(plugins: &[crate::PluginInfo]) -> Vec<Listed> {
    let sources = crate::repos::sources();
@@ -265,13 +315,14 @@ fn listed(plugins: &[crate::PluginInfo]) -> Vec<Listed> {
       .iter()
       .filter(|plugin| plugin.state.is_on())
       .map(|plugin| {
-         let name = plugin.header.name.clone().unwrap_or_else(|| {
-            plugin
-               .name
-               .strip_prefix("eq-")
-               .unwrap_or(&plugin.name)
-               .to_owned()
-         });
+         let name = plugin
+            .header
+            .name
+            .clone()
+            .filter(|shown| *shown != plugin.name)
+            .unwrap_or_else(|| {
+               shown_name(plugin.name.strip_prefix("eq-").unwrap_or(&plugin.name))
+            });
          // Cindercord ships its plugins as files, so its own are told from
          // the user's by where they came from, as Equicord's userplugins are.
          let stock = !sources.contains_key(&plugin.name);
@@ -288,7 +339,8 @@ enum PluginList {
    File(String),
 }
 
-/// The stock and user plugin names, each sorted.
+/// The stock and user plugin names, each sorted, with a plugin that is on as
+/// both Equicord's and Cindercord's own named once.
 fn split(listed: &[Listed]) -> (Vec<&str>, Vec<&str>) {
    let sorted = |stock: bool| {
       let mut names = listed
@@ -296,10 +348,20 @@ fn split(listed: &[Listed]) -> (Vec<&str>, Vec<&str>) {
          .filter(|plugin| plugin.stock == stock)
          .map(|plugin| plugin.name.as_str())
          .collect::<Vec<_>>();
-      names.sort_unstable_by_key(|name| name.to_lowercase());
+      names.sort_unstable();
+      names.dedup();
       names
    };
    (sorted(true), sorted(false))
+}
+
+/// The small line under the list that says what it is a list of.
+fn footer() -> String {
+   format!(
+      "-# Using [Cindercord](<{}>) v{}",
+      crate::update::SITE,
+      env!("CARGO_PKG_VERSION")
+   )
 }
 
 /// The list as Equicord's message: a code block of names per kind.
@@ -320,14 +382,15 @@ fn plugin_text(listed: &[Listed]) -> String {
    if !user.is_empty() {
       let _ = write!(text, "\n{}", section("Enabled UserPlugins", &user));
    }
+   let _ = write!(text, "\n{}", footer());
    text
 }
 
-/// The message, or a text file when the list is too long for one, as
-/// Equicord sends past a hundred plugins.
+/// The message, or a text file like Equicord's when the list is too long for
+/// one.
 fn plugin_list(listed: &[Listed]) -> PluginList {
    let text = plugin_text(listed);
-   if listed.len() <= MOST_LISTED && text.chars().count() <= MOST_CHARS {
+   if text.encode_utf16().count() <= MOST_CHARS {
       return PluginList::Text(text);
    }
    let (stock, user) = split(listed);
@@ -345,7 +408,7 @@ fn plugin_list(listed: &[Listed]) -> PluginList {
       file,
       "\n---\nTotal Enabled Plugins: {}\nWarning: Due to the high number of enabled plugins, \
        support may be limited.",
-      listed.len()
+      stock.len() + user.len()
    );
    PluginList::File(file)
 }
@@ -487,12 +550,7 @@ fn release(version: &str, stamp: &str, site: &str) -> String {
 /// Whether plugin `name` is `wanted`, an Equicord plugin name, as either
 /// Equicord's port (`eq-NoRPC`) or a Cindercord plugin (`no-rpc`).
 fn same_plugin(name: &str, wanted: &str) -> bool {
-   let name = name.strip_prefix("eq-").unwrap_or(name);
-   name
-      .chars()
-      .filter(|&c| c != '-')
-      .map(|c| c.to_ascii_lowercase())
-      .eq(wanted.chars().map(|c| c.to_ascii_lowercase()))
+   crate::equicord::list::same_name(name.strip_prefix("eq-").unwrap_or(name), wanted)
 }
 
 /// `Windows 10.0.26300 (x86_64)` as Equicord names it, `Windows 11`; any
@@ -689,31 +747,58 @@ mod tests {
    #[test]
    fn lists_plugins_like_equicord() {
       let text = plugin_text(&[
-         plugin("ViewIcons", true),
-         plugin("autocorrect", true),
+         plugin("ImageLink", true),
+         plugin("ILoveSpam", true),
+         plugin("ImageLink", true),
          plugin("MyThing", false),
       ]);
       assert_eq!(
          text,
-         "**Enabled Plugins (2):**\n```\nautocorrect, ViewIcons\n```\n**Enabled UserPlugins \
-          (1):**\n```\nMyThing\n```"
+         format!(
+            "**Enabled Plugins (2):**\n```\nILoveSpam, ImageLink\n```\n**Enabled UserPlugins \
+             (1):**\n```\nMyThing\n```\n{}",
+            footer()
+         )
       );
       assert_eq!(
          plugin_list(&[plugin("A", true)]),
-         PluginList::Text("**Enabled Plugins (1):**\n```\nA\n```".to_owned())
+         PluginList::Text(format!("**Enabled Plugins (1):**\n```\nA\n```\n{}", footer()))
       );
       assert_eq!(
          plugin_text(&[plugin("Mine", false)]),
-         "**Enabled Plugins (0)**\n**Enabled UserPlugins (1):**\n```\nMine\n```"
+         format!(
+            "**Enabled Plugins (0)**\n**Enabled UserPlugins (1):**\n```\nMine\n```\n{}",
+            footer()
+         )
       );
-      let many = (0..=MOST_LISTED)
-         .map(|index| plugin(&format!("P{index}"), true))
-         .collect::<Vec<_>>();
+      let listed = |count: usize| {
+         (0..count)
+            .map(|index| plugin(&format!("P{index}"), true))
+            .collect::<Vec<_>>()
+      };
+      assert!(matches!(plugin_list(&listed(150)), PluginList::Text(_)));
+      let many = listed(500);
       let PluginList::File(file) = plugin_list(&many) else {
          panic!("a long list goes out as a file");
       };
-      assert!(file.starts_with("Enabled Stock Plugins (101):\n  - P0\n"));
-      assert!(file.contains("Total Enabled Plugins: 101"));
+      assert!(file.starts_with("Enabled Stock Plugins (500):\n  - P0\n"));
+      assert!(file.contains("Total Enabled Plugins: 500"));
+   }
+
+   #[test]
+   fn names_plugins_like_equicord() {
+      for (name, shown) in [
+         ("advanced-permissions", "AdvancedPermissions"),
+         ("pin-dms", "PinDMs"),
+         ("xs-overlay", "XSOverlay"),
+         ("quest-runner", "QuestRunner"),
+         ("greet-sticker-picker-plus", "GreetStickerPicker+"),
+         ("custom-rpc-share", "CustomRPCShare"),
+         ("youtube-description", "YouTubeDescription"),
+      ] {
+         assert_eq!(shown_name(name), shown);
+      }
+      assert!(footer().starts_with("-# Using [Cindercord](<https://"));
    }
 
    #[test]
@@ -723,5 +808,7 @@ mod tests {
       assert!(!is_builtin("debugger"));
       assert_eq!(builtin("Plugins-Private"), Some(Builtin::PluginsPrivate));
       assert_eq!(Builtin::PluginsPublic.name(), PLUGINS_PUBLIC);
+      assert!(show(PLUGINS_PUBLIC, "1").is_err());
+      assert!(show(COMMAND, "1").is_err());
    }
 }

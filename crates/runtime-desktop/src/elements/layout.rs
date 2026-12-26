@@ -77,6 +77,7 @@ use crate::{
          Frame,
          Stack,
       },
+      region,
       seen,
       sheet,
       tint,
@@ -752,12 +753,20 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
    let mut hover = None;
    let mut own = Lettering::default();
    let mut current = None;
+   let mut pressed = None;
    let tall = || {
       base
          .as_ref()
          .and_then(|boxed| look::whole_height(&boxed.style))
    };
    let styled = container(stack, depth, has_id, tall, |rule| {
+      let region = rule.props.iter().rev().find_map(|prop| {
+         match prop {
+            Prop::Region(region) => Some(*region),
+            _ => None,
+         }
+      });
+      pressed = region.or(pressed);
       let boxed = match rule.block {
          Block::Set => base.as_ref(),
          Block::Hover if has_id => {
@@ -777,6 +786,10 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
          write(&boxed.style, boxed.under, color(&rule.props).or(current), rule.props.iter());
       }
    });
+   if let Some(pressed) = pressed {
+      // SAFETY: the live `Interactivity` of the `Div` being laid out.
+      unsafe { region::listen(interactivity, pressed) };
+   }
    if let Some((sheet, since)) = &styled {
       lettered(sheet, stack, *since, |prop| own.take(prop));
    }

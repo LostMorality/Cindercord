@@ -81,6 +81,16 @@ pub enum Prop {
    /// The text of an added `::before` or `::after`, which is added only
    /// with one.
    Content(String),
+   Region(Region),
+}
+
+/// What a press on a container does to the window, CSS's `app-region`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Region {
+   /// It moves the window.
+   Drag,
+   /// It is the container's own, inside one that drags.
+   NoDrag,
 }
 
 /// What an added `::before` or `::after` is laid out with.
@@ -559,6 +569,13 @@ pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
                .to_owned(),
          )
       },
+      "app-region" | "-webkit-app-region" => {
+         match one()? {
+            "drag" => Prop::Region(Region::Drag),
+            "no-drag" => Prop::Region(Region::NoDrag),
+            _ => return Err(format!("{name} is drag or no-drag")),
+         }
+      },
       _ => return Err(format!("unknown property {name:?}")),
    };
    Ok(vec![prop])
@@ -854,7 +871,9 @@ pub(crate) const fn accepts(target: Target, block: Block, prop: &Prop) -> bool {
       (Target::Div, _) => {
          match prop {
             Gradient(_) => two,
-            LetterSpacing(_) | Uppercase(_) | FontWeight(_) => matches!(block, Block::Set),
+            LetterSpacing(_) | Uppercase(_) | FontWeight(_) | Prop::Region(_) => {
+               matches!(block, Block::Set)
+            },
             _ => {
                !font
                   && !matches!(
@@ -1152,9 +1171,10 @@ mod tests {
          ('B', "brand-color", "red"),
          ('L', "filter", "brightness(0.5) blur(3px)"),
          ('P', "background-position", "77% 42%"),
+         ('A', "app-region", "drag"),
       ];
       for (target, set, hover) in [
-         (Target::Div, "bTckwrpmigsnoaxvdGWRX2lufF", "bTckwrpmigsnoaxvdGWRX2F"),
+         (Target::Div, "bTckwrpmigsnoaxvdGWRX2lufFA", "bTckwrpmigsnoaxvdGWRX2F"),
          (Target::Svg, "csod", ""),
          (Target::Node, "pmigsnadR", ""),
          (Target::Text, "cluf", ""),

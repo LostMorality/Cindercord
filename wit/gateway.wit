@@ -71,6 +71,9 @@ interface gateway {
    voice-states: func(channel: option<snowflake>) -> list<voice-state>;
    /// Where the account in front is.
    own-voice-state: func() -> own-voice;
+   /// The stream key of the Go Live stream the account in front runs from this client. It follows
+   /// the gateway from the start, so a plugin turned on during a stream has it.
+   own-stream: func() -> option<string>;
 }
 
 /// Needs the `gateway` grant. Read-only SQL over the client's own cache, at most 10000 rows.
