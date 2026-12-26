@@ -51,13 +51,16 @@ use sunbird::plugin::{
    ui::{
       Action,
       Align,
+      BoxStyle,
       Button,
       ButtonStyle,
+      Checkbox,
       Choice,
       Component,
       Image,
       Input,
       InputStyle,
+      Justify,
       MenuAction,
       MenuSide,
       MenuTarget,
@@ -702,6 +705,50 @@ fn set_toggle(node: &Node, label: &str, on: bool) {
    }));
 }
 
+/// One entry of a list, as wide as the others so the columns line up.
+fn cell(width: u32) -> Result<Node, String> {
+   ui(Node::create_box(TAG_STATIC, &BoxStyle {
+      row:          true,
+      gap:          8,
+      align:        Align::Center,
+      justify:      Justify::Start,
+      wrap:         false,
+      fill:         false,
+      width:        Some(width),
+      min_width:    None,
+      max_width:    None,
+      height:       None,
+      padding:      (0, 0),
+      margin:       (0, 0),
+      background:   None,
+      border:       None,
+      border_width: 0,
+      radius:       0,
+      opacity:      1.0,
+      hover:        None,
+      pressable:    false,
+   }))
+}
+
+/// A box to tick for one entry of a list, a toggle where Discord has none.
+fn tick(tag: u32, label: &str, on: bool) -> Result<Node, String> {
+   let checkbox = Checkbox {
+      label:   short_label(label),
+      checked: on,
+   };
+   Node::create_checkbox(tag, &checkbox).or_else(|_| toggle(tag, label, on))
+}
+
+fn set_tick(node: &Node, label: &str, on: bool) {
+   let checkbox = Checkbox {
+      label:   short_label(label),
+      checked: on,
+   };
+   if node.update_checkbox(&checkbox).is_err() {
+      set_toggle(node, label, on);
+   }
+}
+
 fn summary_text(items: &[Item], selected: &[bool]) -> String {
    let (mut still, mut animated) = (0, 0);
    for (item, &on) in items.iter().zip(selected) {
@@ -1331,16 +1378,13 @@ fn open_picker(
       TAG_STATIC,
       &Component::Scroll(Scroll {
          max_height: Some(420),
-         columns:    2,
+         columns:    3,
       }),
    ))?;
    let mut toggles = Vec::with_capacity(items.len());
    for (index, item) in items.iter().enumerate() {
       let tag = TAG_EMOJI_BASE + u32::try_from(index).map_err(|_| "too many emojis".to_owned())?;
-      let row = ui(Node::create(
-         TAG_STATIC,
-         &Component::Row(stack(Space::Sm, Align::Center, false)),
-      ))?;
+      let row = cell(290)?;
       if let Ok(image) = Node::create(
          TAG_STATIC,
          &Component::Image(Image {
@@ -1351,8 +1395,10 @@ fn open_picker(
       ) {
          row.insert(&image, None);
       }
-      let switch = toggle(tag, &format!(":{}:", item.name), preselect)?;
-      row.insert(&switch, None);
+      let switch = tick(tag, &format!(":{}:", item.name), preselect)?;
+      let slot = cell(250)?;
+      slot.insert(&switch, None);
+      row.insert(&slot, None);
       grid.insert(&row, None);
       toggles.push(switch);
    }
@@ -1560,7 +1606,7 @@ fn set_all(on: bool) {
          .zip(&picker.toggles)
       {
          *selected = on;
-         set_toggle(node, &format!(":{}:", item.name), on);
+         set_tick(node, &format!(":{}:", item.name), on);
       }
       set_text(
          &picker.summary,
@@ -1639,7 +1685,7 @@ struct BulkExpressionCloner;
    settings: Options,
    grants: [gateway, discord_write, http, surfaces],
    description: "Clone emojis in bulk from any server or message into servers you manage, making new servers when slots run out",
-   version: "0.2.3",
+   version: "0.2.4",
    min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
    platform: "desktop",

@@ -170,6 +170,7 @@ mod signature;
 mod silent_message_toggle;
 mod silent_typing;
 mod solid_toggle;
+mod soundboard_cloner;
 mod split_large_messages;
 mod spoiler_mode;
 mod spotify_share_commands;

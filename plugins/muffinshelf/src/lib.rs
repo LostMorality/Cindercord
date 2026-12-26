@@ -1458,7 +1458,7 @@ fn draw(state: &mut State) -> Result<Node, UiError> {
       row: true,
       gap: 8,
       wrap: true,
-      margin: (0, 12),
+      margin: (16, 12),
       ..plain_box()
    })?;
    for ((tab, label), tag) in TABS.iter().zip(TAG_TAB..) {
@@ -1552,7 +1552,13 @@ fn open_shelf() -> Result<(), UiError> {
       TAG_PAGES + state.opened
    });
    let root = Node::create_box(tag, &plain_box())?;
-   let head = column(4)?;
+   // The scroll area under it reaches both edges of the dialog and takes the
+   // dialog's own padding along, so the head brings its own.
+   let head = Node::create_box(TAG_INERT, &BoxStyle {
+      gap: 4,
+      padding: (24, 0),
+      ..plain_box()
+   })?;
    head.insert(&text("Muffinshelf", 20, 600, "text-strong")?, None);
    let words = STATE.with_borrow(subtitle);
    let subtitle = Node::create_label(TAG_INERT, &words)?;
@@ -1849,7 +1855,7 @@ struct Muffinshelf;
    grants: [surfaces, plugins, http],
    platform: "desktop",
    description: "A plugin store for things Cindercord doesn't ship: plugins from the sources you add, and your own GitHub links.",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "Cindercord",
    min_sunbird: "2026.12.25.1200",
 )]

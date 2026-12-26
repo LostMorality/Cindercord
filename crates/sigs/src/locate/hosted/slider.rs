@@ -81,8 +81,9 @@ pub struct Slider {
    /// text size slider sets as its marks carry the labels.
    pub no_bubble: usize,
    pub size:      usize,
-   /// `cx.new(sret, &mut App, &f32)`, a new `Entity<SliderState>` at that
-   /// value. The range and step it picks are written over in place.
+   /// `cx.new(sret, &mut App, &f32, &f32)`, a new `Entity<SliderState>`. The
+   /// range, step and value it picks are written over in place. Builds whose
+   /// closure captures one float don't read the second.
    pub state_new: usize,
    pub state:     StateLayout,
 }

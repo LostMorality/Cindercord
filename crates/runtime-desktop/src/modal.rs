@@ -3124,8 +3124,8 @@ pub fn open_choice(
    body: Option<ModalSection>,
    options: Vec<ChoiceOption>,
 ) -> Arc<Choice> {
-   let choice = Arc::new(Choice::new());
    if ORIG_OVERLAY_RENDER.get().is_none() {
+      let choice = Arc::new(Choice::new());
       choice.pick(-1);
       return choice;
    }
@@ -3139,7 +3139,42 @@ pub fn open_choice(
       ) => under.clone(),
       _ => None,
    };
+   let (choice, modal) = choice_modal(title, body, options, under);
+   set_active(modal);
+   choice
+}
 
+/// [`ask`], unless another dialog is open: that one keeps its place, and this
+/// gives `None`.
+pub fn ask_when_idle(
+   title: String,
+   body: Option<ModalSection>,
+   options: Vec<ChoiceOption>,
+   timeout: Duration,
+) -> Option<i32> {
+   if ORIG_OVERLAY_RENDER.get().is_none() {
+      return Some(-1);
+   }
+   let (choice, modal) = choice_modal(title, body, options, None);
+   let mut guard = active_modal();
+   if guard.0.is_visible() {
+      return None;
+   }
+   clear_modal_selects();
+   guard.open(modal, Instant::now());
+   drop(guard);
+   refresh_overlays();
+   Some(wait_for_choice(&choice, timeout))
+}
+
+/// A choose dialog over `under`, and what it will answer.
+fn choice_modal(
+   title: String,
+   body: Option<ModalSection>,
+   options: Vec<ChoiceOption>,
+   under: Option<(u64, PageModalSpec)>,
+) -> (Arc<Choice>, ActiveModal) {
+   let choice = Arc::new(Choice::new());
    let mut sections = Vec::with_capacity(2);
    if let Some(body) = body {
       sections.push(body);
@@ -3168,7 +3203,7 @@ pub fn open_choice(
          buttons,
       });
    }
-   set_active(ActiveModal::Choice {
+   let modal = ActiveModal::Choice {
       spec: PageModalSpec {
          title,
          sections,
@@ -3176,8 +3211,8 @@ pub fn open_choice(
       },
       choice: Arc::clone(&choice),
       under,
-   });
-   choice
+   };
+   (choice, modal)
 }
 
 /// Opens a choose dialog and waits up to `timeout` for the picked index, -1
@@ -4408,6 +4443,7 @@ unsafe extern "C" fn overlay_render_detour(
    let out = unsafe { orig(sret, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
    WINDOW_SEEN.store(true, Ordering::Release);
    crate::navigate::drawn();
+   crate::support_servers::drawn();
    #[cfg(any(x86_desktop, target_os = "macos"))]
    // SAFETY: the main window's live Window and App in its overlay render.
    unsafe {

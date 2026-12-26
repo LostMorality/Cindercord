@@ -265,6 +265,7 @@ mod show_resource_channels;
 mod skip_blocked_profile_prompt;
 mod spotify_premium;
 mod still_typing_dots;
+mod support_servers;
 mod surfaces;
 mod tweak_patches;
 #[cfg(windows)] mod window_size;

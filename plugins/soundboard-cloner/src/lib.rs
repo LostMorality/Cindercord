@@ -63,13 +63,16 @@ use sunbird::plugin::{
    ui::{
       Action,
       Align,
+      BoxStyle,
       Button,
       ButtonStyle,
+      Checkbox,
       Choice,
       Component,
       Image,
       Input,
       InputStyle,
+      Justify,
       MenuAction,
       MenuSide,
       MenuTarget,
@@ -1035,6 +1038,50 @@ fn set_toggle(node: &Node, label: &str, on: bool) {
    }));
 }
 
+/// One entry of a list, as wide as the others so the columns line up.
+fn cell(width: u32) -> Result<Node, String> {
+   ui(Node::create_box(TAG_STATIC, &BoxStyle {
+      row:          true,
+      gap:          8,
+      align:        Align::Center,
+      justify:      Justify::Start,
+      wrap:         false,
+      fill:         false,
+      width:        Some(width),
+      min_width:    None,
+      max_width:    None,
+      height:       None,
+      padding:      (0, 0),
+      margin:       (0, 0),
+      background:   None,
+      border:       None,
+      border_width: 0,
+      radius:       0,
+      opacity:      1.0,
+      hover:        None,
+      pressable:    false,
+   }))
+}
+
+/// A box to tick for one entry of a list, a toggle where Discord has none.
+fn tick(tag: u32, label: &str, on: bool) -> Result<Node, String> {
+   let checkbox = Checkbox {
+      label:   short_label(label),
+      checked: on,
+   };
+   Node::create_checkbox(tag, &checkbox).or_else(|_| toggle(tag, label, on))
+}
+
+fn set_tick(node: &Node, label: &str, on: bool) {
+   let checkbox = Checkbox {
+      label:   short_label(label),
+      checked: on,
+   };
+   if node.update_checkbox(&checkbox).is_err() {
+      set_toggle(node, label, on);
+   }
+}
+
 fn summary_text(selected: &[bool], elsewhere: usize) -> String {
    let count = selected.iter().filter(|on| **on).count();
    let shown = format!("{count} of {} selected", selected.len());
@@ -1662,7 +1709,19 @@ fn open_picker(
          .filter(|offset| *offset < TAG_PLAY_BASE - TAG_SOUND_BASE)
          .ok_or_else(|| "too many sounds".to_owned())?;
       let tag = TAG_SOUND_BASE + offset;
-      let row = ui(Node::create(TAG_STATIC, &Component::Row(stack(Space::Sm, Align::Center, false))))?;
+      let row = cell(440)?;
+      let play = ui(Node::create(TAG_PLAY_BASE + offset, &play_button(false)))?;
+      let slot = cell(32)?;
+      slot.insert(&play, None);
+      row.insert(&slot, None);
+      let save_one = ui(Node::create(TAG_SAVE_ONE_BASE + offset, &save_one_button(SAVING.get())))?;
+      let slot = cell(64)?;
+      slot.insert(&save_one, None);
+      row.insert(&slot, None);
+      let switch = tick(tag, &sound_label(item), picked)?;
+      let slot = cell(260)?;
+      slot.insert(&switch, None);
+      row.insert(&slot, None);
       if let Some(emoji) = item.emoji_id
          && let Ok(image) = Node::create(
             TAG_STATIC,
@@ -1675,12 +1734,6 @@ fn open_picker(
       {
          row.insert(&image, None);
       }
-      let switch = toggle(tag, &sound_label(item), picked)?;
-      row.insert(&switch, None);
-      let play = ui(Node::create(TAG_PLAY_BASE + offset, &play_button(false)))?;
-      row.insert(&play, None);
-      let save_one = ui(Node::create(TAG_SAVE_ONE_BASE + offset, &save_one_button(SAVING.get())))?;
-      row.insert(&save_one, None);
       grid.insert(&row, None);
       toggles.push(switch);
       plays.push(play);
@@ -1836,7 +1889,7 @@ fn set_all(on: bool) {
       };
       for ((item, selected), node) in picker.items.iter().zip(&mut picker.selected).zip(&picker.toggles) {
          *selected = on;
-         set_toggle(node, &sound_label(item), on);
+         set_tick(node, &sound_label(item), on);
       }
       picker.show_summary();
    });
@@ -2318,7 +2371,7 @@ struct SoundboardCloner;
 #[sunbird_sdk::plugin(
    grants: [gateway, discord_write, http, files, surfaces],
    description: "Copy soundboard sounds from any server you're in, or Discord's defaults, into servers you manage, making new servers when slots run out. Right-click a server and pick Clone Sounds. Sounds can also be saved to your PC.",
-   version: "1.1.4",
+   version: "1.1.5",
    min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
    platform: "desktop",
@@ -2434,6 +2487,9 @@ impl Plugin for SoundboardCloner {
       if key == PREVIEW_VOLUME_KEY {
          storage::delete(PREVIEW_VOLUME_KEY);
       }
+   }
+
+   async fn setting_pressed(key: String) {
       if key != OPEN_KEY || OPENING.replace(true) {
          return;
       }

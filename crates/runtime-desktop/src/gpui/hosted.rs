@@ -150,8 +150,11 @@ static BADGE: OnceLock<BadgeSymbols> = OnceLock::new();
 
 /// `new(sret, id ptr, id len, &Entity<State>)` for sliders and color pickers.
 type WithStateFn = unsafe extern "C" fn(*mut Raw, *const u8, usize, *const c_void) -> *mut Raw;
-/// `cx.new(sret, &mut App, &f32)`, a new `Entity<SliderState>`.
-type SliderStateNewFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *const f32) -> *mut c_void;
+/// `cx.new(sret, &mut App, &f32, &f32)`, a new `Entity<SliderState>`. Its
+/// closure captures the range's end and the value on some builds, only the
+/// value on others, which never look at the second.
+type SliderStateNewFn =
+   unsafe extern "C" fn(*mut c_void, *mut c_void, *const f32, *const f32) -> *mut c_void;
 
 struct SliderSymbols {
    new:       WithStateFn,
@@ -602,8 +605,9 @@ pub unsafe fn new_slider_state(out: *mut c_void, app: *mut c_void, value: f32) -
    let Some(found) = SLIDER.get() else {
       return false;
    };
-   // SAFETY: as this function's; the closure reads only `value`.
-   unsafe { (found.state_new)(out, app, &raw const value) };
+   // SAFETY: as this function's; the closure reads one or both of the floats,
+   // and a missing one would be whatever the register held.
+   unsafe { (found.state_new)(out, app, &raw const value, &raw const value) };
    true
 }
 
