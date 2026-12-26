@@ -18,6 +18,7 @@ use sunbird::plugin::{
       Method,
       Pattern,
       Request,
+      Response,
       Route,
       get,
       observe,
@@ -26,6 +27,7 @@ use sunbird::plugin::{
       Write,
       WriteMethod,
       intercept_requests,
+      intercept_responses,
       send,
    },
    entities::Body,
@@ -90,6 +92,7 @@ struct Options {
    one_game_at_a_time:  bool,
    direct:              bool,
    auto_enroll:         bool,
+   still_previews:      bool,
 }
 
 fn switch(key: &str, default: bool) -> bool {
@@ -136,10 +139,11 @@ impl Options {
          one_game_at_a_time:  switch("oneGameAtATime", false),
          direct:              switch("direct", false),
          auto_enroll:         switch("autoEnroll", false),
+         still_previews:      switch("stillPreviews", true),
       }
    }
 
-   fn fields() -> [Field; 5] {
+   fn fields() -> [Field; 6] {
       let field = |key: &str, title: &str, description: &str, default| {
          entry(
             key.to_owned(),
@@ -177,6 +181,12 @@ impl Options {
             "Also finish play, activity, Xbox and PlayStation quests by telling Discord directly. Riskier: this is the Questify way, which Discord can catch.",
             false,
          ),
+         field(
+            "stillPreviews",
+            "Still Previews",
+            "Show quest rewards as still pictures. The looping reward videos make the Quests page lag when you scroll. Applies when Discord next loads its quests.",
+            true,
+         ),
       ]
    }
 }
@@ -191,6 +201,7 @@ enum Hook {
    Player,
    Status,
    Stop,
+   Still,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -727,6 +738,30 @@ fn draw_panel(state: &mut State) {
    }));
 }
 
+/// Leaves the client the picture of each reward that has a looping video too.
+fn still(quests: &Value) {
+   for quest in quests.items() {
+      let Some(rewards) = field(&quest, &["config", "rewards_config", "rewards"]) else {
+         continue;
+      };
+      for reward in rewards.items() {
+         if text(&reward, &["asset_video"]).is_some()
+            && text(&reward, &["asset"]).is_some_and(|asset| is_picture(&asset))
+         {
+            reward.set("asset_video", "null");
+         }
+      }
+   }
+}
+
+/// Whether a reward's asset is no video itself.
+fn is_picture(asset: &str) -> bool {
+   let path = asset.split(['?', '#']).next().unwrap_or_default();
+   ![".mp4", ".webm", ".mov"]
+      .iter()
+      .any(|video| path.to_ascii_lowercase().ends_with(video))
+}
+
 /// Where a run is, as the panel and the settings page say it.
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "seconds")]
 fn note(run: &Run) -> String {
@@ -1253,7 +1288,7 @@ struct QuestRunner;
    tags: Hook,
    grants: [discord_write, gateway],
    description: "Does your Discord quests for you. Accept a quest and it finishes by itself: videos in real time, and play quests by telling Discord directly if you turn that on. Open settings for the full explanation.",
-   version: "1.3.0",
+   version: "1.4.0",
    author: "Cindercord",
    warning: "Automating quests is against Discord's rules and can get quest access suspended",
    enabled: false,
@@ -1263,6 +1298,13 @@ impl Plugin for QuestRunner {
    async fn init() -> Result<(), String> {
       let hooks = vec![
          observe(Hook::Quests.into(), &Route {
+            method:   Some(Method::Get),
+            endpoint: Endpoint::Path(Pattern {
+               prefix: "/quests/@me".to_owned(),
+               suffix: Some("/@me".to_owned()),
+            }),
+         }),
+         intercept_responses(Hook::Still.into(), &Route {
             method:   Some(Method::Get),
             endpoint: Endpoint::Path(Pattern {
                prefix: "/quests/@me".to_owned(),
@@ -1349,6 +1391,18 @@ impl Plugin for QuestRunner {
       }
    }
 
+   async fn discord_rewrite_response(
+      _tag: Hook,
+      _request: Request,
+      status: u16,
+      body: &Body,
+   ) -> Option<Response> {
+      if (200..300).contains(&status) && Options::load().still_previews {
+         still(&body.json()?.get("quests")?);
+      }
+      None
+   }
+
    async fn setting_changed(_key: String, _value: Setting) {
       defer(Hook::Poll.into(), 1);
    }
@@ -1397,7 +1451,7 @@ impl Plugin for QuestRunner {
                }
             }
          },
-         Hook::Quests | Hook::Player | Hook::Status | Hook::Stop => {},
+         Hook::Quests | Hook::Player | Hook::Status | Hook::Stop | Hook::Still => {},
       }
    }
 }

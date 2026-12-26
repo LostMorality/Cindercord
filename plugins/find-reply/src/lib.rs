@@ -57,7 +57,10 @@ use sunbird_sdk::{
    ComposerKind,
    ComposerOp,
    Event,
+   NoticesOp,
    Surface,
+   ToastKind,
+   toast_args,
 };
 
 const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path d="M 7 3 L 7 11 C 7 11 7 12 6 12 L 5 12 C 4 12 4 12 4.983 13.115 L 8.164 17.036 C 9 18 9 18 9.844 17.018 L 12.991 13.277 C 14 12 14 12 13.006 11.985 L 12 12 C 12 12 11 12 11 11 L 11 3 C 11 2 11 2 10 2 L 8 2 C 7 2 7 2 7 3"/></svg>"#;
@@ -268,14 +271,27 @@ fn open(at: usize) {
       && let Err(err) = open_url(&url)
    {
       write(Level::Warn, &format!("opening reply: {}", err.name()));
-      toast("Failed to jump to the reply.");
+      show(ToastKind::Critical, "Failed to jump to the reply.");
+   }
+}
+
+/// A toast that looks like `kind`, or a plain one where the client has no others.
+fn show(kind: ToastKind, text: &str) {
+   if call(
+      Surface::Notices.name(),
+      NoticesOp::Toast.name(),
+      &toast_args(text, kind),
+   )
+   .is_err()
+   {
+      toast(text);
    }
 }
 
 /// Opens the earliest reply to `message`, and the pager when there are more.
 fn jump(message: &Message) {
    let (Some(id), Some(channel)) = (message.id(), message.channel()) else {
-      toast("Couldn't find a reply.");
+      show(ToastKind::Critical, "Couldn't find a reply.");
       return;
    };
    let author = message.author().and_then(|author| author.id());
@@ -303,16 +319,16 @@ fn jump(message: &Message) {
       (count, at)
    });
    if count == 0 {
-      toast("Couldn't find a reply.");
+      show(ToastKind::Critical, "Couldn't find a reply.");
       return;
    }
    open(at);
    if count > 1 {
       if STATE.with_borrow(|state| !state._listeners.is_empty()) && show_pager(Some(count)) {
-         toast("Use the bottom panel to navigate between replies.");
+         show(ToastKind::Message, "Use the bottom panel to navigate between replies.");
       } else {
          STATE.with_borrow_mut(|state| state._listeners.clear());
-         toast(&format!("Reply {} of {count}, press again for the next.", at + 1));
+         show(ToastKind::Message, &format!("Reply {} of {count}, press again for the next.", at + 1));
       }
    }
 }
@@ -322,7 +338,7 @@ struct FindReply;
 #[sunbird_sdk::plugin(
    grants: [gateway, discord_read, surfaces],
    description: "Jumps to the earliest reply to a message in a channel (lets you follow past conversations more easily).",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cindercord",
    tags: Hook,
    settings: Options,

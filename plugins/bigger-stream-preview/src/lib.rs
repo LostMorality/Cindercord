@@ -19,6 +19,10 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   surfaces::{
+      Listener,
+      listen,
+   },
    types::Icon,
    ui::{
       Action,
@@ -37,7 +41,17 @@ use sunbird::plugin::{
       toast,
    },
 };
-use sunbird_sdk::Event;
+use sunbird_sdk::{
+   Event,
+   MenusKind,
+   Surface,
+   ToJson as _,
+};
+
+const LABEL: &str = "View Stream Preview";
+const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2 4.5C2 3.397 2.897 2.5 4 2.5H20C21.103 2.5 22 3.397 22 4.5V15.5C22 16.604 21.103 17.5 20 17.5H13V19.5H17V21.5H7V19.5H11V17.5H4C2.897 17.5 2 16.604 2 15.5V4.5ZM13.2 14.3375V11.6C9.864 11.6 7.668 12.6625 6 15C6.672 11.6625 8.532 8.3375 13.2 7.6625V5L18 9.6625L13.2 14.3375Z"/></svg>"#;
+/// The row's id in a stream's own menu.
+const ROW: &str = "view-stream-preview";
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
@@ -47,6 +61,7 @@ enum Hook {
    Passive,
    CallCreate,
    Menu,
+   StreamMenu,
    Page,
 }
 
@@ -70,6 +85,7 @@ impl Stream {
 struct State {
    hooks:   Vec<Subscription>,
    action:  Option<Action>,
+   menu:    Vec<Listener>,
    streams: HashMap<u64, Stream>,
    page:    Option<Mounted>,
 }
@@ -124,10 +140,7 @@ fn id(json: &Value, key: &str) -> Option<u64> {
 /// Asks Discord for the frame it keeps of a stream, which is what its own
 /// stream tiles show, and opens it in the media viewer, or in a page where the
 /// viewer is out of reach. Equicord's says nothing about a stream without one.
-async fn show(user: u64) {
-   let Some(stream) = STATE.with_borrow(|state| state.streams.get(&user).copied()) else {
-      return;
-   };
+async fn show(user: u64, stream: Stream) {
    let response = match get(format!("/streams/{}/preview", stream.key(user))).await {
       Ok(response) => response,
       Err(err) => {
@@ -177,13 +190,41 @@ async fn show(user: u64) {
    }
 }
 
+/// Listens for the menu on a stream, where the host has one.
+fn listen_streams() -> Vec<Listener> {
+   [MenusKind::Rows, MenusKind::Pressed]
+      .into_iter()
+      .map(|kind| {
+         listen(
+            Hook::StreamMenu.into(),
+            Surface::Menus.name(),
+            kind.name(),
+            r#"{"target":"stream"}"#,
+         )
+         .inspect_err(|err| write(Level::Info, &format!("no menu row on streams: {}", err.name())))
+         .ok()
+      })
+      .collect::<Option<_>>()
+      .unwrap_or_default()
+}
+
+/// Who streams where, from the menu in `payload`.
+fn stream_of(payload: &Value) -> Option<(u64, Stream)> {
+   let context = payload.get("context")?;
+   Some((id(&context, "user_id")?, Stream {
+      guild:   id(&context, "guild_id"),
+      channel: id(&context, "channel_id")?,
+   }))
+}
+
 struct BiggerStreamPreview;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [gateway, discord_read],
+   grants: [gateway, discord_read, surfaces],
    description: "This plugin allows you to enlarge stream previews",
-   version: "1.0.1",
+   version: "1.0.2",
+   min_sunbird: "2026.12.25.1200",
    author: "amaanq",
    tags: Hook,
 )]
@@ -212,8 +253,8 @@ impl Plugin for BiggerStreamPreview {
       }
       let row = MenuAction {
          row:         Choice {
-            label:  "View Stream Preview".to_owned(),
-            icon:   Some(Icon::Mana("ScreenArrow".to_owned())),
+            label:  LABEL.to_owned(),
+            icon:   Some(Icon::Svg(ICON.to_owned())),
             danger: false,
          },
          priority:    0,
@@ -225,6 +266,7 @@ impl Plugin for BiggerStreamPreview {
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.action = Some(action);
+         state.menu = listen_streams();
       });
       Ok(())
    }
@@ -262,6 +304,27 @@ impl Plugin for BiggerStreamPreview {
    }
 
    async fn menu_action(_tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
-      show(id).await;
+      if let Some(stream) = STATE.with_borrow(|state| state.streams.get(&id).copied()) {
+         show(id, stream).await;
+      }
+   }
+
+   fn surface_filter(_tag: Hook, _area: String, _kind: String, payload: String) -> Option<String> {
+      stream_of(&Value::parse(&payload)?)?;
+      Some(format!(
+         r#"[{{"id":"{ROW}","label":"{LABEL}","icon":{},"apart":true}}]"#,
+         ICON.to_json()
+      ))
+   }
+
+   async fn surface_event(_tag: Hook, _area: String, _kind: String, payload: String) {
+      let Some(pressed) = Value::parse(&payload) else {
+         return;
+      };
+      if pressed.get("id").and_then(|id| id.text()).as_deref() == Some(ROW)
+         && let Some((user, stream)) = stream_of(&pressed)
+      {
+         show(user, stream).await;
+      }
    }
 }

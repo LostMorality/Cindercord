@@ -1,6 +1,9 @@
 use std::time::Duration;
 
-use phoenix_runtime::wasm;
+use phoenix_runtime::{
+   Surface,
+   wasm,
+};
 use plugin_harness::{
    Api,
    App,
@@ -356,4 +359,18 @@ scenario!(reads_permissions_the_cache_keeps_apart, |app| {
    assert_eq!(copied(Some(&["packed"])), None, "copied a row that does not read");
    assert_eq!(copied(Some(&[])), Some(json!([])));
    assert_eq!(copied(Some(&[&overwrites().to_string()])), Some(overwrites()));
+});
+
+scenario!(starts_in_the_name_and_says_so_in_green, |app| {
+   app.offers(Surface::Notices);
+   let (server, place) = joined(app, MANAGE, &overwrites());
+   app.reply(posts(server), 201);
+   open(app, place);
+   assert!(app.page().focuses());
+   app.page().press(1);
+
+   let told = app.notices();
+   assert_eq!(told.len(), 1);
+   assert_eq!(told[0].args, json!({ "text": "Category created.", "kind": "success" }));
+   assert!(app.toasts().is_empty());
 });

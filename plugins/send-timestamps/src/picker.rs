@@ -3,10 +3,6 @@
 use crate::{
    Hook,
    date,
-   shown::{
-      lines,
-      shown,
-   },
    sunbird::plugin::{
       host::now,
       types::Icon,
@@ -23,6 +19,7 @@ use crate::{
          InputStyle,
          Justify,
          Label,
+         MarkupLook,
          Mounted,
          Node,
          Space,
@@ -148,18 +145,17 @@ fn stamp(seconds: u64, format: char) -> String {
    format!("<t:{seconds}:{format}>")
 }
 
-/// The button's words, centred on as many lines as they need.
+/// The button's words in the account's language, centred on as many lines as
+/// they need.
 fn sample(seconds: u64, format: char, chosen: bool) -> Result<Node, UiError> {
    let kind = if chosen { "primary" } else { "secondary" };
-   let color = format!("control-{kind}-text-default");
-   let sample = boxed(&BoxStyle {
-      align: Align::Center,
-      ..COLUMN
+   let sample = Node::create_markup(Hook::Dialog.into(), &stamp(seconds, format))?;
+   sample.set_markup_look(&MarkupLook {
+      centered: true,
+      color:    Some(format!("control-{kind}-text-default")),
+      size:     Some(13),
+      weight:   Some(500),
    })?;
-   for line in lines(&shown(seconds, format)) {
-      let line = Node::create_label(Hook::Dialog.into(), &words(&line, 13, 500, &color))?;
-      sample.insert(&line, None);
-   }
    Ok(sample)
 }
 

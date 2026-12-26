@@ -1,8 +1,10 @@
+use phoenix_runtime::Surface;
 use plugin_harness::{
    App,
    Message,
    scenario,
 };
+use serde_json::json;
 
 fn decoded(app: &App, content: &str) -> Vec<String> {
    app.action().press(&Message::new(900).saying(content));
@@ -73,4 +75,24 @@ scenario!(a_second_message_takes_the_dialog_over, |app| {
 
    app.page().press(0);
    assert_eq!(app.copied(), ["world!"]);
+});
+
+scenario!(a_right_click_does_the_other_action, |app| {
+   app.offers(Surface::Composer);
+   app.turn(false);
+   app.turn(true);
+
+   let label = |app: &App| app.action().label().to_owned();
+   // The stand-in has no hover bar, and its menu row hears no right clicks.
+   assert_eq!(label(app), "Decode Base64 (Left Click)");
+   app.draw_message(&Message::new(900).saying("d29ybGQh"));
+   let press = json!({ "mouse": "right", "place": "message", "message": "900" });
+   app.composer_event("button-context", &press);
+   assert_eq!(app.copied(), ["world!"]);
+   assert_eq!(app.toasts(), ["Copied to clipboard!"]);
+
+   app.setting("clickMethod").pick("Right");
+   assert_eq!(label(app), "Copy Decoded (Left Click)");
+   app.composer_event("button-context", &press);
+   assert_eq!(app.page().title(), "Decoded Base64 Content");
 });

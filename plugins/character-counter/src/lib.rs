@@ -1,4 +1,5 @@
-//! Shows the draft's length against the message limit over the message box,
+//! Shows the draft's length against the message limit in the message box's
+//! bottom right corner, or over the box on a loader before 2026.12.25.1200,
 //! through the `composer` surface (B7), with the selected length in front
 //! while text is selected. Hosts without the surface refuse it at start with
 //! the reason.
@@ -41,6 +42,8 @@ use sunbird_sdk::{
 const LIMIT: usize = 2000;
 /// The limit with Nitro (`premium_type` 2).
 const NITRO_LIMIT: usize = 4000;
+/// The original's `--primary-330`, for no color effects.
+const UNCOLORED: u32 = 0xB5_BAC1;
 const COLORS: &str = "colorEffects";
 /// How often and how many times the cache is read for an account that just came
 /// to the front, which it holds a little late.
@@ -54,24 +57,35 @@ thread_local! {
 }
 
 /// The overlay for a draft of `count` UTF-16 units, `selected` of them
-/// selected, against `max`: nothing when empty. Colours turn to warning at
-/// half the limit and danger at nine tenths.
+/// selected, against `max`: nothing when empty. It turns yellow at half the
+/// limit, orange at three quarters and red at nine tenths. `text` and `tone`
+/// are for loaders that draw no `parts`, and know no orange.
 fn overlay(count: usize, selected: usize, max: usize, colored: bool) -> String {
    if count == 0 {
       return "{\"text\":null}".to_owned();
    }
-   let tone = match count * 100 / max.max(1) {
-      _ if !colored => "normal",
-      0..50 => "normal",
-      50..90 => "warning",
-      _ => "danger",
+   let (tone, look) = match count * 100 / max.max(1) {
+      _ if !colored => ("normal", format!("\"color\":{UNCOLORED}")),
+      0..50 => ("normal", "\"tone\":\"normal\"".to_owned()),
+      50..75 => ("warning", "\"tone\":\"warning\"".to_owned()),
+      75..90 => ("warning", "\"tone\":\"caution\"".to_owned()),
+      _ => ("danger", "\"tone\":\"danger\"".to_owned()),
    };
-   let text = if selected > 0 {
-      format!("{selected}/{count}/{max}")
+   let total = format!("{count}/{max}");
+   let (text, parts) = if selected > 0 {
+      (
+         format!("{selected}/{total}"),
+         format!(
+            "{{\"text\":\"{selected}\",\"tone\":\"brand\"}},{{\"text\":\"/{total}\",{look}}}"
+         ),
+      )
    } else {
-      format!("{count}/{max}")
+      let parts = format!("{{\"text\":\"{total}\",{look}}}");
+      (total, parts)
    };
-   format!("{{\"text\":\"{text}\",\"tone\":\"{tone}\"}}")
+   format!(
+      "{{\"text\":\"{text}\",\"tone\":\"{tone}\",\"parts\":[{parts}],\"place\":\"inside\"}}"
+   )
 }
 
 fn utf16_len(text: &str) -> usize {
@@ -130,7 +144,7 @@ struct CharacterCounter;
    platform: "desktop",
    grants: [surfaces, gateway],
    description: "Adds a character counter to the chat input",
-   version: "0.2.2",
+   version: "0.3.0",
    author: "Cindercord",
 )]
 impl Plugin for CharacterCounter {

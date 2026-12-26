@@ -27,6 +27,7 @@ use sunbird::plugin::{
       Cell,
       sql,
    },
+   surfaces::call,
    ui::{
       Decorator,
       Frames,
@@ -40,7 +41,13 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    Decoration,
+   DecorationPart,
+   DecorationParts,
+   DecorationsOp,
+   Detail,
    Event,
+   PieceDetail,
+   Surface,
 };
 
 const TYPING_MS: u64 = 10_000;
@@ -50,6 +57,18 @@ const COLOR: u32 = 0xffdbdee1;
 const FRAMES: usize = 24;
 const FRAME_MS: u32 = 60;
 const BLOCKED: u64 = 2;
+/// How many people's pictures show at once.
+const AVATARS: usize = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
+enum Mode {
+   #[choice(value = "both", label = "Avatars and animated dots")]
+   Both,
+   #[choice(value = "dots", label = "Animated dots")]
+   Dots,
+   #[choice(value = "avatars", label = "Avatars")]
+   Avatars,
+}
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
@@ -81,6 +100,13 @@ struct Options {
       default = false
    )]
    include_blocked_users:   bool,
+   #[setting(
+      key = "indicatorMode",
+      title = "Indicator Mode",
+      description = "How should the indicator be displayed?",
+      default = Mode::Both
+   )]
+   indicator_mode:          Mode,
 }
 
 fn dots() -> Vec<String> {
@@ -109,10 +135,14 @@ fn dots() -> Vec<String> {
 }
 
 /// Someone typing.
-#[derive(Clone, Copy)]
 struct Typist {
    until:    u64,
    relation: Relation,
+   /// Since when, which orders the tooltip.
+   since:    u64,
+   name:     Option<String>,
+   /// Where their picture is.
+   avatar:   Option<String>,
 }
 
 /// What the account has set for someone. Nobody shows before it is known.
@@ -131,11 +161,18 @@ struct Room {
 }
 
 impl Room {
-   fn shows(&self, channel: u64, options: &Options) -> bool {
+   /// Who shows as typing in `channel`, the first to start first.
+   fn shows(&self, channel: u64, options: &Options) -> Vec<&Typist> {
+      if (self.muted && !options.include_muted_channels)
+         || (!options.include_current_channel && current_place().channel == Some(channel))
+      {
+         return Vec::new();
+      }
       let now = now();
-      (options.include_muted_channels || !self.muted)
-         && (options.include_current_channel || current_place().channel != Some(channel))
-         && self.typists.values().any(|typist| {
+      let mut typists = self
+         .typists
+         .iter()
+         .filter(|(_, typist)| {
             typist.until > now
                && match typist.relation {
                   Relation::Unknown => false,
@@ -144,13 +181,28 @@ impl Room {
                   Relation::Ignored => options.include_ignored_users,
                }
          })
+         .collect::<Vec<_>>();
+      typists.sort_by_key(|(user, typist)| (typist.since, **user));
+      typists.into_iter().map(|(_, typist)| typist).collect()
    }
+}
+
+/// Discord's own words for who types, `None` while a name is not known.
+fn tooltip(names: &[Option<&str>]) -> Option<String> {
+   Some(match names {
+      [a] => format!("{} is typing...", (*a)?),
+      [a, b] => format!("{} and {} are typing...", (*a)?, (*b)?),
+      [a, b, c] => format!("{}, {}, and {} are typing...", (*a)?, (*b)?, (*c)?),
+      _ => "Several people are typing...".to_owned(),
+   })
 }
 
 thread_local! {
    static TYPING: RefCell<HashMap<u64, Room>> = RefCell::new(HashMap::new());
    /// Counts account switches, so what was read for the last one is dropped.
    static ACCOUNT: Counter<u32> = const { Counter::new(0) };
+   /// Whether the client draws pictures in channel rows.
+   static PICTURES: Counter<bool> = const { Counter::new(false) };
    static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
 }
@@ -201,6 +253,70 @@ fn on(value: &Value, key: &str) -> bool {
 
 fn unsigned(value: &Value, key: &str) -> Option<u64> {
    value.get(key)?.unsigned()
+}
+
+fn words(value: &Value, key: &str) -> Option<String> {
+   value.get(key)?.text().filter(|text| !text.is_empty())
+}
+
+/// What `user` is called in `guild`: their nickname there, else their own name.
+async fn name_of(guild: Option<u64>, user: u64) -> Option<String> {
+   if let Some(guild) = guild {
+      let member = row(
+         "SELECT CAST(v AS TEXT) FROM members WHERE k = ? LIMIT 1",
+         format!("{guild:020}:{user:020}"),
+      )
+      .await;
+      if let Some(nick) = member.and_then(|member| words(&member, "nick")) {
+         return Some(nick);
+      }
+   }
+   let known = row(
+      "SELECT CAST(v AS TEXT) FROM users WHERE k = ? LIMIT 1",
+      format!("{user:020}"),
+   )
+   .await?;
+   words(&known, "global_name").or_else(|| words(&known, "username"))
+}
+
+/// The name in the member a typing event brings.
+fn sent_name(member: &Value) -> Option<String> {
+   words(member, "nick").or_else(|| {
+      let user = member.get("user")?;
+      words(&user, "global_name").or_else(|| words(&user, "username"))
+   })
+}
+
+/// The address of a member's picture in `guild`, or of their own.
+fn sent_picture(guild: Option<u64>, user: u64, member: &Value) -> Option<String> {
+   if let (Some(guild), Some(hash)) = (guild, words(member, "avatar")) {
+      return Some(format!(
+         "https://cdn.discordapp.com/guilds/{guild}/users/{user}/avatars/{hash}.webp?size=32"
+      ));
+   }
+   let hash = words(&member.get("user")?, "avatar")?;
+   Some(format!(
+      "https://cdn.discordapp.com/avatars/{user}/{hash}.webp?size=32"
+   ))
+}
+
+/// Where `user`'s picture is: as `sent`, as cached, or Discord's default one.
+async fn avatar_of(guild: Option<u64>, user: u64, sent: Option<String>) -> String {
+   if let Some(sent) = sent {
+      return sent;
+   }
+   let known = row(
+      "SELECT CAST(v AS TEXT) FROM users WHERE k = ? LIMIT 1",
+      format!("{user:020}"),
+   )
+   .await;
+   match known.and_then(|known| words(&known, "avatar")) {
+      Some(hash) => format!("https://cdn.discordapp.com/avatars/{user}/{hash}.webp?size=32"),
+      None => {
+         let pick = (user >> 22) % 6;
+         format!("https://cdn.discordapp.com/embed/avatars/{pick}.png")
+      },
+   }
 }
 
 async fn relation(user: u64) -> Relation {
@@ -260,8 +376,15 @@ fn time(text: &str) -> Option<u64> {
 }
 
 /// Takes in that `user` types in `channel`, until they stop.
-async fn follow(guild: Option<u64>, channel: u64, user: u64) {
-   let until = now() + TYPING_MS;
+async fn follow(
+   guild: Option<u64>,
+   channel: u64,
+   user: u64,
+   sent: Option<String>,
+   picture: Option<String>,
+) {
+   let since = now();
+   let until = since + TYPING_MS;
    TYPING.with_borrow_mut(|typing| {
       typing
          .entry(channel)
@@ -271,12 +394,20 @@ async fn follow(guild: Option<u64>, channel: u64, user: u64) {
          .or_insert(Typist {
             until,
             relation: Relation::Unknown,
+            since,
+            name: None,
+            avatar: None,
          })
          .until = until;
    });
    let account = ACCOUNT.get();
    let relation = relation(user).await;
    let muted = muted(guild, channel).await;
+   let avatar = avatar_of(guild, user, picture).await;
+   let name = match sent {
+      Some(name) => Some(name),
+      None => name_of(guild, user).await,
+   };
    if ACCOUNT.get() != account {
       return;
    }
@@ -286,6 +417,8 @@ async fn follow(guild: Option<u64>, channel: u64, user: u64) {
          room.muted = muted;
          if let Some(typist) = room.typists.get_mut(&user) {
             typist.relation = relation;
+            typist.name = name;
+            typist.avatar = Some(avatar);
          }
       }
    });
@@ -318,16 +451,25 @@ struct TypingIndicator;
 
 #[sunbird_sdk::plugin(
    platform: "windows",
-   grants: [gateway],
+   grants: [gateway, surfaces],
    settings: Options,
    description: "Adds an indicator if someone is typing on a channel.",
-   version: "1.0.1",
+   version: "1.1.0",
+   min_sunbird: "2026.12.24.0100",
    author: "mantikafasi",
 )]
 impl Plugin for TypingIndicator {
    async fn init() -> Result<(), String> {
       let decorator = decorate(0, Decoration::ChannelEnd.name(), 0)?;
       DECORATOR.set(Some(decorator));
+      let parts = call(
+         Surface::Decorations.name(),
+         DecorationsOp::Supports.name(),
+         "null",
+      )
+      .map(DecorationParts::new)
+      .unwrap_or_default();
+      PICTURES.set(parts.has(DecorationPart::Images));
 
       let all = Filter {
          channel: None,
@@ -342,13 +484,58 @@ impl Plugin for TypingIndicator {
 
    fn render(_tag: u32, id: u64) -> Option<Rendered> {
       let options = Options::load();
-      let shown =
-         TYPING.with_borrow(|typing| typing.get(&id).is_some_and(|room| room.shows(id, &options)));
-      if !shown {
-         return None;
+      let (tooltip, avatars) = TYPING.with_borrow(|typing| {
+         let typists = typing.get(&id)?.shows(id, &options);
+         let avatars = typists
+            .iter()
+            .filter_map(|typist| typist.avatar.clone())
+            .take(AVATARS)
+            .collect::<Vec<_>>();
+         let names = typists
+            .iter()
+            .map(|typist| typist.name.as_deref())
+            .collect::<Vec<_>>();
+         (!names.is_empty()).then(|| (tooltip(&names), avatars))
+      })?;
+      let pictured = PICTURES.get() && options.indicator_mode != Mode::Dots && !avatars.is_empty();
+      let dotted = !pictured || options.indicator_mode != Mode::Avatars;
+      let avatars = avatars.iter().map(String::as_str).collect::<Vec<_>>();
+      if tooltip.is_some() || pictured {
+         let plain = PieceDetail {
+            tooltip: tooltip.as_deref(),
+            ..PieceDetail::default()
+         };
+         let mut pieces = Vec::new();
+         if pictured {
+            pieces.push(PieceDetail {
+               images: &avatars,
+               ..plain
+            });
+         }
+         if dotted {
+            pieces.push(plain);
+         }
+         let detail = Detail {
+            pieces: &pieces,
+            ..Detail::default()
+         };
+         // Older hosts draw the dots without it.
+         let _ = call(
+            Surface::Decorations.name(),
+            DecorationsOp::Detail.name(),
+            &detail.json(),
+         );
       }
-      Some(Rendered {
-         pieces: vec![Piece {
+      let mut pieces = Vec::new();
+      if pictured {
+         pieces.push(Piece {
+            text:  String::new(),
+            color: None,
+            icons: Vec::new(),
+         });
+      }
+      if dotted {
+         pieces.push(Piece {
             text:  "...".to_owned(),
             color: None,
             icons: vec![Glyph {
@@ -359,9 +546,9 @@ impl Plugin for TypingIndicator {
                color: Some(COLOR),
                uri:   None,
             }],
-         }],
-         tint:   None,
-      })
+         });
+      }
+      Some(Rendered { pieces, tint: None })
    }
 
    async fn gateway_event(_tag: u32, payload: &Payload) {
@@ -379,7 +566,11 @@ impl Plugin for TypingIndicator {
             return;
          }
          let guild = payload.guild().or_else(|| unsigned(&json, "guild_id"));
-         follow(guild, channel_id, user_id).await;
+         let name = json.get("member").and_then(|member| sent_name(&member));
+         let picture = json
+            .get("member")
+            .and_then(|member| sent_picture(guild, user_id, &member));
+         follow(guild, channel_id, user_id, name, picture).await;
          return;
       }
       if event == Event::MessageCreate.name()

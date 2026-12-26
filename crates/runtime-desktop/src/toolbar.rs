@@ -28,6 +28,7 @@ use std::{
       RwLock,
       atomic::{
          AtomicBool,
+         AtomicU64,
          AtomicUsize,
          Ordering,
       },
@@ -42,6 +43,12 @@ use phoenix_sigs::{
 };
 
 use crate::{
+   composer::surface::{
+      self,
+      ButtonPlace,
+      ContextButton,
+      ContextPress,
+   },
    gpui::{
       self,
       RcFnVtbl,
@@ -138,7 +145,7 @@ pub struct HeaderButton {
 
 impl HeaderButton {
    fn element(&self) -> &'static str {
-      gpui::intern_str(&format!("sunbird-header-{}", self.id))
+      gpui::intern_str(&format!("{ELEMENT}{}", self.id))
    }
 }
 
@@ -159,6 +166,15 @@ static BUTTONS: RwLock<Vec<HeaderButton>> = RwLock::new(Vec::new());
 /// Where each plugin's button goes, by its id.
 static PLACES: RwLock<Vec<(u64, Place, i32)>> = RwLock::new(Vec::new());
 static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
+/// Whether a button Discord's own builder draws is in the channel header,
+/// which [`lay_out`] then listens on.
+static NATIVE: AtomicBool = AtomicBool::new(false);
+/// The button whose menu the press now going on closed, whose click does
+/// nothing more, or 0.
+static CLOSING: AtomicU64 = AtomicU64::new(0);
+
+/// What the element of a plugin's button is named, before its id.
+const ELEMENT: &str = "sunbird-header-";
 
 thread_local! {
    /// The `App` the member list button was built with, until it is added.
@@ -297,6 +313,7 @@ pub fn set(button: HeaderButton) {
    }
    buttons.sort_by_key(|button| button.priority);
    drop(buttons);
+   mark();
    crate::accessories::invalidate_discord_windows();
 }
 
@@ -320,7 +337,51 @@ pub fn remove(id: u64) {
       .write()
       .unwrap_or_else(PoisonError::into_inner)
       .retain(|(held, ..)| *held != id);
+   mark();
    crate::accessories::invalidate_discord_windows();
+}
+
+/// Has the element layout hook in while a button needs [`lay_out`].
+fn mark() {
+   let native = APPEND.get().is_some() && !drawn_at(Place::Channel).is_empty();
+   if NATIVE.swap(native, Ordering::AcqRel) != native {
+      crate::mana_theme::request_apply();
+   }
+}
+
+/// Whether [`lay_out`] has buttons to listen on.
+pub fn native() -> bool {
+   NATIVE.load(Ordering::Acquire)
+}
+
+/// Listens for presses on a plugin's button Discord's own builder made, whose
+/// click handler is not told where the button is and hears no other mouse
+/// button.
+///
+/// # Safety
+///
+/// `interactivity` is that of the live `Div` called `name`, on the thread that
+/// lays it out.
+#[cfg_attr(
+   not(all(x86_desktop, any(windows, target_os = "linux"))),
+   allow(dead_code, reason = "asked by the element layout hook")
+)]
+pub unsafe fn lay_out(name: &[u8], interactivity: *mut u8) {
+   let id = name
+      .strip_prefix(ELEMENT.as_bytes())
+      .and_then(|id| std::str::from_utf8(id).ok())
+      .and_then(|id| id.parse::<usize>().ok())
+      .filter(|&id| id != 0);
+   if let Some(id) = id {
+      // SAFETY: the caller's.
+      unsafe {
+         modal::listen_mouse_down_at(
+            interactivity,
+            ptr::without_provenance_mut(id),
+            &NATIVE_PRESS_VTBL,
+         );
+      }
+   }
 }
 
 unsafe extern "C" fn button_detour(
@@ -516,12 +577,51 @@ pub fn block_behind(div: &mut gpui::RawDiv) -> bool {
 
 /// A press on a drawn button. It is zero-sized, so the button's id rides in
 /// its data pointer, which GPUI never reads or frees.
+static NATIVE_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(native_pressed as *const c_void);
+
+/// A press on a button of Discord's own builder, whose click [`on_click`]
+/// takes. Rust ABI like the `Fn::call` slot it fills, see
+/// `modal::scrim_press`.
+unsafe fn native_pressed(
+   data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != modal::PHASE_BUBBLE || !modal::hovered(hitbox, window) {
+         return;
+      }
+      let id = data as u64;
+      // SAFETY: this listener's live hitbox.
+      let fresh = unsafe { crate::plugin_menu::button_pressed(id, hitbox) };
+      // SAFETY: GPUI hands listeners its live MouseDownEvent.
+      let Some(mouse) = (unsafe { ContextButton::of(event) }) else {
+         CLOSING.store(if fresh { 0 } else { id }, Ordering::Release);
+         return;
+      };
+      let taken = fresh
+         && surface::button_context(id, &ContextPress {
+            place: ButtonPlace::Header,
+            mouse,
+            channel: None,
+            message: None,
+         });
+      if taken {
+         // SAFETY: GPUI hands mouse listeners the live `&mut App`.
+         unsafe { modal::stop_propagation(app) };
+      }
+   });
+}
+
 static PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(pressed as *const c_void);
 
 /// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
 unsafe fn pressed(
    data: *const u8,
-   _event: *mut u8,
+   event: *mut u8,
    phase: u8,
    hitbox: *const c_void,
    window: *const c_void,
@@ -533,9 +633,22 @@ unsafe fn pressed(
       }
       // SAFETY: GPUI hands mouse listeners the live `&mut App`.
       unsafe { modal::stop_propagation(app) };
+      let id = data as u64;
       // SAFETY: this listener's live hitbox.
-      if unsafe { crate::plugin_menu::button_pressed(data as u64, hitbox) } {
-         let _ = worker().send(data as u64);
+      if !unsafe { crate::plugin_menu::button_pressed(id, hitbox) } {
+         return;
+      }
+      // SAFETY: GPUI hands listeners its live MouseDownEvent.
+      let taken = unsafe { ContextButton::of(event) }.is_some_and(|mouse| {
+         surface::button_context(id, &ContextPress {
+            place: ButtonPlace::Header,
+            mouse,
+            channel: None,
+            message: None,
+         })
+      });
+      if !taken {
+         let _ = worker().send(id);
       }
    });
 }
@@ -547,6 +660,17 @@ fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
    let (Some(build), Some(append)) = (BUTTON.get(), APPEND.get()) else {
       return;
    };
+   // Discord's builder draws only its own icons, and always gives its button a
+   // tooltip, which would lie over the button's own open menu.
+   if (button.art.is_some() || crate::plugin_menu::open_under(button.id))
+      && gpui::layout().is_some_and(|gpui| gpui.div.size == TOOLBAR_SIZE.load(Ordering::Acquire))
+      && let Some(cell) = drawn(button, Place::Channel)
+   {
+      // SAFETY: the live toolbar `append` just returned, as large as the whole
+      // `Div` it is.
+      unsafe { gpui::push_into(toolbar, cell) };
+      return;
+   }
    let on_click = ON_CLICK.load(Ordering::Acquire);
    let mut raw = Scratch::<{ layout::SCRATCH_CAP }>::zeroed();
    let mut out = Scratch::<{ layout::SCRATCH_CAP }>::zeroed();
@@ -562,7 +686,9 @@ fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
          element.len(),
          u32::from(button.icon),
          &raw mut tooltip,
-         0,
+         // Lit while its menu is open, as Discord's own are, where `drawn` can't
+         // stand in for it.
+         u8::from(crate::plugin_menu::open_under(button.id)),
          0,
          cx,
       );
@@ -606,7 +732,9 @@ unsafe extern "C" fn on_click(
    }
    // SAFETY: `data` is the `u64` in the `RcBox` `add` made.
    let id = unsafe { data.read() };
-   let _ = worker().send(id);
+   if CLOSING.swap(0, Ordering::AcqRel) != id {
+      let _ = worker().send(id);
+   }
 }
 
 fn worker() -> &'static mpsc::Sender<u64> {

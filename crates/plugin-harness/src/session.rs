@@ -120,6 +120,9 @@ pub struct Session {
    taken:   Taken,
 }
 
+/// Plugins that only start on a client with the message box's surface.
+const NEEDS_COMPOSER: [&str; 1] = ["character-counter"];
+
 impl Session {
    /// Starts plugin `name` as `host`'s client and turns it on.
    pub fn start(paths: &Paths, host: Host, name: &str) -> Result<Self, Error> {
@@ -179,6 +182,9 @@ impl Session {
       }
 
       RECORDER.run_as(host);
+      if NEEDS_COMPOSER.contains(&name) {
+         RECORDER.offer(phoenix_runtime::Surface::Composer);
+      }
 
       let start = |err: phoenix_runtime::Error| Error::Start(err.to_string());
       let image = phoenix_runtime::target().map_err(start)?;

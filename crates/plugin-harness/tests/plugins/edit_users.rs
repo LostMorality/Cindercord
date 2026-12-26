@@ -1,7 +1,11 @@
-use phoenix_runtime::CommandOutcome;
+use phoenix_runtime::{
+   CommandOutcome,
+   Decoration,
+};
 use plugin_harness::{
    App,
    Event,
+   Host,
    Message,
    Read,
    Received,
@@ -93,3 +97,52 @@ scenario!(renames_from_the_menu_on_someone, |app| {
    press(app, "Save");
    assert_eq!(shown(app, user), None);
 });
+
+scenario!(shows_a_picture_of_mine_for_their_avatar, |app| {
+   let user = app.user();
+   let Some(edit) = app.user_actions().pop() else {
+      return;
+   };
+   let avatar = |app: &App| {
+      let message = Message::new(900).by(user.id()).saying("hi");
+      app.receive(Event::MessageCreate, &message)
+         .and_then(|message| message.author_avatar().map(str::to_owned))
+   };
+
+   edit.press(user);
+   app.page().pick(0, "avatar");
+   app.page().type_text(0, "ftp://example.com/a.png");
+   press(app, "Save");
+   assert!(app.pictures().is_empty());
+   assert_eq!(avatar(app), None);
+
+   app.page().type_text(0, "HTTPS://example.com/a.png");
+   press(app, "Save");
+   let kept = app.pictures();
+   assert_eq!(kept.len(), 1);
+   assert_eq!(kept[0].1["url"], "https://example.com/a.png");
+   assert_eq!(avatar(app).as_ref(), Some(&kept[0].0));
+
+   edit.press(user);
+   press(app, "Reset All");
+   press(app, "Save");
+   assert_eq!(avatar(app), None);
+   assert!(app.pictures().is_empty());
+});
+
+scenario!(
+   colors_a_name_over_its_roles_and_hides_its_tag,
+   storage = Some(r#"{"edits":{"4242":{"color":"ff0000","flags":64,"tag":"NONE"}}}"#),
+   |app| {
+      let names = matches!(app.host(), Host::Windows | Host::Linux);
+      let drawn = app.decorations(Decoration::AuthorName, 4242);
+      assert_eq!(drawn.len(), 1);
+      assert!(drawn[0].detail.hide_tag);
+      assert_eq!(drawn[0].text(), "");
+      let members = app.decorations(Decoration::MemberName, 4242);
+      assert_eq!(members.len(), usize::from(names));
+      if names {
+         assert_eq!(members[0].detail.name_color.as_deref(), Some("#ff0000"));
+      }
+   }
+);

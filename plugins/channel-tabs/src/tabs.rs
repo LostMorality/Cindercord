@@ -68,6 +68,10 @@ impl Tab {
       }
    }
 
+   pub fn shows(&self, other: &Self) -> bool {
+      self.guild == other.guild && self.channel == other.channel
+   }
+
    /// The address Discord opens it by.
    pub fn address(&self) -> String {
       if let Some((.., path)) = page(&self.channel) {

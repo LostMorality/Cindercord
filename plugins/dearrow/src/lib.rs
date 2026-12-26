@@ -1,8 +1,12 @@
 use std::{
-   cell::RefCell,
+   cell::{
+      Cell,
+      RefCell,
+   },
    collections::{
       BTreeMap,
       HashMap,
+      hash_map,
    },
 };
 
@@ -43,6 +47,12 @@ use sunbird::plugin::{
       set,
    },
    storage,
+   stores::find_message,
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    types::Icon,
    ui::{
       Choice,
@@ -53,8 +63,41 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    Api,
+   DecorationPart,
+   DecorationParts,
+   DecorationsKind,
+   DecorationsOp,
    Event,
+   Pin,
+   PinLayer,
+   PinPlace,
+   Surface,
+   pin_ids,
 };
+
+/// The rings of the same mark, outermost first, as `(shape, color, gray)`:
+/// the last is what the original's `grayscale(1)` makes of the color.
+const RINGS: [(&str, &str, &str); 3] = [
+   (
+      "M36 18.302c0 4.981-2.46 9.198-5.655 12.462s-7.323 5.152-12.199 5.152s-9.764-1.112-12.959-4.376S0 23.283 0 18.302s2.574-9.38 5.769-12.644S13.271 0 18.146 0s9.394 2.178 12.589 5.442C33.931 8.706 36 13.322 36 18.302z",
+      "#1213bd",
+      "#1f1f1f",
+   ),
+   (
+      "M30.394 18.41c0 3.469-1.143 6.866-3.416 9.138s-5.67 2.929-9.138 2.929s-6.374-1.147-8.647-3.42s-3.587-5.178-3.587-8.647s.942-6.746 3.214-9.02s5.551-3.951 9.02-3.951s6.493 1.932 8.766 4.205s3.788 5.297 3.788 8.766z",
+      "#88c9f9",
+      "#bfbfbf",
+   ),
+   (
+      "M23.958 17.818c0 3.154-2.645 5.808-5.799 5.808s-5.6-2.654-5.6-5.808s2.446-5.721 5.6-5.721s5.799 2.568 5.799 5.721z",
+      "#0a62a5",
+      "#545454",
+   ),
+];
+/// How far the button is from the top and the right of its embed.
+const INSET: f32 = 12.0;
+const RESTORE: &str = "This embed has been dearrowed, click to restore";
+const DEARROW: &str = "Click to dearrow";
 
 /// Equicord's Dearrow mark in one color, its rings cut out.
 const ICON: &str = concat!(
@@ -276,6 +319,7 @@ impl Swap {
 }
 
 struct Shown {
+   dearrowed: bool,
    title:     Option<Swap>,
    thumbnail: Option<Swap>,
 }
@@ -301,10 +345,15 @@ impl Shown {
    }
 }
 
-/// The YouTube embeds of a message, which the button switches together.
+/// The YouTube embeds of a message. The button over a message switches all of
+/// them, the one on an embed that one.
 struct Embeds {
    dearrowed: bool,
    videos:    HashMap<VideoId, Shown>,
+   /// The button on each embed, by its place among the message's.
+   buttons:   HashMap<usize, Listener>,
+   /// The video of each.
+   places:    HashMap<usize, VideoId>,
 }
 
 fn picture(embed: &Embed) -> Option<String> {
@@ -333,6 +382,8 @@ thread_local! {
    static CACHE: RefCell<Cache> = RefCell::new(Cache(HashMap::new()));
    static HOOKS: RefCell<Option<(Subscription, Subscription, Interceptor)>> = const { RefCell::new(None) };
    static SHOWN: RefCell<BTreeMap<u64, Embeds>> = const { RefCell::new(BTreeMap::new()) };
+   /// Whether embeds get a button of their own.
+   static ON_EMBEDS: Cell<bool> = const { Cell::new(false) };
    static BUTTONS: RefCell<Vec<HoverAction>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -377,14 +428,56 @@ async fn http_fetch(id: &VideoId) -> Result<Branding, String> {
    Branding::parse(&text).ok_or_else(|| "unparseable branding".to_owned())
 }
 
+/// The button in the corner of the embed at `index` of `message`.
+fn button(message: u64, index: usize, dearrowed: bool) -> Option<Listener> {
+   if !ON_EMBEDS.get() {
+      return None;
+   }
+   let shapes = RINGS.map(|(shape, ..)| {
+      format!(
+         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><path d="{shape}"/></svg>"#
+      )
+   });
+   let icon = [0, 1, 2].map(|ring| {
+      let (_, color, gray) = RINGS[ring];
+      PinLayer {
+         svg:   &shapes[ring],
+         color: Some(if dearrowed { color } else { gray }),
+      }
+   });
+   let pin = Pin {
+      on: &format!("embed-article-{message}-{index}"),
+      place: PinPlace::Over,
+      inset: [Some(INSET), Some(INSET), None, None],
+      size: Some(24.0),
+      icon: &icon,
+      tooltip: Some(if dearrowed { RESTORE } else { DEARROW }),
+      press: true,
+      ..Pin::default()
+   };
+   listen(
+      Hook::OnEmbed.into(),
+      Surface::Decorations.name(),
+      DecorationsKind::Pin.name(),
+      &pin.json(),
+   )
+   .inspect_err(|err| write(Level::Info, &format!("no Dearrow button: {}", err.name())))
+   .ok()
+}
+
 /// What the button of `message` last left its embeds as.
 fn chosen(message: Option<u64>) -> Option<bool> {
    SHOWN.with_borrow(|shown| Some(shown.get(&message?)?.dearrowed))
 }
 
+/// The same of one video of it.
+fn chosen_for(message: Option<u64>, video: &VideoId) -> Option<bool> {
+   SHOWN.with_borrow(|shown| Some(shown.get(&message?)?.videos.get(video)?.dearrowed))
+}
+
 async fn apply(message: Option<u64>, embeds: &[Embed]) -> bool {
    let mut changed = false;
-   for embed in embeds {
+   for (index, embed) in embeds.iter().enumerate() {
       let Some(id) = VideoId::of(embed) else {
          continue;
       };
@@ -415,27 +508,35 @@ async fn apply(message: Option<u64>, embeds: &[Embed]) -> bool {
             dearrowed,
          })
       };
+      let dearrowed = chosen_for(message, &id)
+         .or_else(|| chosen(message))
+         .unwrap_or(options.by_default);
       let video = Shown {
+         dearrowed,
          title:     swap(embed.title(), title, |video| &video.title),
          thumbnail: swap(picture(embed), thumbnail, |video| &video.thumbnail),
       };
       if video.title.is_none() && video.thumbnail.is_none() {
          continue;
       }
-      let dearrowed = chosen(message).unwrap_or(options.by_default);
       changed |= video.draw(embed, dearrowed);
       if let Some(message) = message {
          SHOWN.with_borrow_mut(|shown| {
-            shown
-               .entry(message)
-               .or_insert_with(|| {
-                  Embeds {
-                     dearrowed,
-                     videos: HashMap::new(),
-                  }
-               })
-               .videos
-               .insert(id, video);
+            let held = shown.entry(message).or_insert_with(|| {
+               Embeds {
+                  dearrowed,
+                  videos: HashMap::new(),
+                  buttons: HashMap::new(),
+                  places: HashMap::new(),
+               }
+            });
+            held.places.insert(index, id.clone());
+            held.videos.insert(id, video);
+            if let hash_map::Entry::Vacant(place) = held.buttons.entry(index)
+               && let Some(button) = button(message, index, dearrowed)
+            {
+               place.insert(button);
+            }
             while shown.len() > MAX_SHOWN {
                shown.pop_first();
             }
@@ -456,8 +557,9 @@ async fn rebrand(message: &Message) {
    let _ = enqueue_update(&copy);
 }
 
-/// Switches the YouTube embeds of `message` between DeArrow's and their own.
-fn toggle(message: &Message) {
+/// Switches the YouTube embeds of `message`, or the one at `only`, between
+/// DeArrow's and their own.
+fn toggle(message: &Message, only: Option<usize>) {
    let (Some(id), Ok(copy)) = (message.id(), message.detach()) else {
       return;
    };
@@ -465,14 +567,42 @@ fn toggle(message: &Message) {
       let Some(embeds) = shown.get_mut(&id) else {
          return;
       };
-      let dearrowed = !embeds.dearrowed;
-      for embed in copy.embeds() {
-         if let Some(video) = VideoId::of(&embed).and_then(|id| embeds.videos.get(&id)) {
-            video.draw(&embed, dearrowed);
+      let list = copy.embeds();
+      let pressed = only.and_then(|index| VideoId::of(list.get(index)?));
+      let was = pressed
+         .as_ref()
+         .and_then(|id| embeds.videos.get(id))
+         .map_or(embeds.dearrowed, |video| video.dearrowed);
+      let dearrowed = !was;
+      let mut switched = Vec::new();
+      for (index, embed) in list.iter().enumerate() {
+         let Some(id) = VideoId::of(embed) else {
+            continue;
+         };
+         if pressed.as_ref().is_some_and(|only| *only != id) {
+            continue;
+         }
+         if let Some(video) = embeds.videos.get(&id) {
+            video.draw(embed, dearrowed);
+            switched.push((index, id));
          }
       }
       match enqueue_update(&copy) {
-         Ok(()) => embeds.dearrowed = dearrowed,
+         Ok(()) => {
+            if pressed.is_none() {
+               embeds.dearrowed = dearrowed;
+            }
+            for (index, video) in switched {
+               if let Some(video) = embeds.videos.get_mut(&video) {
+                  video.dearrowed = dearrowed;
+               }
+               if embeds.buttons.contains_key(&index)
+                  && let Some(button) = button(id, index, dearrowed)
+               {
+                  embeds.buttons.insert(index, button);
+               }
+            }
+         },
          Err(err) => {
             write(
                Level::Warn,
@@ -483,20 +613,26 @@ fn toggle(message: &Message) {
    });
 }
 
-/// The button of an embed Discord drew, in the bar over its message. It comes
-/// as two, since a button's tooltip can't change.
+/// The button of an embed Discord drew, on it, or where the client can't put
+/// it there in the bar over its message. There it comes as two, since a
+/// button's tooltip can't change.
 fn show_button(hidden: bool) {
-   if hidden {
+   ON_EMBEDS.set(!hidden && pins());
+   SHOWN.with_borrow_mut(|shown| {
+      for (&message, embeds) in shown {
+         embeds.buttons.clear();
+         let places = embeds.places.iter();
+         embeds.buttons.extend(places.filter_map(|(&index, video)| {
+            let dearrowed = embeds.videos.get(video)?.dearrowed;
+            Some((index, button(message, index, dearrowed)?))
+         }));
+      }
+   });
+   if hidden || ON_EMBEDS.get() {
       BUTTONS.take();
       return;
    }
-   let buttons = [
-      (
-         Hook::Restore,
-         "This embed has been dearrowed, click to restore",
-      ),
-      (Hook::Dearrow, "Click to dearrow"),
-   ]
+   let buttons = [(Hook::Restore, RESTORE), (Hook::Dearrow, DEARROW)]
    .into_iter()
    .filter_map(|(hook, label)| {
       add_hover_button(hook.into(), &HoverButton {
@@ -515,9 +651,20 @@ fn show_button(hidden: bool) {
    BUTTONS.set(buttons);
 }
 
+/// Whether the client puts buttons on embeds.
+fn pins() -> bool {
+   call(
+      Surface::Decorations.name(),
+      DecorationsOp::Supports.name(),
+      "null",
+   )
+   .is_ok_and(|parts| DecorationParts::new(parts).has(DecorationPart::Pins))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
    Messages,
+   OnEmbed,
    Restore,
    Dearrow,
 }
@@ -527,9 +674,9 @@ struct Dearrow;
 #[sunbird_sdk::plugin(
    settings: Options,
    tags: Hook,
-   grants: [rewrite, discord_write, http],
+   grants: [rewrite, discord_write, http, surfaces],
    description: "Makes YouTube embed titles and thumbnails less sensationalist, powered by Dearrow",
-   version: "0.4.0",
+   version: "0.5.0",
    author: "amaanq",
 )]
 impl Plugin for Dearrow {
@@ -572,7 +719,19 @@ impl Plugin for Dearrow {
    }
 
    async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
-      toggle(message);
+      toggle(message, None);
+   }
+
+   async fn surface_event(_tag: Hook, _area: String, _kind: String, payload: String) {
+      let [message, index, ..] = pin_ids(&payload)[..] else {
+         return;
+      };
+      let Ok(index) = usize::try_from(index) else {
+         return;
+      };
+      if let Some(message) = find_message(message).await {
+         toggle(&message, Some(index));
+      }
    }
 
    async fn gateway_event(_tag: Hook, payload: &Payload) {

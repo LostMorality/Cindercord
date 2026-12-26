@@ -1,7 +1,8 @@
 //! Notes every saved-login delete and write Discord makes in Credential
 //! Manager to `cred-events.log` in the data home, with the code that asked
 //! for it, so a login that vanishes can be traced. Only target names are
-//! written, never the stored secret.
+//! written, never the stored secret. Off unless `CINDERCORD_CRED_WATCH` is
+//! set.
 
 #[cfg(not(windows))]
 #[cfg_attr(not(windows), expect(clippy::missing_const_for_fn, reason = "Windows watches the credential files"))]
@@ -75,6 +76,9 @@ mod imp {
    }
 
    pub fn install(home: &Path) {
+      if std::env::var_os("CINDERCORD_CRED_WATCH").is_none() {
+         return;
+      }
       if HOME.set(home.to_path_buf()).is_err() {
          return;
       }

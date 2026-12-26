@@ -1251,7 +1251,9 @@ unsafe fn row_press(
       if !row.keep {
          close();
       }
-      if !crate::tab_bar::row_pressed(&menu.plugin, &menu.button, &row.id) {
+      if !crate::tab_bar::row_pressed(&menu.plugin, &menu.button, &row.id)
+         && !crate::pins::row_pressed(&menu.plugin, &menu.button, &row.id)
+      {
          crate::server_button::row_pressed(menu.plugin, &menu.button, &row.id);
       }
    });

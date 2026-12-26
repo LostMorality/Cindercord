@@ -72,7 +72,19 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
+/// Whether `CINDERCORD_NO_GAMES` is set, which test runs start with: no game is
+/// ever running there, so none shows on the account and Discord's in-game
+/// overlay has none to open over.
+fn off() -> bool {
+   static OFF: OnceLock<bool> = OnceLock::new();
+   *OFF.get_or_init(|| std::env::var_os("CINDERCORD_NO_GAMES").is_some())
+}
+
 extern "C" fn apply(store: *mut u8, snapshot: *const u8) -> u8 {
+   if off() {
+      // What the scan found stays allocated, which a short run can afford.
+      return 0;
+   }
    let &(original, count) = APPLY.wait();
    // SAFETY: the trampoline runs the original update with Discord's arguments.
    let changed = unsafe { original(store, snapshot) };

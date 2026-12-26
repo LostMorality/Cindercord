@@ -81,6 +81,17 @@ pub(super) fn variable(name: &str) -> Option<[f32; 4]> {
       .map(|color| mana_theme::color_to_hsla(color, None))
 }
 
+/// The angle of a gradient from the top to the bottom.
+const DOWN: f32 = 180.0;
+
+/// The color or colors a box's background names, the second one the bottom's.
+fn fill(name: &str) -> Option<([f32; 4], Option<[f32; 4]>)> {
+   match name.split_once(' ') {
+      Some((from, to)) => Some((variable(from)?, Some(variable(to)?))),
+      None => Some((variable(name)?, None)),
+   }
+}
+
 fn points(length: u32) -> u64 {
    gpui_px(f32::from(u16::try_from(length).unwrap_or(u16::MAX)))
 }
@@ -147,6 +158,12 @@ pub(super) fn label_div(label: &LabelStyle) -> Option<RawDiv> {
    let mut line = draw(&label.text, color, size, Some(weight))?;
    gpui::style_div(&mut line, |s| {
       s.float(s.at.opacity, label.opacity);
+      if let Some(font) = &label.font {
+         s.shared_string(
+            s.at.font_family,
+            gpui::SharedString::from_static(gpui::intern_str(font)),
+         );
+      }
       if label.clip {
          s.length(s.at.min_size[0], gpui_px(0.0));
          s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
@@ -173,8 +190,10 @@ impl Tree<'_> {
             let color = style.border.as_deref().and_then(variable);
             s.hsla(s.at.border_color, color.unwrap_or([0.0; 4]));
          }
-         if let Some(color) = style.background.as_deref().and_then(variable) {
-            s.solid_background(color);
+         match style.background.as_deref().and_then(fill) {
+            Some((from, Some(to))) => s.gradient_background(DOWN, [(from, 0.0), (to, 1.0)]),
+            Some((color, None)) => s.solid_background(color),
+            None => {},
          }
          s.float(s.at.opacity, style.opacity);
       });
@@ -191,5 +210,19 @@ impl Tree<'_> {
       let mut div = div;
       crate::floating_panels::leave_press_to_control(&mut div);
       Some(self.pressed(div, node))
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::fill;
+
+   #[test]
+   fn a_background_has_one_color_or_two() {
+      assert!(matches!(fill("#112233"), Some((_, None))));
+      assert!(matches!(fill("#112233 #44556680"), Some((_, Some(_)))));
+      for wrong in ["", "#1122", "#112233 ", "#112233 #44", "#112233 #445566 #778899"] {
+         assert!(fill(wrong).is_none(), "{wrong}");
+      }
    }
 }

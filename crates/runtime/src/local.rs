@@ -12,7 +12,11 @@ use std::{
 };
 
 use serde::Serialize;
-use serde_json::value::RawValue;
+use serde_json::{
+   Map,
+   Value,
+   value::RawValue,
+};
 
 use crate::gateway;
 
@@ -22,8 +26,55 @@ const EPHEMERAL: u32 = 1 << 6;
 /// get distinct ids.
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// Who a local message shows as.
+#[derive(Clone, Copy)]
+pub enum Author<'a> {
+   /// A bot of this name.
+   Named(&'a str),
+   /// A user object, from [`shown_user`].
+   User(&'a Map<String, Value>),
+}
+
+/// The fields of a user that a message's author shows.
+const SHOWN: [&str; 10] = [
+   "id",
+   "username",
+   "global_name",
+   "discriminator",
+   "avatar",
+   "avatar_decoration_data",
+   "collectibles",
+   "display_name_styles",
+   "primary_guild",
+   "public_flags",
+];
+
+/// The user in `json` with only what a message shows of it, `None` without a
+/// name or an id.
+#[must_use]
+pub fn shown_user(json: &str) -> Option<Map<String, Value>> {
+   let mut user = serde_json::from_str::<Map<String, Value>>(json).ok()?;
+   user.retain(|field, value| SHOWN.contains(&field.as_str()) && !value.is_null());
+   let id = match user.get("id")? {
+      Value::String(id) => id.parse::<u64>().ok()?,
+      id => id.as_u64()?,
+   };
+   user.insert("id".to_owned(), id.to_string().into());
+   user.get("username")?.as_str()?;
+   user.entry("discriminator").or_insert_with(|| "0".into());
+   user.entry("avatar").or_insert(Value::Null);
+   Some(user)
+}
+
 #[derive(Serialize)]
-struct Author<'a> {
+#[serde(untagged)]
+enum Sender<'a> {
+   Bot(Named<'a>),
+   User(&'a Map<String, Value>),
+}
+
+#[derive(Serialize)]
+struct Named<'a> {
    id:            &'static str,
    username:      &'a str,
    global_name:   &'a str,
@@ -54,7 +105,7 @@ struct LocalMessage<'a> {
    pinned:           bool,
    timestamp:        &'a str,
    edited_timestamp: Option<()>,
-   author:           Author<'a>,
+   author:           Sender<'a>,
 }
 
 #[derive(Serialize)]
@@ -65,7 +116,7 @@ struct Deleted<'a> {
 
 /// Who a local message shows as, and where.
 pub struct Options<'a> {
-   pub author:   &'a str,
+   pub author:   Author<'a>,
    pub guild_id: Option<&'a str>,
    /// A JSON array of embed objects.
    pub embeds:   &'a RawValue,
@@ -110,14 +161,19 @@ pub(crate) fn add_for(
       pinned: false,
       timestamp: &timestamp,
       edited_timestamp: None,
-      author: Author {
-         id:            "0",
-         username:      options.author,
-         global_name:   options.author,
-         discriminator: "0000",
-         avatar:        None,
-         bot:           true,
-         public_flags:  0,
+      author: match options.author {
+         Author::User(user) => Sender::User(user),
+         Author::Named(name) => {
+            Sender::Bot(Named {
+               id:            "0",
+               username:      name,
+               global_name:   name,
+               discriminator: "0000",
+               avatar:        None,
+               bot:           true,
+               public_flags:  0,
+            })
+         },
       },
    };
    let json = serde_json::to_string(&message).expect("a local message serializes");
@@ -183,4 +239,21 @@ fn iso8601(secs: u64, millis: u32) -> String {
       rest % 3600 / 60,
       rest % 60
    )
+}
+
+#[cfg(test)]
+mod tests {
+   use super::shown_user;
+
+   #[test]
+   fn an_author_shows_no_private_field() {
+      let me = r#"{"id":7,"username":"me","avatar":"abc","email":"a@b.c","phone":null,"premium_type":2}"#;
+      let user = shown_user(me).unwrap();
+      assert_eq!(
+         serde_json::to_string(&user).unwrap(),
+         r#"{"avatar":"abc","discriminator":"0","id":"7","username":"me"}"#
+      );
+      assert!(shown_user(r#"{"id":"7"}"#).is_none());
+      assert!(shown_user("null").is_none());
+   }
 }

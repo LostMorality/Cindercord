@@ -12,7 +12,7 @@ image-webp = "0.2"
 log.workspace = true
 png = "0.17"
 ttf-parser = "0.25"
-resvg = { version = "0.45", default-features = false, features = ["memmap-fonts", "system-fonts", "text"] }
+resvg = { version = "0.45", default-features = false, features = ["memmap-fonts", "raster-images", "system-fonts", "text"] }
 serde.workspace = true
 serde_json.workspace = true
 zune-jpeg = "0.4"

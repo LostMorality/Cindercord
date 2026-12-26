@@ -79,6 +79,10 @@ pub enum TimeStyle {
    LongDateTime,
    /// `R`, like 2 hours ago.
    Relative,
+   /// `s`, like 12/08/2026, 4:20 PM.
+   ShortDateShortTime,
+   /// `S`, with the seconds.
+   ShortDateLongTime,
 }
 
 impl TimeStyle {
@@ -91,8 +95,25 @@ impl TimeStyle {
          b'f' => Self::ShortDateTime,
          b'F' => Self::LongDateTime,
          b'R' => Self::Relative,
+         b's' => Self::ShortDateShortTime,
+         b'S' => Self::ShortDateLongTime,
          _ => return None,
       })
+   }
+
+   #[must_use]
+   pub const fn letter(self) -> u8 {
+      match self {
+         Self::ShortTime => b't',
+         Self::LongTime => b'T',
+         Self::ShortDate => b'd',
+         Self::LongDate => b'D',
+         Self::ShortDateTime => b'f',
+         Self::LongDateTime => b'F',
+         Self::Relative => b'R',
+         Self::ShortDateShortTime => b's',
+         Self::ShortDateLongTime => b'S',
+      }
    }
 }
 
@@ -1042,6 +1063,9 @@ pub(crate) const fn civil(days: i64) -> (i64, usize, i64) {
    )
 }
 
+/// Writes the date at some seconds in a style, as read at `now`.
+pub type OwnDate = fn(i64, TimeStyle, i64) -> Option<String>;
+
 /// How a clock reads.
 #[derive(Clone, Copy, Debug)]
 pub struct Clock {
@@ -1049,6 +1073,8 @@ pub struct Clock {
    pub hour12: bool,
    /// Seconds east of UTC at a given moment.
    pub offset: fn(i64) -> i64,
+   /// The client's own way of writing a date, tried first.
+   pub own:    Option<OwnDate>,
 }
 
 impl Clock {
@@ -1059,6 +1085,7 @@ impl Clock {
       Self {
          hour12,
          offset: local_offset,
+         own: None,
       }
    }
 
@@ -1068,6 +1095,7 @@ impl Clock {
       Self {
          hour12,
          offset: |_| 0,
+         own: None,
       }
    }
 
@@ -1090,6 +1118,9 @@ impl Clock {
    /// the epoch) dates relative timestamps.
    #[must_use]
    pub fn format(&self, secs: i64, style: TimeStyle, now: i64) -> String {
+      if let Some(shown) = self.own.and_then(|own| own(secs, style, now)) {
+         return shown;
+      }
       if style == TimeStyle::Relative {
          return relative(secs, now);
       }
@@ -1118,6 +1149,11 @@ impl Clock {
          TimeStyle::LongDateTime => {
             let _ = write!(out, "{weekday}, {month_name} {day}, {year} at ");
             self.time(hour, minute, None, &mut out);
+         },
+         TimeStyle::ShortDateShortTime | TimeStyle::ShortDateLongTime => {
+            let exact = style == TimeStyle::ShortDateLongTime;
+            let _ = write!(out, "{month:02}/{day:02}/{year}, ");
+            self.time(hour, minute, exact.then_some(second), &mut out);
          },
          TimeStyle::Relative => {},
       }
@@ -1557,6 +1593,7 @@ mod tests {
       let east = Clock {
          hour12: true,
          offset: |_| 3600,
+         own:    None,
       };
       assert_eq!(east.format(1_765_000_000, TimeStyle::ShortTime, NOW), "6:46 AM");
       assert_eq!(Clock::utc(true).format(1_765_022_000, TimeStyle::ShortTime, NOW), "11:53 AM");

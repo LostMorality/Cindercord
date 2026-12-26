@@ -75,10 +75,12 @@ fn ready_text(ix: &Index<'_>, parse: &Func<'_>) -> Found<usize> {
 pub struct ReadySource {
    /// The handler, a future's poll `fn(out, self, cx) -> out` that parses the
    /// text.
-   pub handler: usize,
+   pub handler:  usize,
    /// `fn(&Arc<Frame>) -> &str`. Discord reads READY's text through it again
    /// after the parse to hydrate guilds from the spans the parse recorded.
-   pub text:    usize,
+   pub text:     usize,
+   /// A separate text accessor used to check the parsed slice at dispatch.
+   pub dispatch: Option<usize>,
 }
 
 /// The caller of [`ready_text`] and the call whose result it passes as the
@@ -86,14 +88,14 @@ pub struct ReadySource {
 /// only the handler's own reads.
 pub fn ready_source(ix: &Index<'_>, parse: &Func<'_>) -> Found<ReadySource> {
    ready_text(ix, parse).map_or_else(
-      |err| walked_source(ix).map_err(|walked| format!("{err}, {walked}")),
+      |err| walked_source(ix, parse).map_err(|walked| format!("{err}, {walked}")),
       |text| parsed_source(ix, text),
    )
 }
 
 /// The handler timing the walk's last step, and the accessor whose length it
 /// compares with [`WHOLE_MAX`].
-fn walked_source(ix: &Index<'_>) -> Found<ReadySource> {
+fn walked_source(ix: &Index<'_>, parse: &Func<'_>) -> Found<ReadySource> {
    const FINISH: &[u8] = b"ready.parse_finish";
    /// One past the longest READY that 101652 parses whole.
    const WHOLE_MAX: u64 = 0x20_0001;
@@ -117,18 +119,49 @@ fn walked_source(ix: &Index<'_>) -> Found<ReadySource> {
          })
          .then_some(source)
    });
+   let text = read.ok_or("READY walk measures no text")?;
    Ok(ReadySource {
       handler: handler.start,
-      text:    read.ok_or("READY walk measures no text")?,
+      text,
+      dispatch: dispatch_source(ix, parse, text)?,
    })
 }
 
 /// The caller of the parse at `text` and the call whose result it passes.
 fn parsed_source(ix: &Index<'_>, text: usize) -> Found<ReadySource> {
    let ptr = ix.isa.slot_arg(0).ok_or("no text argument register")?;
+   let (handler, text) = crate::only(feeds(ix, text, ptr, None), "READY text source")?;
+   Ok(ReadySource {
+      handler,
+      text,
+      dispatch: None,
+   })
+}
+
+/// The accessor at dispatch, where a caller of `parse` checks both words of the
+/// parsed slice against the text it is passed in `r8` and `r9`, unless that is
+/// `text` too.
+fn dispatch_source(ix: &Index<'_>, parse: &Func<'_>, text: usize) -> Found<Option<usize>> {
+   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
+      return Ok(None);
+   }
+   let mut found = parse
+      .callers()
+      .iter()
+      .flat_map(|caller| feeds(ix, caller.start, 8, Some(9)))
+      .map(|(_, source)| source)
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   let source = crate::only(found, "READY dispatch text")?;
+   Ok((source != text).then_some(source))
+}
+
+/// Callers passing the previous call's result as the text at `target`.
+fn feeds(ix: &Index<'_>, target: usize, ptr: Reg, len: Option<Reg>) -> Vec<(usize, usize)> {
    let ret = ix.isa.ret();
    let mut found = Vec::new();
-   for site in ix.call_sites(text) {
+   for site in ix.call_sites(target) {
       let Some(caller) = ix.function(site) else {
          continue;
       };
@@ -142,18 +175,20 @@ fn parsed_source(ix: &Index<'_>, text: usize) -> Found<ReadySource> {
       let Op::Call(source) = steps[call].op else {
          continue;
       };
-      let mut fed = false;
-      flow::follow(ix.isa, &steps[call + 1..=at], ret, |step, holds| {
-         if step.at == site {
-            fed = holds(ptr);
-         }
-      });
-      if fed {
+      let fed = |from, to| {
+         let mut passed = false;
+         flow::follow(ix.isa, &steps[call + 1..=at], from, |step, holds| {
+            if step.at == site {
+               passed = holds(to);
+            }
+         });
+         passed
+      };
+      if fed(ret, ptr) && len.is_none_or(|reg| fed(2, reg)) {
          found.push((caller.start, source));
       }
    }
-   let (handler, text) = crate::only(found, "READY text source")?;
-   Ok(ReadySource { handler, text })
+   found
 }
 
 /// Whether `func` stores `ptr` and `len` as it got them to adjacent words.

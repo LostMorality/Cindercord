@@ -64,6 +64,10 @@ interface appearance {
    /// screen change when Discord next builds their rows. `<t:..>` timestamps in message text
    /// stay as they are.
    set-timestamps: func(formats: timestamp-formats) -> result<look, look-error>;
+   /// `set-timestamps` with a format of its own for messages two to six days old, which read like
+   /// `older` with `none`. In these formats `{relative}` is how long ago the message was sent, like
+   /// `4 hours ago`. Messages on screen are built again when it changes, and at midnight.
+   set-timestamps-with-week: func(formats: timestamp-formats, last-week: option<string>) -> result<look, look-error>;
    /// Asks the user for a TTF or OTF file. False when they cancel.
    import-font: async func() -> result<bool, look-error>;
    /// Text already on screen keeps its face until Discord restarts.

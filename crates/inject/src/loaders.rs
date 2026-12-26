@@ -184,7 +184,11 @@ fn string_after<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 
 /// The inside of the object `key` names, up to its matching brace.
 fn object_after<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-   let body = value_after(text, key)?.strip_prefix('{')?;
+   object(value_after(text, key)?)
+}
+
+fn object(text: &str) -> Option<&str> {
+   let body = text.strip_prefix('{')?;
    let mut depth = 0u32;
    let mut quoted = false;
    let mut escaped = false;

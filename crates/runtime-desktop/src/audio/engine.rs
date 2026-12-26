@@ -455,8 +455,123 @@ struct Stream {
 /// How much audio the stream buffers, in 100 ns units.
 const BUFFER: i64 = 2_000_000;
 
+/// What the microphone's own processing does to a recording, where its driver
+/// has any.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cleaning {
+   pub noise: bool,
+   pub echo:  bool,
+}
+
+/// `AudioClientProperties`.
+#[repr(C)]
+struct ClientProperties {
+   size:     u32,
+   offload:  i32,
+   category: u32,
+   options:  u32,
+}
+
+/// `AUDIO_EFFECT`.
+#[repr(C)]
+struct Effect {
+   id:       Guid,
+   settable: i32,
+   on:       u32,
+}
+
+impl Cleaning {
+   /// Asks for the processing a call gets, which a stream has to do before it
+   /// opens. A driver without any leaves the sound as it is.
+   fn prepare(self, client: &Object) -> Result<(), String> {
+      if !(self.noise || self.echo) {
+         return Ok(());
+      }
+      let client = query(client, &com::IID_IAUDIO_CLIENT2, "IAudioClient2")?;
+      let properties = ClientProperties {
+         #[expect(clippy::cast_possible_truncation, reason = "sixteen bytes")]
+         size: size_of::<ClientProperties>() as u32,
+         offload: 0,
+         category: com::AUDIO_CATEGORY_COMMUNICATIONS,
+         options: 0,
+      };
+      // SAFETY: slot 16 of `IAudioClient2` is `SetClientProperties`, which
+      // reads the struct it is given for the call.
+      check(
+         unsafe {
+            method::<unsafe extern "system" fn(Com, *const ClientProperties) -> HResult>(
+               client.raw(),
+               16,
+            )(client.raw(), &raw const properties)
+         },
+         "SetClientProperties",
+      )
+   }
+
+   /// Turns each of the two on or off, on an open stream. Windows has a say in
+   /// that from 11 on.
+   fn apply(self, client: &Object) -> Result<(), String> {
+      // SAFETY: slot 14 of `IAudioClient` is `GetService`.
+      let manager = out_object("IAudioEffectsManager", |out| unsafe {
+         method::<unsafe extern "system" fn(Com, *const Guid, *mut Com) -> HResult>(
+            client.raw(),
+            14,
+         )(client.raw(), &com::IID_IAUDIO_EFFECTS_MANAGER, out)
+      })?;
+      let mut list = ptr::null_mut::<Effect>();
+      let mut count = 0u32;
+      // SAFETY: slot 5 of `IAudioEffectsManager` is `GetAudioEffects`, which
+      // allocates the list for its caller.
+      check(
+         unsafe {
+            method::<unsafe extern "system" fn(Com, *mut *mut Effect, *mut u32) -> HResult>(
+               manager.raw(),
+               5,
+            )(manager.raw(), &raw mut list, &raw mut count)
+         },
+         "GetAudioEffects",
+      )?;
+      for at in 0..count as usize {
+         if list.is_null() {
+            break;
+         }
+         // SAFETY: `count` effects are at `list`, plain data.
+         let effect = unsafe { list.add(at).read() };
+         let wanted = if effect.id == com::AUDIO_EFFECT_NOISE_SUPPRESSION {
+            self.noise
+         } else if effect.id == com::AUDIO_EFFECT_ECHO_CANCELLATION {
+            self.echo
+         } else {
+            continue;
+         };
+         if effect.settable == 0 || (effect.on != 0) == wanted {
+            continue;
+         }
+         // SAFETY: slot 6 is `SetAudioEffectState`, the effect's id by value.
+         let set = unsafe {
+            method::<unsafe extern "system" fn(Com, Guid, u32) -> HResult>(manager.raw(), 6)(
+               manager.raw(),
+               effect.id,
+               u32::from(wanted),
+            )
+         };
+         if let Err(err) = check(set, "SetAudioEffectState") {
+            log::info!("microphone processing: {err}");
+         }
+      }
+      // SAFETY: the list is ours to free, null when there is none.
+      unsafe { com::CoTaskMemFree(list.cast()) };
+      Ok(())
+   }
+}
+
 impl Stream {
-   fn open(device: &Object, format: &WaveFormat, service: &Guid) -> Result<Self, String> {
+   fn open(
+      device: &Object,
+      format: &WaveFormat,
+      service: &Guid,
+      cleaning: Option<Cleaning>,
+   ) -> Result<Self, String> {
       // SAFETY: slot 3 of `IMMDevice` is `Activate`; slots 3, 4 and 14 of
       // `IAudioClient` are `Initialize`, `GetBufferSize` and `GetService`.
       unsafe {
@@ -471,6 +586,9 @@ impl Stream {
                out.cast(),
             )
          })?;
+         if let Some(Err(err)) = cleaning.map(|cleaning| cleaning.prepare(&client)) {
+            log::info!("microphone processing: {err}");
+         }
          check(
             method::<
                unsafe extern "system" fn(
@@ -494,6 +612,12 @@ impl Stream {
             ),
             "opening the audio stream",
          )?;
+         if let Some(Err(err)) = cleaning
+            .filter(|cleaning| *cleaning != Cleaning::default())
+            .map(|cleaning| cleaning.apply(&client))
+         {
+            log::info!("microphone processing: {err}, the driver's defaults stay");
+         }
          let mut frames = 0u32;
          check(
             method::<unsafe extern "system" fn(Com, *mut u32) -> HResult>(client.raw(), 4)(
@@ -580,7 +704,7 @@ impl Output {
       let device = endpoint(device, com::E_RENDER)?;
       let format = WaveFormat::float(channels, rate);
       Ok(Self {
-         stream: Stream::open(&device, &format, &com::IID_IAUDIO_RENDER_CLIENT)?,
+         stream: Stream::open(&device, &format, &com::IID_IAUDIO_RENDER_CLIENT, None)?,
          channels,
       })
    }
@@ -666,10 +790,15 @@ pub struct Input {
 impl Input {
    /// Opens `device` (the default input for `None`) as mono at `rate`. COM
    /// must be initialised on this thread.
-   pub fn open(device: Option<&str>, rate: u32) -> Result<Self, String> {
+   pub fn open(device: Option<&str>, rate: u32, cleaning: Cleaning) -> Result<Self, String> {
       let device = endpoint(device, com::E_CAPTURE)?;
       let format = WaveFormat::float(1, rate);
-      let mut stream = Stream::open(&device, &format, &com::IID_IAUDIO_CAPTURE_CLIENT)?;
+      let mut stream = Stream::open(
+         &device,
+         &format,
+         &com::IID_IAUDIO_CAPTURE_CLIENT,
+         Some(cleaning),
+      )?;
       stream.start()?;
       Ok(Self { stream })
    }

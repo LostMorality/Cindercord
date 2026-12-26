@@ -66,6 +66,31 @@ pub struct MessageToolbar {
    pub inlined: bool,
 }
 
+/// Checks that `child_node` and `other` add to the same kind of node: copies
+/// of one function, which call the same two others.
+pub fn same_nodes(ix: &Index<'_>, child_node: usize, other: usize) -> Found<()> {
+   let calls = |func| -> Found<Vec<usize>> {
+      let steps = ix.func(func)?.steps();
+      Ok(steps
+         .iter()
+         .filter_map(|step| {
+            match step.op {
+               Op::Call(callee) => Some(callee),
+               _ => None,
+            }
+         })
+         .collect())
+   };
+   let wanted = calls(child_node)?;
+   if child_node == other || (!wanted.is_empty() && calls(other)? == wanted) {
+      Ok(())
+   } else {
+      Err(format!(
+         "{other:#x} doesn't add to nodes the way {child_node:#x} does"
+      ))
+   }
+}
+
 pub fn message_toolbar(ix: &Index<'_>, child_node: usize) -> Found<MessageToolbar> {
    let quick = ix.literal(QUICK_REACTION).one("quick reaction")?;
    let toolbar = quick.callers().one("message toolbar")?;

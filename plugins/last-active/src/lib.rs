@@ -20,6 +20,7 @@ use sunbird::plugin::{
    },
    surfaces::{
       Listener,
+      call,
       listen,
    },
    types::Icon,
@@ -37,7 +38,11 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    MenusKind,
+   NoticesOp,
    Surface,
+   ToJson as _,
+   ToastKind,
+   toast_args,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
@@ -51,10 +56,10 @@ enum Hook {
 /// The row's id on the `menus` surface.
 const ROW: &str = "last-active";
 const OWN: &str = "Your Last Message";
-const OWN_ICON: &str = "Clock";
+const OWN_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#aa6746"><path fill-rule="evenodd" d="M12,2 C17.5228475,2 22,6.4771525 22,12 C22,17.5228475 17.5228475,22 12,22 C6.4771525,22 2,17.5228475 2,12 C2,6.4771525 6.4771525,2 12,2 Z M12,4 C7.581722,4 4,7.581722 4,12 C4,16.418278 7.581722,20 12,20 C16.418278,20 20,16.418278 20,12 C20,7.581722 16.418278,4 12,4 Z M12,6 C12.5128358,6 12.9355072,6.38604019 12.9932723,6.88337887 L13,7 L13,11.5857864 L14.7071068,13.2928932 C15.0976311,13.6834175 15.0976311,14.3165825 14.7071068,14.7071068 C14.3466228,15.0675907 13.7793918,15.0953203 13.3871006,14.7902954 L13.2928932,14.7071068 L11.2928932,12.7071068 C11.1366129,12.5508265 11.0374017,12.3481451 11.0086724,12.131444 L11,12 L11,7 C11,6.44771525 11.4477153,6 12,6 Z"/></svg>"##;
 const USER: &str = "User's Last Message";
-/// Mana has no double chevron pointing up, the original's mark.
-const USER_ICON: &str = "ChevronLargeUp";
+const USER_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 52 52" fill="#aa6746"><path d="M11.4,21.6L24.9,7.9c0.6-0.6,1.6-0.6,2.2,0l13.5,13.7c0.6,0.6,0.6,1.6,0,2.2L38.4,26c-0.6,0.6-1.6,0.6-2.2,0l-9.1-9.4c-0.6-0.6-1.6-0.6-2.2,0l-9.1,9.3c-0.6,0.6-1.6,0.6-2.2,0l-2.2-2.2C10.9,23.1,10.9,22.2,11.4,21.6z"/><path d="M11.4,39.7L24.9,26c0.6-0.6,1.6-0.6,2.2,0l13.5,13.7c0.6,0.6,0.6,1.6,0,2.2l-2.2,2.2c-0.6,0.6-1.6,0.6-2.2,0l-9.1-9.4c-0.6-0.6-1.6-0.6-2.2,0L15.8,44c-0.6,0.6-1.6,0.6-2.2,0l-2.2-2.2C10.9,41.2,10.9,40.2,11.4,39.7z"/></svg>"##;
+const COLOR: u32 = 0xAA_6746;
 
 thread_local! {
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
@@ -65,7 +70,7 @@ fn row(label: &str, icon: &str, conditional: bool) -> MenuAction {
    MenuAction {
       row: Choice {
          label: label.to_owned(),
-         icon: Some(Icon::Mana(icon.to_owned())),
+         icon: Some(Icon::Svg(icon.to_owned())),
          danger: false,
       },
       priority: 0,
@@ -161,11 +166,24 @@ async fn dm_with(user: u64) -> Option<u64> {
    })
 }
 
+/// A toast that looks like `kind`, or a plain one where the client has no others.
+fn show(kind: ToastKind, text: &str) {
+   if call(
+      Surface::Notices.name(),
+      NoticesOp::Toast.name(),
+      &toast_args(text, kind),
+   )
+   .is_err()
+   {
+      toast(text);
+   }
+}
+
 /// Jumps to the last message of `user` in the channel that is open.
 async fn jump_to_theirs(user: u64) {
    let place = current_place();
    let Some(channel) = place.channel else {
-      toast("Channel information not available.");
+      show(ToastKind::Critical, "Channel information not available.");
       return;
    };
    let guild = match place.guild {
@@ -175,7 +193,7 @@ async fn jump_to_theirs(user: u64) {
             Ok(guild) => guild,
             Err(err) => {
                write(Level::Warn, &format!("looking up channel {channel}: {err}"));
-               toast("Channel information not available.");
+               show(ToastKind::Critical, "Channel information not available.");
                return;
             },
          }
@@ -194,7 +212,7 @@ async fn jump_to_own(channel: u64) {
       Ok(guild) => jump(guild, channel, me).await,
       Err(err) => {
          write(Level::Warn, &format!("looking up channel {channel}: {err}"));
-         toast("Channel information not available.");
+         show(ToastKind::Critical, "Channel information not available.");
       },
    }
 }
@@ -273,14 +291,14 @@ async fn jump(guild: Option<u64>, channel: u64, user: u64) {
          let guild = guild.map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
          if let Err(err) = open_url(&format!("discord://-/channels/{guild}/{channel}/{id}")) {
             write(Level::Warn, &format!("opening message: {}", err.name()));
-            toast("Failed to jump to message. Check console for details.");
+            show(ToastKind::Critical, "Failed to jump to message. Check console for details.");
          }
       },
-      Ok(Found::None) => toast("Couldn't find any recent messages from this user."),
+      Ok(Found::None) => show(ToastKind::Critical, "Couldn't find any recent messages from this user."),
       Ok(Found::Indexing) => toast("Discord is still indexing this channel. Try again shortly."),
       Err(err) => {
          write(Level::Warn, &format!("finding last message: {err}"));
-         toast("Failed to find messages. Check console for details.");
+         show(ToastKind::Critical, "Failed to find messages. Check console for details.");
       },
    }
 }
@@ -291,7 +309,8 @@ struct LastActive;
    platform: "desktop",
    grants: [discord_read, gateway, surfaces],
    description: "A plugin to jump to last active message from yourself or another user in a channel/server.",
-   version: "1.1.0",
+   version: "1.1.1",
+   min_sunbird: "2026.12.25.1200",
    author: "Cindercord",
    tags: Hook,
 )]
@@ -359,7 +378,8 @@ impl Plugin for LastActive {
          (OWN, OWN_ICON)
       };
       Some(format!(
-         r#"[{{"id":"{ROW}","label":"{label}","icon":"{icon}"}}]"#
+         r#"[{{"id":"{ROW}","label":"{label}","color":{COLOR},"icon":{}}}]"#,
+         icon.to_json()
       ))
    }
 

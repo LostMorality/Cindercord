@@ -30,6 +30,7 @@ pub use app::{
    MediaButton,
    Message,
    Method,
+   Notice,
    Panel,
    Playing,
    Posted,
@@ -42,6 +43,7 @@ pub use app::{
    User,
    UserAction,
    run,
+   run_offering,
    run_with_settings,
    run_with_storage,
 };
@@ -101,6 +103,16 @@ pub struct RawRequest {
 macro_rules! scenario {
    ($name:ident, | $app:ident | $body:block) => {
       $crate::scenario!($name, storage = None, |$app| $body);
+   };
+   ($name:ident, offers = $area:expr, | $app:ident | $body:block) => {
+      #[test]
+      fn $name() {
+         $crate::run_offering(
+            concat!(module_path!(), "::", stringify!($name)),
+            $area,
+            |$app: &$crate::App| $body,
+         );
+      }
    };
    ($name:ident, storage = $storage:expr, | $app:ident | $body:block) => {
       $crate::scenario!($name, storage = $storage, settings = &[], |$app| $body);

@@ -8,6 +8,7 @@ use plugin_harness::{
    Host,
    Paths,
    Session,
+   scenario,
 };
 use serde_json::{
    Value,
@@ -238,3 +239,17 @@ fn a_pin_notice_about_my_message_counts_as_a_reply() {
       assert!(mentions(session, &pin).is_empty());
    });
 }
+
+scenario!(greys_the_whitelist_out_while_every_reply_pings, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   app.offers(phoenix_runtime::Surface::SettingsPages);
+   app.restart();
+
+   let off = &app.field_looks()["replyPingWhitelist"]["off_while"];
+   assert_eq!((&off["key"], &off["is"]), (&"alwaysPingOnReply".into(), &true.into()));
+
+   app.turn(false);
+   assert!(app.field_looks().is_null());
+});

@@ -4,11 +4,13 @@
 //! headers draw with a header `String` and a tooltip `SmolStr`, which they
 //! clone. A detour replaces the two once the builder returns, so `<t:..>`
 //! timestamps in message text, formatted by the same code elsewhere, stay
-//! Discord's.
+//! Discord's. A thread has the rows built again when a text of theirs changes,
+//! at midnight or as an age in it does.
 
 use std::{
    sync::{
       Arc,
+      Condvar,
       Mutex,
       OnceLock,
       PoisonError,
@@ -19,6 +21,7 @@ use std::{
       },
    },
    time::{
+      Duration,
       SystemTime,
       UNIX_EPOCH,
    },
@@ -29,15 +32,12 @@ use phoenix_runtime::{
    markup::local_offset,
    timestamps::Timestamps,
 };
-use phoenix_sigs::locate::message::{
-   self,
-   MessageTimes,
-};
+use phoenix_sigs::locate::message::MessageTimes;
 
 use crate::gpui::SharedString;
 
 /// `fn(view: sret, row, ..)`, nine words on every build the locator passes
-/// ([`message::TIME_ARGS`]), the slot first.
+/// ([`phoenix_sigs::locate::message::TIME_ARGS`]), the slot first.
 type BuildFn =
    unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, usize, usize, usize, usize) -> *mut u8;
 
@@ -51,14 +51,7 @@ const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 /// Hooks the builder from [`crate::prepare`].
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    const WHAT: &str = "timestamps: builder hook failed";
-   let found = crate::located::get("message::message_times", || {
-      let row = crate::located::MESSAGE_ROW.get(ix)?;
-      let body = crate::located::get("message::message_body", || {
-         message::message_body(ix, row.func)
-      })?;
-      message::message_times(ix, &row, &body)
-   });
-   let found = match found {
+   let found = match crate::located::MESSAGE_TIMES.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("timestamps: {err}, Discord's stay");
@@ -95,6 +88,7 @@ pub fn set(id: u64, formats: Timestamps) -> bool {
       return false;
    }
    *FORMATS.lock().unwrap_or_else(PoisonError::into_inner) = Some((id, Arc::new(formats)));
+   REFRESH.lock().unwrap_or_else(PoisonError::into_inner).due = None;
    crate::accessories::redraw();
    true
 }
@@ -106,6 +100,72 @@ pub fn release(id: u64) {
       *formats = None;
       drop(formats);
       crate::accessories::redraw();
+   }
+}
+
+/// When the text of a message built since the last refresh reads something
+/// else, in seconds since the Unix epoch.
+struct Refresh {
+   due:     Option<i64>,
+   started: bool,
+}
+
+static REFRESH: Mutex<Refresh> = Mutex::new(Refresh {
+   due:     None,
+   started: false,
+});
+static SOONER: Condvar = Condvar::new();
+
+fn unix_now() -> Option<i64> {
+   SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .ok()
+      .and_then(|now| i64::try_from(now.as_secs()).ok())
+}
+
+/// Has the messages on screen built again at `due`.
+fn refresh_at(due: i64) {
+   let mut refresh = REFRESH.lock().unwrap_or_else(PoisonError::into_inner);
+   if refresh.due.is_some_and(|sooner| sooner <= due) {
+      return;
+   }
+   refresh.due = Some(due);
+   if refresh.started {
+      SOONER.notify_one();
+      return;
+   }
+   refresh.started = std::thread::Builder::new()
+      .name("sunbird-timestamps".to_owned())
+      .spawn(keep_fresh)
+      .is_ok();
+}
+
+/// Redraws the messages each time one is due, which says when the next is.
+fn keep_fresh() {
+   let mut refresh = REFRESH.lock().unwrap_or_else(PoisonError::into_inner);
+   loop {
+      let wait = match (refresh.due, unix_now()) {
+         (Some(due), Some(now)) => due - now,
+         _ => i64::MAX,
+      };
+      if wait > 0 {
+         let wait = Duration::from_secs(wait.unsigned_abs().min(86_400));
+         refresh = SOONER
+            .wait_timeout(refresh, wait)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+         continue;
+      }
+      refresh.due = None;
+      drop(refresh);
+      if FORMATS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .is_some()
+      {
+         crate::accessories::redraw();
+      }
+      refresh = REFRESH.lock().unwrap_or_else(PoisonError::into_inner);
    }
 }
 
@@ -148,25 +208,27 @@ unsafe extern "C" fn build(
    reason = "the view's fields are word aligned"
 )]
 unsafe fn rewrite(view: *mut u8, found: &MessageTimes, formats: &Timestamps) {
+   /// Earliest plausible message timestamp (April 2015, before Discord launched).
+   /// Guards against non-snowflake words (such as heap addresses) formatting as 1/1/15.
+   const EARLIEST_SECS: i64 = 1_430_000_000;
    // SAFETY: the id is a `u64` field of the view.
    let id = unsafe { view.add(found.message_id).cast::<u64>().read_unaligned() };
-   let now = SystemTime::now()
-      .duration_since(UNIX_EPOCH)
-      .ok()
-      .and_then(|now| i64::try_from(now.as_secs()).ok());
-   let (Some(now), Ok(secs), false) = (
-      now,
+   let (Some(now), Ok(secs)) = (
+      unix_now(),
       i64::try_from(((id >> 22) + DISCORD_EPOCH) / 1000),
-      id >> 22 == 0,
    ) else {
       return;
    };
+   if secs < EARLIEST_SECS {
+      return;
+   }
+   refresh_at(now + formats.changes_in(secs, now, local_offset));
    if let Some(text) = formats.header(secs, now, local_offset) {
       // SAFETY: the header is a `String` field of the view.
       unsafe { crate::builtins::replace_string(view.add(found.header), &text) };
    }
    let (Some(text), (_, Some(dealloc))) = (
-      formats.tooltip(secs, local_offset),
+      formats.tooltip(secs, now, local_offset),
       crate::discord::host_allocator(),
    ) else {
       return;

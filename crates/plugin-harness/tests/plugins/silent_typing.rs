@@ -1,11 +1,15 @@
 use std::time::Duration;
 
-use phoenix_runtime::MountSlot;
+use phoenix_runtime::{
+   MountSlot,
+   Surface,
+};
 use plugin_harness::{
    Host,
    Routine,
    scenario,
 };
+use serde_json::json;
 
 scenario!(keeps_typing_from_discord, |app| {
    assert!(!app.reports(Routine::Typing));
@@ -86,4 +90,37 @@ scenario!(shows_typing_for_a_while_after_a_message, |app| {
 
    app.elapse(Duration::from_secs(2));
    assert_eq!(button(), "Typing Hidden (Global)");
+});
+
+scenario!(the_message_box_menu_turns_the_switches, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   app.offers(Surface::Menus);
+   app.restart();
+   let here = json!({});
+   let row = app.menu_rows("textarea", &here).remove(0);
+   assert_eq!((&row["label"], &row["before"]), (&json!("Silent Typing"), &json!("submit-button")));
+   assert_eq!(row["children"][0], json!({"id": "enabled", "label": "Enabled", "checked": true}));
+
+   app.press_menu_row("textarea", &here, &["vc-silent-typing", "enabled"]);
+
+   assert!(app.reports(Routine::Typing));
+   assert_eq!(app.menu_rows("textarea", &here)[0]["children"][0]["checked"], false);
+   app.setting("chatContextMenu").switch(false);
+   assert!(app.menu_rows("textarea", &here).is_empty());
+});
+
+scenario!(stays_pressed_on_once_the_button_is_hidden, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   app.setting("chatIconLeftClickAction").pick("global");
+   app.setting("enabled").switch(false);
+   app.button(MountSlot::ComposerActions).press();
+   assert!(!app.reports(Routine::Typing));
+
+   app.setting("chatIcon").switch(false);
+
+   assert!(!app.reports(Routine::Typing));
 });

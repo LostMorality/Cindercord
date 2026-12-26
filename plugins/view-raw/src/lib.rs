@@ -15,6 +15,7 @@ use sunbird::plugin::{
    },
    stores::{
       Cell,
+      find_message,
       sql,
    },
    surfaces::{
@@ -57,6 +58,7 @@ use sunbird::plugin::{
    },
 };
 use sunbird_sdk::{
+   ComposerKind,
    MenusKind,
    ProfileKind,
    Surface,
@@ -65,11 +67,13 @@ use sunbird_sdk::{
 const LABEL: &str = "View Raw";
 /// Users' fields the original's Strip Sensitive Data takes out.
 const SENSITIVE: [&str; 4] = ["email", "phone", "storeCountry", "personalConnectionId"];
+/// The rows' icon on phones, whose menus only draw Discord's own.
 const ROW_ICON: &str = "AngleBrackets";
-const HOVER_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path d="M12.9297 3.25007C12.7343 3.05261 12.4154 3.05226 12.2196 3.24928L11.5746 3.89824C11.3811 4.09297 11.3808 4.40733 11.5739 4.60245L16.5685 9.64824C16.7614 9.84309 16.7614 10.1569 16.5685 10.3517L11.5739 15.3975C11.3808 15.5927 11.3811 15.907 11.5746 16.1017L12.2196 16.7507C12.4154 16.9477 12.7343 16.9474 12.9297 16.7499L19.2604 10.3517C19.4532 10.1568 19.4532 9.84314 19.2604 9.64832L12.9297 3.25007Z"/><path d="M8.42616 4.60245C8.6193 4.40733 8.61898 4.09297 8.42545 3.89824L7.78047 3.24928C7.58466 3.05226 7.26578 3.05261 7.07041 3.25007L0.739669 9.64832C0.5469 9.84314 0.546901 10.1568 0.739669 10.3517L7.07041 16.7499C7.26578 16.9474 7.58465 16.9477 7.78047 16.7507L8.42545 16.1017C8.61898 15.907 8.6193 15.5927 8.42616 15.3975L3.43155 10.3517C3.23869 10.1569 3.23869 9.84309 3.43155 9.64824L8.42616 4.60245Z"/></svg>"#;
+const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path d="M12.9297 3.25007C12.7343 3.05261 12.4154 3.05226 12.2196 3.24928L11.5746 3.89824C11.3811 4.09297 11.3808 4.40733 11.5739 4.60245L16.5685 9.64824C16.7614 9.84309 16.7614 10.1569 16.5685 10.3517L11.5739 15.3975C11.3808 15.5927 11.3811 15.907 11.5746 16.1017L12.2196 16.7507C12.4154 16.9477 12.7343 16.9474 12.9297 16.7499L19.2604 10.3517C19.4532 10.1568 19.4532 9.84314 19.2604 9.64832L12.9297 3.25007Z"/><path d="M8.42616 4.60245C8.6193 4.40733 8.61898 4.09297 8.42545 3.89824L7.78047 3.24928C7.58466 3.05226 7.26578 3.05261 7.07041 3.25007L0.739669 9.64832C0.5469 9.84314 0.546901 10.1568 0.739669 10.3517L7.07041 16.7499C7.26578 16.9474 7.58465 16.9477 7.78047 16.7507L8.42545 16.1017C8.61898 15.907 8.6193 15.5927 8.42616 15.3975L3.43155 10.3517C3.23869 10.1569 3.23869 9.84309 3.43155 9.64824L8.42616 4.60245Z"/></svg>"#;
 /// The host's name for whichever Copy ID row a menu has.
 const COPY_ID: &str = "copy-id";
 const GUILD_ROW: &str = "vc-view-guild-raw";
+const ROLE_ROW: &str = "vc-view-role-raw";
 const PROFILE_ROW: &str = "vc-view-profile-raw";
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
@@ -83,8 +87,12 @@ enum Hook {
    Menu,
    GuildRows,
    GuildPressed,
+   RoleRows,
+   RolePressed,
    ProfileRows,
    ProfilePressed,
+   /// A right click on the hover bar's button.
+   HoverContext,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
@@ -138,6 +146,7 @@ struct Page {
 #[derive(Default)]
 struct Held {
    hover:     Option<HoverAction>,
+   context:   Option<Listener>,
    message:   Option<Action>,
    rows:      Vec<Action>,
    listeners: Vec<Listener>,
@@ -418,6 +427,35 @@ async fn show_guild(guild: u64) {
    tell("Guild", data.as_ref());
 }
 
+async fn show_role(guild: u64, role: u64) {
+   let data = cached(
+      "SELECT CAST(v AS TEXT) FROM guilds WHERE k = ? LIMIT 1",
+      vec![format!("{guild:020}")],
+   )
+   .await;
+   // A list, or an object by id.
+   let roles = data.and_then(|data| data.get("roles"));
+   let within = roles.and_then(|roles| {
+      roles
+         .items()
+         .into_iter()
+         .chain(roles.entries().into_iter().map(|(_, role)| role))
+         .find(|found| found.get("id").and_then(|id| id.unsigned()) == Some(role))
+   });
+   // Some builds keep a server's roles in a table of their own.
+   let data = match within {
+      Some(data) => Some(data),
+      None => {
+         cached(
+            "SELECT CAST(v AS TEXT) FROM roles WHERE k = ? LIMIT 1",
+            vec![format!("{guild:020}:{role:020}")],
+         )
+         .await
+      },
+   };
+   tell("Role", data.as_ref());
+}
+
 async fn show_profile(user: u64, guild: Option<u64>) {
    let path = guild.map_or_else(
       || format!("/users/{user}/profile?with_mutual_guilds=false"),
@@ -434,10 +472,18 @@ async fn show_profile(user: u64, guild: Option<u64>) {
    toast(&format!("Couldn't load the profile: {failed}"));
 }
 
+fn on_phone() -> bool {
+   matches!(running_on(), Platform::Android | Platform::Ios)
+}
+
 fn row() -> Choice {
    Choice {
       label:  LABEL.to_owned(),
-      icon:   Some(Icon::Mana(ROW_ICON.to_owned())),
+      icon:   Some(if on_phone() {
+         Icon::Mana(ROW_ICON.to_owned())
+      } else {
+         Icon::Svg(ICON.to_owned())
+      }),
       danger: false,
    }
 }
@@ -462,18 +508,35 @@ fn sync_message_row(wanted: bool) -> Result<(), UiError> {
    })
 }
 
+/// Listens for right clicks on the hover bar's button, `None` where the client
+/// doesn't tell them.
+fn listen_context(tag: u32) -> Option<Listener> {
+   listen(
+      tag,
+      Surface::Composer.name(),
+      ComposerKind::ButtonContext.name(),
+      r#"{"place":"message"}"#,
+   )
+   .ok()
+}
+
 /// Puts up the hover bar's button, named after what a click on it does.
 fn sync_hover(method: Click) {
    HELD.with_borrow_mut(|held| {
       held.hover = None;
-      let label = match method {
-         Click::Left => "View Raw (Left Click)",
-         Click::Right => "Copy Raw (Left Click)",
+      if held.context.is_none() {
+         held.context = listen_context(Hook::HoverContext.into());
+      }
+      let label = match (method, held.context.is_some()) {
+         (Click::Left, true) => "View Raw (Left Click) / Copy Raw (Right Click)",
+         (Click::Right, true) => "Copy Raw (Left Click) / View Raw (Right Click)",
+         (Click::Left, false) => "View Raw (Left Click)",
+         (Click::Right, false) => "Copy Raw (Left Click)",
       };
       match add_hover_button(Hook::Hover.into(), &HoverButton {
          row:         Choice {
             label:  label.to_owned(),
-            icon:   Some(Icon::Svg(HOVER_ICON.to_owned())),
+            icon:   Some(Icon::Svg(ICON.to_owned())),
             danger: false,
          },
          priority:    0,
@@ -514,6 +577,10 @@ fn add_rows() {
       (Hook::GuildRows, MenusKind::Rows.name()),
       (Hook::GuildPressed, MenusKind::Pressed.name()),
    ]);
+   let role = listen_pair(Surface::Menus, r#"{"target":"role"}"#, [
+      (Hook::RoleRows, MenusKind::Rows.name()),
+      (Hook::RolePressed, MenusKind::Pressed.name()),
+   ]);
    let profile = listen_pair(Surface::Profile, "null", [
       (Hook::ProfileRows, ProfileKind::OverflowRows.name()),
       (Hook::ProfilePressed, ProfileKind::Pressed.name()),
@@ -544,8 +611,20 @@ fn add_rows() {
    }
    HELD.with_borrow_mut(|held| {
       held.rows = rows;
-      held.listeners = guild.into_iter().chain(profile).flatten().collect();
+      held.listeners = guild.into_iter().chain(role).chain(profile).flatten().collect();
    });
+}
+
+/// Shows or copies a message whose hover bar button was clicked.
+fn hovered(message: &Message, copies: bool) {
+   let found = message.json();
+   if found.kind() != Kind::Object {
+      toast("Message is not cached, nothing to show");
+   } else if copies {
+      copy_message(&found);
+   } else {
+      show_message(&found);
+   }
 }
 
 struct ViewRaw;
@@ -555,8 +634,8 @@ struct ViewRaw;
    grants: [gateway, discord_read, surfaces],
    tags: Hook,
    description: "Copy and view the raw content/data of any message, channel or guild",
-   version: "1.3.0",
-   min_sunbird: "2026.12.24.0100",
+   version: "1.4.0",
+   min_sunbird: "2026.12.25.1200",
    author: "cmdr-chara",
 )]
 impl Plugin for ViewRaw {
@@ -564,7 +643,7 @@ impl Plugin for ViewRaw {
       let options = Options::load();
       sync_hover(options.click_method);
       sync_message_row(options.message_menu).map_err(|err| err.name())?;
-      if !matches!(running_on(), Platform::Android | Platform::Ios) {
+      if !on_phone() {
          add_rows();
       }
       Ok(())
@@ -594,10 +673,22 @@ impl Plugin for ViewRaw {
       match tag {
          Hook::GuildRows => {
             Some(format!(
-               r#"[{{"id":"{GUILD_ROW}","label":"{LABEL}","icon":"{ROW_ICON}","group":["{COPY_ID}","above-last"]}}]"#
+               r#"[{{"id":"{GUILD_ROW}","label":"{LABEL}","icon":{},"group":["{COPY_ID}","above-last"]}}]"#,
+               ICON.to_json()
             ))
          },
-         Hook::ProfileRows => Some(format!(r#"[{{"id":"{PROFILE_ROW}","label":"{LABEL}"}}]"#)),
+         Hook::RoleRows => {
+            Some(format!(
+               r#"[{{"id":"{ROLE_ROW}","label":"{LABEL}","icon":{}}}]"#,
+               ICON.to_json()
+            ))
+         },
+         Hook::ProfileRows => {
+            Some(format!(
+               r#"[{{"id":"{PROFILE_ROW}","label":"{LABEL}","icon":{}}}]"#,
+               ICON.to_json()
+            ))
+         },
          _ => None,
       }
    }
@@ -608,12 +699,29 @@ impl Plugin for ViewRaw {
       };
       let id = pressed.get("id").and_then(|id| id.text());
       match tag {
+         Hook::HoverContext => {
+            let right = pressed.get("mouse").and_then(|mouse| mouse.text()).as_deref() == Some("right");
+            let message = pressed.get("message").and_then(|message| message.unsigned());
+            if let Some(id) = message.filter(|_| right)
+               && let Some(message) = find_message(id).await
+            {
+               hovered(&message, Options::load().click_method == Click::Left);
+            }
+         },
          Hook::GuildPressed if id.as_deref() == Some(GUILD_ROW) => {
             if let Some(guild) = pressed
                .get("context")
                .and_then(|context| context.get("guild_id")?.unsigned())
             {
                show_guild(guild).await;
+            }
+         },
+         Hook::RolePressed if id.as_deref() == Some(ROLE_ROW) => {
+            let context = pressed.get("context");
+            let read = |key| context.as_ref()?.get(key)?.unsigned();
+            let guild = read("guild_id").or_else(|| current_place().guild);
+            if let (Some(guild), Some(role)) = (guild, read("role_id")) {
+               show_role(guild, role).await;
             }
          },
          Hook::ProfilePressed if id.as_deref() == Some(PROFILE_ROW) => {
@@ -658,13 +766,9 @@ impl Plugin for ViewRaw {
    }
 
    async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
-      let found = message.json();
-      if found.kind() != Kind::Object {
-         toast("Message is not cached, nothing to show");
-      } else if tag == Hook::Hover && Options::load().click_method == Click::Right {
-         copy_message(&found);
-      } else {
-         show_message(&found);
-      }
+      hovered(
+         message,
+         tag == Hook::Hover && Options::load().click_method == Click::Right,
+      );
    }
 }

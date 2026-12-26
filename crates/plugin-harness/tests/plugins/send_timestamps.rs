@@ -36,18 +36,16 @@ scenario!(shows_every_format_of_the_picked_time, |app| {
    app.page().type_text(0, "2/29/2028, 12:05 am");
 
    let page = app.page();
-   let texts = page.texts();
-   for shown in [
-      "12:05 AM",
-      "12:05:00 AM",
-      "2/29/2028",
-      "2/29/2028, 12:05 AM",
-      "2/29/2028, 12:05:00",
-      "February 29, 2028",
-      "February 29, 2028 at",
-      "Tuesday, February",
-      "29, 2028 at 12:05 AM",
-   ] {
-      assert!(texts.contains(&shown), "no {shown:?} in {texts:?}");
+   let texts = page.markups();
+   let picked = texts
+      .iter()
+      .find_map(|text| text.strip_prefix("<t:")?.strip_suffix(":f>"))
+      .unwrap_or_else(|| panic!("no timestamp in {texts:?}"));
+   for format in ["R", "t", "T", "d", "s", "S", "D", "f", "F"] {
+      let shown = format!("<t:{picked}:{format}>");
+      assert!(
+         texts.contains(&shown.as_str()),
+         "no {shown:?} in {texts:?}"
+      );
    }
 });

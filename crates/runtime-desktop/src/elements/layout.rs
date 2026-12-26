@@ -15,9 +15,14 @@ use std::{
       Cell,
       LazyCell,
    },
+   ops::Range,
    ptr,
    rc::Rc,
-   sync::Once,
+   sync::{
+      Once,
+      PoisonError,
+      atomic::Ordering,
+   },
 };
 
 use phoenix_sigs::locate::{
@@ -110,6 +115,9 @@ thread_local! {
 const BODY: &[u8] = b"app-body";
 /// What the type name of Discord's text component ends in.
 const TEXT: &[u8] = b"::components::text::Text";
+/// What Discord's ids are from its first summer on, which no pointer and no
+/// text in an entry is.
+const SNOWFLAKES: Range<u64> = 1 << 56..1 << 61;
 /// `Option<ElementId>`'s `None`.
 const NO_ID: u8 = 0xFF;
 
@@ -371,9 +379,19 @@ unsafe fn enter(call: &Call) -> Leave {
    let room = crate::rail_row::placement();
    let marking = crate::edits::clicking();
    let reacting = crate::reactors::wanted();
+   let pinning = crate::pins::wanted();
    let bodying = crate::bodies::wanted();
+   let pressing = crate::toolbar::native();
    if adding()
-      || !(inspecting || styling || marking || reacting || bodying || lensing || room.is_some())
+      || !(inspecting
+         || styling
+         || marking
+         || reacting
+         || pinning
+         || bodying
+         || pressing
+         || lensing
+         || room.is_some())
    {
       return leave;
    }
@@ -398,6 +416,33 @@ unsafe fn enter(call: &Call) -> Leave {
    {
       // SAFETY: as above, with the name of the `Div`.
       unsafe { crate::reactors::lay_out(name, div) };
+   }
+   if pressing
+      // SAFETY: as above.
+      && let Some((interactivity, name, _)) = unsafe { own_name(window, div) }
+   {
+      // SAFETY: as above, with the name of the `Div`.
+      unsafe { crate::toolbar::lay_out(name, interactivity) };
+   }
+   if pinning
+      // SAFETY: as above.
+      && let Some((_, name, stack)) = unsafe { own_name(window, div) }
+   {
+      #[cfg(all(windows, x86_desktop))]
+      let link = || {
+         (name == super::gif_tiles::NAME)
+            .then(|| super::gif_tiles::link(stack.number()?))
+            .flatten()
+      };
+      #[cfg(not(all(windows, x86_desktop)))]
+      let link = || None;
+      let ids = |_| stack.words().filter(|word| SNOWFLAKES.contains(word)).collect();
+      // SAFETY: as above, with the name of the `Div`.
+      unsafe { crate::pins::lay_out(name, div, || stack.names(0).collect(), ids, link) };
+   }
+   if !div.is_null() && crate::menu_sliders::shown() {
+      // SAFETY: as above.
+      unsafe { crate::menu_sliders::lay_out(div) };
    }
    if bodying && !div.is_null() && !IN_BODY.try_with(Cell::get).unwrap_or(true) {
       // SAFETY: as above.
@@ -581,16 +626,53 @@ unsafe fn mark_edited(window: usize, div: *mut u8) {
    unsafe { crate::modal::listen_mouse_down_at(interactivity, message as *mut u8, &crate::edits::PRESS) };
 }
 
-/// Counts the ID path of `div`, if it has an ID, and reads its style for the
-/// debug shell. Whether it is the path painted over.
+/// Adds voice status lines, and reads the ID path and style of named
+/// containers for the debug shell. Returns whether the container needs
+/// highlighting.
 ///
 /// # Safety
 /// `window` is the live window laying out `div`, which is null or live.
 unsafe fn inspect(window: usize, div: *mut u8) -> bool {
    // SAFETY: the caller's live window and nullable Div.
-   let Some((interactivity, _, stack)) = (unsafe { own_name(window, div) }) else {
+   let Some((interactivity, name, stack)) = (unsafe { own_name(window, div) }) else {
       return false;
    };
+   if name == b"rtc-channel"
+      && super::VOICE_ACTIVE.load(Ordering::Acquire)
+      && stack.names(0).any(|id| id == b"rtc-panel")
+   {
+      let lines = super::VOICE_LINES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .values()
+         .cloned()
+         .collect::<Vec<_>>();
+      let color = crate::mana_theme::color_to_hsla(
+         crate::mana_theme::read_token("text-voice-connected")
+            .unwrap_or_else(|| crate::mana_theme::sunbird_palette().positive),
+         None,
+      );
+      let size = crate::headers::chrome_px(12.0);
+      let after = lines
+         .iter()
+         .filter_map(|text| gpui::div_any(gpui::text_line(text, color, size, None)?))
+         .collect::<Vec<_>>();
+      if !after.is_empty() {
+         // The channel link holds the label; stack extra lines below it.
+         const COLUMN: u8 = 1;
+         const START: u8 = 0;
+         // SAFETY: the named div owns the interactivity checked above.
+         if let Some(style) = unsafe { base_style(interactivity) } {
+            style.set(style.at.flex_direction, COLUMN);
+            style.set(style.at.align_items, START);
+         }
+         // SAFETY: the live div has yet to lay out its children.
+         unsafe { crate::views::fill(div, Vec::new(), after, false) };
+      }
+   }
+   if !super::debugging() {
+      return false;
+   }
    let mut path = [&[][..]; DEEPEST];
    let mut len = 0;
    for name in stack.names(0) {

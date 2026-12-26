@@ -32,6 +32,7 @@ use sunbird::plugin::{
    },
    surfaces::{
       Listener,
+      call,
       listen,
    },
    types::Place,
@@ -48,7 +49,10 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    Event,
    MenusKind,
+   NoticesOp,
    Surface,
+   ToastKind,
+   toast_args,
 };
 
 const ROW: &str = "vc-duplicate-category";
@@ -284,7 +288,20 @@ async fn create() {
       }
    });
    if sent.is_ok() {
-      toast("Category created.");
+      show(ToastKind::Success, "Category created.");
+   }
+}
+
+/// A toast that looks like `kind`, or a plain one where the client has no others.
+fn show(kind: ToastKind, text: &str) {
+   if call(
+      Surface::Notices.name(),
+      NoticesOp::Toast.name(),
+      &toast_args(text, kind),
+   )
+   .is_err()
+   {
+      toast(text);
    }
 }
 
@@ -343,9 +360,9 @@ struct DuplicateCategory;
    grants: [gateway, discord_write, surfaces],
    tags: Hook,
    description: "Adds an option to duplicate a category with the same permissions.",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "lethied",
-   min_sunbird: "2026.12.24.1700",
+   min_sunbird: "2026.12.25.1200",
 )]
 impl Plugin for DuplicateCategory {
    async fn init() -> Result<(), String> {

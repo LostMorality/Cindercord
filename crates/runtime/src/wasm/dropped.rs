@@ -446,6 +446,20 @@ impl Offer {
    }
 }
 
+/// Adds a new file `name` holding `bytes` to `channel`'s upload tray.
+pub fn stage(channel: u64, name: &str, bytes: &[u8]) -> Result<(), String> {
+   let home = &crate::state().ok_or("no client yet")?.home;
+   let offer = Offer::new(channel, false, &[], home).ok_or("no files here")?;
+   let file = offer.create(name)?;
+   offer.write(file, bytes)?;
+   // Nothing else opens the file while the client reads it.
+   lock(&offer.created)
+      .iter()
+      .try_for_each(|(_, file)| file.sync_all())
+      .map_err(|err| err.to_string())?;
+   offer.stage(&[StagedFile::Created(file)])
+}
+
 impl Drop for Offer {
    /// Gives the client the files a plugin kept and never staged.
    fn drop(&mut self) {

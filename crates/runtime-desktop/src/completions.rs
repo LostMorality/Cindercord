@@ -8,6 +8,7 @@
 //! them.
 
 use std::sync::{
+   Once,
    OnceLock,
    PoisonError,
    RwLock,
@@ -22,7 +23,13 @@ use phoenix_runtime::{
    UiRefusal,
    WasmCompletions,
 };
-use phoenix_sigs::locate::autocomplete::Autocomplete;
+use phoenix_sigs::locate::autocomplete::{
+   self,
+   Autocomplete,
+   TIME_FIELDS,
+   TIME_ROW,
+   TimeMentions,
+};
 
 use crate::{
    discord::{
@@ -55,6 +62,16 @@ type BuildFn = unsafe extern "C" fn(
    Word,
 ) -> *mut u8;
 
+/// An `Option<String>` of a time row or its state that holds none.
+const ABSENT: Raw = Raw {
+   cap: usize::MAX,
+   ptr: std::ptr::null_mut(),
+   len: 0,
+};
+
+/// The `@time:` state's builder, which is handed as many words.
+type TimeFn = unsafe extern "C" fn(*mut u8, Word, Word, Word, Word, Word, Word) -> *mut u8;
+
 /// Discord's emoji search keeps its first 20 matches (gbd95647), and plugin
 /// rows stop at as many.
 const MAX_ROWS: usize = 20;
@@ -62,6 +79,8 @@ const MAX_ROWS: usize = 20;
 const MAX_QUERY: usize = 256;
 /// The most items a state is believed to hold.
 const MAX_ITEMS: usize = 4096;
+/// The longest notice of a list.
+const MAX_NOTICE: usize = 64 * 1024;
 /// Items hold `u64`s and `String`s.
 const ITEM_ALIGN: usize = 8;
 
@@ -82,6 +101,16 @@ struct Raw {
    len: usize,
 }
 
+impl Raw {
+   /// Whether it can be a live `Vec` or `String` of at most `most` items
+   /// aligned to `align`.
+   fn sound(self, most: usize, align: usize) -> bool {
+      self.len <= self.cap
+         && self.cap <= most
+         && (self.cap == 0 || (!self.ptr.is_null() && self.ptr.addr().is_multiple_of(align)))
+   }
+}
+
 struct Registration {
    id:     u64,
    plugin: String,
@@ -91,6 +120,7 @@ struct Registration {
 
 static FOUND: OnceLock<Autocomplete> = OnceLock::new();
 static BUILD: OnceLock<BuildFn> = OnceLock::new();
+static TIMES: OnceLock<(TimeFn, TimeMentions)> = OnceLock::new();
 static ROWS: RwLock<Vec<Registration>> = RwLock::new(Vec::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -108,7 +138,15 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       },
    };
    let target = found.build;
+   let times = crate::located::get("autocomplete::time_mentions", || {
+      autocomplete::time_mentions(ix, &found)
+   });
    let _ = FOUND.set(found);
+   match times {
+      Ok(Some(times)) => install_times(image, times),
+      Ok(None) => log::info!("autocomplete: this build has no time suggestions of its own to add to"),
+      Err(err) => log::warn!("autocomplete: {err}, plugins can't add @time rows"),
+   }
    // SAFETY: the x64 locator verifies the first argument is the return slot and
    // at most fourteen integer words include it. The detour forwards all
    // fourteen; a build taking fewer never reads the rest.
@@ -124,6 +162,240 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    };
    let _ = BUILD.set(orig);
    log::info!("autocomplete: hooked {target:#x}");
+}
+
+fn install_times(image: &Image<'static>, times: TimeMentions) {
+   // SAFETY: runs before Discord's threads, and the locator checked the first
+   // argument is the return slot and that no more words are taken than the
+   // detour forwards.
+   let hooked = unsafe {
+      crate::hook::<TimeFn>(
+         image,
+         times.build,
+         time_state as *const () as usize,
+         "autocomplete: time hook failed",
+      )
+   };
+   if let Some(original) = hooked {
+      log::info!("autocomplete: hooked @time @ {:#x}", times.build);
+      let _ = TIMES.set((original, times));
+   }
+}
+
+/// Whether plugins can add `@time` rows.
+pub fn times_hooked() -> bool {
+   let (alloc, dealloc) = crate::discord::host_allocator();
+   TIMES.get().is_some() && alloc.is_some() && dealloc.is_some()
+}
+
+/// A row a plugin adds for an `@time` query, or with `line` the line between
+/// two groups of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct TimeRow {
+   pub label:  String,
+   pub insert: String,
+   pub note:   String,
+   pub line:   bool,
+}
+
+unsafe extern "C" fn time_state(
+   out: *mut u8,
+   a1: Word,
+   a2: Word,
+   a3: Word,
+   a4: Word,
+   a5: Word,
+   a6: Word,
+) -> *mut u8 {
+   let (original, times) = TIMES.wait();
+   // SAFETY: forwards Discord's arguments to the original builder.
+   let ret = unsafe { original(out, a1, a2, a3, a4, a5, a6) };
+   if !out.is_null()
+      && let Some(found) = FOUND.get()
+      && crate::surfaces::any(phoenix_runtime::Surface::Composer, "time-mention")
+   {
+      // SAFETY: the builder just built its state in `out`, which its caller
+      // owns on this thread.
+      let _ = std::panic::catch_unwind(|| unsafe { add_times(found, times, out) });
+   }
+   ret
+}
+
+/// Fills an `@time` state Discord has no rows for with the plugins'.
+///
+/// # Safety
+///
+/// `state` is a live autocomplete state laid out as `found` and `times` say,
+/// which no other thread touches.
+unsafe fn add_times(found: &Autocomplete, times: &TimeMentions, state: *mut u8) {
+   // SAFETY: an empty state initializes only the discriminant.
+   if unsafe { state.cast::<u32>().read_unaligned() } == found.none {
+      return;
+   }
+   // SAFETY: the open state's own `Vec`s and `String`, three words each.
+   let (items, lines, query) = unsafe {
+      (
+         read_raw(state.add(found.items)),
+         read_raw(state.add(times.lines)),
+         text_at(state.add(found.query)),
+      )
+   };
+   let (Some(query), true) = (query, items.len == 0 && lines.len == 0) else {
+      return;
+   };
+   let rows = crate::composer::surface::time_rows(&query);
+   let (rows, over) = time_groups(rows);
+   let (Some(alloc), Some(dealloc)) = crate::discord::host_allocator() else {
+      return;
+   };
+   if rows.is_empty() {
+      return;
+   }
+   // SAFETY: the open state's own notice, three words.
+   let shown = unsafe { read_raw(state.add(times.notice)) };
+   if shown.cap != ABSENT.cap && !shown.sound(MAX_NOTICE, 1) {
+      not_sound();
+      return;
+   }
+   // SAFETY: the state's `Vec`s, from Discord's allocator, and the notice, an
+   // absent `String` or one from it too.
+   unsafe {
+      if !push_times(found, state.add(found.items), &rows, alloc, dealloc) {
+         return;
+      }
+      push_words(state.add(times.lines), &over, alloc, dealloc);
+      if shown.cap != ABSENT.cap {
+         state.add(times.notice).cast::<[u8; 8]>().write([0xFF; 8]);
+         free_string(shown, dealloc);
+      }
+   }
+}
+
+/// Says once that the state is laid out differently from what was measured.
+fn not_sound() {
+   static SAID: Once = Once::new();
+   SAID.call_once(|| {
+      log::warn!("autocomplete: the popup's lists look different in this build, rows are left out");
+   });
+}
+
+/// The rows to draw of `rows`, and which of them have a line over them.
+fn time_groups(rows: Vec<TimeRow>) -> (Vec<TimeRow>, Vec<usize>) {
+   let (mut drawn, mut over) = (Vec::new(), Vec::new());
+   for row in rows {
+      if !row.line {
+         if drawn.len() == MAX_ROWS {
+            break;
+         }
+         drawn.push(row);
+      } else if !drawn.is_empty() && over.last() != Some(&drawn.len()) {
+         over.push(drawn.len());
+      }
+   }
+   over.retain(|&at| at < drawn.len());
+   (drawn, over)
+}
+
+/// Pushes a time item per row onto the empty items `Vec` at `vec`. `false`
+/// when nothing was added.
+///
+/// # Safety
+///
+/// As for [`push`].
+unsafe fn push_times(
+   found: &Autocomplete,
+   vec: *mut u8,
+   rows: &[TimeRow],
+   alloc: HostAllocFn,
+   dealloc: HostDeallocFn,
+) -> bool {
+   let size = found.item_size;
+   // SAFETY: the caller's `Vec`, three words.
+   let raw = unsafe { read_raw(vec) };
+   if raw.len != 0 {
+      return false;
+   }
+   if !raw.sound(MAX_ITEMS, ITEM_ALIGN) {
+      not_sound();
+      return false;
+   }
+   let data = if raw.cap >= rows.len() {
+      raw.ptr
+   } else {
+      // SAFETY: the allocation is this `Vec`'s, with nothing in it.
+      let Some(grown) =
+         (unsafe { grow(raw.ptr, raw.cap, 0, rows.len(), size, alloc, dealloc) })
+      else {
+         return false;
+      };
+      // SAFETY: the header is exclusively borrowed.
+      unsafe {
+         vec.cast::<Raw>().write_unaligned(Raw {
+            cap: rows.len(),
+            ptr: grown,
+            len: 0,
+         });
+      }
+      grown
+   };
+   for (index, row) in rows.iter().enumerate() {
+      let mut texts = Vec::with_capacity(TIME_FIELDS.len());
+      for text in [Some(&row.label), Some(&row.insert), Some(&row.note).filter(|note| !note.is_empty())] {
+         let Some(text) = text.map_or(Some(ABSENT), |text| host_string(text, alloc)) else {
+            for text in texts {
+               // SAFETY: none has moved into an item yet.
+               unsafe { free_string(text, dealloc) };
+            }
+            return index > 0;
+         };
+         texts.push(text);
+      }
+      // SAFETY: `data` has room for `rows.len()` items. The locator found the
+      // tag and the three `String`s Discord writes for such a row, and the
+      // rest of the item isn't read for it.
+      unsafe {
+         let next = data.add(index * size);
+         next.write_bytes(0, size);
+         next.cast::<u64>().write_unaligned(TIME_ROW);
+         for (at, text) in TIME_FIELDS.into_iter().zip(texts) {
+            next.add(at).cast::<Raw>().write_unaligned(text);
+         }
+         vec.add(16).cast::<usize>().write_unaligned(index + 1);
+      }
+   }
+   true
+}
+
+/// Fills the empty `Vec<usize>` at `vec` with `words`, or leaves it.
+///
+/// # Safety
+///
+/// `vec` is a live `Vec` from Discord's allocator which nothing else touches.
+unsafe fn push_words(vec: *mut u8, words: &[usize], alloc: HostAllocFn, dealloc: HostDeallocFn) {
+   // SAFETY: the caller's `Vec`, three words.
+   let raw = unsafe { read_raw(vec) };
+   if words.is_empty() || raw.len != 0 {
+      return;
+   }
+   if !raw.sound(MAX_ITEMS, ITEM_ALIGN) {
+      not_sound();
+      return;
+   }
+   // SAFETY: the allocation is this `Vec`'s, and `grow` gives one that holds
+   // `words`.
+   unsafe {
+      let Some(grown) = grow(raw.ptr, raw.cap, 0, words.len(), size_of::<usize>(), alloc, dealloc)
+      else {
+         return;
+      };
+      std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), grown, size_of_val(words));
+      vec.cast::<Raw>().write_unaligned(Raw {
+         cap: words.len(),
+         ptr: grown,
+         len: words.len(),
+      });
+   }
 }
 
 /// Whether the builder is hooked, for the `composer` surface's
@@ -380,10 +652,7 @@ unsafe fn push(
    // SAFETY: the caller's `Vec`, three words.
    let raw = unsafe { read_raw(vec) };
    let (cap, data, len) = (raw.cap, raw.ptr, raw.len);
-   if len > cap
-      || cap > MAX_ITEMS
-      || (cap > 0 && (data.is_null() || !data.addr().is_multiple_of(ITEM_ALIGN)))
-   {
+   if !raw.sound(MAX_ITEMS, ITEM_ALIGN) {
       return;
    }
    let total = len + rows.len();
@@ -516,13 +785,11 @@ pub unsafe fn push_labelled(vec: *mut u8, kind: u8, text: &str) -> bool {
       return false;
    };
    // SAFETY: the caller's `Vec`, three words.
-   let Raw { cap, ptr, len } = unsafe { read_raw(vec) };
-   if len > cap
-      || cap > MAX_ITEMS
-      || (cap > 0 && (ptr.is_null() || !ptr.addr().is_multiple_of(ITEM_ALIGN)))
-   {
+   let raw = unsafe { read_raw(vec) };
+   if !raw.sound(MAX_ITEMS, ITEM_ALIGN) {
       return false;
    }
+   let Raw { cap, ptr, len } = raw;
    let total = len + 1;
    let data = if cap >= total {
       ptr
@@ -558,4 +825,67 @@ pub unsafe fn push_labelled(vec: *mut u8, kind: u8, text: &str) -> bool {
 const unsafe fn read_raw(field: *const u8) -> Raw {
    // SAFETY: the live String or Vec has the three-word host layout.
    unsafe { field.cast::<Raw>().read_unaligned() }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      ABSENT,
+      ITEM_ALIGN,
+      MAX_ITEMS,
+      Raw,
+      TimeRow,
+      push_words,
+      time_groups,
+   };
+
+   unsafe extern "C" fn no_alloc(_: usize, _: usize) -> *mut u8 {
+      panic!("nothing is allocated")
+   }
+
+   unsafe extern "C" fn no_dealloc(_: *mut u8, _: usize, _: usize) {
+      panic!("nothing is freed")
+   }
+
+   #[test]
+   fn only_sound_headers_are_used() {
+      let mut words = [0_u64; 2];
+      let at = words.as_mut_ptr().cast::<u8>();
+      let raw = |cap, ptr, len| Raw { cap, ptr, len };
+      let sound = |raw: Raw| raw.sound(MAX_ITEMS, ITEM_ALIGN);
+      let null = std::ptr::null_mut();
+      assert!(sound(raw(2, at, 0)));
+      assert!(sound(raw(0, null, 0)));
+      assert!(!sound(raw(1, null, 0)));
+      assert!(!sound(raw(1, at.wrapping_add(1), 0)));
+      assert!(!sound(raw(1, at, 2)));
+      assert!(!sound(raw(MAX_ITEMS + 1, at, 0)));
+      assert!(!sound(ABSENT));
+
+      let mut broken = raw(1, null, 0);
+      // SAFETY: a live header, which is refused before its buffer is touched.
+      unsafe { push_words((&raw mut broken).cast(), &[1], no_alloc, no_dealloc) };
+      assert_eq!((broken.cap, broken.len), (1, 0));
+   }
+
+   #[test]
+   fn lines_stand_only_between_rows() {
+      let row = |label: &str| {
+         TimeRow {
+            label: label.to_owned(),
+            ..TimeRow::default()
+         }
+      };
+      let line = || {
+         TimeRow {
+            line: true,
+            ..TimeRow::default()
+         }
+      };
+      let rows = vec![line(), row("a"), line(), line(), row("b"), row("c"), line()];
+      let (drawn, over) = time_groups(rows);
+      let labels = drawn.iter().map(|row| row.label.as_str()).collect::<Vec<_>>();
+      assert_eq!(labels, ["a", "b", "c"]);
+      assert_eq!(over, [1]);
+   }
 }

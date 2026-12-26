@@ -1,8 +1,12 @@
 use std::{
-   cell::RefCell,
+   cell::{
+      Cell as Slot,
+      RefCell,
+   },
    collections::{
       HashMap,
       HashSet,
+      VecDeque,
    },
 };
 
@@ -37,16 +41,39 @@ use sunbird::plugin::{
    rewrite::intercept,
    stores::{
       Cell,
+      drawn_message,
       sql,
+   },
+   surfaces::call,
+   ui::{
+      Decorator,
+      Rendered,
+      decorate,
    },
 };
 use sunbird_sdk::{
    Api,
+   Decoration,
+   DecorationPart,
+   DecorationParts,
+   DecorationsOp,
+   Detail,
    Event,
+   Surface,
 };
+
+/// How many messages with media are remembered.
+const KEPT: usize = 5_000;
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
+   #[setting(
+      key = "blurAmount",
+      title = "Blur Amount",
+      description = "Blur Amount (in pixels)",
+      default = 10.0
+   )]
+   blur_amount:         f64,
    #[setting(
       key = "blurAllChannels",
       title = "Blur All Channels",
@@ -106,12 +133,94 @@ enum Hook {
    ChannelPinsGet,
    Search,
    MessagePatch,
+   Media,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::new());
    static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
    static RESPONSES: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+   /// Blurs pictures on the message, `None` where the client cannot and they
+   /// become spoilers.
+   static MEDIA: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static BLURS: Slot<bool> = const { Slot::new(false) };
+}
+
+/// The media of a message, for what the settings say of it.
+#[derive(Clone, Copy)]
+struct Seen {
+   channel: u64,
+   own:     bool,
+   kinds:   Kinds,
+}
+
+/// Which kinds of media something holds.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Kinds {
+   images: bool,
+   videos: bool,
+   gifs:   bool,
+}
+
+impl Kinds {
+   const fn or(self, other: Self) -> Self {
+      Self {
+         images: self.images || other.images,
+         videos: self.videos || other.videos,
+         gifs:   self.gifs || other.gifs,
+      }
+   }
+
+   const fn on(options: &Options) -> Self {
+      Self {
+         images: options.blur_images,
+         videos: options.blur_videos,
+         gifs:   options.blur_gifs,
+      }
+   }
+
+   const fn meets(self, other: Self) -> bool {
+      (self.images && other.images)
+         || (self.videos && other.videos)
+         || (self.gifs && other.gifs)
+   }
+
+   fn of_attachment(attachment: &Attachment) -> Self {
+      let gifs = is_gif_attachment(attachment);
+      Self {
+         images: !gifs && is_kind(attachment, "image"),
+         videos: !gifs && is_kind(attachment, "video"),
+         gifs,
+      }
+   }
+
+   fn of_embed(embed: &Embed) -> Self {
+      let shows = |media: Option<sunbird::plugin::entities::Media>| {
+         media.is_some_and(|media| !media_urls(&media).is_empty())
+      };
+      let gifs = is_gif_embed(embed);
+      Self {
+         images: !gifs && (shows(embed.image()) || shows(embed.thumbnail())),
+         videos: !gifs
+            && (embed.kind().is_some_and(|kind| kind == "video")
+               || shows(embed.video())
+               || ext_after_dot(&embed.url().unwrap_or_default(), &[
+                  "mp4", "mov", "webm", "mkv", "m4v", "avi",
+               ])),
+         gifs,
+      }
+   }
+
+   fn of_message(message: &Message) -> Self {
+      let attachments = message.attachments();
+      let embeds = message.embeds();
+      let own = attachments
+         .iter()
+         .map(Self::of_attachment)
+         .chain(embeds.iter().map(Self::of_embed));
+      let forwarded = message.snapshots().into_iter().map(|it| Self::of_message(&it));
+      own.chain(forwarded).fold(Self::default(), Self::or)
+   }
 }
 
 struct State {
@@ -119,6 +228,8 @@ struct State {
    /// The category of a channel, or the channel of a thread.
    parents: HashMap<u64, u64>,
    self_id: Option<u64>,
+   media:   HashMap<u64, Seen>,
+   order:   VecDeque<u64>,
 }
 
 impl State {
@@ -127,6 +238,20 @@ impl State {
          nsfw:    HashSet::new(),
          parents: HashMap::new(),
          self_id: None,
+         media:   HashMap::new(),
+         order:   VecDeque::new(),
+      }
+   }
+
+   /// Remembers what media the message `id` holds, and forgets the oldest.
+   fn remember(&mut self, id: u64, seen: Seen) {
+      if self.media.insert(id, seen).is_none() {
+         self.order.push_back(id);
+      }
+      while self.order.len() > KEPT {
+         if let Some(old) = self.order.pop_front() {
+            self.media.remove(&old);
+         }
       }
    }
 
@@ -313,42 +438,19 @@ fn conceal(message: &Message) -> bool {
       }
    }
    let mut changed = false;
+   let options = Options::load();
+   let on = Kinds::on(&options);
    for attachment in message.attachments() {
-      let options = Options::load();
-      let hide = if is_gif_attachment(&attachment) {
-         options.blur_gifs
-      } else {
-         (options.blur_images && is_kind(&attachment, "image"))
-            || (options.blur_videos && is_kind(&attachment, "video"))
-      };
-      if hide && spoiler_attachment(&attachment) {
+      if Kinds::of_attachment(&attachment).meets(on) && spoiler_attachment(&attachment) {
          changed = true;
       }
    }
-   let mut embed_links = Vec::new();
-   for embed in message.embeds() {
-      let video = embed
-         .video()
-         .is_some_and(|media| !media_urls(&media).is_empty());
-      let image = [embed.image(), embed.thumbnail()]
-         .into_iter()
-         .flatten()
-         .any(|media| !media_urls(&media).is_empty());
-      let embed_url = embed.url().unwrap_or_default();
-      let options = Options::load();
-      let hide = if is_gif_embed(&embed) {
-         options.blur_gifs
-      } else {
-         (options.blur_videos
-            && (embed.kind().is_some_and(|kind| kind == "video")
-               || video
-               || ext_after_dot(&embed_url, &["mp4", "mov", "webm", "mkv", "m4v", "avi"])))
-            || (options.blur_images && image)
-      };
-      if hide {
-         embed_links.push(embed_url);
-      }
-   }
+   let embed_links = message
+      .embeds()
+      .iter()
+      .filter(|embed| Kinds::of_embed(embed).meets(on))
+      .map(|embed| embed.url().unwrap_or_default())
+      .collect::<Vec<_>>();
    for embed_url in embed_links {
       if spoiler_link(message, &embed_url) {
          changed = true;
@@ -362,10 +464,96 @@ fn conceal(message: &Message) -> bool {
    changed
 }
 
-fn apply(message: &Message) -> bool {
+/// Remembers the media of `message`, for when the client draws it. An `edit`
+/// that says nothing of its files or links leaves them as they were, and one
+/// that brings the first of them has the message drawn again. One that leaves
+/// out either adds to what is known.
+fn note(message: &Message, channel: u64, edit: bool) {
+   let Some(id) = message.id() else {
+      return;
+   };
+   let kinds = Kinds::of_message(message);
+   let partial = edit && {
+      let json = message.json();
+      ["attachments", "embeds"]
+         .iter()
+         .any(|key| json.get(key).is_none())
+   };
+   let author = message.author().and_then(|author| author.id());
+   let changed = STATE.with_borrow_mut(|state| {
+      let known = state.media.get(&id).copied();
+      if kinds == Kinds::default() {
+         return false;
+      }
+      let kinds = known
+         .filter(|_| partial)
+         .map_or(kinds, |known| known.kinds.or(kinds));
+      let own = match author {
+         Some(author) => state.self_id == Some(author),
+         None => known.is_some_and(|known| known.own),
+      };
+      let changed = known.map_or(edit, |known| known.kinds != kinds);
+      state.remember(id, Seen { channel, own, kinds });
+      changed
+   });
+   if changed {
+      redraw(Some(id));
+   }
+}
+
+fn redraw(id: Option<u64>) {
+   MEDIA.with_borrow(|media| {
+      if let Some(media) = media {
+         media.invalidate(id);
+      }
+   });
+}
+
+/// Whether the client blurs pictures, when this starts to.
+fn start_blur() -> bool {
+   let parts = call(
+      Surface::Decorations.name(),
+      DecorationsOp::Supports.name(),
+      "null",
+   )
+   .map(DecorationParts::new)
+   .unwrap_or_default();
+   if !parts.has(DecorationPart::MediaBlur) {
+      return false;
+   }
+   match decorate(Hook::Media.into(), Decoration::MessageMedia.name(), 0) {
+      Ok(media) => {
+         MEDIA.set(Some(media));
+         true
+      },
+      Err(err) => {
+         write(Level::Warn, &format!("media turns into spoilers: {}", err.name()));
+         false
+      },
+   }
+}
+
+/// Remembers a message drawn before this heard of it: from the client's own
+/// cache, or from before this started.
+fn look_up(id: u64) {
+   if STATE.with_borrow(|state| state.media.contains_key(&id)) {
+      return;
+   }
+   if let Some(message) = drawn_message(id)
+      && let Some(channel) = message.channel()
+   {
+      note(&message, channel, false);
+   }
+}
+
+fn apply(message: &Message, edit: bool) -> bool {
    let Some(channel) = message.channel() else {
       return false;
    };
+   if BLURS.get() {
+      note(message, channel, edit);
+      return false;
+   }
    if !STATE.with_borrow(|state| state.blurs(channel, &Options::load())) {
       return false;
    }
@@ -390,9 +578,9 @@ fn cell_id(cell: Option<&Cell>) -> Option<u64> {
 struct BlurNsfw;
 
 #[sunbird_sdk::plugin(
-      grants: [rewrite, discord_write],
-   description: "Blurs images, videos, and GIFs in NSFW channels until clicked",
-   version: "0.4.0",
+      grants: [rewrite, discord_write, surfaces],
+   description: "Blur attachments in NSFW channels until hovered",
+   version: "0.5.0",
    author: "toxin.zero",
    tags: Hook,
    settings: Options,
@@ -402,6 +590,7 @@ impl Plugin for BlurNsfw {
       STATE.with_borrow_mut(|state| {
          state.self_id = current_user();
       });
+      BLURS.set(start_blur());
 
       let all = Filter {
          channel: None,
@@ -476,20 +665,64 @@ impl Plugin for BlurNsfw {
          },
          Err(err) => write(Level::Warn, &format!("reading the channel cache: {err}")),
       }
+      // What was drawn before the channels were known.
+      redraw(None);
       Ok(())
    }
 
-   fn rewrite(_tag: Hook, payload: &Payload) -> rewrite_handler::Verdict {
+   async fn setting_changed(_key: OptionsKey, _options: Options) {
+      redraw(None);
+   }
+
+   async fn account_switched(user: u64) {
+      STATE.with_borrow_mut(|state| state.self_id = Some(user));
+      redraw(None);
+   }
+
+   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
+      look_up(id);
+      let options = Options::load();
+      let shown = STATE.with_borrow(|state| {
+         state.media.get(&id).is_some_and(|seen| {
+            state.blurs(seen.channel, &options)
+               && seen.kinds.meets(Kinds::on(&options))
+               && !(seen.own && options.ignore_own_messages)
+         })
+      });
+      // Pixels are whole from 0 to 100.
+      #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped")]
+      let blur = options.blur_amount.clamp(0.0, 100.0).round() as u16;
+      if !shown || blur == 0 {
+         return None;
+      }
+      let detail = Detail {
+         blur: Some(blur),
+         ..Detail::default()
+      };
+      call(
+         Surface::Decorations.name(),
+         DecorationsOp::Detail.name(),
+         &detail.json(),
+      )
+      .ok()?;
+      Some(Rendered {
+         pieces: Vec::new(),
+         tint:   None,
+      })
+   }
+
+   fn rewrite(tag: Hook, payload: &Payload) -> rewrite_handler::Verdict {
       let Some(message) = payload.message() else {
          return rewrite_handler::Verdict::Keep;
       };
-      apply(&message);
+      apply(&message, matches!(tag, Hook::MessageUpdate));
       rewrite_handler::Verdict::Keep
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {
       let json = payload.json();
-      STATE.with_borrow_mut(|state| {
+      let changed = STATE.with_borrow_mut(|state| {
+         let before = state.nsfw.clone();
          match tag {
             Hook::Ready => {
                for guild in json
@@ -507,7 +740,11 @@ impl Plugin for BlurNsfw {
             Hook::Thread => state.record(&json),
             _ => {},
          }
+         before != state.nsfw
       });
+      if changed {
+         redraw(None);
+      }
    }
 
    async fn discord_rewrite_response(
@@ -520,7 +757,7 @@ impl Plugin for BlurNsfw {
          return None;
       }
       for message in body.messages() {
-         apply(&message);
+         apply(&message, false);
       }
       None
    }

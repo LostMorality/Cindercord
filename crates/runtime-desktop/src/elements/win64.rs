@@ -27,6 +27,11 @@ pub unsafe fn forward(target: unsafe extern "C" fn(), call: &Call) -> usize {
    unsafe { sunbird_elements_forward(target, call) }
 }
 
+const _: () = {
+   assert!(std::mem::offset_of!(Call, d) == 0x60);
+   assert!(std::mem::size_of::<Call>() == 0x80);
+};
+
 // `Call` is `#[repr(C)]`: `x` at 0, `d` at 0x60. A caller's place `n` is at
 // `rsp + 8 + 8 * n` on entry, under the return address.
 std::arch::global_asm!(
@@ -109,3 +114,18 @@ std::arch::global_asm!(
    "ret",
    ".seh_endproc",
 );
+
+#[test]
+fn a_hook_passes_on_every_place_and_register() {
+   const CALL: Call = Call {
+      x: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+      d: [0.5, 1.5, 2.5, 3.5],
+   };
+   unsafe fn receive(call: Call) -> usize {
+      assert_eq!(call, CALL);
+      call.x[8]
+   }
+   let receiver = hook!("test", receive);
+   // SAFETY: the receiver only reads the places it is handed.
+   assert_eq!(unsafe { forward(receiver.detour, &CALL) }, CALL.x[8]);
+}

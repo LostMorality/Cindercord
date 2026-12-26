@@ -1,0 +1,426 @@
+use std::cell::RefCell;
+
+use crate::{
+   Options,
+   exports::sunbird::plugin::ui_handler::Event as UiEvent,
+   image::{
+      self,
+      Look,
+      Pictures,
+      Quote,
+      WATERMARK_MAX,
+      first_units,
+   },
+   send::{
+      File,
+      post_file,
+   },
+   sunbird::plugin::{
+      files::{
+         save_as,
+         show_picture,
+         stage,
+      },
+      log::{
+         Level,
+         write,
+      },
+      storage,
+      ui::{
+         Align,
+         Button,
+         ButtonStyle,
+         Component,
+         Dialog,
+         DialogSize,
+         Image,
+         Input,
+         InputStyle,
+         Mounted,
+         Node,
+         Space,
+         Stack,
+         Text,
+         TextStyle,
+         Toggle,
+         UiError,
+         current_place,
+         open_dialog,
+         toast,
+      },
+   },
+};
+
+const ROOT: u32 = 10;
+const GRAYSCALE: u32 = 11;
+const GIF: u32 = 12;
+const SHOW_WATERMARK: u32 = 13;
+const WATERMARK: u32 = 14;
+const EXPORT: u32 = 15;
+const SEND: u32 = 16;
+
+/// As wide as the dialog's inside, and half as tall like the quote.
+const PREVIEW: (u32, u32) = (632, 316);
+const CHUNK: usize = 1 << 20;
+
+struct Opened {
+   serial:         u64,
+   quote:          Quote,
+   grayscale:      bool,
+   gif:            bool,
+   show_watermark: bool,
+   watermark:      String,
+   /// The quote drawn last, and whether it is a GIF.
+   drawn:          Option<(Vec<u8>, bool)>,
+   /// Set while a quote is drawn, with whether something changed since.
+   drawing:        Option<bool>,
+   root:           Node,
+   preview:        Option<Node>,
+   input:          Node,
+   toggles:        Vec<Node>,
+   _footer:        Node,
+   _dialog:        Mounted,
+}
+
+thread_local! {
+   static OPENED: RefCell<Option<Opened>> = const { RefCell::new(None) };
+   static SERIAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A switch of the dialog stays as it was left.
+fn kept(key: &str, default: bool) -> bool {
+   match storage::get(key).as_deref() {
+      Some("true") => true,
+      Some("false") => false,
+      _ => default,
+   }
+}
+
+fn keep(key: &str, on: bool) {
+   if let Err(err) = storage::set(key, if on { "true" } else { "false" }) {
+      write(Level::Warn, &format!("keeping {key}: {}", err.name()));
+   }
+}
+
+fn stack(gap: Space) -> Stack {
+   Stack {
+      gap,
+      align: Align::Stretch,
+      wrap: false,
+   }
+}
+
+fn toggle(tag: u32, label: &str, on: bool) -> Result<Node, UiError> {
+   Node::create(
+      tag,
+      &Component::Toggle(Toggle {
+         label: label.to_owned(),
+         on,
+      }),
+   )
+}
+
+fn button(tag: u32, label: &str) -> Result<Node, UiError> {
+   Node::create(
+      tag,
+      &Component::Button(Button {
+         label:    label.to_owned(),
+         icon:     None,
+         style:    ButtonStyle::Primary,
+         active:   false,
+         disabled: false,
+      }),
+   )
+}
+
+impl Opened {
+   fn open(quote: Quote) -> Result<Self, UiError> {
+      let serial = SERIAL.get() + 1;
+      SERIAL.set(serial);
+      let grayscale = kept("grayscale", true);
+      let gif = kept("saveAsGif", false);
+      let show_watermark = kept("showWatermark", false);
+      let watermark = Options::load().watermark;
+
+      let root = Node::create(ROOT, &Component::Column(stack(Space::Md)))?;
+      let gray = toggle(GRAYSCALE, "Grayscale", grayscale)?;
+      root.insert(&gray, None);
+      let as_gif = Node::create(ROOT, &Component::Column(stack(Space::Xs)))?;
+      let gif_toggle = toggle(GIF, "Save as GIF", gif)?;
+      as_gif.insert(&gif_toggle, None);
+      let note = Node::create(
+         ROOT,
+         &Component::Text(Text {
+            value: "Saves/Sends the image as a GIF instead of a PNG".to_owned(),
+            style: TextStyle::Muted,
+            color: None,
+         }),
+      )?;
+      as_gif.insert(&note, None);
+      root.insert(&as_gif, None);
+      let marked = toggle(SHOW_WATERMARK, "Show Watermark", show_watermark)?;
+      root.insert(&marked, None);
+      let input = Node::create(
+         WATERMARK,
+         &Component::Input(Input {
+            initial:     watermark.clone(),
+            placeholder: format!("Watermark text (max {WATERMARK_MAX} characters)"),
+            style:       InputStyle::Plain,
+            multiline:   false,
+         }),
+      )?;
+      if show_watermark {
+         root.insert(&input, None);
+      }
+
+      let footer = Node::create(
+         ROOT,
+         &Component::Row(Stack {
+            align: Align::Center,
+            ..stack(Space::Sm)
+         }),
+      )?;
+      footer.insert(&button(EXPORT, "Export")?, None);
+      footer.insert(&button(SEND, "Send")?, None);
+      let dialog = open_dialog(
+         &Dialog {
+            title:    "Catch Them In 4K.".to_owned(),
+            subtitle: None,
+            size:     DialogSize::Medium,
+         },
+         &root,
+         Some(&footer),
+      )?;
+      Ok(Self {
+         serial,
+         quote,
+         grayscale,
+         gif,
+         show_watermark,
+         watermark,
+         drawn: None,
+         drawing: None,
+         root,
+         preview: None,
+         input,
+         toggles: vec![gray, as_gif],
+         _footer: footer,
+         _dialog: dialog,
+      })
+   }
+
+   fn look(&self) -> Look {
+      Look {
+         font:      Options::load().quote_font,
+         grayscale: self.grayscale,
+         gif:       self.gif,
+         watermark: self.show_watermark.then(|| self.watermark.clone()),
+      }
+   }
+
+   /// Puts the quote drawn last over the switches.
+   fn show(&mut self) {
+      let Some((bytes, _)) = &self.drawn else {
+         return;
+      };
+      let url = match show_picture(bytes) {
+         Ok(url) => url,
+         Err(why) => {
+            write(Level::Warn, &format!("no preview: {why}"));
+            return;
+         },
+      };
+      let component = Component::Image(Image {
+         url,
+         width: PREVIEW.0,
+         height: PREVIEW.1,
+      });
+      let shown = if let Some(preview) = &self.preview {
+         preview.update(&component)
+      } else {
+         Node::create(ROOT, &component).map(|preview| {
+            self.root.insert(&preview, self.toggles.first());
+            self.preview = Some(preview);
+         })
+      };
+      if let Err(err) = shown {
+         write(Level::Warn, &format!("no preview: {}", err.name()));
+      }
+   }
+
+   fn file(&self) -> Option<File> {
+      let (bytes, gif) = self.drawn.clone()?;
+      let start = self
+         .quote
+         .message
+         .split(' ')
+         .take(6)
+         .collect::<Vec<_>>()
+         .join(" ");
+      let (extension, mime) = if gif {
+         ("gif", "image/gif")
+      } else {
+         ("png", "image/png")
+      };
+      Some(File {
+         name: format!(
+            "{} - {}.{extension}",
+            first_units(&start, 10),
+            self.quote.username
+         ),
+         mime,
+         bytes,
+      })
+   }
+}
+
+/// Draws the quote as the dialog has it, again while that changes meanwhile.
+async fn draw() {
+   let started = OPENED.with_borrow_mut(|opened| {
+      let opened = opened.as_mut()?;
+      let busy = opened.drawing.is_some();
+      opened.drawing = Some(busy);
+      (!busy).then(|| (opened.serial, opened.quote.clone()))
+   });
+   let Some((serial, quote)) = started else {
+      return;
+   };
+   let mut pictures = Pictures::default();
+   loop {
+      let look = OPENED.with_borrow_mut(|opened| {
+         let opened = opened.as_mut().filter(|opened| opened.serial == serial)?;
+         opened.drawing = Some(false);
+         Some(opened.look())
+      });
+      let Some(look) = look else {
+         return;
+      };
+      let made = image::create(&quote, &look, &mut pictures).await;
+      let again = OPENED.with_borrow_mut(|opened| {
+         let Some(opened) = opened.as_mut().filter(|opened| opened.serial == serial) else {
+            return false;
+         };
+         if opened.drawing == Some(true) {
+            return true;
+         }
+         opened.drawing = None;
+         match made {
+            Ok(bytes) => {
+               opened.drawn = Some((bytes, look.gif));
+               opened.show();
+            },
+            Err(why) => {
+               write(Level::Warn, &format!("drawing a quote: {why}"));
+               toast("Could not create the quote image");
+            },
+         }
+         false
+      });
+      if !again {
+         return;
+      }
+   }
+}
+
+pub async fn open(quote: Quote) {
+   OPENED.set(None);
+   match Opened::open(quote) {
+      Ok(opened) => OPENED.set(Some(opened)),
+      Err(err) => {
+         write(Level::Warn, &format!("no dialog: {}", err.name()));
+         return;
+      },
+   }
+   draw().await;
+}
+
+async fn export(file: File) -> Result<(), String> {
+   let Some(saved) = save_as(file.name)
+      .await
+      .map_err(|err| err.name().to_owned())?
+   else {
+      return Ok(());
+   };
+   for chunk in file.bytes.chunks(CHUNK) {
+      saved
+         .write(chunk.to_vec())
+         .await
+         .map_err(|err| err.name().to_owned())?;
+   }
+   Ok(())
+}
+
+/// Takes a change in the dialog, and answers whether it changes the quote.
+fn change(tag: u32, event: UiEvent) -> bool {
+   OPENED.with_borrow_mut(|opened| {
+      let Some(opened) = opened.as_mut() else {
+         return false;
+      };
+      match (tag, event) {
+         (GRAYSCALE, UiEvent::Toggled(on)) => {
+            opened.grayscale = on;
+            keep("grayscale", on);
+         },
+         (GIF, UiEvent::Toggled(on)) => {
+            opened.gif = on;
+            keep("saveAsGif", on);
+         },
+         (SHOW_WATERMARK, UiEvent::Toggled(on)) => {
+            opened.show_watermark = on;
+            keep("showWatermark", on);
+            if on {
+               opened.root.insert(&opened.input, None);
+               opened.input.set_input(&opened.watermark);
+            } else {
+               opened.root.remove(&opened.input);
+            }
+         },
+         (WATERMARK, UiEvent::Input(typed)) => {
+            let short = first_units(&typed, WATERMARK_MAX);
+            if short.len() < typed.len() {
+               opened.input.set_input(short);
+            }
+            if opened.watermark == short {
+               return false;
+            }
+            short.clone_into(&mut opened.watermark);
+         },
+         _ => return false,
+      }
+      true
+   })
+}
+
+pub async fn event(tag: u32, event: UiEvent) {
+   match (tag, &event) {
+      (ROOT, UiEvent::Dismissed) => OPENED.set(None),
+      (EXPORT, UiEvent::Press) => {
+         let file = OPENED.with_borrow(|opened| opened.as_ref().and_then(Opened::file));
+         if let Some(file) = file
+            && let Err(why) = export(file).await
+         {
+            toast(&format!("Could not save the quote ({why})"));
+         }
+      },
+      (SEND, UiEvent::Press) => {
+         let file = OPENED.with_borrow(|opened| opened.as_ref().and_then(Opened::file));
+         let (Some(file), Some(channel)) = (file, current_place().channel) else {
+            return;
+         };
+         OPENED.set(None);
+         // Into the message box, as the original has it, and sent where that
+         // can't be reached.
+         if stage(channel, file.name.clone(), file.bytes.clone()).await.is_ok() {
+            return;
+         }
+         if let Err(why) = post_file(file, channel).await {
+            toast(&format!("Could not send the quote: {why}"));
+         }
+      },
+      _ => {
+         if change(tag, event) {
+            draw().await;
+         }
+      },
+   }
+}

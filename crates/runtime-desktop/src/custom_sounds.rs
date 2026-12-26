@@ -34,6 +34,10 @@ use std::{
          Ordering,
       },
    },
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -74,6 +78,9 @@ type Named = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
 
 /// Stands between a sound's name and the number of its replacement.
 const MARK: char = '~';
+
+/// Names the silence a skipped play gets, which no replacement's number is.
+const SKIPPED: u32 = 0;
 
 /// Larger files are refused, so a bad pick never fills memory.
 const MAX_FILE_BYTES: usize = 4 << 20;
@@ -323,6 +330,67 @@ fn alias(sound: &str) -> String {
    format!("{sound}{MARK}{number}")
 }
 
+/// A plugin's word to leave out one play of a sound.
+struct Skip {
+   plugin: String,
+   sounds: Vec<u16>,
+   until:  Instant,
+}
+
+static SKIPS: Mutex<Vec<Skip>> = Mutex::new(Vec::new());
+
+/// Leaves out the next play of one of the bundled sounds `names` that comes
+/// within `ms`. Each call leaves out one more, and one with no names takes back
+/// those `plugin` still waits for.
+pub fn skip_next(plugin: &str, names: &[String], ms: u64) -> Result<(), UiRefusal> {
+   /// The most to wait for at once.
+   const MOST: usize = 64;
+   const LONGEST: u64 = 10_000;
+   if NAMED.get().is_none() {
+      return Err(UiRefusal::NotFoundInThisBuild);
+   }
+   if names.is_empty() {
+      unload(plugin);
+      return Ok(());
+   }
+   let sounds = names
+      .iter()
+      .map(|name| Ok(sound(name)?.0))
+      .collect::<Result<Vec<_>, UiRefusal>>()?;
+   let now = Instant::now();
+   let mut skips = lock(&SKIPS);
+   skips.retain(|skip| skip.until > now);
+   if skips.len() == MOST {
+      skips.remove(0);
+   }
+   skips.push(Skip {
+      plugin: plugin.to_owned(),
+      sounds,
+      until: now + Duration::from_millis(ms.min(LONGEST)),
+   });
+   drop(skips);
+   Ok(())
+}
+
+/// Forgets the plays `plugin` still waits to leave out.
+pub fn unload(plugin: &str) {
+   lock(&SKIPS).retain(|skip| skip.plugin != plugin);
+}
+
+/// Whether the play of sound `index` at `now` is one to leave out, which the
+/// oldest word for it then has done.
+fn skipped(skips: &mut Vec<Skip>, index: usize, now: Instant) -> bool {
+   skips.retain(|skip| skip.until > now);
+   let Some(at) = skips
+      .iter()
+      .position(|skip| skip.sounds.iter().any(|sound| usize::from(*sound) == index))
+   else {
+      return false;
+   };
+   skips.remove(at);
+   true
+}
+
 /// Asks for a sound file and keeps it as sound `name`'s.
 pub fn import(name: &str) -> Result<bool, UiRefusal> {
    let (_, sound) = sound(name)?;
@@ -497,7 +565,11 @@ fn replacement(name: *const u8, len: usize) -> Option<&'static [u8]> {
    }
    // SAFETY: the loader passes a `&str` it formatted, live for the call.
    let name = unsafe { slice::from_raw_parts(name, len) };
-   let (index, aliased) = loaded_name(SOUNDS.get()?, name)?;
+   let (index, number) = loaded_name(SOUNDS.get()?, name)?;
+   if number == Some(SKIPPED) {
+      return Some(&SILENCE);
+   }
+   let aliased = number.is_some();
    // With names of their own, a replacement never goes by the sound's, whose
    // bytes Discord keeps for when the replacement ends.
    if !aliased && NAMED.get().is_some() {
@@ -517,24 +589,25 @@ fn replacement(name: *const u8, len: usize) -> Option<&'static [u8]> {
 }
 
 /// The sound a loaded file name like `sounds/message1.mp3` or
-/// `sounds/message1~3.mp3` is for, and whether it is a replacement's name.
-fn loaded_name(sounds: &[Sound], name: &[u8]) -> Option<(usize, bool)> {
+/// `sounds/message1~3.mp3` is for, and a replacement's number.
+fn loaded_name(sounds: &[Sound], name: &[u8]) -> Option<(usize, Option<u32>)> {
    if let Ok(index) = sounds.binary_search_by(|sound| sound.name.as_bytes().cmp(name)) {
-      return Some((index, false));
+      return Some((index, None));
    }
    let (plain, number) = str::from_utf8(name)
       .ok()?
       .strip_suffix(".mp3")?
       .rsplit_once(MARK)?;
-   number.parse::<u32>().ok()?;
+   let number = number.parse::<u32>().ok()?;
    let plain = format!("{plain}.mp3");
    let index = sounds
       .binary_search_by(|sound| sound.name.cmp(&plain))
       .ok()?;
-   Some((index, true))
+   Some((index, Some(number)))
 }
 
-/// The name to play in place of the bare `name`, when it is replaced.
+/// The name to play in place of the bare `name`, when it is replaced or left
+/// out.
 fn renamed(name: *const u8, len: usize) -> Option<&'static str> {
    if name.is_null() || len > 64 {
       return None;
@@ -545,7 +618,27 @@ fn renamed(name: *const u8, len: usize) -> Option<&'static str> {
       .get()?
       .iter()
       .position(|sound| short(&sound.name).as_bytes() == name)?;
+   if skipped(&mut lock(&SKIPS), index, Instant::now()) {
+      return Some(silent_name(index));
+   }
    lock(&SLOTS).get_mut(index)?.alias.as_mut().map(given)
+}
+
+/// The one name sound `index` is silent under, kept for good like
+/// [`given`]'s.
+fn silent_name(index: usize) -> &'static str {
+   static NAMES: Mutex<Vec<(usize, &str)>> = Mutex::new(Vec::new());
+   let mut names = lock(&NAMES);
+   if let Some((_, name)) = names.iter().find(|(held, _)| *held == index) {
+      return name;
+   }
+   let sound = SOUNDS
+      .get()
+      .and_then(|sounds| sounds.get(index))
+      .map_or("", |sound| short(&sound.name));
+   let name = Box::leak(format!("{sound}{MARK}{SKIPPED}").into_boxed_str());
+   names.push((index, name));
+   name
 }
 
 /// The alias for good, as Discord may keep the name it is given. One no sound
@@ -622,6 +715,24 @@ mod tests {
    }
 
    #[test]
+   fn a_word_leaves_out_one_play_in_time() {
+      let now = Instant::now();
+      let word = |sounds: &[u16], ms| {
+         Skip {
+            plugin: "a".to_owned(),
+            sounds: sounds.to_vec(),
+            until:  now + Duration::from_millis(ms),
+         }
+      };
+      let mut skips = vec![word(&[1, 2], 500), word(&[2], 900)];
+      assert!(!skipped(&mut skips, 3, now), "another sound plays");
+      assert!(skipped(&mut skips, 2, now));
+      assert!(!skipped(&mut skips, 1, now), "its word was used");
+      assert!(!skipped(&mut skips, 2, now + Duration::from_secs(1)));
+      assert!(skips.is_empty());
+   }
+
+   #[test]
    fn a_replacement_loads_under_its_own_name() {
       let sounds = ["sounds/deafen.mp3", "sounds/message1.mp3"].map(|name| {
          Sound {
@@ -636,8 +747,8 @@ mod tests {
       assert_eq!(given(&mut kept), second);
       assert_eq!(given(&mut kept).as_ptr(), kept.as_ptr());
       let file = format!("sounds/{second}.mp3");
-      assert_eq!(loaded_name(&sounds, file.as_bytes()), Some((1, true)));
-      assert_eq!(loaded_name(&sounds, b"sounds/deafen.mp3"), Some((0, false)));
+      assert_eq!(loaded_name(&sounds, file.as_bytes()), Some((1, second.rsplit(MARK).next().and_then(|n| n.parse().ok()))));
+      assert_eq!(loaded_name(&sounds, b"sounds/deafen.mp3"), Some((0, None)));
       for other in [
          b"sounds/mute.mp3".as_slice(),
          b"sounds/mute~1.mp3",

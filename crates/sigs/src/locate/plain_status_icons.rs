@@ -181,6 +181,188 @@ pub fn online_shape(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
       .collect()
 }
 
+/// What keeps the phone shape to online people, on x86-64.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PhoneStatus {
+   /// Counts a phone that is idle or on do not disturb too, and lets an
+   /// avatar keep the phone it was given.
+   pub patches: Vec<CodePatch>,
+   /// The function [`online_shape`] patches, `(out, &size, status, is_mobile,
+   /// is_typing)`.
+   pub change:  usize,
+}
+
+/// How far apart the steps of an avatar's shape choice are.
+const CHOICE: usize = 12;
+
+/// The one check of who is on a phone, and the avatar's own check that they
+/// are online.
+///
+/// The first looks a person's devices up, each a status byte, and answers
+/// whether the phone is online (0) while the desktop and the browser are not,
+/// so the 0 is the one compare that has to hold. It becomes anything under
+/// streaming (3).
+///
+/// The avatar picks the dots (3), the headset (2) or the phone (1), and none of
+/// them by a `cmovne` when the status is not online, which never moves once it
+/// reads `cmovo`. The headset stays with online people, since what sets it
+/// checks that too.
+pub fn phone_status(ix: &Index<'_>) -> Found<PhoneStatus> {
+   let status = ix
+      .isa
+      .arg(STATUS)
+      .ok_or("the status is not passed in a register")?;
+   let change = ix
+      .source(SOURCE)
+      .filter(|func| !status_tables(ix, func, status).is_empty())
+      .one("shape of a changing status")?;
+   Abi::sret(&[Arg::Ptr, Arg::Scalar, Arg::Scalar, Arg::Scalar]).check(
+      ix,
+      "shape of a changing status",
+      change.start,
+   )?;
+   let choices = change
+      .callers()
+      .iter()
+      .flat_map(|avatar| shape_choices(ix, &avatar.steps()))
+      .collect::<Vec<_>>();
+   let choice = crate::only(choices, "shape choice of an avatar")?;
+   let mut patches = on_phone(ix)?;
+   patches.push(CodePatch::at(ix, choice, &[0x40])?);
+   Ok(PhoneStatus {
+      patches,
+      change: change.start,
+   })
+}
+
+/// The opcode byte of each `cmovne` that drops a shape set to 2 a few steps
+/// before, after a byte is compared with 0.
+fn shape_choices(ix: &Index<'_>, steps: &[Step]) -> Vec<usize> {
+   steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         let bytes = ix.image.read(step.at, usize::from(step.len))?;
+         let insn = Decoder::new(64, bytes, DecoderOptions::NONE).decode();
+         if insn.mnemonic() != Mnemonic::Cmovne || insn.op1_kind() != OpKind::Register {
+            return None;
+         }
+         let shape = (0..16).find(|reg| step.writes & (1 << reg) != 0)?;
+         let near = &steps[at.saturating_sub(CHOICE)..at];
+         let headset = near
+            .iter()
+            .any(|step| matches!(step.op, Op::Imm { reg, value: 2 } if reg == shape));
+         let compared = near
+            .iter()
+            .rev()
+            .find_map(|step| byte_compare(ix, step))
+            .is_some_and(|(_, value)| value == 0);
+         (headset && compared).then_some(step.at + usize::from(step.len) - 2)
+      })
+      .collect()
+}
+
+/// The memory operand's base and displacement and the immediate of a `cmp byte
+/// [..], imm8`.
+fn byte_compare(ix: &Index<'_>, step: &Step) -> Option<((iced_x86::Register, i64), u8)> {
+   let bytes = ix.image.read(step.at, usize::from(step.len))?;
+   let insn = Decoder::new(64, bytes, DecoderOptions::NONE).decode();
+   (insn.mnemonic() == Mnemonic::Cmp
+      && insn.op0_kind() == OpKind::Memory
+      && insn.op1_kind() == OpKind::Immediate8
+      && insn.memory_index() == iced_x86::Register::None)
+      .then(|| {
+         let place = (insn.memory_base(), insn.memory_displacement64().cast_signed());
+         (place, insn.immediate8())
+      })
+}
+
+/// The largest that function may be.
+const PHONE_CHECK: usize = 0x400;
+
+/// The patches of the check of who is on a phone.
+fn on_phone(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
+   // `cmp byte [..], 0` and `setne al`, its last compare.
+   let mut starts = ix
+      .image
+      .find_bytes(&[0x00, 0x0F, 0x95, 0xC0])
+      .into_iter()
+      .filter_map(|at| ix.function(at))
+      .filter(|func| func.size() <= PHONE_CHECK)
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   starts.sort_unstable();
+   starts.dedup();
+   let found = starts
+      .into_iter()
+      .filter_map(|start| ix.function(start))
+      .filter_map(|func| phone_compare(ix, &func.steps()))
+      .collect::<Vec<_>>();
+   let (value, branch, jump) = crate::only(found, "check of who is on a phone")?;
+   Ok(vec![
+      CodePatch::at(ix, value, &[3])?,
+      CodePatch::at(ix, branch, &[jump])?,
+   ])
+}
+
+/// Where the phone's status is compared: the 0's address, the address of the
+/// condition byte after it, and that byte for an unsigned compare.
+///
+/// Three bytes before the end of one entry are compared with 0 in a row, the
+/// last one to answer with, and only the phone's has to be 0 to go on.
+fn phone_compare(ix: &Index<'_>, steps: &[Step]) -> Option<(usize, usize, u8)> {
+   let last = steps.iter().position(|step| {
+      let next = step.at + usize::from(step.len);
+      ix.image.read(next, 3) == Some(&[0x0F, 0x95, 0xC0][..]) && byte_compare(ix, step).is_some()
+   })?;
+   let ((base, disp), 0) = byte_compare(ix, &steps[last])? else {
+      return None;
+   };
+   let earlier = steps[..last]
+      .iter()
+      .enumerate()
+      .filter(|(_, step)| {
+         matches!(byte_compare(ix, step), Some(((other, at), 0))
+            if other == base && at != disp && (-16..0).contains(&at))
+      })
+      .map(|(at, _)| at)
+      .collect::<Vec<_>>();
+   if disp >= 0 || earlier.len() != 2 {
+      return None;
+   }
+   let compares = [earlier[0], earlier[1], last];
+   let mut zero = Vec::new();
+   for pair in compares.windows(2) {
+      let (at, next) = (pair[0], steps[pair[1]].at);
+      let jump = steps.get(at + 1)?;
+      let Op::Branch(target) = jump.op else {
+         return None;
+      };
+      let bytes = ix.image.read(jump.at, usize::from(jump.len))?;
+      let (code, place) = match bytes {
+         [code, _] => (code & 0x0F, jump.at),
+         [0x0F, code, ..] => (code & 0x0F, jump.at + 1),
+         _ => return None,
+      };
+      // `je` to the next compare, or `jne` past it, goes on with a 0.
+      let goes_on = match code {
+         4 => target == next,
+         5 => target != next,
+         _ => return None,
+      };
+      if goes_on {
+         let now = *ix.image.read(place, 1)?.first()?;
+         // `je` to `jb`, `jne` to `jae`.
+         let value = steps[at].at + usize::from(steps[at].len) - 1;
+         zero.push((value, place, now - 2));
+      }
+   }
+   match zero[..] {
+      [one] => Some(one),
+      _ => None,
+   }
+}
+
 /// The jump tables `func` picks from by its argument in `status`, with a case
 /// in the function for each status.
 fn status_tables(ix: &Index<'_>, func: &Func<'_>, status: Reg) -> Vec<usize> {

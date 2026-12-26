@@ -9,6 +9,7 @@ use std::{
 use exports::sunbird::plugin::{
    commands_handler::Outcome,
    rewrite_handler::Verdict,
+   ui_handler::Event as UiEvent,
 };
 use sunbird::plugin::{
    commands::{
@@ -24,6 +25,7 @@ use sunbird::plugin::{
       GatewayError,
       Payload,
       Subscription,
+      subscribe as listen,
    },
    host::{
       current_user,
@@ -38,6 +40,7 @@ use sunbird::plugin::{
       write,
    },
    rewrite::{
+      enqueue,
       intercept,
       set_raw_json,
    },
@@ -50,51 +53,58 @@ use sunbird::plugin::{
       self,
       sql,
    },
-   surfaces::{
-      Listener,
-      listen,
-   },
+   surfaces::call,
    types::Place,
    ui::{
       Action,
       Choice,
+      Decorator,
+      Glyph,
+      GlyphArt,
       MenuAction,
       MenuTarget,
+      Piece,
+      Rendered,
       UiError,
       add_menu_action,
+      decorate,
       toast,
    },
 };
 use sunbird_sdk::{
+   Decoration,
+   DecorationsOp,
+   Detail,
    Event,
-   MenusKind,
+   PieceDetail,
    Surface,
 };
 
 /// The SDK names no `CALL_UPDATE`, which carries the rings Discord sends again
 /// into a call already going.
 const CALL_UPDATE: &str = "CALL_UPDATE";
-const TEMPORARY: &str = "Temporarily Ignore Calls";
-const PERMANENT: &str = "Permanently Ignore Calls";
-/// The rows' ids on the `menus` surface.
-const TEMPORARY_ROW: &str = "ignore-calls-temp";
-const PERMANENT_ROW: &str = "ignore-calls-perm";
+/// Discord's own deafen icon.
+const DEAFEN: &str = concat!(
+   r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d=""#,
+   "M22.7 2.7a1 1 0 0 0-1.4-1.4l-20 20a1 1 0 1 0 1.4 1.4l20-20ZM17.06 2.94a.48.48 0 0 0-.11-.77A",
+   "11 11 0 0 0 2.18 16.94c.14.3.53.35.76.12l3.2-3.2c.25-.25.15-.68-.2-.76a5 5 0 0 0-1.02-.1H3.0",
+   "5a9 9 0 0 1 12.66-9.2c.2.09.44.05.59-.1l.76-.76ZM20.2 8.28a.52.52 0 0 1 .1-.58l.76-.76a.48.4",
+   "8 0 0 1 .77.11 11 11 0 0 1-4.5 14.57c-1.27.71-2.73.23-3.55-.74a3.1 3.1 0 0 1-.17-3.78l1.38-1",
+   ".97a5 5 0 0 1 4.1-2.13h1.86a9.1 9.1 0 0 0-.75-4.72ZM10.1 17.9c.25-.25.65-.18.74.14a3.1 3.1 0",
+   " 0 1-.62 2.84 2.85 2.85 0 0 1-3.55.74.16.16 0 0 1-.04-.25l3.48-3.48Z",
+   r#""/></svg>"#
+);
 /// The setting that holds who is ignored for good.
 const IDS: &str = "ids";
-/// Where versions before 0.2 kept what the menu and `/ignorecalls` added.
+/// Where older versions kept what the menu and `/ignorecalls` added.
 const OLD_IGNORED: &str = "ignored";
-/// Said when a change couldn't be saved.
-const UNSAVED: &str = "Couldn't save the ignore list";
+/// Added to a reply when an addition couldn't be saved.
+const UNSAVED: &str = " (couldn't save it, so it lasts until Discord restarts)";
+/// Said when a removal couldn't be saved, which leaves the list as it was.
+const KEPT: &str = "Couldn't save the ignore list";
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
-   #[setting(
-      key = "ids",
-      title = "Permanently Ignored Users",
-      description = "User IDs (comma + space) who should be permanetly ignored",
-      default = ""
-   )]
-   ids:    String,
    #[setting(
       key = "all",
       title = "Ignore every call",
@@ -102,14 +112,28 @@ struct Options {
                      can join them",
       default = false
    )]
-   all:    bool,
+   all:           bool,
+   #[setting(
+      key = "ids",
+      title = "Permanently Ignored Users",
+      description = "User IDs (comma + space) who should be permanetly ignored",
+      default = ""
+   )]
+   ids:           String,
    #[setting(
       key = "notice",
       title = "Show a notice",
       description = "Show a toast when a call is silenced, so it isn't missed entirely",
       default = true
    )]
-   notice: bool,
+   notice:        bool,
+   #[setting(
+      key = "until_restart",
+      title = "Show Until Restart option",
+      description = "Include an Until Restart option in the Ignore Calls menu on Desktop",
+      default = true
+   )]
+   until_restart: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
@@ -119,35 +143,45 @@ enum Hook {
    CallDelete,
    Voice,
    Command,
-   Temporary,
-   Permanent,
-   Rows,
-   Pressed,
+   IgnoreMenu,
+   Ignore,
+   Unignore,
+   Ready,
+   ReadySupplemental,
+   ChannelCreate,
    Notice,
+   /// The button on an incoming call.
+   Button,
 }
 
-#[derive(sunbird_sdk::FromJson)]
+#[derive(sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
 struct Saved {
    ids: Vec<String>,
 }
 
 /// What the plugin holds. Dropping it takes the hooks, command and rows down.
 struct Held {
-   _hooks:     Vec<Subscription>,
-   _command:   Option<Command>,
-   _rows:      Vec<Action>,
-   _listeners: Vec<Listener>,
+   _hooks:   Vec<Subscription>,
+   _command: Option<Command>,
+   _rows:    Vec<Action>,
+   _button:  Option<Decorator>,
 }
 
 #[derive(Default)]
 struct State {
-   /// Users and channels ignored until Discord restarts.
-   temporary: HashSet<u64>,
+   /// Users and groups ignored from the menu until Discord restarts, never
+   /// saved.
+   for_now: Vec<u64>,
+   /// The account's group DMs, since the channel menu also opens on a
+   /// server's channels, which have no calls to ignore.
+   groups:  HashSet<u64>,
    /// Who else is in each ongoing call, from `CALL_CREATE` and later voice
    /// state updates, since `CALL_UPDATE` carries no voice states.
-   callers:   HashMap<u64, Vec<u64>>,
+   callers: HashMap<u64, Vec<u64>>,
    /// Calls already announced, so each repeated ring doesn't toast again.
-   noticed:   HashSet<u64>,
+   noticed: HashSet<u64>,
+   /// The last ring of each call, as the `CALL_UPDATE` that ends it here.
+   rings:   HashMap<u64, String>,
 }
 
 thread_local! {
@@ -219,27 +253,34 @@ fn adopt_old() {
    }
 }
 
+fn unsaved(saved: bool) -> &'static str {
+   if saved { "" } else { UNSAVED }
+}
+
 fn ignored(id: u64) -> bool {
-   listed().contains(&id)
+   STATE.with_borrow(|state| state.for_now.contains(&id)) || listed().contains(&id)
 }
 
-fn temporarily(id: u64) -> bool {
-   STATE.with_borrow(|state| state.temporary.contains(&id))
-}
-
-/// Puts `id` on the saved list or takes it off, false when the list couldn't
-/// be saved. Repeating it changes nothing more.
+/// Puts `id` on the saved list, or takes it off both lists, false when the
+/// list couldn't be saved: one added is then ignored until restart. Repeating
+/// it changes nothing more.
 fn set_ignored(id: u64, on: bool) -> bool {
    let mut ignored = listed();
-   if ignored.contains(&id) == on {
-      return true;
-   }
-   if on {
+   let known = ignored.contains(&id);
+   if on && !known {
       ignored.push(id);
-   } else {
+   } else if !on {
       ignored.retain(|&known| known != id);
    }
-   save(&ignored)
+   let saved = known == on || save(&ignored);
+   STATE.with_borrow_mut(|state| {
+      if saved || !on {
+         state.for_now.retain(|&known| known != id);
+      } else if !state.for_now.contains(&id) {
+         state.for_now.push(id);
+      }
+   });
+   saved
 }
 
 async fn named(id: u64) -> String {
@@ -325,6 +366,44 @@ fn unring(payload: &Payload, json: &Value, me: u64, ringing: &[u64]) -> Result<(
    set_raw_json(payload, &copy.to_text()).map_err(|err| err.name().to_owned())
 }
 
+/// The `CALL_UPDATE` that goes on with the call in `json` without ringing
+/// `me`.
+fn quiet(json: &Value, me: u64) -> String {
+   let without_me = |key: &str| {
+      let list = json.get(key)?;
+      let kept = list
+         .items()
+         .iter()
+         .filter(|id| id.unsigned() != Some(me))
+         .map(Value::to_text)
+         .collect::<Vec<_>>()
+         .join(",");
+      Some(format!("[{kept}]"))
+   };
+   let same = |key: &str| json.get(key).map(|value| value.to_text());
+   let fields = [
+      ("channel_id", same("channel_id")),
+      ("guild_id", same("guild_id")),
+      ("message_id", same("message_id")),
+      ("region", same("region")),
+      ("ringing", without_me("ringing")),
+      ("ongoing_rings", without_me("ongoing_rings")),
+   ];
+   let fields = fields
+      .into_iter()
+      .filter_map(|(key, value)| Some(format!("\"{key}\":{}", value?)))
+      .collect::<Vec<_>>()
+      .join(",");
+   format!("{{{fields}}}")
+}
+
+/// Puts the button on incoming calls, where the client has a place for it.
+fn add_button() -> Option<Decorator> {
+   let button = decorate(Hook::Button.into(), Decoration::IncomingCall.name(), 0).ok()?;
+   button.set_pressable(true).ok()?;
+   Some(button)
+}
+
 fn subscribe(hooks: &mut Vec<Subscription>, tag: Hook, event: &str) -> Result<(), String> {
    let all = Filter {
       channel: None,
@@ -356,72 +435,49 @@ fn subscribe(hooks: &mut Vec<Subscription>, tag: Hook, event: &str) -> Result<()
    }
 }
 
-/// Has the `menus` surface ask for rows on `target`, and tell of presses on
-/// them.
-fn listen_rows(target: &str) -> Result<[Listener; 2], UiError> {
-   let menus = Surface::Menus.name();
-   let options = format!(r#"{{"target":"{target}"}}"#);
-   Ok([
-      listen(Hook::Rows.into(), menus, MenusKind::Rows.name(), &options)?,
-      listen(
-         Hook::Pressed.into(),
-         menus,
-         MenusKind::Pressed.name(),
-         &options,
-      )?,
-   ])
-}
-
-/// The person or group DM a `menus` surface payload is about.
-fn menu_id(payload: &Value) -> Option<u64> {
-   let context = payload.get("context")?;
-   ["user_id", "channel_id"]
-      .iter()
-      .find_map(|key| context.get(key)?.unsigned())
-}
-
-fn surface_rows(id: u64) -> String {
-   format!(
-      r#"[{{"id":"{TEMPORARY_ROW}","label":"{TEMPORARY}","apart":true,"checked":{}}},{{"id":"{PERMANENT_ROW}","label":"{PERMANENT}","checked":{}}}]"#,
-      temporarily(id),
-      ignored(id)
-   )
-}
-
-/// Flips one of the two rows for `id`. The row's checkbox tells the state, so
-/// only a failure says something.
-fn toggle(tag: Hook, id: u64) {
-   match tag {
-      Hook::Temporary => {
-         STATE.with_borrow_mut(|state| {
-            if !state.temporary.remove(&id) {
-               state.temporary.insert(id);
-            }
-         });
-      },
-      Hook::Permanent => {
-         if !set_ignored(id, !ignored(id)) {
-            toast(UNSAVED);
-         }
-      },
-      _ => {},
+fn note_group(channel: &Value) {
+   if channel.get("type").and_then(|kind| kind.unsigned()) == Some(3)
+      && let Some(id) = channel.get("id").and_then(|id| id.unsigned())
+   {
+      STATE.with_borrow_mut(|state| state.groups.insert(id));
    }
 }
 
-fn row(tag: Hook, label: &str) -> Option<Action> {
-   let action = MenuAction {
-      row:         Choice {
-         label:  label.to_owned(),
-         icon:   None,
-         danger: false,
+async fn load_groups() {
+   let query = "SELECT json_extract(CAST(v AS TEXT), '$.id') FROM channels WHERE \
+                json_extract(CAST(v AS TEXT), '$.type') = 3";
+   match sql(query.to_owned(), Vec::new()).await {
+      Ok(rows) => {
+         let known = rows.rows.iter().filter_map(|row| {
+            match row.first() {
+               Some(stores::Cell::Text(id)) => id.parse::<u64>().ok(),
+               _ => None,
+            }
+         });
+         STATE.with_borrow_mut(|state| state.groups.extend(known));
       },
+      Err(err) => write(Level::Warn, &format!("ignore-calls: reading groups: {err}")),
+   }
+}
+
+fn choice(label: &str) -> Choice {
+   Choice {
+      label:  label.to_owned(),
+      icon:   None,
+      danger: false,
+   }
+}
+
+fn row(tag: Hook, target: MenuTarget, label: &str, children: &[&str]) -> Option<Action> {
+   let action = MenuAction {
+      row:         choice(label),
       priority:    0,
       conditional: true,
-      children:    Vec::new(),
+      children:    children.iter().map(|label| choice(label)).collect(),
    };
-   match add_menu_action(tag.into(), MenuTarget::User, &action) {
+   match add_menu_action(tag.into(), target, &action) {
       Ok(row) => Some(row),
-      // Phones have no person menu, so they use the command alone.
+      // Phones have neither menu, so they use the command alone.
       Err(UiError::NotOnThisPlatform) => None,
       Err(err) => {
          write(
@@ -440,8 +496,8 @@ struct IgnoreCalls;
    settings: Options,
    grants: [rewrite, surfaces],
    description: "Allows you to ignore calls from specific users or dm groups.",
-   version: "0.2.0",
-   author: "Prarambha369, based on Equicord's IgnoreCalls by TheArmagan and thororen",
+   version: "0.3.0",
+   author: "Prarambha369, rainyyyz, based on Equicord's IgnoreCalls by TheArmagan and thororen",
 )]
 impl Plugin for IgnoreCalls {
    async fn init() -> Result<(), String> {
@@ -474,25 +530,76 @@ impl Plugin for IgnoreCalls {
       )
       .map_err(|err| write(Level::Warn, &format!("ignore-calls: no command: {err:?}")))
       .ok();
-      let surface =
-         listen_rows("user").and_then(|people| listen_rows("gdm").map(|groups| (people, groups)));
-      let (listeners, rows) = match surface {
-         Ok((people, groups)) => (people.into_iter().chain(groups).collect(), Vec::new()),
-         Err(_) => {
-            let rows = [
-               row(Hook::Temporary, TEMPORARY),
-               row(Hook::Permanent, PERMANENT),
-            ];
-            (Vec::new(), rows.into_iter().flatten().collect())
-         },
-      };
+      for (tag, event) in [
+         (Hook::Ready, Event::Ready),
+         (Hook::ReadySupplemental, Event::ReadySupplemental),
+         (Hook::ChannelCreate, Event::ChannelCreate),
+      ] {
+         let all = Filter {
+            channel: None,
+            guild:   None,
+            author:  None,
+         };
+         match listen(tag.into(), event.name(), all) {
+            Ok(hook) => hooks.push(hook),
+            Err(err) => {
+               write(
+                  Level::Warn,
+                  &format!(
+                     "ignore-calls: {}: {}, new groups get their rows after a restart",
+                     event.name(),
+                     err.name()
+                  ),
+               );
+            },
+         }
+      }
+      let rows = [MenuTarget::User, MenuTarget::Channel]
+         .into_iter()
+         .flat_map(|target| {
+            [
+               row(Hook::IgnoreMenu, target, "Ignore Calls", &[
+                  "Permanently",
+                  "Until Restart",
+               ]),
+               row(Hook::Ignore, target, "Ignore Calls", &[]),
+               row(Hook::Unignore, target, "Stop Ignoring Calls", &[]),
+            ]
+         })
+         .flatten()
+         .collect();
       HELD.set(Some(Held {
-         _hooks:     hooks,
-         _command:   command,
-         _rows:      rows,
-         _listeners: listeners,
+         _hooks:   hooks,
+         _command: command,
+         _rows:    rows,
+         _button:  add_button(),
       }));
+      load_groups().await;
       Ok(())
+   }
+
+   async fn account_switched(_user: u64) {
+      load_groups().await;
+   }
+
+   async fn gateway_event(tag: Hook, payload: &Payload) {
+      let json = payload.json();
+      match tag {
+         // Discord can send a group in either before caching it.
+         Hook::Ready | Hook::ReadySupplemental => {
+            for key in ["private_channels", "lazy_private_channels"] {
+               if let Some(channels) = json.get(key) {
+                  channels.items().iter().for_each(note_group);
+               }
+            }
+            // The cache may not have been ready when the plugin started.
+            if tag == Hook::Ready {
+               load_groups().await;
+            }
+         },
+         Hook::ChannelCreate => note_group(&json),
+         _ => {},
+      }
    }
 
    fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
@@ -515,6 +622,7 @@ impl Plugin for IgnoreCalls {
          STATE.with_borrow_mut(|state| {
             state.callers.remove(&channel);
             state.noticed.remove(&channel);
+            state.rings.remove(&channel);
          });
          return Verdict::Keep;
       }
@@ -535,17 +643,17 @@ impl Plugin for IgnoreCalls {
          return Verdict::Keep;
       }
       let options = Options::load();
-      let permanent = typed_ids(&options.ids);
-      let listed = |id: u64| permanent.contains(&id) || temporarily(id);
       let silence = options.all
-         || listed(channel)
+         || ignored(channel)
          || STATE.with_borrow(|state| {
             state
                .callers
                .get(&channel)
-               .is_some_and(|users| users.iter().any(|&id| listed(id)))
+               .is_some_and(|users| users.iter().any(|&id| ignored(id)))
          });
       if !silence {
+         let ends = quiet(&json, me);
+         STATE.with_borrow_mut(|state| state.rings.insert(channel, ends));
          return Verdict::Keep;
       }
       if let Err(err) = unring(payload, &json, me, &ringing) {
@@ -564,40 +672,76 @@ impl Plugin for IgnoreCalls {
       }
    }
 
+   fn render(tag: Hook, id: u64) -> Option<Rendered> {
+      if tag != Hook::Button || ignored(id) {
+         return None;
+      }
+      let detail = Detail {
+         pieces: &[PieceDetail {
+            tooltip: Some("Ignore"),
+            ..PieceDetail::default()
+         }],
+         ..Detail::default()
+      };
+      let _ = call(
+         Surface::Decorations.name(),
+         DecorationsOp::Detail.name(),
+         &detail.json(),
+      );
+      Some(Rendered {
+         pieces: vec![Piece {
+            text:  String::new(),
+            color: Some(0xffffffff),
+            icons: vec![Glyph {
+               art:   GlyphArt::Svg(DEAFEN.to_owned()),
+               color: Some(0xffffffff),
+               uri:   None,
+            }],
+         }],
+         tint:   None,
+      })
+   }
+
+   async fn ui_event(tag: Hook, event: UiEvent, place: Place) {
+      if tag != Hook::Button || !matches!(event, UiEvent::Press) {
+         return;
+      }
+      let ring = place
+         .channel
+         .and_then(|channel| STATE.with_borrow_mut(|state| state.rings.remove(&channel)));
+      if let Some(ring) = ring
+         && let Err(err) = enqueue(CALL_UPDATE, &ring)
+      {
+         write(Level::Warn, &format!("ignore-calls: {}", err.name()));
+      }
+   }
+
    async fn command(_tag: Hook, args: String, place: Place) -> Outcome {
       match args.as_str() {
          "list" => {
-            let mut ignored_ids = listed();
-            STATE.with_borrow(|state| {
-               for &id in &state.temporary {
-                  if !ignored_ids.contains(&id) {
-                     ignored_ids.push(id);
-                  }
-               }
-            });
-            if ignored_ids.is_empty() {
+            let saved = listed();
+            let for_now = STATE.with_borrow(|state| state.for_now.clone());
+            if saved.is_empty() && for_now.is_empty() {
                return Outcome::Reply("No calls are ignored from here yet".to_owned());
             }
-            let mut listed = Vec::with_capacity(ignored_ids.len());
-            for id in ignored_ids {
-               listed.push(named(id).await);
+            let mut names = Vec::with_capacity(saved.len() + for_now.len());
+            for id in saved {
+               names.push(named(id).await);
             }
-            Outcome::Reply(format!("Ignoring calls from {}", listed.join(", ")))
+            for id in for_now {
+               names.push(format!("{} until restart", named(id).await));
+            }
+            Outcome::Reply(format!("Ignoring calls from {}", names.join(", ")))
          },
          "clear" => {
-            let mut ignored = listed();
-            if !ignored.is_empty() && !save(&[]) {
-               return Outcome::Reply(UNSAVED.to_owned());
+            let saved = listed();
+            if !saved.is_empty() && !save(&[]) {
+               return Outcome::Reply(KEPT.to_owned());
             }
-            let temporary = STATE.with_borrow_mut(|state| std::mem::take(&mut state.temporary));
-            for id in temporary {
-               if !ignored.contains(&id) {
-                  ignored.push(id);
-               }
-            }
+            let for_now = STATE.with_borrow_mut(|state| std::mem::take(&mut state.for_now));
             Outcome::Reply(format!(
                "Cleared the ignore list, {} removed{}",
-               ignored.len(),
+               saved.len() + for_now.len(),
                still_silenced()
             ))
          },
@@ -605,8 +749,9 @@ impl Plugin for IgnoreCalls {
             match (place.guild, place.channel) {
                (None, Some(channel)) => {
                   let now = !ignored(channel);
-                  if !set_ignored(channel, now) {
-                     return Outcome::Reply(UNSAVED.to_owned());
+                  let saved = set_ignored(channel, now);
+                  if !now && !saved {
+                     return Outcome::Reply(KEPT.to_owned());
                   }
                   let reply = if now {
                      "Added this DM to the ignore list, so its calls won't ring"
@@ -614,7 +759,7 @@ impl Plugin for IgnoreCalls {
                      "Took this DM off the ignore list"
                   };
                   let after = if now { "" } else { still_silenced() };
-                  Outcome::Reply(format!("{reply}{after}"))
+                  Outcome::Reply(format!("{reply}{}{after}", unsaved(saved)))
                },
                _ => Outcome::Reply("Open a DM or group DM to ignore its calls".to_owned()),
             }
@@ -622,35 +767,55 @@ impl Plugin for IgnoreCalls {
       }
    }
 
-   fn menu_action_visible(tag: Hook, _target: MenuTarget, _id: u64) -> bool {
-      matches!(tag, Hook::Temporary | Hook::Permanent)
-   }
-
-   async fn menu_action(tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
-      toggle(tag, id);
-   }
-
-   fn surface_filter(tag: Hook, _area: String, _kind: String, payload: String) -> Option<String> {
-      if tag != Hook::Rows {
-         return None;
+   fn menu_action_visible(tag: Hook, target: MenuTarget, id: u64) -> bool {
+      if target == MenuTarget::Channel && !STATE.with_borrow(|state| state.groups.contains(&id)) {
+         return false;
       }
-      menu_id(&Value::parse(&payload)?).map(surface_rows)
+      match tag {
+         Hook::IgnoreMenu => !ignored(id) && Options::load().until_restart,
+         Hook::Ignore => !ignored(id) && !Options::load().until_restart,
+         Hook::Unignore => ignored(id),
+         _ => false,
+      }
    }
 
-   async fn surface_event(tag: Hook, _area: String, _kind: String, payload: String) {
-      if tag != Hook::Pressed {
-         return;
-      }
-      let Some(pressed) = Value::parse(&payload) else {
-         return;
+   async fn menu_action(tag: Hook, child: Option<u32>, target: MenuTarget, id: u64) {
+      let (whom, whose) = if target == MenuTarget::Channel {
+         ("this group", "its")
+      } else {
+         ("them", "their")
       };
-      let row = match pressed.get("id").and_then(|id| id.text()).as_deref() {
-         Some(TEMPORARY_ROW) => Hook::Temporary,
-         Some(PERMANENT_ROW) => Hook::Permanent,
+      let text = match (tag, child) {
+         (Hook::Ignore, _) | (Hook::IgnoreMenu, Some(0)) => {
+            let saved = set_ignored(id, true);
+            format!(
+               "Added {whom} to the ignore list, so {whose} calls won't ring{}",
+               unsaved(saved)
+            )
+         },
+         (Hook::IgnoreMenu, Some(1)) => {
+            // A row drawn before the id was saved can still be pressed.
+            let already_saved = listed().contains(&id);
+            STATE.with_borrow_mut(|state| {
+               if !already_saved && !state.for_now.contains(&id) {
+                  state.for_now.push(id);
+               }
+            });
+            if already_saved {
+               format!("Already ignoring {whom}")
+            } else {
+               format!("Ignoring {whom} until Discord restarts, so {whose} calls won't ring")
+            }
+         },
+         (Hook::Unignore, _) => {
+            if set_ignored(id, false) {
+               format!("Took {whom} off the ignore list{}", still_silenced())
+            } else {
+               KEPT.to_owned()
+            }
+         },
          _ => return,
       };
-      if let Some(id) = menu_id(&pressed) {
-         toggle(row, id);
-      }
+      toast(&text);
    }
 }

@@ -119,6 +119,11 @@ const TAG_SEND: u32 = 6;
 const TAG_UPLOAD: u32 = 8;
 /// `deferred`: reads what the account may do in a channel.
 const TAG_ROOM: u32 = 7;
+/// The row in the chat bar's plus menu.
+const TAG_ATTACH: u32 = 9;
+const ATTACH_ROW: &str = "vc-send-vmsg";
+const ATTACH_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M14.99 11C14.99 12.66 13.66 14 12 14C10.34 14 9 12.66 9 11V5C9 3.34 10.34 2 12 2C13.66 2 15 3.34 15 5L14.99 11ZM12 16.1C14.76 16.1 17.3 14 17.3 11H19C19 14.42 16.28 17.24 13 17.72V22H11V17.72C7.72 17.23 5 14.41 5 11H6.7C6.7 14 9.24 16.1 12 16.1Z"/></svg>"#;
+const SEND: &str = "Send Voice Message";
 /// Listener tags for the `audio` surface.
 const LISTEN_LEVEL: u32 = 1;
 const LISTEN_ENDED: u32 = 2;
@@ -130,9 +135,28 @@ const SENDS_VOICE: u64 = 1 << 11 | 1 << 46;
 /// media channels.
 const UNSENDABLE: [u64; 4] = [4, 14, 15, 16];
 
+#[derive(sunbird_sdk::Settings)]
+struct Options {
+   #[setting(
+      key = "noiseSuppression",
+      title = "Noise Suppression",
+      description = "Noise Suppression",
+      default = true
+   )]
+   noise_suppression: bool,
+   #[setting(
+      key = "echoCancellation",
+      title = "Echo Cancellation",
+      description = "Echo Cancellation",
+      default = true
+   )]
+   echo_cancellation: bool,
+}
+
 thread_local! {
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
    static MENU: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ATTACH: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
    /// Set while `record-start` or `record-stop` runs, so a second press waits its turn.
    static BUSY: Cell<bool> = const { Cell::new(false) };
@@ -476,7 +500,7 @@ async fn discord(method: WriteMethod, path: String, body: String) -> Result<Stri
    Ok(response.body)
 }
 
-/// The message a reply in `channel` is open to, as the body's
+/// Takes the reply open in `channel`, closing it, as the body's
 /// `message_reference`.
 fn reply_in(channel: u64) -> String {
    let open = || {
@@ -490,7 +514,11 @@ fn reply_in(channel: u64) -> String {
    };
    open().map_or_else(
       || "null".to_owned(),
-      |message| format!(r#"{{"channel_id":"{channel}","message_id":"{message}"}}"#),
+      |message| {
+         // Clients before loader 2026.12.25.1200 leave it open.
+         let _ = call("composer", "set-reply", r#"{"open":false}"#);
+         format!(r#"{{"channel_id":"{channel}","message_id":"{message}"}}"#)
+      },
    )
 }
 
@@ -1013,7 +1041,14 @@ fn toggle_recording() {
 
 fn start_recording(recorder: &mut Recorder) {
    stop_preview(recorder);
-   let started = call("audio", "record-start", "{\"format\":\"ogg\"}")
+   let options = Options::load();
+   let cleaned = format!(
+      r#"{{"format":"ogg","noise_suppression":{},"echo_cancellation":{}}}"#,
+      options.noise_suppression, options.echo_cancellation
+   );
+   let started = call("audio", "record-start", &cleaned)
+      // Older hosts take no more than the format.
+      .or_else(|_| call("audio", "record-start", r#"{"format":"ogg"}"#))
       .map_err(|err| err.name().to_owned())
       .and_then(|answer| audio_id(&answer).ok_or_else(|| "no id".to_owned()));
    match started {
@@ -1298,12 +1333,38 @@ fn sends_voice(channel: u64) -> bool {
    )
 }
 
+fn record_in(channel: u64) {
+   if let Err(err) = open_recorder(channel) {
+      write(Level::Warn, &format!("opening the recorder: {err}"));
+      toast(&format!("Couldn't open the recorder: {err}"));
+   }
+}
+
+/// Listens for the chat bar's plus menu, where the host has it.
+fn listen_attach() -> Vec<Listener> {
+   ["rows", "pressed"]
+      .into_iter()
+      .map(|kind| {
+         listen(TAG_ATTACH, "menus", kind, r#"{"target":"channel-attach"}"#)
+            .inspect_err(|err| write(Level::Info, &format!("no plus menu row: {}", err.name())))
+            .ok()
+      })
+      .collect::<Option<_>>()
+      .unwrap_or_default()
+}
+
+/// The channel of the plus menu in `payload`.
+fn attach_channel(payload: &Value) -> Option<u64> {
+   payload.get("context")?.get("channel_id")?.unsigned()
+}
+
 struct VoiceMessages;
 
 #[sunbird_sdk::plugin(
+   settings: Options,
    grants: [discord_write, files, gateway, http, surfaces],
-   description: "Allows you to send voice messages like on mobile. To do so, right click a channel and click Send Voice Message",
-   version: "0.4.0",
+   description: "Allows you to send voice messages like on mobile. To do so, right click the upload button and click Send Voice Message",
+   version: "0.5.0",
    author: "Ven, Vap, Nickyux",
 )]
 impl Plugin for VoiceMessages {
@@ -1317,9 +1378,14 @@ impl Plugin for VoiceMessages {
       )
       .map_err(|err| format!("{err:?}"))?;
       COMMAND.set(Some(command));
+      let attach = listen_attach();
+      if !attach.is_empty() {
+         ATTACH.set(attach);
+         return Ok(());
+      }
       match add_menu_action(TAG_MENU, MenuTarget::Channel, &MenuAction {
          row:         Choice {
-            label:  "Send Voice Message".to_owned(),
+            label:  SEND.to_owned(),
             icon:   Some(Icon::Mana("Microphone".to_owned())),
             danger: false,
          },
@@ -1344,11 +1410,8 @@ impl Plugin for VoiceMessages {
    }
 
    async fn menu_action(tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
-      if tag == TAG_MENU
-         && let Err(err) = open_recorder(id)
-      {
-         write(Level::Warn, &format!("opening the recorder: {err}"));
-         toast(&format!("Couldn't open the recorder: {err}"));
+      if tag == TAG_MENU {
+         record_in(id);
       }
    }
 
@@ -1363,10 +1426,47 @@ impl Plugin for VoiceMessages {
       }
    }
 
+   fn surface_filter(tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
+      if tag != TAG_ATTACH {
+         return None;
+      }
+      let payload = Value::parse(&payload)?;
+      if !sends_voice(attach_channel(&payload)?) {
+         return None;
+      }
+      // Discord's own recorder has a row there where it can be used.
+      let recorder = payload
+         .get("context")?
+         .get("rows")
+         .map(|rows| rows.items())
+         .unwrap_or_default()
+         .iter()
+         .any(|row| row.text().is_some_and(|row| row.replace('_', "-") == "record-voice-message"));
+      let label = if recorder {
+         "Send Audio File as Voice Message"
+      } else {
+         SEND
+      };
+      Some(format!(
+         r#"[{{"id":"{ATTACH_ROW}","label":"{label}","icon":{}}}]"#,
+         escape_json(ATTACH_ICON)
+      ))
+   }
+
    async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
       match tag {
          LISTEN_LEVEL => recording_level(&payload),
          LISTEN_ENDED | LISTEN_FAILED => preview_over(&payload),
+         TAG_ATTACH => {
+            let Some(pressed) = Value::parse(&payload) else {
+               return;
+            };
+            if pressed.get("id").and_then(|id| id.text()).as_deref() == Some(ATTACH_ROW)
+               && let Some(channel) = attach_channel(&pressed)
+            {
+               record_in(channel);
+            }
+         },
          _ => {},
       }
    }

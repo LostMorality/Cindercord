@@ -21,6 +21,10 @@ use crate::{
    },
    locate::{
       CodePatch,
+      abi::{
+         Abi,
+         Arg,
+      },
       arm64_b,
       one_decoded,
    },
@@ -69,6 +73,67 @@ pub fn group_header(ix: &Index<'_>) -> Found<Vec<usize>> {
       .filter(|func| rows.contains(&func.start))
       .one("member group heading")
       .map(|func| ix.call_sites(func.start))
+}
+
+/// The two functions of a profile's role list its toggle decides in.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RoleToggle {
+   /// `(out, widths, len, fitting, gap: f32, expanded) -> out`, which writes
+   /// how many roles show at 0x18 of `out` and how many the collapsed list
+   /// hides at 0x20. None hidden means no toggle.
+   pub count:  usize,
+   /// `(hidden, expanded, color: u32, theme) -> node`, the toggle.
+   pub toggle: usize,
+}
+
+/// How many calls before the section's the role count is.
+const COUNT_REACH: usize = 3;
+
+/// The toggle is the function loading "Collapse Roles". The role section two
+/// calls above it is handed what a small helper right before it counted,
+/// which nothing else calls.
+pub fn role_toggle(ix: &Index<'_>) -> Found<RoleToggle> {
+   let toggle = ix.literal(b"Collapse Roles").one("profile roles toggle")?;
+   let list = toggle.callers().one("profile roles list")?;
+   let mut counts = Vec::new();
+   for section in list.callers().iter() {
+      for caller in section.callers().iter() {
+         let calls = caller.calls_at();
+         for (at, _) in calls
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, callee))| *callee == section.start)
+         {
+            counts.extend(
+               calls[at.saturating_sub(COUNT_REACH)..at]
+                  .iter()
+                  .filter_map(|&(_, callee)| ix.function(callee))
+                  .filter(|func| {
+                     func.size() <= HELPER
+                        && ix.call_sites(func.start).len() == 1
+                        && func
+                           .steps()
+                           .iter()
+                           .any(|step| conditional_select(ix, step).is_some())
+                  })
+                  .map(|func| func.start),
+            );
+         }
+      }
+   }
+   counts.sort_unstable();
+   counts.dedup();
+   let count = crate::only(counts, "profile role count")?;
+   Abi::sret(&[Arg::Ptr, Arg::Scalar, Arg::Scalar]).check(ix, "profile role count", count)?;
+   Abi::plain(&[Arg::Scalar, Arg::Scalar, Arg::Scalar]).check(
+      ix,
+      "profile roles toggle",
+      toggle.start,
+   )?;
+   Ok(RoleToggle {
+      count,
+      toggle: toggle.start,
+   })
 }
 
 /// The patches that draw every role and leave out the toggle under them.

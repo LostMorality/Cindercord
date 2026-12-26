@@ -159,6 +159,39 @@ impl Output {
    }
 }
 
+/// Asks where to save `bytes` and writes them to a new file. Returns its name,
+/// or `None` when the user cancelled. Blocks.
+pub fn save_bytes(suggested: &str, bytes: &[u8]) -> Result<Option<String>, &'static str> {
+   let save = || {
+      let platform = desktop()?;
+      let choice = platform.save_path(&filename(suggested)?);
+      let Some(path) = choice.map_err(|_| Error::Dialog)? else {
+         return Ok(None);
+      };
+      if !path.is_absolute() {
+         return Err(Error::Dialog);
+      }
+      let output = Output::create(&path)?;
+      if let Err(err) = (&*output.file).write_all(bytes) {
+         // Half a file is no use, and would block another try. Windows
+         // removes a file only once it is closed.
+         drop(output);
+         let _ = fs::remove_file(&path);
+         return Err(err.into());
+      }
+      Ok(Some(output.name))
+   };
+   save().map_err(|err| {
+      match err {
+         Error::NotOnThisPlatform => "saving files works on desktop only",
+         Error::InvalidName => "not a file name",
+         Error::AlreadyExists => "a file of that name is there already",
+         Error::Disk => "the file could not be written",
+         Error::Dialog => "the Save As dialog could not be shown",
+      }
+   })
+}
+
 impl files::Host for Guest {
    fn show_picture(&mut self, bytes: Vec<u8>) -> Result<String, String> {
       if bytes.len() > MAX_PICTURE {
@@ -227,7 +260,51 @@ fn read_capped(path: &Path) -> io::Result<Vec<u8>> {
    Ok(bytes)
 }
 
+/// The most pixels `files.draw-emoji` draws an emoji wide.
+const MAX_EMOJI: u32 = 512;
+/// Bytes of the longest joined emoji, with room to spare.
+const MAX_SEQUENCE: usize = 128;
+
 impl<T: Send> files::HostWithStore<T> for HasSelf<Guest> {
+   async fn stage(
+      accessor: &Accessor<T, Self>,
+      channel: u64,
+      name: String,
+      bytes: Vec<u8>,
+   ) -> Result<(), String> {
+      if bytes.len() > MAX_SAVE {
+         return Err(format!("{} bytes is over the {MAX_SAVE} byte limit", bytes.len()));
+      }
+      if channel == 0 {
+         return Err("no channel".to_owned());
+      }
+      off_thread(&owner(accessor), move || crate::wasm::dropped::stage(channel, &name, &bytes))
+         .await
+         .ok_or_else(|| "no thread".to_owned())?
+   }
+
+   async fn draw_emoji(
+      accessor: &Accessor<T, Self>,
+      emoji: String,
+      side: u32,
+   ) -> Result<files::EmojiPicture, String> {
+      if emoji.len() > MAX_SEQUENCE || !(1..=MAX_EMOJI).contains(&side) {
+         return Err("not an emoji this can draw".to_owned());
+      }
+      let drawn = off_thread(&owner(accessor), move || {
+         crate::platform()
+            .ok_or_else(|| "no client yet".to_owned())?
+            .draw_emoji(&emoji, side)
+      })
+      .await
+      .ok_or_else(|| "no thread".to_owned())??;
+      Ok(files::EmojiPicture {
+         png:      drawn.png,
+         width:    drawn.width,
+         baseline: drawn.baseline,
+      })
+   }
+
    async fn save(
       accessor: &Accessor<T, Self>,
       name: String,

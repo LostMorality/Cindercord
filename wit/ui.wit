@@ -7,6 +7,17 @@ interface ui {
    enum space { none, xs, sm, md, lg, xl }
    enum align { start, center, end, stretch }
    enum text-style { body, muted, heading, label, code }
+   record markup-look {
+      /// Centres every line, and writes dates as words that wrap like the others, without their
+      /// box.
+      centered: bool,
+      /// A theme variable or `#rrggbb` for the text, Discord's own with `none`.
+      color: option<string>,
+      /// Pixels, 14 with `none`.
+      size: option<u32>,
+      /// Like 500, Discord's own with `none`.
+      weight: option<u32>,
+   }
    enum button-style { primary, secondary, ghost, pill, icon, danger }
    enum input-style { plain, search }
 
@@ -79,8 +90,8 @@ interface ui {
    }
 
    /// Discord's dropdown, made with `node.create-select`. Picking an entry sends `input` with its
-   /// value to the node's tag, and the pick shows until the plugin sets `selected` again. Phones
-   /// list the entries as rows with a check on the pick.
+   /// value to the node's tag, and the pick shows until the plugin sets `selected` again. With
+   /// `none` it asks for a pick. Phones list the entries in a sheet with a check on the pick.
    record select {
       entries: list<select-entry>,
       selected: option<string>,
@@ -155,7 +166,7 @@ interface ui {
    /// A container drawn the way CSS would draw one. Lengths are in pixels. Colors are names of
    /// Discord's theme variables without the dashes, like `background-secondary`, and follow the
    /// user's theme; one Discord doesn't have draws nothing. `#rrggbb` and `#rrggbbaa` are colors of
-   /// their own.
+   /// their own. Two colors with a space between fill the background from the top to the bottom.
    record box-style {
       /// A row instead of a column.
       row: bool,
@@ -290,6 +301,10 @@ interface ui {
       insert: func(child: borrow<node>, before: option<borrow<node>>);
       remove: func(child: borrow<node>);
       set-input: func(text: string);
+      /// Puts the text cursor in an `input`, at once where it is on screen and else as soon as it
+      /// is drawn, like a dialog's first text box. `wrong-kind` on any other node, and
+      /// `not-on-this-platform` on phones.
+      focus-input: func() -> result<_, ui-error>;
       /// The color a mounted button's icon takes while it is `active`, or the theme's accent
       /// with `none`. An `icon` always takes it and is then 16 pixels, or with `none` 20 and
       /// muted; phones keep icons muted. `wrong-kind` on any other node.
@@ -299,6 +314,10 @@ interface ui {
       create-select: static func(tag: u32, select: select) -> result<node, ui-error>;
       /// `wrong-kind` on a node not made with `create-select`.
       update-select: func(select: select) -> result<_, ui-error>;
+      /// Gives a select a text box that narrows its entries, and `placeholder` to show while none
+      /// is picked. `none` takes both away. `wrong-kind` on a node not made with `create-select`,
+      /// and `not-on-this-platform` on phones.
+      set-select-search: func(placeholder: option<string>) -> result<_, ui-error>;
       /// Discord's segmented control over `select`'s entries, as wide as they are. A pick sends
       /// `input` with its value. Desktop builds without Discord's control refuse it with
       /// `not-found-in-this-build`, and phones with `not-on-this-platform`.
@@ -350,6 +369,9 @@ interface ui {
       /// markdown) drawn like a message, where a click on a user's mention opens their profile.
       /// Refused like `create-segmented` where there is none.
       create-markup: static func(tag: u32, text: string) -> result<node, ui-error>;
+      /// How a node made with `create-markup` is drawn. `wrong-kind` on any other node, and
+      /// `not-on-this-platform` on phones.
+      set-markup-look: func(look: markup-look) -> result<_, ui-error>;
       /// `text` like `create-markup`, at the size of a message's own text. With `color`, a theme
       /// variable or a `#rrggbb`, all its text takes that color. `note` is drawn small and muted right after
       /// the last word, like Discord's "(edited)". Phones refuse with `not-on-this-platform`.
@@ -380,6 +402,10 @@ interface ui {
       create-chat-label: static func(tag: u32, label: label) -> result<node, ui-error>;
       /// `wrong-kind` on a node not made with `create-label` or `create-chat-label`.
       update-label: func(label: label) -> result<_, ui-error>;
+      /// The font family a label is drawn in, as `appearance.fonts` and `load-font` name it, or
+      /// Discord's own with `none`. `wrong-kind` on a node not made with `create-label` or
+      /// `create-chat-label`, and `not-on-this-platform` on phones.
+      set-label-font: func(family: option<string>) -> result<_, ui-error>;
       /// A desktop row. Insert its content first, then the controls to reveal at the upper
       /// right while the pointer is over the row. Phones refuse with `not-on-this-platform`.
       create-hover-row: static func(tag: u32) -> result<node, ui-error>;
@@ -415,24 +441,27 @@ interface ui {
       frames(frames),
    }
 
-   /// An icon a decoration draws, its shape filled with `color`. Phones draw no SVG and show
-   /// `uri` (PNG, WebP or `data:`) as it is.
+   /// An icon a decoration draws, its shape filled with `color`. Phones draw `uri` instead
+   /// of SVG and apply `color` to content and mark icons.
+   /// A URI outside the plugin's image grants is omitted.
    record glyph {
       art: glyph-art,
       color: option<argb>,
       uri: option<string>,
    }
 
-   /// One run of a decoration. `icons` show where the client draws icons (member, author and
-   /// channel decorations, server tooltips), and `text` elsewhere.
+   /// One run of a decoration. At `message-content`, icons and text share a line.
+   /// Phones draw icons with a `uri`. At marks, names, channels and server tooltips,
+   /// icons take the place of text where supported.
    record piece {
       text: string,
       color: option<argb>,
       icons: list<glyph>,
    }
 
-   /// What a decorator draws for one item. Server tooltips draw the pieces side by side, and
-   /// other places join them into one run.
+   /// What a decorator draws for one item. Message content and markup draw each piece
+   /// separately under the message. Headers, marks and server tooltips lay pieces out
+   /// side by side. Places that draw one run join the pieces.
    record rendered {
       pieces: list<piece>,
       /// Under a message's content, also the color of its author and text. At `message-text`,
@@ -450,8 +479,8 @@ interface ui {
    resource decorator {
       /// Asks again for `id`, or for every item without one.
       invalidate: func(id: option<snowflake>);
-      /// Makes what it draws at `channel-start` or `channel-end` pressable on Desktop: a press
-      /// sends `press` to its tag with the channel's id as `place.channel`. The press stops
+      /// Makes what it draws at `channel-start`, `channel-end` or `incoming-call` pressable on
+      /// Desktop: a press sends `press` to its tag with the channel's id as `place.channel`. The press stops
       /// there and does not open the channel. Other places and platforms refuse it with
       /// `not-on-this-platform`.
       set-pressable: func(on: bool) -> result<_, ui-error>;
@@ -584,7 +613,8 @@ interface ui {
    }
 
    /// A button spread across a user panel, drawn as its icon, else its label. Its tag gets
-   /// `press`.
+   /// `press`. Where `decorations` `supports` lists `panel-tooltip`, the label of one with a
+   /// picture is its tooltip, and so are the lines after the first of one without an icon.
    record panel-button {
       tag: u32,
       label: string,
@@ -605,6 +635,13 @@ interface ui {
       buttons: list<panel-button>,
    }
 
+   /// A line under the channel name in the desktop voice connection panel. Only the first line,
+   /// up to 64 characters, is shown. Dropping it removes the line.
+   resource voice-status {
+      /// Shows `text`, or clears the line on `none` or an empty string.
+      update: func(text: option<string>);
+   }
+
    /// A panel above the account row at the foot of the channel list. Dropping it takes it down.
    resource user-panel {
       /// Draws it anew, or hides it until the next `update` with `none`.
@@ -623,6 +660,9 @@ interface ui {
    /// `root` in the place named `slot`, like `composer-actions`, which the SDK's `Slot` names.
    /// Slot and decoration names stay strings so a new one never changes this interface. A name this
    /// host doesn't know is `not-found-in-this-build`.
+   ///
+   /// `settings-page` takes any node, drawn below the plugin's settings on its settings page, and
+   /// `settings-page:<key>` draws it in place of the notice with that key. Desktop only.
    mount: func(slot: string, root: borrow<node>) -> result<mounted, ui-error>;
    /// `root` and everything under it as a page of its own, redrawn as nodes change. The root's
    /// tag gets `dismissed` when the user closes it.
@@ -634,7 +674,9 @@ interface ui {
    /// under `root`.
    open-dialog: func(dialog: dialog, root: borrow<node>, footer: option<borrow<node>>) -> result<mounted, ui-error>;
    /// `root`, a column, as Discord's own menu under `button`, a button mounted in `header-actions`
-   /// that was pressed. A `button` is a row, a `checkbox` and a `radio` are rows that leave the menu
+   /// that was pressed, or from loader 2026.12.25.1200 one in `composer-actions` or
+   /// `account-actions`, over it where there is no room under it. A `button` is a row, a
+   /// `checkbox` and a `radio` are rows that leave the menu
    /// open, `text` is a group's name and a divider a line. A context menu node is a row, its first
    /// child, that shows the others beside it. An `input` filters the rows it is among by name, and
    /// a `slider` is drawn as on a page. The root's tag gets `dismissed` when the user closes the
@@ -642,6 +684,8 @@ interface ui {
    open-button-menu: func(button: borrow<mounted>, root: borrow<node>) -> result<mounted, ui-error>;
    /// `open-dialog` in Discord's narrowest dialog, 400 pixels wide, whatever its `size`.
    open-narrow-dialog: func(dialog: dialog, root: borrow<node>, footer: option<borrow<node>>) -> result<mounted, ui-error>;
+   /// `open-dialog` in Discord's widest dialog, as wide as 1280 pixels, whatever its `size`.
+   open-wide-dialog: func(dialog: dialog, root: borrow<node>, footer: option<borrow<node>>) -> result<mounted, ui-error>;
    /// `root` as a floating panel over Discord's own window, drawn like a page and redrawn as
    /// nodes change. Desktop only. The root's tag gets `dismissed` when the user closes it.
    /// `header` is a second tree drawn before the collapse and close controls, redrawn as its
@@ -653,10 +697,16 @@ interface ui {
    /// `invalid` on what `open-floating-panel` refuses, `wrong-kind` on a page or dialog, and
    /// `not-found-in-this-build` once it is closed.
    set-floating-panel: func(panel: borrow<mounted>, options: floating-panel) -> result<_, ui-error>;
+   /// `root` alone in the middle of Discord's window over a dimmed backdrop, without a frame, a
+   /// title or buttons of its own, redrawn as nodes change. Desktop only. The root's tag gets
+   /// `dismissed` when a press beside it closes it. `wrong-kind` for a tree already on a page.
+   open-overlay: func(root: borrow<node>) -> result<mounted, ui-error>;
    /// Draws in the place named `where`, like `message-content`, which the SDK's `Decoration` names.
+   /// `surfaces` `decorations` `detail` says more about a drawing: tooltips, layers, and what
+   /// stands for a person's name.
    /// At `message-content-markup`, a piece's text is Discord markup (mentions, emojis, timestamps
    /// and markdown) drawn like a message in the message's server and channel, and phones show it
-      /// as plain text. At `message-edits` each piece is an earlier version above the message.
+   /// as plain text. At `message-edits` each piece is an earlier version above the message.
    decorate: func(tag: u32, where: string, priority: s32) -> result<decorator, ui-error>;
    /// A fold of no messages yet, whose rows say `one` for a single message and `other` for more,
    /// with their number in place of `{count}`. Desktop only.
@@ -717,6 +767,10 @@ interface ui {
    /// never sees, and `dismissed` once its key or one of its modifiers is let go where the OS can
    /// tell (Windows). Desktop only.
    add-shortcut: func(tag: u32, shortcut: shortcut) -> result<mounted, ui-error>;
+   /// Whether one of `add-shortcut` also sends `press` for each repeat while its key is held, at
+   /// the speed set in the system. A repeat is skipped while the plugin is busy with the one
+   /// before. `wrong-kind` on anything else mounted.
+   set-shortcut-repeat: func(shortcut: borrow<mounted>, on: bool) -> result<_, ui-error>;
    /// Asks `ui-handler.double-tapped` on each double tap on a message (double click on Desktop).
    add-double-tap: func(tag: u32) -> result<mounted, ui-error>;
    enum tap-modifier { ctrl, shift }
@@ -725,6 +779,8 @@ interface ui {
    /// Asks `voice-join-handler.on-voice-join-request` each time the user picks a voice channel
    /// to join on desktop, before Discord connects. Desktop only.
    hook-voice-join-requests: func(tag: u32) -> result<mounted, ui-error>;
+   /// A line under the channel name in the desktop voice connection panel. Desktop only.
+   add-voice-status: func() -> result<voice-status, ui-error>;
    /// A user panel showing `panel`, or hidden until its first `update` with `none`. Desktop
    /// only.
    add-user-panel: func(panel: option<panel>) -> result<user-panel, ui-error>;
@@ -805,8 +861,20 @@ interface ui {
       decoration,
    }
    /// Where the click that `click-handler.message-clicked` is asked about landed. `message`
-   /// outside that call. A phone tells only a `message-mark` from the row it is on.
+   /// outside that call. Both desktop and phones distinguish `message-content`,
+   /// `message-content-markup` and `message-mark` pieces. Desktop also distinguishes
+   /// `message-header` pieces.
    clicked-on: func() -> click-spot;
+   /// Which decoration and piece `click-handler.message-clicked` landed on.
+   record clicked-piece {
+      /// The `tag` passed to `decorate` for the decorator that drew it.
+      decorator: u32,
+      /// Zero-based index into the `pieces` that `ui-handler.render` returned.
+      piece: u32,
+   }
+   /// Which of this plugin's decorations and pieces `click-handler.message-clicked` landed on,
+   /// or `none` when the click hit the message itself or outside that call.
+   clicked-decoration: func() -> option<clicked-piece>;
    /// What `add-image-lens` starts each press with.
    record image-lens {
       /// How many times as large the lens shows the picture, from 1 to 50.

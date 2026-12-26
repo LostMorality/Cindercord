@@ -31,6 +31,7 @@ use std::{
       PathBuf,
    },
    sync::{
+      Arc,
       Mutex,
       OnceLock,
       PoisonError,
@@ -218,12 +219,18 @@ static LIBRARIES: Mutex<Vec<Library>> = Mutex::new(Vec::new());
 static GENERATIONS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 /// Plugins and `<plugin>/<hash>` libraries asked this run, so a reload or a
 /// "Not now" doesn't ask again.
-static ASKED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// Only an unanswered question holds a token. A replacement may ask again,
+/// but cannot inherit the answer to the old question.
+static ASKED: Mutex<BTreeMap<String, Option<Question>>> = Mutex::new(BTreeMap::new());
+
+struct Question {
+   token:   Arc<()>,
+   dismiss: Option<Box<dyn FnOnce() + Send>>,
+}
+
 /// Plugins whose native code the user didn't allow when asked this run, or
 /// that couldn't be asked.
 static DECLINED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-/// How often each plugin was installed by hand or removed this run.
-static COPIES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 /// Plugins the user accepted this run, whose libraries are accepted as they
 /// load until the plugin updates.
 static PINNING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -282,6 +289,10 @@ impl From<Stored> for Accepted {
 /// Each plugin whose native code the user accepted.
 type Consent = BTreeMap<String, Accepted>;
 
+// All writers replace the whole file. Hold this lock from the read through
+// the final write, including when a library worker records its running set.
+static CONSENT_WRITE: Mutex<()> = Mutex::new(());
+
 fn generation(owner: &str) -> u64 {
    GENERATIONS
       .lock()
@@ -325,46 +336,55 @@ fn read_consent(bytes: &[u8]) -> Consent {
    }
 }
 
-fn store(consent: &Consent) {
-   let Some(path) = consent_path() else {
-      return;
-   };
+fn store(consent: &Consent) -> Result<(), crate::Error> {
+   let path = consent_path().ok_or(crate::Error::NotStarted)?;
    let written = serde_json::to_vec(consent)
       .map_err(std::io::Error::other)
       .and_then(|json| crate::atomic_file::replace(&path, &json));
-   if let Err(err) = written {
-      log::error!("{}: {err}", path.display());
-   }
-}
-
-/// Which copy of `plugin` installed by hand this is, so that an answer about
-/// one is not taken for the next.
-fn copy_of(plugin: &str) -> u64 {
-   COPIES
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .get(plugin)
-      .copied()
-      .unwrap_or(0)
+   written.map_err(crate::io_error(&path))
 }
 
 /// Forgets that the user let `plugin` run native code, for an uninstall or a
 /// new copy installed by hand.
 pub fn forget(plugin: &str) {
-   *COPIES
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .entry(plugin.to_owned())
-      .or_default() += 1;
-   let libraries = format!("{plugin}/");
-   let mut consent = accepted();
-   if consent.remove(plugin).is_some() {
-      store(&consent);
+   if let Err(err) = revoke(plugin, || Ok(())) {
+      log::error!("{err}");
    }
+   reset_questions(plugin);
+}
+
+/// Remove the old grant before the new file becomes visible at startup.
+/// If publication fails, put it back before the engine restarts the old copy.
+pub(crate) fn revoke(
+   plugin: &str,
+   publish: impl FnOnce() -> Result<(), crate::Error>,
+) -> Result<(), crate::Error> {
+   let _write = CONSENT_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+   let path = consent_path().ok_or(crate::Error::NotStarted)?;
+   let mut consent = match std::fs::read(&path) {
+      Ok(bytes) => read_consent(&bytes),
+      Err(err) if err.kind() == std::io::ErrorKind::NotFound => return publish(),
+      Err(err) => return Err(crate::io_error(&path)(err)),
+   };
+   let Some(previous) = consent.remove(plugin) else {
+      return publish();
+   };
+   store(&consent)?;
+   if let Err(err) = publish() {
+      consent.insert(plugin.to_owned(), previous);
+      store(&consent)?;
+      return Err(err);
+   }
+   Ok(())
+}
+
+pub(crate) fn reset_questions(plugin: &str) {
+   cancel_questions(plugin);
+   // A new copy's libraries are asked about again too.
    ASKED
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .retain(|asked| asked != plugin && !asked.starts_with(&libraries));
+      .retain(|key, _| key.split('/').next() != Some(plugin));
    pin(plugin);
 }
 
@@ -405,11 +425,15 @@ pub fn declined(plugin: &str) -> bool {
 /// Asks again whether `plugin` may run native code, after a "Not Now" this
 /// run.
 pub fn ask_again(plugin: &str) {
-   ASKED
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .remove(plugin);
+   clear_answer(plugin);
    ask(plugin, None);
+}
+
+fn clear_answer(key: &str) {
+   let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+   if matches!(asked.get(key), Some(None)) {
+      asked.remove(key);
+   }
 }
 
 /// Whether the user accepted `plugin`'s native code. Wasm plugins import the
@@ -425,10 +449,11 @@ pub(crate) fn allowed(plugin: &str) -> bool {
 /// Whether `owner` may load library `sha256`, accepting it while the plugin is
 /// in [`PINNING`] and asking otherwise.
 fn library_allowed(owner: &str, sha256: &str) -> bool {
+   let _write = CONSENT_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
    let mut consent = accepted();
-   // Only the console, which reaches everything, loads without consent.
+   // A queued load may have lost consent since the plugin requested it.
    let Some(plugin) = consent.get_mut(owner) else {
-      return true;
+      return owner == crate::js::CONSOLE;
    };
    if plugin.libraries.contains(sha256) {
       return true;
@@ -442,7 +467,71 @@ fn library_allowed(owner: &str, sha256: &str) -> bool {
       return false;
    }
    plugin.libraries.insert(sha256.to_owned());
-   store(&consent);
+   if let Err(err) = store(&consent) {
+      log::error!("{err}");
+      return false;
+   }
+   true
+}
+
+/// Called under the plugin file lock, before a replacement starts.
+pub(crate) fn cancel_questions(plugin: &str) {
+   let dialogs = ASKED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .extract_if(.., |key, pending| pending.is_some() && key.split('/').next() == Some(plugin))
+      .filter_map(|(_, pending)| pending?.dismiss)
+      .collect::<Vec<_>>();
+   // Dismissing can wake a waiter. Release the question lock first.
+   for dismiss in dialogs {
+      dismiss();
+   }
+}
+
+fn begin_question(key: &str) -> Option<Arc<()>> {
+   let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+   let std::collections::btree_map::Entry::Vacant(slot) = asked.entry(key.to_owned()) else {
+      return None;
+   };
+   let token = Arc::new(());
+   slot.insert(Some(Question {
+      token:   Arc::clone(&token),
+      dismiss: None,
+   }));
+   drop(asked);
+   Some(token)
+}
+
+// Check and publish together. Releasing the lock before opening the
+// dialog would let a retired worker dismiss the next copy's question.
+fn publish_question(
+   key: &str,
+   token: &Arc<()>,
+   open: impl FnOnce() -> Result<crate::OpenChoice, crate::UiRefusal>,
+) -> Option<Result<crate::platform::ChoiceWait, crate::UiRefusal>> {
+   let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+   let current = asked.get_mut(key)?.as_mut()?;
+   if !Arc::ptr_eq(&current.token, token) {
+      return None;
+   }
+   let wait = open().map(|choice| {
+      current.dismiss = Some(choice.dismiss);
+      choice.wait
+   });
+   drop(asked);
+   Some(wait)
+}
+
+fn finish_question(key: &str, token: &Arc<()>) -> bool {
+   let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+   let Some(pending) = asked.get_mut(key) else {
+      return false;
+   };
+   if !pending.as_ref().is_some_and(|current| Arc::ptr_eq(&current.token, token)) {
+      return false;
+   }
+   *pending = None;
+   drop(asked);
    true
 }
 
@@ -451,14 +540,9 @@ fn library_allowed(owner: &str, sha256: &str) -> bool {
 /// and the engine is held.
 fn ask(plugin: &str, library: Option<&str>) {
    let key = library.map_or_else(|| plugin.to_owned(), |sha256| format!("{plugin}/{sha256}"));
-   if !ASKED
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .insert(key)
-   {
+   let Some(token) = begin_question(&key) else {
       return;
-   }
-   let asker = copy_of(plugin);
+   };
    let plugin = plugin.to_owned();
    let library = library.map(str::to_owned);
    std::thread::spawn(move || {
@@ -481,43 +565,64 @@ fn ask(plugin: &str, library: Option<&str>) {
           you, and run programs on this device. Cindercord cannot check or limit it. Allow it only \
           if you trust whoever made {plugin}."
       );
-      let picked = platform.choose(Some(&title), Some(&message), &[
-         ChoiceSpec::new("Allow Native Code", true),
-         ChoiceSpec::new("Not Now", false),
-      ]);
-      log::info!("{plugin} asks to run native code {library:?}: {picked:?}");
-      // Replaced while the question was open: the new copy asks for itself.
-      if copy_of(&plugin) != asker {
+      // Wait for installation (including rollback) to finish before showing
+      // a question. No lock is held while waiting for the user.
+      let wait = {
+         let _files = crate::initial_plugins::file_lock();
+         publish_question(&key, &token, || {
+            platform.open_choice(Some(&title), Some(&message), &[
+               ChoiceSpec::new("Allow Native Code", true),
+               ChoiceSpec::new("Not Now", false),
+            ])
+         })
+      };
+      let Some(wait) = wait else {
+         return;
+      };
+      let picked = wait.and_then(|answer| answer());
+      let files = crate::initial_plugins::file_lock();
+      if !finish_question(&key, &token) {
          return;
       }
+      log::info!("{plugin} asks to run native code {library:?}: {picked:?}");
       if !matches!(picked, Ok(Some(0))) {
          if library.is_none() {
             DECLINED
                .lock()
                .unwrap_or_else(PoisonError::into_inner)
                .insert(plugin.clone());
+            drop(files);
             platform.backdrop_changed();
          }
+         return;
+      }
+      let write = CONSENT_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+      let mut consent = accepted();
+      let accepted = consent.entry(plugin.clone()).or_default();
+      let pinning = library.is_none();
+      if let Some(sha256) = library {
+         accepted.libraries.insert(sha256);
+      }
+      let saved = store(&consent);
+      drop(write);
+      if let Err(err) = saved {
+         log::error!("{err}");
+         clear_answer(&key);
+         drop(files);
+         platform.toast(&format!("Could not save native permission for {plugin}. Please retry."));
          return;
       }
       DECLINED
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
          .remove(&plugin);
-      let mut consent = accepted();
-      let accepted = consent.entry(plugin.clone()).or_default();
-      match library {
-         Some(sha256) => {
-            accepted.libraries.insert(sha256);
-         },
-         None => {
-            PINNING
-               .lock()
-               .unwrap_or_else(PoisonError::into_inner)
-               .insert(plugin.clone());
-         },
+      if pinning {
+         PINNING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(plugin.clone());
       }
-      store(&consent);
+      drop(files);
       crate::reload(&plugin);
    });
 }
@@ -527,6 +632,7 @@ fn ask(plugin: &str, library: Option<&str>) {
 /// loads after starting replaces what it ran before, so an updated plugin
 /// stops starting its old libraries.
 fn record(owner: &str, sha256: Option<&str>) {
+   let _write = CONSENT_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
    let first = {
       let mut started = STARTED.lock().unwrap_or_else(PoisonError::into_inner);
       if sha256.is_some() {
@@ -552,8 +658,8 @@ fn record(owner: &str, sha256: Option<&str>) {
       hashes.clear();
       had
    };
-   if changed {
-      store(&consent);
+   if changed && let Err(err) = store(&consent) {
+      log::error!("{err}");
    }
 }
 
@@ -1541,23 +1647,92 @@ pub fn add_api<'js>(ctx: &Ctx<'js>, plugin: &str, native: &Object<'js>) -> rquic
 mod tests {
    use super::{
       ASKED,
-      copy_of,
-      forget,
+      begin_question,
+      cancel_questions,
+      finish_question,
+      publish_question,
       read_consent,
+      reset_questions,
    };
 
    #[test]
-   fn an_answer_about_one_copy_is_not_for_the_next() {
-      let asker = copy_of("replaced-while-asking");
-      let other = copy_of("left-alone");
-      let both = ["replaced-while-asking", "replaced-while-asking/ab", "left-alone/ab"];
-      ASKED.lock().unwrap().extend(both.map(str::to_owned));
-      forget("replaced-while-asking");
-      assert_ne!(copy_of("replaced-while-asking"), asker);
-      assert_eq!(copy_of("left-alone"), other);
-      let left = |key: &str| ASKED.lock().unwrap().contains(key);
-      assert!(left("left-alone/ab"));
-      assert!(both[..2].iter().all(|key| !left(key)));
+   fn a_new_copy_forgets_the_answers_about_its_libraries() {
+      let keys = ["replaced-while-asking", "replaced-while-asking/ab", "left-alone/ab"];
+      ASKED
+         .lock()
+         .unwrap()
+         .extend(keys.map(|key| (key.to_owned(), None)));
+      reset_questions("replaced-while-asking");
+      let left = keys.map(|key| ASKED.lock().unwrap().contains_key(key));
+      assert_eq!(left, [false, false, true]);
+   }
+
+   #[test]
+   fn a_replacement_does_not_inherit_a_pending_answer() {
+      let name = "test-native-question";
+      let original = begin_question(name).unwrap();
+      assert!(begin_question(name).is_none());
+      let mut engine = crate::js::Engine::new(&crate::GatewayRegistry::default()).unwrap();
+      engine.hand_over(name);
+      let replacement = begin_question(name).unwrap();
+      assert!(publish_question(name, &original, || panic!("stale dialog")).is_none());
+      assert!(!finish_question(name, &original));
+      let (send, receive) = std::sync::mpsc::channel();
+      let wait = publish_question(name, &replacement, || {
+         Ok(crate::OpenChoice {
+            wait:    Box::new(move || Ok(receive.try_recv().unwrap())),
+            dismiss: Box::new(move || send.send(None).unwrap()),
+         })
+      })
+      .unwrap()
+      .unwrap();
+      cancel_questions(name);
+      assert_eq!(wait().unwrap(), None);
+      assert!(!finish_question(name, &replacement));
+      let replacement = begin_question(name).unwrap();
+      assert!(finish_question(name, &replacement));
+      cancel_questions(name);
+      assert!(begin_question(name).is_none());
+      super::clear_answer(name);
+   }
+
+   #[test]
+   fn a_failed_js_install_preserves_the_running_components_question() {
+      let name = "test-component-question";
+      let question = begin_question(name).unwrap();
+      let mut engine = crate::js::Engine::new(&crate::GatewayRegistry::default()).unwrap();
+      let failed = engine.install(name, "// @permissions unknown".into(), true, true, || {
+         panic!("a failed start must not publish the file")
+      });
+      assert!(matches!(failed, Err(crate::Error::PluginStart { .. })));
+      assert!(engine.source(name).is_none());
+      assert!(finish_question(name, &question));
+      super::clear_answer(name);
+   }
+
+   #[test]
+   fn invalid_download_leaves_the_old_question_answerable() {
+      let name = "test-invalid-replacement";
+      let question = begin_question(name).unwrap();
+      let result = crate::install_file(&format!("{name}.js"), b"<html>".to_vec());
+      assert!(matches!(result, Err(crate::Error::PluginPage { .. })));
+      assert!(finish_question(name, &question));
+      super::clear_answer(name);
+   }
+
+   #[test]
+   fn a_failed_pending_write_leaves_the_old_question_answerable() {
+      let name = "test-failed-write";
+      let question = begin_question(name).unwrap();
+      let dir = std::env::temp_dir().join(format!("sunbird-staging-{}", std::process::id()));
+      let pending = dir.join(format!(".{name}.pending"));
+      std::fs::create_dir_all(&pending).unwrap();
+      let result = crate::stage_plugin(&dir, name, b"const ready = true;");
+      std::fs::remove_dir(pending).unwrap();
+      std::fs::remove_dir(dir).unwrap();
+      assert!(matches!(result, Err(crate::Error::Io { .. })));
+      assert!(finish_question(name, &question));
+      super::clear_answer(name);
    }
 
    #[test]

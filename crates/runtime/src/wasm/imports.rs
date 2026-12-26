@@ -871,8 +871,9 @@ impl rewrite::Host for Guest {
       json: String,
    ) -> Result<(), gateway::GatewayError> {
       let target = Destination {
-         front: target.front,
-         store: target.store,
+         front:  target.front,
+         store:  target.store,
+         behind: false,
       };
       if !target.active() {
          return Err(gateway::GatewayError::TooLate);
@@ -1379,29 +1380,63 @@ impl messages::Host for Guest {
       text: String,
       author: String,
    ) -> wasmtime::Result<Option<Resource<LocalMessage>>> {
+      self.add_local(&place, &text, crate::local::Author::Named(&author))
+   }
+
+   fn show_local_as_self(
+      &mut self,
+      place: Place,
+      text: String,
+   ) -> wasmtime::Result<Option<Resource<LocalMessage>>> {
+      let me = crate::state()
+         .zip(crate::account::current_user())
+         .and_then(|(state, user)| crate::store::me(&state.files_dir(), user))
+         .and_then(|me| crate::local::shown_user(&me));
+      me.map_or_else(
+         || Ok(None),
+         |me| self.add_local(&place, &text, crate::local::Author::User(&me)),
+      )
+   }
+}
+
+impl Guest {
+   fn add_local(
+      &mut self,
+      place: &Place,
+      text: &str,
+      author: crate::local::Author<'_>,
+   ) -> wasmtime::Result<Option<Resource<LocalMessage>>> {
       let Some(channel) = place.channel.map(|id| id.to_string()) else {
          return Ok(None);
       };
-      // A composer has no source gateway event to identify a store among several.
-      let Some(front) = crate::account::current_user() else {
+      let Some((front, platform)) = crate::account::current_user().zip(crate::platform()) else {
          return Ok(None);
       };
-      let target = Destination { front, store: None };
-      if !target.active() {
+      // A composer has no source event, so the account in front names the
+      // store.
+      let target = Destination {
+         front,
+         store: None,
+         behind: false,
+      };
+      if !target.active() || !platform.composes_as(front) {
          return Ok(None);
       }
       let guild = place.guild.map(|id| id.to_string());
       let embeds = RawValue::from_string("[]".to_owned())?;
       let options = crate::local::Options {
-         author:   &author,
+         author,
          guild_id: guild.as_deref(),
          embeds:   &embeds,
       };
-      let Some(id) = crate::local::add_for(&channel, &text, &options, Some(target)) else {
+      let Some(id) = crate::local::add_for(&channel, text, &options, Some(target)) else {
          return Ok(None);
       };
       Ok(Some(self.table.push(LocalMessage {
-         target,
+         target: Destination {
+            behind: true,
+            ..target
+         },
          channel,
          id,
       })?))
@@ -1709,6 +1744,10 @@ impl discord::Host for Guest {
          sound:  share.sound,
       })
    }
+
+   fn signed_in(&mut self) -> Vec<u64> {
+      crate::platform().map_or_default(crate::Platform::signed_in)
+   }
 }
 
 fn share_source(source: crate::ShareSource) -> discord::ShareSource {
@@ -1826,6 +1865,22 @@ fn take_held(held: &mut Vec<HeldRequest>, session: &Weak<Session>, token: u64) -
    Some(held.remove(index))
 }
 
+/// Takes the requests the session at `session` holds out of `held`.
+fn drain_held(held: &mut Vec<HeldRequest>, session: *const Session) -> Vec<HeldRequest> {
+   held
+      .extract_if(.., |held| std::ptr::eq(held.session.as_ptr(), session))
+      .collect()
+}
+
+/// Lets go of what `session` still holds as it closes, since nothing else can
+/// before the deadline.
+pub(crate) fn release_held(session: &Session) {
+   let left = drain_held(&mut lock(&HELD), session);
+   for held in left {
+      held.let_go();
+   }
+}
+
 /// Drops the held requests nothing waits on anymore, and their bodies with
 /// them.
 pub(crate) fn forget_ended() {
@@ -1891,6 +1946,7 @@ pub(crate) fn owner<T>(accessor: &Accessor<T, HasSelf<Guest>>) -> Arc<Shared> {
 
 async fn api(
    plugin: &Arc<Shared>,
+   user: Option<u64>,
    method: &'static str,
    path: String,
    body: Option<String>,
@@ -1905,8 +1961,11 @@ async fn api(
          .then(|| ("Content-Type".to_owned(), "application/json".to_owned()))
          .into_iter()
          .collect();
-      platform
-         .discord(method, &path, headers, body.map_or_default(String::into_bytes))
+      let body = body.map_or_default(String::into_bytes);
+      match user {
+         Some(user) => platform.discord_as(user, method, &path, headers, body),
+         None => platform.discord(method, &path, headers, body),
+      }
          .map_err(|err| {
             match err {
                crate::discord::DiscordError::NoSession => discord::RequestError::NoSessionYet,
@@ -1944,7 +2003,15 @@ impl<T: Send> discord::HostWithStore<T> for HasSelf<Guest> {
       accessor: &Accessor<T, Self>,
       path: String,
    ) -> Result<discord::Response, discord::RequestError> {
-      api(&owner(accessor), "GET", path, None).await
+      api(&owner(accessor), None, "GET", path, None).await
+   }
+
+   async fn get_as(
+      accessor: &Accessor<T, Self>,
+      user: u64,
+      path: String,
+   ) -> Result<discord::Response, discord::RequestError> {
+      api(&owner(accessor), Some(user), "GET", path, None).await
    }
 
    async fn favorite_gifs(
@@ -2004,18 +2071,31 @@ async fn voice_action<T: Send>(
    .ok_or("no thread")?
 }
 
+const fn write_method(method: discord_write::WriteMethod) -> &'static str {
+   match method {
+      discord_write::WriteMethod::Post => "POST",
+      discord_write::WriteMethod::Put => "PUT",
+      discord_write::WriteMethod::Patch => "PATCH",
+      discord_write::WriteMethod::Delete => "DELETE",
+   }
+}
+
 impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
    async fn send(
       accessor: &Accessor<T, Self>,
       request: discord_write::Write,
    ) -> Result<discord::Response, discord::RequestError> {
-      let method = match request.method {
-         discord_write::WriteMethod::Post => "POST",
-         discord_write::WriteMethod::Put => "PUT",
-         discord_write::WriteMethod::Patch => "PATCH",
-         discord_write::WriteMethod::Delete => "DELETE",
-      };
-      api(&owner(accessor), method, request.path, request.body).await
+      let method = write_method(request.method);
+      api(&owner(accessor), None, method, request.path, request.body).await
+   }
+
+   async fn send_as(
+      accessor: &Accessor<T, Self>,
+      user: u64,
+      request: discord_write::Write,
+   ) -> Result<discord::Response, discord::RequestError> {
+      api(&owner(accessor), Some(user), write_method(request.method), request.path, request.body)
+         .await
    }
 
    async fn command(
@@ -2523,7 +2603,12 @@ impl<T: Send> stores::HostWithStore<T> for HasSelf<Guest> {
          return Some(drawn);
       }
       let files = crate::state()?.files_dir();
-      let message = off_thread(&owner(accessor), move || crate::store::message(&files, id))
+      let message = off_thread(&owner(accessor), move || {
+         crate::store::message(&files, id).or_else(|| {
+            let fetched = crate::platform()?.fetched_message(id)?;
+            serde_json::from_str(&fetched).ok()
+         })
+      })
          .await
          .flatten()?;
       let root = Lease::new(&Doc::shared(message), false).root();
@@ -2650,7 +2735,7 @@ impl Guest {
          Err(
             crate::fetch::FetchError::NotHttp { .. } | crate::fetch::FetchError::Redirected { .. },
          ) => Err(http::FetchError::BadUrl),
-         Err(err) => Err(http::FetchError::Network(err.to_string())),
+         Err(err) => Err(http::FetchError::Network(err.reason())),
       }
    }
 }
@@ -2717,6 +2802,7 @@ const fn panel_look(panel: &ui::FloatingPanel) -> crate::platform::FloatingPanel
       },
       min_width:     panel.min_width,
       max_width:     panel.max_width,
+      overlay:       false,
    }
 }
 
@@ -3089,6 +3175,42 @@ impl Guest {
    }
 }
 
+pub struct VoiceStatus(u64);
+
+impl Drop for VoiceStatus {
+   fn drop(&mut self) {
+      if let Some(platform) = crate::platform() {
+         platform.show_voice_status(self.0, None);
+      }
+   }
+}
+
+impl ui::HostVoiceStatus for Guest {
+   fn update(&mut self, held: Resource<VoiceStatus>, text: Option<String>) {
+      if let Ok(VoiceStatus(id)) = self.table.get(&held)
+         && let Some(platform) = crate::platform()
+      {
+         let line = text
+            .as_deref()
+            .and_then(|text| text.lines().next())
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+               let end = line
+                  .char_indices()
+                  .nth(64)
+                  .map_or(line.len(), |(i, _)| i);
+               &line[..end]
+            });
+         platform.show_voice_status(*id, line);
+      }
+   }
+
+   fn drop(&mut self, held: Resource<VoiceStatus>) -> wasmtime::Result<()> {
+      self.table.delete(held)?;
+      Ok(())
+   }
+}
+
 /// A wasm user panel, and the platform ids its buttons hold until it is drawn
 /// anew.
 pub struct UserPanel {
@@ -3270,6 +3392,28 @@ impl Guest {
          .map_err(|_| ui::UiError::NotOnThisPlatform)
    }
 
+   /// Changes how a node `fits` holds is drawn, which only desktop can.
+   fn set_look(
+      &self,
+      node: &Resource<Node>,
+      fits: impl Fn(&NodeData) -> bool,
+      set: impl FnOnce(&mut NodeData),
+   ) -> Result<(), ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      if matches!(platform.host().0, "android" | "ios") {
+         return Err(ui::UiError::NotOnThisPlatform);
+      }
+      let tree = self.tree(node)?;
+      let mut data = lock(&tree);
+      if !fits(&data) {
+         return Err(ui::UiError::WrongKind);
+      }
+      set(&mut data);
+      drop(data);
+      pages::redraw(&tree);
+      Ok(())
+   }
+
    /// Swaps what `node` draws for `made`, of the same kind of control. The
    /// plugin's pick or state replaces the user's.
    fn update_made(&self, node: &Resource<Node>, made: Made) -> Result<(), ui::UiError> {
@@ -3285,6 +3429,19 @@ impl Guest {
       pages::redraw(&tree);
       Ok(())
    }
+}
+
+/// Where a settings page slot puts nodes: in place of the notice it names, or
+/// below the settings. `None` for another slot.
+fn settings_place(slot: &str) -> Option<pages::How<'_>> {
+   let place = match slot.strip_prefix("settings-page")? {
+      "" => None,
+      place => {
+         let key = place.strip_prefix(':').filter(|key| !key.is_empty())?;
+         Some(key.to_owned())
+      },
+   };
+   Some(pages::How::Settings(place))
 }
 
 const fn check_opacity(opacity: f32) -> Result<(), ui::UiError> {
@@ -3509,6 +3666,57 @@ impl ui::HostNode for Guest {
       data.set = data.set.wrapping_add(1);
       drop(data);
       pages::redraw(&tree);
+   }
+
+   fn focus_input(&mut self, node: Resource<Node>) -> Result<(), ui::UiError> {
+      self.set_look(
+         &node,
+         |data| matches!(data.component(), Some(ui::Component::Input(_))),
+         |data| data.focus = data.focus.wrapping_add(1),
+      )
+   }
+
+   fn set_select_search(
+      &mut self,
+      node: Resource<Node>,
+      placeholder: Option<String>,
+   ) -> Result<(), ui::UiError> {
+      self.set_look(
+         &node,
+         |data| matches!(data.made, Made::Select(_)),
+         |data| data.search = placeholder,
+      )
+   }
+
+   fn set_label_font(
+      &mut self,
+      node: Resource<Node>,
+      family: Option<String>,
+   ) -> Result<(), ui::UiError> {
+      self.set_look(
+         &node,
+         |data| matches!(data.made, Made::Label(_) | Made::ChatLabel(_)),
+         |data| data.font = family.filter(|family| !family.trim().is_empty()),
+      )
+   }
+
+   fn set_markup_look(
+      &mut self,
+      node: Resource<Node>,
+      look: ui::MarkupLook,
+   ) -> Result<(), ui::UiError> {
+      self.set_look(
+         &node,
+         |data| matches!(data.made, Made::Markup(_)),
+         |data| {
+            data.markup = crate::MarkupLook {
+               centered: look.centered,
+               color:    look.color,
+               size:     look.size.map(|size| size.clamp(8, 48)),
+               weight:   look.weight.map(|weight| weight.clamp(100, 900)),
+            };
+         },
+      )
    }
 
    fn create_select(
@@ -3890,13 +4098,15 @@ impl ui::Host for Guest {
       slot: String,
       root: Resource<Node>,
    ) -> Result<Resource<Mounted>, ui::UiError> {
+      if let Some(how) = settings_place(&slot) {
+         return self.show_page(String::new(), &root, how);
+      }
       let slot = match slot.as_str() {
          "composer-actions" => MountSlot::ComposerActions,
          "account-actions" => MountSlot::AccountActions,
          "header-actions" => MountSlot::HeaderActions,
          "server-list" => MountSlot::ServerList,
          "gif-picker" => MountSlot::GifPicker,
-         "settings-page" => return Err(ui::UiError::NotOnThisPlatform),
          _ => return Err(ui::UiError::NotFoundInThisBuild),
       };
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
@@ -3918,6 +4128,17 @@ impl ui::Host for Guest {
          .table
          .push(Mounted::Button(id))
          .map_err(|_| ui::UiError::NotOnThisPlatform)
+   }
+
+   fn add_voice_status(&mut self) -> Result<Resource<VoiceStatus>, ui::UiError> {
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .voice_status()
+         .map_err(refusal)?;
+      self
+         .table
+         .push(VoiceStatus(next_id()))
+         .map_err(|_| ui::UiError::Failed)
    }
 
    fn add_user_panel(
@@ -3945,6 +4166,20 @@ impl ui::Host for Guest {
       shortcut: ui::Shortcut,
    ) -> Result<Resource<Mounted>, ui::UiError> {
       self.mount_shortcut(tag, shortcut, false)
+   }
+
+   fn set_shortcut_repeat(
+      &mut self,
+      shortcut: Resource<Mounted>,
+      on: bool,
+   ) -> Result<(), ui::UiError> {
+      let Ok(Mounted::Shortcut(id)) = self.table.get(&shortcut) else {
+         return Err(ui::UiError::WrongKind);
+      };
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .repeat_shortcut(*id, on)
+         .map_err(refusal)
    }
 
    fn add_double_tap(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
@@ -4010,6 +4245,10 @@ impl ui::Host for Guest {
 
    fn clicked_on(&mut self) -> ui::ClickSpot {
       self.clicked
+   }
+
+   fn clicked_decoration(&mut self) -> Option<ui::ClickedPiece> {
+      self.clicked_piece
    }
 
    fn add_message_click(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
@@ -4092,6 +4331,23 @@ impl ui::Host for Guest {
       self.show_page(title, &root, how)
    }
 
+   fn open_overlay(&mut self, root: Resource<Node>) -> Result<Resource<Mounted>, ui::UiError> {
+      let look = crate::platform::FloatingPanelLook {
+         width:         crate::platform::PanelWidth::Fit,
+         min_width:     None,
+         max_width:     None,
+         at:            None,
+         minimized:     false,
+         drag_anywhere: false,
+         minimizable:   false,
+         closable:      false,
+         close_outside: false,
+         max_height:    crate::platform::PanelHeight::Fit,
+         overlay:       true,
+      };
+      self.show_page(String::new(), &root, crate::wasm::pages::How::Floating(look, None))
+   }
+
    fn open_button_menu(
       &mut self,
       button: Resource<Mounted>,
@@ -4143,6 +4399,16 @@ impl ui::Host for Guest {
       footer: Option<Resource<Node>>,
    ) -> Result<Resource<Mounted>, ui::UiError> {
       let size = crate::platform::DialogSize::Narrow;
+      self.show_dialog(dialog, &root, footer.as_ref(), size)
+   }
+
+   fn open_wide_dialog(
+      &mut self,
+      dialog: ui::Dialog,
+      root: Resource<Node>,
+      footer: Option<Resource<Node>>,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      let size = crate::platform::DialogSize::ExtraLarge;
       self.show_dialog(dialog, &root, footer.as_ref(), size)
    }
 
@@ -4348,7 +4614,10 @@ impl ui::Host for Guest {
    }
 
    fn open_url(&mut self, url: String) -> Result<(), ui::UiError> {
-      if !self.plugin.permissions.link(&url) {
+      let permissions = &self.plugin.permissions;
+      let allowed = permissions.link(&url)
+         || (matches!(self.clicked, ui::ClickSpot::Decoration) && permissions.magnet(&url));
+      if !allowed {
          return Err(ui::UiError::Refused);
       }
       crate::platform()
@@ -4467,6 +4736,15 @@ pub fn released(id: u64) {
    let _ = send_mounted(id, None, UiEvent::Dismissed, user);
 }
 
+/// The key of shortcut `id` repeats. Keeps `handled` until the plugin is done
+/// with the press.
+pub fn repeated(id: u64, handled: impl Send + 'static) {
+   let user = crate::account::current_user();
+   if lock(&MOUNTS).contains_key(&id) {
+      let _ = send_mounted_with(id, None, UiEvent::Press, place_here(), user, handled);
+   }
+}
+
 pub fn menu_toggled(id: u64, tag: u32, on: bool) {
    let user = crate::account::current_user();
    let _ = send_mounted(id, Some(tag), UiEvent::Toggled(on), user);
@@ -4490,6 +4768,18 @@ fn send_mounted_at(
    place: Place,
    user: Option<u64>,
 ) -> bool {
+   send_mounted_with(id, row, event, place, user, ())
+}
+
+/// [`send_mounted_at`], keeping `held` until the event was handled or can't be.
+fn send_mounted_with(
+   id: u64,
+   row: Option<u32>,
+   event: UiEvent,
+   place: Place,
+   user: Option<u64>,
+   held: impl Send + 'static,
+) -> bool {
    let Some((session, tag)) = lock(&MOUNTS)
       .get(&id)
       .and_then(|mount| Some((mount.session.upgrade()?, row.unwrap_or(mount.tag))))
@@ -4498,6 +4788,7 @@ fn send_mounted_at(
    };
    session.run(Box::new(move |accessor, exports| {
       Box::pin(async move {
+         let _held = held;
          if !matches!(event, UiEvent::Dismissed) && super::actions::switched_from(user) {
             return Ok(());
          }
@@ -4527,6 +4818,7 @@ mod tests {
       Permissions,
       Vouched,
       button_ids,
+      drain_held,
       lock,
       remember,
       take_held,
@@ -4555,6 +4847,32 @@ mod tests {
       assert!(take_held(&mut lock(&HELD), &Weak::new(), u64::MAX - 1).is_none());
       assert!(take_held(&mut lock(&HELD), &Weak::new(), u64::MAX).is_some());
       drop(waiting);
+   }
+
+   #[test]
+   fn a_closing_session_lets_go_of_its_requests_as_earlier_hooks_left_them() {
+      let request = |token, changed| {
+         HeldRequest {
+            session: Weak::new(),
+            token,
+            body: b"edited".to_vec(),
+            changed,
+            verdict: Arc::new(Verdict::default()),
+         }
+      };
+      let mut held = vec![request(1, true), request(2, false)];
+      let verdicts = [0, 1].map(|at: usize| Arc::clone(&held[at].verdict));
+      assert!(
+         drain_held(&mut held, std::ptr::null()).is_empty(),
+         "another session's stay"
+      );
+      for left in drain_held(&mut held, Weak::new().as_ptr()) {
+         left.let_go();
+      }
+      assert!(held.is_empty());
+      let [edited, plain] = verdicts.map(|verdict| Later::held(verdict).ended());
+      assert!(matches!(edited, crate::discord::RequestAction::Replace(body) if body == b"edited"));
+      assert!(matches!(plain, crate::discord::RequestAction::Pass));
    }
 
    #[test]
@@ -4710,5 +5028,21 @@ mod tests {
          button_ids(&[5, 0, 0], &ids(&[(0, 101), (0, 107)]), &mut fresh),
          ids(&[(5, 105), (0, 101), (0, 107)])
       );
+   }
+
+   #[test]
+   fn the_settings_page_is_a_place_for_nodes() {
+      use super::{
+         pages::How,
+         settings_place,
+      };
+      assert!(matches!(settings_place("settings-page"), Some(How::Settings(None))));
+      assert!(matches!(
+         settings_place("settings-page:helper"),
+         Some(How::Settings(Some(key))) if key == "helper"
+      ));
+      for other in ["settings-page:", "settings-pages", "header-actions"] {
+         assert!(settings_place(other).is_none(), "{other}");
+      }
    }
 }

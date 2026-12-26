@@ -195,6 +195,14 @@ pub struct PanelSpec {
 /// The wait for the shortcut [`Platform::record_shortcut`] started recording.
 pub type ShortcutWait = Box<dyn FnOnce() -> Option<ShortcutSpec> + Send>;
 
+pub type ChoiceWait = Box<dyn FnOnce() -> Result<Option<u32>, UiRefusal>>;
+
+/// A choice that can be dismissed while its caller waits off the UI thread.
+pub struct OpenChoice {
+   pub wait:    ChoiceWait,
+   pub dismiss: Box<dyn FnOnce() + Send>,
+}
+
 /// Why the platform could not do what a wasm plugin asked.
 #[derive(Clone, Copy, Debug)]
 pub enum UiRefusal {
@@ -219,6 +227,8 @@ pub enum Tweak {
    HorizontalServers(RowLook),
    /// Keeps the profile popout's role list drawn whole.
    ExpandProfileRoles,
+   /// Role lists start opened, with Discord's toggle under them.
+   OpenProfileRoles,
    /// Opens the full profile wherever Discord would show the profile popout.
    AlwaysExpandProfiles,
    StayAfterForward,
@@ -381,6 +391,8 @@ pub enum Tweak {
    StillTypingDots,
    /// Every status is drawn as the filled circle of the online one, in its own color.
    PlainStatusIcons,
+   /// The phone of a status stays when it is idle or do not disturb.
+   ColorMobileStatus,
    /// Settings opens without its slide-in animation and delay.
    NoSettingsAnimation,
    /// The message context menu quick reaction row shows this many reactions, 1 to 42.
@@ -500,6 +512,7 @@ impl FromStr for Tweak {
          "collapse-channels" => Self::CollapseChannels,
          "folder-column" => Self::FolderColumn,
          "expand-profile-roles" => Self::ExpandProfileRoles,
+         "open-profile-roles" => Self::OpenProfileRoles,
          "always-expand-profiles" => Self::AlwaysExpandProfiles,
          "stay-after-forward" => Self::StayAfterForward,
          "no-delete-confirm" => Self::NoDeleteConfirm,
@@ -574,6 +587,7 @@ impl FromStr for Tweak {
          "plain-typing-dots" => Self::PlainTypingDots,
          "still-typing-dots" => Self::StillTypingDots,
          "plain-status-icons" => Self::PlainStatusIcons,
+         "color-mobile-status" => Self::ColorMobileStatus,
          "no-settings-animation" => Self::NoSettingsAnimation,
          "plain-folder-icons" => Self::PlainFolderIcons,
          "folder-close-outside" => Self::Folders(FolderAct::CloseOutside),
@@ -635,8 +649,19 @@ pub struct SoundFile {
    pub name: String,
 }
 
+/// How a dialog draws markup, from `set-markup-look`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MarkupLook {
+   /// Every line centred, and dates as words that wrap, without their box.
+   pub centered: bool,
+   pub color:    Option<String>,
+   /// Pixels.
+   pub size:     Option<u32>,
+   pub weight:   Option<u32>,
+}
+
 /// Where a wasm plugin's decorator draws, and what an item's id names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Decoration {
    /// Under a message's content, by message id.
    MessageContent,
@@ -648,6 +673,9 @@ pub enum Decoration {
    /// pointer is over it. Phones draw it after the timestamp, or beside the
    /// text of a message that shows none.
    MessageMark,
+   /// The tooltip of the icon on a timed out author, whose text a drawing
+   /// replaces, by message id.
+   TimeoutTooltip,
    /// A message's body text, which a decorator's tint mixes into, by message
    /// id.
    MessageText,
@@ -660,6 +688,13 @@ pub enum Decoration {
    ChannelStart,
    /// At a channel row's end, by channel id.
    ChannelEnd,
+   /// At the end of someone's row under a voice channel, by user id. Desktop
+   /// only, like the two after it.
+   VoiceUser,
+   /// At the top of the card over someone in voice, by user id.
+   VoiceCard,
+   /// Buttons after Join on an incoming call, by channel id.
+   IncomingCall,
    /// A row of a server's tooltip, by server id.
    ServerTooltip,
    /// A titled section on phone profiles, by user id.
@@ -680,6 +715,8 @@ pub enum Decoration {
    MessageMedia,
    /// The character count under the message box, by `limit << 32 | length`.
    ComposerCount,
+   /// Over the member list, by the open channel's id. Desktop only.
+   MemberListTop,
 }
 
 /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show
@@ -696,9 +733,85 @@ pub struct Glyph {
 /// One run of what a wasm decorator drew. Colors are 32-bit ARGB.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Piece {
-   pub text:  String,
-   pub color: Option<u32>,
-   pub icons: Vec<Glyph>,
+   /// Position in the plugin's list before empty runs were skipped.
+   pub index:  u32,
+   pub text:   String,
+   pub color:  Option<u32>,
+   pub icons:  Vec<Glyph>,
+   pub detail: PieceDetail,
+}
+
+/// What `decorations` `detail` says of one piece.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct PieceDetail {
+   /// Shown while the pointer rests on the piece.
+   pub tooltip: Option<String>,
+   /// Its icons draw over each other as one glyph, the first at the bottom.
+   pub stacked: bool,
+   pub italic:  bool,
+   /// A theme color's name or `#rrggbb`, over the piece's own color.
+   pub color:   Option<String>,
+   /// Named to the plugin when a click lands on the piece.
+   pub press:   Option<String>,
+   /// The profile cards a section's piece shows on, `popout`, `modal` and
+   /// `sidebar`, all when absent.
+   pub cards:   Option<Vec<String>>,
+   /// Addresses of pictures drawn round before its icons, in channel rows.
+   pub images:  Vec<String>,
+}
+
+/// What `decorations` `detail` adds to one drawing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+#[expect(
+   clippy::struct_excessive_bools,
+   reason = "each is a switch of its own"
+)]
+pub struct Detail {
+   /// By the drawing's own pieces, in order.
+   pub pieces:          Vec<PieceDetail>,
+   /// Before the author's name rather than after it.
+   pub before:          bool,
+   /// After the time in a message's header rather than after the name.
+   pub after_time:      bool,
+   /// Drawn in place of the person's name.
+   pub name:            Option<String>,
+   /// In place of their name over a reply to them.
+   pub reply_name:      Option<String>,
+   /// In place of their name in a mention, its `@` included.
+   pub mention_name:    Option<String>,
+   /// The color of their name, over their role's.
+   pub name_color:      Option<String>,
+   /// Leaves out Discord's own tag after the name.
+   pub hide_tag:        bool,
+   /// How many pixels a message's pictures are blurred by, in place of gray.
+   pub blur:            Option<u16>,
+   /// Its text draws as a number badge in the first piece's color, on channel
+   /// rows.
+   pub badge:           bool,
+   /// A box around the drawing: theme colors' names or `#rrggbb`.
+   pub background:      Option<String>,
+   pub border:          Option<String>,
+}
+
+impl Detail {
+   /// Whether it draws anything without a piece or tint.
+   #[must_use]
+   pub const fn draws(&self) -> bool {
+      self.name.is_some()
+         || self.reply_name.is_some()
+         || self.mention_name.is_some()
+         || self.name_color.is_some()
+         || self.hide_tag
+   }
+}
+
+/// A press on a piece of a registered message decorator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecorationHit {
+   pub decorator: u64,
+   pub piece:     u32,
 }
 
 /// What one wasm decorator drew for one item.
@@ -716,6 +829,8 @@ pub struct Rendered {
    pub tag:       bool,
    /// Whether it stands for Discord's own owner crown.
    pub crown:     bool,
+   /// Its own pieces' part is on them, not here.
+   pub detail:    Detail,
 }
 
 impl Rendered {
@@ -917,6 +1032,9 @@ pub struct FloatingPanelLook {
    pub close_outside: bool,
    /// How tall its body may grow before it scrolls.
    pub max_height:    PanelHeight,
+   /// Its body alone in the middle of the window over a dimmed backdrop, which
+   /// a press closes.
+   pub overlay:       bool,
 }
 
 /// How tall a floating panel's body may grow before it scrolls.
@@ -968,6 +1086,7 @@ pub enum DialogSize {
    Small,
    Medium,
    Large,
+   ExtraLarge,
 }
 
 /// One node of a page. `key` names it in [`PageEvent`]s.
@@ -1059,6 +1178,8 @@ pub struct LabelStyle {
    pub opacity: f32,
    /// One line, cut off where it doesn't fit.
    pub clip:    bool,
+   /// The font family it is drawn in, Discord's own without one.
+   pub font:    Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1164,6 +1285,8 @@ pub enum PageKind {
       multiline:   bool,
       /// Bumped each time the plugin sets the text, so a drawn box takes it.
       set:         u32,
+      /// Bumped each time the plugin asks for the text cursor in it.
+      focus:       u32,
    },
    Scroll {
       max_height: Option<u32>,
@@ -1188,6 +1311,9 @@ pub enum PageKind {
    Select {
       entries:  Vec<SelectEntry>,
       selected: Option<String>,
+      /// The words shown while nothing is picked, on one with a text box that
+      /// narrows its entries.
+      search:   Option<String>,
    },
    /// Discord's segmented control. Picks report [`PageEvent::Typed`] like a
    /// select.
@@ -1247,7 +1373,10 @@ pub enum PageKind {
       revision: u64,
    },
    /// Discord markup drawn like a message.
-   Markup(String),
+   Markup {
+      text: String,
+      look: MarkupLook,
+   },
    /// Markup at the size of a message's own text, all of it in `color` when
    /// there is one, and `note` small after its last word.
    MessageText {
@@ -1458,14 +1587,18 @@ pub enum Surface {
    Reactions,
    /// What is drawn in place of a message's text.
    MessageBody,
+   /// What a decorator's drawing says past its text, color and icons.
+   Decorations,
    /// The running games Discord detects.
    Games,
+   /// Toasts, notifications and the bar at the top of the window.
+   Notices,
    /// Input anywhere in the client's windows.
    Window,
 }
 
 impl Surface {
-   pub const ALL: [Self; 12] = [
+   pub const ALL: [Self; 14] = [
       Self::Composer,
       Self::Profile,
       Self::Menus,
@@ -1476,7 +1609,9 @@ impl Surface {
       Self::SettingsPages,
       Self::Reactions,
       Self::MessageBody,
+      Self::Decorations,
       Self::Games,
+      Self::Notices,
       Self::Window,
    ];
 
@@ -1494,7 +1629,9 @@ impl Surface {
          Self::SettingsPages => "settings-pages",
          Self::Reactions => "reactions",
          Self::MessageBody => "message-body",
+         Self::Decorations => "decorations",
          Self::Games => "games",
+         Self::Notices => "notices",
          Self::Window => "window",
       }
    }
@@ -1513,8 +1650,22 @@ impl Surface {
          | Self::SettingsPages
          | Self::Reactions
          | Self::MessageBody
+         | Self::Decorations
          | Self::Games
+         | Self::Notices
          | Self::Window => None,
+      }
+   }
+
+   /// [`Self::needs`] for operation or event `what`. Asking the server for
+   /// members brings what the gateway does, and leaving idle changes nothing
+   /// a pointer move wouldn't.
+   #[must_use]
+   pub fn needs_for(self, what: &str) -> Option<Permission> {
+      match (self, what) {
+         (Self::Presence, "request-members" | "members-chunk") => Some(Permission::Gateway),
+         (Self::Presence, "exit-idle" | "idle-return") => None,
+         _ => self.needs(),
       }
    }
 
@@ -1534,6 +1685,7 @@ impl Surface {
             args.get("file").is_some_and(|file| !file.is_null()) || reaches_out(args.get("url"))
          },
          (Self::Backdrop, "set-wallpaper") => reaches_out(args.get("source")),
+         (Self::Profile, "picture") => reaches_out(args.get("url")),
          _ => false,
       };
       needs.then_some(Permission::Http)
@@ -1610,6 +1762,15 @@ pub struct SurfaceListener {
 pub enum MediaKind {
    Image,
    Video,
+}
+
+/// An emoji drawn by [`Platform::draw_emoji`]: a square PNG, how wide it is and
+/// how far under its top the baseline is, as shares of the font's size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmojiPicture {
+   pub png:      Vec<u8>,
+   pub width:    f32,
+   pub baseline: f32,
 }
 
 /// One picture or video for [`Platform::open_media`].
@@ -1913,6 +2074,42 @@ pub trait Platform: Sync {
       cfg!(any(target_os = "android", target_os = "ios"))
    }
 
+   /// The store, by address, that gateway handlers get for the client signed
+   /// in as `user`. None before its first event and wherever the platform
+   /// can't be sure, since a guess would reach another account.
+   fn account_store(&self, _user: u64) -> Option<usize> {
+      None
+   }
+
+   /// Whether the message box on screen is `user`'s. Desktop can show another
+   /// account in a window of its own without bringing it to the front.
+   fn composes_as(&self, user: u64) -> bool {
+      self.only_account(user)
+   }
+
+   /// Every account a client runs signed in as, the one in front first.
+   /// Where the platform keeps one account, that one.
+   fn signed_in(&self) -> Vec<u64> {
+      crate::account::current_user().into_iter().collect()
+   }
+
+   /// [`Platform::discord`] as `user`, in front or not, on a platform that
+   /// keeps several accounts signed in. Elsewhere only the account in front.
+   fn discord_as(
+      &self,
+      user: u64,
+      method: &str,
+      path: &str,
+      headers: Vec<(String, String)>,
+      body: Vec<u8>,
+   ) -> Result<Response, DiscordError> {
+      if crate::account::current_user() == Some(user) {
+         self.discord(method, path, headers, body)
+      } else {
+         Err(DiscordError::NoSession)
+      }
+   }
+
    /// The OS and CPU plugins are matched against, as `std::env::consts`
    /// names them.
    fn host(&self) -> (&'static str, &'static str) {
@@ -2062,6 +2259,18 @@ pub trait Platform: Sync {
 
    fn remove_shortcut(&self, _id: u64) {}
 
+   /// Whether the voice connection panel can show an extra line.
+   fn voice_status(&self) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn show_voice_status(&self, _id: u64, _text: Option<&str>) {}
+
+   /// Whether wasm shortcut `id` is pressed again by each repeat of its key.
+   fn repeat_shortcut(&self, _id: u64, _on: bool) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Like [`Self::add_shortcut`] for wasm shortcut `id`, but in any app and
    /// also without Ctrl or Alt, and the focused app still gets the key.
    fn add_global_shortcut(&self, _id: u64, _shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
@@ -2126,6 +2335,19 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Draws `page`'s nodes on `plugin`'s settings page, in place of the
+   /// notice with key `place` or below the settings without one. Desktop only,
+   /// and `close_page` and `update_page` take it as any page.
+   fn mount_settings_nodes(
+      &self,
+      _id: u64,
+      _plugin: &str,
+      _place: Option<&str>,
+      _page: &PageSpec,
+   ) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Opens wasm page `id`. What the user does there reaches
    /// [`crate::wasm_page_event`].
    fn open_page(&self, _id: u64, _page: &PageSpec) -> Result<(), UiRefusal> {
@@ -2145,7 +2367,8 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
-   /// What the open channel's message box holds, or `None` without one to read.
+   /// What the open channel's message box holds, or `None` without one to read
+   /// and when it may be another account's than the one in front.
    fn composer_text(&self) -> Option<String> {
       None
    }
@@ -2184,6 +2407,11 @@ pub trait Platform: Sync {
    /// Keeps an encoded picture in memory and returns the URL it draws from.
    fn show_picture(&self, _bytes: Vec<u8>) -> Result<String, UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Draws `emoji` from the system's emoji font, `side` pixels wide and high.
+   fn draw_emoji(&self, _emoji: &str, _side: u32) -> Result<EmojiPicture, String> {
+      Err("not on this platform".to_owned())
    }
 
    /// Opens the picture at `url` in the client's media viewer.
@@ -2382,6 +2610,12 @@ pub trait Platform: Sync {
       None
    }
 
+   /// Message `id` as JSON, as the client fetched it, for messages its cache
+   /// does not store. Asked once the cache has none.
+   fn fetched_message(&self, _id: u64) -> Option<Arc<str>> {
+      None
+   }
+
    /// Asks every visible window for a frame, for a native library drawing
    /// something that moves.
    fn request_frames(&self) {}
@@ -2410,10 +2644,20 @@ pub trait Platform: Sync {
    /// Discord's UI threads.
    fn choose(
       &self,
+      title: Option<&str>,
+      message: Option<&str>,
+      options: &[ChoiceSpec],
+   ) -> Result<Option<u32>, UiRefusal> {
+      (self.open_choice(title, message, options)?.wait)()
+   }
+
+   /// Publish the dialog before returning, without waiting for an answer.
+   fn open_choice(
+      &self,
       _title: Option<&str>,
       _message: Option<&str>,
       _options: &[ChoiceSpec],
-   ) -> Result<Option<u32>, UiRefusal> {
+   ) -> Result<OpenChoice, UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
 

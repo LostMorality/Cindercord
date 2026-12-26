@@ -50,10 +50,13 @@ use sunbird::plugin::{
    },
 };
 use sunbird_sdk::{
+   NoticesOp,
    PluginStoreOp,
    SettingsPagesOp,
    Slot,
    Surface,
+   ToastKind,
+   toast_args,
 };
 
 const TAG_INERT: u32 = 0;
@@ -76,6 +79,8 @@ const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 443 4
 enum Quick {
    /// Presses the plugin's button setting `key`.
    Press(&'static str),
+   /// Presses the button the plugin has in the app header.
+   Header,
    /// A checkbox on the plugin's switch setting `key`.
    Switch(&'static str),
    /// A row that turns the plugin's switch setting `key` over, called this
@@ -86,7 +91,7 @@ enum Quick {
 /// The quick actions Equicord's plugins add to the toolbox: the plugin here
 /// (lowercase, letters and digits only), the one of Equicord's that adds them,
 /// and each as `(label, what it does)`.
-const QUICK: [(&str, &str, &[(&str, Quick)]); 7] = [
+const QUICK: [(&str, &str, &[(&str, Quick)]); 9] = [
    ("globalbadges", "BadgeAPI", &[(
       "Refetch Badges",
       Quick::Press("refetch"),
@@ -102,6 +107,20 @@ const QUICK: [(&str, &str, &[(&str, Quick)]); 7] = [
    ("savefavoritegifs", "SaveFavoriteGIFs", &[(
       "Save Favorite GIFs",
       Quick::Press("save"),
+   )]),
+   ("timezones", "Timezones", &[
+      (
+         "Set Database Timezone",
+         Quick::Press("setDatabaseTimezone"),
+      ),
+      (
+         "Refresh Database Timezones",
+         Quick::Press("refreshDatabaseTimezones"),
+      ),
+   ]),
+   ("voicechannellog", "VoiceChannelLog", &[(
+      "Voice Channel Logs",
+      Quick::Header,
    )]),
    ("messagelogger", "MessageLoggerEnhanced", &[(
       "Message Logger",
@@ -175,6 +194,8 @@ enum Action {
       plugin: String,
       key:    String,
    },
+   /// Presses the button of plugin `plugin` in the app header.
+   PressHeader(String),
 }
 
 #[derive(Clone)]
@@ -194,8 +215,10 @@ enum OptionKind {
 
 #[derive(Clone)]
 struct PluginOption {
-   key:  String,
-   kind: OptionKind,
+   key:     String,
+   kind:    OptionKind,
+   /// A change only counts from the next start on.
+   restart: bool,
 }
 
 /// A plugin that is on, with the settings the menu shows.
@@ -471,6 +494,9 @@ fn quick_groups() -> Vec<QuickGroup> {
          .enumerate()
          .filter(|(_, (plugin, ..))| *plugin == squashed)
       {
+         if *shown == "SaveFavoriteGIFs" && hides_row(&name) {
+            continue;
+         }
          groups.push(QuickGroup {
             at,
             plugin: name.clone(),
@@ -481,6 +507,13 @@ fn quick_groups() -> Vec<QuickGroup> {
    }
    groups.sort_by_key(|group| group.shown.to_lowercase());
    groups
+}
+
+/// Whether plugin `name` has a switch for its row here, and it is off.
+fn hides_row(name: &str) -> bool {
+   load_options(name).iter().any(|option| {
+      option.key == "showToolboxButton" && matches!(option.kind, OptionKind::Switch(false))
+   })
 }
 
 /// Whether switch setting `key` of plugin `name` is on.
@@ -535,6 +568,7 @@ fn build_quick_group(body: &Node, built: &mut Built, group: &QuickGroup) -> Resu
                key: key.to_owned(),
             })?;
          },
+         Quick::Header => built.row(body, label, Action::PressHeader(plugin))?,
          Quick::Switch(key) => {
             let on = switched_on(&plugin, key);
             built.check(body, label, on, Action::Switch {
@@ -670,7 +704,11 @@ fn option_of(item: &Value) -> Option<PluginOption> {
    {
       return None;
    }
-   Some(PluginOption { key, kind })
+   let restart = item
+      .get("restart")
+      .and_then(|restart| restart.boolean())
+      .unwrap_or(false);
+   Some(PluginOption { key, kind, restart })
 }
 
 fn load_options(name: &str) -> Vec<PluginOption> {
@@ -1090,6 +1128,20 @@ fn set_check(index: usize, on: bool) {
    });
 }
 
+/// Tells that the setting just changed waits for a restart.
+fn say_restart() {
+   const TEXT: &str = "Restart to apply the change";
+   if call(
+      Surface::Notices.name(),
+      NoticesOp::Toast.name(),
+      &toast_args(TEXT, ToastKind::Message),
+   )
+   .is_err()
+   {
+      toast(TEXT);
+   }
+}
+
 fn set_switch(index: usize, plugin: &str, key: &str, on: bool) {
    let args = format!(
       "{{\"plugin\":{},\"settings\":{{{}:{on}}}}}",
@@ -1101,29 +1153,32 @@ fn set_switch(index: usize, plugin: &str, key: &str, on: bool) {
       set_check(index, !on);
       return;
    }
-   STATE.with_borrow_mut(|state| {
-      let Some(entry) = state
+   let restart = STATE.with_borrow_mut(|state| {
+      let option = state
          .entries
-         .as_mut()
-         .and_then(|entries| entries.iter_mut().find(|entry| entry.name == plugin))
-      else {
-         return;
-      };
-      if let Some(option) = entry.options.iter_mut().find(|option| option.key == key) {
-         option.kind = OptionKind::Switch(on);
-      }
+         .as_mut()?
+         .iter_mut()
+         .find(|entry| entry.name == plugin)?
+         .options
+         .iter_mut()
+         .find(|option| option.key == key)?;
+      option.kind = OptionKind::Switch(on);
+      Some(option.restart)
    });
+   if restart == Some(true) {
+      say_restart();
+   }
 }
 
 fn pick(entry: usize, option: usize, choice: usize) {
-   let Some((name, key, value)) = STATE.with_borrow(|state| {
+   let Some((name, key, value, restart)) = STATE.with_borrow(|state| {
       let entry = state.entries.as_ref()?.get(entry)?;
       let option = entry.options.get(option)?;
       let value = match &option.kind {
          OptionKind::Select { choices, .. } => json_string(&choices.get(choice)?.0),
          OptionKind::Switch(_) | OptionKind::Slider { .. } => return None,
       };
-      Some((entry.name.clone(), option.key.clone(), value))
+      Some((entry.name.clone(), option.key.clone(), value, option.restart))
    }) else {
       return;
    };
@@ -1134,6 +1189,8 @@ fn pick(entry: usize, option: usize, choice: usize) {
    );
    if let Err(err) = store(PluginStoreOp::SetSettings, &args) {
       toast(&format!("Couldn't change {}: {err}", label(&key)));
+   } else if restart {
+      say_restart();
    }
    // Redrawn from what the plugin holds now, so a pick-one setting shows
    // one tick and a failed change shows the old one.
@@ -1283,14 +1340,14 @@ fn open_plugin_settings(name: &str) {
    }
 }
 
-fn press(plugin: &str, key: &str) {
+fn press(plugin: &str, by: &str, button: &str) {
    close();
    if let Err(err) = store(
       PluginStoreOp::Press,
       &format!(
-         "{{\"plugin\":{},\"key\":{}}}",
+         "{{\"plugin\":{},\"{by}\":{}}}",
          json_string(plugin),
-         json_string(key)
+         json_string(button)
       ),
    ) {
       toast(&format!("{plugin}: {err}"));
@@ -1332,7 +1389,8 @@ fn act(index: usize, on: Option<bool>) {
          Some(_),
       ) => pick(entry, option, choice),
       (Action::OpenSettings(name), None) => open_plugin_settings(&name),
-      (Action::Press { plugin, key }, None) => press(&plugin, &key),
+      (Action::Press { plugin, key }, None) => press(&plugin, "key", &key),
+      (Action::PressHeader(plugin), None) => press(&plugin, "slot", "header-actions"),
       (Action::Flip { plugin, key, on }, None) => {
          close();
          set_switch(index, &plugin, &key, on);
@@ -1359,7 +1417,7 @@ struct EquicordToolbox;
    grants: [surfaces, plugins],
    platform: "desktop",
    description: "Adds a button next to the inbox button in the channel header that houses Equicord quick actions",
-   version: "1.3.0",
+   version: "1.3.1",
    min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
 )]

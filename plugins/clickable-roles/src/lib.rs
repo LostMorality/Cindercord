@@ -10,7 +10,11 @@ use std::{
 
 use sunbird::plugin::{
    discord::get,
-   host::now,
+   gateway,
+   host::{
+      now,
+      sleep,
+   },
    json::Value,
    stores::{
       Cell,
@@ -24,16 +28,21 @@ use sunbird::plugin::{
    ui::current_place,
 };
 use sunbird_sdk::{
+   PresenceKind,
+   PresenceOp,
    ProfileKind,
    ProfileOp,
    Surface,
 };
 
 const TAG_PROFILE: u32 = 1;
+const TAG_PRESENCE: u32 = 2;
 /// Members listed before the rest fold into "and N more".
 const SHOWN: usize = 20;
 /// How long a role's member list is reused, in milliseconds.
 const KEEP_MS: u64 = 60_000;
+/// How long the server gets to answer a request for members.
+const ANSWER_MS: u32 = 5_000;
 
 /// Someone in the list: what they're called and the hash of their picture.
 #[derive(Clone)]
@@ -42,10 +51,50 @@ struct Person {
    avatar: Option<String>,
 }
 
+/// The list of who has a role, but for their names.
+struct Popout {
+   guild: String,
+   role:  String,
+   head:  String,
+   shown: Vec<String>,
+   more:  String,
+}
+
+impl Popout {
+   /// Draws it with the members `people` knows, or `note` when it knows none.
+   fn draw(&self, people: &HashMap<String, Person>, note: &str) {
+      if people.is_empty() {
+         show(&self.role, false, &self.head, note);
+      } else {
+         let list = rows(&self.shown, people);
+         show(
+            &self.role,
+            false,
+            &self.head,
+            &format!("\"rows\":[{list}],\"more\":{}", self.more),
+         );
+      }
+   }
+
+   fn missing(&self, people: &HashMap<String, Person>) -> Vec<String> {
+      self
+         .shown
+         .iter()
+         .filter(|id| !people.contains_key(*id))
+         .cloned()
+         .collect()
+   }
+}
+
 #[derive(Default)]
 struct State {
-   /// The `profile` surface's pressed hook.
+   /// The `profile` surface's pressed hook, and the answers to
+   /// [`State::asked`].
    hooks: Vec<Listener>,
+   /// Whether members can be asked for on Discord's own connection.
+   asks:  bool,
+   /// The list that waits for members, by its request's nonce.
+   asked: Option<(String, Popout, HashMap<String, Person>)>,
    /// Member ids by `(guild, role)`, with when they were read.
    ids:   HashMap<(String, String), (u64, Vec<String>)>,
 }
@@ -143,9 +192,46 @@ async fn cached_people(ids: &[String]) -> HashMap<String, Person> {
       .collect()
 }
 
-/// The people the user cache lacks, read from the server's member list, as the
-/// original's `requestMembersById` loads them into the user store, or from
-/// their profile, since Discord refuses `/users/{id}`. Ids that fail stay out.
+/// Asks for the members `ids` of `guild` in one request on Discord's own
+/// connection, like the original's `requestMembersById`. Answers its nonce.
+fn ask(guild: &str, ids: &[String]) -> Option<String> {
+   let ids = ids
+      .iter()
+      .map(|id| format!("\"{id}\""))
+      .collect::<Vec<_>>()
+      .join(",");
+   let asked = call(
+      Surface::Presence.name(),
+      PresenceOp::RequestMembers.name(),
+      &format!("{{\"guild\":\"{guild}\",\"user_ids\":[{ids}]}}"),
+   )
+   .ok()?;
+   field(&Value::parse(&asked)?, "nonce")
+}
+
+/// Adds the members the server answered with to the list that waits for them.
+fn answered(payload: &Value) {
+   let waits = STATE.with_borrow_mut(|state| {
+      let nonce = field(payload, "nonce");
+      state
+         .asked
+         .take_if(|(asked, ..)| nonce.as_ref() == Some(asked))
+   });
+   let Some((_, popout, mut people)) = waits else {
+      return;
+   };
+   for member in payload.get("members").map(|list| list.items()).unwrap_or_default() {
+      let Some(user) = member.get("user") else { continue };
+      if let (Some(id), Some(person)) = (field(&user, "id"), person(&user)) {
+         people.insert(id, person);
+      }
+   }
+   popout.draw(&people, NOBODY);
+}
+
+/// The people the user cache lacks, where Discord's connection takes no
+/// requests: read one by one from the server's member list, or from their
+/// profile, since Discord refuses `/users/{id}`. Ids that fail stay out.
 async fn fetched_people(guild: &str, ids: &[String]) -> HashMap<String, Person> {
    let mut people = HashMap::new();
    for id in ids {
@@ -293,13 +379,15 @@ async fn named(guild: &str, role: &str) -> (String, Option<u64>) {
       .unwrap_or_else(|| ("Unknown Role".to_owned(), None))
 }
 
+const LOADING: &str = "\"note\":\"Loading members...\"";
+const NOBODY: &str = "\"note\":\"No members found.\"";
+
 /// Opens the list of who has `role` in the server that's open.
 async fn open_role(role: &str) {
-   const LOADING: &str = "\"note\":\"Loading members...\"";
-   const NOBODY: &str = "\"note\":\"No members found.\"";
    let Some(guild) = current_place().guild.map(|guild| guild.to_string()) else {
       return;
    };
+   STATE.with_borrow_mut(|state| state.asked = None);
    show(role, true, &title("", None, 0), LOADING);
    let (name, color) = named(&guild, role).await;
    show(role, false, &title(&name, color, 0), LOADING);
@@ -314,27 +402,36 @@ async fn open_role(role: &str) {
       0 => "null".to_owned(),
       rest => format!("\"and {rest} more\""),
    };
-   let mut people = cached_people(shown).await;
-   let missing = shown
-      .iter()
-      .filter(|id| !people.contains_key(*id))
-      .cloned()
-      .collect::<Vec<_>>();
-   let list = |people: &HashMap<String, Person>| {
-      format!("\"rows\":[{}],\"more\":{more}", rows(shown, people))
+   let popout = Popout {
+      guild,
+      role: role.to_owned(),
+      shown: shown.to_vec(),
+      head,
+      more,
    };
-   if !missing.is_empty() {
-      if people.is_empty() {
-         show(role, false, &head, LOADING);
-      } else {
-         show(role, false, &head, &list(&people));
-      }
-      people.extend(fetched_people(&guild, &missing).await);
+   let mut people = cached_people(shown).await;
+   let missing = popout.missing(&people);
+   if missing.is_empty() {
+      popout.draw(&people, NOBODY);
+      return;
    }
-   if people.is_empty() {
-      show(role, false, &head, NOBODY);
-   } else {
-      show(role, false, &head, &list(&people));
+   popout.draw(&people, LOADING);
+   let nonce = STATE
+      .with_borrow(|state| state.asks)
+      .then(|| ask(&popout.guild, &missing))
+      .flatten();
+   let Some(nonce) = nonce else {
+      people.extend(fetched_people(&popout.guild, &missing).await);
+      popout.draw(&people, NOBODY);
+      return;
+   };
+   STATE.with_borrow_mut(|state| state.asked = Some((nonce.clone(), popout, people)));
+   sleep(ANSWER_MS).await;
+   // The server says nothing when it has none of them.
+   let waits =
+      STATE.with_borrow_mut(|state| state.asked.take_if(|(asked, ..)| *asked == nonce));
+   if let Some((_, popout, people)) = waits {
+      popout.draw(&people, NOBODY);
    }
 }
 
@@ -344,11 +441,13 @@ struct ClickableRoles;
    platform: "desktop",
    grants: [discord_read, gateway, surfaces],
    description: "Click on roles in user profiles and the member list to see which members have them",
-   version: "0.4.2",
+   version: "0.5.0",
    author: "Cindercord",
 )]
 impl Plugin for ClickableRoles {
    async fn init() -> Result<(), String> {
+      // A grant holds only while its import is in the build.
+      std::hint::black_box(gateway::online_friends as fn() -> _);
       let pressed = listen(
          TAG_PROFILE,
          Surface::Profile.name(),
@@ -356,11 +455,27 @@ impl Plugin for ClickableRoles {
          "null",
       )
       .map_err(|err| format!("needs the profile surface: {}", err.name()))?;
-      STATE.with_borrow_mut(|state| state.hooks = vec![pressed]);
+      let chunks = listen(
+         TAG_PRESENCE,
+         Surface::Presence.name(),
+         PresenceKind::MembersChunk.name(),
+         "null",
+      )
+      .ok();
+      STATE.with_borrow_mut(|state| {
+         state.asks = chunks.is_some();
+         state.hooks = std::iter::once(pressed).chain(chunks).collect();
+      });
       Ok(())
    }
 
    async fn surface_event(tag: u32, _area: String, kind: String, payload: String) {
+      if tag == TAG_PRESENCE {
+         if let Some(payload) = Value::parse(&payload) {
+            answered(&payload);
+         }
+         return;
+      }
       if tag != TAG_PROFILE || kind != ProfileKind::Pressed.name() {
          return;
       }

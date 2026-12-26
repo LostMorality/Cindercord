@@ -3,6 +3,7 @@
 
 use std::{
    collections::{
+      BTreeMap,
       BTreeSet,
       VecDeque,
    },
@@ -36,8 +37,11 @@ use phoenix_runtime::{
    ButtonSpec,
    ChoiceSpec,
    CommandRefusal,
+   Decoration,
    DmListLayoutSpec,
+   EmojiPicture,
    Face,
+   FloatingPanelLook,
    Gesture,
    HeldKeys,
    Here,
@@ -127,6 +131,7 @@ pub fn answer(message: &str) -> Option<String> {
       .map(|answer| answer.content)
 }
 
+#[expect(clippy::struct_excessive_bools, reason = "each is its own switch")]
 struct State {
    query:    Option<[Delivery; 2]>,
    answer:   Option<Delivery>,
@@ -138,8 +143,8 @@ struct State {
    /// What the plugins registered and have not taken back.
    kept:     BTreeSet<String>,
    host:     Host,
-   /// Menu rows by the menu they sit in, with their labels.
-   actions:  Vec<(MenuTarget, String, u64)>,
+   /// Menu rows by the menu they sit in, with their labels and registered children.
+   actions:  Vec<(MenuTarget, String, Vec<String>, u64)>,
    /// Buttons on message media, with their labels.
    media:    Vec<(String, u64)>,
    /// The status each scripted Discord request gets, and the body when the
@@ -171,7 +176,8 @@ struct State {
    /// The parts of Discord the plugins keep hidden, by the host's id.
    hidden:   Vec<(u64, String)>,
    /// What sites other than Discord answer, by the start of the URL.
-   web:      Vec<(String, Response)>,
+   web:          Vec<(String, Response)>,
+   voice_status: BTreeMap<u64, String>,
    front:    u64,
    switch:   Option<u64>,
    /// What comes during the next read of a cache table.
@@ -207,14 +213,61 @@ struct State {
    /// What the plugins listen to on the surfaces, oldest first.
    surfaces: Vec<SurfaceListener>,
    /// The surfaces this client lacks beyond what its system does. Sounds play
-   /// one at a time until a scenario offers the audio one.
+   /// one at a time until a scenario offers the audio one, toasts are plain
+   /// until it offers the notices one, and settings pages take no nodes or
+   /// looks until it offers theirs.
    lacking:  Vec<Surface>,
+   /// What the composer surface was asked, oldest first, and the files its
+   /// `uploads` answers.
+   composer: Vec<(String, serde_json::Value)>,
+   /// The text beside the icon of the plugin's button in the message box.
+   beside: Option<String>,
+   /// How often a plugin kept the flash off the next jump.
+   quiet_jumps: usize,
+   /// The text selected in the open chat.
+   selected: Option<String>,
+   /// The messages a plugin opened the thread window for.
+   threaded: Vec<u64>,
+   /// How many plays of Discord's sounds a plugin left out.
+   skipped:  usize,
+   /// Those of them a plugin still waits for.
+   skipping: usize,
+   uploads:  String,
+   /// What its `get-draft` answers.
+   in_box:   serde_json::Value,
+   /// The members asked for on the gateway connection, oldest first, by the
+   /// nonce their answer carries.
+   members:  Vec<(String, serde_json::Value)>,
+   /// What the plugins drew in a profile's popouts, oldest first.
+   popouts:  Vec<serde_json::Value>,
+   /// How often a plugin had Discord leave idle.
+   idle_exits: usize,
+   /// The pictures the plugins had the client keep, by the names it gave.
+   pictures: Vec<(String, serde_json::Value)>,
+   /// Whether the client's voice panel takes no text.
+   bare_voice: bool,
    /// What the audio surface plays: the sound's id, its plugin, and what it
    /// was started with.
    playing:  Vec<(u64, String, serde_json::Value)>,
+   /// What the notices surface was asked to show: its id, its op and what
+   /// for, oldest first.
+   notices:  Vec<(u64, String, serde_json::Value)>,
+   /// The looks plugins gave the fields of their settings pages, by plugin.
+   fields:   BTreeMap<String, serde_json::Value>,
+   /// The buttons beside the close button of the settings, each with its
+   /// plugin and as it was asked for.
+   header:   Vec<(String, serde_json::Value)>,
+   /// The node trees on that page, with the notice each stands in for.
+   cards:    Vec<(u64, Option<String>, PageSpec)>,
    /// The files added to a chat's upload prompt: its channel, whether they
    /// count as pasted, and where they are.
    staged:   Vec<(u64, bool, Vec<PathBuf>)>,
+   /// The chat's upload tray is not found in this build.
+   no_tray:  bool,
+   /// The emojis drawn from the system's font.
+   emojis:   Vec<String>,
+   /// The rows of the menu a plugin opened over a box of Discord's.
+   pin_menu: serde_json::Value,
    /// The plugin's own settings page is on screen, which a recording needs.
    settings: bool,
    /// Who listens for the running games.
@@ -377,7 +430,8 @@ impl Recorder {
             path:     None,
             tweaks:   Vec::new(),
             hidden:   Vec::new(),
-            web:      Vec::new(),
+            web:          Vec::new(),
+            voice_status: BTreeMap::new(),
             front:    ACCOUNT,
             switch:   None,
             reading:  None,
@@ -397,9 +451,37 @@ impl Recorder {
             global:   Vec::new(),
             pressing: VecDeque::new(),
             surfaces: Vec::new(),
-            lacking:  vec![Surface::Audio],
+            lacking:  vec![
+               Surface::Audio,
+               Surface::Composer,
+               Surface::Menus,
+               Surface::Notices,
+               Surface::Presence,
+               Surface::SettingsPages,
+            ],
+            composer: Vec::new(),
+            beside: None,
+            quiet_jumps: 0,
+            selected: None,
+            threaded: Vec::new(),
+            skipped:  0,
+            skipping: 0,
+            uploads:  "[]".to_owned(),
+            in_box:   serde_json::Value::Null,
+            members:  Vec::new(),
+            popouts:  Vec::new(),
+            idle_exits: 0,
+            pictures: Vec::new(),
+            bare_voice: false,
             playing:  Vec::new(),
+            notices:  Vec::new(),
+            fields:   BTreeMap::new(),
+            header:   Vec::new(),
+            cards:    Vec::new(),
             staged:   Vec::new(),
+            no_tray:  false,
+            emojis:   Vec::new(),
+            pin_menu: serde_json::Value::Null,
             settings: false,
             games:    Vec::new(),
             discord:  Discord::default(),
@@ -450,7 +532,7 @@ impl Recorder {
             .iter()
             .rev()
             .find(|(known, ..)| *known == menu)
-            .map(|(_, label, id)| (*id, label.clone()))
+            .map(|(_, label, _, id)| (*id, label.clone()))
       })
    }
 
@@ -461,8 +543,19 @@ impl Recorder {
             .actions
             .iter()
             .filter(|(known, ..)| *known == menu)
-            .map(|(_, label, id)| (*id, label.clone()))
+            .map(|(_, label, _, id)| (*id, label.clone()))
             .collect()
+      })
+   }
+
+   /// The submenu labels registered on action `id`.
+   pub fn action_children(&self, id: u64) -> Vec<String> {
+      self.with(|state| {
+         state
+            .actions
+            .iter()
+            .find(|(.., known)| *known == id)
+            .map_or_default(|(_, _, children, _)| children.clone())
       })
    }
 
@@ -505,6 +598,10 @@ impl Recorder {
 
    pub fn page(&self) -> Option<(u64, PageSpec)> {
       self.with(|state| state.page.clone())
+   }
+
+   pub fn voice_status(&self) -> Option<String> {
+      self.with(|state| state.voice_status.values().next().cloned())
    }
 
    pub fn panel(&self) -> Option<PanelSpec> {
@@ -610,6 +707,65 @@ impl Recorder {
       self.with(|state| state.lacking.retain(|&lacking| lacking != area));
    }
 
+   pub fn member_requests(&self) -> Vec<(String, serde_json::Value)> {
+      self.with(|state| std::mem::take(&mut state.members))
+   }
+
+   pub fn popouts(&self) -> Vec<serde_json::Value> {
+      self.with(|state| std::mem::take(&mut state.popouts))
+   }
+
+   pub fn bare_voice(&self) {
+      self.with(|state| state.bare_voice = true);
+   }
+
+   pub fn pictures(&self) -> Vec<(String, serde_json::Value)> {
+      self.with(|state| state.pictures.clone())
+   }
+
+   pub fn idle_exits(&self) -> usize {
+      self.with(|state| std::mem::take(&mut state.idle_exits))
+   }
+
+   /// Has the message box's `uploads` answer `cards`.
+   pub fn wait_uploads(&self, cards: String) {
+      self.with(|state| state.uploads = cards);
+   }
+
+   /// Has the message box's `get-draft` answer `draft`.
+   pub fn hold_draft(&self, draft: serde_json::Value) {
+      self.with(|state| state.in_box = draft);
+   }
+
+   /// What the message box was asked since the last call.
+   pub fn composer_calls(&self) -> Vec<(String, serde_json::Value)> {
+      self.with(|state| std::mem::take(&mut state.composer))
+   }
+
+   pub fn quiet_jumps(&self) -> usize {
+      self.with(|state| state.quiet_jumps)
+   }
+
+   pub fn select_text(&self, text: &str) {
+      self.with(|state| state.selected = Some(text.to_owned()));
+   }
+
+   pub fn threaded(&self) -> Vec<u64> {
+      self.with(|state| state.threaded.clone())
+   }
+
+   pub fn skipped_sounds(&self) -> usize {
+      self.with(|state| state.skipped)
+   }
+
+   pub fn skipping_sounds(&self) -> usize {
+      self.with(|state| state.skipping)
+   }
+
+   pub fn button_text(&self) -> Option<String> {
+      self.with(|state| state.beside.clone())
+   }
+
    pub fn playing(&self) -> Vec<(u64, serde_json::Value)> {
       self.with(|state| {
          state
@@ -618,6 +774,31 @@ impl Recorder {
             .map(|(id, _, args)| (*id, args.clone()))
             .collect()
       })
+   }
+
+   pub fn notices(&self) -> Vec<(u64, String, serde_json::Value)> {
+      self.with(|state| state.notices.clone())
+   }
+
+   /// Takes notice `id` off the screen, answering whether it was there.
+   pub fn drop_notice(&self, id: u64) -> bool {
+      self.with(|state| {
+         let before = state.notices.len();
+         state.notices.retain(|(shown, ..)| *shown != id);
+         state.notices.len() < before
+      })
+   }
+
+   pub fn fields(&self) -> serde_json::Value {
+      self.with(|state| state.fields.values().next().cloned().unwrap_or_default())
+   }
+
+   pub fn header(&self) -> Vec<serde_json::Value> {
+      self.with(|state| state.header.iter().map(|(_, button)| button.clone()).collect())
+   }
+
+   pub fn cards(&self) -> Vec<(u64, Option<String>, PageSpec)> {
+      self.with(|state| state.cards.clone())
    }
 
    /// Takes sound `id` out of what plays, answering whether it was there.
@@ -634,7 +815,18 @@ impl Recorder {
       self.asked(line, |host| {
          match (area, host) {
             _ if lacking => Err(SurfaceError::NotOnThisPlatform),
-            (Surface::Audio | Surface::Games | Surface::Profile, Host::Linux | Host::Macos | Host::Windows)
+            (
+               Surface::Audio
+               | Surface::Composer
+               | Surface::Games
+               | Surface::Menus
+               | Surface::Notices
+               | Surface::Presence
+               | Surface::Profile
+               | Surface::Decorations
+               | Surface::SettingsPages,
+               Host::Linux | Host::Macos | Host::Windows,
+            )
             | (Surface::Window, Host::Linux | Host::Windows) => Ok(()),
             _ => Err(SurfaceError::NotOnThisPlatform),
          }
@@ -644,6 +836,19 @@ impl Recorder {
    /// What was staged since the last call.
    pub fn staged(&self) -> Vec<(u64, bool, Vec<PathBuf>)> {
       self.with(|state| std::mem::take(&mut state.staged))
+   }
+
+   pub fn without_upload_tray(&self) {
+      self.with(|state| state.no_tray = true);
+   }
+
+   pub fn pin_menu(&self) -> serde_json::Value {
+      self.with(|state| std::mem::take(&mut state.pin_menu))
+   }
+
+   /// What was drawn since the last call.
+   pub fn emojis(&self) -> Vec<String> {
+      self.with(|state| std::mem::take(&mut state.emojis))
    }
 
    pub fn tweaks(&self) -> Vec<Tweak> {
@@ -770,7 +975,45 @@ impl Recorder {
    }
 }
 
+/// The parts of a decoration `host` draws.
+fn decoration_parts(host: Host) -> Vec<&'static str> {
+   let anywhere = [
+      "content-pieces",
+      "tooltip",
+      "panel-tooltip",
+      "stacked",
+      "before",
+      "badge",
+      "cards",
+      "images",
+      "pins",
+      "pin-menu",
+      "gif-multi-select",
+      "menu-sliders",
+   ];
+   // Discord's Mac build is arm64, whose name builders stay unhooked.
+   let named = [
+      "after-time",
+      "name",
+      "name-color",
+      "reply-name",
+      "mention-name",
+      "hide-tag",
+      "media-blur",
+      "viewer-menu",
+   ];
+   let named = (!matches!(host, Host::Macos)).then_some(named);
+   anywhere
+      .into_iter()
+      .chain(named.into_iter().flatten())
+      .collect()
+}
+
 impl Platform for Recorder {
+   fn pressable_decorations(&self, decoration: Decoration) -> bool {
+      decoration == Decoration::IncomingCall
+   }
+
    fn publish_presence(&self, application: &str) -> Result<(), DiscordError> {
       record(format!("publish_presence {application}"));
       Err(DiscordError::NotOnThisPlatform)
@@ -824,7 +1067,8 @@ impl Platform for Recorder {
 
    fn query(&self, database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
       record(format!("query {sql}"));
-      let after = if sql.contains("FROM messages") {
+      let messages = sql.contains("FROM messages");
+      let after = if messages {
          self
             .with(|state| state.query.take())
             .map(|[before, after]| {
@@ -848,6 +1092,11 @@ impl Platform for Recorder {
       let result = self.with(|state| {
          if database.ends_with(format!("{ACCOUNT}/cache.sqlite")) {
             state.discord.save(database)?;
+            // This read sees the snapshot already on disk. Make the row
+            // available to the next reader before releasing the lock.
+            if messages && let Some((key, value)) = state.discord.late_message.take() {
+               state.discord.cached.insert(key, value);
+            }
          }
          phoenix_runtime::store::sqlite(database, sql, args)
       });
@@ -1100,9 +1349,16 @@ impl Platform for Recorder {
 
       self.keep(format!("action {}", action.id));
       self.with(|state| {
-         state
-            .actions
-            .push((action.target, action.row.label.clone(), action.id));
+         state.actions.push((
+            action.target,
+            action.row.label.clone(),
+            action
+               .children
+               .iter()
+               .map(|choice| choice.label.clone())
+               .collect(),
+            action.id,
+         ));
       });
       Ok(())
    }
@@ -1142,6 +1398,29 @@ impl Platform for Recorder {
    fn remove_shortcut(&self, id: u64) {
       record(format!("remove_shortcut {id:?}"));
       self.free(&format!("shortcut {id}"));
+   }
+
+   fn voice_status(&self) -> Result<(), UiRefusal> {
+      let bare = self.with(|state| state.bare_voice);
+      self.asked("voice_status".to_owned(), |host| {
+         host.desktop_ui()?;
+         if bare {
+            return Err(UiRefusal::NotFoundInThisBuild);
+         }
+         Ok(())
+      })
+   }
+
+   fn show_voice_status(&self, id: u64, text: Option<&str>) {
+      record(format!("show_voice_status {id:?} {text:?}"));
+      self.set(format!("voice status {id}"), text.is_some());
+      self.with(|state| {
+         if let Some(text) = text {
+            state.voice_status.insert(id, text.to_owned());
+         } else {
+            state.voice_status.remove(&id);
+         }
+      });
    }
 
    fn show_user_panel(&self, id: u64, panel: Option<&PanelSpec>) {
@@ -1185,13 +1464,22 @@ impl Platform for Recorder {
 
    fn update_page(&self, id: u64, page: &PageSpec) {
       record(format!("update_page {id:?} {page:?}"));
-      self.with(|state| state.page = Some((id, page.clone())));
+      self.with(|state| {
+         if let Some(card) = state.cards.iter_mut().find(|(card, ..)| *card == id) {
+            card.2 = page.clone();
+         } else {
+            state.page = Some((id, page.clone()));
+         }
+      });
    }
 
    fn close_page(&self, id: u64) {
       record(format!("close_page {id:?}"));
       self.free(&format!("page {id}"));
-      self.with(|state| state.page.take_if(|(open, _)| *open == id));
+      self.with(|state| {
+         state.cards.retain(|(card, ..)| *card != id);
+         state.page.take_if(|(open, _)| *open == id);
+      });
    }
 
    fn command_removed(&self, id: u64) {
@@ -1228,7 +1516,7 @@ impl Platform for Recorder {
    fn action_removed(&self, action: &WasmAction) {
       record(format!("action_removed {action:?}"));
       self.free(&format!("action {}", action.id));
-      self.with(|state| state.actions.retain(|(_, _, id)| *id != action.id));
+      self.with(|state| state.actions.retain(|(.., id)| *id != action.id));
    }
 
    fn gif_action_removed(&self, action: &WasmGifAction) {
@@ -1245,6 +1533,16 @@ impl Platform for Recorder {
    fn completions_removed(&self, id: u64) {
       record(format!("completions_removed {id:?}"));
       self.free(&format!("completions {id}"));
+   }
+
+   fn supports_decoration(&self, decoration: Decoration) -> Result<(), UiRefusal> {
+      self.with(|state| {
+         match (decoration, state.host) {
+            (Decoration::TimeoutTooltip, Host::Linux | Host::Windows) => Ok(()),
+            (Decoration::TimeoutTooltip, _) => Err(UiRefusal::NotOnThisPlatform),
+            _ => Ok(()),
+         }
+      })
    }
 
    fn decorator_removed(&self, decorator: &WasmDecorator) {
@@ -1299,6 +1597,10 @@ impl Platform for Recorder {
       Ok(())
    }
 
+   fn repeat_shortcut(&self, id: u64, on: bool) -> Result<(), UiRefusal> {
+      self.asked(format!("repeat_shortcut {id:?} {on}"), Host::desktop_ui)
+   }
+
    fn add_global_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
       self.asked(
          format!("add_global_shortcut {id:?} {shortcut:?}"),
@@ -1335,10 +1637,52 @@ impl Platform for Recorder {
       self.asked("user_panels".to_owned(), Host::desktop_ui)
    }
 
+   fn open_button_menu(&self, id: u64, button: u64, page: &PageSpec) -> Result<(), UiRefusal> {
+      self.asked(format!("open_button_menu {id:?} {button:?}"), Host::desktop_ui)?;
+      self.open_page(id, page)
+   }
+
    fn open_page(&self, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
       record(format!("open_page {id:?} {page:?}"));
       self.keep(format!("page {id}"));
       self.with(|state| state.page = Some((id, page.clone())));
+      Ok(())
+   }
+
+   fn open_floating_panel(
+      &self,
+      id: u64,
+      page: &PageSpec,
+      look: &FloatingPanelLook,
+   ) -> Result<(), UiRefusal> {
+      if !look.overlay {
+         return Err(UiRefusal::NotOnThisPlatform);
+      }
+      self.asked(format!("open_overlay {id:?}"), Host::desktop_ui)?;
+      self.keep(format!("page {id}"));
+      self.with(|state| state.page = Some((id, page.clone())));
+      Ok(())
+   }
+
+   fn mount_settings_nodes(
+      &self,
+      id: u64,
+      plugin: &str,
+      place: Option<&str>,
+      page: &PageSpec,
+   ) -> Result<(), UiRefusal> {
+      let lacking = self.with(|state| state.lacking.contains(&Surface::SettingsPages));
+      self.asked(
+         format!("mount_settings_nodes {id:?} {plugin:?} {place:?} {page:?}"),
+         |host| {
+            if lacking {
+               return Err(UiRefusal::NotOnThisPlatform);
+            }
+            host.desktop_ui()
+         },
+      )?;
+      self.keep(format!("page {id}"));
+      self.with(|state| state.cards.push((id, place.map(str::to_owned), page.clone())));
       Ok(())
    }
 
@@ -1501,14 +1845,18 @@ impl Platform for Recorder {
       })
    }
 
-   fn choose(
+   fn open_choice(
       &self,
       title: Option<&str>,
       message: Option<&str>,
       options: &[ChoiceSpec],
-   ) -> Result<Option<u32>, UiRefusal> {
+   ) -> Result<phoenix_runtime::OpenChoice, UiRefusal> {
       record(format!("choose {title:?} {message:?} {options:?}"));
-      Ok(self.with(|state| state.picks.pop_front()))
+      let pick = self.with(|state| state.picks.pop_front());
+      Ok(phoenix_runtime::OpenChoice {
+         wait:    Box::new(move || Ok(pick)),
+         dismiss: Box::new(|| {}),
+      })
    }
 
    fn page_control(&self, control: PageControl) -> Result<(), UiRefusal> {
@@ -1696,6 +2044,7 @@ impl Platform for Recorder {
       )
    }
 
+   #[expect(clippy::too_many_lines, reason = "one arm per operation")]
    fn surface_call(&self, call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       self.has_surface(format!("surface_call {:?} {}", call.area, call.op), call.area)?;
       let args: serde_json::Value = serde_json::from_str(call.args).map_err(|_| SurfaceError::Invalid)?;
@@ -1706,6 +2055,15 @@ impl Platform for Recorder {
                state.playing.push((id, call.plugin.to_owned(), args));
                format!("{{\"id\":{id}}}")
             }))
+         },
+         (Surface::Audio, "skip-next") => {
+            let sounds = args["sounds"].as_array().ok_or(SurfaceError::Invalid)?;
+            self.with(|state| {
+               let skips = usize::from(!sounds.is_empty());
+               state.skipped += skips;
+               state.skipping = (state.skipping + skips) * skips;
+            });
+            Ok("null".to_owned())
          },
          (Surface::Audio, "stop") => {
             let id = args["id"].as_u64().ok_or(SurfaceError::Invalid)?;
@@ -1719,7 +2077,138 @@ impl Platform for Recorder {
                Ok("null".to_owned())
             })
          },
+         (Surface::Notices, "toast" | "notify" | "show-bar") => {
+            Ok(self.with(|state| {
+               let id = state.next();
+               state.notices.push((id, call.op.to_owned(), args));
+               format!("{{\"id\":{id}}}")
+            }))
+         },
+         (Surface::Notices, "close") => {
+            let id = args["id"].as_u64().ok_or(SurfaceError::Invalid)?;
+            self.with(|state| state.notices.retain(|(shown, ..)| *shown != id));
+            Ok("null".to_owned())
+         },
+         (Surface::SettingsPages, "add-header-button") => {
+            self.with(|state| {
+               match state
+                  .header
+                  .iter_mut()
+                  .find(|(plugin, held)| plugin == call.plugin && held["id"] == args["id"])
+               {
+                  Some((_, held)) => *held = args,
+                  None => state.header.push((call.plugin.to_owned(), args)),
+               }
+            });
+            Ok("null".to_owned())
+         },
+         (Surface::SettingsPages, "remove-header-button") => {
+            self.with(|state| {
+               state
+                  .header
+                  .retain(|(plugin, held)| plugin != call.plugin || held["id"] != args["id"]);
+            });
+            Ok("null".to_owned())
+         },
+         (Surface::SettingsPages, "style-fields") => {
+            self.with(|state| state.fields.insert(call.plugin.to_owned(), args["fields"].clone()));
+            Ok("null".to_owned())
+         },
          (Surface::Profile, "refresh") => Ok("null".to_owned()),
+         (Surface::Window, "selected-text") => {
+            Ok(serde_json::json!(self.with(|state| state.selected.clone())).to_string())
+         },
+         (Surface::Window, "create-thread") => {
+            let message = args["message"].as_str().and_then(|id| id.parse().ok());
+            let message = message.ok_or(SurfaceError::Invalid)?;
+            self.with(|state| state.threaded.push(message));
+            Ok("null".to_owned())
+         },
+         (Surface::Window, "no-flash") => {
+            self.with(|state| state.quiet_jumps += 1);
+            Ok("null".to_owned())
+         },
+         (Surface::Profile, "places") => {
+            Ok(r#"["row","banner","actions","roles","name"]"#.to_owned())
+         },
+         (Surface::Profile, "popout") => {
+            self.with(|state| state.popouts.push(args));
+            Ok("null".to_owned())
+         },
+         (Surface::Profile, "picture") => {
+            Ok(self.with(|state| {
+               let gif = args["data"]
+                  .as_str()
+                  .is_some_and(|data| data.starts_with("R0lG"));
+               let name = format!("{}{:032x}", if gif { "a_" } else { "" }, state.next());
+               state.pictures.push((name.clone(), args));
+               serde_json::json!({ "id": name }).to_string()
+            }))
+         },
+         (Surface::Profile, "read-picture") => {
+            Ok(self.with(|state| {
+               let kept = state.pictures.iter().find(|(name, _)| args["id"] == **name);
+               match kept {
+                  Some((_, kept)) if kept["data"].is_string() => {
+                     serde_json::json!({ "mime": "image/png", "data": kept["data"] }).to_string()
+                  },
+                  Some((_, kept)) => serde_json::json!({ "url": kept["url"] }).to_string(),
+                  None => "null".to_owned(),
+               }
+            }))
+         },
+         (Surface::Profile, "forget-picture") => {
+            self.with(|state| state.pictures.retain(|(name, _)| args["id"] != **name));
+            Ok("null".to_owned())
+         },
+         (Surface::Decorations, "supports") => {
+            let parts = decoration_parts(self.with(|state| state.host));
+            serde_json::to_string(&parts).map_err(|_| SurfaceError::Failed)
+         },
+         (Surface::Decorations, "pin-menu") => {
+            self.with(|state| state.pin_menu = args["rows"].clone());
+            Ok("null".to_owned())
+         },
+         (Surface::Presence, "request-members") => {
+            Ok(self.with(|state| {
+               let nonce = format!("cindercord-{}", state.next());
+               state.members.push((nonce.clone(), args));
+               serde_json::json!({ "nonce": nonce }).to_string()
+            }))
+         },
+         (Surface::Presence, "exit-idle") => {
+            self.with(|state| state.idle_exits += 1);
+            Ok("null".to_owned())
+         },
+         (Surface::Composer, "sending") => {
+            Ok(phoenix_runtime::sending::now().unwrap_or_else(|| "null".to_owned()))
+         },
+         (Surface::Composer, "set-button-text") => {
+            let text = args["text"].as_str().ok_or(SurfaceError::Invalid)?.to_owned();
+            self.with(|state| state.beside = Some(text));
+            Ok("null".to_owned())
+         },
+         (Surface::Composer, "uploads") => Ok(self.with(|state| state.uploads.clone())),
+         (Surface::Composer, "get-draft") => Ok(self.with(|state| state.in_box.to_string())),
+         (
+            Surface::Composer,
+            op @ ("set-draft"
+            | "replace-range"
+            | "insert"
+            | "set-overlay"
+            | "set-popup"
+            | "set-strip"
+            | "set-pager"
+            | "set-reply"
+            | "hold-tooltip"
+            | "set-upload-button"
+            | "set-hold-shortcut"),
+         ) => {
+            Ok(self.with(|state| {
+               state.composer.push((op.to_owned(), args));
+               "null".to_owned()
+            }))
+         },
          _ => Err(SurfaceError::NotFoundInThisBuild),
       }
    }
@@ -1729,8 +2218,34 @@ impl Platform for Recorder {
    }
 
    fn stage_files(&self, channel: u64, pasted: bool, paths: Vec<PathBuf>) -> Result<(), UiRefusal> {
-      self.with(|state| state.staged.push((channel, pasted, paths)));
-      Ok(())
+      self.asked("stage_files".to_owned(), Host::windows_ui)?;
+      self.with(|state| {
+         if state.no_tray {
+            return Err(UiRefusal::NotFoundInThisBuild);
+         }
+         state.staged.push((channel, pasted, paths));
+         Ok(())
+      })
+   }
+
+   fn draw_emoji(&self, emoji: &str, _side: u32) -> Result<EmojiPicture, String> {
+      /// One white pixel.
+      const PNG: [u8; 67] = [
+         0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+         0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x3A,
+         0x7E, 0x9B, 0x55, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x68,
+         0x00, 0x00, 0x00, 0x82, 0x00, 0x81, 0x77, 0xCD, 0x72, 0xB6, 0x00, 0x00, 0x00, 0x00, 0x49,
+         0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+      ];
+      self
+         .asked("draw_emoji".to_owned(), Host::desktop_ui)
+         .map_err(|_| "not on this platform".to_owned())?;
+      self.with(|state| state.emojis.push(emoji.to_owned()));
+      Ok(EmojiPicture {
+         png:      PNG.to_vec(),
+         width:    1.25,
+         baseline: 1.0,
+      })
    }
 
    fn surface_listened(&self, listener: &SurfaceListener) -> Result<(), SurfaceError> {
@@ -1738,8 +2253,24 @@ impl Platform for Recorder {
       self.has_surface(format!("surface_listened {area:?} {kind}"), *area)?;
       match (area, kind.as_str()) {
          (Surface::Audio, "playback-ended" | "playback-error")
-         | (Surface::Profile, "overflow-rows" | "pressed")
-         | (Surface::Window, "click") => {
+         | (Surface::Menus, "rows")
+         | (Surface::Menus | Surface::Profile, "pressed")
+         | (Surface::Profile, "buttons" | "overflow-rows" | "server-rows")
+         | (Surface::Window, "click" | "channel-changed")
+         | (Surface::Decorations, "pin")
+         | (
+            Surface::Composer,
+            "draft-changed" | "key" | "paste" | "autocomplete" | "time-mention" | "reply"
+            | "button-context" | "upload-button" | "hold" | "popup",
+         )
+         | (Surface::Notices, "pressed" | "closed")
+         | (Surface::Presence, "members-chunk" | "idle-return")
+         | (Surface::SettingsPages, "header-button-pressed") => {
+            self.with(|state| state.surfaces.push(listener.clone()));
+            Ok(())
+         },
+         // Only the Windows client says what its Download button is about.
+         (Surface::Menus, "download") if self.with(|state| matches!(state.host, Host::Windows)) => {
             self.with(|state| state.surfaces.push(listener.clone()));
             Ok(())
          },
@@ -1756,6 +2287,28 @@ impl Platform for Recorder {
       self.with(|state| {
          state.surfaces.retain(|held| held.id != listener.id);
          state.games.retain(|&id| id != listener.id);
+         let pressed = |held: &SurfaceListener| {
+            held.area == Surface::SettingsPages
+               && held.kind == "header-button-pressed"
+               && held.plugin == listener.plugin
+         };
+         if pressed(listener) && !state.surfaces.iter().any(pressed) {
+            state.header.retain(|(plugin, _)| *plugin != listener.plugin);
+         }
+      });
+   }
+
+   /// Forgets what the settings page of a plugin that no longer runs was
+   /// given, as the desktop client does.
+   fn plugins_changed(&self) {
+      let on = phoenix_runtime::plugins()
+         .into_iter()
+         .filter(|plugin| plugin.state.is_on())
+         .map(|plugin| plugin.name)
+         .collect::<Vec<_>>();
+      self.with(|state| {
+         state.fields.retain(|plugin, _| on.contains(plugin));
+         state.header.retain(|(plugin, _)| on.contains(plugin));
       });
    }
 

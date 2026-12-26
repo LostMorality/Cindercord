@@ -54,6 +54,7 @@ use sunbird::plugin::{
    },
    surfaces::{
       Listener,
+      call,
       listen,
    },
    types::{
@@ -65,6 +66,8 @@ use sunbird::plugin::{
       Choice,
       ClickSpot,
       Decorator,
+      Glyph,
+      GlyphArt,
       HoverAction,
       HoverButton,
       MenuSide,
@@ -81,10 +84,17 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    Decoration,
+   DecorationPart,
+   DecorationParts,
+   DecorationsOp,
+   Detail,
    Event,
    MenuRow,
    MenusKind,
+   PieceDetail,
+   SettingsPagesOp,
    Surface,
+   ToJson as _,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
@@ -107,7 +117,7 @@ enum Hook {
    Dismiss,
 }
 
-/// The original's icon, for the hover bar.
+/// The original's icon, for the hover bar and in front of a translation.
 const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 96 960 960" fill="currentColor"><path d="m475 976 181-480h82l186 480h-87l-41-126H604l-47 126h-82Zm151-196h142l-70-194h-2l-70 194Zm-466 76-55-55 204-204q-38-44-67.5-88.5T190 416h87q17 33 37.5 62.5T361 539q45-47 75-97.5T487 336H40v-80h280v-80h80v80h280v80H567q-22 69-58.5 135.5T419 598l98 99-30 81-127-122-200 200Z"/><path d="M830.17 136.44c-11.55 0-20.84 8.71-20.84 19.53v66.22h-66.22c-10.82 0-19.53 9.29-19.53 20.84s8.71 20.84 19.53 20.84h66.22v66.22c0 10.82 9.3 19.53 20.84 19.53s20.84-8.71 20.84-19.53v-66.22h66.22c10.82 0 19.53-9.3 19.53-20.84s-8.71-20.84-19.53-20.84h-66.22v-66.22c0-10.82-9.29-19.53-20.84-19.53Z"/></svg>"#;
 
 /// The Translate row's id, on the message and search result menus.
@@ -117,6 +127,7 @@ const SEARCH_ROW: &str = "translate";
 const TRANSLATE_PRIORITY: i32 = -100;
 /// The id Discord gives its Copy Text row, which the original's row follows.
 const COPY_TEXT: &str = "copy-text";
+/// The row's icon on phones, whose menus only draw Discord's own.
 const ROW_ICON: &str = "Language";
 
 const LANGUAGES: &[(&str, &str)] = &[
@@ -546,6 +557,8 @@ const MAX_ENTRIES: usize = 200;
 /// The original's word that takes a translation away. Markup draws a link's
 /// label in the link color and opens nothing.
 const DISMISS: &str = "[Dismiss](https://discord.com)";
+/// What Dismiss reports a press as, where it is a piece of its own.
+const DISMISSED: &str = "dismiss";
 const FAILED: &str = "Translation failed due to an error.";
 
 #[derive(Clone)]
@@ -643,6 +656,8 @@ thread_local! {
    static CLICKS: RefCell<Option<Mounted>> = const { RefCell::new(None) };
    /// Whether translations draw as Discord markup.
    static MARKUP: Cell<bool> = const { Cell::new(false) };
+   /// Whether they draw in pieces, with Dismiss pressable on its own.
+   static PIECES: Cell<bool> = const { Cell::new(false) };
    static HOVER: RefCell<Option<HoverAction>> = const { RefCell::new(None) };
    static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
 }
@@ -693,11 +708,21 @@ fn define_settings() {
          }
       })
       .collect();
+   let searched = call(
+      Surface::SettingsPages.name(),
+      SettingsPagesOp::StyleFields.name(),
+      r#"{"fields":{"target":{"search":true,"placeholder":"Select a language"}}}"#,
+   )
+   .is_ok();
    let mut fields = vec![
       field(
          "target",
          "Target Language",
-         "The language messages get translated into.",
+         if searched {
+            "The language messages get translated into. Clear the box, then type to search."
+         } else {
+            "The language messages get translated into."
+         },
          FieldKind::Basic(Kind::Select(Select {
             options,
             default: "en".to_owned(),
@@ -1539,6 +1564,70 @@ fn note(translation: Option<&Translation>) -> String {
    format!("{} {}", italic(&translation.text), italic(&end))
 }
 
+/// [`note`] in pieces, having told the client how to draw them.
+fn pieces(translation: Option<&Translation>) -> Option<Vec<Piece>> {
+   let muted = PieceDetail {
+      italic: true,
+      color: Some("text-muted"),
+      ..PieceDetail::default()
+   };
+   let detail = Detail {
+      pieces: &[
+         muted,
+         muted,
+         PieceDetail {
+            color: Some("text-link"),
+            press: Some(DISMISSED),
+            ..muted
+         },
+         muted,
+      ],
+      ..Detail::default()
+   };
+   call(
+      Surface::Decorations.name(),
+      DecorationsOp::Detail.name(),
+      &detail.json(),
+   )
+   .ok()?;
+   let piece = |text: &str, icons| {
+      Piece {
+         text: text.to_owned(),
+         color: None,
+         icons,
+      }
+   };
+   let icon = vec![Glyph {
+      art:   GlyphArt::Svg(ICON.to_owned()),
+      color: None,
+      uri:   None,
+   }];
+   let Some(translation) = translation else {
+      return Some(vec![piece("Translating...", icon)]);
+   };
+   let from = if translation.error {
+      " (".to_owned()
+   } else {
+      format!(" (translated from {} - ", language_name(&translation.src))
+   };
+   Some(vec![
+      piece(&translation.text, icon),
+      piece(&from, Vec::new()),
+      piece("Dismiss", Vec::new()),
+      piece(")", Vec::new()),
+   ])
+}
+
+/// Whether the click `message_clicked` is asked about landed on Dismiss.
+fn dismiss_pressed() -> bool {
+   call(
+      Surface::Decorations.name(),
+      DecorationsOp::Pressed.name(),
+      "null",
+   )
+   .is_ok_and(|pressed| pressed == format!("\"{DISMISSED}\""))
+}
+
 fn row(label: &str, icon: Option<&str>) -> Choice {
    Choice {
       label:  label.to_owned(),
@@ -1552,8 +1641,8 @@ struct TranslateItAll;
 #[sunbird_sdk::plugin(
    grants: [gateway, http, surfaces],
    description: "Translate messages with Google or Yandex Translate, plus artistic languages like Toki Pona and Shavian.",
-   version: "1.1.5",
-   min_sunbird: "2026.12.24.0100",
+   version: "1.2.0",
+   min_sunbird: "2026.12.25.1200",
    author: "Cindercord",
    tags: Hook,
 )]
@@ -1567,6 +1656,14 @@ impl Plugin for TranslateItAll {
       ) {
          Ok(decorator) => {
             MARKUP.set(true);
+            let parts = call(
+               Surface::Decorations.name(),
+               DecorationsOp::Supports.name(),
+               "null",
+            )
+            .map(DecorationParts::new)
+            .unwrap_or_default();
+            PIECES.set(parts.has(DecorationPart::ContentPieces));
             decorator
          },
          Err(_) => decorate(Hook::Notes.into(), Decoration::MessageContent.name(), 0)?,
@@ -1715,6 +1812,9 @@ impl Plugin for TranslateItAll {
       let Some(id) = message.id() else {
          return false;
       };
+      if PIECES.get() && !dismiss_pressed() {
+         return false;
+      }
       let done = ENTRIES.with_borrow(|entries| {
          entries
             .map
@@ -1742,7 +1842,8 @@ impl Plugin for TranslateItAll {
          "[]".to_owned()
       } else {
          format!(
-            r#"[{{"id":"{SEARCH_ROW}","label":"Translate","icon":"{ROW_ICON}","after":"{COPY_TEXT}"}}]"#
+            r#"[{{"id":"{SEARCH_ROW}","label":"Translate","icon":{},"after":"{COPY_TEXT}"}}]"#,
+            ICON.to_json()
          )
       })
    }
@@ -1786,16 +1887,21 @@ impl Plugin for TranslateItAll {
    }
 
    fn render(_tag: Hook, id: u64) -> Option<Rendered> {
-      let text = ENTRIES.with_borrow(|entries| {
-         let entry = entries.map.get(&id)?;
-         Some(note(entry.translation.as_ref()))
+      let pieces = ENTRIES.with_borrow(|entries| {
+         let translation = entries.map.get(&id)?.translation.as_ref();
+         let drawn = (PIECES.get() && CLICKS.with_borrow(Option::is_some))
+            .then(|| pieces(translation))
+            .flatten();
+         Some(drawn.unwrap_or_else(|| {
+            vec![Piece {
+               text:  note(translation),
+               color: None,
+               icons: Vec::new(),
+            }]
+         }))
       })?;
       Some(Rendered {
-         pieces: vec![Piece {
-            text,
-            color: None,
-            icons: Vec::new(),
-         }],
+         pieces,
          tint:   None,
       })
    }

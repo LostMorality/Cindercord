@@ -226,6 +226,45 @@ pub fn copy_selection(ix: &Index<'_>) -> Found<usize> {
       .map(|copy| copy.start)
 }
 
+/// `fn(out: *mut Option<ClipboardItem>, workspace: &Workspace, cx: &mut App)`,
+/// what is selected in the messages of the workspace's open chat, whose first
+/// word is `-1` for nothing.
+///
+/// It asks each row on screen for its selection's text through what `copy`,
+/// [`copy_selection`]'s, asks first. What copies the chat's selection calls it
+/// with a `Location` of its own.
+pub fn chat_selection(ix: &Index<'_>, copy: usize) -> Found<usize> {
+   const CHAT: &str = "chat/selection.rs";
+   const ARGS: usize = 3;
+   let text = *ix
+      .func(copy)?
+      .calls()
+      .first()
+      .ok_or("the selection copy makes no call")?;
+   let mut asks = super::jump_flash::taking(ix, text);
+   asks.extend(ix.func(text)?.callers().iter().copied());
+   let mut found = asks
+      .iter()
+      .filter(|func| {
+         func.start != copy
+            && func.callers().iter().any(|caller| {
+               caller.steps().iter().any(|step| {
+                  matches!(step.op, Op::Addr { target, .. }
+                     if ix.location_at(target).is_some_and(|location| {
+                        ix.str_of(location.file).replace('\\', "/").ends_with(CHAT)
+                     }))
+               })
+            })
+      })
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   let func = crate::one("the chat's selected text", &found)?;
+   super::commands::at_most(ix, func, ARGS, "the chat's selected text")?;
+   Ok(func)
+}
+
 fn arg(ix: &Index<'_>, index: usize) -> Found<Reg> {
    ix.isa
       .arg(index)

@@ -37,6 +37,7 @@ use sunbird::plugin::{
       find_message,
       sql,
    },
+   surfaces::call,
    ui::{
       Decorator,
       Piece,
@@ -47,7 +48,12 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    Decoration,
+   DecorationPart,
+   DecorationParts,
+   DecorationsOp,
+   Detail,
    Event,
+   Surface,
 };
 
 /// Links previewed per message, as in Equicord.
@@ -226,6 +232,8 @@ struct State {
    asked:      HashSet<u64>,
    linked:     HashMap<u64, Linked>,
    markup:     bool,
+   /// Whether a preview can have a box of its own around it.
+   boxes:      bool,
 }
 
 impl State {
@@ -901,9 +909,10 @@ struct MessageLinkEmbeds;
 #[sunbird_sdk::plugin(
    settings: Options,
    tags: Hook,
-   grants: [gateway, discord_read],
+   grants: [gateway, discord_read, surfaces],
    description: "Adds a preview to messages that link another message",
-   version: "1.0.2",
+   version: "1.1.0",
+   min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
 )]
 impl Plugin for MessageLinkEmbeds {
@@ -943,7 +952,17 @@ impl Plugin for MessageLinkEmbeds {
          subscribe(Hook::MessageUpdate.into(), Event::MessageUpdate.name(), all)
             .map_err(|err| format!("MESSAGE_UPDATE: {err:?}"))?,
       ];
-      STATE.with_borrow_mut(|state| state.markup = markup);
+      let parts = call(
+         Surface::Decorations.name(),
+         DecorationsOp::Supports.name(),
+         "null",
+      )
+      .map(DecorationParts::new)
+      .unwrap_or_default();
+      STATE.with_borrow_mut(|state| {
+         state.markup = markup;
+         state.boxes = parts.has(DecorationPart::ContentPieces);
+      });
       DECORATORS.set(decorators);
       SUBSCRIPTIONS.set(subscriptions);
       Ok(())
@@ -982,9 +1001,28 @@ impl Plugin for MessageLinkEmbeds {
       }
       let text = text?;
       let markup = STATE.with_borrow(|state| state.markup);
+      // Phones and older hosts draw no box, so there a quote's bar stands for it.
+      let boxed = || {
+         let detail = Detail {
+            background: Some("background-surface-high"),
+            border: Some("background-base-lower"),
+            ..Detail::default()
+         };
+         STATE.with_borrow(|state| state.boxes)
+            && call(
+               Surface::Decorations.name(),
+               DecorationsOp::Detail.name(),
+               &detail.json(),
+            )
+            .is_ok()
+      };
       Some(Rendered {
          pieces: vec![Piece {
-            text:  if markup { format!(">>> {text}") } else { text },
+            text:  if markup && !boxed() {
+               format!(">>> {text}")
+            } else {
+               text
+            },
             color: None,
             icons: Vec::new(),
          }],

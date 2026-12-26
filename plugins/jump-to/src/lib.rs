@@ -54,7 +54,10 @@ use sunbird_sdk::{
    Event,
    MenusKind,
    MenusOp,
+   NoticesOp,
    Surface,
+   ToastKind,
+   toast_args,
 };
 
 const DM: u64 = 1;
@@ -256,6 +259,19 @@ async fn read(path: String) -> Result<Value, String> {
    Value::parse(&response.body).ok_or_else(|| "not JSON".to_owned())
 }
 
+/// A toast that looks like `kind`, or a plain one where the client has no others.
+fn show(kind: ToastKind, text: &str) {
+   if call(
+      Surface::Notices.name(),
+      NoticesOp::Toast.name(),
+      &toast_args(text, kind),
+   )
+   .is_err()
+   {
+      toast(text);
+   }
+}
+
 async fn jump_to_author(guild: u64, channel: u64, author: u64, first: bool) {
    let order = if first { "asc" } else { "desc" };
    let path = format!(
@@ -266,7 +282,7 @@ async fn jump_to_author(guild: u64, channel: u64, author: u64, first: bool) {
       Ok(found) => found,
       Err(err) => {
          write(Level::Warn, &format!("searching messages: {err}"));
-         toast("Failed to search for messages.");
+         show(ToastKind::Critical, "Failed to search for messages.");
          return;
       },
    };
@@ -283,7 +299,7 @@ async fn jump_to_author(guild: u64, channel: u64, author: u64, first: bool) {
          }
          .jump(id);
       },
-      None => toast("No messages found from this user in this channel."),
+      None => show(ToastKind::Critical, "No messages found from this user in this channel."),
    }
 }
 
@@ -388,7 +404,7 @@ struct JumpTo;
    platform: "desktop",
    grants: [gateway, discord_read, surfaces],
    description: "Adds context menu options to jump to the start or bottom of a channel/DM.",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Samwich, thororen",
    min_sunbird: "2026.12.19.2012",
    tags: Hook,

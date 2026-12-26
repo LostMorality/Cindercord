@@ -144,6 +144,7 @@ impl Editor {
          }),
       )?;
       field.insert(&input, None);
+      let _ = input.focus_input();
       root.insert(&field, None);
 
       let permissions = boxed(Hook::Dialog, &BoxStyle {

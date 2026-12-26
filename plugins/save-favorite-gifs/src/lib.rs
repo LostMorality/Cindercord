@@ -42,6 +42,7 @@ use sunbird::plugin::{
    settings::{
       Kind,
       Spec,
+      SwitchSpec,
       define,
    },
    types::Place,
@@ -236,18 +237,32 @@ struct SaveFavoriteGifs;
    grants: [discord_read, http, files],
    tags: Hook,
    description: "Export favorited GIF urls",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "thororen",
    min_sunbird: "2026.12.21.2048",
 )]
 impl Plugin for SaveFavoriteGifs {
    async fn init() -> Result<(), String> {
-      define(&[Spec {
-         key:         SAVE_KEY.to_owned(),
-         title:       TITLE.to_owned(),
-         description: None,
-         kind:        Kind::Button(None),
-      }]);
+      define(&[
+         Spec {
+            key:         SAVE_KEY.to_owned(),
+            title:       TITLE.to_owned(),
+            description: None,
+            kind:        Kind::Button(None),
+         },
+         Spec {
+            // equicord-toolbox reads it.
+            key:         "showToolboxButton".to_owned(),
+            title:       "Show Toolbox Button".to_owned(),
+            description: Some(
+               "Show 'Save Favorite GIFs' button in Equicord Toolbox".to_owned(),
+            ),
+            kind:        Kind::Switch(SwitchSpec {
+               default: true,
+               holds:   None,
+            }),
+         },
+      ]);
       let commands = [Hook::All, Hook::Working]
          .into_iter()
          .filter_map(|hook| {

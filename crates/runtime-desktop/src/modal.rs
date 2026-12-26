@@ -9,6 +9,7 @@
 
 mod boxes;
 mod panes;
+mod search_select;
 
 use std::{
    cell::Cell,
@@ -229,6 +230,14 @@ pub enum ModalSection {
       text:   String,
       danger: bool,
    },
+   /// A yellow [`Self::Notice`] with a warning sign, as Equicord's
+   /// `Notice.Warning`.
+   Warning {
+      title: String,
+      text:  String,
+   },
+   /// A section greyed out, whose presses go nowhere.
+   Off(Box<Self>),
    /// Starts a card: a side bar down everything until the next card.
    Card { title: String, text: String },
    /// Titles a group of settings, usually inside a card.
@@ -313,6 +322,9 @@ pub enum ModalSection {
       /// not rebuilt when the menu opens.
       menu:        Option<(u64, u32)>,
       checks:      bool,
+      /// What it shows while nothing is chosen, for one whose options a text
+      /// box narrows.
+      search:      Option<String>,
       toggle:      OnPress,
       options:     Vec<(String, bool, OnPress)>,
    },
@@ -467,7 +479,7 @@ impl Excerpt {
 #[derive(Clone)]
 enum FieldStatus {
    Idle,
-   Working(String),
+   Working(Arc<()>),
    Failed(String),
 }
 
@@ -475,7 +487,7 @@ impl FieldStatus {
    fn line(&self) -> Option<(&str, u32)> {
       match self {
          Self::Idle => None,
-         Self::Working(msg) => Some((msg, col_ok())),
+         Self::Working(_) => Some(("Downloading and installing plugin...", col_ok())),
          Self::Failed(msg) => Some((msg, col_error())),
       }
    }
@@ -1021,7 +1033,7 @@ impl ModalState {
       true
    }
 
-   /// Closes the install, prompt or editor dialog `id` if it is still open.
+   /// Closes the prompt or editor dialog `id` if it is still open.
    fn close_field(&mut self, id: u64, now: Instant) -> bool {
       matches!(
          &self.active,
@@ -1030,6 +1042,23 @@ impl ModalState {
             | ActiveModal::InstallUrl(InstallUrlModal { id: cur, .. }),
          ) if *cur == id
       ) && self.close(now)
+   }
+
+   // A download can finish after the plugin opened a permission question or
+   // the user started a second install, even during the same transition.
+   fn finish_install(&mut self, download: &Arc<()>, error: Option<String>) -> bool {
+      let Some(ActiveModal::InstallUrl(field)) = &mut self.active else {
+         return false;
+      };
+      if !matches!(&field.status, FieldStatus::Working(id) if Arc::ptr_eq(id, download)) {
+         return false;
+      }
+      if let Some(error) = error {
+         field.status = FieldStatus::Failed(error);
+      } else {
+         self.close(Instant::now());
+      }
+      true
    }
 
    fn render_frame(&mut self, now: Instant) -> Option<RenderFrame> {
@@ -1314,6 +1343,8 @@ struct PageFieldState {
    write:    Option<String>,
    /// The plugin's last `set` count drawn, which refills the box when it moves.
    set:      u32,
+   /// The last ask for the text cursor followed.
+   focus:    u32,
 }
 
 /// Reports kept per box. An echo further behind than this is written.
@@ -1750,6 +1781,17 @@ pub fn refill_page_fields(prefix: &str) {
    }
 }
 
+/// Has the text box `id` take the text cursor again when next asked to.
+fn forget_page_focus(id: &str) {
+   if let Some(field) = PAGE_FIELDS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .get_mut(id)
+   {
+      field.focus = 0;
+   }
+}
+
 /// Ensures page field `id` has an entity, returning it.
 fn ensure_page_field(
    app: *mut c_void,
@@ -1839,6 +1881,7 @@ fn ensure_page_field(
                given: old.given,
                reported: old.reported,
                set: old.set,
+               focus: old.focus,
             }
          },
          None => {
@@ -1852,6 +1895,7 @@ fn ensure_page_field(
                reported: VecDeque::new(),
                write: None,
                set: 0,
+               focus: 0,
             }
          },
       }
@@ -1870,6 +1914,10 @@ pub fn prime_page(spec: &PageModalSpec, app: *mut c_void, window: *mut c_void) {
       return;
    }
    for section in &spec.sections {
+      let section = match section {
+         ModalSection::Off(section) => section,
+         section => section,
+      };
       let ModalSection::Field {
          id,
          initial,
@@ -2169,14 +2217,14 @@ fn lookup_modal_action(id: u64) -> Option<ModalAction> {
    modal_actions().held.get(&id).map(|(_, action)| action.clone())
 }
 
-/// Whether a panel's card or a slider's thumb is being dragged, or a released
-/// thumb is settling. Both follow the OS pointer between frames, so frames
-/// have to keep coming while one is.
+/// Whether a drag or a released slider thumb's settling is live. Drags follow
+/// the OS pointer between frames, so frames have to keep coming meanwhile.
 pub fn drag_live() -> bool {
    crate::floating_panels::dragging()
       || crate::slider::held()
       || crate::dm_list::dragging()
       || crate::tab_bar::dragging()
+      || crate::notices::swiping()
 }
 
 // ---------------------------------------------------------------------------
@@ -2214,7 +2262,11 @@ unsafe fn dismiss_modal(_data: *const u8, _window: *mut c_void, _app: *mut c_voi
    // A stale entry lives until the next frame, so this may find none open.
    // An open popout is over the modal, so it goes first.
    let _ = std::panic::catch_unwind(|| {
-      if !crate::plugin_menu::close() && !crate::popout::close() && !panes::close_menu() {
+      if !crate::gif_picker::close_list()
+         && !crate::plugin_menu::close()
+         && !crate::popout::close()
+         && !panes::close_menu()
+      {
          close_active();
       }
    });
@@ -2596,6 +2648,29 @@ pub fn listen_mouse_move_as(
    true
 }
 
+/// Pushes a zero-sized listener into `div`'s mouse-up list, called as a
+/// mouse-down one is. False when its listeners cannot be reached.
+pub fn listen_mouse_up(
+   div: &mut RawDiv,
+   moves: &phoenix_sigs::locate::scroll::MouseMove,
+   vtbl: &'static RcFnVtbl,
+) -> bool {
+   /// An `Interactivity` has its lists for presses, releases, pressure and
+   /// moves in a row.
+   const LIST: usize = 3 * size_of::<usize>();
+   let Some(downs) = DISMISS_SYM.get().map(|sym| sym.mouse_down_listeners) else {
+      return false;
+   };
+   if moves.listeners != downs + 3 * LIST {
+      return false;
+   }
+   let ups = phoenix_sigs::locate::scroll::MouseMove {
+      listeners: downs + LIST,
+      ..*moves
+   };
+   listen_mouse_move(div, &ups, vtbl)
+}
+
 /// Whether Discord's profile popout draws the open modal over itself.
 pub fn over_profile() -> bool {
    MODAL_OPEN.load(Ordering::Acquire) && IN_PROFILE.load(Ordering::Acquire)
@@ -2902,19 +2977,16 @@ fn run_action(action: ModalAction, app: *mut c_void) {
             );
             return;
          }
-         set_install_status(
-            id,
-            FieldStatus::Working("Downloading and installing plugin...".to_owned()),
-         );
+         let download = Arc::new(());
+         set_install_status(id, FieldStatus::Working(Arc::clone(&download)));
          std::thread::spawn(move || {
-            match phoenix_runtime::install(&url) {
-               Ok(installed) => {
-                  close_field(id);
-                  phoenix_ui_desktop::toast(&installed.to_string());
-               },
-               Err(err) => {
-                  set_install_status(id, FieldStatus::Failed(err.to_string()));
-               },
+            let result = phoenix_runtime::install(&url);
+            let error = result.as_ref().err().map(ToString::to_string);
+            if active_modal().finish_install(&download, error) {
+               refresh_overlays();
+            }
+            if let Ok(installed) = result {
+               phoenix_ui_desktop::toast(&installed.to_string());
             }
          });
       },
@@ -3116,9 +3188,12 @@ pub fn ask(
    options: Vec<ChoiceOption>,
    timeout: Duration,
 ) -> i32 {
-   let choice = open_choice(title, body, options);
+   wait_for_choice(&open_choice(title, body, options), timeout)
+}
+
+pub fn wait_for_choice(choice: &Arc<Choice>, timeout: Duration) -> i32 {
    choice.wait(timeout).unwrap_or_else(|| {
-      dismiss_choice(&choice);
+      dismiss_choice(choice);
       -1
    })
 }
@@ -3998,6 +4073,89 @@ unsafe fn set_field_text(app: *mut c_void, window: *mut c_void, entity: &RawEnti
    }
 }
 
+/// The window the workspace last drew in, null before it did. Live as long as
+/// that workspace is.
+#[cfg(x86_desktop)]
+pub fn last_window() -> *mut c_void {
+   ptr::with_exposed_provenance_mut(LAST_WINDOW.load(Ordering::Acquire))
+}
+
+/// Whether [`with_workspace`] can lease the workspace on this build.
+#[cfg(x86_desktop)]
+pub fn leases() -> bool {
+   FIELD_SYM.get().is_some()
+}
+
+/// What [`with_workspace`] runs with the leased workspace and its context.
+#[cfg(x86_desktop)]
+type OnWorkspace<'run> = &'run mut dyn FnMut(*mut c_void, *const c_void);
+
+/// The closure's environment of [`with_workspace`].
+#[cfg(x86_desktop)]
+struct WorkspaceEnv<'run> {
+   context: [usize; 5],
+   run:     OnWorkspace<'run>,
+}
+
+#[cfg(x86_desktop)]
+static WORKSPACE_VTBL: RcFnVtbl = RcFnVtbl::sized(
+   workspace_trampoline as *const c_void,
+   size_of::<WorkspaceEnv<'_>>(),
+   align_of::<WorkspaceEnv<'_>>(),
+);
+
+#[cfg(x86_desktop)]
+unsafe extern "C" fn workspace_trampoline(
+   env: *mut WorkspaceEnv<'_>,
+   workspace: *mut c_void,
+   _any_vtbl: *const c_void,
+   app: *mut c_void,
+) {
+   if env.is_null() || workspace.is_null() || app.is_null() {
+      return;
+   }
+   // SAFETY: `update_entity_dyn` calls this inside [`with_workspace`], whose
+   // frame holds `env`.
+   let env = unsafe { &mut *env };
+   env.context[0] = app.expose_provenance();
+   let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      (env.run)(workspace, (&raw const env.context).cast());
+   }));
+}
+
+/// Leases the main window's workspace to `run`, or says it is gone.
+///
+/// # Safety
+/// GPUI's main thread at the top of an update of the live `app`, with no lease
+/// on the workspace.
+#[cfg(x86_desktop)]
+pub unsafe fn with_workspace(app: *mut c_void, run: OnWorkspace<'_>) -> bool {
+   const NAME: &str = "Workspace";
+   let Some(tf) = FIELD_SYM.get() else {
+      return false;
+   };
+   // SAFETY: the caller's live App.
+   let Some(context) = (unsafe { crate::read_state::workspace(app) }) else {
+      return false;
+   };
+   let mut env = WorkspaceEnv { context, run };
+   let entity = env.context;
+   // SAFETY: past its App a context is the workspace's weak handle, laid out
+   // as the entity's own: its id, its type, and the App-wide ref counts. The
+   // call leases it, runs the trampoline on this frame and ends the lease.
+   unsafe {
+      (tf.update_entity_dyn)(
+         app,
+         (&raw const entity[1]).cast::<RawEntity>(),
+         NAME.as_ptr(),
+         NAME.len(),
+         (&raw mut env).cast::<c_void>(),
+         &raw const WORKSPACE_VTBL,
+      );
+   }
+   true
+}
+
 /// Drops a heap-backed `SharedString` read out of a field slot.
 #[expect(
    clippy::needless_pass_by_value,
@@ -4249,6 +4407,7 @@ unsafe extern "C" fn overlay_render_detour(
    // SAFETY: always render Discord's own overlay stack first.
    let out = unsafe { orig(sret, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
    WINDOW_SEEN.store(true, Ordering::Release);
+   crate::navigate::drawn();
    #[cfg(any(x86_desktop, target_os = "macos"))]
    // SAFETY: the main window's live Window and App in its overlay render.
    unsafe {
@@ -4309,6 +4468,12 @@ unsafe extern "C" fn overlay_render_detour(
             // SAFETY: Discord's live window and app during the workspace render.
             if let Some(notices) = unsafe { crate::notices::build(window, app) } {
                push_overlay(sret, notices, raised());
+            }
+            if let Some(brief) = crate::notices::brief::build() {
+               push_overlay(sret, brief, raised());
+            }
+            if let Some(bar) = crate::notices::bar::build() {
+               push_overlay(sret, bar, None);
             }
          });
       }
@@ -4667,6 +4832,7 @@ unsafe fn layer_drew(out: *const RawAnyElement, window: *mut c_void) {
    let empty = unsafe { crate::views::root_div(out).and_then(|div| crate::views::children(div)) }
       .is_some_and(<[_]>::is_empty);
    crate::deferred::layer_drew(!empty);
+   crate::settings_pages::header::layer_drew(!empty);
    // SAFETY: as above.
    unsafe { crate::stacking::layer_drew(window, !empty) };
 }
@@ -4750,13 +4916,21 @@ unsafe extern "C" fn settings_layer_detour(
          if menu.is_some() {
             register_dismiss("sunbird-panel-menu", window, app);
          }
-         (scrim, notices, menu)
+         (scrim, [notices, crate::notices::brief::build()], menu)
       });
       let floor = crate::mana_theme::floor_color().and_then(floor_div);
-      if scrim.is_none() && notices.is_none() && menu.is_none() && floor.is_none() {
+      // The cross is known for the main window only.
+      let mut layers = if LAST_WINDOW.load(Ordering::Acquire) == window.expose_provenance() {
+         gpui::with_app(app, crate::settings_pages::header::build)
+      } else {
+         Vec::new()
+      };
+      let modal = scrim.is_some();
+      layers.extend([scrim, menu].into_iter().chain(notices).flatten());
+      if layers.is_empty() && floor.is_none() {
          return;
       }
-      if scrim.is_some() {
+      if modal {
          MODAL_RENDERED.store(true, Ordering::Release);
       }
       let Some(mut over) = gpui::raw_div() else {
@@ -4778,7 +4952,7 @@ unsafe extern "C" fn settings_layer_detour(
          unsafe { ptr::write(sret, settings) };
          return;
       }
-      for layer in [scrim, menu, notices].into_iter().flatten() {
+      for layer in layers {
          over = gpui::push_div(over, layer);
       }
       gpui::write_any(over, sret);
@@ -5271,7 +5445,18 @@ fn build_page_body(
    let mut outer: Option<RawDiv> = None;
    for (sec_idx, section) in spec.sections.iter().enumerate() {
       let frame = spec.frames.get(sec_idx).copied().unwrap_or_default();
+      // A greyed out one is drawn into a box of its own first.
+      let (section, around) = match section {
+         ModalSection::Off(section) => {
+            let own = std::mem::replace(&mut body, gpui::v_stack(0.0)?);
+            (&**section, Some(own))
+         },
+         section => (section, None),
+      };
       match section {
+         ModalSection::Warning { title, text } => {
+            body = push_section(body, warning_box(title, text)?, frame);
+         },
          ModalSection::Settings => {
             body = gpui::push_div(body, section_title("Settings", "", 16.0)?);
             if above.is_none() {
@@ -5324,7 +5509,11 @@ fn build_page_body(
                s.length(s.at.size[0], W_FULL);
                s.lengths(&s.at.padding, gpui_px(8.0));
             });
-            let mut words = gpui::markup_div(&*crate::markup::prepare_dialog(text)?)?;
+            let mut words = gpui::markup_div(
+               &*crate::markup::prepare_dialog(text)?,
+               &phoenix_runtime::MarkupLook::default(),
+               None,
+            )?;
             gpui::style_div(&mut words, |s| s.length(s.at.min_size[0], gpui_px(0.0)));
             line = gpui::push_div(line, words);
             let mut row = gpui::h_row(8.0, false)?;
@@ -5332,7 +5521,10 @@ fn build_page_body(
             line = gpui::push_div(line, button_row(row, sec_idx, buttons));
             body = push_section(body, line, frame);
          },
-         ModalSection::Footer(_) | ModalSection::Dialog { .. } | ModalSection::Head { .. } => {},
+         ModalSection::Off(_)
+         | ModalSection::Footer(_)
+         | ModalSection::Dialog { .. }
+         | ModalSection::Head { .. } => {},
          ModalSection::RoleDetails(details) => {
             body = gpui::push_div(body, crate::role_details::draw(details)?);
          },
@@ -5462,6 +5654,7 @@ fn build_page_body(
             open,
             menu,
             checks,
+            search,
             toggle,
             options,
          } => {
@@ -5480,7 +5673,17 @@ fn build_page_body(
                options,
                values: None,
             };
-            body = push_section(body, select.push(block, above.is_some()), frame);
+            let block = match search {
+               Some(placeholder) => {
+                  select.push_searched(block, &search_select::Search {
+                     placeholder,
+                     window,
+                     app,
+                  })?
+               },
+               None => select.push(block, above.is_some()),
+            };
+            body = push_section(body, block, frame);
          },
          ModalSection::Keybind {
             label,
@@ -5515,6 +5718,7 @@ fn build_page_body(
                placeholder: "",
                multiline: *multiline,
                set: 0,
+               focus: 0,
                on_change,
             };
             let block = if above.is_some() {
@@ -5549,6 +5753,9 @@ fn build_page_body(
                body = push_section(body, div, frame);
             }
          },
+      }
+      if let Some(around) = around {
+         body = gpui::push_div(around, greyed_out(body)?);
       }
    }
    for around in [outer, above].into_iter().flatten() {
@@ -5610,6 +5817,66 @@ fn settings_gap(sections: &[ModalSection]) -> f32 {
    } else {
       20.0
    }
+}
+
+/// `section` faded, under a cover that takes its presses.
+fn greyed_out(mut section: RawDiv) -> Option<RawDiv> {
+   gpui::style_div(&mut section, |s| {
+      s.length(s.at.size[0], W_FULL);
+      s.float(s.at.opacity, DISABLED_OPACITY);
+   });
+   let mut cover = gpui::raw_div()?;
+   gpui::style_div(&mut cover, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.lengths(&s.at.inset, gpui_px(0.0));
+   });
+   swallow_presses(&mut cover);
+   // The cover goes over all of it from a box of the same size.
+   let mut wrap = gpui::raw_div()?;
+   gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
+   Some(gpui::push_div(gpui::push_div(wrap, section), cover))
+}
+
+/// Equicord's `Notice.Warning`: a yellow box with a warning sign before its
+/// words.
+fn warning_box(title: &str, text: &str) -> Option<RawDiv> {
+   const ICON: &str = "icons/Warning.svg";
+   let mut row = gpui::h_row(8.0, false)?;
+   gpui::style_div(&mut row, |s| {
+      s.length(s.at.size[0], W_FULL);
+      s.lengths(&s.at.padding, gpui_px(8.0));
+      s.lengths(&s.at.corner_radii, gpui_px(8.0));
+      s.lengths(&s.at.border_widths, gpui_px(1.0));
+      s.set(s.at.align_items, align_items(Align::Start));
+      s.solid_background(feedback("background-feedback-warning", 0.16));
+      s.hsla(s.at.border_color, feedback("icon-feedback-warning", 1.0));
+   });
+   if let Some(mut icon) =
+      gpui::svg_any(ICON, gpui_px(20.0), feedback("icon-feedback-warning", 1.0))
+   {
+      gpui::push_any(&mut row, &mut icon);
+   }
+   let mut words = gpui::v_stack(8.0)?;
+   gpui::style_div(&mut words, |s| {
+      s.length(s.at.min_size[0], gpui_px(0.0));
+      s.float(s.at.flex_shrink, 1.0);
+   });
+   for line in std::iter::once(title)
+      .chain(text.lines())
+      .filter(|line| !line.is_empty())
+   {
+      words = gpui::push_div(words, gpui::text_line(line, over_dialog(1.0), 14.0, Some(500.0))?);
+   }
+   Some(gpui::push_div(row, words))
+}
+
+/// The theme's warning color `name`, or Discord's yellow at `alpha`.
+fn feedback(name: &str, alpha: f32) -> [f32; 4] {
+   const YELLOW: [f32; 3] = [0.105, 0.78, 0.45];
+   crate::mana_theme::read_token(name).map_or_else(
+      || [YELLOW[0], YELLOW[1], YELLOW[2], alpha],
+      |color| crate::mana_theme::color_to_hsla(color, None),
+   )
 }
 
 /// An untitled [`ModalSection::Card`]'s box, Equicord's `Card`.
@@ -5893,6 +6160,19 @@ struct Select<'a> {
 }
 
 impl Select<'_> {
+   /// `div` picking option `at` when pressed, or opening and closing the menu.
+   fn pressable(&self, mut div: RawDiv, at: Option<usize>) -> RawDiv {
+      let press = at.map_or(self.toggle, |at| &self.options[at].2);
+      let action = register_modal_action(ModalAction::PageButton(Arc::clone(press)));
+      gpui::pointing(&mut div);
+      if !listen_mouse_down(&mut div, (action + 1) as *mut u8, &MODAL_PRESS_VTBL)
+         && !SELECT_UNPRESSABLE.swap(true, Ordering::Relaxed)
+      {
+         log::warn!("desktop modal: no mouse-down listener, selects can't be pressed");
+      }
+      div
+   }
+
    /// `block` with the select at its end.
    fn push(&self, mut block: RawDiv, in_column: bool) -> RawDiv {
       let options = self.options;
@@ -5916,19 +6196,10 @@ impl Select<'_> {
          .iter()
          .map(|(label, chosen, _)| (label.as_str(), *chosen))
          .collect();
-      let pressable = |mut div: RawDiv, at: Option<usize>| {
-         let press = at.map_or(self.toggle, |at| &options[at].2);
-         let action = register_modal_action(ModalAction::PageButton(Arc::clone(press)));
-         gpui::pointing(&mut div);
-         if !listen_mouse_down(&mut div, (action + 1) as *mut u8, &MODAL_PRESS_VTBL)
-            && !SELECT_UNPRESSABLE.swap(true, Ordering::Relaxed)
-         {
-            log::warn!("desktop modal: no mouse-down listener, selects can't be pressed");
-         }
-         div
-      };
       if let Some((picker, menu)) =
-         gpui::dropdown(self.chosen, self.open, &labels, self.checks, pressable)
+         gpui::dropdown(self.chosen, self.open, &labels, self.checks, |div, at| {
+            self.pressable(div, at)
+         })
       {
          // The fallback dropdown normally takes half a page. A settings
          // row has already reserved just the control column for it.
@@ -6381,8 +6652,9 @@ impl Tree<'_> {
             placeholder,
             multiline,
             set,
+            focus,
             ..
-         } => self.input(node, text, placeholder, *multiline, *set),
+         } => self.input(node, text, placeholder, *multiline, [*set, *focus]),
          PageKind::Toggle { label, on } => {
             let on_event = Arc::clone(self.on_event);
             let key = node.key;
@@ -6449,7 +6721,11 @@ impl Tree<'_> {
             ..
          } => image_div(url, 20, 20),
          PageKind::Image { url, width, height } => image_div(url, *width, *height),
-         PageKind::Select { entries, selected } => self.select(node, entries, selected.as_deref()),
+         PageKind::Select {
+            entries,
+            selected,
+            search,
+         } => self.select(node, entries, selected.as_deref(), search.as_deref()),
          PageKind::Tabs { entries, selected } => self.tabs(node, entries, selected.as_deref()),
          PageKind::TabBar { entries, selected } => {
             self.tab_bar(node, entries, selected.as_deref())
@@ -6502,7 +6778,10 @@ impl Tree<'_> {
          },
          #[cfg(x86_desktop)]
          PageKind::HoverRow => self.hover_row(node),
-         PageKind::Markup(text) => gpui::markup_div(&*crate::markup::prepare_dialog(text)?),
+         PageKind::Markup { text, look } => {
+            let color = look.color.as_deref().and_then(boxes::variable);
+            gpui::markup_div(&*crate::markup::prepare_dialog(text)?, look, color)
+         },
          PageKind::MessageText { text, color, note } => {
             let color = color.as_deref().and_then(boxes::variable);
             let prepared = crate::markup::prepare_dialog(text)?;
@@ -6829,6 +7108,7 @@ impl Tree<'_> {
       node: &PageNode,
       entries: &[SelectEntry],
       selected: Option<&str>,
+      search: Option<&str>,
    ) -> Option<RawDiv> {
       let at = (self.page, node.key);
       let options = entries
@@ -6848,7 +7128,7 @@ impl Tree<'_> {
       let chosen = options
          .iter()
          .find_map(|(label, chosen, _)| chosen.then_some(label.as_str()))
-         .unwrap_or_default();
+         .unwrap_or("Select");
       let mut block = gpui::v_stack(0.0)?;
       gpui::style_div(&mut block, |s| s.length(s.at.size[0], W_FULL));
       crate::floating_panels::leave_press_to_control(&mut block);
@@ -6863,6 +7143,13 @@ impl Tree<'_> {
          options: &options,
          values: Some(&values),
       };
+      if let Some(placeholder) = search {
+         return select.push_searched(block, &search_select::Search {
+            placeholder,
+            window: self.window,
+            app: self.app,
+         });
+      }
       Some(select.push(block, false))
    }
 
@@ -7128,7 +7415,7 @@ impl Tree<'_> {
       text: &str,
       placeholder: &str,
       multiline: bool,
-      set: u32,
+      [set, focus]: [u32; 2],
    ) -> Option<RawDiv> {
       let on_event = Arc::clone(self.on_event);
       let key = node.key;
@@ -7142,6 +7429,7 @@ impl Tree<'_> {
          placeholder: gpui::intern_str(placeholder),
          multiline,
          set,
+         focus,
          on_change: &on_change,
       };
       // SAFETY: called while the overlay renders on the GPUI main thread,
@@ -7201,6 +7489,8 @@ struct PageFieldSpec<'a> {
    multiline:   bool,
    /// The plugin's `set` count for the box's text.
    set:         u32,
+   /// How many times the text cursor was asked for here.
+   focus:       u32,
    on_change:   &'a Arc<dyn Fn(String) + Send + Sync>,
 }
 
@@ -7542,12 +7832,13 @@ unsafe fn page_field(
       placeholder,
       multiline,
       set,
+      focus,
       on_change,
    } = *spec;
    let tf = FIELD_SYM.get()?;
    ensure_page_field(app, window, id, multiline, placeholder)?;
 
-   let (entity, fill) = {
+   let (entity, fill, cursor) = {
       let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
       let field = fields.get_mut(id)?;
       let fill = if field.refill || field.set != set {
@@ -7561,12 +7852,17 @@ unsafe fn page_field(
          field.write.take()
       };
       let entity = field.entity;
+      let cursor = std::mem::replace(&mut field.focus, focus) != focus && focus != 0;
       drop(fields);
-      (entity, fill)
+      (entity, fill, cursor)
    };
 
    // SAFETY: `app` is live and the field's entity is not leased mid-render.
    let state = unsafe { field_ptr(app, &entity) };
+   if cursor {
+      // SAFETY: the render's live `app` and `window`, and `state` as above.
+      unsafe { focus_field(tf, state, app, window) };
+   }
    'sync: {
       if let Some(fill) = fill {
          // SAFETY: the render's live `app` and `window`, with `PAGE_FIELDS`
@@ -7625,6 +7921,34 @@ unsafe fn page_field(
    Some(unsafe { field_element(tf, entity, multiline.then_some(SETTING_ROWS), placeholder) })
 }
 
+/// Puts the text cursor in the field at `state`, where its editor's focus can
+/// be read.
+///
+/// # Safety
+///
+/// `state` is a live `FieldState`, null or the lookup's sentinel, with the
+/// render's live `app` and `window`.
+unsafe fn focus_field(
+   tf: &TextFieldSymbols,
+   state: *const c_void,
+   app: *mut c_void,
+   window: *mut c_void,
+) {
+   let Some(at) = tf.layout.editor_id.filter(|_| state as usize > 1) else {
+      return;
+   };
+   // SAFETY: the locator found the id of the field's editor, an
+   // `Entity<RichTextState>` like the message box's, at `at`, and the caller
+   // lends its live App and Window.
+   unsafe {
+      let editor = state.cast::<u8>().add(at);
+      let focus = crate::composer::draft::editor_focus(editor, app.cast());
+      if focus != 0 {
+         crate::composer::draft::restore_focus(window, focus, true);
+      }
+   }
+}
+
 /// A one-line text box of the runtime's own with its current text, kept under
 /// `id` for as long as Discord runs. `on_change` hears each new text.
 ///
@@ -7645,6 +7969,7 @@ pub unsafe fn own_field(
       placeholder,
       multiline: false,
       set: 0,
+      focus: 0,
       on_change,
    };
    // SAFETY: the caller's live `window` and `app`.
@@ -7837,10 +8162,11 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                DialogSize::Small => 1,
                DialogSize::Medium => 2,
                DialogSize::Large => 3,
+               DialogSize::ExtraLarge => 4,
             };
             (subtitle, size)
          });
-         // Extra large, as wide as 1280px, which no plugin's dialog asks for.
+         // Extra large, as wide as 1280px.
          let lists = |section: &ModalSection| matches!(section, ModalSection::RoleDetails(_));
          let size = if spec.sections.iter().any(lists) {
             4
@@ -8571,5 +8897,68 @@ mod tests {
 
       super::clear_modal_selects();
       assert!(super::lookup_modal_action(id).is_none());
+   }
+
+   #[test]
+   fn an_install_only_finishes_its_own_field() {
+      use std::{
+         sync::Arc,
+         time::{
+            Duration,
+            Instant,
+         },
+      };
+
+      use super::{
+         ActiveModal,
+         Choice,
+         FieldStatus,
+         FieldTarget,
+         InstallUrlModal,
+         ModalState,
+         PageModalSpec,
+      };
+
+      let mut state = ModalState::empty();
+      let first = Arc::new(());
+      let second = Arc::new(());
+      let field = |id| {
+         ActiveModal::InstallUrl(InstallUrlModal {
+            id:           1,
+            target:       FieldTarget::Install,
+            pending_init: None,
+            status:       FieldStatus::Working(id),
+            under:        None,
+         })
+      };
+
+      state.open(field(Arc::clone(&first)), Instant::now());
+      assert!(state.finish_install(&first, None));
+      assert!(state.active.is_none());
+
+      state.open(field(Arc::clone(&second)), Instant::now());
+      assert!(!state.finish_install(&first, None));
+      assert!(!state.finish_install(&first, Some("stale".into())));
+      assert!(state.finish_install(&second, Some("failed".into())));
+      assert!(
+         matches!(&state.active, Some(ActiveModal::InstallUrl(inst)) if matches!(&inst.status, FieldStatus::Failed(msg) if msg == "failed"))
+      );
+
+      let choice = Arc::new(Choice::new());
+      state.open(
+         ActiveModal::Choice {
+            spec:   PageModalSpec {
+               title:    String::new(),
+               sections: Vec::new(),
+               frames:   Vec::new(),
+            },
+            choice: Arc::clone(&choice),
+            under:  None,
+         },
+         Instant::now(),
+      );
+      assert!(!state.finish_install(&second, None));
+      assert!(matches!(state.active, Some(ActiveModal::Choice { .. })));
+      assert_eq!(choice.wait(Duration::ZERO), None);
    }
 }

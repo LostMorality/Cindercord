@@ -1,7 +1,11 @@
-//! A lens over the picture open in the media viewer, with Equicord's rows for it
-//! in the picture context menu.
+//! A lens over the picture open in the media viewer, with Equicord's rows for
+//! it in the menu on that picture, or in the message menu on a picture where
+//! the host can't add to that one.
 
-use std::cell::RefCell;
+use std::cell::{
+   Cell,
+   RefCell,
+};
 
 use sunbird::plugin::{
    json::Value as Json,
@@ -15,6 +19,7 @@ use sunbird::plugin::{
    },
    surfaces::{
       Listener,
+      call,
       listen,
    },
    ui::{
@@ -24,6 +29,9 @@ use sunbird::plugin::{
    },
 };
 use sunbird_sdk::{
+   DecorationPart,
+   DecorationParts,
+   DecorationsOp,
    MenusKind,
    Surface,
 };
@@ -100,11 +108,14 @@ struct Options {
    speed:        f64,
 }
 
-/// A number setting the menu offers, at the steps Equicord's slider marks.
+/// A number setting the menu offers, on a slider or, in a client whose menus
+/// have none, at the steps Equicord's slider marks.
 struct Slider {
    key:     &'static str,
    label:   &'static str,
    markers: &'static [f64],
+   min:     f64,
+   max:     f64,
    /// Whether its values read like `2.000x`.
    times:   bool,
    value:   fn(&Options) -> f64,
@@ -115,6 +126,8 @@ const SLIDERS: [Slider; 3] = [
       key:     "zoom",
       label:   "Zoom",
       markers: &[1.0, 5.0, 10.0, 20.0, 30.0, 40.0, 50.0],
+      min:     1.0,
+      max:     50.0,
       times:   true,
       value:   |options| options.zoom,
    },
@@ -122,6 +135,8 @@ const SLIDERS: [Slider; 3] = [
       key:     "size",
       label:   "Lens Size",
       markers: &[50.0, 100.0, 250.0, 500.0, 750.0, 1000.0],
+      min:     50.0,
+      max:     1000.0,
       times:   false,
       value:   |options| options.size,
    },
@@ -129,6 +144,8 @@ const SLIDERS: [Slider; 3] = [
       key:     "zoomSpeed",
       label:   "Zoom Speed",
       markers: &[0.1, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0],
+      min:     0.1,
+      max:     5.0,
       times:   true,
       value:   |options| options.speed,
    },
@@ -138,6 +155,10 @@ const TAG_ROWS: u32 = 0;
 const TAG_PRESSED: u32 = 1;
 
 thread_local! {
+   /// Whether the menus here have sliders.
+   static SLIDES: Cell<bool> = const { Cell::new(false) };
+   /// Whether the viewer's own menu takes rows, which then go on no other.
+   static VIEWER: Cell<bool> = const { Cell::new(false) };
    static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    static MOUNTED: RefCell<Option<Mounted>> = const { RefCell::new(None) };
 }
@@ -167,14 +188,15 @@ fn number_text(value: f64) -> String {
    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
-/// The picture menu's rows: a checkbox for each switch, and for each slider,
-/// which a menu here can't hold, its marks and the value it is at. Every text
+/// The picture menu's rows: a checkbox for each switch, and a slider for each
+/// number, or its marks and the value it is at where a menu can't hold one. Every text
 /// here is plain ASCII of our own, so it goes into the JSON as it is.
 fn rows(options: &Options) -> String {
    let mut rows = vec![
       format!(
-         r#"{{"id":"square","label":"Square Lens","checked":{}}}"#,
-         options.square
+         r#"{{"id":"square","label":"Square Lens","checked":{},"apart":{}}}"#,
+         options.square,
+         VIEWER.get()
       ),
       format!(
          r#"{{"id":"nearestNeighbour","label":"Nearest Neighbour","checked":{}}}"#,
@@ -185,10 +207,20 @@ fn rows(options: &Options) -> String {
       key,
       label,
       markers,
+      min,
+      max,
       times,
       value,
    } in &SLIDERS
    {
+      if SLIDES.get() {
+         let (decimals, unit) = if *times { (3, "x") } else { (0, "") };
+         let value = value(options);
+         rows.push(format!(
+            r#"{{"id":"{key}","label":"{label}","slider":{{"min":{min},"max":{max},"value":{value},"decimals":{decimals},"unit":"{unit}"}}}}"#
+         ));
+         continue;
+      }
       let now = number_text(value(options));
       let mut values = markers.to_vec();
       if !markers.iter().any(|marker| number_text(*marker) == now) {
@@ -211,22 +243,34 @@ fn rows(options: &Options) -> String {
    format!("[{}]", rows.join(","))
 }
 
-/// Whether the picture menu is on a picture: it also serves links.
+/// Whether the menu is on a picture, and the viewer's where that one takes
+/// rows.
 fn on_picture(payload: &str) -> bool {
-   Json::parse(payload)
-      .and_then(|payload| payload.get("target"))
+   let Some(payload) = Json::parse(payload) else {
+      return false;
+   };
+   let in_viewer = || {
+      payload
+         .get("context")
+         .and_then(|context| context.get("viewer"))
+         .and_then(|viewer| viewer.boolean())
+         .unwrap_or(false)
+   };
+   payload
+      .get("target")
       .and_then(|target| target.text())
       .is_some_and(|target| target == "image")
+      && (!VIEWER.get() || in_viewer())
 }
 
 /// Saves the row's choice, which calls `setting_changed`.
-fn pressed(id: &str, child: Option<&str>) {
+fn pressed(id: &str, number: Option<f64>) {
    let options = Options::load();
    let value = match id {
       "square" => Value::Switch(!options.square),
       "nearestNeighbour" => Value::Switch(!options.nearest),
       _ => {
-         match child.and_then(|child| child.parse().ok()) {
+         match number {
             Some(number) => Value::Number(number),
             None => return,
          }
@@ -244,7 +288,7 @@ struct ImageZoom;
    settings: Options,
    grants: [surfaces],
    description: "Lets you zoom in to images and gifs. Use scroll wheel to zoom in and shift + scroll wheel to increase lens radius / size",
-   version: "1.1.1",
+   version: "1.2.0",
    min_sunbird: "2026.12.19.2012",
    author: "Aria",
 )]
@@ -252,7 +296,20 @@ impl Plugin for ImageZoom {
    async fn init() -> Result<(), String> {
       let menus = Surface::Menus.name();
       let only = r#"{"target":"image"}"#;
-      let menu = listen(TAG_ROWS, menus, MenusKind::Rows.name(), only).and_then(|rows| {
+      let supported = call(
+         Surface::Decorations.name(),
+         DecorationsOp::Supports.name(),
+         "{}",
+      );
+      let parts = supported.map(DecorationParts::new).unwrap_or_default();
+      SLIDES.set(parts.has(DecorationPart::MenuSliders));
+      VIEWER.set(parts.has(DecorationPart::ViewerMenu));
+      let with_sliders = if SLIDES.get() {
+         r#"{"target":"image","sliders":true}"#
+      } else {
+         only
+      };
+      let menu = listen(TAG_ROWS, menus, MenusKind::Rows.name(), with_sliders).and_then(|rows| {
          listen(TAG_PRESSED, menus, MenusKind::Pressed.name(), only).map(|pressed| [rows, pressed])
       });
       match menu {
@@ -295,7 +352,10 @@ impl Plugin for ImageZoom {
       let Some(id) = payload.get("id").and_then(|id| id.text()) else {
          return;
       };
-      let child = payload.get("child").and_then(|child| child.text());
-      pressed(&id, child.as_deref());
+      let number = payload
+         .get("value")
+         .and_then(|value| value.number())
+         .or_else(|| payload.get("child")?.text()?.parse().ok());
+      pressed(&id, number);
    }
 }

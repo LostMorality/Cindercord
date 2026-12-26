@@ -29,16 +29,25 @@ scenario!(writes_the_originals_formats_until_one_is_picked, |app| {
    assert_eq!(header(app, 1).as_deref(), Some("Yesterday at 05:46:40"));
    assert_eq!(header(app, 2).as_deref(), Some("Sat 06.12.2025 05:46:40"));
    assert_eq!(
-      formats(app).tooltip(SENT, |_| 0).as_deref(),
-      Some("Saturday, December 6, 2025 5:46 AM")
+      formats(app).tooltip(SENT, SENT + 4 * 3600, |_| 0).as_deref(),
+      Some("Saturday, December 6, 2025 5:46 AM \u{2022} 4 hours ago")
    );
 });
 
 scenario!(takes_a_new_format_in_place_of_the_last, |app| {
    app.setting("older").text("YYYY-MM-DD HH:mm");
 
-   assert_eq!(header(app, 2).as_deref(), Some("2025-12-06 05:46"));
+   assert_eq!(header(app, 7).as_deref(), Some("2025-12-06 05:46"));
    assert_eq!(header(app, 0).as_deref(), Some("Today at 05:46:40"));
+});
+
+scenario!(gives_the_last_week_a_format_of_its_own, |app| {
+   app.setting("last_week").text("dddd");
+
+   assert_eq!(header(app, 1).as_deref(), Some("Yesterday at 05:46:40"));
+   assert_eq!(header(app, 2).as_deref(), Some("Saturday"));
+   assert_eq!(header(app, 6).as_deref(), Some("Saturday"));
+   assert_eq!(header(app, 7).as_deref(), Some("Sat 06.12.2025 05:46:40"));
 });
 
 scenario!(writes_the_default_where_a_format_is_empty, |app| {

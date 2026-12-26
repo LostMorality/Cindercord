@@ -1,9 +1,10 @@
 //! Customizes how other people appear, by changing them on their way into
-//! Discord. A picture from the web or a file can't be put in place of an avatar
-//! or banner that way, so the dialog leaves the original's image fields out.
+//! Discord. A picture from the web or a file goes the same way, under a name the
+//! client gives it in place of Discord's hash.
 
 mod dialog;
 mod edits;
+mod pictures;
 mod shop;
 
 use std::cell::RefCell;
@@ -11,6 +12,7 @@ use std::cell::RefCell;
 use dialog::{
    Editor,
    Person,
+   Tab,
    Then,
 };
 use edits::{
@@ -40,6 +42,7 @@ use sunbird::plugin::{
    },
    discord_write::intercept_responses,
    entities::Body,
+   files::open as open_file,
    gateway::{
       Filter,
       Payload,
@@ -64,6 +67,16 @@ use sunbird::plugin::{
       find_message,
       sql,
    },
+   settings::{
+      Kind,
+      Spec,
+      define,
+   },
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    types::{
       Icon,
       Place,
@@ -86,7 +99,14 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    Api,
    Decoration,
+   DecorationPart,
+   DecorationParts,
+   DecorationsOp,
+   Detail,
    Event as Gateway,
+   PresenceOp,
+   ProfileKind,
+   Surface,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
@@ -102,10 +122,17 @@ enum Hook {
    Name,
    NameColor,
    ClearNameColor,
+   OverrideRoles,
    HideNicks,
    PreferNicks,
    DefaultAvatar,
    HideAvatars,
+   KeepAvatars,
+   KeepBanners,
+   ChooseImage,
+   ImageUrl,
+   ResetImage,
+   ProfileMenu,
    BannerColor,
    ClearBannerColor,
    HideBanners,
@@ -123,12 +150,15 @@ enum Hook {
    ResetAll,
    Save,
    MessageTag,
+   MemberColor,
    EditCommand,
    ResetCommand,
 }
 
 /// Discord's own limit on display names.
 const NAME_MAX: usize = 32;
+/// How many servers a person is asked for again in.
+const ASKED_GUILDS: usize = 10;
 /// Where people's user objects reach the client, as no-profile-themes found.
 const EVENTS: [(Hook, &str); 15] = [
    (Hook::Message, Gateway::MessageCreate.name()),
@@ -164,14 +194,26 @@ struct State {
    interceptors: Vec<Interceptor>,
    _action:      Option<Action>,
    _commands:    Vec<Command>,
-   /// Draws the message tags, while anyone has one.
+   /// The row in the profile's three-dot menu.
+   _profile:     Vec<Listener>,
+   /// Draws the message tags and username colors, while anyone has one.
    tagged:       Option<Decorator>,
+   /// Draws the username colors in the member list.
+   colored:      Option<Decorator>,
    editing:      Option<Editor>,
    opened:       u64,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::default();
+   /// Pictures of an import still being saved, which a later edit of it may
+   /// wear.
+   static IMPORTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+   /// Whether the client colors names over their roles, which the dialog asks
+   /// while the state is lent out.
+   static COLORS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+   /// Whether it can take Discord's own tag off a name.
+   static HIDES_TAGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl State {
@@ -215,7 +257,22 @@ impl State {
    }
 
    fn arm_tags(&mut self) {
-      if self.edits.0.values().all(|edit| edit.tag.is_empty()) {
+      let colors = COLORS.get() && self.edits.0.values().any(|edit| own_color(edit).is_some());
+      if !colors {
+         self.colored = None;
+      } else if let Some(colored) = &self.colored {
+         colored.invalidate(None);
+      } else {
+         self.colored = decorate(Hook::MemberColor.into(), Decoration::MemberName.name(), 0)
+            .inspect_err(|err| {
+               write(
+                  Level::Warn,
+                  &format!("role colors stay in the member list: {}", err.name()),
+               );
+            })
+            .ok();
+      }
+      if !colors && self.edits.0.values().all(|edit| edit.tag.is_empty()) {
          self.tagged = None;
          return;
       }
@@ -319,6 +376,9 @@ async fn refresh_all() {
 /// Shows `user` as `edit` has them from now on, or as themselves again when it
 /// is blank.
 async fn save(user: u64, mut edit: Edit) {
+   let before = STATE
+      .with_borrow(|state| state.edits.0.get(&user).map(Edit::names))
+      .unwrap_or_default();
    let known = STATE.with_borrow(|state| {
       let edit = state.edits.0.get(&user)?;
       Some((edit.original.clone(), edit.real.clone()))
@@ -346,6 +406,64 @@ async fn save(user: u64, mut edit: Edit) {
       state.arm();
    });
    refresh(user, &edit, kept).await;
+   ask_again(user).await;
+   forget_unused(before.into_iter().flatten());
+}
+
+/// Has the client drop those of the pictures `names` that no edit wears.
+fn forget_unused(names: impl Iterator<Item = String>) {
+   let dropped = names.filter(|name| {
+      !IMPORTED.with_borrow(|imported| imported.contains(name))
+         && STATE.with_borrow(|state| {
+         !state
+            .edits
+            .0
+            .values()
+            .any(|edit| edit.names().into_iter().flatten().any(|held| held == *name))
+      })
+   });
+   for name in dropped {
+      pictures::forget(&name);
+   }
+}
+
+/// Has Discord send `user` as a member again, of the open server and others
+/// they are cached in, which comes through [`EditUsers::rewrite`] and redraws
+/// their names, pictures and roles at once.
+async fn ask_again(user: u64) {
+   let rows = sql(
+      "SELECT substr(k, 1, 20) FROM members WHERE k LIKE ? LIMIT 200".to_owned(),
+      vec![format!("%:{user:020}")],
+   )
+   .await;
+   let open = current_place().guild;
+   let mut guilds = rows
+      .map(|rows| rows.rows)
+      .unwrap_or_default()
+      .into_iter()
+      .filter_map(|row| {
+         match row.first()? {
+            Cell::Text(text) => text.parse::<u64>().ok(),
+            _ => None,
+         }
+      })
+      .collect::<Vec<_>>();
+   guilds.sort_by_key(|guild| Some(*guild) != open);
+   guilds.truncate(ASKED_GUILDS);
+   if guilds.is_empty() {
+      return;
+   }
+   let guilds = guilds
+      .iter()
+      .map(|guild| format!("\"{guild}\""))
+      .collect::<Vec<_>>()
+      .join(",");
+   // Older hosts take no requests, and the person redraws on their next event.
+   let _ = call(
+      Surface::Presence.name(),
+      PresenceOp::RequestMembers.name(),
+      &format!("{{\"guilds\":[{guilds}],\"user_ids\":[\"{user}\"]}}"),
+   );
 }
 
 /// Gives `user` only a new name, or their own again with a blank one. The name
@@ -357,6 +475,22 @@ async fn rename(user: u64, name: String) -> Option<String> {
    let old = std::mem::replace(&mut edit.name, name);
    save(user, edit).await;
    (!old.is_empty()).then_some(old)
+}
+
+/// The color that goes over the roles' of someone edited, as Discord takes it.
+fn own_color(edit: &Edit) -> Option<String> {
+   (edit.has(edits::OVERRIDE_ROLE_COLOR) && !edit.color.is_empty())
+      .then(|| format!("#{}", edit.color))
+}
+
+/// Whether the client can take Discord's own tag off a name.
+pub fn hides_tags() -> bool {
+   HIDES_TAGS.get()
+}
+
+/// Whether the client can put a color over the roles'.
+pub fn colors_names() -> bool {
+   COLORS.get()
 }
 
 /// The words of the original's tags, as Discord writes them after a name.
@@ -388,11 +522,17 @@ async fn open_editor(user: u64) {
       .and_then(|edit| edit.real.get("avatar"))
       .map(|json| Value::parse(json).and_then(|avatar| avatar.text()))
       .unwrap_or_else(|| cached.as_ref().and_then(|user| said(user, "avatar")));
+   let banner = edit
+      .as_ref()
+      .and_then(|edit| edit.real.get("banner"))
+      .map(|json| Value::parse(json).and_then(|banner| banner.text()))
+      .unwrap_or_else(|| cached.as_ref().and_then(|user| said(user, "banner")));
    let person = Person {
       id: user,
       shown: own.or_else(|| username.clone()).unwrap_or_default(),
       username: username.unwrap_or_default(),
       avatar,
+      banner,
    };
    // Someone else's was asked for while the cache was read.
    if STATE.with_borrow(|state| state.opened != serial) {
@@ -422,6 +562,78 @@ fn deliver(serial: u64, found: Result<shop::Worn, String>, copied: bool) {
          let _ = editor.draw();
       }
    });
+}
+
+/// Has the dialog `serial` take a picture the user picks for `tab`.
+async fn pick(serial: u64, tab: Tab) {
+   let types = pictures::TYPES.map(str::to_owned).to_vec();
+   let picked = open_file("Choose Image".to_owned(), types).await;
+   STATE.with_borrow_mut(|state| {
+      let Some(editor) = state
+         .editing
+         .as_mut()
+         .filter(|editor| editor.serial == serial)
+      else {
+         return;
+      };
+      match picked {
+         Ok(Some(picked)) => editor.choose(tab, picked.bytes),
+         Ok(None) => return,
+         Err(err) => editor.fail(tab, err),
+      }
+      let _ = editor.draw();
+   });
+}
+
+/// `edit` with the client's names for its pictures. The dialog `serial` stays
+/// open and says why when one can't be used.
+fn with_pictures(serial: u64, mut edit: Edit) -> Result<Edit, ()> {
+   if name_pictures(serial, &mut edit).is_err() {
+      forget_unused(edit.names().into_iter().flatten());
+      return Err(());
+   }
+   Ok(edit)
+}
+
+fn name_pictures(serial: u64, edit: &mut Edit) -> Result<(), ()> {
+   STATE.with_borrow_mut(|state| {
+      let Some(editor) = state
+         .editing
+         .as_mut()
+         .filter(|editor| editor.serial == serial)
+      else {
+         return Err(());
+      };
+      let mut chosen = editor.chosen.clone().into_iter();
+      for (tab, picture) in [
+         (Tab::Avatar, &mut edit.avatar),
+         (Tab::Banner, &mut edit.banner),
+      ] {
+         picture.link = None;
+         if !picture.url.is_empty() {
+            let link = pictures::is_web(&picture.url)
+               .then(|| pictures::keep_url(&picture.url))
+               .flatten();
+            if link.is_none() && pictures::drawn() {
+               editor.refuse(tab);
+               let _ = editor.draw();
+               return Err(());
+            }
+            picture.link = link;
+         }
+         if let Some((bytes, _)) = chosen.next().flatten() {
+            match pictures::keep_file(&bytes) {
+               Ok(name) => picture.file = Some(name),
+               Err(message) => {
+                  editor.fail(tab, message);
+                  let _ = editor.draw();
+                  return Err(());
+               },
+            }
+         }
+      }
+      Ok(())
+   })
 }
 
 fn found(
@@ -458,12 +670,26 @@ fn parameter(name: &str, description: &str, kind: ParameterKind) -> Parameter {
    }
 }
 
+fn button(key: &str, title: &str, description: Option<&str>) -> Spec {
+   Spec {
+      key:         key.to_owned(),
+      title:       title.to_owned(),
+      description: description.map(str::to_owned),
+      kind:        Kind::Button(None),
+   }
+}
+
+const IMPORT: &str = "importImages";
+const EXPORT: &str = "exportImages";
+const EDIT_ROW: &str = "vc-edit-user";
+
 struct EditUsers;
 
 #[sunbird_sdk::plugin(
-   grants: [rewrite, discord_write],
+   grants: [rewrite, discord_write, http, files, surfaces],
    description: "Customize how users appear in your Discord client.",
-   version: "0.2.0",
+   version: "0.3.0",
+   min_sunbird: "2026.12.24.0100",
    author: "Bilgi, based on Vencord's EditUsers by V",
    tags: Hook,
 )]
@@ -515,10 +741,45 @@ impl Plugin for EditUsers {
                .ok()
          })
          .collect();
+      let parts = call(
+         Surface::Decorations.name(),
+         DecorationsOp::Supports.name(),
+         "null",
+      )
+      .map(DecorationParts::new)
+      .unwrap_or_default();
+      COLORS.set(parts.has(DecorationPart::NameColor));
+      HIDES_TAGS.set(parts.has(DecorationPart::HideTag));
+      pictures::probe();
+      if pictures::drawn() {
+         define(&[
+            button(
+               IMPORT,
+               "Import Images",
+               Some(
+                  "Back up local avatars and banners. Import replaces matching images by user ID.",
+               ),
+            ),
+            button(EXPORT, "Export Images", None),
+         ]);
+      }
+      let profile = [ProfileKind::OverflowRows, ProfileKind::Pressed]
+         .into_iter()
+         .map(|kind| {
+            listen(
+               Hook::ProfileMenu.into(),
+               Surface::Profile.name(),
+               kind.name(),
+               "null",
+            )
+         })
+         .collect::<Result<Vec<_>, _>>()
+         .unwrap_or_default();
       STATE.with_borrow_mut(|state| {
          state.edits = Edits::load();
          state._action = action;
          state._commands = commands;
+         state._profile = profile;
          state.arm();
       });
       defer(Hook::Refresh.into(), 0);
@@ -575,16 +836,78 @@ impl Plugin for EditUsers {
       open_editor(id).await;
    }
 
-   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
-      let text = STATE.with_borrow(|state| tag_text(&state.edits.0.get(&id)?.tag))?;
+   fn render(tag: Hook, id: u64) -> Option<Rendered> {
+      let (color, tagged, text) = STATE.with_borrow(|state| {
+         let edit = state.edits.0.get(&id)?;
+         let tagged = tag == Hook::MessageTag && !edit.tag.is_empty();
+         let text = tag_text(&edit.tag).filter(|_| tagged);
+         Some((own_color(edit), tagged, text))
+      })?;
+      if color.is_none() && !tagged {
+         return None;
+      }
+      let detail = Detail {
+         name_color: color.as_deref(),
+         hide_tag: tagged,
+         ..Detail::default()
+      };
+      // Older hosts keep Discord's own tag beside the chosen one.
+      let _ = call(
+         Surface::Decorations.name(),
+         DecorationsOp::Detail.name(),
+         &detail.json(),
+      );
       Some(Rendered {
-         pieces: vec![Piece {
-            text:  text.to_owned(),
-            color: None,
-            icons: Vec::new(),
-         }],
+         pieces: text
+            .map(|text| {
+               Piece {
+                  text:  text.to_owned(),
+                  color: None,
+                  icons: Vec::new(),
+               }
+            })
+            .into_iter()
+            .collect(),
          tint:   None,
       })
+   }
+
+   fn surface_filter(
+      _tag: Hook,
+      _area: String,
+      _kind: String,
+      payload: String,
+   ) -> Option<String> {
+      let user = Value::parse(&payload)?.get("user")?.unsigned()?;
+      (current_user() != Some(user))
+         .then(|| format!("[{{\"id\":\"{EDIT_ROW}\",\"label\":\"Edit User\"}}]"))
+   }
+
+   async fn surface_event(_tag: Hook, _area: String, kind: String, payload: String) {
+      if kind != ProfileKind::Pressed.name() {
+         return;
+      }
+      let Some(payload) = Value::parse(&payload) else { return };
+      let is = |key: &str, value: &str| {
+         payload
+            .get(key)
+            .and_then(|found| found.text())
+            .is_some_and(|found| found == value)
+      };
+      if is("what", "overflow")
+         && is("id", EDIT_ROW)
+         && let Some(user) = payload.get("user").and_then(|user| user.unsigned())
+      {
+         open_editor(user).await;
+      }
+   }
+
+   async fn setting_pressed(key: String) {
+      match key.as_str() {
+         IMPORT => pictures::import().await,
+         EXPORT => pictures::export().await,
+         _ => {},
+      }
    }
 
    async fn ui_event(tag: Hook, event: Event, _place: Place) {
@@ -598,7 +921,12 @@ impl Plugin for EditUsers {
       };
       match then {
          Then::Close => drop(STATE.with_borrow_mut(|state| state.editing.take())),
+         Then::Pick(tab) => pick(serial, tab).await,
          Then::Save { shop } => {
+            let edit = match with_pictures(serial, edit) {
+               Ok(edit) => edit,
+               Err(()) => return,
+            };
             drop(STATE.with_borrow_mut(|state| state.editing.take()));
             save(user, edit).await;
             toast("User edits saved.");

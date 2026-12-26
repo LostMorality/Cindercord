@@ -100,6 +100,7 @@ use crate::{
       Owner,
    },
    mana_theme,
+   theme_links,
 };
 
 /// What the last action did, shown above the themes until the next one.
@@ -185,15 +186,14 @@ fn delete(file: String) {
             })
          }
       };
-      let deleted = import::delete(&looks::themes_dir(), &file);
+      let deleted = theme_links::delete(&looks::themes_dir(), &file);
       drop(opening);
       if deleted.is_ok()
          && let Err(err) = update_store(|store| {
             store.pinned.retain(|pinned| *pinned != file);
-            store.links.remove(&file);
          })
       {
-         log::warn!("sunbird themes: forgetting {file}'s pin and link: {err}");
+         log::warn!("sunbird themes: forgetting {file}'s pin: {err}");
       }
       if forgot.is_err() {
          save_soon();
@@ -210,27 +210,22 @@ fn delete(file: String) {
    });
 }
 
-/// Checks `bytes` imported as `name` and saves them into the themes folder.
-fn save(name: &str, bytes: &[u8]) -> Result<String, String> {
-   save_file(name, bytes).map(|(_, done)| done)
-}
-
-/// [`save`], also giving the file the theme was saved as.
-fn save_file(name: &str, bytes: &[u8]) -> Result<(String, String), String> {
+/// Checks `bytes` imported as `name`, from `url` if they came from a link,
+/// and saves them into the themes folder.
+fn save(name: &str, bytes: &[u8], url: Option<&str>) -> Result<String, String> {
    let theme = import::prepare(name, bytes).map_err(|err| format!("Not imported: {err}"))?;
    let dir = looks::themes_dir();
-   let replaced = import::save(&dir, &theme).map_err(|err| err.to_string())?;
+   let replaced = theme_links::save(&dir, &theme, url).map_err(|err| err.to_string())?;
    let verb = if replaced { "Updated" } else { "Imported" };
    let base = name.starts_with("https://").then_some(name);
    let fetched = std::str::from_utf8(bytes).map_or_else(
       |_| imports::FetchReport::default(),
       |text| imports::fetch_imports(text, base, &dir.join(imports::CACHE_DIR), true, &fetch_bytes),
    );
-   let done = match fetched.failed.len() {
+   Ok(match fetched.failed.len() {
       0 => format!("{verb} {}", theme.file),
       n => format!("{verb} {}, but {n} of its @imports didn't download", theme.file),
-   };
-   Ok((theme.file, done))
+   })
 }
 
 /// Fetches the theme files `file` pulls in with `@import` that aren't cached
@@ -248,11 +243,6 @@ fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
    if !url.starts_with("https://") {
       return Err("links must start with https://".to_owned());
    }
-   fetch_from(url, |next| next.starts_with("https://"))
-}
-
-/// GETs `url`, following redirects only to where `allowed` says.
-fn fetch_from(url: &str, allowed: fn(&str) -> bool) -> Result<Vec<u8>, String> {
    let request = Request {
       url:              url.to_owned(),
       method:           "GET".to_owned(),
@@ -260,7 +250,8 @@ fn fetch_from(url: &str, allowed: fn(&str) -> bool) -> Result<Vec<u8>, String> {
       body:             None,
       follow_redirects: false,
    };
-   let response = fetch::send_within(request, allowed).map_err(|err| err.to_string())?;
+   let response = fetch::send_within(request, |next| next.starts_with("https://"))
+      .map_err(|err| err.to_string())?;
    if !(200..300).contains(&response.status) {
       return Err(format!("HTTP {}", response.status));
    }
@@ -276,7 +267,7 @@ pub fn sync_on_start() {
    EQUICORD_SYNC.call_once(|| {
       std::thread::spawn(|| {
          sync_equicord();
-         refresh_links();
+         adopt_links();
       });
    });
 }
@@ -386,7 +377,7 @@ fn import_local(name: &str, bytes: &[u8], base_dir: Option<&std::path::Path>) ->
       let hint = name.trim_end_matches(".json");
       icon_packs::install_from_dir(hint, bytes, base_dir).map(|pack| format!("Imported {pack}"))
    } else {
-      save(name, bytes)
+      save(name, bytes, None)
    }
 }
 
@@ -426,27 +417,12 @@ pub(super) fn import_url() {
 }
 
 fn download(url: &str) -> Result<String, String> {
-   if !url.starts_with("https://") && !fetch::local_http(url) {
-      return Err("Links must use https, or http on the local network".to_owned());
-   }
-   let body = fetch_from(url, |next| {
-      next.starts_with("https://") || fetch::local_http(next)
-   })
-   .map_err(|err| format!("Downloading: {err}"))?;
+   let body = theme_links::download(url)?;
    if phoenix_themes::icon_packs::is_manifest(&body) {
-      return icon_packs::install_from_url(url, &body).map(|pack| format!("Imported {pack}"));
+      icon_packs::install_from_url(url, &body).map(|pack| format!("Imported {pack}"))
+   } else {
+      save(url, &body, Some(url))
    }
-   let (file, done) = save_file(url, &body)?;
-   // Only links [`fetch_bytes`] takes are fetched again on a start.
-   if !url.starts_with("https://") {
-      return Ok(done);
-   }
-   let url = url.to_owned();
-   update_store(|store| {
-      store.links.insert(file, url);
-   })
-   .map(|()| done.clone())
-   .or_else(|err| Ok(format!("{done}, but it won't update itself: {err}")))
 }
 
 /// Cindercord's own notes beside the themes, in [`STORE_FILE`].
@@ -455,8 +431,8 @@ struct Store {
    /// Pinned themes, first pinned first.
    #[serde(default)]
    pinned: Vec<String>,
-   /// The link each theme added with "+ URL" came from, by file.
-   #[serde(default)]
+   /// Links older versions kept here, until [`adopt_links`] moves them.
+   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
    links:  BTreeMap<String, String>,
 }
 
@@ -490,66 +466,24 @@ fn update_store(edit: impl FnOnce(&mut Store)) -> Result<(), String> {
       })
 }
 
-/// Fetches each "+ URL" theme again and saves it when it changed. A theme
-/// that can't be fetched keeps its last copy.
-fn refresh_links() {
+/// Hands the links older versions kept in [`STORE_FILE`] to [`theme_links`].
+pub fn adopt_links() {
    let dir = looks::themes_dir();
    let links = load_store(&dir).links;
-   let mut updated = Vec::new();
-   for (file, url) in links {
-      let path = dir.join(&file);
-      if !path.is_file() {
-         continue;
-      }
-      let bytes = match fetch_bytes(&url) {
-         Ok(bytes) => bytes,
-         Err(err) => {
-            log::info!("sunbird themes: updating {file} from {url}: {err}");
-            continue;
-         },
-      };
-      if std::fs::read(&path).is_ok_and(|old| old == bytes) {
-         continue;
-      }
-      match import::prepare(&file, &bytes) {
-         Ok(theme) if theme.file == file => {
-            match import::save(&dir, &theme) {
-               Ok(_) => {
-                  if let Ok(text) = std::str::from_utf8(&bytes) {
-                     imports::fetch_imports(
-                        text,
-                        Some(&url),
-                        &dir.join(imports::CACHE_DIR),
-                        true,
-                        &fetch_bytes,
-                     );
-                  }
-                  updated.push(file);
-               },
-               Err(err) => log::warn!("sunbird themes: updating {file}: {err}"),
-            }
-         },
-         Ok(theme) => {
-            log::warn!(
-               "sunbird themes: {url} now saves as {}, kept {file}",
-               theme.file
-            );
-         },
-         Err(err) => log::warn!("sunbird themes: {url} no longer imports: {err}"),
-      }
-   }
-   if updated.is_empty() {
+   if links.is_empty() || !theme_links::adopt(&dir, links) {
       return;
    }
-   if looks::active_file().is_some_and(|active| updated.contains(&active))
-      && let Err(err) = mana_theme::reload_active()
-   {
-      log::warn!("sunbird themes: showing the updated theme: {err}");
+   if let Err(err) = update_store(|store| store.links.clear()) {
+      log::warn!("sunbird themes: moving the theme links: {err}");
    }
-   report(Ok(match updated.as_slice() {
-      [one] => format!("Updated {one} from its link"),
-      many => format!("Updated {} online themes", many.len()),
-   }));
+}
+
+/// Fetches what the theme `file` from `url` pulls in with `@import`.
+pub fn fetch_theme_imports(file: &str, url: &str) {
+   let dir = looks::themes_dir();
+   if let Ok(text) = phoenix_themes::read_contained_raw(&dir, file) {
+      imports::fetch_imports(&text, Some(url), &dir.join(imports::CACHE_DIR), true, &fetch_bytes);
+   }
 }
 
 /// Pins `file` to the top of the list, or unpins it.
@@ -1151,7 +1085,11 @@ fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
          let kind = if options.len() <= 3 && drawn(PageControl::Segmented) {
             PageKind::Segmented { entries, selected }
          } else {
-            PageKind::Select { entries, selected }
+            PageKind::Select {
+               entries,
+               selected,
+               search: None,
+            }
          };
          node(key + 1, kind)
       },
@@ -1194,6 +1132,30 @@ pub(super) fn color(key: u32, hex: String, default: [u8; 3]) -> PageNode {
    row
 }
 
+/// [`color`] with `presets` to pick from under its text box, where this build
+/// has Discord's color swatches.
+pub(super) fn color_among(key: u32, hex: String, presets: Vec<u32>) -> PageNode {
+   let [r, g, b] = parse_hex(&hex).unwrap_or_default();
+   let now = u32::from_be_bytes([0, r, g, b]);
+   let own = color(key, hex, [0; 3]);
+   if presets.is_empty() || !drawn(PageControl::ColorSwatches) {
+      return own;
+   }
+   let mut column = node(key + 4, PageKind::Column {
+      gap:   Space::Sm,
+      align: Align::Stretch,
+   });
+   column.children.push(own);
+   column.children.push(node(key + 5, PageKind::ColorSwatches {
+      color: now,
+      default: now,
+      presets,
+      // The swatches follow the setting when something else changes it.
+      revision: u64::from(now),
+   }));
+   column
+}
+
 fn labelled(key: u32, label: String, control: PageNode) -> PageNode {
    let mut column = node(key, PageKind::Column {
       gap:   Space::Xs,
@@ -1218,6 +1180,7 @@ fn field(key: u32, text: String, placeholder: String) -> PageNode {
          search: false,
          multiline: false,
          set: 0,
+         focus: 0,
       })
    } else {
       let value = if text.is_empty() { placeholder } else { text };
@@ -1255,12 +1218,14 @@ struct Listed {
 /// order they were pinned, then by name.
 fn listed(dir: &Path, active: Option<&str>) -> Vec<Listed> {
    let store = load_store(dir);
+   let links = theme_links::files(dir);
    let equicord_links = equicord::linked_files(dir);
    let mut themes: Vec<Listed> = gpui_theme::list(dir)
       .into_iter()
       .map(|theme| {
          Listed {
-            online: store.links.contains_key(&theme.file)
+            online: links.contains(&theme.file)
+               || store.links.contains_key(&theme.file)
                || equicord_links.contains_key(&theme.file),
             enabled: active == Some(theme.file.as_str()),
             pinned: store.pinned.iter().position(|pinned| *pinned == theme.file),
@@ -1307,6 +1272,16 @@ pub(super) fn render_tab(
    if let Some(line) = b.text_line(&counts(&themes), b.theme.muted, 13.0) {
       root = b.push_div(root, line);
    }
+   root = b.push_div(
+      root,
+      b.switch_row(
+         "sunbird-theme-updates",
+         "Auto-update themes",
+         Some("Check HTTPS links when Discord starts. Locally edited themes stay unchanged."),
+         crate::config::load().update_themes,
+         Action::SetThemeUpdates,
+      ),
+   );
    let dropdown = super::page::Dropdown {
       label:   ui.theme_filter.label(),
       open:    ui.theme_filter_open,

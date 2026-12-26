@@ -267,6 +267,63 @@ pub fn picture(ix: &Index<'_>, image: usize) -> Found<Picture> {
    })
 }
 
+/// The steps that save registers and arguments as a function opens.
+#[cfg(x86_desktop)]
+const OPENING: usize = 48;
+
+/// Where a `Window` keeps the opacity of the element it paints.
+///
+/// `paint_image`, at `image`, reads two floats of the window's own: how large a
+/// pixel is, to place the picture, and the opacity, for the finished one it adds
+/// to the scene last.
+#[cfg(x86_desktop)]
+pub fn opacity(ix: &Index<'_>, image: usize) -> Found<usize> {
+   let window = ix.isa.arg(0).ok_or("no first argument")?;
+   let func = ix.func(image)?;
+   let steps = func.steps();
+   // The window stays in one register from the opening on. A branch in between
+   // that uses it for something else ends the function, so it isn't followed.
+   let kept = steps
+      .iter()
+      .take(OPENING)
+      .filter_map(|step| {
+         match step.op {
+            Op::Move { dst, src } if src == window => Some(dst),
+            _ => None,
+         }
+      })
+      .collect::<Vec<_>>();
+   let floats = steps
+      .iter()
+      .filter_map(|step| {
+         let Some(Float::Load(load)) = float(ix, step) else {
+            return None;
+         };
+         (load.size == 4 && kept.contains(&load.base))
+            .then(|| Some((usize::try_from(load.offset).ok()?, step.at)))
+            .flatten()
+      })
+      .collect::<Vec<_>>();
+   let last = |offset: usize| {
+      floats
+         .iter()
+         .filter(|&&(other, _)| other == offset)
+         .map(|&(_, at)| at)
+         .max()
+   };
+   let mut offsets = floats.iter().map(|&(offset, _)| offset).collect::<Vec<_>>();
+   offsets.sort_unstable();
+   offsets.dedup();
+   let &[a, b] = offsets.as_slice() else {
+      return Err(format!("paint_image reads the window's floats {offsets:x?}"));
+   };
+   // Neighbors in the window, as they are declared.
+   if b - a != 4 {
+      return Err(format!("paint_image's window floats {a:#x} and {b:#x} are apart"));
+   }
+   Ok(if last(a) > last(b) { a } else { b })
+}
+
 /// The window's content masks. Check that the neighboring length and pointer
 /// actually address the last 16-byte bounds before trusting this stack.
 fn clips(ix: &Index<'_>, quad: &Func<'_>) -> Vec<usize> {

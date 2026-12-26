@@ -6,7 +6,7 @@ use std::sync::{
    Mutex,
    Weak,
    atomic::{
-      AtomicU64,
+      AtomicU32,
       AtomicUsize,
       Ordering,
    },
@@ -20,6 +20,7 @@ use crate::{
    Piece,
    Rendered,
    WasmDecorator,
+   permissions::Permissions,
    wasm::{
       Guest,
       bindings::{
@@ -50,7 +51,7 @@ struct Registration {
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 /// Registrations per [`Decoration`], read on Discord's render paths without
 /// the lock.
-static COUNTS: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+static COUNTS: [AtomicUsize; 21] = [const { AtomicUsize::new(0) }; 21];
 
 const fn slot(decoration: Decoration) -> usize {
    match decoration {
@@ -60,6 +61,9 @@ const fn slot(decoration: Decoration) -> usize {
       Decoration::AuthorName => 3,
       Decoration::ChannelStart => 4,
       Decoration::ChannelEnd => 5,
+      Decoration::VoiceUser => 17,
+      Decoration::VoiceCard => 18,
+      Decoration::IncomingCall => 20,
       Decoration::ServerTooltip => 6,
       Decoration::ProfileSection => 7,
       Decoration::MessageContentMarkup => 8,
@@ -70,6 +74,8 @@ const fn slot(decoration: Decoration) -> usize {
       Decoration::MessageMedia => 13,
       Decoration::MessageMark => 14,
       Decoration::ComposerCount => 15,
+      Decoration::TimeoutTooltip => 16,
+      Decoration::MemberListTop => 19,
    }
 }
 
@@ -82,17 +88,22 @@ pub fn named(name: &str) -> Option<Decoration> {
       "message-content-markup" => Decoration::MessageContentMarkup,
       "message-header" => Decoration::MessageHeader,
       "message-mark" => Decoration::MessageMark,
+      "timeout-tooltip" => Decoration::TimeoutTooltip,
       "message-text" => Decoration::MessageText,
       "member-name" => Decoration::MemberName,
       "author-name" => Decoration::AuthorName,
       "channel-start" => Decoration::ChannelStart,
       "channel-end" => Decoration::ChannelEnd,
+      "voice-user" => Decoration::VoiceUser,
+      "voice-card" => Decoration::VoiceCard,
+      "incoming-call" => Decoration::IncomingCall,
       "server-tooltip" => Decoration::ServerTooltip,
       "message-edits" => Decoration::MessageEdits,
       "message-row" => Decoration::MessageRow,
       "message-toolbar" => Decoration::MessageToolbar,
       "message-media" => Decoration::MessageMedia,
       "composer-count" => Decoration::ComposerCount,
+      "member-list-top" => Decoration::MemberListTop,
       _ => return None,
    })
 }
@@ -118,11 +129,15 @@ impl Guest {
       priority: i32,
       title: String,
    ) -> Result<Resource<Decorator>, ui::UiError> {
-      static NEXT: AtomicU64 = AtomicU64::new(1);
+      static NEXT: AtomicU32 = AtomicU32::new(1);
       if let Some(platform) = crate::platform() {
          platform.supports_decoration(decoration).map_err(refusal)?;
       }
-      let id = NEXT.fetch_add(1, Ordering::Relaxed);
+      // GPUI packs the registration and piece into a single listener pointer.
+      let id = NEXT
+         .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+         .map_err(|_| ui::UiError::Failed)?;
+      let id = u64::from(id);
       let decorator = WasmDecorator {
          id,
          plugin: self.plugin.name.clone(),
@@ -171,8 +186,10 @@ impl ui::HostDecorator for Guest {
          .0
          .clone();
       if on
-         && !(matches!(decorator.decoration, Decoration::ChannelStart | Decoration::ChannelEnd)
-            && crate::platform().is_some_and(|platform| {
+         && !(matches!(
+            decorator.decoration,
+            Decoration::ChannelStart | Decoration::ChannelEnd | Decoration::IncomingCall
+         ) && crate::platform().is_some_and(|platform| {
                platform.pressable_decorations(decorator.decoration)
             }))
       {
@@ -308,13 +325,12 @@ pub fn render(decoration: Decoration, id: u64) -> Vec<Rendered> {
    drawn
 }
 
-/// The session of the plugin that registered `decorator`, while it is
-/// registered.
-pub(crate) fn owner(decorator: u64) -> Option<Weak<Session>> {
+/// The session and plugin tag of `decorator`, while it is registered.
+pub(crate) fn owner(decorator: u64) -> Option<(Weak<Session>, u32)> {
    lock(&REGISTRATIONS)
       .iter()
       .find(|registration| registration.decorator.id == decorator)
-      .map(|registration| registration.session.clone())
+      .map(|registration| (registration.session.clone(), registration.tag))
 }
 
 /// Non-blocking variant of [`render`]: returns `None` if any active decorator's
@@ -380,33 +396,49 @@ fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendere
       return Ok(None);
    };
    let call = async |accessor: &wasmtime::component::Accessor<crate::wasm::Guest>,
-                     exports: &crate::wasm::Exports| match exports.ui.as_ref() {
-      Some(handler) => handler.call_render(accessor, tag, id).await,
-      None => Ok(None),
+                     exports: &crate::wasm::Exports| {
+      let Some(handler) = exports.ui.as_ref() else {
+         return Ok(None);
+      };
+      accessor.with(|mut access| access.get().detail = None);
+      let rendered = handler.call_render(accessor, tag, id).await?;
+      let detail = accessor.with(|mut access| access.get().detail.take());
+      Ok(rendered.map(|rendered| (rendered, detail.unwrap_or_default())))
    };
-   let Some(Some(rendered)) =
+   let Some(Some((rendered, mut detail))) =
       session.blocking_or_busy(wait, format_args!("render {decoration:?}"), call)?
    else {
       return Ok(None);
    };
+   let mut details = std::mem::take(&mut detail.pieces).into_iter();
    let pieces = rendered
       .pieces
       .into_iter()
-      .map(|piece| {
+      .zip(0_u32..)
+      .map(|(piece, index)| {
          Piece {
+            index,
+            detail: details.next().unwrap_or_default(),
             text:  piece.text,
             color: piece.color,
-            icons: piece.icons.into_iter().map(Glyph::from).collect(),
+            icons: piece
+               .icons
+               .into_iter()
+               .map(|icon| glyph(icon, &session.shared.permissions))
+               .collect(),
          }
       })
       .filter(|piece| {
          !piece.text.is_empty()
             || !piece.icons.is_empty()
+            || !piece.detail.images.is_empty()
             || (decoration == Decoration::MessageText && piece.color.is_some())
       })
       .collect::<Vec<_>>();
-   // Answering at all is what hides a toolbar's buttons and grays pictures.
+   // Answering at all is what hides a toolbar's buttons and grays or
+   // blurs pictures.
    let draws = !pieces.is_empty()
+      || detail.draws()
       || rendered.tint.is_some()
       || matches!(
          decoration,
@@ -419,6 +451,7 @@ fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendere
       press: pressable.then_some(decorator),
       tag: filled,
       crown,
+      detail,
       decorator,
    }))
 }
@@ -445,24 +478,57 @@ pub fn press(decorator: u64, id: u64) {
    }));
 }
 
-impl From<ui::Glyph> for Glyph {
-   fn from(glyph: ui::Glyph) -> Self {
-      let (frames, frame_ms) = match glyph.art {
-         ui::GlyphArt::Svg(svg) => (vec![svg], 100),
-         ui::GlyphArt::Frames(frames) => (frames.svgs, frames.frame_ms),
-      };
-      Self {
-         frames,
-         frame_ms,
-         color: glyph.color,
-         uri: glyph.uri,
-      }
+/// `icon` for the platform, without a `uri` the plugin has no grant for.
+fn glyph(icon: ui::Glyph, permissions: &Permissions) -> Glyph {
+   let (frames, frame_ms) = match icon.art {
+      ui::GlyphArt::Svg(svg) => (vec![svg], 100),
+      ui::GlyphArt::Frames(frames) => (frames.svgs, frames.frame_ms),
+   };
+   Glyph {
+      frames,
+      frame_ms,
+      color: icon.color,
+      uri: icon.uri.filter(|uri| permissions.image(uri)),
    }
 }
 
 #[cfg(test)]
 mod tests {
+   use std::collections::BTreeSet;
+
    use super::*;
+   use crate::permissions::Permission;
+
+   #[test]
+   fn an_icon_loads_only_what_its_plugin_has_a_grant_for() {
+      let uri = |uri: &str, permissions: &Permissions| {
+         let icon = ui::Glyph {
+            art:   ui::GlyphArt::Svg("<svg/>".to_owned()),
+            color: None,
+            uri:   Some(uri.to_owned()),
+         };
+         let drawn = glyph(icon, permissions);
+         assert_eq!(drawn.frames, ["<svg/>"], "the shape stays");
+         drawn.uri
+      };
+      let none = Permissions::Declared(BTreeSet::new());
+      let http = Permissions::Declared(BTreeSet::from([Permission::Http]));
+      let foreign = "https://example.org/icon.png";
+
+      assert_eq!(uri(foreign, &none), None);
+      assert_eq!(uri(foreign, &http).as_deref(), Some(foreign));
+      let relative = "//example.org/icon.png";
+      assert_eq!(uri(relative, &none), None);
+      assert_eq!(uri(relative, &http).as_deref(), Some(relative));
+      for own in [
+         "//cdn.discordapp.com/emojis/1.webp",
+         "res://ic_mana_check",
+         "data:image/png;base64,AAAA",
+         "https://cdn.discordapp.com/emojis/1.webp",
+      ] {
+         assert_eq!(uri(own, &none).as_deref(), Some(own));
+      }
+   }
 
    #[test]
    fn a_busy_decorator_is_asked_again() {

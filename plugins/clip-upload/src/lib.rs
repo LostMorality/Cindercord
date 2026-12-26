@@ -1,6 +1,6 @@
 //! Sends an MP4 as a Discord clip: it reserves an upload, puts the file there,
 //! then posts the message that uses it. `/upload-clip-file` opens the
-//! original's dialog, as the `+` menu takes no row here, and `/clip` sends one
+//! original's dialog where the `+` menu takes no row, and `/clip` sends one
 //! right away.
 
 mod dialog;
@@ -39,13 +39,34 @@ use sunbird::plugin::{
       Request,
       fetch,
    },
+   json::Value,
    log::{
       Level,
       write as log_write,
    },
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    types::Place,
-   ui::toast,
+   ui::{
+      current_place,
+      toast,
+   },
 };
+use sunbird_sdk::{
+   ComposerKind,
+   ComposerOp,
+   MenusKind,
+   Surface,
+   ToJson as _,
+};
+
+const LABEL: &str = "Upload Clip File";
+/// The row in the chat bar's plus menu.
+const ROW: &str = "vc-upload-clip-file";
+const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M11 20H6.5Q4.22 20 2.61 18.43 1 16.85 1 14.58 1 12.63 2.17 11.1 3.35 9.57 5.25 9.15 5.88 6.85 7.75 5.43 9.63 4 12 4 14.93 4 16.96 6.04 19 8.07 19 11 20.73 11.2 21.86 12.5 23 13.78 23 15.5 23 17.38 21.69 18.69 20.38 20 18.5 20H13V12.85L14.6 14.4L16 13L12 9L8 13L9.4 14.4L11 12.85Z"/></svg>"#;
 
 /// What the host's file picker stops at.
 const LARGEST_MIB: usize = 25;
@@ -177,7 +198,10 @@ struct Details {
 }
 
 thread_local! {
+   /// Presses of the button on a clip waiting to be sent.
+   static CARDS: RefCell<Option<Listener>> = const { RefCell::new(None) };
    static COMMANDS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
+   static MENU: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    /// What `deferred` has yet to send.
    static PICKED: RefCell<VecDeque<Picked>> = const { RefCell::new(VecDeque::new()) };
    /// The accounts a clip is uploading for. An upload outlasts a switch to
@@ -578,15 +602,49 @@ fn queue(file: File, title: String, channel: u64, me: u64, details: Details) {
    defer(SEND, 0);
 }
 
+/// Listens for the chat bar's plus menu, where the host has it.
+fn listen_attach() -> Vec<Listener> {
+   [MenusKind::Rows, MenusKind::Pressed]
+      .into_iter()
+      .map(|kind| {
+         listen(0, Surface::Menus.name(), kind.name(), r#"{"target":"channel-attach"}"#)
+            .inspect_err(|err| log_write(Level::Info, &format!("no plus menu row: {}", err.name())))
+            .ok()
+      })
+      .collect::<Option<_>>()
+      .unwrap_or_default()
+}
+
+/// The channel of the plus menu in `payload`.
+fn attach_channel(payload: &Value) -> Option<u64> {
+   payload.get("context")?.get("channel_id")?.unsigned()
+}
+
+/// Puts the button on clips waiting to be sent. Clients before loader
+/// 2026.12.25.1200 have none there.
+fn add_card_button() {
+   let composer = Surface::Composer.name();
+   let presses = listen(0, composer, ComposerKind::UploadButton.name(), "null").ok();
+   if presses.is_some()
+      && let Err(err) = call(
+         composer,
+         ComposerOp::SetUploadButton.name(),
+         r#"{"id":"upload","label":"Upload clip file","icon":"CloudUpload","clips":true}"#,
+      )
+   {
+      log_write(Level::Warn, &format!("no button on clips: {}", err.name()));
+   }
+   CARDS.set(presses);
+}
+
 struct ClipUpload;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [discord_write, files, gateway, http, surfaces],
-   description: "Adds a button to upload a local video file as a Discord clip. The button is \
-                 /upload-clip-file here.",
-   version: "0.1.1",
-   min_sunbird: "2026.12.24.1700",
+   description: "Adds a button to upload a local video file as a Discord clip.",
+   version: "0.2.0",
+   min_sunbird: "2026.12.25.1200",
    author: "DarkPhilosophy",
 )]
 impl Plugin for ClipUpload {
@@ -615,18 +673,23 @@ impl Plugin for ClipUpload {
       )
       .map_err(|err| format!("no /clip: {err:?}"))?;
       let mut commands = vec![command];
-      let upload = declare_command(
-         DIALOG,
-         "upload-clip-file",
-         "Upload Clip File",
-         None,
-         &CommandShape::Options(Vec::new()),
-      );
-      match upload {
-         Ok(upload) => commands.push(upload),
-         Err(err) => log_write(Level::Warn, &format!("no /upload-clip-file: {err:?}")),
+      let menu = listen_attach();
+      if menu.is_empty() {
+         let upload = declare_command(
+            DIALOG,
+            "upload-clip-file",
+            LABEL,
+            None,
+            &CommandShape::Options(Vec::new()),
+         );
+         match upload {
+            Ok(upload) => commands.push(upload),
+            Err(err) => log_write(Level::Warn, &format!("no /upload-clip-file: {err:?}")),
+         }
       }
+      MENU.set(menu);
       COMMANDS.set(commands);
+      add_card_button();
       Ok(())
    }
 
@@ -675,6 +738,31 @@ impl Plugin for ClipUpload {
       // starts after this one has.
       defer(SEND, 0);
       Outcome::None
+   }
+
+   fn surface_filter(_tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
+      attach_channel(&Value::parse(&payload)?)?;
+      Some(format!(
+         r#"[{{"id":"{ROW}","label":"{LABEL}","icon":{}}}]"#,
+         ICON.to_json()
+      ))
+   }
+
+   async fn surface_event(_tag: u32, _area: String, kind: String, payload: String) {
+      if kind == ComposerKind::UploadButton.name() {
+         if let Some(channel) = current_place().channel {
+            dialog::show(channel).await;
+         }
+         return;
+      }
+      let Some(pressed) = Value::parse(&payload) else {
+         return;
+      };
+      if pressed.get("id").and_then(|id| id.text()).as_deref() == Some(ROW)
+         && let Some(channel) = attach_channel(&pressed)
+      {
+         dialog::show(channel).await;
+      }
    }
 
    async fn ui_event(tag: u32, event: UiEvent, _place: Place) {

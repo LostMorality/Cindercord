@@ -63,6 +63,8 @@ static ON_DROP: OnceLock<DroppedFn> = OnceLock::new();
 static ON_ADD: OnceLock<AddFn> = OnceLock::new();
 
 struct Staging {
+   /// The account whose message box they go to.
+   account: Option<u64>,
    channel: u64,
    pasted:  bool,
    paths:   Vec<PathBuf>,
@@ -221,6 +223,7 @@ pub fn stage(channel: u64, pasted: bool, paths: Vec<PathBuf>) -> Result<(), UiRe
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .push(Staging {
+         account: phoenix_runtime::account::current_user(),
          channel,
          pasted,
          paths,
@@ -254,7 +257,18 @@ pub unsafe fn drawn(pane: usize, channel: u64, window: usize, cx: usize) {
       log::warn!("chat files: the pane drawn is not the channel's, files are left out");
       return;
    }
-   for Staging { pasted, paths, .. } in waiting {
+   let front = phoenix_runtime::account::current_user();
+   for Staging {
+      account,
+      pasted,
+      paths,
+      ..
+   } in waiting
+   {
+      if account != front {
+         log::warn!("chat files: another account is signed in now, files are left out");
+         continue;
+      }
       let Some(mut paths) = to_host(&paths) else {
          log::warn!("chat files: Discord's allocator is not located, files are left out");
          return;

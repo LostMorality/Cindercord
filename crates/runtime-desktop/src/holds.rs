@@ -82,6 +82,7 @@ pub enum Hold {
    /// The server list across the window.
    HorizontalServers(RowLook),
    ExpandRoles,
+   OpenRoles,
    StayAfterForward,
    NoDeleteConfirm,
    OpenUnloadedUsers,
@@ -148,6 +149,7 @@ impl Hold {
          Self::FolderColumn => "server folder column",
          Self::HorizontalServers(_) => "horizontal server list",
          Self::ExpandRoles => "profile roles",
+         Self::OpenRoles => "opened profile role list",
          Self::StayAfterForward => "forwarding",
          Self::NoDeleteConfirm => "delete confirmation",
          Self::OpenUnloadedUsers => "user links",
@@ -257,6 +259,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::FolderColumn => crate::folder_column::ready(),
       Hold::HorizontalServers(_) => crate::rail_row::ready(),
       Hold::ExpandRoles => roles::acquire(),
+      Hold::OpenRoles => roles::open(),
       Hold::StayAfterForward => forward::acquire(),
       Hold::NoDeleteConfirm => crate::delete_confirm::ready(),
       Hold::OpenUnloadedUsers => user_link::acquire(),
@@ -276,9 +279,9 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::NoMessageFade => crate::message_fade::ready(),
       #[cfg(not(x86_desktop))]
       Hold::NoMessageFade => false,
-      #[cfg(x86_desktop)]
+      #[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
       Hold::RoleColors(place) => crate::role_colors::ready(place),
-      #[cfg(not(x86_desktop))]
+      #[cfg(not(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64"))))]
       Hold::RoleColors(_) => false,
       #[cfg(any(x86_desktop, target_os = "macos"))]
       Hold::CtrlEnterSend => crate::ctrl_enter::ready(),
@@ -391,6 +394,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          Hold::Patch(patch) => patch.release(),
          Hold::OpenUnloadedUsers => user_link::release(),
          Hold::ExpandRoles => roles::release(),
+         Hold::OpenRoles => roles::unopen(),
          #[cfg(all(target_os = "linux", x86_desktop))]
          Hold::WheelLineHeight => wheel::release(),
          #[cfg(not(all(target_os = "linux", x86_desktop)))]
@@ -518,7 +522,7 @@ fn apply(held: &[Held]) {
    crate::folder_toggle::set(held.iter().filter_map(|entry| {
       if let Hold::Folders(act) = entry.hold { Some(act) } else { None }
    }));
-   #[cfg(x86_desktop)]
+   #[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
    crate::role_colors::show(held.iter().filter_map(|entry| {
       if let Hold::RoleColors(place) = entry.hold { Some(place) } else { None }
    }));

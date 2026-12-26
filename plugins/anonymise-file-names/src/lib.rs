@@ -37,14 +37,27 @@ use sunbird::plugin::{
       self,
       Value as Setting,
    },
+   json::Value as Json,
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    types::Place,
 };
-use sunbird_sdk::Api;
+use sunbird_sdk::{
+   Api,
+   ComposerKind,
+   ComposerOp,
+   Surface,
+};
 
 const ALPHABET: &[u8; 27] = b"0123456789bdfhjkmnpqrstvwxz";
 const MAX_PART_LEN: usize = 64;
 const SPOILER: &str = "SPOILER_";
 const SPOILER_MESSAGES: &str = "spoilerMessages";
+/// How many files' switches are remembered.
+const SWITCHED_MAX: usize = 128;
 /// How many names given to uploads are remembered until their message goes out.
 const GIVEN_MAX: usize = 128;
 
@@ -53,6 +66,8 @@ enum Hook {
    Upload,
    Message,
    Edit,
+   /// A press of the button on a file waiting to be sent.
+   Card,
 }
 
 #[derive(Clone, Copy, sunbird_sdk::Choice)]
@@ -118,6 +133,9 @@ thread_local! {
    static LAST_TIMESTAMP: Cell<u64> = const { Cell::new(0) };
    static HOOKS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
+   static CARDS: RefCell<Option<Listener>> = const { RefCell::new(None) };
+   /// Files switched by hand, by upload, and whether they are anonymised.
+   static SWITCHED: RefCell<VecDeque<(u64, bool)>> = const { RefCell::new(VecDeque::new()) };
    static GIVEN: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
 }
 
@@ -275,8 +293,78 @@ fn anonymise(filename: &str, options: &Options, rng: &mut Rng) -> String {
    }
 }
 
+fn switched(upload: u64) -> Option<bool> {
+   SWITCHED.with_borrow(|switched| {
+      switched
+         .iter()
+         .find(|(held, _)| *held == upload)
+         .map(|(_, on)| *on)
+   })
+}
+
+/// Shows the button of each file as it stands.
+fn draw_cards(by_default: bool) {
+   if CARDS.with_borrow(Option::is_none) {
+      return;
+   }
+   let look = |on: bool| {
+      if on {
+         r#""label":"Using anonymous file name","icon":"EyeSlash""#
+      } else {
+         r#""label":"Using normal file name","icon":"Eye""#
+      }
+   };
+   let files = SWITCHED.with_borrow(|switched| {
+      switched
+         .iter()
+         .map(|(upload, on)| format!(r#""{upload}":{{{}}}"#, look(*on)))
+         .collect::<Vec<_>>()
+         .join(",")
+   });
+   let button = format!(r#"{{"id":"anonymise",{},"uploads":{{{files}}}}}"#, look(by_default));
+   if let Err(err) = call(
+      Surface::Composer.name(),
+      ComposerOp::SetUploadButton.name(),
+      &button,
+   ) {
+      write(Level::Warn, &format!("no button on files: {}", err.name()));
+   }
+}
+
+/// What the buttons say of the files a request names, by the uploads' ids where
+/// it has them, else by their place among those waiting. `None` for one whose
+/// button was left alone.
+fn wanted(ids: &[Option<u64>]) -> Vec<Option<bool>> {
+   let cards = call(Surface::Composer.name(), ComposerOp::Uploads.name(), "{}")
+      .ok()
+      .and_then(|cards| Json::parse(&cards))
+      .map(|cards| {
+         cards
+            .items()
+            .iter()
+            .filter_map(|card| card.get("upload")?.unsigned())
+            .collect::<Vec<_>>()
+      })
+      .unwrap_or_default();
+   if ids
+      .iter()
+      .all(|id| id.is_some_and(|id| cards.contains(&id)))
+   {
+      return ids.iter().map(|id| switched((*id)?)).collect();
+   }
+   if ids.len() == cards.len() {
+      return cards.into_iter().map(switched).collect();
+   }
+   vec![None; ids.len()]
+}
+
 fn anonymise_attachments(body: &Body, options: &Options, rng: &mut Rng) {
-   for attachment in body.uploads() {
+   let uploads = body.uploads();
+   let ids = uploads.iter().map(|upload| upload.id()).collect::<Vec<_>>();
+   for (attachment, on) in uploads.into_iter().zip(wanted(&ids)) {
+      if !on.unwrap_or(options.by_default) {
+         continue;
+      }
       let Some(filename) = attachment.filename() else {
          continue;
       };
@@ -301,9 +389,11 @@ fn given(name: &str) -> bool {
    GIVEN.with_borrow(|given| given.iter().any(|known| known == name))
 }
 
-fn rename_message_attachments(body: &Body, by_default: bool) {
+fn rename_message_attachments(body: &Body, options: &Options) {
    for message in body.messages() {
-      for attachment in message.attachments() {
+      let attachments = message.attachments();
+      let ids = attachments.iter().map(|file| file.id()).collect::<Vec<_>>();
+      for (attachment, on) in attachments.into_iter().zip(wanted(&ids)) {
          let Some(uploaded) = attachment.uploaded_filename() else {
             continue;
          };
@@ -317,9 +407,18 @@ fn rename_message_attachments(body: &Body, by_default: bool) {
          else {
             continue;
          };
-         if !by_default && !given(name) {
+         let given = given(name);
+         if on == Some(false) || !on.unwrap_or(options.by_default || given) {
             continue;
          }
+         // Switched on once the file was up under its own name.
+         let own;
+         let name = if on == Some(true) && !given {
+            own = anonymise(&filename, options, &mut Rng::new());
+            own.as_str()
+         } else {
+            name
+         };
          let name = if filename.starts_with(SPOILER) && !name.starts_with(SPOILER) {
             format!("{SPOILER}{name}")
          } else {
@@ -353,9 +452,9 @@ struct AnonymiseFileNames;
 #[sunbird_sdk::plugin(
    tags: Hook,
    settings: Options,
-   grants: [discord_write],
+   grants: [discord_write, surfaces],
    description: "Anonymise uploaded file names",
-   version: "1.2.1",
+   version: "1.3.0",
    author: "sh-ayu, amaanq, RedBoardDev",
 )]
 impl Plugin for AnonymiseFileNames {
@@ -374,7 +473,41 @@ impl Plugin for AnonymiseFileNames {
       });
       HOOKS.set(vec![upload, message, edit]);
       add_command();
+      // Clients before loader 2026.12.25.1200 have no buttons on files.
+      CARDS.set(
+         listen(
+            Hook::Card.into(),
+            Surface::Composer.name(),
+            ComposerKind::UploadButton.name(),
+            "null",
+         )
+         .ok(),
+      );
+      draw_cards(Options::load().by_default);
       Ok(())
+   }
+
+   async fn setting_changed(key: OptionsKey, options: Options) {
+      if matches!(key, OptionsKey::ByDefault) {
+         draw_cards(options.by_default);
+      }
+   }
+
+   async fn surface_event(_tag: Hook, _area: String, _kind: String, payload: String) {
+      let upload = Json::parse(&payload).and_then(|pressed| pressed.get("upload")?.unsigned());
+      let Some(upload) = upload else {
+         return;
+      };
+      let by_default = Options::load().by_default;
+      let on = !switched(upload).unwrap_or(by_default);
+      SWITCHED.with_borrow_mut(|switched| {
+         switched.retain(|(held, _)| *held != upload);
+         if switched.len() >= SWITCHED_MAX {
+            switched.pop_front();
+         }
+         switched.push_back((upload, on));
+      });
+      draw_cards(by_default);
    }
 
    async fn command_with(_tag: Hook, arguments: Vec<Argument>, _place: Place) -> Outcome {
@@ -404,14 +537,13 @@ impl Plugin for AnonymiseFileNames {
       match tag {
          Hook::Upload => {
             let options = Options::load();
-            if options.by_default {
-               let mut rng = Rng::new();
-               anonymise_attachments(body, &options, &mut rng);
-            }
+            let mut rng = Rng::new();
+            anonymise_attachments(body, &options, &mut rng);
          },
          Hook::Message | Hook::Edit => {
-            rename_message_attachments(body, Options::load().by_default);
+            rename_message_attachments(body, &Options::load());
          },
+         Hook::Card => {},
       }
       discord_write_handler::RequestVerdict::Keep
    }

@@ -13,7 +13,7 @@ use sunbird::plugin::{
    messages::{
       LocalMessage,
       composer_text,
-      show_local,
+      show_local_as_self,
    },
    surfaces::{
       Listener,
@@ -95,8 +95,8 @@ struct PreviewMessage;
 #[sunbird_sdk::plugin(
    grants: [messages, surfaces],
    description: "Lets you preview your message before sending it.",
-   version: "1.1.0",
-   min_sunbird: "2026.12.24.1700",
+   version: "1.2.0",
+   min_sunbird: "2026.12.25.1200",
    author: "DarkPhilosophy",
 )]
 impl Plugin for PreviewMessage {
@@ -149,7 +149,7 @@ impl Plugin for PreviewMessage {
       if !here() {
          return;
       }
-      match show_local(place, &text, "Preview") {
+      match show_local_as_self(place, &text) {
          // Kept, as a preview goes once the plugin lets go of it.
          Some(message) => STATE.with_borrow_mut(|state| state.previews.push(message)),
          None => toast("Could not preview here"),

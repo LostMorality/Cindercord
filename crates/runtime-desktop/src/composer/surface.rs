@@ -9,15 +9,23 @@
 //! | `set-draft` | `{text, selection?: [start, end]}` | `null` |
 //! | `replace-range` | `{start, end, text}` | `null` |
 //! | `insert` | `{text}` | `null` |
-//! | `set-overlay` | `{text: string \| null, tone?: "normal" \| "warning" \| "danger"}` | `null` |
+//! | `set-overlay` | `{text: string \| null, tone?, color?} \| {parts: [{text, tone?, color?}]}` with `place?: "over" \| "inside"` | `null` |
 //! | `set-popup` | `{items: [string] \| null, selected?, title?}` | `null` |
 //! | `set-strip` | `{chips: [{text, kind?, hint?}] \| null, place?, anchor?}` | `null` |
 //! | `set-pager` | `{page, pages} \| {pages: null}` | `null` |
+//! | `set-reply` | `{open: false} \| {mention: bool}` | `null` |
+//! | `hold-tooltip` | `{tag, text, ms?}` | `null` |
+//! | `set-button-text` | `{tag, text, color?}` | `null` |
+//! | `set-upload-button` | `{id, label, icon?, clips?, uploads?: {"<upload>": {label?, icon?}}} \| {id, label: null}` | `null` |
+//! | `uploads` | `{}` | `[{upload, clip}]` |
+//! | `sending` | `{}` | `{files, stickers, voice, forward, reply, poll} \| null` |
 //! | `set-hold-shortcut` | `{id, keys: "ctrl+shift+k" \| null}` | `null` |
 //!
 //! Events: `draft-changed`, `key` (filter, `{handled: true}` swallows the
 //! key), `paste` (filter, `{text}` or `{cancel: true}`), `autocomplete`
-//! (filter, `{items: [{id}]}` reorders), `button-context`, `hold` and
+//! (filter, `{items: [{id}]}` reorders), `time-mention` (filter,
+//! `{rows}`), `reply` (filter as a reply opens, `{mention?, toggle?}`), `button-context`,
+//! `upload-button` (`{id, upload, clip}`, to the button's plugin), `hold` and
 //! `popup` (`{action: "pick", index, item}` or `{action: "dismiss"}`, to
 //! the popup's plugin; a pager sends `{action: "page", page}` and
 //! `{action: "page-close"}`).
@@ -51,12 +59,17 @@ use super::popup::{
    self,
    Chip,
    ChipKind,
+   Part,
    Place,
    Tone,
 };
-use crate::surfaces::{
-   self,
-   unhooked,
+use crate::{
+   completions::TimeRow,
+   reply_commands::Reply,
+   surfaces::{
+      self,
+      unhooked,
+   },
 };
 
 const AREA: Surface = Surface::Composer;
@@ -66,6 +79,8 @@ const MAX_TEXT: usize = 64 * 1024;
 const MAX_PAGES: usize = 99_999;
 /// The most characters of a strip's `anchor` laid out.
 const MAX_ANCHOR: usize = 512;
+/// The longest a tooltip is held open.
+const MAX_TOOLTIP_MS: usize = 10_000;
 /// The most hold shortcuts one plugin sets.
 const MAX_HOLDS: usize = 32;
 
@@ -107,7 +122,16 @@ static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
 struct Event {
    kind:    &'static str,
    plugin:  Option<String>,
+   /// Where the pressed button of a `button-context` is.
+   place:   Option<ButtonPlace>,
    payload: String,
+}
+
+impl Event {
+   fn reaches(&self, listener: &SurfaceListener) -> bool {
+      self.plugin.as_ref().is_none_or(|plugin| *plugin == listener.plugin)
+         && self.place.is_none_or(|place| place.heard(&listener.options))
+   }
 }
 
 /// Sends events off GPUI's thread, which must never wait for a JS engine a
@@ -121,7 +145,7 @@ fn worker() -> &'static mpsc::Sender<Event> {
          .spawn(move || {
             while let Ok(event) = rx.recv() {
                for listener in surfaces::of(AREA, event.kind) {
-                  if event.plugin.as_ref().is_none_or(|plugin| *plugin == listener.plugin) {
+                  if event.reaches(&listener) {
                      surfaces::fire_event(&listener, &event.payload);
                   }
                }
@@ -135,6 +159,7 @@ fn send(kind: &'static str, plugin: Option<String>, payload: String) {
    let _ = worker().send(Event {
       kind,
       plugin,
+      place: None,
       payload,
    });
 }
@@ -152,6 +177,51 @@ fn offset_or(value: Option<&Value>, default: usize) -> Result<usize, SurfaceErro
       None | Some(Value::Null) => Ok(default),
       value => offset(value),
    }
+}
+
+fn popup_items(items: Option<&Value>) -> Result<Vec<String>, SurfaceError> {
+   match items {
+      None | Some(Value::Null) => Ok(Vec::new()),
+      Some(Value::Array(items)) => {
+         items
+            .iter()
+            .map(|item| item.as_str().map(str::to_owned).ok_or(SurfaceError::Invalid))
+            .collect()
+      },
+      Some(_) => Err(SurfaceError::Invalid),
+   }
+}
+
+/// Writes text beside the icon of one of the plugin's buttons.
+fn set_button_text(call: &SurfaceCall<'_>, args: &Value) -> Result<String, SurfaceError> {
+   let text = args
+      .get("text")
+      .and_then(Value::as_str)
+      .filter(|text| text.len() <= MAX_TEXT)
+      .ok_or(SurfaceError::Invalid)?;
+   if !super::buttons::hooked() {
+      return Err(unhooked(AREA, call.op));
+   }
+   let color = match args.get("color") {
+      None | Some(Value::Null) => None,
+      Some(color) => {
+         Some(
+            color
+               .as_u64()
+               .and_then(|rgb| u32::try_from(rgb).ok())
+               .filter(|rgb| *rgb <= 0x00FF_FFFF)
+               .map(|rgb| 0xFF00_0000 | rgb)
+               .ok_or(SurfaceError::Invalid)?,
+         )
+      },
+   };
+   let set = super::buttons::set_text(
+      call.plugin,
+      u32::try_from(offset(args.get("tag"))?).map_err(|_| SurfaceError::Invalid)?,
+      text,
+      color,
+   );
+   if set { Ok("null".to_owned()) } else { Err(SurfaceError::Failed) }
 }
 
 /// Runs `call`, answering JSON.
@@ -203,28 +273,13 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       "insert" => edit(super::input::Change::Insert(text("text")?)),
       "set-overlay" => {
          let channel = drawn()?;
-         let tone = Tone::parse(args.get("tone").and_then(Value::as_str))
-            .ok_or(SurfaceError::Invalid)?;
-         let line = match args.get("text") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(line)) if line.len() <= MAX_TEXT => Some(line.as_str()),
-            Some(_) => return Err(SurfaceError::Invalid),
-         };
-         popup::set_line(call.plugin, channel, line, tone);
+         let (parts, inside) = parse_line(&args)?;
+         popup::set_line(call.plugin, channel, parts, inside);
          Ok("null".to_owned())
       },
       "set-popup" => {
          let channel = drawn()?;
-         let items = match args.get("items") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(items)) => {
-               items
-                  .iter()
-                  .map(|item| item.as_str().map(str::to_owned).ok_or(SurfaceError::Invalid))
-                  .collect::<Result<Vec<_>, _>>()?
-            },
-            Some(_) => return Err(SurfaceError::Invalid),
-         };
+         let items = popup_items(args.get("items"))?;
          let selected = offset_or(args.get("selected"), 0)?;
          let title = args.get("title").and_then(Value::as_str);
          popup::set_popup(call.plugin, channel, title, &items, selected);
@@ -242,9 +297,99 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
          popup::set_pager(call.plugin, channel, page, pages.min(MAX_PAGES));
          Ok("null".to_owned())
       },
+      "set-reply" => set_reply(&args),
+      "hold-tooltip" => {
+         if !super::buttons::hooked() {
+            return Err(unhooked(AREA, call.op));
+         }
+         let tag = offset(args.get("tag"))?;
+         let time = offset_or(args.get("ms"), 2000)?.min(MAX_TOOLTIP_MS);
+         let held = super::buttons::hold_tooltip(
+            call.plugin,
+            u32::try_from(tag).map_err(|_| SurfaceError::Invalid)?,
+            &text("text")?,
+            std::time::Duration::from_millis(time as u64),
+         );
+         if held { Ok("null".to_owned()) } else { Err(SurfaceError::Failed) }
+      },
+      "set-button-text" => set_button_text(call, &args),
+      "set-upload-button" => set_upload_button(call.plugin, &args),
+      "uploads" => waiting_uploads(),
+      "sending" => Ok(phoenix_runtime::sending::now().unwrap_or_else(|| "null".to_owned())),
       "set-hold-shortcut" => hold_shortcut(call.plugin, &args),
       op => Err(unhooked(AREA, op)),
    }
+}
+
+/// The parts of a `set-overlay` line, none for one to clear, and whether it
+/// goes inside the box.
+fn parse_line(args: &Value) -> Result<(Vec<Part>, bool), SurfaceError> {
+   let inside = match args.get("place") {
+      None | Some(Value::Null) => false,
+      Some(Value::String(place)) => {
+         match place.as_str() {
+            "over" => false,
+            "inside" => true,
+            _ => return Err(SurfaceError::Invalid),
+         }
+      },
+      Some(_) => return Err(SurfaceError::Invalid),
+   };
+   let part = |value: &Value| -> Result<Option<Part>, SurfaceError> {
+      let text = match value.get("text") {
+         None | Some(Value::Null) => return Ok(None),
+         Some(Value::String(text)) if text.len() <= MAX_TEXT => text.clone(),
+         Some(_) => return Err(SurfaceError::Invalid),
+      };
+      let tone = match value.get("color") {
+         None | Some(Value::Null) => Tone::parse(value.get("tone").and_then(Value::as_str)),
+         Some(color) => {
+            color
+               .as_u64()
+               .and_then(|color| u32::try_from(color).ok())
+               .filter(|&color| color <= 0xFF_FFFF)
+               .map(Tone::Color)
+         },
+      };
+      Ok(Some(Part {
+         text,
+         tone: tone.ok_or(SurfaceError::Invalid)?,
+      }))
+   };
+   let parts = match args.get("parts") {
+      None | Some(Value::Null) => part(args)?.into_iter().collect(),
+      Some(Value::Array(parts)) if parts.len() <= popup::MAX_PARTS => {
+         parts
+            .iter()
+            .map(|value| part(value)?.ok_or(SurfaceError::Invalid))
+            .collect::<Result<_, _>>()?
+      },
+      Some(_) => return Err(SurfaceError::Invalid),
+   };
+   Ok((parts, inside))
+}
+
+/// `set-reply`: closes the open reply or switches its ping.
+#[cfg(x86_desktop)]
+fn set_reply(args: &Value) -> Result<String, SurfaceError> {
+   use crate::reply_commands::{
+      self,
+      Change,
+   };
+   if !reply_commands::changes() {
+      return Err(unhooked(AREA, "set-reply"));
+   }
+   let change = match (args.get("open"), args.get("mention")) {
+      (Some(Value::Bool(false)), None) => Change::Close,
+      (None, Some(Value::Bool(on))) => Change::Mention(*on),
+      _ => return Err(SurfaceError::Invalid),
+   };
+   edit(super::input::Change::Reply(change))
+}
+
+#[cfg(not(x86_desktop))]
+fn set_reply(_args: &Value) -> Result<String, SurfaceError> {
+   Err(unhooked(AREA, "set-reply"))
 }
 
 /// The `chips` argument of `set-strip`.
@@ -315,6 +460,55 @@ fn hold_shortcut(plugin: &str, args: &Value) -> Result<String, SurfaceError> {
    Ok("null".to_owned())
 }
 
+#[cfg(x86_desktop)]
+fn uploads_hooked() -> bool {
+   super::uploads::hooked()
+}
+
+#[cfg(not(x86_desktop))]
+const fn uploads_hooked() -> bool {
+   false
+}
+
+#[cfg(x86_desktop)]
+fn set_upload_button(plugin: &str, args: &Value) -> Result<String, SurfaceError> {
+   if !super::uploads::hooked() {
+      return Err(unhooked(AREA, "set-upload-button"));
+   }
+   super::uploads::set(plugin, args).ok_or(SurfaceError::Invalid)?;
+   Ok("null".to_owned())
+}
+
+#[cfg(not(x86_desktop))]
+fn set_upload_button(_plugin: &str, _args: &Value) -> Result<String, SurfaceError> {
+   Err(unhooked(AREA, "set-upload-button"))
+}
+
+/// The files waiting to be sent, in the order their cards show.
+#[cfg(x86_desktop)]
+fn waiting_uploads() -> Result<String, SurfaceError> {
+   if !super::uploads::hooked() {
+      return Err(unhooked(AREA, "uploads"));
+   }
+   let cards = super::uploads::waiting()
+      .into_iter()
+      .map(|(upload, clip)| json!({"upload": upload.to_string(), "clip": clip}))
+      .collect::<Vec<_>>();
+   Ok(Value::Array(cards).to_string())
+}
+
+#[cfg(not(x86_desktop))]
+fn waiting_uploads() -> Result<String, SurfaceError> {
+   Err(unhooked(AREA, "uploads"))
+}
+
+/// Tells `plugin` its button `id` on the card of `upload` was pressed.
+#[cfg(x86_desktop)]
+pub(super) fn upload_pressed(plugin: String, id: &str, upload: u64, clip: bool) {
+   let payload = json!({"id": id, "upload": upload.to_string(), "clip": clip}).to_string();
+   send("upload-button", Some(plugin), payload);
+}
+
 /// Starts `listener`'s events, refusing kinds this build does not hook.
 pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
    let hooked = match listener.kind.as_str() {
@@ -322,7 +516,15 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
       "key" | "hold" | "popup" => keys_hooked(),
       "paste" => keys_hooked() && cfg!(windows),
       "autocomplete" => crate::completions::hooked(),
-      "button-context" => super::buttons::hooked(),
+      "time-mention" => crate::completions::times_hooked(),
+      "reply" => cfg!(x86_desktop) && crate::reply_commands::asks(),
+      "upload-button" => uploads_hooked(),
+      "button-context" => {
+         match place_named(&listener.options) {
+            None => super::buttons::hooked(),
+            Some(place) => place?.hooked(),
+         }
+      },
       _ => false,
    };
    if hooked {
@@ -335,6 +537,10 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
 /// Stops what [`listened`] started. A plugin's last listener going drops
 /// what it floats and the shortcuts it holds.
 pub fn unlistened(listener: &SurfaceListener) {
+   #[cfg(x86_desktop)]
+   if listener.kind == "upload-button" {
+      super::uploads::forget(&listener.plugin, listener.id);
+   }
    let keeps = ["popup", "hold", "draft-changed", "key"].iter().any(|kind| {
       surfaces::of(AREA, kind)
          .iter()
@@ -480,6 +686,59 @@ pub(super) fn chip_pressed(plugin: &str, index: usize, item: &str, right: bool) 
    send("popup", Some(plugin.to_owned()), payload.to_string());
 }
 
+/// The rows the first `time-mention` listener with any has for an `@time`
+/// query Discord reads nothing in.
+pub fn time_rows(query: &str) -> Vec<TimeRow> {
+   #[derive(serde::Deserialize)]
+   struct Answer {
+      rows: Vec<TimeRow>,
+   }
+   let payload = json!({ "query": query }).to_string();
+   surfaces::of(AREA, "time-mention")
+      .iter()
+      .filter_map(|listener| surfaces::fire_filter(listener, &payload))
+      .filter_map(|answer| serde_json::from_str::<Answer>(&answer).ok())
+      .map(|answer| answer.rows)
+      .find(|rows| !rows.is_empty())
+      .unwrap_or_default()
+}
+
+/// What the `reply` listeners make of a reply opening in `channel`: whether it
+/// pings and whether the switch for that shows, which `flags` hold as Discord
+/// has them.
+pub fn reply_opens(channel: u64, reply: Reply, mut flags: [bool; 2]) -> [bool; 2] {
+   let listeners = surfaces::of(AREA, "reply");
+   if listeners.is_empty() {
+      return flags;
+   }
+   let shift = {
+      use crate::os::DesktopOs as _;
+      crate::os::Os::keys_held().is_some_and(|keys| keys.shift)
+   };
+   for listener in listeners {
+      let payload = json!({
+         "channel": channel.to_string(),
+         "message": reply.message.to_string(),
+         "author": reply.author.to_string(),
+         "shift": shift,
+         "mention": flags[0],
+         "toggle": flags[1],
+      })
+      .to_string();
+      if let Some(answer) = surfaces::fire_filter(&listener, &payload) {
+         flags = reply_answer(&answer, flags);
+      }
+   }
+   flags
+}
+
+/// `flags` with what a `reply` listener's `answer` sets.
+fn reply_answer(answer: &str, flags: [bool; 2]) -> [bool; 2] {
+   let answer = serde_json::from_str::<Value>(answer).unwrap_or_default();
+   let flag = |name: &str, now| answer.get(name).and_then(Value::as_bool).unwrap_or(now);
+   [flag("mention", flags[0]), flag("toggle", flags[1])]
+}
+
 /// The mouse button of a plugin button's context press.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContextButton {
@@ -488,6 +747,29 @@ pub enum ContextButton {
 }
 
 impl ContextButton {
+   /// The button in the `MouseDownEvent` at `event`, `None` for the left one.
+   ///
+   /// # Safety
+   ///
+   /// `event` is null or the live event GPUI hands a mouse listener.
+   pub const unsafe fn of(event: *const u8) -> Option<Self> {
+      /// `MouseDownEvent::button`'s byte, past the two `Navigate` niches
+      /// (see `double_click.rs`): `Left` 2, `Right` 3, then `Middle` 4 in
+      /// GPUI's declaration order.
+      const BUTTON: usize = 0x10;
+      const RIGHT: u8 = 3;
+      const MIDDLE: u8 = 4;
+      if event.is_null() {
+         return None;
+      }
+      // SAFETY: forwarded from the caller.
+      match unsafe { event.add(BUTTON).read() } {
+         RIGHT => Some(Self::Right),
+         MIDDLE => Some(Self::Middle),
+         _ => None,
+      }
+   }
+
    const fn name(self) -> &'static str {
       match self {
          Self::Right => "right",
@@ -496,26 +778,112 @@ impl ContextButton {
    }
 }
 
-/// Tells the `button-context` listeners of the plugin owning button `button`
-/// that it was right- or middle-clicked, answering whether any listens. A
-/// wasm plugin's button goes only to that plugin, with its node's `tag`; a JS
-/// plugin's button goes to every JS listener, as JS buttons have no owner on
-/// this side. `channel` is the channel of the bar the button sat in, when
-/// known.
-pub(super) fn button_context(button: u64, mouse: ContextButton, channel: Option<u64>) -> bool {
+/// Where a plugin's button sits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonPlace {
+   /// The chat bar.
+   Composer,
+   /// The account row at the foot of the channel list.
+   Account,
+   /// The toolbar over a chat.
+   Header,
+   /// The toolbar over a hovered message.
+   Message,
+}
+
+impl ButtonPlace {
+   const ALL: [Self; 4] = [Self::Composer, Self::Account, Self::Header, Self::Message];
+
+   const fn name(self) -> &'static str {
+      match self {
+         Self::Composer => "composer",
+         Self::Account => "account",
+         Self::Header => "header",
+         Self::Message => "message",
+      }
+   }
+
+   /// Whether this build tells of context presses there.
+   fn hooked(self) -> bool {
+      match self {
+         Self::Composer => super::buttons::hooked(),
+         Self::Account => super::buttons::account_hooked(),
+         Self::Header => crate::toolbar::ready(),
+         Self::Message => message_hooked(),
+      }
+   }
+
+   /// Whether a listener with `options` hears of presses here. One that names
+   /// no place hears of the two it did before places had names.
+   fn heard(self, options: &str) -> bool {
+      place_named(options)
+         .map_or(matches!(self, Self::Composer | Self::Account), |place| place.is_ok_and(|place| place == self))
+   }
+}
+
+/// The `place` in a `button-context` listener's options: `None` when it names
+/// none, and an error for one there isn't.
+fn place_named(options: &str) -> Option<Result<ButtonPlace, SurfaceError>> {
+   let options = serde_json::from_str::<Value>(options).ok()?;
+   let name = options.get("place")?;
+   Some(
+      ButtonPlace::ALL
+         .into_iter()
+         .find(|place| name == place.name())
+         .ok_or(SurfaceError::Invalid),
+   )
+}
+
+#[cfg(x86_desktop)]
+fn message_hooked() -> bool {
+   crate::message_toolbar::tells_context()
+}
+
+#[cfg(not(x86_desktop))]
+const fn message_hooked() -> bool {
+   false
+}
+
+/// A right or middle click on a plugin's button.
+#[derive(Clone, Copy, Debug)]
+pub struct ContextPress {
+   pub place:   ButtonPlace,
+   pub mouse:   ContextButton,
+   /// The channel of the bar the button sat in, when known.
+   pub channel: Option<u64>,
+   /// The message the button's toolbar is over.
+   pub message: Option<u64>,
+}
+
+/// Whether anything listens for context presses in `place`.
+#[cfg_attr(not(x86_desktop), allow(dead_code, reason = "asked by the x86 message toolbar"))]
+pub fn hears_context(place: ButtonPlace) -> bool {
+   surfaces::of(AREA, "button-context")
+      .iter()
+      .any(|listener| place.heard(&listener.options))
+}
+
+/// Tells the `button-context` listeners of the plugin owning mounted button
+/// `button` of `press`, answering whether any listens. A wasm plugin's button
+/// goes only to that plugin, with its node's `tag`; a JS plugin's button goes
+/// to every JS listener, as JS buttons have no owner on this side.
+pub fn button_context(button: u64, press: &ContextPress) -> bool {
    if !surfaces::any(AREA, "button-context") {
       return false;
    }
-   let owner = if button & phoenix_runtime::wasm::OWNED != 0 {
-      match phoenix_runtime::wasm::imports::mounted_by(button) {
-         Some(owner) => Some(owner),
-         None => return false,
-      }
-   } else {
-      None
-   };
+   if button & phoenix_runtime::wasm::OWNED == 0 {
+      return context_pressed(button, None, press);
+   }
+   phoenix_runtime::wasm::imports::mounted_by(button)
+      .is_some_and(|owner| context_pressed(button, Some(owner), press))
+}
+
+/// [`button_context`] for a button whose `owner` is known, the plugin and the
+/// tag it gave the button.
+pub fn context_pressed(button: u64, owner: Option<(String, u32)>, press: &ContextPress) -> bool {
    let mut plugins: Vec<String> = surfaces::of(AREA, "button-context")
       .into_iter()
+      .filter(|listener| press.place.heard(&listener.options))
       .filter(|listener| {
          match &owner {
             Some((plugin, _)) => listener.plugin == *plugin,
@@ -529,12 +897,26 @@ pub(super) fn button_context(button: u64, mouse: ContextButton, channel: Option<
    if plugins.is_empty() {
       return false;
    }
-   let channel = channel.or_else(|| drawn().ok()).map(|channel| channel.to_string());
-   let tag = owner.map(|(_, tag)| tag);
-   let payload =
-      json!({ "button": button, "tag": tag, "mouse": mouse.name(), "channel": channel }).to_string();
+   let channel = press
+      .channel
+      .or_else(|| drawn().ok())
+      .map(|channel| channel.to_string());
+   let payload = json!({
+      "button": button,
+      "tag": owner.map(|(_, tag)| tag),
+      "mouse": press.mouse.name(),
+      "channel": channel,
+      "place": press.place.name(),
+      "message": press.message.map(|message| message.to_string()),
+   })
+   .to_string();
    for plugin in plugins {
-      send("button-context", Some(plugin), payload.clone());
+      let _ = worker().send(Event {
+         kind:    "button-context",
+         plugin:  Some(plugin),
+         place:   Some(press.place),
+         payload: payload.clone(),
+      });
    }
    true
 }
@@ -825,6 +1207,74 @@ mod tests {
       assert!(parse_keys("ctrl+ctrl+k").is_none());
       assert!(parse_keys("hyper+k").is_none());
       assert!(parse_keys("ctrl+").is_none());
+   }
+
+   #[test]
+   fn a_press_reaches_only_listeners_of_its_place() {
+      let listener = |plugin: &str, options: &str| {
+         SurfaceListener {
+            id:      1,
+            plugin:  plugin.to_owned(),
+            area:    AREA,
+            kind:    "button-context".to_owned(),
+            options: options.to_owned(),
+            owner:   SurfaceOwner::Wasm,
+         }
+      };
+      let mut press = Event {
+         kind:    "button-context",
+         plugin:  Some("a".to_owned()),
+         place:   Some(ButtonPlace::Message),
+         payload: String::new(),
+      };
+      let (message, header) = (r#"{"place":"message"}"#, r#"{"place":"header"}"#);
+      assert!(press.reaches(&listener("a", message)));
+      assert!(!press.reaches(&listener("a", header)));
+      assert!(!press.reaches(&listener("a", "null")));
+      assert!(!press.reaches(&listener("b", message)));
+      press.place = Some(ButtonPlace::Composer);
+      assert!(press.reaches(&listener("a", "null")));
+      press.place = None;
+      assert!(press.reaches(&listener("a", header)));
+   }
+
+   #[test]
+   fn a_reply_answer_sets_only_what_it_names() {
+      assert_eq!(reply_answer(r#"{"mention":false}"#, [true, false]), [false, false]);
+      assert_eq!(reply_answer(r#"{"toggle":true}"#, [true, false]), [true, true]);
+      assert_eq!(reply_answer("null", [true, false]), [true, false]);
+      assert_eq!(reply_answer(r#"{"mention":1}"#, [true, false]), [true, false]);
+   }
+
+   #[test]
+   fn an_overlay_is_a_line_or_parts() {
+      let parse = |json: &str| parse_line(&serde_json::from_str(json).unwrap());
+      let part = |text: &str, tone| Part {
+         text: text.to_owned(),
+         tone,
+      };
+      assert_eq!(parse(r#"{"text":null}"#).unwrap(), (vec![], false));
+      assert_eq!(
+         parse(r#"{"text":"1/2","tone":"caution"}"#).unwrap(),
+         (vec![part("1/2", Tone::Caution)], false)
+      );
+      assert_eq!(
+         parse(r#"{"text":"1/2","parts":[{"text":"1","tone":"brand"},{"text":"/2","color":255}],"place":"inside"}"#)
+            .unwrap(),
+         (vec![part("1", Tone::Brand), part("/2", Tone::Color(255))], true)
+      );
+      assert!(parse(r#"{"parts":[{"tone":"brand"}]}"#).is_err());
+      assert!(parse(r#"{"text":"1","color":16777216}"#).is_err());
+      assert!(parse(r#"{"text":"1","place":"under"}"#).is_err());
+   }
+
+   #[test]
+   fn a_button_context_listener_picks_a_place() {
+      assert!(ButtonPlace::Account.heard("null"));
+      assert!(!ButtonPlace::Message.heard("null"));
+      assert!(ButtonPlace::Message.heard(r#"{"place":"message"}"#));
+      assert!(!ButtonPlace::Composer.heard(r#"{"place":"message"}"#));
+      assert!(place_named(r#"{"place":"moon"}"#).is_some_and(|place| place.is_err()));
    }
 
    #[test]

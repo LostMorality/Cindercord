@@ -9,6 +9,8 @@ use sunbird::plugin::{
    gateway::voice_states,
    host::{
       current_user,
+      defer,
+      now,
       sleep,
    },
    json::Value,
@@ -33,6 +35,7 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    MenusKind,
    Surface,
+   ToJson as _,
 };
 
 mod channels;
@@ -75,6 +78,8 @@ struct Options {
 
 const LABEL: &str = "Voice Tools";
 const MOVE_LABEL: &str = "Move all";
+/// How long a server's channels stand for its open menu, in milliseconds.
+const LISTED_FRESH: u64 = 10_000;
 /// How often a change Discord limits is sent again.
 const RETRIES: u32 = 3;
 
@@ -100,6 +105,8 @@ const TOOLS: [(&str, Tool); 7] = [
 struct State {
    placed: Vec<Listener>,
    menu:   Option<Action>,
+   /// The last menu's server, when its channels were asked for, and those.
+   listed: Option<(u64, u64, Vec<channels::Channel>)>,
 }
 
 thread_local! {
@@ -127,13 +134,40 @@ fn place_row() -> Option<Vec<Listener>> {
       .collect()
 }
 
+/// The voice channels of `guild` other than `channel`, as last read. Reads
+/// them anew for the next time the menu asks.
+fn move_targets(guild: u64, channel: u64) -> Vec<channels::Channel> {
+   STATE.with_borrow_mut(|state| {
+      let now = now();
+      let held = state.listed.take().filter(|(of, ..)| *of == guild);
+      let fresh = held
+         .as_ref()
+         .is_some_and(|(_, at, _)| now.saturating_sub(*at) < LISTED_FRESH);
+      let (at, listed) = held.map_or_else(|| (now, Vec::new()), |(_, at, listed)| (at, listed));
+      if !fresh {
+         defer(0, guild);
+      }
+      let targets = listed.iter().filter(|target| target.id != channel).cloned().collect();
+      state.listed = Some((guild, if fresh { at } else { now }, listed));
+      targets
+   })
+}
+
 /// `Voice Tools` as the menus surface takes it, each tool under its place in
-/// `TOOLS`.
-fn placed_row() -> String {
+/// `TOOLS`. Move all opens `targets`, and without them asks in a dialog.
+fn placed_row(targets: &[channels::Channel]) -> String {
+   let targets = targets
+      .iter()
+      .map(|target| format!(r#"{{"id":"{}","label":{}}}"#, target.id, target.name.to_json()))
+      .collect::<Vec<_>>()
+      .join(",");
    let children = TOOLS
       .iter()
       .enumerate()
-      .map(|(index, (label, _))| format!(r#"{{"id":"{index}","label":"{label}"}}"#))
+      .map(|(index, (label, tool))| {
+         let targets = if matches!(tool, Tool::Move) { &targets } else { "" };
+         format!(r#"{{"id":"{index}","label":"{label}","children":[{targets}]}}"#)
+      })
       .collect::<Vec<_>>()
       .join(",");
    format!(r#"[{{"id":"voice-tools","label":"{LABEL}","alone":true,"children":[{children}]}}]"#)
@@ -237,7 +271,7 @@ async fn patch_all(guild: u64, users: Vec<u64>, body: &str) {
 
 /// Has you pick where everyone in `channel` goes, you included.
 async fn move_all(guild: u64, channel: u64) {
-   let mut targets = channels::voice_channels(guild).await;
+   let mut targets = channels::voice_channels(guild, true).await;
    targets.retain(|target| target.id != channel);
    if targets.is_empty() {
       return;
@@ -248,9 +282,14 @@ async fn move_all(guild: u64, channel: u64) {
       .and_then(|index| usize::try_from(index).ok())
       .and_then(|index| targets.get(index));
    if let Some(target) = target {
-      let body = format!(r#"{{"channel_id":"{}"}}"#, target.id);
-      patch_all(guild, users_in(channel), &body).await;
+      move_to(guild, channel, target.id).await;
    }
+}
+
+/// Moves everyone in `channel` to `target`, you included.
+async fn move_to(guild: u64, channel: u64, target: u64) {
+   let body = format!(r#"{{"channel_id":"{target}"}}"#);
+   patch_all(guild, users_in(channel), &body).await;
 }
 
 async fn use_tool(index: u32, channel: u64) {
@@ -271,7 +310,7 @@ struct VoiceChatUtils;
    settings: Options,
    grants: [gateway, discord_write, surfaces],
    description: "This plugin allows you to perform multiple actions on an entire channel (move, mute, disconnect, etc.) (originally by dutake)",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.24.1700",
    author: "D3SOX, nickwoah",
 )]
@@ -296,6 +335,25 @@ impl Plugin for VoiceChatUtils {
       Ok(())
    }
 
+   async fn deferred(_tag: u32, guild: u64) {
+      let asked = || {
+         STATE.with_borrow(|state| state.listed.as_ref().map(|&(of, at, _)| (of, at)))
+      };
+      let before = asked();
+      let listed = channels::voice_channels(guild, false).await;
+      // The menu may have asked again since, whose answer is the newer one.
+      if asked() != before {
+         return;
+      }
+      STATE.with_borrow_mut(|state| {
+         if let Some((of, _, held)) = &mut state.listed
+            && *of == guild
+         {
+            *held = listed;
+         }
+      });
+   }
+
    fn menu_action_visible(_tag: u32, _target: MenuTarget, channel: u64) -> bool {
       // Only voice and stage channels hold a call in a server.
       guild_of(channel).is_some()
@@ -313,14 +371,21 @@ impl Plugin for VoiceChatUtils {
    }
 
    fn surface_filter(_tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
-      guild_of(menu_channel(&Value::parse(&payload)?)?)?;
-      Some(placed_row())
+      let channel = menu_channel(&Value::parse(&payload)?)?;
+      Some(placed_row(&move_targets(guild_of(channel)?, channel)))
    }
 
    async fn surface_event(_tag: u32, _area: String, _kind: String, payload: String) {
       let Some(pressed) = Value::parse(&payload) else {
          return;
       };
+      let path = pressed.get("path").map(|path| path.items()).unwrap_or_default();
+      if let ([_, target], Some(channel)) = (&path[..], menu_channel(&pressed)) {
+         if let (Some(target), Some(guild)) = (target.unsigned(), guild_of(channel)) {
+            move_to(guild, channel, target).await;
+         }
+         return;
+      }
       let tool = pressed
          .get("child")
          .and_then(|child| child.text()?.parse().ok());

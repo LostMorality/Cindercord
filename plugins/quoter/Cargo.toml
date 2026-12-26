@@ -1,0 +1,15 @@
+[package]
+name              = "quoter"
+version           = "1.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = [ "cdylib" ]
+
+[dependencies]
+ab_glyph_rasterizer = "0.1.10"
+gif                 = { version = "0.14.2", default-features = false, features = [ "std" ] }
+png                 = "0.18.1"
+rustybuzz           = "0.20.1"
+sunbird-sdk         = { workspace = true }

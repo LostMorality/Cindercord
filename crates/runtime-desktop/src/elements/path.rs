@@ -90,6 +90,17 @@ impl<'a> Stack<'a> {
       self.bytes.len() / self.entry
    }
 
+   /// The number beside the name of the last entry, where it has both.
+   #[cfg(all(windows, x86_desktop))]
+   pub fn number(&self) -> Option<usize> {
+      let last = self.len().checked_sub(1)?;
+      let entry = self.bytes.get(last * self.entry..)?;
+      let numbered = |&(tag, at): &(u8, usize)| tag == entry[0] && at >= 2 * size_of::<usize>();
+      self.names.variants.iter().find(|variant| numbered(variant))?;
+      let word = entry.get(size_of::<usize>()..2 * size_of::<usize>())?;
+      Some(usize::from_ne_bytes(word.try_into().ok()?))
+   }
+
    /// The name of entry `index`, if it has one: a `SharedString` whose tag,
    /// length and place make sense, else none.
    pub fn name(&self, index: usize) -> Option<&'a [u8]> {
@@ -113,7 +124,6 @@ impl<'a> Stack<'a> {
    }
 
    /// Every aligned word of the entries, for a number an ID carries.
-   #[cfg(x86_desktop)]
    pub fn words(&self) -> impl Iterator<Item = u64> + 'a {
       self
          .bytes

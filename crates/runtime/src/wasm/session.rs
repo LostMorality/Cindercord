@@ -162,6 +162,7 @@ impl Session {
       lock(&self.jobs).clear();
       let dead = lock(&self.live).take();
       drop(dead);
+      crate::wasm::imports::release_held(self);
       // A recording the plugin started still takes the next key otherwise,
       // and its sounds play on.
       if let Some(platform) = crate::platform() {

@@ -13,10 +13,17 @@ use sunbird::plugin::{
    host::current_user,
    json::Value,
    rewrite::intercept,
+   surfaces::call,
 };
-use sunbird_sdk::Event;
+use sunbird_sdk::{
+   Event,
+   SettingsPagesOp,
+   Surface,
+};
 
 const OWN_MESSAGES_MAX: usize = 500;
+/// Looks of the settings the page has no word for. Older clients leave them out.
+const FIELDS: &str = r##"{"fields":{"replyPingWhitelist":{"off_while":{"key":"alwaysPingOnReply","is":true}}}}"##;
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
@@ -131,13 +138,18 @@ struct ReplyPingControl;
 
 #[sunbird_sdk::plugin(
    settings: Options,
-   grants: [rewrite],
+   grants: [rewrite, surfaces],
    description: "Control whether to always or never get pinged on message replies, with whitelist and blacklist features",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "ant0n, MrDiamond, Key",
 )]
 impl Plugin for ReplyPingControl {
    async fn init() -> Result<(), String> {
+      let _ = call(
+         Surface::SettingsPages.name(),
+         SettingsPagesOp::StyleFields.name(),
+         FIELDS,
+      );
       let all = Filter {
          channel: None,
          guild:   None,

@@ -51,6 +51,7 @@ pub enum Target {
    Channels,
    ServerRail,
    ServerTooltip(u64),
+   MemberList,
    View(usize),
    Settings,
    Overlays,

@@ -70,9 +70,12 @@ use sunbird::plugin::{
    },
 };
 use sunbird_sdk::{
+   NoticesKind,
+   NoticesOp,
    SettingsPagesKind,
    SettingsPagesOp,
    Surface,
+   json_text,
 };
 
 const FIRST_CHECK_MS: u32 = 20_000;
@@ -96,6 +99,8 @@ const TAG_CHECKS: u32 = 5;
 const TAG_AUTO: u32 = 6;
 const TAG_LOADER: u32 = 7;
 const TAG_EVERY: u32 = 8;
+const TAG_NOTICE_PRESSED: u32 = 9;
+const TAG_NOTICE_CLOSED: u32 = 10;
 const TAG_PAGES: u32 = 100;
 const PAGE_SPAN: u32 = 800;
 
@@ -208,6 +213,17 @@ struct State {
    restart: bool,
    /// Automatic updates that keep failing only say so once.
    failed:  bool,
+   /// The bar at the top of the window that offers the update.
+   bar:     Option<u64>,
+   /// What a click on each notification does.
+   clicks:  Vec<(u64, Click)>,
+}
+
+/// What a click on a notification does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Click {
+   Settings,
+   Restart,
 }
 
 impl Default for State {
@@ -220,11 +236,15 @@ impl Default for State {
          told:    String::new(),
          restart: false,
          failed:  false,
+         bar:     None,
+         clicks:  Vec::new(),
       }
    }
 }
 
 thread_local! {
+   /// Hears of clicks on the notices, where the client tells of them.
+   static NOTICES: RefCell<Option<[Listener; 2]>> = const { RefCell::new(None) };
    static STATE: RefCell<State> = RefCell::new(State::default());
    /// Goes up whenever the checks are switched, so an older wait ends.
    static WATCH: Cell<u64> = const { Cell::new(0) };
@@ -516,11 +536,58 @@ fn loader_due_at() -> u64 {
    }
 }
 
+/// Hears of clicks on the notices, `None` where the client can't tell.
+fn listen_notices() -> Option<[Listener; 2]> {
+   let on = |tag, kind: NoticesKind| listen(tag, Surface::Notices.name(), kind.name(), "null");
+   Some([
+      on(TAG_NOTICE_PRESSED, NoticesKind::Pressed).ok()?,
+      on(TAG_NOTICE_CLOSED, NoticesKind::Closed).ok()?,
+   ])
+}
+
+fn notice(op: NoticesOp, args: &str) -> Option<u64> {
+   NOTICES.with_borrow(Option::is_some).then_some(())?;
+   let shown = call(Surface::Notices.name(), op.name(), args).ok()?;
+   Value::parse(&shown)?.get("id")?.unsigned()
+}
+
+/// A notification that does `click` when it is clicked, `false` where the
+/// client has none of those.
+fn clickable(title: &str, body: &str, click: Click) -> bool {
+   let args = format!(
+      "{{\"title\":{},\"body\":{}}}",
+      json_text(title),
+      json_text(body),
+   );
+   let Some(id) = notice(NoticesOp::Notify, &args) else {
+      return false;
+   };
+   STATE.with_borrow_mut(|state| state.clicks.push((id, click)));
+   true
+}
+
+/// Closes the bar that offers the update, whose button doesn't do it itself.
+fn close_bar() {
+   if let Some(id) = STATE.with_borrow_mut(|state| state.bar.take()) {
+      let _ = call(
+         Surface::Notices.name(),
+         NoticesOp::Close.name(),
+         &format!("{{\"id\":{id}}}"),
+      );
+   }
+}
+
 /// Says that an update failed. One nobody asked for says so once, until an
 /// update works again.
 fn failed(reason: String, asked: bool) {
    let said = STATE.with_borrow_mut(|state| std::mem::replace(&mut state.failed, true));
-   if asked || !said {
+   if (asked || !said)
+      && !clickable(
+         "Cordmuffin couldn't update",
+         &format!("{reason} Discord keeps the version it has. Click for details."),
+         Click::Settings,
+      )
+   {
       notify(
          "Cordmuffin couldn't update",
          Some(&format!(
@@ -610,6 +677,7 @@ async fn run_check(asked: bool) -> bool {
    }
    let due = found.due(asked);
    if due.is_empty() {
+      close_bar();
       set_phase(match before {
          updated @ Phase::Updated(_) => updated,
          _ => Phase::UpToDate(found.held_back()),
@@ -621,6 +689,17 @@ async fn run_check(asked: bool) -> bool {
    }
    let what = join_names(&due);
    set_phase(Phase::Available(what.clone()));
+   if !asked && STATE.with_borrow(|state| state.bar.is_none()) {
+      let args = format!(
+         "{{\"text\":{},\"button\":\"Update now\",\"action\":true}}",
+         json_text(&format!("A Cordmuffin update is ready: {what}.")),
+      );
+      let bar = notice(NoticesOp::ShowBar, &args);
+      STATE.with_borrow_mut(|state| state.bar = bar);
+   }
+   if STATE.with_borrow(|state| state.bar.is_some()) {
+      return true;
+   }
    let fresh = STATE.with_borrow_mut(|state| {
       let fresh = state.told != what;
       state.told.clone_from(&what);
@@ -640,6 +719,7 @@ async fn run_check(asked: bool) -> bool {
 }
 
 async fn run_update(found: &Found, asked: bool) -> bool {
+   close_bar();
    // Cindercord's own update takes the plugins' along and needs a restart;
    // plugins alone are swapped while Discord runs.
    let loader = found
@@ -699,6 +779,22 @@ async fn run_update(found: &Found, asked: bool) -> bool {
             state.restart |= restarts;
             state.restart
          });
+         let (then, click) = if restarts {
+            (
+               "Click here to restart Discord and use the new version, or it's used the next time \
+                Discord starts.",
+               Click::Restart,
+            )
+         } else if waiting {
+            (
+               "An earlier update still needs a restart: click here to restart Discord, or it's \
+                used the next time Discord starts.",
+               Click::Restart,
+            )
+         } else {
+            ("Nothing else to do.", Click::Settings)
+         };
+         let told = clickable("Cordmuffin updated", &format!("Updated {what}. {then}"), click);
          let then = if restarts {
             "Restart Discord to use the new version, or it's used the next time Discord starts."
          } else if waiting {
@@ -706,11 +802,13 @@ async fn run_update(found: &Found, asked: bool) -> bool {
          } else {
             "Nothing else to do."
          };
-         notify(
-            "Cordmuffin updated",
-            Some(&format!("Updated {what}. {then}")),
-            false,
-         );
+         if !told {
+            notify(
+               "Cordmuffin updated",
+               Some(&format!("Updated {what}. {then}")),
+               false,
+            );
+         }
          set_phase(if waiting {
             Phase::Updated(what)
          } else if kept {
@@ -718,7 +816,7 @@ async fn run_update(found: &Found, asked: bool) -> bool {
          } else {
             Phase::UpToDate(String::new())
          });
-         if restarts && asked {
+         if restarts && asked && !told {
             defer(DEFER_RESTART, 0);
          }
          true
@@ -735,6 +833,7 @@ async fn update_now() {
       return;
    }
    STATE.with_borrow_mut(|state| state.running = true);
+   close_bar();
    match whats_new() {
       Ok(found) if found.any() => {
          run_update(&found, true).await;
@@ -1351,13 +1450,14 @@ struct CordmuffinUpdater;
    grants: [http, plugins, surfaces],
    platform: "desktop",
    description: "Keeps Cindercord and its plugins up to date, shows what's new, and watches a plugin repository for new builds",
-   version: "1.2.1",
+   version: "1.2.2",
    author: "Cindercord",
    min_sunbird: "2026.12.24.1700",
 )]
 impl Plugin for CordmuffinUpdater {
    async fn init() -> Result<(), String> {
       define_settings();
+      NOTICES.set(listen_notices());
       defer(DEFER_UPDATES, 0);
       defer(DEFER_SOURCE, 0);
       match add_page() {
@@ -1368,9 +1468,28 @@ impl Plugin for CordmuffinUpdater {
    }
 
    async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
-      let page = Value::parse(&payload)
-         .and_then(|json| json.get("id"))
-         .and_then(|id| id.text());
+      let id = Value::parse(&payload).and_then(|json| json.get("id"));
+      if matches!(tag, TAG_NOTICE_PRESSED | TAG_NOTICE_CLOSED) {
+         let Some(id) = id.and_then(|id| id.unsigned()) else {
+            return;
+         };
+         let (offer, click) = STATE.with_borrow_mut(|state| {
+            let offer = state.bar == Some(id);
+            if offer && tag == TAG_NOTICE_CLOSED {
+               state.bar = None;
+            }
+            let at = state.clicks.iter().position(|(shown, _)| *shown == id);
+            (offer, at.map(|at| state.clicks.remove(at).1))
+         });
+         match click.filter(|_| tag == TAG_NOTICE_PRESSED) {
+            Some(Click::Settings) => show(),
+            Some(Click::Restart) => confirm_restart().await,
+            None if offer && tag == TAG_NOTICE_PRESSED => update_now().await,
+            None => {},
+         }
+         return;
+      }
+      let page = id.and_then(|id| id.text());
       if tag == TAG_OPENED && page.as_deref() == Some(PAGE_ID) {
          open_or_say();
       }

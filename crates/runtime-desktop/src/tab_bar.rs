@@ -172,6 +172,8 @@ struct Mark {
    folder: Option<bool>,
    /// Drawn after its open folder.
    inside: bool,
+   /// The place the client shows while no tab of its own is there.
+   active: bool,
    badge:  Option<Badge>,
 }
 
@@ -1320,7 +1322,12 @@ fn mark_div(shown: &Shown, at: usize, mark: &Mark) -> Option<RawDiv> {
       if mark.folder.is_some() {
          s.lengths(&[s.at.margin[1], s.at.margin[3]], gpui_px(4.0));
       }
-      if hovered || shown.drops_on(Target::Mark(at)) {
+      if mark.active {
+         let brand = token("background-brand", colors.strong);
+         s.lengths(&s.at.border_widths, gpui_px(1.0));
+         s.hsla(s.at.border_color, brand);
+         s.solid_background([brand[0], brand[1], brand[2], brand[3] * 0.15]);
+      } else if hovered || shown.drops_on(Target::Mark(at)) {
          s.solid_background(colors.subtle);
       }
       if shown.dragged() == Some(Held::Mark(mark.id)) {

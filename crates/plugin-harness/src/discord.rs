@@ -112,6 +112,8 @@ pub struct Discord {
    language:  String,
    /// Messages Phoenix has flushed to SQLite, independent of gateway delivery.
    pub(crate) cached: BTreeMap<String, Vec<u8>>,
+   /// A message to save just after the next snapshot for a message query.
+   pub(crate) late_message: Option<(String, Vec<u8>)>,
    last_said: u64,
    go_live:   GoLive,
 
@@ -381,8 +383,19 @@ impl Discord {
       serde_json::to_vec(&settings).unwrap_or_default()
    }
 
-   const fn next(&self) -> u64 {
-      FIRST + (self.servers.len() + self.channels.len() + self.users.len()) as u64
+   /// An id nothing here has, past any a test picked itself.
+   fn next(&self) -> u64 {
+      let mut id = FIRST + (self.servers.len() + self.channels.len() + self.users.len()) as u64;
+      while self.has(id) {
+         id += 1;
+      }
+      id
+   }
+
+   fn has(&self, id: u64) -> bool {
+      self.servers.iter().any(|&(known, _)| known == id)
+         || self.channels.iter().any(|&(known, _)| known == id)
+         || self.users.contains(&id)
    }
 
    pub fn add_server(&mut self) -> u64 {
@@ -632,7 +645,12 @@ impl Discord {
 
    /// A 1-on-1 DM with `user`.
    pub fn add_dm_with(&mut self, user: u64) -> u64 {
-      let id = self.next();
+      self.add_dm_at(self.next(), user)
+   }
+
+   /// A DM with `user` under an `id` of its own.
+   pub fn add_dm_at(&mut self, id: u64, user: u64) -> u64 {
+      assert!(!self.has(id), "{id} is taken");
       self.channels.push((id, Channel {
          kind: 1,
          recipients: vec![user],
@@ -769,3 +787,21 @@ impl Discord {
 /// Message ids count up from here, clear of [`FIRST`]'s: the snowflake of 2026's first
 /// millisecond, since the arm64 clients draw decorations only on ids past 32 bits.
 const FIRST_SAID: u64 = 347_155_200_000 << 22;
+
+#[cfg(test)]
+mod tests {
+   use super::Discord;
+
+   #[test]
+   fn a_picked_id_is_never_given_out_again() {
+      let mut discord = Discord::default();
+      let user = discord.add_user();
+      let first = discord.add_dm_with(user);
+      let picked = discord.add_dm_at(first + 2, user);
+      let after = [discord.add_dm_with(user), discord.add_dm_with(user), discord.add_user()];
+      let mut all = [&[user, first, picked], &after[..]].concat();
+      all.sort_unstable();
+      all.dedup();
+      assert_eq!(all.len(), 6);
+   }
+}

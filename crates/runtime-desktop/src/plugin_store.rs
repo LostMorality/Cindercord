@@ -180,6 +180,10 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       "add-repository" => add_repository(&caller, &args),
       "remove-repository" => remove_repository(&args),
       "open-settings" => open_settings(&caller, &args),
+      "open-folder" => {
+         crate::gpui::plugins::open_folder();
+         Ok(Value::Null)
+      },
       "new-plugins" => new_plugins(&caller),
       "new-settings" => new_settings(&caller),
       "mark-known" => mark_known(&caller),
@@ -1460,7 +1464,8 @@ fn set_theme(args: &Value) -> Result<Value, SurfaceError> {
 /// `plugin`'s settings as a quick menu draws them, in order: each with its
 /// key, title, kind (`switch`, `select`, `multi`, `slider`, `button`, or
 /// `other` for the ones a menu leaves out), value and, for selects, the
-/// options, or for sliders `min`, `max` and `step`.
+/// options, or for sliders `min`, `max` and `step`. `restart` marks one that
+/// only counts from the next start on.
 fn options(caller: &Caller, args: &Value) -> Result<Value, SurfaceError> {
    let name = text_arg(args, "plugin")?;
    let plugins = installed(caller)?;
@@ -1479,6 +1484,7 @@ fn options(caller: &Caller, args: &Value) -> Result<Value, SurfaceError> {
             let mut out = json!({
                "key": setting.key,
                "title": setting.title,
+               "restart": crate::settings_pages::look(&plugin.name, &setting.key).restart,
             });
             let (kind, value, options) = match &setting.control {
                Control::Switch(on) => ("switch", Value::Bool(*on), None),
@@ -1514,15 +1520,21 @@ fn options(caller: &Caller, args: &Value) -> Result<Value, SurfaceError> {
 }
 
 /// Presses button setting `key` of `plugin`, which must be on, as its
-/// settings page does.
+/// settings page does, or with `slot` in its place the button it has there.
 fn press_setting(caller: &Caller, args: &Value) -> Result<Value, SurfaceError> {
    let name = text_arg(args, "plugin")?;
-   let key = text_arg(args, "key")?;
    let plugins = installed(caller)?;
    let plugin = named(&plugins, name).ok_or(SurfaceError::Invalid)?;
    if !plugin.state.is_on() {
       return Err(SurfaceError::Refused);
    }
+   if let Some(slot) = args.get("slot") {
+      let slot = serde_json::from_value(slot.clone()).map_err(|_| SurfaceError::Invalid)?;
+      return phoenix_runtime::wasm_slot_press(&plugin.name, slot)
+         .then_some(Value::Null)
+         .ok_or(SurfaceError::Invalid);
+   }
+   let key = text_arg(args, "key")?;
    if !plugin
       .settings
       .iter()

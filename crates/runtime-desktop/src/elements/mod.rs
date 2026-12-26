@@ -82,6 +82,7 @@ macro_rules! hook {
    }};
 }
 
+#[cfg(all(windows, x86_desktop))] pub mod gif_tiles;
 pub mod gradient;
 #[cfg(x86_desktop)] mod gray;
 mod layout;
@@ -195,6 +196,8 @@ impl Found {
 static FOUND: OnceLock<Found> = OnceLock::new();
 /// Why element rules are off for this run.
 static OFF: Mutex<Option<String>> = Mutex::new(None);
+static VOICE_LINES: Mutex<BTreeMap<u64, String>> = Mutex::new(BTreeMap::new());
+static VOICE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Whether the debug shell is recording the IDs of the containers Discord
 /// lays out.
 static RECORDING: AtomicBool = AtomicBool::new(false);
@@ -341,6 +344,43 @@ pub fn recorded() -> Recorded {
    }
 }
 
+/// The same layout hook that draws theme pseudo-elements adds voice lines.
+pub fn supports_voice_status() -> bool {
+   supported()
+      && crate::modal::hooked()
+      && crate::mana_theme::is_supported()
+      && crate::gpui::supports_accessories()
+}
+
+pub fn voice_status(id: u64, text: Option<&str>) {
+   let mut lines = VOICE_LINES.lock().unwrap_or_else(PoisonError::into_inner);
+   match text.filter(|text| !text.is_empty()) {
+      Some(line) => {
+         if lines.get(&id).is_some_and(|old| old == line) {
+            return;
+         }
+         lines.insert(id, line.to_owned());
+      },
+      None => {
+         if lines.remove(&id).is_none() {
+            return;
+         }
+      },
+   }
+   let active = !lines.is_empty();
+   let changed = VOICE_ACTIVE.swap(active, Ordering::AcqRel) != active;
+   drop(lines);
+   if changed {
+      crate::mana_theme::request_apply();
+   } else {
+      crate::accessories::invalidate_discord_windows();
+   }
+}
+
+fn debugging() -> bool {
+   RECORDING.load(Ordering::Acquire) || LIGHTING.load(Ordering::Acquire)
+}
+
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 fn lensing() -> bool {
    lens::wanted() && supported()
@@ -351,10 +391,9 @@ const fn lensing() -> bool {
    false
 }
 
-/// Whether the debug shell records or paints containers, which needs the
-/// layout hook.
+/// Whether the debug shell or voice panel needs the layout hook.
 fn inspecting() -> bool {
-   (RECORDING.load(Ordering::Acquire) || LIGHTING.load(Ordering::Acquire))
+   (debugging() || VOICE_ACTIVE.load(Ordering::Acquire))
       && OFF.lock().unwrap_or_else(PoisonError::into_inner).is_none()
 }
 
@@ -370,7 +409,7 @@ pub fn in_image(ptr: *const u8, len: usize) -> bool {
       .is_some_and(|found| found.names.in_image(ptr, len))
 }
 
-/// Whether this build's pictures can be gray.
+/// Whether this build's pictures can be gray, and below, blurred.
 #[cfg_attr(
    not(x86_desktop),
    expect(clippy::missing_const_for_fn, reason = "x86 reads what it hooked")
@@ -378,6 +417,17 @@ pub fn in_image(ptr: *const u8, len: usize) -> bool {
 pub fn grays() -> bool {
    #[cfg(x86_desktop)]
    return supported() && gray::supported();
+   #[cfg(not(x86_desktop))]
+   false
+}
+
+#[cfg_attr(
+   not(x86_desktop),
+   expect(clippy::missing_const_for_fn, reason = "x86 reads what it hooked")
+)]
+pub fn blurs() -> bool {
+   #[cfg(x86_desktop)]
+   return supported() && gray::blurs();
    #[cfg(not(x86_desktop))]
    false
 }
@@ -517,6 +567,10 @@ pub fn header_clicks() -> bool {
    crate::double_click::wasm_clicks() && supported()
 }
 
+fn measure_composer() -> bool {
+   crate::composer::room::active() && supported()
+}
+
 /// Every hook, in the order of [`Found::targets`], and whether `sheet` needs
 /// it.
 fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
@@ -532,7 +586,9 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
             || inspecting()
             || crate::edits::clicking()
             || crate::reactors::wanted()
+            || crate::pins::wanted()
             || crate::bodies::wanted()
+            || crate::toolbar::native()
             || lens
             || row,
       ),
@@ -549,11 +605,14 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
       (picture, ending(Target::Image) || graying() || lens || recording),
       (
          svg,
-         ending(Target::Icon) || crate::plain_status_icons::held() || recording,
+         ending(Target::Icon)
+            || crate::plain_status_icons::held()
+            || crate::settings_pages::header::wanted()
+            || recording,
       ),
       // The server row turns its markers there, the blocked users' search box
       // loses its corners, and painting tells where the icons in message
-      // headers are.
+      // headers and the message box are.
       (
          quad,
          ending(Target::Box)
@@ -561,6 +620,7 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
             || row
             || squares()
             || header_clicks()
+            || measure_composer()
             || recording,
       ),
    ]
@@ -573,6 +633,8 @@ fn sync(sheet: Option<&Sheet>) {
    let Some(found) = FOUND.get() else {
       return;
    };
+   #[cfg(all(windows, x86_desktop))]
+   gif_tiles::sync(crate::pins::by_link() && supported());
    let mut changed = Vec::new();
    // Whatever still asks for one, none goes in again once they are off.
    let on = supported();
@@ -748,7 +810,7 @@ struct Flushed {
    /// Whether the hooks went in for the debug shell.
    recording:  bool,
    /// Extra paints needed outside a theme.
-   paints:     [bool; 7],
+   paints:     [bool; 10],
    /// Whether they went in for the body's padding.
    padding:    bool,
 }
@@ -805,7 +867,9 @@ impl Flushed {
       let recording = inspecting()
          || crate::edits::clicking()
          || crate::reactors::wanted()
-         || crate::bodies::wanted();
+         || crate::pins::wanted()
+         || crate::bodies::wanted()
+         || crate::toolbar::native();
       let recorded = RECORDING.load(Ordering::Acquire);
       let paints = [
          graying(),
@@ -815,6 +879,9 @@ impl Flushed {
          recorded,
          crate::tab_bar::measures(),
          crate::plain_status_icons::held(),
+         crate::settings_pages::header::wanted(),
+         measure_composer(),
+         crate::pins::by_link(),
       ];
       let paints_changed = std::mem::replace(&mut self.paints, paints) != paints;
       let padding = padding();

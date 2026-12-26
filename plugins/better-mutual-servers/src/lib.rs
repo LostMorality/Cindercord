@@ -2,11 +2,18 @@ use std::{
    cell::RefCell,
    collections::{
       HashMap,
+      HashSet,
       VecDeque,
    },
 };
 
 use sunbird::plugin::{
+   gateway::{
+      Filter,
+      Payload,
+      Subscription,
+      subscribe,
+   },
    host::{
       defer,
       local_offset,
@@ -26,8 +33,12 @@ use sunbird::plugin::{
       call,
       listen,
    },
+   ui::UiError,
 };
 use sunbird_sdk::{
+   Event,
+   PresenceKind,
+   PresenceOp,
    ProfileKind,
    ProfileOp,
    Surface,
@@ -35,12 +46,16 @@ use sunbird_sdk::{
 
 const PROFILE: u32 = 1;
 const LOAD: u32 = 2;
+const PRESENCE: u32 = 3;
+const READY: u32 = 4;
 const MONTHS: [&str; 12] = [
    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 /// Role names shown before the rest fold into "+N", as the original does.
 const ROLES_SHOWN: usize = 2;
 const KEPT: usize = 1024;
+/// How many servers one request takes.
+const GUILDS_ASKED: usize = 100;
 /// How long a line is answered before the member is read again.
 const FRESH_MS: u64 = 20_000;
 
@@ -53,11 +68,14 @@ struct State {
    /// read.
    lines: HashMap<Key, (String, u64)>,
    queue: VecDeque<Key>,
+   /// The members asked for since the account last connected.
+   asked: HashSet<Key>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
-   static LISTENER: RefCell<Option<Listener>> = const { RefCell::new(None) };
+   static CONNECTS: RefCell<Option<Subscription>> = const { RefCell::new(None) };
+   static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
 }
 
 /// `text` as a JSON string.
@@ -143,12 +161,45 @@ struct Role {
    position: i64,
 }
 
-/// The server's roles that `held` names, highest first.
-fn roles(guild: &Value, held: &[u64]) -> Vec<Role> {
-   let mut found = guild
-      .get("roles")
+/// The roles of `guild` as Discord has them: in the server, or on newer
+/// builds in a table of their own.
+async fn server_roles(guild: u64) -> Result<Vec<Value>, String> {
+   let server = document(
+      "SELECT CAST(v AS TEXT) FROM guilds WHERE k = ? LIMIT 1",
+      format!("{guild:020}"),
+   )
+   .await?;
+   let kept = server
+      .and_then(|server| server.get("roles"))
       .map(|roles| roles.items())
-      .unwrap_or_default()
+      .unwrap_or_default();
+   if !kept.is_empty() {
+      return Ok(kept);
+   }
+   let Ok(rows) = sql(
+      "SELECT CAST(v AS TEXT) FROM roles WHERE k > ? AND k < ?".to_owned(),
+      vec![format!("{guild:020}:"), format!("{guild:020};")],
+   )
+   .await
+   else {
+      return Ok(Vec::new());
+   };
+   Ok(rows
+      .rows
+      .iter()
+      .filter_map(|row| {
+         match row.first()? {
+            Cell::Text(text) => Value::parse(text),
+            Cell::Blob(bytes) => Value::parse(std::str::from_utf8(bytes).ok()?),
+            _ => None,
+         }
+      })
+      .collect())
+}
+
+/// Those of a server's `roles` that `held` names, highest first.
+fn roles(roles: &[Value], held: &[u64]) -> Vec<Role> {
+   let mut found = roles
       .iter()
       .filter(|role| {
          role
@@ -211,17 +262,17 @@ fn line(date: Option<String>, roles: &[Role]) -> String {
    format!("[{{{}}}]", fields.join(","))
 }
 
-/// The line for `user` in `guild`, empty when Discord has no member here for
-/// them.
-async fn member_line((user, guild): Key) -> Result<String, String> {
-   let member = document(
+/// The member `user` is in `guild`, if Discord has them here.
+async fn stored_member((user, guild): Key) -> Result<Option<Value>, String> {
+   document(
       "SELECT CAST(v AS TEXT) FROM members WHERE k = ? LIMIT 1",
       format!("{guild:020}:{user:020}"),
    )
-   .await?;
-   let Some(member) = member else {
-      return Ok(String::new());
-   };
+   .await
+}
+
+/// The line for `member` of `guild`, empty without a date or role to show.
+async fn member_line(guild: u64, member: &Value) -> Result<String, String> {
    let held = member
       .get("roles")
       .map(|roles| roles.items())
@@ -229,18 +280,11 @@ async fn member_line((user, guild): Key) -> Result<String, String> {
       .iter()
       .filter_map(Value::unsigned)
       .collect::<Vec<_>>();
-   let server = document(
-      "SELECT CAST(v AS TEXT) FROM guilds WHERE k = ? LIMIT 1",
-      format!("{guild:020}"),
-   )
-   .await?;
    let date = member
       .get("joined_at")
       .and_then(|at| at.text())
       .and_then(|at| joined_date(&at));
-   let roles = server
-      .map(|server| roles(&server, &held))
-      .unwrap_or_default();
+   let roles = roles(&server_roles(guild).await?, &held);
    if date.is_none() && roles.is_empty() {
       return Ok(String::new());
    }
@@ -263,37 +307,94 @@ fn answer(key: Key) -> Option<String> {
    })
 }
 
-/// Reads the queued lines, then has the profile ask again if any changed.
+/// Keeps the line of `key`, and has the profile ask again if it changed.
+fn keep(key: Key, line: String) {
+   let changed = STATE.with_borrow_mut(|state| {
+      if state.lines.len() >= KEPT {
+         state.lines.clear();
+      }
+      let changed = state
+         .lines
+         .get(&key)
+         .map_or(!line.is_empty(), |(before, _)| *before != line);
+      state.lines.insert(key, (line, now()));
+      changed
+   });
+   if changed {
+      let _ = call(
+         Surface::Profile.name(),
+         ProfileOp::Refresh.name(),
+         &format!("{{\"user\":\"{}\"}}", key.0),
+      );
+   }
+}
+
+/// Reads the queued lines, and asks for the members Discord lacks, each once.
 async fn load() {
+   let mut missing = HashMap::<u64, Vec<u64>>::new();
    while let Some(key) = STATE.with_borrow_mut(|state| state.queue.pop_front()) {
-      let line = match member_line(key).await {
-         Ok(line) => line,
+      let line = match stored_member(key).await {
+         Ok(Some(member)) => member_line(key.1, &member).await,
+         Ok(None) => {
+            if STATE.with_borrow_mut(|state| state.asked.insert(key)) {
+               missing.entry(key.0).or_default().push(key.1);
+            }
+            // One that was answered since stays, stored or not.
+            let known = STATE.with_borrow(|state| state.lines.get(&key).cloned());
+            Ok(known.map(|(line, _)| line).unwrap_or_default())
+         },
+         Err(err) => Err(err),
+      };
+      match line {
+         Ok(line) => keep(key, line),
+         // What was known stays, and is read again when next asked for.
          Err(err) => {
             write(
                Level::Warn,
                &format!("member {} in {}: {err}", key.0, key.1),
             );
-            // What was known stays, and is read again when next asked for.
-            continue;
          },
-      };
-      let changed = STATE.with_borrow_mut(|state| {
-         if state.lines.len() >= KEPT {
-            state.lines.clear();
-         }
-         let changed = state
-            .lines
-            .get(&key)
-            .map_or(!line.is_empty(), |(before, _)| *before != line);
-         state.lines.insert(key, (line, now()));
-         changed
-      });
-      if changed {
-         let _ = call(
-            Surface::Profile.name(),
-            ProfileOp::Refresh.name(),
-            &format!("{{\"user\":\"{}\"}}", key.0),
+      }
+   }
+   for (user, guilds) in missing {
+      for guilds in guilds.chunks(GUILDS_ASKED) {
+         let list = guilds
+            .iter()
+            .map(|guild| format!("\"{guild}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+         let asked = call(
+            Surface::Presence.name(),
+            PresenceOp::RequestMembers.name(),
+            &format!("{{\"guilds\":[{list}],\"user_ids\":[\"{user}\"]}}"),
          );
+         // Older hosts take no requests, and the line stays away there. Without
+         // a connection it is asked for again.
+         if matches!(asked, Err(UiError::Failed)) {
+            STATE.with_borrow_mut(|state| {
+               state.asked.retain(|(who, guild)| *who != user || !guilds.contains(guild));
+            });
+         }
+      }
+   }
+}
+
+/// Draws the lines of the members a request was answered with.
+async fn answered(payload: &Value) {
+   let Some(guild) = payload.get("guild").and_then(|id| id.unsigned()) else {
+      return;
+   };
+   for member in payload.get("members").map(|list| list.items()).unwrap_or_default() {
+      let user = member.get("user").and_then(|user| user.get("id"));
+      let Some(user) = user.and_then(|id| id.unsigned()) else {
+         continue;
+      };
+      let key = (user, guild);
+      if !STATE.with_borrow(|state| state.asked.contains(&key)) {
+         continue;
+      }
+      if let Ok(line) = member_line(guild, &member).await {
+         keep(key, line);
       }
    }
 }
@@ -304,7 +405,7 @@ struct BetterMutualServers;
    grants: [gateway, surfaces],
    platform: "desktop",
    description: "Shows roles and join dates in the Mutual Servers list.",
-   version: "1.0.2",
+   version: "1.1.0",
    author: "Cindercord",
 )]
 impl Plugin for BetterMutualServers {
@@ -316,7 +417,19 @@ impl Plugin for BetterMutualServers {
          "null",
       )
       .map_err(|err| format!("no line under mutual servers here: {}", err.name()))?;
-      LISTENER.set(Some(listener));
+      let chunks = listen(
+         PRESENCE,
+         Surface::Presence.name(),
+         PresenceKind::MembersChunk.name(),
+         "null",
+      );
+      LISTENERS.set(std::iter::once(listener).chain(chunks).collect());
+      let all = Filter {
+         channel: None,
+         guild:   None,
+         author:  None,
+      };
+      CONNECTS.set(subscribe(READY, Event::Ready.name(), all).ok());
       Ok(())
    }
 
@@ -324,6 +437,18 @@ impl Plugin for BetterMutualServers {
       let payload = Value::parse(&payload)?;
       let id = |key| payload.get(key)?.unsigned();
       answer((id("user")?, id("guild")?))
+   }
+
+   async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
+      if tag == PRESENCE
+         && let Some(payload) = Value::parse(&payload)
+      {
+         answered(&payload).await;
+      }
+   }
+
+   async fn gateway_event(_tag: u32, _payload: &Payload) {
+      STATE.with_borrow_mut(|state| state.asked.clear());
    }
 
    async fn deferred(tag: u32, _id: u64) {

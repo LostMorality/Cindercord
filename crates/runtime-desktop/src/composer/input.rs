@@ -8,10 +8,12 @@ use std::{
    sync::{
       Arc,
       Mutex,
+      Once,
       OnceLock,
       PoisonError,
       atomic::{
          AtomicU64,
+         AtomicUsize,
          Ordering,
       },
       mpsc,
@@ -65,6 +67,13 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 /// on that bar's channel even while Discord is in the background, where
 /// [`DRAWN`] keeps the channel from before.
 static BY_WINDOW: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+/// The channel of each chat pane whose message box was drawn, by the pane's
+/// address. Two panes side by side, a channel and its thread, both draw every
+/// frame, so [`DRAWN`] says nothing about which one a menu is in.
+#[cfg(x86_desktop)]
+static BY_PANE: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+/// The pane that message box is in, by address.
+static PANE: AtomicUsize = AtomicUsize::new(0);
 
 /// Reads of a message box's text, answered before the edits of the same draw.
 static READS: Mutex<Vec<Read>> = Mutex::new(Vec::new());
@@ -73,6 +82,9 @@ static NEXT_READ: AtomicU64 = AtomicU64::new(0);
 struct Read {
    id:      u64,
    channel: u64,
+   /// The account in front as it was asked for. It is answered only when the
+   /// box may be taken for that account's.
+   front:   Option<u64>,
    done:    mpsc::Sender<String>,
 }
 
@@ -101,6 +113,9 @@ pub enum Change {
       text:      String,
       selection: Option<(usize, usize)>,
    },
+   /// Closes or changes the reply the box has open.
+   #[cfg(x86_desktop)]
+   Reply(crate::reply_commands::Change),
 }
 
 pub(super) fn install(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
@@ -140,6 +155,36 @@ pub(super) fn bar_draws_field() -> bool {
    INPUT.get().is_some_and(|input| input.field.is_none())
 }
 
+/// Has [`super::room`] place the message box of `pane` in the render about to
+/// run, while plugins have buttons beside it.
+///
+/// # Safety
+///
+/// Called on GPUI's thread ahead of the render that draws the box, with its
+/// live pane and Context.
+pub(super) unsafe fn make_room(pane: usize, cx: usize) -> Option<super::room::Drawing> {
+   static UNREAD: Once = Once::new();
+   if !super::room::active() || !crate::elements::supported() {
+      return None;
+   }
+   let input = INPUT.get()?;
+   let editor = ptr::with_exposed_provenance::<u8>(pane).wrapping_add(input.editor);
+   // SAFETY: the pane owns this editor entity, which no lease holds before
+   // its render, and the Context borrows the App, all on GPUI's thread.
+   let text = unsafe {
+      let app = ptr::with_exposed_provenance::<*mut c_void>(cx).read();
+      crate::modal::editor_text(app, editor)
+   };
+   // Text that cannot be read is no empty box, which would move back.
+   let Some(text) = text else {
+      UNREAD.call_once(|| {
+         log::warn!("composer room: the message box's text cannot be read, it stays in place");
+      });
+      return None;
+   };
+   Some(super::room::begin(pane, &text))
+}
+
 unsafe extern "C" fn field_detour(
    a0: usize,
    a1: usize,
@@ -154,8 +199,11 @@ unsafe extern "C" fn field_detour(
    let previous_field = FIELD_DRAWN.replace(false);
    #[cfg(any(x86_desktop, target_os = "macos"))]
    let previous_list = LIST_DRAWN.replace(false);
+   // SAFETY: the render's own pane and Context, before it runs.
+   let drawing = super::room::DRAWING.replace(unsafe { make_room(a0, a4) });
    // SAFETY: forwards every argument to the render.
    let mut out = unsafe { orig(a0, a1, a2, a3, a4) };
+   super::room::DRAWING.set(drawing);
    IN_FIELD.set(in_field);
    if FIELD_DRAWN.replace(previous_field) {
       // SAFETY: the render has released its child borrows. Its pane,
@@ -170,14 +218,18 @@ unsafe extern "C" fn field_detour(
    out
 }
 
+/// Whether this is GPUI's own thread, or it is not known yet which is.
+pub fn on_ui_thread() -> bool {
+   UI_THREAD
+      .get()
+      .is_none_or(|id| *id == thread::current().id())
+}
+
 /// The open channel, for a caller that waits on its message box's next draw,
 /// which GPUI's own thread can't.
 fn waited_channel(desktop: &Desktop) -> Result<u64, UiRefusal> {
    INPUT.get().ok_or(UiRefusal::NotFoundInThisBuild)?;
-   if UI_THREAD
-      .get()
-      .is_none_or(|id| *id == thread::current().id())
-   {
+   if on_ui_thread() {
       return Err(UiRefusal::Failed);
    }
    desktop
@@ -189,13 +241,19 @@ fn waited_channel(desktop: &Desktop) -> Result<u64, UiRefusal> {
 
 /// What the open channel's message box holds.
 pub fn text(desktop: &Desktop) -> Option<String> {
+   let front = phoenix_runtime::account::current_user();
    let channel = waited_channel(desktop).ok()?;
    let id = NEXT_READ.fetch_add(1, Ordering::Relaxed);
    let (done, reply) = mpsc::channel();
    READS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .push(Read { id, channel, done });
+      .push(Read {
+         id,
+         channel,
+         front,
+         done,
+      });
    super::buttons::invalidate_composers();
    let text = reply.recv_timeout(Duration::from_secs(1)).ok();
    if text.is_none() {
@@ -223,7 +281,7 @@ pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
 pub fn edit(change: Change) -> Result<(), UiRefusal> {
    INPUT.get().ok_or(UiRefusal::NotFoundInThisBuild)?;
    let channel = drawn_channel().ok_or(UiRefusal::Failed)?;
-   if UI_THREAD.get().is_none_or(|id| *id == thread::current().id()) {
+   if on_ui_thread() {
       push(channel, change);
       return Ok(());
    }
@@ -277,6 +335,12 @@ pub fn drawn_channel() -> Option<u64> {
    Some(DRAWN.load(Ordering::Relaxed)).filter(|&channel| channel != 0)
 }
 
+/// [`PANE`], 0 before one was drawn. It may have closed since, so only
+/// `read_memory` may follow it.
+pub fn drawn_pane() -> usize {
+   PANE.load(Ordering::Relaxed)
+}
+
 /// The channel whose message box `window` (a `&Window` GPUI hands a
 /// listener) drew last, if it drew one.
 pub fn window_channel(window: usize) -> Option<u64> {
@@ -286,6 +350,36 @@ pub fn window_channel(window: usize) -> Option<u64> {
       .iter()
       .find(|&&(drawn_in, _)| drawn_in == window)
       .map(|&(_, channel)| channel)
+}
+
+/// The channel of the message box in the chat pane at `pane`, once drawn.
+#[cfg(x86_desktop)]
+pub fn pane_channel(pane: usize) -> Option<u64> {
+   BY_PANE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .find(|&&(drawn, _)| drawn == pane)
+      .map(|&(_, channel)| channel)
+}
+
+/// Keeps `channel` as the one of `pane`, the last one drawn at the end, or
+/// forgets the pane's when it is 0.
+#[cfg(x86_desktop)]
+fn record_pane(panes: &mut Vec<(usize, u64)>, pane: usize, channel: u64) {
+   /// Past what one screen shows; the longest undrawn goes first.
+   const MAX: usize = 32;
+   if panes.last() == Some(&(pane, channel)) {
+      return;
+   }
+   panes.retain(|&(drawn, _)| drawn != pane);
+   if channel == 0 {
+      return;
+   }
+   if panes.len() >= MAX {
+      panes.remove(0);
+   }
+   panes.push((pane, channel));
 }
 
 fn record_window(window: usize, channel: u64) {
@@ -428,6 +522,12 @@ unsafe fn insert_text(insert: Insert, entity: *const u8, app: *mut c_void, text:
 pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize) {
    let Some(input) = INPUT.get() else { return };
    UI_THREAD.get_or_init(|| thread::current().id());
+   #[cfg(x86_desktop)]
+   record_pane(
+      &mut BY_PANE.lock().unwrap_or_else(PoisonError::into_inner),
+      pane,
+      channel as u64,
+   );
    if channel != 0 {
       record_window(window, channel as u64);
       #[cfg(all(x86_desktop, windows))]
@@ -457,6 +557,7 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
    unsafe {
       super::draft::drawn(pane, channel as u64, cx);
    }
+   PANE.store(pane, Ordering::Relaxed);
    let pane = ptr::with_exposed_provenance::<u8>(pane);
    #[cfg(any(x86_desktop, target_os = "macos"))]
    crate::ctrl_enter::message_box_drawn(
@@ -468,7 +569,9 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
    let reads: Vec<_> = READS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .extract_if(.., |read| read.channel == channel as u64)
+      .extract_if(.., |read| {
+         read.channel == channel as u64 && crate::clients::reads_as(pane.addr(), read.front)
+      })
       .collect();
    if !reads.is_empty() {
       // SAFETY: the pane owns this editor entity, unleased now that its
@@ -494,6 +597,16 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
    let mut changed = false;
    let mut focus = false;
    for edit in edits {
+      #[cfg(x86_desktop)]
+      if let Change::Reply(change) = *edit.change {
+         // SAFETY: as above, with the pane's own Context.
+         let done = unsafe {
+            crate::reply_commands::change(pane.cast_mut(), channel as u64, cx.addr(), change)
+         };
+         changed |= done;
+         let _ = edit.done.send(done);
+         continue;
+      }
       // SAFETY: as above, one edit at a time on GPUI's thread.
       let done = unsafe { run(&edit.change, editor, app, input.insert) };
       changed |= done;
@@ -553,7 +666,7 @@ unsafe fn run(change: &Change, editor: *const u8, app: *mut c_void, insert: Inse
          return false;
       };
       let (range, text, after) = match change {
-         Change::Insert(_) => unreachable!("inserted above"),
+         Change::Insert(_) | Change::Reply(_) => unreachable!("run above"),
          Change::Replace { start, end, text } => {
             let (Some(start), Some(end)) = (draft::byte_at(&current, *start), draft::byte_at(&current, *end))
             else {
@@ -593,4 +706,29 @@ unsafe fn run(change: &Change, editor: *const u8, app: *mut c_void, insert: Inse
    }
    #[cfg(not(x86_desktop))]
    false
+}
+
+#[cfg(all(test, x86_desktop))]
+mod tests {
+   use super::record_pane;
+
+   #[test]
+   fn each_pane_keeps_its_own_channel() {
+      let mut panes = Vec::new();
+      for _ in 0..3 {
+         record_pane(&mut panes, 1, 10);
+         record_pane(&mut panes, 2, 20);
+      }
+      assert_eq!(panes, [(1, 10), (2, 20)]);
+      record_pane(&mut panes, 1, 11);
+      assert_eq!(panes, [(2, 20), (1, 11)]);
+      for pane in 3..40 {
+         record_pane(&mut panes, pane, 5);
+         record_pane(&mut panes, 1, 11);
+      }
+      assert_eq!(panes.len(), 32);
+      assert_eq!(panes.last(), Some(&(1, 11)));
+      record_pane(&mut panes, 1, 0);
+      assert_eq!((panes.len(), panes.last()), (31, Some(&(39, 5))));
+   }
 }

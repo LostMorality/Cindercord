@@ -101,7 +101,7 @@ fn bulk_links(b: &Builder) -> RawDiv {
 
 /// Shows Sunbird's plugins folder in the file manager. The opener waits for
 /// its child, so it runs off Discord's UI thread.
-pub(super) fn open_folder() {
+pub fn open_folder() {
    let Some(dir) = phoenix_runtime::state().map(phoenix_runtime::State::plugins_dir) else {
       return;
    };

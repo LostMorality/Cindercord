@@ -165,12 +165,22 @@ fn picture(payload: &Value) -> Option<String> {
 fn rows() -> String {
    let children = ENGINES
       .iter()
-      .map(|(label, _)| format!(r#"{{"id":"{ROW}-{label}","label":"{label}"}}"#))
+      .map(|(label, base)| {
+         format!(
+            r#"{{"id":"{ROW}-{label}","label":"{label}","icon":"https://icons.duckduckgo.com/ip3/{}.ico"}}"#,
+            host(base)
+         )
+      })
       .collect::<Vec<_>>()
       .join(",");
    format!(
       r#"[{{"id":"{ROW}","label":"{LABEL}","icon":"MagnifyingGlass","group":["copy-link","copy-native-link"],"children":[{children},{{"id":"{ROW}-all","label":"{ALL}","icon":"LinkExternalMedium"}}]}}]"#
    )
+}
+
+/// The host in the address `base`.
+fn host(base: &str) -> &str {
+   base.split('/').nth(2).unwrap_or(base)
 }
 
 /// Listens for the menu on a picture, `None` where the host has no such menu.
@@ -221,8 +231,8 @@ struct ReverseImageSearch;
 #[sunbird_sdk::plugin(
    grants: [http, surfaces],
    description: "Adds ImageSearch to image context menus",
-   version: "1.0.2",
-   min_sunbird: "2026.12.24.0100",
+   version: "1.0.3",
+   min_sunbird: "2026.12.25.1200",
    author: "Lil Poop",
 )]
 impl Plugin for ReverseImageSearch {

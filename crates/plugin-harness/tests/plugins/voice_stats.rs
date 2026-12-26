@@ -192,3 +192,21 @@ scenario!(turning_it_off_saves_the_call_going_on, |app| {
    app.turn(true);
    assert_eq!(seconds(app, FRIEND), 2);
 });
+
+scenario!(
+   the_microphone_stays_off_the_panel_by_a_direct_message,
+   storage = Some(r#"{"VoiceStats_totals":{"77":65}}"#),
+   |app| {
+      let drawn = app.decorations(Decoration::ProfileSection, FRIEND);
+      let time = drawn.last().expect("the time is drawn");
+      let shape = time
+         .pieces
+         .iter()
+         .map(|piece| (piece.text.as_str(), piece.icons.len()))
+         .collect::<Vec<_>>();
+      assert_eq!(shape, [("", 1), ("1m 5s", 0)]);
+      let cards = |at: usize| time.pieces[at].detail.cards.as_deref();
+      assert_eq!(cards(0), Some(&["popout".to_owned(), "modal".to_owned()][..]));
+      assert_eq!(cards(1), None);
+   }
+);

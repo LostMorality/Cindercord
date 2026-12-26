@@ -251,15 +251,17 @@ pub fn add(app: &Path, launcher: &Path) -> misstep::Result<()> {
 /// Removes Cindercord's shortcuts and hands every other one that starts
 /// `launcher` to `discord`. Without a Discord left for them, those go too.
 pub fn remove(launcher: &Path, discord: Option<&Path>) -> misstep::Result<()> {
-   delete(&[MAIN, SAFE_MODE, UNINSTALL])?;
-   hand_over(launcher, discord)
+   let deleted = delete(&[MAIN, SAFE_MODE, UNINSTALL]);
+   hand_over(launcher, discord)?;
+   deleted
 }
 
 /// Removes Sunbird's shortcuts and points every other one that starts its
 /// `old` launcher, such as a taskbar pin, at `launcher`.
 pub fn take_over(old: &Path, launcher: &Path) -> misstep::Result<()> {
-   delete(&["Sunbird.lnk", "Sunbird (access gate only).lnk"])?;
-   hand_over(old, Some(launcher))
+   let deleted = delete(&["Sunbird.lnk", "Sunbird (access gate only).lnk"]);
+   hand_over(old, Some(launcher))?;
+   deleted
 }
 
 /// Adds a Start Menu and a Desktop shortcut that start Discord itself.
@@ -275,14 +277,20 @@ pub fn add_discord(exe: &Path) -> misstep::Result<()> {
 }
 
 /// Deletes the shortcuts called `names` from the Start Menu and the Desktop.
+/// Every one is tried before the first failure is told.
 fn delete(names: &[&str]) -> misstep::Result<()> {
+   let mut result = Ok(());
    for folder in [&FOLDER_PROGRAMS, &FOLDER_DESKTOP] {
       let folder = known_folder(folder)?;
       for name in names {
-         let _ = fs::remove_file(folder.join(name));
+         if let Err(err) = fs::remove_file(folder.join(name))
+            && err.kind() != std::io::ErrorKind::NotFound
+         {
+            result = result.and(Err(err.into()));
+         }
       }
    }
-   Ok(())
+   result
 }
 
 /// Points every shortcut that starts `from` at `to`, or deletes it without
@@ -301,7 +309,9 @@ fn hand_over(from: &Path, to: Option<&Path>) -> misstep::Result<()> {
          let _ = fs::remove_file(&lnk);
          continue;
       };
-      let icon = shortcut.icon.as_os_str().is_empty() || same_path(&shortcut.icon, from);
+      let icon = shortcut.icon.as_os_str().is_empty()
+         || same_path(&shortcut.icon, from)
+         || is_chosen_icon(&shortcut.icon);
       let _ = shortcut
          .set_target(to)
          .and_then(|()| if icon { shortcut.set_icon(to) } else { Ok(()) })
@@ -323,7 +333,8 @@ pub fn route(app: &Path, launcher: &Path) -> misstep::Result<()> {
    // these shortcuts took their icon from.
    if let Some(client) = crate::discord::client(app) {
       for lnk in links()? {
-         let _ = repair_icon(&lnk, launcher, &client);
+         let icon = if is_own(&lnk) { launcher } else { &client };
+         let _ = repair_icon(&lnk, launcher, icon);
       }
    }
    Ok(())
@@ -354,6 +365,24 @@ fn links() -> misstep::Result<Vec<PathBuf>> {
       .map(|entry| entry.path())
       .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lnk")))
       .collect())
+}
+
+/// Whether `shortcut` is one [`add`] made, or a pin of it.
+fn is_own(shortcut: &Path) -> bool {
+   shortcut
+      .file_name()
+      .and_then(OsStr::to_str)
+      .is_some_and(|name| name.starts_with("Cindercord"))
+}
+
+/// Whether `icon` is the image the App Icon setting drew, `icon-<crc>.ico`
+/// (`crates/runtime-desktop/src/app_icon.rs`). It can go with the settings.
+fn is_chosen_icon(icon: &Path) -> bool {
+   icon
+      .file_name()
+      .and_then(OsStr::to_str)
+      .and_then(|name| name.strip_prefix("icon-")?.strip_suffix(".ico"))
+      .is_some_and(|crc| crc.len() == 8 && crc.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Shortcuts that may start Discord. Cindercord's own are left out.
@@ -491,4 +520,23 @@ fn repair_icon(shortcut: &Path, launcher: &Path, icon: &Path) -> misstep::Result
 
 fn until_nul(units: &[u16]) -> &[u16] {
    &units[..units.iter().position(|&unit| unit == 0).unwrap_or(units.len())]
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn knows_its_own_shortcuts_and_chosen_icons() {
+      for name in [MAIN, SAFE_MODE] {
+         assert!(is_own(&Path::new(r"C:\Desktop").join(name)));
+      }
+      for name in ["Discord.lnk", "Sunbird.lnk", "Discord PTB.lnk"] {
+         assert!(!is_own(&Path::new(r"C:\Desktop").join(name)));
+      }
+      assert!(is_chosen_icon(Path::new(r"C:\home\icon-00c0ffee.ico")));
+      for name in ["Discord.exe", "Cindercord.exe", "icon-mine.ico", "icon-00c0ffee.png"] {
+         assert!(!is_chosen_icon(&Path::new(r"C:\home").join(name)));
+      }
+   }
 }

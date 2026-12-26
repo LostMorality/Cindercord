@@ -2,6 +2,7 @@ use phoenix_runtime::{
    Decoration,
    HeldKeys,
    MountSlot,
+   Surface,
 };
 use plugin_harness::{
    App,
@@ -12,6 +13,7 @@ use plugin_harness::{
    scenario,
 };
 use serde::Serialize;
+use serde_json::json;
 
 const TRANSLATE: &str = "https://translate-pa.googleapis.com/v1/translate";
 const DEEPL: &str = "https://api-free.deepl.com/v2/translate";
@@ -89,6 +91,11 @@ fn under(app: &App, message: u64) -> Vec<String> {
       .collect()
 }
 
+/// Whether the client draws a translation in pieces.
+fn pieces(app: &App) -> bool {
+   !matches!(app.host(), Host::Android | Host::Ios)
+}
+
 fn note(translation: &str, from: &str) -> String {
    format!("{translation}\n(translated from {from} - Dismiss)")
 }
@@ -133,14 +140,36 @@ scenario!(dismisses_the_translation_when_it_is_clicked, |app| {
    app.action().press(&message);
    let drawn = app.decorations(Decoration::MessageContentMarkup, 900);
 
-   assert!(
-      !app.click(&message, HeldKeys::default()),
-      "the message itself stays Discord's"
-   );
+   assert!(!app.click(&message, HeldKeys::default()), "the message itself stays Discord's");
    assert_eq!(under(app, 900), [note("hello", "Spanish")]);
 
-   assert!(app.click_on(&message, HeldKeys::default(), Some(drawn[0].decorator)));
+   if pieces(app) {
+      // Only its Dismiss takes a click, as in the original.
+      assert!(!app.click_on(&message, HeldKeys::default(), Some(drawn[0].decorator)));
+      assert_eq!(under(app, 900), [note("hello", "Spanish")]);
+      assert!(app.click_named(&message, drawn[0].decorator, "dismiss"));
+   } else {
+      assert!(app.click_on(&message, HeldKeys::default(), Some(drawn[0].decorator)));
+   }
    assert_eq!(under(app, 900), Vec::<String>::new());
+});
+
+scenario!(draws_the_icon_and_a_link_to_dismiss_in_italics, |app| {
+   google(app, "hello", "es");
+   app.action().press(&Message::new(900).saying("hola"));
+   if !pieces(app) {
+      return;
+   }
+   let drawn = app.decorations(Decoration::MessageContentMarkup, 900);
+   let [text, from, dismiss, end] = &drawn[0].pieces[..] else {
+      panic!("{} pieces", drawn[0].pieces.len());
+   };
+   assert_eq!(text.icons.len(), 1);
+   assert!([text, from, dismiss, end].iter().all(|piece| piece.detail.italic));
+   assert_eq!(text.detail.color.as_deref(), Some("text-muted"));
+   assert_eq!(dismiss.text, "Dismiss");
+   assert_eq!(dismiss.detail.color.as_deref(), Some("text-link"));
+   assert_eq!(dismiss.detail.press.as_deref(), Some("dismiss"));
 });
 
 scenario!(translates_from_the_toolbar, |app| {
@@ -363,5 +392,50 @@ scenario!(the_button_and_the_setting_edit_the_same_languages, |app| {
       app.fetched()
          .last()
          .is_some_and(|url| url.contains("sourceLanguage=auto&query.targetLanguage=en&"))
+   );
+});
+
+scenario!(holds_the_buttons_tooltip_as_it_translates_a_message, |app| {
+   google(app, "hello", "es");
+   if !matches!(app.host(), Host::Android | Host::Ios) {
+      app.offers(Surface::Composer);
+   }
+   app.setting("autoTranslate").switch(true);
+
+   drop(app.post(Draft::new("hola")));
+
+   let calls = app.composer_calls();
+   let held = calls.iter().find(|(op, _)| op == "hold-tooltip");
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      assert!(held.is_none());
+   } else {
+      let (_, args) = held.expect("the tooltip is held");
+      assert_eq!(args["text"], json!("Auto Translate Enabled"));
+      assert_eq!(args["ms"], 2000);
+      assert!(!app.toasts().contains(&"Auto Translate Enabled".to_owned()));
+   }
+});
+
+scenario!(its_language_lists_can_be_searched, |app| {
+   app.setting("manageTranslateSettings").press();
+   if !matches!(app.host(), Host::Android | Host::Ios) {
+      assert_eq!(app.page().searches(), vec!["Select a language"; app.page().searches().len()]);
+      assert!(app.page().searches().len() >= 2);
+   }
+});
+
+scenario!(translates_only_what_is_selected, |app| {
+   if !matches!(app.host(), Host::Linux | Host::Windows) {
+      return;
+   }
+   google(app, "hello", "es");
+   app.select_text("hola");
+   app.action().press(&Message::new(900).saying("hola amigo"));
+   let fetched = app.fetched();
+   assert!(
+      fetched
+         .iter()
+         .any(|url| url.contains("hola") && !url.contains("amigo")),
+      "{fetched:?}"
    );
 });

@@ -28,11 +28,14 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::Decoration;
+#[cfg(x86_desktop)]
+use phoenix_sigs::locate::message_time::RowList;
 use phoenix_sigs::locate::{
    Frame,
    header,
 };
 
+#[cfg(x86_desktop)] use crate::gpui::SharedString;
 use crate::{
    accessories::{
       self,
@@ -98,6 +101,8 @@ pub struct Symbols {
    slots:    Vec<usize>,
    /// [`header::HeaderSite::trailing`] at each site.
    trailing: Vec<Option<usize>>,
+   #[cfg(x86_desktop)]
+   time:     Option<TimeRow>,
 }
 
 /// Discord's node builders that decorations are drawn with.
@@ -200,14 +205,16 @@ impl Scale {
    }
 }
 
-/// The `SmolStr` Discord keeps node text in, built so it owns nothing: up to
-/// 23 bytes inline after the length byte, longer text as a `&'static str`.
+/// The `SmolStr` Discord keeps node text in. All but [`Self::shared`] own
+/// nothing: up to 23 bytes inline after the length byte, longer text as a
+/// `&'static str`.
 #[repr(C, align(8))]
 pub struct SmolStr([u8; 24]);
 
 impl SmolStr {
    const INLINE: usize = 23;
    const STATIC: u8 = 0x18;
+   const HEAP: u8 = 0x19;
    /// Longer text is kept for good, so it is cut to this many bytes, and only
    /// this many distinct ones are kept before the rest are shortened instead.
    const MAX: usize = 64;
@@ -237,11 +244,123 @@ impl SmolStr {
       Self(raw)
    }
 
+   /// `text` whole, longer text as an `Arc` of Discord's allocator that goes
+   /// with its last holder. The one this returns must move into Discord or
+   /// [`Self::release`].
+   pub(crate) fn shared(text: &str) -> Self {
+      if text.len() <= Self::INLINE {
+         return Self::inline(text);
+      }
+      let Some(arc) = HostArc::new(text) else {
+         return Self::new(text);
+      };
+      let mut raw = [0; 24];
+      raw[0] = Self::HEAP;
+      raw[8..16].copy_from_slice(&arc.at.to_ne_bytes());
+      raw[16..].copy_from_slice(&arc.len.to_ne_bytes());
+      Self(raw)
+   }
+
+   /// Gives up what [`Self::shared`] made and nothing took.
+   #[cfg(x86_desktop)]
+   pub(crate) fn release(self) {
+      if self.0[0] != Self::HEAP {
+         return;
+      }
+      let word = |at: usize| {
+         let mut bytes = [0; size_of::<usize>()];
+         bytes.copy_from_slice(&self.0[at..at + size_of::<usize>()]);
+         usize::from_ne_bytes(bytes)
+      };
+      let arc = HostArc {
+         at:  word(8),
+         len: word(16),
+      };
+      // SAFETY: `shared` made it, and this is the reference it holds.
+      unsafe { arc.release() };
+   }
+
    fn inline(text: &str) -> Self {
       let mut raw = [0; 24];
       raw[0] = u8::try_from(text.len()).unwrap_or(0);
       raw[1..=text.len()].copy_from_slice(text.as_bytes());
       Self(raw)
+   }
+}
+
+/// An `Arc<str>` as Discord keeps one: a strong and a weak count, then the
+/// text.
+#[derive(Clone, Copy)]
+struct HostArc {
+   at:  usize,
+   len: usize,
+}
+
+impl HostArc {
+   const TEXT: usize = 2 * size_of::<usize>();
+
+   const fn bytes(len: usize) -> usize {
+      (Self::TEXT + len).next_multiple_of(align_of::<usize>())
+   }
+
+   /// Whether it can be an `Arc<str>` of Discord's at all: aligned to its
+   /// counts, with a length an allocation can have.
+   const fn plausible(&self) -> bool {
+      const MOST: usize = isize::MAX.cast_unsigned() - HostArc::TEXT - align_of::<usize>();
+      self.at != 0 && self.at.is_multiple_of(align_of::<usize>()) && self.len <= MOST
+   }
+
+   /// A new one with one reference, or `None` without Discord's allocator.
+   #[expect(clippy::cast_ptr_alignment, reason = "allocated with a word's alignment")]
+   fn new(text: &str) -> Option<Self> {
+      let (Some(alloc), Some(_)) = crate::discord::host_allocator() else {
+         return None;
+      };
+      // SAFETY: Discord's allocator, given the layout its `Arc<str>` frees with;
+      // the buffer holds both counts and the text.
+      unsafe {
+         let at = alloc(Self::bytes(text.len()), align_of::<usize>());
+         if at.is_null() {
+            return None;
+         }
+         at.cast::<[usize; 2]>().write([1, 1]);
+         at.add(Self::TEXT).copy_from_nonoverlapping(text.as_ptr(), text.len());
+         Some(Self {
+            at:  at.expose_provenance(),
+            len: text.len(),
+         })
+      }
+   }
+
+   /// Drops one reference, freeing the text with the last.
+   ///
+   /// # Safety
+   ///
+   /// `at` is a live `Arc<str>` of `len` bytes, one reference to which is the
+   /// caller's to give up.
+   #[expect(clippy::cast_ptr_alignment, reason = "an `Arc` aligned to its counts")]
+   unsafe fn release(self) {
+      use std::sync::atomic::{
+         AtomicUsize,
+         Ordering,
+         fence,
+      };
+      // SAFETY: forwarded from the caller; the counts and free are `Arc`'s own.
+      unsafe {
+         let at = std::ptr::with_exposed_provenance_mut::<u8>(self.at);
+         let counts = at.cast::<AtomicUsize>();
+         if (*counts).fetch_sub(1, Ordering::Release) != 1 {
+            return;
+         }
+         fence(Ordering::Acquire);
+         if (*counts.add(1)).fetch_sub(1, Ordering::Release) != 1 {
+            return;
+         }
+         fence(Ordering::Acquire);
+         if let (_, Some(dealloc)) = crate::discord::host_allocator() {
+            dealloc(at, Self::bytes(self.len), align_of::<usize>());
+         }
+      }
    }
 }
 
@@ -290,12 +409,54 @@ pub fn chrome_px(px: f32) -> f32 {
    CHROME.get().map_or(px, |scale| unsafe { scale.apply(px) })
 }
 
+/// Reads Discord's zoom alone, and the setting it reads.
+#[cfg(x86_desktop)]
+static ZOOM: OnceLock<(ReadFn, usize)> = OnceLock::new();
+
+/// Takes Discord's zoom for [`zoom_px`], where it is found.
+#[cfg(x86_desktop)]
+pub fn locate_zoom(ix: &crate::located::LazyIndex<'_>) {
+   match crate::located::ZOOM.get(ix) {
+      Ok(zoom) => {
+         // SAFETY: the locator found this reader in Discord's own scale.
+         let read = unsafe { std::mem::transmute::<usize, ReadFn>(zoom.read) };
+         let _ = ZOOM.set((read, zoom.setting));
+      },
+      Err(err) => {
+         log::warn!("zoom: {err}");
+         locate_chrome_scale(ix);
+      },
+   }
+}
+
+/// `px` at Discord's zoom alone, as the buttons it draws on media are:
+/// [`chrome_px`] can carry the chat font size too, as rems do. Only the UI
+/// thread may call it, from a render.
+#[cfg(x86_desktop)]
+pub fn zoom_px(px: f32) -> f32 {
+   ZOOM.get().map_or_else(
+      || chrome_px(px),
+      // SAFETY: called from a render on the UI thread, as Discord's own
+      // renders call the reader with this setting.
+      |&(read, setting)| px * unsafe { read(setting as *const c_void) },
+   )
+}
+
 /// `Some(Hsla)` as the name producers take the name's color: a `u32` tag, then
 /// the color.
 #[repr(C)]
-struct NameColor {
+pub struct NameColor {
    tag:  u32,
    hsla: [f32; 4],
+}
+
+impl NameColor {
+   pub fn of(argb: u32) -> Self {
+      Self {
+         tag:  1,
+         hsla: crate::gpui::argb_to_hsla(argb),
+      }
+   }
 }
 
 /// The tint of the message rendering on this thread, as its name's color.
@@ -304,10 +465,43 @@ fn name_tint() -> Option<NameColor> {
       return None;
    }
    let argb = accessories::cached_tint(accessories::current_rendering_message_id())?;
-   Some(NameColor {
-      tag:  1,
-      hsla: crate::gpui::argb_to_hsla(argb),
-   })
+   Some(NameColor::of(argb))
+}
+
+/// What plugins draw in place of the name of the message rendering on this
+/// thread, and its color.
+fn renamed() -> Option<(Option<String>, Option<NameColor>)> {
+   let items = author_items(accessories::current_rendering_message_id())?;
+   let name = crate::names::first(&items, |names| names.name.as_ref());
+   let color = crate::names::first(&items, |names| names.color.as_ref())
+      .and_then(crate::names::color)
+      .map(NameColor::of);
+   Some((name.map(ToOwned::to_owned), color))
+}
+
+/// What the header decorations drew for the author of `message_id`.
+fn author_items(message_id: u64) -> Option<Vec<RenderedAccessory>> {
+   if message_id < MIN_SNOWFLAKE || !HEADERS.active() {
+      return None;
+   }
+   HEADERS.lookup(author_of(message_id)?)
+}
+
+/// Whether a plugin hides Discord's tag after the author of the message
+/// rendering on this thread.
+#[cfg(x86_desktop)]
+pub fn hides_tag() -> bool {
+   author_items(accessories::current_rendering_message_id())
+      .is_some_and(|items| items.iter().any(|item| item.hides_tag))
+}
+
+/// A node that draws nothing, once Discord's node builders were found.
+#[cfg(x86_desktop)]
+pub fn empty_node() -> Option<*mut c_void> {
+   let fns = SYMBOLS.get()?.nodes.text.as_ref()?;
+   // SAFETY: called where Discord's own render code makes a node.
+   let node = unsafe { (fns.new)() };
+   (!node.is_null()).then_some(node)
 }
 
 /// The name producer up to its color, then the rest of its registers and the
@@ -377,15 +571,37 @@ unsafe extern "C" fn producer_detour<const PRODUCER: usize>(
       return std::ptr::null_mut();
    };
    let tint = std::panic::catch_unwind(name_tint).ok().flatten();
-   let color = tint.as_ref().map_or(color, std::ptr::from_ref);
+   let (name, own) = std::panic::catch_unwind(renamed)
+      .ok()
+      .flatten()
+      .unwrap_or_default();
+   let color = tint
+      .as_ref()
+      .or(own.as_ref())
+      .map_or(color, std::ptr::from_ref);
+   let theirs = HostArc { at: a1, len: a2 };
+   let ours = name
+      .filter(|_| theirs.plausible() && crate::names::HEADER_NAME.load(std::sync::atomic::Ordering::Acquire))
+      .and_then(|name| HostArc::new(&name));
+   let name = ours.unwrap_or(theirs);
    // SAFETY: forwards the producer's own arguments, the color swapped for one
-   // of the same layout that outlives the call.
-   unsafe { orig(a0, a1, a2, color, a4, a5, s0, s1, s2, s3, s4, s5, s6, s7) }
+   // of the same layout that outlives the call and the name for one it owns
+   // as it does its own.
+   let node = unsafe {
+      orig(
+         a0, name.at, name.len, color, a4, a5, s0, s1, s2, s3, s4, s5, s6, s7,
+      )
+   };
+   if ours.is_some() {
+      // SAFETY: the producer was handed this reference and never saw it.
+      unsafe { theirs.release() };
+   }
+   node
 }
 
 /// Hooks the header builders' name calls, from `DllMain`.
 pub fn install(image: &Image<'static>, found: Result<Located, String>) {
-   let (symbols, sites, frame, tinted) = match found {
+   let (symbols, sites, frame, tinted, named) = match found {
       Ok(found) => found,
       Err(err) => {
          log::warn!("desktop headers: {err}, skipping");
@@ -401,14 +617,33 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
    if SYMBOLS.set(symbols).is_err() {
       return;
    }
-   let frame = frame.island(phoenix_hook::x86::Abi::of(image).arg(2));
-   for (site, detour) in sites.into_iter().zip(detours) {
+   let abi = phoenix_hook::x86::Abi::of(image);
+   let frame = frame.island(abi.arg(2));
+   for (index, (site, detour)) in sites.into_iter().zip(detours).enumerate() {
+      #[cfg(not(x86_desktop))]
+      let _ = index;
+      #[cfg(x86_desktop)]
+      let time = SYMBOLS
+         .get()
+         .and_then(|symbols| symbols.time.as_ref())
+         .filter(|time| time.site == index);
+      #[cfg_attr(not(x86_desktop), expect(unused_mut, reason = "x86-64 rows add to it"))]
+      let mut island = frame.clone();
+      #[cfg(x86_desktop)]
+      if let Some(RowList::Kept(list)) = time.map(|time| time.list) {
+         island.extend(list.island(abi.arg(3)));
+      }
       // SAFETY: runs from `prepare` before Discord threads execute; the island
-      // only sets the third argument register, which the two-argument
-      // `child_node` does not read, and the detour calls `child_node` itself,
-      // stored above.
-      match unsafe { image.hook_call(site, &frame, detour) } {
+      // only sets the third and fourth argument registers, which the
+      // two-argument `child_node` does not read, and the detour calls
+      // `child_node` itself, stored above.
+      match unsafe { image.hook_call(site, &island, detour) } {
          Ok(target) if target == child_node => {
+            crate::names::HEADER_BEFORE.store(true, std::sync::atomic::Ordering::Release);
+            #[cfg(x86_desktop)]
+            if time.is_some() {
+               crate::names::HEADER_TIME.store(true, std::sync::atomic::Ordering::Release);
+            }
             log::info!("desktop headers: hooked the header name @ {site:#x}");
          },
          Ok(target) => log::warn!("desktop headers: {site:#x} called {target:#x}"),
@@ -416,11 +651,116 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
       }
    }
    install_name_tint(image, &tinted);
+   #[cfg(x86_desktop)]
+   {
+      use std::sync::atomic::Ordering::Release;
+      let hooked = PRODUCERS.iter().filter(|orig| orig.get().is_some()).count();
+      let all = !tinted.is_empty() && hooked == tinted.len();
+      crate::names::HEADER_COLOR.store(all, Release);
+      crate::names::HEADER_NAME.store(all && named, Release);
+   }
+   #[cfg(not(x86_desktop))]
+   let _ = named;
+}
+
+/// [`header::TimeoutIcon::build`], with the rest of its registers.
+type TimeoutIconFn = unsafe extern "C" fn(u64, usize, usize, usize) -> usize;
+/// `translate(out, key, key_len, hash, default) -> out`.
+#[cfg(x86_desktop)]
+type TranslateFn = unsafe extern "C" fn(
+   *mut SharedString,
+   *const u8,
+   usize,
+   u64,
+   *const c_void,
+) -> *mut SharedString;
+
+/// The timeout icon's own builder, and the translate its tooltip calls.
+static TIMEOUT_ICON: OnceLock<TimeoutIconFn> = OnceLock::new();
+/// What the tooltip's hook took the call from, which stays in when the icon's
+/// fails.
+#[cfg(x86_desktop)]
+static TIMEOUT_TEXT: OnceLock<TranslateFn> = OnceLock::new();
+
+#[cfg(x86_desktop)]
+std::thread_local! {
+   /// The message whose timeout icon this thread is building.
+   static TIMED_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the timeout icon's tooltip can be changed on this build. Without
+/// GPUI's allocator every second of a countdown would stay in memory.
+pub fn has_timeout_icon() -> bool {
+   TIMEOUT_ICON.get().is_some() && crate::gpui::located()
+}
+
+/// Hooks the icon on timed out authors, whose tooltip plugins can word.
+#[cfg(x86_desktop)]
+pub fn install_timeout_icon(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let icon = match crate::located::TIMEOUT_ICON.get(ix) {
+      Ok(icon) => icon,
+      Err(err) => {
+         log::warn!("desktop headers: {err}, the timeout icon keeps its tooltip");
+         return;
+      },
+   };
+   // SAFETY: runs from `prepare` before Discord threads execute; each detour
+   // has its target's ABI and forwards every argument.
+   unsafe {
+      let Some(translate) = crate::hook_call::<TranslateFn>(
+         image,
+         icon.text,
+         timeout_text_detour as *const () as usize,
+         "desktop headers: timeout tooltip hook failed",
+      ) else {
+         return;
+      };
+      let _ = TIMEOUT_TEXT.set(translate);
+      let Some(build) = crate::hook::<TimeoutIconFn>(
+         image,
+         icon.build,
+         timeout_icon_detour as *const () as usize,
+         "desktop headers: timeout icon hook failed",
+      ) else {
+         return;
+      };
+      let _ = TIMEOUT_ICON.set(build);
+   }
+}
+
+#[cfg(x86_desktop)]
+unsafe extern "C" fn timeout_icon_detour(message: u64, a1: usize, a2: usize, a3: usize) -> usize {
+   let build = TIMEOUT_ICON.wait();
+   let held = TIMED_OUT.replace(message);
+   // SAFETY: forwards the builder's own arguments.
+   let icon = unsafe { build(message, a1, a2, a3) };
+   TIMED_OUT.set(held);
+   icon
+}
+
+/// Answers the tooltip's text with a plugin's, when one has it.
+#[cfg(x86_desktop)]
+unsafe extern "C" fn timeout_text_detour(
+   out: *mut SharedString,
+   key: *const u8,
+   key_len: usize,
+   hash: u64,
+   default: *const c_void,
+) -> *mut SharedString {
+   let text = std::panic::catch_unwind(|| accessories::timeout_text(TIMED_OUT.get()));
+   if let Ok(Some(text)) = text {
+      // SAFETY: `out` is the caller's slot for the text, which drops it.
+      unsafe { out.write(SharedString::from_str(&text)) };
+      return out;
+   }
+   // SAFETY: forwards translate's own arguments.
+   unsafe { (TIMEOUT_TEXT.wait())(out, key, key_len, hash, default) }
 }
 
 /// The symbols, the call adding the name in each header builder, what the
-/// detours read the message id from, and the name producers taking a color.
-type Located = (Symbols, Vec<usize>, Frame, Vec<usize>);
+/// detours read the message id from, the name producers taking a color, and
+/// whether each of those takes the name as text it owns.
+type Located = (Symbols, Vec<usize>, Frame, Vec<usize>, bool);
 
 /// Finds [`Located`]. Runs before any hook goes in.
 pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<Located, String> {
@@ -432,6 +772,7 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
    if svg.size > LEAF_WORDS * 8 {
       return Err(format!("the node SVG leaf is {:#x} bytes", svg.size));
    }
+   let sites = found.sites.iter().map(|site| site.site).collect::<Vec<_>>();
    // SAFETY: decoded from Discord's own calls with these signatures: two
    // handles; `out`, path and the float size; the handle and the leaf's
    // address.
@@ -446,17 +787,27 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
          },
          slots:    found.sites.iter().map(|site| site.slot).collect(),
          trailing: found.sites.iter().map(|site| site.trailing).collect(),
+         #[cfg(x86_desktop)]
+         time: TimeRow::locate(ix, &sites),
       }
    };
-   let sites = found.sites.iter().map(|site| site.site).collect();
    let tinted = crate::located::get("header::name_color", || header::name_color(ix, &found))
       .inspect_err(|err| log::warn!("desktop headers: {err}, names keep their color"))
       .map_or_else(|_| Vec::new(), |color| color.producers);
+   let named = !tinted.is_empty()
+      && crate::located::get("names::takes_name", || {
+         tinted.iter().try_fold(true, |all, &producer| {
+            Ok(all && phoenix_sigs::locate::names::takes_name(ix, producer)?)
+         })
+      })
+      .inspect_err(|err| log::warn!("desktop headers: {err}, names keep their text"))
+      .unwrap_or(false);
    Ok((
       symbols,
       sites,
       Frame::of(phoenix_hook::x86::Abi::of(image)),
       tinted,
+      named,
    ))
 }
 
@@ -664,7 +1015,7 @@ fn append_icons(
    nodes: &Nodes,
    node: *mut c_void,
    size: f32,
-   icons: Vec<crate::gpui::Icon>,
+   icons: &[crate::gpui::Icon],
    fill: Option<[f32; 4]>,
 ) -> *mut c_void {
    // SAFETY: the same live builder and node handles as in `append_text`.
@@ -683,23 +1034,16 @@ fn append_icons(
       })
    };
    let mut parent = holder.unwrap_or(node);
-   for icon in icons {
-      let path = icon.path();
-      let mut leaf = [0u64; LEAF_WORDS];
-      let leaf = leaf.as_mut_ptr().cast::<u8>();
-      // SAFETY: the layout fits LEAF_WORDS. Discord copies the path and moves
-      // the leaf into the live parent, returning its replacement handle.
-      unsafe {
-         (nodes.svg_new)(leaf, path.as_ptr(), path.len(), size);
-         if let Some(argb) = icon.color {
-            leaf.add(nodes.svg_color).cast::<u32>().write_unaligned(1);
-            leaf
-               .add(nodes.svg_color + 4)
-               .cast::<u32>()
-               .write_unaligned(accessories::argb_to_rgba(argb));
-         }
-         parent = (nodes.push_svg)(parent, leaf);
-      }
+   for layers in crate::gpui::layered(icons) {
+      // SAFETY: the live builder and node handles, as below.
+      parent = unsafe {
+         append_layers(nodes, parent, size, layers)
+            .unwrap_or_else(|| {
+               layers
+                  .iter()
+                  .fold(parent, |node, icon| push_icon(nodes, node, size, icon))
+            })
+      };
       if parent.is_null() {
          return if holder.is_some() { node } else { parent };
       }
@@ -712,9 +1056,98 @@ fn append_icons(
    }
 }
 
+/// Adds `icon` to `node` as Discord's node SVG leaf.
+///
+/// # Safety
+///
+/// `node` is a live handle this owns or null, on the thread building nodes.
+unsafe fn push_icon(
+   nodes: &Nodes,
+   node: *mut c_void,
+   size: f32,
+   icon: &crate::gpui::Icon,
+) -> *mut c_void {
+   if node.is_null() {
+      return node;
+   }
+   let path = icon.path();
+   let mut leaf = [0u64; LEAF_WORDS];
+   let leaf = leaf.as_mut_ptr().cast::<u8>();
+   // SAFETY: the layout fits LEAF_WORDS. Discord copies the path and moves
+   // the leaf into the live parent, returning its replacement handle.
+   unsafe {
+      (nodes.svg_new)(leaf, path.as_ptr(), path.len(), size);
+      if let Some(argb) = icon.color {
+         leaf.add(nodes.svg_color).cast::<u32>().write_unaligned(1);
+         leaf
+            .add(nodes.svg_color + 4)
+            .cast::<u32>()
+            .write_unaligned(accessories::argb_to_rgba(argb));
+      }
+      (nodes.push_svg)(node, leaf)
+   }
+}
+
+/// Adds `layers`, an icon and what draws over it, to `node` as one node under
+/// their tooltip. `None` for a lone icon without one, or where a node can't
+/// be styled, leaving `node` as it was.
+///
+/// # Safety
+///
+/// As for [`push_icon`].
+unsafe fn append_layers(
+   nodes: &Nodes,
+   node: *mut c_void,
+   size: f32,
+   layers: &[crate::gpui::Icon],
+) -> Option<*mut c_void> {
+   let tip = layers
+      .iter()
+      .find_map(|icon| icon.tip.as_ref())
+      .filter(|_| crate::names::has_tooltips());
+   let (first, over) = layers.split_first()?;
+   if over.is_empty() && tip.is_none() {
+      return None;
+   }
+   let fns = nodes.text.as_ref()?;
+   let getter = fns.node?;
+   // SAFETY: forwarded from the caller: each builder takes a live handle and
+   // returns one, and the styles are of nodes made here.
+   unsafe {
+      let styled = |style: &dyn Fn(&Style)| {
+         let made = (fns.new)();
+         if !made.is_null()
+            && let Some(of) = Style::of_node(getter, made)
+         {
+            style(&of);
+         }
+         made
+      };
+      let mut one = styled(&|style| {
+         style.side_by_side();
+         style.float(style.at.flex_shrink, 0.0);
+      });
+      one = push_icon(nodes, one, size, first);
+      for icon in over {
+         let layer = push_icon(nodes, styled(&Style::cover), size, icon);
+         if !one.is_null() && !layer.is_null() {
+            one = (nodes.child_node)(one, layer);
+         }
+      }
+      if one.is_null() {
+         return None;
+      }
+      if let Some(tip) = tip {
+         one = crate::names::with_tooltip(one, &tip.text);
+      }
+      Some((nodes.child_node)(node, one))
+   }
+}
+
 /// Adds `text` to `node` as a node of its own, in the name's typography and
 /// `color` or the header's. With `clip`, it is cut where the row runs out
 /// of space before the name gets any shorter.
+#[expect(clippy::too_many_arguments, reason = "one piece of text and how it is drawn")]
 fn append_text(
    node: *mut c_void,
    child_node: ChildNodeFn,
@@ -723,6 +1156,7 @@ fn append_text(
    color: Option<u32>,
    clip: bool,
    fill: Option<[f32; 4]>,
+   tip: Option<&crate::gpui::Tip>,
 ) -> *mut c_void {
    let text = SmolStr::new(text);
    // SAFETY: runs on the render thread inside the header builder, where
@@ -755,6 +1189,11 @@ fn append_text(
       }
       if !piece.is_null() {
          piece = (fns.push)(piece, &raw const text);
+      }
+      if let Some(tip) = tip
+         && !piece.is_null()
+      {
+         piece = crate::names::with_tooltip(piece, &tip.text);
       }
       if piece.is_null() {
          node
@@ -807,24 +1246,35 @@ fn append_tag(
 /// a list, then the decorations' icons, or their text where they drew none, so
 /// they come before the APP tag and the timestamp as Electron puts them. The
 /// island hands it what the builder's
-/// frame slots are addressed from as `frame`.
+/// frame slots are addressed from as `frame`, and in `list` whatever that
+/// register holds, which is the row's list where [`RowList::Kept`] says so.
 unsafe extern "C" fn name_detour<const SITE: usize>(
    node: *mut c_void,
    child: *mut c_void,
    frame: *const u8,
+   list: *mut *mut c_void,
 ) -> *mut c_void {
    let Some(symbols) = SYMBOLS.get() else {
       return node;
    };
-   // SAFETY: forwards `child_node`'s own arguments.
+   let (message, drawn) = if active() && !node.is_null() && !frame.is_null() {
+      std::panic::catch_unwind(|| drawn(symbols, SITE, frame)).unwrap_or_default()
+   } else {
+      Default::default()
+   };
+   let (times, drawn): (Vec<_>, Vec<_>) =
+      drawn.into_iter().partition(|item| item.after_time);
+   let times = after_time(symbols, SITE, (frame, list), times, message);
+   let (before, drawn): (Vec<_>, Vec<_>) =
+      drawn.into_iter().chain(times).partition(|item| item.before);
+   let node = append_before(&symbols.nodes, node, before, message);
+   // SAFETY: forwards `child_node`'s own arguments, `node` with what goes
+   // before the name in it.
    let node = unsafe { (symbols.nodes.child_node)(node, child) };
    crate::edits::named();
-   if !active() || node.is_null() || frame.is_null() {
+   if message == 0 || node.is_null() {
       return node;
    }
-   let Ok((message, drawn)) = std::panic::catch_unwind(|| drawn(symbols, SITE, frame)) else {
-      return node;
-   };
    let node = if drawn.is_empty() {
       node
    } else {
@@ -837,6 +1287,235 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
       header_icon_size(&symbols.nodes),
       NameRow::Message(message),
    )
+}
+
+/// Puts `times` right after the time of `message` where the row at `site` adds
+/// it from a list, and returns what still has to go after the name: all of it
+/// in compact mode, whose time comes before the name.
+#[cfg(x86_desktop)]
+fn after_time(
+   symbols: &Symbols,
+   site: usize,
+   (frame, list): (*const u8, *mut *mut c_void),
+   times: Vec<RenderedAccessory>,
+   message: u64,
+) -> Vec<RenderedAccessory> {
+   if times.is_empty() {
+      return times;
+   }
+   // Only text goes there, icons stay after the name.
+   let (texts, mut rest): (Vec<_>, Vec<_>) = times
+      .into_iter()
+      .partition(|item| item.icons.is_empty() && !item.text.trim().is_empty());
+   let placed = symbols
+      .time
+      .as_ref()
+      .filter(|time| time.site == site && !texts.is_empty())
+      // SAFETY: `frame` and `list` are the row's at the site the locator read
+      // them for.
+      .map_or(0, |time| unsafe {
+         let list = match time.list {
+            RowList::Slot(at) => frame.add(at).cast::<*mut *mut c_void>().read_unaligned(),
+            RowList::Kept(_) => list,
+         };
+         time.add(&symbols.nodes, list, &texts, message)
+      });
+   rest.splice(..0, texts.into_iter().skip(placed));
+   let muted = crate::names::color("text-muted");
+   rest
+      .into_iter()
+      .map(|item| {
+         RenderedAccessory {
+            color: item.color.or(muted),
+            ..item
+         }
+      })
+      .collect()
+}
+
+#[cfg(not(x86_desktop))]
+const fn after_time(
+   _: &Symbols,
+   _: usize,
+   _: (*const u8, *mut *mut c_void),
+   times: Vec<RenderedAccessory>,
+   _: u64,
+) -> Vec<RenderedAccessory> {
+   times
+}
+
+/// The time in a cozy header row.
+#[cfg(x86_desktop)]
+struct TimeRow {
+   /// Which [`Symbols::slots`] site is the row.
+   site:  usize,
+   /// The typography of its text.
+   style: u32,
+   list:  RowList,
+   child: usize,
+}
+
+#[cfg(x86_desktop)]
+impl TimeRow {
+   /// The gap the originals leave before what they put after the time, in px.
+   const GAP: f32 = 4.0;
+   /// The height Discord gives the time, shorter than its line.
+   const HEIGHT: f32 = 20.0;
+
+   fn locate(ix: &crate::located::LazyIndex<'_>, sites: &[usize]) -> Option<Self> {
+      let found = crate::located::MESSAGE_TIME
+         .get(ix)
+         .inspect_err(|err| log::warn!("desktop headers: {err}, nothing goes after the time"))
+         .ok()?;
+      Some(Self {
+         site:  sites.iter().position(|&site| site == found.site)?,
+         style: found.style,
+         list:  found.list,
+         child: found.child,
+      })
+   }
+
+   /// Puts `items` beside the time in its holder and returns how many are
+   /// there, none in a row without a time.
+   ///
+   /// # Safety
+   ///
+   /// `list` is null or this row's list at the call adding its name, on the
+   /// thread that builds nodes.
+   unsafe fn add(
+      &self,
+      nodes: &Nodes,
+      list: *mut *mut c_void,
+      items: &[RenderedAccessory],
+      message: u64,
+   ) -> usize {
+      const BASELINE: u8 = 5;
+      let Some(fns) = nodes.text.as_ref() else {
+         return 0;
+      };
+      let Some(getter) = fns.node else {
+         return 0;
+      };
+      let mut placed = 0;
+      // SAFETY: the row reads the list only after this call; it owns the
+      // list's optional handles, null when absent. Each builder takes a live handle and returns one.
+      unsafe {
+         if list.is_null() {
+            return 0;
+         }
+         let slot = list.add(self.child);
+         let mut time = slot.read();
+         if time.is_null() {
+            return 0;
+         }
+         // The time's holder lines up its children's text already.
+         if let Some(style) = Style::of_node(getter, time) {
+            style.side_by_side();
+            style.set(style.at.align_items, BASELINE);
+         }
+         for item in items {
+            let piece = self.piece(fns, getter, item, message);
+            if time.is_null() || piece.is_null() {
+               break;
+            }
+            time = (nodes.child_node)(time, piece);
+            placed += 1;
+         }
+         slot.write(time);
+      }
+      placed
+   }
+
+   /// `item` as Discord draws the time, or null.
+   ///
+   /// # Safety
+   ///
+   /// As for [`Self::add`].
+   unsafe fn piece(
+      &self,
+      fns: &TextFns,
+      getter: NodeStyleFn,
+      item: &RenderedAccessory,
+      message: u64,
+   ) -> *mut c_void {
+      let text = SmolStr::new(item.text.trim());
+      // SAFETY: forwarded from the caller, as in `append_text`.
+      unsafe {
+         let mut piece = (fns.new)();
+         if !piece.is_null()
+            && let Some(name) = &fns.style
+         {
+            piece = (name.typography)(piece, self.style);
+            if !piece.is_null() {
+               piece = (name.line_height)(piece, name.scale.apply(name.height));
+            }
+         }
+         if !piece.is_null()
+            && let Some(color) = item.color().or_else(|| {
+               ["chat-text-muted", "text-muted"]
+                  .into_iter()
+                  .find_map(crate::names::color)
+            })
+         {
+            piece = (fns.color)(piece, accessories::argb_to_rgba(color));
+         }
+         if piece.is_null() {
+            return piece;
+         }
+         if let Some(style) = Style::of_node(getter, piece) {
+            style.length(style.at.margin[3], crate::gpui::zoomed(Self::GAP));
+            style.length(style.at.size[1], crate::gpui::zoomed(Self::HEIGHT));
+            if let Some(fill) = crate::double_click::header_icon_fill(message, item.owner) {
+               style.mark_icon(fill);
+            }
+         }
+         piece = (fns.push)(piece, &raw const text);
+         match &item.tip {
+            Some(tip) if !piece.is_null() => crate::names::with_tooltip(piece, &tip.text),
+            _ => piece,
+         }
+      }
+   }
+}
+
+/// Adds `drawn` to `node`, the header row of `message` before its name joins
+/// it, with a space between them.
+fn append_before(
+   nodes: &Nodes,
+   mut node: *mut c_void,
+   drawn: Vec<RenderedAccessory>,
+   message: u64,
+) -> *mut c_void {
+   let mut any = false;
+   for item in drawn {
+      if node.is_null() {
+         return node;
+      }
+      let fill = crate::double_click::header_icon_fill(message, item.owner);
+      if !item.icons.is_empty() {
+         node = append_icons(nodes, node, header_icon_size(nodes), &item.icons, fill);
+      } else if let Some(fns) = nodes.text.as_ref().filter(|_| !item.text.is_empty()) {
+         node = append_text(
+            node,
+            nodes.child_node,
+            fns,
+            &item.text,
+            item.color(),
+            false,
+            fill,
+            item.tip.as_ref(),
+         );
+      } else {
+         continue;
+      }
+      any = true;
+   }
+   match &nodes.text {
+      Some(fns) if any && !node.is_null() => {
+         append_text(node, nodes.child_node, fns, " ", None, false, None, None)
+      },
+      _ => node,
+   }
 }
 
 /// Adds the server tag to `node` ahead of the rest of the row's trailing list,
@@ -991,7 +1670,7 @@ fn append_spaced(
          && (first || after_text)
          && !item.icons.is_empty()
       {
-         node = append_text(node, nodes.child_node, fns, " ", None, false, None);
+         node = append_text(node, nodes.child_node, fns, " ", None, false, None, None);
          if node.is_null() {
             return node;
          }
@@ -1018,7 +1697,7 @@ fn append_spaced(
       if item.tag
          && item.icons.is_empty()
          && let Some(fns) = &nodes.text
-         && let Some(tagged) = append_tag(node, nodes.child_node, fns, &item.text, item.color, lead)
+         && let Some(tagged) = append_tag(node, nodes.child_node, fns, &item.text, item.color(), lead)
       {
          node = tagged;
          after_text = false;
@@ -1031,6 +1710,7 @@ fn append_spaced(
       }
       after_tag = false;
       let fill = message.and_then(|id| crate::double_click::header_icon_fill(id, item.owner));
+      let color = item.color();
       node = match &nodes.text {
          Some(fns) if item.icons.is_empty() && !item.text.is_empty() => {
             let text = if after_text || (pad_icons && after_icons) {
@@ -1045,15 +1725,16 @@ fn append_spaced(
                nodes.child_node,
                fns,
                &text,
-               item.color,
+               color,
                !pad_icons,
                fill,
+               item.tip.as_ref(),
             )
          },
          _ => {
             after_text = false;
             after_icons = !item.icons.is_empty();
-            append_icons(nodes, node, icon_size, item.icons, fill)
+            append_icons(nodes, node, icon_size, &item.icons, fill)
          },
       };
       if node.is_null() {
@@ -1064,7 +1745,7 @@ fn append_spaced(
       && (after_icons || after_text || after_tag)
       && let Some(fns) = &nodes.text
    {
-      node = append_text(node, nodes.child_node, fns, " ", None, false, None);
+      node = append_text(node, nodes.child_node, fns, " ", None, false, None, None);
    }
    node
 }
@@ -1093,6 +1774,7 @@ pub mod arm64 {
       SvgNewFn,
       accessories,
       active,
+      append_before,
       append_drawn,
       drawn_for_message,
       header_icon_size,
@@ -1226,6 +1908,7 @@ pub mod arm64 {
          }
       };
       let _ = SYMBOLS.set(symbols);
+      crate::names::HEADER_BEFORE.store(true, std::sync::atomic::Ordering::Release);
       CHILD_NODE_ADDR.store(header.child_node, std::sync::atomic::Ordering::Release);
       log::info!(
          "desktop headers: hooked name @ {:#x} and child_node @ {:#x}",
@@ -1303,22 +1986,28 @@ pub mod arm64 {
          return node;
       };
       let node = crate::composer::buttons::arm64_before_child_node(node, child);
-      // SAFETY: forwards `child_node`'s own arguments.
-      let node = unsafe { (symbols.nodes.child_node)(node, child) };
       let last = LAST_NAME_NODE.get();
       if last == 0 || child as usize != last {
-         return node;
+         // SAFETY: forwards `child_node`'s own arguments.
+         return unsafe { (symbols.nodes.child_node)(node, child) };
       }
       LAST_NAME_NODE.set(0);
-      if !active() || node.is_null() {
-         return node;
-      }
       let message_id = accessories::current_rendering_message_id();
-      let Ok(mut drawn) = std::panic::catch_unwind(|| drawn_for_message(message_id)) else {
-         return node;
+      let mut drawn = if active() && !node.is_null() {
+         std::panic::catch_unwind(|| drawn_for_message(message_id)).unwrap_or_default()
+      } else {
+         Vec::new()
       };
       // The arm64 header only draws icons. Keep their decorator IDs for clicks.
       drawn.retain(|item| !item.icons.is_empty());
+      let (before, drawn): (Vec<_>, Vec<_>) = drawn.into_iter().partition(|item| item.before);
+      let node = append_before(&symbols.nodes, node, before, message_id);
+      // SAFETY: forwards `child_node`'s own arguments, `node` with what goes
+      // before the name in it.
+      let node = unsafe { (symbols.nodes.child_node)(node, child) };
+      if node.is_null() {
+         return node;
+      }
       append_drawn(
          &symbols.nodes,
          node,
@@ -1332,6 +2021,18 @@ pub mod arm64 {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[cfg(x86_desktop)]
+   #[test]
+   fn only_an_aligned_name_of_a_real_length_is_replaced() {
+      let plausible = |at, len| HostArc { at, len }.plausible();
+      assert!(plausible(0x1000, 0));
+      assert!(plausible(0x1008, 32));
+      assert!(!plausible(0, 3));
+      assert!(!plausible(0x1001, 3));
+      assert!(!plausible(0x1000, usize::MAX));
+      assert!(!plausible(0x1000, isize::MAX.cast_unsigned()));
+   }
 
    #[test]
    fn smol_str_inlines_short_text_and_borrows_long_text() {

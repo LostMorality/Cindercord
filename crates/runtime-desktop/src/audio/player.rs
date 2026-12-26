@@ -176,6 +176,13 @@ struct PlayArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SkipArgs {
+   sounds: Vec<String>,
+   ms:     u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct IdArgs {
    id: u64,
 }
@@ -589,6 +596,18 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
             .map(|(name, _)| short_name(name))
             .collect();
          Ok(json!(names).to_string())
+      },
+      "skip-next" => {
+         let args: SkipArgs = parse_required("skip-next", args)?;
+         crate::custom_sounds::skip_next(plugin, &args.sounds, args.ms).map_err(|err| {
+            match err {
+               phoenix_runtime::UiRefusal::NotFoundInThisBuild => {
+                  unhooked(Surface::Audio, "skip-next")
+               },
+               _ => SurfaceError::Invalid,
+            }
+         })?;
+         Ok("null".to_owned())
       },
       #[cfg(windows)]
       "devices" => record::devices(args),

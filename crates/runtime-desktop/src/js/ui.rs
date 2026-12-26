@@ -98,6 +98,7 @@ use crate::{
    counts::Count,
    double_click,
    emoji,
+   folder_icons,
    forward,
    gpui::BtnSize,
    holds::{
@@ -201,6 +202,7 @@ impl DesktopAction<'_> {
          id:          self.id,
          label:       self.label.clone(),
          icon:        self.icon.clone(),
+         color:       None,
          danger:      self.danger,
          priority:    self.priority,
          has_visible: self.visible.is_some(),
@@ -255,21 +257,9 @@ fn parse_rendered(
       return Some(RenderedAccessory {
          priority,
          text,
-         color: None,
-         tint: None,
-         text_color: None,
-         icons: Vec::new(),
          side: Side::Start,
          header: accessories::Header::No,
-         markup: None,
-         press: None,
-         tag: false,
-         crown: false,
-         edits: Vec::new(),
-         row: None,
-         bare: false,
-         gray: false,
-         owner: None,
+         ..RenderedAccessory::default()
       });
    }
    if let Some(obj) = value.as_object() {
@@ -309,15 +299,9 @@ fn parse_rendered(
          icons,
          side: Side::Start,
          header: accessories::Header::No,
+         timeout: None,
          markup,
-         press: None,
-         tag: false,
-         crown: false,
-         edits: Vec::new(),
-         row: None,
-         bare: false,
-         gray: false,
-         owner: None,
+         ..RenderedAccessory::default()
       });
    }
    None
@@ -385,6 +369,8 @@ fn parse_icons(obj: &Object<'_>, may_load: MayLoad<'_>) -> Vec<crate::gpui::Icon
             color,
             uri,
             radius,
+            over: false,
+            tip: None,
          })
       })
       .collect()
@@ -497,6 +483,10 @@ const fn api_name(place: Place) -> &'static str {
       Place::Members => "addMemberDecoration",
       Place::Headers => "addMessageHeaderDecoration",
       Place::Channels => "addChannelDecoration",
+      Place::MemberList
+      | Place::VoiceUsers
+      | Place::VoiceCard
+      | Place::IncomingCall => "",
    }
 }
 
@@ -509,7 +499,12 @@ fn evaluate_decorations_in_ctx<'js>(
    let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
       return Vec::new();
    };
-   let snapshot: Vec<DesktopMember<'js>> = registry.decorations(place).borrow().clone();
+   let Some(snapshot) = registry
+      .decorations(place)
+      .map(|decorations| decorations.borrow().clone())
+   else {
+      return Vec::new();
+   };
    drop(registry);
    let key = if place == Place::Channels { "channelId" } else { "userId" };
 
@@ -689,7 +684,10 @@ fn add_decoration<'js>(
       let registry = ctx
          .userdata::<Desktop<'js>>()
          .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
-      let mut list = registry.decorations(place).borrow_mut();
+      let mut list = registry
+         .decorations(place)
+         .ok_or_else(|| Exception::throw_internal(ctx, "no such place"))?
+         .borrow_mut();
       list.push(DesktopMember {
          id,
          plugin: plugin.to_owned(),
@@ -704,8 +702,10 @@ fn add_decoration<'js>(
    place.redraw();
 
    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
-         let mut list = registry.decorations(place).borrow_mut();
+      if let Some(registry) = ctx.userdata::<Desktop<'js>>()
+         && let Some(list) = registry.decorations(place)
+      {
+         let mut list = list.borrow_mut();
          list.retain(|entry| entry.id != id);
          decorations.set_active_count(list.len());
          decorations.clear_cache();
@@ -1751,6 +1751,7 @@ fn page_sections<'js>(
                   open: false,
                   menu: Some(menu),
                   checks: false,
+                  search: None,
                   toggle: Arc::new(move || modal::toggle_select(menu)),
                   options,
                });
@@ -1838,6 +1839,7 @@ impl AskedChrome {
          width:         self.width.unwrap_or(was.width),
          min_width:     self.min_width.or(was.min_width),
          max_width:     self.max_width.or(was.max_width),
+         overlay:       was.overlay,
       }
    }
 }
@@ -2654,10 +2656,6 @@ fn profile_sections<'js>(
 /// `phoenix.ui.hide`. `dm.call` hides the voice and video buttons together,
 /// since one function builds both.
 fn hide<'js>(ctx: &Ctx<'js>, plugin: &str, id: &str) -> rquickjs::Result<Function<'js>> {
-   // A promise job of an unloaded plugin can still get here.
-   if granted(ctx, plugin).is_none() {
-      return noop_handle(ctx);
-   }
    match id {
       "composer.gift" => hold_handle(ctx, plugin, Hold::HiddenGift),
       "dm.call" => hold_handle(ctx, plugin, Hold::HiddenCalls),
@@ -2672,10 +2670,14 @@ fn hide<'js>(ctx: &Ctx<'js>, plugin: &str, id: &str) -> rquickjs::Result<Functio
 
 /// A remover for `hold`, or one that does nothing where this build lacks it.
 fn hold_handle<'js>(ctx: &Ctx<'js>, plugin: &str, hold: Hold) -> rquickjs::Result<Function<'js>> {
+   // A promise job of an unloaded plugin can still get here.
+   if granted(ctx, plugin).is_none() {
+      return noop_handle(ctx);
+   }
    let Some(id) = holds::take(plugin, hold) else {
       return noop_handle(ctx);
    };
-   Function::new(ctx.clone(), move || holds::release(id))
+   Function::new(ctx.clone(), move || holds::release(id)).inspect_err(|_| holds::release(id))
 }
 
 /// `phoenix.ui.collapseChannels`: the channel sidebar stays collapsed while
@@ -3554,6 +3556,64 @@ pub fn press_server_list_button(engine: &Engine, id: u64) {
    });
 }
 
+/// `phoenix.ui.setFolderIcon`: a picture in place of a collapsed server
+/// folder's grid of server icons. Where the grid was not hooked, it returns a
+/// handle that does nothing.
+fn set_folder_icon<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   folder: &str,
+   url: &str,
+) -> rquickjs::Result<Function<'js>> {
+   static NEXT_ICON: AtomicU64 = AtomicU64::new(1);
+
+   let folder = folder
+      .parse::<u64>()
+      .map_err(|_| Exception::throw_type(ctx, "setFolderIcon needs a folder id"))?;
+   if !web_image(ctx, plugin, url) {
+      return Err(Exception::throw_type(
+         ctx,
+         "setFolderIcon needs an http(s) picture this plugin may load",
+      ));
+   }
+   let id = NEXT_ICON.fetch_add(1, Ordering::Relaxed);
+   // The handle is whole before the picture shows, so a failure leaves none.
+   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+         registry
+            .folder_icons
+            .borrow_mut()
+            .retain(|&(held, _)| held != id);
+      }
+      folder_icons::remove(id);
+   })?;
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return noop_handle(ctx);
+   };
+   if !folder_icons::set(id, folder, url) {
+      return noop_handle(ctx);
+   }
+   registry
+      .folder_icons
+      .borrow_mut()
+      .push((id, plugin.to_owned()));
+   Ok(remove)
+}
+
+/// Drops the folder pictures `plugin` set.
+pub fn unload_folder_icons(registry: &Desktop<'_>, plugin: &str) {
+   registry
+      .folder_icons
+      .borrow_mut()
+      .retain(|&(id, ref owner)| {
+         let held = owner == plugin;
+         if held {
+            folder_icons::remove(id);
+         }
+         !held
+      });
+}
+
 fn global_access(ctx: &Ctx<'_>, plugin: &str) -> rquickjs::Result<bool> {
    let Some(permissions) = granted(ctx, plugin) else {
       return Ok(false);
@@ -4118,6 +4178,7 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
    )?;
 
    for (name, hold) in [
+      ("plainFolderIcons", Hold::PlainFolders),
       ("unlockAvatarViewer", Hold::AvatarViewer),
       ("unlockStreamQuality", Hold::StreamQuality),
    ] {
@@ -4159,6 +4220,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
          add_server_list_button(&ctx, &rail_owner, &options)
       })?,
+   )?;
+   let folder_owner = plugin.to_owned();
+   ui.set(
+      "setFolderIcon",
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>, folder: String, url: String| {
+            set_folder_icon(&ctx, &folder_owner, &folder, &url)
+         },
+      )?,
    )?;
 
    let action_owner = plugin.to_owned();
@@ -4467,6 +4538,7 @@ pub fn intercept_send_body(
       else {
          return RequestAction::Pass;
       };
+      let _sending = phoenix_runtime::sending::Sending::new(&payload);
       let typed = match commands::typed(&original) {
          Some((name, args)) => {
             commands::run_any(ctx, name, Input::Typed(args), channel_id, Some(&payload))

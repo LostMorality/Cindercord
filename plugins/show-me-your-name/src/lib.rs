@@ -1,8 +1,8 @@
-//! `ShowMeYourName`: people's other names after the one Discord shows.
+//! `ShowMeYourName`: people's names in a format of one's own.
 //!
-//! The original writes the whole format in place of the name. A name can't be
-//! replaced here, so Discord's own stays and every other name of the format
-//! goes after it.
+//! The first name goes in place of the one Discord shows, the others after it.
+//! Where a name can't be replaced, Discord's own stays and every other name of
+//! the format goes after it.
 
 mod format;
 mod nicknames;
@@ -18,6 +18,7 @@ use std::{
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use format::{
    Kind,
+   Part,
    Template,
    color,
    same,
@@ -53,6 +54,7 @@ use sunbird::plugin::{
       Cell,
       sql,
    },
+   surfaces::call,
    types::{
       Place,
       Platform,
@@ -68,7 +70,12 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    Decoration,
+   DecorationPart,
+   DecorationParts,
+   DecorationsOp,
+   Detail,
    Event,
+   Surface,
 };
 
 const FORMAT: &str = "{custom, friend, nick} [{display}] (@{user})";
@@ -83,6 +90,20 @@ struct Options {
       default = true
    )]
    messages:           bool,
+   #[setting(
+      key = "replies",
+      title = "Replies",
+      description = "Display custom name format in replies.",
+      default = true
+   )]
+   replies:            bool,
+   #[setting(
+      key = "mentions",
+      title = "Mentions",
+      description = "Display custom name format in mentions.",
+      default = true
+   )]
+   mentions:           bool,
    #[setting(
       key = "memberList",
       title = "Member List",
@@ -101,6 +122,14 @@ struct Options {
       default = true
    )]
    discriminators:     bool,
+   #[setting(
+      key = "hideDefaultAtSign",
+      title = "Hide Default At Sign",
+      description = "Hide the default \"@\" symbol before the name in mentions. Only applied if \
+                     the feature is enabled.",
+      default = false
+   )]
+   hide_at:            bool,
    #[setting(
       key = "removeDuplicates",
       title = "Remove Duplicates",
@@ -308,6 +337,7 @@ struct State {
    members:  Option<Decorator>,
    headers:  Option<Decorator>,
    options:  Option<Options>,
+   parts:    DecorationParts,
    template: Template,
    users:    HashMap<Spot, Known>,
    loading:  HashSet<Spot>,
@@ -362,7 +392,12 @@ impl State {
    }
 
    fn apply(&mut self, options: Options) {
-      self.show(Hook::MessageHeaders, headers_draw() && options.messages);
+      let quoted = (options.replies && self.parts.has(DecorationPart::ReplyName))
+         || (options.mentions && self.parts.has(DecorationPart::MentionName));
+      self.show(
+         Hook::MessageHeaders,
+         headers_draw() && (options.messages || quoted),
+      );
       self.show(Hook::MemberList, options.member_list);
       // The original doesn't take a wrong format either.
       self.template = Template::parse(&options.included)
@@ -384,9 +419,8 @@ impl State {
          .map(|(_, color)| *color)
    }
 
-   /// What goes after Discord's own name of `user`: the format's other names,
-   /// or with `first` only the one it starts with.
-   fn pieces(&self, guild: Option<u64>, user: u64, first: bool) -> Option<Vec<Piece>> {
+   /// The names of `user` in the format's order, and the one Discord shows.
+   fn names(&self, guild: Option<u64>, user: u64) -> Option<(Vec<Part>, &str)> {
       let options = self.options.as_ref()?;
       let known = self.users.get(&(guild, user))?;
       let in_guild = guild.is_some();
@@ -413,22 +447,65 @@ impl State {
          .as_ref()
          .or(known.display.as_ref())
          .unwrap_or(&known.username);
-      let mut names = self
-         .template
-         .names(find, options.remove_duplicates)
-         .into_iter()
-         .enumerate()
-         .collect::<Vec<_>>();
-      if first {
+      Some((self.template.names(find, options.remove_duplicates), shown))
+   }
+
+   /// What `tag` draws at the name of `user`, having told the host what stands
+   /// in for the name itself.
+   fn draw(&self, tag: Hook, guild: Option<u64>, user: u64) -> Option<Vec<Piece>> {
+      let options = self.options.as_ref()?;
+      let (names, shown) = self.names(guild, user)?;
+      let first = names.first()?.name.clone();
+      let headers = tag == Hook::MessageHeaders;
+      // Rows of the DM list keep their name, so there the first goes after it.
+      let replaces = self.parts.has(DecorationPart::Name) && (headers || guild.is_some());
+      let whole = whole(&names, &options.separator);
+      let mention = if options.hide_at {
+         whole.clone()
+      } else {
+         format!("@{whole}")
+      };
+      let detail = Detail {
+         name: (replaces && first != shown && (!headers || options.messages))
+            .then_some(first.as_str()),
+         reply_name: (headers && options.replies).then_some(whole.as_str()),
+         mention_name: (headers && options.mentions).then_some(mention.as_str()),
+         ..Detail::default()
+      };
+      if (replaces || headers)
+         && let Err(err) = call(
+            Surface::Decorations.name(),
+            DecorationsOp::Detail.name(),
+            &detail.json(),
+         )
+         && replaces
+      {
+         write(Level::Warn, &format!("names stay: {}", err.name()));
+      }
+      if headers && !options.messages {
+         return Some(Vec::new());
+      }
+      let mut names = names.into_iter().enumerate().collect::<Vec<_>>();
+      if !headers && headers_draw() {
+         // Where only the member list draws names, it gets the whole format.
          names.truncate(1);
       }
+      let shown = if replaces { &first } else { shown };
       if let Some(at) = names.iter().position(|(_, part)| same(&part.name, shown)) {
          names.remove(at);
       }
+      Some(self.pieces(guild, user, names))
+   }
+
+   /// `names` after the first place, each in its color.
+   fn pieces(&self, guild: Option<u64>, user: u64, names: Vec<(usize, Part)>) -> Vec<Piece> {
+      let (Some(options), Some(known)) = (&self.options, self.users.get(&(guild, user))) else {
+         return Vec::new();
+      };
       let role = self.role_color(guild, known);
       // Pieces already stand a space apart.
       let separator = options.separator.trim();
-      let pieces = names
+      names
          .into_iter()
          .map(|(at, part)| {
             let setting = match part.kind {
@@ -456,9 +533,21 @@ impl State {
                icons: Vec::new(),
             }
          })
-         .collect::<Vec<_>>();
-      (!pieces.is_empty()).then_some(pieces)
+         .collect()
    }
+}
+
+/// `names` as one line, for places that draw no pieces.
+fn whole(names: &[Part], separator: &str) -> String {
+   let mut whole = String::new();
+   for (at, part) in names.iter().enumerate() {
+      if at == 0 {
+         whole.push_str(&part.name);
+      } else {
+         whole.extend([separator, &part.prefix, &part.name, &part.suffix]);
+      }
+   }
+   whole.trim().to_owned()
 }
 
 fn text(value: &Value, key: &str) -> Option<String> {
@@ -711,7 +800,7 @@ struct ShowMeYourName;
 #[sunbird_sdk::plugin(
    grants: [gateway, surfaces],
    description: "Display any permutation of custom nicknames, friend nicknames, server nicknames, display names, and usernames in chat.",
-   version: "0.2.2",
+   version: "0.3.0",
    min_sunbird: "2026.12.24.0100",
    author: "vimjoyer",
    tags: Hook,
@@ -743,8 +832,16 @@ impl Plugin for ShowMeYourName {
       }
       nicknames::start();
       let options = Options::load();
+      let parts = call(
+         Surface::Decorations.name(),
+         DecorationsOp::Supports.name(),
+         "null",
+      )
+      .map(DecorationParts::new)
+      .unwrap_or_default();
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
+         state.parts = parts;
          state.guild = current_place().guild;
          state.apply(options);
       });
@@ -760,9 +857,7 @@ impl Plugin for ShowMeYourName {
       let guild = current_place().guild;
       let (pieces, load) = STATE.with_borrow_mut(|state| {
          if state.users.contains_key(&(guild, id)) {
-            // Where only this place draws names, it gets the whole format.
-            let first = tag == Hook::MemberList && headers_draw();
-            return (state.pieces(guild, id, first), false);
+            return (state.draw(tag, guild, id), false);
          }
          let load = state.loading.insert((guild, id));
          if load {

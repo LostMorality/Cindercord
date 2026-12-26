@@ -170,3 +170,29 @@ scenario!(keeps_the_spacing_and_letters_around_an_arrow, |app| {
 
    assert_eq!(titles(app), ["Café tips: Give You more"]);
 });
+
+const DEARROWED: &str = "This embed has been dearrowed, click to restore";
+
+scenario!(switches_an_embed_with_the_button_on_it, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   crowd_says(app, "A Song From 1987", 12);
+   let message = Message::new(900).video(VIDEO, "YOU WON'T BELIEVE THIS");
+   app.cache_message(&message);
+   assert_eq!(titles(app), ["A Song From 1987"]);
+   let tooltips = || {
+      app.pins("embed-article-900-0", 900)
+         .iter()
+         .map(|pin| pin["tooltip"].as_str().unwrap_or_default().to_owned())
+         .collect::<Vec<_>>()
+   };
+   assert_eq!(tooltips(), [DEARROWED]);
+
+   app.setting("hideButton").switch(true);
+   assert!(tooltips().is_empty());
+   app.setting("hideButton").switch(false);
+   app.press_pin("embed-article-900-0", 900);
+
+   assert_eq!(tooltips(), ["Click to dearrow"]);
+});

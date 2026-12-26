@@ -75,7 +75,7 @@ pub fn tooltip(ix: &Index<'_>) -> Found<Tooltip> {
 
 /// The function loading `key`. Keys sit back to back without a NUL, so this
 /// counts loads of the key's first byte, as `counts` does for UI ids.
-fn loader(ix: &Index<'_>, key: &[u8]) -> Found<usize> {
+pub fn loader(ix: &Index<'_>, key: &[u8]) -> Found<usize> {
    let name = String::from_utf8_lossy(key);
    let loads = ix
       .text(key)

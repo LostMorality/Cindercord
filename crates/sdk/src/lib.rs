@@ -150,6 +150,8 @@ names! {
       HorizontalServers = "horizontal-servers",
       /// Profile popouts draw every role in their list, not just the ones that fit.
       ExpandProfileRoles = "expand-profile-roles",
+      /// A profile's role list starts opened and keeps Discord's toggle, which closes it. Desktop.
+      OpenProfileRoles = "open-profile-roles",
       /// The full profile opens wherever Discord would show the profile popout, for the same
       /// person and server. Desktop.
       AlwaysExpandProfiles = "always-expand-profiles",
@@ -189,16 +191,16 @@ names! {
       /// x86-64 only.
       NoAnimationMessageFade = "no-animation-message-fade",
       /// User mentions in messages take the member's role color, text and pill, as
-      /// Discord's own mentions of a role do. x86-64 desktop.
+      /// Discord's own mentions of a role do. x86-64 and macOS.
       RoleColorMentions = "role-color-mentions",
-      /// Role headers in the member list take their role's color. x86-64 desktop.
+      /// Role headers in the member list take their role's color. x86-64 and macOS.
       RoleColorMemberList = "role-color-member-list",
       /// People in a server's voice channels take their role color in the channel list. x86-64
-      /// desktop.
+      /// and macOS.
       RoleColorVoiceUsers = "role-color-voice-users",
-      /// People in the dialog of who reacted take their role color. x86-64 desktop.
+      /// People in the dialog of who reacted take their role color. x86-64 and macOS.
       RoleColorReactors = "role-color-reactors",
-      /// People in the dialog of who voted in a poll take their role color. x86-64 desktop.
+      /// People in the dialog of who voted in a poll take their role color. x86-64 and macOS.
       RoleColorPollVoters = "role-color-poll-voters",
       /// In a message box Enter starts a new line and Ctrl+Enter (Command+Enter on macOS)
       /// sends. x86-64 and macOS.
@@ -361,6 +363,9 @@ names! {
       /// Idle, do not disturb, streaming and offline are drawn as the filled circle of online, each
       /// in its own color. The phone of a status from a phone stays, which only online has. Desktop.
       PlainStatusIcons = "plain-status-icons",
+      /// Someone idle or on do not disturb on their phone shows the phone in that status' color, as
+      /// online people do. Desktop on x86-64.
+      ColorMobileStatus = "color-mobile-status",
       /// Settings opens without its slide-in animation and delay. Desktop; not found in this
       /// build until its patch lands.
       NoSettingsAnimation = "no-settings-animation",
@@ -505,7 +510,402 @@ names! {
       Reactions = "reactions",
       MessageBody = "message-body",
       Games = "games",
+      Notices = "notices",
       Window = "window",
+      Decorations = "decorations",
+   }
+}
+
+names! {
+   /// What a client draws of a [`Detail`], as `decorations` `supports` answers it.
+   DecorationPart {
+      /// Icons, italics, presses and a box at `message-content-markup`.
+      ContentPieces = "content-pieces",
+      Tooltip = "tooltip",
+      /// On the buttons of a user panel: the label of one with a picture, and the lines after the
+      /// first of one without an icon.
+      PanelTooltip = "panel-tooltip",
+      Stacked = "stacked",
+      Before = "before",
+      AfterTime = "after-time",
+      Name = "name",
+      NameColor = "name-color",
+      ReplyName = "reply-name",
+      MentionName = "mention-name",
+      HideTag = "hide-tag",
+      /// `cards` of a piece in a profile section.
+      Cards = "cards",
+      /// `images` of a piece at `channel-end` and `channel-start`.
+      Images = "images",
+      MediaBlur = "media-blur",
+      /// [`DecorationsKind::Pin`] listeners.
+      Pins = "pins",
+      /// [`Pin::menu`] and [`DecorationsOp::PinMenu`].
+      PinMenu = "pin-menu",
+      /// `toggle` rows under a `secondary` button at [`Slot::GifPicker`] take several picks. The
+      /// list stays open while they do, and the closed select says the button's label.
+      GifMultiSelect = "gif-multi-select",
+      /// `slider` on the rows of a `menus` [`MenusKind::Rows`] listener.
+      MenuSliders = "menu-sliders",
+      /// `image` rows also go on the menu of the picture open in the media viewer, whose context
+      /// has `"viewer":true`.
+      ViewerMenu = "viewer-menu",
+      Badge = "badge",
+   }
+}
+
+/// What `decorations` `supports` answered, nothing where it was refused.
+#[derive(Clone, Debug, Default)]
+pub struct DecorationParts(String);
+
+impl DecorationParts {
+   #[must_use]
+   pub const fn new(answer: String) -> Self {
+      Self(answer)
+   }
+
+   #[must_use]
+   pub fn has(&self, part: DecorationPart) -> bool {
+      self.0.split('"').any(|name| name == part.name())
+   }
+}
+
+/// Args of `decorations` `detail`, which [`Self::json`] writes.
+#[derive(Clone, Copy, Debug, Default)]
+#[expect(
+   clippy::struct_excessive_bools,
+   reason = "each is a switch of its own"
+)]
+pub struct Detail<'a> {
+   pub pieces:          &'a [PieceDetail<'a>],
+   pub before:          bool,
+   pub after_time:      bool,
+   pub name:            Option<&'a str>,
+   pub reply_name:      Option<&'a str>,
+   pub mention_name:    Option<&'a str>,
+   pub name_color:      Option<&'a str>,
+   pub hide_tag:        bool,
+   pub blur:            Option<u16>,
+   /// Text on a channel row draws as Discord's number badge, white on the
+   /// first piece's color.
+   pub badge:           bool,
+   pub background:      Option<&'a str>,
+   pub border:          Option<&'a str>,
+}
+
+/// One piece of a [`Detail`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PieceDetail<'a> {
+   pub tooltip: Option<&'a str>,
+   pub stacked: bool,
+   pub italic:  bool,
+   /// A theme color's name, `#rrggbb`, or at `voice-user` `role` for the person's role color
+   /// while `role-color-voice-users` is on.
+   pub color:   Option<&'a str>,
+   pub press:   Option<&'a str>,
+   /// The profile cards a section's piece shows on, all without any.
+   pub cards:   &'a [ProfileCard],
+   /// Addresses of pictures drawn round before its icons, in channel rows.
+   pub images:  &'a [&'a str],
+}
+
+names! {
+   /// Where a profile section draws.
+   ProfileCard {
+      Popout = "popout",
+      /// The full profile.
+      Modal = "modal",
+      /// The panel beside a direct message.
+      Sidebar = "sidebar",
+   }
+}
+
+impl Detail<'_> {
+   #[must_use]
+   pub fn json(&self) -> String {
+      let mut out = Fields::default();
+      if !self.pieces.is_empty() {
+         let pieces = self.pieces.iter().map(PieceDetail::json).collect::<Vec<_>>();
+         out.raw("pieces", &format!("[{}]", pieces.join(",")));
+      }
+      out.flag("before", self.before);
+      out.flag("afterTime", self.after_time);
+      out.text("name", self.name);
+      out.text("replyName", self.reply_name);
+      out.text("mentionName", self.mention_name);
+      out.text("nameColor", self.name_color);
+      out.flag("hideTag", self.hide_tag);
+      if let Some(blur) = self.blur {
+         out.raw("blur", &blur.to_string());
+      }
+      out.flag("badge", self.badge);
+      out.text("background", self.background);
+      out.text("border", self.border);
+      out.end()
+   }
+}
+
+impl PieceDetail<'_> {
+   fn json(&self) -> String {
+      let mut out = Fields::default();
+      out.text("tooltip", self.tooltip);
+      out.flag("stacked", self.stacked);
+      out.flag("italic", self.italic);
+      out.text("color", self.color);
+      out.text("press", self.press);
+      if !self.cards.is_empty() {
+         let cards = self
+            .cards
+            .iter()
+            .map(|card| format!("\"{}\"", card.name()))
+            .collect::<Vec<_>>();
+         out.raw("cards", &format!("[{}]", cards.join(",")));
+      }
+      if !self.images.is_empty() {
+         let images = self.images.iter().map(|url| quoted(url)).collect::<Vec<_>>();
+         out.raw("images", &format!("[{}]", images.join(",")));
+      }
+      out.end()
+   }
+}
+
+/// One picture of a [`Pin`]'s icon, SVG source, in the pin's own color without one.
+#[derive(Clone, Copy, Debug)]
+pub struct PinLayer<'a> {
+   pub svg:   &'a str,
+   pub color: Option<&'a str>,
+}
+
+/// Where a [`Pin`] goes in its box.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PinPlace {
+   Start,
+   #[default]
+   End,
+   /// Over it, [`Pin::inset`] from its edges.
+   Over,
+}
+
+/// Options of a [`DecorationsKind::Pin`] listener, which [`Self::json`] writes.
+#[derive(Clone, Copy, Debug, Default)]
+#[expect(clippy::struct_excessive_bools, reason = "one flag per option of the pin")]
+pub struct Pin<'a> {
+   /// The box's name in Discord, or how it starts and a `*`.
+   pub on:         &'a str,
+   /// One it has to be in, written the same way.
+   pub under:      Option<&'a str>,
+   /// Ids of what it may be about, of which one has to be in the names or beside them. Empty is
+   /// any.
+   pub ids:        &'a [u64],
+   /// Ids of which none may be there.
+   pub without:    &'a [u64],
+   /// Hosts of which one has the link of what the box shows, which only the GIF picker's
+   /// `gif-result` tells, and on Windows so far. Empty is any.
+   pub hosts:      &'a [&'a str],
+   pub place:      PinPlace,
+   /// Pixels from the top, right, bottom and left.
+   pub inset:      [Option<f32>; 4],
+   /// Takes all of the room `inset` leaves over the box.
+   pub fill:       bool,
+   /// The side of the icon in pixels, 20 without one.
+   pub size:       Option<f32>,
+   /// Above and below, then beside.
+   pub padding:    [f32; 2],
+   pub radius:     f32,
+   /// Drawn over each other as one.
+   pub icon:       &'a [PinLayer<'a>],
+   pub text:       Option<&'a str>,
+   /// The text's font weight, 500 without one.
+   pub weight:     Option<f32>,
+   /// A theme color's name or `#rrggbb`, as `background` and those of `icon`.
+   pub color:      Option<&'a str>,
+   pub background: Option<&'a str>,
+   /// Makes `background` a gradient from the bottom up, by two pairs of a share of the way and how
+   /// opaque it is there.
+   pub fade:       Option<[[f32; 2]; 2]>,
+   /// What the box itself is filled with, a color as above.
+   pub paint:      Option<&'a str>,
+   pub tooltip:    Option<&'a str>,
+   /// Whether presses are the pin's, and not of what is under it.
+   pub press:      bool,
+   /// Whether presses with the right button on the box are the pin's, whose event then says
+   /// `"menu":true`. [`DecorationsOp::PinMenu`] opens one there.
+   pub menu:       bool,
+   /// Leaves the whole box out.
+   pub hide:       bool,
+}
+
+impl Pin<'_> {
+   #[must_use]
+   pub fn json(&self) -> String {
+      let mut out = Fields::default();
+      out.text("on", Some(self.on));
+      out.text("under", self.under);
+      for (name, ids) in [("ids", self.ids), ("without", self.without)] {
+         if !ids.is_empty() {
+            let ids = ids.iter().map(|id| format!("\"{id}\"")).collect::<Vec<_>>();
+            out.raw(name, &format!("[{}]", ids.join(",")));
+         }
+      }
+      if !self.hosts.is_empty() {
+         let hosts = self.hosts.iter().map(|host| format!("\"{host}\"")).collect::<Vec<_>>();
+         out.raw("hosts", &format!("[{}]", hosts.join(",")));
+      }
+      out.text("place", match self.place {
+         PinPlace::Start => Some("start"),
+         PinPlace::End => None,
+         PinPlace::Over => Some("over"),
+      });
+      let mut inset = Fields::default();
+      for (side, px) in ["top", "right", "bottom", "left"].into_iter().zip(self.inset) {
+         if let Some(px) = px {
+            inset.raw(side, &px.to_string());
+         }
+      }
+      out.raw("inset", &inset.end());
+      out.flag("fill", self.fill);
+      if let Some(size) = self.size {
+         out.raw("size", &size.to_string());
+      }
+      let [tall, wide] = self.padding;
+      out.raw("padding", &format!("[{tall},{wide}]"));
+      out.raw("radius", &self.radius.to_string());
+      let icon = self
+         .icon
+         .iter()
+         .map(|layer| {
+            let mut out = Fields::default();
+            out.text("svg", Some(layer.svg));
+            out.text("color", layer.color);
+            out.end()
+         })
+         .collect::<Vec<_>>();
+      out.raw("icon", &format!("[{}]", icon.join(",")));
+      out.text("text", self.text);
+      if let Some(weight) = self.weight {
+         out.raw("weight", &weight.to_string());
+      }
+      out.text("color", self.color);
+      out.text("background", self.background);
+      if let Some([[from, low], [to, high]]) = self.fade {
+         out.raw("fade", &format!("[[{from},{low}],[{to},{high}]]"));
+      }
+      out.text("paint", self.paint);
+      out.text("tooltip", self.tooltip);
+      out.flag("press", self.press);
+      out.flag("menu", self.menu);
+      out.flag("hide", self.hide);
+      out.end()
+   }
+}
+
+/// The ids a press on a [`Pin`] came with.
+#[must_use]
+pub fn pin_ids(payload: &str) -> Vec<u64> {
+   payload
+      .split_once("\"ids\":[")
+      .and_then(|(_, rest)| rest.split_once(']'))
+      .map_or_else(Vec::new, |(ids, _)| {
+         ids.split('"').filter_map(|id| id.parse().ok()).collect()
+      })
+}
+
+/// A JSON object's fields as they are written, unset ones left out.
+#[derive(Default)]
+struct Fields(String);
+
+/// `text` as a JSON string.
+fn quoted(text: &str) -> String {
+   let mut value = String::from('"');
+   for c in text.chars() {
+      match c {
+         '"' | '\\' => value.extend(['\\', c]),
+         c if c < ' ' => value.extend(format!("\\u{:04x}", u32::from(c)).chars()),
+         c => value.push(c),
+      }
+   }
+   value.push('"');
+   value
+}
+
+impl Fields {
+   fn raw(&mut self, key: &str, value: &str) {
+      if !self.0.is_empty() {
+         self.0.push(',');
+      }
+      self.0.extend(["\"", key, "\":", value]);
+   }
+
+   fn flag(&mut self, key: &str, on: bool) {
+      if on {
+         self.raw(key, "true");
+      }
+   }
+
+   fn text(&mut self, key: &str, text: Option<&str>) {
+      let Some(text) = text else {
+         return;
+      };
+      self.raw(key, &quoted(text));
+   }
+
+   fn end(self) -> String {
+      format!("{{{}}}", self.0)
+   }
+}
+
+names! {
+   /// `decorations` operations for `surfaces::call`, which say more about what a decorator draws
+   /// than `ui.rendered` can.
+   DecorationsOp {
+      /// Args `null`, answers the parts of `detail` this client draws, some of `["tooltip",
+      /// "stacked", "before", "after-time", "content-pieces", "name", "name-color",
+      /// "reply-name", "mention-name", "hide-tag", "media-blur"]`, and `"pins"` where it draws
+      /// those. What it leaves out draws as if it was not said. Desktop, and the ones about names
+      /// and `media-blur` so far on x86-64 only.
+      Supports = "supports",
+      /// Only inside `render`. Args `{pieces?, before?, afterTime?, name?, replyName?,
+      /// mentionName?, nameColor?, hideTag?, blur?, background?, border?}`, answers `null`, for the drawing `render`
+      /// is about to return, which may then have no pieces. Colors are a theme color's name, like
+      /// `text-muted`, or `#rrggbb`.
+      ///
+      /// `pieces` are `{tooltip?, stacked?, italic?, color?, press?}` by the drawing's own, in
+      /// order: `stacked` draws a piece's icons over each other as one, and a click on a piece
+      /// with `press` answers that text to `pressed`. `italic` and `press` are for
+      /// `message-content-markup`, whose pieces' icons draw in front of their text, with
+      /// `background` and `border` a box around them all like an embed's.
+      ///
+      /// At `message-header` and `member-list`, `before` draws ahead of the author's name, `name`
+      /// in place of it and `nameColor` in place of its color, a role's included. `replyName`,
+      /// `mentionName` and `hideTag`, which leaves out Discord's own tag, are for
+      /// `message-header`. A mention keeps the name its message was first drawn with.
+      ///
+      /// At `message-media`, `blur` blurs the message's pictures by that many pixels in place of
+      /// drawing them gray, each until the pointer is on it.
+      ///
+      /// `afterTime` draws the pieces' text right after a message's time, in the time's own type
+      /// and color, at `message-header`, `message-mark` and `author-name`. Compact mode has its
+      /// time before the name, so there it stays after the name. A message without a header
+      /// draws none of it.
+      Detail = "detail",
+      /// Only inside `message-clicked`. Args `null`, answers the `press` of the piece the click
+      /// landed on, or `null` for none.
+      Pressed = "pressed",
+      /// Args `{rows: [{id, label, danger?, disabled?, keep?, icon?, checked?, line?}]}`, answers
+      /// `null`: opens a menu at the last press on a [`Pin`], or changes the rows of
+      /// the one open; `keep` leaves it open on a press. Desktop.
+      PinMenu = "pin-menu",
+   }
+}
+
+names! {
+   /// `decorations` event kinds for `surfaces::listen`.
+   DecorationsKind {
+      /// Event: payload `{names, ids}` for a press on it, the names of the boxes from the one it
+      /// has to be in down to its own, and the ids in and beside them, with `"menu":true` for one
+      /// with the right button and the `row` pressed for its menu. Options: a [`Pin`], which is on
+      /// Discord's box of that name for as long as this listens.
+      Pin = "pin",
    }
 }
 
@@ -522,8 +922,39 @@ names! {
       ReplaceRange = "replace-range",
       /// Args `{text}`, answers `null`.
       Insert = "insert",
-      /// Args `{text: string|null, tone?: "normal"|"warning"|"danger"}`, answers `null`.
+      /// Args `{text: string|null, tone?: "normal"|"warning"|"caution"|"danger"|"brand", color?}`
+      /// or `{parts: [{text, tone?, color?}]}` for a line in several colours, answers `null`.
+      /// `caution` is orange and `color` a 0xRRGGBB in place of the tone. `place` `"inside"`
+      /// draws it in the box's bottom right corner with nothing behind it, else (`"over"`) it
+      /// sits on a panel over the box. `caution`, `brand`, `color`, `parts` and `place` are from
+      /// loader 2026.12.25.1200; older ones refuse the new tones and show `text` over the box.
       SetOverlay = "set-overlay",
+      /// Args `{open: false}` to close the reply open in the box, or `{mention: bool}` to switch
+      /// whether it pings, answers `null`. From loader 2026.12.25.1200, x86-64 Desktop only.
+      SetReply = "set-reply",
+      /// Args `{tag, text, ms?}`, answers `null`. Holds a tooltip with `text` open over the plugin's
+      /// own button in `composer-actions` or `account-actions` whose node has `tag`, for `ms`
+      /// (2000 unless given, 10000 at most). An empty `text` closes it. From loader
+      /// 2026.12.25.1200.
+      HoldTooltip = "hold-tooltip",
+      /// Args `{tag, text, color?}`, answers `null`. Draws `text` after the icon of the plugin's own
+      /// button in `composer-actions` or `account-actions` whose node has `tag`, as part of the
+      /// button, in `color` (`0xRRGGBB`) or the icon's own. An empty `text` takes it off.
+      SetButtonText = "set-button-text",
+      /// Args `{id, label, icon?, clips?: bool, uploads?: {"<upload>": {label?, icon?}}}`, answers
+      /// `null`. A button before Discord's own on the card of each file waiting to be sent, or only
+      /// of each clip with `clips`. `icon` is a Mana icon and `label` its tooltip, which `uploads`
+      /// can set apart for one file. `{id, label: null}` takes it off again. It shows while the
+      /// plugin listens for `upload-button`. From loader 2026.12.25.1200, x86-64 Desktop only.
+      SetUploadButton = "set-upload-button",
+      /// Args `{}`, answers `[{upload, clip: bool}]`, the files waiting to be sent in the order of
+      /// their cards, still those last shown once they are sent. From loader 2026.12.25.1200,
+      /// x86-64 Desktop only.
+      Uploads = "uploads",
+      /// Args `{}`, answers `{files, stickers, voice, forward, reply, poll}` of the message
+      /// `messages-handler.on-send` is asked about, the first two counts and the rest whether it is
+      /// one, and `null` outside of it. Desktop.
+      Sending = "sending",
       /// Args `{id, keys: string|null}`, answers `null`.
       SetHoldShortcut = "set-hold-shortcut",
       /// Args `{items: [string]|null, selected?, title?}`, answers `null`.
@@ -553,8 +984,25 @@ names! {
       Paste = "paste",
       /// Filter: payload `{prefix, query, items: [{kind, id, name}]}`, answer `{items}`.
       Autocomplete = "autocomplete",
-      /// Event, to the owning plugin only: payload `{button, tag, mouse: "right"|"middle", channel}`.
+      /// Filter, for an `@time` suggestion Discord has no rows for: payload `{query}`, what follows
+      /// `@time:`, answer `{rows: [{label, insert, note?} | {line: true}]}`. `insert` is what
+      /// picking the row types, `note` stands beside it, and `line` parts two groups. From loader
+      /// 2026.12.25.1200, on x86-64 Desktop builds whose `@time` suggestions are found.
+      TimeMention = "time-mention",
+      /// Filter, as a reply opens and before it shows: payload `{channel, message, author,
+      /// shift: bool, mention: bool, toggle: bool}`, `mention` whether it would ping and `toggle`
+      /// whether the reply bar would show the switch for that. Answer `{mention?, toggle?}`.
+      /// Switching the ping by hand asks nothing. From loader 2026.12.25.1200, x86-64 Desktop only.
+      Reply = "reply",
+      /// Event, to the owning plugin only: payload `{button, tag, mouse: "right"|"middle", channel,
+      /// place, message}`. Without options it is for buttons in `composer-actions` and
+      /// `account-actions`. Options `{place: "composer"|"account"|"header"|"message"}` (from loader
+      /// 2026.12.25.1200) pick one, `message` being those of `add-message-button`, whose `message`
+      /// the button was over. `open-button-menu` opens at a button right-clicked this way.
       ButtonContext = "button-context",
+      /// Event, to the owning plugin only: payload `{id, upload, clip: bool}`, a press on a button of
+      /// `set-upload-button`. From loader 2026.12.25.1200, x86-64 Desktop only.
+      UploadButton = "upload-button",
       /// Event: payload `{channel}`.
       SendContext = "send-context",
       /// Event: payload `{id, down: bool}`.
@@ -573,6 +1021,9 @@ names! {
       Open = "open",
       /// Args `{user?}`, answers `null`.
       Refresh = "refresh",
+      /// Args `null`, answers the `place`s this build draws buttons at, like
+      /// `["row", "banner", "name"]`. Older hosts refuse it as invalid.
+      Places = "places",
       /// Args `{id, open?, width?, side?, title?: {dot?, text, count?, buttons?: [{id, icon, tooltip?, closes?}]},
       /// rows?: [{user, image, label}], pills?: [{color?, label, tooltip?}], note?, more?}`,
       /// answers whether the popout is showing. `open` puts it next to the last
@@ -585,6 +1036,16 @@ names! {
       /// the items down the left and the picked one's lines beside them, ticked where `on` names
       /// their place in `lines` and crossed where `off` does. `empty` shows when there are no items.
       Details = "details",
+      /// Args `{url}` or `{data}`, a web address or a PNG, JPEG, GIF, WebP or AVIF file of at most
+      /// 10 MiB in base64, answers `{id}`: a name to put where a person's `avatar` or `banner`
+      /// hash goes, which draws that picture everywhere. The same picture always has the same
+      /// one, and it is kept until it is forgotten. A `url` needs the `http` grant. From loader
+      /// 2026.12.25.1200, desktop only.
+      Picture = "picture",
+      /// Args `{id}`, answers `{url}`, `{mime, data}` or `null`: what [`Self::Picture`] kept.
+      ReadPicture = "read-picture",
+      /// Args `{id}`, answers `null`.
+      ForgetPicture = "forget-picture",
    }
 }
 
@@ -603,9 +1064,12 @@ names! {
       /// in the profile's mutual servers.
       ServerRows = "server-rows",
       /// Filter: payload `{user, guild?}`, answer
-      /// `[{id, label, icon?, place?, swatch?, corner?, tooltip?, surfaces?}]`.
+      /// `[{id, label, icon?, place?, swatch?, corner?, tooltip?, surfaces?, size?, gap?}]`.
       /// `place` is `"row"` (default, a button under the card), `"banner"` (a
-      /// small pill on the banner's `corner`, `"left"` or `"right"`) or
+      /// small pill on the banner's `corner`, `"left"`, `"right"` or
+      /// `"bottom-right"`), `"name"` (a bare icon `size` pixels large in a
+      /// wrapping row under the name, `gap` pixels from the next, drawn like
+      /// `"banner"` where [`ProfileOp::Places`] leaves it out) or
       /// `"actions"` (a square icon button after the full profile's More
       /// button) or `"roles"` (an icon button after the last role pill, `icon`
       /// an SVG document); `swatch` is a 0xRRGGBB colour dot drawn in place of the
@@ -613,7 +1077,8 @@ names! {
       /// limits a pill or square to the `"popout"`, `"modal"` (full profile)
       /// and/or `"sidebar"` (DM panel) cards, all when absent.
       Buttons = "buttons",
-      /// Filter: payload `{user, guild?}`, answer `[{id, label, danger?}]`.
+      /// Filter: payload `{user, guild?}`, answer `[{id, label, danger?, icon?, color?}]`, `icon` and `color` as on
+      /// a `menus` row.
       OverflowRows = "overflow-rows",
       /// Filter: payload `{user, guild?}`, answer `[{icon, tooltip?, color?}]`, `color` as 0xRRGGBB.
       NicknameIcons = "nickname-icons",
@@ -636,7 +1101,7 @@ names! {
       ServerButton = "server-button",
       /// Args `{id, rows: [{id, label, danger?, disabled?, keep?, icon?, checked?, line?}]}`, answers `null`: opens a menu where the button `id` was last pressed, or changes the rows of the one open; `keep` leaves it open on a press.
       ServerMenu = "server-menu",
-      /// Args `{tabs: [{id, label, icon: {url?, letters?, svg?, color?}, kind?, compact?, number?, badge?: {text, mention?}, typing?, status?}], selected, marks?: [{id, label, icon, folder?, inside?, badge?}], starred?, ...}` or `{remove: true}`, answers `null`: a browser-like bar of tabs over the chat, with a row of bookmarks under them when `marks` is given. Needs a `tab-bar` listener first; goes when that stops.
+      /// Args `{tabs: [{id, label, icon: {url?, letters?, svg?, color?}, kind?, compact?, number?, badge?: {text, mention?}, typing?, status?}], selected, marks?: [{id, label, icon, folder?, inside?, active?, badge?}], starred?, ...}` or `{remove: true}`, answers `null`: a browser-like bar of tabs over the chat, with a row of bookmarks under them when `marks` is given. Needs a `tab-bar` listener first; goes when that stops.
       TabBar = "tab-bar",
       /// Args `{id, rows}` like `server-menu`, answers `null`: opens a menu where the bar was last pressed.
       TabMenu = "tab-menu",
@@ -646,12 +1111,14 @@ names! {
 names! {
    /// `menus` event kinds for `surfaces::listen`.
    MenusKind {
-      /// Filter: payload `{target, context}  (options: {target})`, answer `[{id, label, danger?, checked?, icon?, after?, group?, alone?, order?, children?: [{id, label, danger?, checked?, icon?}]}]`; `checked` draws a checkbox; `icon` is a Mana icon name like `ReactionPlus`; `after` places the row below Discord's row of that id (its own, or web's `mute-channel`, `unmute-channel`, `edit-category` and `roles`, which the client gives none), `group` (ids) last in the group holding one of them, both also by the names `action.place` takes, or named `above-last` last in the group above the menu's last, `alone` in a new group there, shared by the plugin's such rows, when none is there; rows with a lower `order` (0) go first.
+      /// Filter: payload `{target, context}  (options: {target})`, answer `[{id, label, danger?, checked?, icon?, after?, before?, group?, alone?, order?, color?, slider?: {min, max, value, decimals?, unit?}, children?: [{id, label, danger?, checked?, icon?, color?, children?} or {separator: true}]}]`; `slider` draws one under the label for a listener with `sliders: true` in its options, and `pressed` gets its new `value`; `checked` draws a checkbox; `icon` is a Mana icon name like `ReactionPlus`, SVG source or an `https` picture; `color` is 0xRRGGBB for the label and icon; `after` places the row below Discord's row of that id (its own, or web's `mute-channel`, `unmute-channel`, `edit-category` and `roles`, which the client gives none), `before` right above one, `group` (ids) last in the group holding one of them, both also by the names `action.place` takes, or named `above-last` last in the group above the menu's last, `alone` in a new group there, shared by the plugin's such rows, when none is there; rows with a lower `order` (0) go first. Targets past the four of `menu-target`, of which `targets` answers the ones this build has: `folder` (context `{folder_id, guild_ids}`), `role` (`{role_id, guild_id?}`), `channel-mention` (`{channel_id}`), `stream` (`{user_id, channel_id, guild_id?}`), `textarea` and `channel-attach` (`{channel_id?}`), and more.
       Rows = "rows",
-      /// Event: payload `{target, id, child?, context}`.
+      /// Event: payload `{target, id, child?, path?, context}`; `path` lists the submenu rows down to `child` when it is in a submenu's submenu.
       Pressed = "pressed",
       /// Filter: payload `{url}` for a web link Discord is about to open, answer `{url}` with an app link to open instead, or `{resolve: true}` for a shortlink the host follows redirects of and asks about again (options: `null`).
       OpenLink = "open-link",
+      /// Filter: payload `{url}` for a press on the Download button over a message's media, answer `{taken: true}` to keep Discord from downloading it (options: `null`). Windows so far.
+      Download = "download",
       /// Event: payload `{id, button: "left"|"middle"|"right"}` for a press on the plugin's own server list button, `{id, row}` for one on its menu (options: `null`).
       ServerButton = "server-button",
       /// Event: payload `{what, id?, button?, to?, folder?, width?, row?}` for what happened on the plugin's own tab bar (options: `null`).
@@ -701,8 +1168,13 @@ names! {
       Identified = "identified",
       /// Args `{self_mute?, self_deaf?}`, answers `null`.
       SetVoiceState = "set-voice-state",
-      /// Args `{guild, user_ids?: [id], query?, limit?}`, answers `{nonce}`.
+      /// Args `{guild?, guilds?: [id], user_ids?: [id], query?, limit?, presences?}`, answers
+      /// `{nonce}`. Asks for up to 100 members by id, or for those a name starts with, in one frame
+      /// on Discord's own connection and within the limits it keeps itself. Each server answers
+      /// with `members-chunk` events of that nonce, after the client took the members in itself.
       RequestMembers = "request-members",
+      /// Args `{}`, answers `null`. Lets Discord see the user again after `idle-return`.
+      ExitIdle = "exit-idle",
    }
 }
 
@@ -716,8 +1188,12 @@ names! {
       VoiceState = "voice-state",
       /// Filter: payload `{status, automatic: bool}`, answer `{status: string|null}`.
       HangStatus = "hang-status",
-      /// Event: payload `{guild, nonce, members: [object]}`.
+      /// Event: payload `{guild, nonce, members: [object]}` for a plugin's own requests (options:
+      /// `null`).
       MembersChunk = "members-chunk",
+      /// Event: payload `{}`. The user is back at the computer after Discord went idle on its own.
+      /// While a plugin listens, Discord stays idle until `exit-idle`. Windows.
+      IdleReturn = "idle-return",
    }
 }
 
@@ -746,16 +1222,20 @@ names! {
       InstallUrl = "install-url",
       /// Args `{plugin}`, answers `null`.
       OpenSettings = "open-settings",
+      /// Args `{}`, answers `null`: opens the folder plugins are installed in.
+      OpenFolder = "open-folder",
       /// Args `{}`, answers `[name]`.
       NewPlugins = "new-plugins",
       /// Args `{}`, answers `[{name, enabled}]`.
       Themes = "themes",
       /// Args `{name, enabled: bool}`, answers `null`.
       SetTheme = "set-theme",
-      /// Args `{plugin}`, answers `[{key, title, kind, value, options?}]`, `kind` one of
+      /// Args `{plugin}`, answers `[{key, title, kind, value, restart, options?}]`, `kind` one of
       /// `switch`, `select`, `multi`, `slider` (with `min`, `max` and `step`), `button` or `other`.
+      /// `restart` marks one that only counts from the next start on.
       Options = "options",
       /// Args `{plugin, key}`: presses a button setting of a plugin that is on. Answers `null`.
+      /// `slot` in place of `key`, like `header-actions`, presses the button the plugin has there.
       Press = "press",
       /// Answers `{css, enabled}`.
       QuickCss = "quick-css",
@@ -798,9 +1278,15 @@ names! {
       Status = "status",
       /// Args `{}`, answers `[name]`.
       Sounds = "sounds",
+      /// Args `{sounds: [name], ms}`, answers `null`: the next play of one of Discord's own
+      /// sounds that comes within `ms`, 10000 at most, is silent. Each call leaves out one play,
+      /// and one without `sounds` takes back those still waited for.
+      SkipNext = "skip-next",
       /// Args `{}`, answers `[{id, name, kind: "input"|"output"}]`. Like recording, Windows only.
       Devices = "devices",
-      /// Args `{device?}`, answers `{id}`.
+      /// Args `{device?, format?: "ogg"|"wav", noise_suppression?: bool, echo_cancellation?: bool}`,
+      /// answers `{id}`. The last two are the microphone driver's own processing, on Windows,
+      /// where it has any.
       RecordStart = "record-start",
       /// Args `{id, data?: bool}`, answers `{path, format, duration_ms, waveform: [u8], data?: base64}`.
       RecordStop = "record-stop",
@@ -875,12 +1361,33 @@ names! {
 }
 
 names! {
+   /// `window` operations for `surfaces::call`.
+   WindowOp {
+      /// Args `{}`, answers `null`: the message Discord jumps to within the next 5 seconds, as
+      /// after `ui.open-url` with its link, shows without the flash. Desktop, so far on x86-64.
+      NoFlash = "no-flash",
+      /// Args `{}`, answers the text selected in the open chat, or `null` without any. A press on
+      /// a plugin's menu row still gets what was selected before it. Only where
+      /// Discord isn't waiting for the plugin, so not in `double-tapped`, `render` and the like.
+      /// Desktop, so far on x86-64.
+      SelectedText = "selected-text",
+      /// Args `{message}`, answers `null`: opens Discord's window that makes a thread of `message`,
+      /// as Create Thread in its menu does. It runs on the next input like `ui.start-gesture`, and
+      /// is refused for a message Discord hasn't drawn. Desktop, so far on x86-64.
+      CreateThread = "create-thread",
+   }
+}
+
+names! {
    /// `window` event kinds for `surfaces::listen`.
    WindowKind {
       /// Event: payload `{x, y}`, in the window's pixels. A left click anywhere in one of
       /// Discord's windows, on the release, each click of a fast run on its own. Discord gets
       /// the click as always. Desktop, so far on x86-64 Windows and Linux.
       Click = "click",
+      /// Event: payload `{channel, guild}`, ids as text or `null`, when another channel or a page
+      /// without one opens in the main window, as `ui.current-place` then tells it. Desktop.
+      ChannelChanged = "channel-changed",
    }
 }
 
@@ -893,10 +1400,20 @@ names! {
       AddPage = "add-page",
       /// Args `{id}`, answers `null`.
       RemovePage = "remove-page",
-      /// Args `{id, label, icon?}`, answers `null`.
+      /// Args `{id, label, icon, active?}`, answers `null`: a Mana icon by name beside the
+      /// settings' close button, in the brand color while `active`. The same `id` again changes it.
       AddHeaderButton = "add-header-button",
       /// Args `{id}`, answers `null`.
       RemoveHeaderButton = "remove-header-button",
+      /// Args `{fields: {<key>: {search?, placeholder?, warning?, presets?, off_while?,
+      /// restart?}}}`, answers `null`: looks for fields of the plugin's own settings page, in
+      /// place of those given before. `search` puts a text box over a select's options and
+      /// `placeholder` shows while none is picked, `warning` draws a notice in yellow, `presets`
+      /// are `#rrggbb` colors a color field offers, and `off_while: {key, is}` greys the field
+      /// out while setting `key` is on `is`. Buttons in one row grey out together, when all of
+      /// them are off or the row's own notice is. `restart` marks a setting that only counts from the
+      /// next start on.
+      StyleFields = "style-fields",
       /// Args `{page?, tab?, own?}`, answers `null`. `tab` is one of
       /// Cindercord's own tabs (`"themes"`, `"plugins"`, ...), and `own: true`
       /// opens the calling plugin's settings.
@@ -916,6 +1433,86 @@ names! {
       /// Filter: payload `{channel, name}`, answer `{name}`.
       ChannelName = "channel-name",
    }
+}
+
+names! {
+   /// `notices` operations for `surfaces::call`. What a plugin shows goes when it stops.
+   NoticesOp {
+      /// Args `{text, kind?: "message"|"success"|"critical", duration?}`, answers `null`: Discord's
+      /// own toast, or a banner in its colors where this build has none to call. With a `duration`
+      /// in milliseconds a box of ours at the bottom of the window, gone after it, which the
+      /// plugin's next one replaces.
+      Toast = "toast",
+      /// Args `{title, body?, sticky?, picture?, round?}`, answers `{id}`: `ui.notify`, sending
+      /// `pressed` when its text is clicked, which closes it.
+      Notify = "notify",
+      /// Args `{text, button?, action?, kind?: "default"|"warning"|"danger"|"info"|"success"}`,
+      /// answers `{id}`: the bar at the top of the window, one at a time in the order shown. Its
+      /// button says Dismiss without `button`, and closes the bar unless `action` is true, when it
+      /// sends `pressed` and the plugin closes it.
+      ShowBar = "show-bar",
+      /// Args `{id}`, answers `null`: closes a notification or bar.
+      Close = "close",
+   }
+}
+
+names! {
+   /// `notices` event kinds for `surfaces::listen`.
+   NoticesKind {
+      /// Event: payload `{id}`.
+      Pressed = "pressed",
+      /// Event: payload `{id}`. The user closed a bar.
+      Closed = "closed",
+   }
+}
+
+names! {
+   /// How [`NoticesOp::Toast`] looks.
+   ToastKind {
+      Message = "message",
+      Success = "success",
+      Critical = "critical",
+   }
+}
+
+/// The arguments of [`NoticesOp::Toast`].
+#[must_use]
+pub fn toast_args(text: &str, kind: ToastKind) -> String {
+   format!("{{\"text\":{},\"kind\":\"{}\"}}", json_text(text), kind.name())
+}
+
+/// [`toast_args`] for a toast that goes after `ms`.
+#[must_use]
+pub fn brief_toast_args(text: &str, kind: ToastKind, ms: u32) -> String {
+   format!(
+      "{{\"text\":{},\"kind\":\"{}\",\"duration\":{ms}}}",
+      json_text(text),
+      kind.name()
+   )
+}
+
+/// `text` as a JSON string.
+#[must_use]
+pub fn json_text(text: &str) -> String {
+   let mut out = String::with_capacity(text.len() + 2);
+   out.push('"');
+   for letter in text.chars() {
+      match letter {
+         '"' => out.push_str("\\\""),
+         '\\' => out.push_str("\\\\"),
+         letter if letter.is_control() => {
+            // Control characters end at U+009F.
+            const DIGITS: &[u8; 16] = b"0123456789abcdef";
+            let code = letter as usize;
+            out.push_str("\\u00");
+            out.push(char::from(DIGITS[code >> 4 & 0xF]));
+            out.push(char::from(DIGITS[code & 0xF]));
+         },
+         letter => out.push(letter),
+      }
+   }
+   out.push('"');
+   out
 }
 
 names! {
@@ -979,6 +1576,8 @@ names! {
       HeaderActions = "header-actions",
       ServerList = "server-list",
       GifPicker = "gif-picker",
+      /// The plugin's own settings page, below its settings. `settings-page:<key>` goes in place
+      /// of the notice with that key.
       SettingsPage = "settings-page",
    }
 }
@@ -986,14 +1585,15 @@ names! {
 names! {
    /// Places `ui.decorate` draws, by name.
    Decoration {
-      /// A line under a message's content. The id is the message's.
+      /// One line per piece under a message, with icons alongside text. The id is the message's.
       MessageContent = "message-content",
       /// A line under a message's content, its text taken as Discord markup (mentions,
       /// emojis, timestamps and markdown) in the message's server and channel. Desktop draws it
       /// like a message, and phones as plain text with names. Hosts from before it refuse it as
       /// `not-found-in-this-build`.
       MessageContentMarkup = "message-content-markup",
-      /// After a message's timestamp, on phones. Desktop draws it under the content.
+      /// After the timestamp on phones. Desktop draws it after the author or below a
+      /// headerless message.
       MessageHeader = "message-header",
       /// A small mark on a message, like an icon that tells its state. Desktop draws it after
       /// the author's name, and on a message that shows no name beside its text while the
@@ -1003,6 +1603,10 @@ names! {
       /// Phones draw it after the timestamp, and on a message that shows none beside its text.
       /// The id is the message's. Hosts from before it refuse it as `not-found-in-this-build`.
       MessageMark = "message-mark",
+      /// The tooltip of the icon on a timed out author, on Desktop. The id is the message's, and
+      /// the pieces' text replaces Discord's. Hosts from before it refuse it as
+      /// `not-found-in-this-build`.
+      TimeoutTooltip = "timeout-tooltip",
       /// A message's body text, on Desktop. The id is the message's. Pieces are not drawn: the
       /// tint mixes into the text's own color with its alpha as the share, and the author's name
       /// keeps its color. Up to two color-only pieces supply further gradient stops, each
@@ -1017,6 +1621,18 @@ names! {
       ChannelStart = "channel-start",
       /// At the channel row's end, on Desktop.
       ChannelEnd = "channel-end",
+      /// At the end of someone's row under a voice channel, ahead of Discord's own icons, on
+      /// Desktop x86-64 like the two after it. The id is the user's. Hosts from before these
+      /// refuse them as `not-found-in-this-build`.
+      VoiceUser = "voice-user",
+      /// At the top of the card that opens over someone in voice. The id is the user's. Discord
+      /// opens it only for people with a stream or an activity to show, and some builds have no
+      /// such card and refuse this.
+      VoiceCard = "voice-card",
+      /// Round buttons after Join in the window of an incoming call, one for each piece. The id is
+      /// the channel's, and `decorator.set-pressable` makes them pressable. Some builds have no
+      /// place for them and refuse this.
+      IncomingCall = "incoming-call",
       /// A row at the bottom of a server's tooltip, on Desktop. The id is the server's.
       ServerTooltip = "server-tooltip",
       /// Above a message's content, on Desktop. The id is the message's, and each piece's text is
@@ -1042,6 +1658,10 @@ names! {
       /// for the characters left. Over the limit Discord's own count stays. Hosts from before it
       /// refuse it as `not-found-in-this-build`.
       ComposerCount = "composer-count",
+      /// Over the member list, on Desktop. The id is the open channel's. The pieces go side by
+      /// side in the middle, each with its tooltip. Hosts from before it refuse it as
+      /// `not-found-in-this-build`.
+      MemberListTop = "member-list-top",
    }
 }
 
@@ -1238,7 +1858,61 @@ fn varint(proto: &mut &[u8]) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-   use super::UserSettings;
+   use super::{
+      DecorationPart,
+      DecorationParts,
+      Detail,
+      PieceDetail,
+      Pin,
+      PinPlace,
+      UserSettings,
+      pin_ids,
+   };
+
+   #[test]
+   fn details_leave_out_what_is_unset() {
+      assert_eq!(Detail::default().json(), "{}");
+      let detail = Detail {
+         pieces: &[PieceDetail::default(), PieceDetail {
+            tooltip: Some("a \"b\"\n\\"),
+            stacked: true,
+            ..PieceDetail::default()
+         }],
+         before: true,
+         name_color: Some("#ff0000"),
+         ..Detail::default()
+      };
+      assert_eq!(
+         detail.json(),
+         r##"{"pieces":[{},{"tooltip":"a \"b\"\u000a\\","stacked":true}],"before":true,"nameColor":"#ff0000"}"##
+      );
+   }
+
+   #[test]
+   fn parts_are_whole_names() {
+      let parts = DecorationParts::new(r#"["name-color","tooltip"]"#.to_owned());
+      assert!(parts.has(DecorationPart::NameColor) && parts.has(DecorationPart::Tooltip));
+      assert!(!parts.has(DecorationPart::Name));
+      assert!(!DecorationParts::default().has(DecorationPart::Name));
+   }
+
+   #[test]
+   fn pins_are_written_and_their_presses_read() {
+      let pin = Pin {
+         on: "quest-tile",
+         ids: &[7, 8],
+         place: PinPlace::Over,
+         inset: [Some(6.0), None, None, Some(4.5)],
+         press: true,
+         ..Pin::default()
+      };
+      assert_eq!(
+         pin.json(),
+         r#"{"on":"quest-tile","ids":["7","8"],"place":"over","inset":{"top":6,"left":4.5},"padding":[0,0],"radius":0,"icon":[],"press":true}"#
+      );
+      assert_eq!(pin_ids(r#"{"ids":["7","123"],"names":["quest-tile"]}"#), [7, 123]);
+      assert_eq!(pin_ids("null"), [0; 0]);
+   }
 
    #[test]
    fn reads_the_status_out_of_a_settings_update() {
@@ -1254,5 +1928,13 @@ mod tests {
       let proto = UserSettings::decode("WgQaAggB").unwrap();
       assert_eq!(UserSettings::new(&proto).status(), None);
       assert_eq!(UserSettings::decode("W~"), None);
+   }
+
+   #[test]
+   fn a_toast_is_quoted_as_json() {
+      assert_eq!(
+         super::toast_args("Say \"hi\"\\\n", super::ToastKind::Critical),
+         r#"{"text":"Say \"hi\"\\\u000a","kind":"critical"}"#
+      );
    }
 }

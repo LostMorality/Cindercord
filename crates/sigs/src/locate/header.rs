@@ -29,6 +29,7 @@ use crate::{
       clears,
       regs_of,
       rows,
+      settings,
    },
    one,
    only,
@@ -152,6 +153,65 @@ pub fn message_header(ix: &Index<'_>) -> Found<MessageHeader> {
    })
 }
 
+/// The icon headers draw on a timed out author, see [`timeout_icon`].
+#[cfg(desktop_locators)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TimeoutIcon {
+   /// `icon(message id, app) -> element`.
+   pub build: usize,
+   /// Its call of translate for the tooltip's text.
+   pub text:  usize,
+}
+
+/// Locates [`TimeoutIcon`]: the function loading both the icon's element id
+/// template and the tooltip's key, which its next call translates.
+#[cfg(desktop_locators)]
+pub fn timeout_icon(ix: &Index<'_>) -> Found<TimeoutIcon> {
+   const ID: &[u8] = b"\x0dtimeout-icon-\xc0\x00";
+   const KEY: &[u8] = b"GUILD_COMMUNICATION_DISABLED_ICON_TOOLTIP_BODY";
+
+   let id = one("timeout icon template", &ix.text(ID))?;
+   let builders = ix.loaders(id..id + 1);
+   let build = only(
+      builders.iter().map(|func| func.start).collect(),
+      "timeout icon",
+   )?;
+   let build = ix.func(build)?;
+   let callers = build.callers().len();
+   if !(1..=MAX_HEADER_BUILDERS).contains(&callers) {
+      return Err(format!(
+         "the timeout icon has {callers} callers, not 1 to {MAX_HEADER_BUILDERS}"
+      ));
+   }
+   let key = ix
+      .text(KEY)
+      .into_iter()
+      .flat_map(|key| ix.loads_of(key..key + 1))
+      .map(|(site, _)| site)
+      .filter(|&site| {
+         ix.function(site)
+            .is_some_and(|func| func.start == build.start)
+      })
+      .collect::<Vec<_>>();
+   let key = only(key, "timeout tooltip key")?;
+   let (text, translate) = build
+      .steps()
+      .iter()
+      .filter(|step| step.at > key)
+      .find_map(|step| {
+         match step.op {
+            Op::Call(target) => Some((step.at, target)),
+            _ => None,
+         }
+      })
+      .ok_or("the timeout tooltip's key goes to no call")?;
+   settings::TRANSLATE.check(ix, "translate", translate)?;
+   Ok(TimeoutIcon {
+      build: build.start,
+      text,
+   })
+}
+
 /// Whether `func` wraps its second argument as a node child: a zero tag and
 /// the handle 8 bytes after it, both on the stack.
 fn is_child_node(ix: &Index<'_>, func: usize) -> bool {
@@ -226,7 +286,7 @@ fn carries(isa: Isa, steps: &[Step], at: usize, entry: Reg, reg: Reg) -> bool {
 
 /// Where the frame register points before a step, from the function's entry
 /// stack pointer.
-fn frame_at(isa: Isa, regs: &Regs) -> Option<isize> {
+pub(super) fn frame_at(isa: Isa, regs: &Regs) -> Option<isize> {
    match regs[usize::from(frame_reg(isa))] {
       Val::Stack(frame) => Some(frame),
       _ => None,
@@ -405,9 +465,19 @@ fn helper_names(
 /// spills the list's address on entry, and reads it back to copy the list into
 /// an array iterator, whose end is the list's length.
 fn trailing_list(isa: Isa, steps: &[Step], regs: &[Regs], site: usize) -> Option<usize> {
+   child_list(isa, steps, regs, site, isa.arg(2)?).map(|(slot, _)| slot)
+}
+
+/// [`trailing_list`] for the list a helper takes in `list`, with its length.
+pub(super) fn child_list(
+   isa: Isa,
+   steps: &[Step],
+   regs: &[Regs],
+   site: usize,
+   list: Reg,
+) -> Option<(usize, u64)> {
    /// The lengths a header's list can have.
    const CHILDREN: std::ops::RangeInclusive<u64> = 2..=8;
-   let list = isa.arg(2)?;
    let stack = |at: usize, base: Reg, offset: isize| {
       match regs[at][usize::from(base)] {
          Val::Stack(sp) => Some(sp + offset),
@@ -433,14 +503,18 @@ fn trailing_list(isa: Isa, steps: &[Step], regs: &[Regs], site: usize) -> Option
       matches!(step.op, Op::Load { base, offset, size: 8, .. }
          if stack(site, base, offset) == Some(spilled))
    })?;
-   let copied = after[reload + 1..].iter().any(|step| {
-      matches!(step.op, Op::Store { value: Value::Imm(end), size: 8, .. }
-         if CHILDREN.contains(&end))
-   });
-   if !copied {
-      return None;
-   }
-   usize::try_from(spilled - frame_at(isa, &regs[site])?).ok()
+   let length = after[reload + 1..].iter().find_map(|step| {
+      match step.op {
+         Op::Store {
+            value: Value::Imm(end),
+            size: 8,
+            ..
+         } if CHILDREN.contains(&end) => Some(end),
+         _ => None,
+      }
+   })?;
+   let slot = usize::try_from(spilled - frame_at(isa, &regs[site])?).ok()?;
+   Some((slot, length))
 }
 
 /// Where the message id sits from the builder's entry stack pointer: the
@@ -1174,6 +1248,75 @@ pub enum Scale {
    },
 }
 
+/// Discord's zoom alone, as `read(setting: *const _) -> f32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Zoom {
+   pub read:    usize,
+   pub setting: usize,
+}
+
+/// The first factor of `scale`. The one after it follows the chat font size,
+/// which the buttons Discord draws on media leave out.
+pub fn zoom(ix: &Index<'_>, scale: Scale) -> Found<Zoom> {
+   /// A getter is `arg0 = setting; jump read`, in a frame of its own in
+   /// 2.0.101321 for Intel macOS.
+   const GETTER: usize = 32;
+   let scale = match scale {
+      Scale::Call(scale) => scale,
+      Scale::Inline { read, first, .. } => {
+         return Ok(Zoom {
+            read,
+            setting: first,
+         });
+      },
+   };
+   let arg0 = ix.isa.arg(0).ok_or("no first argument register")?;
+   // What the last of `steps` calls or jumps to, with the address the first
+   // argument holds by then.
+   let reads = |steps: &[Step]| {
+      let (last, before) = steps.split_last()?;
+      let (Op::Call(read) | Op::Jump(read)) = last.op else {
+         return None;
+      };
+      let set = before.iter().rfind(|step| {
+         step.writes & 1 << arg0 != 0
+            || matches!(step.op, Op::Jump(_) | Op::Branch(_))
+            || flow::calls(step)
+      })?;
+      match set.op {
+         Op::Addr { reg, target } if reg == arg0 => {
+            Some(Zoom {
+               read,
+               setting: target,
+            })
+         },
+         _ => None,
+      }
+   };
+   let steps = ix.func(scale)?.steps();
+   let factors = steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         let Op::Call(getter) = step.op else {
+            return None;
+         };
+         Some(reads(&steps[..=at]).or_else(|| {
+            let getter = ix.func(getter).ok().filter(|func| func.size() <= GETTER)?;
+            let steps = getter.steps();
+            let mut read = (0..steps.len()).filter_map(|at| reads(&steps[..=at]));
+            read.next().filter(|_| read.next().is_none())
+         }))
+      })
+      .collect::<Option<Vec<_>>>()
+      .ok_or("the scale calls more than settings")?;
+   let &first = factors.first().ok_or("the scale reads no setting")?;
+   if factors.iter().any(|factor| factor.read != first.read) {
+      return Err("the scale reads its settings in different ways".to_owned());
+   }
+   Ok(first)
+}
+
 /// Locates [`NameStyle`] in the header builders or the calls they make.
 ///
 /// The name builder picks its style as `reg += style; arg1 = reg; call
@@ -1463,7 +1606,10 @@ mod tests {
       Index,
       Isa,
       NodeText,
+      Scale,
+      Zoom,
       node_style,
+      zoom,
    };
    use crate::index::test_image::{
       BASE,
@@ -1499,5 +1645,80 @@ mod tests {
       };
       assert_eq!(locate(0x9400_0004), Ok(BASE + 36));
       assert!(locate(0x9400_0005).is_err());
+   }
+
+   #[test]
+   fn the_zoom_is_the_scales_first_setting() {
+      // The scale calls a getter for each setting, `lea rdi, setting; jmp read`.
+      let locate = |second_read: u8| {
+         let code = vec![
+            0xE8, 6, 0, 0, 0, // call 0x100B
+            0xE8, 13, 0, 0, 0, // call 0x1017
+            0xC3, //
+            0x48, 0x8D, 0x3D, 0xEE, 0, 0, 0, // lea rdi, [0x1100]
+            0xE9, 12, 0, 0, 0, // jmp 0x1023
+            0x48, 0x8D, 0x3D, 0xE2, 1, 0, 0, // lea rdi, [0x1200]
+            0xE9, second_read, 0, 0, 0, // jmp 0x1023
+            0xC3, 0xC3,
+         ];
+         let image = macho(code, &[1, 11, 12, 12, 1]);
+         zoom(
+            &Index::new(&image, Isa::X86_64 { win64: false }),
+            Scale::Call(BASE),
+         )
+      };
+      assert_eq!(
+         locate(0),
+         Ok(Zoom {
+            read:    BASE + 0x23,
+            setting: BASE + 0x100,
+         })
+      );
+      assert!(locate(1).is_err());
+      let inline = Scale::Inline {
+         skip_second: 1,
+         read:        2,
+         first:       3,
+         second:      4,
+      };
+      let image = macho(vec![0xC3], &[1]);
+      assert_eq!(
+         zoom(&Index::new(&image, Isa::X86_64 { win64: true }), inline),
+         Ok(Zoom {
+            read:    2,
+            setting: 3,
+         })
+      );
+   }
+
+   #[test]
+   fn a_getter_may_drop_its_frame_before_it_reads() {
+      let locate = |pop: u8| {
+         let code = vec![
+            0xE8, 6, 0, 0, 0, // call 0x100B
+            0xE8, 18, 0, 0, 0, // call 0x101C
+            0xC3, //
+            0x55, 0x48, 0x89, 0xE5, // push rbp; mov rbp, rsp
+            0x48, 0x8D, 0x3D, 0xEA, 0, 0, 0, // lea rdi, [0x1100]
+            pop, 0xE9, 17, 0, 0, 0, // pop; jmp 0x102D
+            0x55, 0x48, 0x89, 0xE5, // push rbp; mov rbp, rsp
+            0x48, 0x8D, 0x3D, 0xD9, 1, 0, 0, // lea rdi, [0x1200]
+            pop, 0xE9, 0, 0, 0, 0, // pop; jmp 0x102D
+            0xC3,
+         ];
+         let image = macho(code, &[1, 11, 17, 17]);
+         zoom(
+            &Index::new(&image, Isa::X86_64 { win64: false }),
+            Scale::Call(BASE),
+         )
+      };
+      assert_eq!(
+         locate(0x5D), // rbp
+         Ok(Zoom {
+            read:    BASE + 0x2D,
+            setting: BASE + 0x100,
+         })
+      );
+      assert!(locate(0x5F).is_err()); // rdi, which held the setting
    }
 }

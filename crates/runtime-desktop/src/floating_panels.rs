@@ -220,6 +220,9 @@ pub struct Chrome {
    /// content, including wider than the screen.
    pub min_width:     Option<f32>,
    pub max_width:     Option<f32>,
+   /// Only the body, in the middle of the window over a dimmed backdrop, which
+   /// a press closes.
+   pub overlay:       bool,
 }
 
 /// What a panel opens with before its options are read.
@@ -234,6 +237,7 @@ impl Default for Chrome {
          width:         PanelWidth::Standard,
          min_width:     None,
          max_width:     None,
+         overlay:       false,
       }
    }
 }
@@ -298,16 +302,21 @@ pub fn set_chrome(id: u64, chrome: Chrome) -> bool {
 }
 
 /// Sets `id`'s chrome, minimized state and, given a finite one, its corner
-/// in one change, so the close cross cannot land between them.
+/// in one change, so the close cross cannot land between them. An overlay has
+/// none of these and is left alone.
 pub fn restyle(id: u64, chrome: Chrome, minimized: bool, at: Option<(f32, f32)>) -> bool {
    with_panel(id, |panel| {
+      if panel.chrome.overlay {
+         return false;
+      }
       panel.chrome = chrome;
       panel.minimized = minimized;
       if let Some(at) = at.filter(|at| at.0.is_finite() && at.1.is_finite()) {
          panel.at = at;
       }
+      true
    })
-   .is_some()
+   .unwrap_or(false)
 }
 
 pub fn chrome(id: u64) -> Option<Chrome> {
@@ -680,6 +689,13 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       // Its actions are registered again below, in the order they were, so
       // a press from the frame before still runs its own.
       crate::modal::begin_panel_actions(panel.id);
+      if panel.chrome.overlay {
+         // SAFETY: as below.
+         if let Some(overlay) = unsafe { overlay(&panel, window, app) } {
+            stack = gpui::push_div(stack, overlay);
+         }
+         continue;
+      }
       // SAFETY: the render's live window and app, as supplied by the caller.
       if let Some(card) = unsafe { panel_card(&panel, window, app) }
          && let Some(frame) = place(card, panel.at)
@@ -711,6 +727,34 @@ fn place(card: RawDiv, at: (f32, f32)) -> Option<RawDiv> {
       s.length(s.at.inset[3], gpui_px(at.0.max(0.0)));
    });
    Some(gpui::push_div(frame, card))
+}
+
+/// The panel's body alone, centred over a backdrop as dark as the one behind
+/// Discord's dialogs.
+///
+/// # Safety
+///
+/// Called during a GPUI render with its live `window` and `app` pointers.
+unsafe fn overlay(panel: &Drawn, window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+   const DIM: f32 = 0.7;
+   let page = crate::modal::page_outside_modal(panel.id);
+   // SAFETY: the render's live window and app, as supplied by the caller.
+   let mut body = unsafe {
+      crate::modal::draw_page_body(&panel.spec, page, body_width(panel), window, app)?
+   };
+   gpui::style_div(&mut body, |s| s.float(s.at.flex_shrink, 0.0));
+   crate::modal::swallow_presses(&mut body);
+   let mut backdrop = gpui::raw_div()?;
+   gpui::style_div(&mut backdrop, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.lengths(&s.at.inset, gpui_px(0.0));
+      s.set(s.at.display, gpui::DISPLAY_FLEX);
+      s.set(s.at.align_items, ALIGN_CENTER);
+      s.set(s.at.justify_content, ALIGN_CENTER);
+      s.solid_background([0.0, 0.0, 0.0, DIM]);
+   });
+   crate::modal::listen_mouse_down(&mut backdrop, panel.id as *mut u8, &OUTSIDE_VTBL);
+   Some(gpui::push_div(backdrop, body))
 }
 
 /// One panel: a header that drags, a minimize and a close control, and the

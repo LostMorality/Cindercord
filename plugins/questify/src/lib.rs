@@ -4,6 +4,7 @@
 mod alert;
 mod page;
 mod quest;
+mod tiles;
 
 use std::cell::{
    Cell,
@@ -12,11 +13,13 @@ use std::cell::{
 
 use alert::{
    Alert,
+   clicked,
    json_string,
    notify_completed,
    notify_new,
 };
 use page::Action;
+use tiles::Picked;
 use quest::{
    Quest,
    Status,
@@ -82,6 +85,7 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    MenusKind,
    MenusOp,
+   NoticesKind,
    SettingsPagesOp,
    Surface,
 };
@@ -107,6 +111,9 @@ const LOOK_MS: u32 = 60_000;
 /// The regular look and the lookup of new excluded quests, as deferred work.
 const TASK_LOOK: u32 = 0;
 const TASK_EXCLUDED: u32 = 1;
+/// The surface events that are not the server list button's.
+const TAG_PINS: u32 = 1;
+const TAG_NOTICES: u32 = 2;
 /// How long the original waits between two excluded quests.
 const EXCLUDED_WAIT_MS: u32 = 1_000;
 /// The Quests row in the DM list.
@@ -143,6 +150,7 @@ thread_local! {
    static HOOKS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
    static STATUS: RefCell<Option<Subscription>> = const { RefCell::new(None) };
    static PRESSES: RefCell<Option<Listener>> = const { RefCell::new(None) };
+   static CLICKS: RefCell<Option<Listener>> = const { RefCell::new(None) };
    /// The preview playing from the settings page: its alert and the audio surface's id.
    static PREVIEW: Cell<Option<(Alert, u64)>> = const { Cell::new(None) };
    /// The quests as Discord last sent them.
@@ -303,7 +311,7 @@ fn announce(quests: &[Quest], excluded: Option<&[Excluded]>, me: u64, rules: &Ru
       }
       if quest.completed {
          if !gateway && !quest.claimed && seen && !known.ready.contains(&quest.id) {
-            completed.push(quest.name.as_str());
+            completed.push(quest);
          }
          current.ready.push(quest.id.clone());
       }
@@ -359,9 +367,9 @@ fn announce(quests: &[Quest], excluded: Option<&[Excluded]>, me: u64, rules: &Ru
          defer(TASK_EXCLUDED, 0);
       }
    }
-   for name in completed {
+   for quest in completed {
       if Alert::Completed.notifies() {
-         notify_completed(name);
+         notify_completed(&quest.id, &quest.name);
       }
       Alert::Completed.play();
    }
@@ -539,8 +547,14 @@ async fn fetch() {
    }
 }
 
-/// Shows, changes or takes away the server list button.
+fn refresh_tiles() {
+   let rules = Rules::load();
+   QUESTS.with_borrow(|quests| tiles::refresh(quests, &rules));
+}
+
+/// Shows, changes or takes away the server list button and what is on the quest tiles.
 fn refresh_button() {
+   refresh_tiles();
    let rules = Rules::load();
    let count =
       QUESTS.with_borrow(|quests| quests.iter().filter(|quest| rules.counts(quest)).count());
@@ -588,12 +602,18 @@ fn open_menu() {
    }
 }
 
+/// Opens the quests page, at `quest` with one.
+fn open_quests(quest: Option<&str>) {
+   let link = quest.map_or_else(|| QUEST_HOME.to_owned(), |quest| format!("{QUEST_HOME}#{quest}"));
+   if let Err(err) = open_url(&link) {
+      write(Level::Warn, &format!("the quests page didn't open: {err:?}"));
+   }
+}
+
 fn press(button: &str) {
    match page::action(button) {
       Action::OpenQuests => {
-         if let Err(err) = open_url(QUEST_HOME) {
-            write(Level::Warn, &format!("the quests page didn't open: {err:?}"));
-         }
+         open_quests(None);
       },
       Action::ContextMenu => open_menu(),
       Action::PluginSettings => {
@@ -678,13 +698,13 @@ fn status_update(payload: &Payload) {
    let Some(name) = quest_name(&id, me) else {
       return;
    };
-   known.ready.push(id);
+   known.ready.push(id.clone());
    save_known(me, &known);
    if page::everything_disabled() {
       return;
    }
    if Alert::Completed.notifies() {
-      notify_completed(&name);
+      notify_completed(&id, &name);
    }
    Alert::Completed.play();
 }
@@ -761,7 +781,7 @@ fn path(prefix: &str, suffix: &str) -> Route {
    platform: "desktop",
    grants: [discord_write, gateway, surfaces],
    description: "Enhance specific Quest features, disable annoyances, or completely remove Quests.",
-   version: "1.0.1",
+   version: "1.1.0",
    min_sunbird: "2026.12.20.1823",
    author: "Glitxh, based on Equicord's Questify by Etorix",
 )]
@@ -799,7 +819,14 @@ impl Plugin for Questify {
             PRESSES.set(Some(listener));
             refresh_button();
          },
-         Err(err) => write(Level::Info, &format!("no quest button here: {}", err.name())),
+         Err(err) => {
+            write(Level::Info, &format!("no quest button here: {}", err.name()));
+            refresh_tiles();
+         },
+      }
+      match listen(TAG_NOTICES, Surface::Notices.name(), NoticesKind::Pressed.name(), "null") {
+         Ok(listener) => CLICKS.set(Some(listener)),
+         Err(err) => write(Level::Info, &format!("no clicks on alerts here: {}", err.name())),
       }
       refresh_row();
       defer(TASK_LOOK, 0);
@@ -833,7 +860,32 @@ impl Plugin for Questify {
       refresh_button();
    }
 
-   async fn surface_event(_tag: u32, _area: String, _kind: String, payload: String) {
+   async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
+      match tag {
+         TAG_PINS => {
+            let mut ignored = load_ignored();
+            match QUESTS.with_borrow(|quests| tiles::pressed(&payload, quests, &ignored)) {
+               Some(Picked::Ignore(quest)) => {
+                  if !ignored.contains(&quest) {
+                     ignored.push(quest);
+                  }
+               },
+               Some(Picked::Unignore(quest)) => ignored.retain(|id| *id != quest),
+               None => return,
+            }
+            save_ignored(ignored);
+            refresh_button();
+            return;
+         },
+         TAG_NOTICES => {
+            let id = Value::parse(&payload).and_then(|json| json.get("id")?.unsigned());
+            if let Some(quest) = id.and_then(clicked) {
+               open_quests(Some(&quest));
+            }
+            return;
+         },
+         _ => {},
+      }
       let Some(json) = Value::parse(&payload) else {
          return;
       };

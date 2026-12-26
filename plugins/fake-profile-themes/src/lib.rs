@@ -1,3 +1,5 @@
+mod preview;
+
 use std::cell::{
    Cell,
    RefCell,
@@ -12,7 +14,11 @@ use sunbird::plugin::{
    },
    discord_write::intercept_responses,
    entities::Body,
-   host::current_user,
+   host::{
+      current_user,
+      defer,
+      sleep,
+   },
    json::{
       Kind as JsonKind,
       Value as Json,
@@ -46,7 +52,11 @@ const STORED_ACCENT: &str = "accent";
 const PRIMARY: &str = "primaryColor";
 const ACCENT: &str = "accentColor";
 const COPY: &str = "copy";
+const PREVIEW: &str = "preview";
 const NITRO_FIRST: &str = "nitroFirst";
+
+const PREVIEW_TRIES: u32 = 60;
+const PREVIEW_WAIT_MS: u32 = 2_000;
 
 thread_local! {
    static INTERCEPTOR: RefCell<Option<Interceptor>> = const { RefCell::new(None) };
@@ -86,6 +96,8 @@ fn start_with(colors: [u32; 2]) {
          set(key, &Value::Text(format!("#{color:06x}")));
       }
    }
+   let [primary, accent] = colors;
+   preview::recolor(primary, accent);
 }
 
 /// `[#primary,#accent]` as invisible text, which a bio can hold.
@@ -120,7 +132,9 @@ fn decode(bio: &str) -> Option<[u32; 2]> {
    })
 }
 
-fn define_settings() {
+/// The settings page, with the notice the preview takes the place of when the
+/// client draws one.
+fn define_settings(previewed: bool) {
    // The color source was a switch before.
    define(&[Spec {
       key:         NITRO_FIRST.to_owned(),
@@ -148,7 +162,7 @@ fn define_settings() {
       }
    };
    let color = |key: &str| FieldKind::Color(format!("#{:06x}", stored(key)));
-   define_page(&[
+   let mut page = vec![
       field(
          "heading:usage",
          "Usage",
@@ -173,6 +187,19 @@ fn define_settings() {
       field(ACCENT, "Accent", "", color(STORED_ACCENT)),
       field("row:copy", "", "", FieldKind::Notice(false)),
       field(COPY, "Copy 3y3", "", FieldKind::Basic(Kind::Button(None))),
+   ];
+   if previewed {
+      page.extend([
+         field(
+            "heading:preview",
+            "Preview",
+            "",
+            FieldKind::Notice(false),
+         ),
+         field(PREVIEW, "", "", FieldKind::Notice(false)),
+      ]);
+   }
+   page.extend([
       field("heading:settings", "Settings", "", FieldKind::Notice(false)),
       field(
          NITRO_FIRST,
@@ -187,6 +214,7 @@ fn define_settings() {
          })),
       ),
    ]);
+   define_page(&page);
    if fake_first {
       set(NITRO_FIRST, &Value::Text("false".to_owned()));
    }
@@ -211,21 +239,37 @@ fn apply(profile: &Json, colors: [u32; 2], prefer_nitro: bool) -> bool {
 struct FakeProfileThemes;
 
 #[sunbird_sdk::plugin(
-   grants: [discord_write],
+   grants: [discord_write, gateway],
    platform: ["android", "desktop"],
    description: "Allows profile theming by hiding the colors in your bio thanks to invisible 3y3 encoding",
-   version: "1.0.1",
-   min_sunbird: "2026.12.19.2012",
+   version: "1.0.2",
+   min_sunbird: "2026.12.25.1200",
    author: "michei69",
 )]
 impl Plugin for FakeProfileThemes {
    async fn init() -> Result<(), String> {
-      define_settings();
+      let previewed = preview::embed(PREVIEW, stored(STORED_PRIMARY), stored(STORED_ACCENT)).is_ok();
+      define_settings(previewed);
+      if previewed {
+         preview::recolor(picked(PRIMARY), picked(ACCENT));
+         defer(0, 0);
+      }
       INTERCEPTOR.set(Some(intercept_responses(0, &Route {
          method:   Some(Method::Get),
          endpoint: Api::Profile.into(),
       })));
       Ok(())
+   }
+
+   async fn deferred(_tag: u32, _id: u64) {
+      // Nobody is signed in yet while Discord still loads, and their cache
+      // entry can follow later.
+      for _ in 0..PREVIEW_TRIES {
+         if preview::introduce().await {
+            break;
+         }
+         sleep(PREVIEW_WAIT_MS).await;
+      }
    }
 
    async fn discord_rewrite_response(
@@ -282,6 +326,16 @@ impl Plugin for FakeProfileThemes {
          json.set("premium_type", "2");
       }
       None
+   }
+
+   async fn setting_changed(key: String, _value: Value) {
+      if key == PRIMARY || key == ACCENT {
+         preview::recolor(picked(PRIMARY), picked(ACCENT));
+      }
+   }
+
+   async fn account_switched(_user: u64) {
+      defer(0, 0);
    }
 
    async fn setting_pressed(key: String) {

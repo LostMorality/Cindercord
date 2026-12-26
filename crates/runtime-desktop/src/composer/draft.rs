@@ -296,16 +296,27 @@ pub(super) unsafe fn state(pane: usize, app: *mut u8) -> *mut u8 {
    let (Some(found), Some(editor)) = (FOUND.get(), super::input::editor_offset()) else {
       return ptr::null_mut();
    };
+   // SAFETY: the caller's live pane, whose editor `Entity` is at `editor`, and
+   // App.
+   unsafe { editor_state(found, ptr::with_exposed_provenance(pane + editor), app) }
+}
+
+/// The `RichTextState` of the `Entity` at `editor`, null while it is leased.
+///
+/// # Safety
+///
+/// `editor` is readable for an entity's 8-byte id and `app` the live `App`, on
+/// GPUI's thread.
+unsafe fn editor_state(found: &ComposerDraft, editor: *const u32, app: *mut u8) -> *mut u8 {
    // SAFETY: `found.lookup` is the entity map's lookup, which answers null
    // for an entity that is leased or gone instead of panicking. The pane's
    // editor `Entity` opens with its slot index and version.
    unsafe {
-      let entity = ptr::with_exposed_provenance::<u32>(pane + editor);
       let lookup = std::mem::transmute::<usize, LookupFn>(found.lookup);
       lookup(
          app.add(found.entities),
-         entity.read_unaligned(),
-         entity.add(1).read_unaligned(),
+         editor.read_unaligned(),
+         editor.add(1).read_unaligned(),
       )
    }
 }
@@ -316,9 +327,29 @@ pub(super) unsafe fn state(pane: usize, app: *mut u8) -> *mut u8 {
 ///
 /// As for [`state`].
 unsafe fn focus_of(pane: usize, app: *mut u8) -> u64 {
-   let Some(focus) = FOCUS.get() else { return 0 };
    // SAFETY: forwarded from the caller.
-   let state = unsafe { state(pane, app) };
+   unsafe { state_focus(state(pane, app)) }
+}
+
+/// The focus id of the editor whose `Entity<RichTextState>` is at `editor`, 0
+/// when unknown.
+///
+/// # Safety
+///
+/// As for [`editor_state`].
+pub unsafe fn editor_focus(editor: *const u8, app: *mut u8) -> u64 {
+   let Some(found) = FOUND.get() else { return 0 };
+   // SAFETY: forwarded from the caller.
+   unsafe { state_focus(editor_state(found, editor.cast(), app)) }
+}
+
+/// The focus id of the `RichTextState` at `state`, 0 for null.
+///
+/// # Safety
+///
+/// `state` is null or a live `RichTextState`.
+unsafe fn state_focus(state: *const u8) -> u64 {
+   let Some(focus) = FOCUS.get() else { return 0 };
    if state.is_null() {
       return 0;
    }

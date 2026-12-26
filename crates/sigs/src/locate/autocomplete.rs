@@ -56,6 +56,131 @@ pub struct Autocomplete {
    pub absent:     Vec<usize>,
 }
 
+/// The builder of an `@time:` query's state, which both [`Autocomplete::build`]
+/// and the chat's own list call. Its state is laid out as any other's.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TimeMentions {
+   /// `build(out, ..) -> out` of at most [`TIME_ARGS`] words, the text and
+   /// where the caret is among them.
+   pub build:  usize,
+   /// `Vec<usize>` of the rows that have a line over them.
+   pub lines:  usize,
+   /// The `Option<String>` shown for a query Discord can't read, `-1` for none.
+   pub notice: usize,
+}
+
+/// The words the `@time:` state's builder takes, its return slot included.
+pub const TIME_ARGS: usize = 7;
+/// A `@time:` row in the list: its tag, then the `String`s it shows and types and
+/// the `Option<String>` beside it, `-1` for none.
+pub const TIME_ROW: u64 = 6;
+pub const TIME_FIELDS: [usize; 3] = [0x08, 0x20, 0x38];
+/// What the row is made from, the same three strings on their own.
+const TIME_PARSED: u64 = 0x48;
+
+/// Locates the `@time:` state's builder, `None` where [`Autocomplete::build`]
+/// does its work itself (2.0.101652).
+pub fn time_mentions(ix: &Index<'_>, found: &Autocomplete) -> Found<Option<TimeMentions>> {
+   let rows = ix
+      .literal(b"TIMESTAMP_EDITOR_UNRECOGNIZED")
+      .one("time suggestions")?;
+   let callers = rows.callers();
+   if callers.iter().any(|caller| caller.start == found.build) {
+      return Ok(None);
+   }
+   let builder = callers.one("time suggestion state")?;
+   if !ix.func(found.build)?.calls().contains(&builder.start) {
+      return Err(format!(
+         "the autocomplete builder doesn't call {:#x} for times",
+         builder.start
+      ));
+   }
+   crate::locate::commands::at_most(ix, builder.start, TIME_ARGS, "time suggestion state")?;
+   // The state's fields, by the register that keeps the return slot.
+   let (mut stored, mut missing) = (BTreeSet::new(), Vec::new());
+   for ins in decoded(ix, &builder)? {
+      if ins.op0_kind() != OpKind::Memory
+         || matches!(ins.memory_base(), Register::RBP | Register::RSP | Register::None)
+         || ins.memory_index() != Register::None
+      {
+         continue;
+      }
+      let at = usize::try_from(ins.memory_displacement64()).unwrap_or(usize::MAX);
+      stored.insert(at);
+      if ins.op_count() == 2
+         && ins.op1_kind() == OpKind::Immediate32to64
+         && ins.immediate(1) == u64::MAX
+      {
+         missing.push(at);
+      }
+   }
+   let [missing] = missing[..] else {
+      return Err(format!(
+         "{} fields of a time state start out missing",
+         missing.len()
+      ));
+   };
+   let (lines, notice) = (found.items + STRING, missing + STRING);
+   let fields = [found.query, found.items, lines, notice, found.trigger];
+   if missing < lines + STRING
+      || notice + STRING > found.trigger
+      || !fields.iter().all(|field| stored.contains(field))
+   {
+      return Err(format!("a time state with fields at {stored:x?}"));
+   }
+   // The one function that turns what was read into rows writes their tag.
+   let makes_rows = |start: usize| -> bool {
+      let Ok(func) = ix.func(start) else { return false };
+      let Ok(code) = decoded(ix, &func) else { return false };
+      let has = |wanted: u64| {
+         code.iter().any(|ins| {
+            (1..ins.op_count()).any(|op| {
+               matches!(
+                  ins.op_kind(op),
+                  OpKind::Immediate32
+                     | OpKind::Immediate64
+                     | OpKind::Immediate8to32
+                     | OpKind::Immediate8to64
+                     | OpKind::Immediate32to64
+               ) && ins.immediate(op) == wanted
+            })
+         })
+      };
+      let writes = |wanted: usize| {
+         code.iter().any(|ins| {
+            ins.op0_kind() == OpKind::Memory && ins.memory_displacement64() == wanted as u64
+         })
+      };
+      has(TIME_ROW)
+         && has(TIME_PARSED)
+         && has(found.item_size as u64)
+         && TIME_FIELDS.into_iter().all(writes)
+   };
+   let made = builder.calls().into_iter().any(|callee| {
+      makes_rows(callee)
+         || ix
+            .func(callee)
+            .is_ok_and(|func| func.calls().into_iter().any(makes_rows))
+   });
+   if !made {
+      return Err("no function makes time rows as expected".to_owned());
+   }
+   Ok(Some(TimeMentions {
+      build: builder.start,
+      lines,
+      notice,
+   }))
+}
+
+/// `func`'s instructions.
+fn decoded(ix: &Index<'_>, func: &Func<'_>) -> Found<Vec<iced_x86::Instruction>> {
+   let bytes = ix
+      .image
+      .read(func.start, func.end - func.start)
+      .ok_or_else(|| format!("{func:?} isn't in the image"))?;
+   Ok(Decoder::with_ip(64, bytes, func.start as u64, DecoderOptions::NONE).into_iter().collect())
+}
+
 fn ranges(size: usize, fields: &mut [(usize, usize)]) -> Found<()> {
    fields.sort_unstable();
    let mut end = 0;

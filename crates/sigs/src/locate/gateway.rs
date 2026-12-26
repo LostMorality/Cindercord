@@ -51,6 +51,21 @@ pub struct GatewaySend {
    pub ok_tag:           u64,
 }
 
+/// The rest of the `SocketSink`'s `dyn Sink`, for sending a frame of our own
+/// from inside the gateway's task.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GatewaySink {
+   /// Every vtable of the sink.
+   pub tables:     Vec<usize>,
+   pub drop_fn:    usize,
+   pub poll_ready: usize,
+   pub poll_flush: usize,
+   /// What both polls store for `Ready(Ok(()))`.
+   pub ok_tag:     u64,
+   /// What both store for `Pending`.
+   pub pending:    u64,
+}
+
 /// A `dyn Stream` of `WsMessage`s the gateway reads, with every vtable slot
 /// holding its `poll_next`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -253,6 +268,41 @@ pub fn send(ix: &Index<'_>) -> Found<GatewaySend> {
    })
 }
 
+/// The `SocketSink`'s `poll_ready` and `poll_flush`, which both answer with the
+/// `Ok(())` tag `start_send` stores or the one below it, `Poll::Pending`.
+pub fn sink_polls(ix: &Index<'_>) -> Found<GatewaySink> {
+   let found = send(ix)?;
+   let tables = found
+      .start_send_slots
+      .iter()
+      .map(|slot| slot - START_SEND_SLOT)
+      .collect::<Vec<_>>();
+   let [drop_fn, _, _, poll_ready, _, poll_flush, _] =
+      vtable_words::<7>(ix, tables[0]).ok_or("the SocketSink vtable does not read")?;
+   // Every table gets the same two detours.
+   for &table in &tables[1..] {
+      let words = vtable_words::<7>(ix, table).ok_or("a SocketSink vtable does not read")?;
+      if [words[0], words[3], words[5]] != [drop_fn, poll_ready, poll_flush] {
+         return Err(format!("the SocketSink vtable at {table:#x} is another sink's"));
+      }
+   }
+   let pending = found.ok_tag - 1;
+   for (name, poll) in [("poll_ready", poll_ready), ("poll_flush", poll_flush)] {
+      let tags = constants(&ix.func(poll)?.flat_steps());
+      if !tags.contains(&found.ok_tag) || !tags.contains(&pending) {
+         return Err(format!("{name} answers {tags:x?}"));
+      }
+   }
+   Ok(GatewaySink {
+      tables,
+      drop_fn,
+      poll_ready,
+      poll_flush,
+      ok_tag: found.ok_tag,
+      pending,
+   })
+}
+
 /// Each function boxing the `SocketSink` loads its stream's vtable next,
 /// after the sink's own (an arm64 `adrp` loads only a page).
 pub fn recv(ix: &Index<'_>) -> Found<GatewayRecv> {
@@ -340,9 +390,35 @@ fn sink(ix: &Index<'_>) -> Found<(usize, usize, u64)> {
 /// The `Ok(())` niche tag, `u64::MAX - 1` or `u64::MAX`, that `start_send`
 /// stores to its return slot.
 fn ok_tag(ix: &Index<'_>, steps: &[Step]) -> Option<u64> {
+   sret_tags(ix, steps)
+      .into_iter()
+      .find(|tag| matches!(tag, 0xFFFF_FFFF_FFFF_FFFE | 0xFFFF_FFFF_FFFF_FFFF))
+}
+
+/// The constants `steps` set, store and compare with. The two tags are niches
+/// no other value here has, and arm64 joins its paths before it stores one.
+fn constants(steps: &[Step]) -> Vec<u64> {
+   steps
+      .iter()
+      .filter_map(|step| {
+         match step.op {
+            Op::Imm { value, .. }
+            | Op::Cmp { value, .. }
+            | Op::Store {
+               value: Value::Imm(value),
+               ..
+            } => Some(value),
+            _ => None,
+         }
+      })
+      .collect()
+}
+
+/// The constants `steps` store at the start of the return slot, in order.
+fn sret_tags(ix: &Index<'_>, steps: &[Step]) -> Vec<u64> {
    let regs = regs_of(ix, steps);
    let mut index = 0;
-   let mut tag = None;
+   let mut tags = Vec::new();
    flow::follow(ix.isa, steps, ix.isa.sret(), |step, holds| {
       let before = &regs[index];
       index += 1;
@@ -359,13 +435,13 @@ fn ok_tag(ix: &Index<'_>, steps: &[Step]) -> Option<u64> {
          Value::Imm(value) => Val::Imm(value),
          Value::Reg(reg) => before[usize::from(reg)],
       };
-      if let Val::Imm(found @ (0xFFFF_FFFF_FFFF_FFFE | 0xFFFF_FFFF_FFFF_FFFF)) = value
+      if let Val::Imm(found) = value
          && holds(base)
       {
-         tag.get_or_insert(found);
+         tags.push(found);
       }
    });
-   tag
+   tags
 }
 
 /// The words of a Rust vtable at `vtable`: drop, size, align, then methods.

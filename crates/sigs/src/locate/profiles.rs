@@ -116,6 +116,63 @@ pub fn profile_name(ix: &Index<'_>, layout: &GpuiLayout, text: &NodeText) -> Fou
    })
 }
 
+/// The one call of the profile identity render, `(out: &mut Div, &profile, ..)
+/// -> out`: the avatar's side of a profile card, from the display name down to
+/// the badges.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ProfileIdentity {
+   pub site:        usize,
+   /// Where the profile keeps its user's id.
+   pub user_offset: usize,
+}
+
+/// The most arguments a detour of the identity render passes on, the return
+/// slot included.
+const IDENTITY_ARGS: usize = 8;
+
+/// Locates [`ProfileIdentity`]: the render of `name`, whose return slot the
+/// last `Div::child` of its column writes.
+pub fn profile_identity(
+   ix: &Index<'_>,
+   layout: &GpuiLayout,
+   name: &ProfileName,
+) -> Found<ProfileIdentity> {
+   let func = ix
+      .function(name.site)
+      .ok_or("the profile name is in no function")?;
+   super::passes_on(ix, &func, IDENTITY_ARGS)?;
+   let steps = func.flat_steps();
+   let slot = ix.isa.slot().ok_or("no return slot")?;
+   let first = ix.isa.arg(0).ok_or("no first argument")?;
+   let (_, base, at) = steps
+      .iter()
+      .take(48)
+      .filter_map(rows::store)
+      .find(|&(value, ..)| value == slot)
+      .ok_or("the identity render keeps its return slot in no local")?;
+   let writes_div = steps.iter().enumerate().any(|(index, step)| {
+      rows::callee(step).is_some_and(|child| div_push(ix, child, layout.div.size).is_some())
+         && steps[index.saturating_sub(4)..index]
+            .iter()
+            .filter_map(rows::load)
+            .any(|load| load == (first, base, at))
+   });
+   if !writes_div {
+      return Err(format!("{func:?} returns no Div its children were added to"));
+   }
+   let caller = func.callers().one("the identity render's caller")?;
+   let sites = caller
+      .calls_at()
+      .into_iter()
+      .filter(|&(_, callee)| callee == func.start)
+      .map(|(site, _)| site)
+      .collect::<Vec<_>>();
+   Ok(ProfileIdentity {
+      site:        crate::one("the identity render's call", &sites)?,
+      user_offset: name.user_offset,
+   })
+}
+
 /// The first `lea` off the profile pointer past its small fields, where the
 /// render takes its user's id from.
 fn profile_user_offset(isa: Isa, steps: &[Step], profile: Reg) -> Found<usize> {
@@ -279,7 +336,10 @@ fn div_push(ix: &Index<'_>, child: usize, div_size: usize) -> Option<usize> {
 }
 
 /// `addr` past the `jmp` thunks Windows builds call through.
-fn unthunk(ix: &Index<'_>, mut addr: usize) -> usize {
+pub(super) fn unthunk(ix: &Index<'_>, mut addr: usize) -> usize {
+   if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+      return addr;
+   }
    for _ in 0..4 {
       match ix
          .image

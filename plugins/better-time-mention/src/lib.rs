@@ -16,15 +16,25 @@ use sunbird::plugin::{
       declare,
    },
    host::{
+      defer,
       local_offset,
       now,
    },
+   json::Value,
    stores::{
       Cell,
       sql,
    },
+   surfaces::{
+      Listener,
+      listen,
+   },
    types::Place,
    ui::insert_composer,
+};
+use sunbird_sdk::{
+   ComposerKind,
+   Surface,
 };
 
 const DAY_MS: i64 = 86_400_000;
@@ -63,10 +73,13 @@ const WEEKDAYS: [&str; 7] = [
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
    Time,
+   /// Discord's own `@time` list, asking for rows.
+   Mention,
 }
 
 thread_local! {
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
+   static MENTIONS: RefCell<Option<Listener>> = const { RefCell::new(None) };
    /// Whether Discord's language writes the month first in a short date, as
    /// American English does, and when that was last read.
    static MONTH_FIRST: RefCell<Option<(bool, u64)>> = const { RefCell::new(None) };
@@ -616,17 +629,51 @@ fn query_of(arguments: &[Argument]) -> String {
       .unwrap_or_default()
 }
 
+/// The rows of `query` for Discord's `@time` list, its groups parted by lines.
+fn listed(query: &str) -> Option<String> {
+   let mut out = String::from(r#"{"rows":["#);
+   let mut before = None;
+   for row in parse_query(query)? {
+      match before.replace(row.format) {
+         Some('t' | 'R') => out.push_str(r#",{"line":true},"#),
+         Some(_) => out.push(','),
+         None => {},
+      }
+      out.push_str(&format!(
+         r#"{{"label":{},"insert":{}"#,
+         preview(&row).to_json(),
+         row.mention().to_json()
+      ));
+      if let Some(note) = row.note {
+         out.push_str(&format!(r#","note":{}"#, note.to_json()));
+      }
+      out.push('}');
+   }
+   out.push_str("]}");
+   Some(out)
+}
+
 struct BetterTimeMention;
 
 #[sunbird_sdk::plugin(
-   grants: [gateway],
-   description: "Adds /time, which turns durations like 24m or 2 hours and zoned times like UTC 02:45, 0300 GMT+2 or Europe/Berlin 15:00 into timestamp mentions",
-   version: "1.0.2",
+   grants: [gateway, surfaces],
+   description: "Lets @time take durations like 24m or 2 hours and zoned times like UTC 02:45, 0300 GMT+2 or Europe/Berlin 15:00. Adds /time for that where Discord's own @time can't take them.",
+   version: "1.1.0",
    author: "Cindercord",
    tags: Hook,
 )]
 impl Plugin for BetterTimeMention {
    async fn init() -> Result<(), String> {
+      if let Ok(mentions) = listen(
+         Hook::Mention.into(),
+         Surface::Composer.name(),
+         ComposerKind::TimeMention.name(),
+         "null",
+      ) {
+         MENTIONS.set(Some(mentions));
+         refresh_locale().await;
+         return Ok(());
+      }
       let parameters = [Parameter {
          name:        QUERY.to_owned(),
          description: "A duration like 2h 30m, or a time like UTC 15:00, 3pm GMT+2 or \
@@ -657,6 +704,17 @@ impl Plugin for BetterTimeMention {
          }
       }
       Err(last)
+   }
+
+   fn surface_filter(_tag: Hook, _area: String, _kind: String, payload: String) -> Option<String> {
+      let query = Value::parse(&payload)?.get("query")?.text()?;
+      // The list can't wait for the language, so a change shows in the next.
+      defer(Hook::Mention.into(), 0);
+      listed(&query)
+   }
+
+   async fn deferred(_tag: Hook, _id: u64) {
+      refresh_locale().await;
    }
 
    async fn suggestions(

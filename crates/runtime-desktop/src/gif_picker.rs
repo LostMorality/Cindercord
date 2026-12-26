@@ -14,6 +14,7 @@ use std::{
       PoisonError,
       atomic::{
          AtomicBool,
+         AtomicUsize,
          Ordering,
       },
    },
@@ -34,6 +35,7 @@ use crate::{
    },
    gpui::{
       self,
+      RawAnyElement,
       RawDiv,
       RcFnVtbl,
       gpui_px,
@@ -47,11 +49,27 @@ use crate::{
 };
 
 /// A plugin button, drawn as Discord's own select over `menu` when it has
-/// rows.
+/// rows, or with `several` as one that takes several picks, stays open while
+/// it does and says the button's label.
 struct Entry {
-   button: Button,
-   menu:   Vec<MenuEntry>,
+   button:  Button,
+   menu:    Vec<MenuEntry>,
+   several: bool,
 }
+
+/// The multi-select whose list is open, by its button.
+static LISTED: Mutex<Option<u64>> = Mutex::new(None);
+/// The picker drawn last. Another one starts with its lists closed, unless
+/// [`refresh`] made it.
+static PICKER: AtomicUsize = AtomicUsize::new(0);
+static REOPENING: AtomicBool = AtomicBool::new(false);
+/// Where the press was that closed the list, which its own select doesn't take
+/// for one to open it.
+static CLOSED_AT: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+/// Over the picker, which is one of Discord's windows, and odd as their
+/// priorities are even.
+const LIST_PRIORITY: usize = 0x7FF_FFFF;
+const LIST_GAP: f32 = 4.0;
 
 static BUTTONS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 
@@ -286,6 +304,15 @@ unsafe extern "C" fn rendered(
    window: *mut c_void,
    cx: *mut c_void,
 ) -> *mut u8 {
+   let known = PICKER.swap(picker as usize, Ordering::Relaxed) == picker as usize;
+   if !known && !REOPENING.swap(false, Ordering::Relaxed) {
+      *lock(&LISTED) = None;
+   }
+   if lock(&LISTED).is_some() && !cx.is_null() {
+      // SAFETY: the render's `Context`, whose first word is its `&mut App`.
+      let app = unsafe { cx.cast::<*mut c_void>().read() };
+      crate::modal::register_dismiss("sunbird-gif-select", window, app);
+   }
    if SEARCH_AGAIN.swap(false, Ordering::Relaxed) {
       let again = lock(&SEARCHED)
          .as_ref()
@@ -338,9 +365,15 @@ fn refresh() {
    }
 }
 
+/// Whether the next picker is one [`refresh`] opens again.
+pub fn reopening() -> bool {
+   REOPENING.load(Ordering::Relaxed)
+}
+
 /// Closes and opens the picker through Discord's own Ctrl+G.
 #[cfg(any(x86_desktop, target_os = "macos"))]
 fn reopen() {
+   REOPENING.store(true, Ordering::Relaxed);
    crate::gpui_shortcuts::press_after_input(&[b"g", b"g"]);
 }
 
@@ -394,24 +427,50 @@ pub fn buttons_ready() -> bool {
    SEARCH_BAR.get().is_some() || ROW_CHILD.get().is_some()
 }
 
+/// Whether a multi-select can open its list over the picker.
+pub fn takes_several() -> bool {
+   buttons_ready() && crate::deferred::ready()
+}
+
+/// Closes the open multi-select's list. False when none was open.
+pub fn close_list() -> bool {
+   let open = lock(&LISTED).take().is_some();
+   if open {
+      accessories::invalidate_discord_windows();
+   }
+   open
+}
+
 /// Adds or replaces the button with `button.id` and redraws.
-pub fn set_button(button: Button, menu: Vec<MenuEntry>) {
+pub fn set_button(button: Button, menu: Vec<MenuEntry>, several: bool) {
+   let mut changed = false;
    let mut buttons = lock(&BUTTONS);
    match buttons
       .iter_mut()
       .find(|known| known.button.id == button.id)
    {
       Some(known) => {
-         let chosen = |menu: &[MenuEntry]| menu.iter().position(|row| row.on);
-         if chosen(&known.menu) != chosen(&menu) {
+         if !known.menu.iter().map(|row| row.on).eq(menu.iter().map(|row| row.on)) {
             REFETCH.store(true, Ordering::Relaxed);
+            changed = several && *lock(&LISTED) == Some(button.id);
          }
          known.button = button;
          known.menu = menu;
+         known.several = several;
       },
-      None => buttons.push(Entry { button, menu }),
+      None => {
+         buttons.push(Entry {
+            button,
+            menu,
+            several,
+         });
+      },
    }
    drop(buttons);
+   // The plugin took a pick from the open list.
+   if changed {
+      refresh();
+   }
    accessories::invalidate_discord_windows();
 }
 
@@ -432,6 +491,7 @@ pub fn remove(id: u64) {
    let gone = buttons.len() != before;
    drop(buttons);
    if gone {
+      lock(&LISTED).take_if(|open| *open == id);
       accessories::invalidate_discord_windows();
    }
 }
@@ -504,11 +564,14 @@ fn with_div(slot: *mut RawDiv, edit: impl FnOnce(RawDiv) -> RawDiv) {
 /// chat bar's.
 fn cells() -> Vec<(RawDiv, f32)> {
    let buttons = lock(&BUTTONS);
+   let listed = *lock(&LISTED);
    let built: Vec<(RawDiv, f32)> = buttons
       .iter()
       .filter_map(|entry| {
          let mut element = if entry.menu.is_empty() {
             buttons::element(&entry.button)
+         } else if entry.several && takes_several() {
+            multi_select(entry, listed == Some(entry.button.id))
          } else {
             let labels: Vec<&str> = entry.menu.iter().map(|row| row.label.as_str()).collect();
             let chosen = entry.menu.iter().position(|row| row.on);
@@ -533,6 +596,150 @@ fn cells() -> Vec<(RawDiv, f32)> {
       crate::health::slot_drawn(phoenix_runtime::MountSlot::GifPicker);
    }
    built
+}
+
+/// A select like the ones of a plugin's settings, with its list over the
+/// picker while `open`.
+fn multi_select(entry: &Entry, open: bool) -> Option<RawAnyElement> {
+   let options: Vec<(&str, bool)> = entry
+      .menu
+      .iter()
+      .map(|row| (row.label.as_str(), row.on))
+      .collect();
+   let press = |mut div: RawDiv, option: Option<usize>| {
+      gpui::pointing(&mut div);
+      match option {
+         None => {
+            let id = ptr::without_provenance_mut(usize::try_from(entry.button.id).unwrap_or(0));
+            crate::modal::listen_mouse_down(&mut div, id, &LIST_VTBL);
+         },
+         Some(at) => {
+            crate::modal::listen_mouse_down(
+               &mut div,
+               ptr::without_provenance_mut(at + 1),
+               &OPTION_VTBL,
+            );
+         },
+      }
+      div
+   };
+   let (mut select, list) = gpui::dropdown(&entry.button.label, open, &options, true, press)?;
+   style_div(&mut select, |s| s.length(s.at.size[0], gpui::W_FULL));
+   let mut cell = push_div(raw_div()?, select);
+   if let Some(mut list) = list {
+      style_div(&mut list, |s| {
+         s.set(s.at.position, POSITION_ABSOLUTE);
+         s.length(s.at.inset[0], gpui::W_FULL);
+         s.length(s.at.inset[3], gpui_px(0.0));
+         s.length(s.at.margin[0], gpui_px(LIST_GAP));
+         s.length(s.at.size[0], gpui::W_FULL);
+      });
+      crate::modal::swallow_presses(&mut list);
+      crate::modal::listen_mouse_down(&mut list, ptr::dangling_mut::<u8>(), &OUTSIDE_VTBL);
+      let mut list = crate::deferred::overlay(gpui::div_any(list)?, Some(LIST_PRIORITY));
+      push_any(&mut cell, &mut list);
+   }
+   gpui::div_any(cell)
+}
+
+static LIST_VTBL: RcFnVtbl = RcFnVtbl::zst(list_press as *const c_void);
+static OPTION_VTBL: RcFnVtbl = RcFnVtbl::zst(option_press as *const c_void);
+static OUTSIDE_VTBL: RcFnVtbl = RcFnVtbl::zst(outside_press as *const c_void);
+
+/// Opens the list of the multi-select whose button `data` is.
+///
+/// # Safety
+/// Called by GPUI with the Rust ABI of a mouse-down listener.
+unsafe fn list_press(
+   data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   let _ = panic::catch_unwind(|| {
+      if phase != crate::modal::PHASE_BUBBLE
+         || !crate::modal::hovered(hitbox, window)
+         || !crate::double_click::primary_press(event.cast())
+      {
+         return;
+      }
+      // SAFETY: GPUI hands mouse listeners the live `&mut App`.
+      unsafe { crate::modal::stop_propagation(app) };
+      let closed = lock(&CLOSED_AT).take();
+      let closed_it =
+         closed.is_some() && closed == crate::double_click::press_position(event.cast());
+      if !closed_it && let Ok(id) = u64::try_from(data.addr()) {
+         *lock(&LISTED) = Some(id);
+         accessories::invalidate_discord_windows();
+      }
+   });
+}
+
+/// Closes the list on a press beside it.
+///
+/// # Safety
+/// As [`list_press`].
+unsafe fn outside_press(
+   _data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = panic::catch_unwind(|| {
+      if phase == crate::modal::PHASE_CAPTURE
+         && !crate::modal::hovered(hitbox, window)
+         && close_list()
+      {
+         *lock(&CLOSED_AT) = crate::double_click::press_position(event.cast());
+      }
+   });
+}
+
+/// Turns the open list's row `data`, counted from one, on or off. The plugin
+/// answers with the rows as they are then.
+///
+/// # Safety
+/// As [`list_press`].
+unsafe fn option_press(
+   data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   let _ = panic::catch_unwind(|| {
+      if phase != crate::modal::PHASE_BUBBLE
+         || !crate::modal::hovered(hitbox, window)
+         || !crate::double_click::primary_press(event.cast())
+      {
+         return;
+      }
+      // SAFETY: GPUI hands mouse listeners the live `&mut App`.
+      unsafe { crate::modal::stop_propagation(app) };
+      let Some(id) = *lock(&LISTED) else {
+         return;
+      };
+      let row = lock(&BUTTONS)
+         .iter()
+         .find(|entry| entry.button.id == id)
+         .and_then(|entry| entry.menu.get(data.addr().checked_sub(1)?))
+         .map(|row| (row.tag, !row.on));
+      if let Some((tag, on)) = row {
+         tell(id, tag, on);
+      }
+   });
+}
+
+/// Tells the plugin about a pick, off Discord's UI thread.
+fn tell(id: u64, tag: u32, on: bool) {
+   let _ = std::thread::Builder::new()
+      .name("sunbird-gif-menu".into())
+      .spawn(move || phoenix_runtime::wasm::imports::menu_toggled(id, tag, on));
 }
 
 static SELECT_VTBL: RcFnVtbl = RcFnVtbl::for_u64(select_changed as *const c_void);
@@ -568,10 +775,7 @@ unsafe fn select_changed(
       }
       drop(buttons);
       refresh();
-      // The plugin runs off Discord's UI thread.
-      let _ = std::thread::Builder::new()
-         .name("sunbird-gif-menu".into())
-         .spawn(move || phoenix_runtime::wasm::imports::menu_toggled(id, tag, true));
+      tell(id, tag, true);
       accessories::invalidate_discord_windows();
    });
 }

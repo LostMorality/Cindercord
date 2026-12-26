@@ -119,7 +119,7 @@ fn quoted(text: &str) -> String {
 fn add_settings_button(solid: bool) -> Result<(), String> {
    let (label, icon) = look(solid);
    let args = format!(
-      "{{\"id\":{},\"label\":{},\"icon\":{}}}",
+      "{{\"id\":{},\"label\":{},\"icon\":{},\"active\":{solid}}}",
       quoted(BUTTON_ID),
       quoted(label),
       quoted(icon),
@@ -257,7 +257,7 @@ struct SolidToggle;
    platform: "desktop",
    grants: [surfaces],
    description: "Adds an eye button next to the X in settings that turns your theme's see-through panels, background art and blur off and back on, for clean screenshots. Remembers the choice (Desktop)",
-   version: "1.1.1",
+   version: "1.1.2",
    min_sunbird: "2026.12.20.1823",
    author: "Cindercord",
    tags: Hook,

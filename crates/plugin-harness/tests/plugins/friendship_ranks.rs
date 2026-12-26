@@ -276,6 +276,7 @@ scenario!(marks_friends_in_chat_once_switched_on, |app| {
    assert_eq!(drawn.len(), 1);
    assert_eq!(drawn[0].text(), "Friend");
    assert_eq!(drawn[0].pieces[0].icons.len(), 1);
+   assert_eq!(drawn[0].pieces[0].detail.tooltip.as_deref(), Some("Friend"));
    assert_eq!(in_chat(app, app.user()), 0);
 
    relate(

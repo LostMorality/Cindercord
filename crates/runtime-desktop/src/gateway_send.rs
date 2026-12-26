@@ -57,13 +57,41 @@ use crate::{
 const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
 #[repr(C)]
-struct RawWsMessage {
+pub struct RawWsMessage {
    tag:     u64,
    payload: RawVec,
 }
 
+impl RawWsMessage {
+   /// A text message from Discord's own allocator, `None` before the hooks are
+   /// in or out of memory.
+   ///
+   /// # Safety
+   ///
+   /// The caller hands it to the sink, which frees it.
+   pub unsafe fn text(text: &[u8]) -> Option<Self> {
+      let alloc = INSTALLED.get()?.host_alloc?;
+      // SAFETY: host __rust_alloc(len, 1), freed by the gateway when it drops
+      // the String.
+      let ptr = unsafe { alloc(text.len(), 1) };
+      if ptr.is_null() {
+         return None;
+      }
+      // SAFETY: freshly allocated buffer of text.len() bytes.
+      unsafe { ptr::copy_nonoverlapping(text.as_ptr(), ptr, text.len()) };
+      Some(Self {
+         tag:     WS_MESSAGE_TEXT_TAG,
+         payload: RawVec {
+            cap: text.len(),
+            ptr,
+            len: text.len(),
+         },
+      })
+   }
+}
+
 // sret in arg 0, self in arg 1, indirect WsMessage* in arg 2 on both Win64 and SysV
-type StartSendFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut RawWsMessage) -> *mut c_void;
+pub type StartSendFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut RawWsMessage) -> *mut c_void;
 
 struct Installed {
    start_send:   StartSendFn,
@@ -131,6 +159,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    };
    // located first, since the start_send swap hides the SocketSink
    let recv = crate::located::get("gateway::recv", || gateway::recv(ix));
+   let sink = crate::located::get("gateway::sink_polls", || gateway::sink_polls(ix));
 
    let (start_send_addr, detour_addr) = if crate::X86_CODE {
       (found.start_send_fn, start_send_detour as *const () as usize)
@@ -173,19 +202,24 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
       Err(err) => log::error!("gateway send: failed to swap vtable slots: {err}"),
    }
 
-   install_recv(image, recv, host_alloc.is_some());
+   // Requests go out from the streams' polls.
+   let receives = install_recv(image, recv, host_alloc.is_some());
+   if hooked() && receives {
+      crate::gateway_requests::install(image, sink, start_send);
+   }
 }
 
-fn install_recv(image: &Image<'static>, located: Found<GatewayRecv>, can_alloc: bool) {
+/// Hooks the streams' `poll_next`, and tells whether it could.
+fn install_recv(image: &Image<'static>, located: Found<GatewayRecv>, can_alloc: bool) -> bool {
    if !can_alloc {
       log::warn!("gateway receive: no host allocator, frames can't be injected");
-      return;
+      return false;
    }
    let streams = match located {
       Ok(found) => found.streams,
       Err(err) => {
          log::warn!("gateway receive: {err}, frames can't be injected");
-         return;
+         return false;
       },
    };
    if streams.len() > POLL_NEXT_DETOURS.len() {
@@ -193,7 +227,7 @@ fn install_recv(image: &Image<'static>, located: Found<GatewayRecv>, can_alloc: 
          "gateway receive: {} streams, expected at most 2",
          streams.len()
       );
-      return;
+      return false;
    }
 
    let mut writes = Vec::new();
@@ -208,7 +242,7 @@ fn install_recv(image: &Image<'static>, located: Found<GatewayRecv>, can_alloc: 
       };
       let (Some(poll_next), Some(detour)) = (poll_next, detour) else {
          log::warn!("gateway receive: no memory for arm64 sret thunks");
-         return;
+         return false;
       };
       // SAFETY: poll_next is a verified dyn Stream poll_next entry (or its
       // arm64 sret_caller thunk).
@@ -223,8 +257,12 @@ fn install_recv(image: &Image<'static>, located: Found<GatewayRecv>, can_alloc: 
             "gateway receive: hooked {} stream poll_next slots",
             writes.len()
          );
+         true
       },
-      Err(err) => log::error!("gateway receive: failed to swap vtable slots: {err}"),
+      Err(err) => {
+         log::error!("gateway receive: failed to swap vtable slots: {err}");
+         false
+      },
    }
 }
 
@@ -325,6 +363,8 @@ unsafe extern "C" fn poll_next_detour<const STREAM: usize>(
       .expect("poll_next_detour only runs after POLL_NEXT is set");
 
    let injected = panic::catch_unwind(AssertUnwindSafe(|| {
+      // SAFETY: cx is this poll's, on the gateway's own task.
+      unsafe { crate::gateway_requests::pump(cx) };
       // SAFETY: cx is the poll's &mut Context, whose first word is its &Waker.
       let waker = unsafe { &**cx.cast::<*const Waker>() };
       let at = this.addr();
@@ -373,28 +413,12 @@ unsafe extern "C" fn poll_next_detour<const STREAM: usize>(
 }
 
 unsafe fn write_host_text(out: *mut RawWsMessage, text: &[u8]) -> bool {
-   let Some(alloc) = INSTALLED.get().and_then(|installed| installed.host_alloc) else {
+   // SAFETY: the gateway takes the message over from `out`.
+   let Some(message) = (unsafe { RawWsMessage::text(text) }) else {
       return false;
    };
-   // SAFETY: host __rust_alloc(len, 1), freed by the gateway when it drops
-   // the String.
-   let ptr = unsafe { alloc(text.len(), 1) };
-   if ptr.is_null() {
-      return false;
-   }
-   // SAFETY: freshly allocated buffer of text.len() bytes.
-   unsafe { ptr::copy_nonoverlapping(text.as_ptr(), ptr, text.len()) };
    // SAFETY: out is writable for a WsMessage.
-   unsafe {
-      out.write(RawWsMessage {
-         tag:     WS_MESSAGE_TEXT_TAG,
-         payload: RawVec {
-            cap: text.len(),
-            ptr,
-            len: text.len(),
-         },
-      });
-   }
+   unsafe { out.write(message) };
    true
 }
 
@@ -428,6 +452,7 @@ unsafe extern "C" fn start_send_detour(
          if !text.trim_start().starts_with('{') {
             return;
          }
+         crate::gateway_requests::sent(this.addr(), text);
          // An identify holds the token, so send hooks never see one.
          if let Some(identify) = crate::presence::identify(text) {
             // SAFETY: msg.payload is an owned host String.

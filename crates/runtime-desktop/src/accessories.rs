@@ -29,6 +29,8 @@ use phoenix_hook::image::Image;
 use phoenix_runtime::js::Engine;
 use phoenix_runtime::{
    Decoration,
+   Detail,
+   DecorationHit,
    Glyph,
    Piece,
    Rendered,
@@ -118,6 +120,8 @@ pub struct RenderedAccessory {
    pub priority:   i32,
    pub text:       String,
    pub color:      Option<u32>,
+   /// A theme color, before `color`. Kept by name, since themes change.
+   pub theme:      Option<String>,
    pub tint:       Option<u32>,
    /// Mixed into the body text's own color, its alpha the share. Only the body
    /// text takes it, and a tint wins over it.
@@ -129,6 +133,8 @@ pub struct RenderedAccessory {
    pub side:       Side,
    /// Whether it draws in the message's header, and as what.
    pub header:     Header,
+   /// The text of the timeout icon's tooltip.
+   pub timeout:    Option<String>,
    /// `text` as Discord markup with the names it shows, drawn in its place
    /// under a message.
    pub markup:     Option<Arc<crate::markup::Prepared>>,
@@ -137,6 +143,8 @@ pub struct RenderedAccessory {
    pub press:      Option<u64>,
    /// `text` drawn as Discord's filled tag.
    pub tag:        bool,
+   /// `text` drawn as a number badge.
+   pub badge:      bool,
    /// It stands for Discord's own owner crown, drawn in its place where the
    /// member row can be told to.
    pub crown:      bool,
@@ -148,9 +156,53 @@ pub struct RenderedAccessory {
    pub bare:       bool,
    /// Draws the message's pictures in gray.
    pub gray:       bool,
+   /// Blurs the message's pictures by this many pixels.
+   pub blur:       u16,
    /// The wasm decorator that drew it on a message, whose plugin alone
    /// hears a click on it.
-   pub owner:      Option<u64>,
+   pub owner:      Option<DecorationHit>,
+   /// Shown over `text` while the pointer rests on it.
+   pub tip:        Option<gpui::Tip>,
+   /// Draws before the author's name rather than after it.
+   pub before:     bool,
+   /// Draws after the time in a header, as the time is drawn, and not at all
+   /// on a message without one.
+   pub after_time: bool,
+   /// What it draws in place of the person's name, and their name's color.
+   pub names:      Option<Arc<Names>>,
+   /// Leaves out Discord's own tag after the name.
+   pub hides_tag:  bool,
+   /// Takes the person's role color where the place draws those.
+   pub role_color:  bool,
+}
+
+/// What a decorator draws in place of one person's name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Names {
+   pub name:    Option<String>,
+   pub reply:   Option<String>,
+   pub mention: Option<String>,
+   /// As plugins give it, looked up in the theme when drawn.
+   pub color:   Option<String>,
+}
+
+impl Names {
+   fn of(detail: &Detail) -> Option<Arc<Self>> {
+      /// The longest name Discord takes is 32 characters, and a format joins a
+      /// few of them.
+      const MOST: usize = 256;
+      let one = |name: &Option<String>| {
+         let name = name.as_deref()?.trim();
+         (!name.is_empty()).then(|| name[..name.floor_char_boundary(MOST)].to_owned())
+      };
+      let names = Self {
+         name:    one(&detail.name),
+         reply:   one(&detail.reply_name),
+         mention: one(&detail.mention_name),
+         color:   detail.name_color.clone(),
+      };
+      (names != Self::default()).then(|| Arc::new(names))
+   }
 }
 
 /// Where a channel decoration draws in its row.
@@ -169,93 +221,128 @@ pub enum Side {
 impl RenderedAccessory {
    /// What a wasm decorator drew, with its icons registered for drawing.
    pub fn from_wasm(rendered: &Rendered, side: Side) -> Self {
+      let tip = rendered.pieces.iter().find_map(|piece| piece.detail.tooltip.as_deref());
+      // The theme color goes over the plain one, so a piece with a plain one
+      // before it keeps it out.
+      let theme = rendered
+         .pieces
+         .iter()
+         .find(|piece| piece.color.is_some() || piece.detail.color.is_some())
+         .and_then(|piece| piece.detail.color.clone());
       Self {
          priority: rendered.priority,
          text: rendered.text(),
-         color: rendered.color(),
+         color: rendered.pieces.iter().find_map(|piece| piece.color),
          tint: rendered.tint,
          text_color: None,
-         icons: rendered.icons().take(8).filter_map(icon_of).collect(),
+         icons: rendered.pieces.iter().flat_map(icons_of).take(8).collect(),
          side,
          header: Header::No,
+         timeout: None,
          markup: None,
          press: rendered.press,
          tag: rendered.tag,
+         badge: rendered.detail.badge,
          crown: rendered.crown,
          edits: Vec::new(),
          row: None,
          bare: false,
          gray: false,
+         blur: 0,
          owner: None,
+         tip: tip.and_then(gpui::Tip::new),
+         before: rendered.detail.before,
+         after_time: rendered.detail.after_time,
+         names: Names::of(&rendered.detail),
+         hides_tag: rendered.detail.hide_tag,
+         role_color: theme.as_deref() == Some("role"),
+         theme,
       }
    }
 
-   /// What a wasm decorator at message place `decoration` drew on message
-   /// `message_id`. One at `message-text` only colors the body text, with its
-   /// tint.
-   fn of_message(decoration: Decoration, rendered: &Rendered, message_id: u64) -> Self {
+   /// Has its tooltips go on as those `old` had in the same places.
+   pub fn keep_tips(&mut self, old: &Self) {
+      if let (Some(tip), Some(old)) = (&mut self.tip, &old.tip) {
+         tip.stand_in(old);
+      }
+      for (icon, old) in self.icons.iter_mut().zip(&old.icons) {
+         if let (Some(tip), Some(old)) = (&mut icon.tip, &old.tip) {
+            tip.stand_in(old);
+         }
+      }
+   }
+
+   fn extend_message(items: &mut Vec<Self>, decoration: Decoration, rendered: Rendered, mid: u64) {
+      let mut item = Self {
+         priority: rendered.priority,
+         ..Self::default()
+      };
       match decoration {
          Decoration::MessageText => {
-            Self {
-               priority: rendered.priority,
-               text_color: rendered.tint.map(|tint| {
-                  let mut stops = rendered
-                     .pieces
-                     .iter()
-                     .filter(|p| p.text.is_empty() && p.icons.is_empty())
-                     .filter_map(|p| p.color);
-                  BodyColor::Mix(tint, [stops.next(), stops.next()])
-               }),
-               ..Self::default()
-            }
-         },
-         Decoration::MessageEdits => {
-            Self {
-               priority: rendered.priority,
-               edits: rendered
+            item.text_color = rendered.tint.map(|tint| {
+               let mut stops = rendered
                   .pieces
                   .iter()
-                  .map(|piece| piece.text.clone())
-                  .collect(),
-               ..Self::default()
-            }
+                  .filter(|p| p.text.is_empty() && p.icons.is_empty())
+                  .filter_map(|p| p.color);
+               BodyColor::Mix(tint, [stops.next(), stops.next()])
+            });
          },
-         Decoration::MessageRow => {
-            Self {
-               priority: rendered.priority,
-               row: rendered.tint,
-               ..Self::default()
-            }
+         Decoration::TimeoutTooltip => item.timeout = Some(rendered.text()),
+         Decoration::MessageEdits => {
+            item.edits = rendered
+               .pieces
+               .into_iter()
+               .map(|piece| piece.text)
+               .collect();
          },
-         Decoration::MessageToolbar => {
-            Self {
-               priority: rendered.priority,
-               bare: true,
-               ..Self::default()
-            }
-         },
+         Decoration::MessageRow => item.row = rendered.tint,
+         Decoration::MessageToolbar => item.bare = true,
          Decoration::MessageMedia => {
-            Self {
-               priority: rendered.priority,
-               gray: true,
-               ..Self::default()
-            }
+            item.gray = rendered.detail.blur.is_none();
+            item.blur = rendered.detail.blur.unwrap_or_default();
          },
          _ => {
-            Self {
-               header: match decoration {
-                  Decoration::MessageHeader => Header::Piece,
-                  Decoration::MessageMark => Header::Mark,
-                  _ => Header::No,
-               },
-               markup: (decoration == Decoration::MessageContentMarkup)
-                  .then(|| crate::markup::prepare(&rendered.text(), message_id))
-                  .flatten(),
-               owner: Some(rendered.decorator),
-               ..Self::from_wasm(rendered, Side::Start)
+            let header = match decoration {
+               Decoration::MessageHeader => Header::Piece,
+               Decoration::MessageMark => Header::Mark,
+               _ => Header::No,
+            };
+            let markup = decoration == Decoration::MessageContentMarkup;
+            let dressed = markup && is_dressed(&rendered);
+            let decorator = rendered.decorator;
+            let drawn = |rendered: &Rendered| {
+               let mut item = Self::from_wasm(rendered, Side::Start);
+               if dressed {
+                  // The markup draws them itself.
+                  item.icons = Vec::new();
+               }
+               Self {
+                  header,
+                  markup: markup.then(|| prepare(rendered, mid)).flatten(),
+                  owner: rendered.pieces.first().map(|piece| {
+                     DecorationHit {
+                        decorator,
+                        piece: piece.index,
+                     }
+                  }),
+                  ..item
+               }
+            };
+            // A tag, a badge and dressed markup draw their pieces as one.
+            if rendered.pieces.len() > 1 && !rendered.tag && !rendered.detail.badge && !dressed {
+               let mut one = rendered;
+               for piece in std::mem::take(&mut one.pieces) {
+                  one.pieces = vec![piece];
+                  items.push(drawn(&one));
+               }
+            } else {
+               items.push(drawn(&rendered));
             }
+            return;
          },
       }
+      items.push(item);
    }
 
    /// One piece of what a wasm decorator drew, with its icons registered.
@@ -263,23 +350,105 @@ impl RenderedAccessory {
       gpui::Piece {
          text:  piece.text.clone(),
          color: piece.color,
-         icons: piece.icons.iter().take(8).filter_map(icon_of).collect(),
+         theme: piece.detail.color.clone(),
+         icons: icons_of(piece).take(8).collect(),
          press: None,
          tag:   false,
+         badge: false,
          owner: None,
+         tip:   piece.detail.tooltip.as_deref().and_then(gpui::Tip::new),
       }
+   }
+
+   /// The color its text gets now, its theme color first.
+   pub fn color(&self) -> Option<u32> {
+      crate::names::themed(self.theme.as_deref(), self.color)
    }
 
    pub fn piece(&self) -> gpui::Piece {
       gpui::Piece {
          text:  self.text.clone(),
          color: self.color,
+         theme: self.theme.clone(),
          icons: self.icons.clone(),
          press: None,
          tag:   self.tag,
+         badge: self.badge,
          owner: self.owner,
+         tip:   self.tip.clone(),
       }
    }
+}
+
+/// Whether a piece of markup `rendered` asks for more than text.
+fn is_dressed(rendered: &Rendered) -> bool {
+   rendered.detail.background.is_some()
+      || rendered.detail.border.is_some()
+      || rendered
+         .pieces
+         .iter()
+         .any(|piece| piece.detail != phoenix_runtime::PieceDetail::default())
+}
+
+/// The markup of `rendered`, dressed when a piece asks for more than text.
+fn prepare(rendered: &Rendered, message_id: u64) -> Option<Arc<crate::markup::Prepared>> {
+   let detail = &rendered.detail;
+   if !is_dressed(rendered) {
+      return crate::markup::prepare(&rendered.text(), message_id);
+   }
+   let pieces = rendered
+      .pieces
+      .iter()
+      .map(|piece| {
+         (piece.text.as_str(), crate::markup::PieceDress {
+            icons:  icons_of(piece).take(8).collect(),
+            italic: piece.detail.italic,
+            color:  piece.detail.color.clone(),
+            argb:   piece.color,
+            tip:    piece.detail.tooltip.as_deref().and_then(gpui::Tip::new),
+            press:  piece.detail.press.clone(),
+         })
+      })
+      .collect();
+   crate::markup::prepare_pieces(
+      pieces,
+      detail.background.clone(),
+      detail.border.clone(),
+      message_id,
+   )
+}
+
+/// `piece`'s icons registered for drawing, a stacked piece's as the layers of
+/// one, all under its tooltip.
+fn icons_of(piece: &Piece) -> impl Iterator<Item = gpui::Icon> {
+   let tip = piece.detail.tooltip.as_deref().and_then(gpui::Tip::new);
+   let stacked = piece.detail.stacked;
+   let images = piece.detail.images.iter().filter_map(|url| picture_of(url));
+   images
+      .chain(piece.icons.iter().filter_map(icon_of))
+      .enumerate()
+      .map(move |(at, icon)| {
+         gpui::Icon {
+            over: stacked && at > 0,
+            tip: tip.clone(),
+            ..icon
+         }
+      })
+}
+
+/// The round picture at `url`, which the plugin may load, over nothing where
+/// it can't be drawn.
+fn picture_of(url: &str) -> Option<gpui::Icon> {
+   const NOTHING: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"/>"#;
+   Some(gpui::Icon {
+      frames:   std::sync::Arc::new([crate::icons::register(NOTHING)?]),
+      frame_ms: 1000,
+      color:    None,
+      uri:      Some(url.into()),
+      radius:   u8::MAX,
+      over:     false,
+      tip:      None,
+   })
 }
 
 /// `glyph`'s frames registered for drawing, or `None` when none is drawable.
@@ -301,6 +470,8 @@ fn icon_of(glyph: &Glyph) -> Option<gpui::Icon> {
       color: glyph.color,
       uri: None,
       radius: 0,
+      over: false,
+      tip: None,
    })
 }
 
@@ -356,9 +527,10 @@ pub fn active() -> bool {
 }
 
 /// The places wasm decorators draw on a message.
-const MESSAGE_PLACES: [Decoration; 9] = [
+const MESSAGE_PLACES: [Decoration; 10] = [
    Decoration::MessageContent,
    Decoration::MessageHeader,
+   Decoration::TimeoutTooltip,
    Decoration::MessageContentMarkup,
    Decoration::MessageText,
    Decoration::MessageMark,
@@ -545,11 +717,9 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
                      })
                   };
                   for decoration in MESSAGE_PLACES {
-                     items.extend(
-                        phoenix_runtime::wasm_decorate(decoration, mid)
-                           .iter()
-                           .map(|rendered| RenderedAccessory::of_message(decoration, rendered, mid)),
-                     );
+                     for rendered in phoenix_runtime::wasm_decorate(decoration, mid) {
+                        RenderedAccessory::extend_message(&mut items, decoration, rendered, mid);
+                     }
                   }
                   any_visible |= complete(mid, items, revision);
                }
@@ -571,7 +741,7 @@ fn lookup_cached(message_id: u64, render: RenderContext) -> Option<Vec<RenderedA
          .get(message_id)?
          .shown()
          .iter()
-         .filter(|item| !(in_header && item.header != Header::No))
+         .filter(|item| item.header == Header::No || !(in_header || item.after_time))
          .cloned()
          .collect::<Vec<_>>();
       (!items.is_empty()).then_some(items)
@@ -656,6 +826,18 @@ pub fn cached_tint(message_id: u64) -> Option<u32> {
    CACHE.read().ok()?.get(message_id)?.shown().iter().rev().find_map(|item| item.tint)
 }
 
+/// What the timeout icon on `message_id` says, when a plugin answers for it.
+#[cfg(x86_desktop)]
+pub fn timeout_text(message_id: u64) -> Option<String> {
+   let cache = CACHE.read().ok()?;
+   cache
+      .get(message_id)?
+      .shown()
+      .iter()
+      .rev()
+      .find_map(|item| item.timeout.clone())
+}
+
 /// The earlier versions plugins keep of `message_id`, oldest first, for the
 /// body builder (called inside `MessageRow::render`).
 pub fn cached_edits(message_id: u64) -> Vec<String> {
@@ -684,15 +866,18 @@ pub fn bare_toolbar(message_id: u64) -> bool {
    })
 }
 
-/// Whether a plugin draws the pictures of a message among `ids` in gray. Those
-/// that are no message's count for nothing.
+/// Whether a plugin draws the pictures of a message among `ids` in gray, and
+/// the most pixels one blurs them by. Those that are no message's count for
+/// nothing.
 #[cfg(x86_desktop)]
-pub fn gray_media(ids: impl IntoIterator<Item = u64>) -> bool {
-   CACHE.read().is_ok_and(|cache| {
-      ids.into_iter()
-         .filter_map(|id| cache.get(id))
-         .any(|entry| entry.shown().iter().any(|item| item.gray))
-   })
+pub fn media_look(ids: impl IntoIterator<Item = u64>) -> (bool, u16) {
+   let Ok(cache) = CACHE.read() else {
+      return (false, 0);
+   };
+   ids.into_iter()
+      .filter_map(|id| cache.get(id))
+      .flat_map(CacheEntry::shown)
+      .fold((false, 0), |(gray, blur), item| (gray | item.gray, blur.max(item.blur)))
 }
 
 /// How plugins recolor a message's body text.
@@ -815,6 +1000,9 @@ impl RenderContext {
 std::thread_local! {
    /// The message the render on this thread is drawing, read by header hooks.
    static RENDERING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+   /// The message of the row this thread rendered last.
+   #[cfg(x86_desktop)]
+   static RENDERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether chat rows are wrapped, which a press inside one needs to name its
@@ -827,6 +1015,14 @@ pub fn wraps_chat_rows() -> bool {
 /// The message id currently being rendered on this thread.
 pub fn current_rendering_message_id() -> u64 {
    RENDERING.with(std::cell::Cell::get)
+}
+
+/// The message whose row was rendered last on this thread. GPUI lays a row out
+/// before it renders the next, so this is the message of a component that
+/// renders while its row is laid out.
+#[cfg(x86_desktop)]
+pub fn last_rendered_message_id() -> u64 {
+   RENDERED.with(std::cell::Cell::get)
 }
 
 /// Locates and hooks Discord's GPUI `MessageRow::render` from `DllMain`.
@@ -1075,6 +1271,8 @@ unsafe extern "C" fn render_row_detour(
       }
    }
    let prev = RENDERING.with(|slot| slot.replace(message_id));
+   #[cfg(x86_desktop)]
+   RENDERED.with(|slot| slot.set(message_id));
    // SAFETY: forwards all arguments verbatim to the original
    // `MessageRow::render`.
    let out = unsafe {
@@ -1113,8 +1311,12 @@ fn add_accessories(sret: *mut RawAnyElement, message_id: u64, render: RenderCont
    // A message without a header draws its `message-header` pieces as one row,
    // icons included, under the content, and its `message-mark` pieces beside
    // its text.
-   let (header, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| item.header != Header::No);
-   let (marks, header): (Vec<_>, Vec<_>) = header.into_iter().partition(|item| item.header == Header::Mark);
+   let (header, mut lines): (Vec<_>, Vec<_>) = items
+      .into_iter()
+      .partition(|item| item.header != Header::No);
+   let (marks, header): (Vec<_>, Vec<_>) = header
+      .into_iter()
+      .partition(|item| item.header == Header::Mark);
    let pieces = |items: &[RenderedAccessory]| {
       items
          .iter()
@@ -1122,18 +1324,11 @@ fn add_accessories(sret: *mut RawAnyElement, message_id: u64, render: RenderCont
          .collect::<Vec<_>>()
    };
    let (header, marks) = (pieces(&header), pieces(&marks));
-   let lines = rest
-      .into_iter()
-      .filter(|item| !item.text.is_empty())
-      .map(|item| {
-         gpui::Line {
-            text:   item.text,
-            color:  item.color,
-            markup: item.markup,
-            owner:  item.owner,
-         }
-      })
-      .collect::<Vec<_>>();
+   lines.retain(|item| {
+      !item.text.is_empty()
+         || item.markup.is_some()
+         || (item.owner.is_some() && !item.icons.is_empty())
+   });
    if lines.is_empty() && header.is_empty() && marks.is_empty() && tint.is_none() && row.is_none() {
       return;
    }
@@ -1305,11 +1500,145 @@ mod tests {
    use super::*;
 
    #[test]
+   fn the_first_colored_piece_colors_the_accessory() {
+      let colored = |plain: Option<u32>, theme: Option<&str>| {
+         Piece {
+            index:  0,
+            text:   "piece".to_owned(),
+            color:  plain,
+            icons:  Vec::new(),
+            detail: phoenix_runtime::PieceDetail {
+               color: theme.map(str::to_owned),
+               ..phoenix_runtime::PieceDetail::default()
+            },
+         }
+      };
+      let drawn = |pieces: Vec<Piece>| {
+         let rendered = Rendered {
+            priority: 0,
+            pieces,
+            tint: None,
+            decorator: 9,
+            press: None,
+            tag: false,
+            crown: false,
+            detail: Detail::default(),
+         };
+         let accessory = RenderedAccessory::from_wasm(&rendered, Side::Start);
+         (accessory.color, accessory.theme)
+      };
+      let plain = || colored(Some(5), None);
+      let theme = || colored(None, Some("muted"));
+      assert_eq!(drawn(vec![plain(), theme()]), (Some(5), None));
+      assert_eq!(
+         drawn(vec![colored(None, None), theme(), plain()]),
+         (Some(5), Some("muted".to_owned()))
+      );
+   }
+
+   #[test]
+   fn message_pieces_keep_their_original_hits_and_styles() {
+      for (place, header) in [
+         (Decoration::MessageContent, Header::No),
+         (Decoration::MessageContentMarkup, Header::No),
+         (Decoration::MessageHeader, Header::Piece),
+         (Decoration::MessageMark, Header::Mark),
+      ] {
+         let rendered = Rendered {
+            priority:  3,
+            tint:      Some(17),
+            decorator: 9,
+            pieces:    [0, 2]
+               .map(|index| {
+                  Piece {
+                     index,
+                     text: format!("piece {index}\nsecond line"),
+                     color: Some(index + 10),
+                     icons: Vec::new(),
+                     detail: phoenix_runtime::PieceDetail::default(),
+                  }
+               })
+               .into(),
+            press:     None,
+            tag:       false,
+            crown:     false,
+            detail:    Detail::default(),
+         };
+         let mut items = Vec::new();
+         RenderedAccessory::extend_message(&mut items, place, rendered, 123);
+         assert_eq!(items.len(), 2);
+         for (item, index) in items.iter().zip([0, 2]) {
+            assert_eq!(item.header, header);
+            assert_eq!(
+               item.markup.is_some(),
+               place == Decoration::MessageContentMarkup
+            );
+            assert_eq!(item.text, format!("piece {index}\nsecond line"));
+            assert_eq!(item.color, Some(index + 10));
+            assert_eq!(
+               item.piece().owner,
+               Some(DecorationHit {
+                  decorator: 9,
+                  piece:     index,
+               })
+            );
+         }
+      }
+   }
+
+   #[test]
    fn argb_to_rgba_preserves_channels_and_alpha() {
       assert_eq!(argb_to_rgba(0xFFF2_3F43), 0xF23F_43FF);
       assert_eq!(argb_to_rgba(0x8058_65F2), 0x5865_F280);
       assert_eq!(argb_to_rgba(0x00F2_3F43), 0xF23F_43FF);
       assert_eq!(argb_to_rgba(0), 0);
+   }
+
+   #[test]
+   fn a_theme_color_is_looked_up_when_drawn() {
+      let rendered = Rendered {
+         priority:  0,
+         pieces:    vec![Piece {
+            index:  0,
+            text:   "a".to_owned(),
+            color:  Some(1),
+            icons:  Vec::new(),
+            detail: phoenix_runtime::PieceDetail {
+               color: Some("text-muted".to_owned()),
+               ..phoenix_runtime::PieceDetail::default()
+            },
+         }],
+         tint:      None,
+         decorator: 1,
+         press:     None,
+         tag:       false,
+         crown:     false,
+         detail:    Detail::default(),
+      };
+      let drawn = RenderedAccessory::from_wasm(&rendered, Side::Start);
+      assert_eq!(drawn.theme.as_deref(), Some("text-muted"), "the name is what is kept");
+      assert_eq!(drawn.piece().theme, drawn.theme);
+      assert_eq!(drawn.color(), crate::names::color("text-muted"));
+      let unknown = RenderedAccessory {
+         theme: Some("no such color".to_owned()),
+         ..drawn
+      };
+      assert_eq!(unknown.color(), Some(1));
+   }
+
+   #[test]
+   fn blank_names_replace_nothing() {
+      assert_eq!(Names::of(&Detail::default()), None);
+      let names = |name: &str| {
+         Names::of(&Detail {
+            name: Some(name.to_owned()),
+            ..Detail::default()
+         })
+      };
+      assert_eq!(names("  "), None);
+      let long = "é".repeat(200);
+      let kept = names(&format!(" {long}")).and_then(|names| names.name.clone());
+      assert_eq!(kept, Some("é".repeat(128)));
    }
 
    #[test]

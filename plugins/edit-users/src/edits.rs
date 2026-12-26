@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
+   pictures::Picture,
    FromJson,
    ToJson,
    sunbird::plugin::{
@@ -31,8 +32,11 @@ const PROFILE_FRAME: u64 = 3;
 /// The original's flags, by its numbers.
 pub const PREFER_SERVER_NICKS: u64 = 1 << 0;
 pub const DISABLE_NICKS: u64 = 1 << 1;
+pub const KEEP_SERVER_AVATAR: u64 = 1 << 2;
 pub const DISABLE_SERVER_AVATARS: u64 = 1 << 3;
+pub const KEEP_SERVER_BANNER: u64 = 1 << 4;
 pub const DISABLE_SERVER_BANNERS: u64 = 1 << 5;
+pub const OVERRIDE_ROLE_COLOR: u64 = 1 << 6;
 pub const USE_DEFAULT_AVATAR: u64 = 1 << 7;
 
 /// Read on every object walked: what tells who it is about, then the keys under
@@ -70,8 +74,9 @@ const KEYS: [&str; 24] = [
 ];
 
 /// What an edit may cover on a user besides the display name.
-const COVERED: [&str; 4] = [
+const COVERED: [&str; 5] = [
    "avatar",
+   "banner",
    "avatar_decoration_data",
    "collectibles",
    "display_name_styles",
@@ -99,6 +104,10 @@ pub struct Edit {
    pub color:        String,
    #[json(rename = "bannerColor", default)]
    pub banner_color: String,
+   #[json(default)]
+   pub avatar:       Picture,
+   #[json(default)]
+   pub banner:       Picture,
    #[json(default)]
    pub pronouns:     String,
    pub decoration:   Option<Cosmetic>,
@@ -162,7 +171,19 @@ impl Edit {
          && [&self.decoration, &self.effect, &self.nameplate, &self.frame]
             .into_iter()
             .all(Option::is_none)
+         && self.avatar.is_blank()
+         && self.banner.is_blank()
          && self.flags == 0
+   }
+
+   /// The client's names for the pictures it holds.
+   pub fn names(&self) -> [Option<String>; 4] {
+      [
+         self.avatar.link.clone(),
+         self.avatar.file.clone(),
+         self.banner.link.clone(),
+         self.banner.file.clone(),
+      ]
    }
 
    pub const fn has(&self, flag: u64) -> bool {
@@ -221,6 +242,13 @@ impl Edit {
       }
       if self.has(USE_DEFAULT_AVATAR) {
          user.set("avatar", "null");
+      } else if let Some(name) = self.avatar.name() {
+         user.set("avatar", &name.to_json());
+      }
+      if let Some(name) = self.banner.name()
+         && user.get("banner").is_some()
+      {
+         user.set("banner", &name.to_json());
       }
       for (key, json) in [
          ("avatar_decoration_data", self.decoration_json()),
@@ -247,10 +275,13 @@ impl Edit {
       if (self.has(DISABLE_NICKS) || renamed) && holds(member, "nick") {
          member.set("nick", "null");
       }
-      if self.has(DISABLE_SERVER_AVATARS | USE_DEFAULT_AVATAR) && holds(member, "avatar") {
+      let covered = self.avatar.name().is_some() && !self.has(KEEP_SERVER_AVATAR);
+      if (covered || self.has(DISABLE_SERVER_AVATARS | USE_DEFAULT_AVATAR))
+         && holds(member, "avatar")
+      {
          member.set("avatar", "null");
       }
-      if self.has(DISABLE_SERVER_BANNERS) && holds(member, "banner") {
+      if self.hides_server_banner() && holds(member, "banner") {
          member.set("banner", "null");
       }
       for (key, json) in [
@@ -264,6 +295,11 @@ impl Edit {
             member.set(key, &json);
          }
       }
+   }
+
+   fn hides_server_banner(&self) -> bool {
+      self.has(DISABLE_SERVER_BANNERS)
+         || (self.banner.name().is_some() && !self.has(KEEP_SERVER_BANNER))
    }
 
    fn apply_profile(&self, profile: &Value, server: bool) {
@@ -284,8 +320,12 @@ impl Edit {
             profile.set("theme_colors", &format!("[{}]", colors.join(",")));
          }
       }
-      if server && self.has(DISABLE_SERVER_BANNERS) {
-         profile.set("banner", "null");
+      if server {
+         if self.hides_server_banner() {
+            profile.set("banner", "null");
+         }
+      } else if let Some(name) = self.banner.name() {
+         profile.set("banner", &name.to_json());
       }
       if let Some(effect) = &self.effect {
          let sku = effect.sku.to_json();

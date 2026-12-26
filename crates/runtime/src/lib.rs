@@ -70,6 +70,7 @@ mod plugin_registry;
 pub mod presence;
 pub mod remote;
 pub mod repos;
+pub mod sending;
 mod settings;
 pub mod store;
 pub mod timestamps;
@@ -107,6 +108,8 @@ pub use platform::{
    CommandRefusal,
    Completion,
    Decoration,
+   DecorationHit,
+   Detail,
    DialogSize,
    DialogSpec,
    DiscordBuild,
@@ -130,6 +133,7 @@ pub use platform::{
    LabelStyle,
    Look,
    LookError,
+   EmojiPicture,
    MediaItem,
    MediaKind,
    MenuEntry,
@@ -138,6 +142,7 @@ pub use platform::{
    MessageFold,
    MountSlot,
    Notice,
+   OpenChoice,
    PageControl,
    PageEvent,
    PageKind,
@@ -150,6 +155,7 @@ pub use platform::{
    PickedGif,
    Picker,
    Piece,
+   PieceDetail,
    Platform,
    ProgressSpec,
    Rendered,
@@ -163,6 +169,7 @@ pub use platform::{
    ShortcutSpec,
    ShortcutWait,
    SliderMark,
+   MarkupLook,
    SoundFile,
    SoundSource,
    Space,
@@ -870,10 +877,17 @@ pub use wasm::actions::wasm_decorator_clicks;
 /// message's JSON.
 ///
 /// Blocks on each plugin in turn, and each one hears it. A click on what
-/// `decorator` drew on the message reaches its plugin alone.
+/// a decorator drew on the message reaches its plugin alone.
 #[must_use]
-pub fn wasm_message_click(message: &str, decorator: Option<u64>) -> bool {
-   wasm::actions::clicked(message, decorator)
+pub fn wasm_message_click(message: &str, hit: Option<DecorationHit>) -> bool {
+   wasm::actions::clicked(message, hit, None)
+}
+
+/// [`wasm_message_click`] on the piece of a drawing its plugin named `piece`,
+/// which it reads through `decorations` `pressed`.
+#[must_use]
+pub fn wasm_piece_click(message: &str, hit: DecorationHit, piece: &str) -> bool {
+   wasm::actions::clicked(message, Some(hit), Some(piece))
 }
 
 /// Tells the wasm plugin behind image lens `id` what zoom and size a press
@@ -920,6 +934,12 @@ pub fn wasm_button_pressed_by(id: u64, user: Option<u64>) -> bool {
    wasm::imports::pressed_by(id, user)
 }
 
+/// Presses wasm shortcut `id` again for a repeat of its key. `handled` is
+/// dropped once its plugin is done with the press, or never gets it.
+pub fn wasm_shortcut_repeated(id: u64, handled: impl Send + 'static) {
+   wasm::imports::repeated(id, handled);
+}
+
 /// The key of wasm shortcut `id` was let go after it was pressed.
 pub fn wasm_shortcut_released(id: u64) {
    wasm::imports::released(id);
@@ -942,6 +962,12 @@ pub fn wasm_slots(plugin: &str) -> Vec<MountSlot> {
 #[must_use]
 pub fn wasm_slot_press(plugin: &str, slot: MountSlot) -> bool {
    wasm::imports::press_slot(plugin, slot)
+}
+
+/// The plugin that added action `action`, and the tag it gave it.
+#[must_use]
+pub fn wasm_action_owner(action: u64) -> Option<(String, u32)> {
+   wasm::actions::action_owner(action)
 }
 
 /// Runs wasm action `action` on `message`, or its submenu row `child`.
@@ -1304,12 +1330,12 @@ fn add(
    origin: &str,
    repo: Option<&str>,
 ) -> Result<installer::Installed, Error> {
-   native::forget(&name);
+   let _guard = initial_plugins::file_lock();
    let previous = plugins().into_iter().find(|plugin| plugin.name == name);
    if bytes.starts_with(WASM_MAGIC) {
       {
          let replaced = installer::Replaced::of(previous.as_ref(), wasm::version_of(&bytes));
-         save_wasm(&name, &bytes)?;
+         save_wasm_locked(&name, &bytes, true)?;
          repos::record(&name, repo);
          needs_restart(&name);
          return Ok(installer::Installed { name, replaced });
@@ -1322,33 +1348,58 @@ fn add(
    })?;
    installer::check(&name, &source)?;
    let replaced = installer::Replaced::of(previous.as_ref(), Header::from(source.as_str()).version);
-   save_source(&name, source)?;
+   let enable_new = !Header::from(source.as_str()).default_off;
+   save_source_locked(&name, source, enable_new, true)?;
    repos::record(&name, repo);
    needs_restart(&name);
    Ok(installer::Installed { name, replaced })
+}
+
+fn stage_plugin(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, Error> {
+   let pending = dir.join(format!(".{name}.pending"));
+   atomic_file::replace(&pending, bytes).map_err(io_error(&pending))?;
+   Ok(pending)
+}
+
+fn publish_plugin(name: &str, pending: &Path, file: &Path, reinstall: bool) -> Result<(), Error> {
+   let publish = || {
+      std::fs::rename(pending, file).map_err(|source| {
+         Error::PluginNotSaved {
+            name: name.to_owned(),
+            path: file.to_owned(),
+            source,
+         }
+      })
+   };
+   if reinstall {
+      native::revoke(name, publish)
+   } else {
+      publish()
+   }
 }
 
 /// Loads a wasm component as plugin `name` and writes it to
 /// `home/plugins/<name>.wasm`, replacing a JS plugin of the same name.
 pub fn save_wasm(name: &str, bytes: &[u8]) -> Result<(), Error> {
    let _guard = initial_plugins::file_lock();
-   save_wasm_locked(name, bytes)
+   save_wasm_locked(name, bytes, false)
 }
 
-fn save_wasm_locked(name: &str, bytes: &[u8]) -> Result<(), Error> {
+fn save_wasm_locked(name: &str, bytes: &[u8], reinstall: bool) -> Result<(), Error> {
    let state = STATE.get().ok_or(Error::NotStarted)?;
    let host = wasm::host().ok_or(Error::Wasm(wasm::WasmError::NotStarted))?;
    let dir = state.plugins_dir();
    let file = dir.join(format!("{name}.wasm"));
-   let pending = dir.join(format!(".{name}.pending"));
    // A copy this host can't run leaves the running one in place.
    let checked = host.check(name, bytes).map_err(Error::Wasm)?;
    let choices = wasm::choices(&state.choices_path(), name).map_err(Error::Wasm)?;
-   std::fs::create_dir_all(&dir).map_err(io_error(&dir))?;
-   atomic_file::replace(&pending, bytes).map_err(io_error(&pending))?;
-   if let Err(err) = std::fs::rename(&pending, &file) {
+   let pending = stage_plugin(&dir, name, bytes)?;
+   if let Err(err) = publish_plugin(name, &pending, &file, reinstall) {
       let _ = std::fs::remove_file(&pending);
-      return Err(io_error(&file)(err));
+      return Err(err);
+   }
+   if reinstall {
+      native::reset_questions(name);
    }
    // Unloading the JS copy forgets every hook registered under its name, so
    // it goes before the component's `init` registers its own.
@@ -1380,7 +1431,7 @@ fn save_wasm_locked(name: &str, bytes: &[u8]) -> Result<(), Error> {
 pub fn save_source(name: &str, source: String) -> Result<(), Error> {
    let _guard = initial_plugins::file_lock();
    let enable_new = !Header::from(source.as_str()).default_off;
-   save_source_locked(name, source, enable_new)
+   save_source_locked(name, source, enable_new, false)
 }
 
 /// [`save_source`] for a plugin new to this install that starts off unless
@@ -1390,67 +1441,50 @@ pub fn save_source(name: &str, source: String) -> Result<(), Error> {
 /// (the code takes another plugin's place), when it is set the same way.
 pub fn save_source_as(name: &str, source: String, enable_new: bool, fresh: bool) -> Result<(), Error> {
    let _guard = initial_plugins::file_lock();
-   save_source_with(name, source, enable_new, fresh)
+   save_source_with(name, source, enable_new, fresh, false)
 }
 
-fn save_source_locked(name: &str, source: String, enable_new: bool) -> Result<(), Error> {
-   save_source_with(name, source, enable_new, false)
+fn save_source_locked(
+   name: &str,
+   source: String,
+   enable_new: bool,
+   reinstall: bool,
+) -> Result<(), Error> {
+   save_source_with(name, source, enable_new, false, reinstall)
 }
 
-fn save_source_with(name: &str, source: String, enable_new: bool, fresh: bool) -> Result<(), Error> {
+fn save_source_with(
+   name: &str,
+   source: String,
+   enable_new: bool,
+   fresh: bool,
+   reinstall: bool,
+) -> Result<(), Error> {
    let state = STATE.get().ok_or(Error::NotStarted)?;
    let dir = state.plugins_dir();
    let file = dir.join(format!("{name}.js"));
-   // Written beside the plugin first, so a crash leaves its file whole.
-   let pending = dir.join(format!(".{name}.pending"));
-   let write = || {
-      std::fs::create_dir_all(&dir)?;
-      let mut handle = std::fs::File::create(&pending)?;
-      std::io::Write::write_all(&mut handle, source.as_bytes())?;
-      handle.sync_all()
+   let pending = stage_plugin(&dir, name, source.as_bytes())?;
+   // Switching formats never carries a component's permission over to JS.
+   let reinstall = reinstall || wasm_owner(name).is_some();
+   let mut engine = state.js.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+   let commit = || publish_plugin(name, &pending, &file, reinstall);
+   let result = if fresh {
+      engine.install_fresh(name, source, enable_new, reinstall, commit)
+   } else {
+      engine.install(name, source, enable_new, reinstall, commit)
    };
-   write().map_err(io_error(&pending))?;
    // plugins.json keeps a switch only as a change from the header's default:
    // saved again here, so new code whose `@enabled` default differs keeps the
    // switch as it is now across restarts.
-   let mut before = None;
-   let started = engine().map_or(Ok(()), |mut engine| {
-      before = Some(engine.snapshot(name));
-      let started = if fresh {
-         engine.install_fresh(name, source, enable_new)
-      } else {
-         engine.install(name, source, enable_new)
-      };
-      if started.is_ok() {
-         engine.save_choices();
-      }
-      started
-   });
-   if let Err(error) = started {
+   if result.is_ok() {
+      engine.save_choices();
+   }
+   drop(engine);
+   if let Err(error) = result {
       let _ = std::fs::remove_file(&pending);
-      return Err(Error::PluginStart {
-         name: name.to_owned(),
-         error,
-      });
+      return Err(error);
    }
    plugins_changed();
-   // The new code runs already: a file that can't take its place (held open
-   // by a virus scan, say) puts the version before back, so what runs is
-   // what the next launch loads.
-   if let Err(source) = std::fs::rename(&pending, &file) {
-      if let Some(before) = before
-         && let Some(mut engine) = engine()
-      {
-         engine.put_back(name, before);
-         engine.save_choices();
-      }
-      let _ = std::fs::remove_file(&pending);
-      return Err(Error::PluginNotSaved {
-         name: name.to_owned(),
-         path: file,
-         source,
-      });
-   }
    if let Some(host) = wasm_owner(name) {
       host.unload(name);
       let component = dir.join(format!("{name}.wasm"));

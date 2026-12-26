@@ -3,13 +3,12 @@
 //!
 //! Hooked here: the `identify` filter, over the frame that signs the gateway
 //! in, and `set-super-properties`, over the `X-Super-Properties` of API
-//! requests. The operations that would send a frame of their own
-//! (`set-activity`, `send-presence`, `set-voice-state`, `request-members`)
-//! stay refused: `gateway_send` sees frames only as Discord's own socket task
-//! hands them to the sink, and a sink takes a frame only after its
-//! `poll_ready`, inside that task. Plugins change op 3 and 4 frames through
-//! `gateway-send` instead, and `publish_presence` has Discord send its
-//! presence again.
+//! requests. `request-members` goes out through [`crate::gateway_requests`]
+//! and its answers come as `members-chunk`. The operations that would say
+//! something about the account (`set-activity`, `send-presence`,
+//! `set-voice-state`) stay refused, since Discord would go on from its own
+//! state. Plugins change op 3 and 4 frames through `gateway-send` instead, and
+//! `publish_presence` has Discord send its presence again.
 
 use std::{
    sync::{
@@ -37,6 +36,7 @@ use phoenix_runtime::{
    SurfaceCall,
    SurfaceError,
    SurfaceListener,
+   gateway,
 };
 use serde::Deserialize;
 use serde_json::{
@@ -52,6 +52,9 @@ use crate::surfaces::{
 
 const IDENTIFY: &str = "identify";
 const IDENTIFY_OP: u32 = 2;
+const IDLE_RETURN: &str = "idle-return";
+const CHUNK: &str = "members-chunk";
+const CHUNK_EVENT: &str = "GUILD_MEMBERS_CHUNK";
 /// The header [`super_properties`] rewrites, as `http` keeps its name.
 pub const SUPER_PROPERTIES: &str = "x-super-properties";
 /// How long the override of a plugin without an `identify` listener lasts,
@@ -59,6 +62,9 @@ pub const SUPER_PROPERTIES: &str = "x-super-properties";
 const LOOSE: Duration = Duration::from_secs(60);
 
 static IDENTIFY_LISTENERS: AtomicUsize = AtomicUsize::new(0);
+static IDLE_LISTENERS: AtomicUsize = AtomicUsize::new(0);
+/// Held while the watch on Discord's own event starts or stops with them.
+static CHUNK_LISTENERS: Mutex<usize> = Mutex::new(0);
 /// Whether an identify left since Discord started, which a plugin turned on
 /// later can't have changed.
 static IDENTIFIED: AtomicBool = AtomicBool::new(false);
@@ -113,7 +119,33 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       "identified" if crate::gateway_send::hooked() => {
          Ok(IDENTIFIED.load(Ordering::Acquire).to_string())
       },
+      "request-members" if crate::gateway_requests::hooked() => {
+         crate::gateway_requests::request_members(call.args)
+      },
+      "exit-idle" if crate::idle_timeout::ready() => {
+         crate::idle_timeout::exit_idle();
+         Ok("null".to_owned())
+      },
       op => Err(unhooked(Surface::Presence, op)),
+   }
+}
+
+/// Whether a plugin keeps Discord idle when the user comes back.
+#[cfg(windows)]
+pub fn keeps_idle() -> bool {
+   IDLE_LISTENERS.load(Ordering::Acquire) != 0
+}
+
+/// Tells the plugins that the user is back, off Discord's input watcher.
+#[cfg(windows)]
+pub fn came_back() {
+   std::thread::spawn(|| surfaces::emit(Surface::Presence, IDLE_RETURN, "{}"));
+}
+
+/// Tells the plugins about an answer to a request of theirs.
+fn chunk_came(data: &str) {
+   if let Some(payload) = crate::gateway_requests::chunk(data) {
+      surfaces::emit(Surface::Presence, CHUNK, &payload);
    }
 }
 
@@ -139,6 +171,19 @@ fn set_override(kept: &mut Vec<Override>, plugin: &str, args: SuperArgs, until: 
 
 /// Starts `listener`'s events, refusing kinds this build does not hook.
 pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
+   if listener.kind == IDLE_RETURN && crate::idle_timeout::ready() {
+      IDLE_LISTENERS.fetch_add(1, Ordering::AcqRel);
+      return Ok(());
+   }
+   if listener.kind == CHUNK && crate::gateway_requests::hooked() {
+      let mut listeners = CHUNK_LISTENERS.lock().unwrap_or_else(PoisonError::into_inner);
+      if *listeners == 0 && !gateway::host_watch(CHUNK_EVENT, chunk_came) {
+         return Err(unhooked(Surface::Presence, &listener.kind));
+      }
+      *listeners += 1;
+      drop(listeners);
+      return Ok(());
+   }
    if listener.kind != IDENTIFY || !crate::gateway_send::hooked() {
       return Err(unhooked(Surface::Presence, &listener.kind));
    }
@@ -149,6 +194,19 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
 /// Stops what [`listened`] started, and the plugin's override with its last
 /// listener: a reloaded plugin may listen again before its old listener goes.
 pub fn unlistened(listener: &SurfaceListener) {
+   if listener.kind == IDLE_RETURN {
+      IDLE_LISTENERS.fetch_sub(1, Ordering::AcqRel);
+      return;
+   }
+   if listener.kind == CHUNK {
+      let mut listeners = CHUNK_LISTENERS.lock().unwrap_or_else(PoisonError::into_inner);
+      *listeners = listeners.saturating_sub(1);
+      if *listeners == 0 {
+         gateway::host_unwatch(CHUNK_EVENT);
+      }
+      drop(listeners);
+      return;
+   }
    if listener.kind != IDENTIFY {
       return;
    }

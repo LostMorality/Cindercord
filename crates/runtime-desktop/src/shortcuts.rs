@@ -6,8 +6,13 @@
 use std::sync::{
    Arc,
    Mutex,
+   MutexGuard,
    OnceLock,
    PoisonError,
+   atomic::{
+      AtomicBool,
+      Ordering,
+   },
    mpsc,
 };
 
@@ -15,9 +20,15 @@ use phoenix_runtime::ShortcutSpec as Shortcut;
 
 /// The keys plugins registered, each with how many handlers hold it.
 static KEYS: Mutex<Vec<(Shortcut, usize)>> = Mutex::new(Vec::new());
-static WORKER: OnceLock<mpsc::Sender<Shortcut>> = OnceLock::new();
+/// A match, and whether it is a repeat of a key held down.
+static WORKER: OnceLock<mpsc::Sender<(Shortcut, bool)>> = OnceLock::new();
 /// The wasm plugins' shortcuts by their ids.
 static WASM: Mutex<Vec<(u64, Shortcut)>> = Mutex::new(Vec::new());
+/// Those of them pressed again by each repeat of their key, and whether their
+/// plugin still handles the last one. Never locked together with [`WASM`].
+static REPEATING: Mutex<Vec<(u64, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
+/// A repeat waits for the worker, so another is left out.
+static REPEAT_SENT: AtomicBool = AtomicBool::new(false);
 /// Takes the next shortcut pressed instead of its handlers while a settings
 /// page records one, and says whether it did.
 type Recorder = Box<dyn FnOnce(&Shortcut) -> bool + Send>;
@@ -48,7 +59,97 @@ pub fn release_wasm(id: u64) {
    };
    let (_, shortcut) = wasm.remove(at);
    drop(wasm);
+   repeating().retain(|(held, _)| *held != id);
    release(&shortcut);
+}
+
+fn repeating() -> MutexGuard<'static, Vec<(u64, Arc<AtomicBool>)>> {
+   REPEATING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether repeats of its key press wasm shortcut `id` again. False when it is
+/// not held, or this build doesn't tell repeats from presses.
+pub fn repeat_wasm(id: u64, on: bool) -> bool {
+   if !native_available()
+      || !WASM
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .iter()
+         .any(|(held, _)| *held == id)
+   {
+      return false;
+   }
+   let mut repeating = repeating();
+   if !on {
+      repeating.retain(|(held, _)| *held != id);
+   } else if !repeating.iter().any(|(held, _)| *held == id) {
+      repeating.push((id, Arc::default()));
+   }
+   true
+}
+
+/// The ids of the wasm shortcuts on `shortcut`.
+fn held_by(shortcut: &Shortcut) -> Vec<u64> {
+   WASM
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .filter(|(_, held)| held == shortcut)
+      .map(|(id, _)| *id)
+      .collect()
+}
+
+/// Has a plugin's shortcut take repeats again once it is dropped.
+struct Handled(Arc<AtomicBool>);
+
+impl Drop for Handled {
+   fn drop(&mut self) {
+      self.0.store(false, Ordering::Release);
+   }
+}
+
+/// Those of `ids` that take a repeat now, each marked as busy with it.
+fn taking(repeating: &[(u64, Arc<AtomicBool>)], ids: &[u64]) -> Vec<(u64, Handled)> {
+   repeating
+      .iter()
+      .filter(|(id, busy)| ids.contains(id) && !busy.swap(true, Ordering::AcqRel))
+      .map(|(id, busy)| (*id, Handled(Arc::clone(busy))))
+      .collect()
+}
+
+/// Presses the wasm shortcuts on `shortcut` again that ask for it, unless it
+/// was let go since.
+fn press_again(shortcut: &Shortcut) {
+   use crate::os::{
+      DesktopOs,
+      Os,
+   };
+   if Os::shortcut_held(shortcut) == Some(false) {
+      return;
+   }
+   let ids = held_by(shortcut);
+   let taking = taking(&repeating(), &ids);
+   for (id, handled) in taking {
+      phoenix_runtime::wasm_shortcut_repeated(id, handled);
+   }
+}
+
+/// Hands on a repeat of `shortcut` when a plugin asked for them and is done
+/// with the one before.
+fn repeat(shortcut: Shortcut) {
+   if repeating().is_empty() {
+      return;
+   }
+   let ids = held_by(&shortcut);
+   let wanted = repeating()
+      .iter()
+      .any(|(id, busy)| ids.contains(id) && !busy.load(Ordering::Acquire));
+   if wanted
+      && !REPEAT_SENT.swap(true, Ordering::AcqRel)
+      && worker().send((shortcut, true)).is_err()
+   {
+      REPEAT_SENT.store(false, Ordering::Release);
+   }
 }
 
 /// Starts taking `shortcut` from Discord, until the matching [`release`].
@@ -151,32 +252,37 @@ pub fn take(key: &str, mods: Modifiers, held: bool) -> bool {
    shortcut.is_some_and(|shortcut| {
       let watching = !shortcut.ctrl && !shortcut.alt;
       if watching {
-         if !held {
-            let _ = worker().send(shortcut);
+         if held {
+            repeat(shortcut);
+         } else {
+            let _ = worker().send((shortcut, false));
          }
          return false;
       }
-      held || worker().send(shortcut).is_ok()
+      if held {
+         repeat(shortcut);
+         return true;
+      }
+      worker().send((shortcut, false)).is_ok()
    })
 }
 
-fn worker() -> &'static mpsc::Sender<Shortcut> {
+fn worker() -> &'static mpsc::Sender<(Shortcut, bool)> {
    WORKER.get_or_init(|| {
-      let (tx, rx) = mpsc::channel::<Shortcut>();
+      let (tx, rx) = mpsc::channel::<(Shortcut, bool)>();
       let _ = std::thread::Builder::new()
          .name("sunbird-shortcuts".to_owned())
          .spawn(move || {
-            while let Ok(shortcut) = rx.recv() {
+            while let Ok((shortcut, repeated)) = rx.recv() {
+               if repeated {
+                  REPEAT_SENT.store(false, Ordering::Release);
+                  press_again(&shortcut);
+                  continue;
+               }
                if let Some(engine) = phoenix_runtime::engine() {
                   crate::js::ui::run_shortcut(&engine, &shortcut);
                }
-               let ids = WASM
-                  .lock()
-                  .unwrap_or_else(PoisonError::into_inner)
-                  .iter()
-                  .filter(|(_, held)| held == &shortcut)
-                  .map(|(id, _)| *id)
-                  .collect::<Vec<_>>();
+               let ids = held_by(&shortcut);
                for &id in &ids {
                   phoenix_runtime::wasm_button_pressed(id);
                }
@@ -1256,4 +1362,15 @@ pub mod linux {
          assert_eq!((held.ctrl, held.shift), expected);
       }
    }
+}
+
+#[test]
+fn a_repeat_waits_for_the_one_before() {
+   let repeating = [1, 2].map(|id| (id, Arc::default()));
+   let first = taking(&repeating, &[1, 3]);
+   assert_eq!(first.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [1]);
+   assert!(taking(&repeating, &[1]).is_empty(), "its plugin is busy");
+   assert_eq!(taking(&repeating, &[1, 2]).len(), 1);
+   drop(first);
+   assert_eq!(taking(&repeating, &[1]).len(), 1);
 }

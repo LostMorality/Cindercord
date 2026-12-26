@@ -77,6 +77,7 @@ use sunbird_sdk::{
    MenusKind,
    MenusOp,
    Surface,
+   ToJson as _,
 };
 use tabs::{
    FRIENDS,
@@ -94,6 +95,7 @@ const MENU_ROWS: u32 = 1;
 const MENU_PRESSED: u32 = 2;
 const MENU_THREADS: u32 = 3;
 const OPEN_LABEL: &str = "Open in New Tab";
+const OPEN_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M10.59 13.41c.41.39.41 1.03 0 1.42-.39.39-1.03.39-1.42 0a5.003 5.003 0 0 1 0-7.07l3.54-3.54a5.003 5.003 0 0 1 7.07 0 5.003 5.003 0 0 1 0 7.07l-1.49 1.49c.01-.82-.12-1.64-.4-2.42l.47-.48a2.982 2.982 0 0 0 0-4.24 2.982 2.982 0 0 0-4.24 0l-3.53 3.53a2.982 2.982 0 0 0 0 4.24zm2.82-4.24c.39-.39 1.03-.39 1.42 0a5.003 5.003 0 0 1 0 7.07l-3.54 3.54a5.003 5.003 0 0 1-7.07 0 5.003 5.003 0 0 1 0-7.07l1.49-1.49c-.01.82.12 1.64.4 2.43l-.47.47a2.982 2.982 0 0 0 0 4.24 2.982 2.982 0 0 0 4.24 0l3.53-3.53a2.982 2.982 0 0 0 0-4.24.973.973 0 0 1 0-1.42z"/></svg>"#;
 /// How long a move of ours may take, in milliseconds.
 const MOVE_TIME: u64 = 1000;
 /// How long someone keeps typing after Discord said so, in milliseconds.
@@ -203,6 +205,7 @@ struct BarMark {
    #[json(skip_if_none)]
    folder: Option<bool>,
    inside: bool,
+   active: bool,
    #[json(skip_if_none)]
    badge:  Option<BarBadge>,
 }
@@ -428,6 +431,17 @@ impl State {
          dot.then(|| badge(self.data.waiting(channels, fallback)))
             .flatten()
       };
+      let lit = page::is(page::INDEPENDENT)
+         .then_some(self.here.as_ref())
+         .flatten()
+         .filter(|here| {
+            !self
+               .tabs
+               .open
+               .iter()
+               .any(|tab| tab.id == self.tabs.current && tab.shows(here))
+         });
+      let active = |entry: &Entry| lit.is_some_and(|here| entry.tab().shows(here));
       let mut out = Vec::new();
       for (at, held) in self.marks.list.iter().enumerate() {
          let spot = Spot(at, None);
@@ -441,6 +455,7 @@ impl State {
                icon:   self.mark_icon(&entry),
                folder: None,
                inside: false,
+               active: active(&entry),
                badge:  waiting(&mut [entry.channel.as_str()].into_iter()),
             });
             continue;
@@ -454,6 +469,7 @@ impl State {
             },
             folder: Some(held.open),
             inside: false,
+            active: false,
             badge:  waiting(&mut held.inside.iter().map(|entry| entry.channel.as_str())),
          });
          if held.open {
@@ -464,6 +480,7 @@ impl State {
                   icon:   self.mark_icon(entry),
                   folder: None,
                   inside: true,
+                  active: active(entry),
                   badge:  waiting(&mut [entry.channel.as_str()].into_iter()),
                }
             }));
@@ -1363,6 +1380,8 @@ fn listen_menu(target: MenuTarget) -> Option<Vec<Listener>> {
    if target != MenuTarget::User {
       // The host tells a channel's type only while something listens on one.
       held.extend(on(MENU_THREADS, MenusKind::Rows, "thread"));
+      held.extend(on(MENU_ROWS, MenusKind::Rows, "channel-mention"));
+      held.extend(on(MENU_PRESSED, MenusKind::Pressed, "channel-mention"));
    }
    Some(held)
 }
@@ -1390,7 +1409,7 @@ fn menu_subject(payload: &Value) -> Option<(MenuTarget, u64)> {
             None => Some((MenuTarget::User, id("user_id")?)),
          }
       },
-      "channel" => Some((MenuTarget::Channel, id("channel_id")?)),
+      "channel" | "channel-mention" => Some((MenuTarget::Channel, id("channel_id")?)),
       _ => None,
    }
 }
@@ -1427,8 +1446,8 @@ struct ChannelTabs;
    platform: "desktop",
    grants: [discord_write, gateway, surfaces],
    description: "Group your commonly visited channels in tabs, like a browser",
-   version: "1.0.5",
-   min_sunbird: "2026.12.24.0100",
+   version: "1.0.6",
+   min_sunbird: "2026.12.25.1200",
    author: "Glitxh, based on Equicord's ChannelTabs by TheSun, TheKodeToad, keifufu, Nickyux, DiabeloDEV, justjxke and keircn",
 )]
 impl Plugin for ChannelTabs {
@@ -1452,7 +1471,7 @@ impl Plugin for ChannelTabs {
       let action = MenuAction {
          row:         Choice {
             label:  OPEN_LABEL.to_owned(),
-            icon:   Some(Icon::Mana("Link".to_owned())),
+            icon:   Some(Icon::Svg(OPEN_ICON.to_owned())),
             danger: false,
          },
          priority:    0,
@@ -1543,7 +1562,8 @@ impl Plugin for ChannelTabs {
       let thread = matches!(kind, Some(10..=12));
       (!thread && opens(target, id)).then(|| {
          format!(
-            r#"[{{"id":"open","label":"{OPEN_LABEL}","icon":"Link","group":["channel-copy-link"],"alone":true}}]"#
+            r#"[{{"id":"open","label":"{OPEN_LABEL}","icon":{},"group":["channel-copy-link"],"alone":true}}]"#,
+            OPEN_ICON.to_json()
          )
       })
    }

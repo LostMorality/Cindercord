@@ -204,6 +204,24 @@ pub fn front_account(files: &Path) -> Option<String> {
    })
 }
 
+/// The accounts Desktop lists in `accounts.json` under `files`, which keeps
+/// accounts long signed out too, so callers keep only the ones a client runs.
+#[must_use]
+pub fn listed_accounts(files: &Path) -> Vec<u64> {
+   #[derive(serde::Deserialize)]
+   struct Listed {
+      id: String,
+   }
+
+   fs::read(files.join("accounts.json"))
+      .ok()
+      .and_then(|json| serde_json::from_slice::<Vec<Listed>>(&json).ok())
+      .unwrap_or_default()
+      .into_iter()
+      .filter_map(|listed| listed.id.parse().ok())
+      .collect()
+}
+
 /// [`front_account`] from `files` and `roaming`, whose prefs count when `own`.
 fn front_in(
    files: &Path,
@@ -262,15 +280,38 @@ pub fn meta(database: &Path, key: &str) -> Result<Option<String>, StoreError> {
    Ok(rows.first("v").and_then(Cell::text).map(str::to_owned))
 }
 
-/// The signed-in user, the `id` of the store's `me` row. It is read once per
-/// account database, since a query from a plugin costs 20 to 30 ms on a phone.
+/// The `me` row of `user`'s own cache, `None` when no cache is theirs.
 #[must_use]
-pub fn current_user(files: &Path) -> Option<u64> {
+pub fn me(files: &Path, user: u64) -> Option<String> {
+   me_in(files, user, |cache| meta(cache, "me").ok()?)
+}
+
+/// [`me`], with `read` giving a cache's row.
+fn me_in(files: &Path, user: u64, read: impl Fn(&Path) -> Option<String>) -> Option<String> {
+   let theirs = |cache: PathBuf| read(&cache).filter(|me| user_of(me) == Some(user));
+   cache_of(files, Some(&user.to_string()))
+      .ok()
+      .and_then(theirs)
+      .or_else(|| caches(files).ok()?.into_iter().find_map(theirs))
+}
+
+/// The `id` of a `me` row.
+fn user_of(me: &str) -> Option<u64> {
    #[derive(serde::Deserialize)]
    struct Me {
       id: serde_json::Value,
    }
 
+   match serde_json::from_str::<Me>(me).ok()?.id {
+      serde_json::Value::String(text) => text.parse().ok(),
+      other => other.as_u64(),
+   }
+}
+
+/// The signed-in user, the `id` of the store's `me` row. It is read once per
+/// account database, since a query from a plugin costs 20 to 30 ms on a phone.
+#[must_use]
+pub fn current_user(files: &Path) -> Option<u64> {
    static KNOWN: Mutex<Option<(PathBuf, u64)>> = Mutex::new(None);
    let database = database(files).ok()?;
    let known = KNOWN
@@ -282,10 +323,7 @@ pub fn current_user(files: &Path) -> Option<u64> {
    if known.is_some() {
       return known;
    }
-   let id = match serde_json::from_str::<Me>(&meta(&database, "me").ok()??).ok()?.id {
-      serde_json::Value::String(text) => text.parse().ok()?,
-      other => other.as_u64()?,
-   };
+   let id = user_of(&meta(&database, "me").ok()??)?;
    *KNOWN.lock().unwrap_or_else(PoisonError::into_inner) = Some((database, id));
    Some(id)
 }
@@ -377,6 +415,41 @@ pub fn channel_type(files: &Path, channel: u64) -> Option<u16> {
    serde_json::from_str::<Channel>(rows.first("v")?.text()?)
       .ok()
       .map(|channel| channel.kind)
+}
+
+/// The servers in the user's folder `folder`, in its order, from the settings
+/// Phoenix keeps.
+#[must_use]
+pub fn folder_guilds(files: &Path, folder: u64) -> Option<Vec<u64>> {
+   const SETTINGS: &str = "SELECT CAST(v AS TEXT) AS v FROM user_settings_proto WHERE k = ?";
+   let rows = query(&database(files).ok()?, SETTINGS, &["settings.v2".to_owned()]).ok()?;
+   guilds_in(&serde_json::from_str(rows.first("v")?.text()?).ok()?, folder)
+}
+
+/// The servers `settings` lists in `folder`.
+fn guilds_in(settings: &serde_json::Value, folder: u64) -> Option<Vec<u64>> {
+   let id = |value: &serde_json::Value| {
+      // A protobuf wrapper keeps it in `value`.
+      let value = value.get("value").unwrap_or(value);
+      value
+         .as_u64()
+         .or_else(|| value.as_i64().map(i64::cast_unsigned))
+         .or_else(|| {
+            let text = value.as_str()?;
+            text
+               .parse()
+               .ok()
+               .or_else(|| text.parse().ok().map(i64::cast_unsigned))
+         })
+   };
+   let list = settings.get("guild_folders")?;
+   let entry = list
+      .get("folders")
+      .unwrap_or(list)
+      .as_array()?
+      .iter()
+      .find(|entry| entry.get("id").and_then(id) == Some(folder))?;
+   Some(entry.get("guild_ids")?.as_array()?.iter().filter_map(id).collect())
 }
 
 /// Message `id`, from the `<channel>:<message>` key Phoenix keeps it under.
@@ -509,6 +582,54 @@ mod tests {
       fs::write(files.join("store").join("notes.txt"), b"").unwrap();
       fs::create_dir_all(files.join("store").join("2")).unwrap();
       assert_eq!(caches(&files).unwrap(), [account.join("cache.sqlite")]);
+      let _ = fs::remove_dir_all(&files);
+   }
+
+   #[test]
+   fn me_is_the_user_asked_for() {
+      let files = std::env::temp_dir().join(format!("phoenix-me-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&files);
+      for (dir, me) in [("1", r#"{"id":"1"}"#), ("main", r#"{"id":2}"#)] {
+         let dir = files.join("store").join(dir);
+         fs::create_dir_all(&dir).unwrap();
+         fs::write(dir.join("cache.sqlite"), me).unwrap();
+      }
+      let me = |user| me_in(&files, user, |cache| fs::read_to_string(cache).ok());
+      assert_eq!(me(1).as_deref(), Some(r#"{"id":"1"}"#));
+      assert_eq!(me(2).as_deref(), Some(r#"{"id":2}"#));
+      assert_eq!(me(3), None);
+      let _ = fs::remove_dir_all(&files);
+   }
+
+   #[test]
+   fn a_folder_lists_its_servers() {
+      let settings = serde_json::json!({"guild_folders": {"folders": [
+         {"guild_ids": [1], "id": null},
+         {"guild_ids": [2, "3"], "id": {"value": -7}},
+         {"guild_ids": [4], "id": 9},
+         {"guild_ids": [5], "id": {"value": "-8"}},
+      ]}});
+      assert_eq!(guilds_in(&settings, (-7_i64).cast_unsigned()), Some(vec![2, 3]));
+      assert_eq!(guilds_in(&settings, 9), Some(vec![4]));
+      assert_eq!(guilds_in(&settings, (-8_i64).cast_unsigned()), Some(vec![5]));
+      assert_eq!(guilds_in(&settings, 1), None);
+      assert_eq!(guilds_in(&serde_json::json!({}), 9), None);
+   }
+
+   #[test]
+   fn lists_the_accounts_discord_keeps() {
+      let files = std::env::temp_dir().join(format!("phoenix-listed-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&files);
+      assert!(listed_accounts(&files).is_empty(), "no file lists none");
+      fs::create_dir_all(&files).unwrap();
+      fs::write(
+         files.join("accounts.json"),
+         br#"[{"id":"11","username":"a"},{"id":"not an id"},{"id":"22"}]"#,
+      )
+      .unwrap();
+      assert_eq!(listed_accounts(&files), [11, 22]);
+      fs::write(files.join("accounts.json"), b"{").unwrap();
+      assert!(listed_accounts(&files).is_empty(), "a broken file lists none");
       let _ = fs::remove_dir_all(&files);
    }
 

@@ -33,7 +33,10 @@ use sunbird::plugin::{
       Body,
       Message,
    },
-   host::defer,
+   host::{
+      defer,
+      running_on,
+   },
    json::Value,
    log::{
       Level,
@@ -49,11 +52,13 @@ use sunbird::plugin::{
    storage,
    surfaces::{
       Listener,
+      call,
       listen,
    },
    types::{
       Icon,
       Place,
+      Platform,
    },
    ui::{
       Action,
@@ -63,6 +68,8 @@ use sunbird::plugin::{
       ClickSpot,
       Component,
       Decorator,
+      Glyph,
+      GlyphArt,
       MenuSide,
       MessageAction,
       Mounted,
@@ -82,10 +89,17 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    Api,
    ComposerKind,
+   ComposerOp,
    Decoration,
+   DecorationPart,
+   DecorationParts,
+   DecorationsOp,
+   Detail,
    MenuRow,
+   PieceDetail,
    Slot,
    Surface,
+   WindowOp,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
@@ -177,7 +191,7 @@ const MOVED: &str = "movedSettings";
 const MAX_NOTES: usize = 512;
 /// `green-360`, the button's color while Auto Translate is on.
 const GREEN: u32 = 0x0023_A55A;
-/// `text-muted` in the dark theme, as markup takes no theme variable.
+/// `text-muted` in the dark theme, where markup takes no theme variable.
 const MUTED: u32 = 0xFF94_9BA4;
 
 /// The original's icon, as much larger than the chat bar's own as fits.
@@ -301,7 +315,9 @@ struct ChatButton {
 
 #[derive(Default)]
 struct State {
-   notes:     Vec<(u64, String)>,
+   notes:     Vec<(u64, Note)>,
+   /// Whether a note draws in pieces, its Dismiss pressable on its own.
+   pieces:    bool,
    decorator: Option<Decorator>,
    button:    Option<ChatButton>,
    languages: Option<dialogs::Languages>,
@@ -396,6 +412,12 @@ fn move_old() {
    save(MOVED, "true");
 }
 
+/// What is selected in the open chat, where the host can tell.
+fn selected_text() -> Option<String> {
+   let answer = call(Surface::Window.name(), WindowOp::SelectedText.name(), "{}").ok()?;
+   Value::parse(&answer)?.text().filter(|text| !text.is_empty())
+}
+
 /// The message's own text, else the forwarded message's, else the text AutoMod
 /// reports.
 fn message_text(message: &Message) -> String {
@@ -422,8 +444,65 @@ fn message_text(message: &Message) -> String {
       .unwrap_or_default()
 }
 
+/// What Dismiss reports a press as.
+const DISMISS: &str = "dismiss";
+
+/// A translation under its message.
+struct Note {
+   text: String,
+   from: String,
+}
+
+impl Note {
+   /// The original's line in the pieces the client draws, having told it how.
+   /// `None` where it draws none.
+   fn pieces(&self) -> Option<Vec<Piece>> {
+      let muted = PieceDetail {
+         italic: true,
+         color: Some("text-muted"),
+         ..PieceDetail::default()
+      };
+      let detail = Detail {
+         pieces: &[
+            muted,
+            muted,
+            PieceDetail {
+               color: Some("text-link"),
+               press: Some(DISMISS),
+               ..muted
+            },
+            muted,
+         ],
+         ..Detail::default()
+      };
+      call(
+         Surface::Decorations.name(),
+         DecorationsOp::Detail.name(),
+         &detail.json(),
+      )
+      .ok()?;
+      let piece = |text: String, icons| {
+         Piece {
+            text,
+            color: Some(MUTED),
+            icons,
+         }
+      };
+      Some(vec![
+         piece(self.text.clone(), vec![Glyph {
+            art:   GlyphArt::Svg(TRANSLATE_ICON.to_owned()),
+            color: None,
+            uri:   None,
+         }]),
+         piece(format!("\n(translated from {} - ", self.from), Vec::new()),
+         piece("Dismiss".to_owned(), Vec::new()),
+         piece(")".to_owned(), Vec::new()),
+      ])
+   }
+}
+
 /// Puts `note` under message `id`, or takes the one there off.
-fn show_under(id: u64, note: Option<String>) {
+fn show_under(id: u64, note: Option<Note>) {
    STATE.with_borrow_mut(|state| {
       state.notes.retain(|(key, _)| *key != id);
       if let Some(note) = note {
@@ -436,6 +515,16 @@ fn show_under(id: u64, note: Option<String>) {
          decorator.invalidate(Some(id));
       }
    });
+}
+
+/// Whether the click `message_clicked` is asked about landed on Dismiss.
+fn dismiss_pressed() -> bool {
+   call(
+      Surface::Decorations.name(),
+      DecorationsOp::Pressed.name(),
+      "null",
+   )
+   .is_ok_and(|pressed| pressed == format!("\"{DISMISS}\""))
 }
 
 /// Turns Auto Translate on or off.
@@ -499,7 +588,11 @@ fn translate_action() -> MessageAction {
    MessageAction {
       row:         UiChoice {
          label:  "Translate".to_owned(),
-         icon:   Some(Icon::Mana("Language".to_owned())),
+         icon:   Some(if matches!(running_on(), Platform::Android | Platform::Ios) {
+            Icon::Mana("Language".to_owned())
+         } else {
+            Icon::Svg(TRANSLATE_ICON.replace("18 114 924 924", "0 96 960 960"))
+         }),
          danger: false,
       },
       priority:    0,
@@ -515,7 +608,14 @@ async fn send_translated(token: u64) {
       return;
    };
    if Options::load().show_auto_translate_tooltip {
-      toast("Auto Translate Enabled");
+      let tooltip = format!(
+         r#"{{"tag":{},"text":"Auto Translate Enabled","ms":2000}}"#,
+         u32::from(Hook::ChatButton)
+      );
+      // A toast where the client can't hold the button's tooltip open.
+      if call(Surface::Composer.name(), ComposerOp::HoldTooltip.name(), &tooltip).is_err() {
+         toast("Auto Translate Enabled");
+      }
    }
    let translated = async {
       let message = Value::parse(&body)?;
@@ -536,9 +636,9 @@ struct Translate;
    settings: Options,
    grants: [http, surfaces, messages, discord_write],
    description: "Translate messages with Google Translate, DeepL or Kagi.",
-   version: "0.5.0",
+   version: "0.6.0",
    author: "amaanq",
-   min_sunbird: "2026.12.24.1700",
+   min_sunbird: "2026.12.25.1200",
 )]
 impl Plugin for Translate {
    async fn init() -> Result<(), String> {
@@ -571,7 +671,15 @@ impl Plugin for Translate {
       });
       let button = mount_button(options.auto_translate);
       let click = add_message_click(Hook::Notes.into()).ok();
+      let parts = call(
+         Surface::Decorations.name(),
+         DecorationsOp::Supports.name(),
+         "null",
+      )
+      .map(DecorationParts::new)
+      .unwrap_or_default();
       STATE.with_borrow_mut(|state| {
+         state.pieces = click.is_some() && parts.has(DecorationPart::ContentPieces);
          state.decorator = Some(decorator);
          state.button = button;
          state._actions = actions;
@@ -698,20 +806,24 @@ impl Plugin for Translate {
       !message_text(message).is_empty()
    }
 
-   async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
-      let (Some(id), content) = (message.id(), message_text(message)) else {
+   async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
+      let Some(id) = message.id() else {
          return;
       };
+      let content = (tag == Hook::Row)
+         .then(selected_text)
+         .flatten()
+         .unwrap_or_else(|| message_text(message));
       if content.is_empty() {
          return;
       }
       if let Some(translation) = service::translate(Direction::Received, &content).await {
          show_under(
             id,
-            Some(format!(
-               "{}\n(translated from {} - Dismiss)",
-               translation.text, translation.from
-            )),
+            Some(Note {
+               text: translation.text,
+               from: translation.from,
+            }),
          );
       }
    }
@@ -723,7 +835,11 @@ impl Plugin for Translate {
       let Some(id) = message.id() else {
          return false;
       };
-      if !STATE.with_borrow(|state| state.notes.iter().any(|(key, _)| *key == id)) {
+      let (noted, pieces) = STATE.with_borrow(|state| {
+         let noted = state.notes.iter().any(|(key, _)| *key == id);
+         (noted, state.pieces)
+      });
+      if !noted || (pieces && !dismiss_pressed()) {
          return false;
       }
       show_under(id, None);
@@ -732,13 +848,16 @@ impl Plugin for Translate {
 
    fn render(_tag: Hook, id: u64) -> Option<Rendered> {
       STATE.with_borrow(|state| {
-         let (_, text) = state.notes.iter().find(|(key, _)| *key == id)?;
+         let (_, note) = state.notes.iter().find(|(key, _)| *key == id)?;
+         let pieces = state.pieces.then(|| note.pieces()).flatten();
          Some(Rendered {
-            pieces: vec![Piece {
-               text:  text.clone(),
-               color: Some(MUTED),
-               icons: vec![],
-            }],
+            pieces: pieces.unwrap_or_else(|| {
+               vec![Piece {
+                  text:  format!("{}\n(translated from {} - Dismiss)", note.text, note.from),
+                  color: Some(MUTED),
+                  icons: vec![],
+               }]
+            }),
             tint:   None,
          })
       })

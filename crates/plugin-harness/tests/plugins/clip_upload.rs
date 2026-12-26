@@ -1,5 +1,6 @@
 use phoenix_runtime::{
    CommandOutcome,
+   Surface,
    arguments::{
       Argument,
       Attachment,
@@ -10,6 +11,7 @@ use plugin_harness::{
    Api,
    App,
    Channel,
+   Host,
    Method,
    RawRequest,
    scenario,
@@ -408,4 +410,60 @@ scenario!(lets_an_account_switched_to_send_its_own_meanwhile, |app| {
       .map(|request| body(request)["attachments"][0]["clip_participant_ids"].take())
       .collect::<Vec<_>>();
    assert_eq!(senders, [json!(["42"])]);
+});
+
+scenario!(the_plus_menu_has_the_row, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   app.offers(Surface::Menus);
+   app.restart();
+   let rows = app.menu_rows("channel-attach", &json!({"channel_id": "9"}));
+   assert_eq!(rows[0]["label"], "Upload Clip File");
+   assert!(app.menu_rows("channel-attach", &json!({})).is_empty());
+});
+
+scenario!(another_try_still_answers_the_same_message, |app| {
+   let channel = accepting(app, 403);
+   app.offers(Surface::Composer);
+   app.turn(false);
+   app.turn(true);
+   let path = std::env::temp_dir().join(format!("clip-{}.mp4", std::process::id()));
+   std::fs::write(&path, video("isom")).expect("the clip is written");
+   app.pick_path(&path);
+   let id = channel.id().to_string();
+   app.hold_draft(json!({ "channel": id, "text": "", "reply": { "message": "900", "author": "7" } }));
+
+   app.composer_event("upload-button", &json!({ "id": "clip", "upload": "1", "clip": true }));
+   app.page().press(0);
+   let press_upload = || {
+      let at = app.page().buttons().iter().position(|label| *label == "Upload");
+      app.page().press(at.expect("an upload button"));
+   };
+   press_upload();
+   // The first try closed the reply in the box.
+   assert!(app.composer_calls().iter().any(|(op, _)| op == "set-reply"));
+   app.hold_draft(json!({ "channel": id, "text": "" }));
+   app.web(UPLOAD, 200, &"");
+   press_upload();
+   let _ = std::fs::remove_file(&path);
+
+   let requests = app.raw_requests();
+   let message = requests.last().expect("the clip is sent");
+   assert!(message.url.ends_with("/messages"), "{}", message.url);
+   assert_eq!(body(message)["message_reference"]["message_id"], "900");
+});
+
+scenario!(puts_its_button_on_waiting_clips, |app| {
+   app.offers(Surface::Composer);
+   app.turn(false);
+   app.turn(true);
+
+   let calls = app.composer_calls();
+   let (_, button) = calls
+      .iter()
+      .find(|(op, _)| op == "set-upload-button")
+      .expect("a button is set");
+   assert_eq!(button["label"], "Upload clip file");
+   assert_eq!(button["clips"], true);
 });

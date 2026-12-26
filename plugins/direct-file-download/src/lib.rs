@@ -13,6 +13,7 @@ use sunbird::plugin::{
       Request,
       fetch,
    },
+   host::defer,
    json::Value,
    log::{
       Level,
@@ -41,11 +42,17 @@ const ROW: &str = "save";
 /// The menus the row goes on, by listener tag pair `(rows, pressed)`.
 const TARGETS: [(&str, u32, u32); 3] = [("image", 0, 1), ("link", 2, 3), ("message", 4, 5)];
 
+/// The tag of a press on Discord's own Download button.
+const PRESS: u32 = 6;
+
 /// File endings Discord shows inline, for attachments without a content type.
 const MEDIA_EXTENSIONS: [&str; 12] =
    ["png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "mp4", "webm", "mov", "m4v", "mkv"];
 
 thread_local! {
+   /// Links taken from Discord's own Download button, by what `defer` was
+   /// given for them.
+   static TAKEN: RefCell<Vec<(u64, String)>> = const { RefCell::new(Vec::new()) };
    static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -139,6 +146,10 @@ fn note_unsaved(src: &str) {
 /// saves nothing. A saveable link the menu also opened on has its own row
 /// with the same file, so the picture adds none then.
 fn image_files(context: &Value) -> Vec<String> {
+   // The original adds nothing to the menu in the media viewer.
+   if context.get("viewer").is_some() {
+      return Vec::new();
+   }
    if text_at(context, "url").is_some_and(|url| allowed(&url).is_some()) {
       return Vec::new();
    }
@@ -334,7 +345,7 @@ struct DirectFileDownload;
    platform: "desktop",
    grants: [surfaces, http, files],
    description: "Directly download files from Discord instead of opening them in the browser",
-   version: "0.3.2",
+   version: "0.4.0",
    author: "Cindercord",
 )]
 impl Plugin for DirectFileDownload {
@@ -359,16 +370,42 @@ impl Plugin for DirectFileDownload {
       for why in &missing {
          write(Level::Info, &format!("no row on the {why}"));
       }
+      // Where the client doesn't say what its Download button is about, the
+      // rows are the only way.
+      match listen(PRESS, menus, MenusKind::Download.name(), "null") {
+         Ok(press) => held.push(press),
+         Err(err) => write(Level::Info, &format!("Discord keeps its button: {}", err.name())),
+      }
       LISTENERS.set(held);
       Ok(())
    }
 
-   fn surface_filter(_tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
+   fn surface_filter(tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
       let Some(payload) = Value::parse(&payload) else {
          return Some("[]".to_owned());
       };
+      if tag == PRESS {
+         let url = text_at(&payload, "url").filter(|url| allowed(url).is_some())?;
+         let id = TAKEN.with_borrow_mut(|taken| {
+            let id = taken.last().map_or(0, |(id, _)| id + 1);
+            taken.push((id, url));
+            id
+         });
+         defer(PRESS, id);
+         return Some(r#"{"taken":true}"#.to_owned());
+      }
       let target = text_at(&payload, "target").unwrap_or_default();
       Some(rows_for(&target, &files_of(&payload)))
+   }
+
+   async fn deferred(_tag: u32, id: u64) {
+      let url = TAKEN.with_borrow_mut(|taken| {
+         let at = taken.iter().position(|(held, _)| *held == id)?;
+         Some(taken.remove(at).1)
+      });
+      if let Some(url) = url {
+         save_attachment(&url).await;
+      }
    }
 
    async fn surface_event(_tag: u32, _area: String, _kind: String, payload: String) {

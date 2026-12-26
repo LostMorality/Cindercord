@@ -188,7 +188,7 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
    // SAFETY: the event this call owns, for the host's live window.
    unsafe {
-      crate::window_clicks::see(window.addr(), event);
+      crate::window_clicks::see(window.addr(), event, app);
    }
    // SAFETY: forwards the host's live window, owned event, and app.
    if let Some(result) =

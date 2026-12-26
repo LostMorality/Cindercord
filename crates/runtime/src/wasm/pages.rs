@@ -105,6 +105,28 @@ impl Made {
       true
    }
 
+   /// Shows the user's click on a toggle or a checkbox until the plugin sets it
+   /// again, and returns whether this is one.
+   const fn flip(&mut self, on: bool) -> bool {
+      match self {
+         Self::Component(ui::Component::Toggle(toggle)) => toggle.on = on,
+         Self::Checkbox(checkbox) => checkbox.checked = on,
+         _ => return false,
+      }
+      true
+   }
+
+   /// Whether `value` is still one of this choice control's entries.
+   fn offers(&self, value: &str) -> bool {
+      match self {
+         Self::Select(select)
+         | Self::Segmented(select)
+         | Self::Radio(select)
+         | Self::Tabs(select) => select.entries.iter().any(|entry| entry.value == value),
+         _ => true,
+      }
+   }
+
    /// Whether what the user did in it is drawn from the node rather than
    /// held by the platform, as a range's dragged pair is.
    const fn picks(&self) -> bool {
@@ -142,6 +164,14 @@ pub struct NodeData {
    pub(crate) highlight: bool,
    /// From `set-active-color`, as 0xAARRGGBB.
    pub(crate) color:     Option<u32>,
+   /// How many times the plugin asked for the text cursor.
+   pub(crate) focus:     u32,
+   /// From `set-select-search`.
+   pub(crate) search:    Option<String>,
+   /// From `set-label-font`.
+   pub(crate) font:      Option<String>,
+   /// From `set-markup-look`.
+   pub(crate) markup:    crate::MarkupLook,
 }
 
 impl NodeData {
@@ -160,7 +190,19 @@ impl NodeData {
          set: 0,
          highlight: false,
          color: None,
+         focus: 0,
+         search: None,
+         font: None,
+         markup: crate::MarkupLook::default(),
       }))
+   }
+
+   fn pick_choice(&mut self, value: String) -> bool {
+      if !self.made.offers(&value) {
+         return false;
+      }
+      self.typed = Some(value);
+      true
    }
 
    /// The component, for a node made from one.
@@ -246,7 +288,11 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
       Made::Component(component) => kind(&data, component),
       Made::Select(select) => {
          let (entries, selected) = picks(&data, select);
-         PageKind::Select { entries, selected }
+         PageKind::Select {
+            entries,
+            selected,
+            search: data.search.clone(),
+         }
       },
       Made::Segmented(select) => {
          let (entries, selected) = picks(&data, select);
@@ -285,7 +331,12 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
             revision: *revision,
          }
       },
-      Made::Markup(text) => PageKind::Markup(text.clone()),
+      Made::Markup(text) => {
+         PageKind::Markup {
+            text: text.clone(),
+            look: data.markup.clone(),
+         }
+      },
       Made::MessageText { text, color, note } => {
          PageKind::MessageText {
             text:  text.clone(),
@@ -304,8 +355,8 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
          }
       },
       Made::Box(style) => PageKind::Box(Box::new(box_style(style))),
-      Made::Label(label) => PageKind::Label(label_style(label, false)),
-      Made::ChatLabel(label) => PageKind::Label(label_style(label, true)),
+      Made::Label(label) => PageKind::Label(label_style(label, &data, false)),
+      Made::ChatLabel(label) => PageKind::Label(label_style(label, &data, true)),
       &Made::ServerIcon(guild, size) => PageKind::ServerIcon { guild, size },
       Made::Slider(slider) => {
          // The platform keeps the user's drag, so the value is the
@@ -319,17 +370,7 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
          }
       },
       Made::Range(range) => range_kind(range, data.typed.as_deref()),
-      Made::Progress(progress) => {
-         PageKind::Progress {
-            // `clamp` keeps a NaN, which would reach the bar.
-            value: if progress.value.is_nan() {
-               0.0
-            } else {
-               progress.value.clamp(0.0, 1.0)
-            },
-            label: progress.label.clone(),
-         }
-      },
+      Made::Progress(progress) => progress_kind(progress),
    };
    let children = data.children.clone();
    drop(data);
@@ -337,6 +378,18 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
       key,
       kind,
       children: children.iter().map(|child| draw(child, keys)).collect(),
+   }
+}
+
+fn progress_kind(progress: &ui::Progress) -> PageKind {
+   PageKind::Progress {
+      // `clamp` keeps a NaN, which would reach the bar.
+      value: if progress.value.is_nan() {
+         0.0
+      } else {
+         progress.value.clamp(0.0, 1.0)
+      },
+      label: progress.label.clone(),
    }
 }
 
@@ -394,7 +447,7 @@ fn box_style(style: &ui::BoxStyle) -> BoxStyle {
    }
 }
 
-fn label_style(label: &ui::Label, chat: bool) -> LabelStyle {
+fn label_style(label: &ui::Label, data: &NodeData, chat: bool) -> LabelStyle {
    LabelStyle {
       chat,
       text:    label.text.clone(),
@@ -403,6 +456,7 @@ fn label_style(label: &ui::Label, chat: bool) -> LabelStyle {
       color:   label.color.clone(),
       opacity: label.opacity.clamp(0.0, 1.0),
       clip:    label.clip,
+      font:    data.font.clone(),
    }
 }
 
@@ -476,6 +530,7 @@ fn kind(data: &NodeData, component: &ui::Component) -> PageKind {
             search:      input.style == ui::InputStyle::Search,
             multiline:   input.multiline,
             set:         data.set,
+            focus:       data.focus,
          }
       },
       ui::Component::Scroll(scroll) => {
@@ -607,6 +662,8 @@ pub(crate) enum How<'a> {
    /// That tab's page on the user's profile.
    Tab(&'a WasmTab, u64),
    Dialog(Dialog),
+   /// On the plugin's settings page, in place of the notice with that key.
+   Settings(Option<String>),
    /// A menu under the header button mounted as this. Desktop only.
    Menu(u64),
    /// A floating panel over Discord's own window, with a header tree drawn
@@ -714,6 +771,9 @@ impl Guest {
       let shown = match how {
          How::Tab(tab, user) => platform.show_tab(tab, user, id, &spec),
          How::Page | How::Dialog(_) => platform.open_page(id, &spec),
+         How::Settings(place) => {
+            platform.mount_settings_nodes(id, &self.plugin.name, place.as_deref(), &spec)
+         },
          How::Menu(button) => platform.open_button_menu(id, button, &spec),
          How::Floating(look, _) => platform.open_floating_panel(id, &spec, &look),
       };
@@ -782,20 +842,21 @@ pub fn event(id: u64, event: PageEvent) {
    };
    let mut data = lock(&node);
    let tag = data.tag;
-   let mut select = data.made.picks();
+   let select = data.made.picks();
    let mut pick = None;
+   let mut choice = None;
    let ui_event = match event {
       PageEvent::Pressed(_) => UiEvent::Press,
-      PageEvent::Toggled(_, on) => {
-         // The user's click shows until the plugin sets the box again.
-         if let Made::Checkbox(checkbox) = &mut data.made {
-            checkbox.checked = on;
-            select = true;
-         }
-         UiEvent::Toggled(on)
-      },
+      PageEvent::Toggled(_, on) => UiEvent::Toggled(on),
       PageEvent::Typed(_, text) => {
-         data.typed = Some(text.clone());
+         if select {
+            if !data.made.offers(&text) {
+               return;
+            }
+            choice = Some((Arc::clone(&node), text.clone()));
+         } else {
+            data.typed = Some(text.clone());
+         }
          UiEvent::Input(text)
       },
       PageEvent::Picked {
@@ -826,8 +887,6 @@ pub fn event(id: u64, event: PageEvent) {
    // once the page draws again. That redraw runs as the plugin's job, which
    // holds its store like the plugin's own redraws, so an older drawing can't
    // land after a newer one.
-   let feedback =
-      (select && matches!(ui_event, UiEvent::Input(_) | UiEvent::Toggled(_))).then_some(node);
    let Some(session) = session.upgrade() else {
       return;
    };
@@ -841,7 +900,17 @@ pub fn event(id: u64, event: PageEvent) {
          {
             return Ok(());
          }
-         if let Some(node) = feedback {
+         if let Some((node, value)) = choice
+            && !lock(&node).pick_choice(value)
+         {
+            return Ok(());
+         }
+         let feedback = match &ui_event {
+            UiEvent::Toggled(on) => lock(&node).made.flip(*on),
+            UiEvent::Input(_) => select,
+            _ => false,
+         };
+         if feedback {
             redraw(&node);
          }
          match exports.ui.as_ref() {
@@ -859,4 +928,23 @@ fn a_queued_pick_cannot_overwrite_a_newer_color() {
    assert!(matches!(made, Made::ColorPicker(0xAB_CDEF, 2)));
    assert!(made.pick_color(0x12_3456, 2));
    assert!(matches!(made, Made::ColorPicker(0x12_3456, 2)));
+}
+
+#[test]
+fn a_click_on_a_toggle_or_a_checkbox_shows() {
+   let mut toggle = Made::Component(ui::Component::Toggle(ui::Toggle {
+      label: String::new(),
+      on:    false,
+   }));
+   assert!(toggle.flip(true));
+   assert!(matches!(&toggle, Made::Component(ui::Component::Toggle(toggle)) if toggle.on));
+   assert!(toggle.flip(false));
+   assert!(matches!(&toggle, Made::Component(ui::Component::Toggle(toggle)) if !toggle.on));
+
+   let mut checkbox = Made::Checkbox(ui::Checkbox {
+      label:   String::new(),
+      checked: true,
+   });
+   assert!(checkbox.flip(false));
+   assert!(matches!(&checkbox, Made::Checkbox(checkbox) if !checkbox.checked));
 }

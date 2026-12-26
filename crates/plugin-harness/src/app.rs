@@ -24,6 +24,7 @@ use phoenix_runtime::{
    Chosen,
    CommandOutcome,
    Decoration,
+   DecorationHit,
    DmListLayoutSpec,
    DmSectionEvent,
    Gesture,
@@ -348,6 +349,13 @@ fn unescaped(text: &str) -> Option<String> {
    String::from_utf8(bytes).ok()
 }
 
+/// Now, in seconds since the Unix epoch.
+fn seconds() -> u64 {
+   SystemTime::UNIX_EPOCH
+      .elapsed()
+      .map_or(0, |since| since.as_secs())
+}
+
 /// `time` as Discord writes one, `2026-01-02T03:04:05.000000+00:00`.
 fn timestamp(time: SystemTime) -> String {
    let seconds = time
@@ -486,6 +494,9 @@ struct VoiceState {
    server:  Option<String>,
    #[serde(rename = "self_stream")]
    streams: bool,
+   /// In seconds, while in a channel.
+   #[serde(rename = "connected_at", skip_serializing_if = "Option::is_none")]
+   since:   Option<u64>,
 }
 
 pub fn share_event(server: u64, channel: u64, streams: bool) -> String {
@@ -496,6 +507,7 @@ pub fn share_event(server: u64, channel: u64, streams: bool) -> String {
       muted: true,
       server: Some(server.to_string()),
       streams,
+      since: Some(seconds()),
    };
    let data = serde_json::to_string(&state).expect("voice state");
    format!(r#"{{"t":"VOICE_STATE_UPDATE","d":{data}}}"#)
@@ -588,6 +600,7 @@ impl Change {
       let voice = |user: u64, channel: Option<u64>, muted| {
          serde_json::to_string(&VoiceState {
             user: user.to_string(),
+            since: channel.map(|_| seconds()),
             channel: channel.map(|channel| channel.to_string()),
             session: SESSION,
             muted,
@@ -621,6 +634,7 @@ impl Change {
                muted:   false,
                server:  server.map(|server| server.to_string()),
                streams: true,
+               since:   Some(seconds()),
             };
             ("VOICE_STATE_UPDATE", serde_json::to_string(&state))
          },
@@ -747,10 +761,14 @@ pub enum Event {
    Ready,
    ReadySupplemental,
    VoiceStateUpdate,
+   ChannelCreate,
+   GuildMemberListUpdate,
    MessageCreate,
    MessageUpdate,
    MessageDelete,
    UserGuildSettingsUpdate,
+   UserConnectionsUpdate,
+   GuildMemberUpdate,
 }
 
 impl Event {
@@ -759,10 +777,14 @@ impl Event {
          Self::Ready => "READY",
          Self::ReadySupplemental => "READY_SUPPLEMENTAL",
          Self::VoiceStateUpdate => "VOICE_STATE_UPDATE",
+         Self::ChannelCreate => "CHANNEL_CREATE",
+         Self::GuildMemberListUpdate => "GUILD_MEMBER_LIST_UPDATE",
          Self::MessageCreate => "MESSAGE_CREATE",
          Self::MessageUpdate => "MESSAGE_UPDATE",
          Self::MessageDelete => "MESSAGE_DELETE",
          Self::UserGuildSettingsUpdate => "USER_GUILD_SETTINGS_UPDATE",
+         Self::UserConnectionsUpdate => "USER_CONNECTIONS_UPDATE",
+         Self::GuildMemberUpdate => "GUILD_MEMBER_UPDATE",
       }
    }
 }
@@ -914,6 +936,7 @@ struct ReceivedMedia {
 #[derive(Default, Deserialize)]
 struct ReceivedAuthor {
    global_name:            Option<String>,
+   avatar:                 Option<String>,
    avatar_decoration_data: Option<AvatarDecoration>,
 }
 
@@ -931,6 +954,12 @@ impl Received {
    #[must_use]
    pub fn author_name(&self) -> Option<&str> {
       self.author.global_name.as_deref()
+   }
+
+   /// The name of its author's avatar.
+   #[must_use]
+   pub fn author_avatar(&self) -> Option<&str> {
+      self.author.avatar.as_deref()
    }
 
    /// How many stickers came with it.
@@ -1303,6 +1332,14 @@ impl Message {
    pub fn nonce(mut self, nonce: u64) -> Self {
       self.nonce = Some(nonce.to_string());
       self
+   }
+
+   fn cache_entry(&self) -> (String, Vec<u8>) {
+      let key = crate::cache::key_in(
+         self.channel_id.parse().expect("channel id"),
+         self.id.parse().expect("message id"),
+      );
+      (key, self.json().into_bytes())
    }
 
    fn json(&self) -> String {
@@ -1697,6 +1734,12 @@ impl App {
       Channel(RECORDER.discord(|discord| discord.add_dm_with(user.0)))
    }
 
+   /// [`Self::dm_with`] under `id`, for a link as long as a real one.
+   #[must_use]
+   pub fn dm_at(&self, id: u64, user: User) -> Channel {
+      Channel(RECORDER.discord(|discord| discord.add_dm_at(id, user.0)))
+   }
+
    /// A group DM containing `users`.
    #[must_use]
    pub fn group_dm(&self, users: &[User]) -> Channel {
@@ -1721,7 +1764,10 @@ impl App {
    /// When the plugin leaves a body that is no message.
    #[must_use]
    pub fn post(&self, mut draft: Draft) -> Option<Posted> {
+      let body = serde_json::to_value(&draft).expect("a draft is JSON");
+      let sending = phoenix_runtime::sending::Sending::new(&body);
       draft.content = self.send(&draft.content)?;
+      drop(sending);
       let body = serde_json::to_vec(&draft).expect("a draft is JSON");
       let body = self.outgoing("messages", body)?;
       Some(serde_json::from_slice(&body).expect("the plugin leaves a message"))
@@ -1979,9 +2025,165 @@ impl App {
    }
 
    /// Has the client offer `area` from here on, which it lacks at first like one
-   /// before it was hooked. Only [`Surface::Audio`] starts out missing.
+   /// before it was hooked. [`Surface::Audio`], [`Surface::Composer`],
+   /// [`Surface::Menus`], [`Surface::Notices`], [`Surface::Presence`] and
+   /// [`Surface::SettingsPages`] start out missing.
    pub fn offers(&self, area: Surface) {
       RECORDER.offer(area);
+   }
+
+   /// Has the client's voice panel take no text from the next start on.
+   pub fn bare_voice(&self) {
+      RECORDER.bare_voice();
+   }
+
+   /// The members the plugin asked for on the gateway connection since the
+   /// last call, by the nonce their answer carries.
+   #[must_use]
+   pub fn member_requests(&self) -> Vec<(String, serde_json::Value)> {
+      RECORDER.member_requests()
+   }
+
+   /// Answers the request `nonce` with `members` of `server`.
+   pub fn answer_members(&self, nonce: &str, server: Server, members: &serde_json::Value) {
+      let payload = serde_json::json!({
+         "guild": server.0.to_string(),
+         "nonce": nonce,
+         "members": members,
+      });
+      self.surface_event(Surface::Presence, "members-chunk", &payload.to_string());
+   }
+
+   /// The pictures the client keeps for the plugin, each by the name it goes
+   /// under with what the plugin gave.
+   #[must_use]
+   pub fn pictures(&self) -> Vec<(String, serde_json::Value)> {
+      RECORDER.pictures()
+   }
+
+   /// The popouts the plugin drew in a profile since the last call.
+   #[must_use]
+   pub fn popouts(&self) -> Vec<serde_json::Value> {
+      RECORDER.popouts()
+   }
+
+   /// Clicks `role` in the profile of `user`.
+   pub fn press_role(&self, role: u64, user: User) {
+      self.profile_pressed("role", &role.to_string(), user);
+   }
+
+   /// The lines the plugin puts under `server` in the servers shared with
+   /// `user`, once it has read what it waits for.
+   ///
+   /// # Panics
+   ///
+   /// When the answer is no JSON.
+   #[must_use]
+   pub fn shared_server(&self, user: User, server: Server) -> Option<serde_json::Value> {
+      let payload =
+         serde_json::json!({ "user": user.0.to_string(), "guild": server.0.to_string() })
+            .to_string();
+      let ask = || {
+         RECORDER
+            .listeners(Surface::Profile, "server-rows")
+            .iter()
+            .find_map(|listener| phoenix_runtime::wasm_surface_filter(listener.id, &payload))
+      };
+      let _ = ask();
+      self.settle();
+      ask().map(|answer| serde_json::from_str(&answer).expect("the plugin answers JSON"))
+   }
+
+   /// Has the user come back to a client that went idle.
+   pub fn come_back(&self) {
+      self.surface_event(Surface::Presence, "idle-return", "{}");
+   }
+
+   /// How often the plugin had the client leave idle since the last call.
+   #[must_use]
+   pub fn idle_exits(&self) -> usize {
+      RECORDER.idle_exits()
+   }
+
+   /// What the plugin asked of the message box since the last call, apart from
+   /// reading it.
+   #[must_use]
+   pub fn composer_calls(&self) -> Vec<(String, serde_json::Value)> {
+      RECORDER.composer_calls()
+   }
+
+   /// Selects `text` in the open chat.
+   pub fn select_text(&self, text: &str) {
+      RECORDER.select_text(text);
+   }
+
+   /// The messages the plugin opened Discord's thread window for.
+   #[must_use]
+   pub fn threaded(&self) -> Vec<u64> {
+      RECORDER.threaded()
+   }
+
+   /// How many plays of Discord's sounds the plugin left out so far.
+   #[must_use]
+   pub fn skipped_sounds(&self) -> usize {
+      RECORDER.skipped_sounds()
+   }
+
+   /// How many of those plays the plugin still waits for.
+   #[must_use]
+   pub fn skipping_sounds(&self) -> usize {
+      RECORDER.skipping_sounds()
+   }
+
+   /// How often the plugin kept the flash off the next jump.
+   #[must_use]
+   pub fn quiet_jumps(&self) -> usize {
+      RECORDER.quiet_jumps()
+   }
+
+   /// The text beside the icon of the plugin's button in the message box, from
+   /// its last `set-button-text`.
+   #[must_use]
+   pub fn button_text(&self) -> Option<String> {
+      RECORDER.button_text()
+   }
+
+   /// Has the cards of `uploads` wait in the message box.
+   pub fn wait_uploads(&self, uploads: &[u64]) {
+      let cards = uploads
+         .iter()
+         .map(|upload| serde_json::json!({ "upload": upload.to_string(), "clip": false }))
+         .collect::<Vec<_>>();
+      RECORDER.wait_uploads(serde_json::Value::Array(cards).to_string());
+   }
+
+   /// Has the message box hold `draft`, as its `get-draft` answers it.
+   pub fn hold_draft(&self, draft: serde_json::Value) {
+      RECORDER.hold_draft(draft);
+   }
+
+   /// Tells the plugin of `kind` from the message box and waits for it.
+   pub fn composer_event(&self, kind: &str, payload: &serde_json::Value) {
+      self.surface_event(Surface::Composer, kind, &payload.to_string());
+   }
+
+   /// What the plugin answers filter `kind` of the message box.
+   ///
+   /// # Panics
+   ///
+   /// When the answer is no JSON.
+   #[must_use]
+   pub fn composer_filter(
+      &self,
+      kind: &str,
+      payload: &serde_json::Value,
+   ) -> Option<serde_json::Value> {
+      let payload = payload.to_string();
+      let answer = RECORDER
+         .listeners(Surface::Composer, kind)
+         .iter()
+         .find_map(|listener| phoenix_runtime::wasm_surface_filter(listener.id, &payload))?;
+      Some(serde_json::from_str(&answer).expect("the plugin answers JSON"))
    }
 
    /// What the plugin plays over Discord's own sounds, oldest first.
@@ -2017,6 +2219,247 @@ impl App {
             &format!("{{\"id\":{}}}", sound.id),
          );
       }
+   }
+
+   /// The rows the plugin adds to the menu `target` of the `menus` surface, which
+   /// opened on `context`.
+   ///
+   /// # Panics
+   ///
+   /// When the plugin answers something else than rows.
+   #[must_use]
+   pub fn menu_rows(&self, target: &str, context: &serde_json::Value) -> Vec<serde_json::Value> {
+      let payload = serde_json::json!({ "target": target, "context": context }).to_string();
+      Self::menu_listeners(target, "rows")
+         .iter()
+         .filter_map(|&listener| phoenix_runtime::wasm_surface_filter(listener, &payload))
+         .flat_map(|answer| {
+            serde_json::from_str::<Vec<serde_json::Value>>(&answer).expect("the plugin answers rows")
+         })
+         .collect()
+   }
+
+   /// Presses the row `path` leads to, its own id and those of the submenu rows
+   /// down to it, in the menu `target` that opened on `context`, and waits for
+   /// the plugin.
+   ///
+   /// # Panics
+   ///
+   /// Without a row's id.
+   pub fn press_menu_row(&self, target: &str, context: &serde_json::Value, path: &[&str]) {
+      let (id, children) = path.split_first().expect("a row");
+      let mut payload = serde_json::json!({ "target": target, "id": id, "context": context });
+      if let Some(child) = children.last() {
+         payload["child"] = (*child).into();
+      }
+      if children.len() > 1 {
+         payload["path"] = children.into();
+      }
+      for listener in Self::menu_listeners(target, "pressed") {
+         phoenix_runtime::wasm_surface_event(listener, &payload.to_string());
+      }
+      self.settle();
+   }
+
+   /// Presses Discord's Download button over the file at `url`, and answers
+   /// whether a plugin took it.
+   #[must_use]
+   pub fn press_download(&self, url: &str) -> bool {
+      let payload = serde_json::json!({ "url": url }).to_string();
+      let taken = RECORDER.listeners(Surface::Menus, "download").iter().any(|listener| {
+         phoenix_runtime::wasm_surface_filter(listener.id, &payload)
+            .and_then(|answer| serde_json::from_str::<serde_json::Value>(&answer).ok())
+            .is_some_and(|answer| answer["taken"] == true)
+      });
+      self.settle();
+      taken
+   }
+
+   /// Leaves the slider of row `id` at `value`, in the menu `target` that opened
+   /// on `context`, and waits for the plugin.
+   pub fn slide_menu_row(&self, target: &str, context: &serde_json::Value, id: &str, value: f64) {
+      let payload =
+         serde_json::json!({ "target": target, "id": id, "context": context, "value": value });
+      for listener in Self::menu_listeners(target, "pressed") {
+         phoenix_runtime::wasm_surface_event(listener, &payload.to_string());
+      }
+      self.settle();
+   }
+
+   /// What plugins put on Discord's box `name` about `id`, as they asked for it.
+   #[must_use]
+   pub fn pins(&self, name: &str, id: u64) -> Vec<serde_json::Value> {
+      Self::pinned(name, id)
+         .into_iter()
+         .map(|(_, options)| options)
+         .collect()
+   }
+
+   /// Presses the button plugins put on the box `name` about `id`.
+   pub fn press_pin(&self, name: &str, id: u64) {
+      let mut ids = name
+         .split(|c: char| !c.is_ascii_digit())
+         .filter(|digits| !digits.is_empty())
+         .map(str::to_owned)
+         .collect::<Vec<_>>();
+      ids.push(id.to_string());
+      let payload = serde_json::json!({ "names": [name], "ids": ids }).to_string();
+      for (listener, options) in Self::pinned(name, id) {
+         if options["press"] == true {
+            phoenix_runtime::wasm_surface_event(listener, &payload);
+         }
+      }
+      self.settle();
+   }
+
+   /// Presses the box `name` about `id` with the right button, and answers the rows of the menu
+   /// that opens.
+   #[must_use]
+   pub fn pin_menu(&self, name: &str, id: u64) -> Vec<String> {
+      let payload = serde_json::json!({ "names": [name], "ids": [id.to_string()], "menu": true });
+      self.tell_menu(name, id, &payload);
+      self.open_pin_menu()
+   }
+
+   /// The rows of the menu a plugin opened over a box since the last call.
+   #[must_use]
+   pub fn open_pin_menu(&self) -> Vec<String> {
+      RECORDER
+         .pin_menu()
+         .as_array()
+         .cloned()
+         .unwrap_or_default()
+         .iter()
+         .filter_map(|row| Some(row["label"].as_str()?.to_owned()))
+         .collect()
+   }
+
+   /// Presses row `row` of the menu on the box `name` about `id`.
+   pub fn pick_pin_row(&self, name: &str, id: u64, row: &str) {
+      let payload = serde_json::json!({ "names": [name], "ids": [id.to_string()], "row": row });
+      self.tell_menu(name, id, &payload);
+   }
+
+   fn tell_menu(&self, name: &str, id: u64, payload: &serde_json::Value) {
+      for (listener, options) in Self::pinned(name, id) {
+         if options["menu"] == true {
+            phoenix_runtime::wasm_surface_event(listener, &payload.to_string());
+         }
+      }
+      self.settle();
+   }
+
+   fn pinned(name: &str, id: u64) -> Vec<(u64, serde_json::Value)> {
+      let id = serde_json::Value::from(id.to_string());
+      RECORDER
+         .listeners(Surface::Decorations, "pin")
+         .iter()
+         .filter_map(|listener| {
+            let options = serde_json::from_str::<serde_json::Value>(&listener.options).ok()?;
+            let on = options["on"].as_str()?;
+            let named = on
+               .strip_suffix('*')
+               .map_or(name == on, |start| name.starts_with(start));
+            let about = options["ids"].as_array().is_none_or(|ids| ids.contains(&id))
+               && !options["without"].as_array().is_some_and(|ids| ids.contains(&id));
+            (named && about).then_some((listener.id, options))
+         })
+         .collect()
+   }
+
+   fn menu_listeners(target: &str, kind: &str) -> Vec<u64> {
+      RECORDER
+         .listeners(Surface::Menus, kind)
+         .iter()
+         .filter(|listener| {
+            serde_json::from_str::<serde_json::Value>(&listener.options)
+               .is_ok_and(|options| options["target"] == target)
+         })
+         .map(|listener| listener.id)
+         .collect()
+   }
+
+   /// The toasts, notifications and bars asked of the notices surface that
+   /// are still up, oldest first.
+   #[must_use]
+   pub fn notices(&self) -> Vec<Notice> {
+      RECORDER
+         .notices()
+         .into_iter()
+         .map(|(id, op, args)| Notice { id, op, args })
+         .collect()
+   }
+
+   /// Clicks `notice`, or its bar's button.
+   pub fn press_notice(&self, notice: &Notice) {
+      self.leave_notice(notice, "pressed");
+   }
+
+   /// Closes `notice` with its cross.
+   pub fn close_notice(&self, notice: &Notice) {
+      self.leave_notice(notice, "closed");
+   }
+
+   fn leave_notice(&self, notice: &Notice, how: &str) {
+      if RECORDER.drop_notice(notice.id) {
+         self.surface_event(Surface::Notices, how, &format!("{{\"id\":{}}}", notice.id));
+      }
+   }
+
+   /// The looks the plugin gave the fields of its settings page, by key.
+   #[must_use]
+   pub fn field_looks(&self) -> serde_json::Value {
+      RECORDER.fields()
+   }
+
+   /// The plugin's buttons beside the close button of the settings.
+   #[must_use]
+   pub fn settings_buttons(&self) -> Vec<serde_json::Value> {
+      RECORDER.header()
+   }
+
+   /// Presses the one of those with `id`.
+   pub fn press_settings_button(&self, id: &str) {
+      self.surface_event(
+         Surface::SettingsPages,
+         "header-button-pressed",
+         &serde_json::json!({ "id": id }).to_string(),
+      );
+   }
+
+   /// The node tree the plugin draws on its settings page in place of notice
+   /// `place`, or below the settings.
+   #[must_use]
+   pub fn settings_card(&self, place: Option<&str>) -> Option<Page<'_>> {
+      RECORDER
+         .cards()
+         .into_iter()
+         .find(|(_, held, _)| held.as_deref() == place)
+         .map(|(id, _, spec)| {
+            Page {
+               app: self,
+               id,
+               spec,
+            }
+         })
+   }
+
+   /// The buttons the plugin adds to `user`'s profile, as it answers them.
+   ///
+   /// # Panics
+   ///
+   /// When the plugin answers something else than a list.
+   #[must_use]
+   pub fn profile_buttons(&self, user: User) -> Vec<serde_json::Value> {
+      let payload = serde_json::json!({ "user": user.0.to_string() }).to_string();
+      RECORDER
+         .listeners(Surface::Profile, "buttons")
+         .iter()
+         .filter_map(|listener| phoenix_runtime::wasm_surface_filter(listener.id, &payload))
+         .flat_map(|answer| {
+            serde_json::from_str::<Vec<serde_json::Value>>(&answer).expect("the plugin answers buttons")
+         })
+         .collect()
    }
 
    /// The ids and labels of the rows the plugin adds to the More menu of
@@ -2163,10 +2606,42 @@ impl App {
    }
 
    /// Press a particular decoration, including a stale one, or the row itself.
+   #[must_use]
    pub fn click_on(&self, message: &Message, held: HeldKeys, decorator: Option<u64>) -> bool {
+      self.click_piece(
+         message,
+         held,
+         decorator.map(|decorator| {
+            DecorationHit {
+               decorator,
+               piece: 0,
+            }
+         }),
+      )
+   }
+
+   /// Press a particular piece, or the message itself.
+   pub fn click_piece(
+      &self,
+      message: &Message,
+      held: HeldKeys,
+      hit: Option<DecorationHit>,
+   ) -> bool {
       RECORDER.hold(held);
-      let taken = phoenix_runtime::wasm_message_click(&message.json(), decorator);
+      let taken = phoenix_runtime::wasm_message_click(&message.json(), hit);
       RECORDER.hold(HeldKeys::default());
+      self.session.wait().expect("the plugin settles");
+      taken
+   }
+
+   /// Presses the piece of `decorator`'s drawing it named `piece`.
+   #[must_use]
+   pub fn click_named(&self, message: &Message, decorator: u64, piece: &str) -> bool {
+      let hit = DecorationHit {
+         decorator,
+         piece: 0,
+      };
+      let taken = phoenix_runtime::wasm_piece_click(&message.json(), hit, piece);
       self.session.wait().expect("the plugin settles");
       taken
    }
@@ -2220,6 +2695,40 @@ impl App {
             })
             .collect(),
       )
+   }
+
+   /// The files plugins put into upload trays since the last call: the
+   /// channel, the name and the contents.
+   ///
+   /// # Panics
+   ///
+   /// When one can't be read.
+   #[must_use]
+   pub fn staged_files(&self) -> Vec<(u64, String, Vec<u8>)> {
+      let staged = RECORDER.staged();
+      staged
+         .into_iter()
+         .flat_map(|(channel, _, paths)| paths.into_iter().map(move |path| (channel, path)))
+         .map(|(channel, path)| {
+            let name = path.file_name().expect("a staged file has a name");
+            (
+               channel,
+               name.to_string_lossy().into_owned(),
+               std::fs::read(&path).expect("a staged file can be read"),
+            )
+         })
+         .collect()
+   }
+
+   /// Has the client be one whose upload tray is not found.
+   pub fn without_upload_tray(&self) {
+      RECORDER.without_upload_tray();
+   }
+
+   /// The emojis drawn from the system's font since the last call.
+   #[must_use]
+   pub fn drawn_emojis(&self) -> Vec<String> {
+      RECORDER.emojis()
    }
 
    /// The lens plugins put over the media viewer's picture, as the next press
@@ -2436,11 +2945,18 @@ impl App {
    ///
    /// When either id is not a snowflake.
    pub fn cache_message(&self, message: &Message) {
-      let key = crate::cache::key_in(
-         message.channel_id.parse().expect("channel id"),
-         message.id.parse().expect("message id"),
-      );
-      RECORDER.discord(|discord| discord.cached.insert(key, message.json().into_bytes()));
+      let (key, value) = message.cache_entry();
+      RECORDER.discord(|discord| discord.cached.insert(key, value));
+   }
+
+   /// Simulates Discord saving a message just after the next message query.
+   ///
+   /// # Panics
+   ///
+   /// When either id is not a snowflake.
+   pub fn cache_message_late(&self, message: &Message) {
+      let entry = message.cache_entry();
+      RECORDER.discord(|discord| discord.late_message = Some(entry));
    }
 
    /// How often the plugin queried the messages table.
@@ -2535,6 +3051,19 @@ impl App {
       );
    }
 
+   /// The gateway tells the client `event` with `data`.
+   ///
+   /// # Panics
+   ///
+   /// When the plugin fails on it.
+   pub fn gateway_event(&self, event: &str, data: &Value) {
+      let frame = serde_json::json!({ "t": event, "d": data }).to_string();
+      assert!(
+         self.session.receive(&frame).expect("the plugin settles"),
+         "the Discord build has no event {event}"
+      );
+   }
+
    /// Has `caller` start a call in `dm` that rings the account, and tells
    /// whether Discord then rings for it.
    ///
@@ -2618,6 +3147,12 @@ impl App {
       phoenix_runtime::wasm_voice_join(channel.0)
    }
 
+   /// The line the plugin adds to the voice connection panel.
+   #[must_use]
+   pub fn voice_status(&self) -> Option<String> {
+      RECORDER.voice_status()
+   }
+
    /// The panel the plugin draws above the account's own, when it draws one.
    #[must_use]
    pub fn panel(&self) -> Option<Panel> {
@@ -2627,6 +3162,16 @@ impl App {
             subtitle: panel.subtitle,
          }
       })
+   }
+
+   /// The labels of the buttons on the plugin's panel.
+   #[must_use]
+   pub fn panel_buttons(&self) -> Vec<String> {
+      RECORDER
+         .panel()
+         .map_or_else(Vec::new, |panel| {
+            panel.buttons.into_iter().map(|button| button.label).collect()
+         })
    }
 
    /// The custom Home DM list layout currently held by the plugin, if any.
@@ -2732,6 +3277,21 @@ impl App {
       drop(phoenix_runtime::wasm_decorate(spot, id));
       self.session.wait().expect("the plugin settles");
       phoenix_runtime::wasm_decorate(spot, id)
+   }
+
+   /// Presses what the plugin draws at `spot` for the thing with `id`, and
+   /// whether it takes presses there.
+   #[must_use]
+   pub fn press_decoration(&self, spot: Decoration, id: u64) -> bool {
+      let decorator = self
+         .decorations(spot, id)
+         .iter()
+         .find_map(|drawn| drawn.press);
+      if let Some(decorator) = decorator {
+         phoenix_runtime::wasm_decoration_pressed(decorator, id);
+         self.settle();
+      }
+      decorator.is_some()
    }
 
    /// The requests the plugin sent to Discord's API, in order.
@@ -2894,7 +3454,18 @@ impl Channel {
    /// Puts it on screen, where a press takes place.
    #[must_use]
    pub fn open(self) -> Self {
-      RECORDER.discord(|discord| discord.open_channel(self.0));
+      let server = RECORDER.discord(|discord| {
+         discord.open_channel(self.0);
+         discord.open_server()
+      });
+      let place = serde_json::json!({
+         "channel": self.0.to_string(),
+         "guild": server.map(|server| server.to_string()),
+      })
+      .to_string();
+      for listener in RECORDER.listeners(Surface::Window, "channel-changed") {
+         phoenix_runtime::wasm_surface_event(listener.id, &place);
+      }
       self
    }
 
@@ -2969,6 +3540,21 @@ impl Page<'_> {
          .collect()
    }
 
+   /// The Discord markup it draws, top to bottom.
+   #[must_use]
+   pub fn markups(&self) -> Vec<&str> {
+      self
+         .nodes()
+         .into_iter()
+         .filter_map(|node| {
+            match &node.kind {
+               PageKind::Markup { text, .. } => Some(text.as_str()),
+               _ => None,
+            }
+         })
+         .collect()
+   }
+
    /// The links of its images, top to bottom.
    #[must_use]
    pub fn images(&self) -> Vec<&str> {
@@ -2978,6 +3564,21 @@ impl Page<'_> {
          .filter_map(|node| {
             match &node.kind {
                PageKind::Image { url, .. } | PageKind::Avatar { url, .. } => Some(url.as_str()),
+               _ => None,
+            }
+         })
+         .collect()
+   }
+
+   /// The backgrounds of its boxes, top to bottom.
+   #[must_use]
+   pub fn backgrounds(&self) -> Vec<&str> {
+      self
+         .nodes()
+         .into_iter()
+         .filter_map(|node| {
+            match &node.kind {
+               PageKind::Box(style) => style.background.as_deref(),
                _ => None,
             }
          })
@@ -3093,6 +3694,41 @@ impl Page<'_> {
       })
    }
 
+   /// What each of its selects with a text box shows while none is picked.
+   #[must_use]
+   pub fn searches(&self) -> Vec<String> {
+      self
+         .nodes()
+         .into_iter()
+         .filter_map(|node| match &node.kind {
+            PageKind::Select { search, .. } => search.clone(),
+            _ => None,
+         })
+         .collect()
+   }
+
+   /// Whether one of its text boxes asked for the cursor.
+   #[must_use]
+   pub fn focuses(&self) -> bool {
+      self
+         .nodes()
+         .iter()
+         .any(|node| matches!(node.kind, PageKind::Input { focus: 1.., .. }))
+   }
+
+   /// The words of its labels that are in a font of their own, with its name.
+   #[must_use]
+   pub fn fonts(&self) -> Vec<(String, String)> {
+      self
+         .nodes()
+         .into_iter()
+         .filter_map(|node| match &node.kind {
+            PageKind::Label(label) => Some((label.text.clone(), label.font.clone()?)),
+            _ => None,
+         })
+         .collect()
+   }
+
    /// Picks `value` in its select dropdown `select`, counted from 0 from the
    /// top.
    ///
@@ -3105,9 +3741,9 @@ impl Page<'_> {
          .nodes()
          .into_iter()
          .filter_map(|node| match &node.kind {
-            PageKind::Select { entries, .. } | PageKind::TabBar { entries, .. } => {
-               Some((node.key, entries))
-            },
+            PageKind::Select { entries, .. }
+            | PageKind::Tabs { entries, .. }
+            | PageKind::TabBar { entries, .. } => Some((node.key, entries)),
             _ => None,
          })
          .collect::<Vec<_>>();
@@ -3248,6 +3884,25 @@ impl Button<'_> {
       self.spec.style
    }
 
+   /// The rows of the button's dropdown, each with whether it is picked.
+   #[must_use]
+   pub fn rows(&self) -> Vec<(&str, bool)> {
+      self.spec.menu.iter().map(|row| (row.label.as_str(), row.on)).collect()
+   }
+
+   /// Turns row `label` of the button's dropdown over and waits for the plugin
+   /// to finish with it.
+   ///
+   /// # Panics
+   ///
+   /// Without such a row, or when the plugin is still running ten seconds
+   /// later.
+   pub fn pick(&self, label: &str) {
+      let row = self.spec.menu.iter().find(|row| row.label == label).expect("a row");
+      phoenix_runtime::wasm::imports::menu_toggled(self.id, row.tag, !row.on);
+      self.app.session.wait().expect("the plugin settles");
+   }
+
    /// Presses the button and waits for the plugin to finish with it.
    ///
    /// # Panics
@@ -3344,6 +3999,15 @@ pub struct Playing {
    pub volume: f64,
 }
 
+/// What a plugin shows through the notices surface, see [`App::notices`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+   id:       u64,
+   /// `toast`, `notify` or `show-bar`.
+   pub op:   String,
+   pub args: serde_json::Value,
+}
+
 /// Standard base64 with its padding.
 fn unbase64(text: &str) -> Option<Vec<u8>> {
    let mut out = Vec::with_capacity(text.len() / 4 * 3);
@@ -3400,11 +4064,17 @@ impl UserAction<'_> {
    /// Submenu row labels this action returns for `user`.
    #[must_use]
    pub fn children(&self, user: User) -> Vec<String> {
-      phoenix_runtime::wasm_menu_children(self.id, MenuTarget::User, user.0)
+      let registered = RECORDER.action_children(self.id);
+      let dynamic = phoenix_runtime::wasm_menu_children(self.id, MenuTarget::User, user.0)
          .expect("the plugin answers its submenu rows")
          .into_iter()
          .map(|choice| choice.label)
-         .collect()
+         .collect::<Vec<_>>();
+      if !dynamic.is_empty() && (registered.is_empty() || dynamic.len() == registered.len()) {
+         dynamic
+      } else {
+         registered
+      }
    }
 
    /// Presses submenu `row` in this action's menu on `user` and waits.
@@ -3478,11 +4148,17 @@ impl ChannelAction<'_> {
    /// Submenu row labels this action returns for `channel`.
    #[must_use]
    pub fn children(&self, channel: Channel) -> Vec<String> {
-      phoenix_runtime::wasm_menu_children(self.id, MenuTarget::Channel, channel.0)
+      let registered = RECORDER.action_children(self.id);
+      let dynamic = phoenix_runtime::wasm_menu_children(self.id, MenuTarget::Channel, channel.0)
          .expect("the plugin answers its submenu rows")
          .into_iter()
          .map(|choice| choice.label)
-         .collect()
+         .collect::<Vec<_>>();
+      if !dynamic.is_empty() && (registered.is_empty() || dynamic.len() == registered.len()) {
+         dynamic
+      } else {
+         registered
+      }
    }
 
    /// Presses submenu `row` in this action's menu on `channel` and waits.
@@ -3519,6 +4195,16 @@ pub fn run(test: &str, body: impl FnOnce(&App)) {
 /// For the same reasons as [`run`].
 pub fn run_with_storage(test: &str, storage: Option<&str>, body: impl FnOnce(&App)) {
    run_with_settings(test, storage, &[], body);
+}
+
+/// Like [`run`], for a plugin that doesn't start on a client without `area`.
+///
+/// # Panics
+///
+/// For the same reasons as [`run`].
+pub fn run_offering(test: &str, area: Surface, body: impl FnOnce(&App)) {
+   RECORDER.offer(area);
+   run_with_settings(test, None, &[], body);
 }
 
 /// Like [`run_with_storage`], with the user's choices in place before migration.

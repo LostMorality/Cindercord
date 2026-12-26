@@ -204,19 +204,112 @@ fn decode_svg(bytes: &[u8], side: u32) -> Result<Picture, DecodeError> {
    let (width, height) = (side_px(declared_w), side_px(declared_h));
    let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or(DecodeError::Empty)?;
    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
-   let rgba = pixmap
+   Ok(Picture {
+      width,
+      height,
+      frames: vec![Frame { rgba: straight(&pixmap), delay_ms: 0 }],
+   })
+}
+
+/// An emoji drawn from the system's emoji font.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawnEmoji {
+   /// A square PNG, as wide as the emoji's advance or a little more.
+   pub png:      Vec<u8>,
+   /// How wide the square is, as a share of the font's size.
+   pub width:    f32,
+   /// How far under the square's top the text's baseline is, as a share of
+   /// the font's size.
+   pub baseline: f32,
+}
+
+/// The fonts systems draw emojis from, Windows', macOS' and Linux'.
+const EMOJI_FONTS: [&str; 5] = [
+   "Segoe UI Emoji",
+   "Apple Color Emoji",
+   "Noto Color Emoji",
+   "Twemoji",
+   "Twitter Color Emoji",
+];
+
+/// Draws `emoji`, one emoji or a joined sequence, `side` pixels wide and high.
+pub fn draw_emoji(emoji: &str, side: u32) -> Result<DrawnEmoji, String> {
+   use resvg::{
+      tiny_skia,
+      usvg,
+   };
+
+   /// The size the emoji is laid out at, and the canvas and place it is at.
+   const SIZE: f32 = 100.0;
+   const ORIGIN: f32 = 200.0;
+
+   let markup = |c: char| c.is_ascii_punctuation() && !matches!(c, '#' | '*');
+   if emoji.is_empty() || emoji.contains(markup) {
+      return Err("not an emoji".to_owned());
+   }
+   let fonts = system_fonts();
+   let family = EMOJI_FONTS
+      .into_iter()
+      .find(|&name| {
+         fonts
+            .faces()
+            .any(|face| face.families.iter().any(|(family, _)| family == name))
+      })
+      .ok_or("no emoji font is installed")?;
+   let svg = format!(
+      "<svg xmlns='http://www.w3.org/2000/svg' width='800' height='400'><text x='{ORIGIN}' \
+       y='{ORIGIN}' font-size='{SIZE}' font-family='{family}'>{emoji}</text></svg>"
+   );
+   let options = usvg::Options {
+      fontdb: fonts,
+      ..usvg::Options::default()
+   };
+   let tree = usvg::Tree::from_str(&svg, &options).map_err(|err| err.to_string())?;
+   let text = tree
+      .root()
+      .children()
+      .iter()
+      .find_map(|node| {
+         match node {
+            usvg::Node::Text(text) => Some(text),
+            _ => None,
+         }
+      })
+      .ok_or("the font has no such emoji")?;
+   let advance = text.bounding_box().right() - ORIGIN;
+   let ink = text.flattened().abs_layer_bounding_box();
+   let width = advance.max(ink.width()).max(ink.height());
+   if !width.is_finite() || width <= 0.0 {
+      return Err("the font has no such emoji".to_owned());
+   }
+   let left = ORIGIN + (advance - width) / 2.0;
+   let top = (ink.top() + ink.bottom() - width) / 2.0;
+   let side = side.clamp(1, SVG_SIDE);
+   #[expect(clippy::cast_precision_loss, reason = "at most SVG_SIDE, exact in f32")]
+   let scale = side as f32 / width;
+   let mut pixmap = tiny_skia::Pixmap::new(side, side).ok_or("no room for the picture")?;
+   resvg::render(
+      &tree,
+      tiny_skia::Transform::from_translate(-left, -top).post_scale(scale, scale),
+      &mut pixmap.as_mut(),
+   );
+   Ok(DrawnEmoji {
+      png:      encode_png(side, side, &straight(&pixmap))?,
+      width:    width / SIZE,
+      baseline: (ORIGIN - top) / SIZE,
+   })
+}
+
+/// The pixels of `pixmap` with their colors no longer times their alpha.
+fn straight(pixmap: &resvg::tiny_skia::Pixmap) -> Vec<u8> {
+   pixmap
       .pixels()
       .iter()
       .flat_map(|pixel| {
          let straight = pixel.demultiply();
          [straight.red(), straight.green(), straight.blue(), straight.alpha()]
       })
-      .collect();
-   Ok(Picture {
-      width,
-      height,
-      frames: vec![Frame { rgba, delay_ms: 0 }],
-   })
+      .collect()
 }
 
 /// Whether an `SVG` has text, the only reason to look at the system's fonts.
@@ -1020,5 +1113,29 @@ mod tests {
       let mut px = [200, 100, 50, 128];
       premultiply(&mut px);
       assert_eq!(px, [100, 50, 25, 128]);
+   }
+
+   #[test]
+   fn draws_an_emoji_from_the_systems_font() {
+      assert!(super::draw_emoji("<b/>", 64).is_err());
+      let Ok(drawn) = super::draw_emoji("\u{1F600}", 64) else {
+         // Nothing to draw it from here.
+         return;
+      };
+      let picture = decode(&drawn.png).expect("a PNG");
+      assert_eq!((picture.width, picture.height), (64, 64));
+      let rgba = &picture.frames[0].rgba;
+      let colored = rgba
+         .as_chunks::<4>()
+         .0
+         .iter()
+         .filter(|pixel| pixel[3] > 200 && pixel[0] > pixel[2].saturating_add(40))
+         .count();
+      assert!(colored > 500, "{colored} yellow pixels");
+      assert!((1.0..1.6).contains(&drawn.width), "{}", drawn.width);
+      assert!((0.5..1.4).contains(&drawn.baseline), "{}", drawn.baseline);
+      let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+      let family = super::draw_emoji(family, 64).expect("joined");
+      assert!(family.width < 1.6, "{} is one emoji", family.width);
    }
 }

@@ -543,7 +543,7 @@ fn reply_locally(reply: &str, channel: Option<u64>, guild: Option<u64>) -> bool 
       return false;
    };
    let options = crate::local::Options {
-      author:   "Phoenix",
+      author:   crate::local::Author::Named("Phoenix"),
       guild_id: guild.as_deref(),
       embeds:   &embeds,
    };

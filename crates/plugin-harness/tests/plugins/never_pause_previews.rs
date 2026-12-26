@@ -23,3 +23,10 @@ scenario!(warns_about_the_resources_it_uses, |_app| {
       Some("This plugin will cause discord to use more resources than normal")
    );
 });
+
+scenario!(warns_in_yellow, |app| {
+   app.offers(phoenix_runtime::Surface::SettingsPages);
+   app.restart();
+
+   assert_eq!(app.field_looks()["about"]["warning"], true);
+});

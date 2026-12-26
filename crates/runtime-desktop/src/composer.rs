@@ -47,6 +47,14 @@ pub mod draft {
    /// Always safe; kept `unsafe` to match the x86-64 signature.
    pub const unsafe fn restore_focus(_window: *mut std::ffi::c_void, _id: u64, _over: bool) {}
 
+   /// Reads no editor's focus off x86-64.
+   ///
+   /// # Safety
+   /// Always safe; kept `unsafe` to match the x86-64 signature.
+   pub const unsafe fn editor_focus(_editor: *const u8, _app: *mut u8) -> u64 {
+      0
+   }
+
    /// Refocuses nothing off x86-64.
    ///
    /// # Safety
@@ -56,7 +64,10 @@ pub mod draft {
    }
 }
 pub mod popup;
+pub mod room;
 pub mod surface;
+#[cfg(x86_desktop)]
+pub mod uploads;
 
 type RetainFn = unsafe extern "C" fn(*mut u8, usize);
 
@@ -264,7 +275,14 @@ pub mod buttons {
          },
          mpsc,
       },
+      time::{
+         Duration,
+         Instant,
+      },
    };
+
+   #[cfg(x86_desktop)]
+   use std::sync::atomic::AtomicUsize;
 
    use phoenix_hook::image::Image;
    use phoenix_sigs::locate::{
@@ -277,6 +295,12 @@ pub mod buttons {
       },
    };
 
+   use super::surface::{
+      ButtonPlace,
+      ContextButton,
+      ContextPress,
+      button_context,
+   };
    use crate::{
       accessories,
       gpui,
@@ -352,15 +376,21 @@ pub mod buttons {
    /// Adds or replaces the button with `button.id` in `place` and redraws.
    pub fn set(place: Place, button: Button) {
       let mut buttons = list(place).lock().unwrap_or_else(PoisonError::into_inner);
-      match buttons.iter_mut().find(|known| known.id == button.id) {
-         Some(known) => *known = button,
-         None => buttons.push(button),
-      }
+      let resized = if let Some(known) = buttons.iter_mut().find(|known| known.id == button.id) {
+         // Icon boxes have a fixed width. Only a text button draws its label.
+         let resized = known.icon.is_some() != button.icon.is_some()
+            || (button.icon.is_none() && known.label != button.label);
+         *known = button;
+         resized
+      } else {
+         buttons.push(button);
+         true
+      };
       drop(buttons);
-      match place {
-         Place::Composer => invalidate_composers(),
-         Place::Account => accessories::invalidate_discord_windows(),
+      if place == Place::Composer && resized {
+         super::room::refresh();
       }
+      accessories::invalidate_discord_windows();
    }
 
    /// Whether the chat bar's button row is hooked in this build.
@@ -380,16 +410,21 @@ pub mod buttons {
 
    /// Stops drawing the buttons `ids`, wherever they are.
    pub fn remove(ids: &[u64]) {
+      TEXTS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .retain(|(held, ..)| !ids.contains(held));
       let [composer_changed, account_changed] = [Place::Composer, Place::Account].map(|place| {
          let mut buttons = list(place).lock().unwrap_or_else(PoisonError::into_inner);
          let before = buttons.len();
          buttons.retain(|button| !ids.contains(&button.id));
          buttons.len() != before
       });
-      if account_changed {
+      if composer_changed {
+         super::room::refresh();
+      }
+      if account_changed || composer_changed {
          accessories::invalidate_discord_windows();
-      } else if composer_changed {
-         invalidate_composers();
       }
    }
 
@@ -466,6 +501,9 @@ pub mod buttons {
    static ACCOUNT_NODE_HOOKED: AtomicBool = AtomicBool::new(false);
    static ACCOUNT_NODE_FNS: OnceLock<AccountNodeFns> = OnceLock::new();
    static ORIG_ACCOUNT_CHILD: OnceLock<ChildNodeFn> = OnceLock::new();
+   /// The `child_node` the account row's nodes are joined with.
+   #[cfg(x86_desktop)]
+   static ACCOUNT_CHILD_NODE: AtomicUsize = AtomicUsize::new(0);
 
    #[cfg(arm64_desktop)]
    type PairFn =
@@ -517,6 +555,8 @@ pub mod buttons {
          }
       };
       let _ = ACCOUNT_NODE_FNS.set(fns);
+      #[cfg(x86_desktop)]
+      ACCOUNT_CHILD_NODE.store(child_node, Ordering::Release);
 
       #[cfg(not(arm64_desktop))]
       {
@@ -641,25 +681,43 @@ pub mod buttons {
       if empty {
          return node;
       }
-      let Some(fns) = ACCOUNT_NODE_FNS.get() else {
+      push_component(node, ACCOUNT_NODE_KEY, 1, &ACCOUNT_NODE_VTBL)
+   }
+
+   /// The `child_node` of the nodes [`push_component`] adds to, 0 when it
+   /// can't.
+   #[cfg(x86_desktop)]
+   pub fn component_parent() -> usize {
+      ACCOUNT_CHILD_NODE.load(Ordering::Acquire)
+   }
+
+   /// `node` with a GPUI component leaf added, which `vtbl` draws from `data`.
+   /// `key` names the component among its siblings.
+   pub fn push_component(
+      node: *mut c_void,
+      key: &'static str,
+      data: u64,
+      vtbl: &'static RcFnVtbl,
+   ) -> *mut c_void {
+      let Some(fns) = ACCOUNT_NODE_FNS.get().filter(|_| !node.is_null()) else {
          return node;
       };
-      let Some(rc) = gpui::alloc_rc_u64(1) else {
+      let Some(rc) = gpui::alloc_rc_u64(data) else {
          return node;
       };
       let mut element = gpui::Scratch::<ACCOUNT_NODE_CAP>::zeroed();
       // SAFETY: `fns` was located and ABI-checked from Discord's `row-ring`
       // builder; `element` holds the component struct, `rc` is owned by the
-      // component and freed by Discord using `ACCOUNT_NODE_VTBL`, and `push`
-      // moves `element` into `node`.
+      // component and freed by Discord using `vtbl`, and `push` moves
+      // `element` into `node`.
       unsafe {
          let fallback = (fns.node_new)();
          (fns.component)(
             element.as_mut_ptr(),
-            ACCOUNT_NODE_KEY.as_ptr(),
-            ACCOUNT_NODE_KEY.len(),
+            key.as_ptr(),
+            key.len(),
             rc,
-            &raw const ACCOUNT_NODE_VTBL,
+            &raw const *vtbl,
             fallback,
          );
          (fns.push)(node, element.as_mut_ptr())
@@ -826,8 +884,13 @@ pub mod buttons {
       #[cfg(not(any(x86_desktop, arm64_desktop)))]
       let in_box = in_bar;
       #[cfg(any(x86_desktop, arm64_desktop))]
-      if in_box && id == b"composer-field" {
-         super::input::FIELD_DRAWN.set(true);
+      if in_box && matches!(id, b"composer-field" | b"composer-area") {
+         let field = id == b"composer-field";
+         if field {
+            super::input::FIELD_DRAWN.set(true);
+         }
+         // SAFETY: the native div returned by Div::id is exclusively ours here.
+         unsafe { super::room::named(field, out) };
       }
       #[cfg(any(x86_desktop, target_os = "macos"))]
       if in_box && id == b"autocomplete-listbox" {
@@ -844,6 +907,14 @@ pub mod buttons {
          crate::user_panel::clear_under(id, out);
       }
       out
+   }
+
+   /// Whether plugins have buttons in the message box's row.
+   pub(super) fn any() -> bool {
+      !BUTTONS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .is_empty()
    }
 
    /// Whether `Div::id` is hooked, which `phoenix.ui.addUserPanel` draws
@@ -926,9 +997,156 @@ pub mod buttons {
       unsafe { crate::gpui::push_into(pair.cast(), ours) };
    }
 
+   /// Tooltips plugins hold open, as the button, the text and when it closes.
+   static HELD_TIPS: Mutex<Vec<(u64, String, Instant)>> = Mutex::new(Vec::new());
+
+   /// The button `plugin` mounted with `tag` in the message bar or the account
+   /// row.
+   fn mounted(plugin: &str, tag: u32) -> Option<u64> {
+      [&BUTTONS, &ACCOUNT].into_iter().find_map(|buttons| {
+         #[expect(
+            clippy::needless_collect,
+            reason = "the lock goes before that of the mounts is taken"
+         )]
+         let ids: Vec<u64> = buttons
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|button| button.id)
+            .collect();
+         ids.into_iter().find(|&id| {
+            id & OWNED != 0
+               && imports::mounted_by(id).is_some_and(|owner| owner.0 == plugin && owner.1 == tag)
+         })
+      })
+   }
+
+   /// Text plugins put beside a button's icon, by button, with its color.
+   static TEXTS: Mutex<Vec<(u64, String, Option<u32>)>> = Mutex::new(Vec::new());
+
+   /// Draws `text` after the icon of the button `plugin` mounted with `tag`,
+   /// in `color` or the icon's own, and with no text only the icon again.
+   /// False when it has no button there.
+   pub fn set_text(plugin: &str, tag: u32, text: &str, color: Option<u32>) -> bool {
+      let Some(id) = mounted(plugin, tag) else {
+         return false;
+      };
+      let mut texts = TEXTS.lock().unwrap_or_else(PoisonError::into_inner);
+      texts.retain(|(held, ..)| *held != id);
+      if !text.is_empty() {
+         texts.push((id, text.to_owned(), color));
+      }
+      drop(texts);
+      invalidate_composers();
+      true
+   }
+
+   /// The text beside button `id`'s icon, drawn `color` where it has none of
+   /// its own.
+   fn beside(id: u64, color: [f32; 4]) -> Option<RawDiv> {
+      const NOWRAP: u8 = 1;
+      const MEDIUM: f32 = 500.0;
+      let (text, own) = TEXTS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .iter()
+         .find(|(held, ..)| *held == id)
+         .map(|(_, text, own)| (text.clone(), *own))?;
+      let mut label = raw_div()?;
+      style_div(&mut label, |s| {
+         s.length(s.at.font_size, gpui::zoomed(12.0));
+         s.length(s.at.line_height, gpui::zoomed(16.0));
+         s.length(s.at.margin[3], gpui::zoomed(4.0));
+         s.set(s.at.white_space, NOWRAP);
+         s.float(s.at.flex_shrink, 0.0);
+         if let Some(weight) = s.at.font_weight {
+            s.float(weight, MEDIUM);
+         }
+         s.hsla(s.at.text_color, own.map_or(color, gpui::argb_to_hsla));
+      });
+      push_any(&mut label, &mut str_to_any(&text)?);
+      Some(label)
+   }
+
+   /// Holds `text` open over the button `plugin` mounted with `tag` for
+   /// `time`, or with no text lets go of it. False when it has none there.
+   pub fn hold_tooltip(plugin: &str, tag: u32, text: &str, time: Duration) -> bool {
+      let Some(id) = mounted(plugin, tag) else {
+         return false;
+      };
+      let until = Instant::now() + time;
+      let mut tips = HELD_TIPS.lock().unwrap_or_else(PoisonError::into_inner);
+      tips.retain(|(held, ..)| *held != id);
+      if !text.is_empty() {
+         tips.push((id, text.to_owned(), until));
+         let _ = std::thread::Builder::new()
+            .name("sunbird-tooltip".to_owned())
+            .spawn(move || {
+               std::thread::sleep(time);
+               // A later one for the button outlives this one.
+               if held_tip(id).is_none() {
+                  invalidate_composers();
+               }
+            });
+      }
+      drop(tips);
+      invalidate_composers();
+      true
+   }
+
+   /// The text held open over button `id`.
+   fn held_tip(id: u64) -> Option<String> {
+      let now = Instant::now();
+      let mut tips = HELD_TIPS.lock().unwrap_or_else(PoisonError::into_inner);
+      tips.retain(|(.., until)| *until > now);
+      tips
+         .iter()
+         .find(|(held, ..)| *held == id)
+         .map(|(_, text, _)| text.clone())
+   }
+
+   /// `text` in a box like Discord's tooltips, centered over what holds it.
+   fn tooltip_box(text: &str) -> Option<RawDiv> {
+      /// Wider than any tooltip, so centering in it centers over the button.
+      const REACH: f32 = -200.0;
+      const JUSTIFY_CENTER: u8 = 4;
+      const NOWRAP: u8 = 1;
+      let colors = crate::popout::Colors::now();
+      let mut card = raw_div()?;
+      style_div(&mut card, |s| {
+         let background = crate::popout::token("background-surface-highest", [0.0, 0.0, 0.12, 1.0]);
+         s.solid_background(background);
+         s.lengths(&s.at.corner_radii, gpui::zoomed(8.0));
+         s.lengths(&s.at.padding, gpui::zoomed(8.0));
+         s.length(s.at.font_size, gpui::zoomed(14.0));
+         s.length(s.at.line_height, gpui::zoomed(18.0));
+         if let Some(weight) = s.at.font_weight {
+            s.float(weight, 500.0);
+         }
+         s.set(s.at.white_space, NOWRAP);
+         s.float(s.at.flex_shrink, 0.0);
+         s.hsla(s.at.text_color, colors.strong);
+      });
+      push_any(&mut card, &mut str_to_any(text)?);
+      let mut row = h_row(0.0, false)?;
+      style_div(&mut row, |s| {
+         s.set(s.at.position, gpui::POSITION_ABSOLUTE);
+         s.length(s.at.inset[2], gpui::fraction(1.0));
+         s.length(s.at.inset[1], gpui_px(REACH));
+         s.length(s.at.inset[3], gpui_px(REACH));
+         s.length(s.at.padding[2], gpui::zoomed(8.0));
+         s.set(s.at.justify_content, JUSTIFY_CENTER);
+      });
+      Some(push_div(row, card))
+   }
+
    /// `row` with `cell` added, inside a tooltip of `button`'s label when
    /// tooltips were found. `prefix` names the tooltip's element.
-   fn push_cell(mut row: RawDiv, cell: RawDiv, button: &Button, prefix: &str) -> RawDiv {
+   fn push_cell(mut row: RawDiv, mut cell: RawDiv, button: &Button, prefix: &str) -> RawDiv {
+      if let Some(tip) = held_tip(button.id).as_deref().and_then(tooltip_box) {
+         cell = push_div(cell, tip);
+         return push_div(row, cell);
+      }
       match CLICKABLE.get() {
          Some(found) => {
             let id = format!("{prefix}-{}", button.id);
@@ -1076,6 +1294,11 @@ pub mod buttons {
       }
    }
 
+   /// Whether [`with_tooltip`] puts one over anything.
+   pub fn has_tooltips() -> bool {
+      CLICKABLE.get().is_some()
+   }
+
    /// `cell` with `label` as its tooltip above it where Mana's `Clickable`
    /// was found, `id` naming the tooltip's element.
    pub fn with_tooltip(cell: RawDiv, id: &str, label: &str) -> Option<RawAnyElement> {
@@ -1122,6 +1345,9 @@ pub mod buttons {
             push_any(&mut over, &mut mark);
             cell = push_div(cell, over);
          }
+         if let Some(label) = beside(button.id, color) {
+            cell = push_div(cell, label);
+         }
       } else {
          let mut label = raw_div()?;
          style_div(&mut label, |s| {
@@ -1161,32 +1387,32 @@ pub mod buttons {
       window: *const c_void,
       app: *mut u8,
    ) {
-      /// `MouseDownEvent::button`'s byte, past the two `Navigate` niches
-      /// (see `double_click.rs`): `Left` 2, `Right` 3, then `Middle` 4 in
-      /// GPUI's declaration order.
-      const BUTTON: usize = 0x10;
-      const RIGHT: u8 = 3;
-      const MIDDLE: u8 = 4;
       let _ = panic::catch_unwind(|| {
          if phase == modal::PHASE_BUBBLE && modal::hovered(hitbox, window) {
             let id = data as u64;
             // SAFETY: GPUI hands listeners its live MouseDownEvent.
-            let pressed = if event.is_null() { 0 } else { unsafe { event.add(BUTTON).read() } };
-            let context = match pressed {
-               RIGHT => Some(super::surface::ContextButton::Right),
-               MIDDLE => Some(super::surface::ContextButton::Middle),
-               _ => None,
-            };
+            let context = unsafe { ContextButton::of(event) };
+            // SAFETY: this listener's live hitbox.
+            let fresh = unsafe { crate::plugin_menu::button_pressed(id, hitbox) };
+            if context.is_some() && !fresh {
+               return;
+            }
             let channel = bar_channel(window);
-            let taken =
-               context.is_some_and(|mouse| super::surface::button_context(id, mouse, channel));
+            let taken = context.is_some_and(|mouse| {
+               button_context(id, &ContextPress {
+                  place: place_of(id),
+                  mouse,
+                  channel,
+                  message: None,
+               })
+            });
             if taken {
                // Else Discord's own menu for the text field opens on top.
                // SAFETY: GPUI hands listeners its live `App`.
                unsafe { modal::stop_propagation(app) };
             }
             // A middle click no one takes does nothing, as on Discord's own buttons.
-            if !taken && context != Some(super::surface::ContextButton::Middle) {
+            if !taken && context != Some(ContextButton::Middle) {
                // GPUI draws the picker over the toast a press may raise, so it
                // closes through Discord's own Ctrl+G, as `gif_menu` does.
                #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -1197,6 +1423,16 @@ pub mod buttons {
             }
          }
       });
+   }
+
+   /// Where button `id` is drawn.
+   fn place_of(id: u64) -> ButtonPlace {
+      let account = ACCOUNT
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .iter()
+         .any(|button| button.id == id);
+      if account { ButtonPlace::Account } else { ButtonPlace::Composer }
    }
 
    /// The channel of the chat bar drawn in `window`, the `&Window` GPUI hands
@@ -1233,11 +1469,23 @@ pub mod buttons {
       unsafe {
          observe_app([a0, a1, a2, a3, a4]);
       }
+      // Where the box has a render of its own, `field_detour` places it.
+      #[cfg(any(x86_desktop, arm64_desktop))]
+      let draws_field = super::input::bar_draws_field();
+      #[cfg(any(x86_desktop, arm64_desktop))]
+      let drawing = draws_field.then(|| {
+         // SAFETY: the locator verified that this render draws the pane's editor.
+         super::room::DRAWING.replace(unsafe { super::input::make_room(a0, a4) })
+      });
       // SAFETY: forwards every argument to the render.
       let mut out = unsafe { orig(a0, a1, a2, a3, a4) };
+      #[cfg(any(x86_desktop, arm64_desktop))]
+      if let Some(previous) = drawing {
+         super::room::DRAWING.set(previous);
+      }
       IN_BAR.set(in_bar);
       #[cfg(any(x86_desktop, arm64_desktop))]
-      if super::input::FIELD_DRAWN.replace(previous_field) && super::input::bar_draws_field() {
+      if super::input::FIELD_DRAWN.replace(previous_field) && draws_field {
          // SAFETY: the render has released its child borrows. Its pane,
          // Window and Context stay live until this detour returns.
          unsafe { super::input::apply(a0, a1, a3, a4) };

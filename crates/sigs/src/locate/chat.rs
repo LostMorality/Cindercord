@@ -1,5 +1,5 @@
-//! The chat pane's message commands (reply, edit), which the message menu's
-//! items and the row's hover buttons run.
+//! The chat pane's message commands (reply, edit, delete), which the message
+//! menu's items and the row's hover buttons run.
 
 use phoenix_hook::arm64::Insn;
 
@@ -11,8 +11,11 @@ use crate::{
       Isa,
       Native,
       Op,
+      Reg,
       Step,
+      Value,
       flow::Val,
+      op::LogicOp,
    },
    one,
 };
@@ -30,7 +33,7 @@ pub struct PaneCommands {
 }
 
 /// `MessageCommand` numbers, as `chat/message_command.rs` matches them.
-const REPLY: u64 = 0;
+pub const REPLY: u8 = 0;
 const EDIT: u64 = 1;
 const DELETE: u64 = 12;
 
@@ -50,7 +53,7 @@ pub fn pane_commands(ix: &Index<'_>) -> Found<PaneCommands> {
    let (runner, shim) = command_runner(ix)?;
    let both = |via: usize| {
       Ok::<_, String>((
-         command_callback(ix, via, REPLY, b"reply")?,
+         command_callback(ix, via, u64::from(REPLY), b"reply")?,
          command_callback(ix, via, EDIT, b"edit")?,
       ))
    };
@@ -147,6 +150,22 @@ pub fn record_voice(ix: &Index<'_>) -> Found<usize> {
    one("the voice message recorder's handler", &found)
 }
 
+/// The handler of the message menu's Create Thread, shaped like
+/// [`PaneCommands`]' own.
+pub fn create_thread(ix: &Index<'_>) -> Found<usize> {
+   const ID: &[u8] = b"thread";
+   let (runner, shim) = command_runner(ix)?;
+   let mut found = [shim, runner]
+      .iter()
+      .flat_map(|via| via.flat_callers().iter().copied().collect::<Vec<_>>())
+      .filter_map(|callback| handler(ix, &callback).ok())
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   found.retain(|&run| menu_item_runs(ix, ID, run));
+   one("the thread window's handler", &found)
+}
+
 /// What the closure of `vtable` calls from its `call` slot, nothing where
 /// `vtable` is none.
 fn closure_calls<'ix>(ix: &'ix Index<'_>, vtable: usize) -> impl Iterator<Item = Func<'ix>> {
@@ -174,9 +193,12 @@ fn closure_calls<'ix>(ix: &'ix Index<'_>, vtable: usize) -> impl Iterator<Item =
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeleteCommand {
    /// `run(pane, command: u8, message id, skip: bool, window, app)`, where
-   /// `skip` is Shift held, which deletes without the confirmation.
+   /// `skip` is Shift held. The grouped form takes the same first four
+   /// arguments with (pane, window, app) in place of the pane.
    pub run:     usize,
    pub command: u8,
+   /// The pane, window and app arrive together in the first argument.
+   pub grouped: bool,
 }
 
 /// Locates [`DeleteCommand`], once the menu's own Delete confirms its number
@@ -202,16 +224,120 @@ pub fn delete_command(ix: &Index<'_>) -> Found<DeleteCommand> {
       .iter()
       .position(|step| via.callee(step) == Some(runner.start))
       .ok_or("the delete command does not reach its runner")?;
-   if !steps[call.saturating_sub(ARGS)..call]
-      .iter()
-      .any(|step| step.writes & (1 << skip) != 0)
-   {
+   let args = &steps[call.saturating_sub(ARGS)..call];
+   if !args.iter().any(|step| step.writes & (1 << skip) != 0) {
       return Err("the delete command hands its runner no skip".to_owned());
    }
+   let grouped = match ix.isa {
+      Isa::X86_64 { win64: true } => {
+         match crate::locate::stack_arity(ix, &runner) {
+            Some(6) => false,
+            None if grouped_command(ix.isa, args) => true,
+            None if stacked_context(ix.isa, args, skip) => false,
+            arity => {
+               return Err(format!(
+                  "unknown message command arguments, stack arity {arity:?}"
+               ));
+            },
+         }
+      },
+      Isa::X86_64 { win64: false } if ix.image.format == phoenix_hook::image::Format::Elf => {
+         // The 101321 shim moves app and window to r9 and r8 before
+         // extracting Shift into ecx. 101652 builds the context inline.
+         if matches!(args, [app, window, _, _, _]
+            if app.op == Op::Move { dst: 9, src: 8 } && window.op == Op::Move { dst: 8, src: skip })
+         {
+            false
+         } else if grouped_command(ix.isa, args) {
+            true
+         } else {
+            return Err("unknown Linux message command arguments".to_owned());
+         }
+      },
+      _ => false,
+   };
    Ok(DeleteCommand {
-      run:     runner.start,
+      run: runner.start,
       command: DELETE.to_le_bytes()[0],
+      grouped,
    })
+}
+
+/// On 101321 the runner reads both pointers in one MOVAPS, invisible to
+/// `stack_arity`. Confirm the two outgoing Win64 stack slots at the call.
+const fn stacked_context(isa: Isa, args: &[Step], skip: Reg) -> bool {
+   let [.., mask, app, window, modifier] = args else {
+      return false;
+   };
+   let Op::Move { dst, src } = modifier.op else {
+      return false;
+   };
+   dst == skip
+      && matches!(mask.op,
+         Op::Logic { op: LogicOp::And, dst, lhs, src: Value::Imm(1), size: 4 }
+         if dst == src && lhs == src
+      )
+      && matches!(window.op,
+         Op::Store { base, offset: 0x20, size: 8, value: Value::Reg(reg) }
+         if base == isa.sp() && reg == skip
+      )
+      && matches!(app.op,
+         Op::Store { base, offset: 0x28, size: 8, value: Value::Reg(reg) }
+         if base == isa.sp() && reg != skip
+      )
+}
+
+/// Windows 2.0.101989 and Linux 2.0.101652 group the three context pointers on
+/// the stack. The menu still passes a single modifier bit in the fourth
+/// register.
+fn grouped_command(isa: Isa, args: &[Step]) -> bool {
+   const RBP: Reg = 5;
+   let (Some(ctx), Some(cmd), Some(id), Some(skip)) =
+      (isa.arg(0), isa.arg(1), isa.arg(2), isa.arg(3))
+   else {
+      return false;
+   };
+   let [fields @ .., app, command] = args else {
+      return false;
+   };
+   // Linux loads the app's address between the window and app stores.
+   let fields = if matches!(isa, Isa::X86_64 { win64: false })
+      && let [rest @ .., step] = fields
+      && step.op == (Op::Move { dst: isa.ret(), src: isa.sp() })
+      && app.op.stored_reg() == Some((isa.ret(), 16, 8))
+   {
+      rest
+   } else {
+      fields
+   };
+   let [.., message, modifiers, shift, mask, frame, pane, window] = fields else {
+      return false;
+   };
+   let field = |step: &Step, at| {
+      matches!(step.op,
+         Op::Store { base, offset, size: 8, value: Value::Reg(_) }
+         if base == ctx && offset == at
+      )
+   };
+   matches!(message.op, Op::Load { reg, size: 8, .. } if reg == id)
+      && matches!(modifiers.op, Op::Load { reg, size: 4, .. } if reg == skip)
+      && matches!(shift.native, Native::X86(iced_x86::Mnemonic::Shr))
+      && shift.writes == 1 << skip
+      && matches!(mask.op,
+         Op::Logic { op: LogicOp::And, dst, lhs, src: Value::Imm(1), size: 4 }
+         if dst == skip && lhs == skip
+      )
+      && matches!(frame.op,
+         Op::Offset { reg, base, .. } if reg == ctx && (base == isa.sp() || base == RBP)
+      )
+      && field(pane, 0)
+      && field(window, 8)
+      && field(app, 16)
+      && command.op
+         == Op::Imm {
+            reg:   cmd,
+            value: DELETE,
+         }
 }
 
 /// The function running every message command, and its busiest caller, the

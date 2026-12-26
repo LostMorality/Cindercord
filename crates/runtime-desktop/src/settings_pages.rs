@@ -8,11 +8,17 @@
 //! `ui.open-page`. `icon` names the Mana icon of the row, the puzzle piece
 //! without one. `open` opens Cindercord's settings, on one of its tabs
 //! with `tab`, or a plugin page by id.
-//! The settings header button and the channel settings hooks are not located
-//! in this build, so their operations and events answer
-//! `not-found-in-this-build`.
+//! `style-fields` gives fields of the plugin's own settings page looks its
+//! `define-page` has no word for, and [`mount_nodes`] keeps the node trees a
+//! plugin draws on that page.
+//! [`header`] puts buttons beside the settings' close button.
+//! The channel settings hooks are not located in this build, so their
+//! operations and events answer `not-found-in-this-build`.
+
+pub mod header;
 
 use std::{
+   collections::BTreeMap,
    ffi::c_void,
    sync::{
       Mutex,
@@ -25,7 +31,10 @@ use std::{
 };
 
 use phoenix_runtime::{
+   Control,
    PageEvent,
+   PageNode,
+   Setting,
    Surface,
    SurfaceCall,
    SurfaceError,
@@ -95,6 +104,164 @@ static WANTED: Mutex<Option<(Page, Instant)>> = Mutex::new(None);
 /// go, as Equicord draws a plugin's settings tab, rather than in a modal.
 static INSIDE: Mutex<Option<Inside>> = Mutex::new(None);
 
+/// The looks each plugin gave its settings fields, by plugin and key.
+static LOOKS: Mutex<BTreeMap<String, BTreeMap<String, FieldLook>>> = Mutex::new(BTreeMap::new());
+
+/// The node trees plugins draw on their settings pages, in the order mounted.
+static NODES: Mutex<Vec<Nodes>> = Mutex::new(Vec::new());
+
+/// What a settings field looks like past what its kind says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct FieldLook {
+   /// A text box over a dropdown's options.
+   pub search:      bool,
+   /// What such a dropdown shows while nothing is picked.
+   pub placeholder: Option<String>,
+   /// A notice in yellow.
+   pub warning:     bool,
+   /// Colors offered beside a color field's own, as `#rrggbb`.
+   pub presets:     Vec<String>,
+   pub off_while:   Option<OffWhile>,
+   /// The setting only counts from the next start on.
+   pub restart:     bool,
+}
+
+/// Greys a field out while setting `key` is on `is`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct OffWhile {
+   key: String,
+   is:  serde_json::Value,
+}
+
+impl FieldLook {
+   /// The presets that are colors.
+   pub fn colors(&self) -> Vec<u32> {
+      self
+         .presets
+         .iter()
+         .filter_map(|hex| hex.strip_prefix('#').filter(|digits| digits.len() == 6))
+         .filter_map(|digits| u32::from_str_radix(digits, 16).ok())
+         .collect()
+   }
+
+   /// Whether the field is greyed out with its page on `settings`.
+   pub fn off(&self, settings: &[Setting]) -> bool {
+      self.off_while.as_ref().is_some_and(|off| {
+         settings
+            .iter()
+            .find(|setting| setting.key == off.key)
+            .is_some_and(|setting| {
+               match &setting.control {
+                  Control::Switch(on) => off.is.as_bool() == Some(*on),
+                  Control::Text(text) | Control::Color(text) | Control::Select { chosen: text, .. } => {
+                     off.is.as_str() == Some(text)
+                  },
+                  Control::Number(value) | Control::Slider { value, .. } => {
+                     off.is.as_f64() == Some(*value)
+                  },
+                  _ => false,
+               }
+            })
+      })
+   }
+}
+
+/// Forgets the field looks and header buttons of plugins that no longer run,
+/// which a plugin gives anew each time it starts.
+pub fn plugins_changed() {
+   let looks = !LOOKS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .is_empty();
+   if !looks && !header::wanted() {
+      return;
+   }
+   let on = phoenix_runtime::plugins()
+      .into_iter()
+      .filter(|plugin| plugin.state.is_on())
+      .map(|plugin| plugin.name)
+      .collect::<Vec<_>>();
+   let gone = |plugin: &str| !on.iter().any(|name| name == plugin);
+   LOOKS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .retain(|plugin, _| !gone(plugin));
+   header::remove_of(gone);
+}
+
+/// The look `plugin` gave its field `key`.
+pub fn look(plugin: &str, key: &str) -> FieldLook {
+   LOOKS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .get(plugin)
+      .and_then(|fields| fields.get(key))
+      .cloned()
+      .unwrap_or_default()
+}
+
+/// A node tree on a plugin's settings page.
+#[derive(Clone)]
+pub struct Nodes {
+   pub id:     u64,
+   pub plugin: String,
+   /// The key of the notice it is drawn in place of.
+   pub place:  Option<String>,
+   pub root:   PageNode,
+}
+
+/// The node trees `plugin` draws on its settings page.
+pub fn nodes_of(plugin: &str) -> Vec<Nodes> {
+   NODES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .filter(|nodes| nodes.plugin == plugin)
+      .cloned()
+      .collect()
+}
+
+/// Draws `nodes` on their plugin's settings page from here on.
+pub fn mount_nodes(nodes: Nodes) {
+   let plugin = nodes.plugin.clone();
+   NODES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .push(nodes);
+   crate::gpui::plugin_page::refresh_later(&plugin);
+}
+
+/// Replaces what tree `id` draws, `false` when no settings page has it.
+pub fn update_nodes(id: u64, root: &PageNode) -> bool {
+   let plugin = {
+      let mut held = NODES.lock().unwrap_or_else(PoisonError::into_inner);
+      let Some(nodes) = held.iter_mut().find(|nodes| nodes.id == id) else {
+         return false;
+      };
+      nodes.root = root.clone();
+      let plugin = nodes.plugin.clone();
+      drop(held);
+      plugin
+   };
+   crate::gpui::plugin_page::refresh_later(&plugin);
+   true
+}
+
+/// Takes tree `id` off its settings page, `false` when no page has it.
+pub fn unmount_nodes(id: u64) -> bool {
+   let plugin = {
+      let mut held = NODES.lock().unwrap_or_else(PoisonError::into_inner);
+      let Some(at) = held.iter().position(|nodes| nodes.id == id) else {
+         return false;
+      };
+      held.remove(at).plugin
+   };
+   crate::modal::recycle_page_later(None, &[id]);
+   crate::gpui::plugin_page::refresh_later(&plugin);
+   true
+}
+
 struct Inside {
    page: Page,
    id:   u64,
@@ -120,6 +287,11 @@ struct RemovePage {
    id: String,
 }
 
+#[derive(Deserialize)]
+struct StyleFields {
+   fields: BTreeMap<String, FieldLook>,
+}
+
 #[derive(Deserialize, Default)]
 struct Open {
    #[serde(default)]
@@ -143,6 +315,19 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       "remove-page" => {
          let args: RemovePage = parse(call.args)?;
          remove_page(call.plugin, &args.id);
+      },
+      "add-header-button" => header::add(call.plugin, &parse(call.args)?)?,
+      "remove-header-button" => {
+         let args: RemovePage = parse(call.args)?;
+         header::remove(call.plugin, &args.id);
+      },
+      "style-fields" => {
+         let args: StyleFields = parse(call.args)?;
+         LOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(call.plugin.to_owned(), args.fields);
+         crate::gpui::plugin_page::refresh_later(call.plugin);
       },
       "open" => {
          let args: Open = if call.args.trim() == "null" { Open::default() } else { parse(call.args)? };
@@ -170,20 +355,26 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
    match listener.kind.as_str() {
       PAGE_OPENED if crate::settings::has_sidebar_pages() => Ok(()),
       PAGE_OPENED => Err(SurfaceError::NotFoundInThisBuild),
+      header::PRESSED if header::ready() => Ok(()),
       other => Err(unhooked(Surface::SettingsPages, other)),
    }
 }
 
 /// Stops what [`listened`] started. Wasm plugins have no unload hook, so a
 /// plugin's last `page-opened` listener going away takes its pages with it.
+/// The buttons in the settings header go with `header-button-pressed`.
 pub fn unlistened(listener: &SurfaceListener) {
-   if listener.kind != PAGE_OPENED {
+   if !matches!(listener.kind.as_str(), PAGE_OPENED | header::PRESSED) {
       return;
    }
-   let still_listening = surfaces::of(Surface::SettingsPages, PAGE_OPENED)
+   let still_listening = surfaces::of(Surface::SettingsPages, &listener.kind)
       .iter()
       .any(|held| held.plugin == listener.plugin);
    if still_listening {
+      return;
+   }
+   if listener.kind == header::PRESSED {
+      header::remove_of(|plugin| plugin == listener.plugin);
       return;
    }
    let removed = {
@@ -523,6 +714,7 @@ static NO_ANIMATION: crate::patch_hold::PatchHold =
 /// Finds the `no-settings-animation` sites, from [`crate::prepare`]
 /// ([`phoenix_sigs::locate::settings_pages::settings_animation`]).
 pub fn install(ix: &crate::located::LazyIndex<'_>) {
+   header::install(ix);
    NO_ANIMATION.install(crate::located::get(
       "settings_pages::settings_animation",
       || phoenix_sigs::locate::settings_pages::settings_animation(ix),
@@ -616,5 +808,38 @@ mod tests {
       assert!(inside_row().is_some());
       leave();
       assert_eq!(inside_row(), None);
+   }
+
+   fn setting(key: &str, control: Control) -> Setting {
+      Setting {
+         key: key.to_owned(),
+         title: String::new(),
+         description: None,
+         control,
+         multiline: false,
+      }
+   }
+
+   #[test]
+   fn a_field_is_off_while_another_setting_has_the_value() {
+      let args = r##"{"fields":{"list":{"off_while":{"key":"always","is":true},
+         "presets":["#1E1514","red","#abc","#ad94bb"],"restart":true}}}"##;
+      let look = parse::<StyleFields>(args).unwrap().fields["list"].clone();
+      assert!(look.off(&[setting("always", Control::Switch(true))]));
+      assert!(!look.off(&[setting("always", Control::Switch(false))]));
+      assert!(!look.off(&[setting("other", Control::Switch(true))]));
+      assert_eq!(look.colors(), [0x1E_1514, 0xAD_94BB]);
+      assert!(look.restart && !look.search && !look.warning);
+      assert!(!FieldLook::default().off(&[setting("always", Control::Switch(true))]));
+
+      let by_text = FieldLook {
+         off_while: Some(OffWhile {
+            key: "mode".to_owned(),
+            is:  "none".into(),
+         }),
+         ..FieldLook::default()
+      };
+      assert!(by_text.off(&[setting("mode", Control::Text("none".to_owned()))]));
+      assert!(!by_text.off(&[setting("mode", Control::Text("some".to_owned()))]));
    }
 }

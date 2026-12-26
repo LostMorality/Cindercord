@@ -13,7 +13,7 @@ pub type Com = *mut *const *const c_void;
 pub type HResult = i32;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Guid(pub u32, pub u16, pub u16, pub [u8; 8]);
 
 /// A `PROPVARIANT`: the type tag, padding and a 16-byte union.
@@ -89,6 +89,21 @@ pub const IID_IAUDIO_RENDER_CLIENT: Guid = Guid(0xF294_ACFC, 0x3146, 0x4483, [
 pub const IID_IAUDIO_CAPTURE_CLIENT: Guid = Guid(0xC8AD_BD64, 0xE71E, 0x48A0, [
    0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17,
 ]);
+pub const IID_IAUDIO_CLIENT2: Guid = Guid(0x7267_78CD, 0xF60A, 0x4EDA, [
+   0x82, 0xDE, 0xE4, 0x76, 0x10, 0xCD, 0x78, 0xAA,
+]);
+/// `IAudioEffectsManager`, from Windows 11 on.
+pub const IID_IAUDIO_EFFECTS_MANAGER: Guid = Guid(0x4460_B3AE, 0x4B44, 0x4527, [
+   0x86, 0x76, 0x75, 0x48, 0xA8, 0xAC, 0xD2, 0x60,
+]);
+pub const AUDIO_EFFECT_ECHO_CANCELLATION: Guid = Guid(0x6F64_ADBE, 0x8211, 0x11E2, [
+   0x8C, 0x70, 0x2C, 0x27, 0xD7, 0xF0, 0x01, 0xFA,
+]);
+pub const AUDIO_EFFECT_NOISE_SUPPRESSION: Guid = Guid(0x6F64_ADBF, 0x8211, 0x11E2, [
+   0x8C, 0x70, 0x2C, 0x27, 0xD7, 0xF0, 0x01, 0xFA,
+]);
+/// `AudioCategory_Communications`.
+pub const AUDIO_CATEGORY_COMMUNICATIONS: u32 = 3;
 pub const PKEY_DEVICE_FRIENDLY_NAME: PropertyKey = PropertyKey {
    fmtid: Guid(0xA45C_254E, 0xDF1C, 0x4EFD, [
       0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0,

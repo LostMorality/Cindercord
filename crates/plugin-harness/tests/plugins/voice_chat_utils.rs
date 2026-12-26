@@ -7,10 +7,12 @@ use plugin_harness::{
    Channel,
    ChannelAction,
    Event,
+   Host,
    Method,
    Server,
    scenario,
 };
+use phoenix_runtime::Surface;
 use serde_json::{
    Value,
    json,
@@ -241,4 +243,26 @@ scenario!(turned_on_during_a_call_it_knows_who_is_there, |app| {
    assert!(tools(app).shown_on(channel));
    tools(app).press_row(MENTION, channel);
    assert_eq!(app.composed(), ["<@90> <@80> "]);
+});
+
+scenario!(move_all_opens_the_channels, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   app.offers(Surface::Menus);
+   app.restart();
+   let (server, channel) = call(app);
+   let menu = json!({"channel_id": channel.id().to_string()});
+
+   let rows = app.menu_rows("channel", &menu);
+   assert_eq!(rows[0]["label"], "Voice Tools");
+   assert_eq!(rows[0]["children"][MOVE as usize]["label"], "Move all");
+   app.press_menu_row("channel", &menu, &["voice-tools", "6", "22"]);
+
+   let body = json!({"channel_id": "22"});
+   assert_eq!(patched(app, server), [
+      (90, body.clone()),
+      (app.me(), body.clone()),
+      (80, body)
+   ]);
 });

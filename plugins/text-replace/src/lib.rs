@@ -30,9 +30,12 @@ use sunbird::plugin::{
    },
    settings::{
       self,
+      Field,
+      FieldKind,
       Kind,
       Spec,
       define,
+      define_page,
    },
    stores::find_message,
    surfaces::{
@@ -116,20 +119,25 @@ struct TextReplace;
 #[sunbird_sdk::plugin(
    grants: [messages, http, files, gateway, surfaces],
    description: "Replace text in your messages. You can find pre-made rules in the #textreplace-rules channel in Vencord's Server",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.24.0100",
    author: "amaanq",
 )]
 impl Plugin for TextReplace {
    async fn init() -> Result<(), String> {
       RULES.set(Rules::load(old_lines));
-      define(&[Spec {
+      let embedded = editor::embed(EDIT).is_ok();
+      define_page(&[Field {
          key:         EDIT.to_owned(),
          title:       "Edit Rules".to_owned(),
          description: Some(
             "Simple and regex replacements, a rule tester, and import and export".to_owned(),
          ),
-         kind:        Kind::Button(None),
+         kind:        if embedded {
+            FieldKind::Notice(false)
+         } else {
+            FieldKind::Basic(Kind::Button(None))
+         },
       }]);
       SEND.set(Some(hook_send(0)));
       redraw_others();

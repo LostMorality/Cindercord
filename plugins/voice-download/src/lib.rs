@@ -20,6 +20,11 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   stores::find_message,
+   surfaces::{
+      Listener,
+      listen,
+   },
    types::Icon,
    ui::{
       Action,
@@ -30,7 +35,20 @@ use sunbird::plugin::{
    },
 };
 
+use sunbird_sdk::{
+   DecorationsKind,
+   Pin,
+   PinLayer,
+   Surface,
+   pin_ids,
+};
+
+/// The original's icon.
+const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a1 1 0 0 1 1 1v10.59l3.3-3.3a1 1 0 1 1 1.4 1.42l-5 5a1 1 0 0 1-1.4 0l-5-5a1 1 0 1 1 1.4-1.42l3.3 3.3V3a1 1 0 0 1 1-1ZM3 20a1 1 0 1 0 0 2h18a1 1 0 1 0 0-2H3Z"/></svg>"#;
+
 thread_local! {
+   /// The button on the player, after its volume control.
+   static BUTTON: RefCell<Option<Listener>> = const { RefCell::new(None) };
    static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
    /// Set while a download runs, so a second press doesn't start another.
    static BUSY: Cell<bool> = const { Cell::new(false) };
@@ -113,16 +131,49 @@ async fn save_clip(attachment: &Attachment) {
    }
 }
 
+async fn save_once(attachment: &Attachment) {
+   if BUSY.replace(true) {
+      toast("Already saving a voice message");
+      return;
+   }
+   save_clip(attachment).await;
+   BUSY.set(false);
+}
+
 struct VoiceDownload;
 
 #[sunbird_sdk::plugin(
-   grants: [http, files],
+   grants: [gateway, http, files, surfaces],
    description: "Adds a download to voice messages. (Saves to your Downloads folder)",
-   version: "1.1.1",
+   version: "1.2.0",
    author: "puv",
 )]
 impl Plugin for VoiceDownload {
    async fn init() -> Result<(), String> {
+      let button = Pin {
+         on: "voice-message",
+         size: Some(24.0),
+         icon: &[PinLayer {
+            svg:   ICON,
+            color: Some("interactive-icon-default"),
+         }],
+         press: true,
+         ..Pin::default()
+      };
+      match listen(
+         0,
+         Surface::Decorations.name(),
+         DecorationsKind::Pin.name(),
+         &button.json(),
+      ) {
+         Ok(button) => {
+            BUTTON.set(Some(button));
+            return Ok(());
+         },
+         Err(err) => {
+            write(Level::Info, &format!("no button on the player: {}", err.name()));
+         },
+      }
       let action = add_message_action(0, &MessageAction {
          row:         Choice {
             label:  "Download voice message".to_owned(),
@@ -145,11 +196,17 @@ impl Plugin for VoiceDownload {
       let Some(attachment) = voice_clip(message) else {
          return;
       };
-      if BUSY.replace(true) {
-         toast("Already saving a voice message");
-         return;
+      save_once(&attachment).await;
+   }
+
+   async fn surface_event(_tag: u32, _area: String, _kind: String, payload: String) {
+      for id in pin_ids(&payload) {
+         let message = find_message(id).await;
+         if let Some(attachment) = message.as_ref().and_then(voice_clip) {
+            save_once(&attachment).await;
+            return;
+         }
       }
-      save_clip(&attachment).await;
-      BUSY.set(false);
+      toast("Couldn't save the voice message");
    }
 }

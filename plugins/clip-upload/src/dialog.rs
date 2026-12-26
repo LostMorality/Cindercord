@@ -140,6 +140,8 @@ struct Editor {
    remix:        bool,
    thumbnail:    bool,
    uploading:    bool,
+   /// What a try that failed was replying to, as the box no longer is.
+   reply:        Option<u64>,
    nodes:        Nodes,
    _footer:      Node,
    _dialog:      Mounted,
@@ -353,10 +355,12 @@ fn metadata(bytes: &[u8]) -> Option<Metadata> {
    })
 }
 
-/// The message an open reply in the message box answers.
-fn reply() -> Option<u64> {
+/// The message the reply open in `channel`'s message box answers.
+fn reply(channel: u64) -> Option<u64> {
    let answer = call(Surface::Composer.name(), ComposerOp::GetDraft.name(), "{}").ok()?;
-   Value::parse(&answer)?
+   let draft = Value::parse(&answer)?;
+   draft.get("channel")?.unsigned().filter(|&drawn| drawn == channel)?;
+   draft
       .get("reply")?
       .get("message")?
       .unsigned()
@@ -470,6 +474,7 @@ impl Editor {
          remix: false,
          thumbnail: false,
          uploading: false,
+         reply: None,
          nodes: Nodes {
             root,
             file,
@@ -629,6 +634,7 @@ impl Editor {
             return;
          },
       };
+      let open = reply(self.channel);
       let application = self.application.trim();
       let details = Details {
          serial: self.serial,
@@ -639,8 +645,17 @@ impl Editor {
          created_at,
          participants: self.participants.iter().map(u64::to_string).collect(),
          application: (!application.is_empty()).then(|| application.to_owned()),
-         reply: reply(),
+         reply: open.or(self.reply),
       };
+      self.reply = details.reply;
+      if open.is_some() {
+         // Clients before loader 2026.12.25.1200 leave it open.
+         let _ = call(
+            Surface::Composer.name(),
+            ComposerOp::SetReply.name(),
+            r#"{"open":false}"#,
+         );
+      }
       // Kept here too, for another try when this one fails.
       let file = File {
          filename:     self.name.trim().to_owned(),

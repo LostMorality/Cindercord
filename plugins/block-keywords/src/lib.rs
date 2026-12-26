@@ -46,8 +46,9 @@ use sunbird::plugin::{
    rewrite::intercept,
    settings::{
       self,
+      Field,
+      FieldKind,
       Kind as SettingKind,
-      Spec,
    },
    types::Place,
    ui::{
@@ -102,22 +103,40 @@ struct Options {
 }
 
 /// Puts the settings page up, with the Regex Helper only while the words are
-/// regular expressions.
+/// regular expressions: its card, or a button for its dialog where the page
+/// takes none.
 fn define_page(options: &Options) {
-   let mut specs = Options::specs().to_vec();
+   let mut specs = Options::specs()
+      .into_iter()
+      .map(|spec| {
+         Field {
+            key:         spec.key,
+            title:       spec.title,
+            description: spec.description,
+            kind:        FieldKind::Basic(spec.kind),
+         }
+      })
+      .collect::<Vec<_>>();
    if options.use_regex {
       let after = specs
          .iter()
          .position(|spec| spec.key == "useRegex")
          .map_or(specs.len(), |at| at + 1);
-      specs.insert(after, Spec {
+      let embedded = helper::embed(REGEX_HELPER, options).is_ok();
+      specs.insert(after, Field {
          key:         REGEX_HELPER.to_owned(),
          title:       "Regex Helper".to_owned(),
          description: Some("Test your regular expressions against a sample input".to_owned()),
-         kind:        SettingKind::Button(None),
+         kind:        if embedded {
+            FieldKind::Notice(false)
+         } else {
+            FieldKind::Basic(SettingKind::Button(None))
+         },
       });
+   } else {
+      helper::close();
    }
-   settings::define(&specs);
+   settings::define_page(&specs);
 }
 
 /// The length of the `[..]`, `{n,m}` or `{,m}` that `text` starts with, whose
@@ -503,7 +522,7 @@ struct BlockKeywords;
    settings: Options,
    grants: [rewrite, discord_write],
    description: "Blocks messages containing specific user-defined keywords, as if the user sending them was blocked.",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "Toxin.Zero",
    min_sunbird: "2026.12.24.1700",
    restart: true,

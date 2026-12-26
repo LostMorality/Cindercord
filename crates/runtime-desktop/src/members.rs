@@ -24,7 +24,10 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_runtime::Decoration;
+use phoenix_runtime::{
+   Decoration,
+   Rendered,
+};
 use phoenix_sigs::locate::{
    Frame,
    rows::{
@@ -130,11 +133,20 @@ fn settle(
             _ => items,
          };
          items.sort_by_key(|item| item.priority);
+         keep_tips(&mut items, entry.shown());
          CacheEntry::Ready(items)
       },
    };
    let old = map.replace_at(id, revision, settled);
    old.is_some_and(|old| map.get(id).is_some_and(|new| old.shown() != new.shown()))
+}
+
+fn keep_tips(items: &mut [RenderedAccessory], old: &[RenderedAccessory]) {
+   if items.len() == old.len() {
+      for (item, old) in items.iter_mut().zip(old) {
+         item.keep_tips(old);
+      }
+   }
 }
 
 const MAX_CACHE_ENTRIES: usize = 8192;
@@ -150,6 +162,14 @@ pub enum Place {
    Headers,
    /// Before channel names in the channel list, keyed by channel id.
    Channels,
+   /// Over the member list, keyed by the open channel's id.
+   MemberList,
+   /// After names under a voice channel.
+   VoiceUsers,
+   /// In the card over someone in voice.
+   VoiceCard,
+   /// Beside an incoming call's buttons, keyed by channel id.
+   IncomingCall,
 }
 
 impl Place {
@@ -172,7 +192,11 @@ impl Place {
             crate::accessories::invalidate_discord_windows();
          },
          Self::Headers => crate::accessories::redraw(),
-         Self::Channels => crate::channels::redraw_soon(),
+         Self::Channels | Self::VoiceUsers => crate::channels::redraw_soon(),
+         Self::VoiceCard | Self::IncomingCall => {
+            crate::accessories::invalidate_discord_windows();
+         },
+         Self::MemberList => crate::member_list::redraw(),
       }
    }
 
@@ -184,7 +208,31 @@ impl Place {
          Self::Channels => {
             &[(Decoration::ChannelStart, Side::Start), (Decoration::ChannelEnd, Side::End)]
          },
+         Self::MemberList => &[(Decoration::MemberListTop, Side::Start)],
+         Self::VoiceUsers => &[(Decoration::VoiceUser, Side::Start)],
+         Self::VoiceCard => &[(Decoration::VoiceCard, Side::Start)],
+         Self::IncomingCall => &[(Decoration::IncomingCall, Side::Start)],
       }
+   }
+
+   /// What `rendered` draws here: one item, or one for each piece where they
+   /// keep apart, which is over the member list, on a call and beside pictures.
+   fn items(self, rendered: &Rendered, side: Side) -> Vec<RenderedAccessory> {
+      let pictures = rendered.pieces.iter().any(|piece| !piece.detail.images.is_empty());
+      if !matches!(self, Self::MemberList | Self::IncomingCall) && !pictures {
+         return vec![RenderedAccessory::from_wasm(rendered, side)];
+      }
+      rendered
+         .pieces
+         .iter()
+         .map(|piece| {
+            let one = Rendered {
+               pieces: vec![piece.clone()],
+               ..rendered.clone()
+            };
+            RenderedAccessory::from_wasm(&one, side)
+         })
+         .collect()
    }
 
    /// The place wasm decorations at `decoration` draw in.
@@ -193,10 +241,15 @@ impl Place {
          Decoration::MemberName => Some(Self::Members),
          Decoration::AuthorName => Some(Self::Headers),
          Decoration::ChannelStart | Decoration::ChannelEnd => Some(Self::Channels),
+         Decoration::MemberListTop => Some(Self::MemberList),
+         Decoration::VoiceUser => Some(Self::VoiceUsers),
+         Decoration::VoiceCard => Some(Self::VoiceCard),
+         Decoration::IncomingCall => Some(Self::IncomingCall),
          Decoration::MessageContent
          | Decoration::MessageContentMarkup
          | Decoration::MessageHeader
          | Decoration::MessageMark
+         | Decoration::TimeoutTooltip
          | Decoration::MessageText
          | Decoration::ServerTooltip
          | Decoration::MessageEdits
@@ -213,6 +266,10 @@ impl Place {
          Self::Members => &MEMBERS,
          Self::Headers => &HEADERS,
          Self::Channels => &CHANNELS,
+         Self::MemberList => &MEMBER_LIST,
+         Self::VoiceUsers => &VOICE_USERS,
+         Self::VoiceCard => &VOICE_CARD,
+         Self::IncomingCall => &INCOMING_CALL,
       }
    }
 }
@@ -233,6 +290,10 @@ pub struct Decorations {
 pub static MEMBERS: Decorations = Decorations::new(Place::Members);
 pub static HEADERS: Decorations = Decorations::new(Place::Headers);
 pub static CHANNELS: Decorations = Decorations::new(Place::Channels);
+pub static MEMBER_LIST: Decorations = Decorations::new(Place::MemberList);
+pub static VOICE_USERS: Decorations = Decorations::new(Place::VoiceUsers);
+pub static VOICE_CARD: Decorations = Decorations::new(Place::VoiceCard);
+pub static INCOMING_CALL: Decorations = Decorations::new(Place::IncomingCall);
 
 impl Decorations {
    const fn new(place: Place) -> Self {
@@ -343,6 +404,10 @@ impl Decorations {
             Place::Members => "sunbird-members",
             Place::Headers => "sunbird-headers",
             Place::Channels => "sunbird-channels",
+            Place::MemberList => "cindercord-list-top",
+            Place::VoiceUsers => "cindercord-voice-users",
+            Place::VoiceCard => "cindercord-voice-card",
+            Place::IncomingCall => "cindercord-incoming-call",
          };
          let _ = std::thread::Builder::new()
             .name(name.to_owned())
@@ -381,7 +446,7 @@ impl Decorations {
                         items.extend(
                            drawn
                               .iter()
-                              .map(|rendered| RenderedAccessory::from_wasm(rendered, side)),
+                              .flat_map(|rendered| self.place.items(rendered, side)),
                         );
                      }
                      let items = (!busy).then_some(items);
@@ -406,10 +471,15 @@ impl Decorations {
       })
    }
 
-   /// What the decorations drew for `user_id`, queueing them when unknown.
-   pub fn lookup(&'static self, user_id: u64) -> Option<Vec<RenderedAccessory>> {
-      let some = |items: Vec<RenderedAccessory>| (!items.is_empty()).then_some(items);
-      let cached = || some(self.cache.read().ok()?.get(user_id)?.shown().to_vec());
+   /// What the decorations last drew for `user_id`.
+   fn cached(&self, user_id: u64) -> Option<Vec<RenderedAccessory>> {
+      let items = self.cache.read().ok()?.get(user_id)?.shown().to_vec();
+      (!items.is_empty()).then_some(items)
+   }
+
+   /// Marks an unknown or outdated `user_id` as asked for. Whether it was
+   /// either, so the caller has it drawn.
+   fn claim(&self, user_id: u64) -> bool {
       let settled = |entry: Option<&CacheEntry>| {
          entry.is_some_and(|entry| !matches!(entry, CacheEntry::Stale(_)))
       };
@@ -418,9 +488,9 @@ impl Decorations {
          .read()
          .is_ok_and(|map| settled(map.get(user_id)))
       {
-         return cached();
+         return false;
       }
-      let queue = self.cache.write().is_ok_and(|mut map| {
+      self.cache.write().is_ok_and(|mut map| {
          let entry = map.get(user_id);
          if settled(entry) {
             return false;
@@ -428,8 +498,24 @@ impl Decorations {
          let shown = entry.map_or_else(Vec::new, |entry| entry.shown().to_vec());
          map.insert(user_id, CacheEntry::Pending(shown));
          true
-      });
-      if !queue {
+      })
+   }
+
+   /// [`Self::lookup`] that leaves all drawing to the worker, for where Discord
+   /// may hold its stores, which plugins read while they draw.
+   #[cfg(x86_desktop)]
+   pub fn lookup_later(&'static self, user_id: u64) -> Option<Vec<RenderedAccessory>> {
+      if self.claim(user_id) {
+         let _ = self.ensure_worker().send(user_id);
+      }
+      self.cached(user_id)
+   }
+
+   /// What the decorations drew for `user_id`, queueing them when unknown.
+   pub fn lookup(&'static self, user_id: u64) -> Option<Vec<RenderedAccessory>> {
+      let some = |items: Vec<RenderedAccessory>| (!items.is_empty()).then_some(items);
+      let cached = || self.cached(user_id);
+      if !self.claim(user_id) {
          return cached();
       }
       let mut items = if self.active.load(Ordering::Relaxed) > 0 {
@@ -454,8 +540,8 @@ impl Decorations {
             };
             wasm_items.extend(
                rendered
-                  .into_iter()
-                  .map(|entry| RenderedAccessory::from_wasm(&entry, side)),
+                  .iter()
+                  .flat_map(|rendered| self.place.items(rendered, side)),
             );
          }
          if started.elapsed() > crate::accessories::INLINE_BUDGET
@@ -470,6 +556,9 @@ impl Decorations {
             items.extend(wasm_items);
             items.sort_by_key(|a| a.priority);
             if let Ok(mut map) = self.cache.write() {
+               if let Some(old) = map.get(user_id) {
+                  keep_tips(&mut items, old.shown());
+               }
                map.insert(user_id, CacheEntry::Ready(items.clone()));
             }
             return some(items);
@@ -535,7 +624,15 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    }) = &member
    {
       let builders = std::iter::once(func).chain(copies).copied().collect::<Vec<_>>();
-      install_builder(image, &builders, sites, *stack_args, adds);
+      if install_builder(image, &builders, sites, *stack_args, adds) {
+         match crate::located::MEMBER_ARGS.get(ix) {
+            Ok(args) => {
+               crate::names::MEMBER_NAME.store(args.name, Ordering::Release);
+               crate::names::MEMBER_COLOR.store(args.color, Ordering::Release);
+            },
+            Err(err) => log::warn!("desktop members: {err}, names stay as they are"),
+         }
+      }
    }
    if !gpui::supports_accessories() {
       log::warn!("desktop members: GPUI text/push primitives unavailable, skipping");
@@ -664,6 +761,17 @@ pub unsafe fn entry_arg(regs: &member_hook::Regs, slot: usize) -> u64 {
       // original stack, which holds the caller's argument.
       unsafe { entry.wrapping_add(offset).cast::<u64>().read_unaligned() }
    })
+}
+
+/// Integer argument `slot` of the call an observer sees, out of the eight in
+/// registers.
+///
+/// # Safety
+///
+/// `regs` are the observer's own, and the observed function takes `slot`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub unsafe fn entry_arg(regs: &member_hook::Regs, slot: usize) -> u64 {
+   regs.x.get(slot).copied().unwrap_or(0)
 }
 
 /// The callee of the call at `site`, before it is hooked: `call rel32`, or
@@ -825,7 +933,8 @@ std::thread_local! {
 
 /// Points every call to the member name builder at [`builder_detour`], which
 /// notes the user id, and the calls adding its node to the row at
-/// [`add_name_detour`], which appends decorations after it.
+/// [`add_name_detour`], which appends decorations after it. Whether all the
+/// builder's calls were.
 #[cfg(x86_desktop)]
 fn install_builder(
    image: &Image<'static>,
@@ -833,21 +942,21 @@ fn install_builder(
    sites: &[usize],
    stack_args: usize,
    adds: &[usize],
-) {
+) -> bool {
    let registers = phoenix_hook::x86::Abi::of(image).arg_regs().len();
    if registers + stack_args > 8 {
       log::warn!(
          "desktop members: the member name builder reads {stack_args} stack arguments, skipping"
       );
-      return;
+      return false;
    }
    if adds.len() > ADDS {
       log::warn!("desktop members: {} member name adds, skipping", adds.len());
-      return;
+      return false;
    }
    if builders.len() > BUILDERS {
       log::warn!("desktop members: {} member name builders, skipping", builders.len());
-      return;
+      return false;
    }
    for (&builder, orig) in builders.iter().zip(&ORIG_BUILDERS) {
       // SAFETY: `builder` returns a node handle and reads at most the eight
@@ -859,6 +968,7 @@ fn install_builder(
       builder_detour::<1> as *const () as usize,
       builder_detour::<2> as *const () as usize,
    ];
+   let mut hooked = 0;
    for &site in sites {
       let called = callee_at(image, site);
       let Some((&builder, detour)) = builders
@@ -873,6 +983,7 @@ fn install_builder(
       // island code; the detour takes and forwards the builder's arguments.
       match unsafe { image.hook_call(site, &[], detour) } {
          Ok(target) if target == builder => {
+            hooked += 1;
             log::info!("desktop members: hooked the member name builder @ {site:#x}");
          },
          Ok(target) => log::warn!("desktop members: {site:#x} called {target:#x}"),
@@ -899,6 +1010,7 @@ fn install_builder(
          Err(err) => log::warn!("desktop members: member name add hook failed: {err}"),
       }
    }
+   hooked > 0 && hooked == sites.len()
 }
 
 /// The located rows, set once every one of them is observed.
@@ -1056,6 +1168,33 @@ unsafe extern "C" fn add_name_detour<const SITE: usize>(
    }
 }
 
+/// What plugins draw in place of a member's name and its color, as the name
+/// builder takes them.
+#[cfg(x86_desktop)]
+fn renamed(user_id: u64) -> (Option<crate::headers::SmolStr>, Option<crate::headers::NameColor>) {
+   use crate::names::{
+      MEMBER_COLOR,
+      MEMBER_NAME,
+      first,
+   };
+   if user_id < MIN_SNOWFLAKE || !MEMBERS.active() {
+      return (None, None);
+   }
+   let Some(items) = MEMBERS.lookup_later(user_id) else {
+      return (None, None);
+   };
+   let name = first(&items, |names| names.name.as_ref())
+      .filter(|_| MEMBER_NAME.load(Ordering::Acquire));
+   let color =
+      first(&items, |names| names.color.as_ref()).filter(|_| MEMBER_COLOR.load(Ordering::Acquire));
+   (
+      name.map(crate::headers::SmolStr::shared),
+      color
+         .and_then(crate::names::color)
+         .map(crate::headers::NameColor::of),
+   )
+}
+
 /// Notes the user id the member name builder takes for [`add_name_detour`].
 /// Arguments past the builder's own are the caller's stack, read and passed
 /// back untouched.
@@ -1074,8 +1213,16 @@ unsafe extern "C" fn builder_detour<const COPY: usize>(
       return std::ptr::null_mut();
    };
    BUILT_FOR.set(user_id);
-   // SAFETY: forwards the builder's own arguments.
-   unsafe { orig(user_id, a1, a2, a3, a4, a5, a6, a7) }
+   let (name, color) = std::panic::catch_unwind(|| renamed(user_id)).unwrap_or_default();
+   let a1 = name.as_ref().map_or(a1, |name| (&raw const *name).addr());
+   let a3 = color.as_ref().map_or(a3, |color| (&raw const *color).addr());
+   // SAFETY: forwards the builder's own arguments, the name and color swapped
+   // for ones of the same layout that outlive the call, which only reads them.
+   let node = unsafe { orig(user_id, a1, a2, a3, a4, a5, a6, a7) };
+   if let Some(name) = name {
+      name.release();
+   }
+   node
 }
 
 unsafe extern "C" fn name_child_detour(
@@ -1539,6 +1686,22 @@ mod tests {
       let (mut map, revision) = cache(CacheEntry::Pending(owner));
       assert!(settle(&mut map, 1, revision, Some(Vec::new())));
       assert_eq!(map.get(1), Some(&CacheEntry::Ready(Vec::new())));
+   }
+
+   #[test]
+   fn a_tooltip_stays_up_while_its_text_changes() {
+      let tipped = |text| {
+         vec![RenderedAccessory {
+            tip: gpui::Tip::new(text),
+            ..item("timer", 0)
+         }]
+      };
+      let id = |items: &[RenderedAccessory]| items[0].tip.as_ref().map(gpui::Tip::id);
+      let old = tipped("00:01");
+      let was = id(&old);
+      let (mut map, revision) = cache(CacheEntry::Pending(old));
+      assert!(settle(&mut map, 1, revision, Some(tipped("00:02"))));
+      assert_eq!(map.get(1).and_then(|entry| id(entry.shown())), was);
    }
 
    #[test]

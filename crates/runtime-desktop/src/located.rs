@@ -34,9 +34,18 @@ use phoenix_runtime::located::{
    span,
 };
 #[cfg(x86_desktop)]
-use phoenix_sigs::locate::profiles::{
-   self,
-   ProfileName,
+use phoenix_sigs::locate::{
+   menu_places::{
+      self,
+      BoxMenus,
+      ReturnedMenus,
+      ViewerMenu,
+   },
+   profiles::{
+      self,
+      ProfileIdentity,
+      ProfileName,
+   },
 };
 use phoenix_sigs::{
    Found,
@@ -107,6 +116,10 @@ use phoenix_sigs::{
          self,
          GpuiLayout,
       },
+      icon_table::{
+         self,
+         IconTable,
+      },
       mana_theme::{
          self,
          ManaTheme,
@@ -125,9 +138,9 @@ use phoenix_sigs::{
          TargetAligns,
          TargetMenus,
       },
-      profile_menu::{
+      menu_row::{
          self,
-         ProfileMenu,
+         MenuRow,
       },
       message::{
          self,
@@ -136,6 +149,10 @@ use phoenix_sigs::{
       modal::{
          self,
          Modal,
+      },
+      profile_menu::{
+         self,
+         ProfileMenu,
       },
       rail::{
          self,
@@ -325,6 +342,33 @@ pub static TARGET_MENUS: Locator<TargetMenus> = Locator::new("menu::target_menus
    let item = MESSAGE_CONTEXT_MENU.get(ix)?.layout.size;
    menu::target_menus(ix, item)
 });
+#[cfg(x86_desktop)]
+pub static BOX_MENUS: Locator<BoxMenus> =
+   Locator::new("menu_places::box_menus", |ix| {
+      menu_places::box_menus(ix, MESSAGE_CONTEXT_MENU.get(ix)?.vec_push)
+   });
+#[cfg(x86_desktop)]
+pub static RETURNED_MENUS: Locator<ReturnedMenus> =
+   Locator::new("menu_places::returned_menus", |ix| {
+      menu_places::returned_menus(ix, MESSAGE_CONTEXT_MENU.get(ix)?.vec_push)
+   });
+#[cfg(x86_desktop)]
+pub static VIEWER_MENU: Locator<ViewerMenu> = Locator::new("menu_places::viewer_menu", |ix| {
+   menu_places::viewer_menu(ix, MESSAGE_CONTEXT_MENU.get(ix)?.vec_push)
+});
+pub static MENU_ROW: Locator<MenuRow> = Locator::new("menu_row::menu_row", |ix| {
+   let icon = TARGET_MENUS
+      .get(ix)?
+      .guild?
+      .items
+      .and_then(|items| items.style.icon)
+      .ok_or("the server menu's item has no known icon")?;
+   menu_row::menu_row(ix, icon)
+});
+pub static ICON_TABLE: Locator<IconTable> = Locator::new("icon_table::icon_table", |ix| {
+   let names = get("menu::icon_names", || menu::icon_names(ix.image))?;
+   icon_table::icon_table(ix, &names)
+});
 pub static STATUS_MENU: Locator<usize> =
    Locator::new("menu::status_menu", |ix| menu::status_menu(ix));
 pub static PROFILE_MENU: Locator<ProfileMenu> = Locator::new("profile_menu::profile_menu", |ix| {
@@ -367,6 +411,11 @@ pub static DM_ROW: Locator<DmRow> = Locator::new("rows::dm_row", |ix| rows::dm_r
 pub static PROFILE_NAME: Locator<ProfileName> = Locator::new("profiles::profile_name", |ix| {
    profiles::profile_name(ix, &GPUI_LAYOUTS.get(ix)?, &HEADER_TEXT.get(ix)?)
 });
+#[cfg(x86_desktop)]
+pub static PROFILE_IDENTITY: Locator<ProfileIdentity> =
+   Locator::new("profiles::profile_identity", |ix| {
+      profiles::profile_identity(ix, &GPUI_LAYOUTS.get(ix)?, &PROFILE_NAME.get(ix)?)
+   });
 #[cfg(target_os = "linux")]
 pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
    Locator::new("locate::linux_primary_display", |ix| {
@@ -414,6 +463,10 @@ pub static ELEMENT_PAINTS: Locator<locate::paint::Paints> =
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub static PICTURE: Locator<locate::paint::Picture> = Locator::new("paint::picture", |ix| {
    locate::paint::picture(ix, ELEMENT_PAINTS.get(ix)?.image)
+});
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+pub static PICTURE_OPACITY: Locator<usize> = Locator::new("paint::opacity", |ix| {
+   locate::paint::opacity(ix, ELEMENT_PAINTS.get(ix)?.image)
 });
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub static MOUSE_INPUT: Locator<locate::mouse_input::MouseInput> =
@@ -495,6 +548,9 @@ pub static PANE_COMMANDS: Locator<PaneCommands> =
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub static RECORD_VOICE: Locator<usize> =
    Locator::new("chat::record_voice", |ix| chat::record_voice(ix));
+#[cfg(x86_desktop)]
+pub static THREAD_WINDOW: Locator<usize> =
+   Locator::new("chat::create_thread", |ix| chat::create_thread(ix));
 pub static AVATAR_VIEWER: Locator<AvatarViewer> =
    Locator::new("media_viewer::avatar_viewer", |ix| {
       media_viewer::avatar_viewer(ix)
@@ -518,6 +574,9 @@ pub static GIF_MENU: Locator<GifMenu> =
    Locator::new("gif_menu::gif_menu", |ix| gif_menu::gif_menu(ix));
 pub static GIF_ITEM: Locator<GifItem> =
    Locator::new("gif_menu::gif_item", |ix| gif_menu::gif_item(ix));
+#[cfg(all(windows, x86_desktop))]
+pub static GIF_TILE: Locator<usize> =
+   Locator::new("gif_tile::tile", |ix| locate::gif_tile::tile(ix));
 pub static AUTOCOMPLETE: Locator<Autocomplete> =
    Locator::new("autocomplete::autocomplete", |ix| autocomplete::autocomplete(ix));
 pub static PENDING_COUNTS: Locator<PendingCounts> =
@@ -528,6 +587,11 @@ pub static UNREAD_BADGE: Locator<locate::CodePatch> =
    });
 pub static SELECTABLE: Locator<Selectable> =
    Locator::new("selectable::selectable", |ix| selectable::selectable(ix));
+#[cfg(x86_desktop)]
+pub static CHAT_SELECTION: Locator<usize> =
+   Locator::new("selectable::chat_selection", |ix| {
+      selectable::chat_selection(ix, SELECTION_COPY.get(ix)?)
+   });
 pub static SELECTION_COPY: Locator<usize> =
    Locator::new("selectable::copy_selection", |ix| selectable::copy_selection(ix));
 pub static RAIL_LIST: Locator<List> = Locator::new("rail::list", |ix| rail::list(ix));
@@ -561,6 +625,11 @@ pub static SERVER_TOOLTIP: Locator<Tooltip> =
    Locator::new("server_tooltip::tooltip", |ix| server_tooltip::tooltip(ix));
 pub static HEADER: Locator<locate::header::MessageHeader> =
    Locator::new("header::message_header", |ix| locate::header::message_header(ix));
+#[cfg(x86_desktop)]
+pub static TIMEOUT_ICON: Locator<locate::header::TimeoutIcon> =
+   Locator::new("header::timeout_icon", |ix| {
+      locate::header::timeout_icon(ix)
+   });
 /// Read before the arm64 header hooks rewrite `child_node` and the producer.
 #[cfg(x86_desktop)]
 pub static MESSAGE_TOOLBAR: Locator<locate::message_toolbar::MessageToolbar> =
@@ -586,6 +655,85 @@ pub static NAME_STYLE: Locator<locate::header::NameStyle> =
    Locator::new("header::name_style", |ix| {
       locate::header::name_style(ix, &HEADER.get(ix)?)
    });
+/// The times of a message's view.
+pub static MESSAGE_TIMES: Locator<locate::message::MessageTimes> =
+   Locator::new("message::message_times", |ix| {
+      let row = MESSAGE_ROW.get(ix)?;
+      let body = get("message::message_body", || {
+         locate::message::message_body(ix, row.func)
+      })?;
+      locate::message::message_times(ix, &row, &body)
+   });
+/// The wrappers flashing a message Discord jumped to.
+#[cfg(x86_desktop)]
+pub static JUMP_FLASH: Locator<locate::jump_flash::JumpFlash> =
+   Locator::new("jump_flash::jump_flash", |ix| {
+      locate::jump_flash::jump_flash(ix)
+   });
+/// The workspace's opener of channel links.
+#[cfg(x86_desktop)]
+pub static OPEN_CHANNEL: Locator<locate::navigation::OpenChannel> =
+   Locator::new("navigation::open_channel", |ix| {
+      locate::navigation::open_channel(ix)
+   });
+/// Discord's own date formatter.
+#[cfg(x86_desktop)]
+pub static DATE_FORMAT: Locator<locate::date_format::DateFormat> =
+   Locator::new("date_format::date_format", |ix| {
+      locate::date_format::date_format(ix, &MESSAGE_TIMES.get(ix)?)
+   });
+/// The time in a message's header.
+#[cfg(x86_desktop)]
+pub static MESSAGE_TIME: Locator<locate::message_time::MessageTime> =
+   Locator::new("message_time::message_time", |ix| {
+      let typography = NAME_STYLE.get(ix)?.typography;
+      locate::message_time::message_time(ix, &HEADER.get(ix)?, typography)
+   });
+pub static NODE_TOOLTIP: Locator<usize> = Locator::new("names::node_tooltip", |ix| {
+   locate::names::node_tooltip(ix, &HEADER.get(ix)?)
+});
+#[cfg(x86_desktop)]
+pub static HEADER_TAG: Locator<locate::names::HeaderTag> =
+   Locator::new("names::header_tag", |ix| locate::names::header_tag(ix));
+#[cfg(x86_desktop)]
+pub static REPLY_NAME: Locator<locate::names::ReplyName> =
+   Locator::new("names::reply_name", |ix| locate::names::reply_name(ix));
+#[cfg(x86_desktop)]
+pub static VOICE_ROW: Locator<locate::voice_places::VoiceRow> =
+   Locator::new("voice_places::voice_row", |ix| {
+      locate::voice_places::voice_row(ix)
+   });
+#[cfg(x86_desktop)]
+pub static MENTION_STYLE: Locator<locate::role_colors::MentionStyle> =
+   Locator::new("role_colors::mention_style", |ix| {
+      locate::role_colors::mention_style(ix)
+   });
+/// What every copy of the member name builder takes.
+#[cfg(x86_desktop)]
+pub static MEMBER_ARGS: Locator<locate::names::MemberArgs> =
+   Locator::new("names::member_args", |ix| {
+      let row = get("rows::member_row", || locate::rows::member_row(ix))?;
+      let locate::rows::MemberName::Builder { copies, .. } = &row.name else {
+         return Err("no member name builder".to_owned());
+      };
+      std::iter::once(&row.func).chain(copies).try_fold(
+         locate::names::MemberArgs {
+            name:  true,
+            color: true,
+         },
+         |all, &func| {
+            let one = locate::names::member_args(ix, func)?;
+            Ok(locate::names::MemberArgs {
+               name:  all.name && one.name,
+               color: all.color && one.color,
+            })
+         },
+      )
+   });
+#[cfg(x86_desktop)]
+pub static ZOOM: Locator<locate::header::Zoom> = Locator::new("header::zoom", |ix| {
+   locate::header::zoom(ix, NAME_STYLE.get(ix)?.scale)
+});
 pub static MESSAGE_ROW: Locator<MessageRow> =
    Locator::new("message::message_row", |ix| message::message_row(ix));
 pub static DEFERRED: Locator<locate::deferred::Deferred> =
@@ -673,9 +821,20 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &HIDDEN_CURSOR,
       #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
       &PICTURE,
+      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+      &PICTURE_OPACITY,
       &MESSAGE_ITEM_ALIGN,
       &TARGET_MENUS,
       &STATUS_MENU,
+      #[cfg(x86_desktop)]
+      &MENU_ROW,
+      #[cfg(x86_desktop)]
+      &BOX_MENUS,
+      #[cfg(x86_desktop)]
+      &RETURNED_MENUS,
+      #[cfg(x86_desktop)]
+      &VIEWER_MENU,
+      &ICON_TABLE,
       #[cfg(x86_desktop)]
       &SERVER_DROPDOWN,
       &PROFILE_MENU,
@@ -699,6 +858,9 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &MANA_THEME,
       &MARK_READ,
       &VOICE_CONTROLS,
+      // Reads the call that `role_colors` hooks.
+      #[cfg(x86_desktop)]
+      &VOICE_ROW,
       #[cfg(all(windows, x86_desktop))]
       &GO_LIVE_CONTROLS,
       &BUILTIN_TABLE,
@@ -727,6 +889,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &GIF_MENU,
       #[cfg(x86_desktop)]
       &GIF_ITEM,
+      #[cfg(all(windows, x86_desktop))]
+      &GIF_TILE,
       #[cfg(x86_desktop)]
       &AUTOCOMPLETE,
       &PENDING_COUNTS,
@@ -747,6 +911,19 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &HEADER_TEXT,
       #[cfg(x86_desktop)]
       &NAME_STYLE,
+      &NODE_TOOLTIP,
+      #[cfg(x86_desktop)]
+      &HEADER_TAG,
+      #[cfg(x86_desktop)]
+      &REPLY_NAME,
+      #[cfg(x86_desktop)]
+      &MENTION_STYLE,
+      #[cfg(x86_desktop)]
+      &MEMBER_ARGS,
+      #[cfg(x86_desktop)]
+      &TIMEOUT_ICON,
+      #[cfg(x86_desktop)]
+      &ZOOM,
       // Reads the server list entry's body, which `server_list` hooks.
       &FOLDER_GRID,
       &FOLDER_OPEN,

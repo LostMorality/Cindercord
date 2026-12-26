@@ -40,6 +40,7 @@ use crate::{
       PageModalSpec,
       SettingField,
    },
+   settings_pages,
 };
 
 /// The plugin and shortcut key waiting for keys on a plugin's page.
@@ -86,7 +87,16 @@ pub(super) fn open(name: &str, window: *mut c_void, app: *mut c_void) {
    let tree = themes::next_tree();
    if let Some(spec) = page(name, tree) {
       crate::modal::prime_page(&spec, app, window);
-      let free = Arc::new(move || crate::modal::recycle_page_later(None, &[tree]));
+      let owner = name.to_owned();
+      let free = Arc::new(move || {
+         let mut trees = vec![tree];
+         trees.extend(
+            settings_pages::nodes_of(&owner)
+               .iter()
+               .map(|nodes| nodes.id),
+         );
+         crate::modal::recycle_page_later(None, &trees);
+      });
       let id = crate::modal::open_page_freeing(spec, free);
       *PLUGIN_PAGE.lock().unwrap_or_else(PoisonError::into_inner) = Some(PluginPage {
          id,
@@ -124,6 +134,22 @@ pub fn visible_page(name: &str) -> Option<u64> {
    page_id(name)
       .map(|(id, _)| id)
       .filter(|&id| crate::modal::page_open(id))
+}
+
+/// Shows `name`'s page again with what changed, from the page worker: a
+/// plugin's call into the host holds what reading its settings waits for.
+pub fn refresh_later(name: &str) {
+   if page_id(name).is_none() {
+      return;
+   }
+   let name = name.to_owned();
+   crate::modal::page_work(move || {
+      if let Some((id, tree)) = page_id(&name)
+         && let Some(spec) = page(&name, tree)
+      {
+         crate::modal::replace_page(id, spec);
+      }
+   });
 }
 
 /// Shows `name`'s page again with what changed, and the cards under it.
@@ -176,7 +202,8 @@ fn page(name: &str, tree: u64) -> Option<PageModalSpec> {
       text:  about(&plugin),
    });
    sections.push(ModalSection::Footer(page_actions(&plugin)));
-   if plugin.settings.is_empty() {
+   let nodes = settings_pages::nodes_of(name);
+   if plugin.settings.is_empty() && nodes.is_empty() {
       return Some(PageModalSpec {
          title: plugin.name,
          sections,
@@ -185,7 +212,7 @@ fn page(name: &str, tree: u64) -> Option<PageModalSpec> {
    }
    if plugin.state.is_on() {
       sections.push(ModalSection::Settings);
-      sections.extend(setting_sections(&plugin.name, &plugin.settings, tree));
+      sections.extend(setting_sections(&plugin.name, &plugin.settings, tree, &nodes));
    } else {
       sections.push(ModalSection::Text {
          title: Some("Settings".to_owned()),
@@ -306,47 +333,97 @@ fn setting_sections(
    plugin: &str,
    settings: &[phoenix_runtime::Setting],
    tree: u64,
+   nodes: &[settings_pages::Nodes],
 ) -> Vec<ModalSection> {
-   let mut sections = Vec::with_capacity(settings.len());
+   let mut sections = Vec::with_capacity(settings.len() + nodes.len());
    let mut left = (1..).zip(settings).peekable();
+   let is_off = |setting: &phoenix_runtime::Setting| {
+      settings_pages::look(plugin, &setting.key).off(settings)
+   };
+   let greyed = |section, disabled| {
+      if disabled {
+         ModalSection::Off(Box::new(section))
+      } else {
+         section
+      }
+   };
    while let Some((index, setting)) = left.next() {
       let plain = matches!(setting.control, Control::Notice { danger: false });
+      if plain && placed(nodes, setting).next().is_some() {
+         sections.extend(placed(nodes, setting).map(nodes_section));
+         continue;
+      }
       if plain && setting.key.starts_with("marks:") {
          let marks = slider_marks(setting.description.as_deref().unwrap_or_default());
          let marked = left.next_if(|(_, next)| matches!(next.control, Control::Slider { .. }));
          if let Some((index, slider)) = marked {
             let node = index * themes::KEYS;
-            sections.push(
-               slider_section(plugin, slider, tree, node, Some(marks))
-                  .unwrap_or_else(|| setting_section(plugin, slider, tree, node)),
-            );
+            let section = slider_section(plugin, slider, tree, node, Some(marks))
+               .unwrap_or_else(|| setting_section(plugin, slider, tree, node));
+            sections.push(greyed(section, is_off(slider)));
          }
          continue;
       }
       let line = setting.key.starts_with("line:");
       if !plain || !(line || setting.key.starts_with("row:")) {
-         sections.push(setting_section(plugin, setting, tree, index * themes::KEYS));
+         let section = setting_section(plugin, setting, tree, index * themes::KEYS);
+         // What starts a card or group holds the settings after it.
+         let holds = matches!(section, ModalSection::Card { .. } | ModalSection::Heading { .. });
+         sections.push(greyed(section, !holds && is_off(setting)));
          continue;
       }
       let mut buttons = Vec::new();
+      let mut all_off = true;
       while let Some((_, button)) =
          left.next_if(|(_, next)| matches!(next.control, Control::Button))
       {
+         all_off &= is_off(button);
          buttons.push(row_button(plugin, button));
       }
+      let group_off = is_off(setting) || (all_off && !buttons.is_empty());
       if line {
-         sections.push(ModalSection::Line {
+         let section = ModalSection::Line {
             text: setting.title.clone(),
             buttons,
-         });
+         };
+         sections.push(greyed(section, group_off));
       } else if !buttons.is_empty() {
-         sections.push(ModalSection::Buttons {
+         let section = ModalSection::Buttons {
             title: (!setting.title.is_empty()).then(|| setting.title.clone()),
             buttons,
-         });
+         };
+         sections.push(greyed(section, group_off));
       }
    }
+   // One whose notice is gone goes below with those that named none.
+   let stands = |nodes: &&settings_pages::Nodes| {
+      !settings
+         .iter()
+         .any(|setting| nodes.place.as_deref() == Some(setting.key.as_str()))
+   };
+   sections.extend(nodes.iter().filter(stands).map(nodes_section));
    sections
+}
+
+/// The node trees that go in the place of `setting`.
+fn placed<'a>(
+   nodes: &'a [settings_pages::Nodes],
+   setting: &'a phoenix_runtime::Setting,
+) -> impl Iterator<Item = &'a settings_pages::Nodes> {
+   nodes
+      .iter()
+      .filter(|nodes| nodes.place.as_deref() == Some(setting.key.as_str()))
+}
+
+/// A plugin's own nodes among its settings.
+fn nodes_section(nodes: &settings_pages::Nodes) -> ModalSection {
+   let id = nodes.id;
+   ModalSection::Tree {
+      label:    None,
+      page:     id,
+      root:     nodes.root.clone(),
+      on_event: Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event)),
+   }
 }
 
 /// The marks named in `numbers`, like `0, 10, 20`.
@@ -444,10 +521,12 @@ fn setting_button(label: &str, danger: bool, plugin: &str, key: &str) -> ModalBu
 }
 
 /// A read-only field: a card's or group's title by its key, else a notice.
-fn notice_section(setting: &phoenix_runtime::Setting, danger: bool) -> ModalSection {
+fn notice_section(setting: &phoenix_runtime::Setting, danger: bool, warning: bool) -> ModalSection {
    let title = setting.title.clone();
    let text = setting.description.clone().unwrap_or_default();
-   if !danger && setting.key.starts_with("card:") {
+   if warning {
+      ModalSection::Warning { title, text }
+   } else if !danger && setting.key.starts_with("card:") {
       ModalSection::Card { title, text }
    } else if !danger && setting.key.starts_with("heading:") {
       ModalSection::Heading { title, text }
@@ -499,10 +578,14 @@ fn setting_section(
          }
       },
       Control::Shortcut { keys, default } => shortcut_section(plugin, key, setting, keys, default),
-      Control::Notice { danger } => notice_section(setting, *danger),
+      Control::Notice { danger } => {
+         let warning = settings_pages::look(&plugin, &key).warning;
+         notice_section(setting, *danger, warning)
+      },
       Control::Text(value) => field_section(plugin, setting, value.clone()),
       Control::Color(value) => {
-         let swatch = themes::color(node, value.clone(), [0; 3]);
+         let presets = settings_pages::look(&plugin, &key).colors();
+         let swatch = themes::color_among(node, value.clone(), presets);
          tree_section(
             &plugin,
             setting,
@@ -585,7 +668,7 @@ fn tree_section(
       page: tree,
       root,
       on_event: Arc::new(move |event| {
-         if let PageEvent::Typed(_, text) = event
+         if let Some(text) = event_text(event)
             && page_id(&plugin).is_some_and(|(_, current)| current == tree)
             && let Some(value) = read(&text)
          {
@@ -593,6 +676,16 @@ fn tree_section(
             refresh(&plugin);
          }
       }),
+   }
+}
+
+/// What a control on a settings page was set to: its text, or the color picked
+/// from its swatches.
+fn event_text(event: PageEvent) -> Option<String> {
+   match event {
+      PageEvent::Typed(_, text) => Some(text),
+      PageEvent::Picked { color, .. } => Some(format!("#{:06x}", color & 0xFF_FFFF)),
+      _ => None,
    }
 }
 
@@ -720,12 +813,14 @@ fn select_section(
       let open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
       (open.opened, open.select.as_ref() == Some(&this))
    };
+   let look = settings_pages::look(plugin, key);
    let labels: Vec<&str> = options
       .iter()
       .filter(|option| picked.has(&option.value))
       .map(|option| option.label.as_str())
       .collect();
    let shown = match (picked, labels.as_slice()) {
+      (Picked::One(_), []) if look.placeholder.is_some() => String::new(),
       (Picked::One(chosen), []) => chosen.to_owned(),
       (Picked::Many(_), []) => "None".to_owned(),
       (_, [one]) => (*one).to_owned(),
@@ -780,6 +875,9 @@ fn select_section(
       open,
       menu: None,
       checks: many,
+      search: look
+         .search
+         .then(|| look.placeholder.unwrap_or_else(|| "Select...".to_owned())),
       toggle: Arc::new(move || {
          let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
          if open.opened != opened {
@@ -813,6 +911,22 @@ mod tests {
    };
 
    #[test]
+   fn a_picked_swatch_sets_the_color_as_typing_it_does() {
+      use super::{
+         PageEvent,
+         event_text,
+      };
+      let picked = PageEvent::Picked {
+         node:     13,
+         color:    0x0E_1514,
+         revision: 0,
+      };
+      assert_eq!(event_text(picked).as_deref(), Some("#0e1514"));
+      assert_eq!(event_text(PageEvent::Typed(9, "#fff".to_owned())).as_deref(), Some("#fff"));
+      assert_eq!(event_text(PageEvent::Pressed(9)), None);
+   }
+
+   #[test]
    fn buttons_after_a_row_notice_share_a_row() {
       let setting = |key: &str, description: Option<&str>, control| {
          phoenix_runtime::Setting {
@@ -842,7 +956,7 @@ mod tests {
          button("edit", Some("pencil")),
          button("remove", Some("danger")),
       ];
-      let sections = setting_sections("test", &settings, 7);
+      let sections = setting_sections("test", &settings, 7, &[]);
       assert_eq!(sections.len(), 5);
       let super::ModalSection::Line { buttons, .. } = &sections[4] else {
          panic!("the notice makes a line");
@@ -857,6 +971,58 @@ mod tests {
          .map(|button| (button.label.as_str(), button.primary, button.danger))
          .collect::<Vec<_>>();
       assert_eq!(looks, [("import", true, false), ("reset", false, true)]);
+   }
+
+   #[test]
+   fn a_row_and_a_marked_slider_grey_out_too() {
+      use super::ModalSection;
+
+      let setting = |key: &str, control| {
+         phoenix_runtime::Setting {
+            key: key.into(),
+            title: key.into(),
+            description: None,
+            control,
+            multiline: false,
+         }
+      };
+      let notice = |key| setting(key, phoenix_runtime::Control::Notice { danger: false });
+      let button = |key| setting(key, phoenix_runtime::Control::Button);
+      let settings = [
+         setting("on", phoenix_runtime::Control::Switch(false)),
+         notice("row:both"),
+         button("one"),
+         button("two"),
+         notice("row:some"),
+         button("three"),
+         button("four"),
+         notice("line:whole"),
+         button("five"),
+         notice("marks:level"),
+         setting("level", phoenix_runtime::Control::Slider {
+            value: 1.0,
+            min:   0.0,
+            max:   2.0,
+            step:  1.0,
+         }),
+      ];
+      let off = serde_json::json!({ "off_while": { "key": "on", "is": false } });
+      let fields = ["one", "two", "three", "line:whole", "level"]
+         .map(|key| (key.to_owned(), off.clone()))
+         .into_iter()
+         .collect::<serde_json::Map<_, _>>();
+      super::settings_pages::call(&phoenix_runtime::SurfaceCall {
+         plugin: "greys-out",
+         area:   phoenix_runtime::Surface::SettingsPages,
+         op:     "style-fields",
+         args:   &serde_json::json!({ "fields": fields }).to_string(),
+      })
+      .expect("the looks are taken");
+      let greyed = setting_sections("greys-out", &settings, 8, &[])
+         .iter()
+         .map(|section| matches!(section, ModalSection::Off(_)))
+         .collect::<Vec<_>>();
+      assert_eq!(greyed, [false, true, false, true, true]);
    }
 
    #[test]

@@ -98,6 +98,7 @@ use sunbird_sdk::{
    Api,
    ComposerKind,
    Event,
+   MenusKind,
    SettingsPagesOp,
    Slot,
    Surface,
@@ -124,6 +125,7 @@ const OTHERS_TAG: u32 = 4;
 const CONTEXT_TAG: u32 = 5;
 const COMMAND_TAG: u32 = 6;
 const DRAFT_TAG: u32 = 7;
+const MENU_TAG: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
 enum Action {
@@ -195,6 +197,13 @@ struct Options {
       default = Action::Global
    )]
    right_click:        Action,
+   #[setting(
+      key = "chatContextMenu",
+      title = "Chat Context Menu",
+      description = "Show a dropdown in the chat context menu to modify plugin settings on the go.",
+      default = true
+   )]
+   show_menu:          bool,
    #[setting(
       key = "defaultHidden",
       title = "Default Hidden",
@@ -315,6 +324,7 @@ struct State {
    _others:  Option<Subscription>,
    _context: Option<Listener>,
    _drafts:  Option<Listener>,
+   _menu:    Vec<Listener>,
    _command: Option<Command>,
 }
 
@@ -566,7 +576,7 @@ fn apply(state: &mut State, options: Options) {
 }
 
 /// The original's switches `/silent-typing` sets, by option name.
-const COMMAND_SWITCHES: [(&str, &str, &str); 5] = [
+const COMMAND_SWITCHES: [(&str, &str, &str); 6] = [
    (
       "chat-bar-indicators",
       "hideChatBoxTypingIndicators",
@@ -588,11 +598,56 @@ const COMMAND_SWITCHES: [(&str, &str, &str); 5] = [
       "Show an icon in the chat bar for toggling the plugin on the go.",
    ),
    (
+      "chat-context-menu",
+      "chatContextMenu",
+      "Show a dropdown in the chat context menu to toggle plugin settings on the go.",
+   ),
+   (
       "default-hidden",
       "defaultHidden",
       "Whether to hide typing in DMs/channels/guilds by default or not.",
    ),
 ];
+
+/// The message box menu's Silent Typing row, whose switches carry their
+/// setting's key.
+fn menu_row(options: &Options) -> String {
+   let switches = [
+      ("enabled", "Enabled", options.enabled),
+      ("hideChatBoxTypingIndicators", "Chat Bar Indicators", options.hide_chat_bar),
+      ("hideMembersListTypingIndicators", "Members List Indicators", options.hide_members),
+      ("hideDmListTypingIndicators", "DM List Indicators", options.hide_dm_list),
+      ("chatIcon", "Chat Icon", options.show_button),
+      ("defaultHidden", "Default Hidden", options.default_hidden),
+   ]
+   .map(|(id, label, checked)| format!(r#"{{"id":"{id}","label":"{label}","checked":{checked}}}"#))
+   .join(",");
+   format!(
+      r#"[{{"id":"vc-silent-typing","label":"Silent Typing","before":"submit-button","children":[{switches}]}}]"#
+   )
+}
+
+/// Turns over the switch pressed in the message box's menu.
+fn press_switch(pressed: &Value) {
+   let Some(key) = pressed.get("child").and_then(|child| child.text()) else {
+      return;
+   };
+   STATE.with_borrow_mut(|state| {
+      let options = state.options();
+      let on = match key.as_str() {
+         "enabled" => options.enabled,
+         "hideChatBoxTypingIndicators" => options.hide_chat_bar,
+         "hideMembersListTypingIndicators" => options.hide_members,
+         "hideDmListTypingIndicators" => options.hide_dm_list,
+         "chatIcon" => options.show_button,
+         "defaultHidden" => options.default_hidden,
+         _ => return,
+      };
+      if set_setting(&key, &SettingValue::Switch(!on)) {
+         apply(state, Options::load());
+      }
+   });
+}
 
 fn command_shape() -> CommandShape {
    let place = |name: &str, value: &str| Choice {
@@ -728,7 +783,7 @@ struct SilentTyping;
    settings: Options,
    grants: [discord_write, gateway, rewrite, messages, plugins, surfaces],
    description: "Hide that you are typing",
-   version: "2.1.0",
+   version: "2.1.1",
    author: "mantikafasi, TANK-49",
 )]
 impl Plugin for SilentTyping {
@@ -769,6 +824,15 @@ impl Plugin for SilentTyping {
          match listen(DRAFT_TAG, Surface::Composer.name(), ComposerKind::DraftChanged.name(), "null") {
             Ok(listener) => state._drafts = Some(listener),
             Err(err) => write(Level::Info, &format!("no channel changes: {}", err.name())),
+         }
+         for kind in [MenusKind::Rows, MenusKind::Pressed] {
+            match listen(MENU_TAG, Surface::Menus.name(), kind.name(), r#"{"target":"textarea"}"#) {
+               Ok(listener) => state._menu.push(listener),
+               Err(err) => {
+                  write(Level::Info, &format!("no chat bar menu: {}", err.name()));
+                  break;
+               },
+            }
          }
          match declare_command(
             COMMAND_TAG,
@@ -897,7 +961,23 @@ impl Plugin for SilentTyping {
       STATE.with_borrow_mut(|state| apply(state, options));
    }
 
+   fn surface_filter(tag: u32, _area: String, _kind: String, _payload: String) -> Option<String> {
+      if tag != MENU_TAG {
+         return None;
+      }
+      STATE.with_borrow(|state| {
+         let options = state.options();
+         options.show_menu.then(|| menu_row(options))
+      })
+   }
+
    async fn surface_event(tag: u32, _area: String, kind: String, payload: String) {
+      if tag == MENU_TAG {
+         if let Some(pressed) = Value::parse(&payload) {
+            press_switch(&pressed);
+         }
+         return;
+      }
       if tag == DRAFT_TAG {
          let channel = Value::parse(&payload)
             .and_then(|draft| draft.get("channel")?.unsigned())

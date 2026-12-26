@@ -10,6 +10,9 @@
 //! - `set {id, volume?, loop?, speed?}` → `null`; `seek {id, ms}` → `null`.
 //! - `status {id}` → `{position_ms, duration_ms, paused, ended}`.
 //! - `sounds {}` → `[name]`.
+//! - `skip-next {sounds: [name], ms}` → `null`: the next play of one of
+//!   Discord's own sounds within `ms` is silent, once for each call. No `sounds`
+//!   takes back those still waited for.
 //! - `devices {}` → `[{id, name, kind: "input"|"output", default}]`.
 //! - `record-start {device?, format? "ogg"|"wav"}` → `{id}`: mono 48 kHz from
 //!   the microphone, kept until `record-stop`.
@@ -97,6 +100,7 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
 /// Stops what `plugin` plays and records, once it is turned off.
 pub fn unload(plugin: &str) {
    player::unload(plugin);
+   crate::custom_sounds::unload(plugin);
    #[cfg(windows)]
    record::unload(plugin);
 }

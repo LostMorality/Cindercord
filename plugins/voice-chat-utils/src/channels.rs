@@ -27,6 +27,7 @@ const STAGE: u64 = 13;
 const ADMINISTRATOR: u64 = 1 << 3;
 const VIEW_CHANNEL: u64 = 1 << 10;
 
+#[derive(Clone)]
 pub struct Channel {
    pub id:   u64,
    pub name: String,
@@ -176,12 +177,13 @@ fn is_voice(channel: &Value) -> bool {
    matches!(id(channel, "type"), Some(VOICE | STAGE))
 }
 
-pub async fn voice_channels(guild: u64) -> Vec<Channel> {
+/// The channels, for a server the cache has none of asked for when `ask`.
+pub async fn voice_channels(guild: u64, ask: bool) -> Vec<Channel> {
    let mut channels = cached_of("channels", guild).await;
    let mut overwrites = HashMap::new();
    if channels.iter().any(|(_, channel)| is_voice(channel)) {
       overwrites.extend(cached_of("channel_overwrites", guild).await);
-   } else {
+   } else if ask {
       channels = asked(guild).await;
    }
    let viewer = viewer(guild).await;

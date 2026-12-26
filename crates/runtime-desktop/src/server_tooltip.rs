@@ -284,7 +284,7 @@ fn same_rows(a: &Rows, b: &Rows) -> bool {
             && a
                .iter()
                .zip(b)
-               .all(|(a, b)| a.text == b.text && a.color == b.color && a.icons == b.icons)
+               .all(|(a, b)| a.text == b.text && a.color == b.color && a.theme == b.theme && a.icons == b.icons)
       })
 }
 

@@ -147,6 +147,8 @@ pub struct Desktop<'js> {
    pub composer_buttons: RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addServerListButton` presses by id and plugin.
    pub rail_buttons:     RefCell<Vec<(u64, String, Function<'js>)>>,
+   /// `phoenix.ui.setFolderIcon` pictures by id and plugin.
+   pub folder_icons:     RefCell<Vec<(u64, String)>>,
    /// Global bindings are matched by ID on Windows, focused ones by chord.
    pub shortcuts:        RefCell<Vec<ShortcutHandler<'js>>>,
    /// `phoenix.ui.addUserPanel` panels by id and plugin.
@@ -161,12 +163,18 @@ pub struct Desktop<'js> {
 
 impl<'js> Desktop<'js> {
    /// The decorations `place` draws.
-   pub const fn decorations(&self, place: Place) -> &RefCell<Vec<DesktopMember<'js>>> {
-      match place {
+   /// wasm plugins alone draw over the member list and in calls, so those have
+   /// none.
+   pub const fn decorations(&self, place: Place) -> Option<&RefCell<Vec<DesktopMember<'js>>>> {
+      Some(match place {
          Place::Members => &self.members,
          Place::Headers => &self.headers,
          Place::Channels => &self.channels,
-      }
+         Place::MemberList
+         | Place::VoiceUsers
+         | Place::VoiceCard
+         | Place::IncomingCall => return None,
+      })
    }
 }
 
@@ -210,7 +218,10 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    unload_server_tooltips(&registry, name);
 
    for place in [Place::Members, Place::Headers, Place::Channels] {
-      let mut decorations = registry.decorations(place).borrow_mut();
+      let Some(decorations) = registry.decorations(place) else {
+         continue;
+      };
+      let mut decorations = decorations.borrow_mut();
       let before = decorations.len();
       decorations.retain(|entry| entry.plugin != name);
       if decorations.len() != before {
@@ -291,6 +302,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    ui::unload_hover_buttons(&registry, name);
    surfaces::unload(&registry, name);
 
+   ui::unload_folder_icons(&registry, name);
 
    ui::unload_shortcuts(&registry, name);
    ui::unload_user_panels(&registry, name);

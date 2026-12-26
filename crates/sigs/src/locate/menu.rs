@@ -790,10 +790,92 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
       vec_push,
       separator_tag: match vec_push {
          VecPush::Function { push, .. } => separator_tag(ix, &ix.func(push)?, &layout),
-         VecPush::Inline { .. } => None,
+         VecPush::Inline { grow, .. } => {
+            inlined_separator_tag(&ix.func(grow)?.flat_callers(), ix, &layout)
+         },
       },
       layout,
    })
+}
+
+/// [`separator_tag`] on builds that inline the push: the only word stored into
+/// an item on the stack before it is copied into the `Vec` that just grew.
+#[cfg(desktop_locators)]
+fn inlined_separator_tag(
+   builders: &crate::index::Funcs<'_>,
+   ix: &Index<'_>,
+   layout: &MenuLayout,
+) -> Option<u64> {
+   let mut tags = builders
+      .iter()
+      .flat_map(|builder| {
+         let steps = builder.flat_steps();
+         copied_tags(ix, &steps, &regs_of(ix, &steps), layout)
+      })
+      .collect::<Vec<_>>();
+   tags.sort_unstable();
+   agreed(&tags)
+}
+
+/// The tag nearly all of `tags`, sorted, are. An item whose other fields were
+/// written long before its copy reads as a tag alone too.
+#[cfg(desktop_locators)]
+fn agreed(tags: &[u64]) -> Option<u64> {
+   const ENOUGH: usize = 8;
+   let most = tags.chunk_by(|a, b| a == b).max_by_key(|same| same.len())?;
+   (most.len() >= ENOUGH && (tags.len() - most.len()) * 20 <= most.len()).then(|| most[0])
+}
+
+/// The tag of each item of `steps` that is a tag alone when it is copied.
+#[cfg(desktop_locators)]
+fn copied_tags(ix: &Index<'_>, steps: &[Step], regs: &[Regs], layout: &MenuLayout) -> Vec<u64> {
+   const BEFORE: usize = 16;
+   let (Some(from), Some(len)) = (ix.isa.arg(1), ix.isa.arg(2)) else {
+      return Vec::new();
+   };
+   let size = isize::try_from(layout.size).unwrap_or(isize::MAX);
+   // ELF builds call the copy through the import table.
+   let calls = |step: &Step| {
+      matches!(step.op, Op::Call(_)) || matches!(
+            step.native,
+            crate::index::Native::X86(iced_x86::Mnemonic::Call)
+         )
+   };
+   let copied = |at: usize| match regs[at][usize::from(from)] {
+      Val::Stack(slot)
+         if calls(&steps[at])
+            && regs[at][usize::from(len)] == Val::Imm(layout.size as u64) =>
+      {
+         Some(slot)
+      },
+      _ => None,
+   };
+   (0..steps.len())
+      .filter_map(|at| Some((at, copied(at)?)))
+      .filter_map(|(at, slot)| {
+         let mut stores = (at.saturating_sub(BEFORE)..at).filter_map(|index| {
+            let (base, offset, value) = match steps[index].op {
+               Op::Store { value, base, offset, size: 8 } => (base, offset, Some(value)),
+               Op::Store { base, offset, .. }
+               | Op::StorePair { base, offset, .. }
+               | Op::VecStore { base, offset, .. } => (base, offset, None),
+               _ => return None,
+            };
+            let Val::Stack(held) = regs[index][usize::from(base)] else {
+               return None;
+            };
+            let field = held + offset - slot;
+            (0..size).contains(&field).then_some((index, field, value))
+         });
+         let (index, 0, Some(value)) = stores.next()? else {
+            return None;
+         };
+         if stores.next().is_some() {
+            return None;
+         }
+         constant(ix, &regs[index], value).filter(|&tag| tag < 0x10 && tag != layout.action_tag)
+      })
+      .collect()
 }
 
 /// Each `MenuItem::Action` constructor core that `callees`, or what they call
@@ -4579,6 +4661,7 @@ mod tests {
 
    use super::{
       SlotWrite,
+      agreed,
       every_return_runs,
       extends_vec,
       menu_vec_fill,
@@ -4811,6 +4894,18 @@ mod tests {
       let ix = Index::new(&image, SYSV);
       let func = ix.func(BASE).expect("a function");
       returns_pushed_local(&ix, &func, &[BASE + 2 * STRIDE], LAYOUT)
+   }
+
+   #[test]
+   fn a_separators_tag_outweighs_a_stray_one() {
+      let mut tags = vec![4; 20];
+      assert_eq!(agreed(&tags), Some(4));
+      tags.push(6);
+      assert_eq!(agreed(&tags), Some(4));
+      tags.push(6);
+      assert_eq!(agreed(&tags), None);
+      assert_eq!(agreed(&[4; 3]), None);
+      assert_eq!(agreed(&[]), None);
    }
 
    #[test]

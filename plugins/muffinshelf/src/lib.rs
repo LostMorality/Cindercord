@@ -61,11 +61,12 @@ use sunbird::plugin::{
       UiError,
       choose,
       mount,
-      open_dialog,
+      open_wide_dialog,
       toast,
    },
 };
 use sunbird_sdk::{
+   PluginStoreOp,
    Slot,
    Surface,
 };
@@ -77,7 +78,7 @@ const INDEX_LIMIT: usize = 1 << 20;
 /// Cards drawn at first, and added by each press on Show more.
 const SHOWN: usize = 60;
 /// Cards beside each other.
-const COLUMNS: usize = 3;
+const COLUMNS: usize = 4;
 /// How long what a source listed stands before opening the window reads it
 /// again.
 const FRESH_MS: u64 = 15 * 60 * 1000;
@@ -100,6 +101,7 @@ const TAG_SOURCE_INPUT: u32 = 30;
 const TAG_SOURCE_ADD: u32 = 31;
 const TAG_LINK_INPUT: u32 = 32;
 const TAG_LINK_INSTALL: u32 = 33;
+const TAG_FOLDER: u32 = 34;
 const TAG_PAGES: u32 = 100;
 const PAGE_SPAN: u32 = 800;
 // Each of these counts up to the next one.
@@ -213,6 +215,8 @@ struct State {
    opened:   u32,
    tab:      Tab,
    query:    String,
+   /// The search gets the cursor as the Browse tab is drawn next.
+   focuses:  bool,
    /// The index link of the one source to show, or every source.
    filter:   Option<String>,
    kind:     Listed,
@@ -268,6 +272,7 @@ impl Default for State {
          opened:   0,
          tab:      Tab::Browse,
          query:    String::new(),
+         focuses:  false,
          filter:   None,
          kind:     Listed::Runnable,
          limit:    SHOWN,
@@ -771,23 +776,30 @@ fn switch(tag: u32, on: bool) -> Result<Node, UiError> {
    )
 }
 
-fn input(tag: u32, initial: &str, placeholder: &str) -> Result<Node, UiError> {
+/// A text box, with the cursor in it if it `focuses`.
+fn input(
+   tag: u32,
+   initial: &str,
+   placeholder: &str,
+   focuses: bool,
+) -> Result<Node, UiError> {
    let holder = Node::create_box(TAG_INERT, &BoxStyle {
       min_width: Some(220),
       ..plain_box()
    })?;
-   holder.insert(
-      &Node::create(
-         tag,
-         &Component::Input(Input {
-            initial:     initial.to_owned(),
-            placeholder: placeholder.to_owned(),
-            style:       InputStyle::Plain,
-            multiline:   false,
-         }),
-      )?,
-      None,
-   );
+   let field = Node::create(
+      tag,
+      &Component::Input(Input {
+         initial:     initial.to_owned(),
+         placeholder: placeholder.to_owned(),
+         style:       InputStyle::Plain,
+         multiline:   false,
+      }),
+   )?;
+   if focuses {
+      let _ = field.focus_input();
+   }
+   holder.insert(&field, None);
    Ok(holder)
 }
 
@@ -1078,12 +1090,14 @@ fn results(state: &State) -> Result<(Node, Vec<Listing>), UiError> {
 }
 
 fn browse(state: &mut State, body: &Node) -> Result<(), UiError> {
+   let focuses = std::mem::take(&mut state.focuses);
    let bar = row(8, (0, 12))?;
    bar.insert(
       &input(
          TAG_SEARCH,
          &state.query,
          "Search plugins, descriptions and authors",
+         focuses,
       )?,
       None,
    );
@@ -1232,6 +1246,12 @@ fn installed(state: &State, body: &Node) -> Result<(), UiError> {
    if first {
       body.insert(&text("None yet.", 14, 400, "text-muted")?, None);
    }
+   let foot = row(8, (12, 0))?;
+   foot.insert(
+      &button(TAG_FOLDER, "Open plugin folder", ButtonStyle::Secondary, false)?,
+      None,
+   );
+   body.insert(&foot, None);
    Ok(())
 }
 
@@ -1264,6 +1284,7 @@ fn sources(state: &mut State, body: &Node) -> Result<(), UiError> {
          TAG_SOURCE_INPUT,
          &state.typed,
          "https://github.com/someone/their-plugins",
+         false,
       )?,
       None,
    );
@@ -1349,6 +1370,7 @@ fn sources(state: &mut State, body: &Node) -> Result<(), UiError> {
          TAG_LINK_INPUT,
          &state.link,
          "https://github.com/someone/repo/blob/main/plugin.wasm",
+         false,
       )?,
       None,
    );
@@ -1519,6 +1541,7 @@ fn open_shelf() -> Result<(), UiError> {
          Err(err) => toast(&format!("Couldn't list the sources: {err}")),
       }
       state.tab = Tab::Browse;
+      state.focuses = true;
       state.query.clear();
       state.filter = None;
       state.kind = Listed::Runnable;
@@ -1549,7 +1572,7 @@ fn open_shelf() -> Result<(), UiError> {
    let footer = row(8, (0, 0))?;
    let old = STATE.with_borrow_mut(|state| state.page.take());
    drop(old);
-   let shown = open_dialog(
+   let shown = open_wide_dialog(
       &Dialog {
          // The title is the root's first child, whose count changes as the
          // sources load.
@@ -1826,8 +1849,9 @@ struct Muffinshelf;
    grants: [surfaces, plugins, http],
    platform: "desktop",
    description: "A plugin store for things Cindercord doesn't ship: plugins from the sources you add, and your own GitHub links.",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "Cindercord",
+   min_sunbird: "2026.12.25.1200",
 )]
 impl Plugin for Muffinshelf {
    async fn init() -> Result<(), String> {
@@ -1883,11 +1907,17 @@ impl Plugin for Muffinshelf {
                state.kind = Listed::Runnable;
                state.limit = SHOWN;
                state.refusal = None;
+               state.focuses = tab == Tab::Browse;
             });
             if tab == Tab::Installed {
                refresh_owned();
             }
             redraw();
+         },
+         (TAG_FOLDER, Event::Press) => {
+            if let Err(err) = store(PluginStoreOp::OpenFolder.name(), "{}") {
+               toast(&format!("Couldn't open it: {}", surface_error(err)));
+            }
          },
          (TAG_SEARCH, Event::Input(query) | Event::Submit(query)) => search(query),
          (TAG_SOURCE_FILTER, Event::Input(value)) => {

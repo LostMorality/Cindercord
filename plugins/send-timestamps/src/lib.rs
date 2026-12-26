@@ -1,5 +1,4 @@
 mod picker;
-mod shown;
 
 use std::cell::RefCell;
 
@@ -239,8 +238,8 @@ struct SendTimestamps;
    settings: Options,
    tags: Hook,
    description: "Send timestamps easily via chat box button & text shortcuts. Read the extended description!",
-   version: "1.1.0",
-   min_sunbird: "2026.12.20.2205",
+   version: "1.1.1",
+   min_sunbird: "2026.12.25.1200",
    author: "amaanq",
 )]
 impl Plugin for SendTimestamps {

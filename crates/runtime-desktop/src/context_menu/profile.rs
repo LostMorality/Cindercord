@@ -35,6 +35,7 @@ use super::{
    Rows as _,
    holds_menu,
    item_token,
+   look,
    new_item,
 };
 use crate::{
@@ -258,6 +259,11 @@ fn add(vec: *mut RawMenuVec, user: u64) {
          && row.danger
       {
          item.put(at, ITEM_DANGER);
+      }
+      if let Some(at) = kind.menu.style.icon
+         && let Some(icon) = look(row.icon.as_deref(), row.color)
+      {
+         item.put(at, icon);
       }
       // SAFETY: `push` moves one item, which fits `item`, into the live `Vec`.
       unsafe { kind.pusher().push(vec.cast(), item.as_mut_ptr()) };

@@ -21,16 +21,29 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::message_toolbar::{
+   self,
    COMMAND_MESSAGE,
    MessageToolbar,
 };
 
 use crate::{
+   composer::{
+      buttons,
+      surface::{
+         self,
+         ButtonPlace,
+         ContextButton,
+      },
+   },
    context_menu,
    gpui::{
       self,
+      RawAnyElement,
+      RcFnVtbl,
       SharedString,
    },
+   located,
+   modal,
 };
 
 type Node = *mut c_void;
@@ -85,6 +98,8 @@ static RECEIVE: [OnceLock<ReceiveFn>; 2] = [const { OnceLock::new() }; 2];
 /// The tags of the command the buttons send, read off the first one.
 static COMMAND: OnceLock<[u64; 2]> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
+/// Whether a button takes the element that hears its right clicks.
+static CONTEXT: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
    /// The click token of the plugin button being built.
@@ -96,10 +111,33 @@ pub fn ready() -> bool {
    READY.load(Ordering::Acquire)
 }
 
+/// Whether plugins hear right and middle clicks on their buttons.
+pub fn tells_context() -> bool {
+   ready() && CONTEXT.load(Ordering::Acquire)
+}
+
+/// Finds out whether the buttons can hear right clicks, once the account row's
+/// components are known.
+pub fn install_context(ix: &located::LazyIndex<'_>) {
+   let parent = buttons::component_parent();
+   if !ready() || parent == 0 {
+      return;
+   }
+   let found = located::HEADER.get(ix).and_then(|header| {
+      located::get("message_toolbar::same_nodes", || {
+         message_toolbar::same_nodes(ix, header.child_node, parent)
+      })
+   });
+   match found {
+      Ok(()) => CONTEXT.store(true, Ordering::Release),
+      Err(err) => log::warn!("message toolbar: {err}, plugins hear no right clicks on it"),
+   }
+}
+
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let (found, header) = match (
-      crate::located::MESSAGE_TOOLBAR.get(ix),
-      crate::located::HEADER.get(ix),
+      located::MESSAGE_TOOLBAR.get(ix),
+      located::HEADER.get(ix),
    ) {
       (Ok(found), Ok(header)) => (found, header),
       (Err(err), _) | (_, Err(err)) => {
@@ -205,6 +243,7 @@ unsafe extern "C" fn react_detour(node: Node, shown: usize, cx: Context) -> Node
    };
    let buttons =
       std::panic::catch_unwind(|| context_menu::toolbar_buttons(message)).unwrap_or_default();
+   let hears = tells_context() && surface::hears_context(ButtonPlace::Message);
    let mut row = node;
    for button in buttons {
       let id = gpui::intern_str(&format!("sunbird-{}", button.action));
@@ -237,12 +276,87 @@ unsafe extern "C" fn react_detour(node: Node, shown: usize, cx: Context) -> Node
                )
             },
          };
+         let built = if hears { over(built, &button) } else { built };
          row = (calls.child_node)(row, built);
       }
       BUILDING.set(None);
    }
    // SAFETY: forwards the call's own arguments.
    unsafe { (REACT.wait())(row, shown, cx) }
+}
+
+/// `built` with an unseen element over it that hears `button`'s right and
+/// middle clicks, which a command never tells of.
+fn over(built: Node, button: &context_menu::ToolbarButton) -> Node {
+   let key = gpui::intern_str(&format!("sunbird-context-{}", button.action));
+   buttons::push_component(built, key, button.token, &OVER_VTBL)
+}
+
+static OVER_VTBL: RcFnVtbl = RcFnVtbl {
+   drop_in_place: gpui::noop_drop as *const c_void,
+   ..RcFnVtbl::for_u64(draw_over as *const c_void)
+};
+
+/// `Fn::call(&self, (&mut Window, &mut App)) -> AnyElement`.
+unsafe extern "C" fn draw_over(
+   out: *mut RawAnyElement,
+   token: *const u64,
+   _window: usize,
+   app: usize,
+) -> *mut RawAnyElement {
+   // SAFETY: GPUI passes the `u64` in the `Rc` `push_component` made.
+   let token = unsafe { token.read() };
+   let element = std::panic::catch_unwind(|| {
+      gpui::with_app(std::ptr::with_exposed_provenance_mut(app), || {
+         let mut div = gpui::raw_div()?;
+         gpui::style_div(&mut div, |s| {
+            s.set(s.at.position, gpui::POSITION_ABSOLUTE);
+            s.lengths(&s.at.inset, gpui::gpui_px(0.0));
+         });
+         modal::listen_mouse_down(
+            &mut div,
+            std::ptr::without_provenance_mut(usize::try_from(token).ok()?),
+            &PRESS_VTBL,
+         );
+         gpui::div_any(div)
+      })
+   })
+   .ok()
+   .flatten()
+   .or_else(|| gpui::div_any(gpui::raw_div()?));
+   if let Some(element) = element {
+      // SAFETY: `out` is Discord's `AnyElement` return slot.
+      unsafe { out.write(element) };
+   }
+   out
+}
+
+/// A press over a plugin's button. It is zero-sized, so the button's token
+/// rides in its data pointer, which GPUI never reads or frees.
+static PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(pressed as *const c_void);
+
+/// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
+unsafe fn pressed(
+   data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != modal::PHASE_BUBBLE || !modal::hovered(hitbox, window) {
+         return;
+      }
+      // SAFETY: GPUI hands listeners its live MouseDownEvent.
+      let Some(mouse) = (unsafe { ContextButton::of(event) }) else {
+         return;
+      };
+      if context_menu::toolbar_context(data as u64, mouse) {
+         // SAFETY: GPUI hands mouse listeners the live `&mut App`.
+         unsafe { modal::stop_propagation(app) };
+      }
+   });
 }
 
 /// Names a plugin's button in its command, in place of the message.

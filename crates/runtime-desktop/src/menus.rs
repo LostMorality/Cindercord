@@ -6,7 +6,9 @@
 //! which targets a menu is on and hand the rows this module collects to the
 //! same item constructors plugin actions use. A menu on an image in a message
 //! is on `message` and `image` at once, so a plugin listening on either adds
-//! its rows.
+//! its rows. The one on the picture open in the media viewer, web's
+//! `image-context`, is on `image` alone, with the picture's address as `src`
+//! and `"viewer":true`.
 //!
 //! GPUI rebuilds an open menu every frame, so a listener's answer is kept for
 //! [`FRESH`] per thing the menu is on. Presses go to a worker thread, as the
@@ -41,10 +43,13 @@ use phoenix_runtime::{
 };
 use serde::Deserialize;
 
-use crate::surfaces::unhooked;
+use crate::{
+   menu_sliders,
+   surfaces::unhooked,
+};
 
 /// Every target name a plugin can listen on, hooked in this build or not.
-pub const TARGETS: [&str; 17] = [
+pub const TARGETS: [&str; 23] = [
    "message",
    "image",
    "link",
@@ -61,13 +66,18 @@ pub const TARGETS: [&str; 17] = [
    "category",
    "guild",
    "guild-header",
+   "folder",
+   "role",
+   "channel-mention",
+   "stream",
+   "textarea",
+   "channel-attach",
    "search-result",
 ];
 
 /// Equicord menus Discord's native client builds without a hook this build
 /// has found, refused as not found rather than as invalid.
-const UNHOOKED: [&str; 4] = [
-   "textarea",
+const UNHOOKED: [&str; 3] = [
    "expression-picker",
    "settings-cog",
    "attachment",
@@ -78,11 +88,13 @@ const FRESH: Duration = Duration::from_millis(500);
 /// Cached answers kept at most.
 const CACHED_MAX: usize = 256;
 /// Rows and submenu rows one listener adds to one menu at most.
-const ROWS_MAX: usize = 32;
+const ROWS_MAX: usize = 200;
+/// Submenus in one another at most.
+const DEPTH_MAX: usize = 4;
 /// Characters a row's label keeps.
 const LABEL_MAX: usize = 100;
 /// Pending presses kept, oldest dropped first.
-const PRESSES_MAX: usize = 512;
+const PRESSES_MAX: usize = 1024;
 /// The longest native row id [`Row::after`] names; Discord's ids are short
 /// and inline.
 const AFTER_MAX: usize = 32;
@@ -92,7 +104,7 @@ const GROUP_MAX: usize = 8;
 const TOKEN_BASE: u64 = 1 << 60;
 
 /// One row a listener answers.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Row {
    pub id:       String,
    pub label:    String,
@@ -101,19 +113,32 @@ pub struct Row {
    /// Draws a checkbox, ticked or not. Without it the row has none.
    #[serde(default)]
    pub checked:  Option<bool>,
-   /// A Mana icon name (`ReactionPlus`) or mobile drawable
-   /// (`ic_mana_reaction_plus`). Without one the row draws no icon.
+   /// A Mana icon name (`ReactionPlus`), mobile drawable
+   /// (`ic_mana_reaction_plus`), SVG source or `https` picture address.
+   /// Without one the row draws no icon.
    #[serde(default)]
    pub icon:     Option<String>,
+   /// `0xRRGGBB` for the label and the icon.
+   #[serde(default)]
+   pub color:    Option<u32>,
    #[serde(default)]
    pub children: Vec<Child>,
+   /// Draws a slider under the label, for a listener whose options say
+   /// `"sliders":true`. `pressed` listeners get its new `value` once it stands
+   /// still and when it is let go.
+   #[serde(default)]
+   pub slider:   Option<menu_sliders::Spec>,
    /// The id Discord gives one of its own rows (`copy-text`), to place this
    /// row right after it rather than with the plugin rows at the end. A menu
    /// without that row gets it at the end.
    #[serde(default)]
    pub after:    Option<String>,
+   /// As `after`, to place this row right before that one instead.
+   #[serde(default)]
+   pub before:   Option<String>,
    /// Ids Discord gives its own rows, to place this row last in the group
-   /// between separators that holds the first one the menu has. `after` wins.
+   /// between separators that holds the first one the menu has. `after` and
+   /// `before` win.
    /// Both also take the names `action.place` does.
    #[serde(default)]
    pub group:    Vec<String>,
@@ -133,17 +158,28 @@ pub struct Row {
 /// A row in a [`Row`]'s submenu.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Child {
-   pub id:      String,
-   pub label:   String,
    #[serde(default)]
-   pub danger:  bool,
+   pub id:        String,
+   #[serde(default)]
+   pub label:     String,
+   /// A line between groups, with no id or label.
+   #[serde(default)]
+   pub separator: bool,
+   #[serde(default)]
+   pub danger:    bool,
    /// [`Row::checked`].
    #[serde(default)]
-   pub checked: Option<bool>,
+   pub checked:   Option<bool>,
    /// As [`Row::icon`], but a child without one shows none, like
    /// Discord's own submenu rows.
    #[serde(default)]
-   pub icon:    Option<String>,
+   pub icon:      Option<String>,
+   /// [`Row::color`].
+   #[serde(default)]
+   pub color:     Option<u32>,
+   /// The rows of a submenu this one opens.
+   #[serde(default)]
+   pub children:  Vec<Self>,
 }
 
 /// A menu being built: the targets it is on, most specific last, and the
@@ -165,9 +201,12 @@ pub struct Shown {
    pub danger:   bool,
    pub checked:  Option<bool>,
    pub icon:     Option<String>,
+   pub color:    Option<u32>,
    pub children: Vec<ShownChild>,
    /// [`Row::after`].
    pub after:    Option<String>,
+   /// [`Row::before`].
+   pub before:   Option<String>,
    /// [`Row::group`].
    pub group:    Vec<String>,
    /// [`Row::alone`].
@@ -182,11 +221,14 @@ pub struct Shown {
 /// A [`Shown`] row's submenu row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShownChild {
-   pub token:   u64,
-   pub label:   String,
-   pub danger:  bool,
-   pub checked: Option<bool>,
-   pub icon:    Option<String>,
+   pub token:     u64,
+   pub label:     String,
+   pub separator: bool,
+   pub danger:    bool,
+   pub checked:   Option<bool>,
+   pub icon:      Option<String>,
+   pub color:     Option<u32>,
+   pub children:  Vec<Self>,
 }
 
 /// What a press token stands for.
@@ -196,7 +238,8 @@ struct Press {
    target:  &'static str,
    key:     u64,
    id:      String,
-   child:   Option<String>,
+   /// The ids of the submenu rows down to the pressed one.
+   path:    Vec<String>,
    context: Arc<str>,
 }
 
@@ -212,6 +255,7 @@ pub struct Hooked {
    pub user_location: bool,
    pub channel:       bool,
    pub guild:         bool,
+   pub folder:        bool,
    /// The menu under a server's name.
    pub guild_header:  bool,
    /// The menu a message search result opens.
@@ -235,6 +279,8 @@ pub fn supported(target: &str) -> bool {
    let hooked = hooked();
    match target {
       "message" => hooked.message,
+      #[cfg(x86_desktop)]
+      "image" if crate::context_menu::places::viewer() => true,
       "image" | "link" => hooked.message && hooked.extras,
       "user" => hooked.user,
       "guild-user" | "dm-user" | "gdm-user" | "thread-user" | "voice-user" => {
@@ -243,7 +289,11 @@ pub fn supported(target: &str) -> bool {
       "channel" | "thread" | "dm" | "gdm" | "category" => hooked.channel,
       "guild" => hooked.guild,
       "guild-header" => hooked.guild_header,
+      "folder" => hooked.folder,
       "search-result" => hooked.search_result,
+      #[cfg(x86_desktop)]
+      _ => crate::context_menu::places::hooked(target),
+      #[cfg(not(x86_desktop))]
       _ => false,
    }
 }
@@ -255,7 +305,21 @@ fn known(name: &str) -> Option<&'static str> {
 
 #[derive(Deserialize)]
 struct Options {
-   target: String,
+   target:  String,
+   #[serde(default)]
+   sliders: bool,
+}
+
+/// Whether any listener's rows may have sliders.
+fn sliding() -> bool {
+   crate::surfaces::of(Surface::Menus, "rows")
+      .iter()
+      .any(|listener| has_sliders(&listener.options))
+}
+
+/// Whether a listener with `options` may answer rows with sliders.
+fn has_sliders(options: &str) -> bool {
+   serde_json::from_str::<Options>(options).is_ok_and(|options| options.sliders)
 }
 
 /// The target a listener's options name.
@@ -297,6 +361,8 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
       crate::server_button::KIND | crate::tab_bar::KIND => return Ok(()),
       #[cfg(windows)]
       crate::link_open::KIND => return Ok(()),
+      #[cfg(all(windows, x86_desktop))]
+      crate::downloads::KIND if crate::downloads::ready() => return Ok(()),
       kind => return Err(unhooked(Surface::Menus, kind)),
    }
    let target = target_of(&listener.options)?;
@@ -305,6 +371,7 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
    }
    if listener.kind == "rows" {
       answers().forget_listener(listener.id);
+      menu_sliders::want(has_sliders(&listener.options) || sliding());
    }
    Ok(())
 }
@@ -321,6 +388,7 @@ pub fn unlistened(listener: &SurfaceListener) {
    }
    if listener.kind == "rows" {
       answers().forget_listener(listener.id);
+      menu_sliders::want(sliding());
    }
 }
 
@@ -457,28 +525,80 @@ fn parse_rows(json: &str) -> Option<Vec<Row>> {
          continue;
       }
       row.label = clip(&row.label);
+      row.slider.take_if(|slider| !slider.valid());
       row.icon = icon_name(row.icon.take());
-      row.after = row
-         .after
-         .take()
-         .filter(|id| !id.is_empty() && id.len() <= AFTER_MAX);
+      for id in [&mut row.after, &mut row.before] {
+         *id = id
+            .take()
+            .filter(|id| !id.is_empty() && id.len() <= AFTER_MAX);
+      }
       row.group
          .retain(|id| !id.is_empty() && id.len() <= AFTER_MAX);
       row.group.truncate(GROUP_MAX);
       budget -= 1;
-      let mut child_ids = HashSet::new();
-      row.children.retain(|child| {
-         !child.id.is_empty() && !child.label.trim().is_empty() && child_ids.insert(child.id.clone())
-      });
-      row.children.truncate(budget);
-      budget -= row.children.len();
-      for child in &mut row.children {
-         child.label = clip(&child.label);
-         child.icon = icon_name(child.icon.take());
-      }
+      trim_children(&mut row.children, &mut budget, DEPTH_MAX);
       kept.push(row);
    }
    Some(kept)
+}
+
+/// Cuts a submenu to what it draws, taking its rows off `budget`: rows as
+/// [`parse_rows`] keeps them, and separators only between two of them.
+fn trim_children(children: &mut Vec<Child>, budget: &mut usize, depth: usize) {
+   let mut seen = HashSet::new();
+   let mut apart = true;
+   children.retain_mut(|child| {
+      let keep = *budget > 0
+         && if child.separator {
+            !apart
+         } else {
+            !child.id.is_empty()
+               && !child.label.trim().is_empty()
+               && seen.insert(child.id.clone())
+         };
+      if !keep {
+         return false;
+      }
+      *budget -= 1;
+      apart = child.separator;
+      child.label = clip(&child.label);
+      child.icon = icon_name(child.icon.take());
+      if child.separator || depth <= 1 {
+         child.children.clear();
+      } else {
+         trim_children(&mut child.children, budget, depth - 1);
+      }
+      true
+   });
+   if children.last().is_some_and(|child| child.separator) {
+      children.pop();
+   }
+}
+
+/// `children` ready to draw. `press` is the row's they open from.
+fn show_children(presses: &mut Presses, press: &Press, children: &[Child], danger: bool) -> Vec<ShownChild> {
+   children
+      .iter()
+      .map(|child| {
+         let danger = child.danger || danger;
+         let mut press = press.clone();
+         press.path.push(child.id.clone());
+         ShownChild {
+            token: if child.separator {
+               0
+            } else {
+               presses.insert(press.clone())
+            },
+            label: child.label.clone(),
+            separator: child.separator,
+            danger,
+            checked: child.checked,
+            icon: child.icon.clone(),
+            color: child.color,
+            children: show_children(presses, &press, &child.children, danger),
+         }
+      })
+      .collect()
 }
 
 /// `icon` trimmed, or `None` when blank.
@@ -504,13 +624,19 @@ fn rows_payload(target: &str, context: &str) -> String {
    )
 }
 
-/// The JSON a `pressed` listener gets.
-fn pressed_payload(press: &Press) -> String {
+/// The JSON a `pressed` listener gets, with the `value` of a row's slider.
+fn pressed_payload(press: &Press, value: Option<f64>) -> String {
    let mut payload = serde_json::Map::new();
    payload.insert("target".to_owned(), press.target.into());
    payload.insert("id".to_owned(), press.id.clone().into());
-   if let Some(child) = &press.child {
+   if let Some(child) = press.path.last() {
       payload.insert("child".to_owned(), child.clone().into());
+   }
+   if let Some(value) = value {
+      payload.insert("value".to_owned(), value.into());
+   }
+   if press.path.len() > 1 {
+      payload.insert("path".to_owned(), press.path.clone().into());
    }
    payload.insert(
       "context".to_owned(),
@@ -548,42 +674,35 @@ pub fn rows(opened: &Opened) -> Vec<Shown> {
          if target_of(&listener.options).ok() != Some(target) {
             continue;
          }
+         let sliders = has_sliders(&listener.options);
          for row in rows_of(listener, target, opened) {
-            let mut press = Press {
+            let press = Press {
                plugin: listener.plugin.clone(),
                target,
                key: opened.key,
                id: row.id.clone(),
-               child: None,
+               path: Vec::new(),
                context: Arc::clone(&context),
             };
             let mut presses = PRESSES.lock().unwrap_or_else(PoisonError::into_inner);
-            let children = row
-               .children
-               .iter()
-               .map(|child| {
-                  let token = presses.insert(Press {
-                     child: Some(child.id.clone()),
-                     ..press.clone()
-                  });
-                  ShownChild {
-                     token,
-                     label: child.label.clone(),
-                     danger: child.danger || row.danger,
-                     checked: child.checked,
-                     icon: child.icon.clone(),
-                  }
-               })
-               .collect();
-            press.child = None;
+            let children = show_children(&mut presses, &press, &row.children, row.danger);
+            let token = presses.insert(press);
+            drop(presses);
+            // A row asked for anew keeps its token, and may have lost its slider.
+            match &row.slider {
+               Some(slider) if sliders => menu_sliders::keep(token, slider),
+               _ => menu_sliders::forget(token),
+            }
             shown.push(Shown {
-               token: presses.insert(press),
+               token,
                label: row.label,
                danger: row.danger,
                checked: row.checked,
                icon: row.icon,
+               color: row.color,
                children,
                after: row.after,
+               before: row.before,
                group: row.group,
                alone: row.alone,
                apart: row.apart,
@@ -638,6 +757,16 @@ pub fn press(token: u64) -> bool {
    if token < TOKEN_BASE {
       return false;
    }
+   send(token, None);
+   true
+}
+
+/// Tells the plugin of row `token` where its slider went.
+pub fn slid(token: u64, value: f64) {
+   send(token, Some(value));
+}
+
+fn send(token: u64, value: Option<f64>) {
    let press = PRESSES
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -646,20 +775,19 @@ pub fn press(token: u64) -> bool {
       .cloned();
    if let Some(press) = press {
       answers().forget_key(press.key);
-      let _ = worker().send(press);
+      let _ = worker().send((press, value));
    }
-   true
 }
 
-fn worker() -> &'static mpsc::Sender<Press> {
-   static WORKER: OnceLock<mpsc::Sender<Press>> = OnceLock::new();
+fn worker() -> &'static mpsc::Sender<(Press, Option<f64>)> {
+   static WORKER: OnceLock<mpsc::Sender<(Press, Option<f64>)>> = OnceLock::new();
    WORKER.get_or_init(|| {
-      let (sender, receiver) = mpsc::channel::<Press>();
+      let (sender, receiver) = mpsc::channel::<(Press, Option<f64>)>();
       let spawned = std::thread::Builder::new()
          .name("sunbird-menus".to_owned())
          .spawn(move || {
-            for press in receiver {
-               let payload = pressed_payload(&press);
+            for (press, value) in receiver {
+               let payload = pressed_payload(&press, value);
                for listener in crate::surfaces::of(Surface::Menus, "pressed") {
                   if listener.plugin == press.plugin
                      && target_of(&listener.options).ok() == Some(press.target)
@@ -699,6 +827,26 @@ pub const fn channel_target(kind: u16) -> Option<&'static str> {
       10..=12 => Some("thread"),
       _ => None,
    }
+}
+
+/// The servers in folder `id`, kept so a menu rebuilt every frame reads them
+/// once.
+#[must_use]
+pub fn folder_guilds(id: u64) -> Vec<u64> {
+   static LAST: Mutex<Option<(u64, Instant, Vec<u64>)>> = Mutex::new(None);
+   const KEPT: Duration = Duration::from_secs(5);
+   let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some((folder, at, guilds)) = last.as_ref()
+      && *folder == id
+      && at.elapsed() < KEPT
+   {
+      return guilds.clone();
+   }
+   let guilds = phoenix_runtime::state()
+      .and_then(|state| phoenix_runtime::store::folder_guilds(&state.files_dir(), id))
+      .unwrap_or_default();
+   *last = Some((id, Instant::now(), guilds.clone()));
+   guilds
 }
 
 /// How long a channel's type is trusted, which only a thread being turned
@@ -770,9 +918,10 @@ mod tests {
    fn rows_keep_a_short_after() {
       let long = "x".repeat(AFTER_MAX + 1);
       let rows = parse_rows(&format!(
-         r#"[{{"id":"a","label":"A","after":"copy-text"}},{{"id":"b","label":"B","after":""}},{{"id":"c","label":"C","after":"{long}"}},{{"id":"d","label":"D"}}]"#
+         r#"[{{"id":"a","label":"A","after":"copy-text"}},{{"id":"b","label":"B","after":""}},{{"id":"c","label":"C","after":"{long}"}},{{"id":"d","label":"D","before":"copy-text"}}]"#
       ))
       .unwrap();
+      assert_eq!(rows[3].before.as_deref(), Some("copy-text"));
       let after: Vec<_> = rows.iter().map(|row| row.after.as_deref()).collect();
       assert_eq!(after, [Some("copy-text"), None, None, None]);
    }
@@ -805,6 +954,41 @@ mod tests {
    }
 
    #[test]
+   fn submenus_nest_and_keep_lines_between_rows() {
+      let rows = parse_rows(
+         r#"[{"id":"a","label":"A","color":16711680,"children":[{"separator":true},
+            {"id":"b","label":"B","children":[{"id":"c","label":"C","color":255},{"separator":true}]},
+            {"separator":true},{"separator":true},{"id":"d","label":"D"},{"id":"d","label":"D"}]}]"#,
+      )
+      .unwrap();
+      assert_eq!(rows[0].color, Some(0xFF_0000));
+      let kept: Vec<_> = rows[0].children.iter().map(|child| child.id.as_str()).collect();
+      assert_eq!(kept, ["b", "", "d"]);
+      assert_eq!(rows[0].children[0].children.len(), 1);
+      let mut presses = Presses {
+         next:  0,
+         order: VecDeque::new(),
+         map:   HashMap::new(),
+      };
+      let press = Press {
+         plugin:  String::new(),
+         target:  "user",
+         key:     1,
+         id:      "a".to_owned(),
+         path:    Vec::new(),
+         context: Arc::from("{}"),
+      };
+      let shown = show_children(&mut presses, &press, &rows[0].children, false);
+      let inner = &shown[0].children[0];
+      assert_eq!((inner.label.as_str(), inner.color), ("C", Some(255)));
+      let payload: serde_json::Value =
+         serde_json::from_str(&pressed_payload(&presses.map[&inner.token], None)).unwrap();
+      assert_eq!(payload["child"], "c");
+      assert_eq!(payload["path"], serde_json::json!(["b", "c"]));
+      assert!(shown[1].separator && shown[1].token == 0);
+   }
+
+   #[test]
    fn rows_stop_at_the_budget() {
       let many: Vec<String> = (0..ROWS_MAX + 8)
          .map(|n| format!(r#"{{"id":"{n}","label":"{n}"}}"#))
@@ -823,7 +1007,7 @@ mod tests {
       assert_eq!(target_of(r#"{"target":"nope"}"#), Err(SurfaceError::Invalid));
       assert_eq!(target_of("null"), Err(SurfaceError::Invalid));
       assert_eq!(
-         target_of(r#"{"target":"textarea"}"#),
+         target_of(r#"{"target":"settings-cog"}"#),
          Err(SurfaceError::NotFoundInThisBuild)
       );
    }
@@ -839,12 +1023,13 @@ mod tests {
          target:  "image",
          key:     1,
          id:      "dl".to_owned(),
-         child:   Some("png".to_owned()),
+         path:    vec!["png".to_owned()],
          context: Arc::from(r#"{"message_id":"1"}"#),
       };
-      let payload: serde_json::Value = serde_json::from_str(&pressed_payload(&press)).unwrap();
+      let payload: serde_json::Value = serde_json::from_str(&pressed_payload(&press, None)).unwrap();
       assert_eq!(payload["id"], "dl");
       assert_eq!(payload["child"], "png");
+      assert!(payload.get("path").is_none());
       assert_eq!(payload["context"]["message_id"], "1");
    }
 
@@ -861,7 +1046,7 @@ mod tests {
             target: "user",
             key,
             id: String::new(),
-            child: None,
+            path: Vec::new(),
             context: Arc::from("{}"),
          }
       };

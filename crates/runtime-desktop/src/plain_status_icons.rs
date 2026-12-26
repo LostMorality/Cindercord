@@ -21,6 +21,11 @@ use std::sync::{
    },
 };
 
+#[cfg(x86_desktop)]
+use phoenix_sigs::locate::{
+   CodePatch,
+   apply_all,
+};
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::plain_status_icons;
 
@@ -30,6 +35,7 @@ const ONLINE: &str = "mana/status-online.svg";
 /// Online among Discord's statuses, before idle, do not disturb, streaming and
 /// offline.
 const ONLINE_STATUS: u8 = 0;
+const OFFLINE: u8 = 4;
 
 /// `fn(out, status, width, is_mobile) -> out`, from
 /// [`plain_status_icons::status_mask`]. Only the last one's low byte is set.
@@ -37,6 +43,18 @@ type MaskFn = unsafe extern "C" fn(*mut u8, u8, f32, u8) -> *mut u8;
 
 static PATCH: PatchHold = PatchHold::new("status shapes");
 static ORIG_MASK: OnceLock<MaskFn> = OnceLock::new();
+/// `fn(out, &size, status, is_mobile, is_typing) -> out`, the shape between two
+/// statuses.
+#[cfg(x86_desktop)]
+type ChangeFn = unsafe extern "C" fn(*mut u8, *const f32, u8, u8, u8) -> *mut u8;
+#[cfg(x86_desktop)]
+static ORIG_CHANGE: OnceLock<ChangeFn> = OnceLock::new();
+/// What keeps the phone to online people, for `color-mobile-status`.
+#[cfg(x86_desktop)]
+static PHONES: OnceLock<Vec<CodePatch>> = OnceLock::new();
+/// Plugins holding `color-mobile-status`.
+static PHONE_HOLDERS: Mutex<usize> = Mutex::new(0);
+static PHONE_HELD: AtomicBool = AtomicBool::new(false);
 /// Plugins holding the tweak.
 static HOLDERS: Mutex<usize> = Mutex::new(0);
 static HELD: AtomicBool = AtomicBool::new(false);
@@ -60,6 +78,105 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    PATCH.install(crate::located::get("plain_status_icons::online_shape", || {
       plain_status_icons::online_shape(ix)
    }));
+   #[cfg(x86_desktop)]
+   install_phone(image, ix);
+}
+
+#[cfg(x86_desktop)]
+fn install_phone(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let found = crate::located::get("plain_status_icons::phone_status", || {
+      plain_status_icons::phone_status(ix)
+   });
+   let outcome = found.and_then(|found| {
+      // SAFETY: from `prepare`, before Discord's threads run, and the locator
+      // checked the function's arguments.
+      let orig = unsafe {
+         crate::hook_sret::<ChangeFn>(
+            image,
+            found.change,
+            change as *const () as usize,
+            "changing status",
+         )
+      }
+      .ok_or("the shape of a changing status is not hookable")?;
+      let _ = ORIG_CHANGE.set(orig);
+      if ORIG_MASK.get().is_none() {
+         return Err("the status mask is not hooked".to_owned());
+      }
+      let _ = PHONES.set(found.patches);
+      Ok(())
+   });
+   crate::health::record("phone_status_color", crate::health::Kind::Feature, outcome);
+}
+
+/// Has idle people and those on do not disturb keep the phone while they are
+/// on one. False where this build's checks were not found.
+#[cfg(x86_desktop)]
+pub fn acquire_phones() -> bool {
+   let Some(patches) = PHONES.get() else {
+      return false;
+   };
+   let mut holders = PHONE_HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
+   if *holders == 0 && !write_phones(patches, true) {
+      write_phones(patches, false);
+      return false;
+   }
+   *holders += 1;
+   PHONE_HELD.store(true, Ordering::Release);
+   drop(holders);
+   crate::mana_theme::repaint();
+   true
+}
+
+#[cfg(not(x86_desktop))]
+pub const fn acquire_phones() -> bool {
+   false
+}
+
+/// Drops a hold [`acquire_phones`] took.
+pub fn release_phones() {
+   let mut holders = PHONE_HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
+   *holders = holders.saturating_sub(1);
+   if *holders == 0 {
+      PHONE_HELD.store(false, Ordering::Release);
+      #[cfg(x86_desktop)]
+      if let Some(patches) = PHONES.get() {
+         write_phones(patches, false);
+      }
+   }
+   drop(holders);
+   crate::mana_theme::repaint();
+}
+
+#[cfg(x86_desktop)]
+fn write_phones(patches: &[CodePatch], on: bool) -> bool {
+   let Some(state) = phoenix_runtime::state() else {
+      return false;
+   };
+   // SAFETY: each patch is one byte, and between the two of the check a
+   // status is compared for equal with 3 or for under 0, which no phone passes.
+   unsafe { apply_all(&state.image, patches, on) }
+      .inspect_err(|err| log::error!("phone status: {err}"))
+      .is_ok()
+}
+
+/// Asks for the online shape, which the phone hangs on, for anyone drawn as
+/// one.
+#[cfg(x86_desktop)]
+unsafe extern "C" fn change(
+   out: *mut u8,
+   size: *const f32,
+   status: u8,
+   is_mobile: u8,
+   is_typing: u8,
+) -> *mut u8 {
+   let Some(orig) = ORIG_CHANGE.get().copied() else {
+      return out;
+   };
+   let phone = PHONE_HELD.load(Ordering::Acquire);
+   let (status, is_mobile) = drawn_as(held(), phone, status, is_mobile);
+   // SAFETY: Discord's own arguments, the status one it has.
+   unsafe { orig(out, size, status, is_mobile, is_typing) }
 }
 
 pub fn acquire() -> bool {
@@ -89,19 +206,23 @@ pub fn held() -> bool {
 }
 
 /// Makes every status' mask that of the online one while the tweak is held. A
-/// phone stays one where its status is online.
+/// phone stays one where its status is online, or everywhere with
+/// `color-mobile-status`.
 unsafe extern "C" fn mask(out: *mut u8, status: u8, width: f32, is_mobile: u8) -> *mut u8 {
    let Some(orig) = ORIG_MASK.get().copied() else {
       return out;
    };
-   let (status, is_mobile) = drawn_as(held(), status, is_mobile);
+   let phone = PHONE_HELD.load(Ordering::Acquire);
+   let (status, is_mobile) = drawn_as(held(), phone, status, is_mobile);
    // SAFETY: Discord's own arguments, the status one it has.
    unsafe { orig(out, status, width, is_mobile) }
 }
 
 /// The status and whether it is on a phone, whose shape is drawn for `status`.
-const fn drawn_as(plain: bool, status: u8, is_mobile: u8) -> (u8, u8) {
-   if plain && status != ONLINE_STATUS {
+const fn drawn_as(plain: bool, phone: bool, status: u8, is_mobile: u8) -> (u8, u8) {
+   if phone && is_mobile & 1 != 0 && status != OFFLINE {
+      (ONLINE_STATUS, is_mobile)
+   } else if plain && status != ONLINE_STATUS {
       (ONLINE_STATUS, 0)
    } else {
       (status, is_mobile)
@@ -236,10 +357,20 @@ mod tests {
    #[test]
    fn a_status_is_a_circle_unless_it_is_online_on_a_phone() {
       for status in 1..5 {
-         assert_eq!(drawn_as(true, status, 1), (ONLINE_STATUS, 0));
-         assert_eq!(drawn_as(false, status, 1), (status, 1));
+         assert_eq!(drawn_as(true, false, status, 1), (ONLINE_STATUS, 0));
+         assert_eq!(drawn_as(false, false, status, 1), (status, 1));
       }
-      assert_eq!(drawn_as(true, ONLINE_STATUS, 1), (ONLINE_STATUS, 1));
+      assert_eq!(drawn_as(true, false, ONLINE_STATUS, 1), (ONLINE_STATUS, 1));
+   }
+
+   #[test]
+   fn a_phone_stays_one_whatever_its_status() {
+      for status in 0..OFFLINE {
+         assert_eq!(drawn_as(false, true, status, 1), (ONLINE_STATUS, 1));
+         assert_eq!(drawn_as(true, true, status, 1), (ONLINE_STATUS, 1));
+         assert_eq!(drawn_as(false, true, status, 0), (status, 0));
+      }
+      assert_eq!(drawn_as(false, true, OFFLINE, 1), (OFFLINE, 1));
    }
 
    #[test]

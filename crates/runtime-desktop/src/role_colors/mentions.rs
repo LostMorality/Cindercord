@@ -7,10 +7,7 @@ use std::sync::OnceLock;
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::RoleColorPlace;
-use phoenix_sigs::locate::role_colors::{
-   self,
-   MentionStyle,
-};
+use phoenix_sigs::locate::role_colors::MentionStyle;
 
 /// The tags of a style's mention.
 const ROLE: u32 = 0;
@@ -21,9 +18,7 @@ type StyleAt = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
 static HOOK: OnceLock<(MentionStyle, StyleAt)> = OnceLock::new();
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("role_colors::mention_style", || {
-      role_colors::mention_style(ix)
-   }) {
+   let found = match crate::located::MENTION_STYLE.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("role colors: {err}, mentions keep their color");

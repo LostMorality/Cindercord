@@ -1,5 +1,7 @@
+use phoenix_runtime::Surface;
 use plugin_harness::{
    Event,
+   Host,
    Message,
    scenario,
 };
@@ -125,4 +127,20 @@ scenario!(passes_over_a_broken_regex, |app| {
 
    // The log and the Regex Helper tell which ones are broken.
    assert_eq!(app.toasts(), [""; 0]);
+});
+
+scenario!(tests_the_patterns_on_the_settings_page, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   app.offers(Surface::SettingsPages);
+   app.setting("blockedWords").text("sp[o0]iler");
+   assert!(app.settings_card(Some("regexHelper")).is_none());
+
+   app.setting("useRegex").switch(true);
+   let card = app.settings_card(Some("regexHelper")).expect("the card");
+   assert_eq!(card.texts(), ["Regex Helper", "sp[o0]iler"]);
+
+   app.setting("useRegex").switch(false);
+   assert!(app.settings_card(Some("regexHelper")).is_none());
 });

@@ -17,18 +17,48 @@ use crate::surfaces::unhooked;
 const AREA: Surface = Surface::Window;
 
 pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
-   Err(unhooked(AREA, call.op))
-}
-
-pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
-   if listener.kind == "click" && input::ready() {
-      Ok(())
-   } else {
-      Err(unhooked(AREA, &listener.kind))
+   match call.op {
+      "no-flash" if crate::jump_flash::quiet() => Ok("null".to_owned()),
+      #[cfg(x86_desktop)]
+      "selected-text" => {
+         let text = crate::chat_selection::text()?;
+         Ok(serde_json::json!(text).to_string())
+      },
+      #[cfg(x86_desktop)]
+      "create-thread" => create_thread(call.args),
+      op => Err(unhooked(AREA, op)),
    }
 }
 
-pub const fn unlistened(_listener: &SurfaceListener) {}
+/// Opens the window that makes a thread of a message.
+#[cfg(x86_desktop)]
+fn create_thread(args: &str) -> Result<String, SurfaceError> {
+   let message = serde_json::from_str::<serde_json::Value>(args)
+      .ok()
+      .and_then(|args| args["message"].as_str()?.parse().ok())
+      .ok_or(SurfaceError::Invalid)?;
+   match crate::double_click::pane::queue_thread(message) {
+      Ok(()) => Ok("null".to_owned()),
+      Err(phoenix_runtime::UiRefusal::NotFoundInThisBuild) => Err(unhooked(AREA, "create-thread")),
+      Err(_) => Err(SurfaceError::Failed),
+   }
+}
+
+pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
+   match listener.kind.as_str() {
+      "click" if input::ready() => Ok(()),
+      // Its events come from the draw hook of the overlays.
+      "channel-changed" if crate::modal::hooked() => {
+         crate::navigate::watch();
+         Ok(())
+      },
+      kind => Err(unhooked(AREA, kind)),
+   }
+}
+
+pub fn unlistened(_listener: &SurfaceListener) {
+   crate::navigate::unwatch();
+}
 
 #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
 mod input {
@@ -131,8 +161,8 @@ mod input {
    /// # Safety
    ///
    /// `event` is null or the live `PlatformInput` being dispatched to
-   /// `window`.
-   pub unsafe fn see(window: usize, event: *const u8) {
+   /// `window` in an update of the live `app`.
+   pub unsafe fn see(window: usize, event: *const u8, app: *mut std::ffi::c_void) {
       if event.is_null() {
          return;
       }
@@ -142,9 +172,7 @@ mod input {
       // SAFETY: every `PlatformInput` starts with its tag.
       let tag = unsafe { event.cast::<u32>().read_unaligned() };
       let release = tag == up.tag;
-      if !release && tag.wrapping_add(PRESS_BEFORE_RELEASE) != up.tag
-         || !crate::surfaces::any(super::AREA, "click")
-      {
+      if !release && tag.wrapping_add(PRESS_BEFORE_RELEASE) != up.tag {
          return;
       }
       // SAFETY: a press or a release, which the locator found laid out alike.
@@ -154,6 +182,13 @@ mod input {
             event.add(up.position).cast::<[f32; 2]>().read_unaligned(),
          )
       };
+      if !release && button == LEFT {
+         // SAFETY: the caller's App, before anything handled the input.
+         unsafe { crate::chat_selection::pressed(app) };
+      }
+      if !crate::surfaces::any(super::AREA, "click") {
+         return;
+      }
       if clicked(&PRESSED, window, release, button, position) {
          send(position);
       }

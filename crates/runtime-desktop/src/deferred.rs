@@ -235,6 +235,11 @@ pub unsafe fn start(drawn: &[RawAnyElement]) -> Vec<usize> {
    floats
 }
 
+/// Whether [`overlay`] can draw over everything else.
+pub fn ready() -> bool {
+   SYMBOLS.get().is_some()
+}
+
 /// `element`, one of the page's overlays, over the page's bars, or as it was
 /// where this build can't have it there. Ones lifted keep the order they are
 /// drawn in. A `priority` from [`crate::stacking`] puts it over a window of

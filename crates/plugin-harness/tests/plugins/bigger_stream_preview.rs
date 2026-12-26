@@ -2,9 +2,12 @@ use plugin_harness::{
    Api,
    App,
    Change,
+   Host,
    User,
    scenario,
 };
+use phoenix_runtime::Surface;
+use serde_json::json;
 
 const SERVER: u64 = 40;
 const STAGE: u64 = 41;
@@ -78,4 +81,26 @@ scenario!(says_when_a_stream_has_no_preview_yet, |app| {
    app.user_action().press(user);
 
    assert_eq!(app.toasts(), ["This stream has no preview yet"]);
+});
+
+scenario!(a_streams_own_menu_has_the_row_too, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   app.offers(Surface::Menus);
+   app.restart();
+   let user = app.user();
+   app.reply(preview(user), 404);
+   let stream = json!({
+      "user_id": user.id().to_string(),
+      "channel_id": STAGE.to_string(),
+      "guild_id": SERVER.to_string(),
+   });
+
+   let rows = app.menu_rows("stream", &stream);
+   assert_eq!(rows.len(), 1);
+   assert_eq!(rows[0]["label"], "View Stream Preview");
+   app.press_menu_row("stream", &stream, &["view-stream-preview"]);
+
+   assert_eq!(app.requests(), [preview(user)]);
 });

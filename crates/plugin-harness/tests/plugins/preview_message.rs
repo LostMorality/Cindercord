@@ -9,6 +9,8 @@ scenario!(shows_what_the_message_box_holds, |app| {
    assert_eq!(app.toasts(), [""; 0]);
    let preview = app.added().expect("the preview is in the chat");
    assert_eq!(preview.content(), "**bold** and <@42>");
+   // Its author is the account, which has no display name, and no bot.
+   assert_eq!(preview.author_name(), None);
    app.type_message("second draft");
    app.button(MountSlot::ComposerActions).press();
    assert_eq!(app.added().unwrap().content(), "second draft");

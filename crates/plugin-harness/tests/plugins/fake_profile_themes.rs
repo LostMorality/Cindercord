@@ -1,7 +1,9 @@
 use phoenix_runtime::Chosen;
 use plugin_harness::{
    App,
+   Host,
    Read,
+   Surface,
    User,
    scenario,
 };
@@ -149,6 +151,26 @@ scenario!(copies_the_colors_from_its_page, |app| {
 
    assert_eq!(app.copied(), [hidden("[#112233,#445566]")]);
    assert_eq!(app.toasts(), ["Copied to clipboard!"]);
+});
+
+scenario!(shows_a_profile_in_the_picked_colors, |app| {
+   assert!(app.settings_card(Some("preview")).is_none());
+   if matches!(app.host(), Host::Android) {
+      return;
+   }
+   app.offers(Surface::SettingsPages);
+   app.restart();
+   let card = || app.settings_card(Some("preview")).expect("the card");
+   app.wait_until("the user on the card", |_| !card().texts().is_empty());
+   assert_eq!(card().texts(), ["me", "me"]);
+   assert_eq!(card().images().len(), 1);
+   app.setting("primaryColor").text("#112233");
+   app.setting("accentColor").text("#445566");
+   assert_eq!(card().backgrounds(), [
+      "#112233 #445566",
+      "#00000099",
+      "#112233"
+   ]);
 });
 
 scenario!(separates_guild_colors_and_keeps_real_ones, |app| {

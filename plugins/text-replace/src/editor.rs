@@ -48,6 +48,7 @@ use super::{
          Text,
          TextStyle,
          UiError,
+         mount,
          open_page,
          toast,
       },
@@ -548,13 +549,14 @@ fn share(root: &Node) -> Result<(), UiError> {
    Ok(())
 }
 
-fn try_open() -> Result<(), UiError> {
+/// Builds the editor and puts it where `show` does.
+fn put(show: impl FnOnce(&Node) -> Result<Mounted, UiError>) -> Result<(), UiError> {
    EDITOR.set(None);
    let root = Node::create(PAGE, &Component::Column(stack(Space::Md)))?;
    let outcome = tester(&root)?;
    let sections = [section(&root, Kind::Simple)?, section(&root, Kind::Regex)?];
    share(&root)?;
-   let mounted = open_page("TextReplace", &root)?;
+   let mounted = show(&root)?;
    EDITOR.set(Some(Editor {
       _mounted: mounted,
       tested: String::new(),
@@ -565,8 +567,14 @@ fn try_open() -> Result<(), UiError> {
    Ok(())
 }
 
+/// Puts the editor on the settings page in place of the notice `key`, where
+/// the client takes nodes there.
+pub fn embed(key: &str) -> Result<(), UiError> {
+   put(|root| mount(&format!("settings-page:{key}"), root))
+}
+
 pub fn open() {
-   if let Err(err) = try_open() {
+   if let Err(err) = put(|root| open_page("TextReplace", root)) {
       write(Level::Warn, &format!("the rules: {}", err.name()));
       toast("Couldn't open the rules");
    }

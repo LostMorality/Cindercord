@@ -1,6 +1,9 @@
 use std::time::Duration;
 
-use phoenix_runtime::Look;
+use phoenix_runtime::{
+   Look,
+   Surface,
+};
 use plugin_harness::{
    App,
    scenario,
@@ -44,6 +47,13 @@ fn both(main: &str, mono: &str) -> Option<(String, String)> {
    Some((main.to_owned(), mono.to_owned()))
 }
 
+/// What was asked of other sites, past the fonts the results are shown in.
+fn fetched(app: &App) -> Vec<String> {
+   let mut fetched = app.fetched();
+   fetched.retain(|url| !url.contains(":wght@400;700&"));
+   fetched
+}
+
 /// Types `query` and lets the wait after the last key pass.
 fn type_query(app: &App, query: &str) {
    app.page().type_text(0, query);
@@ -79,7 +89,7 @@ scenario!(lists_what_google_fonts_finds, |app| {
       "Nobody",
       PANGRAM,
    ]);
-   assert_eq!(app.fetched(), [SEARCH]);
+   assert_eq!(fetched(app), [SEARCH]);
 });
 
 scenario!(applies_the_font_pressed_and_resets_it, |app| {
@@ -165,7 +175,7 @@ scenario!(downloads_a_font_that_is_not_installed, |app| {
    app.page().press_box(0);
 
    assert_eq!(fonts(app), both("Open Sans", "Open Sans"));
-   assert_eq!(app.fetched(), [
+   assert_eq!(fetched(app), [
       SEARCH.to_owned(),
       sheet("Open%20Sans"),
       "https://fonts.gstatic.com/s/Open%20Sans/300.ttf".to_owned(),
@@ -184,7 +194,7 @@ scenario!(takes_font_files_from_google_alone, |app| {
    app.page().press_box(0);
 
    assert_eq!(fonts(app), None);
-   assert_eq!(app.fetched().len(), 2);
+   assert_eq!(fetched(app).len(), 2);
 });
 
 scenario!(a_font_that_does_not_download_leaves_discords, |app| {
@@ -206,20 +216,20 @@ scenario!(clears_the_list_with_the_text, |app| {
    type_query(app, "");
 
    assert_eq!(app.page().texts(), ["Click on any font to apply it."]);
-   assert_eq!(app.fetched().len(), 1);
+   assert_eq!(fetched(app).len(), 1);
 });
 
 scenario!(shows_nothing_when_google_answers_badly, |app| {
    app.web(SEARCH, 500, &"broken");
    search(app, "inter");
-   assert_eq!(app.fetched(), [SEARCH]);
+   assert_eq!(fetched(app), [SEARCH]);
    assert_eq!(app.page().texts(), ["Click on any font to apply it."]);
 });
 
 scenario!(shows_nothing_when_no_font_matches, |app| {
    app.web(SEARCH, 200, &json!([[]]));
    search(app, "zzzz");
-   assert_eq!(app.fetched(), [SEARCH]);
+   assert_eq!(fetched(app), [SEARCH]);
    assert_eq!(app.page().texts(), ["Click on any font to apply it."]);
 });
 
@@ -231,7 +241,7 @@ scenario!(searches_once_after_the_last_key, |app| {
    app.page().type_text(0, "in");
    type_query(app, "int");
 
-   assert_eq!(app.fetched(), [SEARCH]);
+   assert_eq!(fetched(app), [SEARCH]);
    assert!(app.page().texts().contains(&"Inter"));
 });
 
@@ -256,7 +266,7 @@ scenario!(drops_a_search_its_page_closed_on, |app| {
    app.setting("fontSearch").press();
    app.elapse(Duration::from_millis(600));
 
-   assert!(app.fetched().is_empty());
+   assert!(fetched(app).is_empty());
    assert_eq!(app.page().texts(), ["Click on any font to apply it."]);
 });
 
@@ -274,4 +284,23 @@ scenario!(keeps_the_list_when_a_font_has_odd_data, |app| {
       "Roboto",
       PANGRAM,
    ]);
+});
+
+scenario!(searches_on_the_settings_page_in_the_fonts_found, |app| {
+   app.offers(Surface::SettingsPages);
+   app.restart();
+   answer(app, &[font("Inter", &["Rasmus Andersson"]), font("Nobody", &[])]);
+   let card = || app.settings_card(Some("fontSearch")).expect("the card");
+   assert_eq!(card().texts(), ["Search Google Fonts", "Click on any font to apply it."]);
+
+   card().type_text(0, "in");
+   app.elapse(Duration::from_millis(600));
+   let inter = "Inter".to_owned();
+   assert_eq!(card().fonts(), [
+      (inter.clone(), inter.clone()),
+      (PANGRAM.to_owned(), inter.clone()),
+   ]);
+
+   card().press_box(0);
+   assert_eq!(fonts(app), both("Inter", ""));
 });

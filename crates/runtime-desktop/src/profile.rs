@@ -11,6 +11,9 @@
 //! corner instead, and one with `place: "actions"` as a square icon button in
 //! the profile's action row, before Discord's More button. Both also draw on
 //! the signed-in user's own profile, which gets no row of buttons. One with
+//! `place: "name"` is a bare icon of its own `size` in a wrapping row under
+//! the name, `gap` pixels apart, on the banner where that can't be hooked. One
+//! with
 //! `place: "roles"` is a small icon button after the role pills, see
 //! [`crate::role_rows`], and the `popout` operation opens
 //! [`crate::popout`] beside it or beside the role last pressed.
@@ -122,7 +125,7 @@ const FONT_WEIGHT: f32 = 500.0;
 const MAX_CACHE_ENTRIES: usize = 1024;
 /// Most of one kind a plugin adds to one profile, so one plugin cannot fill
 /// the card.
-const MAX_ITEMS: usize = 16;
+const MAX_ITEMS: usize = 48;
 /// The most rows in a plugin's own tab.
 const MAX_TAB_ITEMS: usize = 100;
 const MAX_LINES: usize = 32;
@@ -149,6 +152,12 @@ const PILL_PAD: f32 = 9.0;
 const PILL_GAP: f32 = 6.0;
 const PILL_FONT: f32 = 10.0;
 const PILL_ICON: f32 = 12.0;
+/// A bottom right pill's distances from the banner's edges.
+const PILL_LOW: f32 = 4.0;
+const PILL_LOW_SIDE: f32 = 16.0;
+/// Over the row of icons under the name.
+#[cfg(x86_desktop)]
+const UNDER_TOP: f32 = 8.0;
 const SWATCH: f32 = 10.0;
 /// Action row squares, Discord's small secondary icon buttons.
 const SQUARE: f32 = 32.0;
@@ -205,6 +214,9 @@ static ROLE_CHIP_VTBL: RcFnVtbl = RcFnVtbl::zst(role_chip_press as *const c_void
 static MORE: OnceLock<MoreFn> = OnceLock::new();
 /// The banner builder's call, when hooked.
 static BANNER: OnceLock<BannerFn> = OnceLock::new();
+/// The name block's builder call, when hooked, and where its profile argument
+/// keeps the user's id.
+static IDENTITY: OnceLock<(BannerFn, usize)> = OnceLock::new();
 /// Where `ProfileView` keeps which card it is, or -1 when not located.
 static VARIANT_FIELD: AtomicIsize = AtomicIsize::new(-1);
 /// The last card variant logged, so a new one is logged once.
@@ -221,6 +233,7 @@ thread_local! {
    static IN_BANNER: Cell<bool> = const { Cell::new(false) };
 }
 
+#[expect(clippy::large_enum_variant, reason = "almost every entry is ready")]
 enum Entry {
    Pending,
    Ready(Additions),
@@ -240,6 +253,9 @@ struct Additions {
    icons:   Vec<RenderedAccessory>,
    /// Rows of pieces: each section's heading, then its lines.
    rows:    Vec<Vec<Piece>>,
+   /// The cards a row's piece shows on, by row and place in it, where it does
+   /// not show on all.
+   limits:  Vec<(usize, usize, Vec<Card>)>,
    buttons: Vec<Button>,
    /// Pills over the banner's corner.
    pills:   Vec<Chip>,
@@ -247,6 +263,8 @@ struct Additions {
    actions: Vec<Chip>,
    /// Small squares after the role pills.
    roles:   Vec<Chip>,
+   /// Bare icons in a row under the name.
+   under:   Vec<Chip>,
    /// The full profile's own tab, see `profile_tabs`.
    tab:     Option<Arc<ListTab>>,
    /// Rows of the More menu.
@@ -258,6 +276,10 @@ struct Additions {
 pub struct OverflowRow {
    pub label:  String,
    pub danger: bool,
+   /// As [`crate::menus::Row::icon`].
+   pub icon:   Option<String>,
+   /// As [`crate::menus::Row::color`].
+   pub color:  Option<u32>,
    /// The press table slot id the row's id carries.
    pub press:  u64,
 }
@@ -277,7 +299,7 @@ impl Additions {
    /// and the More menu's rows.
    const fn is_empty(&self) -> bool {
       self.rows.is_empty() && self.buttons.is_empty() && self.pills.is_empty() && self.actions.is_empty()
-         && self.roles.is_empty()
+         && self.roles.is_empty() && self.under.is_empty()
    }
 
    /// Whether both draw the same. Buttons compare by label alone, since each
@@ -285,12 +307,13 @@ impl Additions {
    fn same(&self, other: &Self) -> bool {
       self.icons == other.icons
          && self.rows.len() == other.rows.len()
+         && self.limits == other.limits
          && self.rows.iter().zip(&other.rows).all(|(a, b)| {
             a.len() == b.len()
                && a
                   .iter()
                   .zip(b)
-                  .all(|(a, b)| a.text == b.text && a.color == b.color && a.icons == b.icons)
+                  .all(|(a, b)| a.text == b.text && a.color == b.color && a.theme == b.theme && a.icons == b.icons)
          })
          && self.buttons.len() == other.buttons.len()
          && self
@@ -301,13 +324,16 @@ impl Additions {
          && Chip::same_list(&self.pills, &other.pills)
          && Chip::same_list(&self.actions, &other.actions)
          && Chip::same_list(&self.roles, &other.roles)
+         && Chip::same_list(&self.under, &other.under)
          && self.tab == other.tab
          && self.overflow.len() == other.overflow.len()
          && self
             .overflow
             .iter()
             .zip(&other.overflow)
-            .all(|(a, b)| a.label == b.label && a.danger == b.danger)
+            .all(|(a, b)| {
+               a.label == b.label && a.danger == b.danger && a.icon == b.icon && a.color == b.color
+            })
    }
 }
 
@@ -320,6 +346,12 @@ struct Chip {
    swatch: Option<u32>,
    /// The pill sits in the banner's left corner.
    left:   bool,
+   /// The pill sits in the banner's bottom right corner.
+   low:    bool,
+   /// How large an icon under the name is, and how far from the next, in
+   /// pixels.
+   size:   f32,
+   gap:    f32,
    /// The press table slot id the chip's listener carries.
    action: u64,
    /// Shown above the chip on hover.
@@ -336,6 +368,9 @@ impl Chip {
                && a.icon == b.icon
                && a.swatch == b.swatch
                && a.left == b.left
+               && a.low == b.low
+               && a.size.to_bits() == b.size.to_bits()
+               && a.gap.to_bits() == b.gap.to_bits()
                && a.tooltip == b.tooltip
                && a.cards == b.cards
          })
@@ -363,6 +398,10 @@ impl Card {
          2 => Self::Sidebar,
          _ => Self::Unknown,
       }
+   }
+
+   fn list(names: &[String]) -> Vec<Self> {
+      names.iter().filter_map(|name| Self::parse(name)).collect()
    }
 
    fn parse(name: &str) -> Option<Self> {
@@ -457,6 +496,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       );
       install_actions(image, ix);
       install_banner(image, ix);
+      #[cfg(x86_desktop)]
+      install_identity(image, ix);
    }
    crate::hover_bar::install_tooltips(ix);
    crate::popout::install(ix);
@@ -547,7 +588,20 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
          parse_user_args(call.args)?;
          Err(unhooked(Surface::Profile, call.op))
       },
+      "places" => {
+         let mut places = vec!["row", "banner", "actions", "roles"];
+         if under_name() {
+            places.push("name");
+         }
+         serde_json::to_string(&places).map_err(|_| SurfaceError::Failed)
+      },
       "popout" => crate::popout::call(call.args),
+      op @ ("picture" | "read-picture" | "forget-picture") => {
+         if !crate::badges::hooked() {
+            return Err(unhooked(Surface::Profile, op));
+         }
+         crate::pictures::call(op, call.args)
+      },
       "details" => crate::role_details::call(call.args),
       _ => Err(SurfaceError::Invalid),
    }
@@ -649,6 +703,11 @@ fn names_badges(options: &str) -> bool {
          .as_array()
          .is_some_and(|badges| !badges.is_empty())
    })
+}
+
+/// Whether the profile card is hooked, which tells the cards apart.
+pub fn hooked() -> bool {
+   HOOKED.load(Ordering::Acquire)
 }
 
 /// Whether this build draws anything of the plugins' on a profile.
@@ -791,13 +850,17 @@ struct OverflowAnswer {
    label:  String,
    #[serde(default)]
    danger: bool,
+   #[serde(default)]
+   icon:   Option<String>,
+   #[serde(default)]
+   color:  Option<u32>,
 }
 
 #[derive(Deserialize)]
 struct ButtonAnswer {
    id:     String,
    label:  String,
-   /// `"row"` (the default), `"banner"`, `"actions"` or `"roles"`.
+   /// `"row"` (the default), `"banner"`, `"actions"`, `"roles"` or `"name"`.
    #[serde(default)]
    place:  Option<String>,
    /// SVG source, a URL or a Mana icon name, drawn before the label.
@@ -806,9 +869,15 @@ struct ButtonAnswer {
    /// 0xRRGGBB, a round colour swatch drawn before the label.
    #[serde(default)]
    swatch: Option<u32>,
-   /// `"left"` or `"right"` (the default): the banner corner a pill sits in.
+   /// `"left"`, `"right"` (the default) or `"bottom-right"`: the banner corner
+   /// a pill sits in.
    #[serde(default)]
    corner: Option<String>,
+   /// Pixels, for an icon under the name.
+   #[serde(default)]
+   size: Option<u16>,
+   #[serde(default)]
+   gap: Option<u16>,
    /// Shown above a pill or square on hover.
    #[serde(default)]
    tooltip: Option<String>,
@@ -907,6 +976,8 @@ fn icon_piece(icon: &NicknameIcon) -> Option<Piece> {
          color:    icon.color.map(|rgb| 0xFF00_0000 | (rgb & 0x00FF_FFFF)),
          uri:      None,
          radius:   0,
+         over:     false,
+         tip:      None,
       }
    });
    let text = match (&drawn, &icon.tooltip) {
@@ -916,11 +987,14 @@ fn icon_piece(icon: &NicknameIcon) -> Option<Piece> {
    };
    Some(Piece {
       tag: icon.tag && drawn.is_none(),
+      badge: false,
       text,
       color: None,
+      theme: None,
       icons: drawn.into_iter().collect(),
       press: None,
       owner: None,
+      tip: None,
    })
 }
 
@@ -933,10 +1007,13 @@ fn line(text: &str) -> Vec<Piece> {
    vec![Piece {
       text:  plain(text),
       color: None,
+      theme: None,
       icons: Vec::new(),
       press: None,
       tag:   false,
+      badge: false,
       owner: None,
+      tip:   None,
    }]
 }
 
@@ -1013,17 +1090,50 @@ fn info_rows(additions: &mut Additions, user: u64, payload: &str) {
          .rows
          .extend(section.lines.iter().take(MAX_LINES).map(|text| line(text)));
    }
-   additions.rows.extend(
-      phoenix_runtime::wasm_decorate(Decoration::ProfileSection, user)
-         .into_iter()
-         .map(|rendered| {
-            rendered
-               .pieces
-               .iter()
-               .map(RenderedAccessory::piece_of)
-               .collect()
-         }),
-   );
+   for rendered in phoenix_runtime::wasm_decorate(Decoration::ProfileSection, user) {
+      let row = additions.rows.len();
+      additions.limits.extend(
+         rendered
+            .pieces
+            .iter()
+            .enumerate()
+            .filter_map(|(at, piece)| Some((row, at, Card::list(piece.detail.cards.as_deref()?)))),
+      );
+      additions.rows.push(
+         rendered
+            .pieces
+            .iter()
+            .map(RenderedAccessory::piece_of)
+            .collect(),
+      );
+   }
+}
+
+/// `rows` without the pieces `limits` keeps off `card`, nor the rows that
+/// leaves empty.
+fn rows_on(
+   rows: &[Vec<Piece>],
+   limits: &[(usize, usize, Vec<Card>)],
+   card: Card,
+) -> Vec<Vec<Piece>> {
+   rows
+      .iter()
+      .enumerate()
+      .map(|(row, pieces)| {
+         pieces
+            .iter()
+            .enumerate()
+            .filter(|&(at, _)| {
+               limits
+                  .iter()
+                  .find(|limit| (limit.0, limit.1) == (row, at))
+                  .is_none_or(|(_, _, cards)| cards.contains(&card))
+            })
+            .map(|(_, piece)| piece.clone())
+            .collect::<Vec<_>>()
+      })
+      .filter(|row| !row.is_empty())
+      .collect()
 }
 
 /// `tip` as a chip shows it, when it says anything.
@@ -1067,20 +1177,25 @@ fn gather(user: u64) -> Additions {
          user,
       });
       match place {
-         "banner" | "actions" | "roles" => {
+         "banner" | "actions" | "roles" | "name" => {
             let chip = Chip {
                label: label.chars().take(MAX_LABEL).collect(),
                icon,
                swatch: button.swatch.map(|rgb| rgb & 0x00FF_FFFF),
                left: button.corner.as_deref() == Some("left"),
+               low: button.corner.as_deref() == Some("bottom-right"),
+               size: f32::from(button.size.unwrap_or(32).clamp(1, 256)),
+               gap: f32::from(button.gap.unwrap_or(4).min(64)),
                action,
                tooltip: button.tooltip.as_deref().and_then(tooltip_text),
                cards: button
                   .surfaces
                   .as_ref()
-                  .map(|names| names.iter().filter_map(|name| Card::parse(name)).collect()),
+                  .map(|names| Card::list(names)),
             };
-            if place == "banner" {
+            if place == "name" && under_name() {
+               additions.under.push(chip);
+            } else if place == "banner" || place == "name" {
                additions.pills.push(chip);
             } else if place == "roles" {
                additions.roles.push(chip);
@@ -1145,6 +1260,8 @@ fn overflow_list(answers: &[String], user: u64, presses: &mut Presses) -> Vec<Ov
          OverflowRow {
             label:  clip(&row.label).to_owned(),
             danger: row.danger,
+            icon:   row.icon.filter(|icon| !icon.trim().is_empty()),
+            color:  row.color,
             press:  presses.add(Press::Overflow { id: row.id, user }),
          }
       })
@@ -1447,13 +1564,137 @@ unsafe extern "C" fn banner(
       // SAFETY: `out` holds the banner's `Div`, `size` bytes, which moves out
       // here and back, with the pills pushed, below.
       unsafe { std::ptr::copy_nonoverlapping(out, div.as_mut_ptr(), size) };
-      for corner in corners(user, &pills, card) {
+      for corner in corners(user, &pills, card, true) {
          div = gpui::push_div(div, corner);
       }
       // SAFETY: as above.
       unsafe { std::ptr::copy_nonoverlapping(div.as_mut_ptr(), out, size) };
    });
    returned
+}
+
+/// Whether icons can go under the name.
+pub fn under_name() -> bool {
+   IDENTITY.get().is_some()
+}
+
+/// Hooks the call that builds a card's name, handle and badges, so
+/// `place: "name"` buttons go under them.
+#[cfg(x86_desktop)]
+fn install_identity(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   if !crate::modal::can_listen() || gpui::layout().is_none() {
+      return;
+   }
+   let found = match crate::located::PROFILE_IDENTITY.get(ix) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("profile: identity: {err}, icons under the name draw on the banner");
+         return;
+      },
+   };
+   // SAFETY: runs before Discord's threads, and the locator checked that the
+   // builder takes no more arguments than the detour passes on.
+   if let Some(original) = unsafe {
+      crate::hook_call::<BannerFn>(image, found.site, identity as *const () as usize, "profile identity")
+   } {
+      let _ = IDENTITY.set((original, found.user_offset));
+      log::info!("profile: name block hooked at {:#x}", found.site);
+   }
+}
+
+/// The name block's builder, then the shown user's icons in a row under it.
+#[cfg(x86_desktop)]
+#[expect(clippy::many_single_char_names, reason = "the builder's register arguments, passed on untouched")]
+unsafe extern "C" fn identity(
+   out: *mut u8,
+   a: *mut u8,
+   b: *mut u8,
+   c: *mut u8,
+   d: *mut u8,
+   e: *mut u8,
+   f: *mut u8,
+   g: *mut u8,
+) -> *mut u8 {
+   // The call is hooked just before `IDENTITY` is set, all before Discord runs.
+   let (original, user_offset) = *IDENTITY.wait();
+   let user = if a.is_null() {
+      0
+   } else {
+      // SAFETY: the profile keeps its user's id at the located field.
+      unsafe { a.add(user_offset).cast::<u64>().read_unaligned() }
+   };
+   // SAFETY: the original with Discord's own arguments.
+   let returned = unsafe { original(out, a, b, c, d, e, f, g) };
+   let _ = std::panic::catch_unwind(|| {
+      if user < MIN_SNOWFLAKE || out.is_null() || !active() {
+         return;
+      }
+      let Some(size) = gpui::layout().map(|layout| layout.div.size) else {
+         return;
+      };
+      let Some(additions) = cached(user) else {
+         return;
+      };
+      let card = if RENDERING.with(Cell::get) == user {
+         CARD.with(Cell::get)
+      } else {
+         Card::Unknown
+      };
+      let icons = additions
+         .under
+         .iter()
+         .filter(|chip| chip.shows_on(card))
+         .collect::<Vec<_>>();
+      if size > std::mem::size_of::<gpui::RawDiv>() {
+         return;
+      }
+      let Some(row) = icon_row(user, &icons) else {
+         return;
+      };
+      let mut div = gpui::RawDiv::zeroed();
+      // SAFETY: `out` holds the block's `Div`, `size` bytes, which moves out
+      // here and back, with the row pushed, below.
+      unsafe { std::ptr::copy_nonoverlapping(out, div.as_mut_ptr(), size) };
+      let mut div = if gpui::is_column(&mut div) {
+         gpui::push_div(div, row)
+      } else if let Some(mut column) = gpui::v_stack(0.0) {
+         gpui::style_div(&mut column, |s| s.length(s.at.min_size[0], gpui::gpui_px(0.0)));
+         gpui::push_div(gpui::push_div(column, div), row)
+      } else {
+         div
+      };
+      // SAFETY: as above.
+      unsafe { std::ptr::copy_nonoverlapping(div.as_mut_ptr(), out, size) };
+   });
+   returned
+}
+
+/// The bare icons under the name, as far apart as the first one asks.
+#[cfg(x86_desktop)]
+fn icon_row(user: u64, icons: &[&Chip]) -> Option<gpui::RawDiv> {
+   let mut row = gpui::h_wrap(icons.first()?.gap)?;
+   gpui::style_div(&mut row, |s| s.length(s.at.margin[0], gpui::zoomed(UNDER_TOP)));
+   let color = crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().text, None);
+   for (index, chip) in icons.iter().enumerate() {
+      let mut cell = gpui::h_row(0.0, false)?;
+      if let Some(path) = chip.icon {
+         if let Some(mut icon) = gpui::svg_any(path, gpui::zoomed(chip.size), color) {
+            gpui::push_any(&mut cell, &mut icon);
+         }
+      } else if let Some(text) = text_div(&chip.label, 12.0, 500.0, color) {
+         cell = gpui::push_div(cell, text);
+      }
+      gpui::pointing(&mut cell);
+      let Some(action) = usize::try_from(chip.action).ok().filter(|action| *action != 0) else {
+         continue;
+      };
+      crate::modal::listen_mouse_down(&mut cell, std::ptr::without_provenance_mut(action), &CHIP_VTBL);
+      let id = format!("sunbird-name-icon-{user}-{index}");
+      if let Some(mut any) = chip_element(cell, &id, chip) {
+         gpui::push_any(&mut row, &mut any);
+      }
+   }
+   Some(row)
 }
 
 /// The user whose profile is rendering, or the one on screen, 0 for none.
@@ -1742,7 +1983,14 @@ fn panel(user: u64, additions: &Additions, card: Card) -> Option<gpui::RawDiv> {
          s.solid_background(fill);
       }
    });
-   let rows = gpui::rows_stack(&additions.rows, 6.0, FONT_PX, Some(FONT_WEIGHT));
+   let limited;
+   let rows = if additions.limits.is_empty() {
+      &additions.rows
+   } else {
+      limited = rows_on(&additions.rows, &additions.limits, card);
+      &limited
+   };
+   let rows = gpui::rows_stack(rows, 6.0, FONT_PX, Some(FONT_WEIGHT));
    let mut filled = rows.is_some();
    if let Some(rows) = rows {
       panel = gpui::push_div(panel, rows);
@@ -1767,23 +2015,26 @@ fn wrap_with_pills(out: *mut RawAnyElement, user: u64, pills: &[Chip], card: Car
       unsafe { std::ptr::write(out, orig) };
       return;
    }
-   for corner in corners(user, pills, card) {
+   for corner in corners(user, pills, card, false) {
       outer = gpui::push_div(outer, corner);
    }
    gpui::write_any(outer, out);
 }
 
 /// `pills` in absolutely placed rows for the top left and right corners of
-/// the element they are pushed into.
-fn corners(user: u64, pills: &[Chip], card: Card) -> Vec<gpui::RawDiv> {
-   let (Some(mut left), Some(mut right)) = (gpui::h_row(PILL_GAP, false), gpui::h_row(PILL_GAP, false))
-   else {
+/// the element they are pushed into, and on the `banner` its bottom right one.
+fn corners(user: u64, pills: &[Chip], card: Card, banner: bool) -> Vec<gpui::RawDiv> {
+   let (Some(mut left), Some(mut right), Some(mut low)) = (
+      gpui::h_row(PILL_GAP, false),
+      gpui::h_row(PILL_GAP, false),
+      gpui::h_row(PILL_GAP, false),
+   ) else {
       return Vec::new();
    };
    let pair = matches!(card, Card::Popout | Card::Sidebar)
       && phoenix_runtime::account::current_user() != Some(user);
    let clear = if pair { PILL_RIGHT_PAIR } else { PILL_RIGHT };
-   let (mut lefts, mut rights) = (0, 0);
+   let (mut lefts, mut rights, mut lows) = (0, 0, 0);
    for (index, chip) in pills.iter().enumerate() {
       let id = format!("sunbird-pill-{user}-{index}");
       let Some(mut drawn) = pill(user, index, chip).and_then(|row| chip_element(row, &id, chip)) else {
@@ -1791,6 +2042,8 @@ fn corners(user: u64, pills: &[Chip], card: Card) -> Vec<gpui::RawDiv> {
       };
       let (row, count) = if chip.left {
          (&mut left, &mut lefts)
+      } else if chip.low && banner {
+         (&mut low, &mut lows)
       } else {
          (&mut right, &mut rights)
       };
@@ -1813,6 +2066,14 @@ fn corners(user: u64, pills: &[Chip], card: Card) -> Vec<gpui::RawDiv> {
          }
       });
       placed.push(corner);
+   }
+   if lows > 0 {
+      gpui::style_div(&mut low, |s| {
+         s.set(s.at.position, gpui::POSITION_ABSOLUTE);
+         s.length(s.at.inset[2], gpui::zoomed(PILL_LOW));
+         s.length(s.at.inset[1], gpui::zoomed(PILL_LOW_SIDE));
+      });
+      placed.push(low);
    }
    placed
 }
@@ -1880,6 +2141,11 @@ fn pill(user: u64, index: usize, chip: &Chip) -> Option<gpui::RawDiv> {
       s.hsla(s.at.border_color, [0.0, 0.0, 1.0, 0.15]);
       s.solid_background([0.0, 0.0, 0.0, 0.45]);
       s.hsla(s.at.text_color, WHITE);
+      if chip.low {
+         s.lengths(&s.at.corner_radii, gpui::zoomed(4.0));
+         s.lengths(&s.at.border_widths, gpui::gpui_px(0.0));
+         s.solid_background([0.0, 0.0, 0.0, 0.5]);
+      }
    });
    if let Some(rgb) = chip.swatch {
       if let Some(dot) = swatch(rgb, SWATCH) {
@@ -1891,7 +2157,17 @@ fn pill(user: u64, index: usize, chip: &Chip) -> Option<gpui::RawDiv> {
       gpui::push_any(&mut row, &mut icon);
    }
    if !chip.label.is_empty()
-      && let Some(text) = text_div(&chip.label, PILL_FONT, 700.0, WHITE)
+      && let Some(text) = if chip.low {
+         let palette = crate::mana_theme::sunbird_palette();
+         text_div(
+            &chip.label,
+            12.0,
+            400.0,
+            crate::mana_theme::color_to_hsla(palette.text, None),
+         )
+      } else {
+         text_div(&chip.label, PILL_FONT, 700.0, WHITE)
+      }
    {
       row = gpui::push_div(row, text);
    }
@@ -2176,6 +2452,37 @@ mod tests {
    use super::*;
 
    #[test]
+   fn a_row_with_nothing_for_the_card_is_left_out() {
+      let piece = |text: &str| {
+         Piece {
+            text:  text.to_owned(),
+            color: None,
+            theme: None,
+            icons: Vec::new(),
+            press: None,
+            tag:   false,
+            badge: false,
+            owner: None,
+            tip:   None,
+         }
+      };
+      let rows = [vec![piece("a")], vec![piece("b"), piece("c")]];
+      let limits = [(0, 0, vec![Card::Modal]), (1, 1, vec![Card::Modal])];
+      let on = |card| {
+         rows_on(&rows, &limits, card)
+            .iter()
+            .map(|row| {
+               row.iter()
+                  .map(|shown| shown.text.clone())
+                  .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+      };
+      assert_eq!(on(Card::Popout), ["b"]);
+      assert_eq!(on(Card::Modal), ["a", "bc"]);
+   }
+
+   #[test]
    fn refresh_takes_nothing_or_a_user() {
       assert_eq!(parse_refresh("null").ok(), Some(None));
       assert_eq!(parse_refresh("").ok(), Some(None));
@@ -2222,7 +2529,7 @@ mod tests {
       let icons = parse_list::<NicknameIcon>(r#"[{"icon":"Star","tooltip":"Friend"}]"#).unwrap();
       assert_eq!(icons[0].tooltip.as_deref(), Some("Friend"));
       assert!(parse_list::<Section>(r#"{"title":"x"}"#).is_none());
-      let many = format!("[{}]", vec![r#"{"title":"x"}"#; 40].join(","));
+      let many = format!("[{}]", vec![r#"{"title":"x"}"#; MAX_ITEMS + 1].join(","));
       assert_eq!(parse_list::<Section>(&many).unwrap().len(), MAX_ITEMS);
    }
 
@@ -2283,6 +2590,11 @@ mod tests {
       assert_eq!(buttons[3].tooltip.as_deref(), Some("See them"));
       assert_eq!(buttons[0].place.as_deref(), Some("banner"));
       assert_eq!(buttons[0].corner.as_deref(), Some("left"));
+      let bare = parse_list::<ButtonAnswer>(
+         r#"[{"id":"0","label":"","icon":"GithubNeutral","place":"name","size":32,"gap":6}]"#,
+      )
+      .unwrap();
+      assert_eq!((bare[0].size, bare[0].gap), (Some(32), Some(6)));
       assert_eq!(buttons[1].swatch, Some(0x0F_0F0E));
       assert!(buttons[2].place.is_none() && buttons[2].swatch.is_none());
    }
@@ -2339,13 +2651,15 @@ mod tests {
          &[
             r#"[{"id":"a","label":"Copy Profile Colors"},{"id":"b","label":" "}]"#.to_owned(),
             "not a list".to_owned(),
-            r#"[{"id":"c","label":"Remove","danger":true}]"#.to_owned(),
+            r#"[{"id":"c","label":"Remove","danger":true,"icon":"Trash","color":255}]"#.to_owned(),
          ],
          MIN_SNOWFLAKE,
          &mut presses,
       );
       let shown: Vec<_> = rows.iter().map(|row| (row.label.as_str(), row.danger)).collect();
       assert_eq!(shown, [("Copy Profile Colors", false), ("Remove", true)]);
+      assert_eq!((rows[0].icon.as_deref(), rows[0].color), (None, None));
+      assert_eq!((rows[1].icon.as_deref(), rows[1].color), (Some("Trash"), Some(255)));
       assert!(matches!(
          presses.get(rows[1].press),
          Some(Press::Overflow { id, user: MIN_SNOWFLAKE }) if id == "c"

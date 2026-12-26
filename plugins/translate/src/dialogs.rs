@@ -88,6 +88,8 @@ impl Languages {
                .any(|(value, _)| *value == current)
                .then_some(current),
          })?;
+         // Phones open their own list, which has no text box.
+         let _ = select.set_select_search(Some("Select a language"));
          section.insert(&select, None);
          root.insert(&section, None);
       }

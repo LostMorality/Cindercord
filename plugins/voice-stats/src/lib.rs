@@ -29,6 +29,7 @@ use sunbird::plugin::{
       write,
    },
    storage,
+   surfaces::call,
    types::Platform,
    ui::{
       Decorator,
@@ -39,7 +40,16 @@ use sunbird::plugin::{
       add_profile_section,
    },
 };
-use sunbird_sdk::Event;
+use sunbird_sdk::{
+   DecorationPart,
+   DecorationParts,
+   DecorationsOp,
+   Detail,
+   Event,
+   PieceDetail,
+   ProfileCard,
+   Surface,
+};
 
 const STORAGE_KEY: &str = "VoiceStats_totals";
 const SAVE_INTERVAL_MS: u32 = 30_000;
@@ -56,6 +66,7 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
+   picks_cards: bool,
    hooks:     Vec<Subscription>,
    sections:  Vec<Decorator>,
    /// Seconds with each user, up to the start of a session still going on.
@@ -282,12 +293,64 @@ async fn save_while_in(call: u64) {
    }
 }
 
+/// Whether a piece can keep to one kind of profile card here.
+fn picks_cards() -> bool {
+   call(
+      Surface::Decorations.name(),
+      DecorationsOp::Supports.name(),
+      "null",
+   )
+   .map(DecorationParts::new)
+   .unwrap_or_default()
+   .has(DecorationPart::Cards)
+}
+
+/// The time beside its microphone, which the panel by a direct message goes
+/// without.
+fn time(seconds: u64) -> Vec<Piece> {
+   let microphone = Glyph {
+      art:   GlyphArt::Svg(MICROPHONE.to_owned()),
+      color: None,
+      uri:   None,
+   };
+   let piece = |text, icons| {
+      Piece {
+         text,
+         color: None,
+         icons,
+      }
+   };
+   let text = format_duration(seconds);
+   let detail = Detail {
+      pieces: &[
+         PieceDetail {
+            cards: &[ProfileCard::Popout, ProfileCard::Modal],
+            ..PieceDetail::default()
+         },
+         PieceDetail::default(),
+      ],
+      ..Detail::default()
+   };
+   let split = STATE.with_borrow(|state| state.picks_cards)
+      && call(
+         Surface::Decorations.name(),
+         DecorationsOp::Detail.name(),
+         &detail.json(),
+      )
+      .is_ok();
+   if split {
+      vec![piece(String::new(), vec![microphone]), piece(text, Vec::new())]
+   } else {
+      vec![piece(text, vec![microphone])]
+   }
+}
+
 struct VoiceStats;
 
 #[sunbird_sdk::plugin(
-   grants: [gateway],
+   grants: [gateway, surfaces],
    description: "Shows how long you've spent in voice with each user in their profile",
-   version: "1.0.0",
+   version: "1.1.0",
    min_sunbird: "2026.12.24.1700",
    author: "Moowi",
    tags: Hook,
@@ -306,6 +369,7 @@ impl Plugin for VoiceStats {
       let hooks = follow_calls()?;
       STATE.with_borrow_mut(|state| {
          state.totals = load();
+         state.picks_cards = picks_cards();
          state.hooks = hooks;
          state.sections = sections;
          if let OwnVoice::Joined(own) = own_voice_state()
@@ -356,22 +420,15 @@ impl Plugin for VoiceStats {
       if seconds == 0 {
          return None;
       }
-      let (text, icons) = if tag == Hook::Heading {
-         (HEADING.to_owned(), Vec::new())
+      let pieces = if tag == Hook::Heading {
+         vec![Piece {
+            text:  HEADING.to_owned(),
+            color: None,
+            icons: Vec::new(),
+         }]
       } else {
-         (format_duration(seconds), vec![Glyph {
-            art:   GlyphArt::Svg(MICROPHONE.to_owned()),
-            color: None,
-            uri:   None,
-         }])
+         time(seconds)
       };
-      Some(Rendered {
-         pieces: vec![Piece {
-            text,
-            color: None,
-            icons,
-         }],
-         tint:   None,
-      })
+      Some(Rendered { pieces, tint: None })
    }
 }

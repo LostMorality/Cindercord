@@ -43,6 +43,11 @@ use sunbird::plugin::{
    },
    settings,
    storage,
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    tweaks::{
       Held,
       take,
@@ -62,7 +67,14 @@ use sunbird::plugin::{
    },
 };
 use sunbird_sdk::{
+   DecorationPart,
+   DecorationParts,
+   DecorationsKind,
+   DecorationsOp,
+   Pin,
+   PinPlace,
    Slot,
+   Surface,
    Tweak,
 };
 
@@ -85,6 +97,39 @@ impl Provider {
          Self::Giphy => "Giphy",
          Self::Klipy => "Klipy",
       }
+   }
+
+   const fn host(self) -> &'static str {
+      match self {
+         Self::Tenor => "tenor.com",
+         Self::Giphy => "giphy.com",
+         Self::Klipy => "klipy.com",
+      }
+   }
+
+   /// The label in the corner of each of its GIFs, like Equicord's `Badge`.
+   fn badge(self) -> Option<Listener> {
+      let badge = Pin {
+         on: "gif-result",
+         hosts: &[self.host()],
+         place: PinPlace::Over,
+         inset: [None, None, Some(6.0), Some(6.0)],
+         padding: [0.0, 8.0],
+         radius: 8.0,
+         text: Some(&self.name().to_uppercase()),
+         weight: Some(700.0),
+         color: Some("#ffffff"),
+         background: Some("#5865f2"),
+         ..Pin::default()
+      };
+      listen(
+         Hook::Badge.into(),
+         Surface::Decorations.name(),
+         DecorationsKind::Pin.name(),
+         &badge.json(),
+      )
+      .inspect_err(|err| write(Level::Info, &format!("no labels on GIFs: {}", err.name())))
+      .ok()
    }
 
    /// Every provider the user picked, never none.
@@ -139,6 +184,7 @@ enum Hook {
    /// The dropdown's row that counts the providers.
    Count,
    Share,
+   Badge,
 }
 
 impl Hook {
@@ -155,7 +201,7 @@ impl Hook {
          Self::Tenor => Some(Provider::Tenor),
          Self::Giphy => Some(Provider::Giphy),
          Self::Klipy => Some(Provider::Klipy),
-         Self::Gifs | Self::Select | Self::Menu | Self::Count | Self::Share => None,
+         Self::Gifs | Self::Select | Self::Menu | Self::Count | Self::Share | Self::Badge => None,
       }
    }
 }
@@ -217,6 +263,8 @@ const PICKED: &str = "picked";
 /// counts them while several are picked, and the mount that keeps it drawn.
 struct Menu {
    node:     Node,
+   /// Whether the client draws a select that takes several picks.
+   open:     bool,
    rows:     Vec<Node>,
    count:    Node,
    counted:  bool,
@@ -232,27 +280,46 @@ thread_local! {
    static USED: RefCell<Vec<Provider>> = const { RefCell::new(Vec::new()) };
    /// The id and search of each sent Tenor GIF still to be reported to Tenor.
    static SHARES: RefCell<VecDeque<(String, String)>> = const { RefCell::new(VecDeque::new()) };
+   static BADGES: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    /// Discord's language, from its last GIF request.
    static LOCALE: RefCell<String> = RefCell::new("en-US".to_owned());
 }
 
-/// The dropdown's button, which the picker draws as Discord's select over the
-/// rows, so only its label shows anywhere.
-fn menu_button() -> Component {
+/// Whether the client draws a select that stays open for several picks.
+fn stays_open() -> bool {
+   call(
+      Surface::Decorations.name(),
+      DecorationsOp::Supports.name(),
+      "{}",
+   )
+   .is_ok_and(|parts| DecorationParts::new(parts).has(DecorationPart::GifMultiSelect))
+}
+
+/// The dropdown's button, which the picker draws as a select over the rows,
+/// saying the label where it takes several picks.
+fn menu_button(picked: &[Provider], open: bool) -> Component {
    Component::Button(Button {
-      label:    "GIF provider".to_owned(),
+      label:    match picked {
+         _ if !open => "GIF provider".to_owned(),
+         [one] => one.name().to_owned(),
+         several => format!("{} providers", several.len()),
+      },
       icon:     None,
-      style:    ButtonStyle::Icon,
+      style:    if open {
+         ButtonStyle::Secondary
+      } else {
+         ButtonStyle::Icon
+      },
       active:   false,
       disabled: false,
    })
 }
 
-/// A provider's row. Discord's select marks one row alone, so with several
+/// A provider's row in the select that stays `open`. Discord's own marks one row alone, so with several
 /// picked it marks their count and each of them carries its own tick.
-fn toggle(picked: &[Provider], provider: Provider) -> Component {
+fn toggle(picked: &[Provider], provider: Provider, open: bool) -> Component {
    let on = picked.contains(&provider);
-   let several = picked.len() > 1;
+   let several = !open && picked.len() > 1;
    Component::Toggle(Toggle {
       label: if on && several {
          format!("{} \u{2713}", provider.name())
@@ -299,7 +366,7 @@ fn label(provider: Provider) {
 fn redraw(picked: &[Provider]) {
    MENU.with_borrow_mut(|menu| {
       if let Some(menu) = menu {
-         let several = picked.len() > 1;
+         let several = !menu.open && picked.len() > 1;
          if several != menu.counted {
             if several {
                menu.node.insert(&menu.count, None);
@@ -309,10 +376,13 @@ fn redraw(picked: &[Provider]) {
             menu.counted = several;
          }
          for (row, provider) in menu.rows.iter().zip(Provider::ALL) {
-            let _ = row.update(&toggle(picked, provider));
+            let _ = row.update(&toggle(picked, provider, menu.open));
          }
          if several {
             let _ = menu.count.update(&count_row(picked));
+         }
+         if menu.open {
+            let _ = menu.node.update(&menu_button(picked, true));
          }
       }
    });
@@ -856,9 +926,9 @@ struct GifProviderSwitcher;
 
 #[sunbird_sdk::plugin(
    settings: Options,
-   grants: [discord_write, http],
+   grants: [discord_write, http, surfaces],
    description: "Allows you to use Tenor or Giphy GIF search instead of Klipy",
-   version: "0.4.3-cc.1",
+   version: "0.5.0-cc.1",
    min_sunbird: "2026.12.19.2012",
    author: "MLB-11, Lunascape, V",
    tags: Hook,
@@ -883,22 +953,24 @@ impl Plugin for GifProviderSwitcher {
       migrate();
       let picked = Provider::selected();
       USED.set(picked.clone());
+      BADGES.set(Provider::ALL.into_iter().map_while(Provider::badge).collect());
 
       if matches!(
          running_on(),
          Platform::Windows | Platform::Linux | Platform::Macos
       ) {
          label(Provider::primary(&picked));
-         let node = Node::create(Hook::Menu.into(), &menu_button())?;
+         let open = stays_open();
+         let node = Node::create(Hook::Menu.into(), &menu_button(&picked, open))?;
          // The picker draws these as the button's dropdown.
          let mut rows = Vec::new();
          for provider in Provider::ALL {
-            let row = Node::create(Hook::row(provider).into(), &toggle(&picked, provider))?;
+            let row = Node::create(Hook::row(provider).into(), &toggle(&picked, provider, open))?;
             node.insert(&row, None);
             rows.push(row);
          }
          let count = Node::create(Hook::Count.into(), &count_row(&picked))?;
-         let counted = picked.len() > 1;
+         let counted = !open && picked.len() > 1;
          if counted {
             node.insert(&count, None);
          }
@@ -906,6 +978,7 @@ impl Plugin for GifProviderSwitcher {
             Ok(mounted) => {
                MENU.set(Some(Menu {
                   node,
+                  open,
                   rows,
                   count,
                   counted,
@@ -998,7 +1071,10 @@ impl Plugin for GifProviderSwitcher {
    }
 
    async fn ui_event(tag: Hook, event: ui_handler::Event, _place: Place) {
-      if !matches!(event, ui_handler::Event::Toggled(true)) {
+      let ui_handler::Event::Toggled(on) = event else {
+         return;
+      };
+      if !on && !MENU.with_borrow(|menu| menu.as_ref().is_some_and(|menu| menu.open)) {
          return;
       }
       let picked = Provider::selected();
@@ -1006,10 +1082,13 @@ impl Plugin for GifProviderSwitcher {
          redraw(&picked);
          return;
       };
-      let next = Provider::ALL
-         .into_iter()
-         .filter(|other| picked.contains(other) != (*other == provider))
-         .collect::<Vec<_>>();
+      let mut next = picked.clone();
+      match next.iter().position(|other| *other == provider) {
+         Some(at) => {
+            next.remove(at);
+         },
+         None => next.push(provider),
+      }
       if next.is_empty() {
          redraw(&picked);
       } else {

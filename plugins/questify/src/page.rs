@@ -34,7 +34,10 @@ use crate::{
 
 pub const DISABLE_EVERYTHING: &str = "disableQuestsEverything";
 const DISABLE_FEATURES: &str = "disabledQuestFeatures";
+pub const BANNER: &str = "disableSponsoredBanner";
+pub const FRIENDS_PROMO: &str = "disableFriendsListPromo";
 pub const ACCOUNT_PANEL_PROMO: &str = "disableAccountPanelPromo";
+pub const PANEL_PROGRESS: &str = "disableAccountPanelQuestProgress";
 pub const BADGES: &str = "disableOrbsAndQuestsBadges";
 const PREVENT_COMBINATIONS: &str = "preventNotificationCombinations";
 const PREVENT_TERMS: &str = "preventNotificationTerms";
@@ -43,6 +46,7 @@ const HIDDEN_TERMS: &str = "hiddenQuestTerms";
 const DISPLAY: &str = "questButtonDisplay";
 const INDICATOR: &str = "questButtonIndicator";
 const BADGE_COLOR: &str = "questButtonBadgeColor";
+const GRADIENT: &str = "questTileGradient";
 const FETCH_INTERVAL: &str = "questFetchInterval";
 const DISABLED: &str = "disabled";
 const HIDDEN: &str = "hidden";
@@ -108,6 +112,26 @@ const fn subsort_key(status: Status) -> &'static str {
       Status::Ignored => "ignoredSubsort",
       Status::Expired => "expiredSubsort",
    }
+}
+
+/// The setting for the color of the tiles with a status, the one for whether they get it, and the
+/// original's color.
+const fn tile_keys(status: Status) -> (&'static str, &'static str, &'static str) {
+   match status {
+      Status::Unclaimed => ("questTileUnclaimedColor", "questTileUnclaimedColorEnabled", "#2B5E7F"),
+      Status::Claimed => ("questTileClaimedColor", "questTileClaimedColorEnabled", "#5D2B7F"),
+      Status::Ignored => ("questTileIgnoredColor", "questTileIgnoredColorEnabled", "#7F2B2C"),
+      Status::Expired => ("questTileExpiredColor", "questTileExpiredColorEnabled", "#242429"),
+   }
+}
+
+/// The shade a colored tile has over its picture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Gradient {
+   Intense,
+   Default,
+   Black,
+   Hide,
 }
 
 const fn default_subsort(status: Status) -> Subsort {
@@ -328,12 +352,15 @@ fn feature_fields(fields: &mut Vec<Field>) {
       multiselect(
          DISABLE_FEATURES,
          "Disable specific features:",
-         "Account Panel Promo is a paid-for Quest promotion that appears above your user account panel.\nQuest & Orbs Badges are badges on user profiles for when someone has completed at least one Quest or bought the Orbs badge respectively.",
+         "Sponsored Banner is a paid-for Quest banner at the top of the Quests page.\nFriends List Promo is a card that displays on the \"Active Now\" section of your Friends List while a user you share a server with is playing a game with an active Quest.\nAccount Panel Promo is a paid-for Quest promotion that appears above your user account panel.\nAccount Panel Progress is the active or completed Quest progress shown above your user account panel.\nQuest & Orbs Badges are badges on user profiles for when someone has completed at least one Quest or bought the Orbs badge respectively.",
          choices(&[
+            (BANNER, "Sponsored Banner"),
+            (FRIENDS_PROMO, "Friends List Promo"),
             (ACCOUNT_PANEL_PROMO, "Account Panel Promo"),
+            (PANEL_PROGRESS, "Account Panel Progress"),
             (BADGES, "Quest & Orbs Badges"),
          ]),
-         &[ACCOUNT_PANEL_PROMO],
+         &[FRIENDS_PROMO, ACCOUNT_PANEL_PROMO],
       ),
       card(
          "Quest Relevancy",
@@ -455,6 +482,39 @@ fn notification_fields(fields: &mut Vec<Field>) {
    ));
 }
 
+fn tile_fields(fields: &mut Vec<Field>) {
+   fields.extend([
+      card(
+         "Quest Tiles",
+         "Highlight Quests with optional theme colors for visibility.",
+      ),
+      heading("Tile Behavior"),
+      select(
+         GRADIENT,
+         "Gradient Style:",
+         "Intense and Default use the selected tile color in the asset gradient.\nSubtle Black keeps a darker neutral gradient for contrast.\nNo Gradient leaves the asset gradient to Discord.",
+         choices(&[
+            ("intense", "Intense Restyle Gradient"),
+            ("default", "Default Restyle Gradient"),
+            ("black", "Subtle Black Gradient"),
+            ("hide", "No Gradient"),
+         ]),
+         "intense",
+      ),
+      heading("Tile Colors"),
+   ]);
+   for status in Status::ALL {
+      let (color, enabled, default) = tile_keys(status);
+      fields.push(switch(enabled, &format!("Color {} Quests:", status.name()), "", true));
+      fields.push(entry(
+         color,
+         &format!("{}:", status.name()),
+         "",
+         FieldKind::Color(default.to_owned()),
+      ));
+   }
+}
+
 fn order_fields(fields: &mut Vec<Field>) {
    let places = choices(&[
       ("0", "First"),
@@ -521,10 +581,11 @@ fn order_fields(fields: &mut Vec<Field>) {
 }
 
 pub fn define() {
-   let mut fields = Vec::with_capacity(56);
+   let mut fields = Vec::with_capacity(67);
    feature_fields(&mut fields);
    button_fields(&mut fields);
    notification_fields(&mut fields);
+   tile_fields(&mut fields);
    order_fields(&mut fields);
    if storage::get(MOVED).is_none() {
       let mut old = fields.clone();
@@ -569,6 +630,31 @@ pub fn everything_disabled() -> bool {
 /// Whether the feature is picked in the list of features to go without.
 pub fn feature_disabled(feature: &str) -> bool {
    settings::get_list(DISABLE_FEATURES).is_some_and(|list| list.iter().any(|key| key == feature))
+}
+
+/// The color of the tiles with a status as `#rrggbb`, `None` when they keep Discord's.
+pub fn tile_color(status: Status) -> Option<String> {
+   let (color, enabled, default) = tile_keys(status);
+   if matches!(settings::get(enabled), Setting::Switch(false)) {
+      return None;
+   }
+   let color = choice(color)
+      .filter(|color| {
+         color
+            .strip_prefix('#')
+            .is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+      })
+      .unwrap_or_else(|| default.to_owned());
+   Some(color)
+}
+
+pub fn gradient() -> Gradient {
+   match choice(GRADIENT).as_deref() {
+      Some("default") => Gradient::Default,
+      Some("black") => Gradient::Black,
+      Some("hide") => Gradient::Hide,
+      _ => Gradient::Intense,
+   }
 }
 
 /// The quests that never show up anywhere.

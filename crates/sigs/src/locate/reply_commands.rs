@@ -41,6 +41,11 @@ const BROWSE_TEXT_ONLY: usize = 4;
 pub const QUERY_ARGS: usize = 4;
 /// The words the detour of the reply lookup forwards.
 const LOOKUP_ARGS: usize = 3;
+/// The words the reply store and the pane's way to it take.
+const STORE_ARGS: usize = 3;
+/// The most bytes of a reply, whose flags come after all it holds that is wider
+/// than a byte.
+pub const REPLY_MOST: usize = 0x200;
 /// How far before the builder's call its caller sets the flag.
 const SET_REACH: usize = 24;
 /// How far before the flag the reply was looked up.
@@ -84,6 +89,25 @@ pub struct OpenReply {
    pub author:  usize,
 }
 
+/// Discord's store of open replies, which every way to open, change or close
+/// one goes through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReplyStore {
+   /// `set(client, channel: u64, reply: &Reply)`, a reply of plain data whose
+   /// first word is `-1` to close the channel's.
+   pub set:     usize,
+   /// `open(pane: &mut ChatPane, reply: &Reply, cx)`, which sets the reply of
+   /// the pane's channel and has it drawn. The pane opens with a word, 1 for
+   /// a channel's, and the channel's id.
+   pub open:    usize,
+   pub message: usize,
+   pub author:  usize,
+   /// The bytes saying whether the reply pings and whether the reply bar
+   /// shows the switch for that.
+   pub mention: usize,
+   pub toggle:  usize,
+}
+
 struct Set {
    patch:  CodePatch,
    lookup: Option<usize>,
@@ -107,28 +131,71 @@ pub fn open_reply(ix: &Index<'_>, sections: &BuiltinSections) -> Found<OpenReply
       },
    )?;
    at_most(ix, lookup, LOOKUP_ARGS, "open reply lookup")?;
-   let fields: [&[u8]; 2] = [b"message_id", b"author_id"];
-   // JSON never names the struct, so the reply's serializer is the function
-   // that writes the one field only it has.
+   let (_, [message, author]) = written(ix, [b"message_id", b"author_id"])?;
+   Ok(OpenReply {
+      lookup,
+      message,
+      author,
+   })
+}
+
+/// The open reply's serializer and the offsets of `fields` in the reply. JSON
+/// never names the struct, so it is the function that writes the one field
+/// only a reply has.
+fn written<const N: usize>(ix: &Index<'_>, fields: [&[u8]; N]) -> Found<(usize, [usize; N])> {
    let mut found = ix
       .text(b"show_mention_toggle")
       .into_iter()
       .flat_map(|at| ix.flat_loaders(at..at + 1))
       .filter_map(|func| {
          let steps = func.flat_steps();
-         let [message, author] = fields.map(|name| written_field(ix, &steps, name));
-         Some((message?, author?))
+         let offsets = fields.map(|name| written_field(ix, &steps, name));
+         offsets
+            .iter()
+            .all(Option::is_some)
+            .then(|| (func.start, offsets.map(Option::unwrap_or_default)))
       })
       .collect::<Vec<_>>();
    found.sort_unstable();
    found.dedup();
-   let [(message, author)] = found[..] else {
-      return Err(format!("{} layouts for an open reply", found.len()));
+   match found[..] {
+      [found] => Ok(found),
+      _ => Err(format!("{} layouts for an open reply", found.len())),
+   }
+}
+
+/// The store of open replies, the reply serializer's caller.
+///
+/// Of its own callers the chat pane is the only one that calls it twice: for a
+/// reply that changes what is drawn and for one that doesn't.
+pub fn reply_store(ix: &Index<'_>) -> Found<ReplyStore> {
+   x86(ix)?;
+   let (serializer, [message, author, mention, toggle]) =
+      written(ix, [b"message_id", b"author_id", b"should_mention", b"show_mention_toggle"])?;
+   if toggle != mention + 1 || mention < author.max(message) + 8 || toggle >= REPLY_MOST - 8 {
+      return Err(format!(
+         "a reply's flags at {mention:#x} and {toggle:#x} don't follow its ids"
+      ));
+   }
+   let set = ix.func(serializer)?.callers().one("open reply store")?;
+   at_most(ix, set.start, STORE_ARGS, "open reply store")?;
+   let twice = set
+      .callers()
+      .iter()
+      .filter(|caller| calls_to(&caller.steps(), set.start).count() == 2)
+      .map(|caller| caller.start)
+      .collect::<Vec<_>>();
+   let [open] = twice[..] else {
+      return Err(format!("{} functions set an open reply twice", twice.len()));
    };
-   Ok(OpenReply {
-      lookup,
+   at_most(ix, open, STORE_ARGS, "chat pane's open reply")?;
+   Ok(ReplyStore {
+      set: set.start,
+      open,
       message,
       author,
+      mention,
+      toggle,
    })
 }
 

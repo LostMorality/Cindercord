@@ -151,6 +151,7 @@ pub struct Quest {
    pub completed:  bool,
    pub claimed:    bool,
    claimed_at:     u64,
+   accepted:       bool,
    progress:       bool,
 }
 
@@ -192,6 +193,7 @@ impl Quest {
       });
       let claimed_at = text(json, &["user_status", "claimed_at"]);
       Some(Self {
+         accepted: text(json, &["user_status", "enrolled_at"]).is_some(),
          name: message("quest_name").unwrap_or_else(|| id.clone()),
          id,
          title: message("game_title").unwrap_or_default().to_lowercase(),
@@ -207,6 +209,12 @@ impl Quest {
          claimed_at: claimed_at.and_then(|at| parse_iso(&at)).unwrap_or(0),
          progress: watched || stepped,
       })
+   }
+
+   /// Whether it is accepted and can still be finished or claimed, as the quest
+   /// above the account panel is.
+   pub const fn in_panel(&self, now: u64) -> bool {
+      self.accepted && !self.claimed && (self.completed || self.expires > now)
    }
 
    pub fn status(&self, ignored: &[String], now: u64) -> Status {

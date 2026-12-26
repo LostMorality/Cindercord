@@ -1,6 +1,10 @@
-use phoenix_runtime::Chosen;
+use phoenix_runtime::{
+   Chosen,
+   Surface,
+};
 use plugin_harness::{
    App,
+   Host,
    scenario,
 };
 
@@ -130,4 +134,17 @@ scenario!(a_rule_for_others_leaves_my_messages, |app| {
 
    app.page().pick(0, "allMessages");
    assert_eq!(app.send("brb").as_deref(), Some("be right back"));
+});
+
+scenario!(edits_its_rules_on_the_settings_page, |app| {
+   app.offers(Surface::SettingsPages);
+   app.restart();
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      assert!(app.settings_card(Some("editRules")).is_none());
+      return;
+   }
+   let card = app.settings_card(Some("editRules")).expect("the card");
+   assert!(card.texts().contains(&"Simple Replacements"));
+   assert!(card.texts().contains(&"Regex Replacements"));
+   assert!(card.buttons().contains(&"Export JSON"));
 });

@@ -1,4 +1,4 @@
-//! A plugin's menu under its header button, opened by `open-button-menu`:
+//! A plugin's menu at its button, opened by `open-button-menu`:
 //! Discord's own popout menu with rows that open more rows beside them while
 //! the pointer is over them.
 //!
@@ -74,7 +74,7 @@ const ARROW: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 2
 type Sink = Arc<dyn Fn(PageEvent) + Send + Sync>;
 
 static OPEN: Mutex<Option<Open>> = Mutex::new(None);
-/// Where each header button was when it was last pressed.
+/// Where each plugin button was when it was last pressed.
 static BUTTONS: Mutex<Vec<(u64, [f32; 4])>> = Mutex::new(Vec::new());
 /// Whether the press being handled is on one of the open menu's levels.
 static ON_CARD: AtomicBool = AtomicBool::new(false);
@@ -274,7 +274,7 @@ fn root_rows(root: &PageNode) -> Arc<Vec<Row>> {
    Arc::new(rows(std::slice::from_ref(root), 0))
 }
 
-/// Remembers where header button `id` was pressed. False when this press
+/// Remembers where plugin button `id` was pressed. False when this press
 /// closed the button's menu, so it should do nothing more.
 ///
 /// # Safety
@@ -410,7 +410,13 @@ fn levels(open: &Open, window: (f32, f32)) -> Vec<Level> {
       let (x, y) = match depth.checked_sub(1).and_then(|above| open.path.get(above)) {
          None => {
             let [left, top, across, down] = open.under;
-            ((across - width).mul_add(0.5, left), top + down)
+            let under = top + down;
+            if under + height + EDGE > window.1 && top - height >= EDGE {
+               // Over a button at the foot of the window, from its left edge.
+               (left, top - height)
+            } else {
+               ((across - width).mul_add(0.5, left), under)
+            }
          },
          Some(Step { at, .. }) => {
             let [left, top, across, _] = *at;

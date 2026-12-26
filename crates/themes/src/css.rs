@@ -151,6 +151,16 @@ impl Scope {
          (Self::Both, _) | (Self::Dark, ThemeMode::Dark) | (Self::Light, ThemeMode::Light)
       )
    }
+
+   /// The scope of a block for `inner` inside one of this scope, if any mode
+   /// has both.
+   fn and(self, inner: Self) -> Option<Self> {
+      match (self, inner) {
+         (Self::Both, scope) | (scope, Self::Both) => Some(scope),
+         (Self::Dark, Self::DarkVariant) => Some(Self::DarkVariant),
+         _ => (self == inner).then_some(self),
+      }
+   }
 }
 
 /// Returns whether a single simple selector token is a global/root or Discord
@@ -651,6 +661,10 @@ fn parse_blocks(
    let mut found_block = false;
    for Statement { head, body, .. } in statements(clean, 0).0 {
       let (selector, Some((body, _))) = (head, body) else {
+         // A variable outside every block, or in an at-rule alone.
+         if head.starts_with("--") {
+            read_scoped("", head, forced_scope.unwrap_or(Scope::Both), parsed);
+         }
          continue;
       };
       found_block = true;
@@ -667,7 +681,7 @@ fn parse_blocks(
             }
             continue;
          }
-         if depth >= MAX_MEDIA_DEPTH || !body.contains('{') {
+         if depth >= MAX_MEDIA_DEPTH {
             continue;
          }
          if lower.starts_with("@supports") || lower.starts_with("@layer") {
@@ -702,19 +716,36 @@ fn parse_blocks(
          }
          continue;
       };
-      let effective = match (forced_scope, sel_scope) {
-         (None, s) => Some(s),
-         (Some(f), Scope::Both) => Some(f),
-         (Some(Scope::Dark), Scope::DarkVariant) => Some(Scope::DarkVariant),
-         (Some(f), s) if f == s => Some(f),
-         _ => None,
-      };
-      let Some(scope) = effective else {
+      let Some(scope) = forced_scope.unwrap_or(Scope::Both).and(sel_scope) else {
          continue;
       };
       read_scoped(selector, body, scope, parsed);
+      read_nested(body, scope, depth + 1, parsed);
    }
    found_block
+}
+
+/// Reads the variables in the blocks of a mode inside the body of a block of
+/// `scope`. One only a dark look has is left at its own variables: a block in
+/// it doesn't say which look it is for.
+fn read_nested(body: &str, scope: Scope, depth: usize, parsed: &mut ParsedCss) {
+   if depth > MAX_MEDIA_DEPTH || scope == Scope::DarkVariant {
+      return;
+   }
+   for Statement { head, body, .. } in statements(body, 0).0 {
+      let Some((body, _)) = body else {
+         continue;
+      };
+      let inner = if head.starts_with('@') {
+         classify_media(head)
+      } else {
+         classify_selector(head)
+      };
+      if let Some(scope) = inner.and_then(|inner| scope.and(inner)) {
+         read_scoped(head, body, scope, parsed);
+         read_nested(body, scope, depth + 1, parsed);
+      }
+   }
 }
 
 /// The variable that stands for the color a theme's own rule gives the links

@@ -32,6 +32,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { EXACT } from "../shim/aliases.mjs";
+import { nameNatives } from "./native.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ASSETS = resolve(HERE, "..", "..", "crates", "runtime", "assets", "equicord");
@@ -327,6 +328,7 @@ function main() {
     snapshot.push(entry);
   }
   if (missing.length) throw new Error(`not in ${opts.tsv}: ${missing.join(", ")}`);
+  nameNatives(plugins);
   plugins.sort((a, b) => a.dir.localeCompare(b.dir));
   snapshot.sort((a, b) => a.filePath.localeCompare(b.filePath));
 

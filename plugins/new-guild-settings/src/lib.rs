@@ -19,6 +19,7 @@ use sunbird::plugin::{
       current_user,
       now,
       running_on,
+      sleep,
    },
    json::Value as Json,
    log::{
@@ -28,6 +29,10 @@ use sunbird::plugin::{
    stores::{
       Cell,
       sql,
+   },
+   surfaces::{
+      Listener,
+      listen,
    },
    types::{
       Icon,
@@ -45,7 +50,18 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    Event,
    MenuRow,
+   MenusKind,
+   Surface,
 };
+
+/// The row on a server folder.
+const FOLDER_ROW: &str = "vc-newguildsettings-apply-folder";
+/// The pause between a folder's servers, which keeps Discord's rate limit off.
+const FOLDER_PAUSE_MS: u32 = 250;
+/// How often a change Discord limits is sent again.
+const RETRIES: u32 = 3;
+/// How often a longer wait looks whether the account is still the same.
+const LIMIT_LOOK_MS: u32 = 5_000;
 
 // Only guilds joined within this window of the local clock count as newly
 // joined.
@@ -169,6 +185,7 @@ enum Hook {
    GuildCreate,
    GuildDelete,
    Menu,
+   Folder,
 }
 
 #[derive(Default)]
@@ -183,6 +200,7 @@ thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
    static SUBSCRIPTIONS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
    static MENU_ROW: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static FOLDER_ROWS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
 }
 
 fn has_community(guild: &Json) -> bool {
@@ -416,26 +434,67 @@ fn parse_iso8601_ms(input: &str) -> Option<u64> {
    u64::try_from(total_ms).ok()
 }
 
+/// Whether `account`, the one a change began under, is still signed in.
+fn still(account: Option<u64>) -> bool {
+   account.is_some()
+      && current_user() == account
+      && STATE.with_borrow(|state| state.self_id == account)
+}
+
+/// How long Discord wants a limited request to wait.
+#[expect(
+   clippy::cast_possible_truncation,
+   clippy::cast_sign_loss,
+   reason = "clamped to a day"
+)]
+fn limited_ms(answer: &str) -> u32 {
+   const DAY: f64 = 86_400.0;
+   let seconds = Json::parse(answer)
+      .and_then(|answer| answer.get("retry_after")?.number())
+      .unwrap_or(5.0);
+   (seconds.clamp(0.0, DAY) * 1000.0).ceil() as u32
+}
+
 /// The server's settings as Discord answers the PATCH, when the reply is JSON.
-async fn patch(guild_id: u64, body: String) -> Result<Option<Json>, String> {
-   let request = Write {
-      method: WriteMethod::Patch,
-      path:   format!("/users/@me/guilds/{guild_id}/settings"),
-      body:   Some(body),
-   };
-   match send(request).await {
-      Ok(response) if (200..300).contains(&response.status) => {
-         Ok(Json::parse(&response.body))
-      },
-      Ok(response) => Err(format!("HTTP {}", response.status)),
-      Err(err) => Err(err.name().to_owned()),
+/// Waits out Discord's rate limit, and stops once `account` is signed out.
+async fn patch(account: Option<u64>, guild_id: u64, body: &str) -> Result<Option<Json>, String> {
+   let mut retries = RETRIES;
+   loop {
+      if !still(account) {
+         return Err("another account is signed in".to_owned());
+      }
+      let response = send(Write {
+         method: WriteMethod::Patch,
+         path:   format!("/users/@me/guilds/{guild_id}/settings"),
+         body:   Some(body.to_owned()),
+      })
+      .await
+      .map_err(|err| err.name().to_owned())?;
+      match response.status {
+         200..300 => return Ok(Json::parse(&response.body)),
+         429 if retries > 0 => {
+            retries -= 1;
+            let mut left = limited_ms(&response.body);
+            while left > 0 && still(account) {
+               let nap = left.min(LIMIT_LOOK_MS);
+               sleep(nap).await;
+               left -= nap;
+            }
+         },
+         status => return Err(format!("HTTP {status}")),
+      }
    }
 }
 
 /// Turns on "Show All Channels" like the original's toggle, which it only flips while the
 /// server shows just the onboarding picks. `community` stands in for that when the server's
 /// settings carry neither flag yet.
-async fn show_all_channels(guild_id: u64, settings: Option<&Json>, community: bool) {
+async fn show_all_channels(
+   account: Option<u64>,
+   guild_id: u64,
+   settings: Option<&Json>,
+   community: bool,
+) {
    let flags = settings
       .and_then(|settings| settings.get("flags"))
       .and_then(|flags| flags.unsigned())
@@ -447,7 +506,7 @@ async fn show_all_channels(guild_id: u64, settings: Option<&Json>, community: bo
       flags: (flags & !OPT_IN_CHANNELS_ON) | OPT_IN_CHANNELS_OFF,
    }
    .to_json();
-   if let Err(err) = patch(guild_id, body).await {
+   if let Err(err) = patch(account, guild_id, &body).await {
       write(Level::Warn, &format!("failed to show all channels in guild {guild_id}: {err}"));
    }
 }
@@ -473,9 +532,6 @@ async fn apply_guild_settings(
    {
       return true;
    }
-   if STATE.with_borrow(|state| state.self_id != expected_account) {
-      return false;
-   }
    let body = GuildSettingsPatch {
       muted: options.guild,
       suppress_everyone: options.everyone,
@@ -488,10 +544,10 @@ async fn apply_guild_settings(
    }
    .to_json();
 
-   match patch(guild_id, body).await {
+   match patch(expected_account, guild_id, &body).await {
       Ok(settings) => {
          if options.show_all_channels {
-            show_all_channels(guild_id, settings.as_ref(), community).await;
+            show_all_channels(expected_account, guild_id, settings.as_ref(), community).await;
          }
          true
       },
@@ -502,14 +558,47 @@ async fn apply_guild_settings(
    }
 }
 
+/// Listens for the menu on a server folder, where the host has one.
+fn listen_folder() -> Vec<Listener> {
+   [MenusKind::Rows, MenusKind::Pressed]
+      .into_iter()
+      .map(|kind| {
+         listen(
+            Hook::Folder.into(),
+            Surface::Menus.name(),
+            kind.name(),
+            r#"{"target":"folder"}"#,
+         )
+         .inspect_err(|err| write(Level::Info, &format!("no menu row on folders: {}", err.name())))
+         .ok()
+      })
+      .collect::<Option<_>>()
+      .unwrap_or_default()
+}
+
+async fn apply_to(guilds: &[u64]) {
+   sync_account().await;
+   let account = STATE.with_borrow(|state| state.self_id);
+   for (done, &guild) in guilds.iter().enumerate() {
+      if done > 0 {
+         sleep(FOLDER_PAUSE_MS).await;
+      }
+      if !still(account) {
+         return;
+      }
+      let community = cached_community(guild).await;
+      apply_guild_settings(guild, account, community, false).await;
+   }
+}
+
 struct NewGuildSettings;
 
 #[sunbird_sdk::plugin(
    tags: Hook,
    settings: Options,
-   grants: [gateway, discord_write],
+   grants: [gateway, discord_write, surfaces],
    description: "Automatically mute new servers and change various other settings upon joining",
-   version: "0.2.3",
+   version: "0.2.4",
    min_sunbird: "2026.12.24.0100",
    author: "RedBoardDev",
 )]
@@ -564,6 +653,7 @@ impl Plugin for NewGuildSettings {
          let _ = row.place(MenuSide::With, MenuRow::Privacy.name());
       });
       MENU_ROW.set(menu);
+      FOLDER_ROWS.set(listen_folder());
       Ok(())
    }
 
@@ -571,10 +661,29 @@ impl Plugin for NewGuildSettings {
       if tag != Hook::Menu || !matches!(target, MenuTarget::Guild) || id == 0 {
          return;
       }
-      sync_account().await;
-      let account = STATE.with_borrow(|state| state.self_id);
-      let community = cached_community(id).await;
-      apply_guild_settings(id, account, community, false).await;
+      apply_to(&[id]).await;
+   }
+
+   fn surface_filter(tag: Hook, _area: String, _kind: String, _payload: String) -> Option<String> {
+      (tag == Hook::Folder).then(|| {
+         format!(r#"[{{"id":"{FOLDER_ROW}","label":"Apply NewGuildSettings to Folder"}}]"#)
+      })
+   }
+
+   async fn surface_event(_tag: Hook, _area: String, _kind: String, payload: String) {
+      let Some(pressed) = Json::parse(&payload) else {
+         return;
+      };
+      if pressed.get("id").and_then(|id| id.text()).as_deref() != Some(FOLDER_ROW) {
+         return;
+      }
+      let guilds = pressed
+         .get("context")
+         .and_then(|context| context.get("guild_ids"))
+         .map(|guilds| guilds.items())
+         .unwrap_or_default();
+      let guilds = guilds.iter().filter_map(Json::unsigned).collect::<Vec<_>>();
+      apply_to(&guilds).await;
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {
@@ -659,7 +768,7 @@ impl Plugin for NewGuildSettings {
                }
             });
          },
-         Hook::Menu => {},
+         Hook::Menu | Hook::Folder => {},
          Hook::GuildDelete => {
             sync_account().await;
             if json.get("unavailable").and_then(|value| value.boolean()) == Some(true) {

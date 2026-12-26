@@ -84,18 +84,34 @@ impl Drop for Listener {
 }
 
 impl Guest {
-   /// The area `area` names, if this plugin may use it.
-   fn surface(&self, area: &str) -> Result<Surface, ui::UiError> {
+   /// The area `area` names, if this plugin may use `what` of it.
+   fn surface(&self, area: &str, what: &str) -> Result<Surface, ui::UiError> {
       let area = area
          .parse::<Surface>()
          .map_err(|()| ui::UiError::NotFoundInThisBuild)?;
-      if let Some(needed) = area.needs()
+      if let Some(needed) = area.needs_for(what)
          && !self.plugin.permissions.allows(needed)
       {
+         log::warn!(
+            "[{}] {} {what} needs the {needed} permission",
+            self.plugin.name,
+            area.name()
+         );
          return Err(ui::UiError::Refused);
       }
       Ok(area)
    }
+}
+
+/// `args` without its `picture` when `allowed` refuses it, `None` to keep them.
+fn without_picture(args: &str, allowed: impl Fn(&str) -> bool) -> Option<String> {
+   let mut args = serde_json::from_str::<Json>(args).ok()?;
+   let picture = args.get("picture").filter(|picture| !picture.is_null())?;
+   if picture.as_str().is_some_and(allowed) {
+      return None;
+   }
+   args.as_object_mut()?.remove("picture");
+   Some(args.to_string())
 }
 
 /// `text` when it is JSON, `null` when it is empty.
@@ -109,12 +125,38 @@ fn json(text: String) -> Result<String, ui::UiError> {
 
 impl surfaces::Host for Guest {
    fn call(&mut self, area: String, op: String, args: String) -> Result<String, ui::UiError> {
-      let area = self.surface(&area)?;
-      let args = json(args)?;
+      let area = self.surface(&area, &op)?;
+      let mut args = json(args)?;
+      if area == Surface::Notices
+         && let Some(plain) = without_picture(&args, |url| {
+            url.starts_with("https://") && self.plugin.permissions.image(url)
+         })
+      {
+         log::warn!("[{}] notices: no picture from that URL", self.plugin.name);
+         args = plain;
+      }
       if let Some(needed) = area.op_needs(&op, &args)
          && !self.plugin.permissions.allows(needed)
       {
          return Err(ui::UiError::Refused);
+      }
+      match (area, op.as_str()) {
+         // Of the drawing `ui-handler.render` is about to return.
+         (Surface::Decorations, "detail") => {
+            let mut detail =
+               serde_json::from_str::<crate::Detail>(&args).map_err(|_| ui::UiError::Invalid)?;
+            for piece in &mut detail.pieces {
+               piece.images.retain(|url| {
+                  url.starts_with("https://") && self.plugin.permissions.image(url)
+               });
+            }
+            self.detail = Some(detail);
+            return Ok("null".to_owned());
+         },
+         (Surface::Decorations, "pressed") => {
+            return serde_json::to_string(&self.pressed).map_err(|_| ui::UiError::Failed);
+         },
+         _ => {},
       }
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
       platform
@@ -134,7 +176,7 @@ impl surfaces::Host for Guest {
       kind: String,
       options: String,
    ) -> Result<Resource<Listener>, ui::UiError> {
-      let area = self.surface(&area)?;
+      let area = self.surface(&area, &kind)?;
       let options = json(options)?;
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
       let spec = SurfaceListener {
@@ -243,6 +285,9 @@ mod tests {
       use crate::permissions::Permission;
       assert_eq!(Surface::Presence.needs(), Some(Permission::Hooks));
       assert_eq!(Surface::PluginStore.needs(), Some(Permission::Hooks));
+      assert_eq!(Surface::Presence.needs_for("set-activity"), Some(Permission::Hooks));
+      assert_eq!(Surface::Presence.needs_for("request-members"), Some(Permission::Gateway));
+      assert_eq!(Surface::Presence.needs_for("exit-idle"), None);
       assert_eq!(Surface::Composer.needs(), None);
    }
 
@@ -276,5 +321,15 @@ mod tests {
       assert_ne!(first, second);
       assert_ne!(first & OWNED, 0);
       assert!(filter(first, "null").is_none());
+   }
+
+   #[test]
+   fn a_refused_picture_leaves_the_rest_of_the_notice() {
+      let allowed = |url: &str| url == "https://cdn.discordapp.com/a.png";
+      let kept = without_picture(r#"{"title":"a","picture":"https://example.com/a.png"}"#, allowed);
+      assert_eq!(kept.as_deref(), Some(r#"{"title":"a"}"#));
+      let fine = r#"{"title":"a","picture":"https://cdn.discordapp.com/a.png"}"#;
+      assert_eq!(without_picture(fine, allowed), None);
+      assert_eq!(without_picture(r#"{"title":"a","picture":null}"#, allowed), None);
    }
 }

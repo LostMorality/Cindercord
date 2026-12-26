@@ -1202,9 +1202,9 @@ mod tests {
       assert_eq!(entries.len(), 400, "nothing hidden or doubled");
       let count = |status| entries.iter().filter(|entry| entry.status == status).count();
       assert_eq!(count(Status::Full), 4);
-      assert_eq!(count(Status::Partial), 31);
+      assert_eq!(count(Status::Partial), 15);
       assert_eq!(count(Status::Untested), 0);
-      assert_eq!(count(Status::Unavailable), 365);
+      assert_eq!(count(Status::Unavailable), 381);
    }
 
    #[test]
@@ -1220,7 +1220,7 @@ mod tests {
          assert!(entry.plugin.starts_with("eq-"));
       }
       // They work, but lose a part the card has to name.
-      for name in ["AtSomeone", "Husk", "Unindent"] {
+      for name in ["AtSomeone", "TriviaAI", "UnitConverter"] {
          let entry = entries.iter().find(|entry| entry.name == name).expect("listed");
          assert_eq!(entry.status, Status::Partial, "{name}");
          assert!(entry.reason.as_deref().is_some_and(|reason| !reason.is_empty()), "{name} says what it loses");
@@ -1231,22 +1231,51 @@ mod tests {
    }
 
    #[test]
-   fn cards_match_what_the_shim_does() {
-      let entries = entries();
-      let reason = |name: &str| {
-         entries
-            .iter()
-            .find(|entry| entry.name == name)
-            .and_then(|entry| entry.reason.clone())
-            .unwrap_or_else(|| panic!("{name} has a reason"))
+   fn cards_name_the_bundled_plugin_of_the_same_name() {
+      // Bundled, but not offered yet.
+      const HELD: &str = "song-link";
+      let plain = |name: &str| {
+         name
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "")
+            .to_lowercase()
       };
-      // The shim wires onBeforeMessageEdit, so Unindent trims edits as well as new messages.
-      let unindent = reason("Unindent");
-      assert!(unindent.contains("send or edit"), "{unindent}");
-      assert!(!unindent.contains("Edits"), "{unindent}");
-      // Its tag form loses its text boxes and the settings tag list is skipped: nothing to run.
-      let commands = reason("CustomCommands");
-      assert!(commands.contains("Tags can't be created"), "{commands}");
+      let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins");
+      let bundled: Vec<String> = std::fs::read_dir(folder)
+         .expect("the bundled plugins")
+         .map(|plugin| plugin.expect("a readable plugin folder"))
+         .filter(|plugin| plugin.path().join("Cargo.toml").exists())
+         .filter_map(|plugin| plugin.file_name().into_string().ok())
+         .filter(|name| name != HELD)
+         .collect();
+      let entries = entries();
+      let stale: Vec<&str> = entries
+         .iter()
+         // Translate+ is another plugin than Translate.
+         .filter(|entry| !entry.name.ends_with('+'))
+         .filter(|entry| {
+            bundled.iter().any(|name| {
+               plain(name) == plain(&entry.name)
+                  && !entry
+                     .reason
+                     .as_deref()
+                     .is_some_and(|reason| reason.split_whitespace().any(|word| word == name))
+            })
+         })
+         .map(|entry| entry.name.as_str())
+         .collect();
+      assert!(
+         stale.is_empty(),
+         "run node equicord/tools/native.mjs: {stale:?}"
+      );
+      let missing: Vec<&str> = entries
+         .iter()
+         .filter_map(|entry| {
+            let (_, rest) = entry.reason.as_deref()?.split_once("turn on ")?;
+            rest.split_once(" in Plugins.").map(|(name, _)| name)
+         })
+         .filter(|name| !bundled.iter().any(|held| held == name))
+         .collect();
+      assert!(missing.is_empty(), "not bundled: {missing:?}");
    }
 
    #[test]

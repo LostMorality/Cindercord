@@ -19,6 +19,8 @@ fn drawn(app: &App, spot: Decoration, user: User) -> Vec<String> {
    app.decorations(spot, user.id())
       .iter()
       .map(|piece| piece.text().to_owned())
+      // What only stands in for a name draws nothing after it.
+      .filter(|text| !text.is_empty())
       .collect()
 }
 
@@ -72,6 +74,40 @@ scenario!(writes_only_the_first_name_in_the_member_list, |app| {
    app.setting("includedNames").text("({user}) {display}");
 
    assert_eq!(drawn(app, Decoration::MemberName, user), [user.username()]);
+});
+
+scenario!(puts_the_first_name_in_place_of_discords, |app| {
+   if !headers(app) {
+      return;
+   }
+   let user = app.user();
+   user.display_name("Someone Else");
+   let server = app.server();
+   server.member(user).nickname("Nick");
+   let _channel = server.channel().open();
+   app.setting("includedNames").text("{display} (@{user})");
+
+   let whole = format!("Someone Else (@{})", user.username());
+   let detail = |spot| app.decorations(spot, user.id())[0].detail.clone();
+   let header = detail(Decoration::AuthorName);
+   assert_eq!(header.name.as_deref(), Some("Someone Else"));
+   assert_eq!(header.reply_name.as_deref(), Some(whole.as_str()));
+   assert_eq!(header.mention_name, Some(format!("@{whole}")));
+   assert_eq!(drawn(app, Decoration::AuthorName, user), [format!(
+      "(@{})",
+      user.username()
+   )]);
+   assert_eq!(
+      detail(Decoration::MemberName).name.as_deref(),
+      Some("Someone Else")
+   );
+
+   app.setting("messageHeaders").switch(false);
+   app.setting("replies").switch(false);
+   app.setting("hideDefaultAtSign").switch(true);
+   let header = detail(Decoration::AuthorName);
+   assert_eq!((header.name, header.reply_name), (None, None));
+   assert_eq!(header.mention_name, Some(whole));
 });
 
 scenario!(shows_a_matching_username_only_when_set_to, |app| {

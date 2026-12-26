@@ -91,7 +91,8 @@ unsafe extern "C" fn new(
       .expect("the detour only runs once PICKER is set");
    // SAFETY: the call's own arguments.
    let returned = unsafe { (picker.new)(out, one, two, three, four, five) };
-   if HOLDERS.load(Ordering::Relaxed) > 0 {
+   // A picker opened again by a new provider stays on the page it had.
+   if HOLDERS.load(Ordering::Relaxed) > 0 && !crate::gif_picker::reopening() {
       // SAFETY: `out` holds the picker just made, which nothing draws yet, and
       // the mode's two bytes are inside it.
       start_in_favorites(unsafe { &mut *out.add(picker.mode).cast::<[u8; 2]>() });

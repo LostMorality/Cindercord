@@ -34,6 +34,9 @@ use sunbird::plugin::{
    },
 };
 use sunbird_sdk::{
+   DecorationPart,
+   DecorationParts,
+   DecorationsOp,
    Event,
    ProfileOp,
    Surface,
@@ -73,12 +76,16 @@ struct State {
    shown:   Vec<(u64, u32)>,
    /// The last tag given.
    given:   u32,
+   /// Whether a button's tooltip is the rest of its label.
+   tips:    bool,
 }
 
 /// A viewer in Discord's cache.
 #[derive(Clone)]
 struct Person {
    name:   String,
+   /// As the client shows them: your nickname for them, or their display name.
+   shown:  String,
    avatar: String,
 }
 
@@ -131,8 +138,9 @@ async fn learn(guild: Option<u64>, ids: &[u64]) {
    for part in missing.chunks(100) {
       let marks = vec!["?"; part.len()].join(",");
       let query = format!(
-         "SELECT CAST(u.v AS TEXT), CAST(m.v AS TEXT) FROM users u LEFT JOIN members m ON m.k = \
-          '{server:020}:' || u.k WHERE u.k IN ({marks})"
+         "SELECT CAST(u.v AS TEXT), CAST(m.v AS TEXT), CAST(r.v AS TEXT) FROM users u LEFT \
+          JOIN members m ON m.k = '{server:020}:' || u.k LEFT JOIN relationships r ON r.k = u.k \
+          WHERE u.k IN ({marks})"
       );
       let keys = part.iter().map(|id| format!("{id:020}")).collect();
       let rows = match sql(query, keys).await {
@@ -147,12 +155,8 @@ async fn learn(guild: Option<u64>, ids: &[u64]) {
          .iter()
          .filter_map(|row| {
             let user = Value::parse(&text_of(row.first()?)?)?;
-            let member = row
-               .get(1)
-               .and_then(text_of)
-               .as_deref()
-               .and_then(Value::parse);
-            person(guild, &user, member.as_ref())
+            let other = |at: usize| Value::parse(&text_of(row.get(at)?)?);
+            person(guild, &user, other(1).as_ref(), other(2).as_ref())
          })
          .collect::<Vec<_>>();
       STATE.with_borrow_mut(|state| state.people.extend(found));
@@ -163,6 +167,7 @@ fn person(
    guild: Option<u64>,
    user: &Value,
    member: Option<&Value>,
+   bond:   Option<&Value>,
 ) -> Option<((Option<u64>, u64), Person)> {
    let field = |of: &Value, key: &str| {
       of.get(key)
@@ -171,6 +176,10 @@ fn person(
    };
    let id = user.get("id")?.unsigned()?;
    let name = field(user, "username")?;
+   let shown = bond
+      .and_then(|bond| field(bond, "nickname"))
+      .or_else(|| field(user, "global_name"))
+      .unwrap_or_else(|| name.clone());
    let own = guild
       .zip(member.and_then(|member| field(member, "avatar")))
       .map(|(guild, hash)| picture(&format!("guilds/{guild}/users/{id}/avatars"), &hash));
@@ -182,7 +191,7 @@ fn person(
             (id >> 22) % 6
          )
       });
-   Some(((guild, id), Person { name, avatar }))
+   Some(((guild, id), Person { name, shown, avatar }))
 }
 
 fn draw(state: &mut State) {
@@ -234,18 +243,35 @@ fn draw(state: &mut State) {
          at > old || shown(*tag)
       });
    }
+   let title = format!("SPECTATORS - {}", viewers.len());
    let more = viewers.len() - buttons.len();
    if more > 0 {
+      let mut label = format!("+{more}");
+      if state.tips {
+         let names = viewers
+            .iter()
+            .filter_map(|viewer| Some(state.people.get(viewer)?.shown.as_str()))
+            .collect::<Vec<_>>();
+         let missing = viewers.len() - names.len();
+         label = [label.as_str(), &title]
+            .into_iter()
+            .chain(names)
+            .collect::<Vec<_>>()
+            .join("\n");
+         if missing > 0 {
+            label.push_str(&format!("\n+{missing} users"));
+         }
+      }
       buttons.push(PanelButton {
          tag:    MORE,
-         label:  format!("+{more}"),
+         label,
          icon:   None,
          active: false,
       });
    }
    panel.update(Some(&Panel {
       image: None,
-      title: format!("SPECTATORS - {}", viewers.len()),
+      title,
       subtitle: if viewers.is_empty() {
          "No spectators".to_owned()
       } else {
@@ -263,7 +289,7 @@ struct WhosWatching;
    settings: Options,
    grants: [gateway, surfaces],
    description: "Hover over the screenshare icon to view what users are watching your stream",
-   version: "0.2.2",
+   version: "0.3.0",
    min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
 )]
@@ -275,6 +301,13 @@ impl Plugin for WhosWatching {
          author:  None,
       };
       let panel = add_user_panel(None)?;
+      let parts = call(
+         Surface::Decorations.name(),
+         DecorationsOp::Supports.name(),
+         "null",
+      )
+      .map(DecorationParts::new)
+      .unwrap_or_default();
       let mut hooks = vec![subscribe(0, Event::Ready.name(), all)?];
       for event in [STREAM_CREATE, STREAM_UPDATE, STREAM_DELETE] {
          match subscribe(0, event, all) {
@@ -285,6 +318,7 @@ impl Plugin for WhosWatching {
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.panel = Some(panel);
+         state.tips = parts.has(DecorationPart::PanelTooltip);
          state.me = current_user();
       });
       Ok(())

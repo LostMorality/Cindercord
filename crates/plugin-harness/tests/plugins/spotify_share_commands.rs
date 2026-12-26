@@ -1,0 +1,86 @@
+use phoenix_runtime::{
+   CommandOutcome,
+   gateway::{
+      SendAction,
+      observe_send,
+   },
+};
+use plugin_harness::{
+   App,
+   scenario,
+};
+use serde_json::{
+   Value,
+   json,
+};
+
+/// Discord tells its gateway what the account plays.
+fn plays(activities: &Value) {
+   let frame = json!({
+      "op": 3,
+      "d": {"status": "online", "since": 0, "afk": false, "activities": activities},
+   });
+   assert!(
+      matches!(observe_send(&frame.to_string()), SendAction::Pass),
+      "the presence update was changed"
+   );
+}
+
+fn song() -> Value {
+   json!({
+      "name": "Spotify",
+      "type": 2,
+      "party": {"id": "spotify:77"},
+      "sync_id": "track1",
+      "metadata": {"album_id": "album1", "artist_ids": ["artist1", "artist2"]},
+   })
+}
+
+fn shares(app: &App, command: &str, typed: &str, message: &str) {
+   assert_eq!(
+      app.command(command, typed),
+      CommandOutcome::Send(message.to_owned())
+   );
+}
+
+scenario!(shares_the_song_its_album_and_first_artist, |app| {
+   plays(&json!([{"name": "A Game", "type": 0}, song()]));
+
+   shares(app, "track", "", "https://open.spotify.com/track/track1");
+   shares(app, "album", "", "https://open.spotify.com/album/album1");
+   shares(app, "artist", "", "https://open.spotify.com/artist/artist1");
+});
+
+scenario!(puts_the_message_before_the_link, |app| {
+   plays(&json!([song()]));
+
+   shares(
+      app,
+      "track",
+      "listen to this",
+      "listen to this https://open.spotify.com/track/track1",
+   );
+});
+
+scenario!(sends_nothing_when_nothing_plays, |app| {
+   assert_eq!(app.command("track", "hi"), CommandOutcome::Nothing);
+
+   plays(&json!([song()]));
+   plays(&json!([{"name": "Another player", "type": 2, "sync_id": "other"}]));
+   assert_eq!(app.command("track", ""), CommandOutcome::Nothing);
+});
+
+scenario!(sends_nothing_for_a_local_file, |app| {
+   plays(&json!([{"name": "Spotify", "type": 2, "id": "spotify:1"}]));
+
+   assert_eq!(app.command("track", ""), CommandOutcome::Nothing);
+   assert_eq!(app.command("artist", ""), CommandOutcome::Nothing);
+});
+
+scenario!(says_so_when_the_song_names_no_album, |app| {
+   plays(&json!([{"type": 2, "party": {"id": "spotify:77"}, "sync_id": "track1"}]));
+
+   shares(app, "track", "", "https://open.spotify.com/track/track1");
+   assert_eq!(app.command("album", ""), CommandOutcome::Nothing);
+   assert_eq!(app.command("artist", ""), CommandOutcome::Nothing);
+});

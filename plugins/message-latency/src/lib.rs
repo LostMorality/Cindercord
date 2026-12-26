@@ -31,6 +31,7 @@ use sunbird::plugin::{
       set,
    },
    storage,
+   surfaces::call,
    types::Platform,
    ui::{
       ClickSpot,
@@ -48,7 +49,13 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    Decoration,
+   DecorationPart,
+   DecorationParts,
+   DecorationsOp,
+   Detail,
    Event,
+   PieceDetail,
+   Surface,
 };
 
 const LATENCY: &str = "latency";
@@ -123,8 +130,8 @@ const BARS: [&str; 3] = [
     11.2001 1.91784 11.2001 2.31109V13.6888C11.2001 14.0821 11.4868 14.4 11.8401 \
     14.4H13.7601C14.1134 14.4 14.4001 14.0821 14.4001 13.6888V2.31109Z",
 ];
-/// How strong a muted bar is beside a colored one. The host draws an icon in
-/// one color, so the bars the original has in `text-muted` are fainter instead.
+/// How strong a muted bar is beside a colored one where an icon draws in one
+/// color, in place of the `text-muted` the original has there.
 const FAINT: &str = "0.35";
 
 /// What came with a message.
@@ -172,6 +179,7 @@ struct State {
    created: Option<Subscription>,
    mark:    Option<Decorator>,
    clicks:  Option<Mounted>,
+   parts:   DecorationParts,
 }
 
 thread_local! {
@@ -297,19 +305,59 @@ fn latency_of(id: u64) -> Option<Latency> {
 }
 
 /// The original's 12 px icon in the 22 px box the host gives one in a message
-/// header.
-fn icon(lit: usize) -> String {
-   let bars = BARS
-      .iter()
-      .enumerate()
-      .map(|(at, bar)| {
-         let opacity = if at < lit { "1" } else { FAINT };
-         format!(r#"<path fill-opacity="{opacity}" d="{bar}"/>"#)
-      })
+/// header, each bar with an opacity.
+fn icon(bars: impl IntoIterator<Item = (&'static str, &'static str)>) -> GlyphArt {
+   let bars = bars
+      .into_iter()
+      .map(|(bar, opacity)| format!(r#"<path fill-opacity="{opacity}" d="{bar}"/>"#))
       .collect::<String>();
-   format!(
+   GlyphArt::Svg(format!(
       r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-6.67 -6.67 29.33 29.33">{bars}</svg>"#
-   )
+   ))
+}
+
+/// The bars, the muted ones as a layer under the lit ones where layers draw.
+fn icons(latency: &Latency, stacked: bool) -> Vec<Glyph> {
+   let (lit, muted) = BARS.split_at(latency.lit);
+   let glyph = |art, color| {
+      Glyph {
+         art,
+         color: Some(color),
+         uri: None,
+      }
+   };
+   let full = |bars: &[&'static str]| icon(bars.iter().map(|&bar| (bar, "1")).collect::<Vec<_>>());
+   if muted.is_empty() {
+      vec![glyph(full(lit), latency.color)]
+   } else if stacked {
+      vec![glyph(full(muted), MUTED), glyph(full(lit), latency.color)]
+   } else {
+      let faint = muted.iter().map(|&bar| (bar, FAINT));
+      let bars = lit.iter().map(|&bar| (bar, "1")).chain(faint);
+      vec![glyph(icon(bars), latency.color)]
+   }
+}
+
+/// Puts the icon before the name with the original's tooltip, where the client
+/// draws those. Whether it was asked to.
+fn detail(latency: &Latency, parts: &DecorationParts) -> bool {
+   let text = latency.text();
+   let detail = Detail {
+      pieces: &[PieceDetail {
+         tooltip: Some(&text),
+         stacked: true,
+         ..PieceDetail::default()
+      }],
+      before: true,
+      ..Detail::default()
+   };
+   parts.has(DecorationPart::Tooltip)
+      && call(
+         Surface::Decorations.name(),
+         DecorationsOp::Detail.name(),
+         &detail.json(),
+      )
+      .is_ok()
 }
 
 fn redraw(id: Option<u64>) {
@@ -324,9 +372,10 @@ struct MessageLatency;
 
 #[sunbird_sdk::plugin(
    settings: Options,
-   grants: [gateway],
+   grants: [gateway, surfaces],
    description: "Displays an indicator for messages that took ≥n seconds to send",
-   version: "0.4.0",
+   version: "0.5.0",
+   min_sunbird: "2026.12.24.0100",
    author: "amaanq",
    tags: Hook,
 )]
@@ -341,10 +390,17 @@ impl Plugin for MessageLatency {
       // Older hosts have no marks and draw it as a line under the message.
       let mark = decorate(Hook::Mark.into(), Decoration::MessageMark.name(), 0)
          .or_else(|_| decorate(Hook::Mark.into(), Decoration::MessageHeader.name(), 0))?;
-      // Marks have no tooltip, so a click says what the original's does. A
-      // phone shows the delay in words.
+      let parts = call(
+         Surface::Decorations.name(),
+         DecorationsOp::Supports.name(),
+         "null",
+      )
+      .map(DecorationParts::new)
+      .unwrap_or_default();
+      // Without tooltips, a click says what the original's does. A phone shows
+      // the delay in words.
       let phone = matches!(running_on(), Platform::Android | Platform::Ios);
-      let clicks = (!phone)
+      let clicks = (!phone && !parts.has(DecorationPart::Tooltip))
          .then(|| add_message_click(Hook::Click.into()))
          .and_then(|clicks| {
             clicks
@@ -357,6 +413,7 @@ impl Plugin for MessageLatency {
          state.created = Some(created);
          state.mark = Some(mark);
          state.clicks = clicks;
+         state.parts = parts;
       });
       Ok(())
    }
@@ -399,13 +456,12 @@ impl Plugin for MessageLatency {
 
    fn render(_tag: Hook, id: u64) -> Option<Rendered> {
       let latency = latency_of(id)?;
+      let stacked = STATE.with_borrow(|state| {
+         detail(&latency, &state.parts) && state.parts.has(DecorationPart::Stacked)
+      });
       Some(Rendered {
          pieces: vec![Piece {
-            icons: vec![Glyph {
-               art:   GlyphArt::Svg(icon(latency.lit)),
-               color: Some(latency.color),
-               uri:   None,
-            }],
+            icons: icons(&latency, stacked),
             color: Some(latency.color),
             text:  latency
                .delta

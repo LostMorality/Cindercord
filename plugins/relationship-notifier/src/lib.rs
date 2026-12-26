@@ -49,13 +49,25 @@ use sunbird::plugin::{
       Rows,
       sql,
    },
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    ui::{
       PictureShape,
       notify,
       notify_picture,
+      open_url,
    },
 };
-use sunbird_sdk::Event;
+use sunbird_sdk::{
+   Event,
+   NoticesKind,
+   NoticesOp,
+   Surface,
+   json_text,
+};
 
 const FRIEND: u64 = 1;
 const INCOMING_REQUEST: u64 = 3;
@@ -73,12 +85,12 @@ const MOVED: &str = "moved-settings";
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
-   /// The host has no bar at the top of the window, so the notification
+   /// Where the client has no bar at the top of its window, the notification
    /// itself stays until it is closed.
    #[setting(
       key = "notices",
       title = "Notices",
-      description = "Keep the notification on your screen until you close it (use this if you \
+      description = "Also show a notice at the top of your screen when removed (use this if you \
                      don't want to miss any notifications).",
       default = false
    )]
@@ -233,12 +245,17 @@ struct State {
    me:           Option<String>,
    previous:     HashMap<String, Option<Snapshot>>,
    checked:      HashSet<String>,
+   /// The notifications whose click opens a profile, by their id, with the
+   /// user it is of.
+   clicks:       HashMap<u64, String>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
    static SUBSCRIPTIONS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
    static INTERCEPTORS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+   /// Hears of the notifications that are clicked, where the client tells.
+   static CLICKS: RefCell<Option<Listener>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
@@ -254,6 +271,7 @@ enum Hook {
    ChannelRecipientRemove,
    ChannelDelete,
    ReadySupplemental,
+   NoticePressed,
    GuildMeDelete,
    GuildDeletePath,
    GuildDeletePost,
@@ -578,10 +596,32 @@ fn saved_name(key: &str, id: &str) -> Option<String> {
    })
 }
 
-/// Shows `text` with the picture kept under `key`.
+/// Shows `text` with the picture kept under `key`, and in the bar at the top of
+/// the window too with the Notices setting on. A click on one about a person
+/// opens their profile.
 fn show(key: &str, text: &str) {
-   let sticky = Options::load().notices;
-   match STATE.with_borrow(|state| state.pictures.get(key).cloned()) {
+   let bar = format!("{{\"text\":{},\"kind\":\"warning\"}}", json_text(text));
+   let sticky = Options::load().notices
+      && call(Surface::Notices.name(), NoticesOp::ShowBar.name(), &bar).is_err();
+   let picture = STATE.with_borrow(|state| state.pictures.get(key).cloned());
+   let args = format!(
+      "{{\"title\":{},\"body\":{},\"sticky\":{sticky},\"picture\":{}}}",
+      json_text(TITLE),
+      json_text(text),
+      picture
+         .as_deref()
+         .map_or_else(|| "null".to_owned(), json_text),
+   );
+   if let Ok(shown) = call(Surface::Notices.name(), NoticesOp::Notify.name(), &args) {
+      let id = Value::parse(&shown)
+         .and_then(|shown| shown.get("id"))
+         .and_then(|id| id.unsigned());
+      if let (Some(id), Some(user)) = (id, key.strip_prefix("user:")) {
+         STATE.with_borrow_mut(|state| state.clicks.insert(id, user.to_owned()));
+      }
+      return;
+   }
+   match picture {
       Some(url) => notify_picture(TITLE, Some(text), sticky, &url, PictureShape::Square),
       None => notify(TITLE, Some(text), sticky),
    }
@@ -986,11 +1026,11 @@ struct RelationshipNotifier;
 #[sunbird_sdk::plugin(
    tags: Hook,
    settings: Options,
-   grants: [gateway, discord_read, discord_write],
+   grants: [gateway, discord_read, discord_write, surfaces],
    description: "Notifies you when a friend, group chat, or server removes you.",
-   version: "1.2.0-cc.1",
+   version: "1.2.1-cc.1",
    author: "acasamit",
-   min_sunbird: "0.6.3",
+   min_sunbird: "2026.12.19.2012",
 )]
 impl Plugin for RelationshipNotifier {
    async fn init() -> Result<(), String> {
@@ -1047,10 +1087,33 @@ impl Plugin for RelationshipNotifier {
       }
       INTERCEPTORS.with_borrow_mut(|slot| *slot = interceptors);
 
+      let clicks = listen(
+         Hook::NoticePressed.into(),
+         Surface::Notices.name(),
+         NoticesKind::Pressed.name(),
+         "null",
+      );
+      CLICKS.with_borrow_mut(|slot| *slot = clicks.ok());
+
       if let Err(err) = refresh(false).await {
          write(Level::Warn, &format!("could not read the cache: {err}"));
       }
       Ok(())
+   }
+
+   async fn surface_event(tag: Hook, _area: String, _kind: String, payload: String) {
+      if !matches!(tag, Hook::NoticePressed) {
+         return;
+      }
+      let user = Value::parse(&payload)
+         .and_then(|payload| payload.get("id"))
+         .and_then(|id| id.unsigned())
+         .and_then(|id| STATE.with_borrow_mut(|state| state.clicks.remove(&id)));
+      if let Some(user) = user
+         && let Err(err) = open_url(&format!("discord://-/users/{user}"))
+      {
+         write(Level::Warn, &format!("could not open the profile: {}", err.name()));
+      }
    }
 
    async fn account_switched(_user: u64) {
@@ -1317,7 +1380,8 @@ impl Plugin for RelationshipNotifier {
                write(Level::Warn, &format!("could not read the cache: {err}"));
             }
          },
-         Hook::GuildMeDelete
+         Hook::NoticePressed
+         | Hook::GuildMeDelete
          | Hook::GuildDeletePath
          | Hook::GuildDeletePost
          | Hook::RelationshipDelete

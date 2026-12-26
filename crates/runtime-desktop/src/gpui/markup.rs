@@ -13,15 +13,18 @@ use std::{
    ptr,
 };
 
-use phoenix_runtime::markup::{
-   Block,
-   Emoji,
-   Item,
-   Line,
-   LineKind,
-   Mention,
-   Span,
-   Style as Marks,
+use phoenix_runtime::{
+   MarkupLook,
+   markup::{
+      Block,
+      Emoji,
+      Item,
+      Line,
+      LineKind,
+      Mention,
+      Span,
+      Style as Marks,
+   },
 };
 
 use super::{
@@ -37,12 +40,14 @@ use super::{
 };
 use crate::markup::{
    Palette,
+   PieceDress,
    Prepared,
 };
 
 const MONO_FONT: &str = "gg sans mono";
 const FLEX_WRAP: u8 = 1;
 const ALIGN_CENTER: u8 = 4;
+const JUSTIFY_CENTER: u8 = 4;
 const WHITE_SPACE_NOWRAP: u8 = 1;
 /// `FontStyle::Italic`.
 const ITALIC: u8 = 1;
@@ -139,6 +144,9 @@ struct Painter<'a> {
    scale:   f32,
    /// Drawn small after the last word.
    note:    Option<&'a str>,
+   /// Lines are centred, and dates wrap like other words.
+   centred: bool,
+   weight:  Option<f32>,
 }
 
 /// `prepared` as a message's own text, all of it in `color` when there is one.
@@ -162,7 +170,35 @@ pub(super) fn draw_message(
       base,
       scale: 1.0,
       note,
+      centred: false,
+      weight: None,
    })
+}
+
+/// `prepared` in `look`, its text in `color` when there is one.
+pub(super) fn draw_look(
+   b: &Builder,
+   prepared: &Prepared,
+   look: &MarkupLook,
+   color: Option<[f32; 4]>,
+) -> RawDiv {
+   let palette = crate::markup::palette();
+   #[expect(clippy::cast_precision_loss, reason = "a font's size and weight")]
+   let float = |value: u32| value as f32;
+   let mut column = paint(prepared, &Painter {
+      b,
+      palette,
+      message: 0,
+      base: color.unwrap_or(palette.text),
+      scale: look.size.map_or(UNDER, |size| float(size) / TEXT_PX),
+      note: None,
+      centred: look.centered,
+      weight: look.weight.map(float),
+   });
+   if look.centered {
+      b.style_div(&mut column, |s| s.length(s.at.max_size[0], super::W_FULL));
+   }
+   column
 }
 
 /// `prepared` as a column of lines, its text in `base` (or Discord's muted
@@ -181,6 +217,8 @@ pub(super) fn draw(
       base: base.unwrap_or(palette.muted),
       scale: UNDER,
       note: None,
+      centred: false,
+      weight: None,
    })
 }
 
@@ -190,6 +228,7 @@ fn paint(prepared: &Prepared, painter: &Painter<'_>) -> RawDiv {
    let mut quote: Option<RawDiv> = None;
    let jumbo = prepared.markup.jumbo;
    let blocks = &prepared.markup.blocks;
+   let dress = prepared.dress.as_ref();
    let ends_in_line = matches!(blocks.last(), Some(Block::Line(_)));
    for (at, block) in blocks.iter().enumerate() {
       let (drawn, quoted) = match block {
@@ -197,7 +236,13 @@ fn paint(prepared: &Prepared, painter: &Painter<'_>) -> RawDiv {
             let note = painter.note.filter(|_| at + 1 == blocks.len());
             (painter.line(prepared, line, at, jumbo, note), line.quote)
          },
-         Block::Code { text, quote } => (painter.code_block(text), *quote),
+         Block::Code { text, quote } => {
+            let drawn = painter.code_block(text).map(|mut drawn| {
+               painter.pressable(&mut drawn, dress.and_then(|dress| dress.piece(at, 0)));
+               drawn
+            });
+            (drawn, *quote)
+         },
       };
       let Some(drawn) = drawn else {
          continue;
@@ -217,6 +262,29 @@ fn paint(prepared: &Prepared, painter: &Painter<'_>) -> RawDiv {
    }
    if !ends_in_line && let Some(note) = painter.note.and_then(|note| painter.note(note)) {
       column = b.push_div(column, note);
+   }
+   if let Some(dress) = dress {
+      let named = |name: &Option<String>| {
+         name
+            .as_deref()
+            .and_then(crate::names::color)
+            .map(argb_to_hsla)
+      };
+      let (fill, edge) = (named(&dress.fill), named(&dress.edge));
+      if fill.is_some() || edge.is_some() {
+         // Like one of Discord's embeds.
+         b.style_div(&mut column, |s| {
+            if let Some(fill) = fill {
+               s.solid_background(fill);
+            }
+            if let Some(edge) = edge {
+               s.length(s.at.border_widths[3], gpui_px(4.0));
+               s.hsla(s.at.border_color, edge);
+            }
+            s.lengths(&s.at.corner_radii, gpui_px(4.0));
+            s.pad_xy(12.0, 8.0);
+         });
+      }
    }
    column
 }
@@ -287,6 +355,7 @@ impl Painter<'_> {
    ) -> Option<RawDiv> {
       let b = self.b;
       let mut look = Look::base(self.base);
+      look.weight = self.weight.or(look.weight);
       match line.kind {
          LineKind::Heading(level) => {
             look.px = match level {
@@ -308,8 +377,11 @@ impl Painter<'_> {
          return self.text(" ", &look, false);
       }
       // A line of one plain run wraps inside one element.
+      let dress = prepared.dress.as_ref();
       if line.bullet == 0
+         && !self.centred
          && note.is_none()
+         && dress.is_none()
          && let [
             Span {
                item: Item::Text(text),
@@ -325,6 +397,9 @@ impl Painter<'_> {
          s.set(s.at.display, 1);
          s.set(s.at.flex_wrap, FLEX_WRAP);
          s.set(s.at.align_items, ALIGN_CENTER);
+         if self.centred {
+            s.set(s.at.justify_content, JUSTIFY_CENTER);
+         }
       });
       if line.bullet > 0 {
          let indent = f32::from(line.bullet - 1) * 20.0;
@@ -334,7 +409,14 @@ impl Painter<'_> {
          }
       }
       for (n, span) in line.spans.iter().enumerate() {
-         row = self.span(prepared, span, &look, jumbo, (at, n), row);
+         let piece = dress.and_then(|dress| dress.piece(at, n));
+         if let Some(piece) = piece
+            && matches!(&span.item, Item::Text(text) if text.is_empty())
+         {
+            row = self.icons(piece, &look, row);
+            continue;
+         }
+         row = self.span(prepared, span, &look, jumbo, (at, n), piece, row);
       }
       if let Some(note) = note.and_then(|note| self.note(note)) {
          row = b.push_div(row, note);
@@ -342,7 +424,41 @@ impl Painter<'_> {
       Some(row)
    }
 
-   /// Adds `span` to `row`.
+   /// Adds the icons in front of `piece` to `row`, a line of `look`.
+   fn icons(&self, piece: &PieceDress, look: &Look, row: RawDiv) -> RawDiv {
+      let b = self.b;
+      let shown = super::Piece {
+         text:  String::new(),
+         color: piece.color(),
+         theme: None,
+         icons: piece.icons.clone(),
+         press: None,
+         tag:   false,
+         badge: false,
+         owner: None,
+         tip:   piece.tip.clone(),
+      };
+      // An icon is as tall as the line's letters.
+      let mut holder = super::inline_row(b, &[shown], look.px * self.scale);
+      b.style_div(&mut holder, |s| {
+         s.float(s.at.flex_shrink, 0.0);
+         s.length(s.at.padding[1], self.size(4.0));
+      });
+      self.pressable(&mut holder, Some(piece));
+      b.push_div(row, holder)
+   }
+
+   /// Has a press on `drawn` report `piece`, when it can be pressed.
+   fn pressable(&self, drawn: &mut RawDiv, piece: Option<&PieceDress>) {
+      if let Some(press) = piece.and_then(|piece| piece.press.as_deref())
+         && crate::double_click::listen_piece(drawn, press)
+      {
+         self.b.style_div(drawn, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
+      }
+   }
+
+   /// Adds `span` of `dress` to `row`.
+   #[expect(clippy::too_many_arguments, reason = "one span and where it goes")]
    fn span(
       &self,
       prepared: &Prepared,
@@ -350,10 +466,20 @@ impl Painter<'_> {
       line_look: &Look,
       jumbo: bool,
       (line, n): (usize, usize),
+      dress: Option<&PieceDress>,
       mut row: RawDiv,
    ) -> RawDiv {
       let b = self.b;
       let marks = span.style;
+      let mut line_look = *line_look;
+      if let Some(dress) = dress {
+         if dress.italic {
+            line_look.marks = line_look.marks.with(Marks::ITALIC);
+         }
+         if let Some(argb) = dress.color() {
+            line_look.color = argb_to_hsla(argb);
+         }
+      }
       let look = line_look.marked(marks, &self.palette);
       let spoiler = marks.has(Marks::SPOILER).then(|| {
          let key = prepared.spoiler_key(self.message, line, n);
@@ -389,8 +515,7 @@ impl Painter<'_> {
          Item::Mention(mention) => pieces.extend(self.mention(prepared, *mention, &look, spoiler)),
          Item::Time { secs, style } => {
             let shown = crate::markup::clock().format(*secs, *style, crate::markup::now());
-            let bg = self.palette.code_bg;
-            pieces.extend(self.pill(&shown, &look, look.color, bg, spoiler));
+            pieces.extend(self.time(&shown, &look, spoiler));
          },
          Item::Command(name) => {
             let (fg, bg) = (self.palette.mention_fg, self.palette.mention_bg);
@@ -435,11 +560,13 @@ impl Painter<'_> {
             }
          },
       }
-      for mut piece in pieces {
+      for (word, mut piece) in pieces.into_iter().enumerate() {
          if let Some((key, open)) = spoiler {
             self.spoiler_box(&mut piece, key, open);
          }
-         row = b.push_div(row, piece);
+         self.pressable(&mut piece, dress);
+         let tip = dress.and_then(|dress| Some(dress.tip.as_ref()?.part(word)));
+         row = super::push_tipped(b, row, piece, tip.as_ref());
       }
       row
    }
@@ -492,6 +619,18 @@ impl Painter<'_> {
          let data = ptr::with_exposed_provenance_mut::<u8>(usize::try_from(key).unwrap_or(1));
          crate::modal::listen_mouse_down(piece, data, &PRESS);
       }
+   }
+
+   /// A date in its box, or as plain words that wrap where the text is centred.
+   fn time(&self, shown: &str, look: &Look, spoiler: Option<(u64, bool)>) -> Vec<RawDiv> {
+      if self.centred && spoiler.is_none() {
+         return words(shown).filter_map(|word| self.word(word, look)).collect();
+      }
+      let bg = self.palette.code_bg;
+      self
+         .pill(shown, look, look.color, bg, spoiler)
+         .into_iter()
+         .collect()
    }
 
    /// `label` in a rounded box like Discord's mentions.

@@ -46,6 +46,7 @@ use sunbird_sdk::{
    MenusKind,
    ProfileKind,
    Surface,
+   ToJson as _,
    Tweak,
 };
 
@@ -100,7 +101,7 @@ static GUILD_ROWS: [(u32, &str, &str); 2] = [
    (TAG_GUILD_BANNER, "view-banner", "View Banner"),
 ];
 static GDM_ROWS: [(u32, &str, &str); 1] = [(TAG_GDM_ICON, "view-group-channel-icon", "View Icon")];
-const ROW_ICON: &str = "Image";
+const ROW_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21,19V5c0,-1.1 -0.9,-2 -2,-2H5c-1.1,0 -2,0.9 -2,2v14c0,1.1 0.9,2 2,2h14c1.1,0 2,-0.9 2,-2zM8.5,13.5l2.5,3.01L14.5,12l4.5,6H5l3.5,-4.5z"/></svg>"#;
 /// The host's name for a group of the plugins' own above a menu's last one.
 const LAST_GROUP: &str = "last-group";
 
@@ -433,7 +434,7 @@ fn row(label: &str, conditional: bool) -> MenuAction {
    MenuAction {
       row: Choice {
          label:  label.to_owned(),
-         icon:   Some(Icon::Mana(ROW_ICON.to_owned())),
+         icon:   Some(Icon::Svg(ROW_ICON.to_owned())),
          danger: false,
       },
       priority: 0,
@@ -642,8 +643,8 @@ struct ViewIcons;
    platform: "desktop",
    grants: [discord_read, surfaces],
    description: "Makes avatars and banners in user profiles clickable, adds View Icon/Banner/Avatar Decoration entries in the user, server and group channel context menu.",
-   version: "1.3.3",
-   min_sunbird: "2026.12.24.0100",
+   version: "1.3.4",
+   min_sunbird: "2026.12.25.1200",
    author: "acasamit",
 )]
 impl Plugin for ViewIcons {
@@ -726,7 +727,10 @@ impl Plugin for ViewIcons {
          .iter()
          .filter(|(row, ..)| shows(*row, id))
          .map(|(_, id, label)| {
-            format!(r#"{{"id":"{id}","label":"{label}","icon":"{ROW_ICON}","alone":true}}"#)
+            format!(
+               r#"{{"id":"{id}","label":"{label}","icon":{},"alone":true}}"#,
+               ROW_ICON.to_json()
+            )
          })
          .collect::<Vec<_>>()
          .join(",");

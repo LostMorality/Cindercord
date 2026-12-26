@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "ab_glyph_rasterizer"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -94,9 +100,15 @@ dependencies = [
 name = "auto-zipper"
 version = "1.0.0"
 dependencies = [
- "miniz_oxide",
+ "miniz_oxide 0.9.1",
  "sunbird-sdk",
 ]
+
+[[package]]
+name = "autocfg"
+version = "1.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "autocorrect"
@@ -237,8 +249,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bytemuck"
+version = "1.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+
+[[package]]
+name = "byteorder-lite"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
+
+[[package]]
 name = "call-timer"
-version = "0.3.1"
+version = "0.5.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -256,6 +280,12 @@ version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
 ]
+
+[[package]]
+name = "cfg-if"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "channel-tabs"
@@ -335,6 +365,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "color_quant"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
+
+[[package]]
 name = "copy-profile-colors"
 version = "1.0.0"
 dependencies = [
@@ -363,8 +399,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "core_maths"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77745e017f5edba1a9c1d854f6f3a52dac8a12dd5af5d2f54aecf61e43d80d30"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "ctrl-enter-send"
 version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "custom-commands"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -393,6 +454,13 @@ dependencies = [
 [[package]]
 name = "custom-sounds"
 version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "custom-status-timeouts"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -544,6 +612,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fdeflate"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
+dependencies = [
+ "simd-adler32",
+]
+
+[[package]]
 name = "find-reply"
 version = "1.0.0"
 dependencies = [
@@ -569,6 +646,17 @@ name = "fix-file-extensions"
 version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
+]
+
+[[package]]
+name = "flate2"
+version = "1.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+dependencies = [
+ "crc32fast",
+ "miniz_oxide 0.9.1",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -599,6 +687,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "friend-invites"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "friendship-ranks"
 version = "1.0.0"
 dependencies = [
@@ -624,6 +719,16 @@ name = "game-idler"
 version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
+]
+
+[[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "color_quant",
+ "weezl",
 ]
 
 [[package]]
@@ -664,6 +769,13 @@ dependencies = [
 [[package]]
 name = "greet-sticker-picker-plus"
 version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "guild-picker-dumper"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -712,8 +824,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "husk"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "i-love-spam"
 version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "i-remember-you"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -732,10 +858,35 @@ dependencies = [
 ]
 
 [[package]]
-name = "ignore-calls"
-version = "0.1.1"
+name = "ignore-activities"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
+]
+
+[[package]]
+name = "ignore-calls"
+version = "0.3.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "image"
+version = "0.25.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
+dependencies = [
+ "bytemuck",
+ "byteorder-lite",
+ "color_quant",
+ "gif",
+ "image-webp",
+ "moxcms",
+ "num-traits",
+ "png",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -743,6 +894,16 @@ name = "image-link"
 version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
 
 [[package]]
@@ -765,6 +926,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ingtoninator"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -772,6 +940,20 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jump-to"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "jump-to-top"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "keep-current-channel"
 version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
@@ -796,6 +978,12 @@ name = "leb128fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
+
+[[package]]
+name = "libm"
+version = "0.2.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "lock_api"
@@ -824,6 +1012,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "magnet-links"
+version = "0.1.1"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "markdown-tables"
 version = "0.1.0"
 dependencies = [
@@ -842,6 +1037,27 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "message-burst"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "message-click-actions"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "message-fetch-timer"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
 
 [[package]]
 name = "message-latency"
@@ -872,6 +1088,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "message-translate"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "mic-loopback-tester"
 version = "1.0.0"
 dependencies = [
@@ -887,11 +1110,22 @@ dependencies = [
 
 [[package]]
 name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
+ "simd-adler32",
+]
+
+[[package]]
+name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
+ "simd-adler32",
 ]
 
 [[package]]
@@ -909,6 +1143,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "moxcms"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c43bc72de2af4ccf9054523f29f90a5d5358c7fa55b10cbed92de2208ba71191"
+dependencies = [
+ "num-traits",
+ "pxfm",
+]
+
+[[package]]
 name = "moyai"
 version = "1.0.0"
 dependencies = [
@@ -917,6 +1161,13 @@ dependencies = [
 
 [[package]]
 name = "muffinshelf"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "music-controls"
 version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
@@ -1077,6 +1328,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "no-role-headers"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "no-rpc"
 version = "1.0.0"
 dependencies = [
@@ -1119,8 +1377,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-traits"
+version = "0.2.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "official-custom-typing-indicator"
 version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "one-ping-per-dm"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -1161,6 +1435,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "petpet"
+version = "1.0.0"
+dependencies = [
+ "gif",
+ "image",
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "pin-dms"
 version = "0.1.1"
 dependencies = [
@@ -1186,6 +1469,19 @@ name = "plugin-presets"
 version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
+]
+
+[[package]]
+name = "png"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61"
+dependencies = [
+ "bitflags",
+ "crc32fast",
+ "fdeflate",
+ "flate2",
+ "miniz_oxide 0.8.9",
 ]
 
 [[package]]
@@ -1229,6 +1525,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "pxfm"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea015e6c901a4b227b5ac92585b059d1720fe90df351638af4557da4823a5aca"
+
+[[package]]
 name = "quest-runner"
 version = "0.1.0"
 dependencies = [
@@ -1250,7 +1552,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-error"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
+
+[[package]]
 name = "quick-mention"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "quick-reply"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "quick-theme-switcher"
 version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
@@ -1266,6 +1588,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "quoter"
+version = "1.0.0"
+dependencies = [
+ "ab_glyph_rasterizer",
+ "gif",
+ "png",
+ "rustybuzz",
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "read-all"
 version = "1.3.1-cc.1"
 dependencies = [
@@ -1273,7 +1606,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "recent-dm-switcher"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "relationship-notifier"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "repeat-messages"
 version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
@@ -1308,6 +1655,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustybuzz"
+version = "0.20.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3c7c96f8a08ee34eff8857b11b49b07d71d1c3f4e88f8a88d4c9e9f90b1702"
+dependencies = [
+ "bitflags",
+ "bytemuck",
+ "core_maths",
+ "log",
+ "smallvec",
+ "ttf-parser",
+ "unicode-bidi-mirroring",
+ "unicode-ccc",
+ "unicode-properties",
+ "unicode-script",
+]
+
+[[package]]
 name = "save-favorite-gifs"
 version = "1.0.0"
 dependencies = [
@@ -1330,6 +1695,13 @@ dependencies = [
 [[package]]
 name = "search-fix"
 version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "sed-enhanced"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -1433,6 +1805,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "show-connections"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "show-me-your-name"
 version = "0.2.0"
 dependencies = [
@@ -1448,7 +1827,14 @@ dependencies = [
 
 [[package]]
 name = "show-timeout-duration"
-version = "0.2.0"
+version = "0.5.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "signature"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -1466,6 +1852,18 @@ version = "2.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
+
+[[package]]
+name = "simd-adler32"
+version = "0.3.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
+name = "smallvec"
+version = "1.16.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "solid-toggle"
@@ -1489,6 +1887,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "split-large-messages"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "spoiler-mode"
 version = "1.4.0"
 dependencies = [
@@ -1496,8 +1901,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "spotify-share-commands"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "spotify-tweaks"
 version = "0.3.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "status-presets"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -1532,7 +1951,7 @@ dependencies = [
 
 [[package]]
 name = "sunbird-sdk"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "sunbird-sdk-macros",
  "talc",
@@ -1541,7 +1960,7 @@ dependencies = [
 
 [[package]]
 name = "sunbird-sdk-macros"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1586,6 +2005,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "timezones"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "translate"
 version = "0.4.0"
 dependencies = [
@@ -1600,6 +2026,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ttf-parser"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
+dependencies = [
+ "core_maths",
+]
+
+[[package]]
 name = "typing-indicator"
 version = "1.0.0"
 dependencies = [
@@ -1607,10 +2042,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "unicode-bidi-mirroring"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5dfa6e8c60bb66d49db113e0125ee8711b7647b5579dc7f5f19c42357ed039fe"
+
+[[package]]
+name = "unicode-ccc"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce61d488bcdc9bc8b5d1772c404828b17fc481c0a582b5581e95fb233aef503e"
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-properties"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
+
+[[package]]
+name = "unicode-script"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf"
 
 [[package]]
 name = "unindent"
@@ -1634,7 +2093,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "unread-badge-count"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "unsuppress-embeds"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "user-messages-pronouns"
 version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
@@ -1664,6 +2137,13 @@ dependencies = [
 [[package]]
 name = "view-raw"
 version = "1.2.3"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "voice-channel-log"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -1751,6 +2231,12 @@ dependencies = [
  "indexmap",
  "semver",
 ]
+
+[[package]]
+name = "weezl"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "who-reacted"
@@ -1880,7 +2366,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "zlib-rs"
+version = "0.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
+
+[[package]]
 name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zune-core"
+version = "0.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a0c9618cb48dd637f299644aee840956c4e0a4c758e53740bed4f0a780c595a"
+
+[[package]]
+name = "zune-jpeg"
+version = "0.5.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e39092388c778273591853da532df6a144145767ed5e4f7ab7c909e1bd59ca15"
+dependencies = [
+ "zune-core",
+]

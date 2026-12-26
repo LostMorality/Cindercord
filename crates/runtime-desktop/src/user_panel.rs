@@ -78,6 +78,23 @@ pub struct Button {
    pub active: bool,
 }
 
+impl Button {
+   /// What it draws without an icon: the label's first line.
+   fn text(&self) -> &str {
+      self.label.lines().next().unwrap_or_default()
+   }
+
+   /// The name of who a picture shows, or the lines after a label's first.
+   fn tooltip(&self) -> Option<&str> {
+      let tip = if self.avatar.is_some() {
+         &self.label
+      } else {
+         self.label.split_once('\n')?.1
+      };
+      (!tip.trim().is_empty()).then_some(tip)
+   }
+}
+
 /// A bar filled to `value` (0 to 1), with `start` and `end` under its ends.
 pub struct Progress {
    pub value: f32,
@@ -477,8 +494,16 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
       });
       for button in &panel.buttons {
          let color = if button.active { accent } else { icon };
-         if let Some(cell) = button_cell(button, color) {
-            row = push_div(row, cell);
+         let Some(cell) = button_cell(button, color) else {
+            continue;
+         };
+         match button.tooltip() {
+            Some(tip) => {
+               let id = format!("sunbird-panel-{}", button.id);
+               let mut tipped = crate::composer::buttons::with_tooltip(cell, &id, tip)?;
+               push_any(&mut row, &mut tipped);
+            },
+            None => row = push_div(row, cell),
          }
       }
       card = push_div(card, row);
@@ -588,7 +613,7 @@ fn button_cell(button: &Button, color: [f32; 4]) -> Option<RawDiv> {
          s.length(s.at.line_height, scaled(18.0));
          s.hsla(s.at.text_color, color);
       });
-      let mut text = str_to_any(&button.label)?;
+      let mut text = str_to_any(button.text())?;
       push_any(&mut label, &mut text);
       cell = push_div(cell, label);
    }
@@ -646,4 +671,29 @@ fn press(id: u64) {
       tx
    });
    let _ = worker.send(id);
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn button(label: &str, avatar: Option<&str>) -> Button {
+      Button {
+         id:     1,
+         label:  label.to_owned(),
+         icon:   None,
+         avatar: avatar.map(str::to_owned),
+         active: false,
+      }
+   }
+
+   #[test]
+   fn a_label_draws_its_first_line_and_keeps_the_rest_for_the_tooltip() {
+      let more = button("+2\nana\nbo", None);
+      assert_eq!((more.text(), more.tooltip()), ("+2", Some("ana\nbo")));
+      let plain = button("Play", None);
+      assert_eq!((plain.text(), plain.tooltip()), ("Play", None));
+      assert_eq!(button("ana", Some("https://a.png")).tooltip(), Some("ana"));
+      assert_eq!(button("", Some("https://a.png")).tooltip(), None);
+   }
 }

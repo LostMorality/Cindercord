@@ -831,7 +831,7 @@ const ROW: Abi = Abi::sret(&[
 
 /// `translate(out, key, key_len, hash, default) -> out`, as the runtime's
 /// `TranslateFn` calls it.
-const TRANSLATE: Abi = Abi::sret(&[Arg::Ptr, Arg::Scalar, Arg::Scalar, Arg::Ptr]);
+pub(super) const TRANSLATE: Abi = Abi::sret(&[Arg::Ptr, Arg::Scalar, Arg::Scalar, Arg::Ptr]);
 
 /// The page-name function, the translate call each page's case shares (right
 /// after the key's hash is loaded), and the header that names the active
@@ -1901,6 +1901,31 @@ pub fn settings_layer(ix: &Index<'_>) -> Found<usize> {
       both
    };
    render.one("settings layer render").map(|func| func.start)
+}
+
+/// What builds the header of the settings, whose close button is the one
+/// under these ids: the header's own, then the button's or its holder's.
+pub const HEADER_IDS: [&[u8]; 2] = [b"us-content-header", b"user-settings-close"];
+pub const HEADER_CLOSE: &[u8] = b"close";
+
+/// The one function that loads the title's id with both [`HEADER_IDS`]. arm64
+/// Linux writes the header's in pieces, where the other two have to do.
+pub fn settings_header(ix: &Index<'_>) -> Found<usize> {
+   const TITLE: &[u8] = b"settings-page-title";
+   let [header, close] = HEADER_IDS;
+   let whole = !ix.text(header).is_empty();
+   ix.literal(close)
+      .filter(|func| {
+         let loads = func.loads();
+         let has = |id: &[u8]| {
+            loads
+               .iter()
+               .any(|&target| ix.image.read(target, id.len()) == Some(id))
+         };
+         has(close) && has(TITLE) && (!whole || has(header))
+      })
+      .one("settings header")
+      .map(|func| func.start)
 }
 
 #[cfg(all(test, feature = "file"))]

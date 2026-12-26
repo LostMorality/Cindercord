@@ -1,4 +1,7 @@
-use phoenix_runtime::Look;
+use phoenix_runtime::{
+   Look,
+   Surface,
+};
 use plugin_harness::{
    App,
    scenario,
@@ -29,4 +32,14 @@ scenario!(keeps_the_color_after_a_restart, |app| {
    app.restart();
 
    assert_eq!(css(app), picked);
+});
+
+scenario!(offers_the_presets_of_the_original, |app| {
+   app.offers(Surface::SettingsPages);
+   app.restart();
+
+   let looks = app.field_looks();
+   let presets = looks["color"]["presets"].as_array().expect("presets");
+   assert_eq!(presets.len(), 20);
+   assert_eq!((&presets[0], &presets[19]), (&"#1E1514".into(), &"#ad94bb".into()));
 });

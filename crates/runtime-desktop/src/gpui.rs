@@ -29,6 +29,7 @@ use std::{
 };
 
 use phoenix_runtime::{
+   DecorationHit,
    notices::{
       self,
       LICENSES,
@@ -67,7 +68,7 @@ pub mod hosted;
 mod markup;
 mod page;
 pub mod plugin_page;
-mod plugins;
+pub mod plugins;
 pub mod themes;
 
 pub use equicord_tab::turn_off_failed as turn_off_failed_equicord;
@@ -161,6 +162,15 @@ static INTERNED: LazyLock<Mutex<HashSet<&'static str>>> =
 
 pub fn intern_str(s: &str) -> &'static str {
    intern(s)
+}
+
+/// What [`intern_str`] gave out for `s`, which this never keeps itself.
+pub fn interned_str(s: &str) -> Option<&'static str> {
+   INTERNED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .get(s)
+      .copied()
 }
 
 /// Whether `len` bytes at `ptr` are a string [`intern_str`] gave out.
@@ -773,6 +783,8 @@ enum Action {
    ToggleDeveloperMode,
    SetStartupSetting(fn(&mut crate::config::LauncherConfig, bool)),
    SetTrayIcon,
+   SetWideComposer,
+   SetThemeUpdates,
    /// The Prerelease Channel switch, which `channel_gate` may hold back.
    SetPrerelease,
    ChannelStep(ChannelStep),
@@ -785,6 +797,10 @@ enum Action {
    ApplyUpdates,
    RestartSunbird,
    RestartWithoutPlugins,
+   /// Asks for a PNG to show as the app's icon.
+   ChooseAppIcon,
+   /// Goes back to the install's own icon, or to Discord's.
+   ResetAppIcon(crate::config::AppIcon),
    #[cfg(any(windows, target_os = "linux"))]
    DiscordUpdate(DiscordStep),
    RefreshCatalog,
@@ -912,6 +928,17 @@ unsafe fn switch_callback(
             // Discord's UI thread.
             std::thread::spawn(crate::config::save_or_report);
             // The channel switch shows a restart row once it differs.
+            crate::settings::refresh();
+         },
+         Action::SetThemeUpdates => {
+            crate::config::update(|config| config.update_themes = on);
+            std::thread::spawn(crate::config::save_switch_or_report);
+            crate::settings::refresh();
+         },
+         Action::SetWideComposer => {
+            crate::config::update(|config| config.wide_composer = on);
+            std::thread::spawn(crate::config::save_switch_or_report);
+            crate::composer::room::refresh();
             crate::settings::refresh();
          },
          Action::SetTrayIcon => {
@@ -1054,6 +1081,8 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::RestartWithoutPlugins => {
             std::thread::spawn(crate::safe_mode::restart_without_plugins);
          },
+         Action::ChooseAppIcon => crate::app_icon::choose(),
+         Action::ResetAppIcon(to) => crate::app_icon::reset(to),
          #[cfg(any(windows, target_os = "linux"))]
          Action::DiscordUpdate(step) => general::run_discord_step(step),
          Action::RefreshCatalog => {
@@ -1469,6 +1498,12 @@ impl Style {
       self.float(self.at.flex_shrink, 0.0);
    }
 
+   /// Lays the node over its parent, from the parent's top left corner.
+   pub fn cover(&self) {
+      self.set(self.at.position, POSITION_ABSOLUTE);
+      self.lengths(&[self.at.inset[0], self.at.inset[3]], gpui_px(0.0));
+   }
+
    /// Lays the node's children out side by side.
    pub fn side_by_side(&self) {
       self.set(self.at.display, DISPLAY_FLEX);
@@ -1769,7 +1804,15 @@ impl Builder {
       d
    }
 
-   fn push_decoration(&self, parent: RawDiv, mut child: RawDiv, owner: Option<u64>) -> RawDiv {
+   fn push_decoration(
+      &self,
+      parent: RawDiv,
+      mut child: RawDiv,
+      owner: Option<DecorationHit>,
+   ) -> RawDiv {
+      if owner.is_some_and(|hit| phoenix_runtime::wasm_decorator_clicks(hit.decorator)) {
+         self.style_div(&mut child, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
+      }
       crate::double_click::listen_decoration(&mut child, owner);
       self.push_div(parent, child)
    }
@@ -1945,6 +1988,9 @@ impl Builder {
       let mut menu = self.v_stack(2.0);
       self.input_surface(&mut menu);
       self.style_div(&mut menu, |s| {
+         // A theme's own may be see-through, over what the menu covers.
+         let [hue, saturation, lightness, _] = pal.code;
+         s.solid_background([hue, saturation, lightness, 1.0]);
          s.lengths(&s.at.padding, gpui_px(4.0));
          s.length(s.at.size[0], fraction(0.5));
       });
@@ -2236,6 +2282,23 @@ pub fn h_row(gap_px: f32, space_between: bool) -> Option<RawDiv> {
    Some(Builder::new(sym).h_row(gap_px, space_between))
 }
 
+/// Whether `div` lays its children out in a column, as [`v_stack`] does.
+#[cfg(x86_desktop)]
+pub fn is_column(div: &mut RawDiv) -> bool {
+   /// The direction [`v_stack`] sets.
+   static COLUMN: OnceLock<Option<u8>> = OnceLock::new();
+   fn direction(div: &mut RawDiv) -> Option<u8> {
+      let mut found = None;
+      style_div(div, |s| {
+         // SAFETY: a byte of the div's own refinement, which `s` addresses.
+         found = Some(unsafe { s.ptr.add(s.at.flex_direction).read() });
+      });
+      found
+   }
+   let column = *COLUMN.get_or_init(|| direction(&mut v_stack(0.0)?));
+   column.is_some() && direction(div) == column
+}
+
 /// A row that wraps onto more lines instead of running past its parent.
 pub fn h_wrap(gap_px: f32) -> Option<RawDiv> {
    const FLEX_WRAP: u8 = 1;
@@ -2501,9 +2564,13 @@ pub fn chat_text_line(
 }
 
 /// `prepared` drawn like a message's text, in Discord's text color.
-pub fn markup_div(prepared: &crate::markup::Prepared) -> Option<RawDiv> {
+pub fn markup_div(
+   prepared: &crate::markup::Prepared,
+   look: &phoenix_runtime::MarkupLook,
+   color: Option<[f32; 4]>,
+) -> Option<RawDiv> {
    let b = Builder::new(SYMBOLS.get()?);
-   Some(markup::draw(&b, prepared, 0, Some(crate::markup::palette().text)))
+   Some(markup::draw_look(&b, prepared, look, color))
 }
 
 /// `prepared` in `color`, at the size of a table's text in a message.
@@ -2662,15 +2729,6 @@ pub fn supports_accessories() -> bool {
       .is_some_and(|s| s.div_push_any.is_some() && s.str_into_any.is_some())
 }
 
-/// One accessory line under a message: plain `text`, or its `markup`.
-pub struct Line {
-   pub text:   String,
-   pub color:  Option<u32>,
-   pub markup: Option<Arc<crate::markup::Prepared>>,
-   /// The decorator that drew it, told of a click on it.
-   pub owner:  Option<u64>,
-}
-
 /// Wraps a rendered message row `RawAnyElement` in place with native GPUI
 /// accessory lines underneath, its `marks` beside its text and an optional
 /// tinted left accent bar.
@@ -2679,7 +2737,7 @@ pub fn wrap_with_accessories(
    header: &[Piece],
    marks: &[Piece],
    message: u64,
-   lines: &[Line],
+   lines: &[crate::accessories::RenderedAccessory],
    tint: Option<u32>,
    row: Option<u32>,
 ) -> bool {
@@ -2737,7 +2795,9 @@ pub fn wrap_with_accessories(
       // 4.5rem into the row: 72px at 100% zoom and 79px at 110%, as Discord's
       // zoom sets the rem size.
       b.style_div(&mut acc_box, |s| {
+         const ALIGN_START: u8 = 2;
          let [_, right, bottom, left] = s.at.padding;
+         s.set(s.at.align_items, ALIGN_START);
          s.length(right, gpui_rems(1.0));
          s.length(bottom, gpui_rems(0.25));
          s.length(left, gpui_rems(4.5));
@@ -2745,25 +2805,31 @@ pub fn wrap_with_accessories(
       if !under.is_empty() {
          acc_box = b.push_div(acc_box, inline_row(&b, &under, 12.0));
       }
-      for Line {
-         text,
-         color,
-         markup,
-         owner,
-      } in lines
-      {
-         if let Some(markup) = markup {
-            let drawn = markup::draw(&b, markup, message, color.map(argb_to_hsla));
-            acc_box = b.push_decoration(acc_box, drawn, *owner);
-            continue;
-         }
+      for line in lines {
+         let color = line.color();
          let hsla = color.map_or(muted, argb_to_hsla);
-         for subline in text.lines() {
-            if subline.is_empty() {
-               continue;
+         let markup = line
+            .markup
+            .as_ref()
+            .map(|markup| markup::draw(&b, markup, message, color.map(argb_to_hsla)));
+         if line.owner.is_some()
+            && let Some(icons) = icon_row(&b, &line.icons, hsla, 12.0)
+         {
+            let mut row = b.h_row_gap(zoomed(4.0), false);
+            row = b.push_div(row, icons);
+            if !line.text.is_empty()
+               && let Some(text) = markup.or_else(|| b.text_line(&line.text, hsla, 12.0))
+            {
+               row = b.push_div(row, text);
             }
-            if let Some(line_div) = b.text_line(subline, hsla, 12.0) {
-               acc_box = b.push_decoration(acc_box, line_div, *owner);
+            acc_box = b.push_decoration(acc_box, row, line.owner);
+         } else if let Some(drawn) = markup {
+            acc_box = b.push_decoration(acc_box, drawn, line.owner);
+         } else {
+            for subline in line.text.lines().filter(|line| !line.is_empty()) {
+               if let Some(div) = b.text_line(subline, hsla, 12.0) {
+                  acc_box = b.push_decoration(acc_box, div, line.owner);
+               }
             }
          }
       }
@@ -2822,13 +2888,14 @@ fn fitting(marks: &[Piece]) -> Vec<Piece> {
       }
       let mut width = if kept.is_empty() { used } else { used + 4.0 };
       let mut fit = 0;
-      for _ in &piece.icons {
+      // Layers of one icon take its room together.
+      for layers in layered(&piece.icons) {
          let next = width + ICON + if fit == 0 { 0.0 } else { 2.0 };
          if next > ROOM {
             break;
          }
          width = next;
-         fit += 1;
+         fit += layers.len();
       }
       if fit == 0 {
          break;
@@ -2900,14 +2967,84 @@ fn accessory_muted() -> [f32; 4] {
 pub struct Piece {
    pub text:  String,
    pub color: Option<u32>,
+   /// A theme color, before `color`.
+   pub theme: Option<String>,
    pub icons: Vec<Icon>,
    /// The pressable wasm decorator that drew it and the item it drew on.
    pub press: Option<(u64, u64)>,
    /// Draws `text` as Discord's filled tag, in `color` or the theme's brand
    /// color.
    pub tag:   bool,
+   /// Draws `text` as Discord's number badge, in the same colors.
+   pub badge: bool,
    /// The decorator that drew it on a message, told of a click on it.
-   pub owner: Option<u64>,
+   pub owner: Option<DecorationHit>,
+   /// Shown over its text while the pointer rests on it.
+   pub tip:   Option<Tip>,
+}
+
+/// A tooltip's text, with a number that keeps its element's id apart from
+/// other tooltips' ids.
+#[derive(Clone, Debug)]
+pub struct Tip {
+   pub text: Arc<str>,
+   at:       u16,
+   /// Which of the elements that share it.
+   part:     u8,
+}
+
+/// Rows compare what they show, and a tooltip drawn anew shows the same.
+impl PartialEq for Tip {
+   fn eq(&self, other: &Self) -> bool {
+      self.text == other.text
+   }
+}
+
+impl Eq for Tip {}
+
+impl Tip {
+   /// `None` for an empty text, which would show an empty bubble.
+   pub fn new(text: &str) -> Option<Self> {
+      /// Ids stay for good, so they are used again past this many.
+      const IDS: u16 = 4096;
+      static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+      let text = text.trim();
+      (!text.is_empty()).then(|| {
+         Self {
+            text: text.into(),
+            at:   NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % IDS,
+            part: 0,
+         }
+      })
+   }
+
+   /// Goes on as `old`'s, so the tooltip stays up while its text changes.
+   pub const fn stand_in(&mut self, old: &Self) {
+      self.at = old.at;
+      self.part = old.part;
+   }
+
+   /// The same for one more element of what it is on, its `at`th.
+   #[must_use]
+   pub fn part(&self, at: usize) -> Self {
+      /// Later words of a long text share theirs.
+      const PARTS: u8 = 32;
+      Self {
+         part: u8::try_from(at).unwrap_or(u8::MAX) % PARTS,
+         ..self.clone()
+      }
+   }
+
+   /// The name of the element it is on.
+   pub fn id(&self) -> String {
+      format!("sunbird-tip-{}-{}", self.at, self.part)
+   }
+
+   /// `cell` with the tooltip over it, or alone where Mana's `Clickable` was
+   /// not found.
+   fn over(&self, cell: RawDiv) -> Option<RawAnyElement> {
+      crate::composer::buttons::with_tooltip(cell, &self.id(), &self.text)
+   }
 }
 
 /// An icon a plugin rendered: asset paths from [`crate::icons::register`], one
@@ -2923,6 +3060,22 @@ pub struct Icon {
    /// The image's corner radius in pixels, at most half its size, which
    /// draws it round.
    pub radius:   u8,
+   /// Drawn over the icon before it, as one more layer of it.
+   pub over:     bool,
+   /// Shown while the pointer rests on it.
+   pub tip:      Option<Tip>,
+}
+
+impl Piece {
+   /// The color it gets now, its theme color first.
+   fn shown_color(&self) -> Option<u32> {
+      crate::names::themed(self.theme.as_deref(), self.color)
+   }
+}
+
+/// `icons` in runs that draw as one: an icon and the layers over it.
+pub fn layered(icons: &[Icon]) -> impl Iterator<Item = &[Icon]> {
+   icons.chunk_by(|_, next| next.over)
 }
 
 impl Icon {
@@ -3162,6 +3315,11 @@ enum ImgNew {
 
 static IMG: OnceLock<ImgSymbols> = OnceLock::new();
 
+/// Whether images from the web can be drawn.
+pub fn draws_images() -> bool {
+   IMG.get().is_some()
+}
+
 thread_local! {
    /// The `&mut gpui::App` the active render detour on this thread was handed,
    /// which `img` takes on builds where [`ImgNew::WithCx`].
@@ -3366,11 +3524,60 @@ pub const fn icon_px(font_px: f32) -> f32 {
    font_px + 3.0
 }
 
+fn icon_row(b: &Builder, glyphs: &[Icon], hsla: [f32; 4], font_px: f32) -> Option<RawDiv> {
+   let svg = SVG.get().filter(|_| !glyphs.is_empty())?;
+   let size = icon_px(font_px);
+   let icon_size = zoomed(size);
+   let mut icons = b.h_row_gap(zoomed(2.0), false);
+   let drawn = |icon: &Icon| {
+      let radius = zoomed(f32::from(icon.radius).min(size / 2.0));
+      let image = icon
+         .uri
+         .as_deref()
+         .and_then(|uri| image_sized(uri, icon_size, icon_size, radius));
+      image.unwrap_or_else(|| {
+         if icon.frames.len() > 1 {
+            DREW_ANIMATED.set(true);
+         }
+         svg_icon(
+            b,
+            svg,
+            icon.path(),
+            icon_size,
+            icon.color.map_or(hsla, argb_to_hsla),
+         )
+      })
+   };
+   for layers in layered(glyphs) {
+      let mut element = drawn(&layers[0]);
+      let tip = layers.iter().find_map(|icon| icon.tip.as_ref());
+      if layers.len() == 1 && tip.is_none() {
+         b.push_any(&mut icons, &mut element);
+         continue;
+      }
+      let mut cell = b.raw_div();
+      b.style_div(&mut cell, |s| {
+         s.lengths(&s.at.size, icon_size);
+         s.float(s.at.flex_shrink, 0.0);
+      });
+      b.push_any(&mut cell, &mut element);
+      for layer in &layers[1..] {
+         let mut holder = b.raw_div();
+         b.style_div(&mut holder, |s| {
+            s.set(s.at.position, POSITION_ABSOLUTE);
+            s.lengths(&[s.at.inset[0], s.at.inset[3]], gpui_px(0.0));
+         });
+         b.push_any(&mut holder, &mut drawn(layer));
+         cell = b.push_div(cell, holder);
+      }
+      icons = push_tipped(b, icons, cell, tip);
+   }
+   Some(icons)
+}
+
 /// [`inline_row`] with its text at `weight`, sized in rems so icons, text and
 /// gaps follow Discord's zoom.
 fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Option<f32>) -> RawDiv {
-   let size = icon_px(font_px);
-   let icon_size = zoomed(size);
    let mut row = b.h_row_gap(zoomed(4.0), false);
    for piece in pieces {
       if let Some(press) = piece.press {
@@ -3382,31 +3589,10 @@ fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Opti
          row = b.push_div(row, inner);
          continue;
       }
-      let hsla = piece.color.map_or_else(accessory_muted, argb_to_hsla);
-      if let Some(svg) = SVG.get().filter(|_| !piece.icons.is_empty()) {
-         let mut icons = b.h_row_gap(zoomed(2.0), false);
-         for icon in &piece.icons {
-            let radius = zoomed(f32::from(icon.radius).min(size / 2.0));
-            let image = icon
-               .uri
-               .as_deref()
-               .and_then(|uri| image_sized(uri, icon_size, icon_size, radius));
-            let mut element = image.unwrap_or_else(|| {
-               if icon.frames.len() > 1 {
-                  DREW_ANIMATED.set(true);
-               }
-               svg_icon(
-                  b,
-                  svg,
-                  icon.path(),
-                  icon_size,
-                  icon.color.map_or(hsla, argb_to_hsla),
-               )
-            });
-            b.push_any(&mut icons, &mut element);
-         }
+      let hsla = piece.shown_color().map_or_else(accessory_muted, argb_to_hsla);
+      if let Some(icons) = icon_row(b, &piece.icons, hsla, font_px) {
          row = b.push_decoration(row, icons, piece.owner);
-      } else if piece.tag {
+      } else if piece.tag || piece.badge {
          if let Some(tag) = filled_tag(b, piece) {
             row = b.push_decoration(row, tag, piece.owner);
          }
@@ -3419,10 +3605,29 @@ fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Opti
             weight,
          )
       {
-         row = b.push_decoration(row, line, piece.owner);
+         if let Some(tip) = &piece.tip {
+            let mut line = line;
+            crate::double_click::listen_decoration(&mut line, piece.owner);
+            row = push_tipped(b, row, line, Some(tip));
+         } else {
+            row = b.push_decoration(row, line, piece.owner);
+         }
       }
    }
    row
+}
+
+/// `row` with `cell` added, under `tip` when there is one.
+fn push_tipped(b: &Builder, mut row: RawDiv, cell: RawDiv, tip: Option<&Tip>) -> RawDiv {
+   match tip {
+      Some(tip) => {
+         if let Some(mut element) = tip.over(cell) {
+            b.push_any(&mut row, &mut element);
+         }
+         row
+      },
+      None => b.push_div(row, cell),
+   }
 }
 
 /// How tall Discord draws the tag after a bot's name, in px. Only its text
@@ -3432,12 +3637,22 @@ const TAG_HEIGHT: f32 = 16.0;
 /// `piece`'s text as Discord's tag after a bot's name: white on the brand
 /// color.
 fn filled_tag(b: &Builder, piece: &Piece) -> Option<RawDiv> {
+   const JUSTIFY_CENTER: u8 = 4;
    const WHITE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
    if piece.text.is_empty() {
       return None;
    }
-   let mut tag = b.text_line_sized(&piece.text, WHITE, zoomed(12.0), gpui_px(TAG_HEIGHT), Some(600.0))?;
-   b.style_div(&mut tag, |s| dress_tag(s, piece.color));
+   let weight = if piece.badge { 700.0 } else { 600.0 };
+   let mut tag = b.text_line_sized(&piece.text, WHITE, zoomed(12.0), gpui_px(TAG_HEIGHT), Some(weight))?;
+   b.style_div(&mut tag, |s| {
+      dress_tag(s, piece.shown_color());
+      if piece.badge {
+         s.lengths(&s.at.corner_radii, gpui_px(TAG_HEIGHT / 2.0));
+         s.length(s.at.min_size[0], gpui_px(TAG_HEIGHT));
+         s.set(s.at.display, DISPLAY_FLEX);
+         s.set(s.at.justify_content, JUSTIFY_CENTER);
+      }
+   });
    Some(tag)
 }
 
@@ -3516,7 +3731,7 @@ static PIECE_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(piece_press as *const c_void);
 
 /// Makes `div` send a press to `press`'s decorator, under a pointing hand.
 /// The press stops there, so the row under it does not open the channel.
-fn pressable_piece(div: &mut RawDiv, press: (u64, u64)) {
+pub fn pressable_piece(div: &mut RawDiv, press: (u64, u64)) {
    /// Pairs kept before the table starts over; old rows redraw within a
    /// frame and list theirs again.
    const MOST: usize = 4096;
@@ -3952,7 +4167,46 @@ fn repo_row(b: &Builder) -> RawDiv {
 
 #[cfg(test)]
 mod tests {
-   use std::collections::{BTreeMap, BTreeSet};
+   use std::{
+      collections::{BTreeMap, BTreeSet},
+      sync::Arc,
+   };
+
+   use super::{
+      Icon,
+      Tip,
+      layered,
+   };
+
+   #[test]
+   fn layers_go_with_the_icon_under_them() {
+      let icon = |over| {
+         Icon {
+            frames: Arc::from([""]),
+            frame_ms: 16,
+            color: None,
+            uri: None,
+            radius: 0,
+            over,
+            tip: None,
+         }
+      };
+      let icons = [false, true, false, true, true].map(icon);
+      let runs = layered(&icons).map(<[Icon]>::len).collect::<Vec<_>>();
+      assert_eq!(runs, [2, 3]);
+   }
+
+   #[test]
+   fn tooltips_are_equal_by_text_with_ids_of_their_own() {
+      let (one, other) = (Tip::new(" a "), Tip::new("a"));
+      assert_eq!(one, other);
+      let (Some(one), Some(other)) = (one, other) else {
+         panic!("both have text");
+      };
+      assert_ne!(one.id(), other.id());
+      assert_ne!(one.id(), one.part(1).id());
+      assert_eq!(Tip::new(" "), None);
+   }
 
    #[test]
    fn staged_update_covers_only_the_same_release_and_plugin_contents() {
@@ -3992,7 +4246,9 @@ mod tests {
             super::Piece {
                text:  "text".to_owned(),
                color: None,
+               theme: None,
                owner: None,
+               badge: false,
                icons: vec![
                   super::Icon {
                      frames:   std::sync::Arc::from([""]),
@@ -4000,11 +4256,14 @@ mod tests {
                      color:    None,
                      uri:      None,
                      radius:   0,
+                     over:     false,
+                     tip:      None,
                   };
                   *count
                ],
                press: None,
                tag:   false,
+               tip:   None,
             }
          })
          .collect()
@@ -4027,6 +4286,20 @@ mod tests {
       assert_eq!(kept(&[2, 2]), [2, 1]);
       assert_eq!(kept(&[4, 1]), [3], "none is drawn after one that was left out");
       assert_eq!(kept(&[1, 0, 1]), [1, 0], "text is kept, and ends the marks");
+   }
+
+   #[cfg(x86_desktop)]
+   #[test]
+   fn layers_of_one_mark_take_the_room_of_one() {
+      let mut pieces = marks(&[4, 1, 1, 1]);
+      for icon in &mut pieces[0].icons[1..] {
+         icon.over = true;
+      }
+      let kept = super::fitting(&pieces)
+         .iter()
+         .map(|piece| piece.icons.len())
+         .collect::<Vec<_>>();
+      assert_eq!(kept, [4, 1, 1], "whole, and the third mark ends the room");
    }
 
    #[cfg(x86_desktop)]

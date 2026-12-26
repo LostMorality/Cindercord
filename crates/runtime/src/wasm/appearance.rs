@@ -113,25 +113,44 @@ impl appearance::Host for Guest {
       &mut self,
       formats: appearance::TimestampFormats,
    ) -> Result<Resource<Look>, appearance::LookError> {
-      let parse = |format: Option<String>| {
-         format
-            .as_deref()
-            .map(Pattern::parse)
-            .transpose()
-            .map_err(appearance::LookError::Failed)
-      };
-      self.look(&crate::Look::Timestamps(Timestamps {
-         same_day: parse(formats.same_day)?,
-         last_day: parse(formats.last_day)?,
-         older:    parse(formats.older)?,
-         tooltip:  parse(formats.tooltip)?,
-      }))
+      let formats = read_formats(formats, None, Pattern::parse)?;
+      self.look(&crate::Look::Timestamps(formats))
+   }
+
+   fn set_timestamps_with_week(
+      &mut self,
+      formats: appearance::TimestampFormats,
+      last_week: Option<String>,
+   ) -> Result<Resource<Look>, appearance::LookError> {
+      let formats = read_formats(formats, last_week, Pattern::parse_live)?;
+      self.look(&crate::Look::Timestamps(formats))
    }
 
    fn restart(&mut self) -> Result<(), appearance::LookError> {
       flush(Duration::from_secs(2));
       Ok(platform()?.restart()?)
    }
+}
+
+fn read_formats(
+   formats: appearance::TimestampFormats,
+   last_week: Option<String>,
+   read: fn(&str) -> Result<Pattern, String>,
+) -> Result<Timestamps, appearance::LookError> {
+   let parse = |format: Option<String>| {
+      format
+         .as_deref()
+         .map(read)
+         .transpose()
+         .map_err(appearance::LookError::Failed)
+   };
+   Ok(Timestamps {
+      same_day:  parse(formats.same_day)?,
+      last_day:  parse(formats.last_day)?,
+      last_week: parse(last_week)?,
+      older:     parse(formats.older)?,
+      tooltip:   parse(formats.tooltip)?,
+   })
 }
 
 impl appearance::HostLook for Guest {

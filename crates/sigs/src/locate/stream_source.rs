@@ -33,6 +33,8 @@ use crate::{
 const START_AS_OP: &[u8] = b"discord_desktop_voice::voice::op_runner::run<discord_desktop_voice::voice::op_runner::account_op_then<discord_desktop_voice::voice::go_live::start_as::";
 /// The same op on 101989, where the start can hold a picker's click.
 const START_HOLDING_OP: &[u8] = b"discord_desktop_voice::voice::op_runner::run<discord_desktop_voice::voice::op_runner::account_op_then<discord_desktop_voice::voice::go_live::start_as_holding<()>::";
+/// The op a click in the native capture picker runs.
+const PICKER_OP: &[u8] = b"discord_desktop_voice::voice::op_runner::run<discord_desktop_voice::voice::op_runner::account_op_then<discord_desktop_voice::voice::go_live::start_as_holding<libdiscord_ops_voice::capture_picker::GoLiveNativeClick>::";
 const STOP_TILE_OP: &[u8] = b"discord_desktop_voice::voice::op_runner::run<discord_desktop_voice::voice::op_runner::account_op_then<discord_desktop_voice::voice::watch_and_leave::op_offering_feedback<discord_desktop_voice::voice::watch_and_leave::stream_op_with_feedback<discord_desktop_voice::voice::watch_and_leave::stop_stream_tile::";
 /// The largest wrapper that opens the window on its default tab, 62 bytes on
 /// Windows 101321.
@@ -42,13 +44,15 @@ const OPENER: usize = 80;
 pub struct StreamControls {
    /// `go_live::open(window: &mut Window, cx: &mut App)`, which fills the
    /// state the start reads.
-   pub open:  usize,
+   pub open:          usize,
    /// Newer builds register the opener as an action with an unused first argument.
-   pub action: bool,
+   pub action:        bool,
    /// `go_live::start(source, preset, window, cx)`.
-   pub start: usize,
+   pub start:         usize,
+   /// This build also has a separate native capture picker.
+   pub native_picker: bool,
    /// `stop_stream_tile(key: String, cx: &mut App)`.
-   pub stop:  usize,
+   pub stop:          usize,
 }
 
 pub fn controls(ix: &Index<'_>) -> Found<StreamControls> {
@@ -57,7 +61,8 @@ pub fn controls(ix: &Index<'_>) -> Found<StreamControls> {
       open,
       action,
       start: start_entry(ix)?,
-      stop:  walk(ix, STOP_TILE_OP)?.start,
+      native_picker: !ix.literal(PICKER_OP).is_empty(),
+      stop: walk(ix, STOP_TILE_OP)?.start,
    };
    Abi::plain(&[Ptr, Ptr]).check(ix, "go live open", found.open)?;
    Abi::plain(&[Ptr, Scalar, Scalar, Ptr, Ptr]).check(ix, "go live start", found.start)?;

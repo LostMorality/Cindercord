@@ -1,5 +1,12 @@
 //! The three alerts, each a notification and a sound of its own with a volume and a preview.
 
+use std::cell::RefCell;
+
+use sunbird_sdk::{
+   NoticesOp,
+   Surface,
+};
+
 use crate::sunbird::plugin::{
    json::Value,
    log::{
@@ -143,11 +150,43 @@ fn normalize_name(name: &str) -> String {
    }
 }
 
-pub fn notify_completed(name: &str) {
-   notify(
+thread_local! {
+   /// The notifications on screen that open a quest.
+   static OPENS: RefCell<Vec<(u64, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Shows a notification, a click on which opens `quest` where this client tells of clicks.
+fn notify_about(quest: Option<&str>, title: &str, body: &str) {
+   let args = format!("{{\"title\":{},\"body\":{}}}", json_string(title), json_string(body));
+   let shown = call(Surface::Notices.name(), NoticesOp::Notify.name(), &args)
+      .ok()
+      .and_then(|answer| Value::parse(&answer)?.get("id")?.unsigned());
+   match (shown, quest) {
+      (None, _) => notify(title, Some(body), false),
+      (Some(id), Some(quest)) => OPENS.with_borrow_mut(|opens| {
+         // The last few are all that can still be on screen.
+         if opens.len() >= 16 {
+            opens.remove(0);
+         }
+         opens.push((id, quest.to_owned()));
+      }),
+      _ => {},
+   }
+}
+
+/// The quest a click on notification `id` opens.
+pub fn clicked(id: u64) -> Option<String> {
+   OPENS.with_borrow_mut(|opens| {
+      let at = opens.iter().position(|(open, _)| *open == id)?;
+      Some(opens.remove(at).1)
+   })
+}
+
+pub fn notify_completed(id: &str, name: &str) {
+   notify_about(
+      Some(id),
       "Quest Completed!",
-      Some(&format!("The {} Quest has completed.", normalize_name(name))),
-      false,
+      &format!("The {} Quest has completed.", normalize_name(name)),
    );
 }
 
@@ -176,5 +215,6 @@ pub fn notify_new(quests: &[(String, String)], excluded: bool) {
       let ids = quests.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>();
       write(Level::Info, &format!("new excluded quests: {}", ids.join(", ")));
    }
-   notify(title, Some(&body), false);
+   let quest = quests.first().filter(|_| !excluded).map(|(id, _)| id.as_str());
+   notify_about(quest, title, &body);
 }

@@ -47,6 +47,25 @@ interface files {
    /// and `create-avatar` draw them from. The oldest pictures are let go once 128 MiB are held. At
    /// most 16 MiB. Desktop only.
    show-picture: func(bytes: list<u8>) -> result<string, string>;
+
+   /// Puts a new file `name` holding `bytes` into the upload tray over the message box of
+   /// `channel`, as if the user had dropped it there: at once while its chat is open, else when the
+   /// user next opens it. Nothing is sent. At most 100 MiB. Desktop only, so far on Windows. From
+   /// loader 2026.12.25.1200.
+   stage: async func(channel: u64, name: string, bytes: list<u8>) -> result<_, string>;
+
+   record emoji-picture {
+      /// A square PNG with the emoji in its middle.
+      png: list<u8>,
+      /// How wide the square is and how far under its top the text's baseline is, both as a share
+      /// of the font size it is drawn beside.
+      width: f32,
+      baseline: f32,
+   }
+
+   /// Draws one emoji, or a joined sequence of them, from the system's emoji font, `side` pixels
+   /// wide and high, at most 512. Desktop only. From loader 2026.12.25.1200.
+   draw-emoji: async func(emoji: string, side: u32) -> result<emoji-picture, string>;
 }
 
 /// Needs the `http` grant.

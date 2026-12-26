@@ -24,7 +24,6 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
-   IconSpec,
    PickedGif,
    UiRefusal,
    WasmGifAction,
@@ -174,10 +173,7 @@ pub fn added(action: &WasmGifAction) -> Result<(), UiRefusal> {
    if BUILD.get().is_none() || !gpui::located() {
       return Err(UiRefusal::NotFoundInThisBuild);
    }
-   let icon = match &action.row.icon {
-      Some(IconSpec::Mana(name)) => Some(name.clone()),
-      Some(IconSpec::Svg(_) | IconSpec::Url(_)) | None => None,
-   };
+   let icon = crate::mana_icons::text(action.row.icon.as_ref());
    let mut rows = ROWS.write().unwrap_or_else(PoisonError::into_inner);
    if rows.len() >= 64 {
       return Err(UiRefusal::Failed);
@@ -393,7 +389,7 @@ const unsafe fn bytes_at<'a>(field: *const u8) -> Option<&'a [u8]> {
 /// # Safety
 ///
 /// `field` is a live `String`.
-unsafe fn text_at(field: *const u8) -> Option<String> {
+pub unsafe fn text_at(field: *const u8) -> Option<String> {
    // SAFETY: forwarded from the caller.
    unsafe { bytes_at(field) }.map(|bytes| String::from_utf8_lossy(bytes).into_owned())
 }

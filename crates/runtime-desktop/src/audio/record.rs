@@ -80,6 +80,10 @@ struct RecordStopArgs {
 struct RecordArgs {
    device: Option<String>,
    format: Option<String>,
+   #[serde(default)]
+   noise_suppression: bool,
+   #[serde(default)]
+   echo_cancellation: bool,
 }
 
 fn parse<'a, T: Deserialize<'a> + Default>(op: &str, args: &'a str) -> Result<T, SurfaceError> {
@@ -201,13 +205,17 @@ pub fn start(plugin: &str, args: &str) -> Result<String, SurfaceError> {
    let (started, opened) = mpsc::sync_channel::<Result<(), String>>(1);
    let owner = plugin.to_owned();
    let device = args.device;
+   let cleaning = engine::Cleaning {
+      noise: args.noise_suppression,
+      echo:  args.echo_cancellation,
+   };
    let stopping = Arc::clone(&stop);
    let thread = thread::Builder::new()
       .name(format!("phoenix-mic-{id}"))
       .spawn(move || {
          catch_unwind(AssertUnwindSafe(|| {
             let _apartment = com::Apartment::enter();
-            capture(id, &owner, device.as_deref(), &stopping, &started)
+            capture(id, &owner, device.as_deref(), cleaning, &stopping, &started)
          }))
          .unwrap_or_else(|_| Err("the recorder panicked".to_owned()))
       })
@@ -240,10 +248,11 @@ fn capture(
    id: u64,
    owner: &str,
    device: Option<&str>,
+   cleaning: engine::Cleaning,
    stop: &AtomicBool,
    started: &mpsc::SyncSender<Result<(), String>>,
 ) -> Result<Vec<i16>, String> {
-   let input = match engine::Input::open(device, ogg::OPUS_RATE) {
+   let input = match engine::Input::open(device, ogg::OPUS_RATE, cleaning) {
       Ok(input) => {
          started.send(Ok(())).ok();
          input

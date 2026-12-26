@@ -49,6 +49,11 @@ type MediaFetchFn =
 
 static ORIG_MEDIA_FETCH: OnceLock<MediaFetchFn> = OnceLock::new();
 
+/// Whether the pictures Discord fetches can be swapped.
+pub fn hooked() -> bool {
+   ORIG_MEDIA_FETCH.get().is_some()
+}
+
 /// Locates and inline-hooks `libdiscord_media::fetch` during
 /// [`crate::prepare`].
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -123,7 +128,7 @@ unsafe fn media_fetch_detour(
         if let Some(logo) = crate::builtins::section_icon(url) {
             return Some(logo);
          }
-         let decoded = unwrap_badge_url(url)?;
+         let decoded = unwrap_badge_url(url).or_else(|| crate::pictures::real(url))?;
          // The returned future borrows `&str` across `.await` points, so intern
          // it to `'static` lifetime (bounded by distinct badge URLs seen).
          Some(gpui::intern_str(&decoded))

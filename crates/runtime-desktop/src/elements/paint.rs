@@ -141,7 +141,7 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
             square(&mut call.x);
          }
          // SAFETY: as above.
-         unsafe { tell_header_icons(&call.x) };
+         unsafe { measure_quad(&call.x) };
          // SAFETY: as above.
          unsafe { record_box(&call.x) };
       } else {
@@ -178,6 +178,17 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
          });
       }
    });
+   #[cfg(x86_desktop)]
+   if KIND == IMAGE {
+      let mut done = false;
+      guard("blurring a picture", || {
+         // SAFETY: the caller's call, which nothing passed on yet.
+         done = unsafe { super::gray::blurred(&call) };
+      });
+      if done {
+         return 0;
+      }
+   }
    // SAFETY: the caller's call, its subject at most swapped for a copy.
    let out = unsafe { HOOKS[KIND].pass(&call) };
    if let Some((at, clip)) = clip {
@@ -202,6 +213,26 @@ unsafe fn note_icon(call: &Call) {
       {
          crate::accessories::invalidate_discord_windows();
       }
+   }
+}
+
+/// Keeps where the settings' cross is painted while plugins have buttons
+/// beside it.
+///
+/// # Safety
+/// `call` is of the hooked `paint_svg`.
+unsafe fn note_cross(call: &Call) {
+   if !crate::settings_pages::header::wanted() || call.x[1] == 0 {
+      return;
+   }
+   // SAFETY: `Window`'s paint function's own window.
+   let Some(stack) = FOUND.get().and_then(|found| unsafe { found.stack(call.x[0]) }) else {
+      return;
+   };
+   // SAFETY: the bounds `paint_svg` reads, four floats.
+   let bounds = unsafe { (call.x[1] as *const Floats).read_unaligned() };
+   if crate::settings_pages::header::icon_painted(stack.names(0), bounds) {
+      crate::accessories::invalidate_discord_windows();
    }
 }
 
@@ -253,6 +284,8 @@ unsafe fn repaint(kind: usize, call: &mut Call) {
    if kind == SVG {
       // SAFETY: the caller's call of `paint_svg`.
       unsafe { note_icon(call) };
+      // SAFETY: as above.
+      unsafe { note_cross(call) };
    }
    let mut plain = *call;
    let x = &mut call.x;
@@ -654,12 +687,14 @@ fn set(sides: &mut Floats, side: u8, value: Option<f32>) {
    }
 }
 
-/// Tells the header icons plugins hear clicks on where this quad is.
+/// The fills of header icons and the message box identify their painted bounds.
 ///
 /// # Safety
 /// `x` are the arguments of `paint_quad`.
-unsafe fn tell_header_icons(x: &[usize; super::PLACES]) {
-   if !crate::double_click::wasm_clicks() {
+unsafe fn measure_quad(x: &[usize; super::PLACES]) {
+   let icons = crate::double_click::wasm_clicks();
+   let composer = crate::composer::room::active();
+   if !icons && !composer {
       return;
    }
    let Some(found) = FOUND.get() else {
@@ -673,7 +708,12 @@ unsafe fn tell_header_icons(x: &[usize; super::PLACES]) {
    // SAFETY: `paint_quad`'s `&PaintQuad`, of the shape `paints` read.
    let [color, bounds] = [shape.solid(), shape.bounds]
       .map(|at| unsafe { quad.add(at).cast::<Floats>().read_unaligned() });
-   crate::double_click::quad_painted(color, bounds);
+   if icons {
+      crate::double_click::quad_painted(color, bounds);
+   }
+   if composer {
+      crate::composer::room::quad_painted(color, bounds);
+   }
 }
 
 /// Notes this quad for the debug shell while it records.

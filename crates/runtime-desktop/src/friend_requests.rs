@@ -359,10 +359,13 @@ unsafe fn date_row(state: usize, index: usize, out: *mut RawAnyElement) {
    let pieces = [Piece {
       text,
       color: None,
+      theme: None,
       icons: Vec::new(),
       press: None,
       tag:   false,
+      badge: false,
       owner: None,
+      tip:   None,
    }];
    let Some(date) = crate::views::row(&pieces) else {
       return;

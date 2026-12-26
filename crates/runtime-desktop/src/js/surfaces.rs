@@ -61,11 +61,11 @@ fn throw<T>(ctx: &Ctx<'_>, area: &str, what: &str, err: SurfaceError) -> rquickj
    ))
 }
 
-/// The area `name` names, when `plugin` may use it.
-fn area(ctx: &Ctx<'_>, plugin: &str, name: &str) -> Result<Surface, SurfaceError> {
+/// The area `name` names, when `plugin` may use `what` of it.
+fn area(ctx: &Ctx<'_>, plugin: &str, name: &str, what: &str) -> Result<Surface, SurfaceError> {
    let area = Surface::from_str(name).map_err(|()| SurfaceError::NotFoundInThisBuild)?;
    let granted = phoenix_runtime::js::granted(ctx, plugin).ok_or(SurfaceError::Refused)?;
-   if let Some(needed) = area.needs()
+   if let Some(needed) = area.needs_for(what)
       && !granted.allows(needed)
    {
       return Err(SurfaceError::Refused);
@@ -94,7 +94,7 @@ fn call<'js>(
    op: &str,
    args: Option<Value<'js>>,
 ) -> rquickjs::Result<Value<'js>> {
-   let area = match area(ctx, plugin, name) {
+   let area = match area(ctx, plugin, name, op) {
       Ok(area) => area,
       Err(err) => return throw(ctx, name, op, err),
    };
@@ -124,7 +124,7 @@ fn on<'js>(
    handler: Function<'js>,
    options: Option<Value<'js>>,
 ) -> rquickjs::Result<Function<'js>> {
-   let area = match area(ctx, plugin, name) {
+   let area = match area(ctx, plugin, name, &kind) {
       Ok(area) => area,
       Err(err) => return throw(ctx, name, &kind, err),
    };

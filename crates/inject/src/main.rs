@@ -184,6 +184,8 @@ mod windows {
       fn LoadLibraryW(name: *const u16) -> Handle;
       fn QueueUserAPC(function: *mut c_void, thread: Handle, data: usize) -> u32;
       fn ResumeThread(thread: Handle) -> u32;
+      fn CreateMutexW(attributes: *const c_void, initial_owner: i32, name: *const u16) -> Handle;
+      fn ReleaseMutex(mutex: Handle) -> i32;
       fn TerminateProcess(process: Handle, code: u32) -> i32;
       fn CloseHandle(handle: Handle) -> i32;
       fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
@@ -398,25 +400,38 @@ mod windows {
       ) || name.starts_with("discord") && name.ends_with(" helper (crash handler).exe")
    }
 
-   fn finish_processes(open: Vec<(Handle, u32)>, terminate: bool) -> misstep::Result<()> {
-      if terminate {
-         for &(process, _) in &open {
-            // SAFETY: opened with TERMINATE by `running`.
-            unsafe { TerminateProcess(process, 0) };
-         }
+   const WAIT_TIMEOUT: u32 = 258;
+
+   fn wait_process(process: Handle, millis: u32) -> io::Result<()> {
+      // SAFETY: the caller keeps a process handle with SYNCHRONIZE open.
+      match unsafe { WaitForSingleObject(process, millis) } {
+         0 => Ok(()),
+         WAIT_TIMEOUT => Err(io::ErrorKind::TimedOut.into()),
+         _ => Err(io::Error::last_os_error()),
       }
-      let mut stopped = true;
+   }
+
+   fn stop_process(process: Handle, code: u32) -> io::Result<()> {
+      // SAFETY: the launcher owns a process handle with TERMINATE and SYNCHRONIZE.
+      if unsafe { TerminateProcess(process, code) } == 0 {
+         // A helper can exit between the snapshot and TerminateProcess.
+         let err = io::Error::last_os_error();
+         return wait_process(process, 0).map_err(|_| err);
+      }
+      wait_process(process, 5000)
+   }
+
+   fn finish_processes(open: Vec<(Handle, u32)>, terminate: bool) -> misstep::Result<()> {
+      let mut result = Ok(());
       for (process, _) in open {
          if terminate {
-            // SAFETY: opened with SYNCHRONIZE by `running`.
-            stopped &= unsafe { WaitForSingleObject(process, 5000) } == 0;
+            let stopped = stop_process(process, 0);
+            result = result.and(stopped);
          }
          // SAFETY: opened by `running`, closed once.
          unsafe { CloseHandle(process) };
       }
-      if !stopped {
-         misstep::bail!("Cindercord couldn't close Discord. Quit Discord and try again.");
-      }
+      result.context("Cindercord couldn't close Discord. Quit Discord and try again.")?;
       Ok(())
    }
 
@@ -500,35 +515,62 @@ mod windows {
       }
    }
 
-   /// `--wait-pid <pid>`, which an in-app restart passes so this starts
-   /// Discord only once the old one is gone.
-   fn wait_pid(
-      args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
-   ) -> misstep::Result<Option<u32>> {
-      if args.next_if(|arg| arg == "--wait-pid").is_none() {
-         return Ok(None);
-      }
-      let pid = args
-         .next()
-         .and_then(|pid| pid.to_str()?.parse::<u32>().ok())
-         .context("--wait-pid needs a process id")?;
-      Ok(Some(pid))
-   }
-
-   /// Waits up to `timeout` for process `pid` to exit. One already gone, or
-   /// one this can't open, doesn't wait.
-   fn wait_for_exit(pid: u32, timeout: Duration) {
+   /// An in-app restart may have exited before the launcher opens its handle.
+   fn wait_for_exit(pid: u32, timeout: Duration) -> io::Result<()> {
       const SYNCHRONIZE: u32 = 0x0010_0000;
+      const ERROR_INVALID_PARAMETER: i32 = 87;
       // SAFETY: opens by pid, checked for null below.
       let process = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
       if process.is_null() {
-         return;
+         let err = io::Error::last_os_error();
+         return if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+            Ok(())
+         } else {
+            Err(err)
+         };
       }
-      let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
-      // SAFETY: opened with SYNCHRONIZE above, and closed once.
-      unsafe {
-         WaitForSingleObject(process, millis);
-         CloseHandle(process);
+      let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+      let result = wait_process(process, millis);
+      // SAFETY: OpenProcess returned this handle and we close it once.
+      unsafe { CloseHandle(process) };
+      result
+   }
+
+   /// Only one launcher may replace the files in this session at a time.
+   struct LaunchLock(Handle);
+
+   impl LaunchLock {
+      fn acquire() -> misstep::Result<Self> {
+         // SAFETY: default security and a NUL-terminated session-local name.
+         let mutex =
+            unsafe { CreateMutexW(ptr::null(), 0, wide(r"Local\CindercordLauncher").as_ptr()) };
+         check(!mutex.is_null())?;
+         // SAFETY: the mutex remains open until the wait completes.
+         match unsafe { WaitForSingleObject(mutex, 30_000) } {
+            // WAIT_ABANDONED also grants ownership.
+            0 | 0x80 => Ok(Self(mutex)),
+            status => {
+               let err = io::Error::last_os_error();
+               // SAFETY: the wait did not take ownership.
+               unsafe { CloseHandle(mutex) };
+               if status == WAIT_TIMEOUT {
+                  misstep::bail!(
+                     "Another Cindercord launch is still running. Try again after it finishes."
+                  );
+               }
+               Err(err.into())
+            },
+         }
+      }
+   }
+
+   impl Drop for LaunchLock {
+      fn drop(&mut self) {
+         // SAFETY: the launcher holds this mutex on the acquiring thread.
+         unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+         }
       }
    }
 
@@ -602,48 +644,70 @@ mod windows {
       }
    }
 
-   /// `--channel <name>`, which comes before the other arguments.
-   fn channel_arg(
-      args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
-   ) -> misstep::Result<Option<Channel>> {
-      if args.next_if(|arg| arg == "--channel").is_none() {
-         return Ok(None);
+   #[derive(Default)]
+   struct LaunchArgs {
+      pid:             Option<u32>,
+      channel:         Option<Channel>,
+      app:             Option<PathBuf>,
+      dll:             Option<OsString>,
+      no_runtime:      bool,
+      uninstall:       bool,
+      install_discord: bool,
+      forwarded:       Vec<OsString>,
+   }
+
+   /// The first Discord argument or `--` ends the launcher's options.
+   fn parse_args(mut args: impl Iterator<Item = OsString>) -> misstep::Result<LaunchArgs> {
+      let mut launch = LaunchArgs::default();
+      while let Some(arg) = args.next() {
+         match arg.to_str() {
+            Some("--") => break,
+            Some("--wait-pid") => {
+               let pid = args
+                  .next()
+                  .and_then(|s| s.to_str()?.parse().ok())
+                  .filter(|&pid| pid != 0)
+                  .context("--wait-pid needs a process id")?;
+               launch.pid = Some(pid);
+            },
+            Some("--channel") => {
+               let name = args
+                  .next()
+                  .context("--channel needs stable or prerelease")?;
+               launch.channel = Some(
+                  Channel::parse(&name.to_string_lossy())
+                     .context("Use stable or prerelease for --channel.")?,
+               );
+            },
+            Some("--discord") => {
+               let dir = args
+                  .next()
+                  .filter(|dir| !dir.is_empty())
+                  .context("--discord needs the folder Discord Phoenix is installed in")?;
+               // A restart runs from Discord's folder.
+               launch.app = Some(std::path::absolute(dir)?);
+            },
+            Some("--uninstall") => launch.uninstall = true,
+            Some("--install-discord") => launch.install_discord = true,
+            Some("--no-runtime" | "--gate-only") => launch.no_runtime = true,
+            _ if launch.dll.is_none()
+               && Path::new(&arg)
+                  .extension()
+                  .is_some_and(|ext| ext.eq_ignore_ascii_case("dll")) =>
+            {
+               launch.dll = Some(arg);
+            },
+            _ => {
+               launch.forwarded.push(arg);
+               break;
+            },
+         }
       }
-      let name = args
-         .next()
-         .context("--channel needs stable or prerelease")?;
-      named_channel(&name.to_string_lossy()).map(Some)
-   }
-
-   /// `--discord <dir>`, which comes after `--channel`.
-   fn discord_arg(
-      args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
-   ) -> misstep::Result<Option<PathBuf>> {
-      if args.next_if(|arg| arg == "--discord").is_none() {
-         return Ok(None);
+      launch.forwarded.extend(args);
+      if launch.uninstall && launch.install_discord {
+         misstep::bail!("Choose either --uninstall or --install-discord.");
       }
-      let dir = args
-         .next()
-         .filter(|dir| !dir.is_empty())
-         .context("--discord needs the folder Discord Phoenix is installed in")?;
-      // Discord runs from its own folder. Keep the install path valid there
-      // on restart and in discord.txt when opened through a shortcut.
-      Ok(Some(std::path::absolute(dir)?))
-   }
-
-   /// Whether `args` hand the launcher a DLL: a dev run, which installs
-   /// nothing, so it starts the saved Discord like the installed launcher.
-   fn dev_run(args: &[OsString]) -> bool {
-      args
-         .iter()
-         .take_while(|arg| *arg != "--")
-         .any(|arg| is_dll(arg))
-   }
-
-   fn is_dll(arg: &OsStr) -> bool {
-      Path::new(arg)
-         .extension()
-         .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+      Ok(launch)
    }
 
    /// Tells a newer launcher that the user agreed to replace the other mods.
@@ -1393,23 +1457,6 @@ mod windows {
       (self_updated, channel)
    }
 
-   /// The channel `--channel`, or else `var`, asks for, if any.
-   fn asked_channel(
-      args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
-      var: Option<&str>,
-   ) -> misstep::Result<Option<Channel>> {
-      if let Some(channel) = channel_arg(args)? {
-         return Ok(Some(channel));
-      }
-      var.map(named_channel).transpose()
-   }
-
-   fn named_channel(name: &str) -> misstep::Result<Channel> {
-      Channel::parse(name).with_context(|| {
-         format!("There is no Cindercord channel named {name:?}. Use stable or prerelease.")
-      })
-   }
-
    /// `launcher.conf` in Cindercord's home beside `app`'s data, which its
    /// settings write (`crates/runtime-desktop/src/config.rs`).
    fn conf_path(local: &Path, app: &Path) -> PathBuf {
@@ -1491,12 +1538,12 @@ mod windows {
    fn choose(
       local: &Path,
       home: &Path,
-      args: &[OsString],
+      dev: bool,
       asked_app: Option<PathBuf>,
       asked: Option<Channel>,
    ) -> misstep::Result<Option<Start>> {
       let installing =
-         !dev_run(args) && !same_file(&env::current_exe()?, &home.join(LAUNCHER));
+         !dev && !same_file(&env::current_exe()?, &home.join(LAUNCHER));
       let first = installing && !home.join(LAUNCHER).is_file();
       if installing && !first && !quiet() && env::args_os().len() == 1 {
          match wish() {
@@ -1597,39 +1644,31 @@ mod windows {
       unsafe { env::remove_var(REPLACE_VAR) };
       let mut args: Vec<OsString> = env::args_os().skip(1).collect();
       QUIET.store(take_quiet(&mut args), Ordering::Relaxed);
-      let mut args = args.into_iter().peekable();
-      if let Some(pid) = wait_pid(&mut args)? {
-         wait_for_exit(pid, Duration::from_secs(15));
+      let launch_args = parse_args(args.into_iter())?;
+      if let Some(pid) = launch_args.pid {
+         wait_for_exit(pid, Duration::from_secs(15))
+            .context("Cindercord couldn't wait for Discord to close. Quit Discord and try again.")?;
       }
-      let asked = asked_channel(&mut args, channel_var.as_deref())?;
-      let asked_app = discord_arg(&mut args)?;
-      if args.peek().is_some_and(|arg| arg == "--uninstall") {
-         return uninstall(&local, &home, asked_app.as_deref());
+      let _lock = LaunchLock::acquire()?;
+      let asked = launch_args
+         .channel
+         .or_else(|| channel_var.as_deref().and_then(Channel::parse));
+      if launch_args.uninstall {
+         return uninstall(&local, &home, launch_args.app.as_deref());
       }
-      if args.peek().is_some_and(|arg| arg == "--install-discord") {
+      if launch_args.install_discord {
          return reinstall_discord(&local, &home, asked);
       }
-      let args: Vec<OsString> = args.collect();
-      let Some(Start { app, first, replace }) = choose(&local, &home, &args, asked_app, asked)? else {
+      let explicit = launch_args.dll;
+      let args = launch_args.forwarded;
+      let no_runtime = launch_args.no_runtime;
+      let Some(Start { app, first, replace }) =
+         choose(&local, &home, explicit.is_some(), launch_args.app, asked)?
+      else {
          return Ok(());
       };
       let replace = replace || agreed;
-      let mut args = args.into_iter().peekable();
-      let mut no_runtime = false;
-      while args
-         .next_if(|arg| arg == "--no-runtime" || arg == "--gate-only")
-         .is_some()
-      {
-         no_runtime = true;
-      }
       let exe = phoenix_exe(&app)?;
-      let explicit = args.next_if(|arg| is_dll(arg));
-      while args
-         .next_if(|arg| arg == "--no-runtime" || arg == "--gate-only")
-         .is_some()
-      {
-         no_runtime = true;
-      }
       let launcher = if explicit.is_some() {
          env::current_exe()?
       } else {
@@ -1650,8 +1689,6 @@ mod windows {
       let dll = dll
          .canonicalize()
          .context("Cindercord couldn't find its phoenix.dll. Open Cindercord again to download it.")?;
-      args.next_if(|arg| arg == "--");
-      let args: Vec<OsString> = args.collect();
       if replace {
          // SAFETY: the launcher is single-threaded.
          unsafe { env::remove_var(REPLACE_VAR) };
@@ -1889,6 +1926,8 @@ mod windows {
          env::set_var("SUNBIRD_RESTART_ARGS", OsString::from_wide(&restart_args));
          if no_runtime {
             env::set_var("SUNBIRD_GATE_ONLY", "1");
+         } else {
+            env::remove_var("SUNBIRD_GATE_ONLY");
          }
       }
    }
@@ -1933,20 +1972,20 @@ mod windows {
          ) != 0
       })?;
 
-      let queued = queue_load(&info, &wide(dll));
-      if queued.is_err() {
-         // SAFETY: `info.process` is the suspended child created above.
-         unsafe { TerminateProcess(info.process, 1) };
-      } else {
+      let started = queue_load(&info, &wide(dll)).and_then(|()| {
          // SAFETY: `info.thread` is the child's suspended main thread.
-         unsafe { ResumeThread(info.thread) };
-      }
+         check(unsafe { ResumeThread(info.thread) } != u32::MAX)
+      });
+      let cleanup = started.is_err().then(|| stop_process(info.process, 1));
       // SAFETY: both handles came from CreateProcessW and are closed once.
       unsafe {
          CloseHandle(info.thread);
          CloseHandle(info.process);
       }
-      queued?;
+      if let (Err(start), Some(Err(stop))) = (&started, cleanup) {
+         misstep::bail!("Starting Discord failed ({start}) and it couldn't be closed ({stop}).");
+      }
+      started?;
       println!(
          "started Discord (pid {}) with {}",
          info.process_id,
@@ -2012,13 +2051,21 @@ mod windows {
       fs::create_dir_all(home)?;
       let launcher = home.join(LAUNCHER);
       // What the last self-update moved aside, once that launcher exited.
-      let _ = fs::remove_file(home.join(format!("{LAUNCHER}.old")));
+      if launcher.is_file() {
+         let _ = fs::remove_file(home.join(format!("{LAUNCHER}.old")));
+      }
       let me = env::current_exe()?;
       let copied = !same_file(&me, &launcher);
       if copied {
-         fs::copy(&me, &launcher).with_context(|| {
-            format!("Cindercord couldn't install itself into {}.", home.display())
-         })?;
+         let fresh = home.join(format!("{LAUNCHER}.new"));
+         let installed = fs::copy(&me, &fresh).and_then(|_| replace(&launcher, &fresh));
+         if let Err(err) = installed {
+            let _ = fs::remove_file(&fresh);
+            misstep::bail!(
+               "Cindercord couldn't install itself into {}: {err}",
+               home.display()
+            );
+         }
          // Missing shortcuts never stop Discord from starting, and a shortcut
          // the user deleted stays deleted until they run the installer again.
          let _ = crate::shortcuts::add(app, &launcher);
@@ -2236,14 +2283,12 @@ mod windows {
       let mut old = dest.as_os_str().to_owned();
       old.push(".old");
       let old = PathBuf::from(old);
-      let _ = fs::remove_file(&old);
-      let moved = dest.is_file();
-      if moved {
+      if dest.is_file() {
          fs::rename(dest, &old)?;
       }
       if let Err(err) = fs::rename(fresh, dest) {
-         if moved {
-            let _ = fs::rename(&old, dest);
+         if old.is_file() && !dest.try_exists()? {
+            fs::rename(&old, dest)?;
          }
          return Err(err);
       }
@@ -2259,11 +2304,18 @@ mod windows {
    }
 
    fn auto_update_in(conf: &str) -> bool {
-      !conf.lines().any(|line| {
-         line
-            .split_once('=')
-            .is_some_and(|(key, value)| key.trim() == "auto_update" && value.trim() == "false")
-      })
+      conf
+         .lines()
+         .rev()
+         .find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            if key.trim() == "auto_update" {
+               value.trim().parse().ok()
+            } else {
+               None
+            }
+         })
+         .unwrap_or(true)
    }
 
    fn same_file(a: &Path, b: &Path) -> bool {
@@ -2434,7 +2486,7 @@ mod windows {
          clear(taken);
       }
       let discord = crate::discord::client(&app);
-      let _ = crate::shortcuts::remove(&launcher, discord.as_deref());
+      let shortcuts = crate::shortcuts::remove(&launcher, discord.as_deref());
       if placed && let Some(exe) = &discord {
          let _ = crate::shortcuts::add_discord(exe);
       }
@@ -2447,6 +2499,9 @@ mod windows {
          let _ = fs::rename(&launcher, aside);
       }
       clear(home);
+      if shortcuts.is_err() {
+         left.push("The Cindercord shortcuts in the Start Menu and on the Desktop".to_owned());
+      }
       if !left.is_empty() {
          alert(&format!(
             "Cindercord is uninstalled, but some files are still in use.\n\nRestart your PC, then \
@@ -2672,6 +2727,10 @@ mod windows {
          // Without a fresh file it fails, and the current one goes back.
          assert!(super::replace(&dest, &fresh).is_err());
          assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+         // The previous launch stopped after moving the original aside.
+         std::fs::rename(&dest, dir.join("Cindercord.exe.old")).unwrap();
+         assert!(super::replace(&dest, &fresh).is_err());
+         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
          std::fs::remove_dir_all(&dir).unwrap();
       }
 
@@ -2707,6 +2766,12 @@ mod windows {
       #[test]
       fn reads_auto_update_from_launcher_conf() {
          assert!(super::auto_update_in(""));
+         assert!(super::auto_update_in(
+            "auto_update=false\nauto_update=true\nauto_update=?"
+         ));
+         assert!(!super::auto_update_in(
+            "auto_update=true\nauto_update=false\nauto_update=?"
+         ));
          assert!(super::auto_update_in("onboarded=true\nauto_update=true\n"));
          assert!(!super::auto_update_in(
             "onboarded=true\nauto_start=true\nauto_update=false\n"
@@ -2753,38 +2818,53 @@ mod windows {
             Channel::of_version("2026.12.07.1200-abc1234"),
             Channel::Stable
          );
-         let args = |list: &[&str]| {
-            list
-               .iter()
-               .map(std::ffi::OsString::from)
-               .collect::<Vec<_>>()
-               .into_iter()
-               .peekable()
-         };
-         let mut given = args(&["--channel", "prerelease", "--uninstall"]);
-         assert_eq!(
-            super::channel_arg(&mut given).unwrap(),
-            Some(Channel::Prerelease)
-         );
-         assert_eq!(given.next().as_deref(), Some("--uninstall".as_ref()));
-         assert_eq!(super::channel_arg(&mut args(&["--", "x"])).unwrap(), None);
-         assert!(super::channel_arg(&mut args(&["--channel", "beta"])).is_err());
-         assert!(super::channel_arg(&mut args(&["--channel"])).is_err());
+      }
 
-         let mut given = args(&["--discord", "C:\\Canary", "--", "x"]);
+      #[test]
+      fn takes_launcher_options_in_any_order_before_discord_arguments() {
+         use super::Channel;
+
+         let parse = |list: &[&str]| super::parse_args(list.iter().map(std::ffi::OsString::from));
+         let args = parse(&[
+            "dev.dll",
+            "--discord",
+            r".\Discord Canary",
+            "--no-runtime",
+            "--wait-pid",
+            "4242",
+            "--channel",
+            "prerelease",
+            "--",
+            "--uninstall",
+            "x.dll",
+         ])
+         .unwrap();
+         assert_eq!(args.dll.as_deref(), Some("dev.dll".as_ref()));
+         assert_eq!(args.pid, Some(4242));
+         assert_eq!(args.channel, Some(Channel::Prerelease));
          assert_eq!(
-            super::discord_arg(&mut given).unwrap(),
-            Some("C:\\Canary".into())
-         );
-         assert_eq!(given.next().as_deref(), Some("--".as_ref()));
-         let mut relative = args(&["--discord", r".\Discord Canary"]);
-         assert_eq!(
-            super::discord_arg(&mut relative).unwrap(),
+            args.app,
             Some(std::env::current_dir().unwrap().join("Discord Canary"))
          );
-         assert_eq!(super::discord_arg(&mut args(&["x.dll"])).unwrap(), None);
-         assert!(super::discord_arg(&mut args(&["--discord"])).is_err());
-         assert!(super::discord_arg(&mut args(&["--discord", ""])).is_err());
+         assert!(args.no_runtime);
+         assert!(!args.uninstall);
+         assert_eq!(args.forwarded, ["--uninstall", "x.dll"]);
+         assert!(
+            parse(&["--uninstall", "--discord", r"C:\Canary"])
+               .unwrap()
+               .uninstall
+         );
+         assert_eq!(parse(&["--url", "--channel"]).unwrap().forwarded, [
+            "--url",
+            "--channel"
+         ]);
+         for flag in ["--wait-pid", "--channel", "--discord"] {
+            assert!(parse(&[flag]).is_err());
+            assert!(parse(&[flag, ""]).is_err());
+         }
+         assert!(parse(&["--wait-pid", "nope"]).is_err());
+         assert!(parse(&["--channel", "beta"]).is_err());
+         assert!(parse(&["--uninstall", "--install-discord"]).is_err());
       }
 
       #[test]
@@ -2816,24 +2896,6 @@ mod windows {
             assert_eq!(super::saved_app(&root), Some(install));
          }
          let _ = std::fs::remove_dir_all(&root);
-      }
-
-      #[test]
-      fn takes_a_wait_pid() {
-         let args = |list: &[&str]| {
-            list
-               .iter()
-               .map(std::ffi::OsString::from)
-               .collect::<Vec<_>>()
-               .into_iter()
-               .peekable()
-         };
-         let mut given = args(&["--wait-pid", "4242", "--uninstall"]);
-         assert_eq!(super::wait_pid(&mut given).unwrap(), Some(4242));
-         assert_eq!(given.next().as_deref(), Some("--uninstall".as_ref()));
-         assert_eq!(super::wait_pid(&mut args(&["--", "x"])).unwrap(), None);
-         assert!(super::wait_pid(&mut args(&["--wait-pid", "nope"])).is_err());
-         assert!(super::wait_pid(&mut args(&["--wait-pid"])).is_err());
       }
 
       #[test]
@@ -2882,14 +2944,16 @@ mod windows {
          use std::os::windows::process::CommandExt as _;
 
          let started = std::time::Instant::now();
-         super::wait_for_exit(u32::MAX, std::time::Duration::from_secs(15));
+         super::wait_for_exit(u32::MAX, std::time::Duration::from_secs(15)).unwrap();
          assert!(started.elapsed() < std::time::Duration::from_secs(1));
          let mut child = std::process::Command::new("cmd")
             .args(["/c", "ping -n 2 127.0.0.1 >nul"])
             .creation_flags(0x0800_0000)
             .spawn()
             .unwrap();
-         super::wait_for_exit(child.id(), std::time::Duration::from_secs(15));
+         let err = super::wait_for_exit(std::process::id(), std::time::Duration::ZERO).unwrap_err();
+         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+         super::wait_for_exit(child.id(), std::time::Duration::from_secs(15)).unwrap();
          assert!(child.try_wait().unwrap().is_some());
       }
 

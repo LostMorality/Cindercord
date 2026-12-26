@@ -28,10 +28,14 @@ use std::{
 
 use phoenix_runtime::markup::{
    self,
+   Block,
    Clock,
+   Item,
+   Line,
    Markup,
    Names,
    Server,
+   Span,
 };
 
 use crate::mana_theme::{
@@ -45,7 +49,51 @@ use crate::mana_theme::{
 pub struct Prepared {
    pub markup:  Markup,
    pub names:   Names,
+   /// How the plugin's pieces the text came in are drawn, when one asks for
+   /// more than text.
+   pub dress:   Option<Dress>,
    source_hash: u64,
+}
+
+/// What each piece of a drawing adds to its text, and the box around all.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Dress {
+   pub pieces: Vec<PieceDress>,
+   /// The piece behind each span, by block. A code block has one entry.
+   owners:     Vec<Vec<usize>>,
+   /// Theme colors or `#rrggbb` behind the text and along its left edge.
+   pub fill:   Option<String>,
+   pub edge:   Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PieceDress {
+   /// Drawn in front of the text.
+   pub icons:  Vec<crate::gpui::Icon>,
+   pub italic: bool,
+   /// A theme color, before `argb`.
+   pub color:  Option<String>,
+   pub argb:   Option<u32>,
+   pub tip:    Option<crate::gpui::Tip>,
+   /// The name a press on it reports, see [`crate::double_click::listen_piece`].
+   pub press:  Option<String>,
+}
+
+impl PieceDress {
+   pub fn color(&self) -> Option<u32> {
+      self
+         .color
+         .as_deref()
+         .and_then(crate::names::color)
+         .or(self.argb)
+   }
+}
+
+impl Dress {
+   /// The piece span `span` of block `block` came in.
+   pub fn piece(&self, block: usize, span: usize) -> Option<&PieceDress> {
+      self.pieces.get(*self.owners.get(block)?.get(span)?)
+   }
 }
 
 const SPOILER_HASH: BuildHasherDefault<DefaultHasher> = BuildHasherDefault::new();
@@ -79,13 +127,132 @@ fn prepare_as(
    if text.trim().is_empty() {
       return None;
    }
-   let markup = parse(text);
+   Some(finish(parse(text), None, text, message_id))
+}
+
+/// `pieces` as one text, each parsed on its own so markup never runs from one
+/// into the next, under message `message_id`.
+pub fn prepare_pieces(
+   pieces: Vec<(&str, PieceDress)>,
+   fill: Option<String>,
+   edge: Option<String>,
+   message_id: u64,
+) -> Option<Arc<Prepared>> {
+   if pieces
+      .iter()
+      .all(|(text, dress)| text.trim().is_empty() && dress.icons.is_empty())
+   {
+      return None;
+   }
+   let whole = pieces.iter().map(|&(text, _)| text).collect::<String>();
+   let icons = pieces
+      .iter()
+      .map(|(text, dress)| (*text, !dress.icons.is_empty()))
+      .collect::<Vec<_>>();
+   let (markup, owners) = join(&icons);
+   let dress = Dress {
+      pieces: pieces.into_iter().map(|(_, dress)| dress).collect(),
+      owners,
+      fill,
+      edge,
+   };
+   Some(finish(markup, Some(dress), &whole, message_id))
+}
+
+/// Parses each of `pieces` and joins their lines, with the piece behind every
+/// span. A piece with an icon opens with an empty span that carries it.
+fn join(pieces: &[(&str, bool)]) -> (Markup, Vec<Vec<usize>>) {
+   let mut blocks = Vec::<Block>::new();
+   let mut owners = Vec::<Vec<usize>>::new();
+   // Whether the next piece goes on in the last line.
+   let mut open = false;
+   for (at, &(text, icon)) in pieces.iter().enumerate() {
+      if icon {
+         let mark = Span {
+            item:  Item::Text(String::new()),
+            style: markup::Style::NONE,
+         };
+         match blocks.last_mut() {
+            Some(Block::Line(line)) if open => line.spans.push(mark),
+            _ => {
+               blocks.push(Block::Line(Line {
+                  spans: vec![mark],
+                  ..Line::default()
+               }));
+               owners.push(Vec::new());
+            },
+         }
+         if let Some(spans) = owners.last_mut() {
+            spans.push(at);
+         }
+         open = true;
+      }
+      if text.is_empty() {
+         continue;
+      }
+      let (ends, text) = text
+         .strip_suffix('\n')
+         .map_or((false, text), |text| (true, text));
+      // What spans lines is parsed whole, under the icon.
+      let whole = text.contains("```") || text.starts_with(">>> ");
+      let rest = if open
+         && !whole
+         && let Some(Block::Line(line)) = blocks.last_mut() {
+         let (head, rest) = text
+            .split_once('\n')
+            .map_or((text, None), |(head, rest)| (head, Some(rest)));
+         // An icon opening a line leaves the line's own marks to its text.
+         let head = if icon && line.spans.len() == 1 {
+            markup::parse(head)
+         } else {
+            markup::parse_inline(head)
+         };
+         if let Some(Block::Line(more)) = head.blocks.into_iter().next() {
+            if icon && line.spans.len() == 1 {
+               line.kind = more.kind;
+               line.quote = more.quote;
+               line.bullet = more.bullet;
+            }
+            if let Some(spans) = owners.last_mut() {
+               spans.extend(std::iter::repeat_n(at, more.spans.len()));
+            }
+            line.spans.extend(more.spans);
+         }
+         rest
+      } else {
+         Some(text)
+      };
+      for block in rest.map(markup::parse).into_iter().flat_map(|rest| rest.blocks) {
+         owners.push(match &block {
+            Block::Line(line) => vec![at; line.spans.len()],
+            Block::Code { .. } => vec![at],
+         });
+         blocks.push(block);
+      }
+      open = !ends;
+   }
+   (
+      Markup {
+         blocks,
+         jumbo: false,
+      },
+      owners,
+   )
+}
+
+fn finish(
+   markup: Markup,
+   dress: Option<Dress>,
+   text: &str,
+   message_id: u64,
+) -> Arc<Prepared> {
    let names = markup::names_for(&markup, message_id, live_guild(message_id));
-   Some(Arc::new(Prepared {
+   Arc::new(Prepared {
       markup,
       names,
+      dress,
       source_hash: SPOILER_HASH.hash_one(text),
-   }))
+   })
 }
 
 /// `text` prepared for a plugin's dialog, which has no message or server.
@@ -128,10 +295,17 @@ pub fn live_server(id: u64) -> Option<Server> {
    Some(markup::channel_guild(&database, channel).map_or(Server::Direct, Server::In))
 }
 
-/// The local clock, its hour cycle read once.
+/// The local clock, in the language and hour cycle of the account once Discord
+/// wrote a date itself, else in English with the system's hour cycle.
 pub fn clock() -> Clock {
    static HOUR12: OnceLock<bool> = OnceLock::new();
-   Clock::local(*HOUR12.get_or_init(markup::hour12))
+   let clock = Clock::local(*HOUR12.get_or_init(markup::hour12));
+   #[cfg(x86_desktop)]
+   let clock = Clock {
+      own: Some(crate::dates::format),
+      ..clock
+   };
+   clock
 }
 
 /// Seconds since the epoch, for relative timestamps.
@@ -235,4 +409,66 @@ fn spoiler_reveals_follow_the_same_text_and_position_across_redraws() {
    // A line increment used to alias an ID increment of 2^15.
    let lines = "||one||\n||two||";
    assert_ne!(key(lines, 42, 1, 0), key(lines, 42 + (1 << 15), 0, 0));
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn text(markup: &Markup) -> Vec<String> {
+      markup
+         .blocks
+         .iter()
+         .map(|block| match block {
+            Block::Line(line) => {
+               line
+                  .spans
+                  .iter()
+                  .map(|span| match &span.item {
+                     Item::Text(text) => text.as_str(),
+                     _ => "?",
+                  })
+                  .collect()
+            },
+            Block::Code { text, .. } => format!("[{text}]"),
+         })
+         .collect()
+   }
+
+   #[test]
+   fn pieces_go_on_in_one_line_and_keep_their_spans() {
+      let (markup, owners) = join(&[
+         ("", true),
+         ("hey **you**", false),
+         ("\n(from English - ", false),
+         ("Dismiss", false),
+         (")", false),
+      ]);
+      assert_eq!(text(&markup), ["hey you", "(from English - Dismiss)"]);
+      assert_eq!(owners, [vec![0, 1, 1], vec![2, 3, 4]]);
+      for (block, owners) in markup.blocks.iter().zip(&owners) {
+         let Block::Line(line) = block else {
+            panic!("a line");
+         };
+         assert_eq!(line.spans.len(), owners.len());
+      }
+   }
+
+   #[test]
+   fn an_icon_leaves_a_line_its_heading() {
+      let (markup, owners) = join(&[("# big", true)]);
+      let Block::Line(line) = &markup.blocks[0] else {
+         panic!("a line");
+      };
+      assert_eq!(line.kind, markup::LineKind::Heading(1));
+      assert_eq!(owners, [vec![0, 0]]);
+   }
+
+   #[test]
+   fn code_after_an_icon_stays_code() {
+      let (markup, owners) = join(&[("```\nlet a;\n```", true), ("end", false)]);
+      assert_eq!(text(&markup).first().map(String::as_str), Some(""));
+      assert!(matches!(markup.blocks[1], Block::Code { .. }));
+      assert_eq!(owners, [vec![0], vec![0], vec![1]]);
+   }
 }

@@ -1,5 +1,12 @@
-use phoenix_runtime::CommandOutcome;
-use plugin_harness::scenario;
+use phoenix_runtime::{
+   CommandOutcome,
+   Surface,
+};
+use plugin_harness::{
+   Host,
+   scenario,
+};
+use serde_json::json;
 
 scenario!(gives_an_upload_seven_random_characters, |app| {
    let names = app.upload(&["holiday-in-rome.png"]);
@@ -120,4 +127,27 @@ scenario!(names_files_by_a_time_that_never_repeats, |app| {
       })
       .collect::<Vec<u64>>();
    assert!(times[0] < times[1], "{names:?}");
+});
+
+scenario!(a_files_button_switches_it_alone, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   app.setting("method").pick("consistent");
+   app.offers(Surface::Composer);
+   app.turn(false);
+   app.turn(true);
+   let look = |calls: Vec<(String, serde_json::Value)>| calls.last().cloned().expect("a button").1;
+   let button = look(app.composer_calls());
+   assert_eq!(button["label"], "Using anonymous file name");
+
+   app.wait_uploads(&[70, 71]);
+   app.composer_event("upload-button", &json!({ "id": "anonymise", "upload": "71", "clip": false }));
+   let button = look(app.composer_calls());
+   assert_eq!(button["uploads"]["71"]["label"], "Using normal file name");
+   assert_eq!(app.upload(&["a.png", "b.png"]), ["image.png", "b.png"]);
+
+   app.setting("anonymiseByDefault").switch(false);
+   app.composer_event("upload-button", &json!({ "id": "anonymise", "upload": "71", "clip": false }));
+   assert_eq!(app.upload(&["a.png", "b.png"]), ["a.png", "image.png"]);
 });

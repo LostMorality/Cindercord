@@ -9,13 +9,21 @@ use crate::{
       DISABLE_SERVER_AVATARS,
       DISABLE_SERVER_BANNERS,
       Edit,
+      KEEP_SERVER_AVATAR,
+      KEEP_SERVER_BANNER,
+      OVERRIDE_ROLE_COLOR,
       PREFER_SERVER_NICKS,
       USE_DEFAULT_AVATAR,
       clean,
       hex,
    },
    exports::sunbird::plugin::ui_handler::Event,
+   pictures::{
+      self,
+      Picture,
+   },
    shop,
+   sunbird::plugin::files::show_picture,
    sunbird::plugin::ui::{
       Align,
       BoxStyle,
@@ -49,16 +57,20 @@ const TABS: [(Tab, &str, &str); 4] = [
    (Tab::Profile, "profile", "Profile"),
 ];
 const DEFAULT_TAG: &str = "default";
-/// The original's tags. Discord's own can't be taken off a name here, so its
-/// "Hide tag" is left out.
-const TAGS: [(&str, &str); 5] = [
+/// Offered where the client can take Discord's own tag off a name.
+const HIDDEN_TAG: &str = "NONE";
+/// The original's tags.
+const TAGS: [(&str, &str); 6] = [
    (DEFAULT_TAG, "Default"),
    ("BOT", "App"),
    ("OFFICIAL", "Official"),
    ("SERVER", "Server"),
    ("ORIGINAL_POSTER", "Original Poster"),
+   (HIDDEN_TAG, "Hide tag"),
 ];
 const PRONOUNS_MAX: usize = 40;
+/// The banner's preview, as wide as the dialog's text.
+const BANNER: (u32, u32) = (552, 120);
 /// What the color field's first swatch, which clears the color, is drawn in.
 const NO_COLOR: u32 = 0x0080_848E;
 
@@ -92,7 +104,7 @@ const ROW: BoxStyle = BoxStyle {
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
+pub enum Tab {
    Name,
    Avatar,
    Banner,
@@ -105,6 +117,7 @@ pub enum Then {
    Save { shop: bool },
    Shop(String),
    Copy(String),
+   Pick(Tab),
 }
 
 /// The person the dialog is about.
@@ -114,12 +127,24 @@ pub struct Person {
    /// What they show without an edit.
    pub shown:    String,
    pub avatar:   Option<String>,
+   pub banner:   Option<String>,
 }
 
 /// The parts of a color field that follow its value.
 struct ColorParts {
    value: Node,
    reset: Node,
+   /// Where in [`Editor::shown`] the switch only a picked color has a use for
+   /// is.
+   needs: Option<usize>,
+}
+
+/// A picture's field: the box with its preview, the preview's node, and the
+/// button that clears it.
+struct PictureParts {
+   place:   Node,
+   preview: Option<Node>,
+   reset:   Node,
 }
 
 pub struct Editor {
@@ -132,6 +157,12 @@ pub struct Editor {
    error:      Option<(Tab, String)>,
    shop_link:  String,
    copy_from:  String,
+   /// The files chosen since the dialog opened, avatar and banner, with what
+   /// previews them.
+   pub chosen: [Option<(Vec<u8>, Option<String>)>; 2],
+   /// The addresses saved before it opened.
+   urls:       [String; 2],
+   picture:    Option<PictureParts>,
    notice:     Node,
    body:       Node,
    /// What `notice` and `body` hold now.
@@ -222,6 +253,18 @@ fn filled(style: &BoxStyle, children: impl IntoIterator<Item = Node>) -> Result<
    Ok(parent)
 }
 
+/// The row of [`switch`], faded and dead to presses while `disabled`.
+const fn switch_box(disabled: bool) -> BoxStyle {
+   BoxStyle {
+      gap: 16,
+      align: Align::Start,
+      justify: Justify::Between,
+      opacity: if disabled { 0.5 } else { 1.0 },
+      pressable: !disabled,
+      ..ROW
+   }
+}
+
 /// The original's switch row: its words beside it, and a click on either.
 fn switch(
    tag: Hook,
@@ -239,14 +282,7 @@ fn switch(
    if let Some(description) = description {
       texts.insert(&note(description)?, None);
    }
-   let line = Node::create_box(tag.into(), &BoxStyle {
-      gap: 16,
-      align: Align::Start,
-      justify: Justify::Between,
-      opacity: if disabled { 0.5 } else { 1.0 },
-      pressable: !disabled,
-      ..ROW
-   })?;
+   let line = Node::create_box(tag.into(), &switch_box(disabled))?;
    line.insert(&texts, None);
    line.insert(
       &Node::create(
@@ -298,7 +334,15 @@ fn color_field(
    Ok((section([heading(title)?, row])?, ColorParts {
       value: shown,
       reset,
+      needs: None,
    }))
+}
+
+fn trimmed(picture: &Picture) -> Picture {
+   Picture {
+      url: picture.url.trim().to_owned(),
+      ..picture.clone()
+   }
 }
 
 /// `color` as the original keeps it, blank for the swatch that clears it.
@@ -360,6 +404,7 @@ impl Editor {
          &root,
          Some(&footer),
       )?;
+      let urls = [draft.avatar.url.clone(), draft.banner.url.clone()];
       let mut editor = Self {
          person,
          draft,
@@ -368,6 +413,9 @@ impl Editor {
          busy: false,
          error: None,
          shop_link: String::new(),
+         chosen: [None, None],
+         urls,
+         picture: None,
          copy_from: String::new(),
          notice,
          body,
@@ -400,6 +448,7 @@ impl Editor {
          }
       }
       self.color = None;
+      self.picture = None;
       self.apply = None;
       self.copy = None;
       if let Some((tab, message)) = &self.error
@@ -436,13 +485,24 @@ impl Editor {
          heading("Display Name")?,
          input(Hook::Name, &self.draft.name, &self.person.shown)?,
       ])?);
-      let (field, parts) = color_field(
+      let (field, mut parts) = color_field(
          "Username Colour",
          Hook::NameColor,
          Hook::ClearNameColor,
          &self.draft.color,
       )?;
       self.put(field);
+      if crate::colors_names() {
+         let over = switch(
+            Hook::OverrideRoles,
+            "Override server role colours",
+            Some("Use the custom username colour even when the user has a coloured role."),
+            self.draft.has(OVERRIDE_ROLE_COLOR),
+            self.draft.color.is_empty(),
+         )?;
+         self.put(over);
+         parts.needs = self.shown.len().checked_sub(1);
+      }
       self.color = Some(parts);
       self.put(divider()?);
       let hidden = self.draft.has(DISABLE_NICKS);
@@ -464,6 +524,181 @@ impl Editor {
       Ok(())
    }
 
+   fn picture_of(&mut self, tab: Tab) -> &mut Picture {
+      if tab == Tab::Banner {
+         &mut self.draft.banner
+      } else {
+         &mut self.draft.avatar
+      }
+   }
+
+   /// Where the preview of the picture on this tab is read from: the file
+   /// chosen, the address typed, or without a saved one what Discord shows.
+   fn preview_url(&mut self) -> Option<String> {
+      let tab = self.tab;
+      let id = self.person.id;
+      let at = usize::from(tab == Tab::Banner);
+      if let Some((_, shown)) = &self.chosen[at] {
+         return shown.clone();
+      }
+      let discord = |hash: &str| {
+         if at == 1 {
+            format!("https://cdn.discordapp.com/banners/{id}/{hash}.png?size=480")
+         } else {
+            format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=128")
+         }
+      };
+      let picture = self.picture_of(tab);
+      if let Some(file) = &picture.file {
+         return Some(discord(file));
+      }
+      let url = picture.url.trim();
+      if !url.is_empty() {
+         return pictures::is_web(url).then(|| url.to_owned());
+      }
+      if !self.urls[at].is_empty() {
+         return None;
+      }
+      let own = if at == 1 {
+         &self.person.banner
+      } else {
+         &self.person.avatar
+      };
+      match own {
+         Some(hash) => Some(discord(hash)),
+         None if at == 1 => None,
+         None => {
+            Some(format!(
+               "https://cdn.discordapp.com/embed/avatars/{}.png",
+               (id >> 22) % 6
+            ))
+         },
+      }
+   }
+
+   fn preview(&mut self) -> Option<Node> {
+      let url = self.preview_url();
+      if self.tab == Tab::Avatar {
+         return Node::create_avatar(Hook::Dialog.into(), &url?, 80).ok();
+      }
+      match url {
+         Some(url) => {
+            Node::create(
+               Hook::Dialog.into(),
+               &Component::Image(Image {
+                  url,
+                  width: BANNER.0,
+                  height: BANNER.1,
+               }),
+            )
+            .ok()
+         },
+         None => {
+            let color = hex(&self.draft.banner_color)?;
+            boxed(&BoxStyle {
+               height: Some(BANNER.1),
+               background: Some(format!("#{color:06x}")),
+               radius: 8,
+               ..COLUMN
+            })
+            .ok()
+         },
+      }
+   }
+
+   /// The original's image field: a preview, a file to choose and an address.
+   fn picture_field(&mut self) -> Result<Node, UiError> {
+      let tab = self.tab;
+      let banner = tab == Tab::Banner;
+      let filed = self.chosen[usize::from(banner)].is_some() || self.picture_of(tab).file.is_some();
+      let url = self.picture_of(tab).url.clone();
+      let place = boxed(&BoxStyle { fill: banner, ..COLUMN })?;
+      let preview = self.preview();
+      if let Some(preview) = &preview {
+         place.insert(preview, None);
+      }
+      let choose = button(Hook::ChooseImage, "Choose Image", self.busy)?;
+      let reset = button(
+         Hook::ResetImage,
+         "Reset Image",
+         self.busy || (!filed && url.is_empty()),
+      )?;
+      let buttons = filled(&BoxStyle { gap: 8, ..ROW }, [choose])?;
+      buttons.insert(&reset, None);
+      let (title, optional) = if banner {
+         ("Banner Image", "Optional banner URL")
+      } else {
+         ("Avatar Image", "Optional avatar URL")
+      };
+      // A chosen file goes over the address, which can't be typed until it is
+      // reset.
+      let address = if filed {
+         note(optional)?
+      } else {
+         input(Hook::ImageUrl, &url, optional)?
+      };
+      let field = if banner {
+         let field = section([heading(title)?])?;
+         field.insert(&place, None);
+         field.insert(&buttons, None);
+         field
+      } else {
+         let row = boxed(&ROW)?;
+         row.insert(&place, None);
+         row.insert(&buttons, None);
+         section([heading(title)?, row])?
+      };
+      field.insert(&address, None);
+      self.picture = Some(PictureParts {
+         place,
+         preview,
+         reset,
+      });
+      Ok(field)
+   }
+
+   /// Shows what the address typed so far leads to, leaving the field alone.
+   fn show_preview(&mut self) {
+      let preview = self.preview();
+      let blank = self.busy || self.picture_of(self.tab).url.is_empty();
+      if let Some(parts) = &mut self.picture {
+         if let Some(old) = parts.preview.take() {
+            parts.place.remove(&old);
+         }
+         if let Some(preview) = &preview {
+            parts.place.insert(preview, None);
+         }
+         parts.preview = preview;
+         let _ = parts
+            .reset
+            .update(&pressed("Reset Image", ButtonStyle::Secondary, blank));
+      }
+   }
+
+   /// Takes the file the user chose for `tab`, or says what is wrong with it.
+   pub fn choose(&mut self, tab: Tab, bytes: Vec<u8>) {
+      match pictures::check(&bytes) {
+         Ok(()) => {
+            let shown = show_picture(&bytes).ok();
+            self.chosen[usize::from(tab == Tab::Banner)] = Some((bytes, shown));
+            self.error = None;
+            self.picture_of(tab).url.clear();
+         },
+         Err(message) => self.fail(tab, message),
+      }
+   }
+
+   /// Shows `message` on `tab`.
+   pub fn fail(&mut self, tab: Tab, message: String) {
+      self.error = Some((tab, message));
+   }
+
+   /// Moves to `tab`, whose address can't be used.
+   pub fn refuse(&mut self, tab: Tab) {
+      self.tab = tab;
+      self.fail(tab, pictures::BAD_URL.to_owned());
+   }
+
    fn draw_avatar(&mut self) -> Result<(), UiError> {
       let plain = self.draft.has(USE_DEFAULT_AVATAR);
       let id = self.person.id;
@@ -476,13 +711,18 @@ impl Editor {
          },
          |hash| format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=128"),
       );
-      let picture = Node::create_avatar(Hook::Dialog.into(), &url, 80)?;
-      let row = boxed(&ROW)?;
-      row.insert(&picture, None);
-      if plain {
-         row.insert(&note("Using Discord's default avatar.")?, None);
+      if pictures::drawn() && !plain {
+         let field = self.picture_field()?;
+         self.put(field);
+      } else {
+         let picture = Node::create_avatar(Hook::Dialog.into(), &url, 80)?;
+         let row = boxed(&ROW)?;
+         row.insert(&picture, None);
+         if plain {
+            row.insert(&note("Using Discord's default avatar.")?, None);
+         }
+         self.put(section([heading("Avatar Image")?, row])?);
       }
-      self.put(section([heading("Avatar Image")?, row])?);
       self.put(switch(
          Hook::DefaultAvatar,
          "Use Discord\u{2019}s default avatar",
@@ -498,10 +738,24 @@ impl Editor {
          self.draft.has(DISABLE_SERVER_AVATARS),
          plain,
       )?);
+      if pictures::drawn() {
+         self.put(divider()?);
+         self.put(switch(
+            Hook::KeepAvatars,
+            "Prefer server avatars over the override",
+            None,
+            self.draft.has(KEEP_SERVER_AVATAR),
+            plain || self.draft.has(DISABLE_SERVER_AVATARS),
+         )?);
+      }
       Ok(())
    }
 
    fn draw_banner(&mut self) -> Result<(), UiError> {
+      if pictures::drawn() {
+         let field = self.picture_field()?;
+         self.put(field);
+      }
       let (field, parts) = color_field(
          "Banner Colour",
          Hook::BannerColor,
@@ -518,6 +772,16 @@ impl Editor {
          self.draft.has(DISABLE_SERVER_BANNERS),
          false,
       )?);
+      if pictures::drawn() {
+         self.put(divider()?);
+         self.put(switch(
+            Hook::KeepBanners,
+            "Prefer server banners over the override",
+            None,
+            self.draft.has(KEEP_SERVER_BANNER),
+            self.draft.has(DISABLE_SERVER_BANNERS),
+         )?);
+      }
       Ok(())
    }
 
@@ -669,6 +933,9 @@ impl Editor {
       let tags = Node::create_select(Hook::PickTag.into(), &Select {
          entries:  TAGS
             .iter()
+            .filter(|(value, _)| {
+               *value != HIDDEN_TAG || crate::hides_tags() || self.draft.tag == HIDDEN_TAG
+            })
             .map(|(value, label)| {
                SelectEntry {
                   value: (*value).to_owned(),
@@ -687,6 +954,9 @@ impl Editor {
    fn show_color(&self, value: &str) {
       if let Some(parts) = &self.color {
          let _ = parts.value.update_label(&color_words(value));
+         if let Some((_, needs)) = parts.needs.and_then(|at| self.shown.get(at)) {
+            let _ = needs.update_box(&switch_box(value.is_empty()));
+         }
          let _ = parts.reset.update(&pressed(
             "Reset Colour",
             ButtonStyle::Secondary,
@@ -756,6 +1026,10 @@ impl Editor {
          },
          Hook::Name => self.draft.name = text,
          Hook::Pronouns => self.draft.pronouns = text,
+         Hook::ImageUrl => {
+            self.picture_of(self.tab).url = text;
+            self.show_preview();
+         },
          Hook::NameColor => {
             if let Some(color) = picked(&text) {
                self.show_color(&color);
@@ -797,11 +1071,24 @@ impl Editor {
       match tag {
          Hook::HideNicks => self.flip(DISABLE_NICKS),
          Hook::PreferNicks if !self.draft.has(DISABLE_NICKS) => self.flip(PREFER_SERVER_NICKS),
+         Hook::OverrideRoles if !self.draft.color.is_empty() => self.flip(OVERRIDE_ROLE_COLOR),
          Hook::DefaultAvatar => self.flip(USE_DEFAULT_AVATAR),
          Hook::HideAvatars if !self.draft.has(USE_DEFAULT_AVATAR) => {
             self.flip(DISABLE_SERVER_AVATARS);
          },
+         Hook::KeepAvatars if !self.draft.has(USE_DEFAULT_AVATAR | DISABLE_SERVER_AVATARS) => {
+            self.flip(KEEP_SERVER_AVATAR);
+         },
          Hook::HideBanners => self.flip(DISABLE_SERVER_BANNERS),
+         Hook::KeepBanners if !self.draft.has(DISABLE_SERVER_BANNERS) => {
+            self.flip(KEEP_SERVER_BANNER);
+         },
+         Hook::ChooseImage => return Some(Then::Pick(self.tab)),
+         Hook::ResetImage => {
+            self.chosen[usize::from(self.tab == Tab::Banner)] = None;
+            *self.picture_of(self.tab) = Picture::default();
+            self.error = None;
+         },
          Hook::ClearNameColor => self.draft.color.clear(),
          Hook::ClearBannerColor => self.draft.banner_color.clear(),
          Hook::ClearDecoration => self.draft.decoration = None,
@@ -826,6 +1113,7 @@ impl Editor {
          },
          Hook::ResetAll => {
             self.draft = Edit::default();
+            self.chosen = [None, None];
             self.error = None;
          },
          Hook::Save => return Some(Then::Save { shop: false }),
@@ -840,6 +1128,8 @@ impl Editor {
       Edit {
          name: clean(&self.draft.name, NAME_MAX).unwrap_or_default(),
          pronouns: clean(&self.draft.pronouns, PRONOUNS_MAX).unwrap_or_default(),
+         avatar: trimmed(&self.draft.avatar),
+         banner: trimmed(&self.draft.banner),
          ..self.draft.clone()
       }
    }

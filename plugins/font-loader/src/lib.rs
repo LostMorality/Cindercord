@@ -4,9 +4,12 @@
 //! Phoenix has no style sheet to import a web font into, so the files the
 //! style sheet of Google Fonts names are downloaded and handed to Discord.
 
-use std::cell::{
-   Cell,
-   RefCell,
+use std::{
+   cell::{
+      Cell,
+      RefCell,
+   },
+   collections::HashMap,
 };
 
 use exports::sunbird::plugin::ui_handler::Event;
@@ -33,11 +36,12 @@ use sunbird::plugin::{
       write,
    },
    settings::{
+      Field,
+      FieldKind,
       Kind,
-      Spec,
       SwitchSpec,
       Value,
-      define,
+      define_page,
       get,
    },
    storage,
@@ -57,6 +61,7 @@ use sunbird::plugin::{
       Node,
       Scroll,
       UiError,
+      mount,
       open_page,
    },
 };
@@ -68,6 +73,13 @@ const SELECTED: &str = "selectedFont";
 const SEARCH: &str = "fontSearch";
 const CODE_BLOCKS: &str = "applyOnCodeBlocks";
 const DEBOUNCE_MS: u32 = 300;
+/// The client takes 128 MiB of fonts until it closes, so the previews leave
+/// room for the fonts picked and skip files of many scripts.
+const PREVIEWS_MAX: usize = 64 << 20;
+const PREVIEW_MAX: usize = 2 << 20;
+/// What a font is applied in, and what its preview shows, as Equicord asks.
+const WEIGHTS: &str = "300;400;500;600;700";
+const PREVIEW_WEIGHTS: &str = "400;700";
 
 const TAG_PAGE: u32 = 0;
 const TAG_QUERY: u32 = 1;
@@ -87,6 +99,8 @@ struct Search {
    current:  (Node, Option<Node>),
    results:  (Node, Option<Node>),
    fonts:    Vec<Font>,
+   /// The two lines of each font's card that show it.
+   previews: Vec<[Node; 2]>,
 }
 
 thread_local! {
@@ -94,6 +108,8 @@ thread_local! {
    /// Counts the fonts applied, so a slow download never replaces a later pick.
    static APPLIED: Cell<u64> = const { Cell::new(0) };
    static PAGE: RefCell<Option<Search>> = const { RefCell::new(None) };
+   /// What the client knows each previewed family by, and the bytes they took.
+   static PREVIEWED: RefCell<(HashMap<String, String>, usize)> = RefCell::default();
    /// Counts what was typed, so only the newest text is searched and shown.
    static TYPED: Cell<u64> = const { Cell::new(0) };
 }
@@ -159,20 +175,26 @@ async fn download(url: String) -> Result<Vec<u8>, String> {
    }
 }
 
-/// Hands Discord the family from Google Fonts in the weights Equicord asks
-/// for, those it has of them, and returns the name Discord knows it by. A
-/// client that isn't a browser is given TTF files.
-async fn load(family: &str) -> Result<String, String> {
+/// Hands Discord the family from Google Fonts in `weights`, those it has of
+/// them, and returns the name Discord knows it by with the bytes it took. A
+/// client that isn't a browser is given TTF files, of which those over `most`
+/// bytes are left out.
+async fn load(family: &str, weights: &str, most: usize) -> Result<(String, usize), String> {
    let css = download(format!(
-      "{CSS_URL}?family={}:wght@300;400;500;600;700&display=swap",
+      "{CSS_URL}?family={}:wght@{weights}&display=swap",
       encoded(family)
    ))
    .await?;
    let mut name = None;
+   let mut took = 0;
    let mut failed = "the style sheet names no file".to_owned();
    for url in font_files(&String::from_utf8_lossy(&css)) {
       let loaded = match download(url).await {
-         Ok(bytes) => load_font(bytes).await.map_err(reason),
+         Ok(bytes) if bytes.len() > most => Err("the file is too large".to_owned()),
+         Ok(bytes) => {
+            took += bytes.len();
+            load_font(bytes).await.map_err(reason)
+         },
          Err(err) => Err(err),
       };
       match loaded {
@@ -186,7 +208,7 @@ async fn load(family: &str) -> Result<String, String> {
          Err(err) => failed = err,
       }
    }
-   name.ok_or(failed)
+   name.map(|name| (name, took)).ok_or(failed)
 }
 
 fn reason(err: LookError) -> String {
@@ -220,12 +242,12 @@ async fn apply_font() {
       show(known);
       return;
    }
-   let loaded = load(&family).await;
+   let loaded = load(&family, WEIGHTS, usize::MAX).await;
    if APPLIED.get() != applied {
       return;
    }
    match loaded {
-      Ok(known) => show(&known),
+      Ok((known, _)) => show(&known),
       Err(why) => {
          SHOWN.set(None);
          write(Level::Warn, &format!("{family} could not be loaded: {why}"));
@@ -387,7 +409,54 @@ fn show_current(page: &mut Search) -> Result<(), UiError> {
    Ok(())
 }
 
-fn card(tag: u32, font: &Font) -> Result<Node, UiError> {
+/// Shows each result in its own font, as they come in, until something else is
+/// typed.
+async fn preview(typed: u64) {
+   let installed = fonts().unwrap_or_default();
+   for at in 0.. {
+      if TYPED.get() != typed {
+         return;
+      }
+      let Some(family) = PAGE.with_borrow(|page| {
+         page
+            .as_ref()
+            .and_then(|page| Some(page.fonts.get(at)?.family.clone()))
+      }) else {
+         return;
+      };
+      let known = installed
+         .iter()
+         .find(|known| known.eq_ignore_ascii_case(&family))
+         .cloned()
+         .or_else(|| PREVIEWED.with_borrow(|(known, _)| known.get(&family).cloned()));
+      let known = match known {
+         Some(known) => known,
+         None if PREVIEWED.with_borrow(|(_, took)| *took >= PREVIEWS_MAX) => return,
+         None => {
+            let loaded = load(&family, PREVIEW_WEIGHTS, PREVIEW_MAX).await;
+            let Ok((known, took)) = loaded else {
+               continue;
+            };
+            PREVIEWED.with_borrow_mut(|(names, sum)| {
+               *sum += took;
+               names.insert(family, known.clone());
+            });
+            known
+         },
+      };
+      if TYPED.get() != typed {
+         return;
+      }
+      PAGE.with_borrow(|page| {
+         let lines = page.as_ref().and_then(|page| page.previews.get(at));
+         for line in lines.into_iter().flatten() {
+            let _ = line.set_label_font(Some(&known));
+         }
+      });
+   }
+}
+
+fn card(tag: u32, font: &Font) -> Result<(Node, [Node; 2]), UiError> {
    let border = Some("background-base-low".to_owned());
    let card = Node::create_box(tag, &BoxStyle {
       padding: (16, 16),
@@ -408,11 +477,13 @@ fn card(tag: u32, font: &Font) -> Result<Node, UiError> {
       gap: 8,
       ..plain_box()
    })?;
-   preview.insert(&label(&font.name, 16, 600, 1.0)?, None);
-   preview.insert(
-      &label("The quick brown fox jumps over the lazy dog", 14, 400, 1.0)?,
-      None,
-   );
+   let lines = [
+      label(&font.name, 16, 600, 1.0)?,
+      label("The quick brown fox jumps over the lazy dog", 14, 400, 1.0)?,
+   ];
+   for line in &lines {
+      preview.insert(line, None);
+   }
    card.insert(&preview, None);
    if !font.authors.is_empty() {
       let authors = Node::create_box(TAG_PAGE, &BoxStyle {
@@ -425,11 +496,12 @@ fn card(tag: u32, font: &Font) -> Result<Node, UiError> {
       );
       card.insert(&authors, None);
    }
-   Ok(card)
+   Ok((card, lines))
 }
 
 fn show_results(page: &mut Search, found: Vec<Font>) -> Result<(), UiError> {
    page.fonts = found;
+   page.previews.clear();
    if page.fonts.is_empty() {
       fill(&mut page.results, None);
       return Ok(());
@@ -442,7 +514,9 @@ fn show_results(page: &mut Search, found: Vec<Font>) -> Result<(), UiError> {
       }),
    )?;
    for (tag, font) in (TAG_FONT..).zip(&page.fonts) {
-      list.insert(&card(tag, font)?, None);
+      let (card, lines) = card(tag, font)?;
+      list.insert(&card, None);
+      page.previews.push(lines);
    }
    fill(&mut page.results, Some(list));
    Ok(())
@@ -468,10 +542,23 @@ async fn search(query: String) {
          report(show_results(page, found));
       }
    });
+   preview(typed).await;
 }
 
-fn open() -> Result<(), UiError> {
+/// Builds the search and puts it where `show` does.
+fn put(
+   titled: bool,
+   show: impl FnOnce(&Node) -> Result<Mounted, UiError>,
+) -> Result<(), UiError> {
    let root = Node::create_box(TAG_PAGE, &plain_box())?;
+   if titled {
+      let title = Node::create_box(TAG_PAGE, &BoxStyle {
+         margin: (0, 8),
+         ..plain_box()
+      })?;
+      title.insert(&label("Search Google Fonts", 16, 600, 1.0)?, None);
+      root.insert(&title, None);
+   }
    let hint = Node::create_box(TAG_PAGE, &BoxStyle {
       margin: (0, 8),
       ..plain_box()
@@ -501,14 +588,25 @@ fn open() -> Result<(), UiError> {
 
    close();
    let mut page = Search {
-      _mounted: open_page("Search Google Fonts", &root)?,
+      _mounted: show(&root)?,
       current:  (current, None),
       results:  (results, None),
       fonts:    Vec::new(),
+      previews: Vec::new(),
    };
    show_current(&mut page)?;
    PAGE.set(Some(page));
    Ok(())
+}
+
+fn open() -> Result<(), UiError> {
+   put(false, |root| open_page("Search Google Fonts", root))
+}
+
+/// Puts the search on the settings page in place of the notice `key`, where
+/// the client takes nodes there.
+fn embed(key: &str) -> Result<(), UiError> {
+   put(true, |root| mount(&format!("settings-page:{key}"), root))
 }
 
 fn close() {
@@ -522,27 +620,32 @@ struct FontLoader;
    platform: "desktop",
    grants: [http],
    description: "Loads any font from Google Fonts",
-   version: "1.0.0",
-   min_sunbird: "2026.12.24.1700",
+   version: "1.0.1",
+   min_sunbird: "2026.12.25.1200",
    author: "vMohammad",
 )]
 impl Plugin for FontLoader {
    async fn init() -> Result<(), String> {
-      define(&[
-         Spec {
+      let embedded = embed(SEARCH).is_ok();
+      define_page(&[
+         Field {
             key:         SEARCH.to_owned(),
             title:       "Search Google Fonts".to_owned(),
             description: Some("Font Search\nSearch and select Google Fonts".to_owned()),
-            kind:        Kind::Button(None),
+            kind:        if embedded {
+               FieldKind::Notice(false)
+            } else {
+               FieldKind::Basic(Kind::Button(None))
+            },
          },
-         Spec {
+         Field {
             key:         CODE_BLOCKS.to_owned(),
             title:       "Apply On Code Blocks".to_owned(),
             description: Some("Apply the font to code blocks".to_owned()),
-            kind:        Kind::Switch(SwitchSpec {
+            kind:        FieldKind::Basic(Kind::Switch(SwitchSpec {
                default: false,
                holds:   None,
-            }),
+            })),
          },
       ]);
       defer(TAG_PAGE, 0);

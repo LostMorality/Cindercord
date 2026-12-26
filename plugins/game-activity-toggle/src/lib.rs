@@ -41,21 +41,27 @@ use sunbird::plugin::{
    },
    ui::{
       Action,
+      Align,
       Button,
       ButtonStyle,
+      Checkbox,
       Choice,
       Component,
       MenuAction,
       MenuTarget,
       Mounted,
       Node,
+      Space,
+      Stack,
       UiError,
       add_menu_action,
       mount,
+      open_button_menu,
       toast,
    },
 };
 use sunbird_sdk::{
+   ComposerKind,
    Event,
    MenusKind,
    Slot,
@@ -81,7 +87,7 @@ const CACHE_LAG_MS: u32 = 5000;
 /// Discord's gateway event for a change to the account's connections.
 const CONNECTIONS_UPDATE: &str = "USER_CONNECTIONS_UPDATE";
 
-#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Hook {
    Press,
    Refresh,
@@ -89,6 +95,51 @@ enum Hook {
    Spotify,
    Rows,
    Pressed,
+   /// A right click on the button, and the menu it opens.
+   Context,
+   Menu,
+   /// The menu's row for a linked account, by its index.
+   Share(u32),
+}
+
+impl Hook {
+   const PLAIN: [Self; 8] = [
+      Self::Press,
+      Self::Refresh,
+      Self::Connections,
+      Self::Spotify,
+      Self::Rows,
+      Self::Pressed,
+      Self::Context,
+      Self::Menu,
+   ];
+}
+
+impl From<Hook> for u32 {
+   fn from(hook: Hook) -> Self {
+      match hook {
+         Hook::Press => 0,
+         Hook::Refresh => 1,
+         Hook::Connections => 2,
+         Hook::Spotify => 3,
+         Hook::Rows => 4,
+         Hook::Pressed => 5,
+         Hook::Context => 6,
+         Hook::Menu => 7,
+         Hook::Share(index) => 8 + index,
+      }
+   }
+}
+
+impl TryFrom<u32> for Hook {
+   type Error = ();
+
+   fn try_from(tag: u32) -> Result<Self, ()> {
+      Ok(match tag.checked_sub(8) {
+         Some(index) => Self::Share(index),
+         None => Self::PLAIN[tag as usize],
+      })
+   }
 }
 
 #[derive(sunbird_sdk::Settings)]
@@ -111,12 +162,25 @@ struct Spotify {
    shown: bool,
 }
 
+/// The menu open over the button.
+struct Menu {
+   /// Its rows, each with the id of the account it was drawn for, which the
+   /// accounts can change under.
+   rows:  Vec<(String, Node)>,
+   _root: Node,
+   _menu: Mounted,
+}
+
 #[derive(Default)]
 struct State {
    button:         Option<(Node, Mounted)>,
    hooks:          Vec<Subscription>,
    menu:           Option<Action>,
    listeners:      Vec<Listener>,
+   opened:         Option<Menu>,
+   /// The accounts the plain submenu's rows were last drawn for.
+   listed:         Vec<String>,
+   _context:       Option<Listener>,
    spotify:        Vec<Spotify>,
    /// Bumped by each connection change, so a list read that started before one
    /// is dropped.
@@ -155,6 +219,10 @@ fn button(shown: bool) -> Component {
    let svg = if shown {
       format!(
          r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{GAMEPAD}"/></svg>"#
+      )
+   } else if old {
+      format!(
+         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><mask id="gap"><rect fill="#fff" width="24" height="24"/><path d="{gap}"/></mask><path class="status-danger" fill="#f23f43" d="{slash}"/><path mask="url(#gap)" d="{GAMEPAD}"/></svg>"##
       )
    } else {
       format!(
@@ -267,7 +335,8 @@ fn spotify_label(account: &Spotify, single: bool) -> String {
 
 /// The plain submenu's rows, one per linked account.
 fn spotify_rows() -> Vec<Choice> {
-   STATE.with_borrow(|state| {
+   STATE.with_borrow_mut(|state| {
+      state.listed = state.spotify.iter().map(|account| account.id.clone()).collect();
       let single = state.spotify.len() == 1;
       state
          .spotify
@@ -327,6 +396,57 @@ fn listen_rows() -> Result<Vec<Listener>, UiError> {
    ])
 }
 
+fn share_box(account: &Spotify, single: bool) -> Checkbox {
+   Checkbox {
+      label:   spotify_label(account, single),
+      checked: account.shown,
+   }
+}
+
+/// Opens the linked accounts' checkboxes over the button.
+fn open_menu() -> Result<(), UiError> {
+   STATE.with_borrow_mut(|state| {
+      let single = state.spotify.len() == 1;
+      if state.spotify.is_empty() {
+         return Ok(());
+      }
+      let root = Node::create(
+         Hook::Menu.into(),
+         &Component::Column(Stack {
+            gap:   Space::None,
+            align: Align::Stretch,
+            wrap:  false,
+         }),
+      )?;
+      let mut rows = Vec::new();
+      for (index, account) in (0..).zip(&state.spotify) {
+         let row = Node::create_checkbox(Hook::Share(index).into(), &share_box(account, single))?;
+         root.insert(&row, None);
+         rows.push((account.id.clone(), row));
+      }
+      let (_, button) = state.button.as_ref().ok_or(UiError::Failed)?;
+      let menu = open_button_menu(button, &root)?;
+      state.opened = Some(Menu {
+         rows,
+         _root: root,
+         _menu: menu,
+      });
+      Ok(())
+   })
+}
+
+/// Shows account `id` in the open menu as it is now.
+fn redraw_share(id: &str) {
+   STATE.with_borrow(|state| {
+      if let Some(menu) = &state.opened
+         && let Some(account) = state.spotify.iter().find(|account| account.id == id)
+         && let Some((_, row)) = menu.rows.iter().find(|(held, _)| held == id)
+      {
+         let _ = row.update_checkbox(&share_box(account, state.spotify.len() == 1));
+      }
+   });
+}
+
 fn add_plain_menu() -> Option<Action> {
    let share = || {
       Choice {
@@ -350,10 +470,12 @@ fn add_plain_menu() -> Option<Action> {
    .ok()
 }
 
-/// Flips whether linked Spotify account `index` shows as activity, as Discord's
+/// Flips whether Spotify account `id`, if still linked, shows as activity, as Discord's
 /// own `setShowActivity` does.
-async fn toggle_spotify(index: usize) {
-   let Some(account) = STATE.with_borrow(|state| state.spotify.get(index).cloned()) else {
+async fn toggle_spotify(id: &str) {
+   let account =
+      STATE.with_borrow(|state| state.spotify.iter().find(|account| account.id == id).cloned());
+   let Some(account) = account else {
       return;
    };
    let show = !account.shown;
@@ -392,8 +514,8 @@ struct GameActivityToggle;
 #[sunbird_sdk::plugin(
    settings: Options,
    grants: [discord_write, gateway, surfaces],
-   description: "Adds a button next to the mic and deafen button to toggle game activity. Right click yourself to toggle Spotify activity (Desktop)",
-   version: "1.2.2",
+   description: "Adds a button next to the mic and deafen button to toggle game activity. Right click it, or yourself, to toggle Spotify activity (Desktop)",
+   version: "1.3.0",
    author: "yeongaori",
    platform: "desktop",
    // The first loader with the set-game-activity WIT function.
@@ -439,6 +561,13 @@ impl Plugin for GameActivityToggle {
          state.hooks = hooks;
          state.menu = menu;
          state.listeners = listeners;
+         state._context = listen(
+            Hook::Context.into(),
+            Surface::Composer.name(),
+            ComposerKind::ButtonContext.name(),
+            r#"{"place":"account"}"#,
+         )
+         .ok();
       });
       refresh().await;
       load_spotify().await;
@@ -460,7 +589,25 @@ impl Plugin for GameActivityToggle {
       }
    }
 
-   async fn ui_event(_tag: Hook, event: ui_handler::Event, _place: Place) {
+   async fn ui_event(tag: Hook, event: ui_handler::Event, _place: Place) {
+      match (tag, &event) {
+         (Hook::Share(index), ui_handler::Event::Toggled(_)) => {
+            let id = STATE.with_borrow(|state| {
+               let (id, _) = state.opened.as_ref()?.rows.get(usize::try_from(index).ok()?)?;
+               Some(id.clone())
+            });
+            if let Some(id) = id {
+               toggle_spotify(&id).await;
+               redraw_share(&id);
+            }
+            return;
+         },
+         (Hook::Menu, ui_handler::Event::Dismissed) => {
+            STATE.with_borrow_mut(|state| state.opened = None);
+            return;
+         },
+         _ => {},
+      }
       if !matches!(event, ui_handler::Event::Press) || IN_FLIGHT.replace(true) {
          return;
       }
@@ -500,6 +647,15 @@ impl Plugin for GameActivityToggle {
    }
 
    async fn surface_event(tag: Hook, _area: String, _kind: String, payload: String) {
+      if tag == Hook::Context {
+         let mouse = Value::parse(&payload).and_then(|press| press.get("mouse")?.text());
+         if mouse.as_deref() == Some("right")
+            && let Err(err) = open_menu()
+         {
+            write(Level::Info, &format!("no Spotify menu: {}", err.name()));
+         }
+         return;
+      }
       if tag != Hook::Pressed {
          return;
       }
@@ -509,11 +665,7 @@ impl Plugin for GameActivityToggle {
       let Some(account) = pressed.get("id").and_then(|id| id.text()) else {
          return;
       };
-      let index =
-         STATE.with_borrow(|state| state.spotify.iter().position(|known| known.id == account));
-      if let Some(index) = index {
-         toggle_spotify(index).await;
-      }
+      toggle_spotify(&account).await;
    }
 
    fn menu_action_visible(_tag: Hook, target: MenuTarget, id: u64) -> bool {
@@ -534,9 +686,14 @@ impl Plugin for GameActivityToggle {
       if target != MenuTarget::User || current_user() != Some(id) {
          return;
       }
-      let index = child
-         .and_then(|child| usize::try_from(child).ok())
-         .unwrap_or(0);
-      toggle_spotify(index).await;
+      let account = STATE.with_borrow(|state| {
+         match child {
+            Some(child) => state.listed.get(usize::try_from(child).ok()?).cloned(),
+            None => state.spotify.first().map(|account| account.id.clone()),
+         }
+      });
+      if let Some(account) = account {
+         toggle_spotify(&account).await;
+      }
    }
 }

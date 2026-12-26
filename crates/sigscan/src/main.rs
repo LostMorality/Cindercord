@@ -520,7 +520,9 @@ fn check(
             let abi = x86::Abi::of(image);
             if abi == x86::Abi::Win64 {
                checks.report("Windows restart", || {
-                  locate::windows_restart_script(image).map(|script| at(script.at))
+                  locate::windows_restart_script(image).map(|script| {
+                     script.map_or_else(|| "native relaunch".to_owned(), |script| at(script.at))
+                  })
                });
             }
             if macho {
@@ -559,6 +561,9 @@ fn check(
                      gw.ok_tag
                   )
                })
+            });
+            checks.report("gateway sink polls", || {
+               locate::gateway::sink_polls(ix).map(|sink| format!("{sink:x?}"))
             });
             checks.report("gateway receive", || {
                locate::gateway::recv(ix).map(|recv| {
@@ -654,6 +659,10 @@ fn check(
                   })
                   .map(|found| modal_line(&found))
             });
+            checks.report("timeout icon", || {
+               locate::header::timeout_icon(ix)
+                  .map(|icon| format!("{}, its text {}", at(icon.build), at(icon.text)))
+            });
             checks.report("header name style", || {
                header
                   .as_ref()
@@ -682,6 +691,14 @@ fn check(
                         style.height
                      )
                   })
+            });
+            checks.report("zoom", || {
+               header
+                  .as_ref()
+                  .map_err(|_| "needs the message header".to_owned())
+                  .and_then(|header| locate::header::name_style(ix, header))
+                  .and_then(|style| locate::header::zoom(ix, style.scale))
+                  .map(|zoom| format!("read {}, setting {:#x}", at(zoom.read), zoom.setting))
             });
             checks.report("node style", || {
                let header = header
@@ -752,6 +769,9 @@ fn check(
                      gw.ok_tag
                   )
                })
+            });
+            checks.report("gateway sink polls", || {
+               locate::gateway::sink_polls(ix).map(|sink| format!("{sink:x?}"))
             });
             checks.report("gateway receive", || {
                locate::gateway::recv(ix).map(|recv| {

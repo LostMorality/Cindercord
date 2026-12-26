@@ -50,7 +50,7 @@ pub fn apply_file(owner: Owner, file: &str) -> Result<(), String> {
    if matches!(owner, Owner::Wasm(_)) {
       mana_theme::show_file(&themes_dir(), file)?;
    } else {
-      mana_theme::apply_file(&themes_dir(), file)?;
+      mana_theme::apply_file(file)?;
    }
    *THEME.lock().unwrap_or_else(PoisonError::into_inner) = Some(Theme {
       owner,

@@ -593,7 +593,7 @@ pub fn show_local(channel: &str, text: &str) -> bool {
       return false;
    };
    let options = crate::local::Options {
-      author:   "Cindercord",
+      author:   crate::local::Author::Named("Cindercord"),
       guild_id: guild.as_deref(),
       embeds:   &embeds,
    };

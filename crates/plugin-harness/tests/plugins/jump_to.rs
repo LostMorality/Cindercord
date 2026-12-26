@@ -1,3 +1,4 @@
+use phoenix_runtime::Surface;
 use plugin_harness::{
    Api,
    App,
@@ -221,4 +222,22 @@ scenario!(messages_in_a_dm_have_no_rows, |app| {
    assert!(!app.action_labeled(LAST).shown_on(&message));
    let _there = app.server().channel().open();
    assert!(app.action_labeled(FIRST).shown_on(&message));
+});
+
+scenario!(what_went_wrong_is_told_in_red, |app| {
+   app.offers(Surface::Notices);
+   let server = app.server();
+   let channel = server.channel().open();
+   let failing = app.user();
+   app.reply(search(server, channel, failing, "asc"), 500);
+   app.action_labeled(FIRST)
+      .press(&Message::new(500).by(failing.id()).in_server(server));
+
+   let told = app.notices();
+   assert_eq!((told.len(), told[0].op.as_str()), (1, "toast"));
+   assert_eq!(told[0].args, json!({
+      "text": "Failed to search for messages.",
+      "kind": "critical",
+   }));
+   assert!(app.toasts().is_empty());
 });

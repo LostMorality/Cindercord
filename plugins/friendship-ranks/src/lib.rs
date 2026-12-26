@@ -38,6 +38,7 @@ use sunbird::plugin::{
    },
    surfaces::{
       Listener,
+      call,
       listen,
    },
    ui::{
@@ -64,7 +65,10 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    Api,
    Decoration,
+   DecorationsOp,
+   Detail,
    Event,
+   PieceDetail,
    ProfileKind,
    Surface,
 };
@@ -547,7 +551,7 @@ struct FriendshipRanks;
    settings: Options,
    grants: [gateway, discord_write, http, surfaces],
    description: "Adds badges showcasing how long you have been friends with a user for",
-   version: "1.0.0",
+   version: "1.1.0",
    min_sunbird: "2026.12.24.1700",
    author: "Samwich, luca.beyer",
    platform: "desktop",
@@ -706,6 +710,19 @@ impl Plugin for FriendshipRanks {
       STATE
          .with_borrow(|state| state.friends.contains_key(&id))
          .then(|| {
+            // Older hosts draw it without the tooltip.
+            let _ = call(
+               Surface::Decorations.name(),
+               DecorationsOp::Detail.name(),
+               &Detail {
+                  pieces: &[PieceDetail {
+                     tooltip: Some("Friend"),
+                     ..PieceDetail::default()
+                  }],
+                  ..Detail::default()
+               }
+               .json(),
+            );
             Rendered {
                pieces: vec![Piece {
                   text:  "Friend".to_owned(),

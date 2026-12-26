@@ -46,7 +46,10 @@ use sunbird_sdk::{
    ProfileKind,
    ProfileOp,
    Surface,
+   ToJson as _,
 };
+
+const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M17,4H15.82A3,3,0,0,0,13,2H11A3,3,0,0,0,8.18,4H7A3,3,0,0,0,4,7V19a3,3,0,0,0,3,3H17a3,3,0,0,0,3-3V7A3,3,0,0,0,17,4ZM10,5a1,1,0,0,1,1-1h2a1,1,0,0,1,1,1V6H10Zm8,14a1,1,0,0,1-1,1H7a1,1,0,0,1-1-1V7A1,1,0,0,1,7,6H8V7A1,1,0,0,0,9,8h6a1,1,0,0,0,1-1V6h1a1,1,0,0,1,1,1Z"/></svg>"#;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
@@ -178,7 +181,7 @@ fn add_row(hook: Hook, label: &str) -> Result<Action, String> {
    let action = MenuAction {
       row:         Choice {
          label:  label.to_owned(),
-         icon:   Some(Icon::Mana("ClipboardList".to_owned())),
+         icon:   Some(Icon::Svg(ICON.to_owned())),
          danger: false,
       },
       priority:    0,
@@ -230,8 +233,8 @@ struct CopyProfileColors;
    tags: Hook,
    grants: [discord_read, surfaces],
    description: "A plugin to copy people's profile gradient colors to clipboard.",
-   version: "1.0.0",
-   min_sunbird: "2026.12.24.1700",
+   version: "1.0.1",
+   min_sunbird: "2026.12.25.1200",
    author: "Crxa, Cortex, gir0fa",
    platform: "desktop",
 )]
@@ -297,7 +300,12 @@ impl Plugin for CopyProfileColors {
       }
       let rows = rows
          .iter()
-         .map(|(id, label)| format!("{{\"id\":\"{id}\",\"label\":\"{label}\"}}"))
+         .map(|(id, label)| {
+            format!(
+               r#"{{"id":"{id}","label":"{label}","icon":{}}}"#,
+               ICON.to_json()
+            )
+         })
          .collect::<Vec<_>>();
       Some(format!("[{}]", rows.join(",")))
    }

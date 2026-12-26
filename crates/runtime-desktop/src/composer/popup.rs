@@ -57,6 +57,12 @@ pub const MAX_ROWS: usize = 10;
 /// The longest row or line drawn, in characters.
 const MAX_CHARS: usize = 200;
 const WARNING: u32 = 0xFFF0_B232;
+const CAUTION: u32 = 0xFFE6_7E22;
+/// How far a line inside the box is from the box's bottom and right edge, as
+/// the original character counter.
+const INSIDE: (f32, f32) = (4.0, 11.0);
+/// The most parts a line has.
+pub const MAX_PARTS: usize = 16;
 /// The page buttons a pager shows at once, before its gaps.
 const PAGER_BUTTONS: usize = 5;
 /// The longest page number typed into a pager's gap.
@@ -67,7 +73,12 @@ const PAGER_DIGITS: usize = 5;
 pub enum Tone {
    Normal,
    Warning,
+   /// Orange, between the two.
+   Caution,
    Danger,
+   Brand,
+   /// The plugin's own 0xRRGGBB.
+   Color(u32),
 }
 
 impl Tone {
@@ -75,17 +86,41 @@ impl Tone {
       match name {
          None | Some("normal") => Some(Self::Normal),
          Some("warning") => Some(Self::Warning),
+         Some("caution") => Some(Self::Caution),
          Some("danger") => Some(Self::Danger),
+         Some("brand") => Some(Self::Brand),
          Some(_) => None,
       }
    }
 }
 
+impl Tone {
+   fn color(self) -> [f32; 4] {
+      let palette = mana_theme::sunbird_palette();
+      match self {
+         Self::Normal => mana_theme::color_to_hsla(palette.text_muted, None),
+         Self::Warning => gpui::argb_to_hsla(WARNING),
+         Self::Caution => gpui::argb_to_hsla(CAUTION),
+         Self::Danger => mana_theme::color_to_hsla(palette.danger, None),
+         Self::Brand => mana_theme::color_to_hsla(palette.accent, None),
+         Self::Color(rgb) => gpui::argb_to_hsla(0xFF00_0000 | rgb),
+      }
+   }
+}
+
+/// A piece of a plugin's line in a color of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+   pub text: String,
+   pub tone: Tone,
+}
+
 struct Line {
    plugin:  String,
    channel: u64,
-   text:    String,
-   tone:    Tone,
+   parts:   Vec<Part>,
+   /// Drawn in the box's bottom right corner, with nothing behind it.
+   inside:  bool,
 }
 
 /// The open suggestion popup.
@@ -280,16 +315,30 @@ fn clip(text: &str) -> String {
    text.chars().take(MAX_CHARS).collect()
 }
 
-/// Sets or, with `None`, clears `plugin`'s line on `channel`.
-pub fn set_line(plugin: &str, channel: u64, text: Option<&str>, tone: Tone) {
+/// `parts` cut to [`MAX_CHARS`] in all, without empty ones.
+fn clip_parts(parts: Vec<Part>) -> Vec<Part> {
+   let mut left = MAX_CHARS;
+   parts
+      .into_iter()
+      .filter_map(|part| {
+         let text: String = part.text.chars().take(left).collect();
+         left -= text.chars().count();
+         (!text.is_empty()).then_some(Part { text, ..part })
+      })
+      .collect()
+}
+
+/// Sets `plugin`'s line on `channel`, or clears it when `parts` hold no text.
+pub fn set_line(plugin: &str, channel: u64, parts: Vec<Part>, inside: bool) {
+   let parts = clip_parts(parts);
    let mut lines = LINES.lock().unwrap_or_else(PoisonError::into_inner);
    lines.retain(|line| line.plugin != plugin);
-   if let Some(text) = text.filter(|text| !text.is_empty()) {
+   if !parts.is_empty() {
       lines.push(Line {
          plugin: plugin.to_owned(),
          channel,
-         text: clip(text),
-         tone,
+         parts,
+         inside,
       });
    }
    drop(lines);
@@ -593,13 +642,13 @@ pub fn decorate(sret: *mut RawAnyElement, channel: u64) {
       .unwrap_or_else(PoisonError::into_inner)
       .clone()
       .filter(|popup| popup.channel == channel);
-   let lines: Vec<(String, Tone)> = LINES
+   let (inside, lines): (Vec<_>, Vec<_>) = LINES
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .iter()
       .filter(|line| line.channel == channel)
-      .map(|line| (line.text.clone(), line.tone))
-      .collect();
+      .map(|line| (line.inside, line.parts.clone()))
+      .partition(|(inside, _)| *inside);
    let strip = STRIP
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -610,7 +659,7 @@ pub fn decorate(sret: *mut RawAnyElement, channel: u64) {
       .unwrap_or_else(PoisonError::into_inner)
       .clone()
       .filter(|pager| pager.channel == channel);
-   if popup.is_none() && lines.is_empty() && strip.is_none() && pager.is_none() {
+   if popup.is_none() && lines.is_empty() && inside.is_empty() && strip.is_none() && pager.is_none() {
       return;
    }
    let pager = pager.and_then(|pager| pager_row(&pager));
@@ -630,6 +679,11 @@ pub fn decorate(sret: *mut RawAnyElement, channel: u64) {
       };
       Some(side)
    };
+   let corner = if inside.is_empty() {
+      None
+   } else {
+      line_corner(&inside)
+   };
    let Some(mut wrap) = raw_div() else { return };
    // Like the bar `buttons::decorate` wraps: as wide as its parent allows.
    style_div(&mut wrap, |s| {
@@ -645,7 +699,7 @@ pub fn decorate(sret: *mut RawAnyElement, channel: u64) {
       unsafe { ptr::write(sret, bar) };
       return;
    }
-   for float in [float, side, pager].into_iter().flatten() {
+   for float in [corner, float, side, pager].into_iter().flatten() {
       wrap = push_div(wrap, float);
    }
    write_any(wrap, sret);
@@ -778,8 +832,7 @@ fn highlight_middle(chips: &[Chip]) -> f32 {
 
 /// The plugins' lines, like a character count, over the bar's right end where
 /// the original draws its counter, clear of the message text on the left.
-fn line_panel(lines: &[(String, Tone)]) -> Option<RawDiv> {
-   let palette = mana_theme::sunbird_palette();
+fn line_panel(lines: &[(bool, Vec<Part>)]) -> Option<RawDiv> {
    let mut column = v_stack(2.0)?;
    style_div(&mut column, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);
@@ -794,17 +847,42 @@ fn line_panel(lines: &[(String, Tone)]) -> Option<RawDiv> {
       s.lengths(&s.at.corner_radii, zoomed(8.0));
       pad(s, 6.0, 4.0);
    });
-   for (text, tone) in lines {
-      let color = match tone {
-         Tone::Normal => mana_theme::color_to_hsla(palette.text_muted, None),
-         Tone::Warning => gpui::argb_to_hsla(WARNING),
-         Tone::Danger => mana_theme::color_to_hsla(palette.danger, None),
-      };
-      let mut line = text_div(text, color, 12.0)?;
+   for (_, parts) in lines {
+      let mut line = line_row(parts)?;
       style_div(&mut line, |s| pad(s, 4.0, 0.0));
       panel = push_div(panel, line);
    }
    Some(push_div(column, panel))
+}
+
+/// The lines inside the box, over its bottom right corner. Nothing in it
+/// listens, so a click there still reaches the box.
+fn line_corner(lines: &[(bool, Vec<Part>)]) -> Option<RawDiv> {
+   let (bottom, right) = INSIDE;
+   let mut column = v_stack(0.0)?;
+   style_div(&mut column, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.length(s.at.inset[2], gpui_px(bottom));
+      s.length(s.at.inset[1], gpui_px(BOX_INSET + right));
+   });
+   for (_, parts) in lines {
+      column = push_div(column, line_row(parts)?);
+   }
+   Some(column)
+}
+
+/// A line's parts side by side, each in its color.
+fn line_row(parts: &[Part]) -> Option<RawDiv> {
+   let mut row = gpui::h_row(0.0, false)?;
+   for part in parts {
+      let mut text = text_div(&part.text, part.tone.color(), 12.0)?;
+      style_div(&mut text, |s| {
+         s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
+         s.float(s.at.flex_shrink, 0.0);
+      });
+      row = push_div(row, text);
+   }
+   Some(row)
 }
 
 /// The strip, drawn as the original autocorrect's: a 32px pill with a
@@ -1298,6 +1376,19 @@ mod tests {
       assert_eq!((pager.page, pager.typing.is_none()), (12, true));
       pager.typing = Some((Gap::Before, "99".to_owned()));
       assert_eq!(pager_typed(&mut pager, "enter"), Typed::Went(30), "past the last page");
+   }
+
+   #[test]
+   fn a_line_is_cut_across_its_parts() {
+      let part = |text: &str| Part {
+         text: text.to_owned(),
+         tone: Tone::Normal,
+      };
+      let long = "x".repeat(MAX_CHARS - 1);
+      assert_eq!(clip_parts(vec![part(&long), part(""), part("ab"), part("c")]), [
+         part(&long),
+         part("a")
+      ]);
    }
 
    #[test]

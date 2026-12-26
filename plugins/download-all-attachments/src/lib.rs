@@ -26,6 +26,7 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   surfaces::call,
    types::Icon,
    ui::{
       Action,
@@ -37,6 +38,12 @@ use sunbird::plugin::{
       add_message_action,
       toast,
    },
+};
+use sunbird_sdk::{
+   NoticesOp,
+   Surface,
+   ToastKind,
+   toast_args,
 };
 
 const LABEL: &str = "Download All Attachments";
@@ -248,6 +255,19 @@ async fn save_apart(attachments: &[Attachment], names: &[String], every_type: bo
    saved
 }
 
+/// A toast that looks like `kind`, or a plain one where the client has no others.
+fn show(kind: ToastKind, text: &str) {
+   if call(
+      Surface::Notices.name(),
+      NoticesOp::Toast.name(),
+      &toast_args(text, kind),
+   )
+   .is_err()
+   {
+      toast(text);
+   }
+}
+
 async fn save_all(message: &Message) {
    let attachments = message.attachments();
    let size = message
@@ -259,7 +279,7 @@ async fn save_all(message: &Message) {
       .filter_map(|attachment| attachment.get("size")?.unsigned())
       .sum::<u64>();
    if size > MAX_ZIP {
-      toast("These attachments are too large to zip. Save them one by one instead.");
+      show(ToastKind::Critical, "These attachments are too large to zip. Save them one by one instead.");
       return;
    }
    let names = attachments
@@ -285,6 +305,11 @@ async fn save_all(message: &Message) {
       )
       .await
    };
+   let kind = if saved > 0 && saved == total {
+      ToastKind::Success
+   } else {
+      ToastKind::Critical
+   };
    let text = match saved {
       0 => "Could not download any attachments.".to_owned(),
       1 if total == 1 => "Saved 1 attachment.".to_owned(),
@@ -296,16 +321,16 @@ async fn save_all(message: &Message) {
          )
       },
    };
-   toast(&text);
+   show(kind, &text);
 }
 
 struct DownloadAllAttachments;
 
 #[sunbird_sdk::plugin(
    settings: Options,
-   grants: [http, files],
+   grants: [http, files, surfaces],
    description: "Adds a popover button to download all attachments in a message at once.",
-   version: "0.2.0",
+   version: "0.2.1",
    author: "Cindercord",
 )]
 impl Plugin for DownloadAllAttachments {

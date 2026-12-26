@@ -24,6 +24,7 @@ use crate::{
       Text,
       TextStyle,
       UiError,
+      mount,
       open_dialog,
    },
 };
@@ -33,7 +34,8 @@ struct Helper {
    root:    Node,
    /// A card for each pattern, under the input.
    cards:   Node,
-   _dialog: Mounted,
+   /// The settings page, or a dialog of its own where that takes no nodes.
+   _shown:  Mounted,
 }
 
 thread_local! {
@@ -157,9 +159,8 @@ fn cards(text: &str, options: &Options) -> Result<Node, UiError> {
    Ok(list)
 }
 
-pub fn open(options: &Options) -> Result<(), UiError> {
-   close();
-   let root = Node::create(Hook::Helper.into(), &column(Space::Sm))?;
+/// The input and the cards under it, inside `root`.
+fn fill(root: &Node, options: &Options) -> Result<Node, UiError> {
    root.insert(
       &Node::create(
          Hook::TestInput.into(),
@@ -174,6 +175,62 @@ pub fn open(options: &Options) -> Result<(), UiError> {
    );
    let cards = cards("", options)?;
    root.insert(&cards, None);
+   Ok(cards)
+}
+
+/// Puts the helper's card on the settings page in place of the notice `key`,
+/// where it stays until [`close`].
+pub fn embed(key: &str, options: &Options) -> Result<(), UiError> {
+   if HELPER.with_borrow(Option::is_some) {
+      return Ok(());
+   }
+   let root = Node::create_box(Hook::Helper.into(), &BoxStyle {
+      row:          false,
+      gap:          8,
+      align:        Align::Stretch,
+      justify:      Justify::Start,
+      wrap:         false,
+      fill:         true,
+      width:        None,
+      min_width:    None,
+      max_width:    None,
+      height:       None,
+      padding:      (12, 12),
+      margin:       (0, 0),
+      background:   Some("card-background-default".to_owned()),
+      border:       Some("border-subtle".to_owned()),
+      border_width: 1,
+      radius:       8,
+      opacity:      1.0,
+      hover:        None,
+      pressable:    false,
+   })?;
+   root.insert(
+      &Node::create_label(Hook::Helper.into(), &Label {
+         text:    "Regex Helper".to_owned(),
+         size:    16,
+         weight:  600,
+         color:   Some("text-strong".to_owned()),
+         opacity: 1.0,
+         clip:    false,
+      })?,
+      None,
+   );
+   let cards = fill(&root, options)?;
+   let shown = mount(&format!("settings-page:{key}"), &root)?;
+   HELPER.set(Some(Helper {
+      text: String::new(),
+      root,
+      cards,
+      _shown: shown,
+   }));
+   Ok(())
+}
+
+pub fn open(options: &Options) -> Result<(), UiError> {
+   close();
+   let root = Node::create(Hook::Helper.into(), &column(Space::Sm))?;
+   let cards = fill(&root, options)?;
    let dialog = open_dialog(
       &Dialog {
          title:    "Regex Helper".to_owned(),
@@ -187,7 +244,7 @@ pub fn open(options: &Options) -> Result<(), UiError> {
       text: String::new(),
       root,
       cards,
-      _dialog: dialog,
+      _shown: dialog,
    }));
    Ok(())
 }

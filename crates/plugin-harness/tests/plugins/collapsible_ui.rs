@@ -63,7 +63,7 @@ scenario!(opens_its_menu_from_the_header, |app| {
    assert_eq!(app.tweaks(), []);
 
    button.press();
-   assert_eq!(app.page().title(), "Collapsible UI");
+   assert_eq!(app.page().title(), "", "a menu under the button, not the dialog");
    assert_eq!(app.page().checkboxes(), PANELS.map(|panel| (panel, true)));
    assert_eq!(app.tweaks(), []);
    assert_eq!(rules(app), "");
@@ -182,7 +182,7 @@ scenario!(a_second_press_replaces_the_open_menu, |app| {
    let replaced = app.page();
 
    open(app);
-   assert_eq!(app.page().title(), "Collapsible UI");
+   assert_eq!(app.page().title(), "", "a menu under the button, not the dialog");
    assert_eq!(collapsed(app), ["Channel List"]);
    assert_eq!(app.tweaks(), [Tweak::CollapseChannels]);
 

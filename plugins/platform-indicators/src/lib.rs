@@ -26,6 +26,10 @@ use sunbird::plugin::{
       call,
       listen,
    },
+   tweaks::{
+      Held,
+      take,
+   },
    ui::{
       Piece,
       Rendered,
@@ -34,10 +38,16 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    Decoration,
+   DecorationPart,
+   DecorationParts,
+   DecorationsOp,
+   Detail,
    Event,
+   PieceDetail,
    ProfileKind,
    ProfileOp,
    Surface,
+   Tweak,
 };
 
 /// Which art the console (embedded) indicator uses.
@@ -74,6 +84,13 @@ struct Options {
       default = true
    )]
    message_headers: bool,
+   #[setting(
+      key = "colorMobileIndicator",
+      title = "Color Mobile Indicator",
+      description = "Whether to make the mobile indicator match the color of the user status.",
+      default = true
+   )]
+   color_mobile:    bool,
    #[setting(
       key = "showBots",
       title = "Show Bots",
@@ -388,11 +405,15 @@ struct State {
    profile:              Option<Listener>,
    /// Users whose profile asked for icons, so presence changes redraw them.
    profiled:             HashSet<u64>,
+   /// Whether icons beside names have tooltips.
+   tooltips:             bool,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
    static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   /// Has Discord color the phones of people who are idle or busy.
+   static PHONES: RefCell<Option<Held>> = const { RefCell::new(None) };
 }
 
 fn invalidate_user(state: &State, user_id: u64) {
@@ -603,6 +624,46 @@ fn shown(user_id: u64, bot: bool) -> Option<Presence> {
    })
 }
 
+/// One piece for each of `platforms`, named in its tooltip like the original's.
+fn named_icons(platforms: &[(Platform, Status)], place: Place) -> Option<Vec<Piece>> {
+   let details = platforms
+      .iter()
+      .map(|(platform, _)| {
+         PieceDetail {
+            tooltip: Some(platform.tooltip()),
+            ..PieceDetail::default()
+         }
+      })
+      .collect::<Vec<_>>();
+   let detail = Detail {
+      pieces: &details,
+      ..Detail::default()
+   };
+   call(
+      Surface::Decorations.name(),
+      DecorationsOp::Detail.name(),
+      &detail.json(),
+   )
+   .ok()?;
+   let pieces = platforms
+      .iter()
+      .enumerate()
+      .map(|(at, &(platform, status))| {
+         let space = if at > 0 { " " } else { "" };
+         Piece {
+            text:  format!("{space}{}", platform.emoji()),
+            color: Some(status.color()),
+            icons: vec![sunbird::plugin::ui::Glyph {
+               art:   sunbird::plugin::ui::GlyphArt::Svg(svg(platform, place)),
+               color: Some(status.color()),
+               uri:   Some(asset(platform, status)),
+            }],
+         }
+      })
+      .collect();
+   Some(pieces)
+}
+
 fn render(place: Place) -> impl Fn(u64) -> Option<Rendered> {
    move |user_id| {
       STATE.with_borrow_mut(|state| {
@@ -618,6 +679,11 @@ fn render(place: Place) -> impl Fn(u64) -> Option<Rendered> {
       let bot = STATE.with_borrow(|state| state.bots.contains(&user_id));
       let presence = shown(user_id, bot)?;
       let status = presence.status?;
+      if STATE.with_borrow(|state| state.tooltips)
+         && let Some(pieces) = named_icons(&presence.platforms, place)
+      {
+         return Some(Rendered { pieces, tint: None });
+      }
       let text = presence
          .platforms
          .iter()
@@ -715,12 +781,21 @@ fn move_old() {
    let _ = storage::set(MOVED, "true");
 }
 
+/// Has Discord draw the phone of someone idle or busy in their status' colour.
+fn color_phones(on: bool) {
+   PHONES.take();
+   if on {
+      // Builds without the tweak keep Discord's own phones.
+      PHONES.set(take(Tweak::ColorMobileStatus.name()).ok());
+   }
+}
+
 struct PlatformIndicators;
 
 #[sunbird_sdk::plugin(
    grants: [gateway, http, surfaces],
    description: "Adds platform indicators (Desktop, Mobile, Web...) to users",
-   version: "1.0.7-cc.2",
+   version: "1.0.7-cc.3",
    author: "yuax",
    tags: Hook,
    settings: Options,
@@ -729,11 +804,20 @@ impl Plugin for PlatformIndicators {
    async fn init() -> Result<(), String> {
       move_old();
       let options = Options::load();
+      color_phones(options.color_mobile);
       let member_list = options.member_list;
       let message_headers = options.message_headers;
       STATE.with_borrow_mut(|state| {
          state.self_id = current_user();
          state.options = Some(options);
+         state.tooltips = call(
+            Surface::Decorations.name(),
+            DecorationsOp::Supports.name(),
+            "null",
+         )
+         .map(DecorationParts::new)
+         .unwrap_or_default()
+         .has(DecorationPart::Tooltip);
       });
       let all = Filter {
          channel: None,
@@ -795,6 +879,7 @@ impl Plugin for PlatformIndicators {
    }
 
    async fn setting_changed(key: OptionsKey, options: Options) {
+      let color_mobile = options.color_mobile;
       let member_list = options.member_list;
       let message_headers = options.message_headers;
       STATE.with_borrow_mut(|state| {
@@ -803,6 +888,7 @@ impl Plugin for PlatformIndicators {
       match key {
          OptionsKey::MemberList => sync(Hook::MemberList, member_list),
          OptionsKey::MessageHeaders => sync(Hook::MessageHeaders, message_headers),
+         OptionsKey::ColorMobile => color_phones(color_mobile),
          OptionsKey::ShowBots | OptionsKey::ConsoleIcon => {
             update();
             refresh_profile(None);

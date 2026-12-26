@@ -22,7 +22,9 @@
 //! | `reactions` | [`crate::reactors`] | |
 //! | `message-body` | [`crate::bodies`] | |
 //! | `games` | [`crate::games`] | |
+//! | `notices` | [`crate::notices::surface`] | |
 //! | `window` | [`crate::window_clicks`] | |
+//! | `decorations` | [`crate::names`] | |
 
 #![allow(
    dead_code,
@@ -35,7 +37,13 @@ use std::{
       Mutex,
       MutexGuard,
       PoisonError,
+      mpsc::{
+         SyncSender,
+         TrySendError,
+         sync_channel,
+      },
    },
+   thread,
 };
 
 use phoenix_runtime::{
@@ -85,7 +93,9 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       Surface::Reactions => crate::reactors::call(call),
       Surface::MessageBody => crate::bodies::call(call),
       Surface::Games => crate::games::call(call),
+      Surface::Notices => crate::notices::surface::call(call),
       Surface::Window => crate::window_clicks::call(call),
+      Surface::Decorations => crate::names::call(call),
    }
 }
 
@@ -103,7 +113,9 @@ pub fn listened(listener: &SurfaceListener) -> Result<(), SurfaceError> {
       Surface::Reactions => crate::reactors::listened(listener),
       Surface::MessageBody => crate::bodies::listened(listener),
       Surface::Games => crate::games::listened(listener),
+      Surface::Notices => crate::notices::surface::listened(listener),
       Surface::Window => crate::window_clicks::listened(listener),
+      Surface::Decorations => crate::names::listened(listener),
    }?;
    listeners().push(listener.clone());
    Ok(())
@@ -131,7 +143,9 @@ pub fn unlistened(listener: &SurfaceListener) {
       Surface::Reactions => crate::reactors::unlistened(listener),
       Surface::MessageBody => crate::bodies::unlistened(listener),
       Surface::Games => crate::games::unlistened(listener),
+      Surface::Notices => crate::notices::surface::unlistened(listener),
       Surface::Window => crate::window_clicks::unlistened(listener),
+      Surface::Decorations => crate::names::unlistened(listener),
    }
 }
 
@@ -178,6 +192,72 @@ pub fn fire_event(listener: &SurfaceListener, payload: &str) {
          }
       },
    }
+}
+
+/// Sends an event to what `plugin` listens for `kind` of `area` with, off the
+/// caller's thread, which may be Discord's UI thread. Who listens is settled
+/// now, so a plugin that starts anew meanwhile isn't told of what came before.
+pub fn tell(area: Surface, kind: &str, plugin: &str, payload: String) {
+   let listeners = of_plugin(area, kind, plugin);
+   if listeners.is_empty() {
+      return;
+   }
+   let Some(events) = teller() else {
+      return;
+   };
+   match events.try_send(Told { listeners, payload }) {
+      Ok(()) => {},
+      Err(TrySendError::Full(_)) => {
+         log::warn!("surfaces: {plugin} isn't told of {kind}, {WAITING} events wait already");
+      },
+      Err(TrySendError::Disconnected(_)) => {
+         *TELLER.lock().unwrap_or_else(PoisonError::into_inner) = None;
+         log::warn!("surfaces: {plugin} isn't told of {kind}, the thread for events ended");
+      },
+   }
+}
+
+/// An event on its way to who listened when it came.
+struct Told {
+   listeners: Vec<SurfaceListener>,
+   payload:   String,
+}
+
+/// More events than a plugin that keeps up ever leaves waiting.
+const WAITING: usize = 256;
+
+/// What runs the events of [`tell`] one after another, once it started.
+static TELLER: Mutex<Option<SyncSender<Told>>> = Mutex::new(None);
+
+/// Where [`tell`] sends its events, starting their thread if none runs.
+fn teller() -> Option<SyncSender<Told>> {
+   let mut teller = TELLER.lock().unwrap_or_else(PoisonError::into_inner);
+   if teller.is_none() {
+      *teller = teller_thread()
+         .inspect_err(|err| log::warn!("surfaces: no thread for events: {err}"))
+         .ok();
+   }
+   teller.clone()
+}
+
+fn teller_thread() -> std::io::Result<SyncSender<Told>> {
+   let (sender, events) = sync_channel::<Told>(WAITING);
+   thread::Builder::new()
+      .name("phoenix-surface-events".to_owned())
+      .spawn(move || {
+         for told in events {
+            for listener in &told.listeners {
+               fire_event(listener, &told.payload);
+            }
+         }
+      })?;
+   Ok(sender)
+}
+
+fn of_plugin(area: Surface, kind: &str, plugin: &str) -> Vec<SurfaceListener> {
+   let mut held = of(area, kind);
+   held.retain(|listener| listener.plugin == plugin);
+   held
 }
 
 /// The first answer any listener for `kind` of `area` gives to a filter
