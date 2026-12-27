@@ -7,7 +7,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | Plugin | What it does |
 | --- | --- |
 | [active-account-badge](../plugins/active-account-badge) | Show only the active account on the Windows taskbar badge. Other accounts stay connected and keep their unread messages. |
-| [advanced-permissions](../plugins/advanced-permissions) | Show advanced permissions card by default |
+| [advanced-permissions](../plugins/advanced-permissions) | Show advanced permissions card by default. |
 | [all-discord-ringtones](../plugins/all-discord-ringtones) | Brings back every call sound Discord ever released: pick one, shuffle them, or let the season decide |
 | [alt-krisp-switch](../plugins/alt-krisp-switch) | Makes the Noise Suppression Popout switch between None and Krisp instead of Krisp and Standard |
 | [always-expand-profiles](../plugins/always-expand-profiles) | Always expands profile popouts to the full modal |
@@ -23,7 +23,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [base-decoder](../plugins/base-decoder) | Decode base64 content of any message and copy the decoded content. |
 | [better-blocked-users](../plugins/better-blocked-users) | Allows you to search in blocked users list, skips blocked profile prompt, and groups blocked / ignored messages |
 | [better-folders](../plugins/better-folders) | Shows server folders on dedicated sidebar and adds folder related improvements |
-| [better-forwards](../plugins/better-forwards) | Resends forwards Discord refuses as quoted text, and can keep you in the channel after forwarding |
+| [better-forwards](../plugins/better-forwards) | Message forward utilities including NSFW bypass and UI improvements. |
 | [better-gif-picker](../plugins/better-gif-picker) | Makes the gif picker open the favorite category by default |
 | [better-invites](../plugins/better-invites) | See invites expiration date, view inviter profile and preview servers before joining by clicking the name |
 | [better-mutual-servers](../plugins/better-mutual-servers) | Shows roles and join dates in the Mutual Servers list. |
@@ -79,7 +79,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [duplicate-category](../plugins/duplicate-category) | Adds an option to duplicate a category with the same permissions. |
 | [edit-users](../plugins/edit-users) | Customize how users appear in your Discord client. |
 | [emoji-spam](../plugins/emoji-spam) | Reacts to a message with a series of emojis, or spells a word in letter emojis |
-| [equi-tweaks](../plugins/equi-tweaks) | A collection of small tweaks and fixes for Discord |
+| [equi-tweaks](../plugins/equi-tweaks) | A collection of small tweaks and fixes for Discord. |
 | [equicord-toolbox](../plugins/equicord-toolbox) | Adds a button next to the inbox button in the channel header that houses Equicord quick actions |
 | [equissant](../plugins/equissant) | Crossant every specified amount of clicks :trolley: |
 | [fake-deafen](../plugins/fake-deafen) | Fake deafen or fake mute yourself, independently |
@@ -133,7 +133,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [message-fetch-timer](../plugins/message-fetch-timer) | Shows how long it took to fetch messages for the current channel |
 | [message-latency](../plugins/message-latency) | Displays an indicator for messages that took ≥n seconds to send |
 | [message-link-embeds](../plugins/message-link-embeds) | Adds a preview to messages that link another message |
-| [message-logger](../plugins/message-logger) | Keeps deleted messages and edit history |
+| [message-logger](../plugins/message-logger) | Temporarily logs deleted and edited messages. |
 | [message-notifier](../plugins/message-notifier) | Get toasts for when chosen users send a message |
 | [message-tags](../plugins/message-tags) | Saves text as tags that /name sends or a shortcut types, managed with /tags |
 | [message-translate](../plugins/message-translate) | Auto translate messages to your language with caching, per-channel toggles, and more options. |
@@ -171,7 +171,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [no-unblock-to-jump](../plugins/no-unblock-to-jump) | Allows you to jump to messages of blocked or ignored users and likely spammers without unblocking them |
 | [normalize-message-links](../plugins/normalize-message-links) | Strip canary/ptb from message links |
 | [notification-volume](../plugins/notification-volume) | Save your ears and set a separate volume for notifications and in-app sounds |
-| [official-custom-typing-indicator](../plugins/official-custom-typing-indicator) | Discord's own Nitro Custom Typing Indicator, now on desktop |
+| [official-custom-typing-indicator](../plugins/official-custom-typing-indicator) | Discord's own Nitro Custom Typing Indicator, now on desktop. Anyone on Discord's phone app sees yours, no plugin needed. |
 | [one-ping-per-dm](../plugins/one-ping-per-dm) | If unread messages are sent by a user in DMs multiple times, you'll only receive one audio ping. Read the messages to reset the limit |
 | [open-in-app](../plugins/open-in-app) | Open links in their respective apps instead of your browser |
 | [override-forum-defaults](../plugins/override-forum-defaults) | Allows you to override default forum layout/sort order. you can still change it on a per-channel basis |
@@ -182,7 +182,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [pin-dms](../plugins/pin-dms) | Allows you to pin private channels to the top of your DM list. To pin/unpin or re-order pins, right click DMs |
 | [pin-icon](../plugins/pin-icon) | Adds a pin icon to pinned messages |
 | [platform-indicators](../plugins/platform-indicators) | Adds platform indicators (Desktop, Mobile, Web...) to users |
-| [platform-spoofer](../plugins/platform-spoofer) | Pick what platform people see you on (phone, web, console and more) |
+| [platform-spoofer](../plugins/platform-spoofer) | A revival of the removed PlatformSpoofer. Pick what platform people see you on (phone, web, console and more), and stay logged in if Discord refuses it. |
 | [plugin-presets](../plugins/plugin-presets) | Save which plugins are on, with their settings, as named presets. Switch between them, share them with private settings left out, and back up all your settings |
 | [preview-message](../plugins/preview-message) | Lets you preview your message before sending it. |
 | [profile-images](../plugins/profile-images) | Adds View Avatar and View Banner buttons right on profiles (popout, full profile, DM side panel) and a row for the icon and banner in the server menu. Opens the full-size or animated image in Discord's viewer; right-click a button for server/main versions, the avatar decoration, copy link and open in browser. |
@@ -201,7 +201,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [reply-commands](../plugins/reply-commands) | Keeps bots' slash commands in the / list while you reply to a message, and fills in who you are replying to |
 | [reply-ping-control](../plugins/reply-ping-control) | Control whether to always or never get pinged on message replies, with whitelist and blacklist features |
 | [reverse-image-search](../plugins/reverse-image-search) | Adds ImageSearch to image context menus |
-| [reviewdb](../plugins/reviewdb) | Read and write reviews of people and servers with ReviewDB, from their profile or the menu on them |
+| [reviewdb](../plugins/reviewdb) | Review other users (Adds a new settings to profiles) |
 | [save-favorite-gifs](../plugins/save-favorite-gifs) | Export favorited GIF urls |
 | [scheduled-messages](../plugins/scheduled-messages) | Schedule messages to be sent at a specific time or after a delay. |
 | [search-fix](../plugins/search-fix) | Fixes the annoying "We dropped the magnifying glass!" error. |
@@ -209,7 +209,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [self-forward](../plugins/self-forward) | Lets you forward a message to the channel it is in |
 | [send-and-forget](../plugins/send-and-forget) | Stays in the current channel after forwarding a message to one channel or DM |
 | [send-timestamps](../plugins/send-timestamps) | Send timestamps easily via chat box button & text shortcuts. Read the extended description! |
-| [server-info](../plugins/server-info) | Adds Server Info to the server menu: details, friends, mutual members, blocked and ignored users in the server |
+| [server-info](../plugins/server-info) | Allows you to view info about a server |
 | [server-list-indicators](../plugins/server-list-indicators) | Add online friend count or server count in the server list |
 | [session-notifier](../plugins/session-notifier) | Notifies you when your account signs in on a new device |
 | [shortcut-screenshare](../plugins/shortcut-screenshare) | Starts, stops and switches a screen share from global shortcuts: a screen, a camera or the window in front (Windows x86-64) |
