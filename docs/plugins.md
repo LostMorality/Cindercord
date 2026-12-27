@@ -1,11 +1,12 @@
 # Plugins you can install
 
-257 plugins to pick from. None are installed until you choose them: open **User Settings**, go to **Plugin Catalog** under **Cindercord** and press **Install** on the ones you want. Equicord's own plugins are on the **Equicord** page next to it.
+258 plugins to pick from. None are installed until you choose them: open **User Settings**, go to **Plugin Catalog** under **Cindercord** and press **Install** on the ones you want. Equicord's own plugins are on the **Equicord** page next to it.
 
 This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 
 | Plugin | What it does |
 | --- | --- |
+| [active-account-badge](../plugins/active-account-badge) | Show only the active account on the Windows taskbar badge. Other accounts stay connected and keep their unread messages. |
 | [advanced-permissions](../plugins/advanced-permissions) | Show advanced permissions card by default |
 | [all-discord-ringtones](../plugins/all-discord-ringtones) | Brings back every call sound Discord ever released: pick one, shuffle them, or let the season decide |
 | [alt-krisp-switch](../plugins/alt-krisp-switch) | Makes the Noise Suppression Popout switch between None and Krisp instead of Krisp and Standard |
@@ -34,7 +35,7 @@ This list is written by `scripts/plugin-list.mjs` from a release's catalog.
 | [block-keywords](../plugins/block-keywords) | Blocks messages containing specific user-defined keywords, as if the user sending them was blocked. |
 | [block-krisp](../plugins/block-krisp) | Prevent Krisp from loading |
 | [blur-nsfw](../plugins/blur-nsfw) | Blur attachments in NSFW channels until hovered |
-| [bulk-expression-cloner](../plugins/bulk-expression-cloner) | Clone emojis in bulk from any server or message into servers you manage, making new servers when slots run out |
+| [bulk-expression-cloner](../plugins/bulk-expression-cloner) | Clone emojis & stickers in bulk with a picker-style menu. Send them to any server you manage, or let it create servers for you. |
 | [bypass-pin-prompt](../plugins/bypass-pin-prompt) | Bypass the pin prompt when using the pin functions |
 | [bypass-status](../plugins/bypass-status) | Still get notifications from specific sources when in do not disturb mode. Right-click on users/channels/guilds to set them to bypass do not disturb mode. |
 | [call-timer](../plugins/call-timer) | Add call timers for all users in voice channels and in the connection status. |
