@@ -54,9 +54,14 @@ pub enum Target {
    MemberList,
    View(usize),
    Settings,
+   /// The view around the Settings sidebar and the page, which draws the page's
+   /// title.
+   SettingsPane,
    Overlays,
    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
    Lens,
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   VoiceMessage,
 }
 
 /// Work for [`with_app`], handed the live `&mut App`.
@@ -78,6 +83,11 @@ enum Enqueue {
 
 impl Queue {
    fn register(&mut self, key: Target, entity: EntityId) {
+      // One message plays at a time, and those before it need no redraw.
+      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+      if key == Target::VoiceMessage {
+         self.registrations.retain(|&(target, _)| target != key);
+      }
       if self
          .registrations
          .iter()
@@ -200,6 +210,16 @@ fn queue() -> MutexGuard<'static, Queue> {
 ///
 /// Called on GPUI's UI thread with a live Window, or null.
 pub unsafe fn read_current_view(window: *mut c_void) -> Option<EntityId> {
+   // SAFETY: the caller's.
+   unsafe { read_view(window, 0) }
+}
+
+/// The view `above` levels up from the one [`read_current_view`] reads.
+///
+/// # Safety
+///
+/// As [`read_current_view`].
+unsafe fn read_view(window: *mut c_void, above: usize) -> Option<EntityId> {
    let view = &LAYOUT.get()?.view;
    if window.is_null() {
       return None;
@@ -220,9 +240,9 @@ pub unsafe fn read_current_view(window: *mut c_void) -> Option<EntityId> {
    if ptr.is_null() || len > isize::MAX as usize / size_of::<EntityId>() {
       return None;
    }
-   let last = len.checked_sub(1)?;
-   // SAFETY: last is within the initialized render stack on this UI thread.
-   Some(unsafe { ptr.add(last).read() })
+   let at = len.checked_sub(1 + above)?;
+   // SAFETY: `at` is within the initialized render stack on this UI thread.
+   Some(unsafe { ptr.add(at).read() })
 }
 
 struct App {
@@ -397,6 +417,18 @@ unsafe fn entities_of(app: *mut c_void, slots: &EntitySlots, vtable: usize) -> V
          })
          .filter(|&id| is_live(app, slots, id))
          .collect()
+   }
+}
+
+/// [`capture`] for the view around the one being drawn.
+///
+/// # Safety
+///
+/// As [`capture`].
+pub unsafe fn capture_parent(target: Target, window: *mut c_void) {
+   // SAFETY: the caller's.
+   if let Some(entity) = unsafe { read_view(window, 1) } {
+      register(target, entity);
    }
 }
 

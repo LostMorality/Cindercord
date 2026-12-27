@@ -550,7 +550,7 @@ fn reply_locally(reply: &str, channel: Option<u64>, guild: Option<u64>) -> bool 
    crate::local::add(&channel.to_string(), reply, &options).is_some()
 }
 
-fn place(channel: Option<u64>) -> Place {
+pub(super) fn place(channel: Option<u64>) -> Place {
    let guild = channel
       .and_then(|channel| crate::store::channel_guild(&crate::state()?.files_dir(), channel));
    Place { channel, guild }

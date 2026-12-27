@@ -112,8 +112,13 @@ pub(super) fn render_tab(
    } else {
       "No plugins meet the search criteria."
    };
+   let names = listing
+      .plugins
+      .iter()
+      .map(|plugin| plugin.name.clone())
+      .collect();
    let mut list = b.v_stack(12.0);
-   list = b.push_div(list, heading(b, "Plugins", Some(enable_all(b))));
+   list = b.push_div(list, heading(b, "Plugins", Some(enable_all(b, names))));
    list = if cards.is_empty() {
       match b.text_line(empty, b.theme.text, 14.0) {
          Some(line) => b.push_div(list, line),
@@ -273,7 +278,7 @@ fn stat_box(b: &Builder, parts: &[(&str, usize)]) -> RawDiv {
          let mut line = b.raw_div();
          b.style_div(&mut line, |s| {
             s.length(s.at.size[0], gpui_px(1.0));
-            s.length(s.at.size[1], gpui_px(52.0));
+            s.length(s.at.size[1], (b.size)(52.0));
             s.float(s.at.flex_shrink, 0.0);
             s.solid_background([0.0, 0.0, 0.8, 1.0]);
          });
@@ -333,7 +338,7 @@ fn elements_card(b: &Builder) -> RawDiv {
          b,
          svgs,
          "icons/ChevronSmallRight.svg",
-         gpui_px(24.0),
+         (b.size)(24.0),
          b.theme.muted,
       );
       b.push_any(&mut card, &mut arrow);
@@ -422,7 +427,7 @@ fn tag_picker(b: &Builder, ui: &UiState, window: *mut c_void, app: *mut c_void) 
    let full = |div: &mut RawDiv| b.style_div(div, |s| s.length(s.at.size[0], fraction(1.0)));
    full(&mut picker);
    b.style_div(&mut picker, |s| {
-      s.length(s.at.size[1], gpui_px(40.0));
+      s.length(s.at.size[1], (b.size)(40.0));
       s.hsla(
          s.at.border_color,
          token("border-subtle", Theme::alpha(b.theme.border, 0.24)),
@@ -472,10 +477,12 @@ fn tag_picker(b: &Builder, ui: &UiState, window: *mut c_void, app: *mut c_void) 
 
 /// Turns every plugin off when the user agrees to it.
 pub(super) fn ask_disable_all() {
-   let count = phoenix_runtime::plugins()
-      .iter()
+   let names = phoenix_runtime::plugins()
+      .into_iter()
       .filter(|plugin| plugin.state.is_on() && !phoenix_runtime::is_api_plugin(&plugin.name))
-      .count();
+      .map(|plugin| plugin.name)
+      .collect::<Vec<_>>();
+   let count = names.len();
    // The question waits, so it runs off Discord's UI thread.
    std::thread::spawn(move || {
       let answer = crate::modal::ask(
@@ -499,13 +506,13 @@ pub(super) fn ask_disable_all() {
          Duration::from_secs(120),
       );
       if answer == 0 {
-         super::set_all_plugins(false);
+         super::set_plugins(&names, false);
       }
    });
 }
 
-/// Turns every plugin on, across from the list's heading.
-fn enable_all(b: &Builder) -> RawDiv {
+/// Turns the listed plugins on, across from the list's heading.
+fn enable_all(b: &Builder, names: Arc<[String]>) -> RawDiv {
    let Some(mut chip) = b.text_line_weighted("Enable All", b.theme.positive, 13.0, Some(600.0))
    else {
       return b.raw_div();
@@ -515,7 +522,7 @@ fn enable_all(b: &Builder) -> RawDiv {
       s.lengths(&s.at.corner_radii, gpui_px(4.0));
       s.solid_background(Theme::alpha(b.theme.positive, 0.14));
    });
-   b.clickable(chip, Action::EnableAllPlugins)
+   b.clickable(chip, Action::EnablePlugins(names))
 }
 
 /// Shows Sunbird's plugins folder in the file manager. The opener waits for
@@ -769,7 +776,7 @@ fn card(b: &Builder, plugin: &PluginInfo, made: Made, new: bool) -> RawDiv {
 
    if let Some(mut note) = b.text_line(&two_lines(&desc), b.theme.text, 13.0) {
       b.style_div(&mut note, |s| {
-         s.length(s.at.size[1], gpui_px(NOTE_LINES));
+         s.length(s.at.size[1], (b.size)(NOTE_LINES));
          s.set(s.at.overflow_y, super::OVERFLOW_HIDDEN);
       });
       card = b.push_div(card, note);

@@ -2596,6 +2596,12 @@ impl HeldMessages {
       was_live
    }
 
+   /// Drops every copy of message `id`.
+   fn forget(&mut self, id: u64) {
+      self.chat.take_if(|held| held.id == id);
+      self.search.take_if(|held| held.id == id);
+   }
+
    /// The last menu's copy of message `id`.
    #[cfg(test)]
    fn live(&mut self, id: u64) -> Option<String> {
@@ -2673,8 +2679,22 @@ fn reuse_fresh(
    Some(json)
 }
 
-/// The JSON of message `id`, when the last chat message menu was opened on it,
-/// and with `fresh_only` less than [`MENU_MESSAGE_FRESH`] ago.
+/// Lets go of message `id` as the last menus had it, and of whether rows and
+/// buttons show for it, once its row shows a newer one.
+pub fn forget_message(id: u64) {
+   ASKED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .invalidate_target(id);
+   MENU_MESSAGE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .forget(id);
+}
+
+/// The JSON of message `id`, when the last chat message menu was opened on it
+/// and it hasn't changed since, and with `fresh_only` less than
+/// [`MENU_MESSAGE_FRESH`] ago.
 pub fn chat_menu_message(id: u64, fresh_only: bool) -> Option<String> {
    MENU_MESSAGE
       .lock()
@@ -5395,6 +5415,24 @@ mod tests {
       }
       assert!(table.map.get(&token) == Some(&row));
       assert!(table.order.len() <= MAX_PENDING_CLICKS);
+   }
+
+   #[test]
+   fn a_message_changed_after_its_menu_is_read_from_its_row() {
+      let id = 1 << 41;
+      let copy = MessageCopy::new("at the menu".to_owned());
+      MENU_MESSAGE
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .chat = Some(held(id, "at the menu", Instant::now()));
+      crate::rows::note(id + 1, 1, Some("another".into()));
+      assert_eq!(chat_menu_message(id, false).as_deref(), Some("at the menu"));
+      let target = Target::Message { id, channel: 5 };
+      assert!(shown(7, target, Some(&copy), || Some(true)));
+      crate::rows::note(id, 1, Some("since".into()));
+      assert!(chat_menu_message(id, false).is_none());
+      assert_eq!(stored_message(id, 5).as_deref(), Some("since"));
+      assert!(!shown(7, target, Some(&copy), || Some(false)));
    }
 
    #[test]

@@ -227,7 +227,8 @@ const fn decorated(decoration: Decoration) -> Option<Target> {
       | Decoration::MessageMedia
       | Decoration::MessageToolbar
       | Decoration::ComposerCount
-      | Decoration::MemberListTop => None,
+      | Decoration::MemberListTop
+      | Decoration::MessageReactions => None,
    }
 }
 

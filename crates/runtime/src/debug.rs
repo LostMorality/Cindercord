@@ -281,8 +281,13 @@ struct Listed {
 
 /// A bundled plugin's name as Equicord writes names: its own name for a plugin
 /// it has too, else `quest-runner` as `QuestRunner`.
+///
+/// A plugin renamed since keeps its old id, which installs, updates and settings go by.
 #[must_use]
 pub fn shown_name(name: &str) -> String {
+   if name == "fake-deafen" {
+      return "Smokescreen".to_owned();
+   }
    if let Some(name) = crate::equicord::name_of(name) {
       return name.to_owned();
    }
@@ -796,6 +801,7 @@ mod tests {
          ("greet-sticker-picker-plus", "GreetStickerPicker+"),
          ("custom-rpc-share", "CustomRPCShare"),
          ("youtube-description", "YouTubeDescription"),
+         ("fake-deafen", "Smokescreen"),
       ] {
          assert_eq!(shown_name(name), shown);
       }

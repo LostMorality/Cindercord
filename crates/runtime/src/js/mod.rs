@@ -10,6 +10,7 @@ pub mod http;
 mod intercept;
 mod lockdown;
 pub mod messages;
+mod secrets;
 mod settings;
 mod source_error;
 mod storage;
@@ -101,6 +102,7 @@ use crate::{
       },
       lockdown::lockdown,
       messages::messages_object,
+      secrets::secrets_object,
       settings::{
          Definition,
          settings_object,
@@ -769,6 +771,7 @@ impl Engine {
          registry.defined.borrow_mut().remove(name);
          registry.granted.borrow_mut().remove(name);
          registry.failures.borrow_mut().end(name);
+         crate::secrets::unload_js(name);
          registry
             .pending
             .borrow_mut()
@@ -963,11 +966,7 @@ impl Engine {
       } else {
          self.plugins.remove(name);
          self.absent.forget(name);
-         self.with(|ctx| {
-            if let Some(registry) = ctx.userdata::<Registry<'_>>() {
-               registry.chosen.borrow_mut().remove(name);
-            }
-         });
+         self.forget_settings(name);
          crate::Uninstalled::Removed
       };
       self.save_choices();
@@ -1363,6 +1362,7 @@ fn api<'js>(
    )?;
    api.set("log", log_object(ctx, plugin)?)?;
    api.set("storage", storage(ctx, plugin)?)?;
+   api.set("secrets", secrets_object(ctx, plugin, permissions)?)?;
    api.set("settings", settings_object(ctx, plugin)?)?;
    let name = plugin.to_owned();
    api.set(

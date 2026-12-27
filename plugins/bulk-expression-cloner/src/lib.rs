@@ -27,6 +27,7 @@ use sunbird::plugin::{
       StickerFormat,
    },
    host::{
+      current_user,
       now,
       sleep,
    },
@@ -107,7 +108,6 @@ const MAX_LOG_ENTRIES: usize = 500;
 const MAX_RETRIES: u32 = 20;
 const DEFAULT_SERVER_NAME: &str = "Expression Vault";
 
-const ERR_MAX_GUILDS: i64 = 30001;
 const ERR_MAX_EMOJIS: i64 = 30008;
 const ERR_MAX_ANIMATED_EMOJIS: i64 = 30018;
 const ERR_MAX_STICKERS: i64 = 30039;
@@ -317,6 +317,8 @@ struct Job {
    started_at:    u64,
    finished_at:   Option<u64>,
    cancel:        bool,
+   /// The account that started it, which every request belongs to.
+   account:       Option<u64>,
 }
 
 impl Job {
@@ -336,6 +338,7 @@ impl Job {
          started_at: now(),
          finished_at: None,
          cancel: false,
+         account: current_user(),
       }
    }
 
@@ -468,6 +471,19 @@ fn job_cancelled() -> bool {
    JOB.with_borrow(|job| job.as_ref().is_some_and(|job| job.cancel))
 }
 
+/// Cancels the job when another account came to the front since it started,
+/// which the client can know before `account_switched` runs.
+fn leave_other_account() {
+   let switched = JOB.with_borrow(|job| {
+      job.as_ref()
+         .and_then(|job| job.account)
+         .is_some_and(|account| current_user().is_some_and(|front| front != account))
+   });
+   if switched {
+      cancel_job();
+   }
+}
+
 fn waiting() -> bool {
    JOB.with_borrow(|job| job.as_ref().is_some_and(|job| job.waiting_until.is_some()))
 }
@@ -507,8 +523,11 @@ enum Call<'a> {
 /// parsed.
 async fn api(request: Call<'_>, cancellable: bool) -> Result<Json, ApiError> {
    for attempt in 0.. {
-      if cancellable && job_cancelled() {
-         return Err(ApiError::cancelled());
+      if cancellable {
+         leave_other_account();
+         if job_cancelled() {
+            return Err(ApiError::cancelled());
+         }
       }
       let unsent = |err| ApiError::plain(request_error_text(&err));
       let result = match request {
@@ -1055,7 +1074,28 @@ async fn create_destination(name: &str) -> Result<Destination, ApiError> {
       "{{\"name\":{},\"icon\":null,\"channels\":[],\"system_channel_id\":null}}",
       json_string(&clean)
    );
-   let guild = api(Call::Post("/guilds", &body), true).await?;
+   let guild = api(Call::Post("/guilds", &body), true)
+      .await
+      .map_err(|err| {
+         if job_cancelled() || err.status.is_some_and(|status| status < 500) {
+            return err;
+         }
+         // It can exist even though the answer got lost, so asking again could
+         // make a second one.
+         write(
+            Level::Warn,
+            &format!(
+               "no clear answer about the new server: {:?} {}",
+               err.status, err.message
+            ),
+         );
+         ApiError {
+            message: "Discord didn't confirm the new server. Check your server list before trying \
+                      again"
+               .to_owned(),
+            ..err
+         }
+      })?;
    let id = guild
       .get("id")
       .and_then(|id| id.unsigned())
@@ -1104,10 +1144,14 @@ fn overflow_name(base: &str, index: u32) -> String {
 struct Runner {
    plan:         JobPlan,
    destinations: Vec<Destination>,
+   /// How many extra servers were made.
    created:      u32,
+   /// Whether making an extra server failed for good.
+   no_more:      bool,
 }
 
 impl Runner {
+   /// `Err` only once the job is cancelled.
    async fn destination_for(&mut self, slot: usize) -> Result<Option<usize>, ApiError> {
       if let Some(index) = self
          .destinations
@@ -1116,19 +1160,36 @@ impl Runner {
       {
          return Ok(Some(index));
       }
-      if !self.plan.overflow || self.created >= self.plan.max_overflow {
+      if !self.plan.overflow || self.no_more || self.created >= self.plan.max_overflow {
          return Ok(None);
       }
-      self.created += 1;
       let first_was_created = matches!(self.plan.target, Target::New(_));
-      let index = self.created + u32::from(first_was_created);
-      let dest = create_destination(&overflow_name(&self.plan.base_name, index)).await?;
-      self.destinations.push(dest);
-      Ok(Some(self.destinations.len() - 1))
+      let index = self.created + 1 + u32::from(first_was_created);
+      let name = overflow_name(&self.plan.base_name, index);
+      match create_destination(&name).await {
+         Ok(dest) => {
+            self.created += 1;
+            self.destinations.push(dest);
+            Ok(Some(self.destinations.len() - 1))
+         },
+         Err(err) if job_cancelled() => Err(err),
+         Err(err) => {
+            // Later items may still fit in the servers there already are.
+            self.no_more = true;
+            write(
+               Level::Warn,
+               &format!("no extra server: {:?} {}", err.status, err.message),
+            );
+            let line = format!("No more extra servers: {}", err.message);
+            log(Outcome::Info, &line, None);
+            Ok(None)
+         },
+      }
    }
 
-   /// `Err` only for errors that end the whole job.
-   async fn clone_one(&mut self, item: &Item) -> Result<(), ApiError> {
+   /// Whether an upload was sent, so the others don't wait for the upload
+   /// delay. `Err` only for errors that end the whole job.
+   async fn clone_one(&mut self, item: &Item) -> Result<bool, ApiError> {
       let name = item.upload_name();
       let lower = name.to_lowercase();
       let sticker = item.sticker.is_some();
@@ -1145,7 +1206,7 @@ impl Runner {
             &format!("\"{name}\" already exists in {}", dest.name),
             Some(item),
          );
-         return Ok(());
+         return Ok(false);
       }
 
       let payload = match download(item).await {
@@ -1153,33 +1214,21 @@ impl Runner {
          Err(_) if job_cancelled() => return Err(ApiError::cancelled()),
          Err(err) => {
             log(Outcome::Failed, &err, Some(item));
-            return Ok(());
+            return Ok(false);
          },
       };
 
+      let mut sent = false;
       loop {
-         let found = match self.destination_for(slot).await {
-            Ok(found) => found,
-            Err(err) if job_cancelled() || err.captcha || err.code == Some(ERR_MAX_GUILDS) => {
-               return Err(err);
-            },
-            Err(err) => {
-               write(
-                  Level::Warn,
-                  &format!("clone failed: {:?} {}", err.status, err.message),
-               );
-               log(Outcome::Failed, &err.message, Some(item));
-               return Ok(());
-            },
-         };
-         let Some(index) = found else {
+         let Some(index) = self.destination_for(slot).await? else {
             log(
                Outcome::Skipped,
                &format!("No free {kind} slots left"),
                Some(item),
             );
-            return Ok(());
+            return Ok(sent);
          };
+         sent = true;
          let dest_id = self.destinations[index].id;
          match payload.send(dest_id).await {
             Ok(_) => {
@@ -1191,9 +1240,9 @@ impl Runner {
                   &format!("Cloned to {}", dest.name),
                   Some(item),
                );
-               return Ok(());
+               return Ok(true);
             },
-            Err(err) if job_cancelled() => return Err(err),
+            Err(err) if job_cancelled() || err.captcha => return Err(err),
             Err(err) => {
                let dest = &mut self.destinations[index];
                match err.code {
@@ -1203,9 +1252,10 @@ impl Runner {
                      log(Outcome::Info, &line, None);
                   },
                   Some(ERR_MISSING_ACCESS | ERR_MISSING_PERMISSIONS) => {
-                     dest.free = [0; 3];
-                     let line = format!("Missing permission to add expressions in {}", dest.name);
-                     log(Outcome::Info, &line, None);
+                     return Err(ApiError {
+                        message: format!("You can't add expressions to {} anymore", dest.name),
+                        ..err
+                     });
                   },
                   _ => {
                      write(
@@ -1213,7 +1263,7 @@ impl Runner {
                         &format!("upload failed: {:?} {}", err.status, err.message),
                      );
                      log(Outcome::Failed, &err.message, Some(item));
-                     return Ok(());
+                     return Ok(true);
                   },
                }
             },
@@ -1257,16 +1307,18 @@ impl Runner {
             }
          });
          window::job_changed();
-         if let Err(err) = self.clone_one(item).await {
-            return self.stopped(err);
-         }
+         let sent = match self.clone_one(item).await {
+            Ok(sent) => sent,
+            Err(err) => return self.stopped(err),
+         };
          JOB.with_borrow_mut(|job| {
             if let Some(job) = job.as_mut() {
                job.processed += 1;
             }
          });
          window::job_changed();
-         if self.plan.delay_ms > 0
+         if sent
+            && self.plan.delay_ms > 0
             && index + 1 < count
             && !pause(u64::from(self.plan.delay_ms), true).await
          {
@@ -1339,6 +1391,7 @@ async fn start_job(plan: JobPlan) {
       plan,
       destinations: Vec::new(),
       created: 0,
+      no_more: false,
    };
    let status = runner.run().await;
    finish(status);
@@ -1518,7 +1571,7 @@ struct BulkExpressionCloner;
    settings: Options,
    grants: [gateway, discord_write, http, surfaces],
    description: "Clone emojis & stickers in bulk with a picker-style menu. Send them to any server you manage, or let it create servers for you.",
-   version: "0.3.0",
+   version: "0.3.1",
    min_sunbird: "2026.12.26.2130",
    author: "Cindercord",
    platform: "desktop",

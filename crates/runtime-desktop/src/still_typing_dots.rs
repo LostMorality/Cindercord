@@ -1,5 +1,6 @@
-//! Keeps the typing dots still, for the `still-typing-dots` tweak
-//! ([`phoenix_sigs::locate::still_typing_dots`]).
+//! Keeps the typing dots still, for the `no-animation-typing-dots` tweak
+//! ([`phoenix_sigs::locate::still_typing_dots`]). Where those settings are not
+//! found, `typing_dots` stops the chat's dots on Windows x86-64.
 //!
 //! Dots on screen stop or start moving when Discord next draws them, which it
 //! is asked to do at once.
@@ -17,8 +18,15 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
    }));
 }
 
+#[cfg(all(windows, x86_desktop))]
+pub fn found() -> bool {
+   PATCH.found()
+}
+
 pub fn acquire() -> bool {
    let held = PATCH.acquire();
+   #[cfg(all(windows, x86_desktop))]
+   let held = held || crate::typing_dots::ready();
    if held {
       crate::mana_theme::repaint();
    }

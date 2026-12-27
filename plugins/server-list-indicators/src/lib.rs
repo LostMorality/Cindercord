@@ -366,7 +366,7 @@ struct ServerListIndicators;
    grants: [gateway, surfaces],
    settings: Options,
    description: "Add online friend count or server count in the server list",
-   version: "1.2.0",
+   version: "1.2.1",
    min_sunbird: "2026.12.20.1823",
    author: "hadros, port of Vencord's ServerListIndicators by Rini",
    tags: Hook,
@@ -380,6 +380,8 @@ impl Plugin for ServerListIndicators {
       };
       let hooks = [
          (Hook::Presence, Gateway::PresenceUpdate.name()),
+         // Discord tells which friends are online in it, after it connects.
+         (Hook::Presence, Gateway::ReadySupplemental.name()),
          (Hook::Servers, Gateway::GuildCreate.name()),
          (Hook::Servers, "GUILD_DELETE"),
       ]

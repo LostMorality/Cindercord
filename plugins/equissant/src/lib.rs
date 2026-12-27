@@ -193,7 +193,7 @@ struct Equissant;
    grants: [http, surfaces],
    tags: Task,
    description: "Crossant every specified amount of clicks :trolley:",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.24.1700",
    author: "SomeAspy, thororen",
 )]
@@ -214,7 +214,7 @@ impl Plugin for Equissant {
       Ok(())
    }
 
-   fn stopping() {
+   fn leaving() {
       // Another plugin's sound is not ours to stop.
       if PLAYING.get() {
          stop_preview();

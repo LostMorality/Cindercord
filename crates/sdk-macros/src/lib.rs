@@ -345,17 +345,19 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
       Handler {
          export:  "stop-handler",
          grant:   None,
-         methods: &["stopping"],
+         methods: &["leaving"],
          items:   quote! {
             /// Right before the plugin is turned off, reloaded, updated or
             /// removed, or Discord closes. Has 100 ms and can't wait on the
             /// host, but storage writes and events queued here still go out.
-            fn stopping() {}
+            /// `stopping` comes after it and can wait, only when the user
+            /// turned the plugin off or removed it.
+            fn leaving() {}
          },
          forward: quote! {
             impl #handlers::stop_handler::Guest for SunbirdExports {
                fn stopping() {
-                  <#ty as Plugin>::stopping();
+                  <#ty as Plugin>::leaving();
                }
             }
          },
@@ -658,6 +660,24 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
             impl #handlers::account_handler::Guest for SunbirdExports {
                async fn switched(user: u64) {
                   <#ty as Plugin>::account_switched(user).await;
+               }
+            }
+         },
+      },
+      Handler {
+         export:  "stopping-handler",
+         grant:   None,
+         methods: &["stopping"],
+         items:   quote! {
+            /// The user turned the plugin off or removed it. What it
+            /// registered stays until it drops it or this returns, which it
+            /// has a minute for.
+            async fn stopping() {}
+         },
+         forward: quote! {
+            impl #handlers::stopping_handler::Guest for SunbirdExports {
+               async fn stopping() {
+                  <#ty as Plugin>::stopping().await;
                }
             }
          },
@@ -1169,6 +1189,7 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
    let mut errors = vec![
       quote!(#imports::ui::UiError),
       quote!(#imports::storage::StorageError),
+      quote!(#imports::secrets::SecretError),
       quote!(#imports::commands::CommandError),
    ];
    if gateway {

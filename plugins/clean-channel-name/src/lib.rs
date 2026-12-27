@@ -609,7 +609,7 @@ struct CleanChannelName;
    settings: Options,
    grants: [rewrite, discord_write, surfaces],
    description: "Remove emoji and decoration from channel names. Reverts to the original while you're editing the channel.",
-   version: "1.0.4",
+   version: "1.0.5",
    min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
 )]
@@ -723,7 +723,7 @@ impl Plugin for CleanChannelName {
       }
    }
 
-   fn stopping() {
+   fn leaving() {
       STATE.with_borrow_mut(|state| {
          // The hooks would clean the real names again on their way.
          state.subscriptions.clear();

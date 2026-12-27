@@ -723,55 +723,155 @@ scenario!(a_rate_limit_is_waited_out, offers = Surface::Menus, |app| {
    assert_eq!(app.page().buttons(), ["Clone More", "Close"]);
 });
 
+/// Fifty static emojis, all the slots a server has.
+fn full() -> serde_json::Value {
+   (0..50)
+      .map(|id| json!({ "id": (100 + id).to_string(), "name": "x", "animated": false }))
+      .collect()
+}
+
+/// Goes on to server 8, which holds `held`, with the three emojis of server 7:
+/// two static ones, then an animated one.
+fn three_to_eight(app: &App, held: &serde_json::Value) {
+   open(app, "pick");
+   eight(app, held);
+   press(app, "Select shown");
+   press(app, "Next (3)");
+   app.page().press_box(1);
+   for (id, animated) in [("70", false), ("72", false), ("71", true)] {
+      picture(app, id, animated);
+   }
+}
+
+/// How often the plugin sent something to `path`.
+fn posts(app: &App, path: &str) -> usize {
+   app.raw_requests()
+      .iter()
+      .filter(|request| request.url.ends_with(path) && request.method == "POST")
+      .count()
+}
+
 scenario!(
-   a_failed_extra_server_fails_its_item_alone,
+   a_refused_extra_server_skips_what_does_not_fit,
    offers = Surface::Menus,
    |app| {
       app.setting("uploadDelay").number(0.0);
-      open(app, "pick");
-      let full = (0..50)
-         .map(|id| json!({ "id": (100 + id).to_string(), "name": "x", "animated": false }))
-         .collect::<Vec<_>>();
-      eight(app, &json!(full));
-      press(app, "Select shown");
-      press(app, "Next (3)");
-      app.page().press_box(1);
-      for (id, animated) in [("70", false), ("72", false), ("71", true)] {
-         picture(app, id, animated);
-      }
-      app.reply_with(post("/guilds"), 500, &json!({ "message": "It broke" }));
+      three_to_eight(app, &full());
+      app.reply_with(
+         post("/guilds"),
+         400,
+         &json!({ "code": 30001, "message": "Maximum number of guilds reached (100)" }),
+      );
       app.reply_with(post("/guilds/8/emojis"), 201, &json!({}));
       press(app, "Start Cloning");
-      for words in ["Done.", "It broke", "2 failed", "1 cloned", "0 remaining"] {
+      for words in [
+         "Done.",
+         "No more extra servers: Maximum number of guilds reached (100)",
+         "No free static slots left",
+         "2 skipped",
+         "1 cloned",
+         "0 remaining",
+      ] {
          assert_shows(app, words);
       }
+      assert_eq!(posts(app, "/guilds"), 1);
    }
 );
 
 scenario!(
-   a_captcha_on_an_upload_fails_its_item_alone,
+   an_extra_server_discord_did_not_confirm_is_not_asked_for_twice,
    offers = Surface::Menus,
    |app| {
       app.setting("uploadDelay").number(0.0);
-      open(app, "pick");
-      eight(app, &json!([]));
-      press(app, "Select shown");
-      press(app, "Next (3)");
-      app.page().press_box(1);
-      for (id, animated) in [("70", false), ("72", false), ("71", true)] {
-         picture(app, id, animated);
-      }
+      three_to_eight(app, &full());
+      app.reply_with(post("/guilds"), 500, &json!({ "message": "It broke" }));
+      app.reply_with(post("/guilds/8/emojis"), 201, &json!({}));
+      press(app, "Start Cloning");
+      app.wait_until("the clone ends", |app| shows(app, "Done."));
+      assert_shows(
+         app,
+         "No more extra servers: Discord didn't confirm the new server. Check your server list before \
+          trying again",
+      );
+      assert_shows(app, "2 skipped");
+      assert_shows(app, "1 cloned");
+      assert_eq!(posts(app, "/guilds"), 1);
+   }
+);
+
+scenario!(
+   a_captcha_on_an_upload_ends_the_clone,
+   offers = Surface::Menus,
+   |app| {
+      app.setting("uploadDelay").number(0.0);
+      three_to_eight(app, &json!([]));
       app.reply_with(
          post("/guilds/8/emojis"),
          400,
          &json!({ "captcha_key": ["required"] }),
       );
       press(app, "Start Cloning");
-      assert_shows(app, "3 failed");
-      assert_shows(app, "0 remaining");
       assert!(app.notices().iter().any(|notice| {
-         notice.args["text"] == "Expression clone finished: 0/3 cloned (3 failed)"
+         notice.args["text"]
+            == "Expression clone stopped: Discord asked for a captcha. Do this step manually in \
+                the client, then retry"
       }));
+      assert_eq!(posts(app, "/guilds/8/emojis"), 1);
+   }
+);
+
+scenario!(
+   a_destination_that_shuts_us_out_ends_the_clone,
+   offers = Surface::Menus,
+   |app| {
+      app.setting("uploadDelay").number(0.0);
+      three_to_eight(app, &json!([]));
+      app.reply_with(
+         post("/guilds/8/emojis"),
+         403,
+         &json!({ "code": 50013, "message": "Missing Permissions" }),
+      );
+      press(app, "Start Cloning");
+      assert_shows(app, "Stopped: You can't add expressions to Eight anymore");
+      assert_eq!(posts(app, "/guilds"), 0);
+      assert_eq!(posts(app, "/guilds/8/emojis"), 1);
+   }
+);
+
+scenario!(
+   only_an_upload_is_waited_after,
+   offers = Surface::Menus,
+   |app| {
+      app.setting("uploadDelay").number(5000.0);
+      // One is a duplicate, and the other has no slot left.
+      let mut held = full();
+      held[0]["name"] = json!("wave");
+      open(app, "pick");
+      eight(app, &held);
+      app.page().press_box(TILES);
+      app.page().press_box(TILES + 2);
+      press(app, "Next (2)");
+      app.page().press_box(1);
+      picture(app, "72", false);
+      app.reply_with(post("/guilds"), 403, &json!({ "message": "No" }));
+      press(app, "Start Cloning");
+      assert_shows(app, "Done.");
+      assert_shows(app, "2 skipped");
+   }
+);
+
+scenario!(
+   nothing_is_sent_as_another_account,
+   offers = Surface::Menus,
+   |app| {
+      app.setting("uploadDelay").number(0.0);
+      three_to_eight(app, &json!([]));
+      app.reply_with(post("/guilds/8/emojis"), 201, &json!({}));
+      // The client has the other account before it tells the plugin.
+      app.switch_on_fetch(42);
+      press(app, "Start Cloning");
+      assert_shows(app, "Cancelled");
+      assert_eq!(posts(app, "/guilds/8/emojis"), 0);
    }
 );
 

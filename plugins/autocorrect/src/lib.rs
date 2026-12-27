@@ -1576,7 +1576,7 @@ struct Autocorrect;
    platform: "desktop",
    grants: [surfaces, messages, files, plugins, gateway, http, database],
    description: "Phone style autocorrect for the chat box. Suggestions show above what you type, typos get fixed when you press space, and Backspace undoes a fix.",
-   version: "2.1.3",
+   version: "2.1.4",
    min_sunbird: "2026.12.25.1200",
    author: "Cindercord",
 )]
@@ -1643,7 +1643,7 @@ impl Plugin for Autocorrect {
       }
    }
 
-   fn stopping() {
+   fn leaving() {
       with_state(|state| {
          if state.unsaved > 0 {
             state.unsaved = 0;

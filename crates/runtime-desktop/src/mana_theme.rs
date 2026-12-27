@@ -787,6 +787,22 @@ pub fn apply_file(file: &str) -> Result<(), String> {
    saved
 }
 
+/// Saves a theme file as the one to show while `themes.json` can't, leaving
+/// the screen as it is.
+pub fn save_active(file: &str) -> Result<(), String> {
+   let showing = showing();
+   {
+      let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+      if state.home.is_none() {
+         return Err("Cindercord's data folder is not set up yet".to_owned());
+      }
+      state.config.active = Some(file.to_owned());
+   }
+   let saved = persist(&showing);
+   drop(showing);
+   saved
+}
+
 /// Shows a theme file from `themes_dir` over the saved theme, following edits
 /// to it, without touching `themes.json`, so [`restore_persisted`] brings the
 /// saved theme back (used by wasm plugins).
@@ -2227,11 +2243,12 @@ pub(crate) mod tests {
       radius_scale,
       reload_active,
       restore_persisted,
+      save_active,
       set_css,
       set_quick_css,
       set_theme_settings,
-      show_saved,
       show_file,
+      show_saved,
       showing,
       theme_params,
    };
@@ -2772,6 +2789,12 @@ pub(crate) mod tests {
       assert_eq!(radius_scale(), None);
       let saved = load_config(&tmp.join("themes.json"));
       assert_eq!(saved.active.as_deref(), Some("base.theme.css"));
+      // So does a theme picked while hidden.
+      save_active("other.theme.css").expect("save the pick");
+      assert_eq!(radius_scale(), None);
+      let saved = load_config(&tmp.join("themes.json"));
+      assert_eq!(saved.active.as_deref(), Some("other.theme.css"));
+      save_active("base.theme.css").expect("save the pick back");
 
       assert!(show_saved(true));
       restore_persisted();

@@ -77,7 +77,6 @@ use super::{
    RawDiv,
    ThemeFilter,
    UiState,
-   gpui_px,
    matches_query,
    plugins::{
       GEAR_SVG,
@@ -343,7 +342,16 @@ fn sync_equicord() {
    }
    let applied = match &synced.activation {
       Activation::Turn(file) if looks::active_file().as_deref() != Some(file.as_str()) => {
-         Some(looks::apply_file(Owner::Settings, file).map(|()| format!(", turned on {file} like Equicord")))
+         // Without a theme plugin nothing could turn it off again.
+         if looks::themes_shown() {
+            Some(looks::apply_file(Owner::Settings, file).map(|()| format!(", turned on {file} like Equicord")))
+         } else {
+            let saved = crate::mana_theme::save_active(file);
+            if saved.is_ok() {
+               phoenix_ui_desktop::toast("Your Equicord theme is here. Turn on the Desktop Themes plugin to use it.");
+            }
+            Some(saved.map(|()| format!(", {file} shows once Desktop Themes is on")))
+         }
       },
       Activation::Off => {
          let from_equicord = looks::active_file()
@@ -384,7 +392,7 @@ fn import_local(name: &str, bytes: &[u8], base_dir: Option<&std::path::Path>) ->
 
 pub(super) fn import_file() {
    std::thread::spawn(|| {
-      let Some(path) = phoenix_ui_desktop::pick_path(&phoenix_ui_desktop::Pick::ANY) else {
+      let Some(path) = phoenix_ui_desktop::pick_path(&phoenix_ui_desktop::Pick::THEME) else {
          return;
       };
       let name = path
@@ -1563,7 +1571,7 @@ fn pack_card(b: &Builder, pack: &phoenix_themes::icon_packs::Pack, active: Optio
    let text = card_text(b, &pack.name, None, &desc, None);
    let info = if let Some(preview) = pack.preview.as_deref()
       && let Some(path) = crate::icons::register(preview)
-      && let Some(mut icon) = svg_any(path, gpui_px(22.0), b.theme.text)
+      && let Some(mut icon) = svg_any(path, (b.size)(22.0), b.theme.text)
    {
       let mut row = b.h_row(10.0, false);
       b.push_any(&mut row, &mut icon);

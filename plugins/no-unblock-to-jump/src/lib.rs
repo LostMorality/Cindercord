@@ -22,7 +22,7 @@ struct NoUnblockToJump;
    platform: "desktop",
    grants: [],
    description: "Allows you to jump to messages of blocked or ignored users and likely spammers without unblocking them",
-   version: "0.1.1",
+   version: "1.0.1",
    author: "Cindercord",
 )]
 impl Plugin for NoUnblockToJump {

@@ -63,6 +63,12 @@ impl PatchHold {
       }
    }
 
+   /// Whether this build's sites were found.
+   #[cfg(all(windows, x86_desktop))]
+   pub fn found(&self) -> bool {
+      self.patches.get().is_some()
+   }
+
    /// Takes a hold, patching on the first one. False when this build's sites
    /// were not found or not writable.
    pub fn acquire(&self) -> bool {

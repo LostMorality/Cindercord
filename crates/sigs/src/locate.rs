@@ -1,195 +1,108 @@
 //! Locators written once per source tree on [`Index`] queries. Each runs on
 //! every binary of its [`Family`], whatever the ISA.
 
-#[cfg(desktop_locators)]
-pub mod abi;
-#[cfg(desktop_locators)]
-pub mod autocomplete;
-#[cfg(desktop_locators)]
-pub mod autocomplete_surface;
-#[cfg(desktop_locators)]
-pub mod badge;
-#[cfg(desktop_locators)]
-pub mod blocked_users;
-#[cfg(desktop_locators)]
-pub mod call_idle;
-#[cfg(desktop_locators)]
-pub mod build_expiry;
-#[cfg(desktop_locators)]
-pub mod calls;
-#[cfg(desktop_locators)]
-pub mod channel;
-#[cfg(desktop_locators)]
-pub mod char_count;
-#[cfg(desktop_locators)]
-pub mod chat;
-#[cfg(desktop_locators)]
-pub mod clickable;
-#[cfg(desktop_locators)]
-pub mod codecs;
-#[cfg(desktop_locators)]
-pub mod commands;
-#[cfg(desktop_locators)]
-pub mod reply_commands;
-#[cfg(desktop_locators)]
-pub mod composer;
-#[cfg(desktop_locators)]
-pub mod counts;
-#[cfg(desktop_locators)]
-pub mod dismiss_stack;
-#[cfg(desktop_locators)]
-pub mod dm_list;
-#[cfg(desktop_locators)]
-pub mod fields;
-#[cfg(desktop_locators)]
-pub mod favorite_media;
-#[cfg(desktop_locators)]
-pub mod serde_layout;
-#[cfg(desktop_locators)]
-pub mod debug_layout;
-#[cfg(desktop_locators)]
-pub mod deferred;
-#[cfg(desktop_locators)]
-pub mod downloads;
-#[cfg(desktop_locators)]
-pub mod floor_relative_time;
-#[cfg(desktop_locators)]
-pub mod folds;
-#[cfg(desktop_locators)]
-pub mod folder_icon;
-#[cfg(desktop_locators)]
-pub mod elements;
-#[cfg(desktop_locators)]
-pub mod mouse_input;
-#[cfg(desktop_locators)]
-pub mod paint;
-#[cfg(desktop_locators)]
-pub mod folder_toggle;
-#[cfg(desktop_locators)]
-pub mod forward;
-#[cfg(desktop_locators)]
-pub mod forward_to_self;
-#[cfg(desktop_locators)]
-pub mod frames;
-#[cfg(desktop_locators)]
-pub mod games;
-#[cfg(desktop_locators)]
-pub mod gateway;
-#[cfg(desktop_locators)]
-pub mod gif_menu;
-#[cfg(desktop_locators)]
-pub mod gif_picker;
-#[cfg(desktop_locators)]
-pub mod gif_tile;
-#[cfg(desktop_locators)]
-pub mod guild_icon;
-#[cfg(desktop_locators)]
-pub mod header;
-#[cfg(desktop_locators)]
-pub mod hidden_runs;
-#[cfg(desktop_locators)]
-pub mod hosted;
-#[cfg(desktop_locators)]
-pub mod http;
-#[cfg(desktop_locators)]
-pub mod icon_table;
-#[cfg(desktop_locators)]
-pub mod image;
-#[cfg(desktop_locators)]
-pub mod macos;
-#[cfg(desktop_locators)]
-pub mod media_viewer;
-#[cfg(desktop_locators)]
-pub mod member_list;
-#[cfg(desktop_locators)]
-pub mod message;
-#[cfg(desktop_locators)]
-pub mod message_fade;
-#[cfg(desktop_locators)]
-pub mod date_format;
-#[cfg(desktop_locators)]
-pub mod message_time;
-#[cfg(desktop_locators)]
-pub mod message_toolbar;
-#[cfg(desktop_locators)]
-pub mod modal;
-#[cfg(desktop_locators)]
-pub mod jump_flash;
-#[cfg(desktop_locators)]
-pub mod navigation;
+#[cfg(desktop_locators)] pub mod abi;
+#[cfg(desktop_locators)] pub mod autocomplete;
+#[cfg(desktop_locators)] pub mod autocomplete_surface;
+#[cfg(desktop_locators)] pub mod badge;
+#[cfg(desktop_locators)] pub mod blocked_users;
+#[cfg(desktop_locators)] pub mod build_expiry;
+#[cfg(desktop_locators)] pub mod call_idle;
+#[cfg(desktop_locators)] pub mod calls;
+#[cfg(desktop_locators)] pub mod channel;
+#[cfg(desktop_locators)] pub mod char_count;
+#[cfg(desktop_locators)] pub mod chat;
+#[cfg(desktop_locators)] pub mod clickable;
+#[cfg(desktop_locators)] pub mod codecs;
+#[cfg(desktop_locators)] pub mod commands;
+#[cfg(desktop_locators)] pub mod composer;
+#[cfg(desktop_locators)] pub mod counts;
+#[cfg(desktop_locators)] pub mod date_format;
+#[cfg(desktop_locators)] pub mod debug_layout;
+#[cfg(desktop_locators)] pub mod deferred;
+#[cfg(desktop_locators)] pub mod dismiss_stack;
+#[cfg(desktop_locators)] pub mod dm_list;
+#[cfg(desktop_locators)] pub mod downloads;
+#[cfg(desktop_locators)] pub mod elements;
+#[cfg(desktop_locators)] pub mod embed_script;
+#[cfg(desktop_locators)] pub mod favorite_media;
+#[cfg(desktop_locators)] pub mod fields;
+#[cfg(desktop_locators)] pub mod floor_relative_time;
+#[cfg(desktop_locators)] pub mod folder_icon;
+#[cfg(desktop_locators)] pub mod folder_toggle;
+#[cfg(desktop_locators)] pub mod folds;
+#[cfg(desktop_locators)] pub mod forward;
+#[cfg(desktop_locators)] pub mod forward_to_self;
+#[cfg(desktop_locators)] pub mod frames;
+#[cfg(desktop_locators)] pub mod games;
+#[cfg(desktop_locators)] pub mod gateway;
+#[cfg(desktop_locators)] pub mod gif_menu;
+#[cfg(desktop_locators)] pub mod gif_picker;
+#[cfg(desktop_locators)] pub mod gif_tile;
+#[cfg(desktop_locators)] pub mod guild_icon;
+#[cfg(desktop_locators)] pub mod header;
+#[cfg(desktop_locators)] pub mod hidden_runs;
+#[cfg(desktop_locators)] pub mod hosted;
+#[cfg(desktop_locators)] pub mod http;
+#[cfg(desktop_locators)] pub mod icon_table;
+#[cfg(desktop_locators)] pub mod image;
+#[cfg(desktop_locators)] pub mod jump_flash;
+#[cfg(desktop_locators)] pub mod jump_gate;
+#[cfg(desktop_locators)] pub mod macos;
+#[cfg(desktop_locators)] pub mod media_viewer;
+#[cfg(desktop_locators)] pub mod member_list;
 pub mod menu;
+#[cfg(desktop_locators)] pub mod message;
+#[cfg(desktop_locators)] pub mod message_alert;
+#[cfg(desktop_locators)] pub mod message_fade;
+#[cfg(desktop_locators)] pub mod message_time;
+#[cfg(desktop_locators)] pub mod message_toolbar;
+#[cfg(desktop_locators)] pub mod modal;
+#[cfg(desktop_locators)] pub mod mouse_input;
+#[cfg(desktop_locators)] pub mod navigation;
+#[cfg(desktop_locators)] pub mod paint;
 pub mod pending;
-#[cfg(x86_desktop)]
-pub mod picture_draw;
-#[cfg(x86_desktop)]
-pub mod profile_badges;
-#[cfg(desktop_locators)]
-pub mod profile_menu;
-#[cfg(desktop_locators)]
-pub mod profile_roles;
-#[cfg(x86_desktop)]
-pub mod profile_tabs;
-#[cfg(desktop_locators)]
-pub mod profiles;
-#[cfg(desktop_locators)]
-pub mod rail;
-#[cfg(desktop_locators)]
-pub mod reactions;
-#[cfg(desktop_locators)]
-pub mod ready;
-#[cfg(desktop_locators)]
-pub mod role_colors;
-#[cfg(desktop_locators)]
-pub mod rows;
-#[cfg(desktop_locators)]
-pub mod scale_fade;
-#[cfg(desktop_locators)]
-pub mod scroll;
-#[cfg(desktop_locators)]
-pub mod selectable;
-#[cfg(desktop_locators)]
-pub mod server_tooltip;
-#[cfg(desktop_locators)]
-pub mod settings;
-#[cfg(desktop_locators)]
-pub mod sounds;
+#[cfg(x86_desktop)] pub mod picture_draw;
+#[cfg(x86_desktop)] pub mod profile_badges;
+#[cfg(desktop_locators)] pub mod profile_menu;
+#[cfg(desktop_locators)] pub mod profile_roles;
+#[cfg(x86_desktop)] pub mod profile_tabs;
+#[cfg(desktop_locators)] pub mod profiles;
+#[cfg(desktop_locators)] pub mod rail;
+#[cfg(desktop_locators)] pub mod reaction_pill;
+#[cfg(desktop_locators)] pub mod reactions;
+#[cfg(desktop_locators)] pub mod ready;
+#[cfg(desktop_locators)] pub mod reply_commands;
+#[cfg(desktop_locators)] pub mod role_colors;
+#[cfg(desktop_locators)] pub mod rows;
+#[cfg(desktop_locators)] pub mod scale_fade;
+#[cfg(desktop_locators)] pub mod scroll;
+#[cfg(desktop_locators)] pub mod selectable;
+#[cfg(desktop_locators)] pub mod serde_layout;
+#[cfg(desktop_locators)] pub mod server_tooltip;
+#[cfg(desktop_locators)] pub mod settings;
+#[cfg(desktop_locators)] pub mod sounds;
 pub mod spotify;
 pub mod staff;
-#[cfg(desktop_locators)]
-pub mod sticker;
-#[cfg(desktop_locators)]
-pub mod svg;
-#[cfg(desktop_locators)]
-pub mod stream;
-#[cfg(desktop_locators)]
-pub mod stream_source;
-#[cfg(desktop_locators)]
-pub mod upload_tile;
-#[cfg(desktop_locators)]
-pub mod user_link;
-#[cfg(desktop_locators)]
-pub mod user_panel;
+#[cfg(desktop_locators)] pub mod sticker;
+#[cfg(desktop_locators)] pub mod stream;
+#[cfg(desktop_locators)] pub mod stream_source;
+#[cfg(desktop_locators)] pub mod svg;
+#[cfg(desktop_locators)] pub mod titlebar;
+#[cfg(desktop_locators)] pub mod toast;
+#[cfg(desktop_locators)] pub mod tokio;
+#[cfg(desktop_locators)] pub mod typing_dots;
+#[cfg(desktop_locators)] pub mod upload_tile;
+#[cfg(desktop_locators)] pub mod user_link;
+#[cfg(desktop_locators)] pub mod user_panel;
 pub mod vec_push;
-#[cfg(desktop_locators)]
-pub mod video;
-#[cfg(desktop_locators)]
-pub mod views;
-#[cfg(desktop_locators)]
-pub mod voice_controls;
-#[cfg(desktop_locators)]
-pub mod voice_join;
-#[cfg(x86_desktop)]
-pub mod voice_places;
-#[cfg(desktop_locators)]
-pub mod volume_boost;
-#[cfg(desktop_locators)]
-pub mod titlebar;
-#[cfg(desktop_locators)]
-pub mod toast;
-#[cfg(desktop_locators)]
-pub mod tokio;
-#[cfg(desktop_locators)]
-pub mod wheel;
+#[cfg(desktop_locators)] pub mod video;
+#[cfg(desktop_locators)] pub mod views;
+#[cfg(desktop_locators)] pub mod voice_controls;
+#[cfg(desktop_locators)] pub mod voice_join;
+#[cfg(x86_desktop)] pub mod voice_places;
+#[cfg(desktop_locators)] pub mod volume_boost;
+#[cfg(desktop_locators)] pub mod wheel;
 
 #[cfg(desktop_locators)]
 pub mod gpui;
@@ -1332,6 +1245,16 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "embed script",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || {
+            embed_script::embed_script(ix).map(|found| format!("{found:x?}"))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "unloaded user check",
       families: DESKTOP,
       run:      |ix| user_link::open_unloaded_users(ix).map(|patch| format!("{patch:x?}")),
@@ -1934,6 +1857,16 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "reaction pill",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || {
+            reaction_pill::reaction_pill(ix).map(|found| format!("{found:x?}"))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "character count",
       families: DESKTOP,
       run:      |ix| {
@@ -1953,6 +1886,18 @@ pub const LOCATORS: &[Locator] = &[
             Ok("arm64 not supported yet".to_owned())
          } else {
             message_fade::message_fade(ix).map(|found| format!("{found:x?}"))
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "typing dots",
+      families: DESKTOP,
+      run:      |ix| {
+         if matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+            typing_dots::pulse(ix).map(|site| format!("pulse {site:#x}"))
+         } else {
+            Ok("Windows x86-64 only".to_owned())
          }
       },
    },
@@ -2616,6 +2561,19 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "message alert",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.image.format != phoenix_hook::image::Format::Pe
+            || ix.isa == crate::index::Isa::Aarch64
+         {
+            return Ok("Windows x86-64 only".to_owned());
+         }
+         message_alert::message_alert(ix).and_then(|func| hookable(ix, func))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "sound volume",
       families: DESKTOP,
       run:      |ix| {
@@ -2634,6 +2592,25 @@ pub const LOCATORS: &[Locator] = &[
          } else {
             Ok("not a Windows build".to_owned())
          }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "voice message samples",
+      families: DESKTOP,
+      run:      |ix| on_profiles_target(ix, || hookable(ix, sounds::voice_read(ix)?)),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "jump gate",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.image.format != phoenix_hook::image::Format::Pe
+            || ix.isa == crate::index::Isa::Aarch64
+         {
+            return Ok("Windows x86-64 only".to_owned());
+         }
+         jump_gate::prompts(ix).map(|patches| format!("{patches:x?}"))
       },
    },
    #[cfg(desktop_locators)]

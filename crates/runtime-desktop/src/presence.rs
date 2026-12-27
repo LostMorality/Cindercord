@@ -4,11 +4,12 @@
 //! Hooked here: the `identify` filter, over the frame that signs the gateway
 //! in, and `set-super-properties`, over the `X-Super-Properties` of API
 //! requests. `request-members` goes out through [`crate::gateway_requests`]
-//! and its answers come as `members-chunk`. The operations that would say
-//! something about the account (`set-activity`, `send-presence`,
-//! `set-voice-state`) stay refused, since Discord would go on from its own
-//! state. Plugins change op 3 and 4 frames through `gateway-send` instead, and
-//! `publish_presence` has Discord send its presence again.
+//! and its answers come as `members-chunk`. `set-voice-state` has the voice
+//! state Discord sent last go out there again. The operations that would say
+//! something about the account (`set-activity`, `send-presence`) stay refused,
+//! since Discord would go on from its own state. Plugins change op 3 and 4
+//! frames through `gateway-send` instead, and `publish_presence` has Discord
+//! send its presence again.
 
 use std::{
    sync::{
@@ -121,6 +122,9 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       },
       "request-members" if crate::gateway_requests::hooked() => {
          crate::gateway_requests::request_members(call.args)
+      },
+      "set-voice-state" if crate::gateway_requests::hooked() => {
+         crate::gateway_requests::resend_voice(call.args).map(|()| "null".to_owned())
       },
       "exit-idle" if crate::idle_timeout::ready() => {
          crate::idle_timeout::exit_idle();

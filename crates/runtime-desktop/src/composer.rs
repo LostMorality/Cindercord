@@ -882,10 +882,10 @@ pub mod buttons {
       let orig = *ORIG_EMOJI
          .get()
          .expect("the detour only runs once ORIG_EMOJI is set");
-      let in_bar = IN_BAR.replace(true);
+      let previous_pane = PANE.replace(a0);
       // SAFETY: forwards every argument to the render.
       let out = unsafe { orig(a0, a1, a2, a3, a4) };
-      IN_BAR.set(in_bar);
+      PANE.set(previous_pane);
       out
    }
 
@@ -894,8 +894,27 @@ pub mod buttons {
    static ORIG_ID: OnceLock<DivIdFn> = OnceLock::new();
 
    thread_local! {
-      /// Whether this thread is inside the chat bar's render.
-      static IN_BAR: Cell<bool> = const { Cell::new(false) };
+      /// The pane whose chat bar is being drawn, or zero outside its render.
+      static PANE: Cell<usize> = const { Cell::new(0) };
+   }
+
+   /// A plugin button as it is drawn in one place.
+   #[derive(Clone, Copy)]
+   struct Spot {
+      button: u64,
+      /// The pane it is in, by address, 0 outside of a chat bar. Two are on
+      /// screen while a thread is open beside its channel.
+      pane:   usize,
+   }
+
+   impl Spot {
+      /// The channel a press on it is about, `None` where that isn't known.
+      fn channel(self) -> Option<u64> {
+         #[cfg(any(x86_desktop, arm64_desktop))]
+         return super::input::pane_channel(self.pane);
+         #[cfg(not(any(x86_desktop, arm64_desktop)))]
+         None
+      }
    }
 
    /// The message field, which the plugin buttons sit at the end of.
@@ -907,6 +926,153 @@ pub mod buttons {
    const ACCOUNT_PAD_PX: f32 = 6.0;
    const ACCOUNT_ICON_PX: f32 = 20.0;
    const ACCOUNT_GAP_PX: f32 = 8.0;
+   /// What Discord draws the row's icons in over a nameplate.
+   const PLATED_ICON: u32 = 0xFFF2_F2F2;
+
+   /// Whether the account row has the user's nameplate behind it.
+   mod plate {
+      use std::{
+         sync::{
+            OnceLock,
+            atomic::{
+               AtomicBool,
+               Ordering,
+            },
+            mpsc::{
+               self,
+               Receiver,
+               SyncSender,
+            },
+         },
+         time::Duration,
+      };
+
+      use serde::{
+         Deserialize,
+         de::IgnoredAny,
+      };
+
+      /// How long the store is left alone between two reads.
+      const GAP: Duration = Duration::from_secs(5);
+
+      /// The last answer, which only the worker writes.
+      static SHOWN: AtomicBool = AtomicBool::new(false);
+
+      /// Tells the worker the row was drawn. It holds one wake, so all that
+      /// come before the next read ask for that one.
+      static DRAWN: OnceLock<SyncSender<()>> = OnceLock::new();
+
+      /// The way to the worker, which the first render starts. One that didn't
+      /// start is tried again at the next.
+      fn worker() -> Option<&'static SyncSender<()>> {
+         if let Some(drawn) = DRAWN.get() {
+            return Some(drawn);
+         }
+         let (drawn, wakes) = mpsc::sync_channel(1);
+         std::thread::Builder::new()
+            .name("sunbird-nameplate".to_owned())
+            .spawn(move || work(&wakes))
+            .inspect_err(|err| log::warn!("nameplate: {err}"))
+            .ok()?;
+         Some(DRAWN.get_or_init(|| drawn))
+      }
+
+      /// The last answer. The store is read once more after every render, off
+      /// the UI thread, and the row drawn again when the answer changed.
+      pub fn shown() -> bool {
+         if let Some(drawn) = worker() {
+            // Full means a read is due anyway.
+            let _ = drawn.try_send(());
+         }
+         SHOWN.load(Ordering::Relaxed)
+      }
+
+      fn work(wakes: &Receiver<()>) {
+         let mut plate = Plate::default();
+         while wakes.recv().is_ok() {
+            if plate.read() {
+               SHOWN.store(plate.shown, Ordering::Relaxed);
+               super::invalidate_composers();
+            }
+            std::thread::sleep(GAP);
+         }
+      }
+
+      #[derive(Default)]
+      struct Plate {
+         /// The account `shown` was read for.
+         user:  Option<u64>,
+         shown: bool,
+      }
+
+      impl Plate {
+         /// Returns whether what is drawn changed.
+         fn read(&mut self) -> bool {
+            let user = phoenix_runtime::account::current_user();
+            let me = user
+               .zip(phoenix_runtime::state())
+               .and_then(|(user, state)| phoenix_runtime::store::me(&state.files_dir(), user));
+            let found = me.and_then(|me| {
+               plated(&me)
+                  .inspect_err(|err| log::warn!("nameplate: the account's row: {err}"))
+                  .ok()
+            });
+            self.take(user, found)
+         }
+
+         /// Takes what was `found` for `user`, whose last answer stays while
+         /// there is none. Returns whether that changed what is drawn.
+         fn take(&mut self, user: Option<u64>, found: Option<bool>) -> bool {
+            let kept = self.user == user && self.shown;
+            self.user = user;
+            let shown = found.unwrap_or(kept);
+            std::mem::replace(&mut self.shown, shown) != shown
+         }
+      }
+
+      /// Whether `me`, the account's row, wears a nameplate.
+      fn plated(me: &str) -> serde_json::Result<bool> {
+         #[derive(Deserialize)]
+         struct Me {
+            collectibles: Option<Collectibles>,
+         }
+
+         #[derive(Deserialize)]
+         struct Collectibles {
+            nameplate: Option<IgnoredAny>,
+         }
+
+         let me = serde_json::from_str::<Me>(me)?;
+         Ok(me.collectibles.is_some_and(|worn| worn.nameplate.is_some()))
+      }
+
+      #[cfg(test)]
+      mod tests {
+         use super::*;
+
+         #[test]
+         fn a_nameplate_is_told_from_none() {
+            let me = |worn: &str| plated(&format!(r#"{{"id":"1","collectibles":{worn}}}"#));
+            assert!(me(r#"{"nameplate":{"asset":"a/"}}"#).unwrap());
+            assert!(!me(r#"{"nameplate":null}"#).unwrap());
+            assert!(!me("null").unwrap());
+            assert!(!plated(r#"{"id":"1"}"#).unwrap());
+            assert!(plated("no json").is_err());
+         }
+
+         #[test]
+         fn an_answer_stays_with_its_account() {
+            let mut plate = Plate::default();
+            assert!(plate.take(Some(1), Some(true)));
+            // Its row is gone for a moment.
+            assert!(!plate.take(Some(1), None));
+            assert!(plate.shown);
+            // The next account has none yet.
+            assert!(plate.take(Some(2), None));
+            assert!(!plate.shown);
+         }
+      }
+   }
    /// An icon in the GIF picker, which follows Discord's zoom.
    pub const ICON_REMS: f32 = 1.25;
    /// The chat bar's own buttons: the box, the icon in it and the step from
@@ -967,7 +1133,7 @@ pub mod buttons {
          // SAFETY: `out` holds the div `Div::id` just returned.
          style_div(unsafe { &mut *out }, |s| s.set(s.at.display, DISPLAY_NONE));
       }
-      let in_bar = IN_BAR.get();
+      let in_bar = PANE.get() != 0;
       let in_panel = crate::user_panel::inside();
       #[cfg(any(x86_desktop, arm64_desktop))]
       let in_box = in_bar || super::input::in_field();
@@ -1033,7 +1199,7 @@ pub mod buttons {
       for button in &buttons {
          let icon = button.width.unwrap_or(BAR_ICON_PX);
          let pad = Some(gpui_px((BOX_PX - icon) / 2.0));
-         if let Some(cell) = icon_button(button, gpui_px(icon), pad) {
+         if let Some(cell) = icon_button(button, gpui_px(icon), pad, PANE.get(), None) {
             ours = push_cell(ours, cell, button, "sunbird-composer");
          }
       }
@@ -1066,9 +1232,10 @@ pub mod buttons {
             s.length(s.at.padding[1], gpui_px(ACCOUNT_GAP_PX));
          }
       });
+      let plain = plate::shown().then_some(PLATED_ICON);
       for button in buttons.iter() {
          let pad = Some(gpui_px(ACCOUNT_PAD_PX));
-         if let Some(cell) = icon_button(button, gpui_px(ACCOUNT_ICON_PX), pad) {
+         if let Some(cell) = icon_button(button, gpui_px(ACCOUNT_ICON_PX), pad, 0, plain) {
             ours = push_cell(ours, cell, button, "sunbird-account");
          }
       }
@@ -1415,7 +1582,7 @@ pub mod buttons {
    /// `button` drawn like the chat bar's own, with its label as a tooltip
    /// where Mana's `Clickable` was found.
    pub fn element(button: &Button) -> Option<RawAnyElement> {
-      let cell = icon_button(button, gpui_rems(ICON_REMS), None)?;
+      let cell = icon_button(button, gpui_rems(ICON_REMS), None, 0, None)?;
       match CLICKABLE.get() {
          Some(found) => {
             let id = format!("sunbird-gif-{}", button.id);
@@ -1441,9 +1608,15 @@ pub mod buttons {
 
    /// A button drawn like the chat bar's own: its icon in Discord's
    /// interactive icon color, or the plugin's tint while it has one, `size`
-   /// wide with `pad` around it.
-   fn icon_button(button: &Button, size: u64, pad: Option<u64>) -> Option<RawDiv> {
-      let color = button.tint.map_or_else(
+   /// wide with `pad` around it, in the chat bar of `pane` if it is in one.
+   fn icon_button(
+      button: &Button,
+      size: u64,
+      pad: Option<u64>,
+      pane: usize,
+      plain: Option<u32>,
+   ) -> Option<RawDiv> {
+      let color = button.tint.or(plain).map_or_else(
          || crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().icon, None),
          gpui::argb_to_hsla,
       );
@@ -1490,15 +1663,22 @@ pub mod buttons {
          push_any(&mut label, &mut text);
          cell = push_div(cell, label);
       }
-      // The id is never 0, so the data pointer is never null.
-      modal::listen_mouse_down(&mut cell, button.id as *mut u8, &MOUSE_VTBL);
+      let spot = Box::into_raw(Box::new(Spot {
+         button: button.id,
+         pane,
+      }));
+      if !modal::listen_mouse_down(&mut cell, spot.cast(), &MOUSE_VTBL) {
+         // SAFETY: no listener took it.
+         drop(unsafe { Box::from_raw(spot) });
+      }
       Some(cell)
    }
 
-   /// A press on a plugin button. It is zero-sized, so the button's id rides in
-   /// its data pointer, which GPUI never reads or frees.
+   /// A press on a plugin button. Its data pointer is the [`Spot`] of
+   /// [`icon_button`], from our own heap, so the closure is zero-sized to GPUI,
+   /// which only drops it.
    static MOUSE_VTBL: RcFnVtbl = RcFnVtbl {
-      drop_in_place: noop_drop as *const c_void,
+      drop_in_place: drop_spot as *const c_void,
       size:          0,
       align:         1,
       call_once:     mouse_press as *const c_void,
@@ -1509,9 +1689,14 @@ pub mod buttons {
 
    const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
 
+   unsafe extern "C" fn drop_spot(spot: *mut Spot) {
+      // SAFETY: GPUI drops the listener that owns it once.
+      drop(unsafe { Box::from_raw(spot) });
+   }
+
    /// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
    unsafe fn mouse_press(
-      data: *const u8,
+      spot: *const Spot,
       event: *mut u8,
       phase: u8,
       hitbox: *const c_void,
@@ -1520,7 +1705,9 @@ pub mod buttons {
    ) {
       let _ = panic::catch_unwind(|| {
          if phase == modal::PHASE_BUBBLE && modal::hovered(hitbox, window) {
-            let id = data as u64;
+            // SAFETY: the listener's `Spot`, which lives as long as it does.
+            let spot = unsafe { *spot };
+            let id = spot.button;
             // SAFETY: GPUI hands listeners its live MouseDownEvent.
             let context = unsafe { ContextButton::of(event) };
             // SAFETY: this listener's live hitbox.
@@ -1528,7 +1715,8 @@ pub mod buttons {
             if context.is_some() && !fresh {
                return;
             }
-            let channel = bar_channel(window);
+            // Resolve on the UI thread before another draw can reuse the pane.
+            let channel = spot.channel().or_else(|| bar_channel(window));
             let taken = context.is_some_and(|mouse| {
                button_context(id, &ContextPress {
                   place: place_of(id),
@@ -1617,7 +1805,7 @@ pub mod buttons {
    ) -> RawAnyElement {
       let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
       // The emoji button's wrapper is named while the bar renders.
-      let in_bar = IN_BAR.replace(true);
+      let previous_pane = PANE.replace(a0);
       #[cfg(any(x86_desktop, arm64_desktop))]
       let previous_field = super::input::FIELD_DRAWN.replace(false);
       #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -1641,7 +1829,7 @@ pub mod buttons {
       if let Some(previous) = drawing {
          super::room::DRAWING.set(previous);
       }
-      IN_BAR.set(in_bar);
+      PANE.set(previous_pane);
       #[cfg(any(x86_desktop, arm64_desktop))]
       if super::input::FIELD_DRAWN.replace(previous_field) && draws_field {
          // SAFETY: the render has released its child borrows. Its pane,
@@ -1774,9 +1962,9 @@ pub mod buttons {
             .spawn(move || {
                while let Ok((id, channel, side)) = rx.recv() {
                   if id & OWNED != 0 {
-                     imports::pressed_in(id, channel);
+                     imports::pressed(id, channel);
                   } else if let Some(engine) = phoenix_runtime::engine() {
-                     js::ui::press_composer_button(&engine, id, side);
+                     js::ui::press_composer_button(&engine, id, channel, side);
                   }
                }
             });

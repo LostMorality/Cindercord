@@ -372,6 +372,7 @@ impl ThemeSpec {
 
    /// Parses either `.theme.json` or `.theme.css` based on file extension.
    pub fn parse_file(file_name: &str, content: &str) -> Result<Self, String> {
+      let content = content.strip_prefix('\u{feff}').unwrap_or(content);
       if file_name.to_ascii_lowercase().ends_with(".json") {
          Self::parse_json(content).map_err(|err| format!("invalid theme json: {err}"))
       } else {
@@ -383,6 +384,7 @@ impl ThemeSpec {
    /// colors or inlined pictures. `None` when a `.theme.json` is invalid.
    #[must_use]
    pub fn parse_meta(file_name: &str, content: &str) -> Option<ThemeMeta> {
+      let content = content.strip_prefix('\u{feff}').unwrap_or(content);
       if file_name.to_ascii_lowercase().ends_with(".json") {
          Self::parse_json(content).ok().map(|spec| spec.meta)
       } else {

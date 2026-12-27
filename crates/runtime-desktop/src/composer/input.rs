@@ -70,7 +70,6 @@ static BY_WINDOW: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
 /// The channel of each chat pane whose message box was drawn, by the pane's
 /// address. Two panes side by side, a channel and its thread, both draw every
 /// frame, so [`DRAWN`] says nothing about which one a menu is in.
-#[cfg(x86_desktop)]
 static BY_PANE: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
 /// The pane that message box is in, by address.
 static PANE: AtomicUsize = AtomicUsize::new(0);
@@ -85,11 +84,20 @@ struct Read {
    /// The account in front as it was asked for. It is answered only when the
    /// box may be taken for that account's.
    front:   Option<u64>,
-   done:    mpsc::Sender<String>,
+   wants:   Wants,
+}
+
+enum Wants {
+   Text(mpsc::Sender<String>),
+   /// Only that the box was drawn, whether or not its text can be read.
+   Drawn(mpsc::Sender<()>),
 }
 
 struct Edit {
    channel: u64,
+   /// The account in front as it was asked for, as [`Read::front`]. One that
+   /// takes the focus comes from the user's own press and goes in anyway.
+   front:   Option<u64>,
    change:  Arc<Change>,
    done:    mpsc::Sender<bool>,
    /// Whether the message box takes the focus once it holds the text.
@@ -225,24 +233,32 @@ pub fn on_ui_thread() -> bool {
       .is_none_or(|id| *id == thread::current().id())
 }
 
-/// The open channel, for a caller that waits on its message box's next draw,
-/// which GPUI's own thread can't.
-fn waited_channel(desktop: &Desktop) -> Result<u64, UiRefusal> {
+/// `channel` or else the open one, for a caller that waits on its message box's
+/// next draw, which GPUI's own thread can't.
+fn waited_channel(desktop: &Desktop, channel: Option<u64>) -> Result<u64, UiRefusal> {
    INPUT.get().ok_or(UiRefusal::NotFoundInThisBuild)?;
    if on_ui_thread() {
       return Err(UiRefusal::Failed);
    }
-   desktop
-      .here()
-      .channel
-      .and_then(|id| id.parse().ok())
+   channel
+      .or_else(|| desktop.here().channel.and_then(|id| id.parse().ok()))
       .ok_or(UiRefusal::Failed)
 }
 
-/// What the open channel's message box holds.
-pub fn text(desktop: &Desktop) -> Option<String> {
-   let front = phoenix_runtime::account::current_user();
-   let channel = waited_channel(desktop).ok()?;
+/// What the message box of `channel`, or else the open one's, holds.
+pub fn text(desktop: &Desktop, channel: Option<u64>) -> Option<String> {
+   let channel = waited_channel(desktop, channel).ok()?;
+   read(channel, Wants::Text)
+}
+
+/// Whether `channel`'s message box is on screen. The channel drawn last can
+/// outlive its pane, so this waits for a draw.
+pub fn visible(desktop: &Desktop, channel: u64) -> bool {
+   waited_channel(desktop, Some(channel)).is_ok() && read(channel, Wants::Drawn).is_some()
+}
+
+/// Has the next draw of `channel`'s message box answer.
+fn read<T>(channel: u64, wants: impl FnOnce(mpsc::Sender<T>) -> Wants) -> Option<T> {
    let id = NEXT_READ.fetch_add(1, Ordering::Relaxed);
    let (done, reply) = mpsc::channel();
    READS
@@ -251,22 +267,22 @@ pub fn text(desktop: &Desktop) -> Option<String> {
       .push(Read {
          id,
          channel,
-         front,
-         done,
+         front: phoenix_runtime::account::current_user(),
+         wants: wants(done),
       });
    super::buttons::invalidate_composers();
-   let text = reply.recv_timeout(Duration::from_secs(1)).ok();
-   if text.is_none() {
+   let answer = reply.recv_timeout(Duration::from_secs(1)).ok();
+   if answer.is_none() {
       READS
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
          .retain(|read| read.id != id);
    }
-   text
+   answer
 }
 
-pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
-   let channel = waited_channel(desktop)?;
+pub fn insert(desktop: &Desktop, channel: Option<u64>, text: &str) -> Result<(), UiRefusal> {
+   let channel = waited_channel(desktop, channel)?;
    request(
       channel,
       Change::Insert(text.to_owned()),
@@ -318,6 +334,7 @@ pub(super) fn push(channel: u64, change: Change) {
       .unwrap_or_else(PoisonError::into_inner)
       .push(Edit {
          channel,
+         front: None,
          change: Arc::new(change),
          done,
          focus: true,
@@ -353,7 +370,6 @@ pub fn window_channel(window: usize) -> Option<u64> {
 }
 
 /// The channel of the message box in the chat pane at `pane`, once drawn.
-#[cfg(x86_desktop)]
 pub fn pane_channel(pane: usize) -> Option<u64> {
    BY_PANE
       .lock()
@@ -365,7 +381,6 @@ pub fn pane_channel(pane: usize) -> Option<u64> {
 
 /// Keeps `channel` as the one of `pane`, the last one drawn at the end, or
 /// forgets the pane's when it is 0.
-#[cfg(x86_desktop)]
 fn record_pane(panes: &mut Vec<(usize, u64)>, pane: usize, channel: u64) {
    /// Past what one screen shows; the longest undrawn goes first.
    const MAX: usize = 32;
@@ -409,6 +424,7 @@ fn request(
       .unwrap_or_else(PoisonError::into_inner)
       .push(Edit {
          channel,
+         front: phoenix_runtime::account::current_user(),
          change: Arc::clone(&change),
          done,
          focus: false,
@@ -532,10 +548,22 @@ unsafe fn answer_reads(pane: *const u8, editor: *const u8, channel: u64, app: *m
    if reads.is_empty() {
       return;
    }
+   let mut waiting = Vec::new();
+   for read in reads {
+      match read.wants {
+         Wants::Text(done) => waiting.push(done),
+         Wants::Drawn(done) => {
+            let _ = done.send(());
+         },
+      }
+   }
+   if waiting.is_empty() {
+      return;
+   }
    // SAFETY: forwarded from the caller.
    if let Some(text) = unsafe { crate::modal::editor_text(app, editor) } {
-      for read in reads {
-         let _ = read.done.send(text.clone());
+      for done in waiting {
+         let _ = done.send(text.clone());
       }
    }
 }
@@ -547,7 +575,6 @@ unsafe fn answer_reads(pane: *const u8, editor: *const u8, channel: u64, app: *m
 pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize) {
    let Some(input) = INPUT.get() else { return };
    UI_THREAD.get_or_init(|| thread::current().id());
-   #[cfg(x86_desktop)]
    record_pane(
       &mut BY_PANE.lock().unwrap_or_else(PoisonError::into_inner),
       pane,
@@ -603,7 +630,10 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       return;
    }
    let edits: Vec<_> = pending
-      .extract_if(.., |edit| edit.channel == channel as u64)
+      .extract_if(.., |edit| {
+         edit.channel == channel as u64
+            && (edit.focus || crate::clients::reads_as(pane.addr(), edit.front))
+      })
       .collect();
    drop(pending);
    // SAFETY: the pane owns this editor entity. Its render has returned and

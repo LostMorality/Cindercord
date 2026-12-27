@@ -43,7 +43,6 @@ use crate::{
    show_all_badges,
    skip_blocked_profile_prompt,
    spotify_premium,
-   still_typing_dots,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,7 +66,6 @@ pub enum Patch {
    NoAdoptTagPrompt,
    NoQuestsOnStartup,
    PlainTypingDots,
-   StillTypingDots,
    PlainStatusIcons,
    ColorMobileStatus,
    RemoveActivitySection,
@@ -113,7 +111,6 @@ impl Patch {
          Self::NoAdoptTagPrompt => "adopt tag prompt",
          Self::NoQuestsOnStartup => "quests on startup",
          Self::PlainTypingDots => "typing styles",
-         Self::StillTypingDots => "typing dots",
          Self::PlainStatusIcons => "status shapes",
          Self::ColorMobileStatus => "phone status color",
          Self::RemoveActivitySection => "member list activity section",
@@ -156,7 +153,6 @@ impl Patch {
          Self::NoAdoptTagPrompt => no_adopt_tag_prompt::acquire(),
          Self::NoQuestsOnStartup => no_quests_on_startup::acquire(),
          Self::PlainTypingDots => plain_typing_dots::acquire(),
-         Self::StillTypingDots => still_typing_dots::acquire(),
          Self::PlainStatusIcons => plain_status_icons::acquire(),
          Self::ColorMobileStatus => plain_status_icons::acquire_phones(),
          Self::RemoveActivitySection => remove_activity_section::acquire(),
@@ -199,7 +195,6 @@ impl Patch {
          Self::NoAdoptTagPrompt => no_adopt_tag_prompt::release(),
          Self::NoQuestsOnStartup => no_quests_on_startup::release(),
          Self::PlainTypingDots => plain_typing_dots::release(),
-         Self::StillTypingDots => still_typing_dots::release(),
          Self::PlainStatusIcons => plain_status_icons::release(),
          Self::ColorMobileStatus => plain_status_icons::release_phones(),
          Self::RemoveActivitySection => remove_activity_section::release(),
@@ -241,7 +236,6 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    feature("no_adopt_tag_prompt", || no_adopt_tag_prompt::install(ix));
    feature("no_quests_on_startup", || no_quests_on_startup::install(ix));
    feature("plain_typing_dots", || plain_typing_dots::install(ix));
-   feature("still_typing_dots", || still_typing_dots::install(ix));
    feature("plain_status_icons", || plain_status_icons::install(image, ix));
    feature("remove_activity_section", || remove_activity_section::install(ix));
    feature("remove_channel_suggestions", || remove_channel_suggestions::install(ix));

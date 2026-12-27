@@ -192,8 +192,8 @@ pub struct PanelSpec {
    pub buttons:  Vec<PanelButtonSpec>,
 }
 
-/// The wait for the shortcut [`Platform::record_shortcut`] started recording.
-pub type ShortcutWait = Box<dyn FnOnce() -> Option<ShortcutSpec> + Send>;
+/// A recording's cancellation ID and the wait for its result.
+pub type ShortcutWait = (u64, Box<dyn FnOnce() -> Option<ShortcutSpec> + Send>);
 
 pub type ChoiceWait = Box<dyn FnOnce() -> Result<Option<u32>, UiRefusal>>;
 
@@ -236,7 +236,8 @@ pub enum Tweak {
    NoDeleteConfirm,
    /// Stops F1 from opening Discord's help page.
    NoF1,
-   /// Pressing a mention of a user Discord has not loaded fetches their profile.
+   /// Pressing a mention of a user Discord has not loaded fetches their
+   /// profile.
    OpenUnloadedUsers,
    /// Every reaction added goes out as a super reaction.
    SuperReactions,
@@ -257,14 +258,20 @@ pub enum Tweak {
    MiddleClickAutoscroll,
    /// New and deleted messages appear and disappear without fading.
    NoAnimationMessageFade,
+   /// Typing dots stay still, as while the window isn't focused.
+   NoAnimationTypingDots,
    /// Use a member or role's color in an otherwise plain label.
    RoleColors(RoleColorPlace),
+   /// Jumping to a message by a blocked, ignored or likely-spam user goes
+   /// ahead without the unblock dialog.
+   NoUnblockToJump,
    /// In a message box Enter starts a new line and Ctrl+Enter sends.
    CtrlEnterSend,
    /// A GIF chosen in the picker goes into the message box instead of being
    /// sent.
    GifPaste,
-   /// A newly opened GIF picker shows the favorites, one step back from the categories.
+   /// A newly opened GIF picker shows the favorites, one step back from the
+   /// categories.
    GifPickerFavorites,
    /// Build the expanded Shift toolbar on message hover. Windows x64 only.
    ExpandedMessageToolbar,
@@ -292,9 +299,6 @@ pub enum Tweak {
    /// Voice channels without the Use Voice Activity permission no longer force
    /// push to talk. Client side only.
    NoPushToTalk,
-   /// Jumping to a message by a blocked, ignored or likely-spam user goes
-   /// ahead without the unblock dialog.
-   NoUnblockToJump,
    /// A message that is one link to an inline image or GIF keeps its text.
    KeepImageLinks,
    /// Relative times round down, so 1.6 years reads "a year ago".
@@ -318,14 +322,16 @@ pub enum Tweak {
    CommandsWhileReplying,
    /// Pinning and unpinning a message skip Discord's confirm dialog.
    BypassPinPrompt,
-   /// Opening a blocked user's profile skips the prompt asking whether to view it.
+   /// Opening a blocked user's profile skips the prompt asking whether to view
+   /// it.
    SkipBlockedProfilePrompt,
-   /// A profile you sent a friend request to offers to cancel it in place of a disabled Pending
-   /// button.
+   /// A profile you sent a friend request to offers to cancel it in place of a
+   /// disabled Pending button.
    CancelFriendRequest,
    /// Forwarding skips the client's NSFW channel check.
    NoForwardNsfwCheck,
-   /// Polls show their vote counts wherever the client asks `can_show_vote_counts`.
+   /// Polls show their vote counts wherever the client asks
+   /// `can_show_vote_counts`.
    ShowPollVoteCounts,
    /// The server owner's crown shows in large servers too.
    ForceOwnerCrown,
@@ -333,26 +339,30 @@ pub enum Tweak {
    AdvancedPermissions,
    /// A channel's permission page leaves out the simplified permissions card.
    HideSimplifiedPermissions,
-   /// Role and permission edits skip the lockout prevention check ("Pretty sure you don't want to
-   /// do this").
+   /// Role and permission edits skip the lockout prevention check ("Pretty sure
+   /// you don't want to do this").
    NoPermissionLockout,
-   /// Channel and permission edits skip the check that keeps a server compatible with onboarding.
+   /// Channel and permission edits skip the check that keeps a server
+   /// compatible with onboarding.
    NoOnboardingRequirements,
    /// Pending friend requests list newest first.
    SortFriendRequests,
    /// Each pending friend request shows the date it arrived.
    FriendRequestDates,
-   /// Settings' blocked accounts have a search box, and each blocked or ignored account a button
-   /// showing its profile.
+   /// Settings' blocked accounts have a search box, and each blocked or ignored
+   /// account a button showing its profile.
    BlockedUserTools,
-   /// The client takes the linked Spotify account as Premium, so Listen Along works on a free one.
+   /// The client takes the linked Spotify account as Premium, so Listen Along
+   /// works on a free one.
    SpotifyPremium,
-   /// Copy Message Link copies a discord.com link whichever build (PTB, Canary) runs.
+   /// Copy Message Link copies a discord.com link whichever build (PTB, Canary)
+   /// runs.
    NormalizeMessageLinks,
-   /// Names show tags for owners, administrators, moderators and the like, drawn like Discord's BOT
-   /// and APP tags.
+   /// Names show tags for owners, administrators, moderators and the like,
+   /// drawn like Discord's BOT and APP tags.
    MoreUserTags,
-   /// Joining voice no longer sets the automatic default hang status. One you pick yourself stays.
+   /// Joining voice no longer sets the automatic default hang status. One you
+   /// pick yourself stays.
    NoDefaultHangStatus,
    /// Muted servers keep their activity badge in the server list.
    MutedServersActivityBadge,
@@ -364,13 +374,16 @@ pub enum Tweak {
    RemoveActivitySection,
    /// Profiles show every badge in place of collapsing the rest behind +n.
    ShowAllBadges,
-   /// The server list's voice indicator hides when every active voice channel is muted.
+   /// The server list's voice indicator hides when every active voice channel
+   /// is muted.
    HideMutedVoiceIndicator,
    /// The server sidebar leaves out the Suggested channels category.
    RemoveChannelSuggestions,
-   /// Streams and videos of a call keep playing while Discord is unfocused, hidden or minimized.
+   /// Streams and videos of a call keep playing while Discord is unfocused,
+   /// hidden or minimized.
    NeverPausePreviews,
-   /// A collapsed category shows none of its channels and threads, unread and mentioned ones too.
+   /// A collapsed category shows none of its channels and threads, unread and
+   /// mentioned ones too.
    HideCollapsedChannels,
    /// The channel list keeps the channels a server moved into its Server Guide.
    ShowResourceChannels,
@@ -384,33 +397,48 @@ pub enum Tweak {
    AccountStandingButton,
    /// No gap between a code block and the text under it.
    FixCodeblockGap,
-   /// Pasting a link over selected text pastes the link, not a masked link. Desktop has no native
-   /// switch for it: the no-masked-url-paste plugin does it through the composer `paste` filter.
+   /// Pasting a link over selected text pastes the link, not a masked link.
+   /// Desktop has no native switch for it: the no-masked-url-paste plugin does
+   /// it through the composer `paste` filter.
    NoMaskedUrlPaste,
    /// Discord no longer opens Quests when it starts.
    NoQuestsOnStartup,
    /// The typing bar shows the plain dots, not the typer's custom typing style.
    PlainTypingDots,
-   /// Typing dots stay still, as while the window isn't focused.
-   StillTypingDots,
-   /// Every status is drawn as the filled circle of the online one, in its own color.
+   /// Every status is drawn as the filled circle of the online one, in its own
+   /// color.
    PlainStatusIcons,
    /// The phone of a status stays when it is idle or do not disturb.
    ColorMobileStatus,
    /// Settings opens without its slide-in animation and delay.
    NoSettingsAnimation,
-   /// The message context menu quick reaction row shows this many reactions, 1 to 42.
+   /// The message context menu quick reaction row shows this many reactions, 1
+   /// to 42.
    MenuQuickReactions(u8),
-   /// The image crop tool zooms in this many times, 2 to 16, for avatars, banners and icons.
+   /// The image crop tool zooms in this many times, 2 to 16, for avatars,
+   /// banners and icons.
    AvatarZoom(u8),
-   /// This many accounts can be saved for switching, 0 for any number. No saved login is dropped,
-   /// also not once the tweak is let go.
+   /// This many accounts can be saved for switching, 0 for any number. No saved
+   /// login is dropped, also not once the tweak is let go.
    MaxAccounts(u32),
    StreamCodecs(crate::codecs::Preferences),
    /// Video codecs never encoded, on top of any [`Self::StreamCodecs`].
    StreamCodecsOff(crate::codecs::Disabled),
+   /// The message with this id arrives without a sound, a desktop notification
+   /// or a taskbar flash. Windows x86-64 only.
+   SilenceAlert(u64),
+   /// `YouTube` embeds strip the ads from the player's responses. Reaches the
+   /// next embed that opens. Android and x86-64 Windows and Linux.
+   YoutubeEmbedAds,
+   /// A `YouTube` embed the video's owner keeps off other sites reopens on
+   /// `youtube-nocookie.com`. x86-64 Windows and Linux only.
+   YoutubeEmbedUnblock,
    /// Away this many minutes without input, Discord goes idle; 0 never.
    IdleTimeout(u16),
+   /// The bars of a voice message that plays are as tall as each pitch is loud.
+   VoiceMessageSpectrum,
+   /// The wave of a voice message that plays is a line over its bars.
+   VoiceMessageWave,
 }
 
 /// What a [`Tweak::Folders`] does to server folders.
@@ -498,6 +526,8 @@ const MENU_QUICK_REACTIONS: &str = "menu-quick-reactions-";
 const AVATAR_ZOOM: &str = "avatar-zoom-";
 /// The name of [`Tweak::MaxAccounts`] before its count.
 const MAX_ACCOUNTS: &str = "max-accounts-";
+/// The name of [`Tweak::SilenceAlert`] before its message's id.
+const SILENCE_ALERT: &str = "silence-alert-";
 const IDLE_TIMEOUT: &str = "idle-timeout-";
 
 /// The names wasm plugins take tweaks by, in `tweaks.take`.
@@ -529,22 +559,26 @@ impl FromStr for Tweak {
          "spotify-keep-activity-when-idle" => Self::SpotifyKeepActivityWhenIdle,
          "spotify-free-listen-along" => Self::SpotifyFreeListenAlong,
          "unlock-stream-quality" => Self::UnlockStreamQuality,
+         "youtube-embed-ads" => Self::YoutubeEmbedAds,
+         "youtube-embed-unblock" => Self::YoutubeEmbedUnblock,
          "wheel-line-height" => Self::WheelLineHeight,
          "middle-click-autoscroll" => Self::MiddleClickAutoscroll,
          "no-animation-message-fade" => Self::NoAnimationMessageFade,
+         // Cindercord's own name for it from before Sunbird had one.
+         "no-animation-typing-dots" | "still-typing-dots" => Self::NoAnimationTypingDots,
          "role-color-mentions" => Self::RoleColors(RoleColorPlace::Mentions),
          "role-color-member-list" => Self::RoleColors(RoleColorPlace::MemberList),
          "role-color-voice-users" => Self::RoleColors(RoleColorPlace::VoiceUsers),
          "role-color-reactors" => Self::RoleColors(RoleColorPlace::Reactors),
          "role-color-poll-voters" => Self::RoleColors(RoleColorPlace::PollVoters),
          "mic-loopback" => Self::MicLoopback,
+         "no-unblock-to-jump" => Self::NoUnblockToJump,
          "ctrl-enter-send" => Self::CtrlEnterSend,
          "gif-paste" => Self::GifPaste,
          "gif-picker-favorites" => Self::GifPickerFavorites,
          "solid-surfaces" => Self::SolidSurfaces,
          "no-onboarding-delay" => Self::NoOnboardingDelay,
          "no-push-to-talk" => Self::NoPushToTalk,
-         "no-unblock-to-jump" => Self::NoUnblockToJump,
          "keep-image-links" => Self::KeepImageLinks,
          "floor-relative-time" => Self::FloorRelativeTime,
          "forward-to-self" => Self::ForwardToSelf,
@@ -589,7 +623,6 @@ impl FromStr for Tweak {
          "no-masked-url-paste" => Self::NoMaskedUrlPaste,
          "no-quests-on-startup" => Self::NoQuestsOnStartup,
          "plain-typing-dots" => Self::PlainTypingDots,
-         "still-typing-dots" => Self::StillTypingDots,
          "plain-status-icons" => Self::PlainStatusIcons,
          "color-mobile-status" => Self::ColorMobileStatus,
          "no-settings-animation" => Self::NoSettingsAnimation,
@@ -601,6 +634,8 @@ impl FromStr for Tweak {
          "folder-close-others" => Self::Folders(FolderAct::CloseOthers),
          "folder-close-selected" => Self::Folders(FolderAct::CloseSelected),
          "folder-force-open" => Self::Folders(FolderAct::ForceOpen),
+         "voice-message-spectrum" => Self::VoiceMessageSpectrum,
+         "voice-message-wave" => Self::VoiceMessageWave,
          _ => {
             if let Some(look) = name.strip_prefix(HORIZONTAL_SERVERS) {
                return look.parse().map(Self::HorizontalServers);
@@ -625,6 +660,9 @@ impl FromStr for Tweak {
             }
             if let Some(count) = name.strip_prefix(MAX_ACCOUNTS) {
                return count.parse().map(Self::MaxAccounts).map_err(drop);
+            }
+            if let Some(message) = name.strip_prefix(SILENCE_ALERT) {
+               return message.parse().map(Self::SilenceAlert).map_err(drop);
             }
             if let Some(minutes) = name.strip_prefix(IDLE_TIMEOUT) {
                return minutes.parse().map(Self::IdleTimeout).map_err(drop);
@@ -723,6 +761,9 @@ pub enum Decoration {
    ComposerCount,
    /// Over the member list, by the open channel's id. Desktop only.
    MemberListTop,
+   /// Inside a message's reaction pills, each drawing the piece at its
+   /// reaction's index, by message id.
+   MessageReactions,
 }
 
 /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show
@@ -1670,12 +1711,14 @@ impl Surface {
    }
 
    /// [`Self::needs`] for operation or event `what`. Asking the server for
-   /// members brings what the gateway does, and leaving idle changes nothing
-   /// a pointer move wouldn't.
+   /// members brings what the gateway does, resending the voice state is for
+   /// the hooks that change it, and leaving idle changes nothing a pointer
+   /// move wouldn't.
    #[must_use]
    pub fn needs_for(self, what: &str) -> Option<Permission> {
       match (self, what) {
          (Self::Presence, "request-members" | "members-chunk") => Some(Permission::Gateway),
+         (Self::Presence, "set-voice-state") => Some(Permission::GatewaySend),
          (Self::Presence, "exit-idle" | "idle-return") => None,
          _ => self.needs(),
       }
@@ -1839,6 +1882,15 @@ pub struct MessageFold {
    pub other: String,
 }
 
+/// Why a plugin's secret could not be read or kept.
+#[derive(Clone, Debug, flub::Error)]
+pub enum SecretError {
+   #[error("this system keeps no secrets for plugins yet")]
+   NotOnThisPlatform,
+   #[error("{0}")]
+   Failed(String),
+}
+
 /// Why a theme or font change did not happen.
 #[derive(Clone, Debug)]
 pub enum LookError {
@@ -1929,6 +1981,14 @@ pub enum Holding {
    StreamCodecs(u64),
    Tweak(u64),
    Hidden(u64),
+}
+
+/// The composer a button was pressed in. Mobile also checks the mirrored input
+/// because a new channel can replace the box before a plugin responds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComposerTarget {
+   pub channel: u64,
+   pub input:   Option<i32>,
 }
 
 /// What the user has open.
@@ -2308,8 +2368,8 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
-   /// Ends the recording plugin `owner` started, which then takes no key.
-   fn cancel_shortcut_recording(&self, _owner: &str) {}
+   /// Ends only the recording with the ID returned by `record_shortcut`.
+   fn cancel_shortcut_recording(&self, _id: u64) {}
 
    /// Whether this platform can draw wasm user panels now.
    fn user_panels(&self) -> Result<(), UiRefusal> {
@@ -2383,14 +2443,28 @@ pub trait Platform: Sync {
       Here::default()
    }
 
-   fn insert_composer(&self, _text: &str) -> Result<(), UiRefusal> {
+   /// Input identity on hosts that mirror a single composer.
+   fn composer_input(&self) -> Option<i32> {
+      None
+   }
+
+   fn insert_composer(
+      &self,
+      _target: Option<ComposerTarget>,
+      _text: &str,
+   ) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
-   /// What the open channel's message box holds, or `None` without one to read
-   /// and when it may be another account's than the one in front.
-   fn composer_text(&self) -> Option<String> {
+   /// What the requested or open channel's message box holds, or `None` without
+   /// one to read and when it may be another account's than the one in
+   /// front.
+   fn composer_text(&self, _target: Option<ComposerTarget>) -> Option<String> {
       None
+   }
+
+   fn composer_visible(&self, _target: ComposerTarget) -> bool {
+      false
    }
 
    /// Starts `gesture` on `message` as a double tap that picked it would.
@@ -2587,6 +2661,22 @@ pub trait Platform: Sync {
    /// Show an existing export directory in the file manager. Blocks.
    fn show_folder(&self, _dir: &Path) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// The secret plugin `plugin` keeps as `name` in the system's store. Blocks,
+   /// also while the system asks the user to unlock the store.
+   fn secret(&self, _plugin: &str, _name: &str) -> Result<Option<String>, SecretError> {
+      Err(SecretError::NotOnThisPlatform)
+   }
+
+   /// Keeps `value` there, or removes what was kept when `None`. Blocks.
+   fn set_secret(
+      &self,
+      _plugin: &str,
+      _name: &str,
+      _value: Option<&str>,
+   ) -> Result<(), SecretError> {
+      Err(SecretError::NotOnThisPlatform)
    }
 
    /// Native Save As dialog. Blocks until the user chooses a path or cancels.

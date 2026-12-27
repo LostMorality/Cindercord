@@ -146,7 +146,7 @@ struct NoNitroUpsell;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_read],
    description: "Removes all of Discord's nitro upsells by tricking the client into thinking you have nitro.",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.24.1700",
    author: "thororen",
 )]
@@ -201,7 +201,7 @@ impl Plugin for NoNitroUpsell {
       Verdict::Keep
    }
 
-   fn stopping() {
+   fn leaving() {
       STOPPED.set(true);
       // Or it would raise the account again on its way.
       HOOKS.take();

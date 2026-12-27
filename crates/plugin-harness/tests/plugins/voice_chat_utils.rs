@@ -110,6 +110,7 @@ scenario!(callers_listed_at_login_count, |app| {
 
 scenario!(mentions_everyone_else_in_join_order, |app| {
    let (_, channel) = call(app);
+   let _open = app.dm().open();
    tools(app).press_row(MENTION, channel);
    assert_eq!(app.composed(), ["<@90> <@80> "]);
 });
@@ -241,6 +242,7 @@ scenario!(turned_on_during_a_call_it_knows_who_is_there, |app| {
    let (_, channel) = call(app);
    app.turn(true);
    assert!(tools(app).shown_on(channel));
+   let _open = app.dm().open();
    tools(app).press_row(MENTION, channel);
    assert_eq!(app.composed(), ["<@90> <@80> "]);
 });

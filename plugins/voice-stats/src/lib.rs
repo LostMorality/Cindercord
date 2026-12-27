@@ -350,7 +350,7 @@ struct VoiceStats;
 #[sunbird_sdk::plugin(
    grants: [gateway, surfaces],
    description: "Shows how long you've spent in voice with each user in their profile",
-   version: "1.1.0",
+   version: "1.1.1",
    min_sunbird: "2026.12.24.1700",
    author: "Moowi",
    tags: Hook,
@@ -384,7 +384,7 @@ impl Plugin for VoiceStats {
       Ok(())
    }
 
-   fn stopping() {
+   fn leaving() {
       STATE.with_borrow_mut(|state| state.stop(now()));
    }
 

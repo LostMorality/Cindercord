@@ -1,5 +1,5 @@
 //! Frames of our own on Discord's gateway connection, for the `presence`
-//! surface's `request-members`.
+//! surface's `request-members` and `set-voice-state`.
 //!
 //! A sink takes a frame only after its `poll_ready`, from the task that owns
 //! it. The gateway's task polls its socket's stream with the same waker it
@@ -42,13 +42,21 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_runtime::SurfaceError;
+use phoenix_runtime::{
+   SurfaceError,
+   gateway::{
+      SendAction,
+      observe_send,
+   },
+   voice::VoiceState,
+};
 use phoenix_sigs::{
    Found,
    locate::gateway::GatewaySink,
 };
 use serde::Deserialize;
 use serde_json::{
+   Map,
    Value,
    json,
    value::RawValue,
@@ -61,6 +69,7 @@ use crate::gateway_send::{
 
 const HEARTBEAT: u32 = 1;
 const IDENTIFY: u32 = 2;
+const VOICE_STATE: u32 = 4;
 const RESUME: u32 = 6;
 const REQUEST_MEMBERS: u32 = 8;
 /// Discord sends its less pressing frames only while fewer than this left in
@@ -71,6 +80,12 @@ const WINDOW: Duration = Duration::from_secs(60);
 const WAITING_MAX: usize = 20;
 /// How long a frame waits before it is given up.
 const WAIT: Duration = Duration::from_secs(60);
+/// How long a voice state update waits, as the call it is about goes on
+/// changing.
+const VOICE_WAIT: Duration = Duration::from_secs(10);
+/// How long the client can still name the call a voice state update of its own
+/// just left.
+const VOICE_ANSWER: Duration = Duration::from_secs(3);
 /// How long after signing in a socket counts as signed in when Discord has
 /// not said anything on it itself.
 const SIGN_IN: Duration = Duration::from_secs(10);
@@ -127,6 +142,13 @@ struct Sink {
    guilds:    VecDeque<u64>,
    sent:      VecDeque<Instant>,
    waiting:   VecDeque<Waiting>,
+   /// The voice state update Discord last sent, before any hook, while it puts
+   /// the account in a call.
+   voice:     Option<Map<String, Value>>,
+   /// When Discord sent it.
+   voice_at:  Instant,
+   /// Until when `voice` is to go out again.
+   voice_due: Option<Instant>,
    /// Whether a frame of ours is in it but not on the wire yet.
    flushing:  bool,
 }
@@ -137,6 +159,8 @@ enum Turn {
    Nothing,
    Flush,
    Send(String),
+   /// The voice state update, which the send hooks have yet to see.
+   Voice(String),
    /// The budget is used up until then.
    Later(Duration),
 }
@@ -159,6 +183,9 @@ impl Sink {
          guilds: VecDeque::new(),
          sent: VecDeque::new(),
          waiting: VecDeque::new(),
+         voice: None,
+         voice_at: now,
+         voice_due: None,
          flushing: false,
       }
    }
@@ -176,8 +203,19 @@ impl Sink {
             self.signed_in = Some(now);
             self.live = false;
             self.spoke = now;
+            if op == IDENTIFY {
+               self.voice = None;
+               self.voice_due = None;
+            }
          },
          _ => {
+            if op == VOICE_STATE {
+               self.voice = d
+                  .and_then(|d| serde_json::from_str::<Map<String, Value>>(d.get()).ok())
+                  .filter(|voice| channel_of(voice).is_some());
+               self.voice_at = now;
+               self.voice_due = None;
+            }
             self.live = self.signed_in.is_some();
             self.spoke = now;
             for guild in d.map_or_else(Vec::new, |d| guilds_in(d.get())) {
@@ -210,7 +248,8 @@ impl Sink {
          return Turn::Flush;
       }
       self.waiting.retain(|frame| now < frame.expires);
-      if self.waiting.is_empty() {
+      self.voice_due = self.voice_due.filter(|expires| now < *expires);
+      if !self.busy() {
          return Turn::Nothing;
       }
       if let Some(at) = self.signed_in.filter(|_| !self.ready(now)) {
@@ -223,14 +262,91 @@ impl Sink {
          let frees = self.sent[self.sent.len() - BUDGET] + WINDOW;
          return Turn::Later(frees.saturating_duration_since(now));
       }
+      if let Some(voice) = self.voice.as_ref().filter(|_| self.voice_due.is_some()) {
+         return Turn::Voice(json!({ "op": VOICE_STATE, "d": voice }).to_string());
+      }
       self
          .waiting
          .front()
          .map_or(Turn::Nothing, |frame| Turn::Send(frame.text.clone()))
    }
 
+   /// Whether its voice state update is so new that the client may not have
+   /// followed it yet.
+   fn unanswered(&self, now: Instant) -> bool {
+      now.saturating_duration_since(self.voice_at) < VOICE_ANSWER
+   }
+
    const fn busy(&self) -> bool {
-      self.flushing || !self.waiting.is_empty()
+      self.flushing || !self.waiting.is_empty() || self.voice_due.is_some()
+   }
+}
+
+fn channel_of(voice: &Map<String, Value>) -> Option<u64> {
+   voice.get("channel_id")?.as_str()?.parse().ok()
+}
+
+/// The calls the signed-in accounts are in from this client.
+fn own_calls() -> Vec<VoiceState> {
+   let mut calls = phoenix_runtime::voice::states(None);
+   calls.retain(|call| call.this_client);
+   calls
+}
+
+/// Which of `sinks` can send their voice state update again without moving
+/// their account out of `calls`, which are this client's.
+fn in_calls(sinks: &mut [Sink], calls: &[VoiceState], now: Instant) -> Vec<bool> {
+   // Someone else can have moved the account since it joined. With one account
+   // there is no doubt whose call it is.
+   if let ([sink], [call]) = (&mut *sinks, calls)
+      && !sink.unanswered(now)
+      && let Some(voice) = &mut sink.voice
+   {
+      voice.insert("channel_id".to_owned(), call.channel.to_string().into());
+      voice.insert(
+         "guild_id".to_owned(),
+         call.guild.map(|guild| guild.to_string()).into(),
+      );
+   }
+   let channels = sinks
+      .iter()
+      .filter_map(|sink| channel_of(sink.voice.as_ref()?))
+      .collect::<Vec<_>>();
+   let alone = channels.len() == 1;
+   sinks
+      .iter()
+      .map(|sink| {
+         let Some(channel) = sink.voice.as_ref().and_then(channel_of) else {
+            return false;
+         };
+         let joined = calls.iter().filter(|call| call.channel == channel).count();
+         // More sinks than calls means one was put out of the channel, and its
+         // frame would bring it back.
+         (alone && sink.unanswered(now)) || channels.iter().filter(|&&held| held == channel).count() <= joined
+      })
+      .collect()
+}
+
+/// Marks the voice state update of every sink with one of `calls` to go out
+/// again. Answers how many will.
+fn mark_voice(sinks: &mut [Sink], calls: &[VoiceState], now: Instant) -> usize {
+   let ours = in_calls(sinks, calls, now);
+   for (sink, _) in sinks.iter_mut().zip(&ours).filter(|(_, ours)| **ours) {
+      sink.voice_due = Some(now + VOICE_WAIT);
+   }
+   ours.into_iter().filter(|ours| *ours).count()
+}
+
+/// Drops the waiting voice state updates of accounts whose call ended or moved
+/// while they waited.
+fn recheck_voice(sinks: &mut [Sink], calls: &[VoiceState], now: Instant) {
+   if sinks.iter().all(|sink| sink.voice_due.is_none()) {
+      return;
+   }
+   for (ours, sink) in in_calls(sinks, calls, now).into_iter().zip(sinks) {
+      if !ours {
+         sink.voice_due = None;
+      }
    }
 }
 
@@ -407,8 +523,10 @@ pub unsafe fn pump(cx: *mut c_void) {
    // SAFETY: as in [`poll_ready_detour`].
    let waker = unsafe { &**cx.cast::<*const Waker>() };
    let now = Instant::now();
+   let joined = own_calls();
    let (at, turn) = {
       let mut sinks = sinks();
+      recheck_voice(&mut sinks, &joined, now);
       let Some(sink) = sinks.iter_mut().find(|sink| sink.waker.will_wake(waker)) else {
          return;
       };
@@ -420,14 +538,14 @@ pub unsafe fn pump(cx: *mut c_void) {
    let this = std::ptr::with_exposed_provenance_mut::<c_void>(at);
    let mut answer = [0_u64; ANSWER_WORDS];
    let out = answer.as_mut_ptr().cast::<c_void>();
-   match turn {
+   match &turn {
       Turn::Nothing => return,
       Turn::Later(wait) => {
-         wake_after(waker, wait);
+         wake_after(waker, *wait);
          return;
       },
       Turn::Flush => {},
-      Turn::Send(text) => {
+      Turn::Send(_) | Turn::Voice(_) => {
          // SAFETY: `this` is live, since its drop takes it off the list, and
          // this is its task, between two of Discord's own sends.
          unsafe { (calls.poll_ready)(out, this, cx) };
@@ -438,6 +556,26 @@ pub unsafe fn pump(cx: *mut c_void) {
             finish(at, false, now);
             return;
          }
+         let (text, voice) = match turn {
+            // Our frames go around the hook Discord's own pass.
+            Turn::Voice(text) => {
+               match observe_send(&text) {
+                  SendAction::Pass => (text, true),
+                  SendAction::Replace(text) => (text, true),
+                  SendAction::Drop => {
+                     if let Some(sink) = sinks().iter_mut().find(|sink| sink.at == at) {
+                        sink.voice_due = None;
+                     }
+                     if finish(at, true, now) {
+                        waker.wake_by_ref();
+                     }
+                     return;
+                  },
+               }
+            },
+            Turn::Send(text) => (text, false),
+            Turn::Nothing | Turn::Flush | Turn::Later(_) => return,
+         };
          // SAFETY: the message's text comes from Discord's allocator, and the
          // sink takes it over after a `poll_ready` that said yes.
          let taken = unsafe {
@@ -451,7 +589,11 @@ pub unsafe fn pump(cx: *mut c_void) {
             return;
          }
          if let Some(sink) = sinks().iter_mut().find(|sink| sink.at == at) {
-            sink.waiting.pop_front();
+            if voice {
+               sink.voice_due = None;
+            } else {
+               sink.waiting.pop_front();
+            }
             sink.count(now);
             sink.flushing = true;
          }
@@ -479,6 +621,7 @@ fn finish(at: usize, flushed: bool, now: Instant) -> bool {
          if !flushed {
             log::warn!("gateway requests: the socket took no frame");
             sink.waiting.clear();
+            sink.voice_due = None;
          }
          !matches!(sink.turn(now), Turn::Nothing)
       });
@@ -613,6 +756,37 @@ pub fn request_members(args: &str) -> Result<String, SurfaceError> {
    Ok(json!({ "nonce": nonce }).to_string())
 }
 
+/// Has the voice state update Discord last sent go out again, through the send
+/// hooks, for each account in a call from this client. Outside a call there is
+/// nothing to send.
+pub fn resend_voice(args: &str) -> Result<(), SurfaceError> {
+   if !serde_json::from_str::<Map<String, Value>>(args).is_ok_and(|args| args.is_empty()) {
+      return Err(SurfaceError::Invalid);
+   }
+   let calls = own_calls();
+   let (marked, wakers) = {
+      let mut sinks = sinks();
+      let marked = mark_voice(&mut sinks, &calls, Instant::now());
+      if marked > 0 {
+         BUSY.store(true, Ordering::Release);
+      }
+      let wakers = sinks
+         .iter()
+         .filter(|sink| sink.voice_due.is_some())
+         .map(|sink| sink.waker.clone())
+         .collect::<Vec<_>>();
+      drop(sinks);
+      (marked, wakers)
+   };
+   for waker in wakers {
+      waker.wake();
+   }
+   if marked < calls.len() {
+      return Err(SurfaceError::Failed);
+   }
+   Ok(())
+}
+
 /// The `members-chunk` payload for a `GUILD_MEMBERS_CHUNK`, `None` for one
 /// Discord asked for itself.
 pub fn chunk(data: &str) -> Option<String> {
@@ -707,6 +881,109 @@ mod tests {
       let later = now + Duration::from_secs(11);
       assert_eq!(sink.turn(later), Turn::Later(Duration::from_secs(49)));
       assert_eq!(sink.turn(now + WINDOW), Turn::Send("x".to_owned()));
+   }
+
+   fn call(user: u64, channel: u64) -> VoiceState {
+      VoiceState {
+         user,
+         channel,
+         guild: Some(5),
+         this_client: true,
+      }
+   }
+
+   fn joined(now: Instant, channel: u64) -> Sink {
+      let mut sink = sink(now);
+      sink.note(r#"{"op":2}"#, now);
+      let frame = json!({ "op": 4, "d": {
+         "guild_id": "5", "channel_id": channel.to_string(), "self_mute": true, "flags": 2,
+      } });
+      sink.note(&frame.to_string(), now);
+      sink
+   }
+
+   #[test]
+   fn the_last_voice_state_goes_out_again_once() {
+      let now = Instant::now();
+      let mut sinks = [joined(now, 6)];
+      assert_eq!(sinks[0].turn(now), Turn::Nothing);
+      assert_eq!(mark_voice(&mut sinks, &[call(1, 6)], now), 1);
+      let Turn::Voice(text) = sinks[0].turn(now) else {
+         panic!("no voice state update");
+      };
+      assert_eq!(
+         serde_json::from_str::<Value>(&text).unwrap(),
+         json!({ "op": 4, "d": {
+            "guild_id": "5", "channel_id": "6", "self_mute": true, "flags": 2,
+         } })
+      );
+      assert_eq!(sinks[0].turn(now + VOICE_WAIT), Turn::Nothing);
+
+      // Discord's own update went out in the meantime, which says it all.
+      assert_eq!(mark_voice(&mut sinks, &[call(1, 6)], now), 1);
+      sinks[0].note(r#"{"op":4,"d":{"guild_id":"5","channel_id":"6"}}"#, now);
+      assert_eq!(sinks[0].turn(now), Turn::Nothing);
+
+      sinks[0].note(r#"{"op":4,"d":{"guild_id":null,"channel_id":null}}"#, now);
+      assert_eq!(mark_voice(&mut sinks, &[call(1, 6)], now), 0);
+   }
+
+   #[test]
+   fn a_channel_switch_on_its_way_is_kept() {
+      let now = Instant::now();
+      let mut sinks = [joined(now, 7)];
+      // The client still names the channel before.
+      assert_eq!(mark_voice(&mut sinks, &[call(1, 6)], now), 1);
+      let Turn::Voice(text) = sinks[0].turn(now) else {
+         panic!("no voice state update");
+      };
+      assert!(text.contains(r#""channel_id":"7""#), "{text}");
+
+      // So is a join, next to an account that is in no call.
+      let mut two = [joined(now, 7), sink(now)];
+      assert_eq!(mark_voice(&mut two, &[], now), 1);
+      recheck_voice(&mut two, &[], now);
+      assert!(matches!(two[0].turn(now), Turn::Voice(_)));
+      assert_eq!(two[1].turn(now), Turn::Nothing);
+   }
+
+   #[test]
+   fn a_call_that_ended_while_waiting_is_not_joined_again() {
+      let now = Instant::now();
+      let mut sinks = [joined(now, 6)];
+      let now = now + VOICE_ANSWER;
+      assert_eq!(mark_voice(&mut sinks, &[call(1, 6)], now), 1);
+      recheck_voice(&mut sinks, &[call(1, 7)], now);
+      let Turn::Voice(text) = sinks[0].turn(now) else {
+         panic!("no voice state update");
+      };
+      assert!(text.contains(r#""channel_id":"7""#), "{text}");
+      recheck_voice(&mut sinks, &[], now);
+      assert_eq!(sinks[0].turn(now), Turn::Nothing);
+   }
+
+   #[test]
+   fn a_voice_state_never_moves_an_account() {
+      let now = Instant::now();
+      // Moved by someone else.
+      let mut one = [joined(now, 6)];
+      let mut two = [joined(now, 6), joined(now, 8)];
+      let mut same = [joined(now, 6), joined(now, 6)];
+      assert_eq!(mark_voice(&mut same, &[call(1, 6)], now), 0);
+      let now = now + VOICE_ANSWER;
+      assert_eq!(mark_voice(&mut one, &[call(1, 7)], now), 1);
+      let Turn::Voice(text) = one[0].turn(now) else {
+         panic!("no voice state update");
+      };
+      assert!(text.contains(r#""channel_id":"7""#), "{text}");
+
+      // With two accounts, only the one still in its channel.
+      assert_eq!(mark_voice(&mut two, &[call(1, 8)], now), 1);
+      assert_eq!(two[0].turn(now), Turn::Nothing);
+      assert!(matches!(two[1].turn(now), Turn::Voice(_)));
+
+      // One of the two was put out, and nothing tells which.
+      assert_eq!(mark_voice(&mut same, &[call(1, 6)], now), 0);
    }
 
    #[test]

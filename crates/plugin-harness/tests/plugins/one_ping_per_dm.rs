@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use phoenix_runtime::{
    SoundSource,
+   discord,
    gateway,
 };
 use plugin_harness::{
@@ -289,4 +290,29 @@ scenario!(only_the_held_back_sound_is_left_out, |app| {
    let other = app.user();
    arrives(app, 903, app.dm_with(other), other.id(), "");
    assert_eq!(app.skipping_sounds(), 0, "one nothing played for takes no other ping");
+});
+
+/// Has the client's own `path` request answered as Discord does.
+fn confirmed(app: &App, path: &str) {
+   let url = format!("https://discord.com/api/v9/{path}");
+   let response = discord::watch_response("POST", &url).expect("the ACK response hook");
+   let _ = discord::run_response_hooks(response, 204, Vec::new());
+   app.elapse(Duration::from_millis(50));
+}
+
+scenario!(only_a_confirmed_read_of_the_newest_message_counts, |app| {
+   let friend = app.user();
+   let dm = app.dm_with(friend);
+   arrives(app, 900, dm, friend.id(), "");
+   arrives(app, 901, dm, friend.id(), "");
+   app.elapse(PLAYED);
+   // A bulk one with no matching read state resets nothing.
+   confirmed(app, "read-states/ack-bulk");
+   confirmed(app, &format!("channels/{}/messages/900/ack", dm.id()));
+   arrives(app, 902, dm, friend.id(), "");
+   assert!(silent(app), "an older message was read");
+   app.elapse(PLAYED);
+   confirmed(app, &format!("channels/{}/messages/902/ack", dm.id()));
+   arrives(app, 903, dm, friend.id(), "");
+   assert!(!silent(app));
 });

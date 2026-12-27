@@ -22,13 +22,13 @@ struct NoTypingAnimation;
    platform: "desktop",
    grants: [],
    description: "Disables the CPU-intensive typing dots animation",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "AutumnVN",
-   min_sunbird: "2026.12.24.1700",
+   min_sunbird: "2026.12.27.0302",
 )]
 impl Plugin for NoTypingAnimation {
    async fn init() -> Result<(), String> {
-      match take(Tweak::StillTypingDots.name()) {
+      match take(Tweak::NoAnimationTypingDots.name()) {
          Ok(held) => HELD.set(Some(held)),
          Err(err) => {
             write(

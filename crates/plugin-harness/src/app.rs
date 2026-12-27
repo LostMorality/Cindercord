@@ -409,13 +409,15 @@ pub enum Change {
    Joined { server: u64, ago: Duration },
    /// Channel `channel` appears, marked age-restricted.
    AgeRestricted { channel: u64 },
-   /// The flags of `message` in `channel` change, told as an update with nothing
-   /// else in it.
+   /// The flags of `message` in `channel` change, told as an update with
+   /// nothing else in it.
    Flagged {
       message: u64,
       channel: u64,
       flags:   u64,
    },
+   /// Someone reacts to `message`.
+   Reacted { message: u64 },
    /// `user` starts typing in `channel`.
    Typing { user: u64, channel: u64 },
    /// The account blocks `user`.
@@ -450,6 +452,11 @@ struct QuestStatus {
 #[derive(Serialize)]
 struct QuestUpdate {
    user_status: QuestStatus,
+}
+
+#[derive(Serialize)]
+struct NewReaction {
+   message_id: String,
 }
 
 #[derive(Serialize)]
@@ -654,6 +661,12 @@ impl Change {
             };
             ("CHANNEL_CREATE", serde_json::to_string(&channel))
          },
+         Self::Reacted { message } => {
+            let reaction = NewReaction {
+               message_id: message.to_string(),
+            };
+            ("MESSAGE_REACTION_ADD", serde_json::to_string(&reaction))
+         },
          Self::DmCreated { channel, recipient } => {
             ("CHANNEL_CREATE", dm_channel_json(channel, recipient))
          },
@@ -768,6 +781,7 @@ pub enum Event {
    StreamCreate,
    StreamDelete,
    MessageCreate,
+   MessageAck,
    MessageUpdate,
    MessageDelete,
    UserGuildSettingsUpdate,
@@ -787,6 +801,7 @@ impl Event {
          Self::StreamCreate => "STREAM_CREATE",
          Self::StreamDelete => "STREAM_DELETE",
          Self::MessageCreate => "MESSAGE_CREATE",
+         Self::MessageAck => "MESSAGE_ACK",
          Self::MessageUpdate => "MESSAGE_UPDATE",
          Self::MessageDelete => "MESSAGE_DELETE",
          Self::UserGuildSettingsUpdate => "USER_GUILD_SETTINGS_UPDATE",
@@ -893,6 +908,8 @@ impl Draft {
 #[derive(Deserialize)]
 pub struct Received {
    #[serde(default)]
+   channel_id:        serde_json::Value,
+   #[serde(default)]
    content:           String,
    #[serde(default)]
    mentions:          Vec<Mentioned>,
@@ -957,6 +974,12 @@ struct ReceivedFile {
 const IS_SPOILER: u64 = 1 << 3;
 
 impl Received {
+   /// The channel the message was added to, when present on the event.
+   #[must_use]
+   pub fn channel_id(&self) -> Option<u64> {
+      phoenix_runtime::wasm::entities::snowflake(&self.channel_id)
+   }
+
    /// The display name its author shows under, where they set one.
    #[must_use]
    pub fn author_name(&self) -> Option<&str> {
@@ -1134,6 +1157,19 @@ struct Sticker {
    format_type: u8,
 }
 
+/// A reaction on a message, by `count` people.
+#[derive(Serialize)]
+struct Reaction {
+   count: u64,
+   emoji: Emoji,
+}
+
+#[derive(Serialize)]
+struct Emoji {
+   id:   Option<String>,
+   name: String,
+}
+
 /// A message forwarded in another, as Discord nests it.
 #[derive(Serialize)]
 struct Snapshot {
@@ -1181,6 +1217,8 @@ pub struct Message {
    stickers:   Vec<Sticker>,
    #[serde(rename = "message_snapshots", skip_serializing_if = "Vec::is_empty")]
    forwards:   Vec<Snapshot>,
+   #[serde(skip_serializing_if = "Vec::is_empty")]
+   reactions:  Vec<Reaction>,
 }
 
 impl Message {
@@ -1207,7 +1245,22 @@ impl Message {
          files:      Vec::new(),
          stickers:   Vec::new(),
          forwards:   Vec::new(),
+         reactions:  Vec::new(),
       }
+   }
+
+   /// With another reaction, `count` people's `name`, a custom emoji with an
+   /// `id`.
+   #[must_use]
+   pub fn reacted(mut self, name: &str, id: Option<u64>, count: u64) -> Self {
+      self.reactions.push(Reaction {
+         count,
+         emoji: Emoji {
+            id:   id.map(|id| id.to_string()),
+            name: name.to_owned(),
+         },
+      });
+      self
    }
 
    #[must_use]
@@ -1649,6 +1702,28 @@ impl App {
          id,
          spec,
       }
+   }
+
+   /// Every button the plugin mounted in `slot`, in that order.
+   #[must_use]
+   pub fn buttons(&self, slot: MountSlot) -> Vec<Button<'_>> {
+      RECORDER
+         .buttons(slot)
+         .into_iter()
+         .map(|(id, spec)| {
+            Button {
+               app: self,
+               id,
+               spec,
+            }
+         })
+         .collect()
+   }
+
+   /// How often the plugin had the client's voice state sent again.
+   #[must_use]
+   pub fn voice_resends(&self) -> usize {
+      RECORDER.voice_resends()
    }
 
    /// A new server the account is in, with no channels.
@@ -2128,6 +2203,18 @@ impl App {
    #[must_use]
    pub fn threaded(&self) -> Vec<u64> {
       RECORDER.threaded()
+   }
+
+   /// Draws the reaction the client calls `key` on `message`, the first time.
+   pub fn draw_reaction(&self, message: u64, key: &str) {
+      let payload = serde_json::json!({ "message": message.to_string(), "key": key });
+      self.surface_event(Surface::Reactions, "drawn", &payload.to_string());
+   }
+
+   /// The avatars the plugin shows in that reaction.
+   #[must_use]
+   pub fn reactors(&self, message: u64, key: &str) -> Vec<String> {
+      RECORDER.reactors(&message.to_string(), key)
    }
 
    /// How many plays of Discord's sounds the plugin left out so far.
@@ -2759,10 +2846,41 @@ impl App {
       RECORDER.pick(option);
    }
 
+   /// How many pickers and other dialogs with options the plugin has shown.
+   #[must_use]
+   pub fn pickers(&self) -> usize {
+      let calls = self.session.trace();
+      calls
+         .iter()
+         .filter(|call| call.starts_with("choose "))
+         .count()
+   }
+
    /// Has the user press `keys` at the next shortcut recording the plugin
    /// starts. A recording with no keys waiting runs out.
    pub fn press_when_recording(&self, keys: &Keys) {
       RECORDER.press_next(keys.0.clone());
+   }
+
+   /// The shortcuts the plugin holds while Discord is focused, oldest first.
+   #[must_use]
+   pub fn shortcuts(&self) -> Vec<Keys> {
+      RECORDER.shortcuts().into_iter().map(|(_, spec)| Keys(spec)).collect()
+   }
+
+   /// Presses `keys` in Discord and waits for the plugin to finish with it.
+   ///
+   /// # Panics
+   ///
+   /// When the plugin holds no such shortcut.
+   pub fn press_shortcut(&self, keys: &Keys) {
+      let (id, _) = RECORDER
+         .shortcuts()
+         .into_iter()
+         .find(|(_, held)| *held == keys.0)
+         .unwrap_or_else(|| panic!("no shortcut on {keys:?} as {}", self.host));
+      phoenix_runtime::wasm_button_pressed(id);
+      self.settle();
    }
 
    /// The global shortcuts the plugin holds, oldest first.
@@ -2911,6 +3029,22 @@ impl App {
    #[must_use]
    pub fn copied(&self) -> Vec<String> {
       RECORDER.copied()
+   }
+
+   /// Fail the next visibility check while keeping the last selected channel.
+   pub fn miss_composer_check(&self) {
+      RECORDER.discord(|discord| discord.miss_composer_check = true);
+   }
+
+   /// How many times the plugin asked for a draft.
+   #[must_use]
+   pub fn draft_reads(&self) -> usize {
+      self
+         .session
+         .trace()
+         .iter()
+         .filter(|line| *line == "composer_text")
+         .count()
    }
 
    /// What the plugin typed into the message box, oldest first.
@@ -3368,6 +3502,12 @@ impl Server {
       Channel(RECORDER.discord(|discord| discord.add_channel(Some(self.0))))
    }
 
+   /// A new stage channel in it.
+   #[must_use]
+   pub fn stage(self) -> Channel {
+      Channel(RECORDER.discord(|discord| discord.add_stage(self.0)))
+   }
+
    /// `user` as a member of it, joining them first.
    pub fn member(self, user: User) -> Member {
       RECORDER.discord(|discord| discord.join(self.0, user.0));
@@ -3497,8 +3637,12 @@ impl Channel {
    /// Puts it on screen, where a press takes place.
    #[must_use]
    pub fn open(self) -> Self {
+      self.show(None)
+   }
+
+   fn show(self, beside: Option<u64>) -> Self {
       let server = RECORDER.discord(|discord| {
-         discord.open_channel(self.0);
+         discord.open_channel(self.0, beside);
          discord.open_server()
       });
       let place = serde_json::json!({
@@ -3510,6 +3654,18 @@ impl Channel {
          phoenix_runtime::wasm_surface_event(listener.id, &place);
       }
       self
+   }
+
+   /// Opens this channel with the other channel still visible beside it.
+   #[must_use]
+   pub fn open_beside(self, other: Self) -> Self {
+      self.show(Some(other.0))
+   }
+
+   /// The draft in this box, or none if the box is off screen.
+   #[must_use]
+   pub fn draft(self) -> Option<String> {
+      RECORDER.draft(Some(self.0))
    }
 
    #[must_use]
@@ -3965,6 +4121,15 @@ impl Button<'_> {
       self.spec.style
    }
 
+   /// The SVG source of its icon.
+   #[must_use]
+   pub fn svg(&self) -> Option<&str> {
+      match &self.spec.icon {
+         Some(phoenix_runtime::IconSpec::Svg(svg)) => Some(svg),
+         _ => None,
+      }
+   }
+
    /// The rows of the button's dropdown, each with whether it is picked.
    #[must_use]
    pub fn rows(&self) -> Vec<(&str, bool)> {
@@ -3991,6 +4156,17 @@ impl Button<'_> {
    /// When the plugin is still running ten seconds later.
    pub fn press(&self) {
       phoenix_runtime::wasm_button_pressed(self.id);
+      self.app.session.wait().expect("the plugin settles");
+   }
+
+   /// Presses it in the message box of `channel`, which a thread's can be
+   /// beside the open channel's.
+   ///
+   /// # Panics
+   ///
+   /// When the plugin is still running ten seconds later.
+   pub fn press_in(&self, channel: Channel) {
+      phoenix_runtime::wasm::imports::pressed(self.id, Some(channel.0));
       self.app.session.wait().expect("the plugin settles");
    }
 }

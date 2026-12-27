@@ -161,7 +161,7 @@ fn days(year: u64, month: u64, day: u64) -> Option<u64> {
 /// `2026-12-24 13:37`.
 fn date(text: &str) -> Option<u64> {
    let text = text.trim();
-   let end = text.find(|letter: char| matches!(letter, ',' | ' ' | 'T'))?;
+   let end = text.find([',', ' ', 'T'])?;
    let (day, time) = text.split_at(end);
    let time = time.trim_start_matches([',', ' ', 'T']);
    let parts = |by| {
@@ -195,27 +195,64 @@ fn span(text: &str) -> Option<usize> {
    ((1..=2).contains(&hours) && minutes == 2 && half).then_some(inner.len() + 2)
 }
 
-/// `text` with every `` `13:37` `` span as a Discord timestamp.
+fn ticks(text: &str) -> usize {
+   text.bytes().take(3).take_while(|&b| b == b'`').count()
+}
+
+/// A fence takes priority over unfinished inline code. Consume exactly three
+/// backticks so a fourth can open the next inline span.
+fn closing(text: &str, count: usize) -> Option<usize> {
+   if count == 3 {
+      return text.find("```");
+   }
+   let mut at = 0;
+   loop {
+      at += text[at..].find('`')?;
+      match ticks(&text[at..]) {
+         3 => return None,
+         run if run == count => return Some(at),
+         run => at += run,
+      }
+   }
+}
+
+/// Only a time between single backticks becomes a timestamp.
 fn stamp(text: &str) -> Option<String> {
    let mut out = String::with_capacity(text.len());
    let mut rest = text;
    let mut changed = false;
    while let Some(open) = rest.find('`') {
-      out.push_str(&rest[..open]);
-      rest = &rest[open..];
-      let Some(length) = span(rest) else {
-         out.push('`');
-         rest = &rest[1..];
+      let slashes = rest[..open]
+         .bytes()
+         .rev()
+         .take_while(|&b| b == b'\\')
+         .count();
+      if slashes % 2 == 1 {
+         // An escaped backtick is only text.
+         out.push_str(&rest[..=open]);
+         rest = &rest[open + 1..];
+         continue;
+      }
+      let count = ticks(&rest[open..]);
+      let (before, after) = rest.split_at(open + count);
+      let Some(close) = closing(after, count) else {
+         out.push_str(before);
+         rest = after;
          continue;
       };
-      match minutes(&rest[1..length - 1]).and_then(next) {
-         Some(at) => {
-            out.push_str(&format!("<t:{}:t>", at / 1000));
-            changed = true;
-         },
-         None => out.push_str(&rest[..length]),
+      let end = close + count;
+      if count == 1
+         && span(&rest[open..]).is_some()
+         && let Some(at) = minutes(&after[..close]).and_then(next)
+      {
+         out.push_str(&rest[..open]);
+         out.push_str(&format!("<t:{}:t>", at / 1000));
+         changed = true;
+      } else {
+         out.push_str(before);
+         out.push_str(&after[..end]);
       }
-      rest = &rest[length..];
+      rest = &after[end..];
    }
    out.push_str(rest);
    changed.then_some(out)
@@ -238,7 +275,7 @@ struct SendTimestamps;
    settings: Options,
    tags: Hook,
    description: "Send timestamps easily via chat box button & text shortcuts. Read the extended description!",
-   version: "1.1.1",
+   version: "1.1.2",
    min_sunbird: "2026.12.25.1200",
    author: "amaanq",
 )]

@@ -300,6 +300,8 @@ enum Mode {
 static MODE: OnceLock<Mode> = OnceLock::new();
 /// Whether the Cindercord entry was clicked since the last page change.
 static OPEN: AtomicBool = AtomicBool::new(false);
+/// Another Sunbird page was picked while one shows, not drawn yet.
+static SWAPPED: AtomicBool = AtomicBool::new(false);
 static ORIG_SECTION: OnceLock<OrigSection> = OnceLock::new();
 static ORIG_PUSH: OnceLock<PushFn> = OnceLock::new();
 static ORIG_SIDEBAR: OnceLock<SidebarFn> = OnceLock::new();
@@ -1073,7 +1075,10 @@ unsafe extern "C" fn sidebar_detour(
 ) -> *mut RawAnyElement {
    #[cfg(any(x86_desktop, target_os = "macos"))]
    // SAFETY: the Settings sidebar receives the live Window on GPUI's UI thread.
-   unsafe { crate::redraw::capture(crate::redraw::Target::Settings, window) };
+   unsafe {
+      crate::redraw::capture(crate::redraw::Target::Settings, window);
+      crate::redraw::capture_parent(crate::redraw::Target::SettingsPane, window);
+   }
    let Some(orig) = ORIG_SIDEBAR.get().copied() else {
       return sret;
    };
@@ -1416,7 +1421,10 @@ unsafe extern "C" fn page_clicked<const PAGE: usize>(
    gpui::select_tab(Tab::ALL[PAGE]);
    open();
    // The Settings redraw target is the page body's view, and the header
-   // showing the tab's title is Discord's own.
+   // showing the tab's title is Discord's own. On macOS a forced redraw draws
+   // only views that changed, so the header's is told too.
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::invalidate(&[crate::redraw::Target::SettingsPane]);
    crate::modal::force_redraw();
 }
 
@@ -1443,6 +1451,9 @@ unsafe extern "C" fn entry_clicked(
 
 /// Shows Cindercord and has the sidebar's redraw select page 24 under it.
 fn open() {
+   if OPEN.load(Ordering::Acquire) {
+      back_to_top();
+   }
    PENDING.store(true, Ordering::Release);
    OPEN.store(true, Ordering::Release);
    refresh();
@@ -1508,6 +1519,16 @@ pub fn show_cindercord() -> bool {
 pub fn open_cindercord() -> bool {
    crate::settings_pages::leave();
    open_for_plugin()
+}
+
+/// Has the next draw of the Sunbird page that shows start at its top.
+pub fn back_to_top() {
+   SWAPPED.store(true, Ordering::Release);
+}
+
+/// Whether the page now drawn takes the place of another Sunbird page, once.
+pub fn take_swapped() -> bool {
+   SWAPPED.swap(false, Ordering::AcqRel)
 }
 
 pub fn refresh() {

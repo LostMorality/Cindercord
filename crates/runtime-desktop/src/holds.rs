@@ -91,6 +91,7 @@ pub enum Hold {
    SoundVolume(u8),
    VolumeBoost(u16),
    MicLoopback,
+   SilentAlert(u64),
    Sound(u16, Clip),
    IdleTimeout(u16),
    HiddenGift,
@@ -103,13 +104,14 @@ pub enum Hold {
    Autoscroll,
    NativeTitlebar,
    NoMessageFade,
+   StillTypingDots,
    RoleColors(RoleColorPlace),
+   NoUnblockToJump,
    CtrlEnterSend,
    GifPaste,
    SolidSurfaces,
    NoOnboardingDelay,
    NoPushToTalk,
-   NoUnblockToJump,
    KeepImageLinks,
    FloorRelativeTime,
    ForwardToSelf,
@@ -126,6 +128,13 @@ pub enum Hold {
    ActiveAccountBadge,
    PlainFolders,
    Folders(FolderAct),
+   VoiceSpectrum,
+   VoiceWave,
+   /// `YouTube` embeds strip their ads ([`crate::embed_script`]).
+   YoutubeEmbedAds,
+   /// Refused `YouTube` embeds reopen on `youtube-nocookie.com`
+   /// ([`crate::embed_script`]).
+   YoutubeEmbedUnblock,
 }
 
 struct Held {
@@ -160,6 +169,7 @@ impl Hold {
          Self::SoundVolume(_) => "sound volume",
          Self::VolumeBoost(_) => "volume sliders",
          Self::MicLoopback => "microphone test",
+         Self::SilentAlert(_) => "message alerts",
          Self::Sound(..) => "sounds",
          Self::IdleTimeout(_) => "idle timeout",
          Self::HiddenGift => "gift button",
@@ -172,17 +182,18 @@ impl Hold {
          Self::Autoscroll => "middle-click scrolling",
          Self::NativeTitlebar => "titlebar",
          Self::NoMessageFade => "message fade",
+         Self::StillTypingDots => "typing dots",
          Self::RoleColors(RoleColorPlace::Mentions) => "mention role colors",
          Self::RoleColors(RoleColorPlace::MemberList) => "member list role colors",
          Self::RoleColors(RoleColorPlace::VoiceUsers) => "voice user role colors",
          Self::RoleColors(RoleColorPlace::Reactors) => "reactor role colors",
          Self::RoleColors(RoleColorPlace::PollVoters) => "poll voter role colors",
+         Self::NoUnblockToJump => "jump prompt",
          Self::CtrlEnterSend => "message box keys",
          Self::GifPaste => "GIF picker",
          Self::SolidSurfaces => "theme surfaces",
          Self::NoOnboardingDelay => "onboarding cover",
          Self::NoPushToTalk => "voice activity permission",
-         Self::NoUnblockToJump => "jump to blocked messages",
          Self::KeepImageLinks => "image link text",
          Self::FloorRelativeTime => "relative times",
          Self::ForwardToSelf => "forward picker",
@@ -197,6 +208,9 @@ impl Hold {
          Self::ExpandedMessageToolbar => "expanded message toolbar",
          Self::PlainFolders => "server folders",
          Self::Folders(_) => "server folder toggles",
+         Self::VoiceSpectrum | Self::VoiceWave => "voice messages",
+         Self::YoutubeEmbedAds => "YouTube embed ads",
+         Self::YoutubeEmbedUnblock => "refused YouTube embeds",
       }
    }
 }
@@ -217,12 +231,18 @@ pub fn missing(owner: &str) -> Vec<&'static str> {
       .filter_map(|(known, what)| (known == owner).then_some(*what))
       .collect::<Vec<_>>();
    let held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-   // The row's layout hook goes in at the flush after `take`, so it can still
+   // The hooks of these go in at the flush after `take`, so they can still
    // fail once the hold is taken.
    let lost = held.iter().filter(|entry| {
       entry.owner == owner
-         && matches!(entry.hold, Hold::HorizontalServers(_))
-         && !crate::rail_row::ready()
+         && match entry.hold {
+            Hold::HorizontalServers(_) => !crate::rail_row::ready(),
+            #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+            Hold::VoiceSpectrum | Hold::VoiceWave => {
+               !crate::elements::voice_message::ready()
+            },
+            _ => false,
+         }
    });
    for what in lost.map(|entry| entry.hold.what()) {
       // A retake that failed noted the same feature already.
@@ -253,6 +273,16 @@ fn note(owner: &str, hold: &Hold, taken: bool) {
       (None, false) => missing.push((owner.to_owned(), what)),
       _ => {},
    }
+}
+
+/// Whether the message in Discord's channel/message pair has a silent hold.
+#[cfg(all(windows, x86_desktop))]
+pub fn silent_alert(ids: [u64; 2]) -> bool {
+   HELD
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .any(|entry| matches!(entry.hold, Hold::SilentAlert(id) if ids.contains(&id)))
 }
 
 /// Takes `hold` for plugin `owner`, or `None` where this build lacks it.
@@ -295,6 +325,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::GifPaste => crate::gif_paste::ready(),
       #[cfg(not(any(x86_desktop, arm64_desktop)))]
       Hold::GifPaste => false,
+      Hold::StillTypingDots => crate::still_typing_dots::acquire(),
       #[cfg(all(x86_desktop, windows))]
       Hold::ActiveAccountBadge => crate::unread_badge::active::ready(),
       #[cfg(all(x86_desktop, windows))]
@@ -303,6 +334,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::ActiveAccountBadge | Hold::ExpandedMessageToolbar => false,
       Hold::PlainFolders => folder_icons::plain_ready(),
       Hold::Folders(_) => crate::folder_toggle::ready(),
+      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+      Hold::VoiceSpectrum | Hold::VoiceWave => crate::elements::voice_message::ready(),
+      #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
+      Hold::VoiceSpectrum | Hold::VoiceWave => false,
       Hold::QuickReactions(_) => reactions::ready(),
       Hold::SoundVolume(_) => sound_volume::ready(),
       Hold::VolumeBoost(_) => crate::volume_boost::ready(),
@@ -310,6 +345,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::MicLoopback => crate::mic_test::ready(),
       #[cfg(not(any(x86_desktop, target_os = "macos")))]
       Hold::MicLoopback => false,
+      #[cfg(all(windows, x86_desktop))]
+      Hold::SilentAlert(_) => crate::message_alerts::ready(),
+      #[cfg(not(all(windows, x86_desktop)))]
+      Hold::SilentAlert(_) => false,
       Hold::Sound(..) => crate::custom_sounds::ready(),
       Hold::IdleTimeout(_) => idle_timeout::ready(),
       Hold::HiddenGift => composer::hide_gift(true),
@@ -350,6 +389,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::GifSearchLabel(_) => gif_search_label::ready(),
       Hold::Patch(patch) => patch.acquire(),
       Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 | Hold::SolidSurfaces => true,
+      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+      Hold::YoutubeEmbedAds | Hold::YoutubeEmbedUnblock => crate::embed_script::hooked(),
+      #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
+      Hold::YoutubeEmbedAds | Hold::YoutubeEmbedUnblock => false,
    };
    note(owner, &hold, taken);
    if !taken {
@@ -398,6 +441,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          Hold::NoOnboardingDelay => no_onboarding_delay::release(),
          Hold::NoPushToTalk => no_push_to_talk::release(),
          Hold::NoUnblockToJump => no_unblock_to_jump::release(),
+         Hold::StillTypingDots => crate::still_typing_dots::release(),
          Hold::KeepImageLinks => keep_image_links::release(),
          Hold::FloorRelativeTime => floor_relative_time::release(),
          Hold::ForwardToSelf => forward_to_self::release(),
@@ -436,6 +480,8 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::ExpandedMessageToolbar
          | Hold::PlainFolders
          | Hold::Folders(_)
+         | Hold::VoiceSpectrum
+         | Hold::VoiceWave
          | Hold::StreamQuality
          | Hold::SpotifyPremium
          | Hold::SuperReactions
@@ -452,10 +498,13 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::SoundVolume(_)
          | Hold::VolumeBoost(_)
          | Hold::MicLoopback
+         | Hold::SilentAlert(_)
          | Hold::Sound(..)
          | Hold::IdleTimeout(_)
          | Hold::HiddenCount(_)
-         | Hold::CallIdleOff(_) => {},
+         | Hold::CallIdleOff(_)
+         | Hold::YoutubeEmbedAds
+         | Hold::YoutubeEmbedUnblock => {},
       }
       false
    });
@@ -473,6 +522,7 @@ fn quick_reactions(held: &[Held]) -> Option<u8> {
 }
 
 /// Sets the switches that take the whole set of holds at once.
+#[expect(clippy::too_many_lines, reason = "one step per hold")]
 fn apply(held: &[Held]) {
    counts::hide(held.iter().filter_map(|entry| {
       if let Hold::HiddenCount(count) = entry.hold { Some(count) } else { None }
@@ -527,6 +577,8 @@ fn apply(held: &[Held]) {
    crate::delete_confirm::skip(held.iter().any(|entry| entry.hold == Hold::NoDeleteConfirm));
    #[cfg(x86_desktop)]
    crate::message_fade::enable(held.iter().any(|entry| entry.hold == Hold::NoMessageFade));
+   #[cfg(all(windows, x86_desktop))]
+   crate::typing_dots::enable(held.iter().any(|entry| entry.hold == Hold::StillTypingDots));
    #[cfg(any(x86_desktop, target_os = "macos"))]
    crate::ctrl_enter::enable(held.iter().any(|entry| entry.hold == Hold::CtrlEnterSend));
    #[cfg(any(x86_desktop, arm64_desktop))]
@@ -546,6 +598,11 @@ fn apply(held: &[Held]) {
    crate::role_colors::show(held.iter().filter_map(|entry| {
       if let Hold::RoleColors(place) = entry.hold { Some(place) } else { None }
    }));
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   crate::elements::voice_message::show(
+      held.iter().any(|entry| entry.hold == Hold::VoiceSpectrum),
+      held.iter().any(|entry| entry.hold == Hold::VoiceWave),
+   );
    folder_icons::show_plain(held.iter().any(|entry| entry.hold == Hold::PlainFolders));
    stream::unlock(held.iter().any(|entry| entry.hold == Hold::StreamQuality));
    phoenix_runtime::discord::premium_spotify(
@@ -573,4 +630,11 @@ fn apply(held: &[Held]) {
       if let Hold::GifSearchLabel(label) = entry.hold { Some(label) } else { None }
    }));
    crate::mana_theme::set_solid_surfaces(held.iter().any(|entry| entry.hold == Hold::SolidSurfaces));
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   crate::embed_script::set(
+      held.iter().any(|entry| entry.hold == Hold::YoutubeEmbedAds),
+      held
+         .iter()
+         .any(|entry| entry.hold == Hold::YoutubeEmbedUnblock),
+   );
 }

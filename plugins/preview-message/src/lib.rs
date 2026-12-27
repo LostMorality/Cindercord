@@ -12,7 +12,7 @@ use sunbird::plugin::{
    },
    messages::{
       LocalMessage,
-      composer_text,
+      composer_text_in,
       show_local_as_self,
    },
    surfaces::{
@@ -30,7 +30,6 @@ use sunbird::plugin::{
       Component,
       Mounted,
       Node,
-      current_place,
       mount,
       toast,
    },
@@ -95,8 +94,8 @@ struct PreviewMessage;
 #[sunbird_sdk::plugin(
    grants: [messages, surfaces],
    description: "Lets you preview your message before sending it.",
-   version: "1.2.0",
-   min_sunbird: "2026.12.25.1200",
+   version: "1.2.1",
+   min_sunbird: "2026.12.27.1610",
    author: "DarkPhilosophy",
 )]
 impl Plugin for PreviewMessage {
@@ -134,11 +133,7 @@ impl Plugin for PreviewMessage {
          return;
       }
       let user = current_user();
-      let here = || place.channel == current_place().channel && current_user() == user;
-      if !here() {
-         return;
-      }
-      let Some(text) = composer_text() else {
+      let Some(text) = place.channel.and_then(composer_text_in) else {
          toast("No message box to preview");
          return;
       };
@@ -146,7 +141,7 @@ impl Plugin for PreviewMessage {
          toast("Nothing to preview yet");
          return;
       }
-      if !here() {
+      if current_user() != user {
          return;
       }
       match show_local_as_self(place, &text) {

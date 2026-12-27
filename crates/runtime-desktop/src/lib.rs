@@ -6,7 +6,6 @@
 
 mod accessories;
 mod account_standing;
-mod file_download;
 mod alt_krisp;
 mod always_expand_profiles;
 mod app_icon;
@@ -40,32 +39,34 @@ mod cred_watch;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod ctrl_enter;
 mod custom_sounds;
-#[cfg(x86_desktop)]
-mod dates;
+#[cfg(x86_desktop)] mod dates;
 mod deferred;
 mod delete_confirm;
 mod discord;
 mod discord_pins;
-#[cfg(any(windows, target_os = "linux"))] mod discord_prompt;
+#[cfg(any(windows, target_os = "linux"))]
+mod discord_prompt;
 mod discord_text;
-#[cfg(any(windows, target_os = "linux"))] mod discord_update;
+#[cfg(any(windows, target_os = "linux"))]
+mod discord_update;
 mod discord_version;
-mod dm_list;
 #[cfg(any(windows, target_os = "linux"))]
 #[path = "../../inject/src/distro.rs"]
 mod distro;
+mod dm_list;
+mod double_click;
 mod early_holds;
 mod edge_scroll;
-mod elements;
-mod double_click;
 mod edits;
+mod elements;
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+mod embed_script;
 mod emoji;
 mod equicord_import;
-#[cfg(x86_desktop)]
-mod favorite_media;
+#[cfg(x86_desktop)] mod favorite_media;
+mod file_download;
 mod fix_codeblock_gap;
-#[cfg(x86_desktop)]
-mod media_actions;
+#[cfg(x86_desktop)] mod media_actions;
 /// Only x86 builds hook the favorite star the buttons sit beside.
 #[cfg(not(x86_desktop))]
 mod media_actions {
@@ -82,9 +83,9 @@ mod bodies;
 #[path = "../../inject/src/channel.rs"]
 mod channel;
 #[cfg(all(x86_desktop, windows))] mod chat_files;
-#[cfg(x86_desktop)]
-mod chat_selection;
+#[cfg(x86_desktop)] mod chat_selection;
 #[cfg(all(x86_desktop, windows))] mod clipboard_paste;
+#[cfg(all(windows, x86_desktop))] mod downloads;
 mod fetch;
 mod floating_panels;
 mod floor_relative_time;
@@ -99,9 +100,9 @@ mod frames;
 mod games;
 mod gateway_requests;
 mod gateway_send;
+mod gif_favorites;
 mod gif_menu;
 #[cfg(any(x86_desktop, arm64_desktop))] mod gif_paste;
-mod gif_favorites;
 mod gif_picker;
 mod gif_search_label;
 mod gpui;
@@ -122,9 +123,9 @@ mod icons;
 mod idle_timeout;
 mod js;
 mod jump_flash;
+#[cfg(all(windows, x86_desktop))] mod jump_gate;
 mod keep_image_links;
 #[cfg(target_os = "macos")] mod krisp;
-#[cfg(all(windows, x86_desktop))] mod downloads;
 #[cfg(windows)] mod link_open;
 mod located;
 mod looks;
@@ -136,6 +137,7 @@ mod media_viewer;
 mod member_list;
 mod members;
 mod message;
+#[cfg(all(windows, x86_desktop))] mod message_alerts;
 #[cfg(x86_desktop)] mod message_fade;
 #[cfg(x86_desktop)] mod message_toolbar;
 #[cfg(any(x86_desktop, target_os = "macos"))] mod mic_test;
@@ -157,6 +159,8 @@ mod popout;
 #[cfg(x86_desktop)] mod profiles;
 #[cfg(windows)] mod quiet;
 mod rail_row;
+#[cfg(all(x86_desktop, not(target_os = "macos")))]
+mod reaction_pills;
 mod reactions;
 mod reactors;
 #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -190,6 +194,8 @@ mod sound_volume;
 mod spotify;
 mod stacking;
 mod staff;
+#[cfg(windows)]
+mod start_minimized;
 mod sticker;
 mod stream;
 #[cfg(all(windows, x86_desktop))] mod stream_source;
@@ -197,13 +203,14 @@ mod super_reactions;
 mod tab_bar;
 mod theme_links;
 mod timestamps;
+#[cfg(target_os = "linux")] mod titlebar;
 #[cfg_attr(
    not(any(x86_desktop, target_os = "macos")),
    expect(dead_code, reason = "no way to run on the UI thread there")
 )]
 mod toasts;
-#[cfg(target_os = "linux")] mod titlebar;
 mod toolbar;
+#[cfg(all(windows, x86_desktop))] mod typing_dots;
 mod unread_badge;
 mod user_link;
 mod user_panel;
@@ -282,10 +289,6 @@ use std::{
       LazyLock,
       Mutex,
       PoisonError,
-      atomic::{
-         AtomicU64,
-         Ordering,
-      },
    },
    time::{
       Duration,
@@ -324,6 +327,7 @@ use phoenix_runtime::{
    Picker,
    Platform,
    Plugin,
+   SecretError,
    ShortcutSpec,
    SoundFile,
    SoundSource,
@@ -389,6 +393,9 @@ use crate::{
    tweak_patches::Patch,
 };
 
+#[cfg(target_os = "linux")]
+pub use safe_mode::begin as begin_safe_mode;
+
 struct Desktop;
 
 /// The slot each mounted wasm button is drawn in, by its id.
@@ -396,6 +403,13 @@ static MOUNTED: LazyLock<Mutex<HashMap<u64, MountSlot>>> = LazyLock::new(Mutex::
 
 /// The modal each open wasm page is drawn in, by the page's id.
 static PAGES: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default);
+
+fn secret_error(err: phoenix_ui_desktop::Error) -> SecretError {
+   match err {
+      phoenix_ui_desktop::Error::Unsupported => SecretError::NotOnThisPlatform,
+      phoenix_ui_desktop::Error::Platform { message } => SecretError::Failed(message),
+   }
+}
 
 /// What a wasm plugin's `floating-panel` record draws around its nodes.
 const fn panel_chrome(look: &FloatingPanelLook) -> floating_panels::Chrome {
@@ -756,6 +770,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("menu_places", || context_menu::places::install(&image, &ix));
    feature("gif_menu", || gif_menu::install(&image, &ix));
    feature("completions", || completions::install(&image, &ix));
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   feature("embed_script", || embed_script::install(&image, &ix));
    feature("double_click", || double_click::pane::install(&ix));
    feature("clients", || clients::install(&image, &ix));
    feature("user_settings", || user_settings::install(&ix));
@@ -824,6 +840,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("timestamps", || timestamps::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("dates", || dates::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("zoom", || headers::locate_zoom(&ix));
    #[cfg(x86_desktop)]
    feature("favorite_media", || favorite_media::install(&image, &ix));
    feature("icons", || icons::install(&image, &ix));
@@ -894,10 +912,19 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("codecs", || codecs::install(&image, &ix));
    #[cfg(all(target_os = "linux", x86_desktop))]
    feature("wheel", || wheel::install(&image, &ix));
+   #[cfg(all(windows, x86_desktop))]
+   feature("message_alerts", || message_alerts::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("autocomplete_floor", || autocomplete_floor::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("message_fade", || message_fade::install(&image, &ix));
+   feature("typing_dots", || {
+      still_typing_dots::install(&ix);
+      #[cfg(all(windows, x86_desktop))]
+      if !still_typing_dots::found() {
+         typing_dots::install(&image, &ix);
+      }
+   });
    #[cfg(x86_desktop)]
    feature("simplified_permissions", || simplified_permissions::install(&image, &ix));
    #[cfg(x86_desktop)]
@@ -908,6 +935,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("hidden_runs", || hidden_runs::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("char_count", || char_count::install(&image, &ix));
+   #[cfg(all(x86_desktop, not(target_os = "macos")))]
+   feature("reaction_pills", || reaction_pills::install(&image, &ix));
    feature("call_buttons", || call_buttons::install(&image, &ix));
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
@@ -916,6 +945,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("custom_sounds", || custom_sounds::install(&image, &ix));
    #[cfg(windows)]
    feature("idle_timeout", idle_timeout::windows::install);
+   #[cfg(windows)]
+   feature("start_minimized", start_minimized::install);
    feature("gpui_font", || gpui_font::install(&image, &ix));
    feature("mana_theme", || mana_theme::install(&image, &ix));
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
@@ -1031,6 +1062,7 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    closing::install();
    #[cfg(windows)]
    link_open::install();
+   #[cfg(not(target_os = "linux"))]
    safe_mode::begin(&home);
    mana_theme::load_persisted(&home);
    // `recovery` stages plugins for the loader it installs on every OS.
@@ -1640,12 +1672,12 @@ impl Platform for Desktop {
       timeout: std::time::Duration,
    ) -> Result<phoenix_runtime::ShortcutWait, UiRefusal> {
       let armed = shortcuts::global::arm(owner, timeout).map_err(|_| UiRefusal::Failed)?;
-      Ok(Box::new(move || armed.wait()))
+      Ok((armed.id, Box::new(move || armed.wait())))
    }
 
    #[cfg(target_os = "windows")]
-   fn cancel_shortcut_recording(&self, owner: &str) {
-      shortcuts::global::cancel(owner);
+   fn cancel_shortcut_recording(&self, id: u64) {
+      shortcuts::global::end(id);
    }
 
    fn silence(&self, owner: &str) {
@@ -1890,7 +1922,9 @@ impl Platform for Desktop {
          Tweak::NativeTitlebar => Hold::NativeTitlebar,
          Tweak::MiddleClickAutoscroll => Hold::Autoscroll,
          Tweak::NoAnimationMessageFade => Hold::NoMessageFade,
+         Tweak::NoAnimationTypingDots => Hold::StillTypingDots,
          Tweak::RoleColors(place) => Hold::RoleColors(place),
+         Tweak::NoUnblockToJump => Hold::NoUnblockToJump,
          Tweak::CtrlEnterSend => Hold::CtrlEnterSend,
          Tweak::GifPaste => Hold::GifPaste,
          Tweak::GifPickerFavorites => Hold::Patch(Patch::GifFavorites),
@@ -1898,12 +1932,15 @@ impl Platform for Desktop {
          Tweak::ExpandedMessageToolbar => Hold::ExpandedMessageToolbar,
          Tweak::PlainFolderIcons => Hold::PlainFolders,
          Tweak::Folders(act) => Hold::Folders(act),
+         Tweak::VoiceMessageSpectrum => Hold::VoiceSpectrum,
+         Tweak::VoiceMessageWave => Hold::VoiceWave,
          Tweak::QuickReactions(count) => Hold::QuickReactions(count),
          Tweak::StreamCodecs(options) => return phoenix_runtime::codecs::take(options),
          Tweak::StreamCodecsOff(disabled) => return phoenix_runtime::codecs::disable(disabled),
          Tweak::SoundVolume(percent) => Hold::SoundVolume(percent),
          Tweak::VolumeBoost(percent) => Hold::VolumeBoost(percent),
          Tweak::MicLoopback => Hold::MicLoopback,
+         Tweak::SilenceAlert(message) => Hold::SilentAlert(message),
          Tweak::IdleTimeout(minutes) => Hold::IdleTimeout(minutes),
          // The native client has no masked-paste switch to patch; the no-masked-url-paste plugin
          // swaps the pasted text through the composer `paste` filter instead. The owner's crown
@@ -1915,7 +1952,6 @@ impl Platform for Desktop {
          Tweak::SolidSurfaces => Hold::SolidSurfaces,
          Tweak::NoOnboardingDelay => Hold::NoOnboardingDelay,
          Tweak::NoPushToTalk => Hold::NoPushToTalk,
-         Tweak::NoUnblockToJump => Hold::NoUnblockToJump,
          Tweak::CommandsWhileReplying => Hold::Patch(Patch::CommandsWhileReplying),
          Tweak::KeepImageLinks => Hold::KeepImageLinks,
          Tweak::FloorRelativeTime => Hold::FloorRelativeTime,
@@ -1944,7 +1980,6 @@ impl Platform for Desktop {
          Tweak::NoAdoptTagPrompt => Hold::Patch(Patch::NoAdoptTagPrompt),
          Tweak::NoQuestsOnStartup => Hold::Patch(Patch::NoQuestsOnStartup),
          Tweak::PlainTypingDots => Hold::Patch(Patch::PlainTypingDots),
-         Tweak::StillTypingDots => Hold::Patch(Patch::StillTypingDots),
          Tweak::PlainStatusIcons => Hold::Patch(Patch::PlainStatusIcons),
          Tweak::ColorMobileStatus => Hold::Patch(Patch::ColorMobileStatus),
          Tweak::RemoveActivitySection => Hold::Patch(Patch::RemoveActivitySection),
@@ -1970,6 +2005,8 @@ impl Platform for Desktop {
          Tweak::MenuQuickReactions(_) => {
             return Err(UiRefusal::Failed);
          },
+         Tweak::YoutubeEmbedAds => Hold::YoutubeEmbedAds,
+         Tweak::YoutubeEmbedUnblock => Hold::YoutubeEmbedUnblock,
       };
       holds::take(plugin, hold)
          .map(Holding::Tweak)
@@ -2106,13 +2143,22 @@ impl Platform for Desktop {
    }
 
    #[cfg(any(x86_desktop, arm64_desktop))]
-   fn insert_composer(&self, text: &str) -> Result<(), UiRefusal> {
-      composer::input::insert(self, text)
+   fn insert_composer(
+      &self,
+      target: Option<phoenix_runtime::ComposerTarget>,
+      text: &str,
+   ) -> Result<(), UiRefusal> {
+      composer::input::insert(self, target.map(|t| t.channel), text)
    }
 
    #[cfg(any(x86_desktop, arm64_desktop))]
-   fn composer_text(&self) -> Option<String> {
-      composer::input::text(self)
+   fn composer_text(&self, target: Option<phoenix_runtime::ComposerTarget>) -> Option<String> {
+      composer::input::text(self, target.map(|t| t.channel))
+   }
+
+   #[cfg(any(x86_desktop, arm64_desktop))]
+   fn composer_visible(&self, target: phoenix_runtime::ComposerTarget) -> bool {
+      composer::input::visible(self, target.channel)
    }
 
    #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -2249,6 +2295,19 @@ impl Platform for Desktop {
 
    fn show_folder(&self, dir: &Path) -> Result<(), UiRefusal> {
       gpui_theme::show_dir(dir).map_err(|_| UiRefusal::Failed)
+   }
+
+   fn secret(&self, plugin: &str, name: &str) -> Result<Option<String>, SecretError> {
+      phoenix_ui_desktop::secret(plugin, name).map_err(secret_error)
+   }
+
+   fn set_secret(
+      &self,
+      plugin: &str,
+      name: &str,
+      value: Option<&str>,
+   ) -> Result<(), SecretError> {
+      phoenix_ui_desktop::set_secret(plugin, name, value).map_err(secret_error)
    }
 
    fn save_path(&self, suggested: &str) -> Result<Option<PathBuf>, UiRefusal> {
@@ -2603,14 +2662,10 @@ impl Platform for Desktop {
                std::thread::spawn(|| {
                   notices::wait_ready(channel_gate::BANNER_WAIT);
                   let pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner).take();
-                  if let Some((notice, body)) = pending {
-                     dismiss_update_notice();
-                     match notices::show(notice) {
-                        Some(id) => UPDATE_NOTICE.store(id, Ordering::Release),
-                        None => {
-                           phoenix_ui_desktop::notify("Cindercord update available", Some(&body));
-                        },
-                     }
+                  if let Some((notice, body)) = pending
+                     && notices::show_update(notice).is_none()
+                  {
+                     phoenix_ui_desktop::notify("Cindercord update available", Some(&body));
                   }
                });
             }
@@ -2618,7 +2673,7 @@ impl Platform for Desktop {
          Notice::PluginsUpdated(names) if !names.is_empty() => {
             // What it offers is in unless something else is still pending.
             if phoenix_runtime::update::found().is_none() {
-               dismiss_update_notice();
+               notices::dismiss_update();
             }
             let body = format!("Reloaded: {}", names.join(", "));
             phoenix_ui_desktop::notify("Plugins updated", Some(&body));
@@ -2846,6 +2901,14 @@ impl Platform for Desktop {
    }
 
    fn supports_decoration(&self, decoration: Decoration) -> Result<(), UiRefusal> {
+      if decoration == Decoration::MessageReactions {
+         #[cfg(all(x86_desktop, not(target_os = "macos")))]
+         return reaction_pills::supported()
+            .then_some(())
+            .ok_or(UiRefusal::NotFoundInThisBuild);
+         #[cfg(not(all(x86_desktop, not(target_os = "macos"))))]
+         return Err(UiRefusal::NotOnThisPlatform);
+      }
       if decoration == Decoration::TimeoutTooltip && !headers::has_timeout_icon()
          || decoration == Decoration::MessageEdits
             && !(edits::installed() && accessories::tints_body())
@@ -3037,6 +3100,10 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       Decoration::ComposerCount => char_count::redecorate(),
       #[cfg(not(x86_desktop))]
       Decoration::ComposerCount => {},
+      #[cfg(all(x86_desktop, not(target_os = "macos")))]
+      Decoration::MessageReactions => reaction_pills::redecorate(id),
+      #[cfg(not(all(x86_desktop, not(target_os = "macos"))))]
+      Decoration::MessageReactions => {},
       Decoration::MemberName
       | Decoration::AuthorName
       | Decoration::ChannelStart
@@ -3499,17 +3566,6 @@ impl InstalledUpdate {
                   && staged.wasm.contains(name) == update.wasm.contains(name)
             })
       })
-   }
-}
-
-/// The update banner on screen, 0 for none yet.
-static UPDATE_NOTICE: AtomicU64 = AtomicU64::new(0);
-
-/// Takes the update banner down, for a newer one or once what it offers is in.
-fn dismiss_update_notice() {
-   let id = UPDATE_NOTICE.swap(0, Ordering::AcqRel);
-   if id != 0 {
-      notices::dismiss(id);
    }
 }
 

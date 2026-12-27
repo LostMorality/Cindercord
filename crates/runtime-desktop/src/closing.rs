@@ -1,10 +1,10 @@
 //! Tells plugins that Discord closes (`stop-handler.stopping`).
 //!
 //! From the last code of its own the process runs: `RtlExitUserProcess` on
-//! Windows,
-//! which every exit but a kill or a crash goes through while the other
-//! threads still run, and `_exit` elsewhere, with `atexit` for a system
-//! where that can't be hooked (macOS, whose loader interposes `_exit`).
+//! Windows, which every exit but a kill or a crash goes through while the
+//! other threads still run. Elsewhere `atexit` for a return or `exit`, and
+//! `_exit`, which skips those: `safe_mode` has that one on Linux, the loader
+//! interposes it on macOS.
 
 use std::{
    sync::atomic::{
@@ -39,18 +39,8 @@ fn tell() {
 pub fn install() {
    ARMED.store(std::process::id(), Ordering::Release);
    #[cfg(unix)]
-   {
-      unsafe extern "C" {
-         fn atexit(callback: extern "C" fn()) -> i32;
-      }
-      extern "C" fn leaving() {
-         now();
-      }
-      // SAFETY: `leaving` lives as long as the process, which never unloads
-      // this library.
-      unsafe { atexit(leaving) };
-   }
-   #[cfg(any(windows, target_os = "linux"))]
+   at_exit();
+   #[cfg(windows)]
    crate::health::record(
       "plugin_stop_on_close",
       crate::health::Kind::Feature,
@@ -58,7 +48,20 @@ pub fn install() {
    );
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(unix)]
+fn at_exit() {
+   unsafe extern "C" {
+      fn atexit(callback: extern "C" fn()) -> i32;
+   }
+   extern "C" fn leaving() {
+      now();
+   }
+   // SAFETY: `leaving` lives as long as the process, which never unloads this
+   // library.
+   unsafe { atexit(leaving) };
+}
+
+#[cfg(windows)]
 mod exit {
    use std::{
       ffi::c_void,
@@ -78,7 +81,6 @@ mod exit {
 
    static EXIT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
-   #[cfg(windows)]
    fn find() -> *mut c_void {
       #[link(name = "kernel32")]
       unsafe extern "system" {
@@ -95,18 +97,11 @@ mod exit {
       }
    }
 
-   #[cfg(target_os = "linux")]
-   fn find() -> *mut c_void {
-      // SAFETY: a NUL-terminated name.
-      unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"_exit".as_ptr()) }
-   }
-
    pub fn hook() -> Result<(), String> {
       let target = NonNull::new(find()).ok_or("the system has no exit function to hook")?;
       let detour = NonNull::new((detour as *const ()).cast_mut().cast()).ok_or("no detour")?;
-      // SAFETY: the detour has the function's ABI on every system (one word
-      // in, no return) and reads the original from the slot sunhook fills
-      // before the jump goes in.
+      // SAFETY: the detour has the function's ABI (one word in, no return) and
+      // reads the original from the slot sunhook fills before the jump goes in.
       unsafe { Inline::attach_into(target, detour, &EXIT) }
          .map(drop)
          .map_err(|err| err.to_string())
@@ -139,21 +134,46 @@ mod tests {
 
    use super::*;
 
-   /// Run by the test below in a process of its own, which it ends.
+   /// Run by the tests below in a process of its own, which it ends.
    #[test]
    fn child() {
       if std::env::var_os(MARK).is_some() {
+         #[cfg(windows)]
          exit::hook().expect("the exit function takes a hook");
+         #[cfg(unix)]
+         at_exit();
          ARMED.store(std::process::id(), Ordering::Release);
          std::process::exit(7);
       }
    }
 
+   /// The way Discord for Linux ends, which runs no `atexit` callback.
+   #[cfg(target_os = "linux")]
+   #[test]
+   fn child_at_once() {
+      if std::env::var_os(MARK).is_some() {
+         ARMED.store(std::process::id(), Ordering::Release);
+         // SAFETY: ends this process, which the test below started for it.
+         unsafe { libc::_exit(7) };
+      }
+   }
+
    #[test]
    fn a_process_that_exits_tells_first() {
-      let mark = std::env::temp_dir().join(format!("sunbird-closing-{}", std::process::id()));
+      tells_first("child");
+   }
+
+   #[cfg(target_os = "linux")]
+   #[test]
+   fn a_process_that_exits_at_once_tells_first() {
+      tells_first("child_at_once");
+   }
+
+   fn tells_first(child: &str) {
+      let mark =
+         std::env::temp_dir().join(format!("sunbird-closing-{child}-{}", std::process::id()));
       let status = Command::new(std::env::current_exe().expect("the test's own path"))
-         .args(["--exact", "closing::tests::child"])
+         .args(["--exact", &format!("closing::tests::{child}")])
          .env(MARK, &mark)
          .output()
          .expect("the child runs")

@@ -64,10 +64,11 @@ pub const TAGS: [&str; 21] = [
 ];
 
 /// The tags of plugins Equicord does not have, or left without any.
-const OWN_TAGS: [(&str, &[&str]); 63] = [
+const OWN_TAGS: [(&str, &[&str]); 65] = [
    ("active-account-badge", &["Appearance", "Notifications"]),
    ("all-discord-ringtones", &["Customisation", "Fun", "Voice"]),
    ("always-super", &["Reactions"]),
+   ("audio-spectrum", &["Appearance", "Voice"]),
    ("autocorrect", &["Accessibility", "Chat", "Utility"]),
    ("badge-tier-viewer", &["Friends", "Utility"]),
    ("bulk-expression-cloner", &["Emotes", "Servers", "Utility"]),
@@ -94,6 +95,7 @@ const OWN_TAGS: [(&str, &[&str]); 63] = [
       "Customisation",
    ]),
    ("game-idler", &["Activity", "Fun"]),
+   ("gif-links", &["Chat", "Media"]),
    ("gif-names", &["Chat", "Media", "Organisation"]),
    ("gif-shuffle", &["Fun", "Media"]),
    ("greet-sticker-picker-plus", &["Chat", "Emotes", "Fun"]),
@@ -604,6 +606,7 @@ pub fn list<'a>(all: &'a [PluginInfo], show: Show, tags: &[&str], query: &str) -
                .iter()
                .all(|tag| facts.tags.iter().any(|held| held == tag))
             && (matches_query(&plugin.name, plugin.header.description.as_deref(), query)
+               || matches_query(&crate::debug::shown_name(&plugin.name), None, query)
                || facts.finds(query))
       })
       .map(|(plugin, _)| plugin)

@@ -65,7 +65,7 @@ const SLOTS: [Slot; 5] = [
    Slot::GifPicker,
 ];
 
-const DECORATIONS: [Decoration; 11] = [
+const DECORATIONS: [Decoration; 12] = [
    Decoration::MessageContent,
    Decoration::MessageContentMarkup,
    Decoration::MessageHeader,
@@ -77,6 +77,7 @@ const DECORATIONS: [Decoration; 11] = [
    Decoration::ServerTooltip,
    Decoration::ComposerCount,
    Decoration::TimeoutTooltip,
+   Decoration::MessageReactions,
 ];
 
 /// Tags below this are an index into [`DECORATIONS`], and from it on into
@@ -158,7 +159,7 @@ struct Canary;
    settings: Options,
    grants: [gateway],
    description: "Reports which plugin surfaces this Discord build still has, for Sunbird's own checks",
-   version: "0.2.0",
+   version: "0.2.1",
    author: "amaanq",
    enabled: false,
    unlisted: true,

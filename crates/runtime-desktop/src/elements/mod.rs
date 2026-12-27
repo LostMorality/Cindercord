@@ -97,6 +97,8 @@ mod region;
 #[cfg(all(windows, x86_desktop))] pub mod sharp;
 #[cfg(all(windows, target_arch = "x86_64"))] mod win64;
 
+pub use layout::at_zoom;
+
 use std::{
    cell::RefCell,
    collections::BTreeMap,
@@ -160,9 +162,9 @@ use phoenix_themes::{
    },
 };
 
-pub use layout::at_zoom;
-
 use self::look::Look;
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+pub use self::paint::voice_message;
 use crate::{
    gpui_font::Handed,
    mana_theme::color_to_hsla,
@@ -395,6 +397,16 @@ const fn lensing() -> bool {
    false
 }
 
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+fn voicing() -> bool {
+   voice_message::wanted() && supported()
+}
+
+#[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
+const fn voicing() -> bool {
+   false
+}
+
 /// Whether the debug shell or voice panel needs the layout hook.
 fn inspecting() -> bool {
    (debugging() || VOICE_ACTIVE.load(Ordering::Acquire))
@@ -540,6 +552,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
          {
             lens::install(image, ix);
+            voice_message::install(image, ix);
             #[cfg(windows)]
             sharp::install(image, ix);
          }
@@ -629,6 +642,7 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
             || squares()
             || measure_icons()
             || measure_composer()
+            || voicing()
             || recording,
       ),
    ]
@@ -826,7 +840,7 @@ struct Flushed {
    /// Whether the hooks went in for the debug shell.
    recording:  bool,
    /// Extra paints needed outside a theme.
-   paints:     [bool; 10],
+   paints:     [bool; 11],
    /// Whether they went in for the body's padding.
    padding:    bool,
 }
@@ -898,6 +912,7 @@ impl Flushed {
          crate::settings_pages::header::wanted(),
          measure_composer(),
          crate::pins::by_link(),
+         voicing(),
       ];
       let paints_changed = std::mem::replace(&mut self.paints, paints) != paints;
       let padding = padding();

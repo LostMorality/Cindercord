@@ -64,8 +64,13 @@ names! {
       PresenceUpdate = "PRESENCE_UPDATE",
       MessageCreate = "MESSAGE_CREATE",
       MessageUpdate = "MESSAGE_UPDATE",
+      MessageAck = "MESSAGE_ACK",
       MessageDelete = "MESSAGE_DELETE",
       MessageDeleteBulk = "MESSAGE_DELETE_BULK",
+      MessageReactionAdd = "MESSAGE_REACTION_ADD",
+      MessageReactionRemove = "MESSAGE_REACTION_REMOVE",
+      MessageReactionRemoveAll = "MESSAGE_REACTION_REMOVE_ALL",
+      MessageReactionRemoveEmoji = "MESSAGE_REACTION_REMOVE_EMOJI",
       GuildCreate = "GUILD_CREATE",
       GuildDelete = "GUILD_DELETE",
       GuildMemberUpdate = "GUILD_MEMBER_UPDATE",
@@ -179,6 +184,10 @@ names! {
       SpotifyFreeListenAlong = "spotify-free-listen-along",
       /// Go Live offers its Nitro and boost tiers (1080p, 1440p, Source, 60 FPS).
       UnlockStreamQuality = "unlock-stream-quality",
+      /// Remove ads from newly opened `YouTube` embeds on Android and x86-64 Windows and Linux.
+      YoutubeEmbedAds = "youtube-embed-ads",
+      /// Retry refused embeds on `youtube-nocookie.com` on x86-64 Windows and Linux.
+      YoutubeEmbedUnblock = "youtube-embed-unblock",
       /// Wheel scrolling in the message and DM lists goes as far per line as in Settings,
       /// following Discord's zoom. Linux only.
       WheelLineHeight = "wheel-line-height",
@@ -192,6 +201,9 @@ names! {
       /// New and deleted messages appear and disappear without fading.
       /// x86-64 only.
       NoAnimationMessageFade = "no-animation-message-fade",
+      /// Typing dots stay still everywhere, as Discord draws them while its window isn't focused.
+      /// Desktop.
+      NoAnimationTypingDots = "no-animation-typing-dots",
       /// User mentions in messages take the member's role color, text and pill, as
       /// Discord's own mentions of a role do. x86-64 and macOS.
       RoleColorMentions = "role-color-mentions",
@@ -359,9 +371,6 @@ names! {
       /// The typing bar shows the plain dots, not the typer's custom typing style. Desktop; not
       /// found in this build until its patch lands.
       PlainTypingDots = "plain-typing-dots",
-      /// Typing dots stay still everywhere, as Discord draws them while its window isn't focused.
-      /// Desktop.
-      StillTypingDots = "still-typing-dots",
       /// Idle, do not disturb, streaming and offline are drawn as the filled circle of online, each
       /// in its own color. The phone of a status from a phone stays, which only online has. Desktop.
       PlainStatusIcons = "plain-status-icons",
@@ -391,6 +400,11 @@ names! {
       /// Selecting a server in a closed folder, as switching channels does, opens that folder.
       /// Desktop.
       FolderForceOpen = "folder-force-open",
+      /// The bars of a voice message that plays are as tall as each pitch is loud, low ones on the
+      /// left. x86-64 Windows and Linux.
+      VoiceMessageSpectrum = "voice-message-spectrum",
+      /// The wave of a voice message that plays is a line over its bars. x86-64 Windows and Linux.
+      VoiceMessageWave = "voice-message-wave",
    }
 }
 
@@ -469,6 +483,15 @@ pub fn sound_volume(percent: u8) -> String {
 #[must_use]
 pub fn volume_boost(percent: u16) -> String {
    format!("volume-boost-{percent}")
+}
+
+/// Suppress a message's desktop alert on Windows x86-64.
+///
+/// Take this tweak in the message's `rewrite` handler, before Discord checks
+/// for alerts.
+#[must_use]
+pub fn silence_alert(message: u64) -> String {
+   format!("silence-alert-{message}")
 }
 
 /// Preferences for the next stream. The host validates the codec names.
@@ -1172,7 +1195,9 @@ names! {
       /// Args `{}`, answers whether an identify left since Discord started, as
       /// a bool.
       Identified = "identified",
-      /// Args `{self_mute?, self_deaf?}`, answers `null`.
+      /// Args `{}`, answers `null`. Sends the voice state update Discord sent last again, through
+      /// the `gateway-send` hooks, for each account in a call from this client. Outside a call it
+      /// does nothing. Needs the `gateway-send` grant.
       SetVoiceState = "set-voice-state",
       /// Args `{guild?, guilds?: [id], user_ids?: [id], query?, limit?, presences?}`, answers
       /// `{nonce}`. Asks for up to 100 members by id, or for those a name starts with, in one frame
@@ -1601,13 +1626,11 @@ names! {
       /// After the timestamp on phones. Desktop draws it after the author or below a
       /// headerless message.
       MessageHeader = "message-header",
-      /// A small mark on a message, like an icon that tells its state. Desktop draws it after
-      /// the author's name, and on a message that shows no name beside its text while the
-      /// pointer is over the message, so it takes no line: three icons fit there, and any past
-      /// them are left out. Where a row cannot tell the pointer is over it, as on arm64, such a
-      /// message's mark takes a line under the content instead.
-      /// Phones draw it after the timestamp, and on a message that shows none beside its text.
-      /// The id is the message's. Hosts from before it refuse it as `not-found-in-this-build`.
+      /// A mark on a message, identified by its message id.
+      ///
+      /// Desktop shows it after the author's name. Without a header, the first icon appears
+      /// beside the timestamp on hover. Text and marks on clients without hover support go
+      /// below the message. Phones show marks after the timestamp or beside the text.
       MessageMark = "message-mark",
       /// The tooltip of the icon on a timed out author, on Desktop. The id is the message's, and
       /// the pieces' text replaces Discord's. Hosts from before it refuse it as
@@ -1668,6 +1691,11 @@ names! {
       /// side in the middle, each with its tooltip. Hosts from before it refuse it as
       /// `not-found-in-this-build`.
       MemberListTop = "member-list-top",
+      /// Draw avatars and text after reaction counts on x86-64 Windows and Linux.
+      ///
+      /// The id identifies the message. Each piece matches a reaction by index and draws the
+      /// icons' URIs as round pictures before its text. Duplicate emoji names are skipped.
+      MessageReactions = "message-reactions",
    }
 }
 

@@ -1,20 +1,33 @@
-//! Equicord's FakeDeafen: others see you muted or deafened while you still
-//! hear and speak. The voice state frames (op 4) the client sends are rewritten
-//! on their way out, which `gateway-send` does on every build. Turning a fake
-//! on or off asks the `presence` surface to resend the voice state; hosts
-//! that can't apply the change with the next voice state Discord sends itself
-//! (joining, muting, deafening).
+//! Smokescreen: others see you muted, deafened or on camera while you still
+//! hear and speak. The idea is hyyven's FakeDeafen.
+//!
+//! The voice state frames (op 4) the client sends are rewritten on their way
+//! out, and turning a fake on or off asks the `presence` surface to have the
+//! last one sent again. Hosts that can't apply the change with the next voice
+//! state Discord sends itself (joining, muting, deafening).
+//!
+//! The plugin keeps the id `fake-deafen`, which installs, updates, the on
+//! switch and saved settings go by. `shown_name` in the runtime titles it.
 
-use std::cell::{
-   Cell,
-   RefCell,
+use std::{
+   cell::{
+      Cell,
+      RefCell,
+   },
+   collections::HashSet,
 };
 
 use exports::sunbird::plugin::{
    gateway_send_handler::Verdict as FrameVerdict,
-   ui_handler::Event,
+   ui_handler::Event as Pressed,
 };
 use sunbird::plugin::{
+   gateway::{
+      Filter,
+      Payload,
+      Subscription,
+      subscribe,
+   },
    gateway_send::{
       SendHook,
       intercept,
@@ -23,6 +36,17 @@ use sunbird::plugin::{
    log::{
       Level,
       write,
+   },
+   settings::{
+      self,
+      Kind,
+      Spec,
+      SwitchSpec,
+   },
+   storage,
+   stores::{
+      Cell as Field,
+      sql,
    },
    surfaces::call,
    types::{
@@ -43,6 +67,7 @@ use sunbird::plugin::{
    },
 };
 use sunbird_sdk::{
+   Event,
    PresenceOp,
    Slot,
    Surface,
@@ -50,281 +75,516 @@ use sunbird_sdk::{
 
 /// The gateway's voice state update.
 const VOICE_STATE_OP: u32 = 4;
+/// Discord's channel type for a stage.
+const STAGE: u64 = 13;
 const RED: &str = "#ed4245";
+/// Where the fakes the shortcut turns back on are stored.
+const LAST_USED: &str = "lastUsed";
+/// Marks the settings of FakeDeafen as taken over.
+const MOVED: &str = "moved";
+/// FakeDeafen's settings, with the ones that do the same now.
+const OLD: [(&str, &str); 3] = [
+   ("showMuteButton", "showMute"),
+   ("showButton", "showDeafen"),
+   ("enableKeybind", "keybind"),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
-   Deafen,
    Mute,
-   DeafenKey,
-   MuteKey,
+   Deafen,
+   Camera,
+   Keys,
    Frame,
+   Channels,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fake {
+   Mute,
+   Deafen,
+   Camera,
+}
+
+impl Fake {
+   /// In the order of their buttons.
+   const ALL: [Self; 3] = [Self::Mute, Self::Deafen, Self::Camera];
+
+   const fn name(self) -> &'static str {
+      match self {
+         Self::Mute => "mute",
+         Self::Deafen => "deafen",
+         Self::Camera => "camera",
+      }
+   }
+
+   const fn title(self) -> &'static str {
+      match self {
+         Self::Mute => "Fake Mute",
+         Self::Deafen => "Fake Deafen",
+         Self::Camera => "Fake Camera",
+      }
+   }
+
+   const fn hook(self) -> Hook {
+      match self {
+         Self::Mute => Hook::Mute,
+         Self::Deafen => Hook::Deafen,
+         Self::Camera => Hook::Camera,
+      }
+   }
+
+   /// Its field in a voice state update.
+   const fn field(self) -> &'static str {
+      match self {
+         Self::Mute => "self_mute",
+         Self::Deafen => "self_deaf",
+         Self::Camera => "self_video",
+      }
+   }
+
+   const fn shown(self, options: &Options) -> bool {
+      match self {
+         Self::Mute => options.show_mute,
+         Self::Deafen => options.show_deafen,
+         Self::Camera => options.show_camera,
+      }
+   }
+
+   /// Discord's own glyph for the real thing.
+   const fn glyph(self) -> &'static str {
+      match self {
+         Self::Mute => {
+            "M12 2a4 4 0 0 0-4 4v4a4 4 0 0 0 8 0V6a4 4 0 0 0-4-4ZM6 10a1 1 0 0 0-2 0 8 8 0 0 0 7 \
+             7.940V20H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-2.060A8 8 0 0 0 20 10a1 1 0 1 0-2 0 6 6 \
+             0 0 1-12 0Z"
+         },
+         Self::Deafen => {
+            "M12 3a9 9 0 0 0-8.95 10h1.87a5 5 0 0 1 4.1 2.13l1.37 1.97a3.1 3.1 0 0 1-.17 3.78 2.85 \
+             2.85 0 0 1-3.55.74 11 11 0 1 1 10.66 0c-1.27.71-2.73.23-3.55-.74a3.1 3.1 0 0 \
+             1-.17-3.78l1.38-1.97a5 5 0 0 1 4.1-2.13h1.86A9 9 0 0 0 12 3Z"
+         },
+         Self::Camera => {
+            "M4 4a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-2.12a1 1 0 0 0 .55.9l3 1.5a1 1 \
+             0 0 0 1.45-.9V7.62a1 1 0 0 0-1.45-.9l-3 1.5a1 1 0 0 0-.55.9V7a3 3 0 0 0-3-3H4Z"
+         },
+      }
+   }
+
+   fn button(self) -> Component {
+      let on = ACTIVE.get()[self as usize];
+      let color = if on { RED } else { "currentColor" };
+      let glyph = self.glyph();
+      let (badge, outline) = Options::load().icon_style.badge();
+      Component::Button(Button {
+         label:    format!(
+            "{} {}",
+            if on { "Turn Off" } else { "Turn On" },
+            self.title()
+         ),
+         icon:     Some(Icon::Svg(format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="{color}"><mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24"><rect width="24" height="24" fill="white"/><path d="{outline}" fill="black" stroke="black" stroke-width="3.2" stroke-linejoin="round"/></mask><path d="{glyph}" mask="url(#cut)"/><path d="{badge}" fill-rule="evenodd"/></svg>"#
+         ))),
+         style:    if on {
+            ButtonStyle::Danger
+         } else {
+            ButtonStyle::Icon
+         },
+         active:   on,
+         disabled: false,
+      })
+   }
+}
+
+/// What tells the fake buttons apart from the real ones.
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
+enum IconStyle {
+   #[choice(value = "ghost", label = "Ghost")]
+   Ghost,
+   #[choice(value = "mask", label = "Mask")]
+   Mask,
+}
+
+impl IconStyle {
+   /// The badge, and the outline to cut out of the glyph behind it.
+   const fn badge(self) -> (&'static str, &'static str) {
+      match self {
+         Self::Ghost => {
+            (
+               "M12.500 23.200V17.300a5 5 0 0 1 10 0v5.900l-1.700-1.300-1.650 \
+                1.300-1.650-1.300-1.650 1.300-1.650-1.300ZM15.700 16.400a1.050 1.300 0 1 0 0 \
+                2.600 1.050 1.300 0 0 0 0-2.600Zm3.600 0a1.050 1.300 0 1 0 0 2.600 1.050 1.300 0 \
+                0 0 0-2.600Z",
+               "M12.500 23.200V17.300a5 5 0 0 1 10 0v5.900l-1.700-1.300-1.650 \
+                1.300-1.650-1.300-1.650 1.300-1.650-1.300Z",
+            )
+         },
+         Self::Mask => {
+            (
+               "M12 14.300c3.500 1.100 7.500 1.100 11 0v3.500c0 3-2.200 5-5.500 \
+                5.600-3.300-.600-5.500-2.600-5.500-5.600ZM13.700 17.600c.700 1 2.200 1.100 \
+                2.900.200-.600-1-2.100-1.200-2.900-.200Zm4.700.200c.700.900 2.200.800 \
+                2.900-.200-.800-1-2.300-.800-2.900.200Z",
+               "M12 14.300c3.500 1.100 7.500 1.100 11 0v3.500c0 3-2.200 5-5.500 \
+                5.600-3.300-.600-5.500-2.600-5.500-5.600Z",
+            )
+         },
+      }
+   }
 }
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
    #[setting(
-      key = "fakeMute",
-      title = "Fake Mute",
-      description = "the fake deafen button also appears muted to others",
-      default = true
+      key = "iconStyle",
+      title = "Icon Style",
+      description = "The mark that tells the fake buttons apart from the real ones",
+      default = IconStyle::Ghost
    )]
-   fake_mute:           bool,
+   icon_style:  IconStyle,
    #[setting(
-      key = "fakeDeafen",
-      title = "Fake Deafen",
-      description = "the fake deafen button also appears deafened to others",
+      key = "showMute",
+      title = "Show Fake Mute",
+      description = "Show the Fake Mute button",
       default = true
    )]
-   fake_deafen:         bool,
+   show_mute:   bool,
    #[setting(
-      key = "showButton",
-      title = "Show Button",
-      description = "show the fake deafen button in the account area",
+      key = "showDeafen",
+      title = "Show Fake Deafen",
+      description = "Show the Fake Deafen button",
       default = true
    )]
-   show_button:         bool,
+   show_deafen: bool,
    #[setting(
-      key = "showMuteButton",
-      title = "Show Mute Button",
-      description = "show the fake mute (mute only) button in the account area",
+      key = "showCamera",
+      title = "Show Fake Camera",
+      description = "Show the Fake Camera button",
       default = true
    )]
-   show_mute_button:    bool,
+   show_camera: bool,
    #[setting(
-      key = "enableKeybind",
-      title = "Enable Keybind",
-      description = "enable the keybind (ctrl+shift+q) to toggle fake deafen",
+      key = "keybind",
+      title = "Ctrl+Shift+Q",
+      description = "Turns off everything you're faking, and turns the same ones back on when \
+                     pressed again. Works while Discord is focused.",
       default = true
    )]
-   enable_keybind:      bool,
-   #[setting(
-      key = "enableMuteKeybind",
-      title = "Enable Mute Keybind",
-      description = "enable the keybind (ctrl+shift+m) to toggle fake mute",
-      default = true
-   )]
-   enable_mute_keybind: bool,
+   keybind:     bool,
 }
 
 #[derive(Default)]
 struct State {
-   frames:     Option<SendHook>,
-   deafen:     Option<(Node, Mounted)>,
-   mute:       Option<(Node, Mounted)>,
-   deafen_key: Option<Mounted>,
-   mute_key:   Option<Mounted>,
+   frames:   Option<SendHook>,
+   channels: Vec<Subscription>,
+   buttons:  [Option<(Node, Mounted)>; 3],
+   keys:     Option<Mounted>,
+   /// The stage channels known so far, since a frame has to be answered at
+   /// once.
+   stages:   HashSet<u64>,
+   /// Whether they were read at all. Until then any channel may be one.
+   read:     bool,
 }
 
 thread_local! {
-   static DEAFEN_ON: Cell<bool> = const { Cell::new(false) };
-   static MUTE_ON: Cell<bool> = const { Cell::new(false) };
-   /// Whether the host was told once that it can't resend the voice state.
+   /// Which of [`Fake::ALL`] are on.
+   static ACTIVE: Cell<[bool; 3]> = const { Cell::new([false; 3]) };
+   /// Whether the user was told once that the host can't resend the voice
+   /// state.
    static WARNED: Cell<bool> = const { Cell::new(false) };
    static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
-fn deafen_icon(on: bool) -> String {
-   let color = if on { RED } else { "currentColor" };
-   let parts = if on {
-      format!(
-         r#"<line x1="7" y1="18" x2="13" y2="24" stroke="{color}" stroke-width="2"/><line x1="13" y1="18" x2="7" y2="24" stroke="{color}" stroke-width="2"/><line x1="19" y1="18" x2="25" y2="24" stroke="{color}" stroke-width="2"/><line x1="25" y1="18" x2="19" y2="24" stroke="{color}" stroke-width="2"/><path d="M14 23c1-1 3-1 4 0" stroke="{color}" stroke-width="2" stroke-linecap="round" fill="none"/>"#
-      )
-   } else {
-      format!(
-         r#"<circle cx="10" cy="21" r="4" stroke="{color}" stroke-width="2" fill="none"/><circle cx="22" cy="21" r="4" stroke="{color}" stroke-width="2" fill="none"/><path d="M14 21c1 1 3 1 4 0" stroke="{color}" stroke-width="2" stroke-linecap="round" fill="none"/>"#
-      )
-   };
-   format!(
-      r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 32 32" fill="none"><rect x="6" y="8" width="20" height="4" rx="2" fill="{color}"/><rect x="11" y="3" width="10" height="8" rx="3" fill="{color}"/>{parts}</svg>"#
-   )
-}
-
-fn mute_icon(on: bool) -> String {
-   let color = if on { RED } else { "currentColor" };
-   let slash = if on {
-      format!(
-         r#"<line x1="3" y1="3" x2="21" y2="21" stroke="{color}" stroke-width="2" stroke-linecap="round"/>"#
-      )
-   } else {
-      String::new()
-   };
-   format!(
-      r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none"><rect x="9" y="2" width="6" height="12" rx="3" fill="{color}"/><path d="M5 11a7 7 0 0 0 14 0" stroke="{color}" stroke-width="2" fill="none" stroke-linecap="round"/><line x1="12" y1="18" x2="12" y2="22" stroke="{color}" stroke-width="2" stroke-linecap="round"/><line x1="8" y1="22" x2="16" y2="22" stroke="{color}" stroke-width="2" stroke-linecap="round"/>{slash}</svg>"#
-   )
-}
-
-fn deafen_button() -> Component {
-   let on = DEAFEN_ON.get();
-   Component::Button(Button {
-      label:    if on { "Disable Fake Deafen" } else { "Enable Fake Deafen" }.to_owned(),
-      icon:     Some(Icon::Svg(deafen_icon(on))),
-      style:    if on { ButtonStyle::Danger } else { ButtonStyle::Icon },
-      active:   on,
-      disabled: false,
-   })
-}
-
-fn mute_button() -> Component {
-   let on = MUTE_ON.get();
-   Component::Button(Button {
-      label:    if on { "Disable Fake Mute" } else { "Enable Fake Mute" }.to_owned(),
-      icon:     Some(Icon::Svg(mute_icon(on))),
-      style:    if on { ButtonStyle::Danger } else { ButtonStyle::Icon },
-      active:   on,
-      disabled: false,
-   })
-}
-
-/// Mounts `component` in the account row, or logs why it can't.
-fn place(tag: Hook, component: &Component) -> Option<(Node, Mounted)> {
-   let mounted = Node::create(tag.into(), component)
-      .and_then(|node| mount(Slot::AccountActions.name(), &node).map(|mounted| (node, mounted)));
-   match mounted {
-      Ok(pair) => Some(pair),
-      Err(err) => {
-         write(Level::Info, &format!("no account button: {}", err.name()));
-         None
-      },
+/// Carries FakeDeafen's settings over, once.
+fn move_old() {
+   if storage::get(MOVED).is_some() {
+      return;
+   }
+   // Only settings on the page can be read.
+   settings::define(&OLD.map(|(key, _)| {
+      Spec {
+         key:         key.to_owned(),
+         title:       String::new(),
+         description: None,
+         kind:        Kind::Switch(SwitchSpec {
+            default: true,
+            holds:   None,
+         }),
+      }
+   }));
+   let off = OLD.map(|(key, _)| matches!(settings::get(key), settings::Value::Switch(false)));
+   Options::define();
+   let kept = OLD
+      .iter()
+      .zip(off)
+      .filter(|(_, off)| *off)
+      .all(|((_, key), _)| settings::set(key, &settings::Value::Switch(false)));
+   if kept && let Err(err) = storage::set(MOVED, "true") {
+      write(Level::Warn, &format!("old settings: {}", err.name()));
    }
 }
 
-fn shortcut(tag: Hook, key: &str) -> Option<Mounted> {
+/// Mounts `fake`'s button in the account row, or logs why it can't.
+fn place(fake: Fake) -> Option<(Node, Mounted)> {
+   let mounted = Node::create(fake.hook().into(), &fake.button())
+      .and_then(|node| mount(Slot::AccountActions.name(), &node).map(|mounted| (node, mounted)));
+   mounted
+      .inspect_err(|err| {
+         write(Level::Warn, &format!("no account button: {}", err.name()));
+      })
+      .ok()
+}
+
+fn shortcut() -> Option<Mounted> {
    let shortcut = Shortcut {
-      key:   key.to_owned(),
+      key:   "Q".to_owned(),
       ctrl:  true,
       shift: true,
       alt:   false,
    };
-   match add_shortcut(tag.into(), &shortcut) {
-      Ok(held) => Some(held),
-      Err(err) => {
-         write(
-            Level::Info,
-            &format!("no ctrl+shift+{key}: {}", err.name()),
-         );
-         None
-      },
-   }
+   add_shortcut(Hook::Keys.into(), &shortcut)
+      .inspect_err(|err| {
+         write(Level::Warn, &format!("no ctrl+shift+Q: {}", err.name()));
+      })
+      .ok()
 }
 
-/// Puts the buttons and shortcuts the settings ask for in place, and takes away
-/// the rest. Buttons come back at their place in the row, deafen ahead of mute.
+/// Puts the buttons and the shortcut the settings ask for in place, and takes
+/// away the rest.
 fn sync() {
    let options = Options::load();
    STATE.with_borrow_mut(|state| {
-      if !options.show_button {
-         state.deafen = None;
+      let wanted = Fake::ALL.map(|fake| fake.shown(&options));
+      if state.buttons.each_ref().map(Option::is_some) != wanted {
+         // They stand in the order they were mounted.
+         state.buttons = Default::default();
+         state.buttons = Fake::ALL.map(|fake| fake.shown(&options).then(|| place(fake)).flatten());
       }
-      if !options.show_mute_button {
-         state.mute = None;
-      }
-      if options.show_button && state.deafen.is_none() {
-         // Remount mute after deafen so their order matches the original.
-         state.mute = None;
-         state.deafen = place(Hook::Deafen, &deafen_button());
-      }
-      if options.show_mute_button && state.mute.is_none() {
-         state.mute = place(Hook::Mute, &mute_button());
-      }
-      if options.enable_keybind {
-         if state.deafen_key.is_none() {
-            state.deafen_key = shortcut(Hook::DeafenKey, "Q");
-         }
-      } else {
-         state.deafen_key = None;
-      }
-      if options.enable_mute_keybind {
-         if state.mute_key.is_none() {
-            state.mute_key = shortcut(Hook::MuteKey, "M");
-         }
-      } else {
-         state.mute_key = None;
+      if !options.keybind {
+         state.keys = None;
+      } else if state.keys.is_none() {
+         state.keys = shortcut();
       }
    });
 }
 
 fn redraw() {
    STATE.with_borrow(|state| {
-      if let Some((node, _)) = &state.deafen {
-         let _ = node.update(&deafen_button());
-      }
-      if let Some((node, _)) = &state.mute {
-         let _ = node.update(&mute_button());
+      for (fake, button) in Fake::ALL.into_iter().zip(&state.buttons) {
+         if let Some((node, _)) = button {
+            let _ = node.update(&fake.button());
+         }
       }
    });
 }
 
-/// Sends the voice state again so the change shows to others now. The frame
+/// Has the voice state sent again so the change shows to others now. The frame
 /// hook puts the fakes into it on the way out.
-fn refresh_voice_state() {
-   match call(
+fn resend() -> Result<(), UiError> {
+   call(
       Surface::Presence.name(),
       PresenceOp::SetVoiceState.name(),
       "{}",
-   ) {
-      Ok(_) => {},
-      Err(UiError::NotFoundInThisBuild | UiError::Refused) => {
-         if !WARNED.replace(true) {
-            toast("FakeDeafen: shows to others the next time your voice state changes");
-         }
-      },
-      Err(err) => write(Level::Warn, &format!("resending voice state: {}", err.name())),
+   )
+   .map(drop)
+}
+
+/// Fakes `next` and nothing else.
+async fn apply(next: [bool; 3]) {
+   ACTIVE.set(next);
+   redraw();
+   if next != [false; 3] {
+      learn_stages().await;
+      if ACTIVE.get() != next {
+         return;
+      }
+      let deafen_only = [false, next[Fake::Deafen as usize], false];
+      if next != deafen_only && !STATE.with_borrow(|state| state.read) {
+         ACTIVE.set(deafen_only);
+         redraw();
+         write(
+            Level::Warn,
+            "the channels are not loaded, so mute and camera are off",
+         );
+         toast("Smokescreen: only Fake Deafen works until Discord has loaded your channels");
+      }
+   }
+   if let Err(err) = resend() {
+      write(
+         Level::Info,
+         &format!("resending voice state: {}", err.name()),
+      );
+      if !WARNED.replace(true) {
+         toast("Smokescreen: shows to others the next time your voice state changes");
+      }
    }
 }
 
-fn toggle(on: &'static std::thread::LocalKey<Cell<bool>>) {
-   on.set(!on.get());
-   redraw();
-   refresh_voice_state();
+async fn toggle(fake: Fake) {
+   let mut next = ACTIVE.get();
+   next[fake as usize] ^= true;
+   if next != [false; 3] {
+      let names = Fake::ALL
+         .into_iter()
+         .filter(|fake| next[*fake as usize])
+         .map(|fake| format!("\"{}\"", fake.name()))
+         .collect::<Vec<_>>();
+      if let Err(err) = storage::set(LAST_USED, &format!("[{}]", names.join(","))) {
+         write(
+            Level::Warn,
+            &format!("saving the last used: {}", err.name()),
+         );
+      }
+   }
+   apply(next).await;
 }
 
-/// The fakes `data`, a voice state update's `d`, should carry, or None to send
+/// Turns everything faked off, or the last used fakes back on.
+async fn toggle_all() {
+   if ACTIVE.get() != [false; 3] {
+      return apply([false; 3]).await;
+   }
+   let names = storage::get(LAST_USED)
+      .and_then(|stored| Value::parse(&stored))
+      .map_or_else(Vec::new, |stored| {
+         stored
+            .items()
+            .iter()
+            .filter_map(Value::text)
+            .collect::<Vec<_>>()
+      });
+   let last = Fake::ALL.map(|fake| names.iter().any(|name| name == fake.name()));
+   apply(if last == [false; 3] {
+      [true, true, false]
+   } else {
+      last
+   })
+   .await;
+}
+
+/// Reads which channels are stages from the client's cache.
+async fn learn_stages() {
+   let query = format!(
+      "SELECT json_extract(CAST(v AS TEXT), '$.id') FROM channels WHERE json_extract(CAST(v AS \
+       TEXT), '$.type') = {STAGE}"
+   );
+   match sql(query, Vec::new()).await {
+      Ok(found) => {
+         let ids = found.rows.iter().filter_map(|row| {
+            match row.first() {
+               Some(Field::Text(id)) => id.parse::<u64>().ok(),
+               _ => None,
+            }
+         });
+         STATE.with_borrow_mut(|state| {
+            state.stages.extend(ids);
+            state.read = true;
+         });
+      },
+      Err(err) => write(Level::Warn, &format!("reading the stages: {err}")),
+   }
+}
+
+/// Follows a channel made or changed since.
+fn note_channel(channel: &Value) {
+   let number = |key| channel.get(key).and_then(|value| value.unsigned());
+   let (Some(id), Some(kind)) = (number("id"), number("type")) else {
+      return;
+   };
+   STATE.with_borrow_mut(|state| {
+      if kind == STAGE {
+         state.stages.insert(id);
+      } else {
+         state.stages.remove(&id);
+      }
+   });
+}
+
+/// `data`, a voice state update's `d`, with the fakes in it, or None to send
 /// it as is.
 fn faked(data: &str) -> Option<String> {
-   let deafen = DEAFEN_ON.get();
-   let mute = MUTE_ON.get();
-   if !deafen && !mute {
-      return None;
-   }
-   let options = Options::load();
-   let self_mute = (deafen && options.fake_mute) || mute;
-   let self_deaf = deafen && options.fake_deafen;
-   if !self_mute && !self_deaf {
+   let active = ACTIVE.get();
+   if active == [false; 3] {
       return None;
    }
    let value = Value::parse(data)?;
-   if self_mute {
-      value.set("self_mute", "true");
+   let channel = value.get("channel_id")?.unsigned()?;
+   // On a stage a camera needs stream details a fake one doesn't have, and a
+   // stage whose only speaker looks muted starts playing its waiting music.
+   let stage = STATE.with_borrow(|state| !state.read || state.stages.contains(&channel));
+   let mut changed = false;
+   for fake in Fake::ALL {
+      let real = value.get(fake.field()).and_then(|on| on.boolean());
+      if active[fake as usize] && real != Some(true) && (!stage || fake == Fake::Deafen) {
+         changed |= value.set(fake.field(), "true");
+      }
    }
-   if self_deaf {
-      value.set("self_deaf", "true");
-   }
-   Some(value.to_text())
+   changed.then(|| value.to_text())
 }
 
-struct FakeDeafen;
+struct Smokescreen;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
    settings: Options,
-   grants: [gateway_send, surfaces],
-   description: "Fake deafen or fake mute yourself, independently",
-   version: "1.0.2",
+   grants: [gateway, gateway_send, surfaces],
+   description: "Look muted, deafened or on camera to everyone else while you still hear and talk. Adds Fake Mute, Fake Deafen and Fake Camera buttons next to your real Mute and Deafen, each on its own.",
+   version: "1.1.0",
    author: "Cindercord",
    tags: Hook,
 )]
-impl Plugin for FakeDeafen {
+impl Plugin for Smokescreen {
    async fn init() -> Result<(), String> {
+      move_old();
       let frames = intercept(Hook::Frame.into(), VOICE_STATE_OP)
          .map_err(|err| format!("can't rewrite voice state frames: {err:?}"))?;
-      STATE.with_borrow_mut(|state| state.frames = Some(frames));
+      let all = Filter {
+         channel: None,
+         guild:   None,
+         author:  None,
+      };
+      let channels = [
+         Event::ChannelCreate,
+         Event::ChannelUpdate,
+         Event::GuildCreate,
+      ]
+      .into_iter()
+      .filter_map(|event| {
+         subscribe(Hook::Channels.into(), event.name(), all)
+            .inspect_err(|err| {
+               write(Level::Warn, &format!("no {}: {}", event.name(), err.name()));
+            })
+            .ok()
+      })
+      .collect();
+      STATE.with_borrow_mut(|state| {
+         state.frames = Some(frames);
+         state.channels = channels;
+      });
       sync();
       Ok(())
    }
 
-   async fn setting_changed(_key: OptionsKey, _options: Options) {
-      sync();
+   async fn setting_changed(key: OptionsKey, _options: Options) {
+      if key == OptionsKey::IconStyle {
+         redraw();
+      } else {
+         sync();
+      }
+   }
+
+   async fn gateway_event(_tag: Hook, payload: &Payload) {
+      let json = payload.json();
+      if payload.event() == Event::GuildCreate.name() {
+         for channel in json
+            .get("channels")
+            .map_or_else(Vec::new, |list| list.items())
+         {
+            note_channel(&channel);
+         }
+      } else {
+         note_channel(&json);
+      }
    }
 
    fn gateway_send(tag: Hook, op: u32, data: String) -> FrameVerdict {
@@ -334,14 +594,33 @@ impl Plugin for FakeDeafen {
       faked(&data).map_or(FrameVerdict::Keep, FrameVerdict::Replace)
    }
 
-   async fn ui_event(tag: Hook, event: Event, _place: Place) {
-      if !matches!(event, Event::Press) {
+   async fn ui_event(tag: Hook, event: Pressed, _place: Place) {
+      if !matches!(event, Pressed::Press) {
          return;
       }
       match tag {
-         Hook::Deafen | Hook::DeafenKey => toggle(&DEAFEN_ON),
-         Hook::Mute | Hook::MuteKey => toggle(&MUTE_ON),
-         Hook::Frame => {},
+         Hook::Mute => toggle(Fake::Mute).await,
+         Hook::Deafen => toggle(Fake::Deafen).await,
+         Hook::Camera => toggle(Fake::Camera).await,
+         Hook::Keys => toggle_all().await,
+         Hook::Frame | Hook::Channels => {},
+      }
+   }
+
+   async fn account_switched(_user: u64) {
+      STATE.with_borrow_mut(|state| {
+         state.stages.clear();
+         state.read = false;
+      });
+      if ACTIVE.get() != [false; 3] {
+         apply([false; 3]).await;
+      }
+   }
+
+   // Not `stopping`, which reloads and updates skip.
+   fn leaving() {
+      if ACTIVE.replace([false; 3]) != [false; 3] {
+         let _ = resend();
       }
    }
 }

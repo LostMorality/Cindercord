@@ -23,6 +23,16 @@ use notify::{
    unsigned,
 };
 use sunbird::plugin::{
+   discord::{
+      Endpoint,
+      Interceptor,
+      Method,
+      Pattern,
+      Request,
+      Route,
+      observe,
+   },
+   entities::Body,
    gateway::{
       Filter,
       Payload,
@@ -129,15 +139,20 @@ enum Hook {
    ThreadsListed,
    ThreadMembers,
    ThreadGone,
+   /// Discord's request telling its servers a channel was read.
+   Ack,
+   /// The same for many channels at once.
+   AckBulk,
 }
 
 #[derive(Default)]
 struct State {
    hooks:  Vec<Subscription>,
+   reads:  Vec<Interceptor>,
    /// The bundled sounds a message can play.
    sounds: Vec<String>,
-   /// Private channels with an unread message that came while this ran.
-   unread: HashSet<u64>,
+   /// The newest message of each private channel with something unread.
+   unread: HashMap<u64, u64>,
    /// The types of private channels.
    kinds:  HashMap<u64, u64>,
    /// Messages held back, by id, for [`Hook::Arrived`] to leave alone.
@@ -199,7 +214,8 @@ impl State {
          self.unread.remove(&channel);
          return true;
       }
-      let first = self.unread.insert(channel);
+      let id = unsigned(message, "id").unwrap_or(0);
+      let first = self.unread.insert(channel, id).is_none();
       let group = unsigned(message, "channel_type").or_else(|| self.kinds.get(&channel).copied())
          == Some(GROUP_DM);
       let mentions_me = || {
@@ -220,6 +236,16 @@ impl State {
          || options.allow_everyone && on(message, "mention_everyone")
    }
 
+   /// Takes `channel` as read up to `message`. A newer message leaves it
+   /// unread.
+   fn read(&mut self, channel: u64, message: Option<u64>) {
+      if let Some(&newest) = self.unread.get(&channel)
+         && message.is_none_or(|message| message >= newest)
+      {
+         self.unread.remove(&channel);
+      }
+   }
+
    fn learn(&mut self, channel: &Value) {
       if let (Some(id), Some(kind @ (DM | GROUP_DM))) =
          (unsigned(channel, "id"), unsigned(channel, "type"))
@@ -235,6 +261,73 @@ thread_local! {
 
 fn with<T>(act: impl FnOnce(&mut State) -> T) -> T {
    STATE.with_borrow_mut(act)
+}
+
+/// The private channels READY counts unread messages in.
+fn unread_in(ready: &Value) -> HashMap<u64, u64> {
+   let newest = items(ready, "private_channels")
+      .iter()
+      .filter_map(|channel| {
+         Some((
+            unsigned(channel, "id")?,
+            unsigned(channel, "last_message_id").unwrap_or(0),
+         ))
+      })
+      .collect::<HashMap<_, _>>();
+   let states = ready.get("read_state");
+   states
+      .as_ref()
+      .and_then(|states| states.get("entries"))
+      .or(states)
+      .map(|entries| entries.items())
+      .unwrap_or_default()
+      .iter()
+      .filter(|entry| unsigned(entry, "mention_count").is_some_and(|count| count > 0))
+      .filter_map(|entry| {
+         let channel = unsigned(entry, "id")?;
+         Some((channel, *newest.get(&channel)?))
+      })
+      .collect()
+}
+
+/// The channel and message of `/channels/<channel>/messages/<message>/ack`.
+fn acked(path: &str) -> Option<(u64, u64)> {
+   let path = path.split('?').next()?;
+   let (channel, message) = path
+      .strip_prefix("/channels/")?
+      .strip_suffix("/ack")?
+      .split_once("/messages/")?;
+   Some((channel.parse().ok()?, message.parse().ok()?))
+}
+
+/// Compares the client's own read positions with the newest message of each
+/// unread channel, since the answer to a bulk read names no channel.
+async fn read_as_cached() {
+   let channels = with(|state| {
+      state
+         .unread
+         .keys()
+         .map(|id| format!("{id:020}"))
+         .collect::<Vec<_>>()
+   });
+   if channels.is_empty() {
+      return;
+   }
+   let slots = vec!["?"; channels.len()].join(",");
+   let query = format!(
+      "SELECT k, CAST(json_extract(CAST(v AS TEXT), '$.ack_message_id') AS TEXT) FROM read_states \
+       WHERE k IN ({slots})"
+   );
+   let Ok(found) = sql(query, channels).await else {
+      return;
+   };
+   for row in found.rows {
+      if let [Cell::Text(channel), Cell::Text(message)] = row.as_slice()
+         && let (Ok(channel), Ok(message)) = (channel.parse(), message.parse())
+      {
+         with(|state| state.read(channel, Some(message)));
+      }
+   }
 }
 
 async fn learn_channels() {
@@ -300,10 +393,10 @@ struct OnePingPerDm;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [rewrite, surfaces],
+   grants: [rewrite, surfaces, discord_read],
    settings: Options,
    description: "If unread messages are sent by a user in DMs multiple times, you'll only receive one audio ping. Read the messages to reset the limit",
-   version: "1.0.0",
+   version: "1.1.0",
    author: "ProffDea",
    min_sunbird: "2026.12.24.1700",
    tags: Hook,
@@ -344,9 +437,23 @@ impl Plugin for OnePingPerDm {
             Err(err) => write(Level::Warn, &format!("{event}: {}", err.name())),
          }
       }
+      let posts = |prefix: &str, suffix: Option<&str>| {
+         Route {
+            method:   Some(Method::Post),
+            endpoint: Endpoint::Path(Pattern {
+               prefix: prefix.to_owned(),
+               suffix: suffix.map(str::to_owned),
+            }),
+         }
+      };
+      let reads = vec![
+         observe(Hook::Ack.into(), &posts("/channels/", Some("/ack"))),
+         observe(Hook::AckBulk.into(), &posts("/read-states/ack-bulk", None)),
+      ];
       with(|state| {
          state.sounds = sounds;
          state.hooks = hooks;
+         state.reads = reads;
          if Options::load().always_play_sound {
             state.hush();
          }
@@ -437,15 +544,17 @@ impl Plugin for OnePingPerDm {
             if let Some(channel) = unsigned(&read, "channel_id") {
                with(|state| {
                   if !on(&read, "manual") {
-                     state.unread.remove(&channel);
+                     state.read(channel, unsigned(&read, "message_id"));
                   } else if state.kinds.contains_key(&channel) {
-                     state.unread.insert(channel);
+                     let marked = unsigned(&read, "message_id").unwrap_or(0);
+                     state.unread.entry(channel).or_insert(marked);
                   }
                });
             }
          },
          Hook::Ready => {
-            with(|state| state.unread.clear());
+            let unread = unread_in(&payload.json());
+            with(|state| state.unread = unread);
             notify::forget();
             notify::signed_in(&payload.json());
             // The settings may have changed on another device meanwhile.
@@ -460,6 +569,17 @@ impl Plugin for OnePingPerDm {
          Hook::ThreadMembers => notify::thread_members(&payload.json()),
          Hook::ThreadGone => notify::thread_gone(&payload.json()),
          _ => {},
+      }
+   }
+
+   async fn discord_response(tag: Hook, request: Request, status: u16, _body: &Body) {
+      if !(200..300).contains(&status) {
+         return;
+      }
+      if tag == Hook::AckBulk {
+         read_as_cached().await;
+      } else if let Some((channel, message)) = acked(&request.path) {
+         with(|state| state.read(channel, Some(message)));
       }
    }
 

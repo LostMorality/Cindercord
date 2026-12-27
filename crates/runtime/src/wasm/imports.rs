@@ -948,7 +948,9 @@ impl<T: Send> rewrite::HostWithStore<T> for HasSelf<Guest> {
             .into_iter()
             .map(|json| {
                let id = guest.queueable(&event, &json)?;
-               Ok(crate::gateway::apply(id, json))
+               let queued = crate::gateway::apply(id, json);
+               guest.applying.push(queued.0);
+               Ok(queued)
             })
             .collect::<Vec<_>>()
       });
@@ -976,6 +978,9 @@ impl<T: Send> rewrite::HostWithStore<T> for HasSelf<Guest> {
                },
                None => applied.await.ok(),
             };
+            accessor.with(|mut access| {
+               access.get().applying.retain(|&other| other != entry);
+            });
             match applied {
                Some(Applied::Ran) => Ok(()),
                Some(Applied::Rejected) => Err(rewrite::ApplyError::Rejected),
@@ -1348,6 +1353,17 @@ impl Drop for LocalMessage {
    }
 }
 
+impl Guest {
+   fn pressed_composer(&self, channel: u64) -> Option<crate::ComposerTarget> {
+      let mut matches = self
+         .composers
+         .iter()
+         .filter(|target| target.channel == channel);
+      let first = matches.next()?;
+      matches.all(|target| target == first).then_some(*first)
+   }
+}
+
 impl messages::Host for Guest {
    fn hook_send(&mut self, tag: u32) -> wasmtime::Result<Resource<SendHook>> {
       let id = next_id();
@@ -1375,7 +1391,21 @@ impl messages::Host for Guest {
       if self.blocking {
          return None;
       }
-      crate::platform()?.composer_text()
+      crate::platform()?.composer_text(None)
+   }
+
+   fn composer_visible(&mut self, channel: u64) -> bool {
+      !self.blocking
+         && self.pressed_composer(channel).is_some_and(|target| {
+            crate::platform().is_some_and(|platform| platform.composer_visible(target))
+         })
+   }
+
+   fn composer_text_in(&mut self, channel: u64) -> Option<String> {
+      if self.blocking {
+         return None;
+      }
+      crate::platform()?.composer_text(Some(self.pressed_composer(channel)?))
    }
 
    fn show_local(
@@ -2827,6 +2857,14 @@ impl<T: Send> native::HostWithStore<T> for HasSelf<Guest> {
       sha256: String,
    ) -> Result<u32, String> {
       let plugin = owner(accessor);
+      let active = accessor.with(|mut access| {
+         access.get().session.upgrade()
+            .and_then(|session| session.plugin.upgrade())
+            .is_some_and(|owner| owner.requested())
+      });
+      if !active {
+         return Err("plugin is stopping".to_owned());
+      }
       if !crate::native::allowed(&plugin.name) {
          return Err("waiting for the user to allow native code".to_owned());
       }
@@ -4625,7 +4663,17 @@ impl ui::Host for Guest {
    fn insert_composer(&mut self, text: String) -> Result<(), ui::UiError> {
       crate::platform()
          .ok_or(ui::UiError::NotOnThisPlatform)?
-         .insert_composer(&text)
+         .insert_composer(None, &text)
+         .map_err(refusal)
+   }
+
+   fn insert_composer_in(&mut self, channel: u64, text: String) -> Result<(), ui::UiError> {
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .insert_composer(
+            Some(self.pressed_composer(channel).ok_or(ui::UiError::Failed)?),
+            &text,
+         )
          .map_err(refusal)
    }
 
@@ -4743,22 +4791,28 @@ pub fn mounted_by(id: u64) -> Option<(String, u32)> {
 }
 
 /// Sends a press to the plugin that mounted the button with platform id `id`.
+///
+/// `channel` is the one of the message box it is in, where the platform knows.
 /// The session logs one its plugin is too far behind to take.
-pub fn pressed(id: u64) {
-   let _ = pressed_by(id, crate::account::current_user());
+pub fn pressed(id: u64, channel: Option<u64>) {
+   let _ = pressed_from(id, channel, crate::account::current_user());
 }
 
 /// Sends `user`'s press as [`pressed`] does. `false` when the plugin is too far
 /// behind to take it.
 #[must_use]
 pub fn pressed_by(id: u64, user: Option<u64>) -> bool {
+   pressed_from(id, None, user)
+}
+
+fn pressed_from(id: u64, channel: Option<u64>, user: Option<u64>) -> bool {
    let setting = lock(&SETTING_KEYS).get(&id).cloned();
    match setting {
       Some((plugin, key)) => {
          crate::press(&plugin, &key);
          true
       },
-      None => send_mounted(id, None, UiEvent::Press, user),
+      None => send_mounted(id, None, UiEvent::Press, channel, user),
    }
 }
 
@@ -4780,100 +4834,91 @@ pub fn press_slot(plugin: &str, slot: MountSlot) -> bool {
       let (owner, placed) = mount.placed.as_ref()?;
       (owner == plugin && *placed == slot).then_some(id)
    });
-   id.inspect(|&id| pressed(id)).is_some()
-}
-
-/// Sends a press to the plugin that mounted the button with platform id `id`,
-/// drawn in `channel`'s chat bar.
-///
-/// The press's place is that channel, not the
-/// one the client last selected, which can lag behind or name another window.
-pub fn pressed_in(id: u64, channel: Option<u64>) {
-   let Some(channel) = channel else {
-      return pressed(id);
-   };
-   let here = place_here();
-   let guild = if here.channel == Some(channel) {
-      here.guild
-   } else {
-      crate::state()
-         .and_then(|state| crate::store::database(&state.files_dir()).ok())
-         .and_then(|database| crate::markup::channel_guild(&database, channel))
-   };
-   let place = Place {
-      channel: Some(channel),
-      guild,
-   };
-   let user = crate::account::current_user();
-   let _ = send_mounted_at(id, None, UiEvent::Press, place, user);
+   id.inspect(|&id| pressed(id, None)).is_some()
 }
 
 /// The key of shortcut `id` was let go after a press.
 pub fn released(id: u64) {
    let user = crate::account::current_user();
-   let _ = send_mounted(id, None, UiEvent::Dismissed, user);
+   let _ = send_mounted(id, None, UiEvent::Dismissed, None, user);
 }
 
 /// The key of shortcut `id` repeats. Keeps `handled` until the plugin is done
 /// with the press.
 pub fn repeated(id: u64, handled: impl Send + 'static) {
    let user = crate::account::current_user();
-   if lock(&MOUNTS).contains_key(&id) {
-      let _ = send_mounted_with(id, None, UiEvent::Press, place_here(), user, handled);
-   }
+   let _ = send_mounted_with(id, None, UiEvent::Press, None, user, handled);
 }
 
+/// A press on the dropdown row of button `id` sending `toggled` to `tag`.
 pub fn menu_toggled(id: u64, tag: u32, on: bool) {
    let user = crate::account::current_user();
-   let _ = send_mounted(id, Some(tag), UiEvent::Toggled(on), user);
-}
-
-fn send_mounted(id: u64, row: Option<u32>, event: UiEvent, user: Option<u64>) -> bool {
-   if !lock(&MOUNTS).contains_key(&id) {
-      return true;
-   }
-   send_mounted_at(id, row, event, place_here(), user)
+   let _ = send_mounted(id, Some(tag), UiEvent::Toggled(on), None, user);
 }
 
 /// Whether `user`'s event was taken: `false` when the plugin is too far behind
 /// to queue it. One for a button that is gone, or made by an account no longer
 /// signed in, is taken and does nothing. A release always gets there, as the
 /// plugin may be holding something for it.
-fn send_mounted_at(
+fn send_mounted(
    id: u64,
    row: Option<u32>,
    event: UiEvent,
-   place: Place,
+   channel: Option<u64>,
    user: Option<u64>,
 ) -> bool {
-   send_mounted_with(id, row, event, place, user, ())
+   send_mounted_with(id, row, event, channel, user, ())
 }
 
-/// [`send_mounted_at`], keeping `held` until the event was handled or can't be.
+/// [`send_mounted`], keeping `held` until the event was handled or can't be.
 fn send_mounted_with(
    id: u64,
    row: Option<u32>,
    event: UiEvent,
-   place: Place,
+   channel: Option<u64>,
    user: Option<u64>,
    held: impl Send + 'static,
 ) -> bool {
-   let Some((session, tag)) = lock(&MOUNTS)
-      .get(&id)
-      .and_then(|mount| Some((mount.session.upgrade()?, row.unwrap_or(mount.tag))))
-   else {
+   let Some((session, tag, composer)) = lock(&MOUNTS).get(&id).and_then(|mount| {
+      let composer = row.is_none() && matches!(mount.placed, Some((_, MountSlot::ComposerActions)));
+      Some((mount.session.upgrade()?, row.unwrap_or(mount.tag), composer))
+   }) else {
       return true;
    };
+   // Capture the input before consulting the selected channel. A replacement
+   // while that lookup runs must not become the target of the old press.
+   let input = if composer {
+      crate::platform().and_then(crate::Platform::composer_input)
+   } else {
+      None
+   };
+   let place = channel.map_or_else(place_here, |channel| super::commands::place(Some(channel)));
+   let target = place
+      .channel
+      .filter(|_| composer)
+      .map(|channel| crate::ComposerTarget { channel, input });
    session.run(Box::new(move |accessor, exports| {
       Box::pin(async move {
          let _held = held;
          if !matches!(event, UiEvent::Dismissed) && super::actions::switched_from(user) {
             return Ok(());
          }
-         match exports.ui.as_ref() {
-            Some(handler) => handler.call_on_event(accessor, tag, event, place).await,
-            None => Ok(()),
+         let Some(handler) = exports.ui.as_ref() else {
+            return Ok(());
+         };
+         if let Some(target) = target {
+            accessor.with(|mut access| access.get().composers.push(target));
          }
+         let result = handler.call_on_event(accessor, tag, event, place).await;
+         if let Some(target) = target {
+            accessor.with(|mut access| {
+               let held = &mut access.get().composers;
+               if let Some(at) = held.iter().position(|item| *item == target) {
+                  held.swap_remove(at);
+               }
+            });
+         }
+         result
       })
    }))
 }

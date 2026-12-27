@@ -287,6 +287,10 @@ mod tests {
       assert_eq!(Surface::PluginStore.needs(), Some(Permission::Hooks));
       assert_eq!(Surface::Presence.needs_for("set-activity"), Some(Permission::Hooks));
       assert_eq!(Surface::Presence.needs_for("request-members"), Some(Permission::Gateway));
+      assert_eq!(
+         Surface::Presence.needs_for("set-voice-state"),
+         Some(Permission::GatewaySend)
+      );
       assert_eq!(Surface::Presence.needs_for("exit-idle"), None);
       assert_eq!(Surface::Composer.needs(), None);
    }

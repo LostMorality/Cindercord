@@ -11,11 +11,45 @@ scenario!(shows_what_the_message_box_holds, |app| {
    assert_eq!(preview.content(), "**bold** and <@42>");
    // Its author is the account, which has no display name, and no bot.
    assert_eq!(preview.author_name(), None);
+   assert_eq!(app.draft_reads(), 1);
    app.type_message("second draft");
    app.button(MountSlot::ComposerActions).press();
    assert_eq!(app.added().unwrap().content(), "second draft");
    assert!(app.composed().is_empty());
    assert!(app.requests().is_empty());
+});
+
+scenario!(previews_the_draft_in_the_pressed_box, |app| {
+   let parent = app.dm().open();
+   app.type_message("parent draft");
+   let thread = app.dm().open_beside(parent);
+   app.type_message("thread draft");
+
+   let button = app.button(MountSlot::ComposerActions);
+   button.press_in(parent);
+   if app.host().desktop() {
+      let preview = app.added().unwrap();
+      assert_eq!(preview.channel_id(), Some(parent.id()));
+      assert_eq!(preview.content(), "parent draft");
+   } else {
+      assert!(app.added().is_none());
+      assert_eq!(app.toasts(), ["No message box to preview"]);
+   }
+   button.press_in(thread);
+   let preview = app.added().unwrap();
+   assert_eq!(preview.channel_id(), Some(thread.id()));
+   assert_eq!(preview.content(), "thread draft");
+});
+
+scenario!(a_saved_draft_is_not_a_visible_box, |app| {
+   let closed = app.dm().open();
+   app.type_message("saved draft");
+   let _open = app.dm().open();
+   app.button(MountSlot::ComposerActions).press_in(closed);
+
+   assert!(app.added().is_none());
+   assert_eq!(app.toasts(), ["No message box to preview"]);
+   assert_eq!(closed.open().draft().as_deref(), Some("saved draft"));
 });
 
 scenario!(adds_nothing_while_the_message_box_is_empty, |app| {

@@ -588,7 +588,7 @@ struct OverrideForumDefaults;
    settings: Options,
    grants: [rewrite, discord_write],
    description: "Allows you to override default forum layout/sort order. you can still change it on a per-channel basis",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.24.1700",
    author: "Inbestigator",
 )]
@@ -647,7 +647,7 @@ impl Plugin for OverrideForumDefaults {
       Ok(())
    }
 
-   fn stopping() {
+   fn leaving() {
       STATE.with_borrow_mut(State::give_back);
    }
 
