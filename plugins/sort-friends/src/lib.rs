@@ -1,3 +1,6 @@
+//! Port of Equicord's SortFriends by Megumin and gii.
+//! https://github.com/Equicord/Equicord/tree/main/src/plugins/sortFriendRequests
+
 use std::cell::RefCell;
 
 use sunbird::plugin::{
@@ -35,9 +38,9 @@ struct SortFriends;
    platform: "desktop",
    settings: Options,
    grants: [],
-   description: "Sorts friend requests by date of receipt (Desktop)",
-   version: "0.1.2",
-   author: "Cindercord",
+   description: "Sorts friend requests by date of receipt",
+   version: "0.1.3",
+   author: "Megumin, gii",
 )]
 impl Plugin for SortFriends {
    async fn init() -> Result<(), String> {

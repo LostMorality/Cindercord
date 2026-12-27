@@ -52,6 +52,68 @@ pub fn plain(text: &str, names: &impl Names, now: u64) -> String {
    out
 }
 
+/// Whether `text` has formatting, which marks written into it could break.
+pub fn formatted(text: &str) -> bool {
+   let listed = |line: &str| {
+      let item = line.trim_start_matches(' ');
+      let number = item.trim_start_matches(|c: char| c.is_ascii_digit());
+      item.starts_with("- ")
+         || item.starts_with("* ")
+         || (number.len() < item.len() && number.starts_with(". "))
+   };
+   if code_block(text).is_some()
+      || text.split('\n').any(|line| {
+         [">>> ", "> ", "### ", "## ", "# ", "-# "]
+            .iter()
+            .any(|mark| line.starts_with(mark))
+            || listed(line)
+      })
+   {
+      return true;
+   }
+   // As in `inline`, so unmatched marks never rescan the rest.
+   let mut unclosed = [usize::MAX; MARKS.len()];
+   let mut at = 0;
+   while let Some(c) = text[at..].chars().next() {
+      let rest = &text[at..];
+      match c {
+         '\\' => {
+            at += 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
+            continue;
+         },
+         '`' => {
+            let ticks = if rest.starts_with("``") { 2 } else { 1 };
+            if rest[ticks..].find(&rest[..ticks]).is_some_and(|len| len > 0) {
+               return true;
+            }
+         },
+         '<' => {
+            if let Some((len, _)) = token(rest) {
+               at += len;
+               continue;
+            }
+         },
+         '[' if masked_link(rest).is_some() => return true,
+         'h' if rest.starts_with("https://") || rest.starts_with("http://") => {
+            at += rest.find(char::is_whitespace).unwrap_or(rest.len());
+            continue;
+         },
+         _ => {},
+      }
+      for (n, mark) in MARKS.into_iter().enumerate() {
+         if !rest.starts_with(mark) || !opens(text, at, mark) || at > unclosed[n] {
+            continue;
+         }
+         if closing(text, at, mark).is_some() {
+            return true;
+         }
+         unclosed[n] = unclosed[n].min(at);
+      }
+      at += c.len_utf8();
+   }
+   false
+}
+
 /// The first fenced block in `text`: where it starts, its code without the
 /// language line, and where it ends.
 fn code_block(text: &str) -> Option<(usize, &str, usize)> {
@@ -507,6 +569,32 @@ mod tests {
          "before\nlet x = *y*;\nafter"
       );
       assert_eq!(show("**unclosed"), "**unclosed");
+   }
+
+   #[test]
+   fn tells_formatting_from_plain_text() {
+      for text in [
+         "a **b** c",
+         "_x_",
+         "`x`",
+         "> x",
+         "1. x",
+         "- x",
+         "[a](https://b.c)",
+         "```x```",
+      ] {
+         assert!(formatted(text), "{text}");
+      }
+      for text in [
+         "plain",
+         "a_b_c",
+         "2 * 3 * 4",
+         "https://a.b/_c_/d",
+         "\\*x\\*",
+         "<@1> 1.5",
+      ] {
+         assert!(!formatted(text), "{text}");
+      }
    }
 
    #[test]

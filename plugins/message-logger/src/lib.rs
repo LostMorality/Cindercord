@@ -28,7 +28,12 @@ use sunbird::plugin::{
       Response,
       Route,
    },
-   discord_write::intercept_responses,
+   discord_write::{
+      Write,
+      WriteMethod,
+      intercept_responses,
+      send,
+   },
    entities::{
       Body,
       Message,
@@ -59,9 +64,7 @@ use sunbird::plugin::{
    },
    settings::{
       Kind,
-      Select,
       Spec,
-      SwitchSpec,
    },
    storage,
    stores::{
@@ -70,6 +73,7 @@ use sunbird::plugin::{
    },
    surfaces::{
       Listener,
+      call,
       listen,
    },
    types::{
@@ -99,6 +103,7 @@ use sunbird::plugin::{
       SelectEntry,
       Space,
       Stack,
+      Toggle,
       UiError,
       add_edited_click,
       add_menu_action,
@@ -115,243 +120,302 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    Api,
    Decoration,
+   DecorationPart,
+   DecorationParts,
+   DecorationsOp,
    Event,
    MenuRow,
    MenusKind,
+   NoticesOp,
+   SettingsPagesOp,
    Slot,
    Surface,
+   ToastKind,
+   toast_args,
 };
+
+/// Settings that show grayed out while another makes them do nothing.
+const FIELDS: &str = r#"{"fields":{"separatedDiffs":{"off_while":{"key":"showEditDiffs","is":false}},"ignoreSelfEdits":{"off_while":{"key":"ignoreSelf","is":true}},"saveImages":{"off_while":{"key":"keepAcrossRestarts","is":false}}}}"#;
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
    #[setting(
       key = "deleteStyle",
-      title = "Delete style",
+      title = "Delete Style",
       description = "The style of deleted messages",
       default = DeleteStyle::Text
    )]
    delete_style:         DeleteStyle,
    #[setting(
       key = "keepDeleted",
-      title = "Keep deleted messages",
-      description = "Keep deleted messages, in red",
+      title = "Log Deletes",
+      description = "Whether to log deleted messages",
       default = true
    )]
    keep_deleted:         bool,
    #[setting(
       key = "collapseDeleted",
-      title = "Collapse deleted messages",
-      description = "Fold deleted messages into one row, like blocked ones. Desktop only",
+      title = "Collapse Deleted",
+      description = "Whether to collapse deleted messages, similar to blocked messages",
       default = false
    )]
    collapse_deleted:     bool,
    #[setting(
       key = "keepEdits",
-      title = "Keep edit history",
-      description = "Show earlier versions under edited messages",
+      title = "Log Edits",
+      description = "Whether to log edited messages",
       default = true
    )]
    keep_edits:           bool,
    #[setting(
       key = "keepAttachments",
-      title = "Keep removed attachments",
-      description = "Leave attachments an edit took off the message in place",
+      title = "Log Deleted Attachments",
+      description = "Whether to log deleted attachments",
       default = true
    )]
    keep_attachments:     bool,
    #[setting(
       key = "inlineEdits",
-      title = "Show edits in chat",
-      description = "Show earlier versions with the message. Clicking \"(edited)\" shows them \
-                     either way",
+      title = "Inline Edits",
+      description = "Whether to display edit history as part of message content",
       default = true
    )]
    inline_edits:         bool,
    #[setting(
-      key = "showEditDiffs",
-      title = "Show edit diffs",
-      description = "Mark what changed in earlier versions: [-removed-] and {+added+}",
-      default = false
-   )]
-   show_edit_diffs:      bool,
-   #[setting(
       key = "ignoreBots",
-      title = "Ignore bots",
-      description = "Skip messages sent by bots",
+      title = "Ignore Bots",
+      description = "Whether to ignore messages by bots",
       default = true
    )]
    ignore_bots:          bool,
    #[setting(
       key = "ignoreSelf",
-      title = "Ignore my messages",
-      description = "Skip edits and deletes of messages you sent",
+      title = "Ignore Self",
+      description = "Whether to ignore messages by yourself",
       default = false
    )]
    ignore_self:          bool,
    #[setting(
+      key = "ignoreSelfEdits",
+      title = "Ignore Self Edits",
+      description = "Whether to ignore edits by yourself",
+      default = false
+   )]
+   ignore_self_edits:    bool,
+   #[setting(
       key = "ignoreUsers",
-      title = "Ignored users",
-      description = "User IDs separated by commas or spaces",
-      default = ""
+      title = "Ignore Users",
+      description = "Comma-separated list of user IDs to ignore",
+      default = "",
+      multiline
    )]
    ignore_users:         String,
    #[setting(
       key = "ignoreChannels",
-      title = "Ignored channels",
-      description = "Channel IDs separated by commas or spaces",
-      default = ""
+      title = "Ignore Channels",
+      description = "Comma-separated list of channel IDs to ignore",
+      default = "",
+      multiline
    )]
    ignore_channels:      String,
    #[setting(
       key = "ignoreGuilds",
-      title = "Ignored servers",
-      description = "Server IDs separated by commas or spaces",
-      default = ""
+      title = "Ignore Guilds",
+      description = "Comma-separated list of guild IDs to ignore",
+      default = "",
+      multiline
    )]
    ignore_guilds:        String,
    #[setting(
-      key = "keepAcrossRestarts",
-      title = "Keep history across restarts",
-      description = "Save deleted messages and edit history on this device. Turning it off erases \
-                     what was saved",
+      key = "showEditDiffs",
+      title = "Show Edit Diffs",
+      description = "Show visual differences between edited message versions",
       default = false
    )]
-   keep_across_restarts: bool,
+   show_edit_diffs:      bool,
+   #[setting(
+      key = "separatedDiffs",
+      title = "Separated Diffs",
+      description = "Separate addition and removals in diffs for a more readable differential",
+      default = false
+   )]
+   separated_diffs:      bool,
    #[setting(
       key = "blockSilent",
-      title = "Block silent deletes",
+      title = "Block Silent Deletes",
       description = "When someone hides a message by replacing it with a placeholder, keep the \
                      original and mark it silently deleted",
       default = true
    )]
    block_silent:         bool,
    #[setting(
-      key = "daysToKeep",
-      title = "Days to keep saved history",
-      description = "0 keeps saved history until you clear it",
-      default = 30.0
+      key = "keepAcrossRestarts",
+      title = "Save Messages",
+      description = "Whether to save the deleted and edited messages. Turning it off erases what \
+                     was saved.",
+      default = false
    )]
-   days_to_keep:         f64,
+   keep_across_restarts: bool,
    #[setting(
-      key = "showLogsButton",
-      title = "Show logs button",
-      description = "Show the Open Logs button in the top right of the channel header",
-      default = true
+      key = "saveImages",
+      title = "Save Images",
+      description = "Save deleted attachments.",
+      default = false
    )]
-   show_logs_button:     bool,
+   save_images:          bool,
    #[setting(
       key = "sortNewest",
-      title = "Sort newest first",
-      description = "Sort logs by newest",
+      title = "Sort Newest",
+      description = "Sort logs by newest.",
       default = true
    )]
    sort_newest:          bool,
    #[setting(
-      key = "messagesToDisplayAtOnceInLogs",
-      title = "Logs shown at once",
-      description = "Number of messages to display at once in logs, and to load with Load More",
-      default = 100.0
-   )]
-   logs_at_once:         f64,
-   #[setting(
-      key = "ShowWhereMessageIsFrom",
-      title = "Show where logs are from",
-      description = "Show message channel/author name and server name",
-      default = false
-   )]
-   show_from:            bool,
-   #[setting(
-      key = "whitelistedIds",
-      title = "Always logged",
-      description = "Server, channel, or user IDs to always show in message log",
-      default = ""
-   )]
-   whitelisted:          String,
-   #[setting(
       key = "ignoreWebhooks",
-      title = "Ignore webhooks",
+      title = "Ignore Webhooks",
       description = "Whether to ignore messages by webhooks",
       default = false
    )]
    ignore_webhooks:      bool,
    #[setting(
       key = "ignoreMutedGuilds",
-      title = "Ignore muted servers",
-      description = "Messages in muted servers will not be logged. Whitelisted users/channels in \
-                     them will still be logged",
+      title = "Ignore Muted Guilds",
+      description = "Messages in muted guilds will not be logged. Whitelisted users/channels in \
+                     muted guilds will still be logged.",
       default = false
    )]
    ignore_muted_guilds:  bool,
    #[setting(
       key = "ignoreMutedCategories",
-      title = "Ignore muted categories",
+      title = "Ignore Muted Categories",
       description = "Messages in channels belonging to muted categories will not be logged. \
-                     Whitelisted users/channels in them will still be logged",
+                     Whitelisted users/channels in muted guilds will still be logged.",
       default = false
    )]
    ignore_muted_groups:  bool,
    #[setting(
       key = "ignoreMutedChannels",
-      title = "Ignore muted channels",
+      title = "Ignore Muted Channels",
       description = "Messages in muted channels will not be logged. Whitelisted users/channels in \
-                     them will still be logged",
+                     muted guilds will still be logged.",
       default = false
    )]
    ignore_muted:         bool,
    #[setting(
       key = "alwaysLogDirectMessages",
-      title = "Always log DMs",
-      description = "Always log DMs, whatever the lists above say",
+      title = "Always Log Direct Messages",
+      description = "Always log DMs",
       default = true
    )]
    always_dms:           bool,
    #[setting(
       key = "alwaysLogCurrentChannel",
-      title = "Always log open channel",
-      description = "Always log current selected channel. Ignored channels/users will still be \
-                     ignored",
+      title = "Always Log Current Channel",
+      description = "Always log current selected channel. Blacklisted channels/users will still be \
+                     ignored.",
       default = true
    )]
    always_current:       bool,
    #[setting(
+      key = "hideMessageFromMessageLoggers",
+      title = "Hide Message From Message Loggers",
+      description = "When enabled, a context menu button will be added to messages to allow you to \
+                     delete messages without them being logged by other loggers. Might not be \
+                     safe, use at your own risk.",
+      default = false
+   )]
+   hide_from_loggers:    bool,
+   #[setting(
+      key = "showLogsButton",
+      title = "Show Logs Button",
+      description = "Toggle to whenever show the toolbox or not",
+      default = true
+   )]
+   show_logs_button:     bool,
+   #[setting(
+      key = "ShowWhereMessageIsFrom",
+      title = "Show Where Message Is From",
+      description = "Show message channel/author name and server name",
+      default = false
+   )]
+   show_from:            bool,
+   #[setting(
+      key = "messagesToDisplayAtOnceInLogs",
+      title = "Messages To Display At Once In Logs",
+      description = "Number of messages to display at once in logs & number of messages to load \
+                     when loading more messages in logs.",
+      default = 100.0
+   )]
+   logs_at_once:         f64,
+   #[setting(
+      key = "hideMessageFromMessageLoggersDeletedMessage",
+      title = "Hide Message From Message Loggers Deleted Message",
+      description = "The message content to replace the message with when using the hide message \
+                     from message loggers feature.",
+      default = "redacted eh"
+   )]
+   hidden_text:          String,
+   #[setting(
       key = "messageLimit",
-      title = "Most logs to save",
-      description = "Maximum number of messages to save. Older messages are deleted when the \
-                     limit is reached. 0 means there is no limit",
+      title = "Message Limit",
+      description = "Maximum number of messages to save. Older messages are deleted when the limit \
+                     is reached. 0 means there is no limit",
       default = 0.0
    )]
    message_limit:        f64,
    #[setting(
-      key = "clearLogsOnRestart",
-      title = "Clear logs on restart",
-      description = "Clear logs when Discord restarts",
-      default = false
+      key = "daysToKeep",
+      title = "Days To Keep",
+      description = "Number of days to keep saved messages. 0 keeps them until you clear them",
+      default = 30.0
    )]
-   clear_on_restart:     bool,
-   #[setting(
-      key = "saveImages",
-      title = "Save deleted attachments",
-      description = "Keep a copy of the pictures and files of deleted messages. Needs Keep \
-                     history across restarts",
-      default = false
-   )]
-   save_images:          bool,
+   days_to_keep:         f64,
    #[setting(
       key = "attachmentSizeLimitInMegabytes",
-      title = "Largest attachment in MB",
+      title = "Attachment Size Limit In Megabytes",
       description = "Maximum size of an attachment in megabytes to save. Attachments larger than \
-                     this size will not be saved",
+                     this size will not be saved.",
       default = 12.0
    )]
    attachment_limit:     f64,
    #[setting(
       key = "attachmentFileExtensions",
-      title = "Attachment types to save",
+      title = "Attachment File Extensions",
       description = "Comma separated list of file extensions to save. Attachments with file \
-                     extensions not in this list will not be saved",
+                     extensions not in this list will not be saved.",
       default = "png,jpg,jpeg,gif,webp,mp4,webm,mp3,ogg,wav"
    )]
    attachment_endings:   String,
+   #[setting(
+      key = "timeBasedCleanupMinutes",
+      title = "Time Based Cleanup Minutes",
+      description = "Automatically remove messages from servers that are older than this many \
+                     minutes. Set to 0 to disable time-based cleanup.",
+      default = 0.0
+   )]
+   cleanup_minutes:      f64,
+   #[setting(
+      key = "preserveCurrentChannel",
+      title = "Preserve Current Channel",
+      description = "When enabled, messages in your currently selected channel are not affected by \
+                     time-based cleanup.",
+      default = true
+   )]
+   preserve_current:     bool,
+   #[setting(
+      key = "whitelistedIds",
+      title = "Whitelisted Ids",
+      description = "Server, channel, or user IDs to always show in message log.",
+      default = ""
+   )]
+   whitelisted:          String,
+   #[setting(
+      key = "clearLogsOnRestart",
+      title = "Clear Logs On Restart",
+      description = "Clear logs when Discord restarts.",
+      default = false
+   )]
+   clear_on_restart:     bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -578,6 +642,11 @@ thread_local! {
    /// Placeholder messages a silent replace created, which should disappear
    /// normally rather than being kept as deleted.
    static PLACEHOLDERS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+   /// Messages the user replaced for other loggers, whose replacement is no
+   /// silent delete to undo.
+   static HIDDEN: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+   /// The category or parent channel of each channel in an ignored one.
+   static PARENTS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
    static MENU: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    /// Deleted messages shown without their highlight.
    static PLAIN: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
@@ -759,7 +828,10 @@ fn excluded(
    if excluded_id(always, channel) {
       return false;
    }
-   if excluded_id(&options.ignore_channels, channel) {
+   let parent = channel.and_then(|id| PARENTS.with_borrow(|parents| parents.get(&id).copied()));
+   if excluded_id(&options.ignore_channels, channel)
+      || excluded_id(&options.ignore_channels, parent)
+   {
       return true;
    }
    !excluded_id(always, guild) && excluded_id(&options.ignore_guilds, guild)
@@ -788,7 +860,15 @@ fn by_webhook(message: &sunbird::plugin::json::Value) -> bool {
       .is_some_and(|id| id.unsigned().is_some())
 }
 
-fn muted(options: &Options, author: Option<u64>, channel: Option<u64>, guild: Option<u64>) -> bool {
+/// Whether a mute skips the message, which it never does to one that pings the
+/// user.
+fn muted(
+   options: &Options,
+   author: Option<u64>,
+   channel: Option<u64>,
+   guild: Option<u64>,
+   pings: impl FnOnce() -> bool,
+) -> bool {
    if !(options.ignore_muted_guilds || options.ignore_muted_groups || options.ignore_muted) {
       return false;
    }
@@ -807,6 +887,38 @@ fn muted(options: &Options, author: Option<u64>, channel: Option<u64>, guild: Op
             || (options.ignore_muted_groups && held(&muted.grouped, channel))
             || (options.ignore_muted && held(&muted.channels, channel))
       })
+      && !pings()
+}
+
+/// Reads which channels are in an ignored category or channel.
+async fn learn_parents() {
+   let options = Options::load();
+   if options.ignore_channels.trim().is_empty() {
+      PARENTS.with_borrow_mut(HashMap::clear);
+      return;
+   }
+   let read = read_rows(
+      "SELECT substr(k, -20), json_extract(CAST(v AS TEXT), '$.parent_id') || '' FROM channels \
+       WHERE json_extract(CAST(v AS TEXT), '$.parent_id') IS NOT NULL"
+         .to_owned(),
+      Vec::new(),
+   )
+   .await;
+   // After a failure what is known stays. Once the setting changed again, the
+   // read for that one counts.
+   let Some(read) = read.filter(|_| Options::load().ignore_channels == options.ignore_channels)
+   else {
+      return;
+   };
+   let found = read
+      .iter()
+      .filter_map(|row| {
+         let parent = cell_text(row.get(1))?.parse().ok()?;
+         excluded_id(&options.ignore_channels, Some(parent))
+            .then_some((cell_text(row.first())?.parse().ok()?, parent))
+      })
+      .collect();
+   PARENTS.set(found);
 }
 
 /// Reads what is muted, for good or until a time still to come.
@@ -913,6 +1025,17 @@ fn ignored(options: &Options, message: &Message) -> bool {
          author.as_ref().and_then(|author| author.id()),
          message.channel(),
          message.guild(),
+         || {
+            let text = message.content().unwrap_or_default();
+            STATE.with_borrow(|state| state.account).is_some_and(|account| {
+               logs::mentions(&text, account)
+                  || message
+                     .json()
+                     .get("mention_everyone")
+                     .and_then(|all| all.boolean())
+                     .unwrap_or(false)
+            })
+         },
       )
       || webhooks_out(options, author.and_then(|author| author.id()), || {
          by_webhook(&message.json())
@@ -1199,37 +1322,57 @@ fn clock(at: u64) -> String {
    format!("{hour:02}:{minute:02}")
 }
 
-/// `at` as Discord's timestamps read: by the clock today and yesterday, with
-/// the date before that.
-fn when(at: u64) -> String {
-   let days = |at: u64| local(at) / DAY;
-   let time = clock(at);
-   match days(now()).saturating_sub(days(at)) {
-      0 => format!("Today at {time}"),
-      1 => format!("Yesterday at {time}"),
-      _ => {
-         // Days since 1970 to a civil date, after Howard Hinnant's
-         // `civil_from_days`.
-         let z = days(at) + 719_468;
-         let (era, doe) = (z / 146_097, z % 146_097);
-         let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-         let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-         let mp = (5 * doy + 2) / 153;
-         let day = doy - (153 * mp + 2) / 5 + 1;
-         let month = if mp < 10 { mp + 3 } else { mp - 9 };
-         let year = yoe + era * 400 + u64::from(month <= 2);
-         format!("{month:02}/{day:02}/{year} {time}")
-      },
-   }
+/// One version in the edit history dialog.
+struct Version {
+   text:    String,
+   /// Names attachments an edit took off, which no diff can mark.
+   removed: bool,
 }
 
 /// The edit history dialog: the column the shown version goes in, that
-/// version, and every version's text.
+/// version, and every version there is.
 struct HistoryDialog {
    _dialog:  Mounted,
    column:   Node,
    shown:    Node,
-   versions: Vec<String>,
+   versions: Vec<Version>,
+   at:       usize,
+   /// Marks what changed between the shown version and the newest.
+   diff:     bool,
+   /// Marks only what the newest took out, as Separated Diffs has it.
+   apart:    bool,
+}
+
+impl HistoryDialog {
+   fn text(&self) -> Option<String> {
+      let version = self.versions.get(self.at)?;
+      let newest = self.versions.last()?;
+      let marked = (self.diff
+         && !version.removed
+         && !markup::formatted(&version.text)
+         && !markup::formatted(&newest.text))
+      .then(|| {
+         if self.apart {
+            diff::taken_out(&version.text, &newest.text)
+         } else {
+            diff::marked(&version.text, &newest.text)
+         }
+      })
+      .flatten();
+      Some(marked.unwrap_or_else(|| version.text.clone()))
+   }
+
+   fn redraw(&mut self) {
+      let Some(text) = self.text() else {
+         return;
+      };
+      let Ok(shown) = Node::create_markup(Hook::HistoryTabs.into(), &text) else {
+         return;
+      };
+      self.column.remove(&self.shown);
+      self.column.insert(&shown, None);
+      self.shown = shown;
+   }
 }
 
 /// Opens Vencord's Message Edit History on message `id`: a tab for each
@@ -1252,16 +1395,25 @@ fn show_history(id: u64) {
    let mut versions = Vec::new();
    for change in &entry.changes {
       if change.removed {
-         versions.push((change.at, format!("Removed {}", escape(&change.text))));
+         versions.push((change.at, Version {
+            text:    format!("Removed {}", escape(&change.text)),
+            removed: true,
+         }));
       } else {
-         versions.push((since, change.text.clone()));
+         versions.push((since, Version {
+            text:    change.text.clone(),
+            removed: false,
+         }));
          since = change.at;
       }
    }
    if versions.is_empty() {
       return;
    }
-   versions.push((since, entry.content));
+   versions.push((since, Version {
+      text:    entry.content,
+      removed: false,
+   }));
    let newest = versions.len() - 1;
    let tabs = sunbird::plugin::ui::Select {
       entries:  versions
@@ -1270,7 +1422,7 @@ fn show_history(id: u64) {
          .map(|(at, (time, _))| {
             SelectEntry {
                value: at.to_string(),
-               label: when(*time),
+               label: rows::time(*time),
             }
          })
          .collect(),
@@ -1286,8 +1438,16 @@ fn show_history(id: u64) {
             wrap:  false,
          }),
       )?;
+      let diff = Node::create(
+         tag,
+         &Component::Toggle(Toggle {
+            label: "Show Diff".to_owned(),
+            on:    options.show_edit_diffs,
+         }),
+      )?;
       let tabs = Node::create_tabs(tag, &tabs)?;
-      let shown = Node::create_markup(tag, &versions[newest].1)?;
+      let shown = Node::create_markup(tag, &versions[newest].1.text)?;
+      column.insert(&diff, None);
       column.insert(&tabs, None);
       column.insert(&shown, None);
       // No buttons, so no Close: Vencord's has only the header's.
@@ -1303,7 +1463,7 @@ fn show_history(id: u64) {
          &Dialog {
             title:    "Message Edit History".to_owned(),
             subtitle: None,
-            size:     DialogSize::Medium,
+            size:     DialogSize::Large,
          },
          &column,
          Some(&footer),
@@ -1312,7 +1472,10 @@ fn show_history(id: u64) {
          _dialog: dialog,
          column,
          shown,
-         versions: versions.into_iter().map(|(_, text)| text).collect(),
+         versions: versions.into_iter().map(|(_, version)| version).collect(),
+         at: newest,
+         diff: options.show_edit_diffs,
+         apart: options.separated_diffs,
       })
    })();
    match opened {
@@ -1327,20 +1490,23 @@ fn pick_version(at: &str) {
       let Some(dialog) = dialog.as_mut() else {
          return;
       };
-      let Some(text) = at
-         .parse::<usize>()
-         .ok()
-         .and_then(|at| dialog.versions.get(at))
-      else {
-         return;
-      };
-      let Ok(shown) = Node::create_markup(Hook::HistoryTabs.into(), text) else {
-         return;
-      };
-      dialog.column.remove(&dialog.shown);
-      dialog.column.insert(&shown, None);
       // The tabs draw the pick themselves.
-      dialog.shown = shown;
+      if let Ok(at) = at.parse::<usize>()
+         && at < dialog.versions.len()
+      {
+         dialog.at = at;
+         dialog.redraw();
+      }
+   });
+}
+
+/// The edit history's Show Diff switch.
+fn show_diff(on: bool) {
+   DIALOG.with_borrow_mut(|dialog| {
+      if let Some(dialog) = dialog.as_mut() {
+         dialog.diff = on;
+         dialog.redraw();
+      }
    });
 }
 
@@ -1368,6 +1534,58 @@ fn after(text: &str, note: &str) -> String {
    }
 }
 
+/// How earlier versions mark what the next one changed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Marks {
+   Off,
+   /// What was removed and added in one text.
+   Together,
+   /// The first version with what was removed since, then the message with what
+   /// was added.
+   Separate,
+}
+
+impl Marks {
+   fn of(options: &Options, id: u64) -> Marks {
+      match (diffs(options, id), options.separated_diffs) {
+         (false, _) => Marks::Off,
+         (true, false) => Marks::Together,
+         (true, true) => Marks::Separate,
+      }
+   }
+
+   /// The changes to show, each with the version it is compared to. Separate
+   /// marks take in all edits at once, unless formatting keeps them out.
+   fn changes(self, entry: &Entry) -> Vec<(&Change, &str)> {
+      let first = entry.changes.iter().position(|change| !change.removed);
+      let once = self == Marks::Separate
+         && !markup::formatted(&entry.content)
+         && first.is_some_and(|first| !markup::formatted(&entry.changes[first].text));
+      entry
+         .changes
+         .iter()
+         .enumerate()
+         .filter(|(index, change)| !once || change.removed || Some(*index) == first)
+         .map(|(index, change)| {
+            let next = if once {
+               entry.content.as_str()
+            } else {
+               following(entry, index)
+            };
+            (change, next)
+         })
+         .collect()
+   }
+
+   fn write(self, old: &str, new: &str) -> Option<String> {
+      match self {
+         Marks::Off => None,
+         Marks::Together => diff::marked(old, new),
+         Marks::Separate => diff::separated(old, new),
+      }
+   }
+}
+
 /// Whether message `id`'s earlier versions mark what changed.
 fn diffs(options: &Options, id: u64) -> bool {
    options.show_edit_diffs && !NO_DIFF.with_borrow(|off| off.contains(&id))
@@ -1385,22 +1603,20 @@ fn following(entry: &Entry, at: usize) -> &str {
 
 /// The edit history as Discord markup, each version with when it changed in
 /// the reader's own time zone.
-fn history_markup(entry: &Entry, diffs: bool) -> String {
-   entry
-      .changes
-      .iter()
-      .enumerate()
-      .map(|(index, change)| {
+fn history_markup(entry: &Entry, marks: Marks) -> String {
+   marks
+      .changes(entry)
+      .into_iter()
+      .map(|(change, next)| {
          let at = change.at / 1000;
          if change.removed {
             format!("Removed {} · <t:{at}:t>", escape(&change.text))
          } else if change.text.trim().is_empty() {
             format!("(empty) · edited <t:{at}:t>")
          } else {
-            let next = following(entry, index);
-            // Marks inside a code block would break it.
-            let marked = (diffs && !change.text.contains("```") && !next.contains("```"))
-               .then(|| diff::marked(&change.text, next))
+            // Marks inside formatting would break it.
+            let marked = (!markup::formatted(&change.text) && !markup::formatted(next))
+               .then(|| marks.write(&change.text, next))
                .flatten();
             after(
                marked.as_deref().unwrap_or(&change.text),
@@ -1412,34 +1628,33 @@ fn history_markup(entry: &Entry, diffs: bool) -> String {
       .join("\n")
 }
 
-/// Earlier version `index` in plain text, with what changed marked when `diffs`
-/// is on.
+/// The earlier version `change` in plain text, with what is different in `next`
+/// marked as `marks` says.
 fn version_text(
-   entry: &Entry,
-   index: usize,
+   change: &Change,
+   next: &str,
    names: &impl markup::Names,
    at: u64,
-   diffs: bool,
+   marks: Marks,
 ) -> String {
-   let text = markup::plain(&entry.changes[index].text, names, at);
-   if !diffs {
+   let text = markup::plain(&change.text, names, at);
+   if marks == Marks::Off || markup::formatted(&change.text) || markup::formatted(next) {
       return text;
    }
-   let next = markup::plain(following(entry, index), names, at);
-   diff::marked(&text, &next).unwrap_or(text)
+   let next = markup::plain(next, names, at);
+   marks.write(&text, &next).unwrap_or(text)
 }
 
-fn history_text(entry: &Entry, names: &impl markup::Names, diffs: bool) -> String {
+fn history_text(entry: &Entry, names: &impl markup::Names, marks: Marks) -> String {
    let at = now();
-   entry
-      .changes
-      .iter()
-      .enumerate()
-      .map(|(index, change)| {
+   marks
+      .changes(entry)
+      .into_iter()
+      .map(|(change, next)| {
          if change.removed {
             format!("Removed {} · {}", change.text, clock(change.at))
          } else {
-            let text = version_text(entry, index, names, at, diffs);
+            let text = version_text(change, next, names, at, marks);
             format!(
                "{} · edited {}",
                if text.trim().is_empty() {
@@ -1491,7 +1706,12 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
       // Without a known author it stays unknown until `fill_deleted` reads
       // the message from Phoenix's store, which settles the other filters.
       let skipped = webhook
-         || muted(&options, author, channel, guild)
+         || muted(&options, author, channel, guild, || {
+            state
+               .seen
+               .get(&id)
+               .is_some_and(|entry| logs::pings(entry, state.account))
+         })
          || if has_author {
          own(&options, author, state.account) || excluded(&options, author, channel, guild, bot)
       } else {
@@ -1843,6 +2063,18 @@ const MESSAGE_LOGGER_ROWS: [&str; 11] = [
    "Remove Message History (Permanent)",
 ];
 
+/// The original's `HistoryIcon`, a clock turning back.
+const HISTORY_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.63606 18.3639C9.15077 21.8786 14.8493 21.8786 18.364 18.3639C21.8787 14.8492 21.8787 9.1507 18.364 5.63598C14.8493 2.12126 9.15077 2.12126 5.63606 5.63598C3.87757 7.39447 2.99889 9.6996 3.00002 12.0044L3 13.9999"/><path d="M1 11.9999L3 13.9999L5 11.9999"/><path d="M11 7.99994L11 12.9999L16 12.9999"/></svg>"#;
+
+/// The history icon, which phones draw only by a name of their own.
+fn history_icon() -> Icon {
+   if desktop() {
+      Icon::Svg(HISTORY_ICON.to_owned())
+   } else {
+      Icon::Mana("Clock".to_owned())
+   }
+}
+
 /// The original's `LogsIcon`, a receipt.
 const LOGS_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" clip-rule="evenodd" d="M21 21.93V2.07a1 1 0 0 0-1.27-.97l-2.5.7a3 3 0 0 1-1.46.04l-3.12-.7a3 3 0 0 0-1.3 0l-3.12.7a3 3 0 0 1-1.45-.04l-2.51-.7A1 1 0 0 0 3 2.07v19.86a1 1 0 0 0 1.27.97l2.5-.7a3 3 0 0 1 1.46-.04l3.12.7a3 3 0 0 0 1.3 0l3.12-.7a3 3 0 0 1 1.45.04l2.51.7a1 1 0 0 0 1.27-.97ZM7 8a1 1 0 0 1 1-1h8a1 1 0 1 1 0 2H8a1 1 0 0 1-1-1Zm1 3a1 1 0 0 0 0 2h8a1 1 0 1 0 0-2H8Zm-1 5a1 1 0 0 1 1-1h3a1 1 0 0 1 0 2H8a1 1 0 0 1-1-1Zm8-1a1 1 0 0 0 0 2h1a1 1 0 1 0 0-2h-1Z"/></svg>"#;
 
@@ -1979,12 +2211,6 @@ fn toggle_listed(list: Listed, kind: IdKind, id: u64) {
          "Couldn't change the {}",
          list.name().to_lowercase()
       ));
-      return;
-   }
-   if had {
-      toast(&format!("Removed {} From {}", kind.name(), list.name()));
-   } else {
-      toast(&format!("{}ed {}", list.name(), kind.name()));
    }
 }
 
@@ -2017,6 +2243,7 @@ fn target_rows(target: MenuTarget, id: Option<u64>) -> Vec<String> {
 const LOGGER_ROW: &str = "message-logger";
 const OPEN_LOGS: &str = "open-logs";
 const REMOVE_MESSAGE: &str = "remove-message";
+const HIDE_MESSAGE: &str = "hide-from-message-loggers";
 
 /// What a row of the submenu does to one of the ids the menu is on.
 #[derive(Clone, Copy)]
@@ -2108,6 +2335,15 @@ fn logger_rows(payload: &sunbird::plugin::json::Value) -> Option<String> {
    }
    let options = Options::load();
    let child = |id: &str, label: &str| format!(r#"{{"id":"{id}","label":"{label}"}}"#);
+   // Hosts from before menu sliders refuse a submenu with lines in it.
+   let lines = call(
+      Surface::Decorations.name(),
+      DecorationsOp::Supports.name(),
+      "null",
+   )
+   .map(DecorationParts::new)
+   .is_ok_and(|parts| parts.has(DecorationPart::MenuSliders));
+   let separator = || lines.then(|| r#"{"separator":true}"#.to_owned());
    let mut children = vec![child(OPEN_LOGS, "Open Logs")];
    for &(kind, _) in &ids {
       children.push(child(
@@ -2115,6 +2351,7 @@ fn logger_rows(payload: &sunbird::plugin::json::Value) -> Option<String> {
          &format!("Open Logs For {}", kind.name()),
       ));
    }
+   children.extend(separator());
    for &(kind, id) in &ids {
       for list in [Listed::Black, Listed::White] {
          children.push(child(
@@ -2134,14 +2371,75 @@ fn logger_rows(payload: &sunbird::plugin::json::Value) -> Option<String> {
       })
    });
    if let Some(label) = remove {
+      children.extend(separator());
       children.push(format!(
          r#"{{"id":"{REMOVE_MESSAGE}","label":"{label}","danger":true}}"#
+      ));
+   }
+   if options.hide_from_loggers && hideable(payload).is_some() {
+      children.extend(separator());
+      children.push(format!(
+         r#"{{"id":"{HIDE_MESSAGE}","label":"Delete Message (Hide From Message Loggers)","danger":true}}"#
       ));
    }
    Some(format!(
       r#"[{{"id":"{LOGGER_ROW}","label":"Message Logger","apart":true,"children":[{}]}}]"#,
       children.join(",")
    ))
+}
+
+/// The channel and id of the message a menu is on, when it is the user's own
+/// and still there.
+fn hideable(payload: &sunbird::plugin::json::Value) -> Option<(u64, u64)> {
+   let id = logger_message(payload)?;
+   let context = payload.get("context")?;
+   let author = context
+      .get("message")?
+      .get("author")?
+      .get("id")?
+      .unsigned()?;
+   let own = STATE.with_borrow(|state| {
+      state.account == Some(author)
+         && state
+            .seen
+            .get(&id)
+            .is_none_or(|entry| entry.deleted_at.is_none())
+   });
+   own.then_some((context.get("channel_id")?.unsigned()?, id))
+}
+
+/// Deletes the user's message `id` and sends the setting's text under its id,
+/// which other loggers take for the same message.
+async fn hide(channel: u64, id: u64) {
+   let text = Options::load().hidden_text;
+   HIDDEN.with_borrow_mut(|hidden| hidden.insert(id));
+   let deleted = send(Write {
+      method: WriteMethod::Delete,
+      path:   format!("/channels/{channel}/messages/{id}"),
+      body:   None,
+   })
+   .await;
+   if !matches!(&deleted, Ok(response) if (200..300).contains(&response.status)) {
+      HIDDEN.with_borrow_mut(|hidden| hidden.remove(&id));
+      write(Level::Warn, "could not delete the message to hide");
+      return;
+   }
+   // Discord takes no message without text.
+   if text.trim().is_empty() {
+      return;
+   }
+   let sent = send(Write {
+      method: WriteMethod::Post,
+      path:   format!("/channels/{channel}/messages"),
+      body:   Some(format!(
+         r#"{{"content":{},"tts":false,"nonce":"{id}"}}"#,
+         text.to_json()
+      )),
+   })
+   .await;
+   if !matches!(&sent, Ok(response) if (200..300).contains(&response.status)) {
+      write(Level::Warn, "could not send the text that hides a message");
+   }
 }
 
 /// Does what the pressed row of the submenu says.
@@ -2317,6 +2615,19 @@ fn clear_saved() {
    history::clear();
 }
 
+/// The original's toasts, plain where the host has only those.
+fn say(text: &str, kind: ToastKind) {
+   if call(
+      Surface::Notices.name(),
+      NoticesOp::Toast.name(),
+      &toast_args(text, kind),
+   )
+   .is_err()
+   {
+      toast(text);
+   }
+}
+
 fn conditional(label: &str, icon: Option<Icon>, danger: bool) -> MessageAction {
    MessageAction {
       row:         Choice {
@@ -2438,8 +2749,8 @@ struct MessageLogger;
 
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write, http, files, database, surfaces],
-   description: "Keeps deleted messages and edit history",
-   version: "0.6.4-cc.2",
+   description: "Temporarily logs deleted and edited messages.",
+   version: "0.6.5-cc.2",
    min_sunbird: "2026.12.24.0100",
    author: "amaanq",
    tags: Hook,
@@ -2501,23 +2812,22 @@ impl Plugin for MessageLogger {
          ),
          add_menu_row(Hook::EnableDiff, "Enable Diff View", None, true),
          add_menu_row(Hook::DisableDiff, "Disable Diff View", None, true),
-         // Mana has no history icon, Vencord's mark, so its clock stands in.
          add_menu_row(
             Hook::ClearHistory,
             "Clear Message History",
-            Some(Icon::Mana("Clock".to_owned())),
+            Some(history_icon()),
             true,
          ),
          add_message_button(
             Hook::ClearHistory.into(),
-            &conditional("Clear history", Some(Icon::Mana("Clock".to_owned())), false),
+            &conditional("Clear history", Some(history_icon()), false),
          )
          .ok(),
       ];
       // Chats, not servers, as Vencord has it.
       for target in [MenuTarget::Channel, MenuTarget::User] {
          // Every row of a phone's channel menu has an icon.
-         let icon = (!desktop()).then(|| Icon::Mana("Clock".to_owned()));
+         let icon = (!desktop()).then(history_icon);
          let row = conditional("Clear Message Log", icon, true);
          menu.push(
             add_menu_action(Hook::ClearChat.into(), target, &row)
@@ -2569,6 +2879,7 @@ impl Plugin for MessageLogger {
             if options.block_silent
                && let (Some(channel), Some(nonce)) = (message.channel(), message_nonce(&message))
                && nonce != id
+               && !HIDDEN.with_borrow(|hidden| hidden.contains(&nonce))
             {
                let author = message.author().and_then(|author| author.id());
                let known = silent_original(channel, nonce, author).is_some();
@@ -2660,7 +2971,12 @@ impl Plugin for MessageLogger {
                .map(|entry| entry.changes.clone())
                .unwrap_or_default();
             let known = changes.len();
+            let logged = options.keep_edits
+               && !(options.ignore_self_edits
+                  && author.is_some()
+                  && author == STATE.with_borrow(|state| state.account));
             if let Some(old) = &old
+               && logged
                && old.content != content
             {
                changes.push(Change {
@@ -2669,7 +2985,7 @@ impl Plugin for MessageLogger {
                   at,
                });
             }
-            let keep_attachments = options.keep_attachments;
+            let keep_attachments = options.keep_attachments && logged;
             if !removed.is_empty() && keep_attachments {
                let original = old
                   .as_ref()
@@ -2800,6 +3116,7 @@ impl Plugin for MessageLogger {
          read_account();
          learn_dms().await;
          learn_muted().await;
+         learn_parents().await;
       }
       if tag == Hook::Muted {
          defer(Hook::Muted.into(), 0);
@@ -2830,7 +3147,7 @@ impl Plugin for MessageLogger {
                if HOST_MARKUP.get() {
                   return Some(Rendered {
                      pieces: vec![Piece {
-                        text: history_markup(entry, diffs(&options, id)),
+                        text: history_markup(entry, Marks::of(&options, id)),
                         color,
                         icons: Vec::new(),
                      }],
@@ -2846,7 +3163,7 @@ impl Plugin for MessageLogger {
                      missing |= names.asked.insert((guild.unwrap_or(0), mention));
                   }
                   (
-                     history_text(entry, &InGuild { names, guild }, diffs(&options, id)),
+                     history_text(entry, &InGuild { names, guild }, Marks::of(&options, id)),
                      missing,
                   )
                });
@@ -2925,17 +3242,16 @@ impl Plugin for MessageLogger {
                   }
                   let names = InGuild { names, guild };
                   let at = now();
-                  let diffs = diffs(&options, id);
-                  let pieces = entry
-                     .changes
-                     .iter()
-                     .enumerate()
-                     .map(|(index, change)| {
+                  let marks = Marks::of(&options, id);
+                  let pieces = marks
+                     .changes(entry)
+                     .into_iter()
+                     .map(|(change, next)| {
                         Piece {
                            text:  if change.removed {
                               format!("Removed {}", change.text)
                            } else {
-                              version_text(entry, index, &names, at, diffs)
+                              version_text(change, next, &names, at, marks)
                            },
                            color: None,
                            icons: Vec::new(),
@@ -3135,6 +3451,7 @@ impl Plugin for MessageLogger {
          sleep(3_600_000).await;
          history::prune();
          learn_muted().await;
+         learn_parents().await;
          defer(Hook::Prune.into(), 0);
          return;
       }
@@ -3142,6 +3459,7 @@ impl Plugin for MessageLogger {
          learn_dms().await;
          // Turned on in a running client, there is no `READY` to learn it on.
          learn_muted().await;
+         learn_parents().await;
          return;
       }
       if tag == Hook::Names {
@@ -3180,20 +3498,32 @@ impl Plugin for MessageLogger {
    async fn setting_changed(key: OptionsKey, settings: Options) {
       match key {
          OptionsKey::KeepAcrossRestarts => history::enabled(settings.keep_across_restarts),
+         // The cleanup minutes wait for the next save, as in the original, since
+         // half a typed number would clear more than meant.
          OptionsKey::DaysToKeep | OptionsKey::MessageLimit => history::prune(),
          OptionsKey::IgnoreMutedGuilds
          | OptionsKey::IgnoreMutedGroups
          | OptionsKey::IgnoreMuted => learn_muted().await,
          OptionsKey::CollapseDeleted => refold(),
+         OptionsKey::IgnoreChannels => {
+            learn_parents().await;
+            redraw(None);
+         },
+         OptionsKey::ShowEditDiffs => {
+            if !settings.show_edit_diffs && settings.separated_diffs {
+               let off = sunbird::plugin::settings::Value::Switch(false);
+               sunbird::plugin::settings::set("separatedDiffs", &off);
+            }
+            redraw(None);
+         },
          OptionsKey::ShowLogsButton => place_header(Options::load().show_logs_button),
          OptionsKey::DeleteStyle
          | OptionsKey::KeepEdits
          | OptionsKey::InlineEdits
-         | OptionsKey::ShowEditDiffs
+         | OptionsKey::SeparatedDiffs
          | OptionsKey::IgnoreSelf
          | OptionsKey::IgnoreBots
          | OptionsKey::IgnoreUsers
-         | OptionsKey::IgnoreChannels
          | OptionsKey::IgnoreGuilds
          | OptionsKey::Whitelisted
          | OptionsKey::AlwaysDms => redraw(None),
@@ -3203,7 +3533,12 @@ impl Plugin for MessageLogger {
 
    async fn setting_pressed(key: String) {
       match key.as_str() {
-         "clearSaved" => clear_saved(),
+         "clearSaved" => {
+            if logs::confirm("Are you sure you want to clear all logs?".to_owned()).await {
+               clear_saved();
+               say("Cleared Logs", ToastKind::Success);
+            }
+         },
          "openLogs" => logs::open(None),
          "exportLogs" => logs::export().await,
          "importLogs" => logs::import().await,
@@ -3316,6 +3651,7 @@ impl Plugin for MessageLogger {
       use exports::sunbird::plugin::ui_handler::Event as UiEvent;
       match (tag, event) {
          (Hook::HistoryTabs, UiEvent::Input(at)) => pick_version(&at),
+         (Hook::HistoryTabs, UiEvent::Toggled(on)) => show_diff(on),
          (Hook::HistoryTabs, UiEvent::Dismissed) => DIALOG.set(None),
          (Hook::HeaderLogs, UiEvent::Press) => logs::open(None),
          (tag, event) => {
@@ -3337,6 +3673,15 @@ impl Plugin for MessageLogger {
          return;
       }
       if let Some(pressed) = sunbird::plugin::json::Value::parse(&payload) {
+         let is = |key: &str, id: &str| {
+            pressed.get(key).and_then(|value| value.text()).as_deref() == Some(id)
+         };
+         if is("id", LOGGER_ROW) && is("child", HIDE_MESSAGE) {
+            if let Some((channel, id)) = hideable(&pressed) {
+               hide(channel, id).await;
+            }
+            return;
+         }
          logger_pressed(&pressed);
       }
    }
@@ -3469,13 +3814,16 @@ fn cell_text(cell: Option<&Cell>) -> Option<String> {
 }
 
 async fn rows(query: String, args: Vec<String>) -> Vec<Vec<Cell>> {
-   match sql(query, args).await {
-      Ok(rows) => rows.rows,
-      Err(err) => {
-         write(Level::Warn, &format!("reading names: {err:?}"));
-         Vec::new()
-      },
-   }
+   read_rows(query, args).await.unwrap_or_default()
+}
+
+/// The rows `query` finds, `None` when it fails.
+async fn read_rows(query: String, args: Vec<String>) -> Option<Vec<Vec<Cell>>> {
+   sql(query, args)
+      .await
+      .inspect_err(|err| write(Level::Warn, &format!("reading names: {err:?}")))
+      .ok()
+      .map(|rows| rows.rows)
 }
 
 /// The users a saved copy of the message carries: its author and whom it
@@ -3656,301 +4004,28 @@ async fn resolve_names(id: u64) {
 }
 
 fn define_settings() {
-   let options = Options::load();
-   let _ = options;
-   sunbird::plugin::settings::define(&[
-      Spec {
-         key:         "deleteStyle".to_owned(),
-         title:       "Delete style".to_owned(),
-         description: Some("The style of deleted messages".to_owned()),
-         kind:        Kind::Select(Select {
-            options: DeleteStyle::choices(),
-            default: DeleteStyle::Text.as_str().to_owned(),
-         }),
-      },
-      Spec {
-         key:         "keepDeleted".to_owned(),
-         title:       "Keep deleted messages".to_owned(),
-         description: Some("Keep deleted messages, in red".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "collapseDeleted".to_owned(),
-         title:       "Collapse deleted messages".to_owned(),
-         description: Some(
-            "Fold deleted messages into one row, like blocked ones. Desktop only".to_owned(),
-         ),
-         kind:        Kind::Switch(SwitchSpec {
-            default: false,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "keepEdits".to_owned(),
-         title:       "Keep edit history".to_owned(),
-         description: Some("Show earlier versions under edited messages".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "keepAttachments".to_owned(),
-         title:       "Keep removed attachments".to_owned(),
-         description: Some("Leave attachments an edit took off the message in place".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "inlineEdits".to_owned(),
-         title:       "Show edits in chat".to_owned(),
-         description: Some(
-            "Show earlier versions with the message. Clicking \"(edited)\" shows them either way"
-               .to_owned(),
-         ),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "showEditDiffs".to_owned(),
-         title:       "Show edit diffs".to_owned(),
-         description: Some(
-            "Mark what changed in earlier versions: [-removed-] and {+added+}".to_owned(),
-         ),
-         kind:        Kind::Switch(SwitchSpec {
-            default: false,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "ignoreBots".to_owned(),
-         title:       "Ignore bots".to_owned(),
-         description: Some("Skip messages sent by bots".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "ignoreSelf".to_owned(),
-         title:       "Ignore my messages".to_owned(),
-         description: Some("Skip edits and deletes of messages you sent".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: false,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "ignoreUsers".to_owned(),
-         title:       "Ignored users".to_owned(),
-         description: Some("User IDs separated by commas or spaces".to_owned()),
-         kind:        Kind::Text(String::new()),
-      },
-      Spec {
-         key:         "ignoreChannels".to_owned(),
-         title:       "Ignored channels".to_owned(),
-         description: Some("Channel IDs separated by commas or spaces".to_owned()),
-         kind:        Kind::Text(String::new()),
-      },
-      Spec {
-         key:         "ignoreGuilds".to_owned(),
-         title:       "Ignored servers".to_owned(),
-         description: Some("Server IDs separated by commas or spaces".to_owned()),
-         kind:        Kind::Text(String::new()),
-      },
-      Spec {
-         key:         "keepAcrossRestarts".to_owned(),
-         title:       "Keep history across restarts".to_owned(),
-         description: Some(
-            "Save deleted messages and edit history on this device. Turning it off erases what \
-             was saved"
-               .to_owned(),
-         ),
-         kind:        Kind::Switch(SwitchSpec {
-            default: false,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "blockSilent".to_owned(),
-         title:       "Block silent deletes".to_owned(),
-         description: Some(
-            "When someone hides a message by replacing it with a placeholder, keep the original \
-             and mark it silently deleted"
-               .to_owned(),
-         ),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "daysToKeep".to_owned(),
-         title:       "Days to keep saved history".to_owned(),
-         description: Some("0 keeps saved history until you clear it".to_owned()),
-         kind:        Kind::Number(30.0),
-      },
-      Spec {
-         key:         "showLogsButton".to_owned(),
-         title:       "Show logs button".to_owned(),
-         description: Some("Show the Open Logs button in the top right of the channel header".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "sortNewest".to_owned(),
-         title:       "Sort newest first".to_owned(),
-         description: Some("Sort logs by newest".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "messagesToDisplayAtOnceInLogs".to_owned(),
-         title:       "Logs shown at once".to_owned(),
-         description: Some(
-            "Number of messages to display at once in logs, and to load with Load More".to_owned(),
-         ),
-         kind:        Kind::Number(100.0),
-      },
-      Spec {
-         key:         "ShowWhereMessageIsFrom".to_owned(),
-         title:       "Show where logs are from".to_owned(),
-         description: Some("Show message channel/author name and server name".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: false,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "whitelistedIds".to_owned(),
-         title:       "Always logged".to_owned(),
-         description: Some("Server, channel, or user IDs to always show in message log".to_owned()),
-         kind:        Kind::Text("".to_owned()),
-      },
-      Spec {
-         key:         "ignoreWebhooks".to_owned(),
-         title:       "Ignore webhooks".to_owned(),
-         description: Some("Whether to ignore messages by webhooks".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: false,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "ignoreMutedGuilds".to_owned(),
-         title:       "Ignore muted servers".to_owned(),
-         description: Some("Messages in muted servers will not be logged. Whitelisted users/channels in them will still be logged".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: false,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "ignoreMutedCategories".to_owned(),
-         title:       "Ignore muted categories".to_owned(),
-         description: Some("Messages in channels belonging to muted categories will not be logged. Whitelisted users/channels in them will still be logged".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: false,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "ignoreMutedChannels".to_owned(),
-         title:       "Ignore muted channels".to_owned(),
-         description: Some("Messages in muted channels will not be logged. Whitelisted users/channels in them will still be logged".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: false,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "alwaysLogDirectMessages".to_owned(),
-         title:       "Always log DMs".to_owned(),
-         description: Some("Always log DMs, whatever the lists above say".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "alwaysLogCurrentChannel".to_owned(),
-         title:       "Always log open channel".to_owned(),
-         description: Some("Always log current selected channel. Ignored channels/users will still be ignored".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "messageLimit".to_owned(),
-         title:       "Most logs to save".to_owned(),
-         description: Some("Maximum number of messages to save. Older messages are deleted when the limit is reached. 0 means there is no limit".to_owned()),
-         kind:        Kind::Number(0.0),
-      },
-      Spec {
-         key:         "clearLogsOnRestart".to_owned(),
-         title:       "Clear logs on restart".to_owned(),
-         description: Some("Clear logs when Discord restarts".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: false,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "saveImages".to_owned(),
-         title:       "Save deleted attachments".to_owned(),
-         description: Some("Keep a copy of the pictures and files of deleted messages. Needs Keep history across restarts".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: false,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         "attachmentSizeLimitInMegabytes".to_owned(),
-         title:       "Largest attachment in MB".to_owned(),
-         description: Some("Maximum size of an attachment in megabytes to save. Attachments larger than this size will not be saved".to_owned()),
-         kind:        Kind::Number(12.0),
-      },
-      Spec {
-         key:         "attachmentFileExtensions".to_owned(),
-         title:       "Attachment types to save".to_owned(),
-         description: Some("Comma separated list of file extensions to save. Attachments with file extensions not in this list will not be saved".to_owned()),
-         kind:        Kind::Text("png,jpg,jpeg,gif,webp,mp4,webm,mp3,ogg,wav".to_owned()),
-      },
-      Spec {
-         key:         "openLogs".to_owned(),
-         title:       "Open logs".to_owned(),
-         description: Some("Browse and search every deleted and edited message".to_owned()),
+   let mut specs = Options::specs().to_vec();
+   if !desktop() {
+      // Only the desktop's message menu has the row.
+      specs.retain(|spec| !spec.key.starts_with("hideMessageFromMessageLoggers"));
+   }
+   for (key, title, description) in [
+      ("importLogs", "Import Logs", "Import Logs From File"),
+      ("exportLogs", "Export Logs", "Export Logs From IndexedDB"),
+      ("openLogs", "Open Logs", "Open Logs"),
+      ("clearSaved", "Clear Logs", "Clear Logs"),
+   ] {
+      specs.push(Spec {
+         key:         key.to_owned(),
+         title:       title.to_owned(),
+         description: Some(description.to_owned()),
          kind:        Kind::Button(None),
-      },
-      Spec {
-         key:         "importLogs".to_owned(),
-         title:       "Import logs".to_owned(),
-         description: Some("Import logs from a file, from here or from Equicord".to_owned()),
-         kind:        Kind::Button(None),
-      },
-      Spec {
-         key:         "exportLogs".to_owned(),
-         title:       "Export logs".to_owned(),
-         description: Some("Save every logged message to a JSON file".to_owned()),
-         kind:        Kind::Button(None),
-      },
-      Spec {
-         key:         "clearSaved".to_owned(),
-         title:       "Clear saved history".to_owned(),
-         description: None,
-         kind:        Kind::Button(None),
-      },
-   ]);
+      });
+   }
+   sunbird::plugin::settings::define(&specs);
+   let _ = call(
+      Surface::SettingsPages.name(),
+      SettingsPagesOp::StyleFields.name(),
+      FIELDS,
+   );
 }

@@ -29,6 +29,7 @@ use sunbird::plugin::{
       write,
    },
    storage,
+   types::Icon,
    ui::{
       Action,
       Choice,
@@ -57,6 +58,19 @@ const SETTLE_MS: u32 = 3_000;
 /// The `deferred` id that checks which status was picked. Waits count from 1.
 const CHECK: u64 = 0;
 
+/// Discord's mark for a status, in the color it has in the dark theme.
+macro_rules! mark {
+   ($color:literal, $path:literal) => {
+      concat!(
+         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path fill=\"",
+         $color,
+         "\" fill-rule=\"evenodd\" d=\"",
+         $path,
+         "\"/></svg>"
+      )
+   };
+}
+
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
 enum Status {
    Idle,
@@ -72,6 +86,30 @@ impl Status {
          Self::Idle => "idle",
          Self::DoNotDisturb => "dnd",
          Self::Invisible => "invisible",
+      }
+   }
+
+   /// What Discord draws before it in its own menu.
+   const fn mark(self) -> &'static str {
+      match self {
+         Self::Idle => {
+            mark!(
+               "#ca9654",
+               "M12.303 7.009a5 5 0 1 1-5.294 5.294 3.75 3.75 0 0 0 5.294-5.294Z"
+            )
+         },
+         Self::DoNotDisturb => {
+            mark!(
+               "#d83a42",
+               "M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10Zm-2.5 3.75h5a1.25 1.25 0 0 1 0 2.5h-5a1.25 1.25 0 0 1 0-2.5Z"
+            )
+         },
+         Self::Invisible => {
+            mark!(
+               "#82838b",
+               "M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10Zm0 2.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5Z"
+            )
+         },
       }
    }
 
@@ -132,10 +170,10 @@ thread_local! {
    static WAITS: Cell<u64> = const { Cell::new(0) };
 }
 
-fn choice(label: String) -> Choice {
+fn choice(label: String, icon: Option<Icon>) -> Choice {
    Choice {
       label,
-      icon: None,
+      icon,
       danger: false,
    }
 }
@@ -173,12 +211,12 @@ fn add_rows(options: &Options) -> Result<(), String> {
    let mut actions = Vec::new();
    for (status, name) in Status::ALL.into_iter().zip(names) {
       let action = add_status_action(status.into(), &MenuAction {
-         row:         choice(name),
+         row:         choice(name, Some(Icon::Svg(status.mark().to_owned()))),
          priority:    0,
          conditional: false,
          children:    timeouts
             .iter()
-            .map(|timeout| choice(timeout.label.clone()))
+            .map(|timeout| choice(timeout.label.clone(), None))
             .collect(),
       })
       .map_err(|err| format!("no rows in the status menu: {}", err.name()))?;
@@ -302,7 +340,7 @@ struct CustomStatusTimeouts;
    settings: Options,
    grants: [gateway, discord_write],
    description: "Adds configurable timeout presets to the status (presence) menu.",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Kiri, thororen",
    min_sunbird: "2026.12.24.1700",
    tags: Status,

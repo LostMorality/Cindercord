@@ -53,9 +53,12 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    Api,
+   NoticesOp,
    ProfileKind,
    ProfileOp,
    Surface,
+   ToastKind,
+   toast_args,
 };
 
 /// Profiles kept, the oldest dropped first.
@@ -307,8 +310,12 @@ fn open(one: &Shown) {
          }
       },
       None => {
+         const DONE: &str = "Copied to clipboard!";
          copy(&one.name);
-         toast("Copied to clipboard!");
+         let args = toast_args(DONE, ToastKind::Success);
+         if call(Surface::Notices.name(), NoticesOp::Toast.name(), &args).is_err() {
+            toast(DONE);
+         }
       },
    }
 }
@@ -389,7 +396,7 @@ struct ShowConnections;
    settings: Options,
    grants: [discord_read, http, surfaces],
    description: "Show connected accounts in user popouts and the DM sidebar",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "TheKodeToad",
    min_sunbird: "2026.12.24.1700",
 )]

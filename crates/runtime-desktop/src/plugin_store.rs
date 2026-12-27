@@ -166,7 +166,7 @@ pub fn call(call: &SurfaceCall<'_>) -> Result<String, SurfaceError> {
       "get-settings" => get_settings(&caller, &args),
       "set-settings" => set_settings(&caller, &args),
       "set-enabled" => set_enabled(&caller, &args),
-      "presets" => Ok(presets()),
+      "presets" => presets(),
       "save-preset" => save_preset(&caller, &args),
       "apply-preset" => apply_preset(&caller, &args),
       "plan-preset" => plan_preset(&caller, &args),
@@ -768,11 +768,21 @@ struct Preset {
    created:  u64,
 }
 
-fn load_presets() -> Vec<Preset> {
-   store_file(PRESETS_FILE)
-      .ok()
-      .and_then(|path| read_json::<Vec<Preset>>(&path))
-      .unwrap_or_default()
+/// The saved presets, none before the first. An unreadable file is an error,
+/// so no save writes over the presets still in it.
+fn load_presets() -> Result<Vec<Preset>, SurfaceError> {
+   presets_at(&store_file(PRESETS_FILE)?)
+}
+
+fn presets_at(path: &Path) -> Result<Vec<Preset>, SurfaceError> {
+   match path.try_exists() {
+      Ok(false) => Ok(Vec::new()),
+      Ok(true) => read_json(path).ok_or(SurfaceError::Failed),
+      Err(err) => {
+         log::warn!("plugin-store: {}: {err}", path.display());
+         Err(SurfaceError::Failed)
+      },
+   }
 }
 
 /// How many presets `file` holds, or `None` when it can't be read as them.
@@ -811,11 +821,11 @@ fn preset_json(preset: &Preset) -> Value {
    })
 }
 
-fn presets() -> Value {
+fn presets() -> Result<Value, SurfaceError> {
    let _files = lock(&FILES);
-   Value::Array(
-      load_presets().iter().map(preset_json).collect(),
-   )
+   Ok(Value::Array(
+      load_presets()?.iter().map(preset_json).collect(),
+   ))
 }
 
 /// The plugins on now and their settings, as preset `name`.
@@ -882,11 +892,21 @@ fn keep_preset(presets: &mut Vec<Preset>, preset: Preset) -> Result<(), SurfaceE
    Ok(())
 }
 
+/// Keeps every one of `new` it can, and says why when one couldn't be.
+fn keep_presets(presets: &mut Vec<Preset>, new: &[Preset]) -> Result<(), SurfaceError> {
+   let mut kept = Ok(());
+   for preset in new {
+      let one = preset_name(&preset.name).and_then(|_| keep_preset(presets, preset.clone()));
+      kept = kept.and(one);
+   }
+   kept
+}
+
 fn save_preset(caller: &Caller, args: &Value) -> Result<Value, SurfaceError> {
    let name = preset_name(text_arg(args, "name")?)?;
    if let Some(preset) = given(name.clone(), args)? {
       let _files = lock(&FILES);
-      let mut presets = load_presets();
+      let mut presets = load_presets()?;
       keep_preset(&mut presets, preset)?;
       store_presets(&presets)?;
       return Ok(Value::Null);
@@ -894,7 +914,7 @@ fn save_preset(caller: &Caller, args: &Value) -> Result<Value, SurfaceError> {
    run(caller, true, move || {
       let preset = capture(name, &all_blocking());
       let _files = lock(&FILES);
-      let mut presets = load_presets();
+      let mut presets = load_presets()?;
       keep_preset(&mut presets, preset)?;
       store_presets(&presets)?;
       Ok(Value::Null)
@@ -903,7 +923,7 @@ fn save_preset(caller: &Caller, args: &Value) -> Result<Value, SurfaceError> {
 
 fn find_preset(name: &str) -> Result<Preset, SurfaceError> {
    let _files = lock(&FILES);
-   load_presets()
+   load_presets()?
       .into_iter()
       .find(|preset| preset.name.eq_ignore_ascii_case(name.trim()))
       .ok_or(SurfaceError::Invalid)
@@ -1021,7 +1041,7 @@ fn rename_preset(args: &Value) -> Result<Value, SurfaceError> {
    let name = text_arg(args, "name")?;
    let to = preset_name(text_arg(args, "to")?)?;
    let _files = lock(&FILES);
-   let mut presets = load_presets();
+   let mut presets = load_presets()?;
    if presets.iter().any(|preset| {
       preset.name.eq_ignore_ascii_case(&to) && !preset.name.eq_ignore_ascii_case(name.trim())
    }) {
@@ -1039,7 +1059,7 @@ fn rename_preset(args: &Value) -> Result<Value, SurfaceError> {
 fn delete_preset(args: &Value) -> Result<Value, SurfaceError> {
    let name = text_arg(args, "name")?;
    let _files = lock(&FILES);
-   let mut presets = load_presets();
+   let mut presets = load_presets()?;
    let before = presets.len();
    presets.retain(|preset| !preset.name.eq_ignore_ascii_case(name.trim()));
    if presets.len() == before {
@@ -1081,7 +1101,7 @@ fn export_settings(caller: &Caller) -> Result<Value, SurfaceError> {
    let plugins = installed(caller)?;
    let presets = {
       let _files = lock(&FILES);
-      load_presets()
+      load_presets()?
    };
    let backup = backup(&plugins, crate::looks::active_file().as_deref(), &presets);
    let text = serde_json::to_string_pretty(&backup).map_err(|_| SurfaceError::Failed)?;
@@ -1154,7 +1174,8 @@ fn read_backup(text: &str) -> Result<Restore, SurfaceError> {
 }
 
 /// Restores `restore` on `plugins`, never switching `keep`. Answers the
-/// plugins it touched and the names it found no plugin for.
+/// plugins it touched, the names it found no plugin for, and whether the
+/// presets couldn't be saved.
 fn restore_backup(restore: &Restore, plugins: &[PluginInfo], keep: &str) -> Value {
    let mut touched = Vec::new();
    let mut missing = Vec::new();
@@ -1198,20 +1219,21 @@ fn restore_backup(restore: &Restore, plugins: &[PluginInfo], keep: &str) -> Valu
       Some(None) => crate::looks::clear_theme(),
       None => {},
    }
+   let mut presets_failed = false;
    if !restore.presets.is_empty() {
       let _files = lock(&FILES);
-      let mut presets = load_presets();
-      for preset in &restore.presets {
-         if preset_name(&preset.name).is_ok() && keep_preset(&mut presets, preset.clone()).is_err()
-         {
-            break;
-         }
+      let stored = load_presets().and_then(|mut presets| {
+         let kept = keep_presets(&mut presets, &restore.presets);
+         store_presets(&presets).and(kept)
+      });
+      if let Err(err) = stored {
+         log::warn!("plugin-store: restoring the presets: {err:?}");
+         presets_failed = true;
       }
-      let _ = store_presets(&presets);
    }
    phoenix_runtime::refresh_settings();
    crate::settings::refresh();
-   json!({ "plugins": touched, "missing": missing })
+   json!({ "plugins": touched, "missing": missing, "presetsFailed": presets_failed })
 }
 
 fn import_settings(caller: &Caller, args: &Value) -> Result<Value, SurfaceError> {
@@ -1613,6 +1635,34 @@ mod tests {
             }
          })
          .collect()
+   }
+
+   #[test]
+   fn an_import_tells_when_a_preset_is_left_out() {
+      let named = |name: &str| {
+         super::Preset {
+            name: name.to_owned(),
+            ..super::Preset::default()
+         }
+      };
+      let mut presets = Vec::new();
+      assert!(super::keep_presets(&mut presets, &[named("Work"), named("Play")]).is_ok());
+      assert!(super::keep_presets(&mut presets, &[named(""), named("Rest")]).is_err());
+      assert_eq!(presets, [named("Work"), named("Play"), named("Rest")]);
+   }
+
+   #[test]
+   fn unreadable_presets_are_an_error_not_none() {
+      let dir = std::env::temp_dir().join(format!("cindercord-presets-{}", std::process::id()));
+      std::fs::create_dir_all(&dir).unwrap();
+      let path = dir.join("presets.json");
+      assert_eq!(super::presets_at(&path).unwrap(), Vec::new());
+      std::fs::write(&path, "[{").unwrap();
+      assert!(super::presets_at(&path).is_err());
+      std::fs::write(&path, r#"[{"name":"Work"}]"#).unwrap();
+      assert_eq!(super::presets_at(&path).unwrap().len(), 1);
+      std::fs::remove_file(&path).unwrap();
+      std::fs::remove_dir(&dir).unwrap();
    }
 
    #[test]

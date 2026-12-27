@@ -422,7 +422,7 @@ struct RecentDmSwitcher;
    tags: Hook,
    grants: [gateway, surfaces],
    description: "Ctrl+Tab between most recently used DMs (Ctrl+Shift+Tab reverse)",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.25.1200",
    author: "mmeta",
 )]

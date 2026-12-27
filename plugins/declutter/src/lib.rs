@@ -142,6 +142,13 @@ struct Options {
    )]
    quests:                bool,
    #[setting(
+      key = "removeLibraryAboveDms",
+      title = "Remove Library Above Dms",
+      description = "Remove library above DMs list.",
+      default = false
+   )]
+   library:               bool,
+   #[setting(
       key = "removeFamilyCenterAboveDms",
       title = "Remove Family Center Above Dms",
       description = "Remove family center above DMs list.",
@@ -199,6 +206,13 @@ struct Options {
       default = false
    )]
    orbs:                  bool,
+   #[setting(
+      key = "removeInvisibleWarning",
+      title = "Remove Invisible Warning",
+      description = "Remove the invisible status warning from the account popout.",
+      default = false
+   )]
+   invisible_warning:     bool,
 }
 
 impl Options {
@@ -219,7 +233,11 @@ impl Options {
       for (on, elements) in [
          (self.decorations, "Avatar #decoration"),
          (self.clan_tags, "ClanTag > div"),
-         (self.family_center, "#dm-list-box #family-center"),
+         (self.library, "#dm-library-link"),
+         (
+            self.family_center,
+            "#dm-family-center-link, #dm-list-box #family-center",
+         ),
          (
             self.boosts,
             "#boost-goal, #boost-goal-*, #channel-list-boost-goal",
@@ -231,7 +249,11 @@ impl Options {
          (self.audio_menus, "#mute-chevron, #deafen-chevron"),
          (self.tooltips, "#mute-tip, #deafen-tip"),
          (self.badges, "#account-badges-list-item"),
-         (self.orbs, "#account-orb-wallet, #account-orb-wallet-*"),
+         (
+            self.orbs,
+            "#account-orbs-list-item, #account-orb-wallet, #account-orb-wallet-*",
+         ),
+         (self.invisible_warning, "#acct-status-caution"),
       ] {
          if on {
             let _ = writeln!(rules, "{elements} {{ display: none; }}");
@@ -396,7 +418,7 @@ struct Declutter;
    settings: Options,
    grants: [discord_write, gateway, rewrite],
    description: "Cleans up Discord by removing non-essential UI elements like profile effects, shop tabs, boosts, and more.",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.24.1700",
    author: "Leon135, prism, Kyuuhachi, SomeAspy",
 )]

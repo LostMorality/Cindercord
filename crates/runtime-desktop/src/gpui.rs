@@ -71,6 +71,7 @@ mod page;
 pub mod plugin_page;
 pub mod plugins;
 pub mod themes;
+mod ui_elements;
 
 pub use equicord_tab::turn_off_failed as turn_off_failed_equicord;
 
@@ -758,7 +759,10 @@ static UI_STATE: LazyLock<Mutex<UiState>> = LazyLock::new(|| Mutex::new(UiState:
 /// Turns every plugin this platform can run on or off.
 fn set_all_plugins(on: bool) {
    for plugin in phoenix_runtime::plugins() {
-      if plugin.state.supported() && plugin.state.is_on() != on {
+      if plugin.state.supported()
+         && plugin.state.is_on() != on
+         && !phoenix_runtime::is_api_plugin(&plugin.name)
+      {
          phoenix_runtime::set_enabled(&plugin.name, on);
       }
    }
@@ -773,6 +777,9 @@ enum Action {
    /// Ticks or unticks a tag the Plugins tab filters by.
    ToggleTag(&'static str),
    ToggleTagMenu,
+   CloseTagMenu,
+   /// Opens the window that hides plugins' buttons.
+   OpenUiElements,
    SetCatalogFilter(Option<CatalogGroup>),
    ToggleCatalogFilterMenu,
    /// The catalog's Hide Installed tick box, with what a press sets.
@@ -788,7 +795,9 @@ enum Action {
    SetPrerelease,
    ChannelStep(ChannelStep),
    ReloadAll,
-   SetAllPlugins(bool),
+   EnableAllPlugins,
+   /// Turns every plugin off once the user confirms it.
+   AskDisableAll,
    OpenDevTools,
    OpenRepo,
    OpenLicenses,
@@ -1050,6 +1059,12 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.tags_open = !ui.tags_open;
          },
+         Action::CloseTagMenu => {
+            UI_STATE
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .tags_open = false;
+         },
          Action::SetThemeFilter(filter) => {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.theme_filter = filter;
@@ -1076,7 +1091,9 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          },
          Action::OpenPlugin(name) => plugin_page::open(&name, window, app),
          Action::ReloadAll => phoenix_runtime::reload_all(),
-         Action::SetAllPlugins(on) => set_all_plugins(on),
+         Action::EnableAllPlugins => set_all_plugins(true),
+         Action::AskDisableAll => plugins::ask_disable_all(),
+         Action::OpenUiElements => ui_elements::open(),
          Action::OpenDevTools => phoenix_ui_desktop::open_devtools(),
          Action::OpenRepo => {
             if let Err(err) = phoenix_ui_desktop::open_url(update::SITE) {
@@ -2097,13 +2114,27 @@ impl Builder {
       color: [f32; 4],
       action: Action,
    ) -> Option<RawAnyElement> {
+      self.sized_icon_button(id, svg, fallback, label, (color, 18.0, 4.0), action)
+   }
+
+   /// [`Self::tinted_icon_button`] in a color, with the icon's size and the
+   /// room around it in pixels.
+   fn sized_icon_button(
+      &self,
+      id: &str,
+      svg: &str,
+      fallback: &str,
+      label: &str,
+      (color, size, pad): ([f32; 4], f32, f32),
+      action: Action,
+   ) -> Option<RawAnyElement> {
       let mut button = chain(self.sym.div_flex, self.raw_div());
       self.style_div(&mut button, |s| {
-         s.lengths(&s.at.padding, gpui_px(4.0));
+         s.lengths(&s.at.padding, gpui_px(pad));
          s.lengths(&s.at.corner_radii, gpui_px(4.0));
       });
       if let (Some(svgs), Some(path)) = (SVG.get(), crate::icons::register(svg)) {
-         let mut icon = svg_icon(self, svgs, path, gpui_px(18.0), color);
+         let mut icon = svg_icon(self, svgs, path, gpui_px(size), color);
          self.push_any(&mut button, &mut icon);
       } else {
          button = self.push_div(button, self.text_line(fallback, color, 16.0)?);
@@ -4106,7 +4137,7 @@ fn render_filters(
    dropdown: &Dropdown,
    actions: RawDiv,
 ) -> (RawDiv, String) {
-   page::toolbar(b, root, search, dropdown, None, actions)
+   page::toolbar(b, root, search, dropdown, actions)
 }
 
 /// `cards` two to a row under a "`title` (count)" label, or `empty` when there

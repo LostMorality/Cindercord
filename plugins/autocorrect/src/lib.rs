@@ -4,6 +4,9 @@
 //! box's overlay line, and every shortcut runs through its key filter.
 
 mod engine;
+mod lists;
+mod names;
+mod panel;
 
 use std::{
    cell::RefCell,
@@ -18,11 +21,17 @@ use engine::{
    Kind as Found,
    Sensitivity,
 };
-use exports::sunbird::plugin::messages_handler::Verdict;
+use exports::sunbird::plugin::{
+   messages_handler::Verdict,
+   ui_handler::Event,
+};
+use panel::Ask;
 use sunbird::plugin::{
    files,
    host::{
       Platform,
+      defer,
+      now,
       running_on,
    },
    json::Value as Json,
@@ -59,12 +68,14 @@ use sunbird::plugin::{
    ui::{
       Choice as DialogChoice,
       choose,
+      current_place,
       toast,
    },
 };
 use sunbird_sdk::{
    ComposerKind,
    ComposerOp,
+   MenusKind,
    PluginStoreOp,
    Surface,
 };
@@ -73,11 +84,19 @@ const SEND_TAG: u32 = 1;
 const DRAFT_TAG: u32 = 2;
 const KEY_TAG: u32 = 3;
 const POPUP_TAG: u32 = 4;
+const MENU_TAG: u32 = 5;
+const LISTS_TAG: u32 = 6;
 
 const LEARNED_KEY: &str = "learned";
 const REVERTS_KEY: &str = "reverts";
 const ADDED_KEY: &str = "added";
 const FIXED_KEY: &str = "fixed";
+const WORDS_KEY: &str = "words";
+const BLOCKED_KEY: &str = "blocked";
+/// The word lists of the old settings page as they were taken over last.
+const TAKEN_KEY: &str = "taken";
+/// How long the names of the people around are good for, in milliseconds.
+const NAMES_TTL: u64 = 60_000;
 /// Learned words go to disk every few messages rather than on each one.
 const SAVE_EVERY: u32 = 5;
 /// Words read from the dictionary setting or taken from one file.
@@ -96,11 +115,17 @@ const EDIT_MESSAGES: &str = "editMessages";
 const KEY_HINTS: &str = "keyHints";
 const POSITION: &str = "position";
 const LEARN: &str = "learnFromMessages";
+/// Lists older versions kept as settings, and an import from Equicord still
+/// fills.
 const DICTIONARY: &str = "dictionary";
 const NEVER_SUGGEST: &str = "neverSuggest";
-const IMPORT: &str = "import";
-const EXPORT: &str = "export";
-const FORGET: &str = "forget";
+const PANEL: &str = "dictionaryPanel";
+/// The rows of the message box menu.
+const MODES: [(&str, &str, Mode); 3] = [
+   ("auto", "Fix typos", Mode::Auto),
+   ("suggest", "Suggestions only", Mode::Suggest),
+   ("off", "Off", Mode::Off),
+];
 
 const LAUGH: &str = r"^(?:(?:a?ha){2,}h?|(?:he){2,}h?|(?:ja){2,}|(?:ha|he|hi)+|l+o+l+(?:o+l+)*|l+m+a+o+|l+m+f+a+o+|x+d+|h+m+|u+g+h+|a+h+|o+h+|w+o+w+|b+r+u+h+|h+u+h+|m+h?m+|e+h+|a+w+|y+a+y+|o+o+f+|u+h+|e+r+m+|z+)$";
 /// Characters next to a word that mark it as a mention, emoji, path, number or markup.
@@ -200,23 +225,35 @@ struct AtCaret {
 }
 
 struct State {
-   engine:      Engine,
-   options:     Options,
-   mac:         bool,
-   unsaved:     u32,
-   fixed:       u64,
-   shown_fixed: u64,
-   last_fix:    Option<LastFix>,
+   engine:       Engine,
+   /// The user's own words and the ones never suggested, as they were added.
+   words:        Vec<String>,
+   blocked:      Vec<String>,
+   /// Whether the words, or the never suggested ones, are still to be saved
+   /// after a failure.
+   words_due:    bool,
+   blocked_due:  bool,
+   /// The full word list, or its pairs, could not be downloaded.
+   lists_failed: bool,
+   loading:      bool,
+   /// Where the names of the people around are from, and when they were read.
+   names_from:   Option<(Option<u64>, u64)>,
+   options:      Options,
+   mac:          bool,
+   unsaved:      u32,
+   fixed:        u64,
+   shown_fixed:  u64,
+   last_fix:     Option<LastFix>,
    /// Where a picked slot's own space ends.
-   auto_space:  Option<usize>,
+   auto_space:   Option<usize>,
    /// Words kept as typed for this message, by view key.
-   kept:        HashSet<String>,
-   dismissed:   Option<String>,
-   strip_on:    bool,
+   kept:         HashSet<String>,
+   dismissed:    Option<String>,
+   strip_on:     bool,
    /// What the open right-click menu's rows do.
-   menu:        Vec<MenuAction>,
-   _hook:       SendHook,
-   _listeners:  Vec<Listener>,
+   menu:         Vec<MenuAction>,
+   _hook:        SendHook,
+   _listeners:   Vec<Listener>,
 }
 
 thread_local! {
@@ -335,7 +372,19 @@ fn list_words(text: &str) -> Vec<String> {
       .collect()
 }
 
-fn define_settings(fixed: u64) {
+/// The page of older versions, which makes their word lists readable.
+fn define_old_lists() {
+   settings::define_page(&[DICTIONARY, NEVER_SUGGEST].map(|key| {
+      Field {
+         key:         key.to_owned(),
+         title:       String::new(),
+         description: None,
+         kind:        FieldKind::Basic(Kind::Multiline(String::new())),
+      }
+   }));
+}
+
+fn define_settings() {
    let field = |key: &str, title: &str, description: &str, kind: FieldKind| {
       Field {
          key: key.to_owned(),
@@ -361,11 +410,6 @@ fn define_settings(fixed: u64) {
    let choice = |value: &str, label: &str| Choice {
       value: value.to_owned(),
       label: label.to_owned(),
-   };
-   let status = match fixed {
-      0 => "Using the built in starter list.".to_owned(),
-      1 => "Using the built in starter list. Fixed 1 typo so far.".to_owned(),
-      n => format!("Using the built in starter list. Fixed {n} typos so far."),
    };
    settings::define_page(&[
       basic(
@@ -428,60 +472,120 @@ fn define_settings(fixed: u64) {
          "Learn which words you use from messages you send. This stays on your PC.",
          true,
       ),
-      field("status", "", &status, FieldKind::Notice(false)),
-      basic(
-         DICTIONARY,
-         "Your dictionary",
-         "Words here are never changed, and they show up as suggestions. One word per line.",
-         Kind::Multiline(String::new()),
-      ),
-      field("row:dictionary", "", "", FieldKind::Notice(false)),
-      basic(IMPORT, "Import", "", Kind::Button(None)),
-      basic(EXPORT, "Export", "", Kind::Button(None)),
-      basic(FORGET, "Forget learned typing", "danger", Kind::Button(None)),
-      basic(
-         NEVER_SUGGEST,
-         "Never suggested",
-         "Words that are never suggested or used as a fix. One word per line.",
-         Kind::Multiline(String::new()),
-      ),
-      field("credit", "", LICENSE_NOTE, FieldKind::Notice(false)),
+      field(PANEL, "Your dictionary", "Words here are never changed, and they show up as suggestions.", FieldKind::Notice(false)),
    ]);
 }
 
-/// Adds `list` to the dictionary setting, and takes those words off the
-/// never suggested ones. How many were new, or `None` when it wasn't saved.
-fn add_to_dictionary(list: &[String]) -> Option<usize> {
-   let mut text = text_setting(DICTIONARY);
-   let mut held: HashSet<String> = list_words(&text).into_iter().collect();
-   let mut added = HashSet::new();
+fn saved_list(key: &str) -> Vec<String> {
+   storage::get(key)
+      .and_then(|saved| Json::parse(&saved))
+      .map(|saved| saved.items().iter().filter_map(Json::text).collect())
+      .unwrap_or_default()
+}
+
+fn save_list(key: &str, words: &[String]) -> bool {
+   let list = words.iter().map(|word| quote(word)).collect::<Vec<_>>().join(",");
+   let saved = storage::set(key, &format!("[{list}]"));
+   let done = saved.is_ok();
+   warn_save("the dictionary", saved);
+   done
+}
+
+/// Adds the words of `list` that `held` lacks. How many there were.
+fn join(held: &mut Vec<String>, list: impl IntoIterator<Item = String>) -> usize {
+   let mut have: HashSet<String> = held.iter().cloned().collect();
+   let before = held.len();
    for word in list {
-      if !held.insert(word.clone()) {
-         continue;
+      if have.insert(word.clone()) {
+         held.push(word);
       }
-      if !text.is_empty() && !text.ends_with('\n') {
-         text.push('\n');
+   }
+   held.len() - before
+}
+
+/// The dictionary and the never suggested words. What an older version or an
+/// import from Equicord left in the settings joins them once.
+fn load_words() -> (Vec<String>, Vec<String>) {
+   let (mut words, mut blocked) = (saved_list(WORDS_KEY), saved_list(BLOCKED_KEY));
+   define_old_lists();
+   let old = [text_setting(DICTIONARY), text_setting(NEVER_SUGGEST)];
+   let taken = saved_list(TAKEN_KEY);
+   if taken != old && old.iter().any(|list| !list.is_empty()) {
+      join(&mut words, list_words(&old[0]));
+      join(&mut blocked, list_words(&old[1]).iter().map(|word| word.to_lowercase()));
+      if save_list(WORDS_KEY, &words) && save_list(BLOCKED_KEY, &blocked) {
+         save_list(TAKEN_KEY, &old);
       }
-      text.push_str(word);
-      added.insert(engine::normalize(word));
    }
-   if added.is_empty() {
-      return Some(0);
+   // Words added by undoing a fix were once kept apart.
+   if let Some(added) = storage::get(ADDED_KEY).and_then(saved_text) {
+      join(&mut words, list_words(&added));
+      if save_list(WORDS_KEY, &words) {
+         storage::delete(ADDED_KEY);
+      }
    }
-   if !settings::set(DICTIONARY, &Value::Text(text)) {
-      log_write(Level::Warn, "The dictionary could not be saved");
-      return None;
+   (words, blocked)
+}
+
+fn with_state<T>(what: impl FnOnce(&mut State) -> T) -> Option<T> {
+   STATE.with_borrow_mut(|state| state.as_mut().map(what))
+}
+
+/// Reads the full lists and has them take the starter list's place.
+async fn load_lists() {
+   let start = with_state(|state| {
+      let start = !state.loading && (!state.engine.is_full() || state.lists_failed);
+      state.loading |= start;
+      if start && std::mem::take(&mut state.lists_failed) {
+         panel::status(state);
+      }
+      start
+   });
+   if start != Some(true) {
+      return;
    }
-   let blocked = list_words(&text_setting(NEVER_SUGGEST));
-   let kept: Vec<&str> = blocked
-      .iter()
-      .map(String::as_str)
-      .filter(|word| !added.contains(&engine::normalize(word)))
-      .collect();
-   if kept.len() != blocked.len() && !settings::set(NEVER_SUGGEST, &Value::Text(kept.join("\n"))) {
-      log_write(Level::Warn, "The never suggested words could not be saved");
+   let lists = lists::load().await;
+   let engine = lists
+      .words
+      .map(|words| Engine::full(&words, lists.pairs.as_deref().unwrap_or_default(), is_laugh));
+   with_state(|state| {
+      state.loading = false;
+      state.lists_failed = lists.failed;
+      if let Some(mut engine) = engine {
+         engine.take_over(&mut state.engine);
+         state.engine = engine;
+      }
+      panel::status(state);
+   });
+}
+
+/// Reads the names of the people around anew once they are from somewhere
+/// else or too old. Whether it did.
+async fn refresh_names() -> bool {
+   let place = current_place();
+   let from = place.guild.or(place.channel);
+   let old = with_state(|state| {
+      let at = now();
+      let old = state.options.mode != Mode::Off
+         && state
+            .names_from
+            .is_none_or(|(place, read)| place != from || at.saturating_sub(read) > NAMES_TTL);
+      if old {
+         state.names_from = Some((from, at));
+      }
+      old
+   });
+   if old != Some(true) {
+      return false;
    }
-   Some(added.len())
+   let names = names::around(place).await;
+   with_state(|state| {
+      let still = state.names_from.is_some_and(|(place, _)| place == from);
+      if still {
+         state.engine.set_names(names);
+      }
+      still
+   }) == Some(true)
 }
 
 async fn import_words() {
@@ -491,12 +595,12 @@ async fn import_words() {
       Ok(None) => return,
       Err(err) => {
          log_write(Level::Warn, &format!("Could not read the word list: {err}"));
-         toast("That file couldn't be read.");
+         panel::note("That file couldn't be read.");
          return;
       },
    };
    if file.bytes.len() > IMPORT_MAX_BYTES {
-      toast("That file is too big. Pick a plain text list with one word per line.");
+      panel::note("That file is too big. Pick a plain text list with one word per line.");
       return;
    }
    let text = String::from_utf8_lossy(&file.bytes);
@@ -515,48 +619,51 @@ async fn import_words() {
       }
    }
    if list.is_empty() || skipped > list.len() * 2 {
-      toast(
+      panel::note(
          "That file doesn't look like a word list, so nothing was added. Use a plain text file \
           with one word per line.",
       );
       return;
    }
-   let Some(added) = add_to_dictionary(&list) else {
-      toast("Couldn't save your dictionary");
+   let Some((added, saved)) = with_state(|state| state.add_words(list)) else {
       return;
    };
    let mut note = format!(
-      "Added {added} {}",
+      "Added {} {}",
+      panel::grouped(added as u64),
       if added == 1 { "word" } else { "words" }
    );
    if skipped > 0 {
       let lines = if skipped == 1 { "line" } else { "lines" };
-      note.push_str(&format!(", skipped {skipped} {lines} that weren't words"));
+      note.push_str(&format!(
+         ", skipped {} {lines} that weren't words",
+         panel::grouped(skipped as u64)
+      ));
    }
    if over > 0 {
       note.push_str(&format!(
-         ", stopped after the first 20,000 words, so {over} more weren't added"
+         ", stopped after the first 20,000 words, so {} more weren't added",
+         panel::grouped(over as u64)
       ));
    }
-   toast(&format!("{note}."));
+   if !saved {
+      note.push_str(", but your dictionary couldn't be saved");
+   }
+   panel::note(&format!("{note}."));
 }
 
 async fn export_words() {
-   let mut words = list_words(&text_setting(DICTIONARY));
+   let words = with_state(|state| panel::sorted(&state.words)).unwrap_or_default();
    if words.is_empty() {
-      toast("No words yet. Right click a suggestion to add one.");
       return;
    }
-   words.sort_by_cached_key(|word| word.to_lowercase());
-   words.dedup();
-   match files::save(
-      "autocorrect-dictionary.txt".to_owned(),
-      words.join("\n").into_bytes(),
-   )
-   .await
-   {
-      Ok(path) => toast(&format!("Saved to {path}")),
-      Err(err) => toast(&format!("Couldn't save the file: {err}")),
+   let saved = match files::save_as("autocorrect-dictionary.txt".to_owned()).await {
+      Ok(Some(file)) => file.write(words.join("\n").into_bytes()).await,
+      Ok(None) => Ok(()),
+      Err(err) => Err(err),
+   };
+   if let Err(err) = saved {
+      toast(&format!("Couldn't save the file: {}", err.name()));
    }
 }
 
@@ -570,24 +677,6 @@ fn show_settings() {
       && let Err(err) = open_settings()
    {
       toast(&format!("Couldn't open the settings: {err}"));
-   }
-}
-
-/// Feeds the dictionary and the never suggested words to the engine.
-fn apply_words(state: &mut State) {
-   let words = list_words(&text_setting(DICTIONARY));
-   state.engine.set_user_words(words.iter().map(String::as_str));
-   let blocked = list_words(&text_setting(NEVER_SUGGEST));
-   state.engine.set_blocked(blocked.iter().map(String::as_str));
-}
-
-/// Words added by undoing a fix were once kept apart from the dictionary.
-fn move_added() {
-   let Some(added) = storage::get(ADDED_KEY).and_then(saved_text) else {
-      return;
-   };
-   if add_to_dictionary(&list_words(&added)).is_some() {
-      storage::delete(ADDED_KEY);
    }
 }
 
@@ -1122,16 +1211,11 @@ impl State {
       match actions.into_iter().nth(index) {
          Some(MenuAction::Add(word)) => self.add_word(word),
          Some(MenuAction::Block(word)) => {
-            let mut list = text_setting(NEVER_SUGGEST);
-            if !list_words(&list).iter().any(|held| engine::normalize(held) == engine::normalize(&word)) {
-               if !list.is_empty() && !list.ends_with('\n') {
-                  list.push('\n');
-               }
-               list.push_str(&word.to_lowercase());
-               if !settings::set(NEVER_SUGGEST, &Value::Text(list)) {
-                  warn_save("never-suggest list", Err::<(), _>("the setting was refused"));
-               }
-               apply_words(self);
+            let word = engine::normalize(&word);
+            if !self.blocked.iter().any(|held| engine::normalize(held) == word) {
+               self.blocked.push(word);
+               self.save_lists(false, true);
+               self.apply_words();
             }
          },
          Some(MenuAction::Settings) => return true,
@@ -1146,8 +1230,71 @@ impl State {
    }
 
    fn add_word(&mut self, word: String) {
-      add_to_dictionary(&[word]);
-      apply_words(self);
+      self.add_words([word]);
+   }
+
+   /// Saves the words or the never suggested ones, and what an earlier failure
+   /// left unsaved. Whether everything is saved.
+   fn save_lists(&mut self, words: bool, blocked: bool) -> bool {
+      self.words_due |= words;
+      self.blocked_due |= blocked;
+      if self.words_due {
+         self.words_due = !save_list(WORDS_KEY, &self.words);
+      }
+      if self.blocked_due {
+         self.blocked_due = !save_list(BLOCKED_KEY, &self.blocked);
+      }
+      let saved = !self.words_due && !self.blocked_due;
+      if !saved {
+         toast("Couldn't save your dictionary");
+      }
+      saved
+   }
+
+   /// Adds `list` to the dictionary, and takes those words off the never
+   /// suggested ones. How many were new, and whether everything is saved.
+   fn add_words(&mut self, list: impl IntoIterator<Item = String>) -> (usize, bool) {
+      let added = join(&mut self.words, list);
+      if added == 0 {
+         return (0, self.save_lists(false, false));
+      }
+      let new: HashSet<String> = self.words[self.words.len() - added..]
+         .iter()
+         .map(|word| engine::normalize(word))
+         .collect();
+      let before = self.blocked.len();
+      self.blocked.retain(|word| !new.contains(&engine::normalize(word)));
+      let saved = self.save_lists(true, self.blocked.len() != before);
+      self.apply_words();
+      (added, saved)
+   }
+
+   fn remove_word(&mut self, word: &str) {
+      self.words.retain(|held| held != word);
+      self.save_lists(true, false);
+      self.apply_words();
+   }
+
+   fn unblock(&mut self, word: &str) {
+      self.blocked.retain(|held| held != word);
+      self.save_lists(false, true);
+      self.apply_words();
+   }
+
+   /// Feeds the dictionary and the never suggested words to the engine, and
+   /// shows them on the settings page.
+   fn apply_words(&mut self) {
+      self.engine.set_user_words(self.words.iter().map(String::as_str));
+      self.engine.set_blocked(self.blocked.iter().map(String::as_str));
+      panel::update(self);
+   }
+
+   /// Shows how many typos were fixed once that changed.
+   fn show_fixed(&mut self) {
+      if self.fixed != self.shown_fixed {
+         self.shown_fixed = self.fixed;
+         panel::status(self);
+      }
    }
 
    /// Puts `insert` in place of the view's word, with a space when nothing
@@ -1408,23 +1555,38 @@ fn learn(engine: &mut Engine, text: &str) {
    }
 }
 
+/// The message box menu's rows, by the spelling ones where those are.
+fn mode_rows(mode: Mode) -> String {
+   let rows = MODES
+      .map(|(id, label, value)| {
+         format!(
+            r#"{{"id":"vc-autocorrect-{id}","label":"{label}","checked":{}}}"#,
+            value == mode
+         )
+      })
+      .join(",");
+   format!(
+      r#"[{{"id":"vc-autocorrect","label":"Autocorrect","group":["spellcheck","add-to-dictionary"],"apart":true,"children":[{rows}]}}]"#
+   )
+}
+
 struct Autocorrect;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [surfaces, messages, files, plugins],
+   grants: [surfaces, messages, files, plugins, gateway, http, database],
    description: "Phone style autocorrect for the chat box. Suggestions show above what you type, typos get fixed when you press space, and Backspace undoes a fix.",
-   version: "2.1.2",
-   min_sunbird: "2026.12.24.0100",
+   version: "2.1.3",
+   min_sunbird: "2026.12.25.1200",
    author: "Cindercord",
 )]
 impl Plugin for Autocorrect {
    async fn init() -> Result<(), String> {
       let fixed = storage::get(FIXED_KEY).and_then(|saved| saved.trim().parse().ok()).unwrap_or(0);
-      define_settings(fixed);
-      move_added();
+      let (words, blocked) = load_words();
+      define_settings();
       let composer = Surface::Composer.name();
-      let listeners = vec![
+      let mut listeners = vec![
          listen(DRAFT_TAG, composer, ComposerKind::DraftChanged.name(), "null"),
          listen(KEY_TAG, composer, ComposerKind::Key.name(), "null"),
          listen(POPUP_TAG, composer, ComposerKind::Popup.name(), "null"),
@@ -1432,12 +1594,28 @@ impl Plugin for Autocorrect {
       .into_iter()
       .collect::<Result<Vec<_>, _>>()
       .map_err(|err| format!("{}: needs the composer surface", err.name()))?;
+      for kind in [MenusKind::Rows, MenusKind::Pressed] {
+         match listen(MENU_TAG, Surface::Menus.name(), kind.name(), r#"{"target":"textarea"}"#) {
+            Ok(listener) => listeners.push(listener),
+            Err(err) => {
+               log_write(Level::Info, &format!("no message box menu: {}", err.name()));
+               break;
+            },
+         }
+      }
 
       let mut engine = Engine::new(is_laugh);
       load_learned(&mut engine);
       load_reverts(&mut engine);
       let mut state = State {
          engine,
+         words,
+         blocked,
+         words_due: false,
+         blocked_due: false,
+         lists_failed: false,
+         loading: false,
+         names_from: None,
          options: read_options(),
          mac: running_on() == Platform::Macos,
          unsaved: 0,
@@ -1452,36 +1630,76 @@ impl Plugin for Autocorrect {
          _hook: hook_send(SEND_TAG),
          _listeners: listeners,
       };
-      apply_words(&mut state);
+      panel::open(&state);
+      state.apply_words();
       STATE.set(Some(state));
+      defer(LISTS_TAG, 0);
       Ok(())
    }
 
-   async fn setting_changed(key: String, _value: Value) {
+   async fn deferred(tag: u32, _id: u64) {
+      if tag == LISTS_TAG {
+         load_lists().await;
+      }
+   }
+
+   fn stopping() {
+      with_state(|state| {
+         if state.unsaved > 0 {
+            state.unsaved = 0;
+            save_learned(&state.engine);
+         }
+         if state.words_due || state.blocked_due {
+            state.save_lists(false, false);
+         }
+      });
+   }
+
+   async fn setting_changed(_key: String, _value: Value) {
       let draft = current_draft();
       STATE.with_borrow_mut(|state| {
          let Some(state) = state.as_mut() else {
             return;
          };
-         if key == DICTIONARY || key == NEVER_SUGGEST {
-            apply_words(state);
-         } else {
-            state.options = read_options();
-         }
+         state.options = read_options();
          if let Some(draft) = draft {
             state.refresh(&draft);
          }
       });
    }
 
-   async fn setting_pressed(key: String) {
-      match key.as_str() {
-         IMPORT => return import_words().await,
-         EXPORT => return export_words().await,
-         _ => {},
-      }
-      if key != FORGET {
-         return;
+   async fn ui_event(tag: u32, event: Event, _place: Place) {
+      let ask = match event {
+         Event::Press => panel::pressed(tag),
+         Event::Submit(_) => panel::submitted(tag),
+         Event::Input(typed) => {
+            with_state(|state| panel::typed(tag, typed, state));
+            return;
+         },
+         _ => return,
+      };
+      match ask {
+         Ask::Add(typed) => {
+            let words = typed
+               .split(|c: char| c.is_whitespace() || c == ',')
+               .filter(|word| !word.is_empty())
+               .map(str::to_owned);
+            with_state(|state| state.add_words(words));
+            return;
+         },
+         Ask::Remove(word) => {
+            with_state(|state| state.remove_word(&word));
+            return;
+         },
+         Ask::Unblock(word) => {
+            with_state(|state| state.unblock(&word));
+            return;
+         },
+         Ask::Retry => return load_lists().await,
+         Ask::Import => return import_words().await,
+         Ask::Export => return export_words().await,
+         Ask::Nothing => return,
+         Ask::Forget => {},
       }
       let picked = choose(
          Some("Forget learned typing?".to_owned()),
@@ -1516,6 +1734,17 @@ impl Plugin for Autocorrect {
    }
 
    async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
+      if tag == MENU_TAG {
+         let mode = Json::parse(&payload)
+            .and_then(|pressed| pressed.get("child")?.text())
+            .and_then(|child| child.strip_prefix("vc-autocorrect-").map(str::to_owned));
+         if let Some(mode) = mode
+            && !settings::set(MODE, &Value::Text(mode))
+         {
+            log_write(Level::Warn, "The mode could not be saved");
+         }
+         return;
+      }
       if tag == POPUP_TAG {
          let Some(event) = Json::parse(&payload) else {
             return;
@@ -1551,14 +1780,22 @@ impl Plugin for Autocorrect {
       let Some(draft) = parse_draft(&payload) else {
          return;
       };
-      STATE.with_borrow_mut(|state| {
-         if let Some(state) = state.as_mut() {
-            state.refresh(&draft);
-         }
+      with_state(|state| {
+         state.refresh(&draft);
+         state.show_fixed();
       });
+      if !draft.text.is_empty()
+         && refresh_names().await
+         && let Some(draft) = current_draft()
+      {
+         with_state(|state| state.refresh(&draft));
+      }
    }
 
    fn surface_filter(tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
+      if tag == MENU_TAG {
+         return with_state(|state| mode_rows(state.options.mode));
+      }
       if tag != KEY_TAG {
          return None;
       }
@@ -1572,8 +1809,7 @@ impl Plugin for Autocorrect {
    }
 
    fn send(_tag: u32, text: String, _place: Place) -> Verdict {
-      let fixed = STATE.with_borrow_mut(|state| {
-         let state = state.as_mut()?;
+      with_state(|state| {
          state.kept.clear();
          state.last_fix = None;
          state.auto_space = None;
@@ -1586,14 +1822,7 @@ impl Plugin for Autocorrect {
                save_learned(&state.engine);
             }
          }
-         (state.fixed != state.shown_fixed).then(|| {
-            state.shown_fixed = state.fixed;
-            state.fixed
-         })
       });
-      if let Some(fixed) = fixed {
-         define_settings(fixed);
-      }
       Verdict::Keep
    }
 }

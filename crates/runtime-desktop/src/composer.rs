@@ -257,6 +257,7 @@ fn row_hidden(id: &[u8]) -> bool {
 }
 
 pub mod buttons {
+   #[cfg(x86_desktop)] use std::sync::atomic::AtomicUsize;
    use std::{
       cell::Cell,
       ffi::c_void,
@@ -281,10 +282,14 @@ pub mod buttons {
       },
    };
 
-   #[cfg(x86_desktop)]
-   use std::sync::atomic::AtomicUsize;
-
    use phoenix_hook::image::Image;
+   use phoenix_runtime::{
+      plugin_shelf,
+      wasm::{
+         OWNED,
+         imports,
+      },
+   };
    use phoenix_sigs::locate::{
       clickable,
       clickable::IdArg,
@@ -326,10 +331,6 @@ pub mod buttons {
       },
       js,
       modal,
-   };
-   use phoenix_runtime::wasm::{
-      OWNED,
-      imports,
    };
 
    /// Only these UI actions may be dispatched from a composer press.
@@ -405,6 +406,50 @@ pub mod buttons {
       }
    }
 
+   /// Whose each button on the chat bar is, with its icon, for the window
+   /// that hides them.
+   static OWNERS: Mutex<Vec<(u64, String, Option<phoenix_runtime::IconSpec>)>> =
+      Mutex::new(Vec::new());
+
+   /// Notes that button `id` is `plugin`'s, before [`set`] draws it.
+   pub fn belongs(id: u64, plugin: &str, icon: Option<phoenix_runtime::IconSpec>) {
+      let mut owners = OWNERS.lock().unwrap_or_else(PoisonError::into_inner);
+      owners.retain(|(held, ..)| *held != id);
+      owners.push((id, plugin.to_owned(), icon));
+   }
+
+   /// The plugins with a button on the chat bar and its icon, by name.
+   pub fn owners() -> Vec<(String, Option<phoenix_runtime::IconSpec>)> {
+      let mut owners = OWNERS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .iter()
+         .map(|(_, plugin, icon)| (plugin.clone(), icon.clone()))
+         .collect::<Vec<_>>();
+      owners.sort_by(|(a, _), (b, _)| a.cmp(b));
+      owners.dedup_by(|(a, _), (b, _)| a == b);
+      owners
+   }
+
+   /// The buttons of `buttons` the user did not hide.
+   fn shown(buttons: &[Button]) -> Vec<&Button> {
+      let owners = OWNERS.lock().unwrap_or_else(PoisonError::into_inner);
+      buttons
+         .iter()
+         .filter(|button| {
+            !owners.iter().any(|(id, plugin, _)| {
+               *id == button.id && plugin_shelf::is_hidden(plugin_shelf::Buttons::Chat, plugin)
+            })
+         })
+         .collect()
+   }
+
+   /// Draws the chat bars again after a plugin's buttons were hidden or shown.
+   pub fn redraw() {
+      super::room::refresh();
+      accessories::invalidate_discord_windows();
+   }
+
    type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> RawAnyElement;
 
    static ORIG: OnceLock<RenderFn> = OnceLock::new();
@@ -446,6 +491,10 @@ pub mod buttons {
 
    /// Stops drawing the buttons `ids`, wherever they are.
    pub fn remove(ids: &[u64]) {
+      OWNERS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .retain(|(held, ..)| !ids.contains(held));
       TEXTS
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
@@ -952,10 +1001,7 @@ pub mod buttons {
 
    /// Whether plugins have buttons in the message box's row.
    pub(super) fn any() -> bool {
-      !BUTTONS
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .is_empty()
+      !shown(&BUTTONS.lock().unwrap_or_else(PoisonError::into_inner)).is_empty()
    }
 
    /// Whether `Div::id` is hooked, which `phoenix.ui.addUserPanel` draws
@@ -968,7 +1014,8 @@ pub mod buttons {
    /// in it, so they come before the gift button like the original's, on the
    /// field's first line.
    fn join(field: *mut RawDiv) {
-      let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
+      let all = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
+      let buttons = shown(&all);
       if buttons.is_empty() {
          return;
       }
@@ -976,14 +1023,14 @@ pub mod buttons {
          return;
       };
       let count = f32::from(u8::try_from(buttons.len()).unwrap_or(u8::MAX));
-      let room = STEP_PX.mul_add(count, buttons.iter().map(over_step).sum::<f32>());
+      let room = STEP_PX.mul_add(count, buttons.iter().copied().map(over_step).sum::<f32>());
       style_div(&mut ours, |s| {
          s.lengths(&s.at.gap, gpui_px(STEP_PX - BOX_PX));
          s.set(s.at.position, gpui::POSITION_ABSOLUTE);
          s.length(s.at.inset[0], gpui_px((LINE_PX - BOX_PX) / 2.0));
          s.length(s.at.inset[1], gpui_px(STEP_PX - BOX_PX));
       });
-      for button in buttons.iter() {
+      for button in &buttons {
          let icon = button.width.unwrap_or(BAR_ICON_PX);
          let pad = Some(gpui_px((BOX_PX - icon) / 2.0));
          if let Some(cell) = icon_button(button, gpui_px(icon), pad) {
@@ -991,6 +1038,7 @@ pub mod buttons {
          }
       }
       drop(buttons);
+      drop(all);
       let joined = |mut div: RawDiv| {
          style_div(&mut div, |s| {
             s.length(s.at.padding[1], gpui_px(room));
@@ -1638,14 +1686,15 @@ pub mod buttons {
       if ORIG_ID.get().is_some() {
          return;
       }
-      let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
+      let all = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
+      let buttons = shown(&all);
       if buttons.is_empty() {
          return;
       }
       let Some(mut row) = h_row(4.0, false) else {
          return;
       };
-      for button in buttons.iter() {
+      for button in &buttons {
          let variant = if button.tint.is_some() {
             BtnVariant::Primary
          } else {
@@ -1664,6 +1713,7 @@ pub mod buttons {
          }
       }
       drop(buttons);
+      drop(all);
       let Some(mut bar) = raw_div() else {
          return;
       };

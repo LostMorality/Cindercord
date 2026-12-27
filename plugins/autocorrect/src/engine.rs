@@ -58,6 +58,7 @@ const REVERTS_TO_KEEP: u32 = 2;
 const OPENERS: [&str; 6] = ["i", "the", "lol", "yeah", "it", "what"];
 /// Typed words reach at most `LONGEST`, and searches look 4 letters past them.
 const ROW: usize = LONGEST + 1;
+const ROWS: usize = LONGEST + 5;
 
 const CHAT_WORDS: &str = "
 1 lol ok okay yeah yea yep nah hey hi hello thanks pls please gonna wanna gotta idk omg lmao bro dude guys kinda tho cuz cool
@@ -118,6 +119,8 @@ const HINTS: &[(&str, &str)] = &[
    ("he'll", "maybe,think,guess,hope,said"),
    ("we'll", "maybe,think,guess,hope"),
 ];
+/// Left out of suggestions, though typing them is fine.
+const EXPLICIT: &str = "bestiality blowjob blowjobs bukkake cock cocks creampie cum cumming cumshot cumshots cunt cunts deepthroat dildo dildos ejaculate ejaculated ejaculating ejaculation fellatio gangbang gangbangs handjob handjobs hentai hooker hookers horny incest jizz masturbate masturbated masturbates masturbating masturbation milf milfs molest molested molester nipple nipples orgasm orgasms orgy pedophile pedophiles pedophilia porn porno pornographic pornography pornstar pornstars pussies pussy rape raped rapes raping rapist rapists semen slut sluts sperm threesome threesomes titties titty twat upskirt whore whores xxx zoophilia";
 const FORCED: &str = "cant dont didnt doesnt isnt wasnt werent arent havent hasnt hadnt couldnt wouldnt shouldnt mustnt neednt aint im ive youre youve youll youd theyre theyve theyll theyd weve thats whats wheres theres heres whos hows whys itll thatll couldve wouldve shouldve mightve mustve yall hes shes whatre whod wholl";
 const JUNK: &str = "you'v";
 
@@ -238,16 +241,6 @@ struct Candidate {
    score: f64,
    cost:  f64,
    kind:  Kind,
-}
-
-/// What one dictionary word scores against the typed one.
-#[derive(Default)]
-struct Scan {
-   /// The whole word's cost, when within the bound.
-   correction: Option<f64>,
-   /// The shortest prefix, at least as long as the typed word, close enough
-   /// for completions: its length and cost.
-   seed:       Option<(usize, f64)>,
 }
 
 fn char_code(c: char) -> u8 {
@@ -421,6 +414,15 @@ pub struct Engine {
    adj:             Vec<bool>,
    vowel:           [bool; SIZE],
    laugh:           fn(&str) -> bool,
+   /// Word pairs of the full list, `(word, next, count)` by index, sorted.
+   pairs:           Vec<(u32, u32, f32)>,
+   /// Every word in the order of its letters, with how many of them it shares
+   /// with the one before.
+   sorted:          Vec<(usize, usize)>,
+   /// Made of the starter list alone.
+   core:            bool,
+   /// Lowercase names of the people around, known when typed with a capital.
+   names:           HashSet<String>,
    user_words:      HashMap<String, String>,
    user_uni:        HashMap<String, u32>,
    user_total:      u64,
@@ -436,7 +438,8 @@ pub struct Engine {
 }
 
 impl Engine {
-   /// `laugh` says whether a word is laughter or a filler like `hmm`.
+   /// The starter list. `laugh` says whether a word is laughter or a filler
+   /// like `hmm`.
    pub fn new(laugh: fn(&str) -> bool) -> Self {
       let mut base = Counts::default();
       let mut groups = CORE_WORDS.trim().split('|');
@@ -453,7 +456,26 @@ impl Engine {
          }
          level -= 1.0;
       }
+      Self::build(base, "", true, laugh)
+   }
 
+   /// SymSpell's full lists, with `word count` and `word next count` lines.
+   pub fn full(words: &str, pairs: &str, laugh: fn(&str) -> bool) -> Self {
+      let mut base = Counts::default();
+      for line in words.trim_start_matches('\u{feff}').lines() {
+         if let Some((word, count)) = line.split_once(' ')
+            && let Some(count) = count.trim().parse::<f64>().ok().filter(|count| *count > 0.0)
+         {
+            let word = word.to_lowercase();
+            if word != JUNK && encode(&word).is_some() {
+               base.raise(&word, count);
+            }
+         }
+      }
+      Self::build(base, pairs, false, laugh)
+   }
+
+   fn build(mut base: Counts, pairs: &str, core: bool, laugh: fn(&str) -> bool) -> Self {
       let known: Vec<(String, f64)> = base.order.clone();
       for (word, count) in &known {
          for variant in american_variants(word) {
@@ -511,7 +533,7 @@ impl Engine {
       }
 
       let mut flagged: HashMap<&str, u8> = HashMap::new();
-      for word in NO_SUGGEST_WORDS.split(' ').chain(BANNED.split(' ')) {
+      for word in [NO_SUGGEST_WORDS, BANNED, EXPLICIT].iter().flat_map(|list| list.split(' ')) {
          *flagged.entry(word).or_default() |= NO_SUGGEST;
       }
       for word in FORCED.split(' ') {
@@ -535,6 +557,27 @@ impl Engine {
          index.insert(word.clone(), i);
          words.push(word);
       }
+      let mut order: Vec<usize> = (0..encoded.len()).collect();
+      order.sort_by(|&a, &b| encoded[a].cmp(&encoded[b]));
+      let mut sorted = Vec::with_capacity(order.len());
+      let mut last: &[u8] = &[];
+      for i in order {
+         let shared = encoded[i].iter().zip(last).take_while(|(a, b)| a == b).count();
+         sorted.push((i, shared));
+         last = &encoded[i];
+      }
+      let mut followers: Vec<(u32, u32, f32)> = pairs
+         .trim_start_matches('\u{feff}')
+         .lines()
+         .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let (word, next, count) = (fields.next()?, fields.next()?, fields.next()?);
+            let count = count.trim().parse::<f32>().ok().filter(|count| *count > 0.0)?;
+            let at = |word: &str| index.get(&word.to_lowercase()).and_then(|&i| u32::try_from(i).ok());
+            Some((at(word)?, at(next)?, count))
+         })
+         .collect();
+      followers.sort_by_key(|&(word, next, _)| (word, next));
       let log_p = counts.iter().map(|count| (count / total).ln()).collect();
 
       let mut engine = Self {
@@ -551,6 +594,10 @@ impl Engine {
          adj: vec![false; SIZE * SIZE],
          vowel: [false; SIZE],
          laugh,
+         pairs: followers,
+         sorted,
+         core,
+         names: HashSet::new(),
          user_words: HashMap::new(),
          user_uni: HashMap::new(),
          user_total: 0,
@@ -638,7 +685,10 @@ impl Engine {
          return false;
       }
       let lower = normalize(word);
-      if self.base_known(&lower) || (self.laugh)(&lower) {
+      if self.base_known(&lower)
+         || (self.laugh)(&lower)
+         || (word.starts_with(char::is_uppercase) && self.names.contains(&lower))
+      {
          return true;
       }
       if lower.len() > 3
@@ -657,7 +707,7 @@ impl Engine {
       if lower.chars().count() >= 4 && lower.ends_with("in") && self.base_known(&format!("{lower}g")) {
          return true;
       }
-      if self.core_inflection(&lower) {
+      if self.core && self.core_inflection(&lower) {
          return true;
       }
       if lower.contains('-') {
@@ -666,7 +716,7 @@ impl Engine {
       false
    }
 
-   /// The list has few inflected forms, so a regular ending on a known stem
+   /// The starter list has few inflected forms, so a regular ending on a known stem
    /// counts as known.
    fn core_inflection(&self, lower: &str) -> bool {
       if !lower.is_ascii() {
@@ -745,6 +795,58 @@ impl Engine {
          }
       }
       false
+   }
+
+   /// Replaces the names of the people around, lowercase.
+   pub fn set_names(&mut self, names: HashSet<String>) {
+      self.names = names;
+   }
+
+   /// Whether this is the full list, or the starter one.
+   pub const fn is_full(&self) -> bool {
+      !self.core
+   }
+
+   /// Takes over what `old` was taught. The full list drops learned words it
+   /// doesn't know, which older saves could hold.
+   pub fn take_over(&mut self, old: &mut Self) {
+      self.names = std::mem::take(&mut old.names);
+      self.user_words = std::mem::take(&mut old.user_words);
+      self.blocked = std::mem::take(&mut old.blocked);
+      self.reverts = std::mem::take(&mut old.reverts);
+      let (words, pairs) = old.learned();
+      let mut seen: HashMap<String, bool> = HashMap::new();
+      let mut keeps = |word: &str| {
+         if let Some(&known) = seen.get(word) {
+            return known;
+         }
+         let known = self.core || self.is_known(word);
+         seen.insert(word.to_owned(), known);
+         known
+      };
+      let words = words
+         .into_iter()
+         .filter(|(word, _)| keeps(word))
+         .map(|(word, n)| (word.to_owned(), n))
+         .collect();
+      let pairs = pairs
+         .into_iter()
+         .filter_map(|(key, n)| {
+            let (prev, word) = key.split_once(' ')?;
+            (keeps(prev) && keeps(word)).then(|| (prev.to_owned(), word.to_owned(), n))
+         })
+         .collect();
+      self.import_learned(words, pairs);
+   }
+
+   /// The pairs of the full list that start with the word at `prev`.
+   fn followers(&self, prev: usize) -> &[(u32, u32, f32)] {
+      let Ok(prev) = u32::try_from(prev) else {
+         return &[];
+      };
+      let start = self.pairs.partition_point(|&(word, ..)| word < prev);
+      let end = start + self.pairs[start..].partition_point(|&(word, ..)| word == prev);
+      &self.pairs[start..end]
    }
 
    /// Replaces the user's own words, which are never fixed and win ties.
@@ -871,13 +973,20 @@ impl Engine {
       (1.0 - USER_MIX) * base + USER_MIX * used
    }
 
-   /// The list carries no word pairs, so context comes from what the user wrote.
+   /// How likely the word is after `prev`, by the full list and what the user
+   /// wrote.
    fn p_ctx(&self, i: Option<usize>, lower: &str, prev: Option<usize>, prev_word: Option<&str>) -> f64 {
       let uni = self.p_uni(i, lower);
       let Some(prev_word) = prev_word else {
          return uni;
       };
       let mut pair = 0.0;
+      if let (Some(prev), Some(i)) = (prev, i) {
+         let next = self.followers(prev);
+         if let Ok(at) = next.binary_search_by(|&(_, word, _)| (word as usize).cmp(&i)) {
+            pair = (f64::from(next[at].2) / self.counts[prev]).min(1.0);
+         }
+      }
       let total = self.user_bi_total.get(prev_word).copied().unwrap_or(0);
       if total > 0 {
          let count = self
@@ -967,82 +1076,113 @@ impl Engine {
       if near(before) || near(after) { ADJ_INS } else { 1.0 }
    }
 
-   /// Weighted Damerau-Levenshtein of candidate `c` (its first `rows` letters)
-   /// against typed `t`, giving up once a whole row passes `bound`.
-   fn scan(&self, t: &[u8], ins: &[f64], c: &[u8], rows: usize, bound: f64, compl: f64) -> Scan {
-      let n = t.len();
-      let mut out = Scan::default();
-      let mut prev2 = [0.0f64; ROW];
-      let mut prev = [0.0f64; ROW];
-      let mut cur = [0.0f64; ROW];
-      for j in 1..=n {
-         prev[j] = prev[j - 1] + ins[j] + if j == 1 { FIRST } else { 0.0 };
+   /// The first row of a comparison with `ins.len() - 1` typed letters.
+   fn first_row(ins: &[f64]) -> [f64; ROW] {
+      let mut row = [0.0; ROW];
+      for j in 1..ins.len() {
+         row[j] = row[j - 1] + ins[j] + if j == 1 { FIRST } else { 0.0 };
       }
-      for d in 1..=rows {
-         let ch = c[d - 1];
-         let pc = if d > 1 { c[d - 2] } else { 0 };
-         let omit = if ch == pc {
-            DOUBLE_OMIT
-         } else if ch == APOS {
-            APOS_OMIT
-         } else if self.vowel[usize::from(ch)] {
-            VOWEL_OMIT
-         } else {
-            1.0
-         };
-         cur[0] = prev[0] + omit + if d == 1 { FIRST } else { 0.0 };
-         let mut min = cur[0];
-         let row = usize::from(ch) * SIZE;
-         for j in 1..=n {
-            let tj = t[j - 1];
-            let mut v = prev[j - 1]
-               + if ch == tj {
-                  0.0
-               } else {
-                  self.sub[row + usize::from(tj)] + if d == 1 && j == 1 { FIRST } else { 0.0 }
-               };
-            v = v.min(prev[j] + omit);
-            v = v.min(cur[j - 1] + ins[j]);
-            if d > 1 && j > 1 && ch == t[j - 2] && pc == tj && ch != tj {
-               v = v.min(prev2[j - 2] + TRANSPOSE);
-            }
-            cur[j] = v;
-            min = min.min(v);
-         }
-         if min > bound {
-            return out;
-         }
-         let fin = cur[n];
-         if d == c.len() && fin <= bound {
-            out.correction = Some(fin);
-         }
-         if out.seed.is_none() && d >= n && fin <= compl {
-            out.seed = Some((d, fin));
-         }
-         std::mem::swap(&mut prev2, &mut prev);
-         std::mem::swap(&mut prev, &mut cur);
-      }
-      out
+      row
    }
 
-   /// Every dictionary word within `bound`, and the completion seeds.
+   /// The row of the letter `c[d - 1]` against typed `t`, from the rows of the
+   /// one and two letters before it, and its lowest cost.
+   fn next_row(&self, t: &[u8], ins: &[f64], c: &[u8], d: usize, prev: &[f64; ROW], prev2: &[f64; ROW]) -> ([f64; ROW], f64) {
+      let ch = c[d - 1];
+      let pc = if d > 1 { c[d - 2] } else { 0 };
+      let omit = if ch == pc {
+         DOUBLE_OMIT
+      } else if ch == APOS {
+         APOS_OMIT
+      } else if self.vowel[usize::from(ch)] {
+         VOWEL_OMIT
+      } else {
+         1.0
+      };
+      let mut cur = [0.0f64; ROW];
+      cur[0] = prev[0] + omit + if d == 1 { FIRST } else { 0.0 };
+      let mut min = cur[0];
+      let row = usize::from(ch) * SIZE;
+      for j in 1..=t.len() {
+         let tj = t[j - 1];
+         let mut v = prev[j - 1]
+            + if ch == tj {
+               0.0
+            } else {
+               self.sub[row + usize::from(tj)] + if d == 1 && j == 1 { FIRST } else { 0.0 }
+            };
+         v = v.min(prev[j] + omit);
+         v = v.min(cur[j - 1] + ins[j]);
+         if d > 1 && j > 1 && ch == t[j - 2] && pc == tj && ch != tj {
+            v = v.min(prev2[j - 2] + TRANSPOSE);
+         }
+         cur[j] = v;
+         min = min.min(v);
+      }
+      (cur, min)
+   }
+
+   /// What turning typed `t` into all of `c` costs, if at most `bound`.
+   fn cost(&self, t: &[u8], ins: &[f64], c: &[u8], bound: f64) -> Option<f64> {
+      let mut prev2 = [0.0; ROW];
+      let mut prev = Self::first_row(ins);
+      for d in 1..=c.len() {
+         let (cur, min) = self.next_row(t, ins, c, d, &prev, &prev2);
+         if min > bound {
+            return None;
+         }
+         prev2 = prev;
+         prev = cur;
+      }
+      Some(prev[t.len()]).filter(|cost| !c.is_empty() && *cost <= bound)
+   }
+
+   /// Every dictionary word within `bound`, and the completion seeds, both by
+   /// index. Words that start alike share the rows of those letters.
    fn search(&self, t: &[u8], ins: &[f64], bound: f64, compl: f64) -> (Vec<(usize, f64)>, Vec<(usize, usize, f64)>) {
       let n = t.len();
       let mut hits = Vec::new();
       let mut seeds = Vec::new();
-      for (i, c) in self.encoded.iter().enumerate() {
-         let rows = c.len().min(n + 4);
-         if rows == 0 {
+      let mut rows = [[0.0f64; ROW]; ROWS];
+      // The first seed among the first letters of the word, by their count.
+      let mut seed_at: [Option<(usize, f64)>; ROWS] = [None; ROWS];
+      rows[0] = Self::first_row(ins);
+      // Letters whose rows are still those of the word at hand.
+      let mut valid = 0;
+      let mut dead = None;
+      for &(i, shared) in &self.sorted {
+         let c = &self.encoded[i];
+         if dead.is_some_and(|dead| shared >= dead) {
+            if let Some((len, cost)) = seed_at[valid] {
+               seeds.push((i, len, cost));
+            }
             continue;
          }
-         let scan = self.scan(t, ins, c, rows, bound, compl);
-         if let Some(cost) = scan.correction {
-            hits.push((i, cost));
+         dead = None;
+         valid = valid.min(shared);
+         let last = c.len().min(n + 4);
+         while valid < last {
+            let d = valid + 1;
+            let before = if d > 1 { rows[d - 2] } else { [0.0; ROW] };
+            let (row, min) = self.next_row(t, ins, c, d, &rows[d - 1], &before);
+            if min > bound {
+               dead = Some(d);
+               break;
+            }
+            seed_at[d] = seed_at[d - 1].or_else(|| (d >= n && row[n] <= compl).then_some((d, row[n])));
+            rows[d] = row;
+            valid = d;
          }
-         if let Some((len, cost)) = scan.seed {
+         if let Some((len, cost)) = seed_at[valid] {
             seeds.push((i, len, cost));
          }
+         if dead.is_none() && last > 0 && last == c.len() && rows[last][n] <= bound {
+            hits.push((i, rows[last][n]));
+         }
       }
+      // The most frequent first again.
+      hits.sort_unstable_by_key(|&(i, _)| i);
+      seeds.sort_unstable_by_key(|&(i, ..)| i);
       (hits, seeds)
    }
 
@@ -1112,12 +1252,12 @@ impl Engine {
             .chars()
             .map(|ch| Some(char_code(ch)).filter(|&code| code != 0).unwrap_or(OTHER))
             .collect();
-         if let Some(cost) = self.scan(t, ins.as_slice(), &c, c.len(), bound, 0.0).correction {
+         if let Some(cost) = self.cost(t, ins.as_slice(), &c, bound) {
             offer(self.find(word), word, cost, Kind::Correction, 0.0);
          }
          if c.len() > n
             && compl > 0.0
-            && let Some(cost) = self.scan(t, ins.as_slice(), &c[..n], n, compl, 0.0).correction
+            && let Some(cost) = self.cost(t, ins.as_slice(), &c[..n], compl)
          {
             offer(self.find(word), word, cost, Kind::Completion, 0.0);
          }
@@ -1316,13 +1456,19 @@ impl Engine {
       result
    }
 
-   /// Up to `max` words likely to follow `prev`, from what the user wrote.
+   /// Up to `max` words likely to follow `prev`, by the full list and what the
+   /// user wrote.
    pub fn predict(&self, prev: Option<&str>, max: usize) -> Vec<String> {
       if max == 0 {
          return Vec::new();
       }
       let mut scores: HashMap<String, f64> = HashMap::new();
       let prev = prev.map(normalize);
+      if let Some(i) = prev.as_deref().and_then(|prev| self.find(prev)) {
+         for &(_, word, count) in self.followers(i) {
+            scores.insert(self.words[word as usize].clone(), f64::from(count) / self.counts[i]);
+         }
+      }
       if let Some(prev) = &prev
          && let Some(next) = self.user_bi.get(prev)
       {
@@ -1403,6 +1549,26 @@ mod tests {
       }
       assert_eq!(engine.predict(Some("good"), 3).first().map(String::as_str), Some("morning"));
       assert!(!engine.predict(None, 3).is_empty());
+   }
+
+   #[test]
+   fn the_full_list_knows_its_words_and_pairs() {
+      let words = "the 1000\nof 900\nkind 50\nzyxt 40\n";
+      let mut full = Engine::full(words, "kind of 45\nof the 500\n", |_| false);
+      assert!(full.is_full() && full.is_known("zyxt") && !full.is_known("zyxts"));
+      assert_eq!(full.predict(Some("kind"), 3), ["of"]);
+      let mut old = engine();
+      old.learn(Some("the"), "zyxt");
+      old.learn(None, "qqqq");
+      full.take_over(&mut old);
+      assert_eq!(full.learned().0, [("zyxt", 1)]);
+   }
+
+   #[test]
+   fn names_are_known_with_a_capital() {
+      let mut engine = engine();
+      engine.set_names(["wierd".to_owned()].into());
+      assert!(engine.is_known("Wierd") && !engine.is_known("wierd"));
    }
 
    #[test]

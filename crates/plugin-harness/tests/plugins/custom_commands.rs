@@ -1,5 +1,11 @@
+use std::time::Duration;
+
 use phoenix_runtime::{
    CommandOutcome,
+   PageEvent,
+   PageKind,
+   PageNode,
+   Surface,
    arguments::{
       Argument,
       Value,
@@ -160,4 +166,42 @@ scenario!(leaves_odd_braces_as_the_original_does, |app| {
    create(app, "odd", "{{=x}} {{a=}}| {{b = 1 = 2}} {{open");
 
    assert_eq!(app.command("odd", ""), sent("x | 1 {{open"));
+});
+
+/// The keys of the buttons under `node`, top to bottom.
+fn buttons(node: &PageNode) -> Vec<u32> {
+   let own = matches!(node.kind, PageKind::Button { .. }).then_some(node.key);
+   own.into_iter()
+      .chain(node.children.iter().flat_map(buttons))
+      .collect()
+}
+
+scenario!(quick_deletes_only_take_their_own_tags, |app| {
+   app.offers(Surface::SettingsPages);
+   for name in ["one", "two", "three"] {
+      create(app, name, name);
+   }
+   // An edit and a delete button for each tag.
+   let (id, keys) = (1..200)
+      .map(|id| 1 << 63 | id)
+      .filter_map(|id| Some((id, buttons(&phoenix_runtime::wasm_page_tree(id)?))))
+      .find(|(_, keys)| keys.len() == 6)
+      .expect("the cards are up");
+
+   // The dialogs keep the plugin busy, so both deletes come before either
+   // redrew the cards.
+   for _ in 0..5 {
+      phoenix_runtime::wasm_page_event(id, PageEvent::Pressed(keys[0]));
+   }
+   phoenix_runtime::wasm_page_event(id, PageEvent::Pressed(keys[1]));
+   phoenix_runtime::wasm_page_event(id, PageEvent::Pressed(keys[3]));
+   app.elapse(Duration::ZERO);
+
+   assert_eq!(app.command("three", ""), sent("three"));
+   drop(app.command("tags", "delete one"));
+   drop(app.command("tags", "delete two"));
+   assert_eq!(app.toasts(), [
+      "A Tag with the name **one** does not exist!",
+      "A Tag with the name **two** does not exist!",
+   ]);
 });

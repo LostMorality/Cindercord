@@ -439,25 +439,31 @@ impl View {
          &label(&describe(&entry.what), 13, 400, "text-subtle")?,
          None,
       );
+      let actions = plain(BoxStyle {
+         gap: 4,
+         padding: (4, 0),
+         ..ROW
+      })?;
       match &entry.what {
          What::Sound { .. } => {
-            line.insert(
+            actions.insert(
                &icon_button(Press::Play.on(at), "Play sound", icons::PLAY)?,
                None,
             );
-            line.insert(
+            actions.insert(
                &icon_button(Press::Save.on(at), "Save sound", icons::SAVE)?,
                None,
             );
          },
          What::Activity(_) | What::ActivityStop(_) => {
-            line.insert(
+            actions.insert(
                &icon_button(Press::Activity.on(at), "View activity", icons::VIEW)?,
                None,
             );
          },
-         _ => {},
+         _ => return Ok(line),
       }
+      line.insert(&actions, None);
       Ok(line)
    }
 }

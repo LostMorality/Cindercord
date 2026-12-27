@@ -19,8 +19,13 @@ use sunbird::plugin::{
       Kind,
       Value,
    },
+   surfaces::call,
 };
-use sunbird_sdk::Api;
+use sunbird_sdk::{
+   Api,
+   SettingsPagesOp,
+   Surface,
+};
 
 /// Badge art other plugins point Discord at goes through this path, so a badge using it is a
 /// client mod badge rather than one of Discord's.
@@ -35,6 +40,9 @@ const OVERLAP_MS: u32 = 10_000;
 
 /// Discord's badge window ids for its Nitro and server boost badges.
 const NITRO_BOOST_IDS: [u64; 2] = [1, 12];
+
+/// The switches of each kind count for nothing while every badge is hidden.
+const FIELDS: &str = r#"{"fields":{"hideVencord":{"off_while":{"key":"hideAll","is":true}},"hideEquicord":{"off_while":{"key":"hideAll","is":true}},"hideOtherMods":{"off_while":{"key":"hideAll","is":true}},"hidePlugins":{"off_while":{"key":"hideAll","is":true}}}}"#;
 
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
 enum Hook {
@@ -229,13 +237,18 @@ struct HideClientBadges;
 #[sunbird_sdk::plugin(
    tags: Hook,
    settings: Options,
-   grants: [discord_write],
+   grants: [discord_write, surfaces],
    description: "Hides client mod badges (Vencord and Equicord donor, custom and contributor badges, other mods' badges and plugin badges) so profiles only show Discord's own badges.",
-   version: "0.1.4",
+   version: "0.1.5",
    author: "Cindercord",
 )]
 impl Plugin for HideClientBadges {
    async fn init() -> Result<(), String> {
+      let _ = call(
+         Surface::SettingsPages.name(),
+         SettingsPagesOp::StyleFields.name(),
+         FIELDS,
+      );
       drop(hook());
       defer(Hook::Profile.into(), 0);
       Ok(())

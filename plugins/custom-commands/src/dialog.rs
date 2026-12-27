@@ -50,7 +50,7 @@ const GUIDE_LINES: [&str; 5] = [
    "**Example output:** `Hello @Clyde! I am feeling great.`",
 ];
 
-const COLUMN: BoxStyle = BoxStyle {
+pub const COLUMN: BoxStyle = BoxStyle {
    row:          false,
    gap:          0,
    align:        Align::Stretch,
@@ -79,6 +79,7 @@ pub struct Editor {
    notice:    Node,
    detected:  Node,
    guide:     Node,
+   opener:    Node,
    chevron:   Node,
    save:      Node,
    /// What the parts that change hold now.
@@ -90,14 +91,14 @@ pub struct Editor {
    _dialog:   Mounted,
 }
 
-fn boxed(style: &BoxStyle) -> Result<Node, UiError> {
+pub fn boxed(style: &BoxStyle) -> Result<Node, UiError> {
    Node::create_box(PLAIN, style)
 }
 
-fn words(text: &str, weight: u32, color: &str) -> Result<Node, UiError> {
+pub fn words(text: &str, size: u32, weight: u32, color: &str) -> Result<Node, UiError> {
    Node::create_label(PLAIN, &Label {
       text: text.to_owned(),
-      size: 16,
+      size,
       weight,
       color: Some(color.to_owned()),
       opacity: 1.0,
@@ -107,7 +108,7 @@ fn words(text: &str, weight: u32, color: &str) -> Result<Node, UiError> {
 
 fn section(title: &str) -> Result<Node, UiError> {
    let section = boxed(&BoxStyle { gap: 8, ..COLUMN })?;
-   section.insert(&words(title, 500, "text-strong")?, None);
+   section.insert(&words(title, 16, 500, "text-default")?, None);
    Ok(section)
 }
 
@@ -152,11 +153,13 @@ fn warning(text: &str) -> Result<Node, UiError> {
    let around = boxed(&BoxStyle {
       padding: (12, 8),
       margin: (0, 12),
-      background: Some("background-feedback-critical".to_owned()),
+      background: Some("background-feedback-mod-critical".to_owned()),
+      border: Some("background-feedback-critical".to_owned()),
+      border_width: 1,
       radius: 8,
       ..COLUMN
    })?;
-   around.insert(&words(text, 400, "text-feedback-critical")?, None);
+   around.insert(&words(text, 14, 400, "text-feedback-critical")?, None);
    Ok(around)
 }
 
@@ -169,11 +172,11 @@ fn detected(arguments: &[TagArgument]) -> Result<Node, UiError> {
          wrap: true,
          ..COLUMN
       })?;
-      line.insert(&words("\u{2014}", 400, "text-default")?, None);
-      line.insert(&words(&argument.name, 700, "text-default")?, None);
+      line.insert(&words("\u{2014}", 14, 400, "text-default")?, None);
+      line.insert(&words(&argument.name, 14, 700, "text-default")?, None);
       if let Some(default) = argument.default.as_ref().filter(|text| !text.is_empty()) {
          let default = format!("(default: {default})");
-         line.insert(&words(&default, 400, "text-default")?, None);
+         line.insert(&words(&default, 14, 400, "text-default")?, None);
       }
       section.insert(&line, None);
    }
@@ -183,13 +186,35 @@ fn detected(arguments: &[TagArgument]) -> Result<Node, UiError> {
 fn guide() -> Result<Node, UiError> {
    let lines = boxed(&BoxStyle {
       gap: 12,
-      margin: (12, 0),
+      padding: (12, 8),
+      margin: (4, 0),
       ..COLUMN
    })?;
-   for line in GUIDE_LINES {
+   let (rules, examples) = GUIDE_LINES.split_at(2);
+   for line in rules {
       lines.insert(&Node::create_markup(PLAIN, line)?, None);
    }
+   let together = boxed(&COLUMN)?;
+   for line in examples {
+      together.insert(&Node::create_markup(PLAIN, line)?, None);
+   }
+   lines.insert(&together, None);
    Ok(lines)
+}
+
+/// The header of the guide, filled while it is open.
+fn header(open: bool) -> BoxStyle {
+   BoxStyle {
+      row: true,
+      gap: 8,
+      align: Align::Center,
+      justify: Justify::Between,
+      padding: (16, 12),
+      background: open.then(|| "card-secondary-bg".to_owned()),
+      radius: 4,
+      pressable: true,
+      ..COLUMN
+   }
 }
 
 impl Editor {
@@ -220,22 +245,15 @@ impl Editor {
       root.insert(&detected, None);
 
       let guide = boxed(&BoxStyle {
-         padding: (12, 12),
+         padding: (4, 4),
          margin: (12, 0),
-         background: Some("background-secondary".to_owned()),
+         background: Some("card-background-default".to_owned()),
          border: Some("border-subtle".to_owned()),
          border_width: 1,
          radius: 8,
          ..COLUMN
       })?;
-      let opener = Node::create_box(GUIDE, &BoxStyle {
-         row: true,
-         gap: 8,
-         align: Align::Center,
-         justify: Justify::Between,
-         pressable: true,
-         ..COLUMN
-      })?;
+      let opener = Node::create_box(GUIDE, &header(false))?;
       let title_side = boxed(&BoxStyle {
          row: true,
          gap: 8,
@@ -244,7 +262,10 @@ impl Editor {
          ..COLUMN
       })?;
       title_side.insert(&Node::create(PLAIN, &mana("CircleInformation"))?, None);
-      title_side.insert(&words("View Arguments guide", 400, "text-default")?, None);
+      title_side.insert(
+         &words("View Arguments guide", 16, 400, "text-default")?,
+         None,
+      );
       opener.insert(&title_side, None);
       let chevron = Node::create(PLAIN, &mana("ChevronSmallRight"))?;
       opener.insert(&chevron, None);
@@ -277,6 +298,7 @@ impl Editor {
          notice,
          detected,
          guide,
+         opener,
          chevron,
          save,
          warning: None,
@@ -315,6 +337,7 @@ impl Editor {
          (None, "ChevronSmallRight")
       };
       self.chevron.update(&mana(icon))?;
+      self.opener.update_box(&header(new.is_some()))?;
       swap(&self.guide, &mut self.lines, new);
       Ok(())
    }

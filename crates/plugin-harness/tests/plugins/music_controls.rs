@@ -93,7 +93,7 @@ scenario!(shows_and_steers_spotify, |app| {
    app.wait_until("the player", |app| app.panel().is_some());
    let panel = app.panel().expect("the player shows");
    assert_eq!(panel.title, "A Song");
-   assert_eq!(panel.subtitle, "by First, Second\non Album");
+   assert_eq!(panel.subtitle, "First, Second\nAlbum");
    let asked = app
       .raw_requests()
       .into_iter()

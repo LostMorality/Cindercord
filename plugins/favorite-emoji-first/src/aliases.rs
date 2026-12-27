@@ -3,11 +3,23 @@
 
 use std::cell::RefCell;
 
+use sunbird_sdk::{
+   NoticesOp,
+   Surface,
+   ToastKind,
+   toast_args,
+};
+
 use crate::{
    SET_ALIAS,
    STATE,
    change,
    exports::sunbird::plugin::ui_handler::Event as UiEvent,
+   page::{
+      self,
+      words,
+      wrong,
+   },
    sunbird::plugin::{
       json::Value,
       log::{
@@ -24,6 +36,7 @@ use crate::{
          define_page,
       },
       storage,
+      surfaces::call,
       ui::{
          Align,
          Button,
@@ -37,8 +50,6 @@ use crate::{
          Node,
          Space,
          Stack,
-         Text,
-         TextStyle,
          UiError,
          open_dialog,
          toast,
@@ -81,6 +92,24 @@ impl Emoji {
       }
    }
 
+   /// Fills in what Discord's own list of emoji knows of one that isn't custom:
+   /// its name, or how it is written.
+   fn known(mut self) -> Self {
+      if self.id.is_some() {
+         return self;
+      }
+      if let Some(written) = &self.surrogates {
+         if self.name == *written
+            && let Some(name) = name_of(written)
+         {
+            self.name = name.to_owned();
+         }
+      } else {
+         self.surrogates = written(&self.name).map(str::to_owned);
+      }
+      self
+   }
+
    fn is(&self, other: &Self) -> bool {
       match (self.id, other.id) {
          (Some(one), Some(two)) => one == two,
@@ -95,7 +124,7 @@ impl Emoji {
    }
 
    /// The emoji alone, which a line of text can show unless it is custom.
-   fn shown(&self) -> String {
+   pub fn shown(&self) -> String {
       self
          .surrogates
          .clone()
@@ -107,7 +136,7 @@ impl Emoji {
       let text = text.trim();
       let mut found = emojis(text);
       if found.len() == 1 && found[0].typed() == text {
-         return found.pop();
+         return found.pop().map(Self::known);
       }
       let name = text.strip_prefix(':')?.strip_suffix(':')?;
       (!name.is_empty() && !name.contains(':')).then(|| {
@@ -115,8 +144,37 @@ impl Emoji {
             name: name.to_owned(),
             ..Self::default()
          }
+         .known()
       })
    }
+}
+
+/// Discord's emoji in the order of its picker, each with its names.
+const TABLE: &str = include_str!("emojis.txt");
+
+fn table() -> impl Iterator<Item = (&'static str, &'static str)> {
+   TABLE.lines().filter_map(|line| line.split_once(' '))
+}
+
+/// The letters of an emoji without its skin tone.
+fn bare(emoji: &str) -> impl Iterator<Item = char> {
+   emoji
+      .chars()
+      .filter(|letter| !matches!(letter, '\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}'))
+}
+
+/// The name Discord shows for `emoji`, whatever its skin tone.
+fn name_of(emoji: &str) -> Option<&'static str> {
+   table()
+      .find(|(known, _)| bare(known).eq(bare(emoji)))
+      .and_then(|(_, names)| names.split(' ').next())
+}
+
+fn written(name: &str) -> Option<&'static str> {
+   let name = name.to_lowercase();
+   table()
+      .find(|(_, names)| names.split(' ').any(|known| known == name))
+      .map(|(emoji, _)| emoji)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,7 +245,8 @@ fn from_json(json: &Value) -> Vec<Alias> {
                name:       text("name").filter(|name| !name.is_empty())?,
                surrogates: text("surrogates"),
                animated:   one.get("animated").and_then(|on| on.boolean()) == Some(true),
-            },
+            }
+            .known(),
          })
       })
       .collect()
@@ -397,7 +456,7 @@ pub fn emojis(text: &str) -> Vec<Emoji> {
 }
 
 /// What is wrong with `alias` as one for `emoji`.
-fn refused(alias: &str, emoji: &Emoji, all: &[Alias]) -> Option<&'static str> {
+pub fn refused(alias: &str, emoji: &Emoji, all: &[Alias]) -> Option<&'static str> {
    let alias = normal(alias);
    if alias.is_empty() {
       return Some("Alias is required.");
@@ -416,12 +475,12 @@ fn refused(alias: &str, emoji: &Emoji, all: &[Alias]) -> Option<&'static str> {
       .then_some("Duplicate alias")
 }
 
-fn normal(alias: &str) -> String {
+pub fn normal(alias: &str) -> String {
    alias.trim().trim_matches(':').to_lowercase()
 }
 
 /// Gives `emoji` the alias `alias` in place of any it had.
-fn set(all: &mut Vec<Alias>, alias: &str, emoji: Emoji) {
+pub fn set(all: &mut Vec<Alias>, alias: &str, emoji: Emoji) {
    let alias = normal(alias);
    all.retain(|one| one.alias != alias && !one.emoji.is(&emoji));
    all.push(Alias { alias, emoji });
@@ -440,6 +499,21 @@ fn alias_of(emoji: &Emoji) -> Option<String> {
 
 /// Lists the aliases on the settings page.
 pub fn show_page() {
+   if page::draw() {
+      let notice = |key: &str, title: &str| {
+         Field {
+            key:         key.to_owned(),
+            title:       title.to_owned(),
+            description: None,
+            kind:        FieldKind::Notice(false),
+         }
+      };
+      define_page(&[
+         notice(page::LIST, "Manage your emoji aliases."),
+         notice(page::CLEAR, "Delete all aliases."),
+      ]);
+      return;
+   }
    let field = |key: String, title: &str, description: &str, kind: FieldKind| {
       Field {
          key,
@@ -503,13 +577,7 @@ pub fn pressed(key: &str) {
       return;
    };
    if what == "remove" {
-      match change(|all| all.retain(|one| one.alias != alias)) {
-         Ok(()) => toast(&format!("Removed alias :{alias}:")),
-         Err(err) => {
-            write(Level::Error, &err);
-            toast("Failed to remove alias.");
-         },
-      }
+      remove(alias);
       return;
    }
    let emoji = STATE.with_borrow(|state| {
@@ -521,6 +589,29 @@ pub fn pressed(key: &str) {
    });
    if let Some(emoji) = emoji {
       tell(ask_alias(emoji));
+   }
+}
+
+fn remove(alias: &str) {
+   match change(|all| all.retain(|one| one.alias != alias)) {
+      Ok(()) => told(&format!("Removed alias :{alias}:"), ToastKind::Success),
+      Err(err) => {
+         write(Level::Error, &err);
+         told("Failed to remove alias.", ToastKind::Critical);
+      },
+   }
+}
+
+/// Says `text` in Discord's green or red toast.
+fn told(text: &str, kind: ToastKind) {
+   if call(
+      Surface::Notices.name(),
+      NoticesOp::Toast.name(),
+      &toast_args(text, kind),
+   )
+   .is_err()
+   {
+      toast(text);
    }
 }
 
@@ -579,8 +670,8 @@ pub fn menu_rows(request: &Value) -> Option<String> {
       },
    };
    Some(format!(
-      "[{{\"id\":\"{SET_ALIAS}\",\"label\":\"{text}\",\"group\":[\"copy-link\",\"copy-text\",\"\
-       copy-message-link\"]{children}}}]"
+      "[{{\"id\":\"{SET_ALIAS}\",\"label\":\"{text}\",\"group\":[\"favorite-emoji\",\"\
+       unfavorite-emoji\",\"copy-link\",\"copy-text\",\"copy-message-link\"]{children}}}]"
    ))
 }
 
@@ -593,7 +684,7 @@ pub fn menu_pressed(pressed: &Value) {
       .and_then(|child| child.text()?.parse::<usize>().ok())
       .unwrap_or(0);
    if let Some(emoji) = menu_emojis(&context).into_iter().nth(at) {
-      tell(ask_alias(emoji));
+      tell(ask_alias(emoji.known()));
    }
 }
 
@@ -602,14 +693,6 @@ fn column() -> Component {
       gap:   Space::Sm,
       align: Align::Stretch,
       wrap:  false,
-   })
-}
-
-fn text(value: &str, bad: bool) -> Component {
-   Component::Text(Text {
-      value: value.to_owned(),
-      style: TextStyle::Body,
-      color: bad.then_some(0x00F5_7976),
    })
 }
 
@@ -634,12 +717,13 @@ fn next_root() -> u32 {
 /// Opens the dialog that sets the alias of `emoji`.
 fn ask_alias(emoji: Emoji) -> Result<(), UiError> {
    let typed = alias_of(&emoji).unwrap_or_default();
-   let wrong = STATE.with_borrow(|state| refused(&typed, &emoji, &state.aliases));
+   let refusal = STATE.with_borrow(|state| refused(&typed, &emoji, &state.aliases));
    let tag = next_root();
    let root = Node::create(tag, &column())?;
-   let about = Node::create(
-      TAG_INERT,
-      &text(&format!("Set an alias for {}", emoji.shown()), false),
+   let about = words(
+      &format!("Set an alias for {}", emoji.shown()),
+      400,
+      "text-default",
    )?;
    let input = Node::create(
       TAG_ALIAS,
@@ -650,13 +734,13 @@ fn ask_alias(emoji: Emoji) -> Result<(), UiError> {
          multiline:   false,
       }),
    )?;
-   let error = Node::create(TAG_INERT, &text(wrong.unwrap_or_default(), true))?;
+   let error = Node::create_label(TAG_INERT, &wrong(refusal.unwrap_or_default()))?;
    for node in [&about, &input, &error] {
       root.insert(node, None);
    }
    let save = Node::create(
       TAG_SAVE,
-      &button("Save", ButtonStyle::Primary, wrong.is_some()),
+      &button("Save", ButtonStyle::Primary, refusal.is_some()),
    )?;
    show(
       "Set alias",
@@ -674,9 +758,10 @@ fn ask_alias(emoji: Emoji) -> Result<(), UiError> {
 fn ask_clear() -> Result<(), UiError> {
    let tag = next_root();
    let root = Node::create(tag, &column())?;
-   let about = Node::create(
-      TAG_INERT,
-      &text("This will remove every emoji alias you saved.", false),
+   let about = words(
+      "This will remove every emoji alias you saved.",
+      400,
+      "text-default",
    )?;
    root.insert(&about, None);
    let clear = Node::create(
@@ -740,6 +825,7 @@ fn show(
 
 pub fn dialog_event(tag: u32, event: UiEvent) {
    match (tag, event) {
+      (page::ASK_CLEAR, UiEvent::Press) => tell(ask_clear()),
       (tag, UiEvent::Dismissed) => {
          OPEN.with_borrow_mut(|open| open.take_if(|open| open.tag == tag));
       },
@@ -752,14 +838,18 @@ pub fn dialog_event(tag: u32, event: UiEvent) {
       (TAG_CLEAR, UiEvent::Press) => {
          OPEN.take();
          match change(Vec::clear) {
-            Ok(()) => toast("Deleted all emoji aliases."),
+            Ok(()) => told("Deleted all emoji aliases.", ToastKind::Success),
             Err(err) => {
                write(Level::Error, &err);
-               toast("Failed to delete aliases.");
+               told("Failed to delete aliases.", ToastKind::Critical);
             },
          }
       },
-      _ => {},
+      (tag, event) => {
+         if let Some(alias) = page::event(tag, event) {
+            remove(&alias);
+         }
+      },
    }
 }
 
@@ -776,11 +866,11 @@ fn check(typed: String) {
       else {
          return;
       };
-      let wrong = STATE.with_borrow(|state| refused(&typed, emoji, &state.aliases));
+      let refusal = STATE.with_borrow(|state| refused(&typed, emoji, &state.aliases));
       *held = typed;
       let drawn = error
-         .update(&text(wrong.unwrap_or_default(), true))
-         .and_then(|()| save.update(&button("Save", ButtonStyle::Primary, wrong.is_some())));
+         .update_label(&wrong(refusal.unwrap_or_default()))
+         .and_then(|()| save.update(&button("Save", ButtonStyle::Primary, refusal.is_some())));
       if let Err(err) = drawn {
          write(Level::Warn, &format!("the alias dialog: {}", err.name()));
       }
@@ -804,13 +894,13 @@ fn save_typed() {
    match change(|all| set(all, &typed, emoji)) {
       Ok(()) => {
          OPEN.take();
-         toast(&format!("Alias set for {shown}."));
+         told(&format!("Alias set for {shown}."), ToastKind::Success);
       },
       Err(err) => {
          write(Level::Error, &err);
          OPEN.with_borrow(|open| {
             if let Some(open) = open {
-               let _ = open.error.update(&text("Failed to save alias.", true));
+               let _ = open.error.update_label(&wrong("Failed to save alias."));
             }
          });
       },
@@ -861,7 +951,7 @@ mod tests {
          .collect();
       assert_eq!(typed, [
          ("gg", "<:name:12>".to_owned()),
-         ("lol", ":joy:".to_owned()),
+         ("lol", "😂".to_owned()),
          ("sad", "😭".to_owned()),
       ]);
    }

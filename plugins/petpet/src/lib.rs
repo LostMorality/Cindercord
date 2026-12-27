@@ -47,6 +47,10 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   messages::{
+      LocalMessage,
+      show_local,
+   },
    stores::{
       Cell,
       sql,
@@ -66,6 +70,8 @@ const LARGEST: u16 = 2048;
 const UNBROKEN: u16 = 256;
 /// The hand's own frames are 112 pixels wide.
 const HAND_SIZE: usize = 512;
+/// How many answers stay in the chat.
+const MAX_SAID: usize = 16;
 const NO_IMAGE: &str = "No Image specified!";
 const NO_USER: &str = "Failed to fetch user. Check the console for more info.";
 
@@ -102,11 +108,28 @@ thread_local! {
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
    static ASKED: RefCell<VecDeque<Asked>> = const { RefCell::new(VecDeque::new()) };
    static HANDS: RefCell<Vec<Picture>> = const { RefCell::new(Vec::new()) };
+   /// The answers in the chat, which go away with their handles.
+   static SAID: RefCell<VecDeque<LocalMessage>> = const { RefCell::new(VecDeque::new()) };
    static PROMPT: RefCell<Option<Prompt>> = const { RefCell::new(None) };
 }
 
 fn failed(name: &str) -> String {
    format!("An error occurred while loading {name}. Check the console for more info.")
+}
+
+/// Says `text` in the chat as Discord's bot, for the user alone. False where
+/// there is no chat to say it in.
+fn say(place: Place, text: &str) -> bool {
+   let Some(note) = show_local(place, text, "Clyde") else {
+      return false;
+   };
+   SAID.with_borrow_mut(|said| {
+      said.push_back(note);
+      if said.len() > MAX_SAID {
+         said.pop_front();
+      }
+   });
+   true
 }
 
 async fn load(url: String) -> Result<Source, String> {
@@ -320,10 +343,10 @@ struct PetPet;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [discord_write, files, gateway, http],
+   grants: [discord_write, files, gateway, http, messages],
    tags: Hook,
    description: "Adds a /petpet slash command to create headpet gifs from any image",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.25.1200",
    author: "V, u32",
 )]
@@ -377,6 +400,7 @@ impl Plugin for PetPet {
             defer(Hook::Make.into(), 0);
             Outcome::None
          },
+         Err(why) if say(place, &why) => Outcome::None,
          Err(why) => Outcome::Reply(why),
       }
    }
@@ -402,7 +426,16 @@ impl Plugin for PetPet {
                },
             }
          },
-         Err(why) => toast(&why),
+         Err(why) => {
+            let place = Place {
+               channel: Some(asked.channel),
+               guild:   asked.guild,
+            };
+            // Another account may not have the chat.
+            if current_user() != asked.account || !say(place, &why) {
+               toast(&why);
+            }
+         },
       }
    }
 

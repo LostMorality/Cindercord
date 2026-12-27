@@ -209,6 +209,7 @@ impl DesktopAction<'_> {
          parent:      self.parent,
          place:       self.place,
          owner:       context_menu::Owner::Js,
+         plugin:      self.plugin.clone(),
          kind:        self.kind,
       }
    }
@@ -3036,6 +3037,21 @@ enum ButtonTint {
    Set(u32),
 }
 
+/// The icon button `id` of `plugin` draws for `svg`, kept with the button's
+/// owner so the list of plugin UI elements shows it too.
+fn shown_icon(
+   place: composer::buttons::Place,
+   id: u64,
+   plugin: &str,
+   svg: Option<String>,
+) -> Option<&'static str> {
+   let icon = composer_icon(svg.clone());
+   if place == composer::buttons::Place::Composer {
+      composer::buttons::belongs(id, plugin, icon.and(svg).map(IconSpec::Svg));
+   }
+   icon
+}
+
 /// `phoenix.ui.addComposerButton`: a button ahead of the chat bar's own, or
 /// `phoenix.ui.addAccountButton`, ahead of Mute in the account row, by
 /// `place`. `update` changes its label, tint or icon until it is removed.
@@ -3057,7 +3073,7 @@ fn add_composer_button<'js>(
 
    let label = options.get::<_, String>("label")?;
    let tint = options.get::<_, Option<u32>>("tint")?;
-   let icon = composer_icon(options.get::<_, Option<String>>("icon")?);
+   let svg = options.get::<_, Option<String>>("icon")?;
    let on_press = options.get::<_, Function<'js>>("onPress")?;
    if place == buttons::Place::Account && !buttons::account_hooked() {
       log::warn!("[{plugin}] addAccountButton: the account row isn't hooked on this build");
@@ -3076,7 +3092,9 @@ fn add_composer_button<'js>(
       .borrow_mut()
       .push((id, plugin.to_owned(), on_press));
    drop(registry);
+   let icon = shown_icon(place, id, plugin, svg);
    let state = Rc::new(RefCell::new((label.clone(), tint, icon)));
+   let owner = plugin.to_owned();
    buttons::set(place, Button {
       picker,
       id,
@@ -3137,8 +3155,8 @@ fn add_composer_button<'js>(
                   ButtonTint::Clear => state.1 = None,
                   ButtonTint::Set(tint) => state.1 = Some(tint),
                }
-               if let Some(icon) = icon {
-                  state.2 = composer_icon(Some(icon));
+               if icon.is_some() {
+                  state.2 = shown_icon(place, id, &owner, icon);
                }
                Button {
                   picker,

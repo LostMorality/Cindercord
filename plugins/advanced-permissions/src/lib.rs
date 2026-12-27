@@ -1,3 +1,6 @@
+//! Port of Equicord's AdvancedPermissions by bastih18.
+//! https://github.com/Equicord/Equicord/tree/main/src/equicordplugins/advancedPermissions
+
 use std::cell::RefCell;
 
 use sunbird::plugin::{
@@ -67,9 +70,9 @@ struct AdvancedPermissions;
    platform: "desktop",
    settings: Options,
    grants: [],
-   description: "Show advanced permissions card by default (Desktop)",
-   version: "0.1.2",
-   author: "Cindercord",
+   description: "Show advanced permissions card by default.",
+   version: "0.1.3",
+   author: "bastih18",
 )]
 impl Plugin for AdvancedPermissions {
    async fn init() -> Result<(), String> {

@@ -1,3 +1,6 @@
+//! Port of Equicord's ServerInfo by V, Nuckyz and Z1xus.
+//! https://github.com/Equicord/Equicord/tree/main/src/plugins/serverInfo
+
 use std::{
    cell::{
       Cell as StdCell,
@@ -18,6 +21,7 @@ use sunbird::plugin::{
    host::{
       current_user,
       local_offset,
+      now,
    },
    json::Value,
    log::{
@@ -31,6 +35,7 @@ use sunbird::plugin::{
    },
    surfaces::{
       Listener,
+      call,
       listen,
    },
    types::{
@@ -70,6 +75,8 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    MenuRow,
    MenusKind,
+   PresenceKind,
+   PresenceOp,
    Surface,
 };
 
@@ -79,7 +86,7 @@ enum Sorting {
    Username,
    #[choice(value = "displayname", label = "Display Name")]
    DisplayName,
-   #[choice(value = "none", label = "Don't sort")]
+   #[choice(value = "none", label = "Dont Sort")]
    None,
 }
 
@@ -103,6 +110,7 @@ const TAG_OWNER: u32 = 5;
 const TAG_MORE: u32 = 6;
 const TAG_SURFACE_ROWS: u32 = 7;
 const TAG_SURFACE_PRESSED: u32 = 8;
+const TAG_MEMBERS: u32 = 9;
 const TAG_TAB: u32 = 10;
 /// Plus the person's place in the open tab's list.
 const TAG_PERSON: u32 = 1000;
@@ -119,6 +127,12 @@ const TAB_NAMES: [&str; 5] = [
    "Ignored Users",
 ];
 const INFO: usize = 0;
+const FRIENDS: usize = 1;
+const MUTUAL: usize = 2;
+const BLOCKED_USERS: usize = 3;
+const IGNORED_USERS: usize = 4;
+/// Discord answers for this many people a request.
+const PEOPLE_ASKED: usize = 100;
 /// Discord's relationship types for a friend and a blocked user.
 const FRIEND: u64 = 1;
 const BLOCKED: u64 = 2;
@@ -192,6 +206,8 @@ struct Lists {
    mutual:  Vec<Mutual>,
    blocked: Vec<Person>,
    ignored: Vec<Person>,
+   /// Who else each tab would show, were they members the client knows.
+   missing: [Vec<u64>; TAB_NAMES.len()],
    /// Name and icon of each server in `mutual`.
    servers: HashMap<u64, (String, Option<String>)>,
 }
@@ -199,20 +215,40 @@ struct Lists {
 impl Lists {
    fn len(&self, tab: usize) -> usize {
       match tab {
-         1 => self.friends.len(),
-         2 => self.mutual.len(),
-         3 => self.blocked.len(),
-         4 => self.ignored.len(),
+         FRIENDS => self.friends.len(),
+         MUTUAL => self.mutual.len(),
+         BLOCKED_USERS => self.blocked.len(),
+         IGNORED_USERS => self.ignored.len(),
          _ => 0,
       }
    }
 
+   /// Puts `person`, who is a member after all, on the tabs that lacked them,
+   /// and whether there were any.
+   fn found(&mut self, person: &Person) -> bool {
+      let mut any = false;
+      for (tab, list) in [
+         (FRIENDS, &mut self.friends),
+         (BLOCKED_USERS, &mut self.blocked),
+         (IGNORED_USERS, &mut self.ignored),
+      ] {
+         let missing = &mut self.missing[tab];
+         if let Some(at) = missing.iter().position(|id| *id == person.id) {
+            missing.swap_remove(at);
+            list.push(person.clone());
+            sort_people(list, |person| person);
+            any = true;
+         }
+      }
+      any
+   }
+
    fn person(&self, tab: usize, index: usize) -> Option<&Person> {
       match tab {
-         1 => self.friends.get(index),
-         2 => self.mutual.get(index).map(|mutual| &mutual.person),
-         3 => self.blocked.get(index),
-         4 => self.ignored.get(index),
+         FRIENDS => self.friends.get(index),
+         MUTUAL => self.mutual.get(index).map(|mutual| &mutual.person),
+         BLOCKED_USERS => self.blocked.get(index),
+         IGNORED_USERS => self.ignored.get(index),
          _ => None,
       }
    }
@@ -237,6 +273,9 @@ struct Page {
    tab:        usize,
    /// A tab shows its count once it has been open.
    visited:    [bool; TAB_NAMES.len()],
+   /// Whether Discord was asked for the people a tab misses, and the requests.
+   asked:      [bool; TAB_NAMES.len()],
+   nonces:     Vec<String>,
    shown:      usize,
    server:     Server,
    details:    Details,
@@ -319,10 +358,17 @@ fn parse_iso(text: &str) -> Option<u64> {
    u64::try_from(seconds).ok().map(|seconds| seconds * 1000)
 }
 
+/// `ms` on the user's clock, in seconds.
+fn local_seconds(ms: u64) -> i64 {
+   i64::try_from(ms / 1000).unwrap_or(0) + i64::from(local_offset(ms).unwrap_or(0))
+}
+
+/// As Discord's timestamps read: the time alone today, `Yesterday at 9:04 AM`,
+/// and `12/11/26, 9:04 AM` before that.
 fn format_time(ms: u64) -> String {
-   let offset = i64::from(local_offset(ms).unwrap_or(0));
-   let seconds = i64::try_from(ms / 1000).unwrap_or(0) + offset;
-   let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
+   let seconds = local_seconds(ms);
+   let days = seconds.div_euclid(86_400);
+   let (year, month, day) = civil_from_days(days);
    let rest = seconds.rem_euclid(86_400);
    let hour = rest / 3600;
    let half = if hour < 12 { "AM" } else { "PM" };
@@ -330,7 +376,12 @@ fn format_time(ms: u64) -> String {
       0 => 12,
       hour => hour,
    };
-   format!("{month}/{day}/{year} {hour}:{:02} {half}", rest % 3600 / 60)
+   let clock = format!("{hour}:{:02} {half}", rest % 3600 / 60);
+   match local_seconds(now()).div_euclid(86_400) - days {
+      0 => clock,
+      1 => format!("Yesterday at {clock}"),
+      _ => format!("{month}/{day}/{:02}, {clock}", year.rem_euclid(100)),
+   }
 }
 
 /// The picture `hash` at `path` of Discord's CDN, moving where it can.
@@ -691,16 +742,20 @@ async fn load_lists(guild: u64) -> Lists {
       failed("relationships", &err);
       Vec::new()
    });
-   let pick = |wanted: &dyn Fn(&Relationship) -> bool| -> Vec<u64> {
+   let pick = |wanted: &dyn Fn(&Relationship) -> bool| -> (Vec<u64>, Vec<u64>) {
       relationships
          .iter()
-         .filter(|relationship| wanted(relationship) && members.contains(&relationship.id))
+         .filter(|relationship| wanted(relationship))
          .map(|relationship| relationship.id)
-         .collect()
+         .partition(|id| members.contains(id))
    };
-   let friend_ids = pick(&|relationship| relationship.kind == FRIEND);
-   let blocked_ids = pick(&|relationship| relationship.kind == BLOCKED);
-   let ignored_ids = pick(&|relationship| relationship.ignored == Some(true));
+   let mut missing = <[Vec<u64>; TAB_NAMES.len()]>::default();
+   let friend_ids;
+   let blocked_ids;
+   let ignored_ids;
+   (friend_ids, missing[FRIENDS]) = pick(&|relationship| relationship.kind == FRIEND);
+   (blocked_ids, missing[BLOCKED_USERS]) = pick(&|relationship| relationship.kind == BLOCKED);
+   (ignored_ids, missing[IGNORED_USERS]) = pick(&|relationship| relationship.ignored == Some(true));
    let mut mutual_ids = mutual_servers(guild).await.unwrap_or_else(|err| {
       failed("mutual users", &err);
       Vec::new()
@@ -745,8 +800,70 @@ async fn load_lists(guild: u64) -> Lists {
       mutual,
       blocked: sorted(blocked_ids),
       ignored: sorted(ignored_ids),
+      missing,
       servers,
    }
+}
+
+/// Asks Discord, once a tab, which of the people the open one misses are
+/// members the client doesn't know yet.
+fn ask_missing(page: &mut Page) {
+   let Some(lists) = &page.lists else {
+      return;
+   };
+   let missing = &lists.missing[page.tab];
+   if missing.is_empty() || std::mem::replace(&mut page.asked[page.tab], true) {
+      return;
+   }
+   for some in missing.chunks(PEOPLE_ASKED) {
+      let ids = some
+         .iter()
+         .map(|id| format!("\"{id}\""))
+         .collect::<Vec<_>>()
+         .join(",");
+      match call(
+         Surface::Presence.name(),
+         PresenceOp::RequestMembers.name(),
+         &format!("{{\"guild\":\"{}\",\"user_ids\":[{ids}]}}", page.guild),
+      ) {
+         Ok(answer) => {
+            page.nonces.extend(
+               Value::parse(&answer)
+                  .and_then(|answer| answer.get("nonce"))
+                  .and_then(|nonce| nonce.text()),
+            );
+         },
+         Err(err) => write(Level::Info, &format!("asking for members: {}", err.name())),
+      }
+   }
+}
+
+/// Adds the members a request of [`ask_missing`] found.
+fn answered(payload: &Value) {
+   let Some(nonce) = payload.get("nonce").and_then(|nonce| nonce.text()) else {
+      return;
+   };
+   PAGE.with_borrow_mut(|page| {
+      let Some(page) = page.as_mut().filter(|page| page.nonces.contains(&nonce)) else {
+         return;
+      };
+      let Some(lists) = &mut page.lists else {
+         return;
+      };
+      let mut any = false;
+      for member in payload
+         .get("members")
+         .map(|list| list.items())
+         .unwrap_or_default()
+      {
+         if let Some(person) = member.get("user").as_ref().and_then(person_from_json) {
+            any |= lists.found(&person);
+         }
+      }
+      if any {
+         draw(page);
+      }
+   });
 }
 
 fn node(component: &Component) -> Result<Node, UiError> {
@@ -1099,7 +1216,7 @@ fn build_list(page: &Page, lists: &Lists) -> Result<Node, UiError> {
    })?;
    let total = lists.len(page.tab);
    for (index, tag) in (0..total.min(page.shown)).zip(TAG_PERSON..) {
-      let icons = match lists.mutual.get(index).filter(|_| page.tab == 2) {
+      let icons = match lists.mutual.get(index).filter(|_| page.tab == MUTUAL) {
          Some(mutual) => Some(mutual_icons(mutual, lists)?),
          None => None,
       };
@@ -1268,6 +1385,8 @@ async fn open(guild: u64) -> Result<(), String> {
       body: None,
       tab: INFO,
       visited: [false; TAB_NAMES.len()],
+      asked: [false; TAB_NAMES.len()],
+      nonces: Vec::new(),
       shown: LIST_STEP,
       server,
       details: known.clone(),
@@ -1282,7 +1401,10 @@ async fn open(guild: u64) -> Result<(), String> {
       update(generation, true, |page| page.owner = Some(loaded));
    }
    let lists = load_lists(guild).await;
-   update(generation, false, |page| page.lists = Some(lists));
+   update(generation, false, |page| {
+      page.lists = Some(lists);
+      ask_missing(page);
+   });
 
    let (server, fresh) = fetch_details(guild, known).await;
    let now = fresh.owner;
@@ -1352,6 +1474,7 @@ fn pressed(tag: u32) {
             page.tab = tab;
             page.shown = LIST_STEP;
             draw(page);
+            ask_missing(page);
             None
          },
       }
@@ -1405,10 +1528,10 @@ struct ServerInfo;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    grants: [gateway, discord_read, surfaces],
-   description: "Adds Server Info to the server menu: details, friends, mutual members, blocked and ignored users in the server",
-   version: "1.0.4",
+   description: "Allows you to view info about a server",
+   version: "1.0.5",
    min_sunbird: "2026.12.24.1700",
-   author: "Cindercord",
+   author: "V, Nuckyz, Z1xus",
    settings: Options,
 )]
 impl Plugin for ServerInfo {
@@ -1423,6 +1546,20 @@ impl Plugin for ServerInfo {
                &format!("server menu surface: {err}; using the fixed row"),
             );
             ACTION.set(Some(fixed_row()?));
+         },
+      }
+      match listen(
+         TAG_MEMBERS,
+         Surface::Presence.name(),
+         PresenceKind::MembersChunk.name(),
+         "null",
+      ) {
+         Ok(listener) => LISTENERS.with_borrow_mut(|listeners| listeners.push(listener)),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("only the members in the cache: {}", err.name()),
+            )
          },
       }
       Ok(())
@@ -1441,10 +1578,14 @@ impl Plugin for ServerInfo {
       ))
    }
 
-   async fn surface_event(_tag: u32, _area: String, _kind: String, payload: String) {
+   async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
       let Some(pressed) = Value::parse(&payload) else {
          return;
       };
+      if tag == TAG_MEMBERS {
+         answered(&pressed);
+         return;
+      }
       if pressed.get("id").and_then(|id| id.text()).as_deref() != Some(ROW) {
          return;
       }

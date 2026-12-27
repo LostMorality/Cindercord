@@ -33,6 +33,7 @@ use sunbird::plugin::{
       Rendered,
       current_place,
       decorate,
+      discord_texts,
    },
 };
 use sunbird_sdk::{
@@ -44,9 +45,14 @@ use sunbird_sdk::{
    Surface,
 };
 
-/// The grey of a message's timestamp.
-const MUTED: u32 = 0xFF94_9BA4;
 const WATCH_MS: u32 = 500;
+/// Discord's key for the tooltip's text, and it in English.
+const TOOLTIP: (&str, &str) = ("USER_PROFILE_PRONOUNS", "Pronouns");
+/// The looks at the open server between those on which the tooltip's text is
+/// asked for, since the language can change, and an early one, since a client
+/// that is still starting answers in English.
+const TOOLTIP_EVERY: u32 = 120;
+const TOOLTIP_EARLY: u32 = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
@@ -90,6 +96,10 @@ struct State {
    lowercase: bool,
    show_self: bool,
    guild:     Option<u64>,
+   /// The tooltip in Discord's language, once it is known.
+   tooltip:   Option<String>,
+   /// Whether the last answer for it was in English.
+   english:   bool,
    decorator: Option<Decorator>,
    observers: Vec<Interceptor>,
 }
@@ -189,6 +199,24 @@ fn learn_saved(path: &str, profile: &Value) {
    });
 }
 
+/// Learns the tooltip in the language Discord shows.
+fn learn_tooltip() {
+   let (key, english) = TOOLTIP;
+   let tooltip = discord_texts(&[(key.to_owned(), english.to_owned())])
+      .into_iter()
+      .next()
+      .filter(|text| text != english);
+   STATE.with_borrow_mut(|state| {
+      // A busy client answers in English too, so it takes two in a row.
+      let sure = tooltip.is_some() || state.english;
+      state.english = tooltip.is_none();
+      if sure && state.tooltip != tooltip {
+         state.tooltip = tooltip;
+         state.redraw(None);
+      }
+   });
+}
+
 struct UserMessagesPronouns;
 
 #[sunbird_sdk::plugin(
@@ -197,7 +225,7 @@ struct UserMessagesPronouns;
    settings: Options,
    grants: [discord_read, surfaces],
    description: "Adds pronouns to chat user messages",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Tyman, TheKodeToad, V, Elvyra",
    min_sunbird: "2026.12.24.1700",
 )]
@@ -235,7 +263,12 @@ impl Plugin for UserMessagesPronouns {
    /// Follows the open server, whose profiles' pronouns go before the main
    /// ones.
    async fn deferred(_tag: Hook, _id: u64) {
+      let mut looks = 0_u32;
       loop {
+         if looks == TOOLTIP_EARLY || looks.is_multiple_of(TOOLTIP_EVERY) {
+            learn_tooltip();
+         }
+         looks = looks.wrapping_add(1);
          sleep(WATCH_MS).await;
          let guild = current_place().guild;
          STATE.with_borrow_mut(|state| {
@@ -276,10 +309,18 @@ impl Plugin for UserMessagesPronouns {
    }
 
    fn render(_tag: Hook, user: u64) -> Option<Rendered> {
-      let text = STATE.with_borrow(|state| state.text(user))?;
+      let (text, tooltip) = STATE.with_borrow(|state| {
+         let tooltip = state.tooltip.clone();
+         Some((
+            state.text(user)?,
+            tooltip.unwrap_or_else(|| TOOLTIP.1.to_owned()),
+         ))
+      })?;
       let detail = Detail {
          pieces: &[PieceDetail {
-            tooltip: Some("Pronouns"),
+            tooltip: Some(&tooltip),
+            // Where a theme lacks it the host takes the time's own color.
+            color: Some("chat-text-muted"),
             ..PieceDetail::default()
          }],
          after_time: true,
@@ -294,7 +335,7 @@ impl Plugin for UserMessagesPronouns {
       Some(Rendered {
          pieces: vec![Piece {
             text,
-            color: Some(MUTED),
+            color: None,
             icons: Vec::new(),
          }],
          tint:   None,

@@ -33,9 +33,10 @@ use sunbird::plugin::{
       write,
    },
    settings::{
+      Field,
+      FieldKind,
       Kind,
-      Spec,
-      define,
+      define_page,
    },
    storage,
    surfaces::{
@@ -354,18 +355,26 @@ struct DraftNavigator;
    platform: "desktop",
    grants: [gateway, surfaces],
    description: "Search unsent drafts, preview their text, and jump to the channel.",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "rot",
    min_sunbird: "2026.12.25.1200",
 )]
 impl Plugin for DraftNavigator {
    async fn init() -> Result<(), String> {
-      define(&[Spec {
-         key:         OPEN.to_owned(),
-         title:       "Open Draft Navigator".to_owned(),
-         description: None,
-         kind:        Kind::Button(None),
-      }]);
+      define_page(&[
+         Field {
+            key:         "row:open".to_owned(),
+            title:       String::new(),
+            description: None,
+            kind:        FieldKind::Notice(false),
+         },
+         Field {
+            key:         OPEN.to_owned(),
+            title:       "Open Draft Navigator".to_owned(),
+            description: Some("primary medium".to_owned()),
+            kind:        FieldKind::Basic(Kind::Button(None)),
+         },
+      ]);
       let listener = listen(
          DRAFT,
          Surface::Composer.name(),

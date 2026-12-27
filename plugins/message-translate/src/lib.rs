@@ -40,6 +40,8 @@ use sunbird::plugin::{
    },
    ui::{
       Decorator,
+      Glyph,
+      GlyphArt,
       Piece,
       Rendered,
       decorate,
@@ -47,9 +49,14 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    Decoration,
+   DecorationPart,
+   DecorationParts,
+   DecorationsOp,
+   Detail,
    Event,
    MessageBodyKind,
    MessageBodyOp,
+   PieceDetail,
    Surface,
 };
 
@@ -169,6 +176,15 @@ struct Translation {
    source:     String,
 }
 
+/// Equicord's TranslateIcon.
+const TRANSLATE_ICON: &str = concat!(
+   r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="18 114 924 924">"##,
+   r##"<path fill="currentColor" d="m475 976 181-480h82l186 480h-87l-41-126H604l-47 126h-82Zm151"##,
+   r##"-196h142l-70-194h-2l-70 194Zm-466 76-55-55 204-204q-38-44-67.5-88.5T190 416h87q17 33 37.5 "##,
+   r##"62.5T361 539q45-47 75-97.5T487 336H40v-80h280v-80h80v80h280v80H567q-22 69-58.5 135.5T419 5"##,
+   r##"98l98 99-30 81-127-122-200 200Z"/></svg>"##,
+);
+
 /// Translations kept, past which all are asked for anew.
 const KEPT: usize = 4096;
 
@@ -187,6 +203,8 @@ struct State {
    /// Tells the texts drawn, and lets others be drawn in their place.
    bodies:      Option<Listener>,
    under:       Option<Decorator>,
+   /// Whether the host draws icons in what is under a message.
+   icons:       bool,
    _updates:    Option<Subscription>,
 }
 
@@ -382,6 +400,36 @@ fn subtext(text: &str) -> String {
       .join("\n")
 }
 
+/// The icon in front of a translation under its original, none where the host
+/// can't draw it.
+fn mark(icons: bool) -> Vec<Glyph> {
+   let muted = PieceDetail {
+      color: Some("text-muted"),
+      ..PieceDetail::default()
+   };
+   let detail = Detail {
+      pieces: &[muted],
+      ..Detail::default()
+   };
+   let drawn = icons
+      && call(
+         Surface::Decorations.name(),
+         DecorationsOp::Detail.name(),
+         &detail.json(),
+      )
+      .is_ok();
+   drawn
+      .then(|| {
+         Glyph {
+            art:   GlyphArt::Svg(TRANSLATE_ICON.to_owned()),
+            color: None,
+            uri:   None,
+         }
+      })
+      .into_iter()
+      .collect()
+}
+
 struct MessageTranslate;
 
 #[sunbird_sdk::plugin(
@@ -390,7 +438,7 @@ struct MessageTranslate;
    settings: Options,
    grants: [http, gateway, surfaces],
    description: "Auto translate messages to your language with caching, per-channel toggles, and more options.",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.24.1700",
    author: "creations",
 )]
@@ -419,7 +467,15 @@ impl Plugin for MessageTranslate {
          );
       })
       .ok();
+      let icons = call(
+         Surface::Decorations.name(),
+         DecorationsOp::Supports.name(),
+         "null",
+      )
+      .map(DecorationParts::new)
+      .is_ok_and(|parts| parts.has(DecorationPart::ContentPieces));
       STATE.with_borrow_mut(|state| {
+         state.icons = icons;
          state.under = Some(under);
          state.bodies = bodies;
          state._updates = Some(updates);
@@ -486,7 +542,7 @@ impl Plugin for MessageTranslate {
 
    fn render(_tag: Hook, id: u64) -> Option<Rendered> {
       let options = Options::load();
-      let lines = STATE.with_borrow_mut(|state| {
+      let (lines, icons) = STATE.with_borrow_mut(|state| {
          if !state.shown.contains(&id) {
             if state.bodies.is_none() && options.auto_translate && state.asked.insert(id) {
                defer(Hook::Drawn.into(), id);
@@ -505,14 +561,15 @@ impl Plugin for MessageTranslate {
          if options.show_indicator {
             lines.push(format!("-# *translated from {}*", translation.source));
          }
-         Some(lines)
+         Some((lines, state.icons))
       })?;
+      let icons = icons && options.show_original == ShowOriginal::TranslationInSubtext;
       (!lines.is_empty()).then(|| {
          Rendered {
             pieces: vec![Piece {
                text:  lines.join("\n"),
                color: None,
-               icons: vec![],
+               icons: mark(icons),
             }],
             tint:   None,
          }

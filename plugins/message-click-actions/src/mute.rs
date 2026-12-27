@@ -1,7 +1,7 @@
 //! The reply a click opened without a ping.
 //!
-//! Discord opens every reply with its ping on, so this takes the ping off the
-//! message as it goes out.
+//! Discord opens every reply with its ping on. The host asks about it where it
+//! can, and elsewhere this takes the ping off the message as it goes out.
 
 use std::cell::RefCell;
 
@@ -47,8 +47,12 @@ enum Stage {
 struct Muted {
    message:   u64,
    stage:     Stage,
+   /// It opened with its ping off, which the box shows and switches, so it
+   /// goes out as it stands.
+   shown:     bool,
    _hook:     Interceptor,
    _listener: Option<Listener>,
+   _opening:  Option<Listener>,
 }
 
 thread_local! {
@@ -61,15 +65,36 @@ pub fn mute(hook: u32, drafts: u32, message: u64) {
    let listener = listen(drafts, Surface::Composer.name(), kind, "null")
       .inspect_err(|err| write(Level::Info, &format!("no open replies: {}", err.name())))
       .ok();
+   let opening = listen(
+      drafts,
+      Surface::Composer.name(),
+      ComposerKind::Reply.name(),
+      "null",
+   )
+   .ok();
    MUTED.set(Some(Muted {
       message,
       stage: Stage::OpeningSince(now()),
+      shown: false,
       _hook: intercept_requests(hook, &Route {
          method:   Some(Method::Post),
          endpoint: Api::Messages.into(),
       }),
       _listener: listener,
+      _opening: opening,
    }));
+}
+
+/// Answers whether the reply that is opening pings.
+pub fn opening(reply: &str) -> Option<String> {
+   let message = Value::parse(reply)?.get("message")?.unsigned()?;
+   MUTED.with_borrow_mut(|muted| {
+      let muted = muted.as_mut().filter(|muted| {
+         muted.message == message && matches!(muted.stage, Stage::OpeningSince(_))
+      })?;
+      muted.shown = true;
+      Some(r#"{"mention":false}"#.to_owned())
+   })
 }
 
 /// A reply opened on `message` with its ping.
@@ -103,7 +128,7 @@ pub fn outgoing(body: &Body) {
       let Some(muted) = muted else {
          return;
       };
-      if matches!(muted.stage, Stage::ClosedAt(at) if now().saturating_sub(at) > SENDING_MS) {
+      if muted.shown || matches!(muted.stage, Stage::ClosedAt(at) if now().saturating_sub(at) > SENDING_MS) {
          return;
       }
       for message in body.messages() {

@@ -67,10 +67,13 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    Api,
    Event as Dispatch,
+   NoticesOp,
    ProfileOp,
    SettingsPagesKind,
    SettingsPagesOp,
    Surface,
+   ToastKind,
+   toast_args,
 };
 use view::{
    Act,
@@ -331,6 +334,14 @@ async fn open() {
    });
 }
 
+/// Says `text` in Discord's green toast.
+fn told(text: &str) {
+   let args = toast_args(text, ToastKind::Success);
+   if call(Surface::Notices.name(), NoticesOp::Toast.name(), &args).is_err() {
+      toast(text);
+   }
+}
+
 fn act(act: Act, id: u64) {
    match act {
       Act::Profile => {
@@ -344,11 +355,11 @@ fn act(act: Act, id: u64) {
       },
       Act::CopyUser => {
          copy(&id.to_string());
-         toast("User ID copied to clipboard");
+         told("User ID copied to clipboard");
       },
       Act::CopyServer => {
          copy(&id.to_string());
-         toast("Server ID copied to clipboard");
+         told("Server ID copied to clipboard");
       },
    }
 }
@@ -359,7 +370,7 @@ struct IRememberYou;
    platform: "desktop",
    grants: [gateway, discord_read, surfaces],
    description: "Locally saves everyone you've been communicating with (including servers), in case of lose",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "zoodogood, Key, _.tt",
    min_sunbird: "2026.12.24.1700",
 )]

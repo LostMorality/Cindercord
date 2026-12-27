@@ -281,7 +281,8 @@ struct Listed {
 
 /// A bundled plugin's name as Equicord writes names: its own name for a plugin
 /// it has too, else `quest-runner` as `QuestRunner`.
-fn shown_name(name: &str) -> String {
+#[must_use]
+pub fn shown_name(name: &str) -> String {
    if let Some(name) = crate::equicord::name_of(name) {
       return name.to_owned();
    }
@@ -328,7 +329,7 @@ fn listed(plugins: &[crate::PluginInfo]) -> Vec<Listed> {
          let stock = !sources.contains_key(&plugin.name);
          Listed { name, stock }
       })
-      .filter(|plugin| !plugin.name.ends_with("API"))
+      .filter(|plugin| !crate::is_api_plugin(&plugin.name))
       .collect()
 }
 

@@ -28,6 +28,9 @@ pub const SPOTIFY_LYRICS: &str = "showSpotifyLyrics";
 pub const RESTARTS: &str = "previousButtonRestartsTrack";
 pub const TIDAL: &str = "showTidalControls";
 pub const TIDAL_LYRICS: &str = "showTidalLyrics";
+/// How to install what TIDAL needs, which [`crate::install`] draws with its
+/// link.
+pub const INSTALL: &str = "installTidalWithWS";
 pub const SOCKET: &str = "websocketURL";
 
 const DEFAULT_SOCKET: &str = "ws://localhost:24123";
@@ -135,10 +138,11 @@ pub fn define() {
             step:    250.0,
          }),
       ),
+      field("row:purge", "", "", FieldKind::Notice(false)),
       field(
          PURGE,
          "Purge Cache",
-         "Purge the lyrics cache",
+         "critical medium",
          FieldKind::Basic(Kind::Button(None)),
       ),
       field("heading:spotify", "Spotify", "", FieldKind::Notice(false)),
@@ -151,7 +155,7 @@ pub fn define() {
       ),
       field("heading:tidal", "Tidal", "", FieldKind::Notice(false)),
       field(
-         "installTidalWithWS",
+         INSTALL,
          "How to install",
          "Install TidaLuna (https://github.com/Inrixia/TidaLuna#installation) from here, then go \
           to TidalLuna settings \u{2192} Plugin stores \u{2192} Install @vmohammad/api",

@@ -8,20 +8,40 @@
 //! off the plugin holds the host's `plain-typing-dots` tweak, which makes the
 //! bar draw the plain dots and "is typing" for everyone.
 
-use std::cell::{
-   Cell,
-   RefCell,
-};
+mod editor;
+mod emojis;
 
-use exports::sunbird::plugin::ui_handler::Event;
+use std::cell::RefCell;
+
+use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use sunbird::plugin::{
-   discord::get,
+   discord::{
+      Endpoint,
+      Interceptor,
+      Pattern,
+      Request,
+      Route,
+      get,
+      observe,
+   },
    discord_write::{
       Write,
       WriteMethod,
       send,
    },
-   host::now,
+   entities::Body,
+   gateway::{
+      Filter,
+      Payload,
+      Subscription,
+      subscribe,
+   },
+   host::{
+      current_user,
+      defer,
+      now,
+      sleep,
+   },
    json::Value,
    log::{
       Level,
@@ -29,10 +49,11 @@ use sunbird::plugin::{
    },
    plugins::all,
    settings::{
+      Field,
+      FieldKind,
       Kind,
-      Spec,
       SwitchSpec,
-      define,
+      define_page,
    },
    surfaces::call,
    tweaks::{
@@ -41,44 +62,28 @@ use sunbird::plugin::{
    },
    types::Place,
    ui::{
-      Align,
-      Button,
-      ButtonStyle,
-      Component,
-      Image,
-      Input,
-      InputStyle,
-      Mounted,
-      Node,
-      Select,
-      SelectEntry,
-      Space,
-      Stack,
-      Text,
-      TextStyle,
       UiError,
-      open_page,
       toast,
    },
 };
 use sunbird_sdk::{
+   Event,
    PresenceOp,
    Surface,
    Tweak,
 };
 
 const EDIT_KEY: &str = "editor";
-const TAG_PAGE: u32 = 0;
-const TAG_ANIMATION: u32 = 1;
-const TAG_WORD: u32 = 2;
-const TAG_APPLY: u32 = 3;
-const TAG_SURPRISE: u32 = 4;
-const TAG_RESET: u32 = 5;
-const TAG_REMOVE: u32 = 6;
-const TAG_SLOT: u32 = 10;
+/// Discord writes the servers it loads to its cache within a few seconds.
+const CACHE_LAG_MS: u32 = 5_000;
+/// The account's settings that hold its favorite and most used emoji.
+const FRECENCY_PATH: &str = "/users/@me/settings-proto/2";
+const FRECENCY: u64 = 2;
+/// The settings that hold its skin tone.
+const PRELOADED: u64 = 1;
 
-const ANIMATIONS: [&str; 4] = ["None", "Pulse", "Ring", "Wave"];
-const WORDS: [&str; 13] = [
+pub const ANIMATIONS: [&str; 4] = ["None", "Pulse", "Ring", "Wave"];
+pub const WORDS: [&str; 13] = [
    "typing",
    "yapping",
    "venting",
@@ -93,23 +98,19 @@ const WORDS: [&str; 13] = [
    "thinking",
    "squeaking",
 ];
-const ANNOUNCED_WORDS: [usize; 7] = [1, 2, 3, 4, 5, 6, 7];
-const SURPRISE_POOL: [&str; 24] = [
-   "😀", "😂", "🥹", "😎", "🤔", "😴", "🙃", "😈", "👀", "🔥", "✨", "💀", "🎉", "💖", "⭐", "🌙",
-   "🐱", "🐶", "🦊", "🐸", "🍕", "☕", "🎮", "🎧",
-];
-
-const SAVED: &str = "Saved. Others see it while you type.";
-const REMOVED: &str = "Removed. You're back to the normal typing dots.";
-const NOT_REMOVED: &str =
-   "Discord didn't remove it. Your style is still on your account, so try again later.";
-const NEEDS_NITRO: &str = "Discord didn't save it. This needs full Nitro (not Nitro Basic).";
-const NOT_SAVED: &str = "Discord didn't save it. Your account may not have this yet, or the \
-                         plugin needs a newer app version.";
 /// The Equicord build of this plugin, which edits the same style.
 const TWIN: &str = "eq-officialCustomTypingIndicator";
 const MOBILE_VERSION: &str = "353.11";
 const MOBILE_BUILD: u64 = 353_011;
+
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
+enum Hook {
+   Ready,
+   User,
+   Emojis,
+   Frecency,
+   Account,
+}
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
@@ -147,9 +148,24 @@ fn sync_plain(show_others: bool) {
    PLAIN.with_borrow_mut(|plain| *plain = held);
 }
 
-fn define_settings() {
-   define(&[
-      Spec {
+thread_local! {
+   static HELD: RefCell<(Vec<Subscription>, Option<Interceptor>)> =
+      const { RefCell::new((Vec::new(), None)) };
+}
+
+fn define_settings(embedded: bool) {
+   define_page(&[
+      Field {
+         key:         EDIT_KEY.to_owned(),
+         title:       "Edit your typing style".to_owned(),
+         description: None,
+         kind:        if embedded {
+            FieldKind::Notice(false)
+         } else {
+            FieldKind::Basic(Kind::Button(None))
+         },
+      },
+      Field {
          key:         "showOthers".to_owned(),
          title:       "Show Others".to_owned(),
          description: Some(
@@ -157,35 +173,48 @@ fn define_settings() {
              where Discord draws styles itself."
                .to_owned(),
          ),
-         kind:        Kind::Switch(SwitchSpec {
+         kind:        FieldKind::Basic(Kind::Switch(SwitchSpec {
             default: true,
             holds:   None,
-         }),
-      },
-      Spec {
-         key:         EDIT_KEY.to_owned(),
-         title:       "Edit your typing style".to_owned(),
-         description: Some("Three emoji, an animation and a word, as the phone app sets them".to_owned()),
-         kind:        Kind::Button(None),
+         })),
       },
    ]);
 }
 
-#[derive(Clone, PartialEq, Eq)]
-enum Emoji {
+#[derive(Clone)]
+pub enum Emoji {
    Custom(String, bool),
    Unicode(String),
 }
 
+impl PartialEq for Emoji {
+   /// An id says it all: Discord works out by itself whether one is animated.
+   fn eq(&self, other: &Self) -> bool {
+      match (self, other) {
+         (Self::Custom(one, _), Self::Custom(two, _)) | (Self::Unicode(one), Self::Unicode(two)) => {
+            one == two
+         },
+         _ => false,
+      }
+   }
+}
+
+impl Eq for Emoji {}
+
 #[derive(Clone, Default, PartialEq, Eq)]
-struct Style {
-   emojis:    Vec<Emoji>,
-   animation: usize,
-   word:      usize,
+pub struct Style {
+   pub emojis:    Vec<Emoji>,
+   pub animation: usize,
+   pub word:      usize,
 }
 
 impl Style {
-   fn from_server(value: Option<Value>) -> Option<Self> {
+   /// None for the plain dots and word, which is no style at all.
+   pub fn kept(&self) -> Option<Self> {
+      (!self.emojis.is_empty() || self.animation != 0 || self.word != 0).then(|| self.clone())
+   }
+
+   pub fn from_server(value: Option<Value>) -> Option<Self> {
       let value = value.filter(|value| value.to_text() != "null")?;
       let emojis = value
          .get("emojis")
@@ -214,7 +243,7 @@ impl Style {
          animation: index("animation", ANIMATIONS.len()),
          word: index("typing_suggestion", WORDS.len()),
       };
-      (!style.emojis.is_empty() || style.animation != 0 || style.word != 0).then_some(style)
+      style.kept()
    }
 
    fn to_server(&self) -> String {
@@ -235,60 +264,6 @@ impl Style {
          self.word
       )
    }
-}
-
-/// Reads what was typed into a slot: an emoji, `<:name:id>`, `<a:name:id>`
-/// or a custom emoji's ID.
-fn parse_emoji(text: &str) -> Option<Emoji> {
-   let text = text.trim();
-   if text.is_empty() {
-      return None;
-   }
-   if text.bytes().all(|b| b.is_ascii_digit()) && (16..=21).contains(&text.len()) {
-      return Some(Emoji::Custom(text.to_owned(), false));
-   }
-   if let Some(inner) = text.strip_prefix('<').and_then(|t| t.strip_suffix('>')) {
-      let animated = inner.starts_with("a:");
-      let id = inner.rsplit(':').next()?;
-      return (id.bytes().all(|b| b.is_ascii_digit()) && !id.is_empty())
-         .then(|| Emoji::Custom(id.to_owned(), animated));
-   }
-   let plain = text.chars().any(|c| c.is_ascii_alphanumeric() || c.is_whitespace());
-   (!plain && text.chars().count() <= 16).then(|| Emoji::Unicode(text.to_owned()))
-}
-
-fn emoji_text(emoji: &Emoji) -> String {
-   match emoji {
-      Emoji::Custom(id, true) => format!("<a:emoji:{id}>"),
-      Emoji::Custom(id, false) => format!("<:emoji:{id}>"),
-      Emoji::Unicode(name) => name.clone(),
-   }
-}
-
-#[derive(Default)]
-struct Page {
-   _mounted:  Option<Mounted>,
-   slots:     Vec<Node>,
-   animation: Option<Node>,
-   word:      Option<Node>,
-   preview:   Option<Node>,
-   parts:     Vec<Node>,
-   status:    Option<Node>,
-}
-
-#[derive(Default)]
-struct State {
-   page:   Option<Page>,
-   saved:  Option<Style>,
-   draft:  Style,
-   slots:  [String; 3],
-   name:   String,
-   nitro:  bool,
-}
-
-thread_local! {
-   static STATE: RefCell<State> = RefCell::new(State::default());
-   static SAVING: Cell<bool> = const { Cell::new(false) };
 }
 
 fn uuid(seed: u64) -> String {
@@ -374,7 +349,8 @@ fn error_text(body: &str) -> String {
 }
 
 /// Saves `style` (None removes it) and says whether Discord kept it.
-async fn save(style: Option<&Style>) -> Result<bool, String> {
+pub async fn save(style: Option<&Style>) -> Result<bool, String> {
+   let user = current_user();
    set_headers(&mobile_properties())?;
    let body = format!(
       "{{\"typing_indicator_style\":{}}}",
@@ -402,277 +378,46 @@ async fn save(style: Option<&Style>) -> Result<bool, String> {
       .ok()
       .filter(|response| response.status == 200)
       .and_then(|response| Value::parse(&response.body))
-      .filter(|me| me.get("id").is_some())
+      .filter(|me| {
+         me.get("id")
+            .and_then(|id| id.unsigned())
+            .is_some_and(|id| user.is_none_or(|user| user == id))
+      })
       .ok_or(
-         "Couldn't check with Discord whether it worked. Reopen the editor to see your current \
+         "Couldn't check with Discord whether it worked. Reopen settings to see your current \
           style.",
       )?;
    Ok(Style::from_server(me.get("typing_indicator_style")).as_ref() == style)
 }
 
-fn stack(gap: Space, align: Align) -> Stack {
-   Stack {
-      gap,
-      align,
-      wrap: false,
-   }
-}
-
-fn text(value: &str, style: TextStyle) -> Component {
-   Component::Text(Text {
-      value: value.to_owned(),
-      style,
-      color: None,
+/// The account as Discord tells of it.
+fn account(user: &Value) -> Option<editor::Me> {
+   Some(editor::Me {
+      id:    user.get("id")?.unsigned()?,
+      name:  user
+         .get("global_name")
+         .and_then(|name| name.text())
+         .filter(|name| !name.is_empty())
+         .or_else(|| user.get("username")?.text())
+         .unwrap_or_else(|| "You".to_owned()),
+      nitro: user.get("premium_type").and_then(|kind| kind.unsigned()) == Some(2),
+      saved: Style::from_server(user.get("typing_indicator_style")),
    })
 }
 
-fn button(tag: u32, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
-   Node::create(tag, &Component::Button(Button {
-      label: label.to_owned(),
-      icon: None,
-      style,
-      active: false,
-      disabled: false,
-   }))
-}
-
-fn choices(list: &[&str], selected: usize, word: bool) -> Select {
-   Select {
-      entries:  list
-         .iter()
-         .enumerate()
-         .map(|(index, label)| {
-            SelectEntry {
-               value: index.to_string(),
-               label: if word { format!("is {label}…") } else { (*label).to_owned() },
-            }
-         })
-         .collect(),
-      selected: Some(selected.to_string()),
-   }
-}
-
-fn preview_text(state: &State) -> String {
-   let animation = ANIMATIONS[state.draft.animation];
-   format!("{} is {}…  ({animation})", state.name, WORDS[state.draft.word])
-}
-
-/// The preview's emoji, custom ones drawn as their pictures.
-fn preview_parts(state: &State) -> Vec<Component> {
-   if state.draft.emojis.len() != 3 {
-      return vec![text("• • •", TextStyle::Body)];
-   }
-   state
-      .draft
-      .emojis
-      .iter()
-      .map(|emoji| {
-         match emoji {
-            Emoji::Custom(id, animated) => {
-               Component::Image(Image {
-                  url:    format!(
-                     "https://cdn.discordapp.com/emojis/{id}.{}?size=48",
-                     if *animated { "gif" } else { "webp" }
-                  ),
-                  width:  22,
-                  height: 22,
-               })
-            },
-            Emoji::Unicode(name) => text(name, TextStyle::Body),
-         }
-      })
-      .collect()
-}
-
-fn set_status(value: &str) {
-   STATE.with_borrow(|state| {
-      if let Some(node) = state.page.as_ref().and_then(|page| page.status.as_ref()) {
-         let _ = node.update(&text(value, TextStyle::Muted));
-      }
-   });
-}
-
-fn redraw() {
-   STATE.with_borrow_mut(|state| {
-      let mut components = preview_parts(state);
-      components.push(text(&preview_text(state), TextStyle::Body));
-      let Some(page) = state.page.as_mut() else {
-         return;
-      };
-      let Some(row) = &page.preview else {
-         return;
-      };
-      for part in page.parts.drain(..) {
-         row.remove(&part);
-      }
-      for component in &components {
-         if let Ok(part) = Node::create(TAG_PAGE, component) {
-            row.insert(&part, None);
-            page.parts.push(part);
-         }
-      }
-   });
-}
-
-/// Puts the draft back into every box.
-fn refill() {
-   STATE.with_borrow_mut(|state| {
-      let texts = [0, 1, 2].map(|i| state.draft.emojis.get(i).map(emoji_text).unwrap_or_default());
-      state.slots = texts.clone();
-      let Some(page) = &state.page else {
-         return;
-      };
-      for (node, value) in page.slots.iter().zip(&texts) {
-         node.set_input(value);
-      }
-      if let Some(node) = &page.animation {
-         let _ = node.update_select(&choices(&ANIMATIONS, state.draft.animation, false));
-      }
-      if let Some(node) = &page.word {
-         let _ = node.update_select(&choices(&WORDS, state.draft.word, true));
-      }
-   });
-   redraw();
-}
-
-async fn open() -> Result<(), String> {
-   let me = get("/users/@me".to_owned())
-      .await
-      .ok()
-      .filter(|response| response.status == 200)
-      .and_then(|response| Value::parse(&response.body))
-      .ok_or("couldn't read your account")?;
-   let saved = Style::from_server(me.get("typing_indicator_style"));
-   let name = me
-      .get("global_name")
-      .and_then(|n| n.text())
-      .or_else(|| me.get("username").and_then(|n| n.text()))
-      .unwrap_or_else(|| "You".to_owned());
-   let nitro = me.get("premium_type").and_then(|p| p.unsigned()) == Some(2);
-   let ui = |err: UiError| err.name().to_owned();
-   let root = Node::create(TAG_PAGE, &Component::Column(stack(Space::Md, Align::Stretch))).map_err(ui)?;
-   if !nitro {
-      root.insert(
-         &Node::create(TAG_PAGE, &text(
-            "Discord only saves this with full Nitro (not Nitro Basic). You can still try out \
-             styles here.",
-            TextStyle::Label,
-         ))
-         .map_err(ui)?,
-         None,
-      );
-   }
-   let preview = Node::create(TAG_PAGE, &Component::Row(stack(Space::Sm, Align::Center))).map_err(ui)?;
-   root.insert(&preview, None);
-   root.insert(
-      &Node::create(TAG_PAGE, &text(
-         "This is how others see you. You never see your own while typing.",
-         TextStyle::Muted,
-      ))
-      .map_err(ui)?,
-      None,
-   );
-   root.insert(&Node::create(TAG_PAGE, &text("Emoji", TextStyle::Label)).map_err(ui)?, None);
-   let row = Node::create(TAG_PAGE, &Component::Row(stack(Space::Sm, Align::Center))).map_err(ui)?;
-   let mut slots = Vec::with_capacity(3);
-   for index in 0..3u32 {
-      let slot = Node::create(TAG_SLOT + index, &Component::Input(Input {
-         initial:     String::new(),
-         placeholder: format!("Emoji {}", index + 1),
-         style:       InputStyle::Plain,
-         multiline:   false,
-      }))
-      .map_err(ui)?;
-      row.insert(&slot, None);
-      slots.push(slot);
-   }
-   root.insert(&row, None);
-   root.insert(
-      &Node::create(TAG_PAGE, &text(
-         "Type an emoji, or paste a server emoji as <:name:id> or its ID. The first one fills \
-          the empty slots.",
-         TextStyle::Muted,
-      ))
-      .map_err(ui)?,
-      None,
-   );
-   root.insert(&Node::create(TAG_PAGE, &text("Animation", TextStyle::Label)).map_err(ui)?, None);
-   let animation = Node::create_select(TAG_ANIMATION, &choices(&ANIMATIONS, 0, false)).map_err(ui)?;
-   root.insert(&animation, None);
-   root.insert(&Node::create(TAG_PAGE, &text("Word", TextStyle::Label)).map_err(ui)?, None);
-   let word = Node::create_select(TAG_WORD, &choices(&WORDS, 0, true)).map_err(ui)?;
-   root.insert(&word, None);
-   let buttons = Node::create(TAG_PAGE, &Component::Row(stack(Space::Sm, Align::Center))).map_err(ui)?;
-   buttons.insert(&button(TAG_APPLY, "Apply", ButtonStyle::Primary).map_err(ui)?, None);
-   buttons.insert(&button(TAG_SURPRISE, "Surprise me", ButtonStyle::Secondary).map_err(ui)?, None);
-   buttons.insert(&button(TAG_RESET, "Reset", ButtonStyle::Secondary).map_err(ui)?, None);
-   buttons.insert(&button(TAG_REMOVE, "Remove", ButtonStyle::Danger).map_err(ui)?, None);
-   root.insert(&buttons, None);
-   let status = Node::create(TAG_PAGE, &text("", TextStyle::Muted)).map_err(ui)?;
-   root.insert(&status, None);
-   let mounted = open_page("Custom Typing Indicator", &root).map_err(ui)?;
-   STATE.with_borrow_mut(|state| {
-      state.draft = saved.clone().unwrap_or_default();
-      state.saved = saved;
-      state.name = name;
-      state.nitro = nitro;
-      state.page = Some(Page {
-         _mounted: Some(mounted),
-         slots,
-         animation: Some(animation),
-         word: Some(word),
-         preview: Some(preview),
-         parts: Vec::new(),
-         status: Some(status),
-      });
-   });
-   refill();
-   Ok(())
-}
-
-/// Rebuilds the draft's emoji from the slots, the first one filling the
-/// empty slots like the phone app.
-fn slot_input(index: usize, value: String) {
-   STATE.with_borrow_mut(|state| {
-      state.slots[index] = value;
-      let parsed = state.slots.iter().map(|slot| parse_emoji(slot)).collect::<Vec<_>>();
-      let fill = parsed[index].clone().or_else(|| parsed.iter().flatten().next().cloned());
-      state.draft.emojis = match fill {
-         Some(fill) => parsed.into_iter().map(|e| e.unwrap_or_else(|| fill.clone())).collect(),
-         None => Vec::new(),
-      };
-   });
-   set_status("");
-   redraw();
-}
-
-async fn apply(style: Option<Style>) {
-   if SAVING.replace(true) {
-      set_status("A save is already running. Wait for it to finish.");
+/// Asks for the account in front when its READY came before this plugin.
+async fn ask_account() {
+   if editor::knows(current_user()) {
       return;
    }
-   set_status(if style.is_some() { "Saving…" } else { "Removing…" });
-   let result = save(style.as_ref()).await;
-   SAVING.set(false);
-   let nitro = STATE.with_borrow(|state| state.nitro);
-   let message = match (&style, result) {
-      (_, Err(err)) => err,
-      (None, Ok(true)) => {
-         STATE.with_borrow_mut(|state| {
-            state.saved = None;
-            state.draft = Style::default();
-         });
-         refill();
-         REMOVED.to_owned()
-      },
-      (None, Ok(false)) => NOT_REMOVED.to_owned(),
-      (Some(style), Ok(true)) => {
-         STATE.with_borrow_mut(|state| state.saved = Some(style.clone()));
-         SAVED.to_owned()
-      },
-      (Some(_), Ok(false)) => if nitro { NOT_SAVED } else { NEEDS_NITRO }.to_owned(),
-   };
-   set_status(&message);
+   let answer = get("/users/@me".to_owned()).await;
+   if let Some(me) = answer
+      .ok()
+      .filter(|response| response.status == 200)
+      .and_then(|response| account(&Value::parse(&response.body)?))
+   {
+      editor::signed_in(me);
+   }
 }
 
 struct OfficialCustomTypingIndicator;
@@ -680,14 +425,15 @@ struct OfficialCustomTypingIndicator;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    settings: Options,
-   grants: [discord_write, surfaces, plugins],
-   description: "Discord's own Nitro Custom Typing Indicator, now on desktop (Desktop)",
-   version: "1.1.2",
+   grants: [discord_write, gateway, surfaces, plugins],
+   description: "Discord's own Nitro Custom Typing Indicator, now on desktop. Anyone on Discord's phone app sees yours, no plugin needed.",
+   version: "1.2.0",
    author: "Cindercord",
+   min_sunbird: "2026.12.26.0600",
 )]
 impl Plugin for OfficialCustomTypingIndicator {
    async fn init() -> Result<(), String> {
-      define_settings();
+      define_settings(editor::embed(EDIT_KEY).is_ok());
       // The presence surface takes full access, which the `plugins` import
       // asks for.
       if all()
@@ -697,7 +443,104 @@ impl Plugin for OfficialCustomTypingIndicator {
          toast("Two typing indicator plugins are on. Turn one off so they don't mix");
       }
       sync_plain(Options::load().show_others);
+      let every = Filter {
+         channel: None,
+         guild:   None,
+         author:  None,
+      };
+      let mut hooks = Vec::new();
+      for (hook, event) in [
+         (Hook::Ready, Event::Ready),
+         (Hook::User, Event::UserUpdate),
+         (Hook::Emojis, Event::GuildEmojisUpdate),
+         (Hook::Frecency, Event::UserSettingsProtoUpdate),
+      ] {
+         match subscribe(hook.into(), event.name(), every) {
+            Ok(hook) => hooks.push(hook),
+            Err(err) => write(Level::Warn, &format!("{}: {}", event.name(), err.name())),
+         }
+      }
+      // Discord's own requests for them, none of this plugin's.
+      let settings = observe(Hook::Frecency.into(), &Route {
+         method:   None,
+         endpoint: Endpoint::Path(Pattern {
+            prefix: FRECENCY_PATH.to_owned(),
+            suffix: None,
+         }),
+      });
+      HELD.set((hooks, Some(settings)));
+      emojis::load().await;
+      editor::draw_all();
+      if current_user().is_some() {
+         defer(Hook::Account.into(), 0);
+      }
       Ok(())
+   }
+
+   async fn deferred(tag: u32, _id: u64) {
+      match Hook::try_from(tag) {
+         Ok(Hook::Account) => ask_account().await,
+         Ok(Hook::Emojis) => {
+            sleep(CACHE_LAG_MS).await;
+            emojis::load().await;
+            editor::draw_all();
+         },
+         _ => {},
+      }
+   }
+
+   async fn gateway_event(tag: u32, payload: &Payload) {
+      let Ok(tag) = Hook::try_from(tag) else {
+         return;
+      };
+      let json = payload.json();
+      match tag {
+         Hook::Ready => {
+            if let Some(me) = json.get("user").and_then(|user| account(&user)) {
+               editor::signed_in(me);
+            }
+            defer(Hook::Emojis.into(), 0);
+         },
+         Hook::User => {
+            // Not every update says what the style is.
+            if json.get("typing_indicator_style").is_some()
+               && let Some(me) = account(&json)
+            {
+               editor::signed_in(me);
+            }
+         },
+         Hook::Emojis => defer(Hook::Emojis.into(), 0),
+         Hook::Frecency => {
+            let Some(settings) = json.get("settings") else {
+               return;
+            };
+            let Some(proto) = settings.get("proto").and_then(|proto| proto.text()) else {
+               return;
+            };
+            match settings.get("type").and_then(|kind| kind.unsigned()) {
+               Some(FRECENCY) if emojis::learn(&proto) => editor::draw_emojis(),
+               Some(PRELOADED) if emojis::learn_settings(&proto) => editor::draw_all(),
+               _ => {},
+            }
+         },
+         Hook::Account => {},
+      }
+   }
+
+   async fn discord_response(_tag: u32, _request: Request, status: u16, body: &Body) {
+      if (200..300).contains(&status)
+         && let Some(proto) = body.json().and_then(|body| body.get("settings")?.text())
+         && emojis::learn(&proto)
+      {
+         editor::draw_emojis();
+      }
+   }
+
+   async fn account_switched(_user: u64) {
+      ask_account().await;
+      emojis::load().await;
+      editor::start_over();
+      editor::draw_emojis();
    }
 
    async fn setting_changed(_key: OptionsKey, options: Options) {
@@ -705,77 +548,12 @@ impl Plugin for OfficialCustomTypingIndicator {
    }
 
    async fn setting_pressed(key: String) {
-      if key == EDIT_KEY
-         && let Err(err) = open().await
-      {
-         toast(&format!("Custom Typing Indicator: {err}"));
+      if key == EDIT_KEY {
+         editor::open();
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
-      match (tag, event) {
-         (TAG_PAGE, Event::Dismissed) => STATE.with_borrow_mut(|state| state.page = None),
-         (TAG_ANIMATION, Event::Input(value)) => {
-            STATE.with_borrow_mut(|state| {
-               state.draft.animation = value.parse().unwrap_or(0).min(ANIMATIONS.len() - 1);
-            });
-            redraw();
-         },
-         (TAG_WORD, Event::Input(value)) => {
-            STATE.with_borrow_mut(|state| {
-               state.draft.word = value.parse().unwrap_or(0).min(WORDS.len() - 1);
-            });
-            redraw();
-         },
-         (TAG_APPLY, Event::Press) => {
-            let draft = STATE.with_borrow(|state| state.draft.clone());
-            if draft.emojis.len() != 3 {
-               set_status("Pick three emoji first.");
-            } else if STATE.with_borrow(|state| state.saved.as_ref() == Some(&draft)) {
-               set_status("That's already your style.");
-            } else {
-               apply(Some(draft)).await;
-            }
-         },
-         (TAG_SURPRISE, Event::Press) => {
-            let seed = now();
-            let mut picked: Vec<Emoji> = Vec::with_capacity(3);
-            let mut x = seed | 1;
-            while picked.len() < 3 {
-               x ^= x << 13;
-               x ^= x >> 7;
-               x ^= x << 17;
-               let emoji = Emoji::Unicode(SURPRISE_POOL[(x % SURPRISE_POOL.len() as u64) as usize].to_owned());
-               if !picked.contains(&emoji) {
-                  picked.push(emoji);
-               }
-            }
-            STATE.with_borrow_mut(|state| {
-               state.draft = Style {
-                  emojis:    picked,
-                  animation: 1 + (x >> 8) as usize % (ANIMATIONS.len() - 1),
-                  word:      ANNOUNCED_WORDS[(x >> 16) as usize % ANNOUNCED_WORDS.len()],
-               };
-            });
-            refill();
-            set_status("");
-         },
-         (TAG_RESET, Event::Press) => {
-            STATE.with_borrow_mut(|state| state.draft = state.saved.clone().unwrap_or_default());
-            refill();
-            set_status("");
-         },
-         (TAG_REMOVE, Event::Press) => {
-            if STATE.with_borrow(|state| state.saved.is_none()) {
-               set_status("You have no style saved.");
-            } else {
-               apply(None).await;
-            }
-         },
-         (tag, Event::Input(value) | Event::Submit(value)) if (TAG_SLOT..TAG_SLOT + 3).contains(&tag) => {
-            slot_input((tag - TAG_SLOT) as usize, value);
-         },
-         _ => {},
-      }
+   async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
+      editor::event(tag, event).await;
    }
 }

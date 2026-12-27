@@ -1,3 +1,6 @@
+//! Port of Equicord's FavoriteEmojiFirst by Aria, Ven and justjxke.
+//! https://github.com/Equicord/Equicord/tree/main/src/plugins/favEmojiFirst
+//!
 //! Puts your favorite emojis first in the message box's `:` autocomplete, and
 //! adds emoji aliases: short names of your own that find an emoji there.
 //!
@@ -15,6 +18,7 @@ use std::{
 };
 
 mod aliases;
+mod page;
 
 use aliases::Alias;
 use exports::sunbird::plugin::{
@@ -420,9 +424,9 @@ struct FavoriteEmojiFirst;
    platform: "desktop",
    grants: [surfaces, discord_read, gateway, messages],
    description: "Puts your favorite emoji first in the emoji autocomplete and also has emoji alias.",
-   version: "1.1.1",
-   min_sunbird: "2026.12.24.0100",
-   author: "Cindercord",
+   version: "1.2.0",
+   min_sunbird: "2026.12.26.0600",
+   author: "Aria, Ven, justjxke",
 )]
 impl Plugin for FavoriteEmojiFirst {
    async fn init() -> Result<(), String> {
@@ -470,6 +474,9 @@ impl Plugin for FavoriteEmojiFirst {
          state._send = Some(hook_send(0));
       });
       apply_aliases();
+      if let Err(err) = page::embed() {
+         write(Level::Info, &format!("a plain list of aliases: {}", err.name()));
+      }
       aliases::show_page();
       defer(FETCH_TAG, 0);
       Ok(())

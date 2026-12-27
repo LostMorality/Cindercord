@@ -124,6 +124,7 @@ pub enum Act {
    Mute,
    Deafen,
    Status(usize),
+   QuickCss,
    Restart,
    TogglePlugin(String),
    PluginSettings(String),
@@ -429,6 +430,14 @@ pub fn commands(store: &Store) -> Vec<Command> {
          &["equicord", "vencord", "settings"],
          Glyph::Gear,
          Act::Route(MAIN),
+      ),
+      Command::run(
+         "equicord.quickCss",
+         "Open QuickCSS",
+         EQUICORD,
+         &["css", "quickcss", "editor", "style"],
+         Glyph::Paint,
+         Act::QuickCss,
       ),
       Command::run(
          "equicord.updater",

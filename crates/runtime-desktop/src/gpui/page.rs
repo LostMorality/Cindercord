@@ -52,10 +52,18 @@ pub(super) fn render(
    let mut column = b.v_stack(14.0);
    b.style_div(&mut column, |s| {
       s.length(s.at.size[0], W_FULL);
-      s.length(s.at.max_size[0], gpui_px(chrome::CONTENT_WIDTH));
+      let width = if ui.tab == Tab::Plugins {
+         plugins::WIDTH
+      } else {
+         chrome::CONTENT_WIDTH
+      };
+      s.length(s.at.max_size[0], gpui_px(width));
    });
 
-   column = b.push_div(column, hero(b, all));
+   // The Plugins tab starts with Equicord's own card instead.
+   if ui.tab != Tab::Plugins {
+      column = b.push_div(column, hero(b, all));
+   }
    if !crate::settings::has_sidebar_pages() {
       column = b.push_div(column, tabs(b, ui));
       column = b.push_div(column, b.divider());
@@ -64,7 +72,10 @@ pub(super) fn render(
    column = match ui.tab {
       Tab::Plugins => {
          let search = crate::modal::search_field(app, window);
-         plugins::render_tab(b, column, all, ui, search, window, app)
+         // Its pictures need the app.
+         super::with_app(app, || {
+            plugins::render_tab(b, column, all, ui, search, window, app)
+         })
       },
       Tab::Catalog => {
          let search = crate::modal::search_field(app, window);
@@ -134,8 +145,14 @@ fn hero(b: &Builder, all: &[PluginInfo]) -> RawDiv {
    );
    top = b.push_div(top, actions);
    hero = b.push_div(hero, top);
+   match chips(b) {
+      Some(chips) => b.push_div(hero, chips),
+      None => hero,
+   }
+}
 
-   // What is wrong or waiting. A healthy, current build shows no chips.
+/// What is wrong or waiting. A healthy, current build has no chips.
+pub(super) fn chips(b: &Builder) -> Option<RawDiv> {
    let mut chips = b.h_row(8.0, false);
    let mut shown = false;
    let failed = crate::health::snapshot().feature_failures().len();
@@ -167,10 +184,7 @@ fn hero(b: &Builder, all: &[PluginInfo]) -> RawDiv {
       chips = b.push_div(chips, chip);
       shown = true;
    }
-   if !shown {
-      return hero;
-   }
-   b.push_div(hero, chips)
+   shown.then_some(chips)
 }
 
 /// The tab row shown when the native sidebar cannot host Sunbird's pages.
@@ -204,14 +218,12 @@ pub(super) struct Dropdown {
 }
 
 /// The toolbar: search, then the filter picker with `actions` beside it, and
-/// between them any `more` filter, which may be taller than the row.
 /// Returns what the search box holds.
 pub(super) fn toolbar(
    b: &Builder,
    root: RawDiv,
    search: Option<PageField>,
    dropdown: &Dropdown,
-   more: Option<RawDiv>,
    actions: RawDiv,
 ) -> (RawDiv, String) {
    let mut bar = b.card(10.0, 12.0, 10.0, 0.22);
@@ -225,13 +237,18 @@ pub(super) fn toolbar(
       }
    }
 
-   let mut row = b.h_row(10.0, true);
-   if more.is_some() {
-      const ALIGN_START: u8 = 2;
-      b.style_div(&mut row, |s| s.set(s.at.align_items, ALIGN_START));
+   let (picker, menu) = filter(b, dropdown, gpui_px(190.0));
+   let row = b.push_div(b.push_div(b.h_row(10.0, true), picker), actions);
+   bar = b.push_div(bar, row);
+   if let Some(menu) = menu {
+      bar = b.push_div(bar, menu);
    }
-   // Discord's own select, where this build has one.
-   let mut native = false;
+   (b.push_div(root, bar), query)
+}
+
+/// `dropdown` as Discord's own select, `width` wide. Where this build has
+/// none, a picker and, while it is open, the menu to put under it.
+pub(super) fn filter(b: &Builder, dropdown: &Dropdown, width: u64) -> (RawDiv, Option<RawDiv>) {
    let names: Vec<&str> = dropdown.options.iter().map(|&(label, ..)| label).collect();
    let chosen = dropdown.options.iter().position(|&(_, chosen, _)| chosen);
    let choose = register_action(Action::Choose(
@@ -251,41 +268,27 @@ pub(super) fn toolbar(
       && let Some(mut select) = native_select(id, &names, chosen, &raw const SELECT_FN_VTBL, choose)
    {
       let mut wrap = b.raw_div();
-      b.style_div(&mut wrap, |s| s.length(s.at.size[0], gpui_px(190.0)));
+      b.style_div(&mut wrap, |s| s.length(s.at.size[0], width));
       if b.push_any(&mut wrap, &mut select) {
-         row = b.push_div(row, wrap);
-         native = true;
+         return (wrap, None);
       }
    }
-   let menu = if native {
-      None
-   } else {
-      let labels: Vec<(&str, bool)> = dropdown
-         .options
-         .iter()
-         .map(|&(label, chosen, _)| (label, chosen))
-         .collect();
-      let (mut picker, picker_menu) =
-         b.dropdown(dropdown.label, dropdown.open, &labels, false, |div, at| {
-            let action = at.map_or_else(
-               || dropdown.toggle.clone(),
-               |at| dropdown.options[at].2.clone(),
-            );
-            b.clickable(div, action)
-         });
-      b.style_div(&mut picker, |s| s.length(s.at.size[0], gpui_px(190.0)));
-      row = b.push_div(row, picker);
-      picker_menu
-   };
-   if let Some(more) = more {
-      row = b.push_div(row, more);
-   }
-   row = b.push_div(row, actions);
-   bar = b.push_div(bar, row);
-
-   if let Some(mut menu) = menu {
-      b.style_div(&mut menu, |s| s.length(s.at.size[0], gpui_px(190.0)));
-      bar = b.push_div(bar, menu);
-   }
-   (b.push_div(root, bar), query)
+   let labels: Vec<(&str, bool)> = dropdown
+      .options
+      .iter()
+      .map(|&(label, chosen, _)| (label, chosen))
+      .collect();
+   let (mut picker, menu) = b.dropdown(dropdown.label, dropdown.open, &labels, false, |div, at| {
+      let action = at.map_or_else(
+         || dropdown.toggle.clone(),
+         |at| dropdown.options[at].2.clone(),
+      );
+      b.clickable(div, action)
+   });
+   b.style_div(&mut picker, |s| s.length(s.at.size[0], width));
+   let menu = menu.map(|mut menu| {
+      b.style_div(&mut menu, |s| s.length(s.at.size[0], width));
+      menu
+   });
+   (picker, menu)
 }

@@ -1312,6 +1312,14 @@ impl Host {
       }));
    }
 
+   /// Forgets what the user chose for plugin `name`. It still runs on the old
+   /// choices until it is reloaded.
+   pub fn forget_settings(&self, name: &str) {
+      if let Some(plugin) = self.plugin(name) {
+         lock(&plugin.shared.chosen).clear();
+      }
+   }
+
    pub fn press(&self, name: &str, key: &str) {
       let Some(plugin) = self.plugin(name) else {
          return;

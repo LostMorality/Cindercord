@@ -86,6 +86,16 @@ impl Engine {
       }
    }
 
+   /// Forgets what the user chose for `plugin`, which reads its defaults from
+   /// then on.
+   pub fn forget_settings(&self, plugin: &str) {
+      self.with(|ctx| {
+         if let Some(registry) = ctx.userdata::<Registry<'_>>() {
+            registry.chosen.borrow_mut().remove(plugin);
+         }
+      });
+   }
+
    pub fn press(&self, plugin: &str, key: &str) {
       self.with(|ctx| {
          let handler = ctx.userdata::<Registry<'_>>().and_then(|registry| {

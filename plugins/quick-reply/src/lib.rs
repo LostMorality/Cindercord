@@ -61,6 +61,7 @@ use sunbird::plugin::{
       add_shortcut,
       current_place,
       open_url,
+      set_shortcut_repeat,
       start_gesture,
    },
 };
@@ -70,6 +71,7 @@ use sunbird_sdk::{
    ComposerOp,
    Event,
    Surface,
+   WindowOp,
 };
 
 /// Discord's message types that can be replied to: a plain message, a reply
@@ -125,6 +127,7 @@ enum Hook {
    Sent,
    Draft,
    Key,
+   Opening,
 }
 
 #[derive(Default)]
@@ -159,6 +162,33 @@ fn parsed(cell: &Cell) -> Option<Value> {
       Cell::Blob(bytes) => Value::parse(std::str::from_utf8(bytes).ok()?),
       _ => None,
    }
+}
+
+/// Whether replies opened here ping, or none to leave it to Discord and the
+/// NoReplyMention plugin.
+fn pings() -> Option<bool> {
+   match Options::load().should_mention {
+      Mention::NoReplyMention => None,
+      Mention::Enabled => Some(true),
+      Mention::Disabled => Some(false),
+   }
+}
+
+/// Changes the reply open in the message box. `false` where this build can't.
+fn set_reply(args: &str) -> bool {
+   call(Surface::Composer.name(), ComposerOp::SetReply.name(), args)
+      .inspect_err(|err| write(Level::Info, &format!("the reply stays: {}", err.name())))
+      .is_ok()
+}
+
+/// Answers whether a reply opened here pings, before the box shows it.
+fn answer(payload: &str) -> Option<String> {
+   let message = number(&Value::parse(payload)?, "message")?;
+   STATE
+      .with_borrow(|state| state.opening.is_some_and(|(wanted, _)| wanted == message))
+      .then(pings)
+      .flatten()
+      .map(|on| format!(r#"{{"mention":{on}}}"#))
 }
 
 fn number(json: &Value, key: &str) -> Option<u64> {
@@ -257,17 +287,17 @@ fn follow(draft: &str) {
    let open = draft
       .get("reply")
       .and_then(|reply| number(&reply, "message"));
-   STATE.with_borrow_mut(|state| {
+   let opened = STATE.with_borrow_mut(|state| {
       state.tells |= open.is_some();
       if let Some((wanted, at)) = state.opening
          && open != Some(wanted)
          && now().saturating_sub(at) < OPENING_MS
       {
-         return;
+         return None;
       }
       let ours = state.opening.take().map(|(wanted, _)| wanted);
       if state.open == open && ours.is_none() {
-         return;
+         return None;
       }
       state.open = open;
       if state.tells {
@@ -277,7 +307,16 @@ fn follow(draft: &str) {
       if let Some(open) = open.filter(|_| ours != open) {
          state.opened.retain(|&opened| opened != open);
       }
+      open.filter(|_| ours == open)
    });
+   // Set once more as another plugin may have answered after this one. From
+   // here on the box shows the ping, and switching it by hand counts.
+   if let Some(opened) = opened
+      && let Some(on) = pings()
+      && set_reply(&format!(r#"{{"mention":{on}}}"#))
+   {
+      STATE.with_borrow_mut(|state| state.opened.retain(|&held| held != opened));
+   }
 }
 
 /// The message next to `current` among `messages`, the newest without one, and
@@ -325,8 +364,10 @@ async fn go(up: bool, gesture: Gesture) {
          .map(|(&(_, id), _)| id)
          .collect::<Vec<_>>();
       let current = if reply { state.replying } else { state.editing };
-      // Nothing here closes a reply or an edit, so past the ends it stays.
-      let id = step(&messages, current, up)?;
+      let Some(id) = step(&messages, current, up) else {
+         // Nothing here closes an edit, so past the ends it stays.
+         return reply.then_some(None);
+      };
       if reply {
          state.replying = Some(id);
          state.opening = Some((id, now()));
@@ -339,10 +380,18 @@ async fn go(up: bool, gesture: Gesture) {
          state.editing = Some(id);
       }
       state.presses += 1;
-      Some((id, state.presses))
+      Some(Some((id, state.presses)))
    });
-   if let Some((id, press)) = wanted {
-      open(guild, channel, id, gesture, press).await;
+   match wanted {
+      Some(Some((id, press))) => open(guild, channel, id, gesture, press).await,
+      Some(None) if set_reply(r#"{"open":false}"#) => {
+         STATE.with_borrow_mut(|state| {
+            state.replying = None;
+            state.opening = None;
+            state.presses += 1;
+         })
+      },
+      _ => {},
    }
 }
 
@@ -357,6 +406,8 @@ async fn open(guild: Option<u64>, channel: u64, message: u64, gesture: Gesture, 
       Err(err) => return refused(err),
       Ok(()) => return,
    }
+   // Without it the message flashes.
+   let _ = call(Surface::Window.name(), WindowOp::NoFlash.name(), "{}");
    let server = guild.map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
    if let Err(err) = open_url(&format!(
       "discord://-/channels/{server}/{channel}/{message}"
@@ -392,8 +443,8 @@ struct QuickReply;
    settings: Options,
    grants: [gateway, discord_write, surfaces],
    description: "Reply to (ctrl + up/down) and edit (ctrl + shift + up/down) messages via keybinds",
-   version: "1.0.0",
-   min_sunbird: "2026.12.23.1730",
+   version: "1.0.1",
+   min_sunbird: "2026.12.25.1200",
    author: "fawn, V, pylix",
 )]
 impl Plugin for QuickReply {
@@ -411,6 +462,11 @@ impl Plugin for QuickReply {
             ctrl: true,
             shift,
             alt: false,
+         })
+         .inspect(|held| {
+            if let Err(err) = set_shortcut_repeat(held, true) {
+               write(Level::Info, &format!("no repeats: {}", err.name()));
+            }
          })
       })
       .collect::<Result<Vec<_>, _>>()
@@ -449,6 +505,7 @@ impl Plugin for QuickReply {
       let draft = [
          (Hook::Draft, ComposerKind::DraftChanged),
          (Hook::Key, ComposerKind::Key),
+         (Hook::Opening, ComposerKind::Reply),
       ]
       .into_iter()
       .filter_map(|(hook, kind)| {
@@ -549,6 +606,9 @@ impl Plugin for QuickReply {
    }
 
    fn surface_filter(tag: Hook, _area: String, _kind: String, payload: String) -> Option<String> {
+      if tag == Hook::Opening {
+         return answer(&payload);
+      }
       if tag == Hook::Key && payload.contains(r#""key":"escape""#) {
          STATE.with_borrow_mut(|state| state.editing = None);
       }

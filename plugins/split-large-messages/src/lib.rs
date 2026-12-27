@@ -82,7 +82,10 @@ use sunbird_sdk::{
    ComposerKind,
    ComposerOp,
    Event,
+   NoticesOp,
    Surface,
+   ToastKind,
+   toast_args,
 };
 
 const MESSAGE_LIMIT: usize = 2_000;
@@ -404,7 +407,10 @@ async fn deliver(parts: Parts) {
       let (sent, all) = (send_chunks(&parts).await, parts.chunks.len());
       if sent != all {
          restore(parts.user, channel, &parts.chunks[sent..].concat());
-         toast(&format!("Only {sent}/{all} message parts were sent."));
+         notify(
+            &format!("Only {sent}/{all} message parts were sent."),
+            ToastKind::Critical,
+         );
       }
       let next = STATE.with_borrow_mut(|state| {
          let next = state.sending.get_mut(&channel)?.pop_front();
@@ -421,6 +427,18 @@ async fn deliver(parts: Parts) {
    }
 }
 
+fn notify(text: &str, kind: ToastKind) {
+   if call(
+      Surface::Notices.name(),
+      NoticesOp::Toast.name(),
+      &toast_args(text, kind),
+   )
+   .is_err()
+   {
+      toast(text);
+   }
+}
+
 /// Gives `text` back to the account `user` in the message box it was typed
 /// in, or on the clipboard when another one is on screen.
 fn restore(user: Option<u64>, channel: u64, text: &str) {
@@ -431,7 +449,10 @@ fn restore(user: Option<u64>, channel: u64, text: &str) {
       return;
    }
    copy(text);
-   toast("Unsent message parts copied to clipboard.");
+   notify(
+      "Unsent message parts copied to clipboard.",
+      ToastKind::Success,
+   );
 }
 
 /// Takes the text of `job` out of the message box, `None` when it has to stay
@@ -475,7 +496,10 @@ async fn split(job: Job) {
       STATE.with_borrow_mut(|state| state.leaving.remove(&job.channel));
    }
    if !allowed {
-      toast("Cannot split this message because of the channel's slowmode.");
+      notify(
+         "Cannot split this message because of the channel's slowmode.",
+         ToastKind::Critical,
+      );
       if !job.in_box {
          restore(job.user, job.channel, &job.text);
       }
@@ -501,7 +525,7 @@ struct SplitLargeMessages;
    settings: Options,
    grants: [messages, surfaces, gateway, discord_write],
    description: "Splits oversized messages into Discord-sized chunks before sending.",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.24.1700",
    author: "Reycko, justjxke",
 )]

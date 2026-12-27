@@ -84,7 +84,7 @@ pub(super) fn render_tab(
    let mut actions = b.h_row(12.0, false);
    actions = hide_installed(b, actions, ui.catalog_installed);
    actions = b.push_div(actions, buttons);
-   let (mut root, query) = super::page::toolbar(b, root, search, &dropdown, None, actions);
+   let (mut root, query) = super::page::toolbar(b, root, search, &dropdown, actions);
 
    repos::fetch_all(false);
    let added = repos::list();

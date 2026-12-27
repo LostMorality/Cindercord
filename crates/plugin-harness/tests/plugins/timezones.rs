@@ -1,8 +1,11 @@
+use std::time::Duration;
+
 use phoenix_runtime::Decoration;
 use plugin_harness::{
    App,
    Event,
    Message,
+   Surface,
    User,
    scenario,
 };
@@ -172,6 +175,27 @@ scenario!(my_messages_can_show_the_time_of_who_i_write_to, |app| {
    assert_eq!(shown(app, at(WINTER)), None);
    app.setting("recipientTimezoneInDms").switch(true);
    assert_eq!(shown(app, at(WINTER)).as_deref(), Some("(5:04 AM GMT+9)"));
+});
+
+scenario!(
+   a_click_on_the_first_question_opens_the_dialog,
+   offers = Surface::Notices,
+   |app| {
+      app.wait_until("it asks", |app| !app.notices().is_empty());
+      app.press_notice(&app.notices()[0]);
+      assert_eq!(app.page().buttons(), ["Save"]);
+      app.restart();
+      app.elapse(Duration::from_millis(500));
+      assert!(app.notices().is_empty(), "it asks once");
+   }
+);
+
+scenario!(it_only_asks_where_a_click_can_answer, |app| {
+   app.elapse(Duration::from_millis(500));
+   assert!(app.banners().is_empty());
+   app.offers(Surface::Notices);
+   app.restart();
+   app.wait_until("it asks", |app| !app.notices().is_empty());
 });
 
 scenario!(the_database_button_opens_the_dialog, |app| {

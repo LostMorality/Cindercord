@@ -15,10 +15,16 @@ use std::{
 use phoenix_runtime::{
    Chosen,
    Control,
+   DialogSize,
    IconSpec,
    PageEvent,
    PageNode,
    SliderMark,
+   plugin_shelf::{
+      self,
+      Made,
+      Origin,
+   },
 };
 
 use super::{
@@ -34,6 +40,7 @@ use crate::{
    gpui,
    modal::{
       ChoiceOption,
+      LinkIcon,
       ModalButton,
       ModalSection,
       OnPress,
@@ -185,28 +192,71 @@ fn page_button(
    }
 }
 
-/// A plugin's modal: what it is and reaches, its actions, and its settings
-/// while it is on.
+/// Equicord's icons for a favorite, another plugin, its website and its source.
+const STAR_FILLED: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
+                           d=\"M10.81 2.86c.38-1.15 2-1.15 2.38 0l1.89 5.83h6.12c1.2 0 1.71 \
+                           1.54.73 2.25l-4.95 3.6 1.9 5.82a1.25 1.25 0 0 1-1.93 1.4L12 \
+                           18.16l-4.95 3.6c-.98.7-2.3-.25-1.92-1.4l1.89-5.82-4.95-3.6a1.25 1.25 0 \
+                           0 1 .73-2.25h6.12l1.9-5.83Z\"/></svg>";
+const STAR_OUTLINED: &str =
+   "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path fill-rule=\"evenodd\" \
+    d=\"M2.07 10.94a1.25 1.25 0 0 1 .73-2.25h6.12l1.9-5.83c.37-1.15 2-1.15 2.37 0l1.89 \
+    5.83h6.12c1.2 0 1.71 1.54.73 2.25l-4.95 3.6 1.9 5.82a1.25 1.25 0 0 1-1.93 1.4L12 18.16l-4.95 \
+    3.6c-.98.7-2.3-.25-1.92-1.4l1.89-5.82-4.95-3.6Zm11.55-.25h5.26l-4.25 3.09 1.62 \
+    5-4.25-3.1-4.25 3.1 1.62-5-4.25-3.1h5.26l1.62-5 1.62 5Z\"/></svg>";
+const WEBSITE: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
+                       d=\"M12 2C6.486 2 2 6.486 2 12s4.486 10 10 10 10-4.486 10-10S17.514 2 12 \
+                       2zM4 12c0-.899.156-1.762.431-2.569L6 11l2 2v2l2 2 1 1v1.931C7.061 19.436 4 \
+                       16.072 4 12zm14.33 4.873C17.677 16.347 16.687 16 16 16v-1a2 2 0 0 \
+                       0-2-2h-4v-3a2 2 0 0 0 2-2V7h1a2 2 0 0 0 2-2v-.411C17.928 5.778 20 8.65 20 \
+                       12a7.947 7.947 0 0 1-1.67 4.873z\"/></svg>";
+const GITHUB: &str =
+   "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"-3 -3 30 30\"><path d=\"M12 0C5.37 0 0 \
+    5.37 0 12c0 5.3 3.438 9.8 8.205 \
+    11.385.6.11.82-.26.82-.577v-2.17c-3.338.726-4.042-1.61-4.042-1.61-.546-1.387-1.333-1.757-1.\
+    333-1.757-1.09-.745.083-.73.083-.73 1.205.084 1.84 1.237 1.84 1.237 1.07 1.835 2.807 1.305 \
+    3.492.998.108-.775.42-1.305.763-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.467-2.38 \
+    1.235-3.22-.123-.303-.535-1.523.117-3.176 0 0 1.008-.322 3.3 1.23.957-.266 1.98-.398 3-.403 \
+    1.02.005 2.043.137 3 .403 2.29-1.552 3.297-1.23 3.297-1.23.653 1.653.24 2.873.118 3.176.77.84 \
+    1.233 1.91 1.233 3.22 0 4.61-2.803 5.625-5.475 5.92.43.37.823 1.102.823 2.222v3.293c0 \
+    .32.218.694.825.577C20.565 21.797 24 17.298 24 12c0-6.63-5.37-12-12-12z\"/></svg>";
+
+/// A plugin's modal, in Equicord's order: its description and tags, who made
+/// it and what it reaches, its settings while it is on, then its actions with
+/// the favorite star and links beside them.
 fn page(name: &str, tree: u64) -> Option<PageModalSpec> {
    let plugin = phoenix_runtime::plugins()
       .into_iter()
       .find(|p| p.name == name)?;
-   let mut sections = Vec::new();
-   if let Some(desc) = &plugin.header.description {
-      sections.push(ModalSection::Text {
-         title: None,
-         text:  desc.clone(),
-      });
+   let title = phoenix_runtime::debug::shown_name(&plugin.name);
+   let origin = plugin_shelf::origin(&plugin);
+   let mut sections = vec![ModalSection::Dialog {
+      subtitle: plugin.header.description.clone(),
+      size:     DialogSize::Large,
+   }];
+   if !origin.tags.is_empty() {
+      sections.push(ModalSection::Tags(origin.tags.clone()));
    }
    sections.push(ModalSection::Text {
       title: Some("About".to_owned()),
       text:  about(&plugin),
    });
-   sections.push(ModalSection::Footer(page_actions(&plugin)));
    let nodes = settings_pages::nodes_of(name);
-   if plugin.settings.is_empty() && nodes.is_empty() {
+   let has_settings = !plugin.settings.is_empty() || !nodes.is_empty();
+   let links = ModalSection::Links {
+      buttons: page_actions(&plugin, &title, has_settings),
+      icons:   link_icons(&plugin, &origin),
+   };
+   // Nothing under the window but its own last line, as Equicord's.
+   let footer = ModalSection::Footer(Vec::new());
+   if !has_settings {
+      sections.push(ModalSection::Text {
+         title: Some("Settings".to_owned()),
+         text:  "There are no settings for this plugin.".to_owned(),
+      });
+      sections.extend([links, footer]);
       return Some(PageModalSpec {
-         title: plugin.name,
+         title,
          sections,
          frames: Vec::new(),
       });
@@ -220,8 +270,9 @@ fn page(name: &str, tree: u64) -> Option<PageModalSpec> {
          text:  "Turn the plugin on to change them.".to_owned(),
       });
    }
+   sections.extend([links, footer]);
    Some(PageModalSpec {
-      title: plugin.name,
+      title,
       sections,
       frames: Vec::new(),
    })
@@ -260,20 +311,103 @@ fn about(plugin: &phoenix_runtime::PluginInfo) -> String {
    about.join("\n")
 }
 
-fn page_actions(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalButton> {
-   let mut actions = Vec::new();
+/// The favorite star, and the links to an Equicord plugin's page and source.
+fn link_icons(plugin: &phoenix_runtime::PluginInfo, origin: &Origin) -> Vec<LinkIcon> {
+   let favorite = plugin_shelf::is_favorite(&plugin.name);
    let owned = plugin.name.clone();
-   let label = if phoenix_runtime::plugin_shelf::is_favorite(&owned) {
-      "Unfavorite"
-   } else {
-      "Favorite"
-   };
-   actions.push(page_button(label, false, move || {
-      if !phoenix_runtime::plugin_shelf::toggle_favorite(&owned) {
-         phoenix_ui_desktop::toast("Your favorites could not be saved");
+   let mut icons = vec![LinkIcon {
+      svg:      if favorite { STAR_FILLED } else { STAR_OUTLINED },
+      tooltip:  if favorite {
+         "Unfavorite plugin"
+      } else {
+         "Favorite plugin - pins it to the top of the plugin list"
       }
-      refresh(&owned);
-   }));
+      .to_owned(),
+      gold:     favorite,
+      on_press: Arc::new(move || {
+         if !plugin_shelf::toggle_favorite(&owned) {
+            phoenix_ui_desktop::toast("Your favorites could not be saved");
+         }
+         refresh(&owned);
+      }),
+   }];
+   let site = match origin.made {
+      Made::Equicord => "https://equicord.org/plugins",
+      Made::Vencord => "https://vencord.dev/plugins",
+      Made::Elsewhere => return icons,
+   };
+   let Some(path) = &origin.path else {
+      return icons;
+   };
+   let name = origin.name.as_deref().unwrap_or(&plugin.name);
+   for (svg, tooltip, url) in [
+      (WEBSITE, "Website", format!("{site}/{name}")),
+      (
+         GITHUB,
+         "Source Code",
+         format!("https://github.com/Equicord/Equicord/tree/main/{path}"),
+      ),
+   ] {
+      icons.push(LinkIcon {
+         svg,
+         tooltip: tooltip.to_owned(),
+         gold: false,
+         on_press: Arc::new(move || {
+            if let Err(err) = phoenix_ui_desktop::open_url(&url) {
+               log::warn!("sunbird settings: open {url}: {err}");
+               phoenix_ui_desktop::toast("The link could not be opened");
+            }
+         }),
+      });
+   }
+   icons
+}
+
+/// Asks, then sets every setting of plugin `name` back to its default.
+fn ask_reset(name: String, title: String) {
+   // The page worker also handles the confirmation buttons.
+   std::thread::spawn(move || {
+      let answer = crate::modal::ask(
+         "Reset Settings".to_owned(),
+         Some(ModalSection::Text {
+            title: None,
+            text:  format!(
+               "Are you sure you want to reset all settings for {title} to their default \
+                values?\nThis action cannot be undone."
+            ),
+         }),
+         vec![
+            ChoiceOption {
+               label:  "Reset".to_owned(),
+               danger: true,
+            },
+            ChoiceOption {
+               label:  "Cancel".to_owned(),
+               danger: false,
+            },
+         ],
+         Duration::from_secs(120),
+      );
+      if answer == 0 {
+         phoenix_runtime::reset_settings(&name);
+         crate::modal::refill_page_fields(&format!("sunbird-set-{name}-"));
+         refresh(&name);
+      }
+   });
+}
+
+fn page_actions(
+   plugin: &phoenix_runtime::PluginInfo,
+   title: &str,
+   has_settings: bool,
+) -> Vec<ModalButton> {
+   let mut actions = Vec::new();
+   if has_settings && plugin.state.is_on() {
+      let (owned, title) = (plugin.name.clone(), title.to_owned());
+      actions.push(page_button("Reset", true, move || {
+         ask_reset(owned.clone(), title.clone());
+      }));
+   }
    // A wasm plugin has no JS source to edit.
    if !phoenix_runtime::runs_wasm(&plugin.name) {
       let owned = plugin.name.clone();
@@ -1142,16 +1276,18 @@ mod tests {
          permissions: Vec::new(),
       };
       let has = |plugin: &PluginInfo, label: &str| {
-         page_actions(plugin)
+         page_actions(plugin, "Example", true)
             .iter()
             .any(|button| button.label == label)
       };
       assert!(has(&plugin, "Remove"));
       assert!(has(&plugin, "Reload"));
+      assert!(has(&plugin, "Reset"));
 
       plugin.state = PluginState::Off;
       assert!(has(&plugin, "Remove"));
       assert!(!has(&plugin, "Reload"));
+      assert!(!has(&plugin, "Reset"));
 
       plugin.installed = false;
       assert!(!has(&plugin, "Remove"));

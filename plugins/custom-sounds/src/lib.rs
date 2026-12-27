@@ -367,8 +367,8 @@ struct CustomSounds;
    platform: "desktop",
    grants: [files],
    description: "Customize Discord's sounds. (Desktop)",
-   version: "1.0.1",
-   min_sunbird: "2026.12.20.1823",
+   version: "1.0.2",
+   min_sunbird: "2026.12.23.1730",
    author: "Bilgi, based on Equicord's CustomSounds by ScattrdBlade and TheKodeToad",
 )]
 impl Plugin for CustomSounds {

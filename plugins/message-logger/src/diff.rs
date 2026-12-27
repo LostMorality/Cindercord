@@ -95,6 +95,49 @@ fn flush(removed: &mut String, added: &mut String, out: &mut String) {
    }
 }
 
+/// The text `only` one of the two compared had, with its own pieces marked.
+fn side(parts: &[(Side, &str)], only: Side) -> String {
+   let (mut removed, mut added) = (String::new(), String::new());
+   let mut out = String::new();
+   for &(side, text) in parts {
+      if side == Side::Both {
+         flush(&mut removed, &mut added, &mut out);
+         out.push_str(text);
+      } else if side == only {
+         if only == Side::Old {
+            removed.push_str(text);
+         } else {
+            added.push_str(text);
+         }
+      }
+   }
+   flush(&mut removed, &mut added, &mut out);
+   out
+}
+
+/// `old` with what `new` took out as `[-text-]`. `None` as for `marked`.
+pub fn taken_out(old: &str, new: &str) -> Option<String> {
+   if old == new {
+      return None;
+   }
+   Some(side(&compare(old, new)?, Side::Old))
+}
+
+/// `old` with what `new` took out as `[-text-]`, then on a line of its own `new`
+/// with what it put in as `{+text+}`, each only when it has any. `None` as for
+/// `marked`.
+pub fn separated(old: &str, new: &str) -> Option<String> {
+   if old == new {
+      return None;
+   }
+   let parts = compare(old, new)?;
+   let texts = [side(&parts, Side::Old), side(&parts, Side::New)]
+      .into_iter()
+      .filter(|text| !text.is_empty())
+      .collect::<Vec<_>>();
+   Some(texts.join("\n"))
+}
+
 /// `old` with what `new` took out as `[-text-]` and what it put in as
 /// `{+text+}`. `None` when nothing changed or there is too much to compare.
 pub fn marked(old: &str, new: &str) -> Option<String> {

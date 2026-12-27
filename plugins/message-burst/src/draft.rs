@@ -65,6 +65,33 @@ pub fn watch() -> Watch {
    }
 }
 
+/// What the message being sent is, past its text.
+pub struct Sending {
+   /// A reply or a forward, which stands on its own.
+   pub alone: bool,
+   /// Files or stickers, which go out without the text.
+   pub extra: bool,
+}
+
+/// What the host says of the message the send hook is asked about, `None`
+/// where it doesn't tell.
+pub fn sending() -> Option<Sending> {
+   let answer = call(Surface::Composer.name(), ComposerOp::Sending.name(), "{}").ok()?;
+   let sent = Value::parse(&answer)?;
+   let some = |key: &str| {
+      sent
+         .get(key)
+         .and_then(|count| count.unsigned())
+         .is_some_and(|count| count > 0)
+   };
+   let is = |key: &str| sent.get(key).and_then(|flag| flag.boolean()) == Some(true);
+   sent.get("files")?.unsigned()?;
+   Some(Sending {
+      alone: is("reply") || is("forward"),
+      extra: some("files") || some("stickers"),
+   })
+}
+
 /// Takes in a draft as the composer tells it. An emptied box keeps what it
 /// last had, which a send that just emptied it still asks for.
 pub fn drafted(json: &str) {

@@ -1,5 +1,5 @@
-//! The Plugins tab: one toolbar for search, install and bulk actions, then an
-//! equal-height card grid.
+//! The Plugins tab, laid out as Equicord's, with the install buttons beside its
+//! filters.
 
 use std::{
    ffi::c_void,
@@ -8,12 +8,15 @@ use std::{
       Mutex,
       PoisonError,
    },
+   time::Duration,
 };
 
 use phoenix_runtime::{
    PluginInfo,
    plugin_shelf::{
       self,
+      Made,
+      Origin,
       Show,
       TAGS,
    },
@@ -21,14 +24,25 @@ use phoenix_runtime::{
 
 use super::{
    Action,
+   BtnSize,
+   BtnVariant,
    Builder,
    DesktopCompat,
    RawDiv,
+   SVG,
    UiState,
    chain,
    chrome::Theme,
    fraction,
    gpui_px,
+   svg_icon,
+};
+use crate::{
+   mana_theme,
+   modal::{
+      ChoiceOption,
+      ModalSection,
+   },
 };
 
 /// Settings' gear, for a card whose plugin or theme has settings.
@@ -55,17 +69,299 @@ const TAG_MENU_HEIGHT: f32 = 260.0;
 /// late change from before a close must not reach the next opening.
 static TAG_QUERY: Mutex<(u64, String)> = Mutex::new((0, String::new()));
 
-/// The filters, the install buttons and the bulk controls, then the plugin
-/// grid.
+/// How wide Equicord's page is.
+pub(super) const WIDTH: f32 = 700.0;
+
+/// Equicord's page: what the plugins are, how many run, the filters, then the
+/// plugins themselves.
 pub(super) fn render_tab(
    b: &Builder,
-   root: RawDiv,
+   mut root: RawDiv,
    plugins: &[PluginInfo],
    ui: &UiState,
    search: Option<crate::modal::PageField>,
    window: *mut c_void,
    app: *mut c_void,
 ) -> RawDiv {
+   const COLUMN_REVERSE: u8 = 3;
+   let origins = plugin_shelf::origins(plugins);
+   root = b.push_div(root, management_card(b, plugins));
+   if let Some(chips) = super::page::chips(b) {
+      root = b.push_div(root, chips);
+   }
+   root = b.push_div(root, stats(b, plugins, &origins));
+   root = b.push_div(root, elements_card(b));
+
+   let (filters, query) = filters(b, ui, search, window, app);
+   let listing = plugin_shelf::list(plugins, ui.filter, &ui.tags, &query);
+   let cards = listing
+      .plugins
+      .iter()
+      .map(|plugin| {
+         let made = plugins
+            .iter()
+            .position(|held| held.name == plugin.name)
+            .map_or(Made::Elsewhere, |at| origins[at].made);
+         card(b, plugin, made, listing.new.contains(&plugin.name))
+      })
+      .collect::<Vec<_>>();
+   let empty = if plugins.is_empty() {
+      "Open Plugin Catalog to install plugins."
+   } else if ui.filter == Show::ApiPlugins {
+      "Equicord's API plugins are built into Cindercord, so there is nothing to switch."
+   } else {
+      "No plugins meet the search criteria."
+   };
+   let mut list = b.v_stack(12.0);
+   list = b.push_div(list, heading(b, "Plugins", Some(enable_all(b))));
+   list = if cards.is_empty() {
+      match b.text_line(empty, b.theme.text, 14.0) {
+         Some(line) => b.push_div(list, line),
+         None => list,
+      }
+   } else {
+      b.push_div(list, rows(b, cards, 16.0))
+   };
+   // A press beside the open tag list closes it. The list itself keeps its
+   // presses from getting here.
+   if ui.tags_open {
+      list = b.clickable(list, Action::CloseTagMenu);
+   }
+   // Drawn from the last to the first, so the open tag list lies over the
+   // cards under it.
+   let mut body = b.v_stack(20.0);
+   b.style_div(&mut body, |s| {
+      s.set(s.at.flex_direction, COLUMN_REVERSE);
+      s.length(s.at.size[0], fraction(1.0));
+   });
+   b.push_div(root, b.push_div(b.push_div(body, list), filters))
+}
+
+/// Discord's theme color `name`, or `fallback` when the theme can't be read.
+fn token(name: &str, fallback: [f32; 4]) -> [f32; 4] {
+   mana_theme::read_token(name).map_or(fallback, |color| mana_theme::color_to_hsla(color, None))
+}
+
+/// A bordered surface as the page's cards are.
+fn surface(b: &Builder, mut div: RawDiv, pad_px: f32) -> RawDiv {
+   b.style_div(&mut div, |s| {
+      s.length(s.at.size[0], fraction(1.0));
+      s.lengths(&s.at.padding, gpui_px(pad_px));
+      s.lengths(&s.at.border_widths, gpui_px(1.0));
+      s.lengths(&s.at.corner_radii, gpui_px(8.0));
+      s.hsla(
+         s.at.border_color,
+         token("border-subtle", Theme::alpha(b.theme.border, 0.24)),
+      );
+      s.solid_background(token(
+         "card-background-default",
+         Theme::alpha(b.theme.text, 0.03),
+      ));
+   });
+   div
+}
+
+/// A heading over a part of the page, with any `end` at the far side.
+fn heading(b: &Builder, title: &str, end: Option<RawDiv>) -> RawDiv {
+   let mut head = b.h_row(12.0, true);
+   if let Some(label) = b.text_line_weighted(title, b.theme.text, 16.0, Some(600.0)) {
+      head = b.push_div(head, label);
+   }
+   match end {
+      Some(end) => b.push_div(head, end),
+      None => head,
+   }
+}
+
+fn management_card(b: &Builder, plugins: &[PluginInfo]) -> RawDiv {
+   const ALIGN_END: u8 = 3;
+   let mut card = surface(b, b.v_stack(4.0), 16.0);
+   let mut lines = b.v_stack(4.0);
+   match (
+      b.text_line_weighted("Plugin Management", b.theme.text, 16.0, Some(600.0)),
+      b.text_line(
+         "Press the cog wheel or info icon to get more info on a plugin",
+         b.theme.text,
+         14.0,
+      ),
+      b.text_line(
+         "Plugins with a cog wheel have settings you can modify!",
+         b.theme.text,
+         14.0,
+      ),
+   ) {
+      (Some(title), Some(first), Some(second)) => {
+         for line in [title, first, second] {
+            lines = b.push_div(lines, line);
+         }
+      },
+      _ => {
+         lines = b.push_div(
+            lines,
+            b.text_block(
+               "Plugin Management",
+               "Press the cog wheel or info icon to get more info on a plugin",
+            ),
+         );
+      },
+   }
+   card = b.push_div(card, lines);
+   if plugins.iter().any(|plugin| plugin.state.is_on()) {
+      let mut end = chain(b.sym.div_flex, b.raw_div());
+      b.style_div(&mut end, |s| {
+         s.set(s.at.justify_content, 1);
+         s.set(s.at.align_items, ALIGN_END);
+      });
+      end = b.push_button(
+         end,
+         "sunbird-plugins-disable-all",
+         "Disable All Plugins",
+         BtnVariant::CriticalPrimary,
+         BtnSize::Small,
+         Action::AskDisableAll,
+      );
+      card = b.push_div(card, end);
+   }
+   card
+}
+
+/// How many plugins run and exist, Equicord's and Vencord's in the first box,
+/// the others in the second.
+fn stats(b: &Builder, plugins: &[PluginInfo], origins: &[Origin]) -> RawDiv {
+   let count = |own: bool, on: bool| {
+      plugins
+         .iter()
+         .zip(origins)
+         .filter(|(plugin, origin)| {
+            !phoenix_runtime::is_api_plugin(&plugin.name)
+               && (origin.made == Made::Elsewhere) == own
+               && (!on || plugin.state.is_on())
+         })
+         .count()
+   };
+   let total_own = count(true, false);
+   let first = [
+      ("Enabled Plugins", count(false, true)),
+      ("Total Plugins", count(false, false)),
+   ];
+   let second = [
+      ("Enabled Userplugins", count(true, true)),
+      ("Total Userplugins", total_own),
+   ];
+   let mut row = b.h_row(16.0, false);
+   b.style_div(&mut row, |s| s.length(s.at.size[0], fraction(1.0)));
+   row = b.push_div(row, stat_box(b, &first));
+   b.push_div(
+      row,
+      stat_box(
+         b,
+         if total_own == 0 {
+            &second[1..]
+         } else {
+            &second
+         },
+      ),
+   )
+}
+
+fn stat_box(b: &Builder, parts: &[(&str, usize)]) -> RawDiv {
+   const ALIGN_CENTER: u8 = 4;
+   let mut boxed = surface(b, b.h_row(10.0, false), 12.0);
+   shares(b, &mut boxed);
+   for (at, (label, count)) in parts.iter().enumerate() {
+      if at > 0 {
+         let mut line = b.raw_div();
+         b.style_div(&mut line, |s| {
+            s.length(s.at.size[0], gpui_px(1.0));
+            s.length(s.at.size[1], gpui_px(52.0));
+            s.float(s.at.flex_shrink, 0.0);
+            s.solid_background([0.0, 0.0, 0.8, 1.0]);
+         });
+         boxed = b.push_div(boxed, line);
+      }
+      let mut part = b.v_stack(4.0);
+      b.style_div(&mut part, |s| s.set(s.at.align_items, ALIGN_CENTER));
+      shares(b, &mut part);
+      let count = count.to_string();
+      match (
+         b.text_line_weighted(label, b.theme.text, 16.0, Some(600.0)),
+         b.text_line_weighted(&count, b.theme.text, 24.0, Some(700.0)),
+      ) {
+         (Some(label), Some(count)) => part = b.push_div(b.push_div(part, label), count),
+         _ => part = b.push_div(part, b.text_block(label, &count)),
+      }
+      boxed = b.push_div(boxed, part);
+   }
+   boxed
+}
+
+/// Gives `div` the same share of its row as the others in it.
+fn shares(b: &Builder, div: &mut RawDiv) {
+   b.style_div(div, |s| {
+      s.length(s.at.size[0], fraction(1.0));
+      s.length(s.at.min_size[0], gpui_px(0.0));
+      s.float(s.at.flex_shrink, 1.0);
+   });
+}
+
+/// Opens the window that hides plugins' buttons.
+fn elements_card(b: &Builder) -> RawDiv {
+   let mut card = surface(b, b.h_row(8.0, true), 16.0);
+   let mut words = b.v_stack(2.0);
+   match (
+      b.text_line_weighted("Manage plugin UI elements", b.theme.text, 16.0, Some(600.0)),
+      b.text_line(
+         "Allows you to hide buttons you don't like",
+         b.theme.text,
+         12.0,
+      ),
+   ) {
+      (Some(title), Some(line)) => words = b.push_div(b.push_div(words, title), line),
+      _ => {
+         words = b.push_div(
+            words,
+            b.text_block(
+               "Manage plugin UI elements",
+               "Allows you to hide buttons you don't like",
+            ),
+         );
+      },
+   }
+   card = b.push_div(card, words);
+   if let Some(svgs) = SVG.get() {
+      let mut arrow = svg_icon(
+         b,
+         svgs,
+         "icons/ChevronSmallRight.svg",
+         gpui_px(24.0),
+         b.theme.muted,
+      );
+      b.push_any(&mut card, &mut arrow);
+   }
+   b.clickable(card, Action::OpenUiElements)
+}
+
+/// The search box over the two filters, side by side. Returns what the box
+/// holds.
+fn filters(
+   b: &Builder,
+   ui: &UiState,
+   search: Option<crate::modal::PageField>,
+   window: *mut c_void,
+   app: *mut c_void,
+) -> (RawDiv, String) {
+   const ALIGN_START: u8 = 2;
+   let mut part = b.v_stack(8.0);
+   part = b.push_div(part, heading(b, "Filters", Some(toolbar_actions(b))));
+   let mut query = String::new();
+   if let Some(mut field) = search {
+      let mut wrap = b.raw_div();
+      b.style_div(&mut wrap, |s| s.length(s.at.size[0], fraction(1.0)));
+      if b.push_any(&mut wrap, &mut field.element) {
+         part = b.push_div(part, wrap);
+         query = field.text;
+      }
+   }
    let dropdown = super::page::Dropdown {
       label:   ui.filter.label(),
       open:    ui.filter_open,
@@ -81,24 +377,20 @@ pub(super) fn render_tab(
          })
          .collect(),
    };
-   let tags = tag_picker(b, ui, window, app);
-   let (root, query) =
-      super::page::toolbar(b, root, search, &dropdown, Some(tags), toolbar_actions(b));
-
-   let listing = plugin_shelf::list(plugins, ui.filter, &ui.tags, &query);
-   let cards = listing
-      .plugins
-      .iter()
-      .map(|plugin| card(b, plugin, listing.new.contains(&plugin.name)))
-      .collect();
-   let empty = if plugins.is_empty() {
-      "Open Plugin Catalog to install plugins."
-   } else if ui.filter == Show::ApiPlugins {
-      "Equicord's API plugins are built into Cindercord, so there is nothing to switch."
-   } else {
-      "No plugins meet the search criteria."
-   };
-   b.push_div(root, grid(b, "Plugins", cards, empty, Some(bulk_links(b))))
+   let (picker, menu) = super::page::filter(b, &dropdown, fraction(1.0));
+   let mut kind = b.v_stack(4.0);
+   shares(b, &mut kind);
+   kind = b.push_div(kind, picker);
+   if let Some(menu) = menu {
+      kind = b.push_div(kind, menu);
+   }
+   let mut row = b.h_row(10.0, false);
+   b.style_div(&mut row, |s| {
+      s.length(s.at.size[0], fraction(1.0));
+      s.set(s.at.align_items, ALIGN_START);
+   });
+   row = b.push_div(b.push_div(row, kind), tag_picker(b, ui, window, app));
+   (b.push_div(part, row), query)
 }
 
 /// Equicord's "Filter by Tags": a box naming the ticked tags and, while open,
@@ -129,8 +421,16 @@ fn tag_picker(b: &Builder, ui: &UiState, window: *mut c_void, app: *mut c_void) 
    });
    let full = |div: &mut RawDiv| b.style_div(div, |s| s.length(s.at.size[0], fraction(1.0)));
    full(&mut picker);
-   let mut column = b.v_stack(6.0);
-   b.style_div(&mut column, |s| s.length(s.at.size[0], gpui_px(240.0)));
+   b.style_div(&mut picker, |s| {
+      s.length(s.at.size[1], gpui_px(40.0));
+      s.hsla(
+         s.at.border_color,
+         token("border-subtle", Theme::alpha(b.theme.border, 0.24)),
+      );
+      s.solid_background(token("input-background-default", b.theme.code));
+   });
+   let mut column = b.v_stack(0.0);
+   shares(b, &mut column);
    column = b.push_div(column, picker);
    let Some(mut menu) = menu else {
       crate::modal::forget_text_box(TAG_FIELD);
@@ -145,33 +445,77 @@ fn tag_picker(b: &Builder, ui: &UiState, window: *mut c_void, app: *mut c_void) 
       drop(typed);
       crate::settings::refresh();
    });
+   let mut floating = b.v_stack(4.0);
    if let Some(mut field) = crate::modal::text_box(TAG_FIELD, "Search", &on_change, window, app) {
       full(&mut field);
-      column = b.push_div(column, field);
+      floating = b.push_div(floating, field);
    }
    full(&mut menu);
    let menu = crate::modal::scrollable(menu, "sunbird-plugin-tags-menu", TAG_MENU_HEIGHT);
-   b.push_div(column, menu)
+   floating = b.push_div(floating, menu);
+   b.style_div(&mut floating, |s| {
+      // The search box can be see-through, and this lies over the list.
+      let [hue, saturation, lightness, _] = b.theme.code;
+      s.lengths(&s.at.corner_radii, gpui_px(8.0));
+      s.solid_background([hue, saturation, lightness, 1.0]);
+      s.set(s.at.position, super::POSITION_ABSOLUTE);
+      s.length(s.at.inset[0], fraction(1.0));
+      s.length(s.at.inset[3], gpui_px(0.0));
+      s.length(s.at.size[0], fraction(1.0));
+   });
+   // Without this a press on a tag would press the card under it as well.
+   if !crate::toolbar::block_behind(&mut floating) {
+      b.style_div(&mut floating, |s| s.set(s.at.position, 0));
+   }
+   b.push_div(column, floating)
 }
 
-/// Enable All and Disable All as small green and red chips beside the plugin
-/// count, like the site's All and None.
-fn bulk_links(b: &Builder) -> RawDiv {
-   let mut links = b.h_row(8.0, false);
-   for (label, on, color) in [
-      ("Enable All", true, b.theme.positive),
-      ("Disable All", false, b.theme.danger),
-   ] {
-      if let Some(mut chip) = b.text_line_weighted(label, color, 13.0, Some(600.0)) {
-         b.style_div(&mut chip, |s| {
-            s.pad_xy(10.0, 3.0);
-            s.lengths(&s.at.corner_radii, gpui_px(4.0));
-            s.solid_background(Theme::alpha(color, 0.14));
-         });
-         links = b.push_div(links, b.clickable(chip, Action::SetAllPlugins(on)));
+/// Turns every plugin off when the user agrees to it.
+pub(super) fn ask_disable_all() {
+   let count = phoenix_runtime::plugins()
+      .iter()
+      .filter(|plugin| plugin.state.is_on() && !phoenix_runtime::is_api_plugin(&plugin.name))
+      .count();
+   // The question waits, so it runs off Discord's UI thread.
+   std::thread::spawn(move || {
+      let answer = crate::modal::ask(
+         "Disable Plugins".to_owned(),
+         Some(ModalSection::Text {
+            title: None,
+            text:  format!(
+               "Are you sure you want to disable {count} plugins?\nThis action cannot be undone."
+            ),
+         }),
+         vec![
+            ChoiceOption {
+               label:  "Disable All".to_owned(),
+               danger: true,
+            },
+            ChoiceOption {
+               label:  "Cancel".to_owned(),
+               danger: false,
+            },
+         ],
+         Duration::from_secs(120),
+      );
+      if answer == 0 {
+         super::set_all_plugins(false);
       }
-   }
-   links
+   });
+}
+
+/// Turns every plugin on, across from the list's heading.
+fn enable_all(b: &Builder) -> RawDiv {
+   let Some(mut chip) = b.text_line_weighted("Enable All", b.theme.positive, 13.0, Some(600.0))
+   else {
+      return b.raw_div();
+   };
+   b.style_div(&mut chip, |s| {
+      s.pad_xy(10.0, 3.0);
+      s.lengths(&s.at.corner_radii, gpui_px(4.0));
+      s.solid_background(Theme::alpha(b.theme.positive, 0.14));
+   });
+   b.clickable(chip, Action::EnableAllPlugins)
 }
 
 /// Shows Sunbird's plugins folder in the file manager. The opener waits for
@@ -250,18 +594,185 @@ fn toolbar_actions(b: &Builder) -> RawDiv {
 /// HSLA red for a plugin whose patch this Discord build lacks.
 const BROKEN: [f32; 4] = [0.0, 0.85, 0.68, 1.0];
 
-/// A plugin's card: its name, description and desktop support on the left,
-/// the gear or info icon and its switch on the right. A `new` one says so
-/// beside its name.
-fn card(b: &Builder, plugin: &PluginInfo, new: bool) -> RawDiv {
-   let mut desc = plugin.header.description.clone().unwrap_or_default();
-   // The modal shows the whole error; a stack trace would stretch the card.
-   if let Some(err) = plugin.state.error().and_then(|err| err.lines().next()) {
-      if !desc.is_empty() {
-         desc.push_str(" · ");
+/// The picture of the mod a plugin is from, as Equicord's cards show it, and
+/// what it says under the pointer.
+const fn source(made: Made) -> (&'static str, &'static str) {
+   match made {
+      Made::Equicord => ("https://equicord.org/assets/favicon.png", "Equicord Plugin"),
+      Made::Vencord => {
+         (
+            "https://equicord.org/assets/icons/vencord.png",
+            "Vencord Plugin",
+         )
+      },
+      Made::Elsewhere => {
+         (
+            "https://equicord.org/assets/icons/userplugin.png",
+            "User Plugin",
+         )
+      },
+   }
+}
+
+/// How wide Discord's font draws the characters from space to `~`, in
+/// thousandths of the font size.
+#[rustfmt::skip]
+const WIDTHS: [u16; 95] = [
+   262, 272, 376, 566, 516, 784, 766, 220, 289, 289, 399, 655, 208, 383, 208, 374,
+   516, 516, 516, 516, 516, 516, 516, 516, 516, 516, 208, 208, 655, 655, 655, 429,
+   915, 618, 549, 593, 672, 485, 468, 657, 680, 255, 342, 556, 451, 860, 717, 722,
+   536, 722, 573, 509, 502, 658, 595, 895, 565, 530, 546, 289, 363, 289, 655, 398,
+   257, 488, 563, 443, 564, 501, 300, 564, 542, 232, 232, 476, 232, 825, 542, 561,
+   563, 564, 333, 406, 325, 542, 459, 693, 440, 464, 433, 289, 229, 289, 655,
+];
+/// The width of a description's line, in the same units: 314 of its 13 pixels.
+const NOTE_WIDTH: u32 = 24_150;
+
+fn width(text: &str) -> u32 {
+   text
+      .chars()
+      .map(|c| {
+         let known = u32::from(c)
+            .checked_sub(32)
+            .and_then(|at| WIDTHS.get(at as usize));
+         known.map_or(1000, |width| u32::from(*width))
+      })
+      .sum()
+}
+
+/// `name` cut to the room a card has beside its icons and switch, 180 pixels of
+/// bold 16 pixel text, with an ellipsis for what is left out.
+fn one_line(name: &str) -> String {
+   const ROOM: u32 = 10_450;
+
+   if width(name) <= ROOM {
+      return name.to_owned();
+   }
+   let mut kept = name;
+   while width(kept) + width("\u{2026}") > ROOM {
+      let Some((last, _)) = kept.char_indices().next_back() else {
+         break;
+      };
+      kept = &kept[..last];
+   }
+   format!("{kept}\u{2026}")
+}
+
+/// `text` cut to the two lines a card shows, with an ellipsis for what is left
+/// out. Discord's style has no line limit to set, so this counts the lines.
+fn two_lines(text: &str) -> String {
+   let mut starts = vec![0];
+   let mut line = 0;
+   let mut end = 0;
+   for word in text.split_inclusive(' ') {
+      if line > 0 && line + width(word.trim_end()) > NOTE_WIDTH {
+         starts.push(end);
+         line = 0;
       }
-      desc.push_str("Error: ");
-      desc.push_str(err);
+      line += width(word);
+      end += word.len();
+   }
+   let [_, second, third, ..] = starts[..] else {
+      return text.to_owned();
+   };
+   let mut kept = text[second..third].trim_end();
+   while width(kept) + width("\u{2026}") > NOTE_WIDTH
+      && let Some((rest, _)) = kept.rsplit_once(' ')
+   {
+      kept = rest;
+   }
+   format!("{}{kept}\u{2026}", &text[..second])
+}
+
+/// A plugin's card, laid out as Equicord's: the name, the picture of its mod,
+/// the gear or info icon and its switch over two lines of description. A `new`
+/// one says so beside its name.
+fn card(b: &Builder, plugin: &PluginInfo, made: Made, new: bool) -> RawDiv {
+   const NOTE_LINES: f32 = 34.0;
+   const NOWRAP: u8 = 1;
+   let title = phoenix_runtime::debug::shown_name(&plugin.name);
+   // The modal shows the whole error; a stack trace would stretch the card.
+   let desc = plugin
+      .state
+      .error()
+      .and_then(|err| err.lines().next())
+      .map_or_else(
+         || plugin.header.description.clone().unwrap_or_default(),
+         |err| format!("Error: {err}"),
+      );
+   let mut card = surface(b, b.v_stack(8.0), 12.0);
+   shares(b, &mut card);
+
+   let mut head = b.h_row(8.0, true);
+   let mut names = b.h_row(8.0, false);
+   shares(b, &mut names);
+   if let Some(mut line) = b.text_line_weighted(&one_line(&title), b.theme.text, 16.0, Some(700.0)) {
+      b.style_div(&mut line, |s| {
+         s.length(s.at.min_size[0], gpui_px(0.0));
+         s.float(s.at.flex_shrink, 1.0);
+         s.set(s.at.white_space, NOWRAP);
+         s.set(s.at.overflow_x, super::OVERFLOW_HIDDEN);
+      });
+      names = b.push_div(names, line);
+   } else {
+      names = b.push_div(names, b.text_block(&title, ""));
+   }
+   if new && let Some(mark) = b.chip("NEW", b.theme.danger, 0.16) {
+      names = b.push_div(names, mark);
+   }
+   head = b.push_div(head, names);
+   let mut controls = b.h_row(12.0, false);
+   b.style_div(&mut controls, |s| s.float(s.at.flex_shrink, 0.0));
+   let (picture, tooltip) = source(made);
+   if let Some(mut picture) = super::image_any(picture, 22.0, 22.0, 0.0) {
+      let mut cell = b.raw_div();
+      b.style_div(&mut cell, |s| s.lengths(&s.at.size, gpui_px(22.0)));
+      if b.push_any(&mut cell, &mut picture)
+         && let Some(mut cell) = crate::composer::buttons::with_tooltip(
+            cell,
+            &format!("sunbird-plugin-source-{}", plugin.name),
+            tooltip,
+         )
+      {
+         b.push_any(&mut controls, &mut cell);
+      }
+   }
+   let (svg, fallback, label) = if plugin.settings.is_empty() {
+      (INFO_SVG, "i", "Plugin info")
+   } else {
+      (GEAR_SVG, "\u{2699}", "Plugin settings")
+   };
+   if let Some(mut icon) = b.sized_icon_button(
+      &format!("sunbird-plugin-open-{}", plugin.name),
+      svg,
+      fallback,
+      label,
+      (b.theme.muted, 24.0, 0.0),
+      Action::OpenPlugin(plugin.name.clone()),
+   ) {
+      b.push_any(&mut controls, &mut icon);
+   }
+   // A plugin this platform cannot run has nothing to switch.
+   if plugin.state.supported() {
+      let mut switch = b.switch_row(
+         &format!("sunbird-plugin-{}", plugin.name),
+         "",
+         None,
+         plugin.state.is_on(),
+         Action::TogglePlugin(plugin.name.clone()),
+      );
+      // Discord's switch keeps room under it for a description.
+      b.style_div(&mut switch, |s| s.length(s.at.padding[0], gpui_px(8.0)));
+      controls = b.push_div(controls, switch);
+   }
+   card = b.push_div(card, b.push_div(head, controls));
+
+   if let Some(mut note) = b.text_line(&two_lines(&desc), b.theme.text, 13.0) {
+      b.style_div(&mut note, |s| {
+         s.length(s.at.size[1], gpui_px(NOTE_LINES));
+         s.set(s.at.overflow_y, super::OVERFLOW_HIDDEN);
+      });
+      card = b.push_div(card, note);
    }
    let broken = plugin.state.is_on() && !crate::holds::missing(&plugin.name).is_empty();
    let badge = if broken {
@@ -269,38 +780,13 @@ fn card(b: &Builder, plugin: &PluginInfo, new: bool) -> RawDiv {
    } else {
       b.compat_badge(DesktopCompat::of(&plugin.name, &plugin.header.platform))
    };
-   let mark = new.then(|| b.chip("NEW", b.theme.danger, 0.16)).flatten();
-   let text = card_text(b, &plugin.name, mark, &desc, badge);
-
-   let mut controls = b.h_row(8.0, false);
-   let (svg, fallback, label) = if plugin.settings.is_empty() {
-      (INFO_SVG, "i", "Plugin info")
-   } else {
-      (GEAR_SVG, "\u{2699}", "Plugin settings")
-   };
-   if let Some(mut icon) = b.icon_button(
-      &format!("sunbird-plugin-open-{}", plugin.name),
-      svg,
-      fallback,
-      label,
-      Action::OpenPlugin(plugin.name.clone()),
-   ) {
-      b.push_any(&mut controls, &mut icon);
+   match badge {
+      Some(badge) => {
+         let row = b.push_div(b.h_row(0.0, false), badge);
+         b.push_div(card, row)
+      },
+      None => card,
    }
-   // A plugin this platform cannot run has nothing to switch.
-   if plugin.state.supported() {
-      controls = b.push_div(
-         controls,
-         b.switch_row(
-            &format!("sunbird-plugin-{}", plugin.name),
-            "",
-            None,
-            plugin.state.is_on(),
-            Action::TogglePlugin(plugin.name.clone()),
-         ),
-      );
-   }
-   frame(b, text, controls)
 }
 
 /// A card's name, with any `mark` beside it, over its description, with
@@ -345,7 +831,6 @@ pub(super) fn grid(
    empty: &str,
    end: Option<RawDiv>,
 ) -> RawDiv {
-   const ALIGN_STRETCH: u8 = 6;
    let mut body = b.v_stack(10.0);
    let mut head = b.h_row(12.0, true);
    if let Some(label) = b.text_line_weighted(
@@ -365,10 +850,16 @@ pub(super) fn grid(
       message = b.push_div(message, b.text_block("Nothing here", empty));
       return b.push_div(body, message);
    }
-   let mut rows = b.v_stack(12.0);
+   b.push_div(body, rows(b, cards, 12.0))
+}
+
+/// `cards` two to a row, `gap_px` apart, each as tall as the one beside it.
+fn rows(b: &Builder, cards: Vec<RawDiv>, gap_px: f32) -> RawDiv {
+   const ALIGN_STRETCH: u8 = 6;
+   let mut rows = b.v_stack(gap_px);
    let mut cards = cards.into_iter();
    while let Some(first) = cards.next() {
-      let mut row = b.h_row(12.0, false);
+      let mut row = b.h_row(gap_px, false);
       b.style_div(&mut row, |s| s.set(s.at.align_items, ALIGN_STRETCH));
       row = b.push_div(row, first);
       if let Some(second) = cards.next() {
@@ -384,7 +875,7 @@ pub(super) fn grid(
       }
       rows = b.push_div(rows, row);
    }
-   b.push_div(body, rows)
+   rows
 }
 
 /// A half-width card: `body` on the left, `controls` on the right.
@@ -417,4 +908,36 @@ pub(super) fn frame(b: &Builder, body: RawDiv, controls: RawDiv) -> RawDiv {
    let mut controls = controls;
    b.style_div(&mut controls, |s| s.float(s.at.flex_shrink, 0.0));
    b.push_div(card, controls)
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      one_line,
+      two_lines,
+   };
+
+   #[test]
+   fn a_long_name_ends_in_an_ellipsis() {
+      assert_eq!(one_line("BulkExpressionCloner"), "BulkExpressionCloner");
+      let cut = one_line("OfficialCustomTypingIndicator");
+      assert!(
+         cut.starts_with("OfficialCustomTyping") && cut.ends_with('\u{2026}'),
+         "{cut}"
+      );
+   }
+
+   #[test]
+   fn a_description_past_two_lines_ends_in_an_ellipsis() {
+      let fits = "Automatically updates your online status when in a voice channel.";
+      assert_eq!(two_lines(fits), fits);
+      let long = "Lets @time take durations like 24m or 2 hours and zoned times like UTC 02:45, \
+                  0300 GMT+2 or 9am PST, and keeps the way you wrote them";
+      let cut = two_lines(long);
+      let kept = cut.strip_suffix('\u{2026}').expect("cut");
+      assert!(
+         long.starts_with(kept) && kept.contains("UTC 02:45") && !kept.ends_with(' '),
+         "{cut}"
+      );
+   }
 }

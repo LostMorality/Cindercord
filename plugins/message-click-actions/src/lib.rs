@@ -72,7 +72,7 @@ const ROOM: u32 = 4;
 const PRESSED: u32 = 5;
 /// `deferred`: puts the quote of a double click in the message box.
 const QUOTE: u32 = 6;
-/// Changes of the message box, and messages going out.
+/// Changes of the message box and replies as they open, and messages going out.
 pub const DRAFTS: u32 = 7;
 pub const SENDING: u32 = 8;
 
@@ -255,7 +255,7 @@ struct Options {
    triple_click_modifier:         Modifier,
    #[setting(
       key = "reactEmoji",
-      title = "React Emoji",
+      title = "Select Emoji For Reactions",
       description = "Emoji to use for react actions.",
       default = "💀"
    )]
@@ -269,7 +269,7 @@ struct Options {
    add_additional_reacts:         bool,
    #[setting(
       key = "additionalReactEmojis",
-      title = "Additional React Emojis",
+      title = "Select Additional Emojis",
       description = "Additional emojis to add when using React action (comma/newline separated, \
                      max 8)",
       default = "",
@@ -278,14 +278,14 @@ struct Options {
    additional_react_emojis:       String,
    #[setting(
       key = "disableInDms",
-      title = "Disable In DMs",
+      title = "Disable In Dms",
       description = "Disable all click actions in direct messages",
       default = false
    )]
    disable_in_dms:                bool,
    #[setting(
       key = "disableInSystemDms",
-      title = "Disable In System DMs",
+      title = "Disable In System Dms",
       description = "Disable all click actions in system DMs",
       default = true
    )]
@@ -607,10 +607,10 @@ struct MessageClickActions;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [discord_write, gateway, http, surfaces],
+   grants: [discord_write, http, rewrite, surfaces],
    settings: Options,
    description: "Customize click actions on messages.",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "V, Key, ZcraftElite, omaw",
    min_sunbird: "2026.12.24.1700",
 )]
@@ -727,6 +727,14 @@ impl Plugin for MessageClickActions {
          },
          DRAFTS => mute::draft_changed(&payload),
          _ => {},
+      }
+   }
+
+   fn surface_filter(tag: u32, _area: String, _kind: String, payload: String) -> Option<String> {
+      if tag == DRAFTS {
+         mute::opening(&payload)
+      } else {
+         None
       }
    }
 

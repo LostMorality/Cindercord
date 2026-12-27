@@ -2,6 +2,7 @@
 //! thororen, vMohammad and Joona.
 //! https://github.com/Equicord/Equicord/tree/main/src/equicordplugins/musicControls
 
+mod install;
 mod languages;
 mod lyrics;
 mod options;
@@ -103,6 +104,7 @@ enum Hook {
    TidalRepeat,
    Sessions,
    Connections,
+   Install,
 }
 
 /// What a panel shows, to draw it only when that changes.
@@ -311,13 +313,19 @@ impl Shown {
    }
 }
 
-/// What is under a song's name.
-fn credits(artists: &str, album: &str) -> String {
-   let artists = (!artists.is_empty()).then(|| format!("by {artists}"));
-   let album = (!album.is_empty()).then(|| format!("on {album}"));
-   artists
+/// What is under a song's name, the artists over the album. Only TIDAL's
+/// player shows the words before them, the style of Spotify's hides them.
+fn credits(artists: &str, album: &str, tidal: bool) -> String {
+   [("by ", artists), ("on ", album)]
       .into_iter()
-      .chain(album)
+      .filter(|(_, name)| !name.is_empty())
+      .map(|(word, name)| {
+         if tidal {
+            format!("{word}{name}")
+         } else {
+            name.to_owned()
+         }
+      })
       .collect::<Vec<_>>()
       .join("\n")
 }
@@ -333,7 +341,7 @@ fn spotify_shown(player: &spotify::Player) -> Option<Shown> {
    Some(Shown {
       cover:    track.cover.clone(),
       title:    track.name.clone(),
-      subtitle: credits(&track.artists.join(", "), &track.album),
+      subtitle: credits(&track.artists.join(", "), &track.album, false),
       progress: progress(player.position(), track.duration),
       controls: Some(Controls {
          tidal:   false,
@@ -353,7 +361,11 @@ fn tidal_shown(player: &tidal::Player) -> Option<Shown> {
    Some(Shown {
       cover:    track.cover.clone(),
       title:    track.name.clone(),
-      subtitle: credits(&track.artist, track.album.as_deref().unwrap_or_default()),
+      subtitle: credits(
+         &track.artist,
+         track.album.as_deref().unwrap_or_default(),
+         true,
+      ),
       progress: progress(player.position(), track.duration * 1000.0),
       controls: Some(Controls {
          tidal:   true,
@@ -560,12 +572,13 @@ struct MusicControls;
    tags: Hook,
    grants: [gateway, discord_read, http, local_sockets],
    description: "Music Controls and Lyrics for multiple services",
-   version: "1.0.0",
-   min_sunbird: "2026.12.19.2012",
+   version: "1.0.1",
+   min_sunbird: "2026.12.23.1730",
    author: "V, afn, KraXen72, Av32000, nin0dev, thororen, vMohammad, Joona",
 )]
 impl Plugin for MusicControls {
    async fn init() -> Result<(), String> {
+      install::embed();
       options::define();
       let all = Filter {
          channel: None,
@@ -683,6 +696,10 @@ impl Plugin for MusicControls {
          Hook::TidalPlay => tidal::toggle().await,
          Hook::TidalNext => tidal::next().await,
          Hook::TidalRepeat => tidal::repeat().await,
+         Hook::Install => {
+            install::open();
+            return;
+         },
          _ => return,
       }
       draw();

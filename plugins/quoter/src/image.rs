@@ -17,6 +17,8 @@ use crate::{
 
 const WIDTH: u32 = 1200;
 const HEIGHT: u32 = 600;
+/// As wide as the dialog's inside, and half as tall like the quote.
+pub const PREVIEW: (u32, u32) = (632, 316);
 const AREA_WIDTH: f32 = 520.0;
 const AREA_X: f32 = 640.0;
 const MAX_CONTENT_HEIGHT: f32 = 480.0;
@@ -31,6 +33,9 @@ const FADE_FROM: u32 = 200;
 const WATERMARK_SIZE: f32 = 18.0;
 const WATERMARK_PADDING: f32 = 20.0;
 pub const WATERMARK_MAX: usize = 32;
+
+/// The dialog's 20 pixel corners at the size the quote is drawn in.
+const CORNER: f32 = 20.0 * WIDTH as f32 / PREVIEW.0 as f32;
 
 const WHITE: Rgb = [0xFF; 3];
 const GRAY: Rgb = [0x88; 3];
@@ -200,12 +205,20 @@ fn draw_author(
    emojis.write(canvas, &pen, username, centered(emojis.measure(&pen, username)), y, GRAY);
 }
 
-/// The quote as the bytes of a PNG, or of a GIF.
+/// A quote drawn.
+pub struct Drawn {
+   /// The bytes of its PNG or GIF.
+   pub file:  Vec<u8>,
+   /// A PNG of the same with round corners, for the dialog.
+   pub shown: Vec<u8>,
+}
+
+/// Draws the quote as `look` has it.
 pub async fn create(
    quote: &Quote,
    look: &Look,
    pictures: &mut Pictures,
-) -> Result<Vec<u8>, String> {
+) -> Result<Drawn, String> {
    let fonts = Fonts::load(look.font)
       .await
       .map_err(|why| format!("no font: {why}"))?;
@@ -245,5 +258,14 @@ pub async fn create(
          GRAY,
       );
    }
-   if look.gif { canvas.gif() } else { canvas.png() }
+   let file = if look.gif {
+      canvas.reduce();
+      canvas.gif()?
+   } else {
+      canvas.png()?
+   };
+   Ok(Drawn {
+      file,
+      shown: canvas.rounded(CORNER)?,
+   })
 }

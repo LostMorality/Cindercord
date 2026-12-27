@@ -192,6 +192,16 @@ pub struct ModalButton {
    pub on_press: Arc<dyn Fn() + Send + Sync>,
 }
 
+/// A round icon in [`ModalSection::Links`], `tooltip` under the pointer.
+#[derive(Clone)]
+pub struct LinkIcon {
+   pub svg:      &'static str,
+   pub tooltip:  String,
+   /// Drawn in the yellow of a picked favorite.
+   pub gold:     bool,
+   pub on_press: OnPress,
+}
+
 /// What pressing an element on a page does, run on a worker thread.
 pub type OnPress = Arc<dyn Fn() + Send + Sync>;
 
@@ -232,16 +242,20 @@ pub enum ModalSection {
    },
    /// A yellow [`Self::Notice`] with a warning sign, as Equicord's
    /// `Notice.Warning`.
-   Warning {
-      title: String,
-      text:  String,
-   },
+   Warning { title: String, text: String },
    /// A section greyed out, whose presses go nowhere.
    Off(Box<Self>),
    /// Starts a card: a side bar down everything until the next card.
    Card { title: String, text: String },
    /// Titles a group of settings, usually inside a card.
    Heading { title: String, text: String },
+   /// Small rounded words in a row, a plugin's tags.
+   Tags(Vec<String>),
+   /// Small buttons, and `icons` at the other end of their line.
+   Links {
+      buttons: Vec<ModalButton>,
+      icons:   Vec<LinkIcon>,
+   },
    /// Buttons in a page's footer, left of its Close.
    Footer(Vec<ModalButton>),
    /// Makes the page a plugin's dialog: `subtitle` under its title, `size`
@@ -5587,6 +5601,16 @@ fn build_page_body(
             line = gpui::push_div(line, button_row(row, sec_idx, buttons));
             body = push_section(body, line, frame);
          },
+         ModalSection::Tags(tags) => {
+            body = push_section(body, tag_row(tags)?, frame);
+         },
+         ModalSection::Links { buttons, icons } => {
+            let mut line = gpui::h_row(8.0, true)?;
+            gpui::style_div(&mut line, |s| s.length(s.at.size[0], W_FULL));
+            line = gpui::push_div(line, button_row(gpui::h_row(8.0, false)?, sec_idx, buttons));
+            line = gpui::push_div(line, link_icons(sec_idx, icons)?);
+            body = push_section(body, line, frame);
+         },
          ModalSection::Off(_)
          | ModalSection::Footer(_)
          | ModalSection::Dialog { .. }
@@ -7828,6 +7852,54 @@ unsafe fn thumb_press(
          crate::slider::start(grab);
       }
    });
+}
+
+/// [`ModalSection::Tags`].
+fn tag_row(tags: &[String]) -> Option<RawDiv> {
+   let mut row = gpui::h_row(4.0, false)?;
+   gpui::style_div(&mut row, |s| s.set(s.at.flex_wrap, FLEX_WRAP));
+   for tag in tags {
+      let mut chip = gpui::text_line(tag, over_dialog(0.9), 16.0, None)?;
+      gpui::style_div(&mut chip, |s| {
+         s.pad_xy(12.0, 6.0);
+         s.lengths(&s.at.corner_radii, gpui_px(999.0));
+         s.lengths(&s.at.border_widths, gpui_px(1.0));
+         s.hsla(s.at.border_color, theme_color("border-normal", 0.2));
+      });
+      row = gpui::push_div(row, chip);
+   }
+   Some(row)
+}
+
+/// The icons of [`ModalSection::Links`] in section `section`.
+fn link_icons(section: usize, icons: &[LinkIcon]) -> Option<RawDiv> {
+   /// Discord's `yellow-300`.
+   const GOLD: u32 = 0xFFF0_B232;
+   let mut row = gpui::h_row(4.0, false)?;
+   for (at, icon) in icons.iter().enumerate() {
+      let mut cell = gpui::h_row(0.0, false)?;
+      gpui::style_div(&mut cell, |s| {
+         s.lengths(&s.at.size, gpui_px(32.0));
+         s.lengths(&s.at.padding, gpui_px(5.0));
+         s.lengths(&s.at.corner_radii, gpui_px(16.0));
+         s.float(s.at.flex_shrink, 0.0);
+         s.solid_background(theme_color("background-base-lowest", 0.06));
+      });
+      let tint = if icon.gold {
+         argb_to_hsla(GOLD)
+      } else {
+         over_dialog(1.0)
+      };
+      let mut glyph = gpui::svg_any(crate::icons::register(icon.svg)?, gpui_px(22.0), tint)?;
+      gpui::push_any(&mut cell, &mut glyph);
+      let action = register_modal_action(ModalAction::PageButton(Arc::clone(&icon.on_press)));
+      gpui::pointing(&mut cell);
+      listen_mouse_down(&mut cell, (action + 1) as *mut u8, &MODAL_PRESS_VTBL);
+      let id = format!("sunbird-page-link-{section}-{at}");
+      let mut tipped = crate::composer::buttons::with_tooltip(cell, &id, &icon.tooltip)?;
+      gpui::push_any(&mut row, &mut tipped);
+   }
+   Some(row)
 }
 
 /// Caps `div` at `max_px` tall and lets it scroll. `id` is GPUI's element

@@ -42,9 +42,10 @@ use sunbird::plugin::{
       write,
    },
    settings::{
+      Field,
+      FieldKind,
       Kind,
-      Spec,
-      define,
+      define_page as show_page,
    },
    storage,
    stores::{
@@ -82,10 +83,15 @@ use sunbird_sdk::{
    DecorationsOp,
    Detail,
    Event,
+   NoticesKind,
+   NoticesOp,
    PieceDetail,
    ProfileKind,
    ProfileOp,
    Surface,
+   ToastKind,
+   json_text,
+   toast_args,
 };
 
 /// Where the time zones the user set are kept, by person.
@@ -94,6 +100,10 @@ const SET_DATABASE: &str = "setDatabaseTimezone";
 const RESET_DATABASE: &str = "resetDatabaseTimezone";
 /// The settings button that stands in for the toolbox's row.
 const REFRESH_DATABASE: &str = "refreshDatabaseTimezones";
+/// Kept once the user was asked to set their own time zone.
+const ASKED: &str = "askedTimezone";
+const ASK_TITLE: &str = "Timezones";
+const ASK_BODY: &str = "Want to save your timezone to the database? Click here to set it.";
 const DM: u64 = 1;
 /// The kinds of messages with a header: a message, a reply and the ones of
 /// commands.
@@ -111,8 +121,8 @@ enum Hook {
    Deleted,
    Database,
    Tick,
+   Notice,
    Dialog,
-   Search,
    Zone,
    Delete,
    Save,
@@ -387,29 +397,79 @@ async fn load_dms() {
 }
 
 fn define_page() {
-   let button = |key: &str, title: &str, description: &str| {
-      Spec {
+   let mut page = Options::specs()
+      .into_iter()
+      .map(|spec| {
+         Field {
+            key:         spec.key,
+            title:       spec.title,
+            description: spec.description,
+            kind:        FieldKind::Basic(spec.kind),
+         }
+      })
+      .collect::<Vec<_>>();
+   // A button after a `row` notice shows alone, looking like its description
+   // says.
+   for (key, title, look) in [
+      (SET_DATABASE, "Set Timezone on Database", "primary medium"),
+      (RESET_DATABASE, "Reset Database Timezone", "critical medium"),
+      (REFRESH_DATABASE, "Refresh Database Timezones", "medium"),
+   ] {
+      page.push(Field {
+         key:         format!("row:{key}"),
+         title:       String::new(),
+         description: None,
+         kind:        FieldKind::Notice(false),
+      });
+      page.push(Field {
          key:         key.to_owned(),
          title:       title.to_owned(),
-         description: (!description.is_empty()).then(|| description.to_owned()),
-         kind:        Kind::Button(None),
-      }
+         description: Some(look.to_owned()),
+         kind:        FieldKind::Basic(Kind::Button(None)),
+      });
+   }
+   show_page(&page);
+}
+
+/// A toast that looks like `kind`, or a plain one where the client has no
+/// others.
+fn say(kind: ToastKind, text: &str) {
+   let args = toast_args(text, kind);
+   if call(Surface::Notices.name(), NoticesOp::Toast.name(), &args).is_err() {
+      toast(text);
+   }
+}
+
+/// Asks the user, once ever, to put their own time zone on the database. Where
+/// nothing tells of a click on the question, it waits for a client that does.
+fn ask() {
+   if storage::get(ASKED).is_some() {
+      return;
+   }
+   let (area, pressed) = (Surface::Notices.name(), NoticesKind::Pressed.name());
+   let listener = match listen(Hook::Notice.into(), area, pressed, "null") {
+      Ok(listener) => listener,
+      Err(err) => {
+         write(Level::Warn, &format!("no {area} {pressed}: {}", err.name()));
+         return;
+      },
    };
-   let mut specs = Options::specs().to_vec();
-   specs.extend([
-      button(
-         SET_DATABASE,
-         "Set Timezone on Database",
-         "Set your timezone on the database",
-      ),
-      button(
-         RESET_DATABASE,
-         "Reset Database Timezone",
-         "Reset your timezone on the database",
-      ),
-      button(REFRESH_DATABASE, "Refresh Database Timezones", ""),
-   ]);
-   define(&specs);
+   let args = format!(
+      r#"{{"title":{},"body":{}}}"#,
+      json_text(ASK_TITLE),
+      json_text(ASK_BODY)
+   );
+   if let Err(err) = call(area, NoticesOp::Notify.name(), &args) {
+      write(
+         Level::Warn,
+         &format!("asking for a time zone: {}", err.name()),
+      );
+      return;
+   }
+   LISTENERS.with_borrow_mut(|held| held.push(listener));
+   if let Err(err) = storage::set(ASKED, "true") {
+      write(Level::Warn, &format!("saving the question: {}", err.name()));
+   }
 }
 
 fn open_dialog(user: u64, database: bool) {
@@ -446,9 +506,9 @@ struct Timezones;
    settings: Options,
    grants: [gateway, discord_write, http, surfaces],
    description: "Shows the local time of users in profiles and message headers",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Syncxv, creations",
-   min_sunbird: "2026.12.24.1700",
+   min_sunbird: "2026.12.25.1200",
    tags: Hook,
 )]
 impl Plugin for Timezones {
@@ -489,20 +549,17 @@ impl Plugin for Timezones {
          })
          .map_err(|err| format!("no menu row on people: {}", err.name()))?,
       ));
-      match listen(
-         Hook::Profile.into(),
-         Surface::Profile.name(),
-         ProfileKind::Buttons.name(),
-         "null",
-      ) {
-         Ok(listener) => LISTENERS.set(vec![listener]),
-         Err(err) => {
-            write(
-               Level::Warn,
-               &format!("no times on profiles: {}", err.name()),
-            )
-         },
-      }
+      LISTENERS.set(
+         listen(
+            Hook::Profile.into(),
+            Surface::Profile.name(),
+            ProfileKind::Buttons.name(),
+            "null",
+         )
+         .inspect_err(|err| write(Level::Warn, &format!("no profile buttons: {}", err.name())))
+         .into_iter()
+         .collect(),
+      );
       let all = Filter {
          channel: None,
          guild:   None,
@@ -528,6 +585,7 @@ impl Plugin for Timezones {
             if database::load().await {
                redraw(None);
             }
+            ask();
          },
          _ => {},
       }
@@ -556,12 +614,11 @@ impl Plugin for Timezones {
 
    async fn setting_pressed(key: String) {
       if key == REFRESH_DATABASE {
-         let good = database::load().await;
-         toast(if good {
-            "Timezones refreshed successfully!"
+         if database::load().await {
+            say(ToastKind::Success, "Timezones refreshed successfully!");
          } else {
-            "Timezones Failed to refresh!"
-         });
+            say(ToastKind::Critical, "Timezones Failed to refresh!");
+         }
          redraw(None);
          return;
       }
@@ -636,8 +693,20 @@ impl Plugin for Timezones {
       true
    }
 
-   fn surface_filter(_tag: Hook, _area: String, _kind: String, payload: String) -> Option<String> {
+   fn surface_filter(tag: Hook, _area: String, _kind: String, payload: String) -> Option<String> {
+      if tag != Hook::Profile {
+         return None;
+      }
       profile_time(unsigned(&Value::parse(&payload)?, "user")?)
+   }
+
+   /// The only notification with a click is the one that asks.
+   async fn surface_event(tag: Hook, _area: String, _kind: String, _payload: String) {
+      if tag == Hook::Notice
+         && let Some(me) = current_user()
+      {
+         open_dialog(me, true);
+      }
    }
 
    async fn menu_action(_tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
@@ -646,7 +715,6 @@ impl Plugin for Timezones {
 
    async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
       match (tag, event) {
-         (Hook::Search, UiEvent::Input(query)) => dialog::search(&query),
          (Hook::Zone, UiEvent::Input(zone)) => dialog::pick(zone),
          (Hook::Save, UiEvent::Press) => save().await,
          (Hook::Delete, UiEvent::Press) => {

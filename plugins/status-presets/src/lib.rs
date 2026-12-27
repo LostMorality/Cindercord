@@ -41,7 +41,11 @@ use sunbird::plugin::{
       Cell,
       sql,
    },
-   types::Place,
+   surfaces::call,
+   types::{
+      Icon,
+      Place,
+   },
    ui::{
       Action,
       Choice,
@@ -53,8 +57,12 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    Event,
+   NoticesOp,
+   Surface,
+   ToastKind,
    USER_SETTINGS,
    UserSettings,
+   toast_args,
 };
 
 /// Where the presets are kept.
@@ -155,8 +163,8 @@ impl Preset {
       }
    }
 
-   /// A menu row draws no emoji, so one that is text goes before the text, and
-   /// a custom one alone shows its name.
+   /// A menu row draws only a custom emoji, as its icon, so one that is text
+   /// goes before the text, and a custom one alone shows its name too.
    fn label(&self) -> String {
       match &self.emoji {
          Some(emoji) if emoji.id.is_none() => {
@@ -203,7 +211,16 @@ fn remember(preset: Preset) {
       }
    });
    store();
-   toast("Successfully Saved Status");
+   let text = "Successfully Saved Status";
+   if call(
+      Surface::Notices.name(),
+      NoticesOp::Toast.name(),
+      &toast_args(text, ToastKind::Success),
+   )
+   .is_err()
+   {
+      toast(text);
+   }
 }
 
 fn delete(at: usize) {
@@ -219,28 +236,53 @@ fn delete(at: usize) {
    }
 }
 
+/// The still picture of custom emoji `id`.
+fn emoji_url(id: &str) -> String {
+   format!("https://cdn.discordapp.com/emojis/{id}.webp?size=48")
+}
+
 fn draw_row() {
-   let choice = |label: String| {
+   let choice = |label: String, emoji: Option<&str>| {
       Choice {
          label,
-         icon: None,
+         icon: emoji.map(|id| Icon::Url(emoji_url(id))),
          danger: false,
       }
    };
-   let label = if CURRENT.with_borrow(Option::is_some) {
-      "Edit Custom Status"
-   } else {
-      "Set Custom Status"
-   };
+   let row = CURRENT.with_borrow(|current| {
+      match current {
+         Some(custom) if custom.emoji_id != 0 => {
+            choice(
+               "Edit Custom Status".to_owned(),
+               Some(&custom.emoji_id.to_string()),
+            )
+         },
+         Some(custom) => {
+            choice(
+               format!("{} Edit Custom Status", custom.emoji_name)
+                  .trim_start()
+                  .to_owned(),
+               None,
+            )
+         },
+         None => choice("Set Custom Status".to_owned(), None),
+      }
+   });
    let children = SAVED.with_borrow(|presets| {
       presets
          .iter()
-         .map(|preset| choice(preset.label()))
+         .map(|preset| {
+            let emoji = preset.emoji.as_ref();
+            choice(
+               preset.label(),
+               emoji.and_then(|emoji| emoji.id.as_deref()),
+            )
+         })
          .collect()
    });
    ACTION.take();
    match add_status_action(Hook::Row.into(), &MenuAction {
-      row: choice(label.to_owned()),
+      row,
       priority: 0,
       conditional: false,
       children,
@@ -258,7 +300,8 @@ fn draw_row() {
 fn set_current(current: Option<Custom>) {
    READS.set(READS.get() + 1);
    let before = CURRENT.replace(current);
-   if before.is_some() != CURRENT.with_borrow(Option::is_some) {
+   let emoji = |custom: &Custom| (custom.emoji_id, custom.emoji_name.clone());
+   if before.as_ref().map(emoji) != CURRENT.with_borrow(|current| current.as_ref().map(emoji)) {
       draw_row();
    }
 }
@@ -355,9 +398,9 @@ struct StatusPresets;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [gateway, discord_write],
+   grants: [gateway, discord_write, surfaces],
    description: "Allows you to remember your statuses and set them later",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "i am me",
    min_sunbird: "2026.12.24.1700",
 )]

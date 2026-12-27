@@ -5,7 +5,9 @@ use crate::{
    exports::sunbird::plugin::ui_handler::Event as UiEvent,
    image::{
       self,
+      Drawn,
       Look,
+      PREVIEW,
       Pictures,
       Quote,
       WATERMARK_MAX,
@@ -28,6 +30,7 @@ use crate::{
       storage,
       ui::{
          Align,
+         BoxStyle,
          Button,
          ButtonStyle,
          Component,
@@ -36,12 +39,12 @@ use crate::{
          Image,
          Input,
          InputStyle,
+         Justify,
+         Label,
          Mounted,
          Node,
          Space,
          Stack,
-         Text,
-         TextStyle,
          Toggle,
          UiError,
          current_place,
@@ -59,8 +62,6 @@ const WATERMARK: u32 = 14;
 const EXPORT: u32 = 15;
 const SEND: u32 = 16;
 
-/// As wide as the dialog's inside, and half as tall like the quote.
-const PREVIEW: (u32, u32) = (632, 316);
 const CHUNK: usize = 1 << 20;
 
 struct Opened {
@@ -71,13 +72,16 @@ struct Opened {
    show_watermark: bool,
    watermark:      String,
    /// The quote drawn last, and whether it is a GIF.
-   drawn:          Option<(Vec<u8>, bool)>,
+   drawn:          Option<(Drawn, bool)>,
    /// Set while a quote is drawn, with whether something changed since.
    drawing:        Option<bool>,
    root:           Node,
    preview:        Option<Node>,
+   /// The watermark's box, in the place of `line` while it is shown.
    input:          Node,
-   toggles:        Vec<Node>,
+   typing:         Node,
+   line:           Node,
+   gray:           Node,
    _footer:        Node,
    _dialog:        Mounted,
 }
@@ -102,12 +106,43 @@ fn keep(key: &str, on: bool) {
    }
 }
 
-fn stack(gap: Space) -> Stack {
-   Stack {
-      gap,
-      align: Align::Stretch,
-      wrap: false,
-   }
+const COLUMN: BoxStyle = BoxStyle {
+   row:          false,
+   gap:          0,
+   align:        Align::Stretch,
+   justify:      Justify::Start,
+   wrap:         false,
+   fill:         true,
+   width:        None,
+   min_width:    None,
+   max_width:    None,
+   height:       None,
+   padding:      (0, 0),
+   margin:       (0, 0),
+   background:   None,
+   border:       None,
+   border_width: 0,
+   radius:       0,
+   opacity:      1.0,
+   hover:        None,
+   pressable:    false,
+};
+
+/// `child` with that much room above and below it.
+fn spaced(child: &Node, margin: (u32, u32)) -> Result<Node, UiError> {
+   let node = Node::create_box(ROOT, &BoxStyle { margin, ..COLUMN })?;
+   node.insert(child, None);
+   Ok(node)
+}
+
+/// The line under a switch.
+fn line() -> Result<Node, UiError> {
+   Node::create_box(ROOT, &BoxStyle {
+      height: Some(1),
+      margin: (20, 20),
+      background: Some("border-subtle".to_owned()),
+      ..COLUMN
+   })
 }
 
 fn toggle(tag: u32, label: &str, on: bool) -> Result<Node, UiError> {
@@ -142,22 +177,21 @@ impl Opened {
       let show_watermark = kept("showWatermark", false);
       let watermark = Options::load().watermark;
 
-      let root = Node::create(ROOT, &Component::Column(stack(Space::Md)))?;
+      let root = Node::create_box(ROOT, &COLUMN)?;
       let gray = toggle(GRAYSCALE, "Grayscale", grayscale)?;
       root.insert(&gray, None);
-      let as_gif = Node::create(ROOT, &Component::Column(stack(Space::Xs)))?;
-      let gif_toggle = toggle(GIF, "Save as GIF", gif)?;
-      as_gif.insert(&gif_toggle, None);
-      let note = Node::create(
-         ROOT,
-         &Component::Text(Text {
-            value: "Saves/Sends the image as a GIF instead of a PNG".to_owned(),
-            style: TextStyle::Muted,
-            color: None,
-         }),
-      )?;
-      as_gif.insert(&note, None);
-      root.insert(&as_gif, None);
+      root.insert(&line()?, None);
+      root.insert(&toggle(GIF, "Save as GIF", gif)?, None);
+      let note = Node::create_label(ROOT, &Label {
+         text:    "Saves/Sends the image as a GIF instead of a PNG".to_owned(),
+         size:    14,
+         weight:  400,
+         color:   Some("text-subtle".to_owned()),
+         opacity: 1.0,
+         clip:    false,
+      })?;
+      root.insert(&note, None);
+      root.insert(&line()?, None);
       let marked = toggle(SHOW_WATERMARK, "Show Watermark", show_watermark)?;
       root.insert(&marked, None);
       let input = Node::create(
@@ -169,15 +203,16 @@ impl Opened {
             multiline:   false,
          }),
       )?;
-      if show_watermark {
-         root.insert(&input, None);
-      }
+      let typing = spaced(&input, (28, 20))?;
+      let line = line()?;
+      root.insert(if show_watermark { &typing } else { &line }, None);
 
       let footer = Node::create(
          ROOT,
          &Component::Row(Stack {
+            gap:   Space::Sm,
             align: Align::Center,
-            ..stack(Space::Sm)
+            wrap:  false,
          }),
       )?;
       footer.insert(&button(EXPORT, "Export")?, None);
@@ -203,7 +238,9 @@ impl Opened {
          root,
          preview: None,
          input,
-         toggles: vec![gray, as_gif],
+         typing,
+         line,
+         gray,
          _footer: footer,
          _dialog: dialog,
       })
@@ -220,10 +257,10 @@ impl Opened {
 
    /// Puts the quote drawn last over the switches.
    fn show(&mut self) {
-      let Some((bytes, _)) = &self.drawn else {
+      let Some((drawn, _)) = &self.drawn else {
          return;
       };
-      let url = match show_picture(bytes) {
+      let url = match show_picture(&drawn.shown) {
          Ok(url) => url,
          Err(why) => {
             write(Level::Warn, &format!("no preview: {why}"));
@@ -238,9 +275,12 @@ impl Opened {
       let shown = if let Some(preview) = &self.preview {
          preview.update(&component)
       } else {
-         Node::create(ROOT, &component).map(|preview| {
-            self.root.insert(&preview, self.toggles.first());
+         Node::create(ROOT, &component).and_then(|preview| {
+            self
+               .root
+               .insert(&spaced(&preview, (0, 20))?, Some(&self.gray));
             self.preview = Some(preview);
+            Ok(())
          })
       };
       if let Err(err) = shown {
@@ -249,7 +289,7 @@ impl Opened {
    }
 
    fn file(&self) -> Option<File> {
-      let (bytes, gif) = self.drawn.clone()?;
+      let (drawn, gif) = self.drawn.as_ref()?;
       let start = self
          .quote
          .message
@@ -257,7 +297,7 @@ impl Opened {
          .take(6)
          .collect::<Vec<_>>()
          .join(" ");
-      let (extension, mime) = if gif {
+      let (extension, mime) = if *gif {
          ("gif", "image/gif")
       } else {
          ("png", "image/png")
@@ -269,7 +309,7 @@ impl Opened {
             self.quote.username
          ),
          mime,
-         bytes,
+         bytes: drawn.file.clone(),
       })
    }
 }
@@ -305,8 +345,8 @@ async fn draw() {
          }
          opened.drawing = None;
          match made {
-            Ok(bytes) => {
-               opened.drawn = Some((bytes, look.gif));
+            Ok(drawn) => {
+               opened.drawn = Some((drawn, look.gif));
                opened.show();
             },
             Err(why) => {
@@ -369,10 +409,12 @@ fn change(tag: u32, event: UiEvent) -> bool {
             opened.show_watermark = on;
             keep("showWatermark", on);
             if on {
-               opened.root.insert(&opened.input, None);
+               opened.root.remove(&opened.line);
+               opened.root.insert(&opened.typing, None);
                opened.input.set_input(&opened.watermark);
             } else {
-               opened.root.remove(&opened.input);
+               opened.root.remove(&opened.typing);
+               opened.root.insert(&opened.line, None);
             }
          },
          (WATERMARK, UiEvent::Input(typed)) => {

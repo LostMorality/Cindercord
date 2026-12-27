@@ -6,10 +6,13 @@ use std::{
    collections::HashMap,
 };
 
+use sunbird_sdk::ToastKind;
+
 use crate::{
    FromJson,
    Options,
    ToJson,
+   say,
    sunbird::plugin::{
       discord_write::authorize,
       host::current_user,
@@ -26,7 +29,6 @@ use crate::{
          write,
       },
       storage,
-      ui::toast,
    },
 };
 
@@ -195,7 +197,7 @@ async fn sign_in(user: u64, url: &str) -> Result<String, String> {
    if let Err(err) = storage::set(LOGIN, &login.to_json()) {
       write(Level::Warn, &format!("keeping the login: {}", err.name()));
    }
-   toast("Authorization successful!");
+   say(ToastKind::Success, "Authorization successful!");
    Ok(cookie)
 }
 
@@ -227,9 +229,9 @@ pub async fn delete(user: u64) -> bool {
 
 fn tell(result: Result<Response, String>, done: &str) -> bool {
    match &result {
-      Ok(_) => toast(done),
+      Ok(_) => say(ToastKind::Success, done),
       Err(why) if why == DECLINED => {},
-      Err(why) => toast(why),
+      Err(why) => say(ToastKind::Critical, why),
    }
    result.is_ok()
 }

@@ -1,3 +1,6 @@
+//! Port of Equicord's EquiTweaks.
+//! https://github.com/Equicord/Equicord/tree/main/src/equicordplugins/equiTweaks
+
 use std::cell::RefCell;
 
 use exports::sunbird::plugin::messages_handler;
@@ -260,10 +263,10 @@ struct EquiTweaks;
    platform: "desktop",
    settings: Options,
    grants: [discord_write, messages],
-   description: "A collection of small tweaks and fixes for Discord (Desktop)",
-   version: "1.0.3",
+   description: "A collection of small tweaks and fixes for Discord.",
+   version: "1.0.4",
    min_sunbird: "2026.12.20.1823",
-   author: "Cindercord",
+   author: "thororen, verticalsync., hs50, Key, SerStars, mja00, omaw, Samwich, AutumnVN, August (auggeeo), secp192k1, tie, ItzMeShadow999, luqenov, lethied",
    tags: Hook,
 )]
 impl Plugin for EquiTweaks {

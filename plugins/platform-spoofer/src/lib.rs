@@ -1,11 +1,13 @@
 //! Equicord's PlatformSpoofer+: pick what platform other people see you on.
 //! The identify the client sends on connect gets the picked platform's
 //! properties through the `presence` surface's `identify` filter, and with
-//! "Spoof requests" on, the client's web requests get them too.
+//! "Spoof Requests" on, the client's web requests get them too.
 //!
 //! A pick applies the next time Discord connects from scratch (a restart or a
 //! dropped connection). The original forces that reconnect itself, which this
 //! host has no call for, so a pick offers a restart instead.
+
+mod panel;
 
 use std::{
    cell::{
@@ -16,7 +18,9 @@ use std::{
 };
 
 use exports::sunbird::plugin::ui_handler::Event;
+use panel::Panel;
 use sunbird::plugin::{
+   appearance::restart,
    commands::{
       Choice as CommandChoice,
       ChoiceValue,
@@ -40,7 +44,10 @@ use sunbird::plugin::{
       defer,
       now,
    },
-   json::Value,
+   json::{
+      Kind,
+      Value,
+   },
    log::{
       Level,
       write,
@@ -64,6 +71,7 @@ use sunbird::plugin::{
    },
    ui::{
       Action,
+      Align,
       Button,
       ButtonStyle,
       Choice,
@@ -72,20 +80,29 @@ use sunbird::plugin::{
       MenuTarget,
       Mounted,
       Node,
+      Select,
+      SelectEntry,
+      Space,
+      Stack,
       UiError,
       add_menu_action,
       choose,
       mount,
+      open_button_menu,
       toast,
    },
 };
 use sunbird_sdk::{
+   ComposerKind,
    Event as Dispatch,
    MenusKind,
+   NoticesOp,
    PresenceKind,
    PresenceOp,
    Slot,
    Surface,
+   ToastKind,
+   toast_args,
 };
 
 const TAG_IDENTIFY: u32 = 1;
@@ -96,6 +113,15 @@ const TAG_ROWS: u32 = 5;
 const TAG_PRESSED: u32 = 6;
 const TAG_IDENTIFIED: u32 = 7;
 const TAG_COMMAND: u32 = 8;
+const TAG_CONTEXT: u32 = 9;
+const TAG_PICKER: u32 = 10;
+const TAG_PICK: u32 = 11;
+const TAG_INERT: u32 = 12;
+const TAG_RECONNECT: u32 = 13;
+/// The accounts' sessions by dispatch name, with the platform of each.
+const SESSIONS_REPLACE: &str = "SESSIONS_REPLACE";
+/// The notice on the settings page the panel goes in place of.
+const PANEL_KEY: &str = "status";
 const ROW_LABEL: &str = "Show me as";
 /// The row's id on the `menus` surface.
 const ROW: &str = "platform-spoofer";
@@ -107,6 +133,8 @@ const CONFIRMED_KEY: &str = "requestsConfirmed";
 const WAITING_KEY: &str = "waitingSince";
 /// Set while Discord refused the pick.
 const REFUSED_KEY: &str = "refused";
+/// Set from a pick that needs a new connection until that one is answered.
+const VERIFY_KEY: &str = "verify";
 /// Discord answers an identify within seconds, or signs the account out. One
 /// still open this long after was refused.
 const ANSWER_MS: u64 = 20_000;
@@ -306,30 +334,50 @@ struct Options {
    platform:       Platform,
    #[setting(
       key = "showButton",
-      title = "Show button",
+      title = "Show Button",
       description = "Show a button next to mute and deafen. Click it to flip between your real \
-                     platform and your last spoofed one. Right-click your name to pick.",
+                     platform and your last spoofed one, right-click it to pick.",
       default = true
    )]
    show_button:    bool,
    #[setting(
       key = "spoofRequests",
-      title = "Spoof requests",
+      title = "Spoof Requests",
       description = "Also make Discord's normal web requests say you're on the spoofed platform, \
                      so they match. Riskier, read the warning first.",
       default = false
    )]
    spoof_requests: bool,
+   #[setting(
+      key = "status",
+      title = "What Discord sees right now",
+      description = "Send /platform on its own in a chat to see what you show as now."
+   )]
+   _status:        (),
 }
 
 #[derive(Default)]
 struct State {
    identify: Option<Listener>,
    ready:    Option<Subscription>,
+   sessions: Option<Subscription>,
    command:  Option<Command>,
    button:   Option<(Node, Mounted)>,
    menu:     Option<Action>,
    rows:     Vec<Listener>,
+   /// Hears a right click on the button.
+   context:  Option<Listener>,
+   /// The menu open at the button.
+   picker:   Option<(Node, Mounted)>,
+   panel:    Option<Panel>,
+}
+
+/// A connection of the account, this one or another device's.
+#[derive(Clone)]
+struct Session {
+   client: String,
+   os:     String,
+   mine:   bool,
 }
 
 /// How an account's live connection went through.
@@ -338,12 +386,19 @@ struct Answered {
    platform: Platform,
    /// The client Discord lists its session as.
    shown:    Option<String>,
+   /// The id of its session.
+   id:       Option<String>,
+   /// All of the account's, its own first.
+   sessions: Vec<Session>,
+   /// Whether the platform still has to be compared with what is shown.
+   open:     bool,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
    /// What the last identify said, of whichever account, `None` before one.
    static SENT: Cell<Option<Platform>> = const { Cell::new(None) };
+   static HEARS_CONTEXT: Cell<bool> = const { Cell::new(false) };
    /// Discord's answers by account, as several can be connected at once.
    static ANSWERED: RefCell<HashMap<u64, Answered>> = RefCell::new(HashMap::new());
 }
@@ -400,6 +455,18 @@ fn last_spoof() -> Platform {
       .unwrap_or(Platform::Phone)
 }
 
+fn show_toast(text: &str, kind: ToastKind) {
+   if call(
+      Surface::Notices.name(),
+      NoticesOp::Toast.name(),
+      &toast_args(text, kind),
+   )
+   .is_err()
+   {
+      toast(text);
+   }
+}
+
 fn requests_on() -> bool {
    Options::load().spoof_requests && flag(CONFIRMED_KEY)
 }
@@ -446,12 +513,22 @@ fn icon(platform: Platform) -> String {
    )
 }
 
+/// What the tooltip says of a right click, where the client tells of one.
+fn right_click() -> &'static str {
+   if HEARS_CONTEXT.get() {
+      ", right-click to pick"
+   } else {
+      ""
+   }
+}
+
 fn tooltip() -> String {
    let (pick, sent) = (effective(), sent());
    if flag(REFUSED_KEY) {
       return format!(
-         "Discord refused {}, so you're on your real platform. Click to try again.",
-         pick.label()
+         "Discord refused {}, so you're on your real platform. Click to try again{}.",
+         pick.label(),
+         right_click()
       );
    }
    let next = if pick == Platform::Off {
@@ -459,7 +536,7 @@ fn tooltip() -> String {
    } else {
       Platform::Off
    };
-   let click = format!("Click for {}.", next.named());
+   let click = format!("Click for {}{}.", next.named(), right_click());
    if pick != sent {
       return format!(
          "Picked {}, still showing as {} until Discord reconnects. {click}",
@@ -486,6 +563,50 @@ fn button_component() -> Component {
       style:    ButtonStyle::Icon,
       active:   shown != Platform::Off,
       disabled: false,
+   })
+}
+
+/// Draws the button and the panel as things are now.
+fn sync() {
+   sync_button();
+   let panel = STATE.with_borrow_mut(|state| state.panel.take());
+   if let Some(mut panel) = panel {
+      if let Err(err) = panel.redraw() {
+         write(Level::Warn, &format!("the panel: {}", err.name()));
+      }
+      STATE.with_borrow_mut(|state| state.panel = Some(panel));
+   }
+}
+
+/// Opens the platforms as a menu at the button.
+fn open_picker() -> Result<(), UiError> {
+   let root = Node::create(
+      TAG_PICKER,
+      &Component::Column(Stack {
+         gap:   Space::None,
+         align: Align::Stretch,
+         wrap:  false,
+      }),
+   )?;
+   let rows = Node::create_radio(TAG_PICK, &Select {
+      entries:  ALL
+         .iter()
+         .map(|platform| {
+            SelectEntry {
+               value: platform.id().to_owned(),
+               label: platform.label().to_owned(),
+            }
+         })
+         .collect(),
+      selected: Some(current().id().to_owned()),
+   })?;
+   root.insert(&rows, None);
+   STATE.with_borrow_mut(|state| {
+      state.picker = None;
+      let (_, button) = state.button.as_ref().ok_or(UiError::Failed)?;
+      let menu = open_button_menu(button, &root)?;
+      state.picker = Some((root, menu));
+      Ok(())
    })
 }
 
@@ -531,17 +652,22 @@ fn offer() {
    if platform != Platform::Off {
       let _ = storage::set(LAST_KEY, &platform.id().to_json());
    }
-   sync_button();
+   sync();
    apply_requests();
    if platform == sent() {
+      storage::delete(VERIFY_KEY);
       cancel_restart();
       return;
    }
+   let _ = storage::set(VERIFY_KEY, "true");
    request_restart();
-   toast(&format!(
-      "Platform: {}. Shows after Discord next connects (restart to apply now)",
-      current().label()
-   ));
+   show_toast(
+      &format!(
+         "Platform: {}. Shows after Discord next connects (restart to apply now)",
+         current().label()
+      ),
+      ToastKind::Message,
+   );
 }
 
 /// The properties an identify should carry, or None to send it as it is.
@@ -560,6 +686,7 @@ fn identify(payload: &str) -> Option<String> {
       if waiting.is_some_and(|since| at.saturating_sub(since) > ANSWER_MS) {
          refused = true;
          let _ = storage::set(REFUSED_KEY, "true");
+         storage::delete(VERIFY_KEY);
       }
    }
    let spoofing = !real && !flag(REFUSED_KEY) && platform.spoof(&properties);
@@ -578,17 +705,85 @@ fn identify(payload: &str) -> Option<String> {
    spoofing.then(|| format!("{{\"properties\":{}}}", properties.to_text()))
 }
 
-/// The client READY lists its own session as.
-fn own_client(ready: &Value) -> Option<String> {
-   let own = ready.get("session_id")?.text()?;
-   ready
-      .get("sessions")?
-      .items()
-      .into_iter()
-      .find(|session| session.get("session_id").and_then(|id| id.text()).as_ref() == Some(&own))?
-      .get("client_info")?
-      .get("client")?
-      .text()
+/// The connections of `list`, the one with id `own` first.
+fn sessions_of(list: &[Value], own: Option<&str>) -> Vec<Session> {
+   let mut sessions = list
+      .iter()
+      .filter_map(|session| {
+         let id = session.get("session_id")?.text()?;
+         let info = session.get("client_info")?;
+         let text = |key: &str| {
+            info
+               .get(key)
+               .and_then(|value| value.text())
+               .unwrap_or_default()
+         };
+         (id != "all").then(|| {
+            Session {
+               client: text("client"),
+               os:     text("os"),
+               mine:   own == Some(id.as_str()),
+            }
+         })
+      })
+      .collect::<Vec<_>>();
+   sessions.sort_by_key(|session| !session.mine);
+   sessions
+}
+
+/// Tells whether a new connection shows the platform it was made with.
+fn check(answer: &mut Answered) {
+   let Some(client) = answer.shown.as_deref().filter(|_| answer.open) else {
+      return;
+   };
+   answer.open = false;
+   let verify = flag(VERIFY_KEY);
+   if answer.platform != Platform::Off && client != answer.platform.shows() {
+      show_toast(
+         &format!(
+            "Discord still shows you on {}. It may not accept {}.",
+            client_label(client),
+            answer.platform.label()
+         ),
+         ToastKind::Critical,
+      );
+   } else if verify {
+      show_toast(
+         &format!("Discord now shows you on {}.", client_label(client)),
+         ToastKind::Success,
+      );
+   }
+   storage::delete(VERIFY_KEY);
+}
+
+/// Takes in a new list of an account's connections.
+fn replaced(list: &[Value]) {
+   let has = |own: &str| {
+      list.iter().any(|session| {
+         session
+            .get("session_id")
+            .and_then(|id| id.text())
+            .as_deref()
+            == Some(own)
+      })
+   };
+   ANSWERED.with_borrow_mut(|answered| {
+      let Some(answer) = answered
+         .values_mut()
+         .find(|answer| answer.id.as_deref().is_some_and(has))
+      else {
+         return;
+      };
+      answer.sessions = sessions_of(list, answer.id.as_deref());
+      let shown = answer
+         .sessions
+         .iter()
+         .find(|session| session.mine && !session.client.is_empty())
+         .map(|session| session.client.clone());
+      answer.shown = shown.or(answer.shown.take());
+      check(answer);
+   });
+   sync();
 }
 
 fn client_label(client: &str) -> &str {
@@ -693,7 +888,7 @@ fn surface_rows() -> String {
       })
       .collect::<Vec<_>>()
       .join(",");
-   format!(r#"[{{"id":"{ROW}","label":"{ROW_LABEL}","children":[{children}]}}]"#)
+   format!(r#"[{{"id":"{ROW}","label":"{ROW_LABEL}","apart":true,"children":[{children}]}}]"#)
 }
 
 /// Whether a `menus` surface payload is about the signed-in account.
@@ -736,9 +931,9 @@ struct PlatformSpoofer;
    platform: "desktop",
    settings: Options,
    grants: [gateway, surfaces, plugins],
-   description: "Pick what platform people see you on (phone, web, console and more) (Desktop)",
-   version: "1.1.0",
-   min_sunbird: "2026.12.24.1700",
+   description: "A revival of the removed PlatformSpoofer. Pick what platform people see you on (phone, web, console and more), and stay logged in if Discord refuses it.",
+   version: "1.1.1",
+   min_sunbird: "2026.12.25.1200",
    author: "Cindercord",
    warning: "Discord doesn't allow this, so use it at your own risk. Discord turns some features on per platform, so things like Quests or Orbs may hide while you show as something else. Restart to apply",
 )]
@@ -750,7 +945,10 @@ impl Plugin for PlatformSpoofer {
          .iter()
          .any(|plugin| plugin.enabled && TWINS.contains(&plugin.name.as_str()))
       {
-         toast("Two platform spoofers are on. Turn one off so they don't mix");
+         show_toast(
+            "Two platform spoofers are on. Turn one off so they don't mix",
+            ToastKind::Critical,
+         );
       }
       let identify = listen(
          TAG_IDENTIFY,
@@ -782,9 +980,33 @@ impl Plugin for PlatformSpoofer {
             )
          })
          .ok();
+      let sessions = subscribe(TAG_READY, SESSIONS_REPLACE, everything)
+         .map_err(|err| {
+            write(
+               Level::Info,
+               &format!("can't see other devices: {err:?}"),
+            )
+         })
+         .ok();
+      let context = listen(
+         TAG_CONTEXT,
+         Surface::Composer.name(),
+         ComposerKind::ButtonContext.name(),
+         r#"{"place":"account"}"#,
+      )
+      .map_err(|err| {
+         write(
+            Level::Info,
+            &format!("no button right click: {}", err.name()),
+         )
+      })
+      .ok();
+      HEARS_CONTEXT.set(context.is_some());
       let sees_answers = ready.is_some();
       STATE.with_borrow_mut(|state| {
          state.ready = ready;
+         state.sessions = sessions;
+         state.context = context;
          state.command = declare();
          state.identify = Some(identify);
          state.menu = menu;
@@ -804,6 +1026,9 @@ impl Plugin for PlatformSpoofer {
                answered.insert(front, Answered {
                   platform: Platform::Off,
                   shown:    None,
+                  id:       None,
+                  sessions: Vec::new(),
+                  open:     false,
                });
             });
          }
@@ -815,14 +1040,34 @@ impl Plugin for PlatformSpoofer {
       if Options::load().spoof_requests && !flag(CONFIRMED_KEY) {
          set_setting(REQUESTS_KEY, &SettingValue::Switch(false));
       }
-      sync_button();
+      match Panel::new(PANEL_KEY) {
+         Ok(panel) => STATE.with_borrow_mut(|state| state.panel = Some(panel)),
+         Err(err) => write(Level::Info, &format!("no panel: {}", err.name())),
+      }
+      sync();
       apply_requests();
       Ok(())
    }
 
    async fn gateway_event(_tag: u32, payload: &Payload) {
       let ready = payload.json();
-      let client = own_client(&ready);
+      if payload.event() == SESSIONS_REPLACE {
+         if ready.kind() == Kind::Array {
+            replaced(&ready.items());
+         }
+         return;
+      }
+      let id = ready.get("session_id").and_then(|id| id.text());
+      let list = ready
+         .get("sessions")
+         .map(|sessions| sessions.items())
+         .unwrap_or_default();
+      let sessions = sessions_of(&list, id.as_deref());
+      let client = sessions
+         .iter()
+         .find(|session| session.mine && !session.client.is_empty())
+         .map(|session| session.client.clone());
+      let asked = SENT.get().is_some();
       match SENT.get() {
          // It connected without asking this plugin, so as itself.
          None => {
@@ -834,29 +1079,24 @@ impl Plugin for PlatformSpoofer {
          Some(_) => storage::delete(WAITING_KEY),
       }
       let sent = shows_as(SENT.get());
-      if let Some(client) = client.as_deref()
-         && sent != Platform::Off
-         && client != sent.shows()
-      {
-         toast(&format!(
-            "Discord still shows you on {}. It may not accept {}.",
-            client_label(client),
-            sent.label()
-         ));
-      }
+      let mut answer = Answered {
+         platform: sent,
+         shown: client,
+         id,
+         sessions,
+         open: asked,
+      };
+      check(&mut answer);
       if let Some(user) = ready
          .get("user")
          .and_then(|user| user.get("id"))
          .and_then(|id| id.unsigned())
       {
          ANSWERED.with_borrow_mut(|answered| {
-            answered.insert(user, Answered {
-               platform: sent,
-               shown:    client,
-            });
+            answered.insert(user, answer);
          });
       }
-      sync_button();
+      sync();
       // Another account's new connection leaves this one showing the old pick.
       if !flag(REFUSED_KEY) && effective() == self::sent() {
          cancel_restart();
@@ -864,7 +1104,7 @@ impl Plugin for PlatformSpoofer {
    }
 
    async fn account_switched(_user: u64) {
-      sync_button();
+      sync();
    }
 
    async fn deferred(tag: u32, refused: u64) {
@@ -872,11 +1112,12 @@ impl Plugin for PlatformSpoofer {
          return;
       }
       apply_requests();
-      sync_button();
+      sync();
       if refused != 0 {
-         toast(
+         show_toast(
             "Discord refused the spoofed platform. You're on your real one so you don't get \
              logged out.",
+            ToastKind::Critical,
          );
       } else if effective() == sent() {
          cancel_restart();
@@ -917,6 +1158,7 @@ impl Plugin for PlatformSpoofer {
       match key {
          OptionsKey::Platform => picked(),
          OptionsKey::ShowButton => sync_button(),
+         OptionsKey::Status => {},
          OptionsKey::SpoofRequests => {
             if options.spoof_requests {
                confirm_requests().await;
@@ -940,6 +1182,22 @@ impl Plugin for PlatformSpoofer {
    }
 
    async fn surface_event(tag: u32, _area: String, _kind: String, payload: String) {
+      if tag == TAG_CONTEXT {
+         let Some(pressed) = Value::parse(&payload) else {
+            return;
+         };
+         if pressed.get("tag").and_then(|tag| tag.unsigned()) == Some(u64::from(TAG_BUTTON))
+            && pressed
+               .get("mouse")
+               .and_then(|mouse| mouse.text())
+               .as_deref()
+               == Some("right")
+            && let Err(err) = open_picker()
+         {
+            write(Level::Warn, &format!("the platforms: {}", err.name()));
+         }
+         return;
+      }
       if tag != TAG_PRESSED {
          return;
       }
@@ -956,14 +1214,38 @@ impl Plugin for PlatformSpoofer {
    }
 
    async fn ui_event(tag: u32, event: Event, _place: Place) {
-      if tag == TAG_BUTTON && matches!(event, Event::Press) {
-         pick(if effective() == Platform::Off {
-            last_spoof()
-         } else if flag(REFUSED_KEY) {
-            effective()
-         } else {
-            Platform::Off
-         });
+      match (tag, event) {
+         (TAG_BUTTON, Event::Press) => {
+            pick(if effective() == Platform::Off {
+               last_spoof()
+            } else if flag(REFUSED_KEY) {
+               effective()
+            } else {
+               Platform::Off
+            });
+         },
+         (TAG_PICK, Event::Input(id)) => {
+            let picker = STATE.with_borrow_mut(|state| state.picker.take());
+            drop(picker);
+            if let Some(platform) = Platform::from_id(&id) {
+               pick(platform);
+            }
+         },
+         (TAG_PICKER, Event::Dismissed) => {
+            let picker = STATE.with_borrow_mut(|state| state.picker.take());
+            drop(picker);
+         },
+         (TAG_RECONNECT, Event::Press) => {
+            // A pick Discord refused is tried again.
+            storage::delete(REFUSED_KEY);
+            storage::delete(WAITING_KEY);
+            let _ = storage::set(VERIFY_KEY, "true");
+            if let Err(err) = restart() {
+               write(Level::Warn, &format!("restarting: {err:?}"));
+               show_toast("Couldn't restart Discord", ToastKind::Critical);
+            }
+         },
+         _ => {},
       }
    }
 

@@ -168,6 +168,7 @@ scenario!(keeps_history_past_the_old_row_and_byte_limits, |app| {
    for id in [1000, 1529] {
       assert!(under(app, id).join("").contains(&text));
    }
+   app.pick(0);
    app.setting("clearSaved").press();
    app.restart();
    assert!(under(app, 1000).is_empty());
@@ -301,7 +302,7 @@ scenario!(imports_the_originals_export, |app| {
    assert!(
       app.toasts()
          .iter()
-         .any(|toast| toast.contains("Keep history across restarts"))
+         .any(|toast| toast == "Turn on Save Messages first")
    );
 
    app.setting("keepAcrossRestarts").switch(true);
@@ -475,4 +476,68 @@ scenario!(an_import_counts_a_repeated_message_once, |app| {
          .any(|toast| toast == "Successfully imported 1 logs" || toast == "Imported 1 of 2 logs"),
       "{toasts:?}"
    );
+});
+
+scenario!(the_cleanup_takes_old_server_messages_off_the_logs, |app| {
+   let listed = || {
+      app.setting("openLogs").press();
+      app.page().texts().join("\n")
+   };
+   let server = app.server();
+   app.setting("daysToKeep").number(0.0);
+   app.setting("timeBasedCleanupMinutes").number(60.0);
+   for (saved, id) in [(false, 900), (true, 910)] {
+      app.setting("keepAcrossRestarts").switch(saved);
+      let old = Message::new(id)
+         .in_server(server)
+         .in_channel(77)
+         .saying("from a server");
+      let dm = Message::new(id + 1).in_channel(78).saying("from a friend");
+      for message in [&old, &dm] {
+         let _ = app.receive(Event::MessageCreate, message);
+         assert!(
+            app.receive(Event::MessageDelete, message).is_none(),
+            "{saved}"
+         );
+      }
+      let listed = listed();
+      assert!(listed.contains("from a friend"), "{saved}: {listed}");
+      assert!(!listed.contains("from a server"), "{saved}: {listed}");
+   }
+});
+
+scenario!(the_cleanup_spares_the_open_channel, |app| {
+   let server = app.server();
+   let channel = server.channel().open();
+   app.setting("daysToKeep").number(0.0);
+   app.setting("timeBasedCleanupMinutes").number(60.0);
+   app.setting("keepAcrossRestarts").switch(true);
+   let logged = |id: u64, channel: u64, text: &str| {
+      let message = Message::new(id)
+         .in_server(server)
+         .in_channel(channel)
+         .saying(text);
+      let _ = app.receive(Event::MessageCreate, &message);
+      let _ = app.receive(Event::MessageDelete, &message);
+   };
+   let listed = || {
+      app.setting("openLogs").press();
+      app.page().texts().join("\n")
+   };
+   logged(900, channel.id(), "in the open channel");
+   logged(901, 77, "somewhere else");
+   let before = listed();
+   assert!(before.contains("in the open channel"), "{before}");
+   assert!(!before.contains("somewhere else"), "{before}");
+
+   // With another channel open, the next save cleans the first one.
+   let other = server.channel().open();
+   logged(902, other.id(), "in the other channel");
+   let after = listed();
+   assert!(after.contains("in the other channel"), "{after}");
+   assert!(!after.contains("in the open channel"), "{after}");
+   app.restart();
+   let saved = listed();
+   assert!(saved.contains("in the other channel"), "{saved}");
+   assert!(!saved.contains("in the open channel"), "{saved}");
 });

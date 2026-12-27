@@ -3,6 +3,7 @@
 
 mod calc;
 mod commands;
+mod css;
 mod data;
 mod form;
 mod icons;
@@ -114,6 +115,8 @@ const KEY_ESCAPE: u32 = 14;
 const KEY_BACKSPACE: u32 = 15;
 const KEY_ACTIONS: u32 = 16;
 const HELD: u32 = 17;
+const CSS: u32 = 18;
+const CSS_TEXT: u32 = 19;
 /// Each of these is the first of a range.
 const ROW: u32 = 10_000;
 const ACTION: u32 = 20_000;
@@ -275,6 +278,23 @@ fn palette_keys() -> Vec<Mounted> {
       }
    }
    held
+}
+
+/// Gives the palette's keys back while another window is over it.
+fn drop_keys() {
+   drop(STATE.with_borrow_mut(|state| (state.enter.take(), std::mem::take(&mut state._keys))));
+}
+
+/// Takes them again, if the palette is still open.
+fn retake_keys() {
+   if ask(|palette| palette.recording.is_none()) != Some(true) {
+      return;
+   }
+   drop_keys();
+   let enter = hold_enter();
+   STATE.with_borrow_mut(|state| state.enter = enter);
+   let keys = palette_keys();
+   STATE.with_borrow_mut(|state| state._keys = keys);
 }
 
 /// Listens for the commands' own hotkeys.
@@ -498,6 +518,11 @@ fn run_custom(custom: &Custom) {
       Kind::Settings => {
          if let Some(index) = ROUTES.iter().position(|route| route.route == custom.value) {
             open_route(index);
+         } else {
+            show_toast(
+               "Unable to open that settings page.",
+               ToastKind::Critical,
+            );
          }
       },
       Kind::Message => {
@@ -545,6 +570,7 @@ async fn act(act: Act) {
             Err(err) => write(Level::Warn, &err),
          }
       },
+      Act::QuickCss => css::open(),
       Act::Restart => {
          if let Err(err) = appearance::restart() {
             write(Level::Warn, &format!("no restart: {err:?}"));
@@ -938,7 +964,7 @@ struct CommandPalette;
    platform: "desktop",
    grants: [gateway, discord_write, files, http, plugins, surfaces],
    description: "Raycast style command palette for running actions anywhere in Discord",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.25.1200",
    author: "justjxke",
    settings: Options,
@@ -999,10 +1025,12 @@ impl Plugin for CommandPalette {
          Event::Input(text) if tag == SEARCH => {
             with_palette(|palette, store| palette.search(text, store));
          },
+         Event::Input(text) | Event::Submit(text) if tag == CSS_TEXT => css::typed(text).await,
          Event::Input(text) => {
             with_form(|form| form.typed(tag, text));
          },
          Event::Dismissed if tag == OVERLAY => close(),
+         Event::Dismissed if tag == CSS => css::close(),
          _ => {},
       }
    }

@@ -65,42 +65,42 @@ enum Hook {
 struct Options {
    #[setting(
       key = "fakeMute",
-      title = "Fake mute",
+      title = "Fake Mute",
       description = "the fake deafen button also appears muted to others",
       default = true
    )]
    fake_mute:           bool,
    #[setting(
       key = "fakeDeafen",
-      title = "Fake deafen",
+      title = "Fake Deafen",
       description = "the fake deafen button also appears deafened to others",
       default = true
    )]
    fake_deafen:         bool,
    #[setting(
       key = "showButton",
-      title = "Show button",
+      title = "Show Button",
       description = "show the fake deafen button in the account area",
       default = true
    )]
    show_button:         bool,
    #[setting(
       key = "showMuteButton",
-      title = "Show mute button",
+      title = "Show Mute Button",
       description = "show the fake mute (mute only) button in the account area",
       default = true
    )]
    show_mute_button:    bool,
    #[setting(
       key = "enableKeybind",
-      title = "Enable keybind",
+      title = "Enable Keybind",
       description = "enable the keybind (ctrl+shift+q) to toggle fake deafen",
       default = true
    )]
    enable_keybind:      bool,
    #[setting(
       key = "enableMuteKeybind",
-      title = "Enable mute keybind",
+      title = "Enable Mute Keybind",
       description = "enable the keybind (ctrl+shift+m) to toggle fake mute",
       default = true
    )]
@@ -309,8 +309,8 @@ struct FakeDeafen;
    platform: "desktop",
    settings: Options,
    grants: [gateway_send, surfaces],
-   description: "Fake deafen or fake mute yourself, independently (Desktop)",
-   version: "1.0.1",
+   description: "Fake deafen or fake mute yourself, independently",
+   version: "1.0.2",
    author: "Cindercord",
    tags: Hook,
 )]

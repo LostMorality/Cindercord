@@ -16,6 +16,15 @@ const VIDEO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 
 const STREAM: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2" fill="currentColor"/><path d="M8 21h8M12 17v4" stroke="currentColor" stroke-width="2" fill="none"/></svg>"##;
 const ACTIVITY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="2.5" y="2.5" width="7" height="7" rx="1" transform="rotate(15 6 6)" fill="currentColor"/><path d="M17 3l2.5 4.5h-5z" fill="currentColor"/><path d="M7 14.2l.9-1.9.7.5 1.2-.8 1 .8.7-.5.9 1.9-.9 1.3.3 1.5-1.2-.6-1.2.6.3-1.5z" fill="currentColor"/><path d="M18.5 14c.2-.7.8-.7 1 0l.4 1.1 1.1.4c.7.2.7.8 0 1l-1.1.4-.4 1.1c-.2.7-.8.7-1 0l-.4-1.1-1.1-.4c-.7-.2-.7-.8 0-1l1.1-.4z" fill="currentColor"/></svg>"##;
 
+/// Leaves the icon 18 of the 20 pixels a dialog draws one in.
+const MARGINS: [(&str, &str); 2] = [
+   (r#"viewBox="0 0 18 18""#, r#"viewBox="-1 -1 20 20""#),
+   (
+      r#"viewBox="0 0 24 24""#,
+      r#"viewBox="-1.333 -1.333 26.667 26.667""#,
+   ),
+];
+
 const POSITIVE: &str = "#23a55a";
 const DANGER: &str = "#f23f43";
 const WARNING: &str = "#f0b232";
@@ -33,5 +42,8 @@ pub fn of(what: &What) -> String {
       What::Stream(_) => (STREAM, BRAND),
       What::Activity(_) | What::ActivityStop(_) => (ACTIVITY, BRAND),
    };
-   icon.replace("currentColor", color)
+   MARGINS.iter().fold(
+      icon.replace("currentColor", color),
+      |icon, (whole, smaller)| icon.replace(whole, smaller),
+   )
 }

@@ -90,7 +90,7 @@ impl View<'_> {
    fn draw(&self) -> Result<Node, UiError> {
       let all = frame(&BoxStyle {
          gap: 8,
-         padding: (12, 16),
+         padding: (16, 12),
          radius: 12,
          background: Some("background-floating".to_owned()),
          ..PLAIN

@@ -57,10 +57,22 @@ const SUPPRESS_NOTIFICATIONS: u64 = 1 << 12;
 /// Notifications whose click still opens their message.
 const KEPT: usize = 64;
 
-/// A dot with a hole, as large in its box as the original's.
-const DOT: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 18 18\"><path \
-                   fill-rule=\"evenodd\" d=\"M9 1a8 8 0 1 0 0 16A8 8 0 0 0 9 1Zm0 4.25a3.75 3.75 \
-                   0 1 1 0 7.5 3.75 3.75 0 0 1 0-7.5Z\"/></svg>";
+/// A dot with a hole, as large in its box as the original's, `$paint` being what
+/// colors it.
+macro_rules! dot {
+   ($paint:literal) => {
+      concat!(
+         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 18 18\"><path ",
+         $paint,
+         "fill-rule=\"evenodd\" d=\"M9 1a8 8 0 1 0 0 16A8 8 0 0 0 9 1Zm0 4.25a3.75 3.75 0 1 1 0 \
+          7.5 3.75 3.75 0 0 1 0-7.5Z\"/></svg>"
+      )
+   };
+}
+
+const ENABLED: &str = dot!("");
+/// In Discord's `status-danger`.
+const DISABLED: &str = dot!("fill=\"#f23f43\" ");
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
 enum Status {
@@ -211,7 +223,7 @@ impl Kind {
          r#"[{{"id":"status-{}-bypass","label":"{} Status Bypass","icon":{},"alone":true}}]"#,
          self.name(),
          if on { "Remove" } else { "Add" },
-         json_text(DOT),
+         json_text(if on { ENABLED } else { DISABLED }),
       ))
    }
 
@@ -569,7 +581,7 @@ struct BypassStatus;
    platform: "desktop",
    grants: [gateway, surfaces],
    description: "Still get notifications from specific sources when in do not disturb mode. Right-click on users/channels/guilds to set them to bypass do not disturb mode.",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Inbestigator",
    min_sunbird: "2026.12.25.1200",
    tags: Hook,

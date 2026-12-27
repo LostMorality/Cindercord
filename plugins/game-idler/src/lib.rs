@@ -4,13 +4,17 @@
 //!
 //! The original also feeds Discord's running-game store and game-time
 //! reports so the hours count toward Game Time and badges; this host has no
-//! running-game hook, so the games only show on your profile.
+//! running-game hook, so the games only show on your profile. Its Add Games,
+//! badge progress and report are about those hours, so they are left out too.
+
+mod browser;
 
 use std::cell::{
    Cell,
    RefCell,
 };
 
+use browser::Browser;
 use exports::sunbird::plugin::{
    gateway_send_handler::Verdict as FrameVerdict,
    ui_handler::Event,
@@ -34,48 +38,55 @@ use sunbird::plugin::{
    },
    settings::{
       self,
-      Kind,
-      Spec,
-      define,
+      Value as Setting,
    },
    storage,
-   types::Place,
+   surfaces::call,
+   types::{
+      Icon,
+      Place,
+   },
    ui::{
-      Align,
       Button,
       ButtonStyle,
       Component,
-      Input,
-      InputStyle,
       Mounted,
       Node,
-      Space,
-      Stack,
-      Text,
-      TextStyle,
-      UiError,
-      open_page,
+      mount,
+      notify as show_notification,
       toast,
    },
 };
+use sunbird_sdk::{
+   NoticesOp,
+   Slot,
+   Surface,
+   ToastKind,
+   toast_args,
+};
+
 const PRESENCE_OP: u32 = 3;
 /// The details of the status Cindercord sets for a moment to have Discord send
 /// its presence again, for `publish_presence`.
 const REFRESH: &str = "presence-refresh";
-const BROWSE_KEY: &str = "browse";
 const FAVORITES_KEY: &str = "favorites";
+/// The rotation's game as versions up to 1.0.1 kept it, now the Games setting.
 const CURRENT_KEY: &str = "rotationGame";
-const MAX_RESULTS: usize = 40;
+const GAMES: &str = "games";
+const ROTATION: &str = "rotation";
+const ABOUT: &str = "about";
 const MAX_GAMES: usize = 10;
+/// Discord's toasts cut text off after about two lines, so longer ones go to a
+/// notification that shows all of it.
+const TOAST_FITS: usize = 50;
+const LOAD_RETRY_MS: u32 = 60_000;
+const MAX_LOAD_RETRY_MS: u32 = 15 * 60_000;
 
 const TAG_PAGE: u32 = 0;
-const TAG_SEARCH: u32 = 1;
-const TAG_STOP: u32 = 2;
 const TAG_FRAME: u32 = 3;
-const TAG_APPLY: u32 = 4;
 const TAG_ROTATE: u32 = 5;
-const TAG_FAVORITES_ONLY: u32 = 6;
-const TAG_ROW: u32 = 100;
+const TAG_RETRY: u32 = 6;
+const TAG_BROWSE: u32 = 7;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
 enum Rotation {
@@ -87,80 +98,43 @@ enum Rotation {
    Random,
 }
 
-const GAMES_TEXT: &str = "Games to show as running. Use application IDs or exact game names from \
-                          Discord's detectable list, separated by commas. Rotation replaces this \
-                          with one game at a time.";
-const ROTATION_TEXT: &str = "Switch games automatically. My favorites goes through the games you \
-                             starred, one by one. Random game picks a new one each time.";
-const MINUTES_TEXT: &str = "Minutes to idle each game before switching to the next one (1 to \
-                            1440).";
-
 #[derive(sunbird_sdk::Settings)]
 struct Options {
-   #[setting(key = "games", title = "Games", description = "Games to show as running. Use application IDs or exact game names from \
-                          Discord's detectable list, separated by commas. Rotation replaces this \
-                          with one game at a time.", default = "")]
+   #[setting(
+      key = "about",
+      title = "Game Browser",
+      description = "Its button is at the top of the window."
+   )]
+   _about:         (),
+   #[setting(
+      key = "games",
+      title = "Games",
+      description = "Games to show as running. Use application IDs or exact game names from \
+                     Discord's detectable list, separated by commas. Rotation replaces this with \
+                     one game at a time.",
+      default = ""
+   )]
    games:          String,
    #[setting(
       key = "rotation",
       title = "Rotation",
-      description = "Switch games automatically. My favorites goes through the games you \
-                             starred, one by one. Random game picks a new one each time.",
+      description = "Switch games automatically. My favorites goes through the games you starred, \
+                     one by one. Random game picks a new one each time.",
       default = Rotation::Off
    )]
    rotation:       Rotation,
+   #[setting(key = "marks:rotateMinutes", title = "", description = "5,10,15,30,60")]
+   _marks:         (),
    #[setting(
       key = "rotateMinutes",
-      title = "Minutes per game",
-      description = "Minutes to idle each game before switching to the next one (1 to \
-                            1440).",
+      title = "Rotate Minutes",
+      description = "Minutes to idle each game before switching to the next one.",
+      min = 5.0,
+      max = 60.0,
+      step = 5.0,
       default = 15.0
    )]
    rotate_minutes: f64,
-}
-
-fn define_settings() {
-   define(&[
-      Spec {
-         key:         "games".to_owned(),
-         title:       "Games".to_owned(),
-         description: Some(GAMES_TEXT.to_owned()),
-         kind:        Kind::Text(String::new()),
-      },
-      Spec {
-         key:         "rotation".to_owned(),
-         title:       "Rotation".to_owned(),
-         description: Some(ROTATION_TEXT.to_owned()),
-         kind:        Kind::Select(settings::Select {
-            options: [
-               ("off", "Off"),
-               ("favorites", "My favorites"),
-               ("random", "Random game"),
-            ]
-            .into_iter()
-            .map(|(value, label)| {
-               settings::Choice {
-                  value: value.to_owned(),
-                  label: label.to_owned(),
-               }
-            })
-            .collect(),
-            default: "off".to_owned(),
-         }),
-      },
-      Spec {
-         key:         "rotateMinutes".to_owned(),
-         title:       "Minutes per game".to_owned(),
-         description: Some(MINUTES_TEXT.to_owned()),
-         kind:        Kind::Number(15.0),
-      },
-      Spec {
-         key:         BROWSE_KEY.to_owned(),
-         title:       "Game Browser".to_owned(),
-         description: Some("Search Discord's game list, idle a game, or star it for rotation".to_owned()),
-         kind:        Kind::Button(None),
-      },
-   ]);
 }
 
 #[derive(Clone)]
@@ -168,33 +142,53 @@ struct App {
    id:      String,
    name:    String,
    aliases: Vec<String>,
-}
-
-#[derive(Default)]
-struct Browser {
-   _mounted: Option<Mounted>,
-   list:     Option<Node>,
-   rows:     Vec<Node>,
-   status:   Option<Node>,
-   shown:    Vec<App>,
-   query:    String,
-   starred:  bool,
+   themes:  Vec<String>,
+   icon:    Option<String>,
+   cover:   Option<String>,
 }
 
 #[derive(Default)]
 struct State {
    frames:     Option<SendHook>,
    apps:       Option<Vec<App>>,
+   /// The places of `apps` as the browser shows them.
+   order:      Vec<usize>,
    /// The activities going out, with the time each game started.
    activities: Vec<(String, u64)>,
    browser:    Option<Browser>,
+   about:      Option<(Node, Mounted)>,
+   header:     Option<(Node, Mounted)>,
+   /// The games asked for last, so a rewrite of the same ones changes nothing.
+   applied:    Option<String>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
    static REVISION: Cell<u64> = const { Cell::new(0) };
    static WARNED: Cell<bool> = const { Cell::new(false) };
-   static ROTATION: Cell<u64> = const { Cell::new(0) };
+   static ROTATIONS: Cell<u64> = const { Cell::new(0) };
+   /// How often the game list failed to load since it last did.
+   static FAILURES: Cell<u32> = const { Cell::new(0) };
+}
+
+fn notify(text: &str, kind: ToastKind) {
+   if text.chars().count() > TOAST_FITS {
+      show_notification("GameIdler", Some(text), false);
+      return;
+   }
+   if call(
+      Surface::Notices.name(),
+      NoticesOp::Toast.name(),
+      &toast_args(text, kind),
+   )
+   .is_err()
+   {
+      toast(text);
+   }
+}
+
+fn save_text(key: &str, value: String) {
+   settings::set(key, &Setting::Text(value));
 }
 
 fn favorites() -> Vec<String> {
@@ -209,19 +203,17 @@ fn set_favorites(ids: &[String]) {
    let _ = storage::set(FAVORITES_KEY, &format!("[{list}]"));
 }
 
-fn rotation_game() -> Option<String> {
-   storage::get(CURRENT_KEY)
-      .and_then(|json| Value::parse(&json))
-      .and_then(|id| id.text())
+/// The entries of a Games setting.
+fn entries(games: &str) -> impl Iterator<Item = &str> {
+   games
+      .split(',')
+      .map(str::trim)
+      .filter(|entry| !entry.is_empty())
 }
 
-fn set_rotation_game(id: Option<&str>) {
-   match id {
-      Some(id) => {
-         let _ = storage::set(CURRENT_KEY, &id.to_json());
-      },
-      None => storage::delete(CURRENT_KEY),
-   }
+fn is_idling(app: &App, games: &str) -> bool {
+   entries(games)
+      .any(|entry| entry == app.id || entry.to_lowercase() == app.name.to_lowercase())
 }
 
 async fn load_apps() -> Result<(), String> {
@@ -239,17 +231,32 @@ async fn load_apps() -> Result<(), String> {
       .items()
       .into_iter()
       .filter_map(|app| {
+         let texts = |key: &str| {
+            app.get(key)
+               .map(|list| list.items().into_iter().filter_map(|text| text.text()).collect())
+               .unwrap_or_default()
+         };
+         let hash = |key: &str| {
+            app.get(key)
+               .and_then(|hash| hash.text())
+               .filter(|hash| !hash.is_empty())
+         };
          Some(App {
             id:      app.get("id")?.text()?,
             name:    app.get("name")?.text()?,
-            aliases: app
-               .get("aliases")
-               .map(|list| list.items().into_iter().filter_map(|a| a.text()).collect())
-               .unwrap_or_default(),
+            aliases: texts("aliases"),
+            themes:  texts("themes"),
+            icon:    hash("icon_hash"),
+            cover:   hash("cover_image_hash"),
          })
       })
       .collect::<Vec<_>>();
-   STATE.with_borrow_mut(|state| state.apps = Some(apps));
+   let mut order = (0..apps.len()).collect::<Vec<_>>();
+   order.sort_by_cached_key(|index| (apps[*index].cover.is_none(), apps[*index].name.to_lowercase()));
+   STATE.with_borrow_mut(|state| {
+      state.apps = Some(apps);
+      state.order = order;
+   });
    Ok(())
 }
 
@@ -259,23 +266,6 @@ fn resolve(apps: &[App], entry: &str) -> Option<App> {
    }
    let lower = entry.to_lowercase();
    apps.iter().find(|app| app.name.to_lowercase() == lower).cloned()
-}
-
-/// The games to show right now: the rotation's pick while rotation runs,
-/// otherwise the `games` list.
-fn wanted(options: &Options) -> Vec<String> {
-   if options.rotation != Rotation::Off
-      && let Some(id) = rotation_game()
-   {
-      return vec![id];
-   }
-   options
-      .games
-      .split(',')
-      .map(str::trim)
-      .filter(|entry| !entry.is_empty())
-      .map(str::to_owned)
-      .collect()
 }
 
 fn activity(app: &App, start: u64) -> String {
@@ -288,14 +278,28 @@ fn activity(app: &App, start: u64) -> String {
 
 async fn apply() {
    let revision = REVISION.get();
-   let entries = wanted(&Options::load());
+   let games = Options::load().games;
+   let entries = entries(&games).map(str::to_owned).collect::<Vec<_>>();
    if !entries.is_empty()
       && let Err(err) = load_apps().await
    {
-      write(Level::Warn, &err);
-      toast(&format!("GameIdler: {err}"));
+      if revision != REVISION.get() {
+         return;
+      }
+      write(Level::Error, &err);
+      // One notice per outage, and retries further and further apart.
+      let failures = FAILURES.get();
+      if failures == 0 {
+         notify(
+            "GameIdler couldn't load Discord's game list. It'll keep trying in the background.",
+            ToastKind::Critical,
+         );
+      }
+      FAILURES.set(failures + 1);
+      defer(TAG_RETRY, revision);
       return;
    }
+   FAILURES.set(0);
    if revision != REVISION.get() {
       return;
    }
@@ -326,10 +330,12 @@ async fn apply() {
       state.activities = activities;
       missing
    });
-   if !missing.is_empty() {
-      toast(&format!("GameIdler: not in Discord's game list: {}", missing.join(", ")));
+   for entry in missing {
+      notify(
+         &format!("Can't idle \"{entry}\": it isn't a game Discord can detect."),
+         ToastKind::Critical,
+      );
    }
-   redraw_status();
    if changed {
       publish().await;
    }
@@ -351,13 +357,23 @@ async fn publish() {
       && !WARNED.replace(true)
    {
       write(Level::Warn, &format!("publish_presence: {err}"));
-      toast("GameIdler: shows with your next presence update");
+      notify("Shows with your next presence update", ToastKind::Message);
    }
 }
 
-fn apply_soon() {
+/// Takes up the games in the settings, unless they are the ones already asked
+/// for.
+async fn restart() {
+   let key = entries(&Options::load().games)
+      .collect::<Vec<_>>()
+      .join(",")
+      .to_lowercase();
+   if STATE.with_borrow_mut(|state| state.applied.replace(key.clone()).as_ref() == Some(&key)) {
+      return;
+   }
+   FAILURES.set(0);
    REVISION.set(REVISION.get() + 1);
-   defer(TAG_APPLY, REVISION.get());
+   apply().await;
 }
 
 /// Adds every idled game to an outgoing presence update that doesn't
@@ -400,307 +416,92 @@ fn with_games(data: &str) -> Option<String> {
 
 fn rotate_minutes(options: &Options) -> u64 {
    let minutes = if options.rotate_minutes.is_finite() { options.rotate_minutes } else { 15.0 };
-   minutes.clamp(1.0, 1440.0) as u64
+   minutes.clamp(5.0, 60.0) as u64
 }
 
-/// Moves rotation to its next game. Returns false when there was nothing to
-/// switch to.
-async fn rotate(announce: bool) -> bool {
+/// Moves rotation to its next game, unless it was changed meanwhile.
+async fn rotate(announce: bool) {
+   let run = ROTATIONS.get();
    let options = Options::load();
-   let current = rotation_game();
-   let next = match options.rotation {
-      Rotation::Off => return false,
-      Rotation::Random => {
-         if let Err(err) = load_apps().await {
-            write(Level::Warn, &err);
-            return false;
-         }
-         STATE.with_borrow(|state| {
-            let apps = state.apps.as_deref().unwrap_or_default();
-            let pool = apps
-               .iter()
-               .filter(|app| Some(&app.id) != current.as_ref())
-               .collect::<Vec<_>>();
-            (!pool.is_empty()).then(|| pool[(now() % pool.len() as u64) as usize].id.clone())
-         })
-      },
-      Rotation::Favorites => {
-         let starred = favorites();
-         if starred.is_empty() {
-            None
-         } else {
-            let at = current
-               .as_ref()
-               .and_then(|id| starred.iter().position(|star| star == id))
-               .map_or(0, |index| index + 1);
-            Some(starred[at % starred.len()].clone())
-         }
-      },
-   };
-   let Some(next) = next else {
-      if announce {
-         toast("GameIdler: rotation has no favorites to switch to. Star games in the Game Browser");
+   let current = options.games.trim().to_owned();
+   let starred = favorites();
+   if options.rotation == Rotation::Off {
+      return;
+   }
+   if options.rotation == Rotation::Random || !starred.is_empty() {
+      if let Err(err) = load_apps().await {
+         write(Level::Error, &format!("switching games: {err}"));
+         return;
       }
-      return false;
-   };
-   set_rotation_game(Some(&next));
-   REVISION.set(REVISION.get() + 1);
-   apply().await;
-   true
+      if run != ROTATIONS.get() {
+         return;
+      }
+   }
+   let next = STATE.with_borrow(|state| {
+      let apps = state.apps.as_deref().unwrap_or_default();
+      if options.rotation == Rotation::Random {
+         let pool = apps
+            .iter()
+            .filter(|app| app.id != current)
+            .collect::<Vec<_>>();
+         let count = u64::try_from(pool.len()).ok().filter(|count| *count > 0)?;
+         return Some(pool[usize::try_from(now() % count).ok()?].id.clone());
+      }
+      let valid = starred
+         .iter()
+         .filter(|id| apps.iter().any(|app| app.id == **id))
+         .collect::<Vec<_>>();
+      let at = valid
+         .iter()
+         .position(|id| **id == current)
+         .map_or(0, |index| index + 1);
+      Some((*valid.get(at % valid.len().max(1))?).clone())
+   });
+   match next {
+      Some(next) => save_text(GAMES, next),
+      None if announce && options.rotation == Rotation::Favorites => {
+         notify(
+            "Rotation has no favorites to switch to. Star games in the Game Browser to add them.",
+            ToastKind::Critical,
+         );
+      },
+      None => write(Level::Warn, "rotation has no games to switch to"),
+   }
 }
 
 async fn update_rotation(switch_now: bool) {
-   ROTATION.set(ROTATION.get() + 1);
+   ROTATIONS.set(ROTATIONS.get() + 1);
    let options = Options::load();
    if options.rotation == Rotation::Off {
-      set_rotation_game(None);
-      apply_soon();
       return;
    }
-   let current = rotation_game();
-   let stale = options.rotation == Rotation::Favorites
-      && current.as_ref().is_none_or(|id| !favorites().contains(id));
-   if switch_now || current.is_none() || stale {
+   defer(TAG_ROTATE, ROTATIONS.get());
+   let games = options.games.trim();
+   if switch_now
+      || games.is_empty()
+      || options.rotation == Rotation::Favorites && !favorites().iter().any(|id| id == games)
+   {
       rotate(switch_now).await;
    }
-   defer(TAG_ROTATE, ROTATION.get());
 }
 
-// Game Browser.
-
-fn stack(gap: Space, align: Align) -> Stack {
-   Stack {
-      gap,
-      align,
-      wrap: false,
+/// The Game Browser's button at the top of the window.
+fn add_header() {
+   let placed = Node::create(
+      TAG_BROWSE,
+      &Component::Button(Button {
+         label:    "Game Browser".to_owned(),
+         icon:     Some(Icon::Mana("GameController".to_owned())),
+         style:    ButtonStyle::Icon,
+         active:   false,
+         disabled: false,
+      }),
+   )
+   .and_then(|node| mount(Slot::HeaderActions.name(), &node).map(|held| (node, held)));
+   match placed {
+      Ok(header) => STATE.with_borrow_mut(|state| state.header = Some(header)),
+      Err(err) => write(Level::Info, &format!("no header button: {}", err.name())),
    }
-}
-
-fn text(value: &str, style: TextStyle) -> Component {
-   Component::Text(Text {
-      value: value.to_owned(),
-      style,
-      color: None,
-   })
-}
-
-fn button(label: &str, style: ButtonStyle, active: bool) -> Component {
-   Component::Button(Button {
-      label: label.to_owned(),
-      icon: None,
-      style,
-      active,
-      disabled: false,
-   })
-}
-
-fn idled_ids() -> Vec<String> {
-   STATE.with_borrow(|state| {
-      state
-         .activities
-         .iter()
-         .filter_map(|(json, _)| Value::parse(json)?.get("application_id")?.text())
-         .collect()
-   })
-}
-
-fn status_line() -> String {
-   STATE.with_borrow(|state| {
-      let names = state
-         .activities
-         .iter()
-         .filter_map(|(json, _)| Value::parse(json)?.get("name")?.text())
-         .collect::<Vec<_>>();
-      if names.is_empty() {
-         "Not idling anything.".to_owned()
-      } else {
-         format!("Idling: {}", names.join(", "))
-      }
-   })
-}
-
-fn redraw_status() {
-   let line = status_line();
-   STATE.with_borrow(|state| {
-      if let Some(node) = state.browser.as_ref().and_then(|b| b.status.as_ref()) {
-         let _ = node.update(&text(&line, TextStyle::Muted));
-      }
-   });
-}
-
-fn matches(app: &App, query: &str) -> bool {
-   query.is_empty()
-      || app.name.to_lowercase().contains(query)
-      || app.id == query
-      || app.aliases.iter().any(|alias| alias.to_lowercase().contains(query))
-}
-
-fn row(index: usize, app: &App, idled: bool, starred: bool) -> Result<Node, UiError> {
-   let tag = TAG_ROW + u32::try_from(index).unwrap_or(0) * 2;
-   let line = Node::create(TAG_PAGE, &Component::Row(stack(Space::Sm, Align::Center)))?;
-   line.insert(
-      &Node::create(tag + 1, &button(if starred { "★" } else { "☆" }, ButtonStyle::Ghost, starred))?,
-      None,
-   );
-   line.insert(
-      &Node::create(
-         tag,
-         &button(
-            if idled { "Stop" } else { "Idle" },
-            if idled { ButtonStyle::Danger } else { ButtonStyle::Secondary },
-            idled,
-         ),
-      )?,
-      None,
-   );
-   line.insert(&Node::create(TAG_PAGE, &text(&app.name, TextStyle::Body))?, None);
-   Ok(line)
-}
-
-fn refresh_list() {
-   let idled = idled_ids();
-   let starred = favorites();
-   STATE.with_borrow_mut(|state| {
-      let apps = state.apps.clone().unwrap_or_default();
-      let Some(browser) = state.browser.as_mut() else {
-         return;
-      };
-      let query = browser.query.trim().to_lowercase();
-      browser.shown = apps
-         .iter()
-         .filter(|app| !browser.starred || starred.contains(&app.id))
-         .filter(|app| matches(app, &query))
-         .take(MAX_RESULTS)
-         .cloned()
-         .collect();
-      let Some(list) = &browser.list else {
-         return;
-      };
-      for old in browser.rows.drain(..) {
-         list.remove(&old);
-      }
-      for (index, app) in browser.shown.iter().enumerate() {
-         match row(index, app, idled.contains(&app.id), starred.contains(&app.id)) {
-            Ok(node) => {
-               list.insert(&node, None);
-               browser.rows.push(node);
-            },
-            Err(err) => write(Level::Warn, &format!("game row: {}", err.name())),
-         }
-      }
-      if browser.shown.is_empty()
-         && let Ok(node) = Node::create(TAG_PAGE, &text("No games match.", TextStyle::Muted))
-      {
-         list.insert(&node, None);
-         browser.rows.push(node);
-      }
-   });
-}
-
-async fn open() -> Result<(), String> {
-   load_apps().await?;
-   let ui = |err: UiError| err.name().to_owned();
-   let root =
-      Node::create(TAG_PAGE, &Component::Column(stack(Space::Md, Align::Stretch))).map_err(ui)?;
-   let top = Node::create(TAG_PAGE, &Component::Row(stack(Space::Sm, Align::Center))).map_err(ui)?;
-   top.insert(
-      &Node::create(TAG_SEARCH, &Component::Input(Input {
-         initial:     String::new(),
-         placeholder: "Search games".to_owned(),
-         style:       InputStyle::Plain,
-         multiline:   false,
-      }))
-      .map_err(ui)?,
-      None,
-   );
-   top.insert(
-      &Node::create(TAG_FAVORITES_ONLY, &button("★ Favorites", ButtonStyle::Pill, false))
-         .map_err(ui)?,
-      None,
-   );
-   top.insert(
-      &Node::create(TAG_STOP, &button("Stop all", ButtonStyle::Danger, false)).map_err(ui)?,
-      None,
-   );
-   root.insert(&top, None);
-   let status = Node::create(TAG_PAGE, &text(&status_line(), TextStyle::Muted)).map_err(ui)?;
-   root.insert(&status, None);
-   root.insert(
-      &Node::create(TAG_PAGE, &text(
-         "Idle adds the game to the Games setting's list for this session. Star games to use \
-          them with My favorites rotation.",
-         TextStyle::Muted,
-      ))
-      .map_err(ui)?,
-      None,
-   );
-   let list =
-      Node::create(TAG_PAGE, &Component::Column(stack(Space::Xs, Align::Stretch))).map_err(ui)?;
-   root.insert(&list, None);
-   let mounted = open_page("Game Browser", &root).map_err(ui)?;
-   STATE.with_borrow_mut(|state| {
-      state.browser = Some(Browser {
-         _mounted: Some(mounted),
-         list: Some(list),
-         status: Some(status),
-         ..Browser::default()
-      });
-   });
-   refresh_list();
-   Ok(())
-}
-
-/// Idles or stops one game from the browser. Settings can't be written from
-/// here, so a browser pick rides on rotation's slot: it shows until the next
-/// switch, or until the Games setting changes.
-async fn toggle_game(app: App) {
-   let idled = idled_ids().contains(&app.id);
-   if idled {
-      let options = Options::load();
-      if options.rotation != Rotation::Off || rotation_game().as_deref() == Some(app.id.as_str()) {
-         set_rotation_game(None);
-      }
-      STATE.with_borrow_mut(|state| {
-         state
-            .activities
-            .retain(|(json, _)| !json.contains(&format!("\"application_id\":{}", app.id.to_json())));
-      });
-      if wanted(&options).iter().any(|entry| entry == &app.id || entry.eq_ignore_ascii_case(&app.name)) {
-         toast("GameIdler: this game is in the Games setting, remove it there to stop it for good");
-      }
-      push_now().await;
-   } else {
-      set_rotation_game(Some(&app.id));
-      if Options::load().rotation == Rotation::Off {
-         STATE.with_borrow_mut(|state| {
-            let start = now();
-            state.activities = vec![(activity(&app, start), start)];
-         });
-         push_now().await;
-      } else {
-         REVISION.set(REVISION.get() + 1);
-         apply().await;
-      }
-   }
-   refresh_list();
-}
-
-/// Sends the activity list as it stands, without re-reading the settings.
-async fn push_now() {
-   REVISION.set(REVISION.get() + 1);
-   redraw_status();
-   publish().await;
-}
-
-fn toggle_star(app: &App) {
-   let mut starred = favorites();
-   if let Some(at) = starred.iter().position(|id| id == &app.id) {
-      starred.remove(at);
-   } else {
-      starred.push(app.id.clone());
-   }
-   set_favorites(&starred);
-   refresh_list();
 }
 
 struct GameIdler;
@@ -708,42 +509,53 @@ struct GameIdler;
 #[sunbird_sdk::plugin(
    platform: "desktop",
    settings: Options,
-   grants: [discord_read, discord_write, gateway_send],
-   description: "Shows any detectable PC game as being played, without launching it (Desktop)",
-   version: "1.0.1",
+   grants: [discord_read, discord_write, gateway_send, surfaces],
+   description: "Shows any detectable PC game as being played, without launching it",
+   version: "1.1.0",
+   min_sunbird: "2026.12.25.1200",
    author: "Cindercord",
 )]
 impl Plugin for GameIdler {
    async fn init() -> Result<(), String> {
-      define_settings();
       let frames = intercept(TAG_FRAME, PRESENCE_OP)
          .map_err(|err| format!("can't add games to presence updates: {err:?}"))?;
       STATE.with_borrow_mut(|state| state.frames = Some(frames));
+      match browser::about(ABOUT) {
+         Ok(about) => STATE.with_borrow_mut(|state| state.about = Some(about)),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("no button in the settings: {}", err.name()),
+            );
+         },
+      }
+      add_header();
+      if let Some(id) = storage::get(CURRENT_KEY)
+         .and_then(|json| Value::parse(&json))
+         .and_then(|id| id.text())
+      {
+         if Options::load().rotation != Rotation::Off {
+            save_text(GAMES, id);
+         }
+         storage::delete(CURRENT_KEY);
+      }
       // Discord may not be up yet, and sends its presence itself once it is.
       WARNED.set(true);
-      update_rotation(false).await;
-      apply().await;
+      restart().await;
       WARNED.set(false);
+      update_rotation(false).await;
       Ok(())
    }
 
    async fn setting_changed(key: OptionsKey, _options: Options) {
       match key {
          OptionsKey::Games => {
-            REVISION.set(REVISION.get() + 1);
-            apply().await;
+            browser::refresh();
+            restart().await;
          },
          OptionsKey::Rotation => update_rotation(true).await,
          OptionsKey::RotateMinutes => update_rotation(false).await,
-      }
-      refresh_list();
-   }
-
-   async fn setting_pressed(key: String) {
-      if key == BROWSE_KEY
-         && let Err(err) = open().await
-      {
-         toast(&format!("GameIdler: {err}"));
+         _ => {},
       }
    }
 
@@ -756,27 +568,21 @@ impl Plugin for GameIdler {
 
    async fn deferred(tag: u32, id: u64) {
       match tag {
-         TAG_APPLY => {
-            sleep(300).await;
+         TAG_RETRY => {
+            let waits = FAILURES.get().saturating_sub(1).min(8);
+            sleep((LOAD_RETRY_MS << waits).min(MAX_LOAD_RETRY_MS)).await;
             if id == REVISION.get() {
                apply().await;
             }
          },
          TAG_ROTATE => {
             loop {
-               let mut left = rotate_minutes(&Options::load()) * 60_000;
-               while left > 0 {
-                  let chunk = left.min(3_600_000);
-                  sleep(u32::try_from(chunk).unwrap_or(3_600_000)).await;
-                  if id != ROTATION.get() {
-                     return;
-                  }
-                  left -= chunk;
-               }
-               if !rotate(false).await && Options::load().rotation == Rotation::Off {
+               let wait = rotate_minutes(&Options::load()) * 60_000;
+               sleep(u32::try_from(wait).unwrap_or(3_600_000)).await;
+               if id != ROTATIONS.get() {
                   return;
                }
-               refresh_list();
+               rotate(false).await;
             }
          },
          _ => {},
@@ -784,47 +590,11 @@ impl Plugin for GameIdler {
    }
 
    async fn ui_event(tag: u32, event: Event, _place: Place) {
-      match (tag, event) {
-         (TAG_PAGE, Event::Dismissed) => STATE.with_borrow_mut(|state| state.browser = None),
-         (TAG_SEARCH, Event::Input(value) | Event::Submit(value)) => {
-            STATE.with_borrow_mut(|state| {
-               if let Some(browser) = state.browser.as_mut() {
-                  browser.query = value;
-               }
-            });
-            refresh_list();
-         },
-         (TAG_FAVORITES_ONLY, Event::Press) => {
-            STATE.with_borrow_mut(|state| {
-               if let Some(browser) = state.browser.as_mut() {
-                  browser.starred = !browser.starred;
-               }
-            });
-            refresh_list();
-         },
-         (TAG_STOP, Event::Press) => {
-            set_rotation_game(None);
-            STATE.with_borrow_mut(|state| state.activities.clear());
-            push_now().await;
-            if !Options::load().games.trim().is_empty() || Options::load().rotation != Rotation::Off {
-               toast("GameIdler: stopped. Clear Games and turn Rotation off to keep it stopped");
-            }
-            refresh_list();
-         },
-         (tag, Event::Press) if tag >= TAG_ROW => {
-            let index = ((tag - TAG_ROW) / 2) as usize;
-            let star = (tag - TAG_ROW) % 2 == 1;
-            let app = STATE.with_borrow(|state| {
-               state.browser.as_ref().and_then(|browser| browser.shown.get(index).cloned())
-            });
-            if let Some(app) = app {
-               if star {
-                  toggle_star(&app);
-               } else {
-                  toggle_game(app).await;
-               }
-            }
-         },
+      match event {
+         Event::Dismissed if browser::is_root(tag) => browser::dismissed(),
+         Event::Press if tag == TAG_BROWSE => browser::open().await,
+         Event::Press => browser::pressed(tag).await,
+         Event::Input(value) | Event::Submit(value) => browser::typed(tag, value),
          _ => {},
       }
    }

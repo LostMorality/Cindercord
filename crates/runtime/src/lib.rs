@@ -1222,6 +1222,25 @@ pub fn set_setting(plugin: &str, key: &str, value: Chosen) {
    }
 }
 
+/// Whether `name` is a helper Equicord's plugins share, which its counts and
+/// its switches for every plugin leave out.
+#[must_use]
+pub fn is_api_plugin(name: &str) -> bool {
+   name.ends_with("API")
+}
+
+/// Sets every setting of `plugin` back to its default and starts it anew.
+pub fn reset_settings(plugin: &str) {
+   needs_restart(plugin);
+   if let Some(host) = wasm_owner(plugin) {
+      host.forget_settings(plugin);
+   } else if let Some(engine) = engine() {
+      engine.forget_settings(plugin);
+   }
+   save_choices();
+   reload(plugin);
+}
+
 /// Plugins that asked for a restart, or declare `restart` and were installed,
 /// uninstalled, turned on or off, or had a setting changed, since Discord last
 /// offered to restart.

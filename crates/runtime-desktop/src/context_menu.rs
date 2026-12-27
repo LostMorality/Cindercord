@@ -433,6 +433,8 @@ pub struct ActionMeta {
    pub parent:      Option<u64>,
    pub place:       Option<RowPlace>,
    pub owner:       Owner,
+   /// Whose it is, empty where nothing asks.
+   pub plugin:      String,
    /// Which menu it belongs in.
    pub kind:        MenuTarget,
 }
@@ -642,6 +644,7 @@ pub fn wasm_added(action: &WasmAction) {
             action: action.id,
             child,
          },
+         plugin: action.plugin.clone(),
          kind: action.target,
       }
    };
@@ -686,6 +689,7 @@ pub fn tab_added(tab: &WasmTab) {
       parent:      None,
       place:       None,
       owner:       Owner::Tab(tab.id),
+      plugin:      String::new(),
       kind:        MenuTarget::Message,
    };
    if let Ok(mut guard) = WASM_ACTIONS.write() {
@@ -1106,6 +1110,12 @@ pub fn toolbar_buttons(message: u64) -> Vec<ToolbarButton> {
    actions
       .iter()
       .filter(|action| action.kind == MenuTarget::MessageToolbar && action.parent.is_none())
+      .filter(|action| {
+         !phoenix_runtime::plugin_shelf::is_hidden(
+            phoenix_runtime::plugin_shelf::Buttons::Message,
+            &action.plugin,
+         )
+      })
       .filter(|action| is_action_visible(action, target, None))
       .filter_map(|action| {
          Some(ToolbarButton {
@@ -1127,6 +1137,26 @@ pub fn toolbar_buttons(message: u64) -> Vec<ToolbarButton> {
          })
       })
       .collect()
+}
+
+/// The plugins with a button over messages and its icon, by name.
+pub fn toolbar_owners() -> Vec<(String, Option<phoenix_runtime::IconSpec>)> {
+   let mut owners = ACTIONS
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .filter(|action| action.kind == MenuTarget::MessageToolbar && action.parent.is_none())
+      .filter(|action| !action.plugin.is_empty())
+      .map(|action| {
+         (
+            action.plugin.clone(),
+            crate::mana_icons::spec(action.icon.as_deref()),
+         )
+      })
+      .collect::<Vec<_>>();
+   owners.sort_by(|(a, _), (b, _)| a.cmp(b));
+   owners.dedup_by(|(a, _), (b, _)| a == b);
+   owners
 }
 
 /// Message `message_id` as the menu found it stored, or only its ids.
@@ -4134,6 +4164,7 @@ fn token_meta(row: &TokenRow<'_>) -> ActionMeta {
       parent: row.child.then_some(row.token),
       place: None,
       owner: Owner::Js,
+      plugin: String::new(),
       kind: MenuTarget::Message,
    }
 }
@@ -5332,6 +5363,7 @@ mod tests {
             action: 9,
             child:  Some(0),
          },
+         plugin:      String::new(),
          kind:        MenuTarget::MessageToolbar,
       };
       let target = toolbar_target(900);

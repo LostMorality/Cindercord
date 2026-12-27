@@ -213,6 +213,19 @@ pub fn text(icon: Option<&IconSpec>) -> Option<String> {
    }
 }
 
+/// The icon [`text`] wrote as `icon`.
+pub fn spec(icon: Option<&str>) -> Option<IconSpec> {
+   let icon = icon?;
+   let text = icon.to_owned();
+   Some(if is_picture(icon) {
+      IconSpec::Url(text)
+   } else if icon.trim_start().starts_with('<') {
+      IconSpec::Svg(text)
+   } else {
+      IconSpec::Mana(text)
+   })
+}
+
 /// Whether `icon` is a picture's address.
 pub fn is_picture(icon: &str) -> bool {
    icon.starts_with("https://") || icon.starts_with("http://")

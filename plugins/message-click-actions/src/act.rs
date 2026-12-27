@@ -20,6 +20,7 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   rewrite::enqueue,
    surfaces::call,
    ui::{
       Gesture,
@@ -31,8 +32,12 @@ use sunbird::plugin::{
    },
 };
 use sunbird_sdk::{
+   Event,
+   NoticesOp,
    Surface,
+   ToastKind,
    WindowOp,
+   toast_args,
 };
 
 use crate::{
@@ -156,7 +161,41 @@ fn encode(text: &str) -> String {
       .collect()
 }
 
-async fn request(method: WriteMethod, path: String, what: &str) {
+/// The original's toasts, plain where the host has only those.
+fn say(text: &str, kind: ToastKind) {
+   if call(
+      Surface::Notices.name(),
+      NoticesOp::Toast.name(),
+      &toast_args(text, kind),
+   )
+   .is_err()
+   {
+      toast(text);
+   }
+}
+
+/// Deletes the message. One already gone, which a logger kept in the chat, is
+/// taken out of it.
+async fn delete(clicked: &Clicked) {
+   const NOT_FOUND: u16 = 404;
+   if request(WriteMethod::Delete, clicked.path(), "deleting").await != Some(NOT_FOUND) {
+      return;
+   }
+   let guild = clicked
+      .guild
+      .map_or_else(String::new, |guild| format!(r#","guild_id":"{guild}""#));
+   let gone = format!(
+      r#"{{"id":"{}","channel_id":"{}"{guild}}}"#,
+      clicked.id, clicked.channel
+   );
+   if enqueue(Event::MessageDelete.name(), &gone).is_err() {
+      write(Level::Warn, "a message that is gone stays in the chat");
+   }
+}
+
+/// Sends a request without a body and answers its status, `None` when there was
+/// no answer.
+async fn request(method: WriteMethod, path: String, what: &str) -> Option<u16> {
    let sent = send(Write {
       method,
       path,
@@ -164,9 +203,16 @@ async fn request(method: WriteMethod, path: String, what: &str) {
    })
    .await;
    match sent {
-      Ok(response) if (200..300).contains(&response.status) => {},
-      Ok(response) => write(Level::Warn, &format!("{what}: HTTP {}", response.status)),
-      Err(err) => write(Level::Warn, &format!("{what}: {}", err.name())),
+      Ok(response) => {
+         if !(200..300).contains(&response.status) {
+            write(Level::Warn, &format!("{what}: HTTP {}", response.status));
+         }
+         Some(response.status)
+      },
+      Err(err) => {
+         write(Level::Warn, &format!("{what}: {}", err.name()));
+         None
+      },
    }
 }
 
@@ -176,7 +222,7 @@ async fn react(clicked: &Clicked, room: Room, options: &Options) {
       return;
    }
    if !room.allows(ADD_REACTIONS | READ_MESSAGE_HISTORY) {
-      toast("Cannot react: Missing permissions");
+      say("Cannot react: Missing permissions", ToastKind::Critical);
       return;
    }
    for (index, emoji) in emojis.iter().enumerate() {
@@ -189,13 +235,13 @@ async fn react(clicked: &Clicked, room: Room, options: &Options) {
          sleep(REACTION_GAP_MS).await;
       }
       let path = format!("{}/reactions/{}/@me", clicked.path(), encode(emoji));
-      request(method, path, "reacting").await;
+      _ = request(method, path, "reacting").await;
    }
 }
 
 async fn pin(clicked: &Clicked, room: Room) {
    if !room.allows(MANAGE_MESSAGES) {
-      toast("Cannot pin: Missing permissions");
+      say("Cannot pin: Missing permissions", ToastKind::Critical);
       return;
    }
    let method = if clicked.pinned {
@@ -204,7 +250,7 @@ async fn pin(clicked: &Clicked, room: Room) {
       WriteMethod::Put
    };
    let path = format!("/channels/{}/pins/{}", clicked.channel, clicked.id);
-   request(method, path, "pinning").await;
+   _ = request(method, path, "pinning").await;
 }
 
 /// The part of `action` that Discord's own message box does, for the caller to
@@ -251,25 +297,25 @@ pub async fn run(action: Action, clicked: &Clicked, room: Room, options: &Option
    match action {
       Action::Delete => {
          if clicked.own || clicked.from_my_app || room.moderates() {
-            request(WriteMethod::Delete, clicked.path(), "deleting").await;
+            delete(clicked).await;
          }
       },
       Action::CopyLink => {
          copy(&clicked.link(room));
-         toast("Link copied!");
+         say("Link copied!", ToastKind::Success);
       },
       Action::CopyId => {
          copy(&clicked.id.to_string());
-         toast("Message ID copied!");
+         say("Message ID copied!", ToastKind::Success);
       },
       Action::CopyContent => {
          copy(&clicked.content);
-         toast("Message content copied!");
+         say("Message content copied!", ToastKind::Success);
       },
       Action::CopyUserId => {
          if let Some(author) = clicked.author {
             copy(&author.to_string());
-            toast("User ID copied!");
+            say("User ID copied!", ToastKind::Success);
          }
       },
       Action::Quote => quote(clicked, options),
@@ -307,7 +353,7 @@ fn selection(content: &str) -> Option<String> {
 
 fn quote(clicked: &Clicked, options: &Options) {
    if !clicked.replyable {
-      toast("Cannot quote this message type");
+      say("Cannot quote this message type", ToastKind::Critical);
       return;
    }
    let selected = options

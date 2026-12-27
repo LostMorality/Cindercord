@@ -31,7 +31,11 @@ use sunbird::plugin::{
       Value,
       set,
    },
-   surfaces::call,
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    types::{
       Icon,
       Place,
@@ -48,6 +52,7 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    ComposerOp,
+   MenusKind,
    Slot,
    Surface,
 };
@@ -78,6 +83,13 @@ struct Options {
    )]
    show_icon:   bool,
    #[setting(
+      key = "contextMenu",
+      title = "Context Menu",
+      description = "Add option to toggle the functionality in the chat input context menu",
+      default = true
+   )]
+   show_menu:   bool,
+   #[setting(
       key = "isEnabled",
       title = "Is Enabled",
       description = "Toggle functionality",
@@ -91,6 +103,7 @@ enum Hook {
    Send,
    Button,
    Command,
+   Menu,
 }
 
 macro_rules! tag {
@@ -119,6 +132,7 @@ thread_local! {
    static SEND: RefCell<Option<SendHook>> = const { RefCell::new(None) };
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
    static BUTTON: RefCell<Option<(Node, Mounted)>> = const { RefCell::new(None) };
+   static MENU: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
 }
 
 fn button(enabled: bool) -> Component {
@@ -166,6 +180,24 @@ fn enable(on: bool) {
    }
 }
 
+/// Puts the switch in the message box's right click menu.
+fn listen_menu() {
+   for kind in [MenusKind::Rows, MenusKind::Pressed] {
+      match listen(
+         Hook::Menu.into(),
+         Surface::Menus.name(),
+         kind.name(),
+         r#"{"target":"textarea"}"#,
+      ) {
+         Ok(listener) => MENU.with_borrow_mut(|menu| menu.push(listener)),
+         Err(err) => {
+            write(Level::Warn, &format!("no message box menu: {}", err.name()));
+            return;
+         },
+      }
+   }
+}
+
 fn signed(text: &str, options: &Options) -> String {
    let header = &options.text_header;
    let gap = if header.is_empty() { "" } else { " " };
@@ -194,7 +226,7 @@ struct Signature;
    settings: Options,
    tags: Hook,
    description: "Automated fingerprint/end text",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.24.1700",
    author: "V, rini, Im_Banana, krystalskullofficial",
 )]
@@ -218,6 +250,7 @@ impl Plugin for Signature {
          Ok(command) => COMMAND.set(Some(command)),
          Err(err) => write(Level::Warn, &format!("no /signature: {err:?}")),
       }
+      listen_menu();
       sync_button(&Options::load());
       Ok(())
    }
@@ -239,6 +272,27 @@ impl Plugin for Signature {
 
    async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
       if tag == Hook::Button && matches!(event, UiEvent::Press) {
+         enable(!Options::load().is_enabled);
+      }
+   }
+
+   fn surface_filter(
+      tag: Hook,
+      _area: String,
+      _kind: String,
+      _payload: String,
+   ) -> Option<String> {
+      let options = Options::load();
+      (tag == Hook::Menu && options.show_menu).then(|| {
+         format!(
+            r#"[{{"id":"vc-Signature","label":"Enable Signature","after":"submit-button","checked":{}}}]"#,
+            options.is_enabled
+         )
+      })
+   }
+
+   async fn surface_event(tag: Hook, _area: String, _kind: String, _payload: String) {
+      if tag == Hook::Menu {
          enable(!Options::load().is_enabled);
       }
    }

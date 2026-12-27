@@ -53,6 +53,7 @@ use sunbird_sdk::{
    DecorationsOp,
    Detail,
    Event,
+   PieceDetail,
    Surface,
 };
 
@@ -94,19 +95,26 @@ enum ListMode {
 #[derive(sunbird_sdk::Settings)]
 struct Options {
    #[setting(
+      key = "messageBackgroundColor",
+      title = "Message Background Color",
+      description = "Background color for messages in rich embeds",
+      default = false
+   )]
+   background: bool,
+   #[setting(
       key = "automodEmbeds",
       title = "Automod Embeds",
       description = "Use automod embeds instead of rich embeds (smaller but less info)",
       default = Automod::Never
    )]
-   automod:   Automod,
+   automod:    Automod,
    #[setting(
       key = "listMode",
       title = "List Mode",
       description = "Whether to use ID list as blacklist or whitelist",
       default = ListMode::Blacklist
    )]
-   list_mode: ListMode,
+   list_mode:  ListMode,
    #[setting(
       key = "idList",
       title = "ID List",
@@ -114,7 +122,7 @@ struct Options {
       default = "",
       multiline
    )]
-   id_list:   String,
+   id_list:    String,
 }
 
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
@@ -150,6 +158,7 @@ struct Author {
    id:          Option<u64>,
    username:    Option<String>,
    global_name: Option<String>,
+   avatar:      Option<String>,
 }
 
 #[derive(sunbird_sdk::FromJson)]
@@ -182,11 +191,18 @@ struct Host {
 }
 
 #[derive(Clone, Copy)]
-enum Place {
+enum PlaceKind {
    Server,
    /// The person on the other side, when the cache tells.
    Direct(Option<u64>),
    Group,
+}
+
+#[derive(Clone)]
+struct Place {
+   kind: PlaceKind,
+   /// The address of its picture, for one that has any.
+   icon: Option<String>,
 }
 
 struct Picture {
@@ -201,19 +217,40 @@ struct File {
 
 /// A linked message, as its preview shows it.
 struct Preview {
-   place:   Place,
-   author:  Option<u64>,
-   name:    String,
-   content: String,
-   files:   Vec<File>,
-   embeds:  usize,
+   place:    Place,
+   author:   Option<u64>,
+   /// The address of the author's picture.
+   avatar:   Option<String>,
+   name:     String,
+   content:  String,
+   files:    Vec<File>,
+   embeds:   usize,
    /// Its embeds with text, as markup.
-   cards:   Vec<String>,
-   images:  Vec<Picture>,
+   cards:    Vec<String>,
+   images:   Vec<Picture>,
    stickers: Vec<String>,
    /// Some of it only a rich embed shows.
-   rich:    bool,
-   links:   Vec<Link>,
+   rich:     bool,
+   links:    Vec<Link>,
+}
+
+/// Text of a preview with the round picture in front of it.
+struct Part {
+   text:  String,
+   image: Option<String>,
+}
+
+/// A preview as it is drawn, its parts one after the other.
+struct Shown {
+   parts: Vec<Part>,
+   /// Drawn with all of the message, not as an automod embed.
+   rich:  bool,
+}
+
+impl Shown {
+   fn text(&self) -> String {
+      self.parts.iter().map(|part| part.text.as_str()).collect()
+   }
 }
 
 enum Linked {
@@ -525,6 +562,10 @@ fn preview_of(message: &Message, place: Place, nick: Option<String>) -> Preview 
    Preview {
       place,
       author: message.author.as_ref().and_then(|author| author.id),
+      avatar: message
+         .author
+         .as_ref()
+         .and_then(|author| Some(avatar_url(author.id?, author.avatar.as_deref()))),
       name,
       content: message.content.trim().to_owned(),
       files,
@@ -541,13 +582,26 @@ fn preview_of(message: &Message, place: Place, nick: Option<String>) -> Preview 
    }
 }
 
+/// The picture of person `id`, Discord's own for one without any.
+fn avatar_url(id: u64, hash: Option<&str>) -> String {
+   match hash {
+      Some(hash) => format!("https://cdn.discordapp.com/avatars/{id}/{hash}.webp?size=80"),
+      None => {
+         format!(
+            "https://cdn.discordapp.com/embed/avatars/{}.png",
+            (id >> 22) % 6
+         )
+      },
+   }
+}
+
 /// Where the linked message is, like "Server - #general".
-fn place_label(place: Place, channel: u64) -> String {
-   match place {
-      Place::Server => format!("Server - <#{channel}>"),
-      Place::Direct(Some(user)) => format!("Direct Message - <@{user}>"),
-      Place::Direct(None) => "Direct Message".to_owned(),
-      Place::Group => format!("Group DM - <#{channel}>"),
+fn place_label(place: &Place, channel: u64) -> String {
+   match place.kind {
+      PlaceKind::Server => format!("Server - <#{channel}>"),
+      PlaceKind::Direct(Some(user)) => format!("Direct Message - <@{user}>"),
+      PlaceKind::Direct(None) => "Direct Message".to_owned(),
+      PlaceKind::Group => format!("Group DM - <#{channel}>"),
    }
 }
 
@@ -558,24 +612,59 @@ fn author_line(link: &Link, preview: &Preview) -> String {
 
 /// The message with all its text, files and embeds, and the previews of its
 /// own links.
-fn rich_embed(link: &Link, preview: &Preview, nested: Vec<String>) -> String {
-   let mut lines = vec![
-      format!("-# {}", place_label(preview.place, link.channel)),
-      author_line(link, preview),
+fn rich_embed(link: &Link, preview: &Preview, nested: Vec<Shown>) -> Shown {
+   let mut parts = vec![
+      Part {
+         text:  format!("-# {}", place_label(&preview.place, link.channel)),
+         image: preview.place.icon.clone(),
+      },
+      Part {
+         text:  author_line(link, preview),
+         image: preview.avatar.clone(),
+      },
    ];
+   let mut lines = Vec::new();
    if !preview.content.is_empty() {
       lines.push(preview.content.clone());
    }
    lines.extend(preview.stickers.iter().map(|name| escape_markup(name)));
    lines.extend(preview.files.iter().map(|file| file.name.clone()));
    lines.extend(preview.cards.iter().cloned());
-   lines.extend(nested);
-   lines.join("\n")
+   if !lines.is_empty() {
+      parts.push(Part {
+         text:  lines.join("\n"),
+         image: None,
+      });
+   }
+   Shown {
+      parts: on_lines(parts, nested),
+      rich:  true,
+   }
+}
+
+/// `parts`, then those of `nested`, each starting a line of its own.
+fn on_lines(parts: Vec<Part>, nested: Vec<Shown>) -> Vec<Part> {
+   let mut all = parts;
+   let last = all.len().saturating_sub(1);
+   for part in all.iter_mut().take(last) {
+      part.text.push('\n');
+   }
+   for shown in nested {
+      if let Some(before) = all.last_mut() {
+         before.text.push('\n');
+      }
+      all.extend(shown.parts);
+   }
+   all
 }
 
 /// The message with only its text and pictures.
-fn automod_embed(link: &Link, preview: &Preview) -> String {
-   let mut lines = vec![author_line(link, preview)];
+fn automod_embed(link: &Link, preview: &Preview) -> Shown {
+   let mut parts = vec![Part {
+      text:  author_line(link, preview),
+      image: preview.avatar.clone(),
+   }];
+   let mut lines = Vec::new();
    let text = if !preview.content.is_empty() || preview.files.len() <= preview.images.len() {
       preview.content.clone()
    } else {
@@ -592,8 +681,20 @@ fn automod_embed(link: &Link, preview: &Preview) -> String {
          .filter(|image| !preview.content.contains(&image.url))
          .map(|image| masked(image.label, &image.url)),
    );
-   lines.push(format!("-# {}", place_label(preview.place, link.channel)));
-   lines.join("\n")
+   if !lines.is_empty() {
+      parts.push(Part {
+         text:  lines.join("\n"),
+         image: None,
+      });
+   }
+   parts.push(Part {
+      text:  format!("-# {}", place_label(&preview.place, link.channel)),
+      image: preview.place.icon.clone(),
+   });
+   Shown {
+      parts: on_lines(parts, Vec::new()),
+      rich:  false,
+   }
 }
 
 /// One line without markup, for hosts that draw none under messages.
@@ -629,7 +730,7 @@ impl Walk<'_> {
       author: Option<u64>,
       links: &[Link],
       inside: &[u64],
-   ) -> Vec<String> {
+   ) -> Vec<Shown> {
       let mut out = Vec::new();
       if inside.len() > MAX_DEPTH {
          return out;
@@ -650,7 +751,13 @@ impl Walk<'_> {
             Automod::Never => false,
          };
          out.push(if !state.markup {
-            plain_line(preview)
+            Shown {
+               parts: vec![Part {
+                  text:  plain_line(preview),
+                  image: None,
+               }],
+               rich:  false,
+            }
          } else if automod {
             automod_embed(link, preview)
          } else {
@@ -666,7 +773,7 @@ impl Walk<'_> {
 }
 
 /// The previews under message `id`, and the linked messages still to ask for.
-fn previews(state: &State, id: u64) -> (Vec<String>, Vec<Link>) {
+fn previews(state: &State, id: u64) -> (Vec<Shown>, Vec<Link>) {
    let Some(host) = state.hosts.get(&id) else {
       return (Vec::new(), Vec::new());
    };
@@ -723,9 +830,9 @@ async fn row(query: &str, key: String) -> Option<Vec<String>> {
    )
 }
 
-/// Where channel `id` is. None for one Discord doesn't know, whose links get
-/// no preview.
-async fn place_of(id: u64) -> Option<Place> {
+/// Where channel `id` of `guild` is. None for one Discord doesn't know, whose
+/// links get no preview.
+async fn place_of(id: u64, guild: Option<u64>) -> Option<Place> {
    let cells = row(
       "SELECT CAST(v AS TEXT) FROM channels WHERE k LIKE ? LIMIT 1",
       format!("%:{id:020}"),
@@ -735,15 +842,57 @@ async fn place_of(id: u64) -> Option<Place> {
    Some(match channel.get("type").and_then(|kind| kind.unsigned()) {
       Some(DM) => {
          let first = |key: &str| channel.get(key)?.items().into_iter().next();
-         Place::Direct(
-            first("recipient_ids")
-               .and_then(|id| id.unsigned())
-               .or_else(|| first("recipients")?.get("id")?.unsigned()),
-         )
+         let person = first("recipient_ids")
+            .and_then(|id| id.unsigned())
+            .or_else(|| first("recipients")?.get("id")?.unsigned());
+         let icon = match person {
+            Some(person) => {
+               let hash = value_of("SELECT json_extract(CAST(v AS TEXT), '$.avatar') FROM users WHERE k = ? LIMIT 1", person).await;
+               Some(avatar_url(person, hash.as_deref()))
+            },
+            None => None,
+         };
+         Place {
+            kind: PlaceKind::Direct(person),
+            icon,
+         }
       },
-      Some(GROUP_DM) => Place::Group,
-      _ => Place::Server,
+      Some(GROUP_DM) => {
+         Place {
+            kind: PlaceKind::Group,
+            icon: field(&channel, &["icon"])
+               .map(|hash| format!("https://cdn.discordapp.com/channel-icons/{id}/{hash}.webp?size=80")),
+         }
+      },
+      _ => {
+         Place {
+            kind: PlaceKind::Server,
+            icon: match guild {
+               Some(guild) => {
+                  value_of(
+                     "SELECT coalesce(json_extract(CAST(v AS TEXT), '$.properties.icon'), \
+                      json_extract(CAST(v AS TEXT), '$.icon')) FROM guilds WHERE k = ? LIMIT 1",
+                     guild,
+                  )
+                  .await
+                  .map(|hash| {
+                     format!("https://cdn.discordapp.com/icons/{guild}/{hash}.webp?size=80")
+                  })
+               },
+               None => None,
+            },
+         }
+      },
    })
+}
+
+/// The text `query` finds in the row of `id`, `None` for an empty one.
+async fn value_of(query: &str, id: u64) -> Option<String> {
+   row(query, format!("{id:020}"))
+      .await?
+      .into_iter()
+      .next()
+      .filter(|text| !text.is_empty())
 }
 
 /// The author's nickname in the link's server.
@@ -767,7 +916,7 @@ enum Fetched {
 }
 
 async fn fetch_message(link: &Link) -> Fetched {
-   let Some(place) = place_of(link.channel).await else {
+   let Some(place) = place_of(link.channel, link.guild).await else {
       return Fetched::Retry;
    };
    if let Some(message) = cached_message(link.message).await {
@@ -882,7 +1031,7 @@ fn note_message(payload: &Payload, created: bool) {
       if !created && let Some(Linked::Found(preview)) = state.linked.get_mut(&id) {
          if let Some(message) = &edited {
             let name = preview.name.clone();
-            **preview = preview_of(message, preview.place, Some(name));
+            **preview = preview_of(message, preview.place.clone(), Some(name));
          } else if !content.trim().is_empty() {
             preview.content = content.trim().to_owned();
             preview.links = links.clone();
@@ -911,9 +1060,9 @@ struct MessageLinkEmbeds;
    tags: Hook,
    grants: [gateway, discord_read, surfaces],
    description: "Adds a preview to messages that link another message",
-   version: "1.1.0",
+   version: "1.1.1",
    min_sunbird: "2026.12.24.0100",
-   author: "Cindercord",
+   author: "sunnie, V, RyanCaoDev",
 )]
 impl Plugin for MessageLinkEmbeds {
    async fn init() -> Result<(), String> {
@@ -989,7 +1138,7 @@ impl Plugin for MessageLinkEmbeds {
 
    fn render(tag: Hook, id: u64) -> Option<Rendered> {
       let place = tag.place()?;
-      let (text, ask) = STATE.with_borrow_mut(|state| {
+      let (shown, ask) = STATE.with_borrow_mut(|state| {
          if !state.hosts.contains_key(&id) {
             return (None, place == 0 && state.asked.insert(id));
          }
@@ -999,13 +1148,34 @@ impl Plugin for MessageLinkEmbeds {
       if ask {
          defer(Hook::Preview.into(), id);
       }
-      let text = text?;
+      let shown = shown?;
       let markup = STATE.with_borrow(|state| state.markup);
+      // A rich embed's message gets the darker color of its own on request.
+      let (fill, edge) = if shown.rich && Options::load().background {
+         ("background-base-lower", "border-subtle")
+      } else {
+         ("background-surface-high", "background-base-lower")
+      };
+      let images = shown
+         .parts
+         .iter()
+         .map(|part| part.image.as_deref().into_iter().collect::<Vec<_>>())
+         .collect::<Vec<_>>();
+      let details = images
+         .iter()
+         .map(|images| {
+            PieceDetail {
+               images,
+               ..PieceDetail::default()
+            }
+         })
+         .collect::<Vec<_>>();
       // Phones and older hosts draw no box, so there a quote's bar stands for it.
       let boxed = || {
          let detail = Detail {
-            background: Some("background-surface-high"),
-            border: Some("background-base-lower"),
+            pieces: &details,
+            background: Some(fill),
+            border: Some(edge),
             ..Detail::default()
          };
          STATE.with_borrow(|state| state.boxes)
@@ -1016,18 +1186,25 @@ impl Plugin for MessageLinkEmbeds {
             )
             .is_ok()
       };
-      Some(Rendered {
-         pieces: vec![Piece {
-            text:  if markup && !boxed() {
-               format!(">>> {text}")
-            } else {
-               text
-            },
+      let piece = |text: String| {
+         Piece {
+            text,
             color: None,
             icons: Vec::new(),
-         }],
-         tint:   None,
-      })
+         }
+      };
+      let pieces = if markup && boxed() {
+         shown
+            .parts
+            .into_iter()
+            .map(|part| piece(part.text))
+            .collect()
+      } else if markup {
+         vec![piece(format!(">>> {}", shown.text()))]
+      } else {
+         vec![piece(shown.text())]
+      };
+      Some(Rendered { pieces, tint: None })
    }
 
    async fn deferred(_tag: Hook, id: u64) {

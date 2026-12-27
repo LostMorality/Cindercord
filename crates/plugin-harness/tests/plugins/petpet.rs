@@ -98,6 +98,20 @@ fn has_page(app: &App) -> bool {
    catch_unwind(AssertUnwindSafe(|| app.page().title().to_owned())).is_ok()
 }
 
+/// Runs the command and returns what it says in the chat.
+fn told(app: &App, picked: Vec<Argument>) -> String {
+   let said = RefCell::new(Vec::new());
+   assert_eq!(app.command_with("petpet", picked), CommandOutcome::Nothing);
+   app.wait_until("the answer", |app| {
+      said.borrow_mut().extend(app.enqueued(|_| {}));
+      !said.borrow().is_empty()
+   });
+   assert_eq!(app.toasts(), Vec::<String>::new());
+   let said = said.into_inner();
+   assert_eq!(said.len(), 1);
+   said[0]["content"].as_str().expect("text").to_owned()
+}
+
 /// Runs the command until it shows the gif or says why not.
 fn run(app: &App, picked: Vec<Argument>) {
    let said = app.toasts().len();
@@ -210,27 +224,26 @@ scenario!(sends_nothing_when_canceled, |app| {
 scenario!(refuses_what_it_cannot_make, |app| {
    let _channel = ready(app);
 
-   run(app, Vec::new());
-   run(app, vec![picked("delay", Value::Integer(10)), url()]);
+   assert_eq!(told(app, Vec::new()), "No Image specified!");
+   assert_eq!(
+      told(app, vec![picked("delay", Value::Integer(10)), url()]),
+      "Delay must be at least 20."
+   );
    // The picker is closed without a file.
-   run(app, vec![picked("image", Value::Boolean(true))]);
-
-   assert_eq!(app.toasts(), [
-      "No Image specified!",
-      "Delay must be at least 20.",
-      "No Image specified!",
-   ]);
+   assert_eq!(
+      told(app, vec![picked("image", Value::Boolean(true))]),
+      "No Image specified!"
+   );
 });
 
 scenario!(says_when_the_image_does_not_load, |app| {
    let _channel = ready(app);
    app.web(PICTURE, 404, &"");
 
-   run(app, vec![url()]);
-
-   assert_eq!(app.toasts(), [format!(
-      "An error occurred while loading {PICTURE}. Check the console for more info."
-   )]);
+   assert_eq!(
+      told(app, vec![url()]),
+      format!("An error occurred while loading {PICTURE}. Check the console for more info.")
+   );
 });
 
 scenario!(takes_the_avatar_of_a_person, |app| {
@@ -280,11 +293,10 @@ scenario!(says_when_the_person_is_unknown, |app| {
       &json!({"message": "Unknown User"}),
    );
 
-   run(app, vec![picked("user", Value::User(NOBODY))]);
-
-   assert_eq!(app.toasts(), [
+   assert_eq!(
+      told(app, vec![picked("user", Value::User(NOBODY))]),
       "Failed to fetch user. Check the console for more info."
-   ]);
+   );
 });
 
 scenario!(reads_a_large_picture_in_steps, |app| {
@@ -304,11 +316,10 @@ scenario!(refuses_a_picture_too_large_to_read, |app| {
    huge[22..26].copy_from_slice(&6000_u32.to_le_bytes());
    app.web_bytes(PICTURE, 200, &huge);
 
-   run(app, vec![url()]);
-
-   assert_eq!(app.toasts(), [format!(
-      "An error occurred while loading {PICTURE}. Check the console for more info."
-   )]);
+   assert_eq!(
+      told(app, vec![url()]),
+      format!("An error occurred while loading {PICTURE}. Check the console for more info.")
+   );
 });
 
 scenario!(sends_nothing_as_an_account_switched_to_before_send, |app| {

@@ -18,8 +18,6 @@ use crate::{
          Component,
          Dialog,
          DialogSize,
-         Input,
-         InputStyle,
          Justify,
          Label,
          Mounted,
@@ -59,7 +57,6 @@ const COLUMN: BoxStyle = BoxStyle {
 
 struct Editor {
    picked:  Picked,
-   select:  Node,
    save:    Node,
    _root:   Node,
    _footer: Node,
@@ -78,9 +75,7 @@ thread_local! {
    static EDITOR: RefCell<Option<Editor>> = const { RefCell::new(None) };
 }
 
-/// The zones whose name or offset holds `query`.
-fn select(query: &str, selected: Option<&String>) -> Select {
-   let query = query.trim().to_lowercase();
+fn select(selected: Option<&String>) -> Select {
    let now = now();
    Select {
       entries:  zones::listed()
@@ -91,21 +86,18 @@ fn select(query: &str, selected: Option<&String>) -> Select {
                label: format!("{name} ({})", zone.at(now).1),
             }
          })
-         .filter(|entry| {
-            let label = entry.label.to_lowercase();
-            label.contains(&query) || label.replace('_', " ").contains(&query)
-         })
          .collect(),
       selected: selected.cloned(),
    }
 }
 
+/// A danger button is solid red, as the original's.
 fn button(label: &str, style: ButtonStyle, disabled: bool) -> Component {
    Component::Button(Button {
       label: label.to_owned(),
       icon: None,
       style,
-      active: false,
+      active: style == ButtonStyle::Danger,
       disabled,
    })
 }
@@ -127,19 +119,10 @@ fn build(picked: Picked) -> Result<Editor, UiError> {
       })?,
       None,
    );
-   root.insert(
-      &Node::create(
-         Hook::Search.into(),
-         &Component::Input(Input {
-            initial:     String::new(),
-            placeholder: "Select a Timezone".to_owned(),
-            style:       InputStyle::Search,
-            multiline:   false,
-         }),
-      )?,
-      None,
-   );
-   let select = Node::create_select(Hook::Zone.into(), &select("", picked.zone.as_ref()))?;
+   let select = Node::create_select(Hook::Zone.into(), &select(picked.zone.as_ref()))?;
+   if let Err(err) = select.set_select_search(Some("Select a Timezone")) {
+      write(Level::Info, &format!("no search for zones: {}", err.name()));
+   }
    root.insert(&select, None);
    let footer = Node::create(
       Hook::Dialog.into(),
@@ -171,7 +154,6 @@ fn build(picked: Picked) -> Result<Editor, UiError> {
    )?;
    Ok(Editor {
       picked,
-      select,
       save,
       _root: root,
       _footer: footer,
@@ -191,16 +173,6 @@ pub fn open(picked: Picked) {
 /// Closes the dialog, and gives what it held.
 pub fn close() -> Option<Picked> {
    EDITOR.take().map(|editor| editor.picked)
-}
-
-pub fn search(query: &str) {
-   EDITOR.with_borrow(|editor| {
-      if let Some(editor) = editor {
-         let _ = editor
-            .select
-            .update_select(&select(query, editor.picked.zone.as_ref()));
-      }
-   });
 }
 
 pub fn pick(zone: String) {

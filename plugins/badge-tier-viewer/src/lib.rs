@@ -33,6 +33,7 @@ use sunbird::plugin::{
       DialogSize,
       Image,
       Justify,
+      Label,
       MenuAction,
       MenuTarget,
       Mounted,
@@ -65,6 +66,16 @@ const LOCK: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"18\" heigh
                     viewBox=\"0 0 24 24\"><path d=\"M7 10V7a5 5 0 0 1 10 0v3h1a2 2 0 0 1 2 2v8a2 \
                     2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h1Zm2 0h6V7a3 3 0 0 0-6 \
                     0v3Z\"/></svg>";
+
+const EYE: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" \
+                   stroke=\"#fff\" stroke-width=\"2\" stroke-linecap=\"round\" \
+                   stroke-linejoin=\"round\"><path d=\"M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 \
+                   12Z\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/></svg>";
+const EYE_CLOSED: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" \
+                          fill=\"none\" stroke=\"#fff\" stroke-width=\"2\" \
+                          stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M2 \
+                          12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z\"/><circle cx=\"12\" \
+                          cy=\"12\" r=\"3\"/><path d=\"M3 3l18 18\"/></svg>";
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
@@ -434,15 +445,28 @@ fn hero(badge: &Badge, reveal: bool) -> Result<Node, UiError> {
          TAG_EYE,
          &Component::Button(Button {
             label:    tip.to_owned(),
-            icon:     Some(Icon::Mana(
-               if reveal { "Eye" } else { "EyeSlash" }.to_owned(),
+            icon:     Some(Icon::Svg(
+               if reveal { EYE } else { EYE_CLOSED }.to_owned(),
             )),
             style:    ButtonStyle::Icon,
             active:   reveal,
             disabled: false,
          }),
       )?;
-      row.insert(&eye, None);
+      // Faint while the shown tier is one it changes nothing on.
+      let frame = Node::create_box(TAG_INERT, &BoxStyle {
+         opacity: if owned { 0.45 } else { 1.0 },
+         hover: owned.then(|| {
+            BoxHover {
+               background: None,
+               border:     None,
+               opacity:    0.8,
+            }
+         }),
+         ..plain_box()
+      })?;
+      frame.insert(&eye, None);
+      row.insert(&frame, None);
    }
    Ok(row)
 }
@@ -451,14 +475,16 @@ fn tier_button(tag: u32, tier: &Tier, selected: bool) -> Result<Node, UiError> {
    let button = Node::create_box(tag, &BoxStyle {
       width: Some(104),
       padding: (6, 8),
-      background: selected.then(|| "background-mod-subtle".to_owned()),
+      background: selected.then(|| "background-mod-normal".to_owned()),
       border: Some(if selected { "text-brand" } else { "#00000000" }.to_owned()),
       border_width: 2,
       radius: 8,
-      hover: Some(BoxHover {
-         background: Some("background-mod-subtle".to_owned()),
-         border:     None,
-         opacity:    1.0,
+      hover: (!selected).then(|| {
+         BoxHover {
+            background: Some("background-mod-subtle".to_owned()),
+            border:     None,
+            opacity:    1.0,
+         }
       }),
       pressable: true,
       ..plain_box()
@@ -491,10 +517,14 @@ fn badge_block(index: usize, badge: &Badge, reveal: bool) -> Result<Node, UiErro
       return Ok(block);
    }
    block.insert(
-      &Node::create(
-         TAG_INERT,
-         &text("Click a tier to see it above.".to_owned(), TextStyle::Muted),
-      )?,
+      &Node::create_label(TAG_INERT, &Label {
+         text:    "Click a tier to see it above.".to_owned(),
+         size:    12,
+         weight:  400,
+         color:   Some("text-muted".to_owned()),
+         opacity: 1.0,
+         clip:    false,
+      })?,
       None,
    );
    let grid = Node::create(
@@ -605,7 +635,7 @@ struct BadgeTierViewer;
    platform: "desktop",
    settings: Options,
    description: "Adds Badge tiers to the menu on people. Click any tier to preview it in the big badge view. An eye button next to it shows locked tiers either locked or the way they look once unlocked.",
-   version: "0.1.3",
+   version: "0.1.4",
    author: "Cindercord",
 )]
 impl Plugin for BadgeTierViewer {

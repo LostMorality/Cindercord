@@ -43,7 +43,7 @@ use crate::{
 
 pub const CALENDAR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M19 3h-1V1h-2v2H8V1H6v2H5c-1.11 0-1.99.9-1.99 2L3 19a2 2 0 0 0 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 16H5V8h14v11zM9 10H7v2h2v-2zm4 0h-2v2h2v-2zm4 0h-2v2h2v-2zm-8 4H7v2h2v-2zm4 0h-2v2h2v-2zm4 0h-2v2h2v-2z"/></svg>"##;
 const TIMER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M15 1H9v2h6V1zm-4 13h2V8h-2v6zm8.03-6.61l1.42-1.42c-.43-.51-.9-.99-1.41-1.41l-1.42 1.42A8.962 8.962 0 0 0 12 4c-4.97 0-9 4.03-9 9s4.03 9 9 9 9-4.03 9-9c0-2.12-.74-4.07-1.97-5.61zM12 20c-3.87 0-7-3.13-7-7s3.13-7 7-7 7 3.13 7 7-3.13 7-7 7z"/></svg>"##;
-const ERROR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#da373c" d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z"/></svg>"##;
+const ERROR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path class="status-danger" fill="#f23f43" d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z"/></svg>"##;
 
 /// The most of a message the list shows.
 const MOST: usize = 200;
@@ -102,7 +102,8 @@ fn button(tag: u32, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
          label: label.to_owned(),
          icon: None,
          style,
-         active: false,
+         // Solid red, like Discord's own.
+         active: style == ButtonStyle::Danger,
          disabled: false,
       }),
    )
@@ -184,8 +185,8 @@ impl When {
       let body = Self::draw(false, "5", "", None)?;
       let root = around(WHEN, &COLUMN, &[&target, &body])?;
       let footer = footer(WHEN, &[
-         button(CANCEL, "Cancel", ButtonStyle::Secondary)?,
          button(SCHEDULE, "Schedule", ButtonStyle::Primary)?,
+         button(CANCEL, "Cancel", ButtonStyle::Secondary)?,
       ])?;
       Ok(Self {
          account,
@@ -213,8 +214,7 @@ impl When {
          around(
             0,
             &BoxStyle {
-               padding: (0, 8),
-               margin: (0, 8),
+               margin: (16, 8),
                ..COLUMN
             },
             &[&label(text, 12, 700, "text-muted")?],
@@ -375,7 +375,14 @@ fn item(index: u32, queued: &Queued, info: &Info) -> Result<Node, UiError> {
    let about = around(0, &BoxStyle { gap: 4, ..COLUMN }, &[
       &name,
       &when,
-      &label(&short(&queued.content), 16, 400, "text-default")?,
+      &around(
+         0,
+         &BoxStyle {
+            margin: (4, 0),
+            ..COLUMN
+         },
+         &[&label(&short(&queued.content), 16, 400, "text-default")?],
+      )?,
    ])?;
    around(
       0,
@@ -445,13 +452,15 @@ impl List {
    pub fn open(items: &[(Queued, Info)]) -> Result<Self, UiError> {
       let rows = rows(items)?;
       let root = around(LIST, &COLUMN, &[&rows])?;
-      let footer = footer(LIST, &[button(CLOSE, "Close", ButtonStyle::Secondary)?])?;
-      let clear = if items.is_empty() {
-         None
+      let close = button(CLOSE, "Close", ButtonStyle::Secondary)?;
+      let (footer, clear) = if items.is_empty() {
+         (footer(LIST, &[close])?, None)
       } else {
          let clear = button(CLEAR, "Clear All", ButtonStyle::Danger)?;
+         let footer = footer(LIST, &[])?;
          footer.insert(&clear, None);
-         Some(clear)
+         footer.insert(&close, None);
+         (footer, Some(clear))
       };
       Ok(Self {
          ids: ids(items),

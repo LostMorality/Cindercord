@@ -160,6 +160,75 @@ fn limited(options: &Options) -> Option<Statement> {
    ))
 }
 
+/// What the cleanup setting takes off the logs: messages servers sent before
+/// `before`, except in the channel `open`. Ids sort by when their message was
+/// sent.
+struct Aged {
+   before: u64,
+   open:   Option<u64>,
+}
+
+impl Aged {
+   fn takes(&self, id: u64, entry: &Entry) -> bool {
+      id < self.before && entry.guild.is_some() && entry.channel != self.open
+   }
+}
+
+fn aged(options: &Options) -> Option<Aged> {
+   let minutes = options.cleanup_minutes;
+   // Discord is younger than that many minutes.
+   let minutes = (minutes.is_finite() && minutes > 0.0).then(|| minutes.min(5.0e7))?;
+   let since = now()
+      .saturating_sub((minutes * 60_000.0) as u64)
+      .saturating_sub(DISCORD_EPOCH);
+   Some(Aged {
+      before: since << 22,
+      open:   current_place().channel.filter(|_| options.preserve_current),
+   })
+}
+
+/// Cleans the logs by age. Never queued, since the channel it spares is the one
+/// open right now.
+async fn clean(options: &Options) -> Result<(), String> {
+   let Some(aged) = aged(options) else {
+      return Ok(());
+   };
+   let gone = STATE.with_borrow(|state| {
+      CLEANED.with_borrow_mut(|cleaned| {
+         cleaned.retain(|id| state.seen.contains_key(id));
+         let known = cleaned.len();
+         cleaned.extend(
+            state
+               .seen
+               .iter()
+               .filter(|(id, entry)| has_history(entry) && aged.takes(**id, entry))
+               .map(|(&id, _)| id),
+         );
+         cleaned.len() > known
+      })
+   });
+   logs::clean(gone, |id, entry| aged.takes(id, entry));
+   if ENABLED.get() {
+      let gone = database::execute(
+         "DELETE FROM history WHERE id<? AND channel IS NOT ? AND json_extract(entry,'$.guild') \
+          IS NOT NULL"
+            .into(),
+         vec![key(aged.before), aged.open.map_or(Value::Null, key)],
+      )
+      .await?;
+      if gone > 0 {
+         database::execute(pictures::ORPHANS.into(), vec![]).await?;
+      }
+   }
+   Ok(())
+}
+
+/// Whether the cleanup took message `id` off the logs. Its marks in the chat
+/// stay, like the original's.
+pub(super) fn cleaned(id: u64) -> bool {
+   CLEANED.with_borrow(|cleaned| cleaned.contains(&id))
+}
+
 /// Goes up whenever something is cleared, or another account is signed in.
 pub(super) fn generation() -> u64 {
    PENDING.with_borrow(|pending| pending.generation)
@@ -192,6 +261,8 @@ struct Pending {
 thread_local! {
    static ENABLED: Flag<bool> = const { Flag::new(false) };
    static PENDING: RefCell<Pending> = RefCell::new(Pending::default());
+   /// Messages in memory the cleanup took off the logs, until they change.
+   static CLEANED: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
 }
 
 fn queue(change: impl FnOnce(&mut Pending)) {
@@ -205,10 +276,13 @@ fn queue(change: impl FnOnce(&mut Pending)) {
 }
 
 pub(super) fn changed(id: u64) {
+   CLEANED.with_borrow_mut(|cleaned| cleaned.remove(&id));
    if ENABLED.get() {
       queue(|pending| {
          pending.dirty.insert(id);
       });
+   } else if Options::load().cleanup_minutes > 0.0 {
+      queue(|_| {});
    }
 }
 
@@ -426,7 +500,8 @@ pub(super) fn prune() {
    let options = Options::load();
    let oldest = cutoff(&options);
    let limited = limited(&options);
-   if ENABLED.get() && (oldest > 0 || limited.is_some()) {
+   let aged = aged(&options).is_some();
+   if ENABLED.get() && (oldest > 0 || limited.is_some() || aged) {
       queue(|pending| {
          pending
             .commands
@@ -436,6 +511,8 @@ pub(super) fn prune() {
          pending.commands.extend(limited);
          pending.commands.push(statement(pictures::ORPHANS, vec![]));
       });
+   } else if aged {
+      queue(|_| {});
    }
 }
 
@@ -608,8 +685,10 @@ async fn drain() -> Result<(), String> {
    loop {
       let mut batch = PENDING.with_borrow_mut(|p| std::mem::take(&mut p.commands));
       if !batch.is_empty() {
-         batch.extend(limited(&Options::load()));
+         let options = Options::load();
+         batch.extend(limited(&options));
          commit(batch).await?;
+         clean(&options).await?;
          continue;
       }
       let Some(account) = STATE.with_borrow(|s| s.account) else {
@@ -652,7 +731,11 @@ async fn drain() -> Result<(), String> {
 }
 
 pub(super) async fn flush() {
-   let drained = drain().await;
+   let mut drained = drain().await;
+   // Nothing is written with the history off, and the logs in memory age too.
+   if !ENABLED.get() && drained.is_ok() {
+      drained = clean(&Options::load()).await;
+   }
    let told = PENDING.with_borrow_mut(|pending| {
       pending.running = false;
       std::mem::replace(&mut pending.failed, drained.is_err())

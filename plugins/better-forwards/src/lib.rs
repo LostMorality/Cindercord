@@ -1,3 +1,7 @@
+//! Port of Equicord's BetterForwards by thororen, sadan, nin0dev,
+//! VillainsRule and Davri.
+//! https://github.com/Equicord/Equicord/tree/main/src/equicordplugins/betterForwards
+
 use std::{
    cell::RefCell,
    collections::BTreeMap,
@@ -278,9 +282,11 @@ fn messages(message: &Value, source: &Source, preface: Preface) -> Vec<String> {
    out
 }
 
-async fn resend(destination: u64, source: &Source) -> Result<(), String> {
+/// Sends `source` as text, and answers what Discord made of the last message.
+async fn resend(destination: u64, source: &Source) -> Result<Response, String> {
    let message = fetch(source).await?;
    let preface = Options::load().forward_preface;
+   let mut sent = None;
    for text in messages(&message, source, preface) {
       let response = send(Write {
          method: WriteMethod::Post,
@@ -296,8 +302,9 @@ async fn resend(destination: u64, source: &Source) -> Result<(), String> {
                .unwrap_or_else(|| format!("HTTP {}", response.status)),
          );
       }
+      sent = Some(response);
    }
-   Ok(())
+   sent.ok_or_else(|| "there is no text to send".to_owned())
 }
 
 struct BetterForwards;
@@ -305,9 +312,9 @@ struct BetterForwards;
 #[sunbird_sdk::plugin(
    settings: Options,
    grants: [discord_write],
-   description: "Resends forwards Discord refuses as quoted text, and can keep you in the channel after forwarding",
-   version: "1.0.3",
-   author: "Cindercord",
+   description: "Message forward utilities including NSFW bypass and UI improvements.",
+   version: "1.1.0",
+   author: "thororen, sadan, nin0dev, VillainsRule, Davri",
    tags: Hook,
 )]
 impl Plugin for BetterForwards {
@@ -400,9 +407,13 @@ impl Plugin for BetterForwards {
          return None;
       }
       match resend(destination, &source).await {
-         Ok(()) => toast("Forward failed, sent it as text instead"),
-         Err(err) => toast(&format!("Forward failed, and resending it did too ({err})")),
+         // As the original, which takes the forward for sent and says nothing
+         // of it having failed.
+         Ok(sent) => Some(sent),
+         Err(err) => {
+            toast(&format!("Forward failed, and resending it did too ({err})"));
+            None
+         },
       }
-      None
    }
 }

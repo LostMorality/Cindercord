@@ -9,6 +9,7 @@ use crate::{
    Hook,
    Preset,
    SAVED,
+   emoji_url,
    proto::Custom,
    sunbird::plugin::{
       log::{
@@ -123,7 +124,7 @@ fn emoji_node(emoji: &Emoji) -> Result<Node, UiError> {
          Node::create(
             Hook::Dialog.into(),
             &Component::Image(Image {
-               url:    format!("https://cdn.discordapp.com/emojis/{id}.webp?size=48"),
+               url:    emoji_url(id),
                width:  24,
                height: 24,
             }),

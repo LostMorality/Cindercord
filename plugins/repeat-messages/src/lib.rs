@@ -44,7 +44,6 @@ const ROW: &str = "vc-repeat";
 const REPEAT: &str = "Repeat";
 const REPEAT_AND_REPLY: &str = "Repeat and Reply";
 const BUTTON: &str = "Repeat (Click) / Repeat and Reply (Shift + Click)";
-const ROW_ICON: &str = "Refresh";
 const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -960 960 960"><path d="m274-200 34 34q12 12 11.5 28T308-110q-12 12-28.5 12.5T251-109L148-212q-6-6-8.5-13t-2.5-15q0-8 2.5-15t8.5-13l103-103q12-12 28.5-11.5T308-370q11 12 11.5 28T308-314l-34 34h406v-120q0-17 11.5-28.5T720-440q17 0 28.5 11.5T760-400v120q0 33-23.5 56.5T680-200H274Zm412-480H280v120q0 17-11.5 28.5T240-520q-17 0-28.5-11.5T200-560v-120q0-33 23.5-56.5T280-760h406l-34-34q-12-12-11.5-28t11.5-28q12-12 28.5-12.5T709-851l103 103q6 6 8.5 13t2.5 15q0 8-2.5 15t-8.5 13L709-589q-12 12-28.5 11.5T652-590q-11-12-11.5-28t11.5-28l34-34Z"/></svg>"#;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
@@ -136,17 +135,17 @@ async fn repeat(message: &Value) {
    toast(&format!("Could not repeat the message ({failed})"));
 }
 
-fn row(label: &str, icon: Icon) -> Choice {
+fn row(label: &str) -> Choice {
    Choice {
       label:  label.to_owned(),
-      icon:   Some(icon),
+      icon:   Some(Icon::Svg(ICON.to_owned())),
       danger: false,
    }
 }
 
 fn action(label: &str) -> MessageAction {
    MessageAction {
-      row:         row(label, Icon::Mana(ROW_ICON.to_owned())),
+      row:         row(label),
       priority:    0,
       conditional: label == REPEAT,
       children:    Vec::new(),
@@ -188,7 +187,7 @@ struct RepeatMessages;
    platform: "desktop",
    grants: [discord_write, surfaces],
    description: "Allows you to repeat messages quickly. If you hold shift while clicking the Repeat option, it will reply to the message.",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Tolgchu, thororen",
    min_sunbird: "2026.12.24.1700",
    tags: Hook,
@@ -197,7 +196,7 @@ impl Plugin for RepeatMessages {
    async fn init() -> Result<(), String> {
       let mut state = State::default();
       match add_hover_button(Hook::Button.into(), &HoverButton {
-         row:         row(BUTTON, Icon::Svg(ICON.to_owned())),
+         row:         row(BUTTON),
          priority:    0,
          conditional: false,
       }) {
@@ -239,7 +238,8 @@ impl Plugin for RepeatMessages {
          REPEAT
       };
       Some(format!(
-         r#"[{{"id":"{ROW}","label":"{label}","icon":"{ROW_ICON}","after":"reply","group":["copy-text"]}}]"#
+         r#"[{{"id":"{ROW}","label":"{label}","icon":{},"after":"reply","group":["copy-text"]}}]"#,
+         ICON.to_json()
       ))
    }
 

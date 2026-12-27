@@ -626,7 +626,7 @@ struct UserVoiceShow;
    platform: "desktop",
    grants: [gateway, surfaces],
    description: "Shows an indicator when a user is in a Voice Channel",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Nuckyz, LordElias, omaw",
    min_sunbird: "2026.12.25.1200",
    tags: Hook,
@@ -788,6 +788,7 @@ impl Plugin for UserVoiceShow {
       if tooltips {
          let piece = PieceDetail {
             tooltip: Some(&shown.tooltip),
+            color: Some("interactive-icon-default"),
             ..PieceDetail::default()
          };
          let detail = Detail {
@@ -811,7 +812,9 @@ impl Plugin for UserVoiceShow {
             color: Some(MUTED),
             icons: vec![Glyph {
                art:   GlyphArt::Svg(shown.look.svg(side)),
-               color: Some(MUTED),
+               // Members' rows give icons the piece's color, which is the
+               // theme's own. Headers need one said.
+               color: (tag == Hook::Messages).then_some(MUTED),
                uri:   None,
             }],
          }],

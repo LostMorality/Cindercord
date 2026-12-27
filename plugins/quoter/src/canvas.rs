@@ -186,6 +186,39 @@ impl Canvas {
       Ok(bytes)
    }
 
+   /// A PNG with its corners cut round, `radius` pixels wide.
+   pub fn rounded(&self, radius: f32) -> Result<Vec<u8>, String> {
+      let (width, height) = (self.width as f32, self.height as f32);
+      let mut pixels = Vec::with_capacity(self.rgb.len() / 3 * 4);
+      for (index, pixel) in self.rgb.as_chunks::<3>().0.iter().enumerate() {
+         let x = (index % self.width as usize) as f32 + 0.5;
+         let y = (index / self.width as usize) as f32 + 0.5;
+         let across = (radius - x).max(x - (width - radius)).max(0.0);
+         let down = (radius - y).max(y - (height - radius)).max(0.0);
+         let share = (radius + 0.5 - across.hypot(down)).clamp(0.0, 1.0);
+         pixels.extend_from_slice(pixel);
+         pixels.push((share * 255.0).round() as u8);
+      }
+      let mut bytes = Vec::new();
+      let mut encoder = png::Encoder::new(&mut bytes, self.width, self.height);
+      encoder.set_color(png::ColorType::Rgba);
+      encoder.set_depth(png::BitDepth::Eight);
+      let mut writer = encoder.write_header().map_err(|err| err.to_string())?;
+      writer
+         .write_image_data(&pixels)
+         .and_then(|()| writer.finish())
+         .map_err(|err| err.to_string())?;
+      Ok(bytes)
+   }
+
+   /// Leaves the at most 256 colors a GIF of it has.
+   pub fn reduce(&mut self) {
+      let (palette, indexes) = quantize(self.rgb.as_chunks::<3>().0);
+      for (pixel, at) in self.rgb.as_chunks_mut::<3>().0.iter_mut().zip(indexes) {
+         *pixel = palette[usize::from(at)];
+      }
+   }
+
    /// A GIF of one frame in at most 256 colors.
    pub fn gif(&self) -> Result<Vec<u8>, String> {
       let (palette, indexes) = quantize(self.rgb.as_chunks::<3>().0);

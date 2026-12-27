@@ -1,5 +1,11 @@
+//! Port of Equicord's MoreUserTags.
+//! https://github.com/Equicord/Equicord/tree/main/src/equicordplugins/moreUserTags
+
 use std::{
-   cell::RefCell,
+   cell::{
+      Cell as Flag,
+      RefCell,
+   },
    collections::{
       HashMap,
       HashSet,
@@ -7,6 +13,10 @@ use std::{
 };
 
 use sunbird::plugin::{
+   appearance::{
+      Look,
+      element_rules,
+   },
    gateway::{
       Filter,
       Payload,
@@ -51,6 +61,10 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{
    Decoration,
+   DecorationPart,
+   DecorationParts,
+   DecorationsOp,
+   Detail,
    Event,
    ProfileKind,
    ProfileOp,
@@ -76,6 +90,9 @@ const WATCH_MS: u32 = 700;
 /// them.
 const TAG_PRIORITY: i32 = 10;
 const WEBHOOK_SCAN: u32 = 25;
+
+/// Discord's own APP tag wherever it draws one, which ours don't share.
+const BOT_TAG: &str = "#app-tag { display: none; }";
 
 /// What makes a tag apply.
 #[derive(Clone, Copy)]
@@ -159,6 +176,7 @@ struct TagSetting {
 #[derive(Clone)]
 struct Options {
    hide_on_bots:      bool,
+   hide_bot_tag:      bool,
    followed_webhooks: bool,
    tags:              Vec<TagSetting>,
 }
@@ -229,6 +247,11 @@ thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
    static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+   /// Whether the host can leave Discord's own tag out of a message's header.
+   static HIDES_TAG: Flag<bool> = const { Flag::new(false) };
+   /// Whether it can hide elements, that tag among them.
+   static HIDES_ELEMENTS: Flag<bool> = const { Flag::new(false) };
+   static NO_BOT_TAG: RefCell<Option<Look>> = const { RefCell::new(None) };
 }
 
 fn key(tag: &TagDef, field: &str) -> String {
@@ -273,6 +296,17 @@ fn fields(options: Option<&Options>) -> Vec<Field> {
          })),
       },
    ];
+   if HIDES_TAG.get() || HIDES_ELEMENTS.get() {
+      fields.insert(
+         1,
+         switch_field(
+            "dontShowBotTag".to_owned(),
+            "Dont Show Bot Tag",
+            Some("Only show extra tags for bots / Hide [APP] text"),
+            false,
+         ),
+      );
+   }
    for (index, tag) in TAGS.iter().enumerate() {
       let text = options.map_or(tag.display_name, |options| &options.tags[index].text);
       fields.extend([
@@ -330,6 +364,7 @@ fn load_options() -> Options {
       .collect();
    Options {
       hide_on_bots: switch("dontShowForBots", false),
+      hide_bot_tag: switch("dontShowBotTag", false),
       followed_webhooks: switch("showWebhookTagFully", false),
       tags,
    }
@@ -481,7 +516,10 @@ fn pick(place: Spot, user: u64, in_chat: bool, options: &Options) -> Lookup {
             continue;
          }
          let hit = match tag.rule {
-            Rule::Webhook => webhook.direct || webhook.followed && options.followed_webhooks,
+            // Only a message tells a webhook from a bot, so lists and profiles never show it.
+            Rule::Webhook => {
+               in_chat && (webhook.direct || webhook.followed && options.followed_webhooks)
+            },
             Rule::Owner => owner,
             Rule::Permissions(mask) => perms & mask != 0,
          };
@@ -528,6 +566,31 @@ fn render_for(user: u64, in_chat: bool) -> Option<Rendered> {
       }],
       tint:   None,
    })
+}
+
+/// Hides Discord's own tag in lists, profiles and messages while `on`.
+fn sync_bot_tag(on: bool) {
+   NO_BOT_TAG.with_borrow_mut(|look| {
+      if on != look.is_some() {
+         *look = on.then(|| element_rules(BOT_TAG).ok()).flatten();
+      }
+   });
+}
+
+/// Leaves Discord's own tag out of the name being drawn. False where it stays.
+fn hide_bot_tag() -> bool {
+   let detail = Detail {
+      hide_tag: true,
+      ..Detail::default()
+   };
+   HIDES_TAG.get()
+      && options().hide_bot_tag
+      && call(
+         Surface::Decorations.name(),
+         DecorationsOp::Detail.name(),
+         &detail.json(),
+      )
+      .is_ok()
 }
 
 fn text_cell(cell: Option<&Cell>) -> Option<String> {
@@ -907,16 +970,26 @@ struct MoreUserTags;
    tags: Hook,
    grants: [gateway, surfaces],
    description: "Adds tags for webhooks and moderative roles (owner, admin, etc.)",
-   version: "1.0.3",
-   min_sunbird: "2026.12.19.2012",
-   author: "Cindercord",
+   version: "1.0.4",
+   min_sunbird: "2026.12.24.1700",
+   author: "Cynosphere, sunnie, RyanCaoDev, LordElias, AutumnVN, Hen, meowabyte",
 )]
 impl Plugin for MoreUserTags {
    async fn init() -> Result<(), String> {
+      let parts = call(
+         Surface::Decorations.name(),
+         DecorationsOp::Supports.name(),
+         "null",
+      )
+      .map(DecorationParts::new)
+      .unwrap_or_default();
+      HIDES_TAG.set(parts.has(DecorationPart::HideTag));
+      HIDES_ELEMENTS.set(element_rules(BOT_TAG).is_ok());
       // Saved values can only be read once their settings are on the page.
       define_page(&fields(None));
       let options = load_options();
       define_page(&fields(Some(&options)));
+      sync_bot_tag(options.hide_bot_tag);
       OPTIONS.set(Some(options));
       let author = decorate(Hook::Author.into(), Decoration::AuthorName.name(), TAG_PRIORITY);
       let members = decorate(Hook::Members.into(), Decoration::MemberName.name(), TAG_PRIORITY);
@@ -980,6 +1053,7 @@ impl Plugin for MoreUserTags {
       if key.ends_with(".text") {
          define_page(&fields(Some(&options)));
       }
+      sync_bot_tag(options.hide_bot_tag);
       OPTIONS.set(Some(options));
       invalidate(None);
    }
@@ -991,7 +1065,17 @@ impl Plugin for MoreUserTags {
 
    fn render(tag: Hook, id: u64) -> Option<Rendered> {
       match tag {
-         Hook::Author => render_for(id, true),
+         Hook::Author => {
+            let hidden = hide_bot_tag();
+            render_for(id, true).or_else(|| {
+               hidden.then(|| {
+                  Rendered {
+                     pieces: Vec::new(),
+                     tint:   None,
+                  }
+               })
+            })
+         },
          Hook::Members => render_for(id, false),
          _ => None,
       }

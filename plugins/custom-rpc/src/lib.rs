@@ -1,6 +1,6 @@
-//! Equicord's CustomRPC with CustomRPCShare folded in: profiles of a fully custom
-//! rich presence, edited on a page with the original's fields and checks, and
-//! shared as `RPC1.` codes or `.customrpc.json` files.
+//! Equicord's CustomRPC with CustomRPCShare folded in: profiles of a fully
+//! custom rich presence, edited on its settings page with the original's fields
+//! and checks, and shared as `RPC1.` codes or `.customrpc.json` files.
 //!
 //! The activity rides on the presence updates (op 3) the client sends, which
 //! `gateway-send` rewrites on every build. Hosts with the `presence` surface
@@ -23,8 +23,15 @@ use sunbird::plugin::{
       WriteMethod,
       command,
       send,
+      set_account_switch,
    },
    files::save,
+   gateway::{
+      Filter,
+      Payload,
+      Subscription,
+      subscribe,
+   },
    gateway_send::{
       SendHook,
       intercept,
@@ -46,43 +53,56 @@ use sunbird::plugin::{
       PatternFlags,
    },
    settings::{
-      Kind,
-      Spec,
-      SwitchSpec,
-      define,
+      self,
+      Field as SettingsField,
+      FieldKind,
+      Value as SettingValue,
+      define_page,
    },
    storage,
+   stores::{
+      Cell as SqlCell,
+      sql,
+   },
    surfaces::call,
    types::Place,
    ui::{
       Align,
+      BoxHover,
+      BoxStyle,
       Button,
       ButtonStyle,
-      Choice,
       Component,
+      Dialog,
+      DialogSize,
+      Image,
       Input,
       InputStyle,
-      MenuAction,
-      MenuTarget,
+      Justify,
+      Label,
       Mounted,
       Node,
       Select,
       SelectEntry,
       Space,
       Stack,
-      Text,
-      TextStyle,
       Toggle,
       UiError,
-      add_menu_action,
       copy,
-      open_page,
+      mount,
+      open_dialog,
+      open_url,
       toast,
    },
 };
 use sunbird_sdk::{
+   AccountSwitch,
+   Event as GatewayEvent,
    PresenceOp,
+   Slot,
    Surface,
+   USER_SETTINGS,
+   UserSettings,
 };
 
 const PRESENCE_OP: u32 = 3;
@@ -91,11 +111,12 @@ const PRESENCE_OP: u32 = 3;
 const REFRESH: &str = "presence-refresh";
 const PROFILES_KEY: &str = "profiles";
 const SELECTED_KEY: &str = "selectedProfileId";
-const EDIT_KEY: &str = "config";
+/// The entry of the profile picker that adds one.
+const ADD: &str = "add";
 
 const TAG_PAGE: u32 = 0;
 const TAG_PROFILE: u32 = 1;
-const TAG_NEW: u32 = 2;
+const TAG_ENABLE: u32 = 2;
 const TAG_DUPLICATE: u32 = 3;
 const TAG_DELETE: u32 = 4;
 const TAG_TYPE: u32 = 5;
@@ -106,10 +127,16 @@ const TAG_IMPORT_TEXT: u32 = 9;
 const TAG_IMPORT: u32 = 10;
 const TAG_REPLACE: u32 = 11;
 const TAG_FRAME: u32 = 12;
-const TAG_MENU: u32 = 13;
+const TAG_SHARING: u32 = 13;
 const TAG_LABEL: u32 = 14;
 const TAG_APPLY: u32 = 15;
 const TAG_LOOP: u32 = 16;
+const TAG_NOW: u32 = 17;
+const TAG_CONFIRM: u32 = 18;
+const TAG_CANCEL: u32 = 19;
+const TAG_CONFIRMED: u32 = 20;
+const TAG_LINK: u32 = 21;
+const TAG_SECOND_LINK: u32 = 22;
 const TAG_FIELD: u32 = 100;
 
 const FORMAT: &str = "cordmuffin.customRpcPresets";
@@ -137,23 +164,25 @@ struct Options {
 }
 
 fn define_settings() {
-   define(&[
-      Spec {
-         key:         "enablePresence".to_owned(),
-         title:       "Enable Presence".to_owned(),
-         description: Some("Whether to show the presence".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      },
-      Spec {
-         key:         EDIT_KEY.to_owned(),
-         title:       "Edit profiles".to_owned(),
-         description: Some("Profiles, their fields, a preview, and sharing them".to_owned()),
-         kind:        Kind::Button(None),
-      },
-   ]);
+   let place = |key: &str| {
+      SettingsField {
+         key:         key.to_owned(),
+         title:       String::new(),
+         description: None,
+         kind:        FieldKind::Notice(false),
+      }
+   };
+   let mut page = vec![place(ABOUT)];
+   page.extend(Options::specs().into_iter().map(|spec| {
+      SettingsField {
+         key:         spec.key,
+         title:       spec.title,
+         description: spec.description,
+         kind:        FieldKind::Basic(spec.kind),
+      }
+   }));
+   page.push(place(PROFILES));
+   define_page(&page);
 }
 
 /// One profile, saved under CustomRPC's own key names.
@@ -222,30 +251,34 @@ enum Rule {
    Int,
 }
 
-/// The fields the page edits as text, in the original's order. `type` and
-/// `timestampMode` are dropdowns and not listed.
+/// The fields the page edits as text. `type` and `timestampMode` are dropdowns
+/// and not listed.
 const FIELDS: &[(&str, &str, Rule)] = &[
-   ("appName", "Application name", Rule::Required(128)),
-   ("appID", "Application ID", Rule::AppId),
+   ("appName", "Application Name", Rule::Required(128)),
+   ("appID", "Application ID (optional)", Rule::AppId),
    ("details", "Detail (line 1)", Rule::Text(128)),
    ("detailsURL", "Detail URL", Rule::Url),
    ("state", "State (line 2)", Rule::Text(128)),
    ("stateURL", "State URL", Rule::Url),
-   ("streamLink", "Twitch.tv or Youtube.com link (Streaming only)", Rule::Stream),
-   ("partySize", "Party size", Rule::Int),
-   ("partyMaxSize", "Maximum party size", Rule::Int),
-   ("startTime", "Start timestamp (ms, Custom only)", Rule::Int),
-   ("endTime", "End timestamp (ms, Custom only)", Rule::Int),
-   ("imageBig", "Large image URL/Key", Rule::Image),
-   ("imageBigURL", "Large image clickable URL", Rule::Url),
-   ("imageBigTooltip", "Large image text", Rule::Text(128)),
-   ("imageSmall", "Small image URL/Key", Rule::Image),
-   ("imageSmallURL", "Small image clickable URL", Rule::Url),
-   ("imageSmallTooltip", "Small image text", Rule::Text(128)),
-   ("buttonOneText", "Button 1 text", Rule::Text(31)),
-   ("buttonOneURL", "Button 1 URL", Rule::Url),
-   ("buttonTwoText", "Button 2 text", Rule::Text(31)),
-   ("buttonTwoURL", "Button 2 URL", Rule::Url),
+   (
+      "streamLink",
+      "Stream Link (Twitch or YouTube, only if activity type is Streaming)",
+      Rule::Stream,
+   ),
+   ("partySize", "Party Size", Rule::Int),
+   ("partyMaxSize", "Maximum Party Size", Rule::Int),
+   ("startTime", "Start Timestamp (in milliseconds)", Rule::Int),
+   ("endTime", "End Timestamp (in milliseconds)", Rule::Int),
+   ("imageBig", "Large Image URL/Key", Rule::Image),
+   ("imageBigURL", "Large Image clickable URL", Rule::Url),
+   ("imageBigTooltip", "Large Image Text", Rule::Text(128)),
+   ("imageSmall", "Small Image URL/Key", Rule::Image),
+   ("imageSmallURL", "Small Image clickable URL", Rule::Url),
+   ("imageSmallTooltip", "Small Image Text", Rule::Text(128)),
+   ("buttonOneText", "Button1 Text", Rule::Text(31)),
+   ("buttonOneURL", "Button1 URL", Rule::Url),
+   ("buttonTwoText", "Button2 Text", Rule::Text(31)),
+   ("buttonTwoURL", "Button2 URL", Rule::Url),
 ];
 
 const TYPES: &[(u64, &str)] =
@@ -369,12 +402,17 @@ fn length(text: &str) -> usize {
 fn is_url(text: &str) -> bool {
    ["http://", "https://"]
       .iter()
-      .any(|scheme| text.len() > scheme.len() && text[..scheme.len()].eq_ignore_ascii_case(scheme))
+      .any(|scheme| {
+         text.len() > scheme.len()
+            && text
+               .get(..scheme.len())
+               .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+      })
 }
 
 /// What is wrong with `value` for a field with `rule`, in the editor's words,
 /// or None.
-fn editor_problem(rule: Rule, value: &str, kind: u64) -> Option<String> {
+fn editor_problem(rule: Rule, value: &str) -> Option<String> {
    match rule {
       Rule::Required(_) if value.is_empty() => Some("This field is required.".to_owned()),
       Rule::Text(max) | Rule::Required(max) if length(value) > max => {
@@ -388,7 +426,7 @@ fn editor_problem(rule: Rule, value: &str, kind: u64) -> Option<String> {
          Some("Must be a valid Discord ID.".to_owned())
       },
       Rule::Url if !value.is_empty() && !is_url(value) => Some("Must be a valid URL.".to_owned()),
-      Rule::Stream if kind == 1 && !matches(STREAM, value) => {
+      Rule::Stream if !matches(STREAM, value) => {
          Some("Streaming link must be a valid URL.".to_owned())
       },
       Rule::Stream if length(value) > 512 => {
@@ -407,36 +445,26 @@ fn editor_problem(rule: Rule, value: &str, kind: u64) -> Option<String> {
           click the GIF and click 'Copy image address'"
             .to_owned(),
       ),
-      Rule::Int if !value.is_empty() && value.parse::<u64>().is_err() => Some(
-         if value.starts_with('-') {
-            "Must be a positive number."
-         } else {
-            "Must be a number."
+      Rule::Int if !value.is_empty() => {
+         match whole_number(value) {
+            None => Some("Must be a number.".to_owned()),
+            Some(number) if number < 0 => Some("Must be a positive number.".to_owned()),
+            Some(_) => None,
          }
-         .to_owned(),
-      ),
+      },
       _ => None,
    }
 }
 
+/// What of `profile` Discord would refuse. Only one saved before the editor
+/// held these back has any.
 fn first_problem(profile: &Profile) -> Option<String> {
-   FIELDS.iter().find_map(|(key, title, rule)| {
-      editor_problem(*rule, &profile.text(key), profile.kind).map(|problem| format!("{title}: {problem}"))
-   })
-}
-
-#[derive(Default)]
-struct Page {
-   _mounted: Option<Mounted>,
-   profile:  Option<Node>,
-   label:    Option<Node>,
-   kind:     Option<Node>,
-   stamp:    Option<Node>,
-   fields:   Vec<Node>,
-   status:   Option<Node>,
-   preview:  Option<Node>,
-   import:   String,
-   replace:  bool,
+   FIELDS
+      .iter()
+      .filter(|(_, _, rule)| matches!(rule, Rule::Text(_) | Rule::Required(_) | Rule::AppId))
+      .find_map(|(key, title, rule)| {
+         editor_problem(*rule, &profile.text(key)).map(|problem| format!("{title}: {problem}"))
+      })
 }
 
 #[derive(Default)]
@@ -444,10 +472,12 @@ struct State {
    profiles:  Vec<Profile>,
    selected:  String,
    frames:    Option<SendHook>,
-   menu:      Option<sunbird::plugin::ui::Action>,
+   sharing:   Option<Subscription>,
    page:      Option<Page>,
    /// The activity put into presence updates, as JSON.
    activity:  Option<String>,
+   /// The selected profile's, as the page previews it.
+   preview:   Option<String>,
    /// Resolved image keys by `appID` and key.
    assets:    Vec<(String, String, String)>,
    /// The looping custom timestamps' start, and the times it loops over.
@@ -459,6 +489,8 @@ thread_local! {
    static REVISION: Cell<u64> = const { Cell::new(0) };
    static LOOP: Cell<u64> = const { Cell::new(0) };
    static WARNED: Cell<bool> = const { Cell::new(false) };
+   /// Whether the account shares what it plays.
+   static SHARED: Cell<bool> = const { Cell::new(true) };
 }
 
 fn new_id() -> String {
@@ -501,7 +533,8 @@ fn selected_profile() -> Option<Profile> {
    STATE.with_borrow(|state| selected_index(state).map(|index| state.profiles[index].clone()))
 }
 
-async fn asset(app_id: &str, key: &str) -> Option<String> {
+/// The id of image `key`, from what is known alone unless it may `ask` Discord.
+async fn asset(app_id: &str, key: &str, ask: bool) -> Option<String> {
    if let Some(found) = STATE.with_borrow(|state| {
       state
          .assets
@@ -510,6 +543,9 @@ async fn asset(app_id: &str, key: &str) -> Option<String> {
          .map(|(_, _, id)| id.clone())
    }) {
       return Some(found);
+   }
+   if !ask {
+      return None;
    }
    let resolved = if is_url(key) {
       let body = format!("{{\"urls\":[{}]}}", key.to_json());
@@ -586,7 +622,7 @@ fn loop_anchor(profile: &Profile) -> Option<u64> {
    Some(anchor)
 }
 
-async fn build(profile: &Profile) -> Option<String> {
+async fn build(profile: &Profile, ask: bool) -> Option<String> {
    if profile.app_name.is_empty() {
       return None;
    }
@@ -661,8 +697,9 @@ async fn build(profile: &Profile) -> Option<String> {
       if key.is_empty() {
          continue;
       }
-      match asset(app_id, key).await {
+      match asset(app_id, key, ask).await {
          Some(id) => assets.push(format!("\"{prefix}_image\":{}", id.to_json())),
+         None if !ask => continue,
          None => write(Level::Warn, &format!("couldn't resolve the {prefix} image")),
       }
       if !tip.is_empty() {
@@ -685,18 +722,21 @@ async fn build(profile: &Profile) -> Option<String> {
 }
 
 /// Builds the selected profile's activity and puts it up, or takes it down.
-async fn apply() {
+/// `edited` as the page is open, whose preview needs its images.
+async fn apply(edited: bool) {
    let revision = REVISION.get();
-   let activity = match selected_profile() {
-      Some(profile) if Options::load().enable_presence => {
-         if let Some(problem) = first_problem(&profile) {
-            set_status(&problem);
-            None
-         } else {
-            build(&profile).await
+   let enabled = Options::load().enable_presence;
+   let (built, activity) = match selected_profile() {
+      Some(profile) => {
+         let built = build(&profile, enabled || edited).await;
+         let problem = first_problem(&profile).filter(|_| enabled && built.is_some());
+         if let Some(problem) = &problem {
+            write(Level::Warn, &format!("not shown: {problem}"));
          }
+         let shown = enabled && problem.is_none();
+         (built.clone(), built.filter(|_| shown))
       },
-      _ => None,
+      None => (None, None),
    };
    if revision != REVISION.get() {
       return;
@@ -711,7 +751,10 @@ async fn apply() {
       .and_then(|value| value.get("application_id"))
       .and_then(|app| app.text())
       .unwrap_or_default();
-   let old = STATE.with_borrow_mut(|state| std::mem::replace(&mut state.activity, activity));
+   let old = STATE.with_borrow_mut(|state| {
+      state.preview = built;
+      std::mem::replace(&mut state.activity, activity)
+   });
    redraw_preview();
    if STATE.with_borrow(|state| state.activity == old) {
       return;
@@ -775,39 +818,476 @@ fn with_activity(data: &str) -> Option<String> {
 
 // Page.
 
-fn stack(gap: Space) -> Stack {
-   Stack {
-      gap,
-      align: Align::Stretch,
-      wrap: false,
+/// The notices of the settings page that the nodes are drawn in place of.
+const ABOUT: &str = "about";
+const PROFILES: &str = "config";
+
+const PLAIN: BoxStyle = BoxStyle {
+   row:          false,
+   gap:          8,
+   align:        Align::Stretch,
+   justify:      Justify::Start,
+   wrap:         false,
+   fill:         true,
+   width:        None,
+   min_width:    None,
+   max_width:    None,
+   height:       None,
+   padding:      (0, 0),
+   margin:       (0, 0),
+   background:   None,
+   border:       None,
+   border_width: 0,
+   radius:       0,
+   opacity:      1.0,
+   hover:        None,
+   pressable:    false,
+};
+
+const DISABLED: f32 = 0.5;
+
+/// How the editor lays the fields out. A pair stands side by side.
+enum Line {
+   One(&'static str),
+   Pair(&'static str, &'static str),
+   Divider,
+}
+
+const LINES: &[Line] = &[
+   Line::Pair("appID", "appName"),
+   Line::Pair("details", "detailsURL"),
+   Line::Pair("state", "stateURL"),
+   Line::One("streamLink"),
+   Line::Pair("partySize", "partyMaxSize"),
+   Line::Divider,
+   Line::Pair("imageBig", "imageBigTooltip"),
+   Line::One("imageBigURL"),
+   Line::Pair("imageSmall", "imageSmallTooltip"),
+   Line::One("imageSmallURL"),
+   Line::Divider,
+   Line::Pair("buttonOneText", "buttonOneURL"),
+   Line::Pair("buttonTwoText", "buttonTwoURL"),
+   Line::Divider,
+];
+/// After the timestamp mode.
+const TIMES: Line = Line::Pair("startTime", "endTime");
+
+/// Whether the choices of `profile` leave the field `key` without a use.
+fn disabled(profile: &Profile, key: &str) -> bool {
+   match key {
+      "streamLink" => profile.kind != 1,
+      "partySize" | "partyMaxSize" => profile.kind != 0,
+      "startTime" | "endTime" => profile.timestamp_mode != 3,
+      _ => false,
    }
 }
 
-fn text_node(value: &str, style: TextStyle) -> Result<Node, UiError> {
-   Node::create(TAG_PAGE, &Component::Text(Text {
-      value: value.to_owned(),
-      style,
-      color: None,
-   }))
+/// A part of the page that is drawn anew in its place.
+struct Part {
+   around: Node,
+   held:   Option<Node>,
+}
+
+impl Part {
+   fn new(style: &BoxStyle) -> Result<Self, UiError> {
+      Ok(Self {
+         around: boxed(style)?,
+         held:   None,
+      })
+   }
+
+   fn put(&mut self, new: Option<Node>) {
+      if let Some(old) = self.held.take() {
+         self.around.remove(&old);
+      }
+      if let Some(new) = &new {
+         self.around.insert(new, None);
+      }
+      self.held = new;
+   }
+}
+
+struct Field {
+   index: usize,
+   part:  Part,
+   /// None while the field is disabled.
+   input: Option<Node>,
+   error: Option<Part>,
+   off:   bool,
+}
+
+impl Field {
+   fn new(key: &str) -> Result<Self, UiError> {
+      Ok(Self {
+         index: FIELDS.iter().position(|field| field.0 == key).unwrap_or(0),
+         part:  Part::new(&PLAIN)?,
+         input: None,
+         error: None,
+         off:   false,
+      })
+   }
+
+   fn draw(&mut self, profile: &Profile) -> Result<(), UiError> {
+      let (key, title, rule) = FIELDS[self.index];
+      let value = profile.text(key);
+      self.off = disabled(profile, key);
+      let around = boxed(&BoxStyle {
+         opacity: if self.off { DISABLED } else { 1.0 },
+         ..PLAIN
+      })?;
+      around.insert(&heading(title)?, None);
+      if self.off {
+         around.insert(&still_input(&value)?, None);
+         self.input = None;
+         self.error = None;
+      } else {
+         let tag = TAG_FIELD + u32::try_from(self.index).unwrap_or(0);
+         let input = input(tag, &value, "Enter a value", false)?;
+         around.insert(&input, None);
+         self.input = Some(input);
+         let mut error = Part::new(&PLAIN)?;
+         // One saved before the editor held these back.
+         if !value.is_empty() {
+            error.put(problem_node(editor_problem(rule, &value).as_deref())?);
+         }
+         around.insert(&error.around, None);
+         self.error = Some(error);
+      }
+      self.part.put(Some(around));
+      Ok(())
+   }
+}
+
+/// The card of the selected profile.
+struct Form {
+   fields:  Vec<Field>,
+   preview: Part,
+}
+
+/// What this draws on the settings page.
+struct Page {
+   _mounted: [Mounted; 2],
+   notes:    Part,
+   profile:  Part,
+   select:   Option<Node>,
+   form:     Option<Form>,
+   status:   Node,
+   import:   String,
+   replace:  bool,
+   confirm:  Option<Confirm>,
+}
+
+struct Confirm {
+   _dialog: Mounted,
+   _root:   Node,
+   _footer: Node,
+   profile: String,
+}
+
+fn boxed(style: &BoxStyle) -> Result<Node, UiError> {
+   Node::create_box(TAG_PAGE, style)
+}
+
+fn words(text: &str, size: u32, weight: u32, color: &str) -> Result<Node, UiError> {
+   Node::create_label(TAG_PAGE, &Label {
+      text: text.to_owned(),
+      size,
+      weight,
+      color: Some(color.to_owned()),
+      opacity: 1.0,
+      clip: false,
+   })
+}
+
+fn heading(text: &str) -> Result<Node, UiError> {
+   words(text, 16, 500, "text-default")
+}
+
+fn row(gap: Space) -> Result<Node, UiError> {
+   Node::create(
+      TAG_PAGE,
+      &Component::Row(Stack {
+         gap,
+         align: Align::Center,
+         wrap: true,
+      }),
+   )
 }
 
 fn button(tag: u32, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
-   Node::create(tag, &Component::Button(Button {
-      label: label.to_owned(),
-      icon: None,
-      style,
-      active: false,
-      disabled: false,
-   }))
+   Node::create(
+      tag,
+      &Component::Button(Button {
+         label: label.to_owned(),
+         icon: None,
+         style,
+         active: false,
+         disabled: false,
+      }),
+   )
 }
 
 fn input(tag: u32, initial: &str, placeholder: &str, multiline: bool) -> Result<Node, UiError> {
-   Node::create(tag, &Component::Input(Input {
-      initial: initial.to_owned(),
-      placeholder: placeholder.to_owned(),
-      style: InputStyle::Plain,
-      multiline,
-   }))
+   Node::create(
+      tag,
+      &Component::Input(Input {
+         initial: initial.to_owned(),
+         placeholder: placeholder.to_owned(),
+         style: InputStyle::Plain,
+         multiline,
+      }),
+   )
+}
+
+/// A box that looks like an `input` and takes no typing.
+fn still_input(value: &str) -> Result<Node, UiError> {
+   let around = boxed(&BoxStyle {
+      padding: (12, 10),
+      background: Some("input-background-default".to_owned()),
+      border: Some("input-border-default".to_owned()),
+      border_width: 1,
+      radius: 8,
+      ..PLAIN
+   })?;
+   let (text, color) = if value.is_empty() {
+      ("Enter a value", "input-placeholder-text-default")
+   } else {
+      (value, "input-text-default")
+   };
+   let label = Node::create_label(TAG_PAGE, &Label {
+      text:    text.to_owned(),
+      size:    16,
+      weight:  400,
+      color:   Some(color.to_owned()),
+      opacity: 1.0,
+      clip:    true,
+   })?;
+   around.insert(&label, None);
+   Ok(around)
+}
+
+fn problem_node(problem: Option<&str>) -> Result<Option<Node>, UiError> {
+   problem
+      .map(|text| words(text, 14, 400, "text-feedback-critical"))
+      .transpose()
+}
+
+/// Equicord's card, in the colors of `look`: a warning's, a danger's or its
+/// plain one.
+fn card(look: Option<&str>) -> Result<Node, UiError> {
+   boxed(&BoxStyle {
+      padding: (16, 16),
+      background: Some(look.map_or_else(
+         || "card-background-default".to_owned(),
+         |look| format!("background-feedback-mod-{look}"),
+      )),
+      border: Some(look.map_or_else(
+         || "border-subtle".to_owned(),
+         |look| format!("background-feedback-{look}"),
+      )),
+      border_width: 1,
+      radius: 8,
+      ..PLAIN
+   })
+}
+
+/// Equicord's `overlayPrimary` button.
+fn overlay_button(tag: u32, label: &str) -> Result<Node, UiError> {
+   let line = boxed(&BoxStyle { row: true, ..PLAIN })?;
+   let button = Node::create_box(tag, &BoxStyle {
+      row: true,
+      align: Align::Center,
+      fill: false,
+      padding: (16, 8),
+      background: Some("control-overlay-primary-background-default".to_owned()),
+      border: Some("control-overlay-primary-border-default".to_owned()),
+      border_width: 1,
+      radius: 8,
+      hover: Some(BoxHover {
+         background: Some("control-overlay-primary-background-hover".to_owned()),
+         border:     None,
+         opacity:    1.0,
+      }),
+      pressable: true,
+      ..PLAIN
+   })?;
+   button.insert(
+      &words(label, 14, 500, "control-overlay-primary-text-default")?,
+      None,
+   );
+   line.insert(&button, None);
+   Ok(line)
+}
+
+/// A warning with a button that puts it right.
+fn off_card(look: &str, title: &str, text: &str, tag: u32, label: &str) -> Result<Node, UiError> {
+   let card = card(Some(look))?;
+   let color = format!("text-feedback-{look}");
+   card.insert(&words(title, 16, 700, &color)?, None);
+   card.insert(&words(text, 14, 400, &color)?, None);
+   card.insert(&overlay_button(tag, label)?, None);
+   Ok(card)
+}
+
+fn list(lines: &[&str]) -> Result<Node, UiError> {
+   let list = boxed(&BoxStyle {
+      gap: 0,
+      padding: (8, 0),
+      margin: (4, 4),
+      ..PLAIN
+   })?;
+   for (number, line) in (1..).zip(lines) {
+      let item = boxed(&BoxStyle {
+         row: true,
+         gap: 6,
+         align: Align::Start,
+         ..PLAIN
+      })?;
+      let mark = boxed(&BoxStyle {
+         fill: false,
+         ..PLAIN
+      })?;
+      mark.insert(
+         &words(&format!("{number}."), 14, 400, "text-default")?,
+         None,
+      );
+      item.insert(&mark, None);
+      let text = boxed(&PLAIN)?;
+      text.insert(&Node::create_markup(TAG_PAGE, line)?, None);
+      item.insert(&text, None);
+      list.insert(&item, None);
+   }
+   Ok(list)
+}
+
+/// The cards over the settings that never change.
+fn about() -> Result<Node, UiError> {
+   let all = boxed(&PLAIN)?;
+   let images = card(None)?;
+   let plain = |text: &str| words(text, 14, 400, "text-default");
+   images.insert(&heading("Images")?, None);
+   images.insert(
+      &plain("To use an image link, you need to upload it to imgur first:")?,
+      None,
+   );
+   images.insert(
+      &list(&[
+         "Go to [Imgur](https://imgur.com/upload) and upload your image.",
+         "Once uploaded, right-click the image and click \"Copy image address\".",
+         "Use the copied link as your image link.",
+      ])?,
+      None,
+   );
+   images.insert(&plain("To use application assets:")?, None);
+   images.insert(
+      &list(&[
+         "Go to the [Discord Developer Portal](https://discord.com/developers/applications) to \
+          create an application and get the application ID.",
+         "Navigate to the \"Rich Presence\" tab and upload your images.",
+      ])?,
+      None,
+   );
+   all.insert(&images, None);
+   let warning = card(Some("warning"))?;
+   for (text, size, weight) in [
+      ("Warning", 16, 500),
+      (
+         "You can't see your own buttons on your profile, but everyone else can see them fine.",
+         14,
+         400,
+      ),
+      (
+         "Some weird unicode text (\"fonts\" \u{1D591}\u{1D58E}\u{1D590}\u{1D58A} \
+          \u{1D599}\u{1D58D}\u{1D58E}\u{1D598}) may cause the rich presence to not show up, try \
+          using normal letters instead.",
+         14,
+         400,
+      ),
+   ] {
+      warning.insert(&words(text, size, weight, "text-feedback-warning")?, None);
+   }
+   all.insert(&warning, None);
+   Ok(all)
+}
+
+/// The cards that say why no one sees the presence, none while they do.
+fn notes() -> Result<Option<Node>, UiError> {
+   let presence = Options::load().enable_presence;
+   let shared = SHARED.get();
+   if presence && shared {
+      return Ok(None);
+   }
+   let all = boxed(&BoxStyle {
+      margin: (0, 8),
+      ..PLAIN
+   })?;
+   if !presence {
+      all.insert(
+         &off_card(
+            "warning",
+            "Custom RPC disabled",
+            "The \"Enable Presence\" setting is disabled, so your presence won't show. If this \
+             was unintentional, enable it below.",
+            TAG_ENABLE,
+            "Enable Presence",
+         )?,
+         None,
+      );
+   }
+   if !shared {
+      all.insert(
+         &off_card(
+            "critical",
+            "Activity Sharing disabled",
+            "Activity Sharing isn't enabled, so people won't be able to see your custom rich \
+             presence!",
+            TAG_SHARING,
+            "Enable Activity Sharing",
+         )?,
+         None,
+      );
+   }
+   Ok(Some(all))
+}
+
+/// Reads whether the account shares what it plays from Discord's cache.
+async fn read_sharing() {
+   let Ok(rows) = sql(USER_SETTINGS.to_owned(), Vec::new()).await else {
+      return;
+   };
+   let Some(SqlCell::Blob(proto)) = rows.rows.first().and_then(|row| row.first()) else {
+      return;
+   };
+   let shared = UserSettings::new(proto)
+      .shows_current_game()
+      .unwrap_or(true);
+   if SHARED.replace(shared) != shared {
+      redraw_notes();
+   }
+}
+
+fn drawn<T>(result: Result<T, UiError>) -> Option<T> {
+   result
+      .inspect_err(|err| write(Level::Warn, &format!("settings page: {}", err.name())))
+      .ok()
+}
+
+fn redraw_notes() {
+   STATE.with_borrow_mut(|state| {
+      if let Some(page) = &mut state.page
+         && let Some(notes) = drawn(notes())
+      {
+         page.notes.put(notes);
+      }
+   });
+}
+
+fn shown_label(profile: &Profile) -> String {
+   if profile.label.is_empty() {
+      "Unnamed profile".to_owned()
+   } else {
+      profile.label.clone()
+   }
 }
 
 fn profile_select(state: &State) -> Select {
@@ -818,13 +1298,13 @@ fn profile_select(state: &State) -> Select {
          .map(|profile| {
             SelectEntry {
                value: profile.id.clone(),
-               label: if profile.label.is_empty() {
-                  "Unnamed profile".to_owned()
-               } else {
-                  profile.label.clone()
-               },
+               label: shown_label(profile),
             }
          })
+         .chain([SelectEntry {
+            value: ADD.to_owned(),
+            label: "Add profile".to_owned(),
+         }])
          .collect(),
       selected: selected_index(state).map(|index| state.profiles[index].id.clone()),
    }
@@ -845,183 +1325,324 @@ fn choice_select(list: &[(u64, &str)], selected: u64) -> Select {
    }
 }
 
-fn open() -> Result<(), UiError> {
-   if STATE.with_borrow(|state| state.profiles.is_empty()) {
-      add_profile(None);
+fn choice(tag: u32, title: &str, list: &[(u64, &str)], selected: u64) -> Result<Node, UiError> {
+   let around = boxed(&PLAIN)?;
+   around.insert(&heading(title)?, None);
+   around.insert(
+      &Node::create_select(tag, &choice_select(list, selected))?,
+      None,
+   );
+   Ok(around)
+}
+
+impl Form {
+   /// The card of `profile` and what of it changes.
+   fn open(profile: &Profile) -> Result<(Node, Self), UiError> {
+      let card = card(None)?;
+      card.insert(&heading("Profile name")?, None);
+      card.insert(&input(TAG_LABEL, &profile.label, "", false)?, None);
+      let preview = Part::new(&BoxStyle { gap: 0, ..PLAIN })?;
+      card.insert(&preview.around, None);
+      card.insert(
+         &choice(TAG_TYPE, "Activity Type", TYPES, profile.kind)?,
+         None,
+      );
+      let mut form = Self {
+         fields: Vec::with_capacity(FIELDS.len()),
+         preview,
+      };
+      for line in LINES {
+         form.line(&card, line, profile)?;
+      }
+      card.insert(
+         &choice(
+            TAG_TIMESTAMP,
+            "Timestamp Mode",
+            TIMESTAMPS,
+            profile.timestamp_mode,
+         )?,
+         None,
+      );
+      form.line(&card, &TIMES, profile)?;
+      card.insert(
+         &button(TAG_DELETE, "Delete profile", ButtonStyle::Danger)?,
+         None,
+      );
+      Ok((card, form))
    }
-   let root = Node::create(TAG_PAGE, &Component::Column(stack(Space::Md)))?;
-   let top = Node::create(TAG_PAGE, &Component::Row(Stack {
-      gap:   Space::Sm,
-      align: Align::Center,
-      wrap:  true,
-   }))?;
-   let profile = Node::create_select(TAG_PROFILE, &STATE.with_borrow(profile_select))?;
-   top.insert(&profile, None);
-   top.insert(&button(TAG_NEW, "New", ButtonStyle::Secondary)?, None);
-   top.insert(&button(TAG_DUPLICATE, "Duplicate", ButtonStyle::Secondary)?, None);
-   top.insert(&button(TAG_DELETE, "Delete", ButtonStyle::Danger)?, None);
-   root.insert(&top, None);
-   let current = selected_profile().unwrap_or_default();
-   root.insert(&text_node("Profile name", TextStyle::Label)?, None);
-   let label = input(TAG_LABEL, &current.label, "Profile name", false)?;
-   root.insert(&label, None);
-   root.insert(&text_node("Activity type", TextStyle::Label)?, None);
-   let kind = Node::create_select(TAG_TYPE, &choice_select(TYPES, current.kind))?;
-   root.insert(&kind, None);
-   let mut fields = Vec::with_capacity(FIELDS.len());
-   for (index, (key, title, _)) in FIELDS.iter().enumerate() {
-      root.insert(&text_node(title, TextStyle::Label)?, None);
-      let tag = TAG_FIELD + u32::try_from(index).unwrap_or(0);
-      let node = input(tag, &current.text(key), "", false)?;
-      root.insert(&node, None);
-      fields.push(node);
+
+   fn line(&mut self, card: &Node, line: &Line, profile: &Profile) -> Result<(), UiError> {
+      let mut field = |key: &str, around: &Node| {
+         let mut field = Field::new(key)?;
+         field.draw(profile)?;
+         around.insert(&field.part.around, None);
+         self.fields.push(field);
+         Ok(())
+      };
+      match line {
+         Line::Divider => {
+            card.insert(&Node::create(TAG_PAGE, &Component::Divider)?, None);
+            Ok(())
+         },
+         Line::One(key) => field(key, card),
+         Line::Pair(left, right) => {
+            let pair = boxed(&BoxStyle {
+               row: true,
+               align: Align::Start,
+               ..PLAIN
+            })?;
+            card.insert(&pair, None);
+            field(left, &pair)?;
+            field(right, &pair)
+         },
+      }
    }
-   root.insert(&text_node("Timestamp", TextStyle::Label)?, None);
-   let stamp = Node::create_select(TAG_TIMESTAMP, &choice_select(TIMESTAMPS, current.timestamp_mode))?;
-   root.insert(&stamp, None);
-   let status = text_node("", TextStyle::Muted)?;
-   root.insert(&status, None);
-   root.insert(&text_node("Preview", TextStyle::Heading)?, None);
-   let preview = text_node("", TextStyle::Code)?;
-   root.insert(&preview, None);
+}
+
+/// The two trees on the settings page.
+fn open() -> Result<Page, UiError> {
+   let top = boxed(&BoxStyle { gap: 0, ..PLAIN })?;
+   let notes = Part::new(&BoxStyle { gap: 0, ..PLAIN })?;
+   top.insert(&notes.around, None);
+   top.insert(&about()?, None);
+
+   let root = boxed(&PLAIN)?;
+   let profile = Part::new(&PLAIN)?;
+   root.insert(&profile.around, None);
    root.insert(&Node::create(TAG_PAGE, &Component::Divider)?, None);
-   root.insert(&text_node("Share presets", TextStyle::Heading)?, None);
-   let share = Node::create(TAG_PAGE, &Component::Row(Stack {
-      gap:   Space::Sm,
-      align: Align::Center,
-      wrap:  true,
-   }))?;
-   share.insert(&button(TAG_EXPORT, "Export this preset", ButtonStyle::Primary)?, None);
-   share.insert(&button(TAG_EXPORT_ALL, "Export all", ButtonStyle::Secondary)?, None);
+   root.insert(&heading("Share presets")?, None);
+   let share = row(Space::Sm)?;
+   for (tag, label, style) in [
+      (TAG_EXPORT, "Export this preset", ButtonStyle::Primary),
+      (TAG_EXPORT_ALL, "Export all", ButtonStyle::Secondary),
+      (TAG_DUPLICATE, "Duplicate", ButtonStyle::Secondary),
+   ] {
+      share.insert(&button(tag, label, style)?, None);
+   }
    root.insert(&share, None);
-   root.insert(&input(TAG_IMPORT_TEXT, "", "Paste a preset code (RPC1.) or file text", true)?, None);
-   let import = Node::create(TAG_PAGE, &Component::Row(Stack {
-      gap:   Space::Sm,
-      align: Align::Center,
-      wrap:  true,
-   }))?;
+   let text = input(
+      TAG_IMPORT_TEXT,
+      "",
+      "Paste a preset code (RPC1.) or file text",
+      true,
+   )?;
+   root.insert(&text, None);
+   let import = row(Space::Sm)?;
    import.insert(&button(TAG_IMPORT, "Import", ButtonStyle::Primary)?, None);
    import.insert(
-      &Node::create(TAG_REPLACE, &Component::Toggle(Toggle {
-         label: "Replace presets with the same name".to_owned(),
-         on:    false,
-      }))?,
+      &Node::create(
+         TAG_REPLACE,
+         &Component::Toggle(Toggle {
+            label: "Replace presets with the same name".to_owned(),
+            on:    false,
+         }),
+      )?,
       None,
    );
    root.insert(&import, None);
-   let mounted = open_page("Custom RPC", &root)?;
-   STATE.with_borrow_mut(|state| {
-      state.page = Some(Page {
-         _mounted: Some(mounted),
-         profile: Some(profile),
-         label: Some(label),
-         kind: Some(kind),
-         stamp: Some(stamp),
-         fields,
-         status: Some(status),
-         preview: Some(preview),
-         import: String::new(),
-         replace: false,
-      });
-   });
-   redraw_preview();
-   Ok(())
+   let status = words("", 14, 400, "text-muted")?;
+   root.insert(&status, None);
+   Ok(Page {
+      _mounted: [
+         mount(&format!("{}:{ABOUT}", Slot::SettingsPage.name()), &top)?,
+         mount(&format!("{}:{PROFILES}", Slot::SettingsPage.name()), &root)?,
+      ],
+      notes,
+      profile,
+      select: None,
+      form: None,
+      status,
+      import: String::new(),
+      replace: false,
+      confirm: None,
+   })
 }
 
+/// Says how sharing went, under it.
 fn set_status(text: &str) {
    STATE.with_borrow(|state| {
-      if let Some(status) = state.page.as_ref().and_then(|page| page.status.as_ref()) {
-         let _ = status.update(&Component::Text(Text {
-            value: text.to_owned(),
-            style: TextStyle::Muted,
-            color: None,
-         }));
+      if let Some(page) = &state.page {
+         let _ = page.status.update_label(&Label {
+            text:    text.to_owned(),
+            size:    14,
+            weight:  400,
+            color:   Some("text-muted".to_owned()),
+            opacity: 1.0,
+            clip:    false,
+         });
       }
    });
 }
 
 fn redraw_preview() {
-   STATE.with_borrow(|state| {
-      let Some(preview) = state.page.as_ref().and_then(|page| page.preview.as_ref()) else {
+   STATE.with_borrow_mut(|state| {
+      let activity = state.preview.as_deref().and_then(Value::parse);
+      let Some(form) = state.page.as_mut().and_then(|page| page.form.as_mut()) else {
          return;
       };
-      let (value, style) = match &state.activity {
-         Some(activity) => {
-            (
-               Value::parse(activity).map_or_else(|| activity.clone(), |value| card_text(&value)),
-               TextStyle::Body,
-            )
-         },
-         None if !Options::load().enable_presence => {
-            ("Presence is turned off.".to_owned(), TextStyle::Muted)
-         },
-         None => {
-            (
-               "Nothing to show: the profile needs an application name.".to_owned(),
-               TextStyle::Muted,
-            )
-         },
-      };
-      let _ = preview.update(&Component::Text(Text {
-         value,
-         style,
-         color: None,
-      }));
+      let shown = activity
+         .as_ref()
+         .and_then(|activity| drawn(preview(activity)));
+      form.preview.put(shown);
    });
 }
 
-/// The activity as the profile card shows it, one line per part.
-fn card_text(activity: &Value) -> String {
+/// Where the picture an activity's `image` names is.
+fn picture(app: &str, image: &str) -> String {
+   match image.strip_prefix("mp:") {
+      Some(path) => format!("https://media.discordapp.net/{path}"),
+      None => format!("https://cdn.discordapp.com/app-assets/{app}/{image}.png"),
+   }
+}
+
+/// The activity as the profile card shows it.
+fn preview(activity: &Value) -> Result<Node, UiError> {
    let field = |value: &Value, key: &str| {
       value
          .get(key)
          .and_then(|value| value.text())
          .filter(|text| !text.is_empty())
    };
-   let verb = match activity.get("type").and_then(|kind| kind.integer()) {
-      Some(1) => "Streaming",
-      Some(2) => "Listening to",
-      Some(3) => "Watching",
-      Some(5) => "Competing in",
-      _ => "Playing",
+   let name = field(activity, "name").unwrap_or_default();
+   let title = match activity.get("type").and_then(|kind| kind.integer()) {
+      Some(1) => {
+         format!(
+            "Live on {}",
+            stream_site(&field(activity, "url").unwrap_or_default())
+         )
+      },
+      Some(2) => format!("Listening to {name}"),
+      Some(3) => format!("Watching {name}"),
+      Some(5) => format!("Competing in {name}"),
+      _ => "Playing".to_owned(),
    };
-   let mut lines = vec![format!("{verb} {}", field(activity, "name").unwrap_or_default())];
-   lines.extend(field(activity, "details"));
+   let around = boxed(&BoxStyle {
+      gap: 8,
+      fill: false,
+      width: Some(284),
+      padding: (12, 12),
+      background: Some("background-mod-muted".to_owned()),
+      radius: 8,
+      ..PLAIN
+   })?;
+   around.insert(&words(&title, 12, 600, "text-default")?, None);
+   let body = boxed(&BoxStyle {
+      row: true,
+      gap: 12,
+      align: Align::Center,
+      ..PLAIN
+   })?;
+   let app = field(activity, "application_id").unwrap_or_default();
+   let assets = activity.get("assets");
+   let image = |key: &str| Some(picture(&app, &field(assets.as_ref()?, key)?));
+   let pictures = [(image("large_image"), 60), (image("small_image"), 20)];
+   if pictures.iter().any(|(url, _)| url.is_some()) {
+      let side = boxed(&BoxStyle {
+         row: true,
+         gap: 4,
+         align: Align::End,
+         fill: false,
+         ..PLAIN
+      })?;
+      for (url, size) in pictures {
+         if let Some(url) = url {
+            let image = Node::create(
+               TAG_PAGE,
+               &Component::Image(Image {
+                  url,
+                  width: size,
+                  height: size,
+               }),
+            );
+            // A host without a grant for the picture draws the rest.
+            if let Some(image) = drawn(image) {
+               side.insert(&image, None);
+            }
+         }
+      }
+      body.insert(&side, None);
+   }
+   let lines = boxed(&BoxStyle { gap: 2, ..PLAIN })?;
+   let line = |text: &str, size: u32, weight: u32, color: &str| {
+      let label = Node::create_label(TAG_PAGE, &Label {
+         text: text.to_owned(),
+         size,
+         weight,
+         color: Some(color.to_owned()),
+         opacity: 1.0,
+         clip: true,
+      })?;
+      lines.insert(&label, None);
+      Ok(())
+   };
+   line(&name, 14, 600, "text-strong")?;
+   if let Some(details) = field(activity, "details") {
+      line(&details, 12, 400, "text-default")?;
+   }
    let party = activity
       .get("party")
       .and_then(|party| party.get("size"))
       .map(|size| size.items())
-      .and_then(|size| Some((size.first()?.integer()?, size.get(1)?.integer()?)));
-   match (field(activity, "state"), party) {
-      (Some(state), Some((size, max))) => lines.push(format!("{state} ({size} of {max})")),
-      (Some(state), None) => lines.push(state),
-      (None, Some((size, max))) => lines.push(format!("{size} of {max}")),
-      (None, None) => {},
-   }
-   if let Some(assets) = activity.get("assets") {
-      lines.extend(field(&assets, "large_text"));
+      .and_then(|size| Some((size.first()?.integer()?, size.get(1)?.integer()?)))
+      .map(|(size, max)| format!("({size} of {max})"));
+   let state = [field(activity, "state"), party]
+      .into_iter()
+      .flatten()
+      .collect::<Vec<_>>()
+      .join(" ");
+   if !state.is_empty() {
+      line(&state, 12, 400, "text-default")?;
    }
    if let Some(stamps) = activity.get("timestamps") {
       let at = i64::try_from(now()).unwrap_or(i64::MAX);
       let stamp = |key: &str| stamps.get(key).and_then(|value| value.integer());
-      match (stamp("start"), stamp("end")) {
-         (_, Some(end)) if end > at => lines.push(format!("{} left", clock(end - at))),
-         (Some(start), _) => lines.push(format!("{} elapsed", clock(at.saturating_sub(start)))),
-         _ => {},
+      let time = match (stamp("start"), stamp("end")) {
+         (_, Some(end)) if end > at => Some(format!("{} left", clock(end - at))),
+         (Some(start), _) => Some(format!("{} elapsed", clock(at.saturating_sub(start)))),
+         _ => None,
+      };
+      if let Some(time) = time {
+         line(&time, 12, 400, "text-feedback-positive")?;
       }
    }
-   let buttons = activity
+   body.insert(&lines, None);
+   around.insert(&body, None);
+   let labels = activity
       .get("buttons")
       .map(|list| list.items())
-      .unwrap_or_default()
-      .iter()
-      .filter_map(|label| label.text())
-      .map(|label| format!("[{label}]"))
-      .collect::<Vec<_>>();
-   if !buttons.is_empty() {
-      lines.push(buttons.join("  "));
+      .unwrap_or_default();
+   for (tag, label) in (TAG_LINK..).zip(labels.iter().filter_map(Value::text)) {
+      around.insert(&button(tag, &label, ButtonStyle::Secondary)?, None);
    }
-   lines.join("\n")
+   Ok(around)
+}
+
+fn stream_site(url: &str) -> &'static str {
+   if url.contains("youtube.com") {
+      "YouTube"
+   } else {
+      "Twitch"
+   }
+}
+
+/// Opens what the preview's button `index` leads to.
+fn follow(index: usize) {
+   let url = STATE.with_borrow(|state| {
+      Value::parse(state.preview.as_deref()?)?
+         .get("metadata")?
+         .get("button_urls")?
+         .items()
+         .get(index)?
+         .text()
+   });
+   if let Some(url) = url
+      && let Err(err) = open_url(&url)
+   {
+      write(
+         Level::Warn,
+         &format!("opening a button's link: {}", err.name()),
+      );
+   }
 }
 
 /// `millis` as `h:mm:ss`, or `m:ss` under an hour.
@@ -1035,27 +1656,51 @@ fn clock(millis: i64) -> String {
    }
 }
 
-/// Puts the selected profile's values back into every box on the page.
+/// Draws the profile picker and the selected profile's card anew.
 fn refill() {
-   let current = selected_profile().unwrap_or_default();
-   STATE.with_borrow(|state| {
-      let Some(page) = &state.page else {
+   let current = selected_profile();
+   STATE.with_borrow_mut(|state| {
+      let choices = profile_select(state);
+      let Some(page) = &mut state.page else {
          return;
       };
-      if let Some(node) = &page.profile {
-         let _ = node.update_select(&profile_select(state));
+      let draw = || {
+         let all = boxed(&PLAIN)?;
+         all.insert(&heading("Profile")?, None);
+         let select = Node::create_select(TAG_PROFILE, &choices)?;
+         all.insert(&select, None);
+         let form = match &current {
+            Some(profile) => {
+               let (card, form) = Form::open(profile)?;
+               all.insert(&card, None);
+               Some(form)
+            },
+            None => None,
+         };
+         Ok((all, select, form))
+      };
+      if let Some((all, select, form)) = drawn(draw()) {
+         page.profile.put(Some(all));
+         page.select = Some(select);
+         page.form = form;
       }
-      if let Some(node) = &page.label {
-         node.set_input(&current.label);
-      }
-      if let Some(node) = &page.kind {
-         let _ = node.update_select(&choice_select(TYPES, current.kind));
-      }
-      if let Some(node) = &page.stamp {
-         let _ = node.update_select(&choice_select(TIMESTAMPS, current.timestamp_mode));
-      }
-      for (node, (key, _, _)) in page.fields.iter().zip(FIELDS) {
-         node.set_input(&current.text(key));
+   });
+   redraw_preview();
+}
+
+/// Draws the fields anew that the last choice turned on or off.
+fn redraw_disabled() {
+   let Some(profile) = selected_profile() else {
+      return;
+   };
+   STATE.with_borrow_mut(|state| {
+      let Some(form) = state.page.as_mut().and_then(|page| page.form.as_mut()) else {
+         return;
+      };
+      for field in &mut form.fields {
+         if disabled(&profile, FIELDS[field.index].0) != field.off {
+            drawn(field.draw(&profile));
+         }
       }
    });
 }
@@ -1070,45 +1715,133 @@ fn edit(change: impl FnOnce(&mut Profile)) {
    apply_soon();
 }
 
-fn add_profile(from: Option<Profile>) {
-   let id = new_id();
+fn add_profile(mut profile: Profile) {
+   profile.id = new_id();
    STATE.with_borrow_mut(|state| {
-      let mut profile = from.unwrap_or_default();
-      profile.label = if profile.label.is_empty() {
-         format!("Profile {}", state.profiles.len() + 1)
-      } else {
-         format!("{} (copy)", profile.label)
-      };
-      profile.id = id.clone();
+      state.selected.clone_from(&profile.id);
       state.profiles.push(profile);
-      state.selected = id;
    });
+   changed();
+}
+
+/// Saves and shows the profiles after one was picked, added or taken out.
+fn changed() {
    store();
+   refill();
+   // The loop of the times starts over, as with any pick.
+   STATE.with_borrow_mut(|state| state.loop_from = None);
+   REVISION.set(REVISION.get() + 1);
+   defer(TAG_NOW, REVISION.get());
 }
 
 fn select(id: &str) {
-   STATE.with_borrow_mut(|state| state.selected = id.to_owned());
-   store();
-   refill();
-   apply_soon();
+   if id == ADD {
+      return add_profile(Profile {
+         label: "New profile".to_owned(),
+         ..Profile::default()
+      });
+   }
+   STATE.with_borrow_mut(|state| id.clone_into(&mut state.selected));
+   changed();
 }
 
-async fn field_input(index: usize, text: String) {
-   let Some((key, title, rule)) = FIELDS.get(index).copied() else {
+/// Asks before the selected profile is deleted.
+fn ask_delete() -> Result<(), UiError> {
+   let Some(profile) = selected_profile() else {
+      return Ok(());
+   };
+   let root = Node::create_box(TAG_CONFIRM, &PLAIN)?;
+   let footer = row(Space::Sm)?;
+   footer.insert(&button(TAG_CANCEL, "Cancel", ButtonStyle::Secondary)?, None);
+   let delete = Component::Button(Button {
+      label:    "Delete".to_owned(),
+      icon:     None,
+      style:    ButtonStyle::Primary,
+      active:   false,
+      disabled: false,
+   });
+   footer.insert(&Node::create(TAG_CONFIRMED, &delete)?, None);
+   let dialog = open_dialog(
+      &Dialog {
+         title:    "Delete profile".to_owned(),
+         subtitle: Some(format!("Delete \"{}\"?", profile.label)),
+         size:     DialogSize::Small,
+      },
+      &root,
+      Some(&footer),
+   )?;
+   STATE.with_borrow_mut(|state| {
+      if let Some(page) = &mut state.page {
+         page.confirm = Some(Confirm {
+            _dialog: dialog,
+            _root:   root,
+            _footer: footer,
+            profile: profile.id,
+         });
+      }
+   });
+   Ok(())
+}
+
+fn take_confirm() -> Option<Confirm> {
+   STATE.with_borrow_mut(|state| state.page.as_mut()?.confirm.take())
+}
+
+fn delete(id: &str) {
+   STATE.with_borrow_mut(|state| {
+      state.profiles.retain(|profile| profile.id != id);
+      state.selected = selected_index(state)
+         .map(|index| state.profiles[index].id.clone())
+         .unwrap_or_default();
+   });
+   changed();
+}
+
+/// The number JavaScript's `parseInt` reads at the start of `text`.
+fn whole_number(text: &str) -> Option<i64> {
+   let text = text.trim_start();
+   let (sign, digits) = match text.strip_prefix('-') {
+      Some(rest) => (-1, rest),
+      None => (1, text.strip_prefix('+').unwrap_or(text)),
+   };
+   let end = digits
+      .find(|letter: char| !letter.is_ascii_digit())
+      .unwrap_or(digits.len());
+   Some(sign * digits[..end].parse::<i64>().ok()?)
+}
+
+/// Takes what was typed into field `index`. As in the original, what a rule
+/// refuses stays in the box with the reason under it and is not saved.
+fn field_input(index: usize, text: String) {
+   let Some((key, _, rule)) = FIELDS.get(index).copied() else {
       return;
    };
-   let kind = selected_profile().map_or(0, |profile| profile.kind);
-   if let Some(problem) = editor_problem(rule, &text, kind) {
-      set_status(&format!("{title}: {problem}"));
-      if rule == Rule::Int {
+   let problem = editor_problem(rule, &text);
+   let number = whole_number(&text).and_then(|number| u64::try_from(number).ok());
+   STATE.with_borrow_mut(|state| {
+      let form = state.page.as_mut().and_then(|page| page.form.as_mut());
+      let field = form.and_then(|form| form.fields.iter_mut().find(|field| field.index == index));
+      let Some(field) = field else {
          return;
+      };
+      if let Some(error) = &mut field.error
+         && let Some(node) = drawn(problem_node(problem.as_deref()))
+      {
+         error.put(node);
       }
-   } else {
-      set_status("");
+      if rule == Rule::Int
+         && let (Some(number), Some(input)) = (number, &field.input)
+         && number.to_string() != text
+      {
+         input.set_input(&number.to_string());
+      }
+   });
+   if problem.is_some() {
+      return;
    }
    edit(|profile| {
-      if let Some(number) = profile.number_mut(key) {
-         *number = text.parse().unwrap_or(0);
+      if let Some(slot) = profile.number_mut(key) {
+         *slot = number.unwrap_or(0);
       } else if let Some(value) = profile.text_mut(key) {
          *value = text;
       }
@@ -1563,35 +2296,16 @@ fn import() {
    set_status(&message);
 }
 
-fn menu_rows() -> Vec<Choice> {
-   let mut rows = vec![Choice {
-      label:  "Edit profiles".to_owned(),
-      icon:   None,
-      danger: false,
-   }];
-   STATE.with_borrow(|state| {
-      let selected = selected_index(state);
-      rows.extend(state.profiles.iter().enumerate().map(|(index, profile)| {
-         let name = if profile.label.is_empty() { "Unnamed profile" } else { &profile.label };
-         Choice {
-            label:  if Some(index) == selected { format!("● {name}") } else { format!("○ {name}") },
-            icon:   None,
-            danger: false,
-         }
-      }));
-   });
-   rows
-}
-
 struct CustomRpc;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
    settings: Options,
-   grants: [discord_write, gateway_send, surfaces, http, files],
+   grants: [discord_write, gateway, gateway_send, surfaces, http, files],
    description: "Add a fully customisable Rich Presence (Game status) to your Discord profile",
-   version: "1.0.2",
-   author: "Cindercord",
+   version: "1.0.3",
+   min_sunbird: "2026.12.26.0600",
+   author: "Captain, AutumnVN, nin0dev, c0nnorgg",
 )]
 impl Plugin for CustomRpc {
    async fn init() -> Result<(), String> {
@@ -1599,37 +2313,43 @@ impl Plugin for CustomRpc {
       load();
       let frames = intercept(TAG_FRAME, PRESENCE_OP)
          .map_err(|err| format!("can't add to presence updates: {err:?}"))?;
-      let menu = add_menu_action(TAG_MENU, MenuTarget::User, &MenuAction {
-         row:         Choice {
-            label:  "Custom RPC".to_owned(),
-            icon:   None,
-            danger: false,
+      let sharing = subscribe(
+         TAG_SHARING,
+         GatewayEvent::UserSettingsProtoUpdate.name(),
+         Filter {
+            channel: None,
+            guild:   None,
+            author:  None,
          },
-         priority:    0,
-         conditional: true,
-         children:    menu_rows(),
+      )
+      .map_err(|err| {
+         write(
+            Level::Info,
+            &format!("activity sharing isn't followed: {err:?}"),
+         )
       })
-      .map_err(|err| write(Level::Info, &format!("no user menu row: {}", err.name())))
       .ok();
+      let page = drawn(open());
       STATE.with_borrow_mut(|state| {
          state.frames = Some(frames);
-         state.menu = menu;
+         state.sharing = sharing;
+         state.page = page;
       });
-      apply().await;
+      refill();
+      redraw_notes();
+      read_sharing().await;
+      apply(false).await;
       Ok(())
    }
 
    async fn setting_changed(_key: OptionsKey, _options: Options) {
+      redraw_notes();
       REVISION.set(REVISION.get() + 1);
-      apply().await;
+      apply(true).await;
    }
 
-   async fn setting_pressed(key: String) {
-      if key == EDIT_KEY
-         && let Err(err) = open()
-      {
-         toast(&format!("CustomRPC: {}", err.name()));
-      }
+   async fn gateway_event(_tag: u32, _payload: &Payload) {
+      read_sharing().await;
    }
 
    fn gateway_send(tag: u32, op: u32, data: String) -> FrameVerdict {
@@ -1642,9 +2362,14 @@ impl Plugin for CustomRpc {
    async fn deferred(tag: u32, id: u64) {
       match tag {
          TAG_APPLY => {
-            sleep(800).await;
+            sleep(300).await;
             if id == REVISION.get() {
-               apply().await;
+               apply(true).await;
+            }
+         },
+         TAG_NOW => {
+            if id == REVISION.get() {
+               apply(true).await;
             }
          },
          TAG_LOOP => {
@@ -1660,7 +2385,7 @@ impl Plugin for CustomRpc {
                if at >= due {
                   STATE.with_borrow_mut(|state| state.loop_from = Some((at, start, end)));
                   REVISION.set(REVISION.get() + 1);
-                  apply().await;
+                  apply(false).await;
                   continue;
                }
                sleep(u32::try_from((due - at).min(3_600_000)).unwrap_or(1000).max(1000)).await;
@@ -1670,74 +2395,55 @@ impl Plugin for CustomRpc {
       }
    }
 
-   fn menu_action_visible(_tag: u32, target: MenuTarget, id: u64) -> bool {
-      target == MenuTarget::User && current_user() == Some(id)
-   }
-
-   fn menu_children(_tag: u32, target: MenuTarget, _id: u64) -> Vec<Choice> {
-      if target == MenuTarget::User { menu_rows() } else { Vec::new() }
-   }
-
-   async fn menu_action(_tag: u32, child: Option<u32>, target: MenuTarget, id: u64) {
-      if target != MenuTarget::User || current_user() != Some(id) {
-         return;
-      }
-      match child {
-         None | Some(0) => {
-            if let Err(err) = open() {
-               toast(&format!("CustomRPC: {}", err.name()));
-            }
-         },
-         Some(index) => {
-            let id = STATE.with_borrow(|state| {
-               state
-                  .profiles
-                  .get(index as usize - 1)
-                  .map(|profile| profile.id.clone())
-            });
-            if let Some(id) = id {
-               select(&id);
-            }
-         },
-      }
-   }
-
    async fn ui_event(tag: u32, event: Event, _place: Place) {
       match (tag, event) {
-         (TAG_PAGE, Event::Dismissed) => STATE.with_borrow_mut(|state| state.page = None),
          (TAG_PROFILE, Event::Input(id)) => select(&id),
-         (TAG_NEW, Event::Press) => {
-            add_profile(None);
-            refill();
-            apply_soon();
-         },
          (TAG_DUPLICATE, Event::Press) => {
-            add_profile(selected_profile());
-            refill();
-            apply_soon();
+            if let Some(profile) = selected_profile() {
+               add_profile(Profile {
+                  label: format!("{} (copy)", profile.label),
+                  ..profile
+               });
+            }
          },
          (TAG_DELETE, Event::Press) => {
-            STATE.with_borrow_mut(|state| {
-               if let Some(index) = selected_index(state) {
-                  state.profiles.remove(index);
-               }
-               state.selected = state.profiles.first().map(|p| p.id.clone()).unwrap_or_default();
-            });
-            store();
-            refill();
-            apply_soon();
+            drawn(ask_delete());
          },
+         (TAG_CONFIRM, Event::Dismissed) | (TAG_CANCEL, Event::Press) => drop(take_confirm()),
+         (TAG_CONFIRMED, Event::Press) => {
+            if let Some(confirm) = take_confirm() {
+               delete(&confirm.profile);
+            }
+         },
+         (TAG_ENABLE, Event::Press) => {
+            let _ = settings::set("enablePresence", &SettingValue::Switch(true));
+         },
+         (TAG_SHARING, Event::Press) => {
+            match set_account_switch(AccountSwitch::ShowCurrentGame.name().to_owned(), true).await {
+               Ok(()) => {
+                  SHARED.set(true);
+                  redraw_notes();
+               },
+               Err(err) => write(Level::Warn, &format!("sharing activity: {err}")),
+            }
+         },
+         (TAG_LINK, Event::Press) => follow(0),
+         (TAG_SECOND_LINK, Event::Press) => follow(1),
          (TAG_LABEL, Event::Input(text) | Event::Submit(text)) => {
             edit(|profile| profile.label = text);
             STATE.with_borrow(|state| {
-               if let Some(node) = state.page.as_ref().and_then(|page| page.profile.as_ref()) {
+               if let Some(node) = state.page.as_ref().and_then(|page| page.select.as_ref()) {
                   let _ = node.update_select(&profile_select(state));
                }
             });
          },
-         (TAG_TYPE, Event::Input(value)) => edit(|p| p.kind = value.parse().unwrap_or(0)),
+         (TAG_TYPE, Event::Input(value)) => {
+            edit(|p| p.kind = value.parse().unwrap_or(0));
+            redraw_disabled();
+         },
          (TAG_TIMESTAMP, Event::Input(value)) => {
             edit(|p| p.timestamp_mode = value.parse().unwrap_or(0));
+            redraw_disabled();
          },
          (TAG_EXPORT, Event::Press) => export(false).await,
          (TAG_EXPORT_ALL, Event::Press) => export(true).await,
@@ -1765,7 +2471,7 @@ impl Plugin for CustomRpc {
             });
          },
          (tag, Event::Input(text) | Event::Submit(text)) if tag >= TAG_FIELD => {
-            field_input((tag - TAG_FIELD) as usize, text).await;
+            field_input((tag - TAG_FIELD) as usize, text);
          },
          _ => {},
       }

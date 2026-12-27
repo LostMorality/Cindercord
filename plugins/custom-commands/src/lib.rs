@@ -2,6 +2,7 @@
 //! https://github.com/Equicord/Equicord/tree/main/src/plugins/customCommands
 
 mod dialog;
+mod list;
 mod tags;
 
 use std::cell::{
@@ -11,6 +12,10 @@ use std::cell::{
 
 use dialog::Editor;
 use exports::sunbird::plugin::ui_handler::Event;
+use list::{
+   List,
+   Press,
+};
 use sunbird::plugin::{
    commands::{
       Branch,
@@ -28,6 +33,10 @@ use sunbird::plugin::{
    log::{
       Level,
       write,
+   },
+   messages::{
+      LocalMessage,
+      show_local,
    },
    settings::{
       Field,
@@ -59,6 +68,8 @@ const EDIT_KEY: &str = "edit:";
 const DELETE_KEY: &str = "delete:";
 
 const MANAGE_TAG: u32 = 0;
+/// How many answers stay in the chat before the oldest goes.
+const MAX_SAID: usize = 20;
 
 /// A tag's slash command, unregistered when dropped.
 struct Registered {
@@ -77,6 +88,8 @@ thread_local! {
    static STATE: RefCell<State> = RefCell::default();
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
    static EDITOR: RefCell<Option<Editor>> = const { RefCell::new(None) };
+   static LIST: RefCell<Option<List>> = const { RefCell::new(None) };
+   static SAID: RefCell<Vec<LocalMessage>> = const { RefCell::new(Vec::new()) };
    static NEXT: Cell<u32> = const { Cell::new(MANAGE_TAG + 1) };
 }
 
@@ -215,6 +228,36 @@ fn with_editor(act: impl FnOnce(&mut Editor) -> Result<(), UiError>) {
    });
 }
 
+/// Answers in the chat as Discord's bot, for the user alone.
+fn say(place: Place, answer: String) -> Outcome {
+   let Some(note) = show_local(place, &answer, "Clyde") else {
+      return Outcome::Reply(answer);
+   };
+   SAID.with_borrow_mut(|said| {
+      if said.len() == MAX_SAID {
+         said.remove(0);
+      }
+      said.push(note);
+   });
+   Outcome::None
+}
+
+/// Draws the tags' cards. `false` where the settings page takes none.
+fn show_cards() -> bool {
+   STATE.with_borrow(|state| {
+      let names = || state.tags.all().iter().map(|tag| tag.name.as_str());
+      LIST.with_borrow_mut(|list| {
+         let shown = match list {
+            Some(list) => list.show(names()),
+            None => List::open(names()).map(|new| *list = Some(new)),
+         };
+         shown
+            .inspect_err(|err| write(Level::Info, &format!("no cards: {}", err.name())))
+            .is_ok()
+      })
+   })
+}
+
 /// A name as markdown shows it.
 fn escaped(name: &str) -> String {
    let mut out = String::with_capacity(name.len());
@@ -245,20 +288,24 @@ fn show_settings() {
       "",
       notice(),
    )];
-   STATE.with_borrow(|state| {
-      for Entry { name, .. } in state.tags.all() {
-         fields.extend([
-            field(format!("line:{name}"), &escaped(name), "", notice()),
-            field(format!("{EDIT_KEY}{name}"), "Edit Tag", "pencil", button()),
-            field(
-               format!("{DELETE_KEY}{name}"),
-               "Delete Tag",
-               "danger",
-               button(),
-            ),
-         ]);
-      }
-   });
+   if show_cards() {
+      fields.push(field(list::PLACE.to_owned(), "", "", notice()));
+   } else {
+      STATE.with_borrow(|state| {
+         for Entry { name, .. } in state.tags.all() {
+            fields.extend([
+               field(format!("line:{name}"), &escaped(name), "", notice()),
+               field(format!("{EDIT_KEY}{name}"), "Edit Tag", "pencil", button()),
+               field(
+                  format!("{DELETE_KEY}{name}"),
+                  "Delete Tag",
+                  "danger",
+                  button(),
+               ),
+            ]);
+         }
+      });
+   }
    fields.extend([
       field("row:create".to_owned(), "", "", notice()),
       field(CREATE_KEY.to_owned(), "Create Tag", "primary", button()),
@@ -296,7 +343,7 @@ fn text(invocation: &Invocation, name: &str) -> Option<String> {
    })
 }
 
-fn manage(invocation: &Invocation) -> Outcome {
+fn manage(invocation: &Invocation, place: Place) -> Outcome {
    match invocation.path.first().map(String::as_str) {
       Some("create") => {
          edit(Entry::default());
@@ -305,14 +352,20 @@ fn manage(invocation: &Invocation) -> Outcome {
       Some("delete") => {
          let name = text(invocation, "tag-name").unwrap_or_default();
          if !taken(&name) {
-            return Outcome::Reply(format!("A Tag with the name **{name}** does not exist!"));
+            return say(
+               place,
+               format!("A Tag with the name **{name}** does not exist!"),
+            );
          }
          remove(&name);
-         Outcome::Reply(format!("Successfully deleted the tag **{name}**!"))
+         say(
+            place,
+            format!("Successfully deleted the tag **{name}**!"),
+         )
       },
       Some("list") => {
          let list = STATE.with_borrow(|state| state.tags.list());
-         Outcome::Reply(if list.is_empty() {
+         say(place, if list.is_empty() {
             "Woops! There are no tags yet, use `/tags create` to create one!".to_owned()
          } else {
             list
@@ -322,7 +375,7 @@ fn manage(invocation: &Invocation) -> Outcome {
    }
 }
 
-fn respond(number: u32, invocation: &Invocation) -> Outcome {
+fn respond(number: u32, invocation: &Invocation, place: Place) -> Outcome {
    let message = STATE.with_borrow(|state| {
       let registered = state
          .registered
@@ -338,7 +391,7 @@ fn respond(number: u32, invocation: &Invocation) -> Outcome {
       argument.name == EPHEMERAL && matches!(argument.value, OptionValue::Boolean(true))
    });
    if ephemeral {
-      Outcome::Reply(response)
+      say(place, response)
    } else {
       Outcome::Send(response)
    }
@@ -348,9 +401,9 @@ struct CustomCommands;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [],
+   grants: [messages],
    description: "Allows you to create custom slash commands / tags",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.24.1700",
    author: "V, Luny",
 )]
@@ -382,11 +435,11 @@ impl Plugin for CustomCommands {
       Ok(())
    }
 
-   async fn invoked(tag: u32, invocation: Invocation, _place: Place) -> Outcome {
+   async fn invoked(tag: u32, invocation: Invocation, place: Place) -> Outcome {
       if tag == MANAGE_TAG {
-         manage(&invocation)
+         manage(&invocation, place)
       } else {
-         respond(tag, &invocation)
+         respond(tag, &invocation, place)
       }
    }
 
@@ -404,6 +457,15 @@ impl Plugin for CustomCommands {
    }
 
    async fn ui_event(tag: u32, event: Event, _place: Place) {
+      if let (Some((name, press)), Event::Press) = (list::pressed(tag), &event) {
+         let tag = STATE.with_borrow(|state| state.tags.get(&name).cloned());
+         match (tag, press) {
+            (Some(tag), Press::Edit) => edit(tag),
+            (Some(tag), Press::Delete) => remove(&tag.name),
+            (None, _) => {},
+         }
+         return;
+      }
       match (tag, event) {
          (dialog::ROOT, Event::Dismissed) | (dialog::CANCEL, Event::Press) => EDITOR.set(None),
          (dialog::NAME, Event::Input(name)) => with_editor(|editor| editor.name(name, taken)),

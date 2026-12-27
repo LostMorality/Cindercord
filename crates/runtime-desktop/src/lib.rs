@@ -1473,8 +1473,10 @@ impl Platform for Desktop {
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
          .insert(id, slot);
-      if slot == MountSlot::HeaderActions {
-         toolbar::belongs(id, plugin);
+      match slot {
+         MountSlot::HeaderActions => toolbar::belongs(id, plugin),
+         MountSlot::ComposerActions => buttons::belongs(id, plugin, button.icon.clone()),
+         _ => {},
       }
       self.update_button(id, button);
       Ok(())

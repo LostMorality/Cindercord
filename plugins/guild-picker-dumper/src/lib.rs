@@ -75,6 +75,13 @@ impl Asset {
       }
    }
 
+   const fn table(self) -> &'static str {
+      match self {
+         Self::Emojis => "guild_emojis",
+         Self::Stickers => "guild_stickers",
+      }
+   }
+
    const fn label(self) -> &'static str {
       match self {
          Self::Emojis => "Download Emojis",
@@ -247,14 +254,29 @@ async fn kept(guild: u64) -> Option<Value> {
    }
 }
 
-/// The server's emojis or stickers as the client keeps them. Discord is asked
-/// only for a list the client doesn't keep, or for stickers keeps empty, which
-/// it may do without having them.
+/// The server's emojis or stickers as the client keeps them, in a table of
+/// their own. Discord is asked only for a list the client doesn't keep.
 async fn list(asset: Asset, guild: u64, kept: Option<&Value>) -> Option<Vec<Value>> {
+   let found = sql(
+      format!(
+         "SELECT CAST(v AS TEXT) FROM {} WHERE k = ? LIMIT 1",
+         asset.table()
+      ),
+      vec![format!("{guild:020}")],
+   )
+   .await;
+   if let Ok(found) = found
+      && let Some(Cell::Text(text)) = found.rows.first().and_then(|row| row.first())
+      && let Some(known) = Value::parse(text)
+   {
+      return Some(known.items());
+   }
+   // Older builds keep both in the server's own row, where newer ones leave the
+   // list empty.
    if let Some(known) = kept
       .and_then(|kept| kept.get(asset.name()))
       .map(|list| list.items())
-      && (asset == Asset::Emojis || !known.is_empty())
+      && !known.is_empty()
    {
       return Some(known);
    }
@@ -327,7 +349,7 @@ struct GuildPickerDumper;
    tags: Asset,
    grants: [gateway, discord_read, http, files],
    description: "Context menu to dump and download a server's emojis and stickers.",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Cortex, Samwich, synthxcx, thororen",
    min_sunbird: "2026.12.24.0100",
 )]

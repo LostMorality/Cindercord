@@ -69,6 +69,11 @@ use sunbird_sdk::{
 const BRAND: u32 = 0xFF58_65F2;
 const MESSAGE_ACK: &str = "MESSAGE_ACK";
 const GUILD_SETTINGS: &str = "USER_GUILD_SETTINGS_UPDATE";
+/// The account's own settings of a thread it joined.
+const THREAD_CHANGED: &str = "THREAD_MEMBER_UPDATE";
+const THREADS_LISTED: &str = "THREAD_LIST_SYNC";
+/// Who joined and left a thread.
+const THREAD_MEMBERS: &str = "THREAD_MEMBERS_UPDATE";
 /// The request that marks many channels as read at once.
 const ACK_BULK: &str = "/read-states/ack-bulk";
 /// The request that marks one channel as read, with the message in between.
@@ -128,6 +133,8 @@ struct Mute {
 thread_local! {
    static ROOMS: RefCell<HashMap<u64, Room>> = RefCell::new(HashMap::new());
    static MUTES: RefCell<HashMap<u64, Mute>> = RefCell::new(HashMap::new());
+   /// When the mute of each muted thread the account joined ends.
+   static THREADS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
    /// Whether the host draws number badges of its own.
    static NATIVE: Flag<bool> = const { Flag::new(false) };
    static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
@@ -185,22 +192,54 @@ fn time(text: &str) -> Option<u64> {
    Some((((days * 24 + hour) * 60 + minute) * 60 + second) * 1000)
 }
 
+/// When the mute `set` tells of ends, none where it is not muted.
+fn mute_end(set: &Value) -> Option<u64> {
+   on(set, "muted").then(|| {
+      set.get("mute_config")
+         .and_then(|config| config.get("end_time")?.text())
+         .and_then(|end| time(&end))
+         .unwrap_or(u64::MAX)
+   })
+}
+
+fn items(value: &Value, key: &str) -> Vec<Value> {
+   value.get(key).map(|list| list.items()).unwrap_or_default()
+}
+
+/// Takes in whether the account's `member` object of a thread mutes it.
+fn learn_thread(thread: Option<u64>, member: &Value) {
+   let Some(thread) = thread else {
+      return;
+   };
+   // Every signed-in account hears of its own.
+   if unsigned(member, "user_id").is_some_and(|user| current_user().is_some_and(|me| me != user)) {
+      return;
+   }
+   THREADS.with_borrow_mut(|threads| {
+      match mute_end(member) {
+         Some(until) => threads.insert(thread, until),
+         None => threads.remove(&thread),
+      }
+   });
+}
+
+/// Threads that each came with the account's `member` object in them.
+fn learn_threads(threads: &[Value]) {
+   for thread in threads {
+      if let Some(member) = thread.get("member") {
+         learn_thread(unsigned(thread, "id"), &member);
+      }
+   }
+}
+
 /// Takes in which channels a server's notification settings mute.
 fn learn_mutes(settings: &Value) {
    let guild = unsigned(settings, "guild_id").unwrap_or(0);
-   let overrides = settings
-      .get("channel_overrides")
-      .map(|overrides| overrides.items())
-      .unwrap_or_default();
+   let overrides = items(settings, "channel_overrides");
    MUTES.with_borrow_mut(|mutes| {
       mutes.retain(|_, mute| mute.guild != guild);
-      for set in overrides.iter().filter(|set| on(set, "muted")) {
-         let until = set
-            .get("mute_config")
-            .and_then(|config| config.get("end_time")?.text())
-            .and_then(|end| time(&end))
-            .unwrap_or(u64::MAX);
-         if let Some(channel) = unsigned(set, "channel_id") {
+      for set in &overrides {
+         if let (Some(until), Some(channel)) = (mute_end(set), unsigned(set, "channel_id")) {
             mutes.insert(channel, Mute { guild, until });
          }
       }
@@ -209,6 +248,7 @@ fn learn_mutes(settings: &Value) {
 
 fn muted(channel: u64) -> bool {
    MUTES.with_borrow(|mutes| mutes.get(&channel).is_some_and(|mute| mute.until > now()))
+      || THREADS.with_borrow(|threads| threads.get(&channel).is_some_and(|until| *until > now()))
 }
 
 async fn rows(query: String, args: Vec<String>) -> Vec<Vec<Cell>> {
@@ -306,7 +346,7 @@ struct UnreadCountBadge;
    settings: Options,
    grants: [gateway, discord_read, surfaces],
    description: "Shows unread message count badges on channels in the channel list",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Joona",
    min_sunbird: "2026.12.24.1700",
 )]
@@ -332,6 +372,9 @@ impl Plugin for UnreadCountBadge {
          Event::MessageCreate.name(),
          MESSAGE_ACK,
          GUILD_SETTINGS,
+         THREAD_CHANGED,
+         THREADS_LISTED,
+         THREAD_MEMBERS,
       ] {
          match subscribe(0, event, all) {
             Ok(hook) => hooks.push(hook),
@@ -382,13 +425,36 @@ impl Plugin for UnreadCountBadge {
       } else if event == GUILD_SETTINGS {
          learn_mutes(&payload.json());
          redraw(None);
+      } else if event == THREAD_CHANGED {
+         let member = payload.json();
+         let thread = unsigned(&member, "id");
+         learn_thread(thread, &member);
+         redraw(thread);
+      } else if event == THREADS_LISTED {
+         let list = payload.json();
+         learn_threads(&items(&list, "threads"));
+         for member in items(&list, "members") {
+            learn_thread(unsigned(&member, "id"), &member);
+         }
+         redraw(None);
+      } else if event == THREAD_MEMBERS {
+         let update = payload.json();
+         let left = items(&update, "removed_member_ids")
+            .iter()
+            .any(|id| id.unsigned().is_some() && id.unsigned() == current_user());
+         if let Some(thread) = unsigned(&update, "id").filter(|_| left) {
+            THREADS.with_borrow_mut(|threads| threads.remove(&thread));
+            redraw(Some(thread));
+         }
       } else {
-         let user = payload
-            .json()
-            .get("user")
-            .and_then(|user| unsigned(&user, "id"));
+         let ready = payload.json();
+         let user = ready.get("user").and_then(|user| unsigned(&user, "id"));
          if user.is_some() && user == current_user() {
             ROOMS.take();
+            THREADS.take();
+            for guild in items(&ready, "guilds") {
+               learn_threads(&items(&guild, "threads"));
+            }
             redraw(None);
          }
       }
@@ -397,6 +463,7 @@ impl Plugin for UnreadCountBadge {
    async fn account_switched(_user: u64) {
       ROOMS.take();
       MUTES.take();
+      THREADS.take();
       load_mutes().await;
    }
 

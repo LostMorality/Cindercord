@@ -3,9 +3,12 @@ use std::{
    collections::HashMap,
 };
 use sunbird_sdk::{
+   NoticesOp,
    ProfileKind,
    ProfileOp,
    Surface,
+   ToastKind,
+   toast_args,
 };
 
 use exports::sunbird::plugin::ui_handler::Event;
@@ -288,6 +291,27 @@ fn sized(path: &str, hash: &str, label: &str, wide: bool, options: &Options) -> 
    }
 }
 
+/// Discord's toast in the colours of `kind`, else the host's plain one.
+fn say(text: &str, kind: ToastKind) {
+   let shown = call(
+      Surface::Notices.name(),
+      NoticesOp::Toast.name(),
+      &toast_args(text, kind),
+   );
+   if shown.is_err() {
+      toast(text);
+   }
+}
+
+/// Which of Discord's default avatars `user` has: by the tag where there still
+/// is one, as bots have, else by the id.
+fn default_avatar(user: u64, tag: Option<&str>) -> u64 {
+   match tag.and_then(|tag| tag.parse::<u64>().ok()) {
+      Some(tag) if tag > 0 => tag % 5,
+      _ => (user >> 22) % 6,
+   }
+}
+
 fn text(value: &Value, path: &[&str]) -> Option<String> {
    let (first, rest) = path.split_first()?;
    let next = value.get(first)?;
@@ -363,7 +387,10 @@ async fn user_pictures(
       let main = match text(&body, &["user", "avatar"]) {
          Some(hash) => sized(&format!("avatars/{user}"), &hash, label, false, &options),
          None => {
-            let url = format!("{CDN}/embed/avatars/{}.png", (user >> 22) % 6);
+            let url = format!(
+               "{CDN}/embed/avatars/{}.png",
+               default_avatar(user, text(&body, &["user", "discriminator"]).as_deref())
+            );
             Picture {
                label:    label.to_owned(),
                url:      url.clone(),
@@ -591,7 +618,7 @@ async fn pressed(payload: &str) {
    let (pictures, color) = match user_pictures(user, current_place().guild).await {
       Ok(loaded) => loaded,
       Err(err) => {
-         toast(&format!("Couldn't load the images: {err}"));
+         say(&format!("Couldn't load the images: {err}"), ToastKind::Critical);
          return;
       },
    };
@@ -614,7 +641,7 @@ async fn pressed(payload: &str) {
       match color.filter(|_| banner) {
          Some(hex) => {
             copy(&hex);
-            toast("Copied banner colour");
+            say("Copied banner colour", ToastKind::Success);
          },
          None => toast("Nothing to show"),
       }
@@ -623,7 +650,7 @@ async fn pressed(payload: &str) {
    if !view(&pictures, 0) {
       let title = if banner { "Banner" } else { "Avatar" };
       if let Err(err) = show(title, pictures, None) {
-         toast(&format!("Couldn't open the viewer: {}", err.name()));
+         say(&format!("Couldn't open the viewer: {}", err.name()), ToastKind::Critical);
       }
    }
 }
@@ -658,7 +685,7 @@ async fn menu(pictures: Vec<Picture>, color: Option<String>) {
    let Some(picture) = pictures.get(index) else {
       if let Some(hex) = color {
          copy(&hex);
-         toast("Copied banner colour");
+         say("Copied banner colour", ToastKind::Success);
       }
       return;
    };
@@ -676,22 +703,22 @@ async fn menu(pictures: Vec<Picture>, color: Option<String>) {
       Some(0) => {
          let viewed = pictures
             .iter()
-            .filter(|other| other.label != "Decoration" || picture.label == "Decoration")
+            .filter(|other| (other.label == "Decoration") == (picture.label == "Decoration"))
             .cloned()
             .collect::<Vec<_>>();
          let at = viewed.iter().position(|other| other.label == picture.label).unwrap_or(0);
          if !view(&viewed, at) && open_url(&picture.original).is_err() {
-            toast("Couldn't open the browser");
+            say("Couldn't open the browser", ToastKind::Critical);
          }
       },
       Some(1) => {
          copy(&picture.original);
-         toast("Copied link");
+         say("Copied link", ToastKind::Success);
       },
       Some(2) => {
          let opened = open_url(&picture.original);
          if opened.is_err() {
-            toast("Couldn't open the browser");
+            say("Couldn't open the browser", ToastKind::Critical);
          }
       },
       _ => {},
@@ -801,7 +828,7 @@ fn view(pictures: &[Picture], index: usize) -> bool {
       Ok(()) => true,
       Err(UiError::NotFoundInThisBuild | UiError::NotOnThisPlatform) => false,
       Err(err) => {
-         toast(&format!("Couldn't open the viewer: {}", err.name()));
+         say(&format!("Couldn't open the viewer: {}", err.name()), ToastKind::Critical);
          true
       },
    }
@@ -850,7 +877,7 @@ struct ProfileImages;
    grants: [discord_read, surfaces],
    platform: "desktop",
    description: "Adds View Avatar and View Banner buttons right on profiles (popout, full profile, DM side panel) and a row for the icon and banner in the server menu. Opens the full-size or animated image in Discord's viewer; right-click a button for server/main versions, the avatar decoration, copy link and open in browser.",
-   version: "1.4.4",
+   version: "1.4.5",
    author: "Cindercord",
 )]
 impl Plugin for ProfileImages {
@@ -920,10 +947,10 @@ impl Plugin for ProfileImages {
          Ok((_, pictures, None)) if view(&pictures, 0) => {},
          Ok((title, pictures, color)) => {
             if let Err(err) = show(title, pictures, color) {
-               toast(&format!("Couldn't open the viewer: {}", err.name()));
+               say(&format!("Couldn't open the viewer: {}", err.name()), ToastKind::Critical);
             }
          },
-         Err(err) => toast(&format!("Couldn't load the images: {err}")),
+         Err(err) => say(&format!("Couldn't load the images: {err}"), ToastKind::Critical),
       }
    }
 
@@ -938,7 +965,7 @@ impl Plugin for ProfileImages {
       if tag == TAG_COLOR {
          if let Some(hex) = STATE.with_borrow(|state| state.color.clone()) {
             copy(&hex);
-            toast("Copied banner colour");
+            say("Copied banner colour", ToastKind::Success);
          }
          return;
       }
@@ -952,9 +979,9 @@ impl Plugin for ProfileImages {
       let Some(picture) = pictures.get(index) else { return };
       if copying {
          copy(&picture.original);
-         toast("Copied link");
+         say("Copied link", ToastKind::Success);
       } else if !view(&pictures, index) && open_url(&picture.original).is_err() {
-         toast("Couldn't open the browser");
+         say("Couldn't open the browser", ToastKind::Critical);
       }
    }
 }

@@ -757,7 +757,7 @@ struct ScheduledMessages;
    grants: [gateway, messages, discord_write, surfaces],
    settings: Options,
    description: "Schedule messages to be sent at a specific time or after a delay.",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.25.1200",
    author: "mmeta, prism",
 )]

@@ -10,6 +10,8 @@ use std::{
    },
 };
 
+use sunbird_sdk::ToastKind;
+
 use crate::{
    Entry,
    Hook,
@@ -34,6 +36,7 @@ use crate::{
       put,
       sent,
    },
+   say,
    sunbird::plugin::{
       files::{
          open as open_file,
@@ -81,7 +84,8 @@ use crate::{
    },
 };
 
-const EXPORT_NAME: &str = "message-logger-logs.json";
+const EXPORT_NAME: &str = "message-logger-logs-idb.json";
+const IMPORT_FAILED: &str = "Error importing logs. Check the console for more information";
 const LIST_HEIGHT: u32 = 520;
 /// The original's list fills its dialog, which the window caps.
 const FILLED: u32 = 2000;
@@ -247,7 +251,12 @@ fn logs_at_once() -> usize {
    }
 }
 
-fn pings(entry: &Entry, account: Option<u64>) -> bool {
+/// Whether `text` pings `account` by name.
+pub fn mentions(text: &str, account: u64) -> bool {
+   text.contains(&format!("<@{account}>")) || text.contains(&format!("<@!{account}>"))
+}
+
+pub fn pings(entry: &Entry, account: Option<u64>) -> bool {
    let Some(account) = account else {
       return false;
    };
@@ -260,9 +269,7 @@ fn pings(entry: &Entry, account: Option<u64>) -> bool {
       .and_then(Value::parse)
       .and_then(|message| message.get("mention_everyone")?.boolean())
       .unwrap_or(false);
-   everyone
-      || entry.content.contains(&format!("<@{account}>"))
-      || entry.content.contains(&format!("<@!{account}>"))
+   everyone || mentions(&entry.content, account)
 }
 
 /// One tab per log, as the original files each under one status: a deleted ping is only a
@@ -398,15 +405,16 @@ fn placeholder(entry: &Entry) -> bool {
       && entry.changes.is_empty()
 }
 
-/// Every logged message, from memory first and then from `saved`. A message in memory that was
-/// compared with the database already is the newer of the two, even with no history left.
+/// Every logged message, from memory first and then from `saved`. A message in
+/// memory that was compared with the database already is the newer of the two,
+/// even with no history left. One the cleanup took off the logs is in neither.
 fn logged(saved: Option<&HashMap<u64, Entry>>) -> (Vec<(u64, Entry)>, Option<u64>) {
    STATE.with_borrow(|state| {
       let listed = |entry: &Entry| has_history(entry) && !placeholder(entry);
       let mut all: Vec<(u64, Entry)> = state
          .seen
          .iter()
-         .filter(|(_, entry)| listed(entry))
+         .filter(|(id, entry)| listed(entry) && !history::cleaned(**id))
          .map(|(id, entry)| (*id, entry.clone()))
          .collect();
       all.extend(
@@ -805,6 +813,24 @@ pub fn forget_saved() {
    });
 }
 
+/// Takes the saved logs the cleanup deleted, which `takes` tells, out of the
+/// open dialog. `gone` says it took some in memory off too.
+pub fn clean(gone: bool, takes: impl Fn(u64, &Entry) -> bool) {
+   PAGE.with_borrow_mut(|page| {
+      if let Some(page) = page {
+         let mut fewer = false;
+         if let Some(saved) = &mut page.saved {
+            let count = saved.len();
+            saved.retain(|id, entry| !takes(*id, entry));
+            fewer = saved.len() < count;
+         }
+         if gone || fewer {
+            redraw(page);
+         }
+      }
+   });
+}
+
 /// Clears `ids` and takes them out of the open dialog.
 fn clear(ids: &[u64]) {
    clear_history(ids);
@@ -909,7 +935,7 @@ fn try_open(query: String) -> Result<(), String> {
 }
 
 /// Asks before clearing, as the original's alert.
-async fn confirm(body: String) -> bool {
+pub async fn confirm(body: String) -> bool {
    choose(Some("Clear Logs".to_owned()), Some(body), vec![
       Choice {
          label:  "Clear".to_owned(),
@@ -977,7 +1003,7 @@ fn act(index: u32, action: u32) {
    };
    let copied = |value: &str| {
       copy(value);
-      toast("Copied to clipboard!");
+      say("Copied to clipboard!", ToastKind::Success);
    };
    let copy_id = |value: Option<u64>| {
       if let Some(value) = value {
@@ -1227,7 +1253,7 @@ fn record(row: &Row, account: Option<u64>) -> String {
 pub async fn import() {
    ensure_account();
    if !Options::load().keep_across_restarts {
-      toast("Turn on Keep history across restarts first");
+      toast("Turn on Save Messages first");
       return;
    }
    let picked = match open_file("Import Logs".to_owned(), vec!["json".to_owned()]).await {
@@ -1235,7 +1261,7 @@ pub async fn import() {
       Ok(None) => return,
       Err(err) => {
          write(Level::Warn, &format!("importing logs: {err}"));
-         toast(&format!("Import failed: {err}"));
+         say(IMPORT_FAILED, ToastKind::Critical);
          return;
       },
    };
@@ -1244,22 +1270,32 @@ pub async fn import() {
       .and_then(|text| Value::parse(text.trim_start_matches('\u{feff}')));
    let Some(file) = file else {
       write(Level::Warn, "importing logs: the file is no JSON");
-      toast("Error importing logs");
+      say(IMPORT_FAILED, ToastKind::Critical);
       return;
    };
    let found = import::read(&file);
    if found.is_empty() {
-      toast("No messages found in log file");
+      say("No messages found in log file", ToastKind::Critical);
       return;
    }
    let all = found.len();
    match history::add(found).await {
       Ok(0) => toast("Those logs are here already, or older than Days to keep"),
-      Ok(added) if added < all => toast(&format!("Imported {added} of {all} logs")),
-      Ok(added) => toast(&format!("Successfully imported {added} logs")),
+      Ok(added) if added < all => {
+         say(
+            &format!("Imported {added} of {all} logs"),
+            ToastKind::Success,
+         )
+      },
+      Ok(added) => {
+         say(
+            &format!("Successfully imported {added} logs"),
+            ToastKind::Success,
+         )
+      },
       Err(err) => {
          write(Level::Warn, &format!("saving imported logs: {err}"));
-         toast("Error importing logs");
+         say(IMPORT_FAILED, ToastKind::Critical);
       },
    }
    load().await;
@@ -1285,12 +1321,14 @@ pub async fn export() {
       out.push_str(&record(row, account));
    }
    out.push_str("\n  ]\n}\n");
-   let count = rows.len();
    match save(EXPORT_NAME.to_owned(), out.into_bytes()).await {
-      Ok(_) => toast(&format!("Exported {count} logs")),
+      Ok(_) => say("Successfully exported logs", ToastKind::Success),
       Err(err) => {
          write(Level::Warn, &format!("exporting the logs: {err}"));
-         toast(&format!("Export failed: {err}"));
+         say(
+            "Error exporting logs. Check the console for more information",
+            ToastKind::Critical,
+         );
       },
    }
 }

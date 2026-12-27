@@ -1199,7 +1199,7 @@ fn drawn(control: PageControl) -> bool {
    crate::Desktop.page_control(control).is_ok()
 }
 
-const fn node(key: u32, kind: PageKind) -> PageNode {
+pub(super) const fn node(key: u32, kind: PageKind) -> PageNode {
    PageNode {
       key,
       kind,
@@ -1298,7 +1298,7 @@ pub(super) fn render_tab(
          })
          .collect(),
    };
-   let (root, query) = super::page::toolbar(b, root, search, &dropdown, None, import_buttons(b));
+   let (root, query) = super::page::toolbar(b, root, search, &dropdown, import_buttons(b));
    let empty = if themes.is_empty() {
       "Import a theme file, ZIP or link, or copy a theme folder into Themes."
    } else {

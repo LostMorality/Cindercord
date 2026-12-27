@@ -15,6 +15,11 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   settings::{
+      Field,
+      FieldKind,
+      define_page,
+   },
    stores::{
       Cell,
       sql,
@@ -52,6 +57,51 @@ struct Options {
       default = ""
    )]
    users: String,
+}
+
+impl Options {
+   /// Puts the page up, with the original's error under the field while an
+   /// entry is no id.
+   fn show(&self) {
+      let mut fields = Self::specs()
+         .into_iter()
+         .map(|spec| {
+            Field {
+               key:         spec.key,
+               title:       spec.title,
+               description: spec.description,
+               kind:        FieldKind::Basic(spec.kind),
+            }
+         })
+         .collect::<Vec<_>>();
+      fields.extend(self.invalid().map(|error| {
+         Field {
+            key:         "invalidUsers".to_owned(),
+            title:       error,
+            description: None,
+            kind:        FieldKind::Notice(true),
+         }
+      }));
+      define_page(&fields);
+   }
+
+   /// What is wrong with the list, if anything.
+   fn invalid(&self) -> Option<String> {
+      if self.users.is_empty() {
+         return None;
+      }
+      self
+         .users
+         .split(',')
+         .map(str::trim)
+         .find(|entry| !entry.contains(|c: char| c.is_ascii_digit()))
+         .map(|entry| format!("{entry} isn't a valid user id"))
+   }
+}
+
+thread_local! {
+   /// The error on the settings page.
+   static ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
@@ -204,7 +254,7 @@ struct MessageNotifier;
    platform: "desktop",
    grants: [gateway, surfaces],
    description: "Get toasts for when chosen users send a message",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "cassie, mochie",
    min_sunbird: "2026.12.19.2012",
    tags: Hook,
@@ -228,7 +278,17 @@ impl Plugin for MessageNotifier {
          write(Level::Warn, &format!("clicks do nothing: {}", err.name()));
       }
       PRESSED.set(pressed.ok());
+      let options = Options::load();
+      ERROR.set(options.invalid());
+      options.show();
       Ok(())
+   }
+
+   async fn setting_changed(_key: OptionsKey, options: Options) {
+      let error = options.invalid();
+      if ERROR.replace(error.clone()) != error {
+         options.show();
+      }
    }
 
    async fn gateway_event(_tag: Hook, payload: &Payload) {

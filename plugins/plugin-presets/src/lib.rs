@@ -15,11 +15,17 @@ use std::{
 
 use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
+   appearance::restart,
    files::{
       self,
+      FileError,
       save,
+      save_as,
    },
-   host::now,
+   host::{
+      now,
+      sleep,
+   },
    json::{
       Kind as JsonKind,
       Value,
@@ -34,15 +40,21 @@ use sunbird::plugin::{
       PatternFlags,
    },
    settings::{
+      Field,
+      FieldKind,
       Kind,
-      Spec,
-      define,
+      define_page,
    },
    storage,
-   surfaces::call,
+   surfaces::{
+      Listener,
+      call,
+      listen,
+   },
    types::Place,
    ui::{
       Align,
+      BoxStyle,
       Button,
       ButtonStyle,
       Choice,
@@ -51,6 +63,8 @@ use sunbird::plugin::{
       DialogSize,
       Input,
       InputStyle,
+      Justify,
+      Label,
       Mounted,
       Node,
       Scroll,
@@ -61,13 +75,21 @@ use sunbird::plugin::{
       UiError,
       choose,
       copy,
+      mount,
       open_dialog,
       open_narrow_dialog,
       open_page,
       toast,
    },
 };
-use sunbird_sdk::Surface;
+use sunbird_sdk::{
+   NoticesOp,
+   PluginStoreKind,
+   Slot,
+   Surface,
+   ToastKind,
+   toast_args,
+};
 
 const FORMAT: &str = "cordmuffin.pluginPreset";
 const VERSION: f64 = 1.0;
@@ -83,7 +105,6 @@ const TAG_INERT: u32 = 0;
 const TAG_NAME: u32 = 1;
 const TAG_SAVE: u32 = 2;
 const TAG_IMPORT: u32 = 3;
-const TAG_BACKUP: u32 = 4;
 const TAG_CANCEL: u32 = 10;
 const TAG_APPLY: u32 = 11;
 const TAG_SAVE_FILE: u32 = 12;
@@ -93,10 +114,21 @@ const TAG_CHOOSE: u32 = 15;
 const TAG_SAVE_IMPORT: u32 = 16;
 const TAG_RENAME_TEXT: u32 = 17;
 const TAG_RENAME_SAVE: u32 = 18;
+const TAG_RESTART: u32 = 19;
 const TAG_BACKUP_TEXT: u32 = 20;
 const TAG_BACKUP_IMPORT: u32 = 21;
 const TAG_BACKUP_EXPORT: u32 = 22;
 const TAG_BACKUP_COPY: u32 = 23;
+const TAG_RETRY: u32 = 24;
+const TAG_PLUGINS: u32 = 25;
+/// How long the plugins a preset turns on get to start or fail.
+const START_MS: u32 = 1_000;
+/// How many more times it is looked at for plugins that failed since. The host
+/// calls one that is still starting on, so only a later look can tell.
+const LATE_LOOKS: u32 = 5;
+/// The settings page's notice the presets go in place of, or the button that
+/// opens them.
+const MANAGE: &str = "manage";
 /// Page and dialog roots get a fresh tag each time they open, so the
 /// dismissal of one that was replaced is told apart from the current one.
 const TAG_ROOTS: u32 = 100;
@@ -144,6 +176,7 @@ struct Import {
 
 enum Open {
    Apply(String),
+   Applied,
    Export {
       name: String,
       code: String,
@@ -179,7 +212,8 @@ struct Manager {
    note:    Node,
    save:    Node,
    name:    String,
-   presets: Vec<Preset>,
+   /// None when they can't be read.
+   presets: Option<Vec<Preset>>,
 }
 
 struct Backup {
@@ -194,6 +228,7 @@ struct State {
    dialog:   Option<(Window, Open)>,
    nextroot: u32,
    rules:    Option<Rules>,
+   plugins:  Option<Listener>,
 }
 
 thread_local! {
@@ -1153,6 +1188,193 @@ fn add(parent: &Node, child: Result<Node, UiError>) -> Result<(), UiError> {
    Ok(())
 }
 
+const COLUMN: BoxStyle = BoxStyle {
+   row:          false,
+   gap:          8,
+   align:        Align::Stretch,
+   justify:      Justify::Start,
+   wrap:         false,
+   fill:         true,
+   width:        None,
+   min_width:    None,
+   max_width:    None,
+   height:       None,
+   padding:      (0, 0),
+   margin:       (0, 0),
+   background:   None,
+   border:       None,
+   border_width: 0,
+   radius:       0,
+   opacity:      1.0,
+   hover:        None,
+   pressable:    false,
+};
+
+fn boxed(style: &BoxStyle) -> Result<Node, UiError> {
+   Node::create_box(TAG_INERT, style)
+}
+
+fn words(value: &str, size: u32, weight: u32, color: &str) -> Result<Node, UiError> {
+   Node::create_label(TAG_INERT, &label(value, size, weight, color))
+}
+
+fn label(value: &str, size: u32, weight: u32, color: &str) -> Label {
+   Label {
+      text: value.to_owned(),
+      size,
+      weight,
+      color: Some(color.to_owned()),
+      opacity: 1.0,
+      clip: false,
+   }
+}
+
+fn good(text: &str) {
+   tell(text, ToastKind::Success);
+}
+
+fn bad(text: &str) {
+   tell(text, ToastKind::Critical);
+}
+
+fn tell(text: &str, kind: ToastKind) {
+   if call(
+      Surface::Notices.name(),
+      NoticesOp::Toast.name(),
+      &toast_args(text, kind),
+   )
+   .is_err()
+   {
+      toast(text);
+   }
+}
+
+/// What a notice is about, by the theme's name for its colors.
+#[derive(Clone, Copy)]
+enum Look {
+   Info,
+   Positive,
+   Warning,
+   Critical,
+}
+
+fn notice(look: Look, value: &str) -> Result<Node, UiError> {
+   let name = match look {
+      Look::Info => "info",
+      Look::Positive => "positive",
+      Look::Warning => "warning",
+      Look::Critical => "critical",
+   };
+   let notice = boxed(&BoxStyle {
+      padding: (8, 8),
+      margin: (8, 8),
+      background: Some(format!("background-feedback-mod-{name}")),
+      border: Some(format!("background-feedback-{name}")),
+      border_width: 1,
+      radius: 8,
+      ..COLUMN
+   })?;
+   notice.insert(&words(value, 14, 500, "text-default")?, None);
+   Ok(notice)
+}
+
+/// What names stand for, which colors them: a quarter of the status color.
+#[derive(Clone, Copy)]
+enum Tone {
+   Plain,
+   On,
+   Off,
+   Warn,
+}
+
+impl Tone {
+   const fn background(self) -> &'static str {
+      match self {
+         Self::Plain => "background-mod-normal",
+         Self::On => "#23a55a40",
+         Self::Off => "#f23f4340",
+         Self::Warn => "#f0b23240",
+      }
+   }
+}
+
+/// A heading and a chip per name, when there are names.
+fn names(parent: &Node, heading: &str, items: &[String], tone: Tone) -> Result<(), UiError> {
+   if items.is_empty() {
+      return Ok(());
+   }
+   let group = boxed(&BoxStyle {
+      gap: 6,
+      margin: (10, 10),
+      ..COLUMN
+   })?;
+   add(
+      &group,
+      words(
+         &format!("{heading} ({})", items.len()),
+         16,
+         500,
+         "text-default",
+      ),
+   )?;
+   let chips = boxed(&BoxStyle {
+      row: true,
+      gap: 4,
+      align: Align::Center,
+      wrap: true,
+      ..COLUMN
+   })?;
+   for item in items {
+      let chip = boxed(&BoxStyle {
+         fill: false,
+         padding: (8, 2),
+         background: Some(tone.background().to_owned()),
+         radius: 10,
+         ..COLUMN
+      })?;
+      add(&chip, words(item, 12, 400, "text-default"))?;
+      chips.insert(&chip, None);
+   }
+   group.insert(&chips, None);
+   parent.insert(&group, None);
+   Ok(())
+}
+
+/// What was left out, by plugin.
+fn removed_list<'a>(
+   parent: &Node,
+   items: impl IntoIterator<Item = (String, &'a Removed)>,
+) -> Result<(), UiError> {
+   let mut groups = Vec::<(String, Vec<&Removed>)>::new();
+   for (plugin, removed) in items {
+      match groups.iter_mut().find(|(known, _)| *known == plugin) {
+         Some((_, group)) => group.push(removed),
+         None => groups.push((plugin, vec![removed])),
+      }
+   }
+   if groups.is_empty() {
+      return Ok(());
+   }
+   let list = boxed(&BoxStyle {
+      gap: 6,
+      padding: (10, 8),
+      background: Some("background-base-lower".to_owned()),
+      radius: 6,
+      ..COLUMN
+   })?;
+   for (plugin, rows) in groups {
+      let group = boxed(&BoxStyle { gap: 2, ..COLUMN })?;
+      add(&group, words(&plugin, 13, 700, "text-default"))?;
+      for removed in rows {
+         let line = format!("  • {}: {}", removed.setting, removed.reason);
+         add(&group, words(&line, 13, 400, "text-default"))?;
+      }
+      list.insert(&group, None);
+   }
+   parent.insert(&list, None);
+   Ok(())
+}
+
 /// A heading and a line per item, when there are items.
 fn section(parent: &Node, heading: &str, items: &[String]) -> Result<(), UiError> {
    if items.is_empty() {
@@ -1197,7 +1419,7 @@ fn show_dialog(
    let dialog = Dialog {
       title: title.to_owned(),
       subtitle,
-      size: DialogSize::Small,
+      size: DialogSize::Medium,
    };
    let mounted = match open {
       Open::Rename { .. } => open_narrow_dialog(&dialog, &shell, Some(footer)),
@@ -1228,6 +1450,16 @@ fn footer(buttons: &[&Node]) -> Result<Node, UiError> {
 // The manager page
 // ---------------------------------------------------------------------------
 
+/// The button that saves under `name`. While the presets can't be read, nobody
+/// knows whether that replaces one, so it is off.
+fn save_button(name: &str, presets: Option<&[Preset]>) -> Component {
+   button_of(
+      save_label(name, presets.unwrap_or_default()),
+      ButtonStyle::Primary,
+      presets.is_none() || name.trim().is_empty(),
+   )
+}
+
 fn save_label(name: &str, presets: &[Preset]) -> &'static str {
    if presets
       .iter()
@@ -1239,7 +1471,22 @@ fn save_label(name: &str, presets: &[Preset]) -> &'static str {
    }
 }
 
-fn fill_list(list: &Node, presets: &[Preset]) -> Result<(), UiError> {
+fn fill_list(list: &Node, presets: Option<&[Preset]>) -> Result<(), UiError> {
+   let Some(presets) = presets else {
+      add(
+         list,
+         words(
+            "Your saved presets couldn't be read. They haven't been changed.",
+            14,
+            400,
+            "text-default",
+         ),
+      )?;
+      let line = row()?;
+      add(&line, button(TAG_RETRY, "Try Again", ButtonStyle::Secondary))?;
+      list.insert(&line, None);
+      return Ok(());
+   };
    if presets.is_empty() {
       add(
          list,
@@ -1252,8 +1499,26 @@ fn fill_list(list: &Node, presets: &[Preset]) -> Result<(), UiError> {
    }
    for (index, preset) in presets.iter().enumerate() {
       let base = TAG_ROWS + u32::try_from(index).unwrap_or(0) * 4;
-      let card = column()?;
-      add(&card, text(preset.name.clone(), TextStyle::Label))?;
+      let card = boxed(&BoxStyle {
+         row: true,
+         gap: 12,
+         align: Align::Center,
+         justify: Justify::Between,
+         wrap: true,
+         padding: (12, 10),
+         background: Some("background-base-lower".to_owned()),
+         border: Some("border-subtle".to_owned()),
+         border_width: 1,
+         radius: 8,
+         ..COLUMN
+      })?;
+      let about = boxed(&BoxStyle {
+         gap: 0,
+         fill: false,
+         min_width: Some(160),
+         ..COLUMN
+      })?;
+      add(&about, words(&preset.name, 16, 600, "text-strong"))?;
       let tuned = preset
          .settings
          .values()
@@ -1268,12 +1533,20 @@ fn fill_list(list: &Node, presets: &[Preset]) -> Result<(), UiError> {
          },
          None => format!("saved {}", short_date(preset.created)),
       };
-      let about = format!(
+      let meta = format!(
          "{} on · {tuned} with settings · {extra}",
          plural(preset.plugins.len(), "plugin")
       );
-      add(&card, text(about, TextStyle::Muted))?;
-      let actions = row()?;
+      add(&about, words(&meta, 12, 400, "text-muted"))?;
+      card.insert(&about, None);
+      let actions = boxed(&BoxStyle {
+         row: true,
+         gap: 6,
+         align: Align::Center,
+         wrap: true,
+         fill: false,
+         ..COLUMN
+      })?;
       add(
          &actions,
          button(base, "Preview & Apply", ButtonStyle::Primary),
@@ -1283,25 +1556,23 @@ fn fill_list(list: &Node, presets: &[Preset]) -> Result<(), UiError> {
       add(&actions, button(base + 3, "Delete", ButtonStyle::Danger))?;
       card.insert(&actions, None);
       list.insert(&card, None);
-      if index + 1 < presets.len() {
-         add(list, Node::create(TAG_INERT, &Component::Divider))?;
-      }
    }
    Ok(())
 }
 
 /// How many plugins are on now, and what saving keeps.
-fn counts() -> String {
+fn counts() -> Label {
    let managed = all()
       .into_iter()
       .filter(|plugin| plugin.supported && plugin.name != SELF)
       .collect::<Vec<_>>();
    let on = managed.iter().filter(|plugin| plugin.enabled).count();
-   format!(
+   let line = format!(
       "{on} of {} plugins are on right now. Saving a preset keeps which plugins are on and all \
        their settings on this computer, secrets included. Exports leave private settings out.",
       managed.len()
-   )
+   );
+   label(&line, 14, 400, "text-default")
 }
 
 fn note(value: &str) -> Component {
@@ -1321,11 +1592,15 @@ fn replaces(label: &str) -> Component {
    })
 }
 
-fn open_manager() -> Result<(), String> {
-   let presets = load_presets()?;
+/// Draws the presets on the settings page, or with `page` on one of their own,
+/// where the client has no place for them on the settings page.
+fn open_manager(page: bool) -> Result<(), UiError> {
+   let presets = load_presets()
+      .inspect_err(|err| write(Level::Warn, &format!("reading the presets: {err}")))
+      .ok();
    let tag = root_tag();
-   let root = Node::create(tag, &Component::Column(stack(Space::Md, Align::Stretch)))?;
-   let counts = text(counts(), TextStyle::Muted)?;
+   let root = boxed_root(tag)?;
+   let counts = Node::create_label(TAG_INERT, &counts())?;
    root.insert(&counts, None);
    let top = row()?;
    let name = input(TAG_NAME, "", "Preset name, e.g. minimal", false)?;
@@ -1336,20 +1611,20 @@ fn open_manager() -> Result<(), String> {
    )?;
    top.insert(&save, None);
    add(&top, button(TAG_IMPORT, "Import", ButtonStyle::Secondary))?;
-   add(
-      &top,
-      button(TAG_BACKUP, "Backup & Restore", ButtonStyle::Secondary),
-   )?;
    root.insert(&top, None);
+   // Holds the warning while there is one, so the gaps stay the same.
    let warning = Node::create(TAG_INERT, &replaces(""))?;
    root.insert(&warning, None);
-   add(&root, Node::create(TAG_INERT, &Component::Divider))?;
    let list = column()?;
-   fill_list(&list, &presets)?;
+   fill_list(&list, presets.as_deref())?;
    root.insert(&list, None);
    let old = STATE.with_borrow_mut(|state| state.manager.take());
    drop(old);
-   let mounted = open_page("Plugin Presets", &root)?;
+   let mounted = if page {
+      open_page("PluginPresets", &root)?
+   } else {
+      mount(&format!("{}:{MANAGE}", Slot::SettingsPage.name()), &root)?
+   };
    STATE.with_borrow_mut(|state| {
       state.manager = Some(Manager {
          window: Window { tag, root, mounted },
@@ -1365,15 +1640,15 @@ fn open_manager() -> Result<(), String> {
    Ok(())
 }
 
+fn boxed_root(tag: u32) -> Result<Node, UiError> {
+   Node::create_box(tag, &BoxStyle { gap: 12, ..COLUMN })
+}
+
 /// Reloads the presets and redraws the list, when the page is open.
 fn refresh_manager() {
-   let presets = match load_presets() {
-      Ok(presets) => presets,
-      Err(err) => {
-         toast(&format!("Couldn't load presets: {err}"));
-         return;
-      },
-   };
+   let presets = load_presets()
+      .inspect_err(|err| write(Level::Warn, &format!("reading the presets: {err}")))
+      .ok();
    STATE.with_borrow_mut(|state| {
       let Some(manager) = state.manager.as_mut() else {
          return;
@@ -1382,20 +1657,16 @@ fn refresh_manager() {
          Ok(list) => list,
          Err(_) => return,
       };
-      if fill_list(&list, &presets).is_err() {
+      if fill_list(&list, presets.as_deref()).is_err() {
          return;
       }
       manager.window.root.insert(&list, Some(&manager.list));
       manager.window.root.remove(&manager.list);
       manager.list = list;
-      let label = save_label(&manager.name, &presets);
+      let label = save_label(&manager.name, presets.as_deref().unwrap_or_default());
       let _ = manager.note.update(&replaces(label));
-      let _ = manager.counts.update(&note(&counts()));
-      let _ = manager.save.update(&button_of(
-         label,
-         ButtonStyle::Primary,
-         manager.name.trim().is_empty(),
-      ));
+      let _ = manager.counts.update_label(&counts());
+      let _ = manager.save.update(&save_button(&manager.name, presets.as_deref()));
       manager.presets = presets;
    });
 }
@@ -1409,27 +1680,28 @@ fn typed_name(typed: String) {
       if name != typed {
          manager.input.set_input(&name);
       }
-      let label = save_label(&name, &manager.presets);
+      let label = save_label(&name, manager.presets.as_deref().unwrap_or_default());
       let _ = manager.note.update(&replaces(label));
-      let _ = manager.save.update(&button_of(
-         label,
-         ButtonStyle::Primary,
-         name.trim().is_empty(),
-      ));
+      let _ = manager.save.update(&save_button(&name, manager.presets.as_deref()));
       manager.name = name;
    });
 }
 
 fn save_current() {
-   let Some(name) = STATE.with_borrow(|state| {
+   let Some((name, readable)) = STATE.with_borrow(|state| {
       state
          .manager
          .as_ref()
-         .map(|manager| manager.name.trim().to_owned())
+         .map(|manager| (manager.name.trim().to_owned(), manager.presets.is_some()))
    }) else {
       return;
    };
    if name.is_empty() {
+      return;
+   }
+   // Enter in the name gets here too, whatever the button looks like.
+   if !readable {
+      bad("Couldn't save: your saved presets couldn't be read.");
       return;
    }
    match store(
@@ -1438,7 +1710,7 @@ fn save_current() {
    ) {
       Ok(_) => {
          set_imported(&name, None);
-         toast(&format!("Saved \"{name}\"."));
+         good(&format!("Saved \"{name}\"."));
          STATE.with_borrow_mut(|state| {
             if let Some(manager) = state.manager.as_mut() {
                manager.name.clear();
@@ -1447,12 +1719,12 @@ fn save_current() {
          });
          refresh_manager();
       },
-      Err(err) => toast(&format!("Couldn't save: {err}")),
+      Err(err) => bad(&format!("Couldn't save: {err}")),
    }
 }
 
 fn preset_at(index: usize) -> Option<Preset> {
-   STATE.with_borrow(|state| state.manager.as_ref()?.presets.get(index).cloned())
+   STATE.with_borrow(|state| state.manager.as_ref()?.presets.as_ref()?.get(index).cloned())
 }
 
 // ---------------------------------------------------------------------------
@@ -1508,6 +1780,31 @@ fn on_preset(op: &str, preset: &Preset) -> Result<(Value, Vec<String>, Vec<Strin
    Ok((answer?, kept, blocked))
 }
 
+/// The plugins of `settings` with a change that only counts after a restart.
+fn restarts(titles: &BTreeMap<String, String>, settings: Option<Value>) -> Vec<String> {
+   settings
+      .map(|settings| settings.entries())
+      .unwrap_or_default()
+      .into_iter()
+      .filter_map(|(plugin, keys)| {
+         let changed = texts(Some(keys));
+         let args = format!("{{\"plugin\":{}}}", json_string(&plugin));
+         let waits = store("options", &args)
+            .map(|options| options.items())
+            .unwrap_or_default()
+            .iter()
+            .any(|option| {
+               option.get("restart").and_then(|flag| flag.boolean()) == Some(true)
+                  && option
+                     .get("key")
+                     .and_then(|key| key.text())
+                     .is_some_and(|key| changed.contains(&key))
+            });
+         waits.then(|| format!("{} (settings)", title_of(titles, &plugin)))
+      })
+      .collect()
+}
+
 fn preview(preset: &Preset) -> Result<(), String> {
    let name = preset.name.as_str();
    let marks = preset.imported.clone().unwrap_or_default();
@@ -1543,27 +1840,57 @@ fn preview(preset: &Preset) -> Result<(), String> {
    if nothing {
       add(
          &body,
-         text("Your plugins already match this preset.", TextStyle::Body),
+         notice(Look::Info, "Your plugins already match this preset."),
       )?;
    }
-   section(&body, "Turns on", &turn_on)?;
-   section(&body, "Turns off", &turn_off)?;
-   section(&body, "Changes settings in", &changes)?;
-   section(&body, "Not installed, skipped", &missing)?;
+   names(&body, "Turns on", &turn_on, Tone::On)?;
+   names(&body, "Turns off", &turn_off, Tone::Off)?;
+   names(&body, "Changes settings in", &changes, Tone::Plain)?;
+   names(&body, "Not installed, skipped", &missing, Tone::Warn)?;
    if blocked.len() + kept.len() + marks.better.len() > 0 {
       add(
          &body,
-         text(
+         notice(
+            Look::Warning,
             "The preset also had plugins on that aren't official plugins. An import never turns \
              them on. If you already have one of them on, it stays on; install and turn the \
              others on yourself only if you trust them.",
-            TextStyle::Body,
          ),
       )?;
    }
-   section(&body, "Not official, already on, stays on", &named(kept))?;
-   section(&body, "Not official, stays off", &named(blocked))?;
-   section(&body, "BetterDiscord plugins, stay off", &marks.better)?;
+   names(
+      &body,
+      "Not official, already on, stays on",
+      &named(kept),
+      Tone::Plain,
+   )?;
+   names(
+      &body,
+      "Not official, stays off",
+      &named(blocked),
+      Tone::Warn,
+   )?;
+   names(
+      &body,
+      "BetterDiscord plugins, stay off",
+      &marks.better,
+      Tone::Warn,
+   )?;
+   let restart = restarts(&titles, plan.get("settings"));
+   if !restart.is_empty() {
+      add(
+         &body,
+         notice(
+            Look::Warning,
+            &format!(
+               "{} only take effect after Discord restarts. You can apply now and restart when it \
+                suits you.",
+               plural(restart.len(), "change")
+            ),
+         ),
+      )?;
+      names(&body, "Need a restart", &restart, Tone::Warn)?;
+   }
    let cancel = button(TAG_CANCEL, "Cancel", ButtonStyle::Secondary)?;
    let apply = Node::create(
       TAG_APPLY,
@@ -1589,7 +1916,49 @@ fn preview(preset: &Preset) -> Result<(), String> {
    Ok(())
 }
 
-fn apply(name: &str) {
+struct Running {
+   on:     bool,
+   failed: bool,
+}
+
+fn states() -> BTreeMap<String, Running> {
+   store("list", "{}")
+      .map(|plugins| plugins.items())
+      .unwrap_or_default()
+      .into_iter()
+      .filter_map(|plugin| {
+         let on = plugin.get("enabled").and_then(|on| on.boolean())?;
+         let failed = plugin.get("state").and_then(|state| state.text()).as_deref() == Some("failed");
+         Some((plugin.get("name")?.text()?, Running { on, failed }))
+      })
+      .collect()
+}
+
+fn no_start(title: &str) -> String {
+   format!("{title} failed to start")
+}
+
+/// What of an applied `plan` didn't work, one line each.
+fn failures(titles: &BTreeMap<String, String>, plan: &Value) -> Vec<String> {
+   let now = states();
+   let mut failures = Vec::new();
+   for name in texts(plan.get("turn_off")) {
+      if now.get(&name).is_some_and(|plugin| plugin.on) {
+         failures.push(format!("{} couldn't be turned off", title_of(titles, &name)));
+      }
+   }
+   for name in texts(plan.get("turn_on")) {
+      let title = title_of(titles, &name);
+      match now.get(&name) {
+         Some(Running { on: false, .. }) => failures.push(format!("{title} failed to start, so it was left off")),
+         Some(Running { failed: true, .. }) => failures.push(no_start(&title)),
+         _ => {},
+      }
+   }
+   failures
+}
+
+async fn apply(name: &str) {
    close_dialog();
    let applied = load_presets().and_then(|presets| {
       let preset = presets
@@ -1598,10 +1967,110 @@ fn apply(name: &str) {
          .ok_or_else(|| "it is gone".to_owned())?;
       on_preset("apply-preset", preset)
    });
-   match applied {
-      Ok(_) => toast(&format!("Applied \"{name}\".")),
-      Err(err) => toast(&format!("Couldn't apply the preset: {err}")),
+   let plan = match applied {
+      Ok((plan, ..)) => plan,
+      Err(err) => {
+         bad(&format!("Couldn't apply the preset: {err}"));
+         return;
+      },
+   };
+   if plan.kind() == JsonKind::Null {
+      tell(
+         &format!("Applying \"{name}\", this takes a moment"),
+         ToastKind::Message,
+      );
+      return;
    }
+   sleep(START_MS).await;
+   let titles = titles();
+   let mut failed = failures(&titles, &plan);
+   let restart = restarts(&titles, plan.get("settings"));
+   if let Err(err) = show_applied(name, &failed, &restart) {
+      write(Level::Warn, &format!("what was applied: {}", err.name()));
+      good(&format!("Applied \"{name}\"."));
+   }
+   let mut report = applied_tag();
+   for _ in 0..LATE_LOOKS {
+      sleep(START_MS).await;
+      let now = states();
+      let late = texts(plan.get("turn_on"))
+         .iter()
+         .filter(|plugin| now.get(*plugin).is_some_and(|now| now.on && now.failed))
+         .map(|plugin| no_start(&title_of(&titles, plugin)))
+         .filter(|line| !failed.contains(line))
+         .collect::<Vec<_>>();
+      if late.is_empty() {
+         continue;
+      }
+      failed.extend(late.iter().cloned());
+      // Once the user closed the report, a toast has to do.
+      if report.is_some()
+         && applied_tag() == report
+         && show_applied(name, &failed, &restart).is_ok()
+      {
+         report = applied_tag();
+      } else {
+         for line in late {
+            bad(&line);
+         }
+      }
+   }
+}
+
+/// The root of the open dialog, when it is one of [`show_applied`]'s.
+fn applied_tag() -> Option<u32> {
+   STATE.with_borrow(|state| {
+      match state.dialog.as_ref()? {
+         (window, Open::Applied) => Some(window.tag),
+         _ => None,
+      }
+   })
+}
+
+/// Says how applying a preset went, and what needs a restart. Only settings
+/// tell that they do, so it never says that nothing does.
+fn show_applied(name: &str, failed: &[String], restart: &[String]) -> Result<(), UiError> {
+   let body = column()?;
+   if failed.is_empty() && restart.is_empty() {
+      add(
+         &body,
+         notice(Look::Positive, "Everything is switched over."),
+      )?;
+   }
+   if !failed.is_empty() {
+      let lines = failed
+         .iter()
+         .map(|line| format!("• {line}"))
+         .collect::<Vec<_>>()
+         .join("\n");
+      add(&body, notice(Look::Critical, &lines))?;
+   }
+   let close = |label: &str| button(TAG_CANCEL, label, ButtonStyle::Secondary);
+   let footer = if restart.is_empty() {
+      footer(&[&close("Done")?])?
+   } else {
+      let these = match restart.len() {
+         1 => "this".to_owned(),
+         n => format!("these {n}"),
+      };
+      add(
+         &body,
+         notice(
+            Look::Warning,
+            &format!("Discord needs a restart for {these} to take effect."),
+         ),
+      )?;
+      names(&body, "Waiting for a restart", restart, Tone::Warn)?;
+      let now = button(TAG_RESTART, "Restart Now", ButtonStyle::Primary)?;
+      footer(&[&close("Later")?, &now])?
+   };
+   show_dialog(
+      &format!("Applied \"{name}\""),
+      None,
+      body,
+      &footer,
+      Open::Applied,
+   )
 }
 
 // ---------------------------------------------------------------------------
@@ -1616,37 +2085,31 @@ fn export(preset: &Preset) -> Result<(), String> {
    if removed.is_empty() {
       add(
          &body,
-         text(
+         notice(
+            Look::Positive,
             "Nothing private found, so nothing was left out.",
-            TextStyle::Body,
          ),
       )?;
    } else {
-      let lines = removed
-         .iter()
-         .map(|removed| {
-            format!(
-               "{} · {}: {}",
-               removed.plugin, removed.setting, removed.reason
-            )
-         })
-         .collect::<Vec<_>>();
       add(
          &body,
-         text(
-            format!(
+         notice(
+            Look::Info,
+            &format!(
                "Left out so nothing private is shared ({}). Whoever imports this keeps their own \
                 values for these.",
                plural(removed.len(), "item")
             ),
-            TextStyle::Body,
          ),
       )?;
-      for line in lines {
-         add(&body, text(format!("• {line}"), TextStyle::Muted))?;
-      }
+      removed_list(
+         &body,
+         removed
+            .iter()
+            .map(|removed| (removed.plugin.clone(), removed)),
+      )?;
    }
-   add(&body, text("Preset code", TextStyle::Label))?;
+   add(&body, words("Preset code", 16, 500, "text-default"))?;
    let shown = if code.len() > 600 {
       format!(
          "{}… ({} characters, use Copy Code)",
@@ -1684,9 +2147,29 @@ async fn save_export() {
    }) else {
       return;
    };
-   match save(file_name_for(&name), file.into_bytes()).await {
-      Ok(path) => toast(&format!("Saved to {path}")),
-      Err(err) => toast(&format!("Couldn't save the file: {err}")),
+   let (name, file) = (file_name_for(&name), file.into_bytes());
+   let saved = match save_as(name.clone()).await {
+      Ok(Some(picked)) => {
+         picked
+            .write(file)
+            .await
+            .map_err(|err| err.name().to_owned())
+      },
+      Ok(None) => Ok(()),
+      Err(FileError::AlreadyExists) => Err("there is a file with that name".to_owned()),
+      Err(FileError::NotOnThisPlatform) => {
+         match save(name, file).await {
+            Ok(path) => {
+               good(&format!("Saved to {path}"));
+               Ok(())
+            },
+            Err(err) => Err(err),
+         }
+      },
+      Err(err) => Err(err.name().to_owned()),
+   };
+   if let Err(err) = saved {
+      bad(&format!("Couldn't save the file: {err}"));
    }
 }
 
@@ -1699,7 +2182,7 @@ fn copy_export() {
    });
    if let Some(code) = code {
       copy(&code);
-      toast("Preset code copied.");
+      good("Preset code copied.");
    }
 }
 
@@ -1788,7 +2271,7 @@ async fn choose_file() {
    let content = match content {
       Ok(content) => content.trim_start_matches('\u{feff}').to_owned(),
       Err(err) => {
-         toast(&format!("Couldn't read that file: {err}"));
+         show_report(problem(&format!("Couldn't read that file: {err}")), None);
          return;
       },
    };
@@ -1816,23 +2299,29 @@ fn report_lines(import: &Import) -> Result<Node, UiError> {
       .iter()
       .map(|name| title_of(&titles, name))
       .collect::<Vec<_>>();
-   section(&report, "Official plugins it has on", &on)?;
+   names(&report, "Official plugins it has on", &on, Tone::On)?;
    if import.unofficial.len() + import.better.len() > 0 {
       add(
          &report,
-         text(
+         notice(
+            Look::Warning,
             "These aren't official plugins. They will NOT be turned on, even though the preset \
              has them on (one you already have on stays on). Only install and turn them on \
              yourself if you trust where they come from.",
-            TextStyle::Body,
          ),
       )?;
    }
-   section(&report, "Not official, never turned on", &import.unofficial)?;
-   section(
+   names(
+      &report,
+      "Not official, never turned on",
+      &import.unofficial,
+      Tone::Warn,
+   )?;
+   names(
       &report,
       "BetterDiscord plugins, never turned on",
       &import.better,
+      Tone::Warn,
    )?;
    if !on.is_empty() {
       add(
@@ -1844,43 +2333,42 @@ fn report_lines(import: &Import) -> Result<Node, UiError> {
          ),
       )?;
    }
-   section(&report, "You don't have these, skipped", &import.missing)?;
+   names(
+      &report,
+      "You don't have these, skipped",
+      &import.missing,
+      Tone::Warn,
+   )?;
    let kept = import
       .sharer_kept
       .iter()
       .filter(|(_, keys)| !keys.is_empty())
       .map(|(plugin, keys)| format!("{} ({})", title_of(&titles, plugin), keys.len()))
       .collect::<Vec<_>>();
-   section(
+   names(
       &report,
       "Private settings removed by the sharer (you keep yours)",
       &kept,
+      Tone::Plain,
    )?;
    if !import.ignored.is_empty() {
       add(
          &report,
-         text(
-            format!(
+         notice(
+            Look::Info,
+            &format!(
                "Skipped {} that can't be checked as safe. You keep your own values for these.",
                plural(import.ignored.len(), "setting")
             ),
-            TextStyle::Body,
          ),
       )?;
-      for removed in &import.ignored {
-         add(
-            &report,
-            text(
-               format!(
-                  "• {} · {}: {}",
-                  title_of(&titles, &removed.plugin),
-                  removed.setting,
-                  removed.reason
-               ),
-               TextStyle::Muted,
-            ),
-         )?;
-      }
+      removed_list(
+         &report,
+         import
+            .ignored
+            .iter()
+            .map(|removed| (title_of(&titles, &removed.plugin), removed)),
+      )?;
    }
    Ok(report)
 }
@@ -1896,22 +2384,28 @@ fn check_import() {
    };
    let (lines, ready) = match prepare_import(&pasted) {
       Ok(import) => (report_lines(&import), Some(import)),
-      Err(err) => {
-         let lines = column().and_then(|report| {
-            add(&report, text(err, TextStyle::Body))?;
-            Ok(report)
-         });
-         (lines, None)
-      },
+      Err(err) => (problem(&err), None),
    };
+   show_report(lines, ready);
+}
+
+fn problem(err: &str) -> Result<Node, UiError> {
+   let report = column()?;
+   add(&report, notice(Look::Critical, err))?;
+   Ok(report)
+}
+
+/// Shows `lines` under the text, and keeps what it was read as.
+fn show_report(lines: Result<Node, UiError>, ready: Option<Import>) {
    let Ok(lines) = lines else {
-      toast("Couldn't show the preview");
+      bad("Couldn't show the preview");
       return;
    };
    STATE.with_borrow_mut(|state| {
       let Some((
          _,
          Open::Import {
+            text,
             ready: slot,
             report,
             shown,
@@ -1922,7 +2416,7 @@ fn check_import() {
       else {
          return;
       };
-      let _ = save.update(&import_button(ready.is_some(), false));
+      let _ = save.update(&import_button(ready.is_some(), text.trim().is_empty()));
       if let Some(old) = shown.take() {
          report.remove(&old);
       }
@@ -1959,11 +2453,14 @@ fn save_import() {
       check_import();
       return;
    };
-   let presets = load_presets().unwrap_or_default();
-   let name = free_name(&import.name, &presets);
-   let args = preset_args(&name, &import.enable, &import.settings);
-   match store("save-preset", &args) {
-      Ok(_) => {
+   // Without the names in use, it could replace a preset.
+   let saved = load_presets().and_then(|presets| {
+      let name = free_name(&import.name, &presets);
+      let args = preset_args(&name, &import.enable, &import.settings);
+      store("save-preset", &args).map(|_| name)
+   });
+   match saved {
+      Ok(name) => {
          set_imported(
             &name,
             Some(Imported {
@@ -1972,11 +2469,11 @@ fn save_import() {
             }),
          );
          close_dialog();
-         toast(&format!("Imported \"{name}\"."));
+         good(&format!("Imported \"{name}\"."));
          refresh_manager();
       },
       Err(err) => {
-         toast(&format!("Couldn't import: {err}"));
+         bad(&format!("Couldn't import: {err}"));
          STATE.with_borrow_mut(|state| {
             if let Some((_, Open::Import { ready, .. })) = state.dialog.as_mut() {
                *ready = Some(import);
@@ -2011,7 +2508,7 @@ fn typed_rename(value: String) {
       state
          .manager
          .as_ref()
-         .map(|manager| manager.presets.clone())
+         .and_then(|manager| manager.presets.clone())
          .unwrap_or_default()
    });
    STATE.with_borrow_mut(|state| {
@@ -2087,7 +2584,7 @@ fn rename() {
          }
          refresh_manager();
       },
-      Err(err) => toast(&format!("Couldn't rename: {err}")),
+      Err(err) => bad(&format!("Couldn't rename: {err}")),
    }
 }
 
@@ -2120,7 +2617,7 @@ async fn delete(name: String) {
          set_imported(&name, None);
          refresh_manager();
       },
-      Err(err) => toast(&format!("Couldn't delete: {err}")),
+      Err(err) => bad(&format!("Couldn't delete: {err}")),
    }
 }
 
@@ -2220,19 +2717,19 @@ async fn export_backup(to_clipboard: bool) {
    let json = match export_json() {
       Ok(json) => json,
       Err(err) => {
-         toast(&format!("Couldn't export: {err}"));
+         bad(&format!("Couldn't export: {err}"));
          return;
       },
    };
    if to_clipboard {
       copy(&json);
-      toast("Settings backup copied.");
+      good("Settings backup copied.");
       return;
    }
    let name = format!("cindercord-settings-backup-{}.json", date(now() / 1000));
    match save(name, json.into_bytes()).await {
-      Ok(path) => toast(&format!("Saved to {path}")),
-      Err(err) => toast(&format!("Couldn't save the backup: {err}")),
+      Ok(path) => good(&format!("Saved to {path}")),
+      Err(err) => bad(&format!("Couldn't save the backup: {err}")),
    }
 }
 
@@ -2246,11 +2743,11 @@ async fn import_backup() {
       return;
    };
    if pasted.is_empty() {
-      toast("Paste the text of a backup file first");
+      bad("Paste the text of a backup file first");
       return;
    }
    if Value::parse(&pasted).is_none_or(|value| value.kind() != JsonKind::Object) {
-      toast("That isn't a settings backup. Paste the whole file.");
+      bad("That isn't a settings backup. Paste the whole file.");
       return;
    }
    let picked = choose(
@@ -2286,18 +2783,24 @@ async fn import_backup() {
          });
          let missing = texts(answer.get("missing"));
          if answer.kind() == JsonKind::Null {
-            toast("Importing settings, this takes a moment");
-         } else if missing.is_empty() {
-            toast(&format!("Imported settings for {restored} plugins"));
+            tell(
+               "Importing settings, this takes a moment",
+               ToastKind::Message,
+            );
          } else {
-            toast(&format!(
-               "Imported settings for {restored} plugins. Not installed, skipped: {}",
-               missing.join(", ")
-            ));
+            let mut told = format!("Imported settings for {restored} plugins");
+            if !missing.is_empty() {
+               told.push_str(&format!(". Not installed, skipped: {}", missing.join(", ")));
+            }
+            if answer.get("presetsFailed").and_then(|failed| failed.boolean()) == Some(true) {
+               bad(&format!("{told}. Some presets in it couldn't be saved"));
+            } else {
+               good(&told);
+            }
          }
          refresh_manager();
       },
-      Err(err) => toast(&format!("Couldn't import: {err}")),
+      Err(err) => bad(&format!("Couldn't import: {err}")),
    }
 }
 
@@ -2305,23 +2808,27 @@ async fn import_backup() {
 // Plugin
 // ---------------------------------------------------------------------------
 
-fn define_settings() {
-   define(&[
-      Spec {
-         key:         "manage".to_owned(),
+fn define_settings(embedded: bool) {
+   define_page(&[
+      Field {
+         key:         MANAGE.to_owned(),
          title:       "Manage presets".to_owned(),
          description: Some(
             "Save, apply, rename, delete, export and import presets of which plugins are on and \
              how they are set"
                .to_owned(),
          ),
-         kind:        Kind::Button(None),
+         kind:        if embedded {
+            FieldKind::Notice(false)
+         } else {
+            FieldKind::Basic(Kind::Button(None))
+         },
       },
-      Spec {
+      Field {
          key:         "backup".to_owned(),
          title:       "Backup & Restore".to_owned(),
          description: Some("Export all your settings to a file, or restore a backup".to_owned()),
-         kind:        Kind::Button(None),
+         kind:        FieldKind::Basic(Kind::Button(None)),
       },
    ]);
 }
@@ -2371,7 +2878,7 @@ async fn row_action(tag: u32) {
       },
    };
    if let Err(err) = result {
-      toast(&format!("Couldn't do that: {err}"));
+      bad(&format!("Couldn't do that: {err}"));
    }
 }
 
@@ -2381,24 +2888,52 @@ struct PluginPresets;
    grants: [surfaces, plugins, files],
    platform: "desktop",
    description: "Save which plugins are on, with their settings, as named presets. Switch between them, share them with private settings left out, and back up all your settings",
-   version: "1.0.2",
+   version: "1.0.3",
    min_sunbird: "2026.12.24.0100",
    author: "Cindercord",
 )]
 impl Plugin for PluginPresets {
    async fn init() -> Result<(), String> {
-      define_settings();
+      let embedded = match open_manager(false) {
+         Ok(()) => true,
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("no presets on the settings page: {}", err.name()),
+            );
+            false
+         },
+      };
+      define_settings(embedded);
+      // Keeps how many plugins are on up to date.
+      match listen(
+         TAG_PLUGINS,
+         Surface::PluginStore.name(),
+         PluginStoreKind::PluginsChanged.name(),
+         "null",
+      ) {
+         Ok(listener) => STATE.with_borrow_mut(|state| state.plugins = Some(listener)),
+         Err(err) => write(Level::Info, &format!("no plugin changes: {}", err.name())),
+      }
       Ok(())
+   }
+
+   async fn surface_event(_tag: u32, _area: String, _kind: String, _payload: String) {
+      STATE.with_borrow(|state| {
+         if let Some(manager) = &state.manager {
+            let _ = manager.counts.update_label(&counts());
+         }
+      });
    }
 
    async fn setting_pressed(key: String) {
       let result = match key.as_str() {
-         "manage" => open_manager(),
+         MANAGE => open_manager(true).map_err(surface_error),
          "backup" => open_backup().map_err(surface_error),
          _ => Ok(()),
       };
       if let Err(err) = result {
-         toast(&format!("Couldn't open it: {err}"));
+         bad(&format!("Couldn't open it: {err}"));
       }
    }
 
@@ -2413,12 +2948,14 @@ impl Plugin for PluginPresets {
          (TAG_SAVE, Event::Press) => save_current(),
          (TAG_IMPORT, Event::Press) => {
             if let Err(err) = open_import() {
-               toast(&format!("Couldn't open import: {}", surface_error(err)));
+               bad(&format!("Couldn't open import: {}", surface_error(err)));
             }
          },
-         (TAG_BACKUP, Event::Press) => {
-            if let Err(err) = open_backup() {
-               toast(&format!("Couldn't open backups: {}", surface_error(err)));
+         (TAG_RETRY, Event::Press) => refresh_manager(),
+         (TAG_RESTART, Event::Press) => {
+            if let Err(err) = restart() {
+               write(Level::Warn, &format!("restarting: {err:?}"));
+               bad("Couldn't restart Discord");
             }
          },
          (TAG_CANCEL, Event::Press) => close_dialog(),
@@ -2430,7 +2967,7 @@ impl Plugin for PluginPresets {
                }
             });
             if let Some(name) = name {
-               apply(&name);
+               apply(&name).await;
             }
          },
          (TAG_SAVE_FILE, Event::Press) => save_export().await,

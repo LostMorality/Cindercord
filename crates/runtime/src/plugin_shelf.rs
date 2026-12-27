@@ -163,6 +163,24 @@ pub enum Made {
    Elsewhere,
 }
 
+/// What Equicord's own page shows of a plugin beside what the plugin says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Origin {
+   pub made: Made,
+   /// What Equicord calls it.
+   pub name: Option<String>,
+   /// Its folder in Equicord's source, for one Equicord has.
+   pub path: Option<String>,
+   pub tags: Vec<String>,
+}
+
+/// Where a plugin's buttons go that the user can hide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Buttons {
+   Chat,
+   Message,
+}
+
 /// Which plugins the page lists, Equicord's own choices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Show {
@@ -209,6 +227,8 @@ impl Show {
 /// What Equicord says of a plugin.
 struct Facts {
    made:    Made,
+   name:    Option<String>,
+   path:    Option<String>,
    tags:    Vec<String>,
    terms:   Vec<String>,
    /// The capitals of Equicord's name, so `bf` finds `BetterFolders`.
@@ -271,6 +291,10 @@ fn look_up(name: &str, source: Option<&str>) -> Facts {
    }
    Facts {
       made,
+      name: listed.map(|row| row.name.clone()),
+      path: path
+         .map(str::to_owned)
+         .or_else(|| listed.map(|row| row.path.clone())),
       tags,
       terms: listed.map_or_else(Vec::new, |row| {
          row.terms.iter().map(|term| term.to_lowercase()).collect()
@@ -316,9 +340,13 @@ fn facts(all: &[PluginInfo]) -> Vec<Arc<Facts>> {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Shelf {
-   favorites: BTreeSet<String>,
+   favorites:       BTreeSet<String>,
+   /// The plugins whose buttons on the chat bar are hidden.
+   hidden_chat:     BTreeSet<String>,
+   /// The plugins whose buttons over a message are hidden.
+   hidden_messages: BTreeSet<String>,
    /// When each plugin was first listed, in seconds.
-   seen:      BTreeMap<String, u64>,
+   seen:            BTreeMap<String, u64>,
 }
 
 struct Kept {
@@ -350,8 +378,10 @@ fn kept() -> MutexGuard<'static, Kept> {
    static KEPT: Mutex<Kept> = Mutex::new(Kept {
       file:   None,
       shelf:  Shelf {
-         favorites: BTreeSet::new(),
-         seen:      BTreeMap::new(),
+         favorites:       BTreeSet::new(),
+         hidden_chat:     BTreeSet::new(),
+         hidden_messages: BTreeSet::new(),
+         seen:            BTreeMap::new(),
       },
       dirty:  false,
       failed: None,
@@ -404,6 +434,13 @@ impl Kept {
 }
 
 impl Shelf {
+   const fn hidden(&mut self, buttons: Buttons) -> &mut BTreeSet<String> {
+      match buttons {
+         Buttons::Chat => &mut self.hidden_chat,
+         Buttons::Message => &mut self.hidden_messages,
+      }
+   }
+
    /// Notes the plugins of `names` not listed before `now`. Whether that
    /// changed anything. One gone is kept: `names` is short while plugins still
    /// load, and those would count as new right after.
@@ -463,6 +500,62 @@ pub fn toggle_favorite(name: &str) -> bool {
    saved
 }
 
+/// Whether the user hid the `buttons` of plugin `name`.
+#[must_use]
+pub fn is_hidden(buttons: Buttons, name: &str) -> bool {
+   kept().shelf.hidden(buttons).contains(name)
+}
+
+/// Shows or hides the `buttons` of plugin `name`. False when that can't be
+/// saved, and then nothing changes.
+#[must_use]
+pub fn set_hidden(buttons: Buttons, name: &str, hidden: bool) -> bool {
+   let mut kept = kept();
+   let flip = |shelf: &mut Shelf, hidden: bool| {
+      if hidden {
+         shelf.hidden(buttons).insert(name.to_owned())
+      } else {
+         shelf.hidden(buttons).remove(name)
+      }
+   };
+   if !flip(&mut kept.shelf, hidden) {
+      return true;
+   }
+   let saved = kept.save();
+   if !saved {
+      flip(&mut kept.shelf, !hidden);
+   }
+   saved
+}
+
+/// Where each of `all` comes from and its tags, in the same order.
+#[must_use]
+pub fn origins(all: &[PluginInfo]) -> Vec<Origin> {
+   facts(all)
+      .iter()
+      .map(|facts| {
+         Origin {
+            made: facts.made,
+            name: facts.name.clone(),
+            path: facts.path.clone(),
+            tags: facts.tags.clone(),
+         }
+      })
+      .collect()
+}
+
+/// [`origins`] of one plugin.
+#[must_use]
+pub fn origin(plugin: &PluginInfo) -> Origin {
+   let facts = look_up(&plugin.name, plugin.header.source.as_deref());
+   Origin {
+      made: facts.made,
+      name: facts.name,
+      path: facts.path,
+      tags: facts.tags,
+   }
+}
+
 /// The installed plugins as a page shows them.
 pub struct Listing<'a> {
    /// What passed, favorites first.
@@ -494,7 +587,7 @@ pub fn list<'a>(all: &'a [PluginInfo], show: Show, tags: &[&str], query: &str) -
       .iter()
       .zip(facts(all))
       .filter(|(plugin, facts)| {
-         let api = plugin.name.ends_with("API");
+         let api = crate::is_api_plugin(&plugin.name);
          let shown = match show {
             Show::All => !api,
             Show::Favorites => favorites.contains(&plugin.name),
@@ -531,6 +624,7 @@ impl Facts {
 #[cfg(test)]
 mod tests {
    use super::{
+      Buttons,
       Kept,
       LISTED,
       Made,
@@ -630,6 +724,16 @@ mod tests {
       assert!(kept.save());
       assert!(!kept.dirty && !kept.waiting());
       std::fs::remove_dir_all(&dir).unwrap();
+   }
+
+   #[test]
+   fn hidden_buttons_are_kept_apart() {
+      let mut shelf = Shelf::default();
+      shelf.hidden(Buttons::Chat).insert("a".to_owned());
+      assert!(!shelf.hidden(Buttons::Message).contains("a"));
+      let kept = serde_json::to_string(&shelf).unwrap();
+      let mut read: Shelf = serde_json::from_str(&kept).unwrap();
+      assert!(read.hidden(Buttons::Chat).contains("a"));
    }
 
    #[test]

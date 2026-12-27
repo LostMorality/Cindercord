@@ -254,7 +254,7 @@ struct MessageBurst;
    settings: Options,
    grants: [messages, surfaces, gateway, discord_write],
    description: "Merges messages sent within a time period with your previous sent message if no one else sends a message before you.",
-   version: "1.0.0",
+   version: "1.0.1",
    min_sunbird: "2026.12.24.1700",
    author: "port",
 )]
@@ -291,11 +291,21 @@ impl Plugin for MessageBurst {
       let Some(channel) = place.channel.filter(|_| !is_preview()) else {
          return Verdict::Keep;
       };
-      if draft::take_reply(channel) {
+      let replies = draft::take_reply(channel);
+      if let Some(sending) = draft::sending() {
+         draft::take_upload(channel);
+         if sending.alone {
+            return Verdict::Keep;
+         }
+         if sending.extra {
+            draft::uploaded(channel);
+         }
+      } else if replies {
          draft::take_upload(channel);
          return Verdict::Keep;
       }
-      // One with files is left to its request, which still has to go out.
+      // One with files or stickers is left to its request, which still has to
+      // go out.
       if !text.is_empty() && !draft::has_upload(channel) && merge(channel, &text) {
          return Verdict::Drop;
       }
@@ -315,8 +325,12 @@ impl Plugin for MessageBurst {
       }
       for message in body.messages() {
          let text = message.content().unwrap_or_default();
+         let stickers = message
+            .json()
+            .get("sticker_ids")
+            .is_some_and(|ids| !ids.items().is_empty());
          if !text.is_empty()
-            && !message.attachments().is_empty()
+            && (stickers || !message.attachments().is_empty())
             && message.reply_to().is_none()
             && merge(channel, &text)
          {

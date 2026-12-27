@@ -68,3 +68,137 @@ scenario!(blocked_people_are_left_out_on_others, |app| {
    app.user_action().press(other);
    assert_eq!(shown(app), (true, true));
 });
+
+/// Whose login the votes on `user`'s reviews were asked for with.
+fn voted_with(app: &App, user: u64) -> Vec<String> {
+   let url = format!("{API}/users/{user}/reviews/votes");
+   app.raw_requests()
+      .into_iter()
+      .filter(|request| request.url == url)
+      .flat_map(|request| request.headers)
+      .filter(|(name, _)| name == "Authorization")
+      .map(|(_, token)| token)
+      .collect()
+}
+
+/// Has ReviewDB say that every login is `owner`'s.
+fn belongs_to(app: &App, owner: u64) {
+   app.web(
+      &format!("{API}/users"),
+      200,
+      &json!({ "discordID": owner.to_string(), "username": "someone", "lastReviewID": 0 }),
+   );
+}
+
+const OLD_LOGIN: Option<&str> = Some(r#"{ "token": "old" }"#);
+
+scenario!(
+   an_old_login_goes_to_the_account_it_belongs_to,
+   storage = OLD_LOGIN,
+   |app| {
+      const OWNER: u64 = 42;
+      let (first, second) = (app.user(), app.user());
+      belongs_to(app, OWNER);
+      answer(app, first.id());
+      answer(app, second.id());
+      block(app);
+
+      app.user_action().press(first);
+      assert!(voted_with(app, first.id()).is_empty());
+
+      app.accounts(OWNER, false);
+      app.user_action().press(second);
+      assert_eq!(voted_with(app, second.id()), ["old"]);
+   }
+);
+
+scenario!(
+   an_old_login_of_nobody_known_is_not_used,
+   storage = OLD_LOGIN,
+   |app| {
+      let (first, second) = (app.user(), app.user());
+      app.web(&format!("{API}/users"), 500, &json!({}));
+      answer(app, first.id());
+      block(app);
+      app.user_action().press(first);
+      assert!(voted_with(app, first.id()).is_empty());
+
+      // It is still there once ReviewDB answers.
+      belongs_to(app, app.me());
+      answer(app, second.id());
+      app.user_action().press(second);
+      assert_eq!(voted_with(app, second.id()), ["old"]);
+   }
+);
+
+/// Opens the reviews of someone while logged in and votes on the first shown.
+fn vote(app: &App) {
+   let page = app.page();
+   let up = page
+      .buttons()
+      .iter()
+      .position(|label| *label == "\u{25b2}" || *label == "Upvote")
+      .unwrap_or_else(|| panic!("no vote among {:?}", page.buttons()));
+   page.press(up);
+}
+
+/// The reviews of someone, opened by an account that is logged in.
+fn opened(app: &App) {
+   let other = app.user();
+   belongs_to(app, app.me());
+   answer(app, other.id());
+   app.web(
+      &format!("{API}/users/{}/reviews/votes", other.id()),
+      200,
+      &json!({ "votes": [] }),
+   );
+   block(app);
+   app.user_action().press(other);
+}
+
+fn scored(app: &App) -> bool {
+   app.page().texts().contains(&"1")
+}
+
+scenario!(a_vote_counts, storage = OLD_LOGIN, |app| {
+   opened(app);
+   app.web(
+      &format!("{API}/reviews/2/vote"),
+      200,
+      &json!({ "success": true }),
+   );
+   vote(app);
+   assert!(scored(app));
+});
+
+scenario!(
+   a_vote_of_the_last_account_changes_nothing,
+   storage = OLD_LOGIN,
+   |app| {
+      opened(app);
+      app.web(
+         &format!("{API}/reviews/2/vote"),
+         200,
+         &json!({ "success": true }),
+      );
+      app.switch_on_fetch(42);
+      vote(app);
+      assert!(!scored(app));
+   }
+);
+
+scenario!(
+   an_answer_that_is_no_json_is_no_success,
+   storage = OLD_LOGIN,
+   |app| {
+      opened(app);
+      app.web_bytes(&format!("{API}/reviews/2/vote"), 200, b"<html>");
+      vote(app);
+      assert!(!scored(app));
+      assert_eq!(app.toasts(), ["ReviewDB: unexpected answer"]);
+
+      app.web_bytes(&format!("{API}/reviews/2/vote"), 200, b"");
+      vote(app);
+      assert!(scored(app));
+   }
+);
