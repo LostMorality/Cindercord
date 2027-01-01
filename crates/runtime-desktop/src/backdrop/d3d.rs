@@ -1621,7 +1621,8 @@ float4 ps_main(Pixel pixel) : SV_Target {
       fn GetClassNameW(hwnd: isize, name: *mut u16, max: i32) -> i32;
       fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
       fn GetClientRect(hwnd: isize, rect: *mut Rect) -> i32;
-   }
+      fn EnumWindows(each: unsafe extern "system" fn(isize, isize) -> i32, found: isize) -> i32;
+      }
 
    const GWL_EXSTYLE: i32 = -20;
    const GWLP_USERDATA: i32 = -21;
@@ -1629,13 +1630,32 @@ float4 ps_main(Pixel pixel) : SV_Target {
    /// window has its own renderer, and the handle doesn't sit at the same
    /// offset in each: the in-game overlay's is past 0x1000.
    const RENDERER_SCAN: usize = 0x2000;
-   /// Failed searches before giving up and painting every window.
-   const MAX_WINDOW_SEARCHES: u32 = 64;
-   /// Renderers whose window was found, kept to this many.
+   /// Draws of a renderer that look for the window it is part of before it is
+   /// only looked for every so many, and how many.
+   const EAGER_SEARCHES: u32 = 64;
+   const SEARCH_EVERY: u32 = 256;
+   /// Renderers whose window was looked for, kept to this many.
    const KNOWN_RENDERERS: usize = 16;
-   /// Each renderer found, with the offset of the handle that decides it.
-   static RENDERER_WINDOWS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-   static WINDOW_SEARCHES: AtomicU32 = AtomicU32::new(0);
+
+   /// What tells a renderer's window.
+   #[derive(Clone, Copy)]
+   enum Told {
+      /// The renderer is part of this window's own state.
+      Owner(usize),
+      /// The renderer keeps a handle at this offset, maybe another window's.
+      Field(usize),
+      Nothing,
+   }
+
+   struct Known {
+      renderer: usize,
+      told:     Told,
+      /// Draws so far without an owner.
+      draws:    u32,
+   }
+
+   static RENDERER_WINDOWS: Mutex<Vec<Known>> = Mutex::new(Vec::new());
+   static LOST_LOGGED: AtomicBool = AtomicBool::new(false);
    static SKIP_LOGGED: AtomicBool = AtomicBool::new(false);
 
    /// Whether `hwnd` is a live window of this process.
@@ -1700,68 +1720,110 @@ float4 ps_main(Pixel pixel) : SV_Target {
          .filter(|&reach| state != 0 && reach < RENDERER_REACH)
    }
 
-   /// The window GPUI's `renderer` draws into, found by searching the
-   /// renderer for handles to this process's GPUI windows. A renderer also
-   /// holds handles of other windows, such as the main one in the overlay's,
-   /// and the search runs into whatever lies past it, so the window whose own
-   /// state the renderer is part of wins. Where none is, one the theme leaves
+   /// This process's GPUI windows, hidden ones too.
+   fn gpui_windows() -> Vec<usize> {
+      unsafe extern "system" fn each(hwnd: isize, list: isize) -> i32 {
+// SAFETY: `list` is the vector passed to `EnumWindows` below, which
+         // calls this on its own thread before it returns.
+         let found = unsafe {
+            &mut *std::ptr::with_exposed_provenance_mut::<Vec<usize>>(list.cast_unsigned())
+         };
+         if gpui_window(hwnd.cast_unsigned()) {
+            found.push(hwnd.cast_unsigned());
+         }
+         1
+      }
+      let mut found = Vec::new();
+      // SAFETY: a callback of the signature Windows calls, and a vector that
+      // outlives the call.
+      let listed = unsafe { EnumWindows(each, (&raw mut found).expose_provenance().cast_signed()) };
+      if listed == 0 {
+         log::warn!("backdrop: Windows lists no windows");
+      }
+      found
+   }
+
+   /// The window whose own state `renderer` is part of.
+   fn owner_of(renderer: usize) -> Option<usize> {
+      gpui_windows()
+         .into_iter()
+         .filter_map(|hwnd| Some((reach(hwnd, renderer)?, hwnd)))
+         .min()
+         .map(|(_, hwnd)| hwnd)
+   }
+
+   /// Where `renderer` keeps a window's handle. It also holds those of other
+   /// windows, such as the main one in the overlay's, so one the theme leaves
    /// alone wins over the first one found.
+   fn handle_in(renderer: usize) -> Option<usize> {
+      let windows = (0..RENDERER_SCAN)
+         .step_by(8)
+         .map_while(|offset| Some((offset, field(renderer, offset)?)))
+         .filter(|&(_, hwnd)| gpui_window(hwnd))
+         .collect::<Vec<_>>();
+      windows
+         .iter()
+         .find(|&&(_, hwnd)| !themed_window(hwnd))
+         .or_else(|| windows.first())
+         .map(|&(offset, _)| offset)
+   }
+
+   /// The window GPUI's `renderer` draws into, if it can be told. Windows that
+   /// can't be, like the one Discord loads in, don't use up another's tries.
    fn window_of(renderer: usize) -> Option<usize> {
-      let known = RENDERER_WINDOWS
+      let resolve = |told| {
+         match told {
+            Told::Owner(hwnd) => {
+               Some(hwnd).filter(|&hwnd| gpui_window(hwnd) && reach(hwnd, renderer).is_some())
+            },
+            Told::Field(offset) => field(renderer, offset).filter(|&hwnd| gpui_window(hwnd)),
+            Told::Nothing => None,
+         }
+      };
+      let (mut told, draws) = RENDERER_WINDOWS
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
          .iter()
-         .find(|&&(seen, _)| seen == renderer)
-         .map(|&(_, offset)| offset);
-      if let Some(hwnd) = known
-         .and_then(|offset| field(renderer, offset))
-         .filter(|&hwnd| gpui_window(hwnd))
-      {
-         return Some(hwnd);
+         .find(|known| known.renderer == renderer)
+         .map_or((Told::Nothing, 0), |known| (known.told, known.draws));
+      let mut window = resolve(told);
+      if matches!(told, Told::Owner(_)) && window.is_some() {
+         return window;
       }
-      if WINDOW_SEARCHES.load(Ordering::Relaxed) >= MAX_WINDOW_SEARCHES {
-         return None;
-      }
-      let mut len = RENDERER_SCAN;
-      while len >= 0x40 && !readable(renderer, len) {
-         len /= 2;
-      }
-      let windows: Vec<(usize, usize)> = (0..len.max(0x40))
-         .step_by(8)
-         .filter_map(|offset| {
-            field(renderer, offset)
-               .filter(|&hwnd| gpui_window(hwnd))
-               .map(|hwnd| (offset, hwnd))
-         })
-         .collect();
-      let Some(&(offset, hwnd)) = windows
-         .iter()
-         .filter_map(|found| Some((reach(found.1, renderer)?, found)))
-         .min_by_key(|&(reach, &(offset, _))| (reach, offset))
-         .map(|(_, found)| found)
-         .or_else(|| windows.iter().find(|&&(_, hwnd)| !themed_window(hwnd)))
-         .or_else(|| windows.first())
-      else {
-         if WINDOW_SEARCHES.fetch_add(1, Ordering::Relaxed) + 1 == MAX_WINDOW_SEARCHES {
-            log::warn!(
-               "backdrop: no window handle in Discord's renderer; the wallpaper may also land on \
-                the in-game overlay"
-            );
+      // A window can draw before its state is linked to it, so a handle found
+      // in the renderer only counts until its owner is.
+      if searches_at(draws) {
+         if let Some(hwnd) = owner_of(renderer) {
+            log::info!("backdrop: renderer {renderer:#x} is part of window {hwnd:#x}");
+            told = Told::Owner(hwnd);
+         } else if window.is_none() {
+            told = handle_in(renderer).map_or(Told::Nothing, Told::Field);
          }
-         return None;
-      };
-      {
-         let mut known = RENDERER_WINDOWS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-         known.retain(|&(seen, _)| seen != renderer);
-         if known.len() >= KNOWN_RENDERERS {
-            known.remove(0);
-         }
-         known.push((renderer, offset));
+         window = resolve(told);
       }
-      log::info!("backdrop: renderer {renderer:#x} keeps its window at +{offset:#x}");
-      Some(hwnd)
+      if window.is_none() && draws == EAGER_SEARCHES && !LOST_LOGGED.swap(true, Ordering::Relaxed) {
+         log::warn!(
+            "backdrop: no window for renderer {renderer:#x} yet; the wallpaper is painted in it"
+         );
+      }
+      let mut known = RENDERER_WINDOWS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner);
+      known.retain(|known| known.renderer != renderer);
+      if known.len() >= KNOWN_RENDERERS {
+         known.remove(0);
+      }
+      known.push(Known {
+         renderer,
+         told,
+         draws: draws.saturating_add(1),
+      });
+      window
+   }
+
+   /// Whether the draw after `draws` ones without an owner looks for it again.
+   const fn searches_at(draws: u32) -> bool {
+      draws < EAGER_SEARCHES || draws.is_multiple_of(SEARCH_EVERY)
    }
 
    /// Whether the window the running draw targets should get the wallpaper:
@@ -2012,6 +2074,112 @@ float4 ps_main(Pixel pixel) : SV_Target {
          data:        *mut u8,
          pitch:       u32,
          depth_pitch: u32,
+      }
+
+      #[repr(C)]
+      struct WindowClass {
+         style:        u32,
+         proc:         unsafe extern "system" fn(isize, u32, usize, isize) -> isize,
+         class_extra:  i32,
+         window_extra: i32,
+         instance:     *mut c_void,
+         icon:         isize,
+         cursor:       isize,
+         background:   isize,
+         menu:         *const u16,
+         name:         *const u16,
+      }
+
+      #[link(name = "user32")]
+      unsafe extern "system" {
+         fn DefWindowProcW(hwnd: isize, message: u32, w: usize, l: isize) -> isize;
+         fn RegisterClassW(class: *const WindowClass) -> u16;
+         fn CreateWindowExW(
+            ex: u32,
+            class: *const u16,
+            title: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: isize,
+            menu: isize,
+            instance: *mut c_void,
+            param: *const c_void,
+         ) -> isize;
+         fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+         fn DestroyWindow(hwnd: isize) -> i32;
+      }
+
+      #[test]
+      fn a_window_is_told_after_another_renderer_never_was() {
+         let empty = [0usize; 0x400];
+         let lost = empty.as_ptr().expose_provenance();
+         for _ in 0..EAGER_SEARCHES * 2 {
+            assert_eq!(window_of(lost), None);
+         }
+         assert!(!searches_at(EAGER_SEARCHES) && searches_at(SEARCH_EVERY));
+
+         let name = "Zed::Window\0".encode_utf16().collect::<Vec<_>>();
+         let class = WindowClass {
+            style:        0,
+            proc:         DefWindowProcW,
+            class_extra:  0,
+            window_extra: 0,
+            instance:     null_mut(),
+            icon:         0,
+            cursor:       0,
+            background:   0,
+            menu:         null(),
+            name:         name.as_ptr(),
+         };
+         let overlay = 0x0800_0000 | 0x80 | 0x20 | 0x8;
+         // SAFETY: a class and hidden windows of this test, which live on its
+         // own thread until they are destroyed below.
+         let (main, over) = unsafe {
+            RegisterClassW(&raw const class);
+            let open = |ex| {
+               CreateWindowExW(
+                  ex,
+                  name.as_ptr(),
+                  null(),
+                  0,
+                  0,
+                  0,
+                  8,
+                  8,
+                  0,
+                  0,
+                  null_mut(),
+                  null(),
+               )
+            };
+            (open(0), open(overlay))
+         };
+         assert!(main != 0 && over != 0);
+         // The overlay's renderer holds the main window's handle first.
+         let mut state = vec![0usize; 0x400];
+         state[0x60] = main.cast_unsigned();
+         let renderer = state.as_ptr().expose_provenance() + 0x2E0;
+         assert_eq!(window_of(renderer), Some(main.cast_unsigned()));
+         let holder = [state.as_ptr().expose_provenance()];
+         // SAFETY: the window's own user data, pointing at `holder`.
+         unsafe {
+            SetWindowLongPtrW(
+               over,
+               GWLP_USERDATA,
+               holder.as_ptr().expose_provenance().cast_signed(),
+            )
+         };
+         assert_eq!(window_of(renderer), Some(over.cast_unsigned()));
+         assert!(themed_window(main.cast_unsigned()) && !themed_window(over.cast_unsigned()));
+         // SAFETY: the windows opened above, on their own thread.
+         unsafe {
+            DestroyWindow(over);
+            DestroyWindow(main);
+         }
+         assert_eq!(window_of(renderer), None);
       }
 
       /// A WARP device, its context and a `width` x `height` BGRA target.
