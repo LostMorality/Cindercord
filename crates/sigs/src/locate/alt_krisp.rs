@@ -46,8 +46,8 @@ const REACH: usize = 8;
 /// What `alt-krisp` hooks and calls.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AltKrisp {
-   /// The popout switch's change handler, `fn(checked: bool, cx: &mut App)`,
-   /// which calls the Krisp-only setter with `apply` 1 and location 1.
+   /// The popout switch's change handler, `fn(&self, checked: bool, cx: &mut
+   /// App)`, which calls the Krisp-only setter with `apply` 1 and location 1.
    pub on_change: usize,
    /// The setter taking every field, `fn(cx: &mut App, apply: u32, location:
    /// u8, value: &u32)`. `apply` and `value` hold a byte per field, low to
@@ -72,6 +72,7 @@ impl AltKrisp {
 pub fn alt_krisp(ix: &Index<'_>) -> Found<AltKrisp> {
    let apply = ix.isa.arg(1).ok_or("no second argument register")?;
    let location = ix.isa.arg(2).ok_or("no third argument register")?;
+   let app = ix.isa.arg(0).ok_or("no first argument register")?;
    let setters = ix.literal(VOICE_PROCESSING);
    let is_setter = |target: usize| setters.iter().any(|setter| setter.start == target);
    let mut handlers = setters
@@ -92,6 +93,18 @@ pub fn alt_krisp(ix: &Index<'_>) -> Found<AltKrisp> {
    handlers.sort_unstable();
    handlers.dedup();
    let (on_change, krisp) = crate::one("popout Krisp switch handler", &handlers)?;
+   let passes_app = ix
+      .func(on_change)?
+      .steps()
+      .iter()
+      .take_while(|step| step.writes & 1 << location == 0)
+      // The third argument, as passed, becomes the setter's first.
+      .any(|step| matches!(step.op, Op::Move { dst, src } if dst == app && src == location));
+   if !passes_app {
+      return Err(format!(
+         "Krisp switch handler {on_change:#x} doesn't take the app third"
+      ));
+   }
    let shared = opening_calls(&ix.func(krisp)?);
    if shared.len() < SHARED_CALLS {
       return Err(format!(
