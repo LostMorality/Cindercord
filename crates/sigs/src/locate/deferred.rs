@@ -174,7 +174,7 @@ fn reads_priority(prepaint: &Func<'_>) -> bool {
          } => offset == AT,
          Op::LoadPair {
             offset, size: 8, ..
-         } => offset == AT || offset + 8 == AT,
+         } => offset == AT || offset == AT - 8,
          _ => false,
       }
    })
@@ -184,7 +184,7 @@ fn reads_priority(prepaint: &Func<'_>) -> bool {
 /// put there.
 fn method(ix: &Index<'_>, slot: usize) -> Option<usize> {
    let start = ix.image.read_usize(slot)?;
-   let jump = decode_head(ix.image, ix.isa, start, start + 8, 1);
+   let jump = decode_head(ix.image, ix.isa, start, start.checked_add(8)?, 1);
    match jump.first().map(|step| step.op) {
       Some(Op::Jump(target)) => Some(target),
       _ => Some(start),
